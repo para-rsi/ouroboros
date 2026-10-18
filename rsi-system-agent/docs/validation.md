@@ -14,7 +14,7 @@
 ## 执行记录
 
 - Skill Creator 的 quick_validate.py：通过，输出 Skill is valid。
-- 当前 12 份 Markdown 的 29 个本地链接：全部存在；历史设计不计入当前可移植文档检查。
+- 首次功能校验时，12 份 Markdown 的 29 个本地链接全部存在；历史设计不计入可移植文档检查。
 - git diff --check：通过。
 - 对功能提交 d62b8a4 相对 main 的整分支进行了独立、只读审阅。审阅者未发现具体行为矛盾或遗漏的用户要求。
 

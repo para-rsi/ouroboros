@@ -13,7 +13,7 @@ GitHub：[zhitao-zeng/rsi-loop-skill](https://github.com/zhitao-zeng/rsi-loop-sk
 - [经验分类、检索和适用判断](skills/rsi-loop/references/memory.md)。
 - [U 的取证、诊断和经验更新](skills/rsi-loop/references/learning.md)。
 - [初始经验索引](memory/INDEX.md)：后续整理获准经历时提出候选条目。
-- [实施记录](docs/superpowers/plans/2026-10-18-experience-library.md)与[验证记录](docs/validation.md)。
+- [验证记录](docs/validation.md)。
 
 ## 当前结构
 
@@ -32,8 +32,7 @@ rsi-loop-skill/
 ├── docs/
 │   ├── design.md                当前完整方案
 │   ├── validation.md            校验与情境审阅记录
-│   ├── history/                 原设计快照
-│   └── superpowers/plans/       实施记录
+│   └── history/                 原设计快照
 ├── AGENTS.md                    仓库维护约定
 └── README.md
 ```
