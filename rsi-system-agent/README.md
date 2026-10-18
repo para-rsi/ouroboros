@@ -35,6 +35,6 @@ Skill 包位于 skills/rsi-loop。使用者根据任务目的加载入口及相�
 
 ## 维护与来源
 
-main 保留原始 0.2.0 基线，本次开发在 codex/feat-experience-library。原 Skill 五份 Markdown 来自本地 unified-rsi-ml-mvp-20261015，原文保存在基线提交；[原设计快照](docs/history/2026-10-16-rsi-long-task-skill-design.md)保留历史引用。
+main 已合入 0.3.0 经验库版本，开发分支 codex/feat-experience-library 保留。原 Skill 五份 Markdown 来自本地 unified-rsi-ml-mvp-20261015，0.2.0 原文保存在基线提交 df53008；[原设计快照](docs/history/2026-10-16-rsi-long-task-skill-design.md)保留历史引用。
 
 本仓库独立维护文本和获准的经验条目。原实验目录、全局安装、正在运行的版本和运行器均未替换；运行输出、凭据、模型与原始轨迹留在各自项目。当前只维护本地 Git，没有远程仓库或推送。
