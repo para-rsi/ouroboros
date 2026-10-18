@@ -1,0 +1,7 @@
+.superpowers/
+.validation/
+.venv/
+__pycache__/
+runs/
+artifacts/
+.DS_Store
