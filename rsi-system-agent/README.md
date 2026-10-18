@@ -4,6 +4,8 @@
 
 当前文本版本：**0.3.0 / p002 / u002**。这是人工设计修订；经验库从 **m000 空库**开始。没有启动本版真实研究实验，也没有将它装入原有实验。
 
+GitHub：[zhitao-zeng/rsi-loop-skill](https://github.com/zhitao-zeng/rsi-loop-skill)，私有仓库。
+
 ## 从这里开始
 
 - [当前方案](docs/design.md)：P/M/U/K/T 的职责，四项研究的采用方式和比较设计。
@@ -12,6 +14,33 @@
 - [U 的取证、诊断和经验更新](skills/rsi-loop/references/learning.md)。
 - [初始经验索引](memory/INDEX.md)：后续整理获准经历时提出候选条目。
 - [实施记录](docs/superpowers/plans/2026-10-18-experience-library.md)与[验证记录](docs/validation.md)。
+
+## 当前结构
+
+```text
+rsi-loop-skill/
+├── skills/rsi-loop/
+│   ├── SKILL.md                 唯一入口，按目的加载参考
+│   └── references/
+│       ├── research.md          P：S/E/O、实验决策、生成任务策略 T
+│       ├── memory.md            M 的分类、检索、适用判断和维护约定
+│       ├── learning.md          U：从经历更新 P/M，也改进自身
+│       ├── evaluation.md        新旧版本比较、独立确认、成本和接受规则
+│       └── execution.md         既有工具、任务恢复、预算及适配边界
+├── memory/
+│   └── INDEX.md                 实际经验库的研究索引，目前为空
+├── docs/
+│   ├── design.md                当前完整方案
+│   ├── validation.md            校验与情境审阅记录
+│   ├── history/                 原设计快照
+│   └── superpowers/plans/       实施记录
+├── AGENTS.md                    仓库维护约定
+└── README.md
+```
+
+研究时，P 结合当前问题检索 M、核对条件，形成任务策略 T 并调用现有工具执行。实际经历 H 交给 U，U 提出 P/M 候选并比较；更新结果形成 R，进一步支持 U 自修改。新旧 U 从共同 P/M 起点生成后继，再用真实任务比较。
+
+memory.md 保存“怎么管理和使用经验”的规则，memory/ 保存“已经积累的经验”。T、H、R 及实验产物留在各任务工作区；执行、进程管理和客观评分由已有底座 K 提供。
 
 ## 这次增加什么
 
@@ -37,4 +66,4 @@ Skill 包位于 skills/rsi-loop。使用者根据任务目的加载入口及相�
 
 main 已合入 0.3.0 经验库版本，开发分支 codex/feat-experience-library 保留。原 Skill 五份 Markdown 来自本地 unified-rsi-ml-mvp-20261015，0.2.0 原文保存在基线提交 df53008；[原设计快照](docs/history/2026-10-16-rsi-long-task-skill-design.md)保留历史引用。
 
-本仓库独立维护文本和获准的经验条目。原实验目录、全局安装、正在运行的版本和运行器均未替换；运行输出、凭据、模型与原始轨迹留在各自项目。当前只维护本地 Git，没有远程仓库或推送。
+本仓库独立维护文本和获准的经验条目，通过上述私有 GitHub 仓库同步 main 和保留的 feature 分支。原实验目录、全局安装、正在运行的版本和运行器均未替换；运行输出、凭据、模型与原始轨迹留在各自项目。
