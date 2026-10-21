@@ -4,7 +4,7 @@
 
 本项目将 ExpeL、ACE、A-MEM、SkillOpt-Lite、VERSE、Skill-V、GSO 和 STOP 的部分思想组合成一个文本 Skill。主要工作是明确这些机制怎样衔接、读写哪些材料、如何比较新旧版本，以及怎样在长任务中继续执行。各部件的来源与改写范围见下文，不将组合本身作为原创算法或已验证的能力提升。
 
-仓库：[zhitao-zeng/rsi-loop-skill](https://github.com/zhitao-zeng/rsi-loop-skill)，已公开。
+仓库：[para-rsi/rsi-loop-skill](https://github.com/para-rsi/rsi-loop-skill)，已公开，由 para-rsi 组织维护。
 
 | 当前对象 | 状态 |
 | --- | --- |
@@ -116,7 +116,7 @@ U 自修改的评价还多一层：新旧 U 必须从**同一当前检查点 `(P
 ### 1. 获取文件
 
 ```bash
-git clone https://github.com/zhitao-zeng/rsi-loop-skill.git
+git clone https://github.com/para-rsi/rsi-loop-skill.git
 cd rsi-loop-skill
 ```
 

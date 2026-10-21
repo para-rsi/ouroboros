@@ -112,7 +112,7 @@ Skill-V 提供适用条件判断与旧知识操作边界修订的启发；这里
 - `skills/rsi-loop/`：一个入口、研究/学习/执行/评价/经验五份参考，全部 Markdown。
 - `memory/INDEX.md`：空的初始经验库，不写虚假学习成果。
 - 本设计及人工情境审阅记录：解释方法和实现范围。
-- Git 的 `main` 已合入本次功能，开发分支 `codex/feat-experience-library` 保留；原始导入见基线提交 `df53008`。按用户后续要求同步至 [GitHub 仓库](https://github.com/zhitao-zeng/rsi-loop-skill)，并于 2026-10-21 改为公开；未全局安装或替换实验版本。
+- Git 的 `main` 已合入本次功能，开发分支 `codex/feat-experience-library` 保留；原始导入见基线提交 `df53008`。按用户后续要求同步至 [GitHub 仓库](https://github.com/para-rsi/rsi-loop-skill)，于 2026-10-21 改为公开并转移至 para-rsi 组织；未全局安装或替换实验版本。
 
 结构验证检查入口和参考可发现、版本一致、有效链接。情境审阅覆盖空库、相似但不适用、条件未知、冲突证据、撤回、共同起点、公平预算、T 变化与冻结边界。它们不能证明真实任务收益。
 
