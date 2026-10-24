@@ -1,0 +1,10 @@
+{
+  "name": "rsi-loop",
+  "strategy_version": "rsi-loop-0.3.0-p002-u002-m000-bridge-v1",
+  "command": [
+    "/usr/bin/python3",
+    "-I",
+    "/absolute/path/to/rsi-system-agent/integrations/kaggle-auto/bridge.py"
+  ],
+  "protocols": ["anthropic-messages"]
+}

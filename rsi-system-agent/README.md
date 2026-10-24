@@ -169,6 +169,10 @@ Skill 入口是 [skills/rsi-loop/SKILL.md](skills/rsi-loop/SKILL.md)。可将这
 
 长任务使用已有作业管理和状态工具。恢复先查询原作业、已有结果与剩余预算，再继续未完成步骤。Skill 提供记录和恢复指导，聊天关闭后的调度与模型唤醒由实际运行器决定。[execution.md](skills/rsi-loop/references/execution.md) 中的 `rsi-ml` 等入口属于原任务项目，未包含在此仓库。
 
+### 4. 接入 kaggle-auto
+
+[接入包](integrations/kaggle-auto/README.md) 提供独立引擎适配器与配置生成入口，由 Claude Code 加载冻结的完整 RSI Skill 和 m000 索引，按 kaggle-auto v1 协议交付候选、继承原预算并恢复原生会话。无需修改 kaggle-auto 核心；当前只运行 P/M 研究，P/M/U 保持冻结。适配器已做离线协议验证，真实模型启动及比赛联调尚未执行。
+
 ## 怎样判断它是否有效
 
 不同结论需要不同对照：
@@ -200,6 +204,8 @@ rsi-loop-skill/
 │       └── execution.md         实际工具、长任务记录与恢复边界
 ├── memory/
 │   └── INDEX.md                 研究者可读的初始经验索引，m000 空库
+├── integrations/kaggle-auto/     可选 Claude Code 引擎适配器、配置与接入说明
+├── tests/                       离线接入协议验证，无模型或平台调用
 ├── docs/
 │   ├── design.md                当前完整设计
 │   ├── validation.md            已完成的验证及证据范围

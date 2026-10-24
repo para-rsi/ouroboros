@@ -41,3 +41,14 @@ Skill 包为六份 Markdown，没有新增执行代码、依赖或服务。M 为
 2026-10-18：按用户要求将 feature 快进合入本地 main，保留开发分支和所有原提交；随后同步文档中的分支状态。合入未改变已审阅的 Skill 内容。
 
 本次证据仅支持文本结构和这些情境中的规则一致性。真实经验提炼、P/M 更新收益、U 自修改与跨任务迁移需在单独登记的任务和预算中验证。
+
+## kaggle-auto 接入验证（2026-10-25）
+
+新增可选接入包位于 `integrations/kaggle-auto/`，Skill/P/U/M 仍为 `0.3.0 / p002 / u002 / m000`。上文“没有新增执行代码”描述原经验库版本的交付；此次为外部文件协议接入增加标准库适配器，不改变六份 Markdown 的 Skill 包形态，也不形成研究效果证据。
+
+- `python3 -m unittest discover -s tests -v`：15 项离线测试通过。检查模型/Key/协议传递及账号环境隔离、文件和 Notebook 交付、候选副本、配置生成、已完成恢复不重跑、中断恢复原 UUID、活跃旧原生作业不重复启动、原截止、冻结方法/任务变化、并发、越界、用量转发、明确额度耗尽与普通 429。测试执行者为合成程序，不调用模型或 Kaggle。
+- 从上游提交 `8b79ed2791b7beb59abec6c18d9393a2e028623e` 读取实际 `engines.py`、`protocol.py` 与 `kaggle_gateway.py`，在仓库外临时目录验证 `Engine.check / prepare / build_launch / collect_result` 和恢复：通过。使用本适配器及合成原生执行者，未替换或修改上游代码，未调用平台；没有执行完整 HTTP 服务、正式提交或 Docker 验收。
+- Skill Creator `quick_validate.py skills/rsi-loop`：通过。当前 12 份非历史 Markdown 的 56 个本地引用可达，`git diff --check` 通过。冻结副本额外携带执行参考引用的接入说明及其本地依赖。
+- 本机 `claude --help` 确认所用启动/恢复参数可用；这不是实际模型启动证据。尚未验证当前网关、真实工具读取事件、训练、真实 Notebook 调试、正式比赛、镜像部署、经验迁移或 U 自修改。
+
+当前证据支持“可供 kaggle-auto 启动和读取结果的离线协议适配器”。复制了 Skill/M 并不证明模型已读入；真实运行须核对原生读取事件与任务 H。真实启动和效果比较需另外绑定任务、来源与预算。

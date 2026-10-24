@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""RSI Loop / Claude Code adapter for kaggle-auto engine protocol v1 (stdlib)."""
+import argparse
+import codecs
+import fcntl
+import hashlib
+import json
+import os
+import selectors
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+STRATEGY = 'rsi-loop-0.3.0-p002-u002-m000-bridge-v1'
+
+
+class NativeEvents:
+    """Relay only structured usage/quota facts; redact the private native log."""
+    def __init__(self, pipe, log):
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(pipe, selectors.EVENT_READ)
+        self.pipe, self.log = pipe, log
+        self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        self.pending = ''
+        self.quota = False
+
+    def consume(self, line):
+        key = os.environ['KAGGLE_AUTO_API_KEY']
+        for secret in sorted({key, json.dumps(key)[1:-1], json.dumps(key, ensure_ascii=False)[1:-1]}, key=len, reverse=True):
+            line = line.replace(secret, '[REDACTED]')
+        self.log.write(line + '\n')
+        self.log.flush()
+        try:
+            event = json.loads(line)
+            if event.get('type') != 'result':
+                return
+            public = {'type': 'result'}
+            error = event.get('error', {})
+            if isinstance(error, dict) and {error.get('code'), error.get('type')} & {'insufficient_quota', 'budget_exhausted'}:
+                self.quota = True
+                public['error'] = {'code': 'budget_exhausted'}
+            usage = event.get('usage', {})
+            if isinstance(usage, dict):
+                public['usage'] = {k: usage[k] for k in ('input_tokens', 'output_tokens')
+                                   if type(usage.get(k)) is int and usage[k] >= 0}
+            print(json.dumps(public), flush=True)
+        except (ValueError, AttributeError, TypeError):
+            pass
+
+    def poll(self, final=False):
+        while self.selector.select(timeout=0):
+            block = os.read(self.pipe.fileno(), 65536)
+            if not block:
+                self.selector.unregister(self.pipe)
+                break
+            self.pending += self.decoder.decode(block)
+            while '\n' in self.pending:
+                line, self.pending = self.pending.split('\n', 1)
+                self.consume(line)
+        if final and self.pending:
+            self.consume(self.pending)
+            self.pending = ''
+
+    def close(self):
+        self.selector.close()
+        self.pipe.close()
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def digest(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def identity(task):
+    return hashlib.sha256(json.dumps(task, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def process_identity(pid):
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return fields[19] if fields[0] != 'Z' else None
+    except (OSError, IndexError):
+        return None
+
+
+def freeze(directory):
+    """Copy only the repository's explicitly bound initial skill and memory view."""
+    files = [*sorted((ROOT / 'skills/rsi-loop').rglob('*.md')),
+             *sorted((ROOT / 'memory').rglob('*.md')),
+             HERE / 'README.md', HERE / 'prompt.md', HERE / 'engine.example.json']
+    manifest = {}
+    for source in files:
+        if source.is_symlink() or not source.resolve().is_relative_to(ROOT):
+            raise ValueError('Invalid method source')
+        relative = source.relative_to(ROOT)
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        manifest[str(relative)] = digest(target)
+    return manifest
+
+
+def checked_candidate(candidate, work):
+    """Freeze file bytes before publication; research evidence remains agent-owned."""
+    if not isinstance(candidate, dict) or not isinstance(candidate.get('validation'), dict) or not candidate['validation']:
+        raise ValueError('Missing validation')
+    # Round trip rejects NaN and prevents callers from mutating published evidence.
+    result = json.loads(json.dumps(candidate, allow_nan=False))
+    kind = result.setdefault('type', 'file')
+    if kind == 'notebook':
+        operation, name = result.get('operation_id'), result.get('filename')
+        if not isinstance(operation, str) or not operation or not isinstance(name, str) or not name or name in {'.', '..'} or Path(name).name != name:
+            raise ValueError('Invalid notebook candidate')
+        return result
+    if kind != 'file':
+        raise ValueError('Invalid candidate type')
+    relative = Path(result['path'])
+    source = (work / relative).resolve()
+    if relative.is_absolute() or not source.is_relative_to(work) or not source.is_file():
+        raise ValueError('Candidate outside workspace or missing')
+    directory = work / '.engine/candidates'
+    directory.mkdir(exist_ok=True)
+    if source.parent == directory and source.stem != digest(source):
+        raise ValueError('Frozen candidate was modified')
+    before = source.stat()
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+            temporary = Path(stream.name)
+            with source.open('rb') as incoming:
+                shutil.copyfileobj(incoming, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        after = source.stat()
+        if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError('Candidate changed during publication')
+        target = directory / (digest(temporary) + source.suffix)
+        if not target.exists():
+            os.replace(temporary, target)
+            target.chmod(0o400)
+        elif digest(target) != digest(temporary):
+            raise ValueError('Frozen candidate was modified')
+        result['path'] = str(target.relative_to(work))
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return result
+
+
+def native_environment(task, work):
+    allowed = {'PATH', 'LANG', 'TZ', 'TMPDIR', 'LD_LIBRARY_PATH',
+               'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+               'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'}
+    env = {k: v for k, v in os.environ.items()
+           if k in allowed or k.startswith(('CUDA_', 'NVIDIA_', 'OMP_', 'MKL_', 'OPENBLAS_', 'LC_', 'KAGGLE_AUTO_'))}
+    # Never pass the private outer request (contains platform credentials) to Claude.
+    env.pop('KAGGLE_AUTO_REQUEST', None)
+    home = work / '.engine/home'
+    home.mkdir(exist_ok=True)
+    env.update(HOME=str(home), ANTHROPIC_API_KEY=os.environ['KAGGLE_AUTO_API_KEY'],
+               ANTHROPIC_BASE_URL=task['model']['base_url'], ANTHROPIC_MODEL=task['model']['name'],
+               ANTHROPIC_SMALL_FAST_MODEL=task['model']['name'],
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+    for tier in ('HAIKU', 'SONNET', 'OPUS'):
+        env[f'ANTHROPIC_DEFAULT_{tier}_MODEL'] = task['model']['name']
+    return env
+
+
+def stop_tree(process):
+    """Linux deployment: terminate native descendants without leaving the outer group."""
+    parents = {}
+    for status in Path('/proc').glob('[0-9]*/status'):
+        try:
+            ppid = next(line for line in status.read_text().splitlines() if line.startswith('PPid:'))
+            parents[int(status.parent.name)] = int(ppid.split()[1])
+        except (OSError, StopIteration, ValueError):
+            continue
+    descendants = {process.pid}
+    while True:
+        expanded = descendants | {pid for pid, parent in parents.items() if parent in descendants}
+        if expanded == descendants:
+            break
+        descendants = expanded
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in descendants:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        if sig == signal.SIGTERM:
+            time.sleep(0.3)
+    process.wait()
+
+
+def run(task_path, result_path, work, executable='claude'):
+    work = work.resolve()
+    result_path = result_path.resolve()
+    engine = work / '.engine'
+    engine.mkdir(parents=True, exist_ok=True)
+    with (engine / 'lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 1  # Do not overwrite a live invocation's result.
+        return run_locked(task_path, result_path, work, executable)
+
+
+def run_locked(task_path, result_path, work, executable):
+    engine = work / '.engine'
+    best = None
+
+    def publish(status, error=None):
+        value = {'engine_protocol_version': 1, 'status': status}
+        if best is not None:
+            value['candidate'] = best
+        if error:
+            value['error'] = {'code': error}
+        write_json(result_path, value)
+
+    process = None
+    stopped = False
+
+    def on_stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    handlers = {sig: signal.signal(sig, on_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        task = read_json(task_path)
+        if type(task['engine_protocol_version']) is not int or task['engine_protocol_version'] != 1:
+            raise ValueError('Unsupported engine protocol')
+        if task['model']['protocol'] != 'anthropic-messages' or task['strategy_version'] != STRATEGY:
+            raise ValueError('Unsupported configuration')
+        instant = datetime.fromisoformat(task['deadline_at'].replace('Z', '+00:00'))
+        if instant.utcoffset() is None or instant.utcoffset().total_seconds() != 0:
+            raise ValueError('Deadline must be UTC')
+        deadline = instant.timestamp()
+        checkpoint_path = engine / 'checkpoint.json'
+        resume = os.environ.get('KAGGLE_AUTO_RESUME', '0') == '1'
+        code = {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md')}
+        if resume:
+            checkpoint = read_json(checkpoint_path)  # Missing checkpoint must not restart experiments.
+            if checkpoint['task_sha256'] != identity(task) or checkpoint['adapter_sha256'] != code:
+                raise ValueError('Resume identity changed')
+            for name, expected in checkpoint['files'].items():
+                if digest(engine / 'frozen' / name) != expected:
+                    raise ValueError('Frozen method changed')
+            if result_path.exists():
+                previous = read_json(result_path)
+                best = previous.get('candidate')
+                if best is not None:
+                    best = checked_candidate(best, work)
+                if previous['status'] == 'completed':
+                    return 0
+        else:
+            if checkpoint_path.exists():
+                raise ValueError('Existing run requires resume')
+            if deadline <= time.time():
+                publish('failed', 'DEADLINE_REACHED')
+                return 1
+            checkpoint = {'task_sha256': identity(task), 'adapter_sha256': code,
+                          'session_id': str(uuid.uuid4()), 'launched': False,
+                          'versions': {'skill': '0.3.0', 'P': 'p002', 'U': 'u002', 'M': 'm000'},
+                          'files': freeze(engine / 'frozen')}
+            write_json(engine / 'task.json', task)
+            write_json(checkpoint_path, checkpoint)
+        if deadline <= time.time():
+            publish('failed', 'DEADLINE_REACHED')
+            return 1
+        native_pid = checkpoint.get('native_pid')
+        if native_pid and checkpoint.get('native_identity') is not None and process_identity(native_pid) == checkpoint['native_identity']:
+            raise ValueError('Original native job is still running')
+        env = native_environment(task, work)
+        prompt = (HERE / 'prompt.md').read_text(encoding='utf-8')
+        prompt += '\n当前任务合同以 .engine/task.json 为准。恢复时沿用原会话与现有工作。'
+        argv = [executable, '--bare', '-p', prompt, '--model', task['model']['name'],
+                '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json',
+                '--verbose', '--setting-sources', '', '--strict-mcp-config',
+                '--session-id' if not checkpoint['launched'] else '--resume', checkpoint['session_id']]
+        # Persist intent before launch: an ambiguous crash requires native resume, never replay.
+        checkpoint['launched'] = True
+        write_json(checkpoint_path, checkpoint)
+        publish('running')
+        native_path = engine / 'solver-result.json'
+        last = None
+        with (engine / 'claude.jsonl').open('a', encoding='utf-8') as log:
+            process = subprocess.Popen(argv, cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            checkpoint.update(native_pid=process.pid, native_identity=process_identity(process.pid))
+            write_json(checkpoint_path, checkpoint)
+            events = NativeEvents(process.stdout, log)
+            while True:
+                if stopped:
+                    return 130
+                if time.time() >= deadline:
+                    publish('failed', 'DEADLINE_REACHED')
+                    return 1
+                exited = process.poll() is not None
+                events.poll(final=exited)
+                if events.quota:
+                    publish('budget_exhausted')
+                    return 0
+                try:
+                    raw = native_path.read_bytes()
+                    state = json.loads(raw)
+                except (FileNotFoundError, json.JSONDecodeError):
+                    state, raw = {}, None
+                # Accept a final candidate only after the native process has exited.
+                if raw != last or exited:
+                    if state.get('candidate') is not None:
+                        best = checked_candidate(state['candidate'], work)
+                        if time.time() >= deadline or stopped:
+                            return 130 if stopped else 1
+                        publish('running')
+                    last = raw
+                if exited:
+                    if process.returncode == 0 and state.get('status') == 'completed' and best is not None:
+                        publish('completed')
+                        return 0
+                    publish('failed', 'NATIVE_ENGINE_FAILED')
+                    return 1
+                time.sleep(0.2)
+    except Exception:
+        publish('failed', 'RSI_BRIDGE_FAILED')  # Never serialize keys/backend exceptions.
+        return 1
+    finally:
+        if process is not None:
+            stop_tree(process)
+            if 'events' in locals():
+                events.close()
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--write-engine-config', type=Path, help='Write a local descriptor with absolute paths and exit')
+    for name in ('task', 'result', 'workspace'):
+        parser.add_argument('--' + name, type=Path, default=os.environ.get('KAGGLE_AUTO_' + name.upper()))
+    parser.add_argument('--claude', default='claude', help='Claude Code executable (also used by offline tests)')
+    args = parser.parse_args()
+    if args.write_engine_config:
+        write_json(args.write_engine_config, {'name': 'rsi-loop', 'strategy_version': STRATEGY,
+                   'command': [sys.executable, '-I', str(Path(__file__).resolve())],
+                   'protocols': ['anthropic-messages']})
+        return 0
+    if not all((args.task, args.result, args.workspace)):
+        parser.error('Supply task, result and workspace paths')
+    return run(args.task, args.result, args.workspace, args.claude)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
