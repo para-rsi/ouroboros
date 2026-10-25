@@ -113,29 +113,30 @@ U 自修改的评价还多一层：新旧 U 必须从**同一当前检查点 `(P
 
 ## 框架与共享技能的边界
 
-本仓库发布为 `rsi-agent`，主技能入口为 `skills/rsi-agent/SKILL.md`，保留 P/U、经验视图与原生执行/恢复。通用任务方法通过正式依赖 `rsi-skills>=0.2,<0.3` 提供，Skill 正文和脚本不在两个仓库各维护一份。
+本仓库发布为 `rsi-agent`，主技能入口为 `skills/rsi-agent/SKILL.md`，保留 P/U、经验视图与原生执行/恢复。通用任务方法通过正式依赖 `rsi-skills>=0.2.1,<0.3` 提供，Skill 正文和脚本不在两个仓库各维护一份。
 
 - 主 Agent 决定当前问题、方法选择和下一步；`rsi-agent` 继续保留在本仓库。
 - rsi-skills 提供验证设计、建模、错误分析、实验比较、产物检查和 Kaggle 方法。按需读取，不创建第二个主研究循环。
 - 每次运行分别冻结本框架方法、绑定的经验视图和整库共享技能；恢复沿用原副本。共享库的读取器记录实际加载事件，复制文件不等于已使用。
 - kaggle-auto 分别启动 rsi-agent、rsi-workflow 或独立 Claude Code goal 基线，拥有平台提交和外层截止。
 
-本地相邻仓库通过 pyproject.toml 的 uv source 绑定，uv.lock 固定依赖解析；安装和生成配置都不调用模型、启动研究或写全局技能目录。
+本仓库的 `rsi-skills/` Git submodule 引用完整共享库，由 gitlink 锁定提交；uv source 绑定子模块，uv.lock 固定 Python 依赖解析。根目录 `skills-config.json` 保存 `library_path: ./rsi-skills` 和 `selection: auto`，不重复手写版本。安装和生成配置不调用模型、启动研究或写全局技能目录。
 
 ```bash
+git submodule update --init --recursive
 uv sync --locked
 uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
 uv run python -m unittest discover -s tests -v
 ```
 
-部署可使用构建好的 rsi-skills 和 rsi-agent wheel。主规则随 rsi-agent 包发布；经验初始视图仍为本仓库 m000，真实任务经历留在任务工作区。
+部署可使用构建好的 rsi-skills 和 rsi-agent wheel；此时用 `--skills-config /绝对路径/skills-config.json` 指向部署目录的完整库配置。主规则随 rsi-agent 包发布；经验初始视图仍为本仓库 m000，真实任务经历留在任务工作区。
 
 ## 快速开始
 
 ### 1. 获取文件
 
 ```bash
-git clone https://github.com/para-rsi/rsi-system-agent.git rsi-agent
+git clone --recurse-submodules https://github.com/para-rsi/rsi-system-agent.git rsi-agent
 cd rsi-agent
 ```
 
@@ -265,3 +266,5 @@ rsi-agent/
 ## CI 的私有依赖权限
 
 CI 并列检出固定提交的 rsi-skills，按 uv.lock 安装并执行离线测试。仓库需配置 RSI_REPO_READ_TOKEN，仅授予 para-rsi/rsi-skills 的 Contents: read；checkout 不持久化凭据。仓库策略禁止 deploy key，保持该策略。缺少依赖读取凭据时 CI 明确失败。
+
+共享库升级在本框架功能分支更新子模块提交，执行测试并提交 gitlink 与 uv.lock；rsi-workflow 独立决定是否升级。对比实验应统一两个 gitlink，记录框架提交、共享库提交及快照指纹。新版本只用于新任务，恢复保持原快照与读取事件。kaggle-auto 可通过 `--framework-python` 使用各框架独立环境，goal 基线不加载 RSI 技能。

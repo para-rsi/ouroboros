@@ -138,6 +138,9 @@ class BridgeTest(unittest.TestCase):
     def test_external_skills_are_frozen_and_progressively_read(self):
         (self.work / 'mode').write_text('shared')
         self.assertEqual(self.invoke(), 0)
+        prompt = json.loads(self.calls()[0])
+        self.assertIn('rsi-kaggle-optimize', str(prompt))
+        self.assertNotIn('Skill rsi-', str(prompt))
         event = json.loads((self.work / '.engine/skill-events.jsonl').read_text())
         self.assertEqual(event['skill'], 'rsi-using-skills')
         self.assertEqual(event['scope'], 'agent')
@@ -146,10 +149,25 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.invoke(resume=True), 1)
         self.assertEqual(len(self.calls()), 1)
 
+    def test_config_source_is_frozen_and_missing_source_does_not_break_resume(self):
+        import shutil
+        source = self.root / 'custom-library'
+        original = bridge.load_config(bridge.DEFAULT_SKILLS_CONFIG)['library_path']
+        shutil.copytree(original, source, ignore=shutil.ignore_patterns('.git', '__pycache__', '*.egg-info'))
+        config = self.root / 'skills.json'
+        config.write_text(json.dumps({'library_path': './custom-library', 'selection': 'auto'}))
+        self.command += ['--skills-config', str(config)]
+        self.assertEqual(self.invoke(), 0)
+        shutil.rmtree(source)
+        self.assertEqual(self.invoke(resume=True), 0)
+        config.write_text(json.dumps({'library_path': './different', 'selection': 'auto'}))
+        self.assertEqual(self.invoke(resume=True), 1)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_config_generator_uses_absolute_paths(self):
         config = self.root / 'engine.json'
         self.assertEqual(subprocess.run([sys.executable, str(BRIDGE), '--write-engine-config', str(config)],
-                                        capture_output=True, timeout=5).returncode, 0)
+                                        capture_output=True, timeout=5, cwd=self.root).returncode, 0)
         value = json.loads(config.read_text())
         self.assertTrue(Path(value['command'][0]).is_absolute())
         self.assertEqual(Path(value['command'][2]), BRIDGE.resolve())

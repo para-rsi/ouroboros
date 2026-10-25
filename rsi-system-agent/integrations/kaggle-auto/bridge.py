@@ -18,11 +18,12 @@ import time
 from datetime import datetime
 import uuid
 
-from rsi_skills import catalog as skills_catalog, fingerprint, install as install_skills, open_snapshot
+from rsi_skills import catalog as skills_catalog, fingerprint, install as install_skills, load_config, open_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 STRATEGY = 'rsi-agent-v2'
+DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
 
 
 class NativeEvents:
@@ -140,7 +141,7 @@ def strategy_version(skills=None, framework=None):
     return STRATEGY + ('-' + skills[:12] if skills else '')
 
 
-def freeze(directory):
+def freeze(directory, skills_config=None):
     """Freeze framework policy/experience separately from the shared skill dependency."""
     manifest = {}
     for source, relative in framework_sources():
@@ -150,7 +151,8 @@ def freeze(directory):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         manifest[str(relative)] = digest(target)
-    snapshot = install_skills(directory / 'library')
+    config = load_config(skills_config if skills_config is not None else DEFAULT_SKILLS_CONFIG)
+    snapshot = install_skills(directory / 'library', source=config['library_path'])
     for path in sorted(snapshot.root.rglob('*')):
         if path.is_file():
             manifest[str(path.relative_to(directory))] = digest(path)
@@ -249,7 +251,7 @@ def stop_tree(process):
     process.wait()
 
 
-def run(task_path, result_path, work, executable='claude', skills_fingerprint=None, framework_fingerprint=None):
+def run(task_path, result_path, work, executable='claude', skills_fingerprint=None, framework_fingerprint=None, skills_config=None):
     work = work.resolve()
     result_path = result_path.resolve()
     engine = work / '.engine'
@@ -259,10 +261,10 @@ def run(task_path, result_path, work, executable='claude', skills_fingerprint=No
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 1  # Do not overwrite a live invocation's result.
-        return run_locked(task_path, result_path, work, executable, skills_fingerprint, framework_fingerprint)
+        return run_locked(task_path, result_path, work, executable, skills_fingerprint, framework_fingerprint, skills_config)
 
 
-def run_locked(task_path, result_path, work, executable, skills_fingerprint=None, framework_fingerprint=None):
+def run_locked(task_path, result_path, work, executable, skills_fingerprint=None, framework_fingerprint=None, skills_config=None):
     engine = work / '.engine'
     best = None
 
@@ -298,6 +300,8 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         code = {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md')}
         if resume:
             checkpoint = read_json(checkpoint_path)  # Missing checkpoint must not restart experiments.
+            if skills_config is not None and load_config(skills_config) != checkpoint.get('skills_config'):
+                raise ValueError('Skill configuration changed since the run started')
             if checkpoint['task_sha256'] != identity(task) or checkpoint['adapter_sha256'] != code:
                 raise ValueError('Resume identity changed')
             for name, expected in checkpoint['files'].items():
@@ -316,10 +320,11 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             if deadline <= time.time():
                 publish('failed', 'DEADLINE_REACHED')
                 return 1
-            checkpoint = {'task_sha256': identity(task), 'adapter_sha256': code,
+            config = load_config(skills_config if skills_config is not None else DEFAULT_SKILLS_CONFIG)
+            checkpoint = {'skills_config': config, 'task_sha256': identity(task), 'adapter_sha256': code,
                           'session_id': str(uuid.uuid4()), 'launched': False,
                           'versions': {'skill': '0.3.0', 'P': 'p002', 'U': 'u002', 'M': 'm000'},
-                          'files': freeze(engine / 'frozen')}
+                          'files': freeze(engine / 'frozen', config)}
             write_json(engine / 'task.json', task)
             write_json(checkpoint_path, checkpoint)
         snapshot = open_snapshot(engine / 'frozen/library')
@@ -336,13 +341,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         env = native_environment(task, work)
         prompt = (HERE / 'prompt.md').read_text(encoding='utf-8')
         prompt += '\n当前任务合同以 .engine/task.json 为准。恢复时沿用原会话与现有工作。'
-        prompt += '\n主研究规则属于 rsi-agent；以下是独立共享技能库的目录，按当前缺口选择，不改变任务合同。\n'
-        prompt += json.dumps([{key: entry[key] for key in ('name', 'description', 'path')}
-                              for entry in snapshot.entries()], ensure_ascii=False)
-        prompt += ('\n先用 python3 .engine/frozen/library/.rsi-runtime.py read rsi-using-skills '
-                   '--events .engine/skill-events.jsonl --scope agent 读取选择入口。'
-                   '\n选择后将名称替换为目标技能；按需使用 --resource references/文件.md 读取参考，'
-                   '保留相同事件路径。脚本和参考以该技能目录为基准，产物写在任务目录。')
+        prompt += '\n' + snapshot.discover(events=engine / 'skill-events.jsonl', scope='agent', relative_to=work)
         argv = [executable, '--bare', '-p', prompt, '--model', task['model']['name'],
                 '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json',
                 '--verbose', '--setting-sources', '', '--strict-mcp-config',
@@ -407,20 +406,23 @@ def main():
     for name in ('task', 'result', 'workspace'):
         parser.add_argument('--' + name, type=Path, default=os.environ.get('KAGGLE_AUTO_' + name.upper()))
     parser.add_argument('--claude', default='claude', help='Claude Code executable (also used by offline tests)')
+    parser.add_argument('--skills-config', type=Path, help='Framework-owned complete library configuration')
     parser.add_argument('--skills-fingerprint', help='Exact shared dependency identity fixed by generated configuration')
     parser.add_argument('--framework-fingerprint', help='Exact main Agent, experience view and adapter identity')
     args = parser.parse_args()
     if args.write_engine_config:
-        dependency = fingerprint(skills_catalog())
+        config_path = args.skills_config or DEFAULT_SKILLS_CONFIG
+        config = load_config(config_path)
+        dependency = fingerprint(skills_catalog(source=config['library_path']))
         framework = framework_identity()
         write_json(args.write_engine_config, {'name': 'rsi-agent', 'strategy_version': strategy_version(dependency, framework),
                    'command': [sys.executable, '-I', str(Path(__file__).resolve()), '--skills-fingerprint', dependency,
-                               '--framework-fingerprint', framework],
+                               '--framework-fingerprint', framework, '--skills-config', str(config_path.resolve())],
                    'protocols': ['anthropic-messages']})
         return 0
     if not all((args.task, args.result, args.workspace)):
         parser.error('Supply task, result and workspace paths')
-    return run(args.task, args.result, args.workspace, args.claude, args.skills_fingerprint, args.framework_fingerprint)
+    return run(args.task, args.result, args.workspace, args.claude, args.skills_fingerprint, args.framework_fingerprint, args.skills_config)
 
 
 if __name__ == '__main__':
