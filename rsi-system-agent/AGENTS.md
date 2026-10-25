@@ -1,6 +1,6 @@
-# RSI Loop Skill repository
+# RSI Agent repository
 
-本仓库拥有 `skills/rsi-loop`、设计文档和经过明确整理的经验文本；父工作区规则仍适用。
+本仓库拥有主 Agent 的 `skills/rsi-agent`、执行与恢复、设计文档和经过明确整理的经验文本；通用任务技能通过 rsi-skills 依赖提供，不复制维护。父工作区规则仍适用。
 
 - 先读 `README.md` 和当前 `docs/design.md`（存在时）。`docs/history` 是历史原文，不覆盖当前设计。
 - 实施计划留在仓库之外的本地工作区，不提交或推送；仓库保留方案、验证记录及 Git 历史。

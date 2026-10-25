@@ -1,0 +1,19 @@
+version = 1
+revision = 3
+requires-python = ">=3.11"
+
+[[package]]
+name = "rsi-agent"
+version = "0.2.0"
+source = { editable = "." }
+dependencies = [
+    { name = "rsi-skills" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "rsi-skills", editable = "../rsi-skills" }]
+
+[[package]]
+name = "rsi-skills"
+version = "0.2.0"
+source = { editable = "../rsi-skills" }

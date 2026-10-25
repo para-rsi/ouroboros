@@ -1,0 +1,17 @@
+{
+  "name": "rsi-agent",
+  "strategy_version": "rsi-agent-v2-REGENERATE",
+  "command": [
+    "/absolute/path/to/rsi-agent/.venv/bin/python",
+    "-I",
+    "-m",
+    "rsi_agent.bridge",
+    "--skills-fingerprint",
+    "REGENERATE_WITH_RSI_AGENT",
+    "--framework-fingerprint",
+    "REGENERATE_WITH_RSI_AGENT"
+  ],
+  "protocols": [
+    "anthropic-messages"
+  ]
+}

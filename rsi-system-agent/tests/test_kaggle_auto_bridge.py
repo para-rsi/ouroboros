@@ -1,0 +1,267 @@
+"""Offline protocol tests: fake native agent, no model or platform calls."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+
+ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / 'integrations/kaggle-auto/bridge.py'
+spec = importlib.util.spec_from_file_location('rsi_bridge', BRIDGE)
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+
+FAKE = '''#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+work = Path.cwd()
+engine = work / '.engine'
+assert os.environ['ANTHROPIC_API_KEY'] == 'synthetic-run-key'
+assert os.environ['ANTHROPIC_BASE_URL'] == 'http://127.0.0.1:9'
+assert os.environ['ANTHROPIC_DEFAULT_HAIKU_MODEL'] == 'synthetic-model'
+assert 'KAGGLE_AUTO_REQUEST' not in os.environ
+assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ
+assert '--bare' in sys.argv
+assert (engine / 'frozen/skills/rsi-agent/references/research.md').is_file()
+assert (engine / 'frozen/memory/INDEX.md').is_file()
+with (engine / 'calls.jsonl').open('a') as stream:
+    stream.write(json.dumps(sys.argv[1:]) + '\\n')
+mode = (work / 'mode').read_text()
+if mode == 'shared':
+    helper = engine / 'frozen/library/.rsi-runtime.py'
+    assert (engine / 'frozen/library/rsi-kaggle-open-sota/scripts/discover.py').is_file()
+    assert not (engine / 'frozen/library/rsi-agent').exists()
+    subprocess.run([sys.executable, str(helper), 'read', 'rsi-using-skills',
+                    '--events', str(engine / 'skill-events.jsonl'), '--scope', 'agent'], check=True,
+                   stdout=subprocess.DEVNULL)
+if mode == 'fail429':
+    print('429 rate limited synthetic-run-key')
+    sys.exit(1)
+if mode == 'quota':
+    print(json.dumps({'type':'result','error':{'code':'insufficient_quota'},
+                      'usage':{'input_tokens':123,'output_tokens':45}}))
+    sys.exit(1)
+candidate = {'type':'file','path':'prediction.csv',
+             'validation':{'fixture':'synthetic protocol test'}}
+(work / 'prediction.csv').write_text('id,target\\n0,1\\n')
+if mode == 'notebook':
+    candidate = {'type':'notebook','operation_id':'synthetic-debug',
+                 'filename':'submission.csv','validation':{'debug':'COMPLETE'}}
+state = {'status':'running' if mode == 'wait' else 'completed','candidate':candidate}
+temp = engine / 'native.tmp'
+temp.write_text(json.dumps(state))
+temp.replace(engine / 'solver-result.json')
+if mode == 'wait':
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    (engine / 'child.pid').write_text(str(child.pid))
+    time.sleep(60)
+print(json.dumps({'type':'result','usage':{'input_tokens':12,'output_tokens':3}}))
+'''
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.work = self.root / 'work'
+        self.work.mkdir()
+        self.task = self.root / 'TASK.json'
+        self.result = self.root / 'result.json'
+        self.fake = self.root / 'claude'
+        self.fake.write_text(FAKE)
+        self.fake.chmod(0o755)
+        self.payload = {
+            'engine_protocol_version': 1, 'run_id': 'synthetic', 'commit_id': 'fixture',
+            'strategy_version': bridge.STRATEGY, 'kaggle_url': 'synthetic-only',
+            'model': {'name':'synthetic-model', 'base_url':'http://127.0.0.1:9',
+                      'protocol':'anthropic-messages', 'api_key_env':'KAGGLE_AUTO_API_KEY'},
+            'deadline_at': datetime.fromtimestamp(time.time() + 30, timezone.utc).isoformat(),
+            'budget': {'time_limit_seconds':30, 'max_model_cost_usd':1}, 'task': {'fixture':True}}
+        self.task.write_text(json.dumps(self.payload))
+        self.env = dict(os.environ, KAGGLE_AUTO_TASK=str(self.task),
+                        KAGGLE_AUTO_WORKSPACE=str(self.work), KAGGLE_AUTO_RESULT=str(self.result),
+                        KAGGLE_AUTO_API_KEY='synthetic-run-key', KAGGLE_AUTO_RESUME='0',
+                        KAGGLE_AUTO_REQUEST='/private/request.json', ANTHROPIC_AUTH_TOKEN='wrong-account')
+        self.command = [sys.executable, '-I', str(BRIDGE), '--claude', str(self.fake)]
+        (self.work / 'mode').write_text('complete')
+
+    def invoke(self, resume=False):
+        return subprocess.run(self.command, env=dict(self.env, KAGGLE_AUTO_RESUME=str(int(resume))),
+                              capture_output=True, timeout=8).returncode
+
+    def result_json(self):
+        return json.loads(self.result.read_text())
+
+    def calls(self):
+        return (self.work / '.engine/calls.jsonl').read_text().splitlines()
+
+    def wait_for_candidate(self, process):
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if self.result.exists() and self.result_json().get('candidate'):
+                return
+            if process.poll() is not None:
+                self.fail('Bridge exited before publishing candidate')
+            time.sleep(0.03)
+        self.fail('Candidate was not published')
+
+    def test_delivery_and_completed_resume_do_not_repeat(self):
+        self.assertEqual(self.invoke(), 0)
+        result = self.result_json()
+        self.assertEqual(result['status'], 'completed')
+        frozen = self.work / result['candidate']['path']
+        original = frozen.read_bytes()
+        (self.work / 'prediction.csv').write_text('changed')
+        self.assertEqual(frozen.read_bytes(), original)
+        self.assertEqual(self.invoke(resume=True), 0)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_usage_is_forwarded_without_key(self):
+        process = subprocess.run(self.command, env=self.env, capture_output=True, timeout=8, text=True)
+        self.assertEqual(process.returncode, 0)
+        event = json.loads(process.stdout.strip())
+        self.assertEqual(event['usage'], {'input_tokens':12, 'output_tokens':3})
+        self.assertNotIn('synthetic-run-key', process.stdout)
+
+    def test_notebook(self):
+        (self.work / 'mode').write_text('notebook')
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.result_json()['candidate']['operation_id'], 'synthetic-debug')
+
+    def test_external_skills_are_frozen_and_progressively_read(self):
+        (self.work / 'mode').write_text('shared')
+        self.assertEqual(self.invoke(), 0)
+        event = json.loads((self.work / '.engine/skill-events.jsonl').read_text())
+        self.assertEqual(event['skill'], 'rsi-using-skills')
+        self.assertEqual(event['scope'], 'agent')
+        shared = self.work / '.engine/frozen/library/rsi-artifact-check/SKILL.md'
+        shared.write_text('changed shared method')
+        self.assertEqual(self.invoke(resume=True), 1)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_config_generator_uses_absolute_paths(self):
+        config = self.root / 'engine.json'
+        self.assertEqual(subprocess.run([sys.executable, str(BRIDGE), '--write-engine-config', str(config)],
+                                        capture_output=True, timeout=5).returncode, 0)
+        value = json.loads(config.read_text())
+        self.assertTrue(Path(value['command'][0]).is_absolute())
+        self.assertEqual(Path(value['command'][2]), BRIDGE.resolve())
+        self.assertIn('--framework-fingerprint', value['command'])
+
+    def test_changed_main_agent_identity_never_launches(self):
+        from rsi_skills import catalog, fingerprint
+        shared = fingerprint(catalog())
+        wrong = '0' * 64
+        self.payload['strategy_version'] = bridge.strategy_version(shared, wrong)
+        self.task.write_text(json.dumps(self.payload))
+        self.command += ['--skills-fingerprint', shared, '--framework-fingerprint', wrong]
+        self.assertEqual(self.invoke(), 1)
+        self.assertFalse((self.work / '.engine/calls.jsonl').exists())
+
+    def test_live_original_native_job_blocks_resume(self):
+        self.assertEqual(self.invoke(), 0)
+        checkpoint_path = self.work / '.engine/checkpoint.json'
+        checkpoint = json.loads(checkpoint_path.read_text())
+        sleeper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        try:
+            checkpoint.update(native_pid=sleeper.pid, native_identity=bridge.process_identity(sleeper.pid))
+            checkpoint_path.write_text(json.dumps(checkpoint))
+            result = self.result_json()
+            result['status'] = 'running'
+            self.result.write_text(json.dumps(result))
+            self.assertEqual(self.invoke(resume=True), 1)
+            self.assertEqual(len(self.calls()), 1)
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+
+    def test_expired_does_not_launch(self):
+        self.payload['deadline_at'] = '2000-01-01T00:00:00Z'
+        self.task.write_text(json.dumps(self.payload))
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.result_json()['error']['code'], 'DEADLINE_REACHED')
+        self.assertFalse((self.work / '.engine/calls.jsonl').exists())
+
+    def test_missing_checkpoint_does_not_restart(self):
+        self.assertEqual(self.invoke(resume=True), 1)
+        self.assertFalse((self.work / '.engine/calls.jsonl').exists())
+
+    def test_changed_task_and_frozen_method_rejected(self):
+        self.assertEqual(self.invoke(), 0)
+        self.payload['budget']['max_model_cost_usd'] = 2
+        self.task.write_text(json.dumps(self.payload))
+        self.assertEqual(self.invoke(resume=True), 1)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_frozen_method_change_rejected(self):
+        self.assertEqual(self.invoke(), 0)
+        (self.work / '.engine/frozen/memory/INDEX.md').write_text('changed')
+        self.assertEqual(self.invoke(resume=True), 1)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ordinary_429_is_failed_and_errors_do_not_leak_key(self):
+        (self.work / 'mode').write_text('fail429')
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.result_json()['status'], 'failed')
+        self.assertNotIn('synthetic-run-key', self.result.read_text())
+        self.assertNotIn('synthetic-run-key', (self.work / '.engine/claude.jsonl').read_text())
+
+    def test_structured_quota_is_exhausted(self):
+        (self.work / 'mode').write_text('quota')
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.result_json()['status'], 'budget_exhausted')
+
+    def test_stop_and_resume_original_session(self):
+        (self.work / 'mode').write_text('wait')
+        process = subprocess.Popen(self.command, env=self.env)
+        self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+        self.wait_for_candidate(process)
+        # Concurrent invocation cannot clobber the live result.
+        before = self.result.read_bytes()
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(before, self.result.read_bytes())
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=5), 130)
+        child_pid = int((self.work / '.engine/child.pid').read_text())
+        self.assertIsNone(bridge.process_identity(child_pid))
+        checkpoint = json.loads((self.work / '.engine/checkpoint.json').read_text())
+        (self.work / 'mode').write_text('complete')
+        self.assertEqual(self.invoke(resume=True), 0)
+        args = json.loads(self.calls()[-1])
+        self.assertEqual(args[args.index('--resume') + 1], checkpoint['session_id'])
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_deadline_stops_native_and_preserves_candidate(self):
+        self.payload['deadline_at'] = datetime.fromtimestamp(time.time() + 1.5, timezone.utc).isoformat()
+        self.task.write_text(json.dumps(self.payload))
+        (self.work / 'mode').write_text('wait')
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(self.result_json()['error']['code'], 'DEADLINE_REACHED')
+        self.assertTrue((self.work / self.result_json()['candidate']['path']).is_file())
+
+    def test_invalid_inputs_do_not_launch(self):
+        for field, value in [('engine_protocol_version', True), ('strategy_version', 'other')]:
+            with self.subTest(field=field):
+                payload = dict(self.payload, **{field:value})
+                self.task.write_text(json.dumps(payload))
+                self.assertEqual(self.invoke(), 1)
+                self.assertFalse((self.work / '.engine/calls.jsonl').exists())
+
+    def test_candidate_cannot_escape_via_path_or_symlink(self):
+        outside = self.root / 'outside.csv'
+        outside.write_text('private')
+        (self.work / 'escape').symlink_to(outside)
+        for path in ['../outside.csv', str(outside), 'escape']:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                bridge.checked_candidate({'path':path, 'validation':{'fixture':True}}, self.work)
+
+
+if __name__ == '__main__':
+    unittest.main()

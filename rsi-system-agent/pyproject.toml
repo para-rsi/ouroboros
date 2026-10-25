@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-agent"
+version = "0.2.0"
+description = "RSI research agent with task-owned state and shared RSI skills"
+requires-python = ">=3.11"
+dependencies = ["rsi-skills>=0.2,<0.3"]
+
+[project.scripts]
+rsi-agent = "rsi_agent.bridge:main"
+
+[tool.setuptools]
+packages = ["rsi_agent", "rsi_agent.methods", "rsi_agent.memory"]
+package-dir = {rsi_agent = "integrations/kaggle-auto", "rsi_agent.methods" = "skills", "rsi_agent.memory" = "memory"}
+
+[tool.setuptools.package-data]
+rsi_agent = ["prompt.md", "README.md", "engine.example.json"]
+"rsi_agent.methods" = ["rsi-agent/SKILL.md", "rsi-agent/references/*.md"]
+"rsi_agent.memory" = ["*.md"]
+
+[tool.uv.sources]
+rsi-skills = { path = "../rsi-skills", editable = true }
