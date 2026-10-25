@@ -75,3 +75,11 @@ uv run python -m unittest discover -s tests -v
 共享库升级不改变已运行任务的冻结副本。重新生成配置会固定新库身份；沿用旧配置却在新任务中装入不同共享内容时明确失败。主研究规则和经验仍由 rsi-agent 拥有，不发布到共享技能库。
 
 使用配置由本框架根目录 `skills-config.json` 维护，默认 `{"library_path":"./rsi-skills","selection":"auto"}`。路径相对配置文件；`--skills-config` 可显式指定部署配置。生成引擎描述时保存绝对配置路径和实际库指纹，在其它工作目录启动仍使用同一库。子模块提交锁定版本，不在使用配置中重写版本；已开始任务使用原快照，显式改变使用配置会拒绝恢复。wheel 部署须显式传入该配置，或预先在源码部署目录生成引擎描述。
+
+## 原生输出规范 v1
+
+适配器现在在自己的工作区维护 `manifest.json`、`trace/events.jsonl`、`experiments/index.jsonl`、`submission/manifest.json` 和 `summary.md`，不移动现有 `.engine/` 或候选目录。manifest 绑定原始 commit_id、run_id、比赛、预算与截止，记录方法 / 技能 / 适配器指纹。统一 trace 持续记录已发出的原生会话事件；原生日志与技能事件原样保留，归档记录遮盖本次模型 Key。
+
+Agent 追加 `EXPERIMENTS.jsonl`，每行带稳定 experiment_id、状态、假设、改动、指标、决定、成本与相对产物路径；修订同 ID 不覆盖历史。适配器生成最新状态索引，保留失败，未报告实验明确为 not_reported / notes_only，非法记录标记 trace 不完整。恢复沿用原预算和检查点，已完成任务不重复生成；此前中断造成的缺口保持标记。
+
+文件候选引用 `.engine/candidates` 的冻结字节与 SHA256；Notebook 仍交付操作 ID 和输出文件名。这里的 submission_id 为 null、state 为 controller_owned，正式 ID 只由 kaggle-auto 的平台回执记录。`ARTIFACTS.json` 声明供外层采集的原生路径；原生目录和外层哈希目录各维护自身视图，不互相覆盖。纯 Markdown 使用方式参见执行参考：由现有文件工具维护相同入口，不宣称具有自动采集能力。

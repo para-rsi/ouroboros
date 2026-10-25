@@ -53,6 +53,8 @@ candidate = {'type':'file','path':'prediction.csv',
 if mode == 'notebook':
     candidate = {'type':'notebook','operation_id':'synthetic-debug',
                  'filename':'submission.csv','validation':{'debug':'COMPLETE'}}
+with (work / 'EXPERIMENTS.jsonl').open('a') as stream:
+    stream.write(json.dumps({'schema_version':1,'experiment_id':'fixture','status':'completed','hypothesis':'synthetic fixture','change':'fixed prediction','metrics':None,'decision':'protocol only','artifacts':['prediction.csv'],'cost':None})+'\\n')
 state = {'status':'running' if mode == 'wait' else 'completed','candidate':candidate}
 temp = engine / 'native.tmp'
 temp.write_text(json.dumps(state))
@@ -95,6 +97,26 @@ class BridgeTest(unittest.TestCase):
     def invoke(self, resume=False):
         return subprocess.run(self.command, env=dict(self.env, KAGGLE_AUTO_RESUME=str(int(resume))),
                               capture_output=True, timeout=8).returncode
+
+    def test_native_artifact_contract(self):
+        self.assertEqual(self.invoke(), 0)
+        manifest = json.loads((self.work / 'manifest.json').read_text())
+        self.assertEqual(manifest['run_id'], self.payload['run_id'])
+        self.assertEqual(manifest['commit_id'], self.payload['commit_id'])
+        self.assertEqual(manifest['budget'], self.payload['budget'])
+        self.assertEqual(manifest['deadline_at'], self.payload['deadline_at'])
+        self.assertEqual(manifest['trace']['state'], 'captured')
+        self.assertEqual(manifest['experiment_count'], 1)
+        events = [json.loads(line) for line in (self.work / manifest['paths']['trace']).read_text().splitlines()]
+        self.assertIn('native.output', {e['kind'] for e in events})
+        self.assertEqual(events[-1]['kind'], 'engine.stopped')
+        submission = json.loads((self.work / manifest['paths']['submission']).read_text())
+        self.assertIsNone(submission['submission_id'])
+        candidate = submission['candidate']
+        self.assertEqual(bridge.digest(self.work / candidate['storage_path']), candidate['sha256'])
+        original = (self.work / 'trace/events.jsonl').read_bytes()
+        self.assertEqual(self.invoke(resume=True), 0)
+        self.assertEqual((self.work / 'trace/events.jsonl').read_bytes(), original)
 
     def result_json(self):
         return json.loads(self.result.read_text())
