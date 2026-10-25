@@ -1,0 +1,40 @@
+name: Check RSI Agent dependency and adapter
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    defaults:
+      run:
+        working-directory: rsi-system-agent
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rsi-system-agent
+          persist-credentials: false
+      - name: Require read access to private dependency
+        env:
+          RSI_REPO_READ_TOKEN: ${{ secrets.RSI_REPO_READ_TOKEN }}
+        working-directory: .
+        run: |
+          test -n "$RSI_REPO_READ_TOKEN" || { echo "Set RSI_REPO_READ_TOKEN with Contents: read for para-rsi/rsi-skills"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: para-rsi/rsi-skills
+          ref: 31e9600fd517c3e0aafe019fce41b5239a6d87f7
+          path: rsi-skills
+          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install uv
+      - run: uv sync --locked
+      - run: uv run python -m unittest discover -s tests -v
+      - run: uv build --wheel
+      - name: Generate engine descriptor without model calls
+        run: uv run rsi-agent --write-engine-config "$RUNNER_TEMP/rsi-agent-engine.json"

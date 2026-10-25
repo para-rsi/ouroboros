@@ -1,10 +1,10 @@
-# RSI Loop Skill
+# RSI Agent
 
 用 Markdown 组织自主研究、跨任务经验学习和更新器自修改，让成熟 Agent 复用已有工具完成真实实验，并用任务结果判断方法是否值得保留。
 
 本项目将 ExpeL、ACE、A-MEM、SkillOpt-Lite、VERSE、Skill-V、GSO 和 STOP 的部分思想组合成一个文本 Skill。主要工作是明确这些机制怎样衔接、读写哪些材料、如何比较新旧版本，以及怎样在长任务中继续执行。各部件的来源与改写范围见下文，不将组合本身作为原创算法或已验证的能力提升。
 
-仓库：[para-rsi/rsi-loop-skill](https://github.com/para-rsi/rsi-loop-skill)，已公开，由 para-rsi 组织维护。
+仓库：[para-rsi/rsi-system-agent](https://github.com/para-rsi/rsi-system-agent)，由 para-rsi 组织维护。
 
 | 当前对象 | 状态 |
 | --- | --- |
@@ -22,9 +22,9 @@
 
 | 记号 | 含义 | 保存在哪里 |
 | --- | --- | --- |
-| **P — 研究方法** | 如何提出假设、设计实验、解释证据、使用经验和安排资源 | [research.md](skills/rsi-loop/references/research.md) |
+| **P — 研究方法** | 如何提出假设、设计实验、解释证据、使用经验和安排资源 | [research.md](skills/rsi-agent/references/research.md) |
 | **M — 经验库** | 带条件和来源的案例、研究经验及索引 | [memory/](memory/INDEX.md) 或任务明确绑定的经验目录 |
-| **U — 更新方法** | 如何从真实经历诊断问题、提出和验证 P/M 修改，并提出自身后继 | [learning.md](skills/rsi-loop/references/learning.md) |
+| **U — 更新方法** | 如何从真实经历诊断问题、提出和验证 P/M 修改，并提出自身后继 | [learning.md](skills/rsi-agent/references/learning.md) |
 | **K — 执行与评价底座** | 文件与命令工具、后台作业、预算、恢复、独立评分和版本验收 | 使用者已有的 Agent 与任务项目 |
 | **T — 当前任务策略** | 根据当前问题、P 和所选 M 形成的假设、实验路线和具体解法 | 当前任务记录 |
 | **H — 任务经历** | 实际动作、使用过的经验、T 的调整、产物、结果和成本 | 当前任务日志与产物索引 |
@@ -40,15 +40,15 @@ P/M/U 在一次固定版本评价中冻结，T 可以根据当前任务允许的
 
 | 本仓库的部件 | 论文来源 | 借鉴的机制与本仓库的改写 | 对应文件 |
 | --- | --- | --- | --- |
-| 从 H 提炼案例和研究经验，供新任务使用 | [ExpeL][expel] | 借鉴从成败经历提炼文字知识，并在新任务中使用规则与案例。这里用 Markdown 条目和现有文件工具组织经验，未复制其向量检索与完整任务管线。 | [memory.md](skills/rsi-loop/references/memory.md)、[learning.md](skills/rsi-loop/references/learning.md) |
-| 对 M 做增量维护 | [ACE][ace] | 借鉴将上下文维护为逐步积累、修订的经验手册。这里由 U 提出有来源的条目修改，不要求独立部署原文的生成、反思、策展角色或程序合并器。 | [memory.md](skills/rsi-loop/references/memory.md) |
-| 经验的索引、关键词、标签和关联 | [A-MEM][amem] | 借鉴结构化记忆笔记及有意义的关联。这里采用短索引、独立 Markdown 和相对链接；没有实现其嵌入检索、动态连边及完整记忆演化系统。 | [memory/INDEX.md](memory/INDEX.md)、[memory.md](skills/rsi-loop/references/memory.md) |
-| U 按问题直接读取轨迹并提出局部修改 | [SkillOpt-Lite][skillopt]，§3.2 | 借鉴用成熟 Agent 和原生文件工具探索磁盘上的轨迹、定位共同问题、提出小范围修改并运行验证。这里保留单案例与跨案例证据的区别，不强制凑出跨任务共识。 | [learning.md](skills/rsi-loop/references/learning.md) |
-| U 检验诊断、试用修改并记录回归 | [VERSE][verse]，§3.1 | 借鉴修改前的执行验证、失败重放、关键步骤干预，以及修复和回归记录。这里仅在已有工具支持且预算合适时执行，不自带原文的重放、轨迹缩减或干预工具。 | [learning.md](skills/rsi-loop/references/learning.md)、[evaluation.md](skills/rsi-loop/references/evaluation.md) |
-| 检索之后判断适用条件，并修订旧经验边界 | [Skill-V][skillv]，§3.2–3.4 | 借鉴适用条件过滤，以及用结果反例修订已有知识的操作边界。这里将其转成文本判断与经验维护规则，没有实现原文的可执行 rubric、确定性修订验证或策略训练。 | [memory.md](skills/rsi-loop/references/memory.md) |
-| 由通用指南 P 为当前任务生成 T | [GSO][gso]，§4 | 借鉴保留“怎样写任务技能”的指南、再为每个任务生成具体技能的思路。这里将具体产物表达为可调整的任务策略 T，并结合所选 M；未照搬原文六段 metaskill、单次重试及接受公式。 | [research.md](skills/rsi-loop/references/research.md) |
-| U 修改自身，再用它产生的后继评价更新能力 | [STOP][stop]、[VERSE][verse] | STOP 提供“改进器也作为改进对象、以下游改进效果评价”的思路；VERSE 提供执行验证与优化器自演化的结合。这里将可改对象收为 U 文本，并明确新旧 U 从共同 P/M 起点生成后继的比较。 | [learning.md](skills/rsi-loop/references/learning.md)、[evaluation.md](skills/rsi-loop/references/evaluation.md) |
-| 可选的反思式提示搜索 | [GEPA][gepa] | 作为利用执行反馈提出、测试和选择提示修改的参考与可选后端。这个仓库不捆绑 GEPA 引擎；一次反思提案也不等于完成了 GEPA 搜索。 | [learning.md](skills/rsi-loop/references/learning.md)、[execution.md](skills/rsi-loop/references/execution.md) |
+| 从 H 提炼案例和研究经验，供新任务使用 | [ExpeL][expel] | 借鉴从成败经历提炼文字知识，并在新任务中使用规则与案例。这里用 Markdown 条目和现有文件工具组织经验，未复制其向量检索与完整任务管线。 | [memory.md](skills/rsi-agent/references/memory.md)、[learning.md](skills/rsi-agent/references/learning.md) |
+| 对 M 做增量维护 | [ACE][ace] | 借鉴将上下文维护为逐步积累、修订的经验手册。这里由 U 提出有来源的条目修改，不要求独立部署原文的生成、反思、策展角色或程序合并器。 | [memory.md](skills/rsi-agent/references/memory.md) |
+| 经验的索引、关键词、标签和关联 | [A-MEM][amem] | 借鉴结构化记忆笔记及有意义的关联。这里采用短索引、独立 Markdown 和相对链接；没有实现其嵌入检索、动态连边及完整记忆演化系统。 | [memory/INDEX.md](memory/INDEX.md)、[memory.md](skills/rsi-agent/references/memory.md) |
+| U 按问题直接读取轨迹并提出局部修改 | [SkillOpt-Lite][skillopt]，§3.2 | 借鉴用成熟 Agent 和原生文件工具探索磁盘上的轨迹、定位共同问题、提出小范围修改并运行验证。这里保留单案例与跨案例证据的区别，不强制凑出跨任务共识。 | [learning.md](skills/rsi-agent/references/learning.md) |
+| U 检验诊断、试用修改并记录回归 | [VERSE][verse]，§3.1 | 借鉴修改前的执行验证、失败重放、关键步骤干预，以及修复和回归记录。这里仅在已有工具支持且预算合适时执行，不自带原文的重放、轨迹缩减或干预工具。 | [learning.md](skills/rsi-agent/references/learning.md)、[evaluation.md](skills/rsi-agent/references/evaluation.md) |
+| 检索之后判断适用条件，并修订旧经验边界 | [Skill-V][skillv]，§3.2–3.4 | 借鉴适用条件过滤，以及用结果反例修订已有知识的操作边界。这里将其转成文本判断与经验维护规则，没有实现原文的可执行 rubric、确定性修订验证或策略训练。 | [memory.md](skills/rsi-agent/references/memory.md) |
+| 由通用指南 P 为当前任务生成 T | [GSO][gso]，§4 | 借鉴保留“怎样写任务技能”的指南、再为每个任务生成具体技能的思路。这里将具体产物表达为可调整的任务策略 T，并结合所选 M；未照搬原文六段 metaskill、单次重试及接受公式。 | [research.md](skills/rsi-agent/references/research.md) |
+| U 修改自身，再用它产生的后继评价更新能力 | [STOP][stop]、[VERSE][verse] | STOP 提供“改进器也作为改进对象、以下游改进效果评价”的思路；VERSE 提供执行验证与优化器自演化的结合。这里将可改对象收为 U 文本，并明确新旧 U 从共同 P/M 起点生成后继的比较。 | [learning.md](skills/rsi-agent/references/learning.md)、[evaluation.md](skills/rsi-agent/references/evaluation.md) |
+| 可选的反思式提示搜索 | [GEPA][gepa] | 作为利用执行反馈提出、测试和选择提示修改的参考与可选后端。这个仓库不捆绑 GEPA 引擎；一次反思提案也不等于完成了 GEPA 搜索。 | [learning.md](skills/rsi-agent/references/learning.md)、[execution.md](skills/rsi-agent/references/execution.md) |
 
 ### 哪些属于本项目的组合与约定
 
@@ -95,7 +95,7 @@ P 内部用三种职责组织判断，可以由同一个 Agent 完成：
 
 经验分为案例、研究经验和更新经验。P 读取任务允许的案例与研究经验；U 的更新经验保存在 R 或单独视图中。
 
-每条经验应能找到结论与行动、成立条件、已知反例、来源证据、版本、采用状态及验证范围。具体字段见 [memory.md](skills/rsi-loop/references/memory.md)；活动条目通过 [INDEX.md](memory/INDEX.md) 导航。
+每条经验应能找到结论与行动、成立条件、已知反例、来源证据、版本、采用状态及验证范围。具体字段见 [memory.md](skills/rsi-agent/references/memory.md)；活动条目通过 [INDEX.md](memory/INDEX.md) 导航。
 
 使用时，先按当前问题查索引和候选条目，再核对完整条件。条件成立才采用；部分成立时限制用途；不成立时放弃；关键条件未知且便宜诊断会影响行动时，先补证据。找到相似经验、实际改变行为和最终获得收益，分别记录。
 
@@ -111,16 +111,35 @@ U 自修改的评价还多一层：新旧 U 必须从**同一当前检查点 `(P
 
 如果新 U 比旧 U 好，但两个后继都低于检查点，只能说明相对优势；有用的原 P/M 仍可保留。U 的采用和 P/M 配对的采用分别决定。仅写出新版 U，不构成更新能力提升或持续递归改进的证据。
 
+## 框架与共享技能的边界
+
+本仓库发布为 `rsi-agent`，主技能入口为 `skills/rsi-agent/SKILL.md`，保留 P/U、经验视图与原生执行/恢复。通用任务方法通过正式依赖 `rsi-skills>=0.2,<0.3` 提供，Skill 正文和脚本不在两个仓库各维护一份。
+
+- 主 Agent 决定当前问题、方法选择和下一步；`rsi-agent` 继续保留在本仓库。
+- rsi-skills 提供验证设计、建模、错误分析、实验比较、产物检查和 Kaggle 方法。按需读取，不创建第二个主研究循环。
+- 每次运行分别冻结本框架方法、绑定的经验视图和整库共享技能；恢复沿用原副本。共享库的读取器记录实际加载事件，复制文件不等于已使用。
+- kaggle-auto 分别启动 rsi-agent、rsi-workflow 或独立 Claude Code goal 基线，拥有平台提交和外层截止。
+
+本地相邻仓库通过 pyproject.toml 的 uv source 绑定，uv.lock 固定依赖解析；安装和生成配置都不调用模型、启动研究或写全局技能目录。
+
+```bash
+uv sync --locked
+uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
+uv run python -m unittest discover -s tests -v
+```
+
+部署可使用构建好的 rsi-skills 和 rsi-agent wheel。主规则随 rsi-agent 包发布；经验初始视图仍为本仓库 m000，真实任务经历留在任务工作区。
+
 ## 快速开始
 
 ### 1. 获取文件
 
 ```bash
-git clone https://github.com/para-rsi/rsi-loop-skill.git
-cd rsi-loop-skill
+git clone https://github.com/para-rsi/rsi-system-agent.git rsi-agent
+cd rsi-agent
 ```
 
-Skill 入口是 [skills/rsi-loop/SKILL.md](skills/rsi-loop/SKILL.md)。可将这个目录交给支持读取 Skill 文件的 Agent，或在任务中明确要求 Agent 读取入口，并按当前目的加载参考文件。经验库另行绑定根目录和版本。
+Skill 入口是 [skills/rsi-agent/SKILL.md](skills/rsi-agent/SKILL.md)。可将这个目录交给支持读取 Skill 文件的 Agent，或在任务中明确要求 Agent 读取入口，并按当前目的加载参考文件。经验库另行绑定根目录和版本。
 
 本仓库的文本无需 Python 依赖；实际实验所需的模型访问、环境、数据、计算资源和评分工具由任务项目提供。
 
@@ -133,7 +152,7 @@ Skill 入口是 [skills/rsi-loop/SKILL.md](skills/rsi-loop/SKILL.md)。可将这
 **只开展研究：**
 
 ```text
-读取 [仓库路径]/skills/rsi-loop/SKILL.md，按研究与恢复部分继续工作。
+读取 [仓库路径]/skills/rsi-agent/SKILL.md，按研究与恢复部分继续工作。
 目标：[任务、指标、交付接口]。
 数据与反馈：[允许的训练、开发材料及独立评价边界]。
 工具与预算：[实际环境、执行/评分入口、资源上限和绝对截止时间]。
@@ -167,7 +186,7 @@ Skill 入口是 [skills/rsi-loop/SKILL.md](skills/rsi-loop/SKILL.md)。可将这
 
 只接收 `solver_prompt` 的旧接口不能自动读取完整包和 M。接入时需要核对执行者能否访问冻结索引、获准条目和文件工具，并记录实际版本；只导出 P 的适配应明确记录为 P-only。
 
-长任务使用已有作业管理和状态工具。恢复先查询原作业、已有结果与剩余预算，再继续未完成步骤。Skill 提供记录和恢复指导，聊天关闭后的调度与模型唤醒由实际运行器决定。[execution.md](skills/rsi-loop/references/execution.md) 中的 `rsi-ml` 等入口属于原任务项目，未包含在此仓库。
+长任务使用已有作业管理和状态工具。恢复先查询原作业、已有结果与剩余预算，再继续未完成步骤。Skill 提供记录和恢复指导，聊天关闭后的调度与模型唤醒由实际运行器决定。[execution.md](skills/rsi-agent/references/execution.md) 中的 `rsi-ml` 等入口属于原任务项目，未包含在此仓库。
 
 ### 4. 接入 kaggle-auto
 
@@ -186,15 +205,15 @@ Skill 入口是 [skills/rsi-loop/SKILL.md](skills/rsi-loop/SKILL.md)。可将这
 
 开发中反复用于修错或选版的任务，属于开发资料。独立确认使用未参与相应设计与选择的评价单元；确认结果一旦用于后续更新，对下一代就成为开发材料。跨任务家族的主张还需要相应来源与目标隔离。
 
-检索、经历整理、诊断、所有候选、失败、复验和最终任务执行都计入成本。工程检查通过、开发接受、独立确认和实际后继使用分别报告。详细规则见 [evaluation.md](skills/rsi-loop/references/evaluation.md)。
+检索、经历整理、诊断、所有候选、失败、复验和最终任务执行都计入成本。工程检查通过、开发接受、独立确认和实际后继使用分别报告。详细规则见 [evaluation.md](skills/rsi-agent/references/evaluation.md)。
 
 当前 [验证记录](docs/validation.md) 只支持文本结构与所审阅合成情境中的规则一致性；本仓库尚未提供本版的真实任务收益、跨家族迁移或 U 自修改实测结果。原论文的成绩不作为本项目的成绩。
 
 ## 仓库结构与阅读顺序
 
 ```text
-rsi-loop-skill/
-├── skills/rsi-loop/
+rsi-agent/
+├── skills/rsi-agent/
 │   ├── SKILL.md                 入口与按目的加载规则
 │   └── references/
 │       ├── research.md          P：研究职责、实验决策与任务策略 T
@@ -214,7 +233,7 @@ rsi-loop-skill/
 └── README.md
 ```
 
-想理解设计，先读 [design.md](docs/design.md)；要交给 Agent 使用，从 [SKILL.md](skills/rsi-loop/SKILL.md) 进入；要整理经验，读 [memory.md](skills/rsi-loop/references/memory.md) 和 [索引](memory/INDEX.md)；要判断现有证据支持什么，读 [validation.md](docs/validation.md)。
+想理解设计，先读 [design.md](docs/design.md)；要交给 Agent 使用，从 [SKILL.md](skills/rsi-agent/SKILL.md) 进入；要整理经验，读 [memory.md](skills/rsi-agent/references/memory.md) 和 [索引](memory/INDEX.md)；要判断现有证据支持什么，读 [validation.md](docs/validation.md)。
 
 `memory.md` 保存经验管理规则，`memory/` 保存实际经验。T/H/R、运行输出、模型、数据和原始轨迹留在各任务工作区。原 Skill 五份 Markdown 保存在基线提交 `df53008`，历史方案见 [原设计快照](docs/history/2026-10-16-rsi-long-task-skill-design.md)。
 
@@ -241,3 +260,8 @@ rsi-loop-skill/
 [gso]: https://arxiv.org/html/2609.39148v2
 [stop]: https://arxiv.org/abs/2310.02304v3
 [gepa]: https://arxiv.org/abs/2507.19457v2
+
+
+## CI 的私有依赖权限
+
+CI 并列检出固定提交的 rsi-skills，按 uv.lock 安装并执行离线测试。仓库需配置 RSI_REPO_READ_TOKEN，仅授予 para-rsi/rsi-skills 的 Contents: read；checkout 不持久化凭据。仓库策略禁止 deploy key，保持该策略。缺少依赖读取凭据时 CI 明确失败。

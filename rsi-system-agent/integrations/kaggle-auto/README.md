@@ -1,19 +1,19 @@
-# 将 RSI Loop 接入 kaggle-auto
+# 将 RSI Agent 接入 kaggle-auto
 
-本目录是 RSI 的引擎接入包：Claude Code 执行冻结的 RSI 研究方法，kaggle-auto 管理任务、截止、受控 Notebook 工具和正式提交。适配器仅依赖 Python 3.11+ 标准库，部署在 Linux；求解另需支持 `--bare`、`--session-id`、`--resume` 的 Claude Code，以及任务所需的数据和训练依赖。
+本目录是 RSI 的引擎接入包：Claude Code 执行冻结的 RSI 研究方法，kaggle-auto 管理任务、截止、受控 Notebook 工具和正式提交。适配器使用 Python 3.11+ 与正式依赖 rsi-skills，部署在 Linux；求解另需支持 `--bare`、`--session-id`、`--resume` 的 Claude Code，以及任务所需的数据和训练依赖。
 
 协议核对来源：[kaggle-auto 引擎协议](https://github.com/para-rsi/kaggle-auto/blob/8b79ed2791b7beb59abec6c18d9393a2e028623e/docs/engine-adapter.md)、[引擎实现](https://github.com/para-rsi/kaggle-auto/blob/8b79ed2791b7beb59abec6c18d9393a2e028623e/scripts/engines.py)、[监督进程](https://github.com/para-rsi/kaggle-auto/blob/8b79ed2791b7beb59abec6c18d9393a2e028623e/scripts/process.py)。核对提交 `8b79ed2791b7beb59abec6c18d9393a2e028623e`，内层协议 v1；不修改或导入上游代码。
 
 ## 准备并启动
 
-在本仓库根目录生成本地配置（自动填入实际 Python 和适配器的绝对路径）：
+先在本仓库执行 `uv sync --locked`，再生成本地配置（固定实际解释器、适配器路径和共享技能指纹）：
 
 ```bash
-python3 integrations/kaggle-auto/bridge.py \
+uv run rsi-agent \
   --write-engine-config /tmp/rsi-kaggle-engine.json
 ```
 
-生成的配置等价于 [engine.example.json](engine.example.json)，声明仅支持 `anthropic-messages`。将本仓库固定到实际提交，并在部署记录中保存该提交、Claude Code 版本和训练依赖；方法或适配逻辑变化时使用新的 `strategy_version`（同步适配器 `STRATEGY`）。本版标识为 `rsi-loop-0.3.0-p002-u002-m000-bridge-v1`。生成配置不会安装依赖、调用模型、启动比赛或发布镜像。
+生成的配置等价于 [engine.example.json](engine.example.json)，声明仅支持 `anthropic-messages`。将本仓库固定到实际提交，并在部署记录中保存该提交、Claude Code 版本和训练依赖；方法或适配逻辑变化时使用新的 `strategy_version`（同步适配器 `STRATEGY`）。本版策略前缀为 `rsi-agent-v2`，生成配置会合并主规则与共享库的指纹，通过 `--framework-fingerprint` 和 `--skills-fingerprint` 分别固定框架和共享方法。生成配置不会安装依赖、调用模型、启动比赛或发布镜像。
 
 随后在已准备的 kaggle-auto 仓库中，使用本次已授权的真实请求：
 
@@ -34,7 +34,7 @@ python3 integrations/kaggle-auto/bridge.py \
 
 ## 实际加载与交付
 
-首次运行将本仓库 `skills/rsi-loop/**/*.md`、`memory/**/*.md` 及其引用的接入说明、提示和配置示例复制到工作区 `.engine/frozen/`。本版只绑定仓库自带的 m000 空研究视图，不自动检索全机经验，也不提供任意外部 M 路径。检查点保存全任务摘要、各文件 SHA-256、适配器/提示文件指纹、版本和原生会话 UUID。恢复使用原副本，发现任务、适配器或冻结副本变化则拒绝续跑；旧原生进程仍活跃时不启动第二份研究。
+首次运行将本框架的 `skills/rsi-agent/**/*.md`、`memory/**/*.md` 及其引用的接入说明、提示和配置示例复制到工作区 `.engine/frozen/`；正式依赖 rsi-skills 的完整内容单独冻结在 `.engine/frozen/library/`，包括 Python 辅助脚本、参考文件与可独立运行的读取器。本版只绑定仓库自带的 m000 空研究视图，不自动检索全机经验，也不提供任意外部 M 路径。检查点保存全任务摘要、各文件 SHA-256、适配器/提示文件指纹、版本和原生会话 UUID。恢复使用原副本，发现任务、适配器或冻结副本变化则拒绝续跑；旧原生进程仍活跃时不启动第二份研究。
 
 [prompt.md](prompt.md) 要求执行者读取完整入口、P、执行规则、经验规则与冻结索引；实际读取和研究决策保存在原生会话及任务 H 中。复制文件只证明材料可达，不能单凭复制称 Agent 已加载。当前接入运行 P/M 研究，U 保持冻结；不在比赛中执行方法晋升或递归自修改。适配器不是旧 `solver_prompt` 的 P-only 导出。
 
@@ -61,9 +61,15 @@ SIGTERM/SIGINT 保留最新候选并退出；截止停止原生进程及可见�
 在本仓库运行：
 
 ```bash
-python3 -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests -v
 ```
 
 测试用合成原生执行器检查输入传递、文件/Notebook 候选、固定副本、会话恢复、原预算、超时、中断、并发保护、冻结文件变化、路径越界、普通 429 与明确额度耗尽。没有真实模型调用或 Kaggle 请求。
 
 真实模型启动、真实比赛、P/M 更新收益、U 自修改、镜像构建、全局安装及远程发布均未执行。下一步应在明确任务与小额预算下，检查当前网关兼容性、原生工具读取、真实验证及中断恢复，再做比赛联调。上游 goal 专用的 `startup_regression.py` 不能代替本引擎的启动验收。
+
+## 共享技能的实际读取
+
+主 Agent 启动时获得共享库的名称、描述和当前快照正文路径。先通过 `.engine/frozen/library/.rsi-runtime.py read rsi-using-skills` 读取选择入口，再按缺口加载具体方法；`--resource` 用于所需参考。所有读取使用 `--events .engine/skill-events.jsonl --scope agent`。事件只说明读取器成功交付了内容，不说明模型采纳或产生研究收益。
+
+共享库升级不改变已运行任务的冻结副本。重新生成配置会固定新库身份；沿用旧配置却在新任务中装入不同共享内容时明确失败。主研究规则和经验仍由 rsi-agent 拥有，不发布到共享技能库。

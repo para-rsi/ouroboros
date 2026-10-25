@@ -1,10 +1,17 @@
 {
-  "name": "rsi-loop",
-  "strategy_version": "rsi-loop-0.3.0-p002-u002-m000-bridge-v1",
+  "name": "rsi-agent",
+  "strategy_version": "rsi-agent-v2-REGENERATE",
   "command": [
-    "/usr/bin/python3",
+    "/absolute/path/to/rsi-agent/.venv/bin/python",
     "-I",
-    "/absolute/path/to/rsi-system-agent/integrations/kaggle-auto/bridge.py"
+    "-m",
+    "rsi_agent.bridge",
+    "--skills-fingerprint",
+    "REGENERATE_WITH_RSI_AGENT",
+    "--framework-fingerprint",
+    "REGENERATE_WITH_RSI_AGENT"
   ],
-  "protocols": ["anthropic-messages"]
+  "protocols": [
+    "anthropic-messages"
+  ]
 }

@@ -28,11 +28,18 @@ assert os.environ['ANTHROPIC_DEFAULT_HAIKU_MODEL'] == 'synthetic-model'
 assert 'KAGGLE_AUTO_REQUEST' not in os.environ
 assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ
 assert '--bare' in sys.argv
-assert (engine / 'frozen/skills/rsi-loop/references/research.md').is_file()
+assert (engine / 'frozen/skills/rsi-agent/references/research.md').is_file()
 assert (engine / 'frozen/memory/INDEX.md').is_file()
 with (engine / 'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(sys.argv[1:]) + '\\n')
 mode = (work / 'mode').read_text()
+if mode == 'shared':
+    helper = engine / 'frozen/library/.rsi-runtime.py'
+    assert (engine / 'frozen/library/rsi-kaggle-open-sota/scripts/discover.py').is_file()
+    assert not (engine / 'frozen/library/rsi-agent').exists()
+    subprocess.run([sys.executable, str(helper), 'read', 'rsi-using-skills',
+                    '--events', str(engine / 'skill-events.jsonl'), '--scope', 'agent'], check=True,
+                   stdout=subprocess.DEVNULL)
 if mode == 'fail429':
     print('429 rate limited synthetic-run-key')
     sys.exit(1)
@@ -128,6 +135,17 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.result_json()['candidate']['operation_id'], 'synthetic-debug')
 
+    def test_external_skills_are_frozen_and_progressively_read(self):
+        (self.work / 'mode').write_text('shared')
+        self.assertEqual(self.invoke(), 0)
+        event = json.loads((self.work / '.engine/skill-events.jsonl').read_text())
+        self.assertEqual(event['skill'], 'rsi-using-skills')
+        self.assertEqual(event['scope'], 'agent')
+        shared = self.work / '.engine/frozen/library/rsi-artifact-check/SKILL.md'
+        shared.write_text('changed shared method')
+        self.assertEqual(self.invoke(resume=True), 1)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_config_generator_uses_absolute_paths(self):
         config = self.root / 'engine.json'
         self.assertEqual(subprocess.run([sys.executable, str(BRIDGE), '--write-engine-config', str(config)],
@@ -135,6 +153,17 @@ class BridgeTest(unittest.TestCase):
         value = json.loads(config.read_text())
         self.assertTrue(Path(value['command'][0]).is_absolute())
         self.assertEqual(Path(value['command'][2]), BRIDGE.resolve())
+        self.assertIn('--framework-fingerprint', value['command'])
+
+    def test_changed_main_agent_identity_never_launches(self):
+        from rsi_skills import catalog, fingerprint
+        shared = fingerprint(catalog())
+        wrong = '0' * 64
+        self.payload['strategy_version'] = bridge.strategy_version(shared, wrong)
+        self.task.write_text(json.dumps(self.payload))
+        self.command += ['--skills-fingerprint', shared, '--framework-fingerprint', wrong]
+        self.assertEqual(self.invoke(), 1)
+        self.assertFalse((self.work / '.engine/calls.jsonl').exists())
 
     def test_live_original_native_job_blocks_resume(self):
         self.assertEqual(self.invoke(), 0)

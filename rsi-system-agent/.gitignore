@@ -6,3 +6,9 @@ __pycache__/
 runs/
 artifacts/
 .DS_Store
+
+build/
+
+dist/
+
+*.egg-info/
