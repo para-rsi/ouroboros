@@ -18,6 +18,8 @@ import time
 from datetime import datetime
 import uuid
 
+from rsi_agent.artifacts import RunArtifacts
+
 from rsi_skills import catalog as skills_catalog, fingerprint, install as install_skills, load_config, open_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,13 +30,14 @@ DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
 
 class NativeEvents:
     """Relay only structured usage/quota facts; redact the private native log."""
-    def __init__(self, pipe, log):
+    def __init__(self, pipe, log, artifacts=None):
         self.selector = selectors.DefaultSelector()
         self.selector.register(pipe, selectors.EVENT_READ)
         self.pipe, self.log = pipe, log
         self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self.pending = ''
         self.quota = False
+        self.artifacts = artifacts
 
     def consume(self, line):
         key = os.environ['KAGGLE_AUTO_API_KEY']
@@ -42,6 +45,8 @@ class NativeEvents:
             line = line.replace(secret, '[REDACTED]')
         self.log.write(line + '\n')
         self.log.flush()
+        if self.artifacts:
+            self.artifacts.event('native.output', {'text':line})
         try:
             event = json.loads(line)
             if event.get('type') != 'result':
@@ -69,6 +74,8 @@ class NativeEvents:
             while '\n' in self.pending:
                 line, self.pending = self.pending.split('\n', 1)
                 self.consume(line)
+        if final:
+            self.pending += self.decoder.decode(b'', final=True)
         if final and self.pending:
             self.consume(self.pending)
             self.pending = ''
@@ -131,7 +138,7 @@ def framework_identity(manifest=None, adapter=None):
     if manifest is None:
         manifest = {str(relative): digest(source) for source, relative in framework_sources()}
     manifest = {name: sha for name, sha in manifest.items() if not name.startswith('library/')}
-    adapter = adapter or {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md')}
+    adapter = adapter or {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md', 'artifacts.py')}
     return hashlib.sha256(json.dumps({'files': manifest, 'adapter': adapter}, sort_keys=True).encode()).hexdigest()
 
 
@@ -267,6 +274,7 @@ def run(task_path, result_path, work, executable='claude', skills_fingerprint=No
 def run_locked(task_path, result_path, work, executable, skills_fingerprint=None, framework_fingerprint=None, skills_config=None):
     engine = work / '.engine'
     best = None
+    artifacts = None
 
     def publish(status, error=None):
         value = {'engine_protocol_version': 1, 'status': status}
@@ -275,6 +283,9 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         if error:
             value['error'] = {'code': error}
         write_json(result_path, value)
+        if artifacts:
+            artifacts.event('candidate.published' if best else 'engine.status', value)
+            artifacts.refresh(status, best)
 
     process = None
     stopped = False
@@ -297,7 +308,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         deadline = instant.timestamp()
         checkpoint_path = engine / 'checkpoint.json'
         resume = os.environ.get('KAGGLE_AUTO_RESUME', '0') == '1'
-        code = {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md')}
+        code = {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md', 'artifacts.py')}
         if resume:
             checkpoint = read_json(checkpoint_path)  # Missing checkpoint must not restart experiments.
             if skills_config is not None and load_config(skills_config) != checkpoint.get('skills_config'):
@@ -338,6 +349,9 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         native_pid = checkpoint.get('native_pid')
         if native_pid and checkpoint.get('native_identity') is not None and process_identity(native_pid) == checkpoint['native_identity']:
             raise ValueError('Original native job is still running')
+        artifacts = RunArtifacts(work, task, {'methods':checkpoint['versions'], 'adapter_sha256':code,
+                                              'framework_sha256':framework_identity(checkpoint['files'], code),
+                                              'skills_sha256':snapshot.identity})
         env = native_environment(task, work)
         prompt = (HERE / 'prompt.md').read_text(encoding='utf-8')
         prompt += '\n当前任务合同以 .engine/task.json 为准。恢复时沿用原会话与现有工作。'
@@ -356,7 +370,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             process = subprocess.Popen(argv, cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             checkpoint.update(native_pid=process.pid, native_identity=process_identity(process.pid))
             write_json(checkpoint_path, checkpoint)
-            events = NativeEvents(process.stdout, log)
+            events = NativeEvents(process.stdout, log, artifacts)
             while True:
                 if stopped:
                     return 130
@@ -365,6 +379,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                     return 1
                 exited = process.poll() is not None
                 events.poll(final=exited)
+                artifacts.refresh()
                 if events.quota:
                     publish('budget_exhausted')
                     return 0
@@ -396,6 +411,10 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             stop_tree(process)
             if 'events' in locals():
                 events.close()
+        if artifacts:
+            if artifacts.status == 'running':
+                artifacts.refresh('interrupted', best)
+            artifacts.event('engine.stopped', {'status':artifacts.status})
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
 

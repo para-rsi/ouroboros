@@ -73,3 +73,11 @@
 本地 MABe 评分使用项目 `resources/mabe/evaluate.py` 的现有 `--predictions` 与 `--output` 参数，按当前工作区的明确 Python 环境运行。独立评分仍使用原边界；研究者不读取评分器持有的封存标签。
 
 使用时读该项目当前的 `README.md`、`LEARNING_BACKENDS.md`、`MABE_RUN.md` 与本批计划，按实际接口和本次任务范围选择行动。写作、复盘或只读查询不需要启动表中的研究、学习、诊断或平台服务。
+
+## 统一任务产物 v1
+
+每次任务保留原输出目录，通过 manifest.json 映射 commit_id、run_id、比赛名称或通用 task_id、原预算与截止、代码 / 技能 / P/M/U 版本和证据路径。commit_id 是任务批次身份，代码 Git SHA 另记；未提供的身份字段明确为 null，不猜测。恢复沿用原身份和预算，新一轮用新 ID 并记录 parent_run_id。
+
+产物入口为 trace/events.jsonl、experiments/index.jsonl、submission/manifest.json、summary.md。保留可观察的工具与执行记录、代码、原生检查点和完整实验修订；实验行使用稳定 experiment_id、父实验、状态、假设、改动、实际指标、决定、成本与证据路径，失败和中断同样记录。提交清单引用实际冻结内容及其校验和；正式提交 ID 仅来自平台回执，无提交能力时标记未提交或 controller_owned。
+
+使用适配器时由它维护这些视图，Agent 持续追加 EXPERIMENTS.jsonl 并写 RESULT.md / RUN_STATUS.md。直接以 Markdown Skill 执行时，用已有文件工具维护同样的入口；不得声称自动采集器已部署。原生工具没有提供的轨迹明确标记缺失，未知指标用 null；完整 trace 指实际可观察证据，不包括未提供的模型内部过程。原始运行记录留在任务工作区，不写回技能正文或共享经验库。
