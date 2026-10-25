@@ -27,3 +27,17 @@ class ArtifactsTest(unittest.TestCase):
             source.write_text('{"experiment_id":"e1","status":"failed"}\n')
             resumed.refresh('completed')
             self.assertTrue(json.loads((work / 'manifest.json').read_text())['trace']['interrupted_previous_attempt'])
+
+    def test_torn_trace_is_archived_before_resuming(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {'KAGGLE_AUTO_RESUME':'0'}):
+            work = Path(temporary)
+            task = {'run_id':'run', 'commit_id':'batch', 'budget':{}, 'deadline_at':'original'}
+            RunArtifacts(work, task, {})
+            trace = work / 'trace/events.jsonl'
+            with trace.open('a') as stream:
+                stream.write('{"unfinished":')
+            tracker = RunArtifacts(work, task, {})
+            tracker.refresh('completed')
+            self.assertEqual(len([json.loads(line) for line in trace.read_text().splitlines()]), 2)
+            self.assertEqual((work / 'trace/interrupted-tail.log').read_text(), '{"unfinished":')
+            self.assertEqual(json.loads((work / 'manifest.json').read_text())['trace']['state'], 'incomplete')

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import shutil
 from datetime import datetime, timezone
 
 
@@ -28,11 +29,36 @@ class RunArtifacts:
         self.identity['competition'] = task.get('kaggle_url', '').rstrip('/').rsplit('/', 1)[-1] or None
         for name in ('trace', 'experiments', 'submission'):
             (self.work / name).mkdir(exist_ok=True)
+        self.repair_tail()
         self.event('engine.started', {'resume':os.environ.get('KAGGLE_AUTO_RESUME') == '1'})
         self.write('ARTIFACTS.json', {'schema_version':1, 'logs':['trace/events.jsonl', '.engine/claude.jsonl', '.engine/skill-events.jsonl'],
                                    'experiments':['EXPERIMENTS.jsonl'], 'files':['manifest.json','summary.md','submission/manifest.json'],
                                    'checkpoints':['.engine/checkpoint.json']})
         self.refresh()
+
+    def repair_tail(self):
+        path = self.work / 'trace/events.jsonl'
+        if not path.exists() or not path.stat().st_size:
+            return
+        with path.open('r+b') as stream:
+            stream.seek(-1, 2)
+            if stream.read(1) == b'\n':
+                return
+            self.interrupted = True
+            position = stream.tell()
+            boundary = 0
+            while position:
+                start = max(0, position - 65536)
+                stream.seek(start); block = stream.read(position - start)
+                if b'\n' in block:
+                    boundary = start + block.rfind(b'\n') + 1
+                    break
+                position = start
+            stream.seek(boundary)
+            with (self.work / 'trace/interrupted-tail.log').open('ab') as archive:
+                shutil.copyfileobj(stream, archive)
+                archive.flush(); os.fsync(archive.fileno())
+            stream.truncate(boundary); stream.flush(); os.fsync(stream.fileno())
 
     def clean(self, value):
         if isinstance(value, dict):
