@@ -22,11 +22,14 @@ jobs:
         working-directory: .
         run: |
           test -n "$RSI_REPO_READ_TOKEN" || { echo "Set RSI_REPO_READ_TOKEN with Contents: read for para-rsi/rsi-skills"; exit 1; }
+      - name: Read pinned skill submodule revision
+        id: skills
+        run: echo "revision=$(git rev-parse HEAD:rsi-skills)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: para-rsi/rsi-skills
-          ref: 31e9600fd517c3e0aafe019fce41b5239a6d87f7
-          path: rsi-skills
+          ref: ${{ steps.skills.outputs.revision }}
+          path: rsi-system-agent/rsi-skills
           token: ${{ secrets.RSI_REPO_READ_TOKEN }}
           persist-credentials: false
       - uses: actions/setup-python@v5

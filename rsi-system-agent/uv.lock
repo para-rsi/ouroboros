@@ -11,9 +11,9 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "rsi-skills", editable = "../rsi-skills" }]
+requires-dist = [{ name = "rsi-skills", editable = "rsi-skills" }]
 
 [[package]]
 name = "rsi-skills"
-version = "0.2.0"
-source = { editable = "../rsi-skills" }
+version = "0.2.1"
+source = { editable = "rsi-skills" }

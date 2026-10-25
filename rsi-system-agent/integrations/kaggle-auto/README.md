@@ -6,7 +6,7 @@
 
 ## 准备并启动
 
-先在本仓库执行 `uv sync --locked`，再生成本地配置（固定实际解释器、适配器路径和共享技能指纹）：
+先在本仓库执行 `git submodule update --init --recursive` 和 `uv sync --locked`，再生成本地配置（固定实际解释器、适配器路径和共享技能指纹）：
 
 ```bash
 uv run rsi-agent \
@@ -70,6 +70,8 @@ uv run python -m unittest discover -s tests -v
 
 ## 共享技能的实际读取
 
-主 Agent 启动时获得共享库的名称、描述和当前快照正文路径。先通过 `.engine/frozen/library/.rsi-runtime.py read rsi-using-skills` 读取选择入口，再按缺口加载具体方法；`--resource` 用于所需参考。所有读取使用 `--events .engine/skill-events.jsonl --scope agent`。事件只说明读取器成功交付了内容，不说明模型采纳或产生研究收益。
+主 Agent 启动时获得共享库的名称、描述和当前快照正文路径。根据当前问题自主选择技能（也可不选），通过 `.engine/frozen/library/.rsi-runtime.py read 技能名` 读取所选正文；`--resource` 用于所需参考。所有读取使用 `--events .engine/skill-events.jsonl --scope agent`。事件只说明读取器成功交付了内容，不说明模型采纳或产生研究收益。
 
 共享库升级不改变已运行任务的冻结副本。重新生成配置会固定新库身份；沿用旧配置却在新任务中装入不同共享内容时明确失败。主研究规则和经验仍由 rsi-agent 拥有，不发布到共享技能库。
+
+使用配置由本框架根目录 `skills-config.json` 维护，默认 `{"library_path":"./rsi-skills","selection":"auto"}`。路径相对配置文件；`--skills-config` 可显式指定部署配置。生成引擎描述时保存绝对配置路径和实际库指纹，在其它工作目录启动仍使用同一库。子模块提交锁定版本，不在使用配置中重写版本；已开始任务使用原快照，显式改变使用配置会拒绝恢复。wheel 部署须显式传入该配置，或预先在源码部署目录生成引擎描述。

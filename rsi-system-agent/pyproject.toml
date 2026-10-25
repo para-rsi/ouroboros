@@ -7,7 +7,7 @@ name = "rsi-agent"
 version = "0.2.0"
 description = "RSI research agent with task-owned state and shared RSI skills"
 requires-python = ">=3.11"
-dependencies = ["rsi-skills>=0.2,<0.3"]
+dependencies = ["rsi-skills>=0.2.1,<0.3"]
 
 [project.scripts]
 rsi-agent = "rsi_agent.bridge:main"
@@ -22,4 +22,4 @@ rsi_agent = ["prompt.md", "README.md", "engine.example.json"]
 "rsi_agent.memory" = ["*.md"]
 
 [tool.uv.sources]
-rsi-skills = { path = "../rsi-skills", editable = true }
+rsi-skills = { path = "rsi-skills", editable = true }
