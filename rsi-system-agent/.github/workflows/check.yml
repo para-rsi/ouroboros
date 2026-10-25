@@ -16,6 +16,14 @@ jobs:
         with:
           path: rsi-system-agent
           persist-credentials: false
+      - name: Reject tracked local-only records
+        run: |
+          tracked_local=$(git ls-files -ci --exclude-standard)
+          if [ -n "$tracked_local" ]; then
+            echo 'Files intended only for local use are tracked:'
+            echo "$tracked_local"
+            exit 1
+          fi
       - name: Require read access to private dependency
         env:
           RSI_REPO_READ_TOKEN: ${{ secrets.RSI_REPO_READ_TOKEN }}
