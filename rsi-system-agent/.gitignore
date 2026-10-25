@@ -12,3 +12,20 @@ build/
 dist/
 
 *.egg-info/
+
+# Local research and development records (never publish)
+/.local/
+/experiments/
+/analysis/
+/reports/
+/artifacts/
+/docs/experiments/
+/docs/analysis/
+/docs/reports/
+/docs/project-memory/
+/docs/superpowers/
+/docs/history/
+/docs/validation.md
+/docs/acceptance.md
+/docs/assets/baseline-results.svg
+/TODO.md
