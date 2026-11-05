@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-research-host"
+version = "0.1.0"
+description = "The working RSI research host: public tools, compute, method loading and frozen Kaggle delivery"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26", "pandas>=2.2", "pyarrow>=18", "PyYAML>=6", "scikit-learn>=1.5", "Pillow>=10"]
+
+[project.optional-dependencies]
+kaggle = ["kaggle==2.2.4"]
+web = ["playwright>=1.48", "huggingface-hub>=0.26"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# Run control scripts from this source checkout. This package is not a standalone
+# wheel containing the dated control tree; rsi-host resolves it relative to itself.

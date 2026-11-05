@@ -1,0 +1,9 @@
+python/
+data/
+jobs/
+workspaces/
+public-reference/
+operator-notices/
+mounts.json
+gpu-queue.json
+gpu-queue.lock

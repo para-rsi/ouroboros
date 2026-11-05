@@ -1,0 +1,114 @@
+# RSI 研究宿主
+
+这是两周真实实验所用工程能力的源码迁入版本：公开资料与完整 Discuss、代码和资产读取、GPU/3LC、原生 Agent 与隔离执行、P/M/U 装载、冻结重放、Kaggle 发布及取分。实现与回归测试一起保存在本分支，原始运行记录继续留在原实验项目。
+
+研究方法仍是 [P7.1/U004 Skill](../skills/rsi-agent/SKILL.md)。宿主提供能力与原预算约束，不替 Agent 固定研究路线。当前 Kaggle-auto 接入可继续使用；本目录也保留原研究宿主的完整调用方式，便于继续 M/U 实验。
+
+## 代码入口
+
+| 能力 | 本目录实际代码 |
+| --- | --- |
+| 搜索、规则、Discuss、公榜、代码 | [search_worker.py](control/kaggle19-baseline-20261024/search_worker.py)、[kaggle_discussions.py](control/kaggle19-baseline-20261024/kaggle_discussions.py)、[kaggle_code.py](control/kaggle19-baseline-20261024/kaggle_code.py) |
+| Dataset/Model/HF 下载与版本回执 | [baseline_assets.py](src/rsi_ml/baseline_assets.py)、[baseline_sources.py](src/rsi_ml/baseline_sources.py) |
+| GPU 请求、分配和控制 | [baseline_requests.py](src/rsi_ml/baseline_requests.py)、[gpu_sched.py](control/kaggle19-baseline-20261024/gpu_sched.py)、[baseline_gpu_control.py](src/rsi_ml/baseline_gpu_control.py) |
+| 实际远端 GPU 执行端 | [remote-runtime/](remote-runtime/README.md)，含作业程序、隔离程序和挂载配置示例 |
+| 3LC 官方插件 | [baseline_3lc.py](src/rsi_ml/baseline_3lc.py)、[threelc_job.py](src/rsi_ml/threelc_job.py) |
+| 原生会话、隔离和完整命令重放 | [ds41_runtime.py](control/housing-v3-ds41-20261023/ds41_runtime.py)、[ds41_namespace.py](control/housing-v3-ds41-20261023/ds41_namespace.py) |
+| 冻结 P、空 M 与学习轮装载 | [baseline_m0.py](src/rsi_ml/baseline_m0.py)、[baseline_learning.py](src/rsi_ml/baseline_learning.py) |
+| 准备、检查、登记与启动 | [pipeline.py](control/skills/kaggle-baseline-pipeline/scripts/pipeline.py)、[admit_and_launch.py](control/baseline-completion-20261026/admit_and_launch.py) |
+| 文件 / Notebook 发布、提交、查分 | [runner.py](control/baseline-completion-20261026/runner.py)、[code_notebooks.py](control/baseline-completion-20261026/code_notebooks.py)、[publication_support.py](control/baseline-completion-20261026/publication_support.py) |
+| 输出有效性 | [delivery_formats.py](control/baseline-completion-20261026/delivery_formats.py)、[delivery.py](control/baseline-completion-20261026/delivery.py) |
+| 统一命令入口 | [rsi-host](rsi-host)、[host_cli.py](src/rsi_ml/host_cli.py) |
+
+日期目录保持原名字以保留已有接口和测试关系；其 ROOT 已指向本目录，不导入原实验工程。源码来源及实际适配范围见 [SOURCE.json](SOURCE.json)。历史方法包随源码保留，新准备任务默认 P7.1。
+
+## 安装与本地检查
+
+需要 Linux、Python 3.12+；原生隔离执行还需要 unshare、mount、ip、允许的用户 namespace，以及实际 Claude CLI。GPU/远端执行另需相应 CUDA 环境、SSH/rsync 和资源配置。
+
+从本目录执行：
+
+```bash
+uv sync --extra kaggle --extra web
+uv run python rsi-host init
+uv run python rsi-host check
+uv run python -m unittest discover -s tests -v
+```
+
+init 仅创建空的本地登记表，不复制旧作业、不创建时钟、不覆盖已有记录。check 核对本地模块及配置是否存在，不调用模型、登录平台、探测 GPU 或声称外部服务已接通。Playwright 浏览器需在所用环境安装，或通过 KAGGLE_READ_CHROMIUM 指向现有版本。
+
+按 [config.example.sh](config.example.sh) 设置解释器、模型端点、工作区存储和必要的外部资源。凭据只从已有存储或环境提供；原来的实验目录、其它项目的 .env 不作为隐式后备。公开下载沿用此部署的网络约定。
+
+本目录从源码 checkout 运行；只安装 rsi_ml 的 wheel 不包含 control 树，不能替代完整源码部署。模型、数据、CUDA 训练环境和官方 3LC SDK/比赛插件不是仓库内的依赖副本。
+
+## 给研究者提供工具
+
+已有工作区准备会安装 MCP server、HOST_SUPPORT 与请求合同。工具能力及 root 请求示例见 [HOST_SUPPORT.md](control/kaggle19-baseline-20261024/HOST_SUPPORT.md)。实际启动绑定工作区的服务：
+
+```bash
+uv run python rsi-host worker --workspace /absolute/path/to/workspace
+```
+
+worker 会处理研究者获准的真实下载、GPU/3LC 等请求；它不是只读查询。原截止、GPU 上限和权限来自该工作区的 control/BASELINE_SUPPORT.json，缺少绑定时不能仅写一个请求就执行。
+
+查看具体只读 / 下载入口的参数：
+
+```bash
+uv run python rsi-host read --help
+uv run python rsi-host code --help
+uv run python rsi-host assets --help
+uv run python rsi-host pipeline --help
+```
+
+## 加载经验与运行学习
+
+装载模块使用新的工作区，不原地改旧轮：
+
+```bash
+uv run python rsi-host memory install /absolute/path/to/new-workspace \
+  --p-package control/baseline-completion-20261026/packages/p0071-autonomy-evidence-m0 \
+  --m-package /absolute/path/to/generated-memory \
+  --baseline-workspace /absolute/path/to/baseline-workspace \
+  --baseline-job /absolute/path/to/baseline-job \
+  --m-id YOUR_MEMORY_VERSION
+
+uv run python rsi-host memory check /absolute/path/to/new-workspace
+```
+
+M 可以是只有 INDEX.md 的空视图；装载不伪造 M/P/U 内容。U 的生成工作由原生 Agent 根据实际 H/R 和父 P/U 执行，用户授权的候选范围写在本轮 prompt 文件。已有本场 M 和 T 由任务显式绑定，不用仓库空模板冒充。
+
+直接运行已有 runtime 时，传入原绝对截止和原会话 UUID：
+
+```bash
+uv run python rsi-host turn \
+  --workspace /absolute/path/to/learning-workspace \
+  --evidence /absolute/path/to/new-turn-evidence \
+  --prompt-file /absolute/path/to/learning-task.txt \
+  --session ORIGINAL_SESSION_UUID --deadline ORIGINAL_DEADLINE_EPOCH \
+  --threads 8 --memory-gib 32 --max-turns 64 \
+  --readonly /absolute/path/to/approved-history
+```
+
+恢复同一会话加 --resume，截止不变。--command-json 改为执行文件中的冻结 argv，不调用模型、无需模型密钥；这也是 runner 使用的冻结推理能力。调用者沿用原任务的次数/费用记录，CLI 不另发一份研究预算。P、M 与 U 的学习内容仍由 Skill 指导，不由新的固定阶段决定。
+
+## 提交与恢复
+
+注册并通过 admission 的任务通过已有 runner 执行：
+
+```bash
+# 只检查已注册任务的启动配置，不创建服务
+uv run python rsi-host launch TASK --dry-run
+
+# 真实执行研究、冻结交付、平台发布和取分
+uv run python rsi-host run TASK
+```
+
+文件赛使用 FINAL 中的 replay_argv，在独立交付窗口完整执行并核对格式；Notebook 使用固定版本、实际评分环境、smoke 和平台回执；3LC 需要自己的 verified Run。提交意图、调用、回执与最终分数分层保留，未知 POST 先对账，不重置额度。
+
+准确的请求与 Kaggle 交付合同见[工具文档](../docs/tools/kaggle.md)。外部账号、数据许可和实际机器条件仍需本次任务配置。本次迁移的离线测试与真实本地隔离重放，不等于重新执行了模型、GPU、3LC 或正式 Kaggle 提交。
+
+## 记录位置与迁移范围
+
+本目录的 control JSON、var、evidence、campaigns 与作业记录均为本地状态并被忽略。旧实验继续保留在原工程，迁入的实现不会自动接管或重启它们。比赛内的解法、模型、生成的实际 M 和历史原始轨迹也继续留在各自工作区。
+
+原 Enveda/MABe 专用旧桥及 E01/E02 等固定批次调度不是当前通用宿主入口；其历史来源继续保留，本目录迁入的是可复用的研究、工具、装载与发布实现。四仓库运行边界保持明确：kaggle-auto 接入时外层拥有正式提交；使用本研究宿主时由其注册 runner 拥有原发布额度，不能两边同时提交同一个任务。
