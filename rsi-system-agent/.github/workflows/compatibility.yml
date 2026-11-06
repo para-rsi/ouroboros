@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: para-rsi/kaggle-auto
-          ref: 1eb58e5f64c5c5aee495fa8fca2a4fc6c16707ca
+          ref: 238f2ef770b957a80f29995b39e8c4102df77a99
           path: kaggle-auto
           token: ${{ secrets.RSI_REPO_READ_TOKEN }}
           persist-credentials: false
