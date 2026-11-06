@@ -16,8 +16,9 @@ from rsi_agent.host_tools.io import load, save
 from rsi_agent.host_tools.policy import _begin, policy, run_bounded
 from rsi_agent.host_tools.sources import prepare_sources
 from rsi_agent.host_tools.assets import process_assets, public_download_environment
+from rsi_agent.tools import PUBLIC_TOOLS
 
-CAPABILITIES = {'web_search', 'web_fetch', 'kaggle_read', 'public_sources', 'public_asset'}
+CAPABILITIES = PUBLIC_TOOLS
 
 
 def execute(tool, arguments, workspace, end):
@@ -137,6 +138,10 @@ def serve_file_request(workspace, kind, option):
     rid = load(request).get('id')
     record = workspace/'control/support-receipts'/kind.lower()/(str(rid)+'.json')
     if record.exists():
+        receipt = load(record)
+        if receipt.get('request') != load(request):
+            raise ValueError('The request id already names different work')
+        save(workspace/(kind+'_RESPONSE.json'), receipt)
         return
     try:
         return run_bounded([sys.executable, '-m', __spec__.name, '--workspace', str(workspace), option],

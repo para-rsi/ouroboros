@@ -53,7 +53,7 @@ uv run playwright install chromium
 uv run rsi-research-service --workspace /absolute/task
 ```
 
-服务必须保持运行。然后按[主线执行接入](../../integrations/kaggle-auto/README.md)配置 MCP。客户端根据注册能力暴露工具，并检查该研究服务的存活记录；服务缺失会显式报错。工作区可以同时登记公开工具与已实际提供的 GPU/MID 工具；本服务只处理其中的公开工具子集，其余请求归对应资源服务。每种请求只绑定一个处理方：已有完整宿主提供公开工具时，不要重复启动本服务。
+服务必须保持运行。然后按[主线执行接入](../../integrations/kaggle-auto/README.md)配置 MCP。客户端根据注册能力暴露工具，并检查该研究服务的存活记录；已登记的公开工具在服务缺失时会显式报错；单独登记的 GPU/MID 客户端不依赖公开研究服务。工作区可以同时登记公开工具与已实际提供的 GPU/MID 工具；本服务只处理其中的公开工具子集，其余请求归对应资源服务。每种请求只绑定一个处理方：已有完整宿主提供公开工具时，不要重复启动本服务。
 
 ## 使用与结果解释
 
@@ -73,7 +73,7 @@ rsi-agent-tools --workspace /absolute/task public_asset \
   '{"id":"model-v1","kind":"model","ref":"OWNER/MODEL/PyTorch/VARIANT","version":"1","mode":"pinned"}'
 ```
 
-这些是占位调用，需换成真实对象。`public_asset` 会实际下载；再次查询同一工作必须沿用相同 ID 和参数。返回 running 表示仍在处理，不是下载失败，也不是完成；ready 后核对实际版本、文件目录和大小。固定版本用 pinned，要求更新时用未带版本的 ref 与 latest；解析最新版失败不拿旧缓存冒充最新。原始文件、转换结果与失败记录分开保存。
+这些是占位调用，需换成真实对象。`public_asset` 会实际下载；再次查询同一工作必须沿用相同 ID 和参数；已保存的回执可直接按 ID 读取，不会覆盖另一个进行中的请求。返回 running 表示仍在处理，不是下载失败，也不是完成；ready 后核对实际版本、文件目录和大小。固定版本用 pinned，要求更新时用未带版本的 ref 与 latest；解析最新版失败不拿旧缓存冒充最新。原始文件、转换结果与失败记录分开保存。
 
 共享缓存可通过 `RSI_PUBLIC_ASSET_CACHE` 指向部署方 JSON 索引，键为 `dataset:OWNER/DATA/VERSION`、`model:OWNER/MODEL/FRAMEWORK/VARIANT/VERSION` 或 `hf:OWNER/MODEL@REVISION`，值含 `files_directory`、`source_url`、`version`。从缓存给任务复制时不共享可写 inode；自己的微调不能污染公开权重。
 

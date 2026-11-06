@@ -117,9 +117,8 @@ def leaderboard(slug, limit=30):
 def _discussion_api(action, target, sort='updated', page=1, limit=30):
     # Existing workers invoke this file per request, so the correction takes
     # effect without interrupting their in-flight training/download handlers.
-    root = Path(__file__).resolve().parents[2]
     proc = subprocess.run([os.environ.get('RSI_KAGGLE_CODE_PYTHON', sys.executable),
-                           str(Path(__file__).with_name('kaggle_discussions.py')),
+                           '-m', 'rsi_agent.host_tools.discussions',
                            action, target, '--sort', sort, '--page', str(page), '--limit', str(limit)],
                           capture_output=True, text=True, timeout=240)
     if proc.stdout.strip():

@@ -6,6 +6,8 @@ experiment runner, allocate resources itself, or directly submit to Kaggle.
 import argparse,json,os,time,uuid
 from pathlib import Path
 
+PUBLIC_TOOLS = {'web_search', 'web_fetch', 'kaggle_read', 'public_sources', 'public_asset'}
+
 
 def read(path):
  try:return json.loads(Path(path).read_text())
@@ -55,7 +57,12 @@ def request(workspace,tool,args):
  if tool not in kinds:raise ValueError('Unknown bound host tool')
  rid=args.get('id')
  if not isinstance(rid,str) or not rid:raise ValueError('Use a stable request id and reuse it when polling/recovering')
- kind=kinds[tool];path=workspace/(kind+'_REQUEST.json');response=workspace/(kind+'_RESPONSE.json');old=read(path);previous=read(response)
+ kind=kinds[tool]
+ receipt=read(workspace/'control/support-receipts'/kind.lower()/(rid+'.json'))
+ if receipt:
+  if receipt.get('request')!=args:raise ValueError('The request id already names different work')
+  return receipt
+ path=workspace/(kind+'_REQUEST.json');response=workspace/(kind+'_RESPONSE.json');old=read(path);previous=read(response)
  if old:
   if old.get('id')==rid and old!=args:raise ValueError('The request id already names different work')
   if old.get('id')!=rid and (previous.get('id')!=old.get('id') or previous.get('status') in ('running','pending')):
@@ -83,10 +90,12 @@ def available(workspace,tool=None):
  binding=read(workspace/'control/BASELINE_SUPPORT.json')
  names=binding.get('tool_capabilities')
  if names is None:return TOOLS  # Existing registered resource hosts provide the original protocol.
- service=read(workspace/'artifacts/mcp-search/service.json')
- if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
-  raise ValueError('The registered research service is not running; start it before DSH')
  if tool and tool not in names:raise ValueError('Tool is not provided by this registered host')
+ needs_public=bool(PUBLIC_TOOLS.intersection(names)) if tool is None else tool in PUBLIC_TOOLS
+ if needs_public:
+  service=read(workspace/'artifacts/mcp-search/service.json')
+  if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
+   raise ValueError('The registered research service is not running; start it before the research agent')
  return [item for item in TOOLS if item['name'] in names]
 
 

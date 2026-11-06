@@ -206,7 +206,7 @@ def _download_hf(ref, output, result_path):
 
 
 def download(kind,ref,output,result_path):
-    import tarfile,zipfile,shutil
+    import tarfile,zipfile
     from rsi_agent.host_tools.sources import host_kaggle_api
     if kind=='hf':return _download_hf(ref,output,result_path)
     output=Path(output);raw=output/'original';data=output/'files'
@@ -221,7 +221,6 @@ def download(kind,ref,output,result_path):
                 raise ValueError('Cached version is unknown or different; preserve it and use a new snapshot')
             save(result_path,cached);return
         raw.mkdir(exist_ok=True);data.mkdir(exist_ok=True)
-        if shutil.disk_usage(output).free<10*1024**3:raise RuntimeError('Insufficient free project data disk')
         index=load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
         cached=index.get(kind+':'+ref)
         if cached:
