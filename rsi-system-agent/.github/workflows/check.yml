@@ -49,3 +49,22 @@ jobs:
       - run: uv build --wheel
       - name: Generate engine descriptor without model calls
         run: uv run rsi-agent --write-engine-config "$RUNNER_TEMP/rsi-agent-engine.json"
+  research-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv
+      - run: uv sync --project research-host --locked --extra web
+      - name: Import and initialize only the local host
+        working-directory: research-host
+        run: |
+          uv run --extra web python rsi-host init
+          uv run --extra web python rsi-host check
+      - name: Host regressions and source relocation
+        working-directory: research-host
+        run: uv run --extra web python -m unittest discover -s tests -v

@@ -47,32 +47,13 @@
 
 当任务底座是 kaggle-auto 时，使用仓库的[接入包](../../../integrations/kaggle-auto/README.md)。该可选 Python 适配器位于 Skill 包外，不改变本包纯 Markdown 的交付。它将冻结 Skill 与仓库绑定的 m000 研究索引放入任务目录，由 Claude Code 按研究路由实际读取；记录原生会话、方法指纹和候选，沿用外层模型、Key、预算与原截止。当前仅运行研究，P/M/U 冻结；真实模型启动与比赛联调仍待单独验证。
 
-## 原任务项目的现有入口
+## 研究宿主工具的绑定
 
-以下入口属于本地 `unified-rsi-ml-mvp-20261015` 项目，不是 Skill 自带程序。先定位含 `pyproject.toml`、`rsi-ml` 和 `MABE_RUN.md` 的项目目录，再在该目录调用。例中的 `CAMPAIGN_ID` 必须替换为本次记录中的 ID。
+源码 checkout 的 `research-host/` 提供公开调研、资产下载、GPU/3LC、原生会话、P/M/U 装载和冻结 Kaggle 交付；安装与命令入口在该目录的 README。它保留已有工程接口，方法判断仍由本次 P/M/U 决定。
 
-| 用途 | 已有入口 | 实际影响 |
-| --- | --- | --- |
-| 查看原 CPU 工程验收 | `./rsi-ml status --campaign-id CAMPAIGN_ID` | 读取对应验收结果 |
-| 查看学习结果 | `./rsi-ml learn status --campaign-id CAMPAIGN_ID` | 读取学习 campaign 结果 |
-| 查看 MABe 研发与平台反馈 | `./rsi-ml mabe status --campaign-id CAMPAIGN_ID` | 读取状态、用量和反馈；只对已准备的 ID 使用 |
-| 准备新的 MABe 工作区 | `./rsi-ml mabe prepare --campaign-id CAMPAIGN_ID --policy-file POLICY_JSON` | 创建独立状态与工作区，不启动研究；策略在此冻结 |
-| 检查 MABe 工具可用性 | `./rsi-ml mabe smoke --campaign-id CAMPAIGN_ID` | 会真实调用模型和工具，占用诊断预算 |
-| 启动已批准 MABe 研究 | `./start-mabe.sh CAMPAIGN_ID` | 真实启动长任务，按该 campaign 的固定资源配置执行 |
-| 恢复原 MABe 研究 | `./start-mabe.sh CAMPAIGN_ID --resume` | 只使用原截止前剩余资源，具体能否续跑由控制器检查 |
-| 停止本次 MABe 研究 | `./rsi-ml mabe stop --campaign-id CAMPAIGN_ID` | 停止对应研究服务，平台服务单独管理 |
-| 启动本次平台桥 | `./start-mabe-platform.sh CAMPAIGN_ID` | 会处理获准上传与比赛提交，需本批额度与冻结候选 |
-| 运行已有 CPU 学习验收 | `./start-learning.sh ace CAMPAIGN_ID` 或 `./start-learning.sh gepa CAMPAIGN_ID` | 会调用模型与训练，只支持既有小型开发面板 |
+研究者从当前任务的 HOST_SUPPORT 或实际工具帮助确认可用能力。MCP 的搜索、规则/Discuss/源码读取与 root 请求需要对应宿主 worker；程序文件存在不等于服务已运行。Kaggle-auto 任务则使用外层给定的 KAGGLE_AUTO_TOOLS 和候选合同，由外层正式提交。
 
-`POLICY_JSON` 是任务产物：包含冻结 P 正文的 `solver_prompt` 和明确 `version_id`。原样导出方法及公共约定，不夹带 U 对话或封存反馈。该旧接口只接收文本，不自动载入完整包或 M；检查实际 `POLICY.txt` 与轨迹，准备成功不证明新 Skill 已完整运行。
-
-验证 P/M 时，既有任务工具必须提供本次冻结经验索引、获准条目和文件读取能力，并记录实际 M。仅导出 P、在操作者目录留一份 M，不能称接通经验复用。不支持时标为 P-only 适配，后续单独接入；不通过把 U 记录或全部源轨迹塞进 solver_prompt 补齐。
-
-当前 `learn` 命令行固定从其内置提示开始，不接收任意新版 P/U。它可以检查已有后端接线，不能单凭该命令证明本 Skill 或 U 自修改有效。当前 MABe 命令也不是任意任务、任意预算的通用执行器；硬件、时长、模型与权限以该 `PLAN` 和项目说明为准，历史实验额度不转移到新研究。
-
-本地 MABe 评分使用项目 `resources/mabe/evaluate.py` 的现有 `--predictions` 与 `--output` 参数，按当前工作区的明确 Python 环境运行。独立评分仍使用原边界；研究者不读取评分器持有的封存标签。
-
-使用时读该项目当前的 `README.md`、`LEARNING_BACKENDS.md`、`MABE_RUN.md` 与本批计划，按实际接口和本次任务范围选择行动。写作、复盘或只读查询不需要启动表中的研究、学习、诊断或平台服务。
+两种部署各自绑定真实工具、原截止和发布额度，不为同一任务同时启动两个 publisher。源码迁入不把新工具自动装进已经冻结的旧实验，也不把当前任务未提供的源码目录当成运行时可读文件。
 
 ## 统一任务产物 v1
 

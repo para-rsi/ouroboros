@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Run the checked-in host source without importing the original experiment tree."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))
+from rsi_ml.host_cli import main
+
+raise SystemExit(main())

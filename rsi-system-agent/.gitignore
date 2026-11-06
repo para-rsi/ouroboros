@@ -29,3 +29,6 @@ dist/
 /docs/acceptance.md
 /docs/assets/baseline-results.svg
 /TODO.md
+
+# Experiment summaries and result indexes remain local
+/docs/research/

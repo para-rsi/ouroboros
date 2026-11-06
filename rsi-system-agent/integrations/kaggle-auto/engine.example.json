@@ -1,6 +1,6 @@
 {
   "name": "rsi-agent",
-  "strategy_version": "rsi-agent-v2-REGENERATE",
+  "strategy_version": "rsi-agent-p0071-u004-v3-REGENERATE",
   "command": [
     "/absolute/path/to/rsi-agent/.venv/bin/python",
     "-I",

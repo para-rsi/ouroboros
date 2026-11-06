@@ -24,7 +24,7 @@ from rsi_skills import catalog as skills_catalog, fingerprint, install as instal
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-STRATEGY = 'rsi-agent-v2'
+STRATEGY = 'rsi-agent-p0071-u004-v3'
 DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
 
 
@@ -334,7 +334,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             config = load_config(skills_config if skills_config is not None else DEFAULT_SKILLS_CONFIG)
             checkpoint = {'skills_config': config, 'task_sha256': identity(task), 'adapter_sha256': code,
                           'session_id': str(uuid.uuid4()), 'launched': False,
-                          'versions': {'skill': '0.3.0', 'P': 'p002', 'U': 'u002', 'M': 'm000'},
+                          'versions': {'skill': '0.6.1-candidate', 'P': 'p007.1-candidate', 'U': 'u004-candidate', 'M': 'm000'},
                           'files': freeze(engine / 'frozen', config)}
             write_json(engine / 'task.json', task)
             write_json(checkpoint_path, checkpoint)
