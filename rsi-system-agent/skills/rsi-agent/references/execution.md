@@ -45,7 +45,7 @@
 
 ## 当前工程接入
 
-任务使用 kaggle-auto 时，参照仓库的[DS＋DSH 接入](../../../integrations/kaggle-auto/README.md)。执行适配器位于 Skill 外，冻结完整方法与本次 M 研究视图，记录实际原生会话与候选，沿用外层模型、Key、预算与原截止。方法本身仍是 Markdown。
+任务使用 kaggle-auto 时，参照仓库的[CC 主线接入](../../../integrations/kaggle-auto/README.md)。执行适配器位于 Skill 外，冻结完整方法与本次 M 研究视图，记录实际原生会话与候选，沿用外层模型、Key、预算与原截止。方法本身仍是 Markdown。
 
 实际搜索、Discuss、公开代码和资产接口见[工具目录](../../../docs/tools/README.md)。确认服务已绑定并运行，再调用 MCP 或命令客户端。远程 GPU 与中途反馈依赖本任务实际提供的服务；程序文件存在不表示这些服务已经部署。Kaggle-auto 的 Notebook 调试使用外层工具，正式提交由外层负责。
 

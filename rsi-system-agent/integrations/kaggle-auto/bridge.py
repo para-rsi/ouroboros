@@ -24,13 +24,13 @@ from rsi_skills import catalog as skills_catalog, fingerprint, install as instal
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-STRATEGY = 'rsi-agent-p0071-u004-v3'
+STRATEGY = 'rsi-agent-p0071-u004-v4'
 DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
 
 
 class NativeEvents:
     """Relay only structured usage/quota facts; redact the private native log."""
-    def __init__(self, pipe, log, artifacts=None):
+    def __init__(self, pipe, log, artifacts=None, required_mcp=()):
         self.selector = selectors.DefaultSelector()
         self.selector.register(pipe, selectors.EVENT_READ)
         self.pipe, self.log = pipe, log
@@ -38,6 +38,9 @@ class NativeEvents:
         self.pending = ''
         self.quota = False
         self.artifacts = artifacts
+        self.required_mcp = set(required_mcp)
+        self.mcp_ready = not self.required_mcp
+        self.mcp_failed = False
 
     def consume(self, line):
         key = os.environ['KAGGLE_AUTO_API_KEY']
@@ -49,6 +52,10 @@ class NativeEvents:
             self.artifacts.event('native.output', {'text':line})
         try:
             event = json.loads(line)
+            if self.required_mcp and event.get('type') == 'system' and event.get('subtype') == 'init':
+                connected = {item['name'] for item in event.get('mcp_servers', []) if item.get('status') == 'connected'}
+                self.mcp_ready = self.required_mcp <= connected
+                self.mcp_failed = not self.mcp_ready
             if event.get('type') != 'result':
                 return
             public = {'type': 'result'}
@@ -130,7 +137,7 @@ def framework_sources():
                for p in sorted((methods / 'rsi-agent').rglob('*.md'))]
     sources += [(p, Path('memory') / p.relative_to(memory)) for p in sorted(memory.rglob('*.md'))]
     sources += [(HERE / name, Path('integrations/kaggle-auto') / name)
-                for name in ('README.md', 'prompt.md', 'dsh_prompt.md', 'engine.example.json')]
+                for name in ('README.md', 'dsh.md', 'prompt.md', 'dsh_prompt.md', 'engine.example.json')]
     return sources
 
 
@@ -138,7 +145,7 @@ def framework_identity(manifest=None, adapter=None):
     if manifest is None:
         manifest = {str(relative): digest(source) for source, relative in framework_sources()}
     manifest = {name: sha for name, sha in manifest.items() if not name.startswith('library/')}
-    adapter = adapter or {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md', 'artifacts.py')}
+    adapter = adapter or {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md', 'artifacts.py', 'tools.py')}
     return hashlib.sha256(json.dumps({'files': manifest, 'adapter': adapter}, sort_keys=True).encode()).hexdigest()
 
 
@@ -164,6 +171,51 @@ def freeze(directory, skills_config=None):
         if path.is_file():
             manifest[str(path.relative_to(directory))] = digest(path)
     return manifest
+
+
+def bind_memory(directory, manifest, memory):
+    """Install only the explicitly approved researcher view into fresh frozen inputs."""
+    if not memory:
+        return 'm000'
+    source = Path(memory['path']).resolve()
+    if not (source / 'INDEX.md').is_file():
+        raise ValueError('Explicit memory view requires INDEX.md')
+    target = directory / 'memory'
+    shutil.rmtree(target)
+    target.mkdir()
+    for key in list(manifest):
+        if key.startswith('memory/'):
+            del manifest[key]
+    for path in source.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('Memory view must contain regular Markdown files')
+        if path.is_file():
+            if path.suffix != '.md':
+                raise ValueError('Pass a researcher memory view, not history/model artifacts')
+            output = target / path.relative_to(source)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, output)
+            manifest[str(output.relative_to(directory))] = digest(output)
+    return memory['version']
+
+
+def write_mcp_config(path, task, work):
+    servers = {}
+    for item in task.get('task', {}).get('mcp_servers', []):
+        if set(item) - {'serverName', 'transport', 'command', 'args', 'cwd', 'url', 'toolCallTimeoutMs'}:
+            raise ValueError('Use credential-free MCP connection metadata')
+        if item.get('transport') == 'stdio':
+            if Path(item.get('cwd', work)).resolve() != work:
+                raise ValueError('CC stdio MCP inherits the task workspace')
+            config = {'type': 'stdio', 'command': item['command'], 'args': item.get('args', [])}
+        elif item.get('transport') in ('http', 'streamable-http'):
+            config = {'type': 'http', 'url': item['url']}
+        else:
+            raise ValueError('Unsupported MCP transport')
+        servers[item['serverName']] = config
+    if servers:
+        write_json(path, {'mcpServers': servers})
+    return set(servers)
 
 
 def checked_candidate(candidate, work):
@@ -308,7 +360,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         deadline = instant.timestamp()
         checkpoint_path = engine / 'checkpoint.json'
         resume = os.environ.get('KAGGLE_AUTO_RESUME', '0') == '1'
-        code = {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md', 'artifacts.py')}
+        code = {name: digest(HERE / name) for name in ('bridge.py', 'prompt.md', 'artifacts.py', 'tools.py')}
         if resume:
             checkpoint = read_json(checkpoint_path)  # Missing checkpoint must not restart experiments.
             if skills_config is not None and load_config(skills_config) != checkpoint.get('skills_config'):
@@ -332,16 +384,20 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                 publish('failed', 'DEADLINE_REACHED')
                 return 1
             config = load_config(skills_config if skills_config is not None else DEFAULT_SKILLS_CONFIG)
+            manifest = freeze(engine / 'frozen', config)
+            framework = framework_identity(manifest, code)
+            memory_id = bind_memory(engine / 'frozen', manifest, task.get('task', {}).get('research_memory'))
             checkpoint = {'skills_config': config, 'task_sha256': identity(task), 'adapter_sha256': code,
+                          'framework_sha256': framework,
                           'session_id': str(uuid.uuid4()), 'launched': False,
-                          'versions': {'skill': '0.6.1-candidate', 'P': 'p007.1-candidate', 'U': 'u004-candidate', 'M': 'm000'},
-                          'files': freeze(engine / 'frozen', config)}
+                          'versions': {'skill': '0.6.1-candidate', 'P': 'p007.1-candidate', 'U': 'u004-candidate', 'M': memory_id, 'harness': 'claude-code'},
+                          'files': manifest}
             write_json(engine / 'task.json', task)
             write_json(checkpoint_path, checkpoint)
         snapshot = open_snapshot(engine / 'frozen/library')
         if skills_fingerprint and snapshot.identity != skills_fingerprint:
             raise ValueError('Shared skill dependency differs from engine configuration')
-        if framework_fingerprint and framework_identity(checkpoint['files'], checkpoint['adapter_sha256']) != framework_fingerprint:
+        if framework_fingerprint and checkpoint['framework_sha256'] != framework_fingerprint:
             raise ValueError('Main Agent policy differs from engine configuration')
         if deadline <= time.time():
             publish('failed', 'DEADLINE_REACHED')
@@ -350,9 +406,12 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         if native_pid and checkpoint.get('native_identity') is not None and process_identity(native_pid) == checkpoint['native_identity']:
             raise ValueError('Original native job is still running')
         artifacts = RunArtifacts(work, task, {'methods':checkpoint['versions'], 'adapter_sha256':code,
-                                              'framework_sha256':framework_identity(checkpoint['files'], code),
+                                              'framework_sha256':checkpoint['framework_sha256'],
                                               'skills_sha256':snapshot.identity})
         env = native_environment(task, work)
+        required_mcp = write_mcp_config(engine / 'mcp.json', task, work)
+        if required_mcp:
+            env['MCP_TOOL_TIMEOUT'] = str(max(item.get('toolCallTimeoutMs', 300000) for item in task['task']['mcp_servers']))
         prompt = (HERE / 'prompt.md').read_text(encoding='utf-8')
         prompt += '\n当前任务合同以 .engine/task.json 为准。恢复时沿用原会话与现有工作。'
         prompt += '\n' + snapshot.discover(events=engine / 'skill-events.jsonl', scope='agent', relative_to=work)
@@ -360,6 +419,8 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                 '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json',
                 '--verbose', '--setting-sources', '', '--strict-mcp-config',
                 '--session-id' if not checkpoint['launched'] else '--resume', checkpoint['session_id']]
+        if required_mcp:
+            argv += ['--mcp-config', str(engine / 'mcp.json')]
         # Persist intent before launch: an ambiguous crash requires native resume, never replay.
         checkpoint['launched'] = True
         write_json(checkpoint_path, checkpoint)
@@ -370,7 +431,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             process = subprocess.Popen(argv, cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             checkpoint.update(native_pid=process.pid, native_identity=process_identity(process.pid))
             write_json(checkpoint_path, checkpoint)
-            events = NativeEvents(process.stdout, log, artifacts)
+            events = NativeEvents(process.stdout, log, artifacts, required_mcp=required_mcp)
             while True:
                 if stopped:
                     return 130
@@ -380,6 +441,9 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                 exited = process.poll() is not None
                 events.poll(final=exited)
                 artifacts.refresh()
+                if events.mcp_failed:
+                    publish('failed', 'MCP_UNAVAILABLE')
+                    return 1
                 if events.quota:
                     publish('budget_exhausted')
                     return 0
@@ -397,7 +461,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                         publish('running')
                     last = raw
                 if exited:
-                    if process.returncode == 0 and state.get('status') == 'completed' and best is not None:
+                    if process.returncode == 0 and events.mcp_ready and state.get('status') == 'completed' and best is not None:
                         publish('completed')
                         return 0
                     publish('failed', 'NATIVE_ENGINE_FAILED')
@@ -436,7 +500,7 @@ def main():
         framework = framework_identity()
         write_json(args.write_engine_config, {'name': 'rsi-agent', 'strategy_version': strategy_version(dependency, framework),
                    'command': [sys.executable, '-I', str(Path(__file__).resolve()), '--skills-fingerprint', dependency,
-                               '--framework-fingerprint', framework, '--skills-config', str(config_path.resolve())],
+                               '--framework-fingerprint', framework, '--skills-config', str(config_path.resolve()), '--claude', args.claude],
                    'protocols': ['anthropic-messages']})
         return 0
     if not all((args.task, args.result, args.workspace)):

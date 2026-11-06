@@ -1,11 +1,11 @@
 # 当前工具与部署
 
-Agent 的默认执行底座是 **DS＋DSH**。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。
+Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 为可选执行器。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。
 
 | 能力 | 实际调用 | 代码 / 依赖 |
 | --- | --- | --- |
-| 读写文件、Bash、编辑与本地计算 | DSH 原生工具 | 已安装 DSH 与任务环境 |
-| 模型调用、会话恢复、冻结 P/M、候选 | `rsi-agent` | [dsh_bridge.py](../../integrations/kaggle-auto/dsh_bridge.py) |
+| 读写文件、Bash、编辑与本地计算 | CC / DSH 各自的原生工具 | 已安装所选执行器与任务环境 |
+| 模型调用、会话恢复、冻结 P/M、候选 | `rsi-agent` | [CC 主线](../../integrations/kaggle-auto/bridge.py) / [可选 DSH](../../integrations/kaggle-auto/dsh_bridge.py) |
 | 完整共享技能发现与按需读取 | 冻结库的 `.rsi-runtime.py` | [锁定的 rsi-skills](https://github.com/para-rsi/rsi-skills/tree/3c451acb8cf581fa8fda6b59221e50929ac5e7df) |
 | 搜索和网页正文 | `web_search / web_fetch` | [search.py](../../integrations/kaggle-auto/host_tools/search.py)，DeepSeek Search/Fetch API |
 | 规则、Discuss 列表、正文和评论 | `kaggle_read` | [discussions.py](../../integrations/kaggle-auto/host_tools/discussions.py)，官方 Kaggle SDK |
@@ -23,7 +23,7 @@ Agent 的默认执行底座是 **DS＋DSH**。这里列实际入口、代码归�
 
 ## 部署本仓研究服务
 
-需要 Linux、项目环境与本次已批准的凭据存储。服务运行在宿主，DSH 只通过客户端取结果，不读取宿主凭据。
+需要 Linux、项目环境与本次已批准的凭据存储。服务运行在宿主，研究 Agent 只通过客户端取结果，不读取宿主凭据。
 
 ```bash
 uv sync --locked --extra research
@@ -53,7 +53,7 @@ uv run playwright install chromium
 uv run rsi-research-service --workspace /absolute/task
 ```
 
-服务必须保持运行。然后按[DSH 接入](../../integrations/kaggle-auto/README.md)配置 MCP。客户端根据注册能力暴露工具，并检查该研究服务的存活记录；服务缺失会显式报错。工作区可以同时登记公开工具与已实际提供的 GPU/MID 工具；本服务只处理其中的公开工具子集，其余请求归对应资源服务。每种请求只绑定一个处理方：已有完整宿主提供公开工具时，不要重复启动本服务。
+服务必须保持运行。然后按[主线执行接入](../../integrations/kaggle-auto/README.md)配置 MCP。客户端根据注册能力暴露工具，并检查该研究服务的存活记录；服务缺失会显式报错。工作区可以同时登记公开工具与已实际提供的 GPU/MID 工具；本服务只处理其中的公开工具子集，其余请求归对应资源服务。每种请求只绑定一个处理方：已有完整宿主提供公开工具时，不要重复启动本服务。
 
 ## 使用与结果解释
 

@@ -1,8 +1,8 @@
 # RSI Agent
 
-用 Markdown Skill 指导 Agent 自主调研、实验和交付，再根据真实经历改进 P/M/U。当前默认执行入口是 **DeepSeek 模型 + DeepSeek Harness（DSH）原生 headless**。
+用 Markdown Skill 指导 Agent 自主调研、实验和交付，再根据真实经历改进 P/M/U。当前默认执行入口是 **Claude Code（CC）＋DeepSeek 模型**；DSH 原生执行保留为可选接入。
 
-这套代码由 zhitao-zeng 持续维护。入口：[Skill](skills/rsi-agent/SKILL.md)、[方法与来源](docs/design.md)、[DS＋DSH 接入](integrations/kaggle-auto/README.md)、[当前工具](docs/tools/README.md)、[Kaggle 提交和查分](docs/tools/kaggle.md)。
+这套代码由 zhitao-zeng 持续维护。入口：[Skill](skills/rsi-agent/SKILL.md)、[方法与来源](docs/design.md)、[主线执行接入](integrations/kaggle-auto/README.md)、[当前工具](docs/tools/README.md)、[Kaggle 提交和查分](docs/tools/kaggle.md)。
 
 ## 现在包含什么
 
@@ -11,10 +11,10 @@
 | 研究方法 P | P7.1：读规则、Discuss、强公开方案和完整依赖，核实卡点后自主选择复现、组合或自研 |
 | 经验 M | 随包只有 m000 空索引；任务可显式绑定自己的 Markdown 研究视图，启动时冻结 |
 | 更新方法 U | U004：基于获准 H/R 和父 P/U 维护经验与提出改进；生成文字与验证收益分开 |
-| DS＋DSH 执行 | 原生工具、JSON 事件、真实会话 ID、同会话恢复、原截止、候选与过程记录 |
+| CC＋DeepSeek 主线 | 原生工具、JSON 事件、真实会话 ID、同会话恢复、原截止、候选与过程记录 |
 | 公开调研与下载 | 实际搜索/网页读取、规则、Discuss 正文和评论、代码全文与版本、数据/模型/HF 下载及缓存 |
 | Kaggle 交付 | 对接 kaggle-auto 的 Notebook 调试、文件/Notebook 候选、正式提交回执及查分 |
-| 可选 Codex 对比执行 | 单独的[登录态执行辅助程序](integrations/codex/README.md)，不替换默认 DSH |
+| 可选 Codex 对比执行 | 单独的[登录态执行辅助程序](integrations/codex/README.md)，不替换 CC 主线 |
 
 方法版本是 `0.6.1-candidate / p007.1-candidate / u004-candidate`。Skill 的研究、记忆和更新规则仍是 Markdown，不把它变成固定比赛流程。代码只处理模型执行、工具通信、恢复和交付边界。
 
@@ -22,7 +22,7 @@
 
 ```mermaid
 flowchart TD
-    K[kaggle-auto：任务、数据、预算、Notebook、提交与查分] --> A[rsi-system-agent：DSH 执行、冻结 P/M、恢复与候选]
+    K[kaggle-auto：任务、数据、预算、Notebook、提交与查分] --> A[rsi-system-agent：CC 主线 / 可选 DSH、冻结 P/M、恢复与候选]
     A --> P[本仓 Markdown Skill：P / M / U]
     A --> S[rsi-skills：完整技能目录、按需读取]
     A --> C[本仓工具客户端 / MCP]
@@ -33,11 +33,11 @@ flowchart TD
 
 四仓库保持分工：[rsi-system-agent](https://github.com/para-rsi/rsi-system-agent) 管任务内研究；[rsi-skills](https://github.com/para-rsi/rsi-skills) 管共享方法；[kaggle-auto](https://github.com/para-rsi/kaggle-auto) 管平台和正式提交；[rsi-system-workflow](https://github.com/para-rsi/rsi-system-workflow) 是独立对照框架。本仓不复制后两者的调度和发布实现。
 
-DSH 是执行 Agent 的 Harness；`anthropic-messages` 是当前模型路由的传输协议，两者不是同一层。兼容模块 `rsi_agent.bridge` / `rsi-agent-claude` 仍供已经注册的 Claude Code 调用使用，不能把那种运行记成 DSH。已有任务继续使用其原来的冻结入口。
+CC、DSH、Codex 是不同执行器；DeepSeek、Astra 是模型。本仓 `rsi-agent` / `rsi-agent-claude` 调用 CC 主线，`rsi-agent-dsh` 是可选 DSH 接入。已有任务继续使用其原冻结入口，不在恢复时切换。
 
 ## 安装与启动
 
-需要 Linux、Python 3.11+、uv，以及已安装的 **DSH 0.2.1-rc.5** 和其要求的 Node 运行时。DSH 安装以[官方项目](https://github.com/deepseek-ai/deepseek-harness)为准；本仓不附带客户端安装或账号。
+需要 Linux、Python 3.11+、uv，以及已安装的 Claude Code 和任务环境。只有选用 DSH 时才需要 DSH 0.2.1-rc.5 及其 Node 运行时，详见[可选 DSH 接入](integrations/kaggle-auto/dsh.md)。
 
 ```bash
 git submodule update --init --recursive
@@ -45,7 +45,7 @@ uv sync --locked
 uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
 ```
 
-配置生成不调用模型。DSH 不在 PATH 时，用 `--dsh-command` 传已安装程序的 argv；完整示例见[执行接入](integrations/kaggle-auto/README.md)。模型、端点、Key、原截止由本次任务提供。
+配置生成不调用模型。CC 不在 PATH 时，用 `--claude` 指定已安装入口；完整示例见[执行接入](integrations/kaggle-auto/README.md)。模型、端点、Key、原截止由本次任务提供。
 
 若需要本仓研究服务，另装 `uv sync --locked --extra research`，再按[工具部署](docs/tools/README.md)注册工作区、启动服务、配置 MCP。工具不是只列在文档里：研究服务源码位于 `integrations/kaggle-auto/host_tools/`。GPU 服务、训练环境和平台凭据仍需部署方实际提供。
 

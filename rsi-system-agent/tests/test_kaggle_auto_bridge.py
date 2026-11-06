@@ -33,6 +33,10 @@ assert (engine / 'frozen/memory/INDEX.md').is_file()
 with (engine / 'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(sys.argv[1:]) + '\\n')
 mode = (work / 'mode').read_text()
+if mode.startswith('mcp-'):
+    cfg = json.loads(Path(sys.argv[sys.argv.index('--mcp-config')+1]).read_text())
+    assert cfg['mcpServers']['research']['command'] == '/synthetic/python'
+    print(json.dumps({'type':'system','subtype':'init','mcp_servers':[{'name':'research','status':'connected' if mode=='mcp-ok' else 'failed'}]}),flush=True)
 if mode == 'shared':
     helper = engine / 'frozen/library/.rsi-runtime.py'
     assert (engine / 'frozen/library/rsi-kaggle-open-sota/scripts/discover.py').is_file()
@@ -302,6 +306,28 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 bridge.checked_candidate({'path':path, 'validation':{'fixture':True}}, self.work)
 
+
+    def test_explicit_memory_view_is_supported_by_the_main_cc_entry(self):
+        memory=self.root/'memory';memory.mkdir();(memory/'INDEX.md').write_text('# Synthetic M\n[C01](C01.md)');(memory/'C01.md').write_text('Synthetic conditional evidence only.')
+        self.payload['task']['research_memory']={'path':str(memory),'version':'m-synthetic'}
+        descriptor=self.root/'engine.json'
+        subprocess.run([sys.executable,str(BRIDGE),'--write-engine-config',str(descriptor),'--claude',str(self.fake)],check=True)
+        config=json.loads(descriptor.read_text());self.payload['strategy_version']=config['strategy_version'];self.task.write_text(json.dumps(self.payload));self.command=config['command']
+        self.assertEqual(self.invoke(),0)
+        cp=json.loads((self.work/'.engine/checkpoint.json').read_text());self.assertEqual(cp['versions']['M'],'m-synthetic');self.assertIn('memory/C01.md',cp['files'])
+        self.assertEqual(self.invoke(True),0);self.assertEqual(len(self.calls()),1)
+
+    def test_main_cc_connects_registered_mcp_tools(self):
+        self.payload['task']['mcp_servers']=[{'serverName':'research','transport':'stdio','command':'/synthetic/python','args':['server.py'],'cwd':str(self.work)}]
+        self.task.write_text(json.dumps(self.payload));(self.work/'mode').write_text('mcp-ok')
+        self.assertEqual(self.invoke(),0)
+        self.assertEqual(self.result_json()['status'],'completed')
+
+    def test_missing_required_mcp_cannot_silently_continue_research(self):
+        self.payload['task']['mcp_servers']=[{'serverName':'research','transport':'stdio','command':'/synthetic/python','args':['server.py']}]
+        self.task.write_text(json.dumps(self.payload));(self.work/'mode').write_text('mcp-failed')
+        self.assertEqual(self.invoke(),1)
+        self.assertEqual(self.result_json()['error']['code'],'MCP_UNAVAILABLE')
 
 if __name__ == '__main__':
     unittest.main()

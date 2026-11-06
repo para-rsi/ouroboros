@@ -1,15 +1,22 @@
 {
   "schema_version": 1,
   "default_harness": {
-    "name": "@deepseek-ai/dsh",
-    "version": "0.2.1-rc.5"
+    "name": "Claude Code",
+    "version": "deployment-bound"
   },
   "tools": [
+    {
+      "id": "native-cc",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/bridge.py",
+      "entry": "rsi-agent / rsi-agent-claude",
+      "effect": "current mainline model calls, local files and commands"
+    },
     {
       "id": "native-dsh",
       "owner": "rsi-system-agent",
       "source": "integrations/kaggle-auto/dsh_bridge.py",
-      "entry": "rsi-agent",
+      "entry": "rsi-agent-dsh",
       "effect": "model calls, local files and commands"
     },
     {
@@ -60,5 +67,9 @@
     "Authorized MID publisher for stage_mid/mid_status"
   ],
   "deployment_guide": "README.md",
-  "kaggle_guide": "kaggle.md"
+  "kaggle_guide": "kaggle.md",
+  "optional_harness": {
+    "name": "@deepseek-ai/dsh",
+    "version": "0.2.1-rc.5"
+  }
 }

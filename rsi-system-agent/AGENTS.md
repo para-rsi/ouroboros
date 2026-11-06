@@ -2,7 +2,7 @@
 
 本仓库拥有主 Agent 的 `skills/rsi-agent`、执行与恢复、设计文档和经过明确整理的经验文本；通用任务技能通过 rsi-skills 依赖提供，不复制维护。父工作区规则仍适用。
 
-当前执行主入口是 `rsi_agent.dsh_bridge`（DS＋DSH 原生 headless）；公开研究服务在 `integrations/kaggle-auto/host_tools/`。只保留当前能力，不复制旧实验调度、比赛特例、历史方法包或运行结果。平台提交由 kaggle-auto 负责；GPU 等外部服务必须显式绑定。
+当前执行主入口是 `rsi_agent.bridge`（CC＋DeepSeek）；`rsi_agent.dsh_bridge` 是可选 DSH 原生接入；公开研究服务在 `integrations/kaggle-auto/host_tools/`。只保留当前能力，不复制旧实验调度、比赛特例、历史方法包或运行结果。平台提交由 kaggle-auto 负责；GPU 等外部服务必须显式绑定。
 
 - 先读 `README.md` 和当前 `docs/design.md`（存在时）。历史设计与验证记录只保存在本地，不覆盖当前设计。
 - 实施计划留在仓库之外的本地工作区，不提交或推送；仓库仅保留当前设计与方法；验证记录、分析、实施计划和会话记录保存在忽略目录或仓库外。

@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
@@ -141,19 +140,7 @@ def run_locked(task_path,result_path,work,command,expected_version,skills_id,fra
             if time.time()>=deadline:raise TimeoutError('Original deadline expired')
             config=load_config(skills_config)
             manifest=common.freeze(engine/'frozen',config)
-            memory=task.get('task',{}).get('research_memory')
-            memory_id='m000'
-            if memory:
-                source=Path(memory['path']).resolve();memory_id=memory['version']
-                if not (source/'INDEX.md').is_file():raise ValueError('Explicit memory view requires INDEX.md')
-                target=engine/'frozen/memory';shutil.rmtree(target);target.mkdir()
-                manifest={k:v for k,v in manifest.items() if not k.startswith('memory/')}
-                for p in source.rglob('*'):
-                    if p.is_symlink():raise ValueError('Memory view must contain regular Markdown files')
-                    if p.is_file():
-                        if p.suffix!='.md':raise ValueError('Pass a researcher memory view, not history/model artifacts')
-                        q=target/p.relative_to(source);q.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,q)
-                        manifest[str(q.relative_to(engine/'frozen'))]=common.digest(q)
+            memory_id=common.bind_memory(engine/'frozen',manifest,task.get('task',{}).get('research_memory'))
             checkpoint={'task_identity':common.identity(task),'implementation':implementation,'files':manifest,
                         'native_command':command,'dsh_version':expected_version,'session_id':None,'launched':False,
                         'versions':{'skill':'0.6.1-candidate','P':'p007.1-candidate','U':'u004-candidate','M':memory_id,'harness':'dsh','harness_version':expected_version}}
