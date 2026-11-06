@@ -1,6 +1,6 @@
 # 可选 DS＋DSH 接入 kaggle-auto
 
-可选命令 `rsi-agent-dsh` 使用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) **0.2.1-rc.5 原生 headless**。DeepSeek 模型通过该 Harness 的 `deepseek-official` provider 调用；当前支持任务指定的 `anthropic-messages` 路由。
+[系统架构](../../docs/design.md)中的可选命令 `rsi-agent-dsh` 使用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) **0.2.1-rc.5 原生 headless**。DeepSeek 模型通过该 Harness 的 `deepseek-official` provider 调用；当前支持任务指定的 `anthropic-messages` 路由。
 
 模型和 Harness 分别记录。不是把 DS 模型接到 Claude Code 后标成 DSH；当前 CC＋DeepSeek 主线位于 [bridge.py](bridge.py)，主命令为 `rsi-agent`；`rsi-agent-claude` 是同一路径的显式别名。两者的策略身份不同，旧任务不在恢复时切换。
 

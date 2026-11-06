@@ -62,16 +62,3 @@ def facts_block(results, max_items=6, max_chars=1200):
         if summary:
             lines.append('  ' + summary[:max_chars].replace('\n', ' '))
     return '\n'.join(lines)
-
-
-def answer_research(questions_text, max_items=6):
-    """Answer a RESEARCH_REQUEST-style text: one query per numbered line, facts only."""
-    questions = [q.strip() for q in re.split(r'\n+', questions_text) if q.strip()][:8]
-    out = []
-    for q in questions:
-        try:
-            results = search(q, count=max(5, max_items))
-            out.append('Q: %s\n%s' % (q, facts_block(results, max_items=max_items)))
-        except Exception as e:
-            out.append('Q: %s\n(search failed: %s)' % (q, type(e).__name__))
-    return '\n\n'.join(out)

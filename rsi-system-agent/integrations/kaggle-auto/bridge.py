@@ -28,6 +28,14 @@ STRATEGY = 'rsi-agent-p0071-u004-v4'
 DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
 
 
+def load_skills_config(value=None):
+    """Use the checkout pin when present, otherwise the installed dependency."""
+    if value is None:
+        value = DEFAULT_SKILLS_CONFIG if DEFAULT_SKILLS_CONFIG.is_file() else {
+            'library_path': str(files('rsi_skills')), 'selection': 'auto'}
+    return load_config(value)
+
+
 class NativeEvents:
     """Relay only structured usage/quota facts; redact the private native log."""
     def __init__(self, pipe, log, artifacts=None, required_mcp=()):
@@ -165,7 +173,7 @@ def freeze(directory, skills_config=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         manifest[str(relative)] = digest(target)
-    config = load_config(skills_config if skills_config is not None else DEFAULT_SKILLS_CONFIG)
+    config = load_skills_config(skills_config)
     snapshot = install_skills(directory / 'library', source=config['library_path'])
     for path in sorted(snapshot.root.rglob('*')):
         if path.is_file():
@@ -383,7 +391,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             if deadline <= time.time():
                 publish('failed', 'DEADLINE_REACHED')
                 return 1
-            config = load_config(skills_config if skills_config is not None else DEFAULT_SKILLS_CONFIG)
+            config = load_skills_config(skills_config)
             manifest = freeze(engine / 'frozen', config)
             framework = framework_identity(manifest, code)
             memory_id = bind_memory(engine / 'frozen', manifest, task.get('task', {}).get('research_memory'))
@@ -494,13 +502,16 @@ def main():
     parser.add_argument('--framework-fingerprint', help='Exact main Agent, experience view and adapter identity')
     args = parser.parse_args()
     if args.write_engine_config:
-        config_path = args.skills_config or DEFAULT_SKILLS_CONFIG
-        config = load_config(config_path)
+        config_path = args.skills_config or (DEFAULT_SKILLS_CONFIG if DEFAULT_SKILLS_CONFIG.is_file() else None)
+        config = load_skills_config(config_path)
         dependency = fingerprint(skills_catalog(source=config['library_path']))
         framework = framework_identity()
+        command = [sys.executable, '-I', str(Path(__file__).resolve()), '--skills-fingerprint', dependency,
+                   '--framework-fingerprint', framework, '--claude', args.claude]
+        if config_path is not None:
+            command += ['--skills-config', str(config_path.resolve())]
         write_json(args.write_engine_config, {'name': 'rsi-agent', 'strategy_version': strategy_version(dependency, framework),
-                   'command': [sys.executable, '-I', str(Path(__file__).resolve()), '--skills-fingerprint', dependency,
-                               '--framework-fingerprint', framework, '--skills-config', str(config_path.resolve()), '--claude', args.claude],
+                   'command': command,
                    'protocols': ['anthropic-messages']})
         return 0
     if not all((args.task, args.result, args.workspace)):

@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from rsi_agent import bridge as common
 from rsi_agent.artifacts import RunArtifacts
-from rsi_skills import catalog, fingerprint, load_config, open_snapshot
+from rsi_skills import catalog, fingerprint, open_snapshot
 
 DSH_VERSION='0.2.1-rc.5'
 STRATEGY='rsi-agent-dsh-p0071-u004-v1'
@@ -32,7 +32,7 @@ def native_environment(task,work):
     env=common.native_environment(task,work)
     for key in list(env):
         if key.startswith(('ANTHROPIC_','CLAUDE_')):env.pop(key)
-    home=work/'.engine/home';state=work/'.engine/dsh-home'
+    state=work/'.engine/dsh-home'
     state.mkdir(exist_ok=True)
     env.update(DSH_HOME=str(state),DSH_AGENTS_HOME=str(state/'agents'),
                DSH_TELEMETRY_DISABLED='1',DSH_TELEMETRY_MODE='DISABLED')
@@ -138,7 +138,7 @@ def run_locked(task_path,result_path,work,command,expected_version,skills_id,fra
         else:
             if path.exists():raise ValueError('Existing task requires resume')
             if time.time()>=deadline:raise TimeoutError('Original deadline expired')
-            config=load_config(skills_config)
+            config=common.load_skills_config(skills_config)
             manifest=common.freeze(engine/'frozen',config)
             memory_id=common.bind_memory(engine/'frozen',manifest,task.get('task',{}).get('research_memory'))
             checkpoint={'task_identity':common.identity(task),'implementation':implementation,'files':manifest,
@@ -199,16 +199,19 @@ def main():
     parser.add_argument('--write-engine-config',type=Path)
     parser.add_argument('--dsh-command',default='["dsh"]',help='Native argv JSON, e.g. ["node","/installed/dsh/lib/bin.js"]')
     parser.add_argument('--dsh-version',default=DSH_VERSION)
-    parser.add_argument('--skills-config',type=Path,default=common.DEFAULT_SKILLS_CONFIG)
+    parser.add_argument('--skills-config',type=Path)
     parser.add_argument('--skills-fingerprint');parser.add_argument('--framework-fingerprint')
     for k in ('task','result','workspace'):parser.add_argument('--'+k,type=Path,default=os.environ.get('KAGGLE_AUTO_'+k.upper()))
     args=parser.parse_args();command=json.loads(args.dsh_command)
     if not isinstance(command,list) or not command or not all(isinstance(x,str) and x for x in command):parser.error('--dsh-command must be a nonempty argv list')
     if args.write_engine_config:
-        config=load_config(args.skills_config);sid=fingerprint(catalog(source=config['library_path']));fid=implementation_identity()
+        config_path=args.skills_config or (common.DEFAULT_SKILLS_CONFIG if common.DEFAULT_SKILLS_CONFIG.is_file() else None)
+        config=common.load_skills_config(config_path);sid=fingerprint(catalog(source=config['library_path']));fid=implementation_identity()
+        engine_command=[sys.executable,'-I','-m','rsi_agent.dsh_bridge','--dsh-command',json.dumps(command),'--dsh-version',args.dsh_version,
+                        '--skills-fingerprint',sid,'--framework-fingerprint',fid]
+        if config_path is not None:engine_command+=['--skills-config',str(config_path.resolve())]
         common.write_json(args.write_engine_config,{'name':'rsi-agent','strategy_version':strategy_version(sid,fid,command,args.dsh_version),
-            'command':[sys.executable,'-I','-m','rsi_agent.dsh_bridge','--dsh-command',json.dumps(command),'--dsh-version',args.dsh_version,
-                       '--skills-config',str(args.skills_config.resolve()),'--skills-fingerprint',sid,'--framework-fingerprint',fid],
+            'command':engine_command,
             'protocols':['anthropic-messages']});return 0
     if not all((args.task,args.result,args.workspace)):parser.error('Supply task/result/workspace')
     return run(args.task,args.result,args.workspace,command,args.dsh_version,args.skills_fingerprint,args.framework_fingerprint,args.skills_config)

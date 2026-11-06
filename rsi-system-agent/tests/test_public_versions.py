@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import subprocess
 import tempfile
@@ -9,16 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rsi_agent.host_tools import assets, sources
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def module(relative, name):
-    import importlib
-    names={'kaggle_code.py':'code','kaggle_read.py':'web'}
-    return importlib.import_module('rsi_agent.host_tools.'+names[Path(relative).name])
-
+from rsi_agent.host_tools import assets, sources, code, web
 
 def put(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,7 +194,6 @@ class SourceRecordsTests(unittest.TestCase):
             self.assertEqual(c['public_score_role'], 'badge_only')
 
     def test_notebook_output_dependencies_survive_both_metadata_views(self):
-        code = module('control/kaggle19-baseline-20261024/kaggle_code.py', 'code_metadata_test')
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             put(p / 'kernel-metadata.json', {'kernel_sources': ['owner/encoder/7'], 'code_file': 'a.py'})
@@ -231,7 +220,7 @@ class SourceRecordsTests(unittest.TestCase):
 
 class CodeListTests(unittest.TestCase):
     def setUp(self):
-        self.reader = module('control/kaggle19-baseline-20261024/kaggle_read.py', 'code_list_test')
+        self.reader = web
 
     @staticmethod
     def card(ref, score):

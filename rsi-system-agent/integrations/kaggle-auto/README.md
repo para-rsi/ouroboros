@@ -1,6 +1,6 @@
 # CC＋DeepSeek 主线接入 kaggle-auto
 
-默认命令 **rsi-agent 使用 Claude Code（CC）执行任务指定的 DeepSeek 模型**。模型与执行器分别记录：使用 CC 不代表使用 Claude 模型，使用 DeepSeek 不代表执行器是 DSH。可选 DSH 原生路径见 [dsh.md](dsh.md)，命令为 rsi-agent-dsh；它不替换主线或既有实验。
+默认命令 **rsi-agent 使用 Claude Code（CC）执行任务指定的 DeepSeek 模型**。完整边界与代码地图见[系统架构](../../docs/design.md)。模型与执行器分别记录：使用 CC 不代表使用 Claude 模型，使用 DeepSeek 不代表执行器是 DSH。可选 DSH 原生路径见 [dsh.md](dsh.md)，命令为 rsi-agent-dsh；它不替换主线或既有实验。
 
 ## 安装、生成配置与启动
 
@@ -15,6 +15,8 @@ uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
 uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json \
   --claude /absolute/installed/claude
 ```
+
+源码模式默认读取本仓 skills-config.json；wheel 安装默认读取实际安装的 rsi-skills 包。指定 --skills-config 时严格使用该文件，缺失即报错；恢复继续使用原冻结输入。
 
 配置生成不调用模型。当前策略前缀为 rsi-agent-p0071-u004-v4，固定实现和完整技能库；示意见 [engine.example.json](engine.example.json)，真实任务应重新生成描述。
 

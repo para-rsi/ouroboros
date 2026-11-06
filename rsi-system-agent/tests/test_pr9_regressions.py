@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from rsi_agent import tools
-from rsi_agent.host_tools import assets, service, sources, web
+from rsi_agent.host_tools import assets, service, sources
 
 
 class ToolRepairTests(unittest.TestCase):
@@ -99,15 +99,19 @@ class ToolRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not running'):
             tools.available(self.root)  # MCP startup must still reject missing required public tools.
 
-    def test_discussion_cli_delegates_to_installed_module(self):
+    def test_discussion_list_uses_canonical_sdk_entry_and_preserves_paging(self):
         response = {'status': 'ok', 'topics': [{'title': 'synthetic'}]}
-        with patch.object(web.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps(response))) as call:
-            self.assertEqual(web.discussion_list('synthetic'), response)
+        arguments = {'action': 'discussion_list', 'competition': 'synthetic',
+                     'sort': 'updated', 'page': 2, 'limit': 30}
+        with patch.object(service.subprocess, 'run', return_value=SimpleNamespace(
+                stdout=json.dumps(response), returncode=0)) as call:
+            self.assertEqual(service.execute('kaggle_read', arguments, self.root, self.end), response)
         argv = call.call_args.args[0]
-        self.assertIn('-m', argv)
         module = argv[argv.index('-m')+1]
         self.assertEqual(module, 'rsi_agent.host_tools.discussions')
         self.assertIsNotNone(importlib.util.find_spec(module))
+        self.assertEqual(argv[argv.index('--page')+1], '2')
+        self.assertEqual(argv[argv.index('--limit')+1], '30')
 
 
 if __name__ == '__main__':

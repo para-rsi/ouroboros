@@ -1,6 +1,6 @@
 # 可选的原生 Codex 对比执行
 
-[native_codex.py](native_codex.py) 与 [namespace.py](namespace.py) 保存当前登录态模型对比使用的单回合执行能力：在指定用户下运行完整原生 Codex 安装、绑定原截止和资源、保存真实 thread ID，恢复使用原 thread。它是底层辅助程序，不是默认 DSH 引擎，也不是 Kaggle 任务准备或提交控制器。
+[native_codex.py](native_codex.py) 与 [namespace.py](namespace.py) 保存当前登录态模型对比使用的单回合执行能力：在指定用户下运行完整原生 Codex 安装、绑定原截止和资源、保存真实 thread ID，恢复使用原 thread。它是独立单回合对照助手。CC 主线仍由 rsi-agent 负责；本助手需要已准备工作区，不提供同协议的引擎描述、任务准备或正式提交。整体定位见[系统架构](../../docs/design.md)。
 
 运行环境需要 Linux 用户 namespace、systemd user service、完整 Codex release、已登录账号及准备好的工作区。程序不复制登录凭据或其他会话，私有任务 home 的 auth 引用原机器存储；资源、数据、只读依赖与网络路由由本次 spec 明确提供。此辅助程序当前选择 `gpt-6-astra` / high，用于已授权的模型对比。
 

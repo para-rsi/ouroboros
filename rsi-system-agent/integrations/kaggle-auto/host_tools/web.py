@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Kaggle leaderboard/discussion access through the host web session.
+"""Read-only Kaggle leaderboard/code-list access through the host web session.
 
 Run with the host project environment including Playwright. The cookie is
 read from ``~/.config/kaggle-web/session`` and never printed. This is a host-side
@@ -9,8 +9,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 COOKIE = Path(os.path.expanduser('~/.config/kaggle-web/session'))
@@ -112,27 +110,6 @@ def leaderboard(slug, limit=30):
         return {'status': 'ok', 'url': url, 'rows': rows}
     finally:
         browser.close(); pw.stop()
-
-
-def _discussion_api(action, target, sort='updated', page=1, limit=30):
-    # Existing workers invoke this file per request, so the correction takes
-    # effect without interrupting their in-flight training/download handlers.
-    proc = subprocess.run([os.environ.get('RSI_KAGGLE_CODE_PYTHON', sys.executable),
-                           '-m', 'rsi_agent.host_tools.discussions',
-                           action, target, '--sort', sort, '--page', str(page), '--limit', str(limit)],
-                          capture_output=True, text=True, timeout=240)
-    if proc.stdout.strip():
-        return json.loads(proc.stdout)
-    return {'status': 'error', 'error_type': 'DiscussionReaderFailed',
-            'detail': 'No SDK response; do not infer an empty forum.'}
-
-
-def discussion_list(slug, sort='updated', page=1, limit=30):
-    return _discussion_api('discussion_list', slug, sort, page, limit)
-
-
-def discussion_read(url):
-    return _discussion_api('discussion_read', url)
 
 
 def code_list(slug, sort='score', page=1, limit=30, direction=None):
@@ -239,7 +216,7 @@ def code_list(slug, sort='score', page=1, limit=30, direction=None):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('action', choices=['leaderboard', 'discussion_list', 'discussion_read', 'code_list'])
+    p.add_argument('action', choices=['leaderboard', 'code_list'])
     p.add_argument('target')
     p.add_argument('--limit', type=int, default=30)
     p.add_argument('--sort', choices=['score', 'updated', 'votes'])
@@ -249,12 +226,8 @@ def main():
     try:
         if a.action == 'leaderboard':
             out = leaderboard(a.target, a.limit)
-        elif a.action == 'discussion_list':
-            out = discussion_list(a.target, a.sort or 'updated', a.page, a.limit)
-        elif a.action == 'code_list':
-            out = code_list(a.target, a.sort or 'score', a.page, a.limit, a.direction)
         else:
-            out = discussion_read(a.target)
+            out = code_list(a.target, a.sort or 'score', a.page, a.limit, a.direction)
     except Exception as e:
         out = {'status': 'error', 'error_type': type(e).__name__, 'error': str(e)[:500]}
     print(json.dumps(out, ensure_ascii=False))

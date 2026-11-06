@@ -4,7 +4,7 @@ Authentication remains on that machine. Only an empty per-task Codex home and th
 registered workspace enter the namespace; full client installation is read-only.
 """
 from pathlib import Path
-import json,os,select,shlex,signal,socket,socketserver,subprocess,sys,threading,time
+import json,os,select,signal,socket,socketserver,subprocess,sys,threading,time
 
 
 def save(path,value):

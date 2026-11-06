@@ -1,6 +1,6 @@
 """Serve public research and downloads for explicitly registered workspaces.
 
-Run on the host with its own approved credential store, separately from DSH.
+Run on the host with its own approved credential store, separately from the research agent.
 This service has no competition submission, model-research or GPU scheduler.
 """
 import argparse

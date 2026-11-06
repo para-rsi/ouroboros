@@ -1,43 +1,48 @@
 # RSI Agent
 
-用 Markdown Skill 指导 Agent 自主调研、实验和交付，再根据真实经历改进 P/M/U。当前默认执行入口是 **Claude Code（CC）＋DeepSeek 模型**；DSH 原生执行保留为可选接入。
+**CC（Claude Code）＋DeepSeek 是主线，Markdown Skill 决定怎样研究，工具负责把研究真正执行和交付。** 本仓维护 Skill、任务内执行适配和公开研究工具；Kaggle-auto 负责平台任务、原预算与正式提交。
 
-这套代码由 zhitao-zeng 持续维护。入口：[Skill](skills/rsi-agent/SKILL.md)、[方法与来源](docs/design.md)、[主线执行接入](integrations/kaggle-auto/README.md)、[当前工具](docs/tools/README.md)、[Kaggle 提交和查分](docs/tools/kaggle.md)。
+由 zhitao-zeng 持续迭代。阅读入口：
 
-## 现在包含什么
+- [当前架构与代码地图](docs/design.md)：谁负责什么、实际怎样调用、哪些能力需要外部部署。
+- [P/M/U 方法与论文来源](docs/method.md)：研究方法、经验与更新，以及各部分的采用范围。
+- [CC 主线接入](integrations/kaggle-auto/README.md)：安装、任务、M、工具连接、恢复和候选。
+- [研究工具](docs/tools/README.md)与[Kaggle 交付](docs/tools/kaggle.md)：真实命令、源码和回执。
 
-| 部分 | 具体内容 |
-| --- | --- |
-| 研究方法 P | P7.1：读规则、Discuss、强公开方案和完整依赖，核实卡点后自主选择复现、组合或自研 |
-| 经验 M | 随包只有 m000 空索引；任务可显式绑定自己的 Markdown 研究视图，启动时冻结 |
-| 更新方法 U | U004：基于获准 H/R 和父 P/U 维护经验与提出改进；生成文字与验证收益分开 |
-| CC＋DeepSeek 主线 | 原生工具、JSON 事件、真实会话 ID、同会话恢复、原截止、候选与过程记录 |
-| 公开调研与下载 | 实际搜索/网页读取、规则、Discuss 正文和评论、代码全文与版本、数据/模型/HF 下载及缓存 |
-| Kaggle 交付 | 对接 kaggle-auto 的 Notebook 调试、文件/Notebook 候选、正式提交回执及查分 |
-| 可选 Codex 对比执行 | 单独的[登录态执行辅助程序](integrations/codex/README.md)，不替换 CC 主线 |
-
-方法版本是 `0.6.1-candidate / p007.1-candidate / u004-candidate`。Skill 的研究、记忆和更新规则仍是 Markdown，不把它变成固定比赛流程。代码只处理模型执行、工具通信、恢复和交付边界。
-
-## 架构与代码归属
+## 一眼看懂
 
 ```mermaid
-flowchart TD
-    K[kaggle-auto：任务、数据、预算、Notebook、提交与查分] --> A[rsi-system-agent：CC 主线 / 可选 DSH、冻结 P/M、恢复与候选]
-    A --> P[本仓 Markdown Skill：P / M / U]
-    A --> S[rsi-skills：完整技能目录、按需读取]
-    A --> C[本仓工具客户端 / MCP]
-    C --> R[本仓研究服务：搜索、Discuss、代码和资产]
-    C -.显式绑定时.-> G[部署方的远程 GPU / 中途交付服务]
-    K --> W[rsi-system-workflow：独立流程框架]
+flowchart LR
+    K["kaggle-auto<br/>任务、原预算、正式提交"] --> A["本仓适配器<br/>冻结、启动、恢复、交付"]
+    A --> C["CC＋DeepSeek<br/>自主研究与实验"]
+    P["冻结 Skill＋M"] --> C
+    C --> T["原生工具＋研究服务"]
+    C -->|"有效候选"| A
+    A -->|"交付"| K
 ```
 
-四仓库保持分工：[rsi-system-agent](https://github.com/para-rsi/rsi-system-agent) 管任务内研究；[rsi-skills](https://github.com/para-rsi/rsi-skills) 管共享方法；[kaggle-auto](https://github.com/para-rsi/kaggle-auto) 管平台和正式提交；[rsi-system-workflow](https://github.com/para-rsi/rsi-system-workflow) 是独立对照框架。本仓不复制后两者的调度和发布实现。
+P 是研究方法，M 是带来源和条件的经验，U 是怎样根据真实经历更新方法。S/E/O 是研究者承担的解题、评价和改进职责，不要求三个独立服务。方法版本为 `0.6.1-candidate / p007.1-candidate / u004-candidate`，随包 M 是空模板。
 
-CC、DSH、Codex 是不同执行器；DeepSeek、Astra 是模型。本仓 `rsi-agent` / `rsi-agent-claude` 调用 CC 主线，`rsi-agent-dsh` 是可选 DSH 接入。已有任务继续使用其原冻结入口，不在恢复时切换。
+研究期间冻结 P/M/U，当前解法 T 可以依据本任务获准反馈调整。研究结束后，在单独授权的会话中按 U 复盘，产生候选并实际比较；批准的新 M 通过 task.research_memory 绑定到下一任务。本适配器没有自动触发连续学习的控制器。详见[已实现边界](docs/design.md)。
 
-## 安装与启动
+## 当前提供什么
 
-需要 Linux、Python 3.11+、uv，以及已安装的 Claude Code 和任务环境。只有选用 DSH 时才需要 DSH 0.2.1-rc.5 及其 Node 运行时，详见[可选 DSH 接入](integrations/kaggle-auto/dsh.md)。
+| 能力 | 实际位置与边界 |
+| --- | --- |
+| 主 Skill 与经验方法 | skills/rsi-agent/ 的 Markdown；memory/INDEX.md 仅为空索引 |
+| CC 主线执行 | rsi-agent / rsi-agent-claude：任务、原生会话、冻结 P/M、原截止、候选及事件 |
+| 共享技能 | rsi-skills 子模块：完整目录发现、按需读取、任务内冻结 |
+| 搜索、Discuss、代码和资产 | host_tools/ 实际服务与 tools.py 的 MCP/命令客户端 |
+| Notebook 与正式提交 | 对接 kaggle-auto；正式 submission ID 和公榜分来自外层回执 |
+| 远程 GPU / 中途反馈 | 提供客户端；依赖本任务已登记的资源或交付服务 |
+
+可选执行方式有各自明确入口：[DSH 原生适配器](integrations/kaggle-auto/dsh.md)使用 rsi-agent-dsh；[Codex＋Astra 单回合对照助手](integrations/codex/README.md)需要单独准备工作区与登录态。它们不会自动参与 CC 主线，已有实验恢复沿用原执行器。
+
+DeepSeek/Astra 是控制 Agent 的研究模型，工作区训练的分类器、检测器等属于任务解法 T。配置生成和安装本身不开展比赛研发。
+
+## 安装与运行
+
+源码部署需要 Linux、Python 3.11+、uv、已安装的 CC 和任务环境：
 
 ```bash
 git submodule update --init --recursive
@@ -45,30 +50,26 @@ uv sync --locked
 uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
 ```
 
-配置生成不调用模型。CC 不在 PATH 时，用 `--claude` 指定已安装入口；完整示例见[执行接入](integrations/kaggle-auto/README.md)。模型、端点、Key、原截止由本次任务提供。
+CC 不在 PATH 时，加 --claude 指定入口。源码使用仓库 skills-config.json 与锁定子模块；安装本仓和依赖的 wheel 后，默认使用实际安装的 rsi-skills 包。显式 --skills-config 优先，配置缺失会报错。
 
-若需要本仓研究服务，另装 `uv sync --locked --extra research`，再按[工具部署](docs/tools/README.md)注册工作区、启动服务、配置 MCP。工具不是只列在文档里：研究服务源码位于 `integrations/kaggle-auto/host_tools/`。GPU 服务、训练环境和平台凭据仍需部署方实际提供。
+若需要本仓研究服务，安装 uv sync --locked --extra research，再按[工具部署](docs/tools/README.md)注册工作区、启动服务并连接 MCP。研究者使用原生工具和已连接服务；账号、训练环境和资源由部署提供。
 
-在准备好的 kaggle-auto 仓库启动：
+在准备好的 kaggle-auto 仓库运行已授权任务：
 
 ```bash
 ./run_kaggle_auto.sh --request /path/to/private-request.json \
   --engine-config /tmp/rsi-agent-engine.json --runs-dir /path/to/local-runs
 ```
 
-正式提交由外层执行；Agent 不另开发布链。中途反馈必须由任务明确授权并提供对应服务，不是安装本仓后默认开放。
+模型、端点、Key、原预算与绝对截止来自任务。恢复不替换版本或续预算；Notebook 调试与正式提交分别记录。具体操作见[CC 接入](integrations/kaggle-auto/README.md)。
 
-## 学习怎样接上
+## 四仓库分工
 
-研究任务内 P/M/U 冻结，T 可以根据获准观测调整。研究结束后，在单独授权的学习任务中，让 Agent 按 [U](skills/rsi-agent/references/learning.md)读取父 P/U 和真实 H/R，生成候选；随后把获准的 M 研究视图通过 `task.research_memory` 装入下一次新任务。详见[接入合同](integrations/kaggle-auto/README.md)。
+[rsi-system-agent](https://github.com/para-rsi/rsi-system-agent) 管任务内研究与本仓工具；[rsi-skills](https://github.com/para-rsi/rsi-skills) 管共享方法；[kaggle-auto](https://github.com/para-rsi/kaggle-auto) 管平台与正式提交；[rsi-system-workflow](https://github.com/para-rsi/rsi-system-workflow) 是独立的对照引擎。代码归属、入口和外部依赖统一在[架构文档](docs/design.md)维护。
 
-本适配器执行 Kaggle 研究，不自动开启学习实验、比较新旧 U 或晋升候选。U 不是调度程序，写出新 M/U 也不等于有效。比较方法和接受条件见[效果评价](skills/rsi-agent/references/evaluation.md)。
+## 记录与开发
 
-## 记录与验证
-
-任务工作区保存原生会话、检查点、实验修订与候选，并生成 `manifest.json`、`trace/events.jsonl`、`experiments/index.jsonl`、`submission/manifest.json`、`summary.md`。恢复沿用原会话、版本和绝对截止，不重置研究预算。
-
-Git 发布代码、方法、当前使用说明、测试和空经验模板。真实实验记录、成绩、分析、学习所得 M、账号配置、数据和模型留在任务工作区。旧实验批次脚本、过往方法包和比赛专用发布特例不作为当前接入依赖。
+任务工作区保存原生会话、检查点、EXPERIMENTS、真实候选与结果，并生成 manifest、trace、实验索引、提交清单和摘要。Git 只保存代码、方法、当前说明、测试与空模板；真实经历、成绩、M、凭据、数据和模型留在任务目录。源码更新不覆盖运行中的冻结实验。
 
 ```bash
 uv run python -m unittest discover -s tests -v
@@ -76,4 +77,4 @@ uv build --wheel
 git diff --check
 ```
 
-四仓库兼容性由 CI 检查实际提交及锁定依赖；离线测试证明接口行为，真实调用检查证明相应连接，比赛效果必须以正式结果验证。合入遵守 [main 分支审批规则](.github/MAIN_BRANCH_POLICY.md)。
+安装包测试会在隔离临时环境中安装本仓与锁定依赖的 wheel，并以模拟执行器验证配置、冻结和交付。CI 同时验证本仓及四仓库接口；工程测试不能替代正式比赛或 M/U 效果评价。合入遵守 [main 分支审批规则](.github/MAIN_BRANCH_POLICY.md)。

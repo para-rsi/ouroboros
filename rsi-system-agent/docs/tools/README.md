@@ -1,6 +1,6 @@
 # 当前工具与部署
 
-Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 为可选执行器。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。
+Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 为可选执行器。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。整体调用关系见[系统架构](../design.md)。
 
 | 能力 | 实际调用 | 代码 / 依赖 |
 | --- | --- | --- |
@@ -54,6 +54,17 @@ uv run rsi-research-service --workspace /absolute/task
 ```
 
 服务必须保持运行。然后按[主线执行接入](../../integrations/kaggle-auto/README.md)配置 MCP。客户端根据注册能力暴露工具，并检查该研究服务的存活记录；已登记的公开工具在服务缺失时会显式报错；单独登记的 GPU/MID 客户端不依赖公开研究服务。工作区可以同时登记公开工具与已实际提供的 GPU/MID 工具；本服务只处理其中的公开工具子集，其余请求归对应资源服务。每种请求只绑定一个处理方：已有完整宿主提供公开工具时，不要重复启动本服务。
+
+## 唯一的 Discuss / 规则入口
+
+工具中的 kaggle_read action=rules / discussion_list / discussion_read 统一调用 host_tools/discussions.py。需要宿主直接读取时，同样使用该模块：
+
+```bash
+python -m rsi_agent.host_tools.discussions discussion_list COMPETITION_SLUG \
+  --sort updated --page 1 --limit 20
+```
+
+host_tools/web.py 只处理需要浏览器的 leaderboard / code_list。研究者正常使用已连接的 MCP 或 rsi-agent-tools，无需在两套 Discuss 实现间选择。
 
 ## 使用与结果解释
 
