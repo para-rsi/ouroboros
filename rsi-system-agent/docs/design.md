@@ -4,7 +4,7 @@
 
 研究方法保持纯 Markdown：主动读规则、Discuss 和关键公开实现，自主选择复现、组合或自研；放弃强公开路线前核实工程卡点，不把所有公开方案原样跑完设成通用门禁。空 M 和 U 关闭是实验条件，不是完整 Skill 的定义。
 
-实际宿主实现、配置与测试已保存在 [research-host/](../research-host/README.md)，包括原生研究与学习调用、资料/资产、GPU/3LC、装载及冻结发布。方法文件与工程能力分层；安装或升级源码不修改已有任务的冻结版本、时钟或全局 Skill。
+当前执行使用 [DS＋DSH 原生适配器](../integrations/kaggle-auto/README.md)，[研究服务](tools/README.md)提供公开资料和资产，kaggle-auto 管正式提交。方法文件与工程能力分层；安装或升级源码不修改已有任务的冻结版本、时钟或全局 Skill。
 
 ## 目标与约束
 
@@ -115,16 +115,16 @@ Skill-V 提供适用条件判断与旧知识操作边界修订的启发；这里
 
 - `skills/rsi-agent/`：一个入口、研究/公开调研/学习/执行/评价/经验六份参考，全部 Markdown。
 - `memory/INDEX.md`：空的初始经验库，不写虚假学习成果。
-- `research-host/`：可运行的宿主实现、配置和回归测试，原始运行记录留在本地。
-- Git 的 `main` 已合入本次功能，开发分支 `codex/feat-experience-library` 保留；原始导入见基线提交 `df53008`。按用户后续要求同步至 [GitHub 仓库](https://github.com/para-rsi/rsi-loop-skill)，于 2026-10-21 改为公开并转移至 para-rsi 组织；未全局安装或替换实验版本。
+- `integrations/kaggle-auto/`：DSH 研究执行、M 视图冻结、当前工具服务与候选合同。
+- Git 只保存方法与当前工程实现；实验、结果、真实 M 和运行账本保存在本地。
 
 结构验证检查入口和参考可发现、版本一致、有效链接。情境审阅覆盖空库、相似但不适用、条件未知、冲突证据、撤回、共同起点、公平预算、T 变化与冻结边界。它们不能证明真实任务收益。
 
-## kaggle-auto 接入补充（2026-10-25）
+## 当前执行边界
 
-本次用户明确要求接入 [kaggle-auto](https://github.com/para-rsi/kaggle-auto)。依据其 v1 独立命令协议，在本仓库新增[可选接入包](../integrations/kaggle-auto/README.md)，不修改相邻项目、运行器或评分器。文件协议需要启动原生执行者、原子交付与会话恢复，故在 Skill 包外增加仅依赖标准库的 Python 适配器与离线测试；Skill 本身仍为六份 Markdown。
+DS＋DSH 执行任务内研究；冻结 P 和显式绑定的 M，保留原会话和原截止，交付文件或受控 Notebook 候选。U 仍是 Markdown 更新方法，学习任务应另外显式提供父 P/U 与真实 H/R。本适配器不自动开展学习实验或晋升候选，不将工程接通称为经验迁移或真实研究收益。
 
-执行者采用已有 Claude Code 文件/命令工具，冻结并指纹化当前完整 Skill 与仓库 m000 研究视图，沿用原任务身份、模型与预算，支持文件和受控 Notebook 候选。当前仅接通研究层，P/M/U 版本不变；不将工程接线称为经验迁移、U 后继执行或真实研究收益。独立引擎描述与部署依赖各自维护，实际使用前需固定代码提交和 Claude Code 版本。接口和验证命令见[接入说明](../integrations/kaggle-auto/README.md)。
+研究资料、Discuss、代码与资产由本仓研究服务提供；远程 GPU 由部署方资源服务负责；Notebook 和正式提交归 kaggle-auto。源码、使用方式与验证边界见[接入说明](../integrations/kaggle-auto/README.md)和[工具目录](tools/README.md)。
 
 ## 研究依据与采用范围
 
@@ -139,4 +139,4 @@ Skill-V 提供适用条件判断与旧知识操作边界修订的启发；这里
 | [GSO](https://arxiv.org/html/2609.39148v2) | 通用指南产生任务内策略，具体解法留在任务内 | 非原算法复现，表示变化是否有效需比较 |
 | [STOP](https://arxiv.org/abs/2310.02304) | U 依据实际更新经历改进自身 | 递归改进和加速需另行证据 |
 
-逐部件的来源、改写范围、可选 GEPA 搜索参考，以及本项目的组织与评价约定见 [README](../README.md)。
+上述来源是方法启发，不声称复现原算法；本项目的组织与评价约定以当前 Skill 及其参考为准。

@@ -1,6 +1,6 @@
 # Kaggle 提交、查分与恢复
 
-当前四仓库接入由 **kaggle-auto** 正式提交，RSI Agent 负责产生可评价候选。独立研究宿主使用 `FINAL.json` 与 runner 合同，见本文末节。两套入口各自维护任务身份、原预算与正式回执。
+当前接入由 **kaggle-auto** 正式提交，DS＋DSH 的 RSI Agent 负责产生可评价候选。Notebook 调试、正式提交与按 ID 查分分别记录；不导入旧比赛发布特例。
 
 实现依据固定为 kaggle-auto `d67d206f917a095f5a6aee95f50c38599b8144a8`：[引擎协议](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/docs/engine-adapter.md)、[Notebook 网关](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/kaggle_gateway.py)、[查分工具](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/submissions.py)。
 
@@ -131,22 +131,10 @@ python3 -I scripts/submissions.py score \
 
 传输重试、Notebook 执行次数、正式提交请求次数、已接受 final 名额、每日限制是不同口径。已知 submission ID 后禁止为取分重交同一产物。
 
-## 旧实验宿主实际怎样交付
+## 中途反馈
 
-独立宿主实现位于 [research-host/](../../research-host/README.md)：
+有中途取分需要时，任务必须显式登记名额、阶段和发布服务。客户端 `stage_mid` 仅暂存 MID.json，`mid_status` 仅读取本组 MID_FEEDBACK.json；它们不执行上传、不增加额度，也不能单靠文件存在证明平台已接收。
 
-1. 研究者写 `FINAL.json` 和 `PROGRESS/EXPERIMENTS/SOURCES`；runner 冻结为 job 的 `FROZEN_FINAL.json`。
-2. 文件赛在独立交付窗口执行 `replay_argv`，验证完整输出；Traffic 将冻结 CSV 装入根成员 `submission.csv` 的 ZIP，预测字节不变。
-3. Notebook 赛走 `code_notebooks.publish_code`：必要 smoke、评分形状、资产、确切 kernel 版本、执行与输出，再正式提交。
-4. 3LC 经插件生成 verified Run 和预测，由 `baseline_3lc.deliver` 接入原 publisher，不能用普通训练替代正式来源链。
-5. 先保存 `SUBMISSION_INTENT`，再保存真实调用/回执，按 ref 收集分数；未知上传会查确切远端版本，未知基线状态不会猜成自己的新版本。
+本仓公开研究服务不提供 MID publisher。使用 kaggle-auto 或另一资源宿主时，先核实该部署实际支持的中途交付协议；没有绑定就不能声称已接通。中途与最终发布共享本次原预算，反馈只进入本组获准上下文。
 
-接入和核验入口见[旧宿主工具](legacy-host.md)。不要为“只查状态”运行 runner、watch、pipeline launch 或重新 push Notebook，这些入口有真实副作用。
-
-## 中途反馈和最终发布
-
-任务若允许中途取分，由持有本次预算的调用者登记独立 mid/final 名额、候选和发布目录。每个阶段使用唯一 `submission_description`，文件与 Notebook 发布都使用同一描述对账。文件发布接口的 `publication_lock` 可让同场的配额检查与上传串行进行，评分查询继续独立运行。文件发布接口的 `clock.submit_deadline_epoch` 约束何时还能发起上传，`score_deadline_epoch` 约束已有回执还能查询多久。没有提供独立提交截止时沿用取分截止。
-
-中途取分不重置研究时间，也不授权多交一次。只将本组的真实公榜结果投影到本组反馈文件。候选重放已通过、后续宿主校验失败时，调用者保留并复用那次重放结果；不因重复恢复而重跑研发。最终沿用同一份预测时复用其已知回执，不为凑次数再次提交。
-
-通用 `runner` 提供冻结交付和发布接口；任务自己的阶段协调、允许次数和反馈时点仍须由已登记调用者管理。本仓库不附带某个比赛批次的调度脚本或运行账本。
+候选、发布意图、正式 receipt、评分分别保存。已有 submission ID 后继续查该 ID；最终若沿用同一产物，按控制器合同复用回执，不为取分重复提交。3LC 等比赛专用来源验证由对应插件与部署负责，不纳入通用发布示例。

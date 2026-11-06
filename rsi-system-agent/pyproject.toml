@@ -9,15 +9,21 @@ description = "RSI research agent with task-owned state and shared RSI skills"
 requires-python = ">=3.11"
 dependencies = ["rsi-skills>=0.2.1,<0.3"]
 
+[project.optional-dependencies]
+research = ["kaggle==2.2.4", "six>=1.16", "playwright>=1.48", "huggingface-hub>=0.26"]
+
 [project.scripts]
-rsi-agent = "rsi_agent.bridge:main"
+rsi-agent = "rsi_agent.dsh_bridge:main"
+rsi-agent-claude = "rsi_agent.bridge:main"
+rsi-agent-tools = "rsi_agent.tools:main"
+rsi-research-service = "rsi_agent.host_tools.service:main"
 
 [tool.setuptools]
-packages = ["rsi_agent", "rsi_agent.methods", "rsi_agent.memory"]
+packages = ["rsi_agent", "rsi_agent.methods", "rsi_agent.memory", "rsi_agent.host_tools"]
 package-dir = {rsi_agent = "integrations/kaggle-auto", "rsi_agent.methods" = "skills", "rsi_agent.memory" = "memory"}
 
 [tool.setuptools.package-data]
-rsi_agent = ["prompt.md", "README.md", "engine.example.json"]
+rsi_agent = ["prompt.md", "dsh_prompt.md", "README.md", "engine.example.json"]
 "rsi_agent.methods" = ["rsi-agent/SKILL.md", "rsi-agent/references/*.md"]
 "rsi_agent.memory" = ["*.md"]
 

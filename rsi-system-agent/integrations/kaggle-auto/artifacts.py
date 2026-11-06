@@ -17,8 +17,9 @@ def atomic_text(path, text):
 
 
 class RunArtifacts:
-    def __init__(self, work, task, versions):
+    def __init__(self, work, task, versions, native_log=".engine/claude.jsonl"):
         self.work, self.task, self.versions = Path(work), task, versions
+        self.native_log = native_log
         self.status, self.candidate = 'running', None
         self.key = os.environ.get('KAGGLE_AUTO_API_KEY', '')
         previous = self.work / 'manifest.json'
@@ -31,7 +32,7 @@ class RunArtifacts:
             (self.work / name).mkdir(exist_ok=True)
         self.repair_tail()
         self.event('engine.started', {'resume':os.environ.get('KAGGLE_AUTO_RESUME') == '1'})
-        self.write('ARTIFACTS.json', {'schema_version':1, 'logs':['trace/events.jsonl', '.engine/claude.jsonl', '.engine/skill-events.jsonl'],
+        self.write('ARTIFACTS.json', {'schema_version':1, 'logs':['trace/events.jsonl', self.native_log, '.engine/skill-events.jsonl'],
                                    'experiments':['EXPERIMENTS.jsonl'], 'files':['manifest.json','summary.md','submission/manifest.json'],
                                    'checkpoints':['.engine/checkpoint.json']})
         self.refresh()
@@ -118,7 +119,7 @@ class RunArtifacts:
                    'budget':self.task['budget'], 'deadline_at':self.task['deadline_at'],
                    'paths':{'trace':'trace/events.jsonl','experiments':'experiments/index.jsonl',
                             'submission':'submission/manifest.json','checkpoints':'.engine/checkpoint.json',
-                            'native_trace':'.engine/claude.jsonl','summary':'summary.md','workspace':'.'},
+                            'native_trace':self.native_log,'summary':'summary.md','workspace':'.'},
                    'trace':{'state':'live' if self.status == 'running' else ('incomplete' if self.status != 'completed' or issues or self.interrupted else 'captured'),
                             'interrupted_previous_attempt':self.interrupted,
                             'scope':'emitted native session events; original log and skill events retained', 'issues':issues},

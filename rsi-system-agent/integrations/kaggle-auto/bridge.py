@@ -130,7 +130,7 @@ def framework_sources():
                for p in sorted((methods / 'rsi-agent').rglob('*.md'))]
     sources += [(p, Path('memory') / p.relative_to(memory)) for p in sorted(memory.rglob('*.md'))]
     sources += [(HERE / name, Path('integrations/kaggle-auto') / name)
-                for name in ('README.md', 'prompt.md', 'engine.example.json')]
+                for name in ('README.md', 'prompt.md', 'dsh_prompt.md', 'engine.example.json')]
     return sources
 
 

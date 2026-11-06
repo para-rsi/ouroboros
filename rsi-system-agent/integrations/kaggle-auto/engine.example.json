@@ -1,11 +1,15 @@
 {
   "name": "rsi-agent",
-  "strategy_version": "rsi-agent-p0071-u004-v3-REGENERATE",
+  "strategy_version": "rsi-agent-dsh-p0071-u004-v1-REGENERATE",
   "command": [
-    "/absolute/path/to/rsi-agent/.venv/bin/python",
+    "/absolute/rsi-agent/.venv/bin/python",
     "-I",
     "-m",
-    "rsi_agent.bridge",
+    "rsi_agent.dsh_bridge",
+    "--dsh-command",
+    "[\"dsh\"]",
+    "--dsh-version",
+    "0.2.1-rc.5",
     "--skills-fingerprint",
     "REGENERATE_WITH_RSI_AGENT",
     "--framework-fingerprint",

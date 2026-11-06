@@ -1,85 +1,91 @@
-# 将 RSI Agent 接入 kaggle-auto
+# DS＋DSH 接入 kaggle-auto
 
-本目录是 RSI 的引擎接入包：Claude Code 执行冻结的 RSI 研究方法，kaggle-auto 管理任务、截止、受控 Notebook 工具和正式提交。适配器使用 Python 3.11+ 与正式依赖 rsi-skills，部署在 Linux；求解另需支持 `--bare`、`--session-id`、`--resume` 的 Claude Code，以及任务所需的数据和训练依赖。
+默认命令 `rsi-agent` 使用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) **0.2.1-rc.5 原生 headless**。DeepSeek 模型通过该 Harness 的 `deepseek-official` provider 调用；当前支持任务指定的 `anthropic-messages` 路由。
 
-协议核对来源：[kaggle-auto 引擎协议](https://github.com/para-rsi/kaggle-auto/blob/8b79ed2791b7beb59abec6c18d9393a2e028623e/docs/engine-adapter.md)、[引擎实现](https://github.com/para-rsi/kaggle-auto/blob/8b79ed2791b7beb59abec6c18d9393a2e028623e/scripts/engines.py)、[监督进程](https://github.com/para-rsi/kaggle-auto/blob/8b79ed2791b7beb59abec6c18d9393a2e028623e/scripts/process.py)。核对提交 `8b79ed2791b7beb59abec6c18d9393a2e028623e`，内层协议 v1；不修改或导入上游代码。
+模型和 Harness 分别记录。不是把 DS 模型接到 Claude Code 后标成 DSH；已有的 Claude 接入仍位于 [bridge.py](bridge.py)，显式命令为 `rsi-agent-claude`。两者的策略身份不同，旧任务不在恢复时切换。
 
-## 准备并启动
+接入 DSH 必须使用本仓生成的 `--engine-config`。本文锁定的 kaggle-auto 版本，其 `named_engine('rsi-agent')` 仍调用旧 `rsi_agent.bridge`；只使用那个旧别名不会自动切到 DSH。本分支没有修改上游控制器。
 
-先在本仓库执行 `git submodule update --init --recursive` 和 `uv sync --locked`，再生成本地配置（固定实际解释器、适配器路径和共享技能指纹）：
+## 生成配置与启动
 
 ```bash
-uv run rsi-agent \
-  --write-engine-config /tmp/rsi-kaggle-engine.json
+uv sync --locked
+uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
+
+# DSH 没有独立 PATH 命令时，绑定已安装的 Node 与 DSH 入口
+uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json \
+  --dsh-command '["/absolute/node/bin/node","/absolute/dsh/lib/bin.js"]' \
+  --dsh-version 0.2.1-rc.5
 ```
 
-生成的配置等价于 [engine.example.json](engine.example.json)，声明仅支持 `anthropic-messages`。将本仓库固定到实际提交，并在部署记录中保存该提交、Claude Code 版本和训练依赖；方法或适配逻辑变化时使用新的 `strategy_version`（同步适配器 `STRATEGY`）。本版策略前缀为 `rsi-agent-p0071-u004-v3`，生成配置会合并主规则与共享库的指纹，通过 `--framework-fingerprint` 和 `--skills-fingerprint` 分别固定框架和共享方法。生成配置不会安装依赖、调用模型、启动比赛或发布镜像。
+生成配置不会启动模型；运行时检查实际 `--version`。策略前缀为 `rsi-agent-dsh-p0071-u004-v1`，描述同时绑定当前实现、完整共享技能和原生 argv。配置示意见 [engine.example.json](engine.example.json)，实际值应重新生成。
 
-随后在已准备的 kaggle-auto 仓库中，使用本次已授权的真实请求：
+在 kaggle-auto 仓库使用原授权请求启动；恢复沿用同一配置、请求、工作区和 run ID：
 
 ```bash
 ./run_kaggle_auto.sh --request /path/to/private-request.json \
-  --engine-config /tmp/rsi-kaggle-engine.json --runs-dir /path/to/rsi-runs
-```
+  --engine-config /tmp/rsi-agent-engine.json --runs-dir /path/to/local-runs
 
-恢复沿用相同请求、配置、运行目录和原 run ID：
-
-```bash
 ./run_kaggle_auto.sh --request /path/to/private-request.json \
-  --engine-config /tmp/rsi-kaggle-engine.json --runs-dir /path/to/rsi-runs \
+  --engine-config /tmp/rsi-agent-engine.json --runs-dir /path/to/local-runs \
   --resume ORIGINAL_RUN_ID
 ```
 
-外层负责传入协议规定的 `KAGGLE_AUTO_*` 环境变量。`claude` 必须在部署 PATH 上；也可在生成的 command 数组末尾加入 `--claude` 和已安装程序的绝对路径。本机 shell 联网调用先在同次调用中加载共享 `proxy.env`；适配器沿用外层传入的大小写代理变量与 no_proxy，不自行切换代理或覆盖私网直连配置。
+外层按[引擎协议 v1](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/docs/engine-adapter.md)提供 task/result/workspace 与 `KAGGLE_AUTO_API_KEY`。模型名、Messages 根地址、原 UTC `deadline_at` 和预算来自 TASK。密钥只作为进程环境提供，不写入 profile 或命令参数。
 
-## 实际加载与交付
+## 原生调用与恢复
 
-首次运行将本框架的 `skills/rsi-agent/**/*.md`、`memory/**/*.md` 及其引用的接入说明、提示和配置示例复制到工作区 `.engine/frozen/`；正式依赖 rsi-skills 的完整内容单独冻结在 `.engine/frozen/library/`，包括 Python 辅助脚本、参考文件与可独立运行的读取器。当前方法为 0.6.1-candidate / p007.1-candidate / u004-candidate；本版只绑定仓库自带的 m000 空研究视图，不自动检索全机经验，也不提供任意外部 M 路径。检查点保存全任务摘要、各文件 SHA-256、适配器/提示文件指纹、版本和原生会话 UUID。恢复使用原副本，发现任务、适配器或冻结副本变化则拒绝续跑；旧原生进程仍活跃时不启动第二份研究。
+底层实际命令为：
 
-[prompt.md](prompt.md) 要求执行者读取完整入口、P、执行规则、经验规则与冻结索引；实际读取和研究决策保存在原生会话及任务 H 中。复制文件只证明材料可达，不能单凭复制称 Agent 已加载。当前接入运行 P/M 研究，U 保持冻结；不在比赛中执行方法晋升或递归自修改。适配器不是旧 `solver_prompt` 的 P-only 导出。
-
-| 工作区文件 | 用途 |
-| --- | --- |
-| `.engine/checkpoint.json` | 任务/方法指纹、原生会话与启动意图；不存 Key |
-| `.engine/task.json` | 原始公开任务合同，恢复不改预算 |
-| `.engine/home/` | 隔离的 Claude Code 会话存储 |
-| `.engine/claude.jsonl` | Key 脱敏的原生事件日志；实际用量转发给外层 |
-| `.engine/solver-result.json` | Agent 原子写入的研究结果 |
-| `.engine/candidates/` | 适配器按内容摘要保存的候选副本 |
-| `RUN_STATUS.md` / `RESULT.md` | T、H、验证、成本、作业与交付说明 |
-
-文件候选先复制固定字节，再原子发布外层结果。外层继续执行格式、样本一致性、凭据及正式提交检查。Notebook 候选通过外层受控工具核验明确调试版本。适配器不验证模型质量，也不把自报指标当成独立确认。
-
-所有调用继承同一个模型、端点和原 run-scoped Key；隔离 HOME 并剔除继承的其它模型账号变量。普通 429 或网络错误为失败；只有原生 `type=result` 事件中结构化 `error.code/type` 为 `insufficient_quota` 或 `budget_exhausted` 才报告额度耗尽，和所核对的上游监督进程一致。若当前 Claude Code 把网关错误转为纯文本，则无法可靠识别为额度耗尽，保留普通失败，不猜测或补发请求。
-
-SIGTERM/SIGINT 保留最新候选并退出；截止停止原生进程及可见本地后代。子进程保留外层进程组，上游仍能整体终止。不得启动脱离进程树的作业；远端作业的截止和停止确认沿用外层受控工具。恢复只能接续既有会话，不能因会话文件缺失自动重开预算。若原生启动前后崩溃造成会话是否建立不明，明确恢复失败并保留现场，不自动重放。
-
-这些是运行合同与进程控制，不构成文件或网络访问沙箱。CPU/GPU 分配、模型额度硬限制、正式提交权限和远端停止仍由部署与 kaggle-auto 提供。到截止前必须自行留出交付余量；适配器不另造时限或训练预算。
-
-## 离线验证及后续范围
-
-在本仓库运行：
-
-```bash
-uv run python -m unittest discover -s tests -v
+```text
+dsh --profile headless --patch TASK_PROFILE --json -
+dsh --profile headless --patch TASK_PROFILE --json --session-id ORIGINAL_DSH_SESSION -
 ```
 
-测试用合成原生执行器检查输入传递、文件/Notebook 候选、固定副本、会话恢复、原预算、超时、中断、并发保护、冻结文件变化、路径越界、普通 429 与明确额度耗尽。没有真实模型调用或 Kaggle 请求。
+第一次不传 session ID，让 DSH 创建真实的 `session-…`。适配器收到 opening session 事件就保存；恢复只传原 ID。未知会话、启动是否成功不明、原进程仍在、任务/方法变化时停止恢复，不新建对话冒充续跑。完成任务再次恢复只返回已有候选。
 
-本适配器的真实模型启动、真实比赛及 U 后继效果尚未在本次迁移中重跑；历史实验成绩来自另一个宿主。研究与学习工具的实现现已迁入本仓库 research-host/，原实验仍保留原方法与预算。下一步应在明确任务与小额预算下，检查当前网关兼容性、原生工具读取、真实验证及中断恢复，再做比赛联调。上游 goal 专用的 `startup_regression.py` 不能代替本引擎的启动验收。
+每次任务有自己的 `HOME`、`DSH_HOME` 和 `DSH_AGENTS_HOME`，不复用 Web 服务的会话、模型配置或其他账号。使用 DSH 自带 headless/base 工具与会话能力；Web 界面的插件和私有配置不自动复制。此处的环境隔离不等于文件/网络沙箱，资源隔离由部署方负责。
 
-## 共享技能的实际读取
+完成要求同时具备：原生退出 0、`turn_end.reason.kind=completed`、final 事件、同一 session，以及真实有效的候选。普通网络错误与 429 不自动记为额度耗尽；原始失败保留。原绝对截止或停止信号终止本次原生进程及可见本地后代；远端作业必须由绑定资源服务负责截止和停止。
 
-主 Agent 启动时获得共享库的名称、描述和当前快照正文路径。根据当前问题自主选择技能（也可不选），通过 `.engine/frozen/library/.rsi-runtime.py read 技能名` 读取所选正文；`--resource` 用于所需参考。所有读取使用 `--events .engine/skill-events.jsonl --scope agent`。事件只说明读取器成功交付了内容，不说明模型采纳或产生研究收益。
+## 冻结 Skill 和任务 M
 
-共享库升级不改变已运行任务的冻结副本。重新生成配置会固定新库身份；沿用旧配置却在新任务中装入不同共享内容时明确失败。主研究规则和经验仍由 rsi-agent 拥有，不发布到共享技能库。
+首次将主 Skill、空 M 模板、执行说明及完整 rsi-skills 复制进 `.engine/frozen/`，冻结清单和版本保存在检查点。恢复核对原副本，不读取后来变化的方法包。
 
-使用配置由本框架根目录 `skills-config.json` 维护，默认 `{"library_path":"./rsi-skills","selection":"auto"}`。路径相对配置文件；`--skills-config` 可显式指定部署配置。生成引擎描述时保存绝对配置路径和实际库指纹，在其它工作目录启动仍使用同一库。子模块提交锁定版本，不在使用配置中重写版本；已开始任务使用原快照，显式改变使用配置会拒绝恢复。wheel 部署须显式传入该配置，或预先在源码部署目录生成引擎描述。
+默认 M=m000。需要非空经验时，在引擎 TASK 的 `task` 扩展中显式绑定研究视图：
 
-## 原生输出规范 v1
+```json
+{"research_memory":{"path":"/absolute/approved-research-memory","version":"YOUR_MEMORY_VERSION"}}
+```
 
-适配器现在在自己的工作区维护 `manifest.json`、`trace/events.jsonl`、`experiments/index.jsonl`、`submission/manifest.json` 和 `summary.md`，不移动现有 `.engine/` 或候选目录。manifest 绑定原始 commit_id、run_id、比赛、预算与截止，记录方法 / 技能 / 适配器指纹。统一 trace 持续记录已发出的原生会话事件；原生日志与技能事件原样保留，归档记录遮盖本次模型 Key。
+该目录必须有 INDEX.md，只含本次获准的普通 Markdown 文件；启动时复制并冻结。不要传完整历史、学习报告、其他分支结果或模型目录。实际 M 版本写入检查点，提示要求按该版本读取；没有绑定就使用空视图。
 
-Agent 追加 `EXPERIMENTS.jsonl`，每行带稳定 experiment_id、状态、假设、改动、指标、决定、成本与相对产物路径；修订同 ID 不覆盖历史。适配器生成最新状态索引，保留失败，未报告实验明确为 not_reported / notes_only，非法记录标记 trace 不完整。恢复沿用原预算和检查点，已完成任务不重复生成；此前中断造成的缺口保持标记。
+研究期间不修改 P/M/U。学习阶段由另一次获准的原生 Agent 任务按 Skill 执行，显式提供父 P/U 和真实 H/R；本适配器不自动生成、筛选或晋升学习候选。
 
-文件候选引用 `.engine/candidates` 的冻结字节与 SHA256；Notebook 仍交付操作 ID 和输出文件名。这里的 submission_id 为 null、state 为 controller_owned，正式 ID 只由 kaggle-auto 的平台回执记录。`ARTIFACTS.json` 声明供外层采集的原生路径；原生目录和外层哈希目录各维护自身视图，不互相覆盖。纯 Markdown 使用方式参见执行参考：由现有文件工具维护相同入口，不宣称具有自动采集能力。
+## 实际工具连接
+
+文件、Bash、代码编辑和会话能力来自 DSH 原生工具。搜索/Discuss/资产等通过本仓 MCP 客户端连接[实际研究服务](../../docs/tools/README.md)。引擎 TASK 的 `task.mcp_servers` 示例：
+
+```json
+{"mcp_servers":[{"serverName":"research","transport":"stdio","command":"/absolute/rsi-agent/.venv/bin/python","args":["-m","rsi_agent.tools","--workspace","/absolute/task","--serve"],"cwd":"/absolute/task","toolCallTimeoutMs":300000}]}
+```
+
+DSH 调用 `mcp__research__kaggle_read` 等工具；连接配置只含无凭据的服务元数据。适配器为每个 MCP 设置 `failOnStartupError=true`。新研究服务需要有效的工具绑定和存活记录；缺服务必须先修部署，不能把它写成没有公开方案。不要把上述引擎 TASK 扩展猜成外层私有 request 的顶级字段，应核对所用控制器的传递方式。
+
+`KAGGLE_AUTO_TOOLS` 与 socket 由 kaggle-auto 提供，用于 Notebook 源码、调试上传、状态和输出。正式提交仍归外层，准确命令见 [Kaggle 交付](../../docs/tools/kaggle.md)。GPU 请求及 MID 客户端只连接任务已注册的相应服务；本仓公开研究服务不提供 GPU 调度或 MID 发布。
+
+## 结果与可检查证据
+
+| 工作区路径 | 内容 |
+| --- | --- |
+| `.engine/checkpoint.json` | 冻结身份、实际 P/U/M、原生 session 和启动意图 |
+| `.engine/dsh-profile.patch.yml` | 任务模型、Key 变量名和 MCP 连接；无密钥值 |
+| `.engine/dsh-home/` | 此任务的原生 DSH 会话 |
+| `.engine/dsh.jsonl` | 脱敏事件、实际工具调用及用量 |
+| `.engine/solver-result.json` | Agent 原子写入的当前候选 |
+| `.engine/candidates/` | 适配器固定字节的文件候选 |
+| `RUN_STATUS.md / EXPERIMENTS.jsonl / RESULT.md` | 当前策略、真实实验修订、失败、成本和交付说明 |
+
+[提示](dsh_prompt.md)规定候选格式；[artifacts.py](artifacts.py)维护 manifest、trace、实验索引、提交清单和摘要。复制 Skill 不等于实际阅读；工具调用成功不等于采纳；本地指标不等于公榜成绩。正式 submission ID 只来自外层平台回执。
+
+开发验证：`uv run python -m unittest discover -s tests -v`。原生与 MCP 的短调用可以检查连接，不证明比赛效果；完整训练、GPU、官方提交及 M/U 收益需各自验收。

@@ -1,1 +1,0 @@
-先读control/TASK.md、JOB.json、HOST_SUPPORT.md及冻结rsi-loop Skill。通用{{P_LABEL}}，独立M空，U关闭。仅官方数据/公开资料/本轮T与H；不得带入私有旧研究。公开讨论与实时榜单用 mcp__search__kaggle_read（leaderboard/discussion_list/discussion_read）；control/public-sources 只作代码/资产快照，其中的历史分数不是已复现基线。按原截止工作，使用实际GPU和公开网络接口；所有独立任务同时开展，具体GPU作业可能排队。

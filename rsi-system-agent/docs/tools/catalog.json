@@ -1,495 +1,64 @@
 {
-  "scope": "Current source entrypoints and reusable methods; no experiment outcomes or runtime records.",
-  "versions": {
-    "skills_pinned": "3c451acb8cf581fa8fda6b59221e50929ac5e7df",
-    "skills_upstream": "05263b9d73ec5eb27b526af7f10d1c32b04895f6",
-    "platform": "d67d206f917a095f5a6aee95f50c38599b8144a8"
+  "schema_version": 1,
+  "default_harness": {
+    "name": "@deepseek-ai/dsh",
+    "version": "0.2.1-rc.5"
   },
-  "platform_auth": "Use the existing task environment or approved credential store; no credentials distributed.",
   "tools": [
     {
-      "name": "agent_native_runtime",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "rsi-agent / Claude Code",
-      "source_paths": [
-        "integrations/kaggle-auto/bridge.py"
-      ],
-      "effects": [
-        "execute",
-        "model_calls"
-      ],
-      "availability": "current_framework",
-      "usage": "README.md"
+      "id": "native-dsh",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/dsh_bridge.py",
+      "entry": "rsi-agent",
+      "effect": "model calls, local files and commands"
     },
     {
-      "name": "agent_candidate_and_artifact_views",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": ".engine/solver-result.json",
-      "source_paths": [
-        "integrations/kaggle-auto/artifacts.py"
-      ],
-      "effects": [
-        "write_local"
-      ],
-      "availability": "current_framework",
-      "usage": "kaggle.md"
+      "id": "research-client",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/tools.py",
+      "entry": "rsi-agent-tools / MCP",
+      "effect": "bound host requests; no platform credentials"
     },
     {
-      "name": "shared_skill_discovery_and_reading",
-      "implementation_owner": "para-rsi/rsi-skills",
-      "entry": "rsi_skills.install/open_snapshot; .rsi-runtime.py read",
-      "source_paths": [
-        "README.md"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/rsi-skills/blob/3c451acb8cf581fa8fda6b59221e50929ac5e7df/README.md"
-      ],
-      "effects": [
-        "read_local",
-        "write_local"
-      ],
-      "availability": "pinned_dependency",
-      "usage": "README.md"
+      "id": "research-service",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/host_tools/service.py",
+      "entry": "rsi-research-service",
+      "effect": "public reads and asset downloads"
     },
     {
-      "name": "public_sota_discovery",
-      "implementation_owner": "para-rsi/rsi-skills",
-      "entry": "rsi-kaggle-open-sota/scripts/discover.py",
-      "source_paths": [
-        "skills/atomic/rsi-kaggle-open-sota/SKILL.md",
-        "skills/atomic/rsi-kaggle-open-sota/scripts/discover.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/rsi-skills/blob/3c451acb8cf581fa8fda6b59221e50929ac5e7df/skills/atomic/rsi-kaggle-open-sota/SKILL.md",
-        "https://github.com/para-rsi/rsi-skills/blob/3c451acb8cf581fa8fda6b59221e50929ac5e7df/skills/atomic/rsi-kaggle-open-sota/scripts/discover.py"
-      ],
-      "effects": [
-        "read_remote",
-        "write_local"
-      ],
-      "availability": "pinned_dependency",
-      "usage": "README.md"
+      "id": "skill-library",
+      "owner": "rsi-skills",
+      "source": "https://github.com/para-rsi/rsi-skills/tree/3c451acb8cf581fa8fda6b59221e50929ac5e7df",
+      "entry": "frozen .rsi-runtime.py",
+      "effect": "method discovery and reading"
     },
     {
-      "name": "private_optimization_and_regression_method",
-      "implementation_owner": "para-rsi/rsi-skills",
-      "entry": "rsi-kaggle-optimize; scripts/regression.py",
-      "source_paths": [
-        "skills/composite/rsi-kaggle-optimize/SKILL.md",
-        "skills/composite/rsi-kaggle-optimize/scripts/regression.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/rsi-skills/blob/3c451acb8cf581fa8fda6b59221e50929ac5e7df/skills/composite/rsi-kaggle-optimize/SKILL.md",
-        "https://github.com/para-rsi/rsi-skills/blob/3c451acb8cf581fa8fda6b59221e50929ac5e7df/skills/composite/rsi-kaggle-optimize/scripts/regression.py"
-      ],
-      "effects": [
-        "read_local",
-        "write_local"
-      ],
-      "availability": "method_not_platform_permission",
-      "usage": "README.md"
+      "id": "notebook-and-submit",
+      "owner": "kaggle-auto",
+      "source": "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/kaggle_gateway.py",
+      "entry": "KAGGLE_AUTO_TOOLS / outer controller",
+      "effect": "debug uploads and authorized formal submission"
     },
     {
-      "name": "upstream_reproduction_method",
-      "implementation_owner": "para-rsi/rsi-skills",
-      "entry": "rsi-kaggle-reproduce",
-      "source_paths": [
-        "skills/atomic/rsi-kaggle-reproduce/SKILL.md"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/rsi-skills/blob/05263b9d73ec5eb27b526af7f10d1c32b04895f6/skills/atomic/rsi-kaggle-reproduce/SKILL.md"
-      ],
-      "effects": [
-        "read_local"
-      ],
-      "availability": "upstream_only_not_enabled_by_this_branch",
-      "usage": "README.md"
+      "id": "score",
+      "owner": "kaggle-auto",
+      "source": "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/submissions.py",
+      "entry": "submissions.py score",
+      "effect": "read exact formal receipt"
     },
     {
-      "name": "competition_preparation_and_cache",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "run_kaggle_auto.sh / source_inputs",
-      "source_paths": [
-        "scripts/data_cache.py",
-        "scripts/source_inputs.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/data_cache.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/source_inputs.py"
-      ],
-      "effects": [
-        "read_local",
-        "read_remote",
-        "download"
-      ],
-      "availability": "requires_platform_deployment",
-      "usage": "kaggle.md"
-    },
-    {
-      "name": "run_launch_and_resume",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "run_kaggle_auto.sh --request ... [--resume RUN_ID]",
-      "source_paths": [
-        "scripts/engines.py",
-        "scripts/process.py",
-        "scripts/runtime.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/engines.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/process.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/runtime.py"
-      ],
-      "effects": [
-        "execute",
-        "model_calls",
-        "upload",
-        "submit"
-      ],
-      "availability": "requires_authorized_request_and_deployment",
-      "usage": "kaggle.md"
-    },
-    {
-      "name": "controlled_notebook_gateway",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "python \"$KAGGLE_AUTO_TOOLS\" OPERATION --operation-id ID",
-      "source_paths": [
-        "scripts/kaggle_gateway.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/kaggle_gateway.py"
-      ],
-      "effects": [
-        "read_remote",
-        "download",
-        "upload"
-      ],
-      "availability": "requires_live_task_socket",
-      "usage": "kaggle.md"
-    },
-    {
-      "name": "formal_submission",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "controller frozen candidate finalization",
-      "source_paths": [
-        "scripts/runtime.py",
-        "scripts/kaggle_gateway.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/runtime.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/kaggle_gateway.py"
-      ],
-      "effects": [
-        "upload",
-        "submit"
-      ],
-      "availability": "controller_owned_not_agent_debug_tool",
-      "usage": "kaggle.md"
-    },
-    {
-      "name": "exact_submission_score_query",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "scripts/submissions.py list|score|verify-baseline|verify-optimization",
-      "source_paths": [
-        "scripts/submissions.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/submissions.py"
-      ],
-      "effects": [
-        "read_local",
-        "read_remote",
-        "write_local"
-      ],
-      "availability": "operator_only_feedback_projection_required",
-      "usage": "kaggle.md"
-    },
-    {
-      "name": "platform_health_and_campaign",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "run_campaign.sh CONFIG watch; health.json",
-      "source_paths": [
-        "scripts/campaign.py",
-        "scripts/process.py",
-        "scripts/runtime.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/campaign.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/process.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/runtime.py"
-      ],
-      "effects": [
-        "read_local",
-        "execute"
-      ],
-      "availability": "watch_can_restart_authorized_existing_run",
-      "usage": "kaggle.md"
-    },
-    {
-      "name": "adapter_and_artifact_validation",
-      "implementation_owner": "para-rsi/kaggle-auto",
-      "entry": "check_engine.py / check_artifacts.py",
-      "source_paths": [
-        "scripts/check_engine.py",
-        "scripts/check_artifacts.py",
-        "scripts/protocol.py"
-      ],
-      "source_urls": [
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/check_engine.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/check_artifacts.py",
-        "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/protocol.py"
-      ],
-      "effects": [
-        "read_local",
-        "execute",
-        "write_local"
-      ],
-      "availability": "offline_validation_not_platform_score_verification",
-      "usage": "README.md"
-    },
-    {
-      "name": "web_search_and_fetch",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "mcp__search__web_search / mcp__search__web_fetch",
-      "source_paths": [
-        "research-host/control/skills/kaggle-baseline-pipeline/templates/mcp_search_server.py",
-        "research-host/src/rsi_ml/baseline_search.py",
-        "research-host/control/kaggle19-baseline-20261024/search_worker.py"
-      ],
-      "effects": [
-        "read_remote",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "kaggle_rules_discuss_leaderboard_code",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "mcp__search__kaggle_read",
-      "source_paths": [
-        "research-host/control/kaggle19-baseline-20261024/kaggle_read.py",
-        "research-host/control/kaggle19-baseline-20261024/kaggle_discussions.py",
-        "research-host/control/kaggle19-baseline-20261024/kaggle_code.py"
-      ],
-      "effects": [
-        "read_remote",
-        "download",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "fact_request",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "RESEARCH_REQUEST.md -> RESEARCH_RESPONSE.json / RESEARCH_ASSIST.md",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_requests.py",
-        "research-host/control/kaggle19-baseline-20261024/search_worker.py"
-      ],
-      "effects": [
-        "read_remote",
-        "write_local",
-        "possible_model_calls"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "public_source_packet",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "PUBLIC_SOURCE_REQUEST.json -> PUBLIC_SOURCE_RESPONSE.json",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_sources.py"
-      ],
-      "effects": [
-        "read_remote",
-        "download",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "asset_download",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "PUBLIC_ASSET_REQUEST.json -> PUBLIC_ASSET_RESPONSE.json",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_assets.py"
-      ],
-      "effects": [
-        "read_remote",
-        "download",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "notebook_configuration_inspection",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "inspect_public_notebook.py",
-      "source_paths": [
-        "research-host/control/meta/inspect_public_notebook.py"
-      ],
-      "effects": [
-        "read_local",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "gpu_execution",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "GPU_REQUEST.json -> GPU_RESPONSE.json",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_requests.py",
-        "research-host/control/kaggle19-baseline-20261024/gpu_sched.py"
-      ],
-      "effects": [
-        "execute",
-        "copy_files",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "gpu_control",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "GPU_CONTROL_REQUEST.json -> GPU_CONTROL_RESPONSE.json",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_gpu_control.py"
-      ],
-      "effects": [
-        "read_remote",
-        "stop_job",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "threelc_plugin",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "THREELC_REQUEST / THREELC_CONTROL_REQUEST",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_3lc.py",
-        "research-host/src/rsi_ml/threelc_job.py"
-      ],
-      "effects": [
-        "execute",
-        "write_local",
-        "stop_job"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "runtime_preparation",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "model_runtime_prepare.py",
-      "source_paths": [
-        "research-host/control/baseline-completion-20261026/model_runtime_prepare.py"
-      ],
-      "effects": [
-        "download",
-        "execute",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "baseline_preparation_and_admission",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "pipeline.py preflight/sync/discover/prepare/admit/launch",
-      "source_paths": [
-        "research-host/control/skills/kaggle-baseline-pipeline/scripts/pipeline.py",
-        "research-host/control/baseline-completion-20261026/admit_and_launch.py"
-      ],
-      "effects": [
-        "download",
-        "execute",
-        "model_calls",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "frozen_research_and_replay",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "ds41_runtime.run_turn; command_override",
-      "source_paths": [
-        "research-host/control/housing-v3-ds41-20261023/ds41_runtime.py"
-      ],
-      "effects": [
-        "execute",
-        "model_calls_unless_command_override",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "method_memory_installation",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "python -m rsi_ml.baseline_learning install|check",
-      "source_paths": [
-        "research-host/src/rsi_ml/baseline_learning.py",
-        "research-host/src/rsi_ml/baseline_m0.py"
-      ],
-      "effects": [
-        "read_local",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "file_delivery_and_submission",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "runner.py; quota/publish/collect_score",
-      "source_paths": [
-        "research-host/control/baseline-completion-20261026/runner.py",
-        "research-host/control/baseline-completion-20261026/delivery_formats.py",
-        "research-host/control/baseline-completion-20261026/delivery_preflight.py",
-        "research-host/control/baseline-completion-20261026/publication_support.py"
-      ],
-      "effects": [
-        "execute",
-        "upload",
-        "submit",
-        "read_remote",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
-    },
-    {
-      "name": "notebook_delivery",
-      "implementation_owner": "para-rsi/rsi-system-agent",
-      "entry": "code_notebooks.publish_code",
-      "source_paths": [
-        "research-host/control/baseline-completion-20261026/code_notebooks.py"
-      ],
-      "effects": [
-        "execute",
-        "upload",
-        "submit",
-        "read_remote",
-        "write_local"
-      ],
-      "availability": "checked_in_research_host_requires_explicit_deployment",
-      "usage": "legacy-host.md"
+      "id": "codex-comparison",
+      "owner": "rsi-system-agent",
+      "source": "integrations/codex/native_codex.py",
+      "entry": "native_codex.py PRIVATE_SPEC",
+      "effect": "native account-backed turn; deployment required"
     }
   ],
-  "source_migration": "Reusable implementations are checked into research-host/; runtime state and historical fixed batches remain in the original project.",
-  "active_method": {
-    "P": "p007.1-candidate",
-    "U": "u004-candidate",
-    "skill": "0.6.1-candidate"
-  }
+  "external_services": [
+    "Registered remote GPU service for gpu_run/gpu_control",
+    "Authorized MID publisher for stage_mid/mid_status"
+  ],
+  "deployment_guide": "README.md",
+  "kaggle_guide": "kaggle.md"
 }

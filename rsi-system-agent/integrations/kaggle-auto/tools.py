@@ -1,0 +1,120 @@
+"""Credential-free clients for the currently deployed workspace tool protocol.
+
+This module calls an explicitly bound host. It does not implement an old
+experiment runner, allocate resources itself, or directly submit to Kaggle.
+"""
+import argparse,json,os,time,uuid
+from pathlib import Path
+
+
+def read(path):
+ try:return json.loads(Path(path).read_text())
+ except FileNotFoundError:return {}
+
+
+def write(path,value):
+ path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+ temp=path.with_name(path.name+'.tmp');temp.write_text(json.dumps(value,ensure_ascii=False));os.replace(temp,path)
+
+
+def deadline(workspace):
+ policy=read(workspace/'control/BASELINE_SUPPORT.json')
+ if not policy or not isinstance(policy.get('deadline_epoch'),(int,float)):
+  raise ValueError('No host tool binding: deploy/register the tool service first')
+ end=policy['deadline_epoch'];clock=read(workspace/'control/CLOCK.json')
+ if clock.get('research_deadline_epoch'):end=min(end,clock['research_deadline_epoch'])
+ if time.time()>=end:raise TimeoutError('Original tool/research deadline expired')
+ return end
+
+
+def wait_response(path,end,request_id=None):
+ while time.time()<end:
+  try:record=read(path)
+  except ValueError:record={}
+  if record and (request_id is None or record.get('id')==request_id):return record
+  time.sleep(.2)
+ raise TimeoutError('No tool response within the original window')
+
+
+def request(workspace,tool,args):
+ workspace=Path(workspace).resolve();end=min(deadline(workspace),time.time()+300)
+ available(workspace,tool)
+ if tool in ('web_search','web_fetch','kaggle_read'):
+  rid=uuid.uuid4().hex;folder=workspace/'artifacts/mcp-search'
+  write(folder/('req-'+rid+'.json'),{'id':rid,'tool':tool,'arguments':args,'deadline_epoch':end,'created_epoch':time.time()})
+  return wait_response(folder/('resp-'+rid+'.json'),end)
+ if tool=='mid_status':return read(workspace/'MID_FEEDBACK.json') or {'status':'not_requested_or_pending'}
+ if tool=='stage_mid':
+  job=read(workspace/'control/JOB.json')
+  if int(job.get('max_mid',0))<1:raise ValueError('This registered task has no MID submission slot')
+  path=workspace/'MID.json';old=read(path)
+  if old and old!=args:raise ValueError('MID is already staged; preserve it and its receipt')
+  if not old:write(path,args)
+  return {'status':'staged','note':'Host must replay/validate/publish. This is not a platform receipt.'}
+ kinds={'public_sources':'PUBLIC_SOURCE','public_asset':'PUBLIC_ASSET','gpu_run':'GPU','gpu_control':'GPU_CONTROL'}
+ if tool not in kinds:raise ValueError('Unknown bound host tool')
+ rid=args.get('id')
+ if not isinstance(rid,str) or not rid:raise ValueError('Use a stable request id and reuse it when polling/recovering')
+ kind=kinds[tool];path=workspace/(kind+'_REQUEST.json');response=workspace/(kind+'_RESPONSE.json');old=read(path);previous=read(response)
+ if old:
+  if old.get('id')==rid and old!=args:raise ValueError('The request id already names different work')
+  if old.get('id')!=rid and (previous.get('id')!=old.get('id') or previous.get('status') in ('running','pending')):
+   raise ValueError('The previous request is still owned by the host; inspect it before replacing it')
+ if old!=args:write(path,args)
+ return wait_response(response,end,rid)
+
+
+def schema(properties,required=()):return {'type':'object','properties':properties,'required':list(required)}
+S={'type':'string'};I={'type':'integer'};A={'type':'array','items':S}
+TOOLS=[
+ {'name':'web_search','description':'Search public sources through the bound factual service. No strategy generation.','inputSchema':schema({'query':S,'count':I},['query'])},
+ {'name':'web_fetch','description':'Read the requested public page through the bound service.','inputSchema':schema({'url':S},['url'])},
+ {'name':'kaggle_read','description':'Read live rules, discussions, public code and standings. Never submits.','inputSchema':schema({'action':{'type':'string','enum':['rules','leaderboard','discussion_list','discussion_read','code_list','code_read']},'competition':S,'url':S,'ref':S,'version':S,'cell':I,'full':{'type':'boolean'},'sort':S,'direction':S,'page':I,'limit':I},['action'])},
+ {'name':'public_sources','description':'Request an on-demand public-source snapshot, not a preselected answer.','inputSchema':schema({'id':S},['id'])},
+ {'name':'public_asset','description':'Request/poll the exact public dataset/model/HF asset from the bound host. Reuse id.','inputSchema':schema({'id':S,'kind':S,'ref':S,'mode':S,'version':S},['id','kind','ref'])},
+ {'name':'gpu_run','description':'Request/poll an owned job within the host registered devices and budget. Reuse id.','inputSchema':schema({'id':S,'command':A,'mib':I,'seconds':I,'push_paths':A,'outputs':A},['id','command'])},
+ {'name':'gpu_control','description':'Inspect logs/status or stop an owned registered job.','inputSchema':schema({'id':S,'job_id':S,'action':{'type':'string','enum':['status','logs','stop']},'paths':A},['id','job_id','action'])},
+ {'name':'stage_mid','description':'Stage an immutable MID manifest only if the task has an authorized slot. It does not submit or add budget.','inputSchema':schema({'candidate':S,'bundle_dir':S,'submission_csv':S,'replay_argv':A,'replay_gpu_mib':I,'development_evidence':A,'source_references':A},['candidate','bundle_dir','submission_csv','replay_argv','development_evidence','source_references'])},
+ {'name':'mid_status','description':'Read this workspace own MID feedback. Missing/pending is not a score.','inputSchema':schema({})},
+]
+
+
+def available(workspace,tool=None):
+ binding=read(workspace/'control/BASELINE_SUPPORT.json')
+ names=binding.get('tool_capabilities')
+ if names is None:return TOOLS  # Existing registered resource hosts provide the original protocol.
+ service=read(workspace/'artifacts/mcp-search/service.json')
+ if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
+  raise ValueError('The registered research service is not running; start it before DSH')
+ if tool and tool not in names:raise ValueError('Tool is not provided by this registered host')
+ return [item for item in TOOLS if item['name'] in names]
+
+
+def serve(workspace):
+ deadline(workspace)  # Required host absence is a startup failure, not silent degraded research.
+ available(workspace)
+ for line in __import__('sys').stdin:
+  message={}
+  try:
+   message=json.loads(line);mid=message.get('id');method=message.get('method')
+   if mid is None:continue
+   if method=='initialize':result={'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'rsi-current-tools','version':'1'}}
+   elif method=='tools/list':result={'tools':available(workspace)}
+   elif method=='ping':result={}
+   elif method=='tools/call':
+    p=message.get('params') or {};record=request(workspace,p['name'],p.get('arguments') or {})
+    result={'content':[{'type':'text','text':json.dumps(record,ensure_ascii=False)}],'isError':record.get('status') in ('failed','error')}
+   else:raise ValueError('Unsupported MCP method')
+   response={'jsonrpc':'2.0','id':mid,'result':result}
+  except Exception as error:
+   response={'jsonrpc':'2.0','id':message.get('id') if 'message' in locals() else None,'error':{'code':-32000,'message':str(error)}}
+  print(json.dumps(response,ensure_ascii=False),flush=True)
+
+
+def main():
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--workspace',type=Path,default=Path.cwd());p.add_argument('--serve',action='store_true');p.add_argument('tool',nargs='?');p.add_argument('arguments',nargs='?',default='{}');a=p.parse_args()
+ if a.serve:serve(a.workspace.resolve());return 0
+ if not a.tool:p.error('Supply --serve or TOOL JSON_ARGUMENTS')
+ record=request(a.workspace,a.tool,json.loads(a.arguments));print(json.dumps(record,ensure_ascii=False));return 1 if record.get('status') in ('failed','error') else 0
+
+if __name__=='__main__':raise SystemExit(main())

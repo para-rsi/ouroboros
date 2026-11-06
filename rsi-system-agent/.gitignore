@@ -32,3 +32,6 @@ dist/
 
 # Experiment summaries and result indexes remain local
 /docs/research/
+
+# Old host migration is not part of the current product
+/research-host/
