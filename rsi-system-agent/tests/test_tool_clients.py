@@ -33,6 +33,20 @@ class CurrentToolClientsTests(unittest.TestCase):
    p=Path(d);self.setup_workspace(p);tools.write(p/'control/CLOCK.json',{'research_deadline_epoch':time.time()-1})
    with self.assertRaises(TimeoutError):tools.request(p,'public_sources',{'id':'one'})
    self.assertFalse((p/'PUBLIC_SOURCE_REQUEST.json').exists())
+ def test_fixed_research_cutoff_prevents_requests_during_delivery_reserve(self):
+  from rsi_agent.host_tools.policy import policy
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d);self.setup_workspace(p);tools.write(p/'.engine/research-window.json',{'research_deadline_epoch':time.time()-1})
+   with self.assertRaises(TimeoutError):tools.request(p,'public_sources',{'id':'one'})
+   with self.assertRaises(TimeoutError):policy(p)
+   self.assertFalse((p/'PUBLIC_SOURCE_REQUEST.json').exists())
+ def test_research_clients_and_service_share_the_earliest_bound_cutoff(self):
+  from rsi_agent.host_tools.policy import policy
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d);self.setup_workspace(p);original=tools.read(p/'control/BASELINE_SUPPORT.json');end=time.time()+10
+   tools.write(p/'.engine/research-window.json',{'research_deadline_epoch':end})
+   self.assertEqual(tools.deadline(p),end);self.assertEqual(policy(p)['deadline_epoch'],end)
+   self.assertEqual(tools.read(p/'control/BASELINE_SUPPORT.json'),original)
  def test_research_response_comes_from_the_actual_bound_file_protocol(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d);self.setup_workspace(p)

@@ -18,7 +18,7 @@ uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json \
 
 源码模式默认读取本仓 skills-config.json；wheel 安装默认读取实际安装的 rsi-skills 包。指定 --skills-config 时严格使用该文件，缺失即报错；恢复继续使用原冻结输入。
 
-配置生成不调用模型。当前策略前缀为 rsi-agent-p0071-u004-v4，固定实现和完整技能库；示意见 [engine.example.json](engine.example.json)，真实任务应重新生成描述。
+配置生成不调用模型。当前CC策略前缀为 rsi-agent-p0071-u004-v5，固定实现和完整技能库；示意见 [engine.example.json](engine.example.json)，真实任务应重新生成描述。
 
 在准备好的 kaggle-auto 仓库执行：
 
@@ -60,11 +60,25 @@ kaggle-auto 的既有 named-engine 也调用本主线 bridge；需要明确版�
 
 每个任务使用独立 HOME 和原生 session UUID，首次 --session-id，后续 --resume 原 UUID。检查点记录任务、代码、冻结文件和原生进程；已完成恢复只返回已有结果。原进程还活跃、缺少检查点、任务或冻结材料变化时拒绝另起研究。升级源码不替换正在运行的冻结任务。
 
+CC普通任务默认 --research-stop-policy agent-decides，允许研究者在有效交付后自主完成。固定时长对照使用单独生成的描述：
+
+```bash
+uv run rsi-agent --write-engine-config /tmp/rsi-agent-fixed.json \
+  --research-stop-policy fixed-deadline --delivery-reserve-seconds 3600
+```
+
+若任务总预算为61200秒，这个配置将原总截止前3600秒作为研究截止，最多16小时用于研究与其准备，另留1小时交付。前置准备、等待计算和故障仍按原合同计时；这不承诺16小时纯模型思考或独占GPU。预留必须为正且小于任务原总时限；恢复使用同一绝对截止，不能重新获得16小时。配置与策略版本记录该规则，固定时长和自主完成的描述不能混用。现有冻结任务保持原实现，不原地升级。
+
+固定对照中的 solver-result.json 是当前有效候选检查点；正常完成一个CC回合后，适配器自动 --resume 原session，直到研究截止。候选文件保持不可变，新版本用新路径；后续候选缺失或未完成时保留上一有效版本。在截止时终止研究进程，交给外层提交最后有效候选。中途Notebook调试权限与正式提交名额仍由kaggle-auto控制，不因保存检查点增加提交次数。
+
+认证失败、明确额度耗尽和提供方请求失败分别记录；有候选也会标明研究中断，不伪装成完整研究窗口。普通429或网络故障不会变成额度耗尽。研究客户端和本仓研究服务同时读取 .engine/research-window.json 的研究截止；外部GPU/MID部署也应绑定同一研究截止，不能占用交付预留继续研究。此固定窗口选项当前属于CC入口，可选DSH保持其现有原生协议和结束行为。
+
 停止信号与原绝对截止终止本次进程和可见本地后代；远端作业截止由资源服务负责。普通 429/网络错误不冒充额度耗尽，失败与已取得候选保留。这是会话和环境控制，文件/网络沙箱及硬资源限额由部署方提供。
 
 | 路径 | 实际内容 |
 | --- | --- |
 | .engine/checkpoint.json | 身份、实际 P/U/M、执行器、session 与启动记录 |
+| .engine/research-window.json | 停止规则、原总截止、研究截止、交付预留、调用次数与中断原因 |
 | .engine/task.json | 原任务合同 |
 | .engine/home/ | 此任务的 CC 会话 |
 | .engine/mcp.json | 仅本次明确提供的工具连接 |

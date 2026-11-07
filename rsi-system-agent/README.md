@@ -63,6 +63,8 @@ CC 不在 PATH 时，加 --claude 指定入口。源码使用仓库 skills-confi
 
 模型、端点、Key、原预算与绝对截止来自任务。恢复不替换版本或续预算；Notebook 调试与正式提交分别记录。具体操作见[CC 接入](integrations/kaggle-auto/README.md)。
 
+固定时长对照可在生成CC引擎描述时指定 --research-stop-policy fixed-deadline 和 --delivery-reserve-seconds：保存候选后继续原会话，在研究截止交出最后有效候选，并给平台交付留出原预算内的时间。普通任务仍默认自主完成；故障中断和已完成窗口分别记录，P/M/U不变。
+
 ## 四仓库分工
 
 [rsi-system-agent](https://github.com/para-rsi/rsi-system-agent) 管任务内研究与本仓工具；[rsi-skills](https://github.com/para-rsi/rsi-skills) 管共享方法；[kaggle-auto](https://github.com/para-rsi/kaggle-auto) 管平台与正式提交；[rsi-system-workflow](https://github.com/para-rsi/rsi-system-workflow) 是独立的对照引擎。代码归属、入口和外部依赖统一在[架构文档](docs/design.md)维护。

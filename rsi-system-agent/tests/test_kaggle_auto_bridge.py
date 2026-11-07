@@ -18,7 +18,7 @@ bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)
 
 FAKE = '''#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 work = Path.cwd()
 engine = work / '.engine'
@@ -32,6 +32,7 @@ assert (engine / 'frozen/skills/rsi-agent/references/research.md').is_file()
 assert (engine / 'frozen/memory/INDEX.md').is_file()
 with (engine / 'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(sys.argv[1:]) + '\\n')
+n = len((engine / 'calls.jsonl').read_text().splitlines())
 mode = (work / 'mode').read_text()
 if mode.startswith('mcp-'):
     cfg = json.loads(Path(sys.argv[sys.argv.index('--mcp-config')+1]).read_text())
@@ -53,17 +54,35 @@ if mode == 'quota':
     sys.exit(1)
 candidate = {'type':'file','path':'prediction.csv',
              'validation':{'fixture':'synthetic protocol test'}}
-(work / 'prediction.csv').write_text('id,target\\n0,1\\n')
+(work / 'prediction.csv').write_text('id,target\\n0,' + ('2' if mode.startswith('fixed') and n > 1 else '1') + '\\n')
 if mode == 'notebook':
     candidate = {'type':'notebook','operation_id':'synthetic-debug',
                  'filename':'submission.csv','validation':{'debug':'COMPLETE'}}
 with (work / 'EXPERIMENTS.jsonl').open('a') as stream:
     stream.write(json.dumps({'schema_version':1,'experiment_id':'fixture','status':'completed','hypothesis':'synthetic fixture','change':'fixed prediction','metrics':None,'decision':'protocol only','artifacts':['prediction.csv'],'cost':None})+'\\n')
-state = {'status':'running' if mode == 'wait' else 'completed','candidate':candidate}
+state = {'status':'running' if mode == 'wait' or (mode.startswith('fixed') and n > 1) else 'completed','candidate':candidate}
+if mode == 'fixed-invalid' and n > 1:
+    state['candidate'] = {'path':'missing.csv','validation':{'fixture':True}}
+if mode == 'fixed-empty' and n == 1:
+    state = {'status':'running'}
 temp = engine / 'native.tmp'
 temp.write_text(json.dumps(state))
 temp.replace(engine / 'solver-result.json')
-if mode == 'wait':
+if mode == 'auth':
+    print(json.dumps({'type':'result','error':{'type':'authentication_error','message':'synthetic-run-key'}}),flush=True)
+    sys.exit(1)
+if mode == 'auth-errors':
+    print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'errors':['API Error: 401 authentication failed synthetic-run-key']}),flush=True)
+    sys.exit(1)
+if mode == 'fixed-quota' and n > 1:
+    print(json.dumps({'type':'result','error':{'code':'insufficient_quota'}}),flush=True)
+    sys.exit(1)
+if mode == 'wait' or (mode.startswith('fixed') and n > 1):
+    if mode == 'fixed-tail':
+        def stopped(*_):
+            print(json.dumps({'type':'result','usage':{'input_tokens':99,'output_tokens':9}}),flush=True)
+            sys.exit(0)
+        signal.signal(signal.SIGTERM,stopped)
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
     (engine / 'child.pid').write_text(str(child.pid))
     time.sleep(60)
@@ -289,6 +308,107 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.invoke(), 1)
         self.assertEqual(self.result_json()['error']['code'], 'DEADLINE_REACHED')
         self.assertTrue((self.work / self.result_json()['candidate']['path']).is_file())
+
+    def fixed_window(self, mode='fixed'):
+        self.payload['strategy_version'] = bridge.strategy_version(stop_policy='fixed-deadline', delivery_reserve_seconds=.5)
+        self.payload['deadline_at'] = datetime.fromtimestamp(time.time() + 2.3, timezone.utc).isoformat()
+        self.task.write_text(json.dumps(self.payload))
+        self.command += ['--research-stop-policy', 'fixed-deadline', '--delivery-reserve-seconds', '.5']
+        (self.work / 'mode').write_text(mode)
+
+    def test_fixed_window_continues_original_session_and_returns_latest_candidate(self):
+        self.fixed_window();original = self.payload['deadline_at'];start = time.time()
+        self.assertEqual(self.invoke(), 0)
+        self.assertGreater(time.time()-start, 1.4)
+        self.assertEqual(len(self.calls()), 2)
+        first, second = map(json.loads,self.calls())
+        self.assertEqual(first[first.index('--session-id')+1],second[second.index('--resume')+1])
+        value = self.result_json();self.assertEqual(value['status'],'completed')
+        self.assertEqual((self.work/value['candidate']['path']).read_text(),'id,target\n0,2\n')
+        window = json.loads((self.work/'.engine/research-window.json').read_text())
+        self.assertTrue(window['research_window_completed']);self.assertEqual(window['native_invocations'],2)
+        self.assertEqual(json.loads((self.work/'.engine/task.json').read_text())['deadline_at'],original)
+
+    def test_fixed_window_retains_last_valid_candidate_if_successor_is_missing(self):
+        self.fixed_window('fixed-invalid');self.assertEqual(self.invoke(),0)
+        value=self.result_json();self.assertEqual(value['status'],'completed')
+        self.assertEqual((self.work/value['candidate']['path']).read_text(),'id,target\n0,1\n')
+
+    def test_fixed_cutoff_forwards_usage_written_during_native_shutdown(self):
+        self.fixed_window('fixed-tail')
+        result=subprocess.run(self.command,env=self.env,capture_output=True,text=True,timeout=8)
+        self.assertEqual(result.returncode,0)
+        events=[json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn({'input_tokens':99,'output_tokens':9},[event.get('usage') for event in events])
+        self.assertIn('"input_tokens": 99',(self.work/'.engine/claude.jsonl').read_text())
+
+    def test_normal_turn_without_a_candidate_does_not_end_fixed_research(self):
+        self.fixed_window('fixed-empty');self.assertEqual(self.invoke(),0)
+        self.assertEqual(len(self.calls()),2);self.assertEqual(self.result_json()['status'],'completed')
+
+    def test_auth_failure_retains_candidate_and_marks_research_interrupted(self):
+        self.fixed_window('auth');self.assertEqual(self.invoke(),1)
+        value=self.result_json();self.assertEqual(value['error']['code'],'AUTHENTICATION_FAILED')
+        self.assertTrue((self.work/value['candidate']['path']).is_file());self.assertEqual(len(self.calls()),1)
+        window=json.loads((self.work/'.engine/research-window.json').read_text())
+        self.assertEqual(window['state'],'interrupted');self.assertFalse(window['research_window_completed'])
+        self.assertNotIn('synthetic-run-key',json.dumps(value))
+
+    def test_native_error_list_is_classified_as_auth_without_retries(self):
+        self.fixed_window('auth-errors');self.assertEqual(self.invoke(),1)
+        self.assertEqual(self.result_json()['error']['code'],'AUTHENTICATION_FAILED')
+        self.assertEqual(len(self.calls()),1)
+        self.assertTrue((self.work/self.result_json()['candidate']['path']).is_file())
+
+    def test_quota_ends_fixed_research_without_replacing_valid_checkpoint(self):
+        self.fixed_window('fixed-quota');self.assertEqual(self.invoke(),0)
+        self.assertEqual(self.result_json()['status'],'budget_exhausted');self.assertEqual(len(self.calls()),2)
+        self.assertTrue((self.work/self.result_json()['candidate']['path']).is_file())
+        window=json.loads((self.work/'.engine/research-window.json').read_text())
+        self.assertFalse(window['research_window_completed']);self.assertEqual(window['reason'],'PROVIDER_QUOTA_EXHAUSTED')
+
+    def test_fixed_descriptor_freezes_the_stop_policy_and_delivery_reserve(self):
+        p=self.root/'fixed-engine.json'
+        result=subprocess.run([sys.executable,str(BRIDGE),'--write-engine-config',str(p),'--research-stop-policy','fixed-deadline','--delivery-reserve-seconds','3600'],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        command=json.loads(p.read_text())['command']
+        self.assertEqual(command[command.index('--research-stop-policy')+1],'fixed-deadline')
+        self.assertEqual(float(command[command.index('--delivery-reserve-seconds')+1]),3600)
+        self.assertIn('fixed-deadline',json.loads(p.read_text())['strategy_version'])
+
+    def test_fixed_descriptor_without_delivery_time_is_rejected(self):
+        p=self.root/'invalid-fixed.json'
+        result=subprocess.run([sys.executable,str(BRIDGE),'--write-engine-config',str(p),'--research-stop-policy','fixed-deadline'],capture_output=True,text=True)
+        self.assertNotEqual(result.returncode,0);self.assertFalse(p.exists())
+
+    def test_resume_after_research_cutoff_keeps_versions_without_new_model_calls(self):
+        self.fixed_window('wait');self.assertEqual(self.invoke(),0)
+        before=json.loads((self.work/'manifest.json').read_text())['versions']
+        result=self.result_json();result['status']='running';self.result.write_text(json.dumps(result))
+        self.assertEqual(self.invoke(True),0);self.assertEqual(len(self.calls()),1)
+        self.assertEqual(json.loads((self.work/'manifest.json').read_text())['versions'],before)
+        window=json.loads((self.work/'.engine/research-window.json').read_text())
+        self.assertFalse(window['research_window_completed']);self.assertEqual(window['state'],'interrupted')
+
+    def test_auth_interruption_is_not_converted_to_completion_on_late_resume(self):
+        self.fixed_window('auth');self.assertEqual(self.invoke(),1)
+        cutoff=datetime.fromisoformat(self.payload['deadline_at']).timestamp()-.5
+        time.sleep(max(0,cutoff-time.time())+.05)
+        self.assertEqual(self.invoke(True),1);self.assertEqual(len(self.calls()),1)
+        self.assertEqual(self.result_json()['error']['code'],'AUTHENTICATION_FAILED')
+        window=json.loads((self.work/'.engine/research-window.json').read_text())
+        self.assertFalse(window['research_window_completed']);self.assertEqual(window['state'],'interrupted')
+
+    def test_cutoff_resume_does_not_mark_a_still_running_original_native_as_completed(self):
+        self.fixed_window('wait');self.assertEqual(self.invoke(),0)
+        sleeper=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])
+        try:
+            path=self.work/'.engine/checkpoint.json';checkpoint=json.loads(path.read_text())
+            checkpoint.update(native_pid=sleeper.pid,native_identity=bridge.process_identity(sleeper.pid));path.write_text(json.dumps(checkpoint))
+            result=self.result_json();result['status']='running';self.result.write_text(json.dumps(result))
+            self.assertEqual(self.invoke(True),1);self.assertEqual(len(self.calls()),1)
+        finally:
+            sleeper.terminate();sleeper.wait()
 
     def test_invalid_inputs_do_not_launch(self):
         for field, value in [('engine_protocol_version', True), ('strategy_version', 'other')]:

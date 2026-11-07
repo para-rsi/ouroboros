@@ -14,6 +14,6 @@
 
 示例指标不得照抄。只有完成真实验证后才写实际结果，不伪造验证信息。预测必须位于工作区，相对路径，先完整写入再发布；发布后保持内容不变，新候选使用新路径。Notebook 候选为 {"type":"notebook","operation_id":"真实成功调试ID","filename":"submission.csv","validation":{"debug":"COMPLETE"}}，仅在工具确认 COMPLETE 后发布。外层负责正式提交。
 
-最终写 RESULT.md（产物、原生指标、有效性、版本、全部成本、失败与未完成项），把 solver-result.json 的 status 置为 completed 并保留最好有效 candidate，然后退出。不能交付时用 status=failed，不将普通 429、网络错误或不确定结果写成额度耗尽。停止或截止后不补训练、推理和上传。适配器只检查格式和文件边界，研究有效性由你负责。
+结束条件以宿主追加的执行约定为准。普通自主任务完成时写 RESULT.md（产物、原生指标、有效性、版本、全部成本、失败与未完成项），把 solver-result.json 的 status 置为 completed 并保留最好有效 candidate，然后退出。固定时长对照中，保存候选或一次正常回合结束不关闭研究窗口；宿主会续接同一会话，研究者在原研究截止前自主选择有依据的后续方向，不重复已完成工作填时间。交付预留属于同一原始总预算，不增加研究额度。不能继续时如实记录失败与已有产物，不将普通 429、网络错误或不确定结果写成额度耗尽。停止或研究截止后不补训练、推理和上传；正式提交由外层在原总预算内处理。适配器只检查格式和文件边界，研究有效性由你负责。
 
 每个任务使用统一产物合同 v1：持续向 EXPERIMENTS.jsonl 追加实验修订，每行包含 schema_version=1、稳定 experiment_id、parent_experiment_id、status（planned/running/completed/failed/interrupted）、hypothesis、change、metrics、decision、artifacts（工作区相对路径）和 cost。未知事实用 null，保留失败与中断；同 ID 后续修订追加，不覆盖旧行。实际工具过程保留在原生会话日志；补充观察可写 TRACE.jsonl。提交内容及代码留在工作区，最终结论与下一步写 RESULT.md。适配器维护 manifest.json、trace/events.jsonl、experiments/index.jsonl、submission/manifest.json 和 summary.md，不手改这些视图；正式 submission_id 由外层回执记录，不猜测。

@@ -25,6 +25,8 @@ def deadline(workspace):
   raise ValueError('No host tool binding: deploy/register the tool service first')
  end=policy['deadline_epoch'];clock=read(workspace/'control/CLOCK.json')
  if clock.get('research_deadline_epoch'):end=min(end,clock['research_deadline_epoch'])
+ window=read(workspace/'.engine/research-window.json')
+ if window.get('research_deadline_epoch'):end=min(end,window['research_deadline_epoch'])
  if time.time()>=end:raise TimeoutError('Original tool/research deadline expired')
  return end
 

@@ -31,6 +31,11 @@ def policy(workspace):
         end = load(clock).get('research_deadline_epoch')
         if end:
             value['deadline_epoch'] = min(value['deadline_epoch'], end)
+    window = workspace / '.engine/research-window.json'
+    if window.exists():
+        end = load(window).get('research_deadline_epoch')
+        if end:
+            value['deadline_epoch'] = min(value['deadline_epoch'], end)
     if time.time() >= value['deadline_epoch']:
         raise TimeoutError('Original support deadline exhausted')
     return value
