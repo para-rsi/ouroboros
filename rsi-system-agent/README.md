@@ -1,38 +1,48 @@
 # RSI Agent
 
-按任务自主选择研究方法的 RSI 框架。研究方法 P、经验视图 M 和更新方法 U 由本库管理；可复用技能来自完整的 rsi-skills，比赛与正式提交交给 kaggle-auto。
+**CC（Claude Code）＋DeepSeek 是主线，Markdown Skill 决定怎样研究，工具负责把研究真正执行和交付。** 本仓维护 Skill、任务内执行适配和公开研究工具；Kaggle-auto 负责平台任务、原预算与正式提交。
 
-## 四仓库架构与兼容性
+由 zhitao-zeng 持续迭代。阅读入口：
+
+- [当前架构与代码地图](docs/design.md)：谁负责什么、实际怎样调用、哪些能力需要外部部署。
+- [P/M/U 方法与论文来源](docs/method.md)：研究方法、经验与更新，以及各部分的采用范围。
+- [CC 主线接入](integrations/kaggle-auto/README.md)：安装、任务、M、工具连接、恢复和候选。
+- [研究工具](docs/tools/README.md)与[Kaggle 交付](docs/tools/kaggle.md)：真实命令、源码和回执。
+
+## 一眼看懂
 
 ```mermaid
-flowchart TD
-    K[kaggle-auto：比赛、外层预算、提交与查分] --> A[rsi-agent：任务内自主研究]
-    K --> W[rsi-workflow：流程、评分与阶段内选择]
-    K --> G[goal：独立基线]
-    A --> S[rsi-skills：完整技能目录、按需加载]
-    W --> S
+flowchart LR
+    K["kaggle-auto<br/>任务、原预算、正式提交"] --> A["本仓适配器<br/>冻结、启动、恢复、交付"]
+    A --> C["CC＋DeepSeek<br/>自主研究与实验"]
+    P["冻结 Skill＋M"] --> C
+    C --> T["原生工具＋研究服务"]
+    C -->|"有效候选"| A
+    A -->|"交付"| K
 ```
 
-箭头表示调用 / 依赖方向。框架仓库分别为 [rsi-system-agent](https://github.com/para-rsi/rsi-system-agent)、[rsi-system-workflow](https://github.com/para-rsi/rsi-system-workflow)；对外引擎名为 `rsi-agent` / `rsi-workflow`。共享方法由 [rsi-skills](https://github.com/para-rsi/rsi-skills) 维护，平台入口由 [kaggle-auto](https://github.com/para-rsi/kaggle-auto) 维护。
+P 是研究方法，M 是带来源和条件的经验，U 是怎样根据真实经历更新方法。S/E/O 是研究者承担的解题、评价和改进职责，不要求三个独立服务。方法版本为 `0.6.1-candidate / p007.1-candidate / u004-candidate`，随包 M 是空模板。
 
-| 接口边界 | 规范的维护者 | 兼容性验证 |
-| --- | --- | --- |
-| 技能库 → 两个框架 | rsi-skills 的公开 API、配置、完整目录与冻结快照 | 整库临时安装、发现与按需读取、哈希防篡改、恢复测试 |
-| 框架 → 平台入口 | kaggle-auto 的引擎协议 v1：descriptor、TASK、result / candidate | 同一运行时校验器 + check_engine 真实适配器离线执行 |
-| 各层运行产物 | 各自产出；kaggle-auto 维护公共产物合同 v1 检查 | manifest、trace、实验索引、提交文件路径 / 哈希 / 身份关联 |
-| Workflow 内部 | rsi-workflow 的 Pydantic 模型与导出 JSON Schema | Task / Plan / Execution / Evaluation 校验及 schema 同步检查 |
+研究期间冻结 P/M/U，当前解法 T 可以依据本任务获准反馈调整。研究结束后，在单独授权的会话中按 U 复盘，产生候选并实际比较；批准的新 M 通过 task.research_memory 绑定到下一任务。本适配器没有自动触发连续学习的控制器。详见[已实现边界](docs/design.md)。
 
-两个框架**各自**以 `rsi-skills/` submodule 锁定完整库提交，`skills-config.json` 只声明 `library_path: ./rsi-skills` 和 `selection: auto`；uv.lock 锁 Python 依赖。使用独立 Python 环境，允许锁定不同技能版本；对比实验应统一技能提交。先看完整名称 / 描述，再按任务或流程阶段加载正文，不固定技能白名单。框架拥有原生检查点，kaggle-auto 拥有外层原预算和正式 submission_id；`goal` 不依赖 RSI。
+## 当前提供什么
 
-原输出目录保持不变，以 manifest 映射身份、版本和证据路径。commit_id 是批次身份，代码 SHA 另记。产物包括 trace、实验索引、提交清单和摘要；未知值、未上报实验、历史缺口须明确标记。恢复沿用原身份、原版本、原截止，升级不替换正在运行的冻结快照。
+| 能力 | 实际位置与边界 |
+| --- | --- |
+| 主 Skill 与经验方法 | skills/rsi-agent/ 的 Markdown；memory/INDEX.md 仅为空索引 |
+| CC 主线执行 | rsi-agent / rsi-agent-claude：任务、原生会话、冻结 P/M、原截止、候选及事件 |
+| 共享技能 | rsi-skills 子模块：完整目录发现、按需读取、任务内冻结 |
+| 搜索、Discuss、代码和资产 | host_tools/ 实际服务与 tools.py 的 MCP/命令客户端 |
+| Notebook 与正式提交 | 对接 kaggle-auto；正式 submission ID 和公榜分来自外层回执 |
+| 远程 GPU / 中途反馈 | 提供客户端；依赖本任务已登记的资源或交付服务 |
 
-四库的每次 push / PR 都触发跨仓库 CI，测试当前提交的准确 SHA，结果直接显示在原仓库的 PR。校验实现集中在 kaggle-auto，各库只维护触发入口；上游入口以完整 SHA 锁定校验实现。`pinned` 将当前改动放进固定消费者组合，`candidate` 将当前改动放进候选组合（默认其他库 main）。技能库改动会同时注入两个框架；其余 pinned 检查保留框架各自的技能 gitlink。记录全部实际 SHA，临时覆盖不改正式依赖。稳定汇总检查名为 `RSI compatibility`，任一组合失败即失败；强制阻止合并还需在仓库分支保护中将它设为 required。结构或离线测试通过不代表真实模型、平台网络或比赛效果已经验证。
+可选执行方式有各自明确入口：[DSH 原生适配器](integrations/kaggle-auto/dsh.md)使用 rsi-agent-dsh；[Codex＋Astra 单回合对照助手](integrations/codex/README.md)需要单独准备工作区与登录态。它们不会自动参与 CC 主线，已有实验恢复沿用原执行器。
 
-详细合同及验证命令统一见 [kaggle-auto 兼容性说明](https://github.com/para-rsi/kaggle-auto/blob/main/docs/compatibility.md)。各仓库只维护自己拥有的接口，不复制一套公共协议实现到技能正文。
+DeepSeek/Astra 是控制 Agent 的研究模型，工作区训练的分类器、检测器等属于任务解法 T。配置生成和安装本身不开展比赛研发。
 
-## 安装与接入
+## 安装与运行
 
-需要 Python 3.11+、uv；实际执行研究还需要 Claude Code 和任务所需训练依赖。先递归克隆本仓库，已有 checkout 则初始化锁定的子模块：
+源码部署需要 Linux、Python 3.11+、uv、已安装的 CC 和任务环境：
 
 ```bash
 git submodule update --init --recursive
@@ -40,41 +50,33 @@ uv sync --locked
 uv run rsi-agent --write-engine-config /tmp/rsi-agent-engine.json
 ```
 
-随后在 kaggle-auto 仓库启动已配置的任务：
+CC 不在 PATH 时，加 --claude 指定入口。源码使用仓库 skills-config.json 与锁定子模块；安装本仓和依赖的 wheel 后，默认使用实际安装的 rsi-skills 包。显式 --skills-config 优先，配置缺失会报错。
+
+若需要本仓研究服务，安装 uv sync --locked --extra research，再按[工具部署](docs/tools/README.md)注册工作区、启动服务并连接 MCP。研究者使用原生工具和已连接服务；账号、训练环境和资源由部署提供。
+
+在准备好的 kaggle-auto 仓库运行已授权任务：
 
 ```bash
 ./run_kaggle_auto.sh --request /path/to/private-request.json \
   --engine-config /tmp/rsi-agent-engine.json --runs-dir /path/to/local-runs
 ```
 
-配置生成不调用模型。模型、预算、截止时间、恢复和提交边界见 [接入说明](integrations/kaggle-auto/README.md)。当前适配器冻结 P/M 并运行研究，不在比赛中自动晋升方法或执行 U 自修改；仓库的 `memory/INDEX.md` 是 m000 空索引模板。
+模型、端点、Key、原预算与绝对截止来自任务。恢复不替换版本或续预算；Notebook 调试与正式提交分别记录。具体操作见[CC 接入](integrations/kaggle-auto/README.md)。
 
-## 方法与目录
+固定时长对照可在生成CC引擎描述时指定 --research-stop-policy fixed-deadline 和 --delivery-reserve-seconds：保存候选后继续原会话，在研究截止交出最后有效候选，并给平台交付留出原预算内的时间。普通任务仍默认自主完成；故障中断和已完成窗口分别记录，P/M/U不变。
 
-| 入口 | 内容 |
-| --- | --- |
-| [主技能](skills/rsi-agent/SKILL.md) | 研究、执行、经验与更新的读取入口 |
-| [设计](docs/design.md) | P/U/M 分工、研究与更新边界 |
-| [经验规则](skills/rsi-agent/references/memory.md) | 经验来源、可用条件和冻结规则 |
-| `integrations/kaggle-auto/` | 文件协议适配、会话恢复、产物视图 |
-| `rsi-skills/`、`skills-config.json` | 本框架锁定的完整技能库与选择配置 |
-| `tests/` | 离线适配器和产物回归测试 |
+## 四仓库分工
 
-需要直接交给 Agent 使用时，从主技能入口按需读取其参考文件；开发过程不向用户的全局技能目录安装内容。
+[rsi-system-agent](https://github.com/para-rsi/rsi-system-agent) 管任务内研究与本仓工具；[rsi-skills](https://github.com/para-rsi/rsi-skills) 管共享方法；[kaggle-auto](https://github.com/para-rsi/kaggle-auto) 管平台与正式提交；[rsi-system-workflow](https://github.com/para-rsi/rsi-system-workflow) 是独立的对照引擎。代码归属、入口和外部依赖统一在[架构文档](docs/design.md)维护。
 
-## 本地任务产物
+## 记录与开发
 
-每个适配工作区产出 `manifest.json`、`trace/events.jsonl`、`experiments/index.jsonl`、`submission/manifest.json`、`summary.md`，同时保留 `.engine/` 原生会话和检查点。`commit_id` 是批次身份，代码 SHA 单独记录；恢复沿用原任务、版本和预算。
-
-实验运行、分析、验证报告、会话交接和历史设计快照只存本地 `runs/`、`.local/` 或仓库外目录，不提交到 Git。既有本地 `docs/history/`、`docs/validation.md` 已取消跟踪并忽略。`memory/` 仅保留发行所需空模板；任务经历和实际经验整理在任务工作区保存。
-
-远端保留可执行代码、可复用方法、测试和当前使用说明。CI 会拒绝已经被 `.gitignore` 排除但仍被强行跟踪的文件。普通删除提交会清理当前版本，历史提交仍可查看旧文件。
-
-## 开发验证
+任务工作区保存原生会话、检查点、EXPERIMENTS、真实候选与结果，并生成 manifest、trace、实验索引、提交清单和摘要。Git 只保存代码、方法、当前说明、测试与空模板；真实经历、成绩、M、凭据、数据和模型留在任务目录。源码更新不覆盖运行中的冻结实验。
 
 ```bash
 uv run python -m unittest discover -s tests -v
+uv build --wheel
 git diff --check
 ```
 
-每次 push / PR 同时运行自身测试和四仓库兼容性检查。离线 fixture 仅验证协议与执行行为，不能作为真实比赛收益证据。改动通过 PR 交付，审批规则见 [main 分支规则](.github/MAIN_BRANCH_POLICY.md)。
+安装包测试会在隔离临时环境中安装本仓与锁定依赖的 wheel，并以模拟执行器验证配置、冻结和交付。CI 同时验证本仓及四仓库接口；工程测试不能替代正式比赛或 M/U 效果评价。合入遵守 [main 分支审批规则](.github/MAIN_BRANCH_POLICY.md)。

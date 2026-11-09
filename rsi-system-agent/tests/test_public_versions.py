@@ -1,0 +1,270 @@
+import json
+import subprocess
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from rsi_agent.host_tools import assets, sources, code, web
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+class AssetVersionsTests(unittest.TestCase):
+    def test_downloads_use_explicit_public_route_without_hardcoded_machine_ports(self):
+        with patch.dict(assets.os.environ, {'HTTPS_PROXY':'http://old-route','RSI_PUBLIC_PROXY':'http://owned-route'}):
+            result=assets.public_download_environment('model')
+        self.assertEqual(result['HTTPS_PROXY'],'http://owned-route')
+
+    def test_prepared_hf_revision_reuses_cache_without_network_or_shared_writes(self):
+        cache=self.root/'public-cache';cache.mkdir();(cache/'weights').write_text('original')
+        index=self.root/'cache-index.json';sha='c'*40
+        put(index,{'hf:owner/model@'+sha:{'files_directory':str(cache),'version':sha}})
+        with patch.object(assets,'CACHE_INDEX',index),patch.object(assets,'HF_CLI','must-not-run-hf'):
+            assets.download('hf','owner/model@'+sha,self.root/'out',self.root/'result.json')
+        r=json.loads((self.root/'result.json').read_text());self.assertEqual(r['status'],'ready');self.assertTrue(r['prepared_cache_used'])
+        target=Path(r['files_directory'])/'weights';target.write_text('own changes')
+        self.assertEqual((cache/'weights').read_text(),'original')
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.ws = self.root / 'ws'
+        put(self.ws / 'control/BASELINE_SUPPORT.json', {'deadline_epoch': time.time() + 120, 'gpu_mib': 0})
+
+    def request(self, **kwargs):
+        put(self.ws / 'PUBLIC_ASSET_REQUEST.json', {'id': 'read-' + str(time.time_ns()), **kwargs})
+
+    def test_pinned_dataset_version_reaches_download(self):
+        self.request(kind='dataset', ref='owner/data', version='3')
+        calls = []
+        class API:
+            def dataset_download_files(_, ref, dest, **kwargs):
+                calls.append(ref)
+                with zipfile.ZipFile(Path(dest) / 'data.zip', 'w') as f:
+                    f.writestr('VERSION.txt', ref)
+        def child(command, *unused, **kwargs):
+            assets.download(*command[3:])
+            return SimpleNamespace(returncode=0)
+        with patch.object(assets.subprocess, 'run', side_effect=child), \
+             patch.object(sources, 'host_kaggle_api', return_value=API()), \
+             patch.object(assets, 'CACHE_INDEX', self.root / 'empty-index'):
+            r = assets.process_assets(self.ws)['result']
+        self.assertEqual(calls, ['owner/data/3'])
+        self.assertEqual(r['resolved_version'], '3')
+        self.assertEqual((Path(r['files_directory']) / 'VERSION.txt').read_text(), 'owner/data/3')
+
+    def test_hf_latest_does_not_call_unknown_legacy_version_a_match(self):
+        base = self.ws / 'artifacts/public-assets/owner__model'
+        (base / 'files').mkdir(parents=True)
+        (base / 'files/weights').write_text('old')
+        put(base / 'SOURCE.json', {'status': 'ready', 'revision': 'main', 'files_directory': str(base / 'files')})
+        original = (base / 'SOURCE.json').read_bytes()
+        downloads = []
+        def child(command, *unused, **kwargs):
+            if 'rsi_agent.host_tools.assets' in command:
+                assets.download(*command[3:])
+            else:
+                downloads.append(command)
+                p = Path(command[command.index('--local-dir') + 1])
+                p.mkdir(parents=True, exist_ok=True)
+                (p / 'weights').write_text('new')
+            return SimpleNamespace(returncode=0)
+        self.request(kind='hf', ref='owner/model', mode='latest')
+        with patch.object(assets, '_hf_sha', return_value='a' * 40), \
+             patch.object(assets.subprocess, 'run', side_effect=child):
+            result = assets.process_assets(self.ws)['result']
+        self.assertEqual(result['resolved_version'], 'a' * 40)
+        self.assertNotEqual(result['files_directory'], str(base / 'files'))
+        self.assertEqual(downloads[0][-2:], ['--revision', 'a' * 40])
+        self.assertEqual((base / 'SOURCE.json').read_bytes(), original)
+        self.assertEqual((base / 'files/weights').read_text(), 'old')
+
+    def test_latest_resolution_failure_preserves_last_usable(self):
+        base = self.ws / 'artifacts/public-assets/owner__model'
+        put(base / 'LATEST.json', {'last_usable_snapshot': 'old-good', 'last_usable_at': 12})
+        self.request(kind='hf', ref='owner/model', mode='latest')
+        with patch.object(assets, '_hf_sha', return_value=None), \
+             patch.object(assets.subprocess, 'run', side_effect=AssertionError('do not download an unknown version')):
+            result = assets.process_assets(self.ws)
+        self.assertEqual(result['status'], 'failed')
+        state = json.loads((base / 'LATEST.json').read_text())
+        self.assertEqual(state['last_usable_snapshot'], 'old-good')
+        self.assertEqual(state['last_usable_at'], 12)
+        self.assertEqual(json.loads((base / 'FAILED.json').read_text())['status'], 'failed')
+
+    def test_hf_pinned_revision_reaches_cli(self):
+        out = self.root / 'hf'
+        calls = []
+        def cli(command, **kwargs):
+            calls.append(command)
+            p = Path(command[command.index('--local-dir') + 1])
+            (p / 'weights').write_text('pinned')
+            return SimpleNamespace(returncode=0)
+        with patch.object(assets.subprocess, 'run', side_effect=cli):
+            assets.download('hf', 'owner/model@' + 'b' * 40, out, self.root / 'result.json')
+        self.assertEqual(calls[0][-2:], ['--revision', 'b' * 40])
+        self.assertEqual(json.loads((out / 'SOURCE.json').read_text())['resolved_version'], 'b' * 40)
+
+    def test_latest_dataset_keeps_old_version_and_reuses_only_the_resolved_one(self):
+        calls = []
+        class API:
+            def dataset_download_files(_, ref, dest, **kwargs):
+                calls.append(ref)
+                with zipfile.ZipFile(Path(dest) / 'data.zip', 'w') as f: f.writestr('VERSION.txt', ref)
+        def child(command, *unused, **kwargs):
+            assets.download(*command[3:])
+            return SimpleNamespace(returncode=0)
+        results = []
+        with patch.object(assets, '_latest_kaggle_version', side_effect=['1', '2', '2']), \
+             patch.object(assets.subprocess, 'run', side_effect=child), \
+             patch.object(sources, 'host_kaggle_api', return_value=API()), \
+             patch.object(assets, 'CACHE_INDEX', self.root / 'empty-index'):
+            for _ in range(3):
+                self.request(kind='dataset', ref='owner/data', mode='latest')
+                results.append(assets.process_assets(self.ws)['result'])
+        self.assertEqual(calls, ['owner/data/1', 'owner/data/2'])
+        self.assertNotEqual(results[0]['files_directory'], results[1]['files_directory'])
+        self.assertEqual(results[1]['files_directory'], results[2]['files_directory'])
+        self.assertTrue(results[2]['cache_reused'])
+        self.assertEqual((Path(results[0]['files_directory']) / 'VERSION.txt').read_text(), 'owner/data/1')
+
+    def test_model_pin_and_embedded_pin_are_equivalent(self):
+        a = assets._resolve_asset('model', 'owner/model/PyTorch/main', '3')
+        b = assets._resolve_asset('model', 'owner/model/PyTorch/main/3')
+        self.assertEqual(a, b)
+        self.assertEqual(a[1], 'owner/model/PyTorch/main/3')
+        with self.assertRaisesRegex(ValueError, 'conflict'):
+            assets._resolve_asset('dataset', 'owner/data/2', '3')
+        with self.assertRaisesRegex(ValueError, 'unversioned'):
+            assets._resolve_asset('dataset', 'owner/data/2', mode='latest')
+
+    def test_failed_latest_lookup_still_indexes_legacy_snapshot(self):
+        base = self.ws / 'artifacts/public-assets/owner__model'
+        put(base / 'SOURCE.json', {'status': 'ready', 'retrieved_epoch': 12})
+        original = (base / 'SOURCE.json').read_bytes()
+        self.request(kind='hf', ref='owner/model', mode='latest')
+        with patch.object(assets, '_hf_sha', return_value=None):
+            r = assets.process_assets(self.ws)
+        self.assertEqual(r['status'], 'failed')
+        latest = json.loads((base / 'LATEST.json').read_text())
+        self.assertEqual(latest['last_usable_snapshot'], str(base))
+        self.assertEqual(latest['last_usable_at'], 12)
+        self.assertEqual((base / 'SOURCE.json').read_bytes(), original)
+
+
+class SourceRecordsTests(unittest.TestCase):
+    class Client:
+        def discover(self, *args, **kwargs):
+            return {'competition': 'example', 'direction': 'higher', 'fetched_at': 'today',
+                    'candidates': [{'ref': 'a/b', 'public_score': .7, 'code_url': 'https://www.kaggle.com/code/a/b'}]}
+
+    def test_failed_pulls_keep_last_usable_and_mark_failure(self):
+        class API:
+            def kernels_pull(self, *args, **kwargs):
+                raise ConnectionError('source unavailable')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            put(p / 'LATEST.json', {'packet': 'old-good', 'fetched_at': 'yesterday',
+                                   'last_usable_packet': 'old-good', 'last_usable_at': 'yesterday'})
+            r = sources.prepare_sources('example', p, direction='higher', client=self.Client(), api=API())
+            state = json.loads((p / 'LATEST.json').read_text())
+            self.assertEqual(r['status'], 'source_access_blocked')
+            self.assertEqual(state['last_attempt_status'], 'failed')
+            self.assertEqual(state['last_usable_packet'], 'old-good')
+            self.assertEqual(state['last_usable_at'], 'yesterday')
+
+    def test_explicit_code_version_does_not_prove_score_attribution(self):
+        class API:
+            def kernels_pull(self, ref, path, **kwargs):
+                Path(path, 'a.py').write_text('print(1)')
+        with tempfile.TemporaryDirectory() as d:
+            r = sources.prepare_sources('example', Path(d), direction='higher', client=self.Client(),
+                                        api=API(), versions={'a/b': 3})
+            c = r['candidates'][0]
+            self.assertEqual(c['code_version'], '3')
+            self.assertEqual(c['score_evidence']['source'], 'bestPublicScore badge')
+            self.assertEqual(c['score_evidence']['version_binding'], 'not_verified')
+            self.assertEqual(c['public_score_role'], 'badge_only')
+
+    def test_notebook_output_dependencies_survive_both_metadata_views(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            put(p / 'kernel-metadata.json', {'kernel_sources': ['owner/encoder/7'], 'code_file': 'a.py'})
+            (p / 'a.py').write_text('print(1)')
+            self.assertEqual(sources._source_manifest(p)['kernel_sources'], ['owner/encoder/7'])
+            self.assertEqual(code._metadata(p)['kernel_sources'], ['owner/encoder/7'])
+
+    def test_repeated_failures_never_turn_a_failed_packet_into_last_good(self):
+        class API:
+            def kernels_pull(self, *args, **kwargs): raise ConnectionError('unavailable')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            for _ in range(2):
+                sources.prepare_sources('example', p, direction='higher', client=self.Client(), api=API())
+            self.assertIsNone(json.loads((p / 'LATEST.json').read_text())['last_usable_packet'])
+
+    def test_discovery_fallback_passes_the_verified_direction(self):
+        with patch.object(subprocess, 'run',
+                          return_value=SimpleNamespace(returncode=0, stdout='{"rows": []}', stderr='')) as run:
+            sources._web_code_list('example', direction='lower')
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('--direction') + 1], 'lower')
+
+
+class CodeListTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = web
+
+    @staticmethod
+    def card(ref, score):
+        return {'href': '/code/' + ref + '/comments', 'title': ref, 'score': str(score), 'votes': '1 votes'}
+
+    def read(self, batches, **kwargs):
+        body = kwargs.pop('body', 'No notebooks found')
+        class Page:
+            def __init__(self):
+                self.calls = 0
+                self.mouse = SimpleNamespace(wheel=lambda *a: None)
+            def eval_on_selector_all(self, *args):
+                value = batches[min(self.calls, len(batches) - 1)]
+                self.calls += 1
+                return value
+            def wait_for_timeout(self, *args):
+                pass
+            def inner_text(self, *args):
+                return body
+        page = Page()
+        browser = SimpleNamespace(close=lambda: None)
+        with patch.object(self.reader, 'open_page', return_value=(SimpleNamespace(stop=lambda: None), browser, page)) as open_page:
+            result = self.reader.code_list('example', **kwargs)
+        return result, open_page.call_args.args[0]
+
+    def test_blank_code_page_is_not_an_empty_competition(self):
+        with self.assertRaisesRegex(ValueError, 'confirmed empty'):
+            self.read([[]], direction='higher', body='')
+        with self.assertRaisesRegex(ValueError, 'confirmed empty'):
+            self.read([[]], direction='higher', body='Something went wrong: Failed to fetch')
+
+    def test_lower_is_better_on_server_and_in_result(self):
+        r, url = self.read([[self.card('a/best', 23), self.card('b/worse', 50)]], direction='lower', limit=2)
+        self.assertIn('scoreAscending', url)
+        self.assertEqual([x['ref'] for x in r['rows']], ['a/best', 'b/worse'])
+
+    def test_reads_new_dom_after_scroll(self):
+        r, _ = self.read([[self.card('a/first', .8)],
+                          [self.card('a/first', .8), self.card('b/second', .7)]], direction='higher', limit=2)
+        self.assertEqual(len(r['rows']), 2)
+
+    def test_pages_return_distinct_slices(self):
+        cards = [self.card('a/n' + str(n), 1 - n / 100) for n in range(6)]
+        first, _ = self.read([cards], direction='higher', page=1, limit=3)
+        second, _ = self.read([cards], direction='higher', page=2, limit=3)
+        self.assertEqual(len(second['rows']), 3)
+        self.assertFalse(set(x['ref'] for x in first['rows']) & set(x['ref'] for x in second['rows']))

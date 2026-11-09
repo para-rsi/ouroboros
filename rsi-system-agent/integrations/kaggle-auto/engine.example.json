@@ -1,11 +1,13 @@
 {
   "name": "rsi-agent",
-  "strategy_version": "rsi-agent-v2-REGENERATE",
+  "strategy_version": "rsi-agent-p0071-u004-v5-REGENERATE",
   "command": [
-    "/absolute/path/to/rsi-agent/.venv/bin/python",
+    "/absolute/rsi-agent/.venv/bin/python",
     "-I",
     "-m",
     "rsi_agent.bridge",
+    "--claude",
+    "/absolute/installed/claude",
     "--skills-fingerprint",
     "REGENERATE_WITH_RSI_AGENT",
     "--framework-fingerprint",

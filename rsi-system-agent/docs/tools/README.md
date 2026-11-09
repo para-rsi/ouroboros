@@ -1,0 +1,91 @@
+# 当前工具与部署
+
+Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 为可选执行器。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。整体调用关系见[系统架构](../design.md)。
+
+| 能力 | 实际调用 | 代码 / 依赖 |
+| --- | --- | --- |
+| 读写文件、Bash、编辑与本地计算 | CC / DSH 各自的原生工具 | 已安装所选执行器与任务环境 |
+| 模型调用、会话恢复、冻结 P/M、候选 | `rsi-agent` | [CC 主线](../../integrations/kaggle-auto/bridge.py) / [可选 DSH](../../integrations/kaggle-auto/dsh_bridge.py) |
+| 完整共享技能发现与按需读取 | 冻结库的 `.rsi-runtime.py` | [锁定的 rsi-skills](https://github.com/para-rsi/rsi-skills/tree/3c451acb8cf581fa8fda6b59221e50929ac5e7df) |
+| 搜索和网页正文 | `web_search / web_fetch` | [search.py](../../integrations/kaggle-auto/host_tools/search.py)，DeepSeek Search/Fetch API |
+| 规则、Discuss 列表、正文和评论 | `kaggle_read` | [discussions.py](../../integrations/kaggle-auto/host_tools/discussions.py)，官方 Kaggle SDK |
+| 公榜、公开代码列表 | `kaggle_read` | [web.py](../../integrations/kaggle-auto/host_tools/web.py)，Playwright 与部署方网页登录态 |
+| 代码结构、单个 cell、全文和依赖 | `kaggle_read action=code_read` | [code.py](../../integrations/kaggle-auto/host_tools/code.py)，官方 SDK；版本和分数徽章分开记录 |
+| 按需公开来源快照 | `public_sources` | [sources.py](../../integrations/kaggle-auto/host_tools/sources.py)，不会开局强塞预选资产包 |
+| Dataset、Model、HF 下载与缓存 | `public_asset` | [assets.py](../../integrations/kaggle-auto/host_tools/assets.py)，明确 latest/pinned、实际版本与旧快照 |
+| 远程 GPU 请求、状态、日志和停止 | `gpu_run / gpu_control` 客户端 | [tools.py](../../integrations/kaggle-auto/tools.py)；依赖部署方已注册资源服务，本仓研究服务不调度 GPU |
+| 中途候选与本组反馈 | `stage_mid / mid_status` 客户端 | 依赖已授权 MID 名额与交付服务；stage 仅暂存，不能冒充提交回执 |
+| Notebook 源码、调试上传、状态和输出 | `KAGGLE_AUTO_TOOLS` | kaggle-auto 的任务网关与 socket |
+| 正式文件/Notebook 提交和查分 | 外层控制器 / submissions 工具 | [Kaggle 使用说明](kaggle.md)；平台账号留在外层 |
+| 原生 Codex 对比执行 | 可选辅助程序 | [Codex 接入](../../integrations/codex/README.md)，需本机登录态和资源配置 |
+
+结构化目录见 [catalog.json](catalog.json)。3LC 等比赛插件由对应任务部署，不作为通用 Skill 的内置功能。旧固定批次调度、比赛专用 scorer、旧版本 P 包与发布特例不在当前主入口。
+
+## 部署本仓研究服务
+
+需要 Linux、项目环境与本次已批准的凭据存储。服务运行在宿主，研究 Agent 只通过客户端取结果，不读取宿主凭据。
+
+```bash
+uv sync --locked --extra research
+# 只有需要网页公榜/代码列表，且没有可复用浏览器时才安装
+uv run playwright install chromium
+```
+
+也可通过 `KAGGLE_READ_CHROMIUM` 指向已有兼容 Chromium，避免重复下载。SDK 读取使用已配置的 Kaggle 账号；网页读取使用 `~/.config/kaggle-web/session`。Search/Fetch 使用 `DEEPSEEK_API_KEY`，或显式的 `RSI_SEARCH_PROVIDER_FILE`（文件内同名变量）。这些凭据不进入工具连接配置或 Git。
+
+公开网络继承部署环境；若下载和模型需要不同路线，通过 `RSI_PUBLIC_PROXY` 指定研究服务的公开访问路线。HF 使用 `HF_ENDPOINT`（默认 hf-mirror.com）、`HF_TOKEN` 或既有 HF 存储；`HF_CLI` 可指向已装的 hf 命令。不要把机器专用代理写进代码。
+
+操作者在已注册工作区的 `control/BASELINE_SUPPORT.json` 写入本次真实合同，示意：
+
+```json
+{
+  "competition":"COMPETITION_SLUG",
+  "direction":"higher",
+  "deadline_epoch":1794000000,
+  "gpu_mib":0,
+  "tool_capabilities":["web_search","web_fetch","kaggle_read","public_sources","public_asset"]
+}
+```
+
+这是结构示例，比赛、方向和截止必须来自真实任务。恢复不能重写或延长；存在 `control/CLOCK.json` 的 `research_deadline_epoch` 时取更早者。该服务不创建研究预算，也不自动注册控制器任务。
+
+```bash
+uv run rsi-research-service --workspace /absolute/task
+```
+
+服务必须保持运行。然后按[主线执行接入](../../integrations/kaggle-auto/README.md)配置 MCP。客户端根据注册能力暴露工具，并检查该研究服务的存活记录；已登记的公开工具在服务缺失时会显式报错；单独登记的 GPU/MID 客户端不依赖公开研究服务。工作区可以同时登记公开工具与已实际提供的 GPU/MID 工具；本服务只处理其中的公开工具子集，其余请求归对应资源服务。每种请求只绑定一个处理方：已有完整宿主提供公开工具时，不要重复启动本服务。
+
+## 唯一的 Discuss / 规则入口
+
+工具中的 kaggle_read action=rules / discussion_list / discussion_read 统一调用 host_tools/discussions.py。需要宿主直接读取时，同样使用该模块：
+
+```bash
+python -m rsi_agent.host_tools.discussions discussion_list COMPETITION_SLUG \
+  --sort updated --page 1 --limit 20
+```
+
+host_tools/web.py 只处理需要浏览器的 leaderboard / code_list。研究者正常使用已连接的 MCP 或 rsi-agent-tools，无需在两套 Discuss 实现间选择。
+
+## 使用与结果解释
+
+Agent 可以用 MCP，也可以调用同一个客户端：
+
+```bash
+rsi-agent-tools --workspace /absolute/task kaggle_read \
+  '{"action":"discussion_list","competition":"COMPETITION_SLUG","sort":"updated","limit":20}'
+
+rsi-agent-tools --workspace /absolute/task kaggle_read \
+  '{"action":"discussion_read","url":"https://www.kaggle.com/competitions/COMPETITION_SLUG/discussion/TOPIC_ID"}'
+
+rsi-agent-tools --workspace /absolute/task kaggle_read \
+  '{"action":"code_read","ref":"OWNER/NOTEBOOK","version":"3","full":true}'
+
+rsi-agent-tools --workspace /absolute/task public_asset \
+  '{"id":"model-v1","kind":"model","ref":"OWNER/MODEL/PyTorch/VARIANT","version":"1","mode":"pinned"}'
+```
+
+这些是占位调用，需换成真实对象。`public_asset` 会实际下载；再次查询同一工作必须沿用相同 ID 和参数；已保存的回执可直接按 ID 读取，不会覆盖另一个进行中的请求。返回 running 表示仍在处理，不是下载失败，也不是完成；ready 后核对实际版本、文件目录和大小。固定版本用 pinned，要求更新时用未带版本的 ref 与 latest；解析最新版失败不拿旧缓存冒充最新。原始文件、转换结果与失败记录分开保存。
+
+共享缓存可通过 `RSI_PUBLIC_ASSET_CACHE` 指向部署方 JSON 索引，键为 `dataset:OWNER/DATA/VERSION`、`model:OWNER/MODEL/FRAMEWORK/VARIANT/VERSION` 或 `hf:OWNER/MODEL@REVISION`，值含 `files_directory`、`source_url`、`version`。从缓存给任务复制时不共享可写 inode；自己的微调不能污染公开权重。
+
+Discuss 网络失败不代表论坛为空；正文/评论可能分页或截断，结果会标明。代码已下载不代表复现，版本已固定不代表历史分数属于该版本。当前工具只提供事实与执行能力，路线选择仍由 Skill 和 Agent 决定。
