@@ -19,6 +19,7 @@ SCRIPTS = {
     'code': 'control/kaggle19-baseline-20261024/kaggle_code.py',
     'web-read': 'control/kaggle19-baseline-20261024/kaggle_read.py',
     'assets': 'src/rsi_ml/baseline_assets.py',
+    'resources': 'src/rsi_ml/resources.py',
     'launch': 'control/baseline-completion-20261026/admit_and_launch.py',
     'run': 'control/baseline-completion-20261026/runner.py',
     'inspect': 'control/meta/inspect_public_notebook.py',

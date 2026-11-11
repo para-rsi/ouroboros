@@ -2,6 +2,8 @@
 from pathlib import Path
 import fcntl,json,os,re,signal,subprocess,sys,time
 
+os.environ.setdefault('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid()))
+os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS','unix:path='+os.environ['XDG_RUNTIME_DIR']+'/bus')
 BASE=Path(__file__).resolve().parent
 MEMORY_GIB=int(os.environ.get("RSI_GPU_WORKER_MEMORY_GIB", "200"))
 CPU_THREADS=int(os.environ.get("RSI_GPU_WORKER_THREADS", "16"))
@@ -107,7 +109,7 @@ def launch(path):
  j=json.loads(Path(path).read_text());out=Path(j['stdout']);err=Path(j['stderr'])
  with out.open('w') as stdout,err.open('w') as stderr:
   if not wait_for_gpu(j,stdout):return 124
-  p=None;parent='rsi-g52-'+j['cid']+'.slice'
+  p=None;parent=unit(j['cid'],j['name'])
   try:
    p=subprocess.Popen(['unshare','--user','--map-root-user','--mount','--net','--pid','--fork','--kill-child',str(BASE/'python/bin/python3.12'),str(BASE/'namespace.py'),path],stdout=stdout,stderr=stderr)
    while p.poll() is None:
@@ -163,11 +165,17 @@ def handle(v):
  remaining=int(v['deadline_epoch']-time.time())
  if remaining<=10:raise ValueError('Original research deadline expired')
  root=private/(name+'-root');root.mkdir()
- shell=private/(name+'-bash');shell.write_text(f"#!/usr/bin/python3\nimport os,sys,resource\nresource.setrlimit(resource.RLIMIT_DATA,({SHELL_MEMORY_GIB}*1024**3,{SHELL_MEMORY_GIB}*1024**3))\na=[x for x in sys.argv[1:] if x not in ['-l','--login']]\na=['-c' if x=='-lc' else x for x in a]\nos.execv('/opt/rsi/real-bash',['bash','--noprofile','--norc',*a])\n");shell.chmod(0o700)
+ contract_path=w/'control/JOB.json'
+ contract=json.loads(contract_path.read_text()) if contract_path.exists() else {}
+ threads=int(contract.get('threads',CPU_THREADS));memory_gib=int(contract.get('memory_gib',MEMORY_GIB))
+ shell=private/(name+'-bash');shell.write_text(f"#!/usr/bin/python3\nimport os,sys,resource\nresource.setrlimit(resource.RLIMIT_DATA,({min(SHELL_MEMORY_GIB,memory_gib)}*1024**3,{min(SHELL_MEMORY_GIB,memory_gib)}*1024**3))\na=[x for x in sys.argv[1:] if x not in ['-l','--login']]\na=['-c' if x=='-lc' else x for x in a]\nos.execv('/opt/rsi/real-bash',['bash','--noprofile','--norc',*a])\n");shell.chmod(0o700)
  mappings=json.loads((BASE/'mounts.json').read_text())
+ resource_mounts=w/'control/RESOURCE_MOUNTS.json'
+ if resource_mounts.is_file():mappings+=json.loads(resource_mounts.read_text())
+ mappings += [str(w/n) for n in ('control','.agents','artifacts/deps','artifacts/extra-deps') if (w/n).exists()]
  data=Path(v['data_view']) if v.get('data_view') else BASE/'data'
  if v.get('data_view') and not data.is_relative_to(BASE/'data'):raise ValueError('Data view must belong to this campaign')
- j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':str(w/'.venv/bin'),'threads':CPU_THREADS,'tool_memory_gib':MEMORY_GIB,'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(w/'data')}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
+ j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':str(w/'.venv/bin'),'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':contract.get('resource_owner',cid),'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(w/'data')}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
  if v.get('kaggle_input'):
   inputs=Path(v['kaggle_input'])
   if not inputs.is_relative_to(BASE/'public-reference'):raise ValueError('Kaggle input must be this project public reference')
@@ -175,9 +183,9 @@ def handle(v):
   j['readonly'].append({'source':str(inputs),'target':'/kaggle/input'})
   j['writable'].append({'source':str(work),'target':'/kaggle/working'})
  save(path,j)
- slice_name='rsi-g52-'+cid+'.slice'
- subprocess.run(['systemd-run','--user','--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(MEMORY_GIB)+'G','--property=CPUQuota='+str(CPU_THREADS*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
- subprocess.run(['systemctl','--user','set-property','--runtime',slice_name,'CPUQuota='+str(CPU_THREADS*100)+'%','MemoryMax='+str(MEMORY_GIB)+'G'],check=True,capture_output=True)
+ slice_name='rsi-g52-'+contract.get('resource_owner',cid)+'.slice'
+ subprocess.run(['systemd-run','--user','--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
+ subprocess.run(['systemctl','--user','set-property','--runtime',slice_name,'CPUQuota='+str(threads*100)+'%','MemoryMax='+str(memory_gib)+'G'],check=True,capture_output=True)
  return {'ok':True,'name':name,'unit':unit(cid,name),'workspace':str(w),'deadline_epoch':v['deadline_epoch'],**status(cid,name)}
 
 if __name__=='__main__':

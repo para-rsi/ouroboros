@@ -58,7 +58,10 @@ def main():
   else:mount(p,dest(p))
  # Existing scientific venv points at this interpreter alias. Mount the alias too.
  alias='/home/zengzhitao/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu'
- if alias not in j['readonly'] and Path(alias).exists():mount(alias,dest(alias))
+ try:
+  if alias not in j['readonly'] and Path(alias).exists():mount(alias,dest(alias))
+ except PermissionError:
+  pass  # Another login user's private interpreter alias is not part of this deployment.
  if j.get('socket'):mount(j['socket'],dest('/opt/rsi/proxy.sock'))
  mount('/bin/bash',dest('/opt/rsi/real-bash'))
  mount(j['bash'],dest('/usr/bin/bash'))
@@ -77,6 +80,7 @@ def main():
       'NO_PROXY':'localhost,127.0.0.1,::1','no_proxy':'localhost,127.0.0.1,::1'}
  if j.get('numpy_disabled_features'):env['NPY_DISABLE_CPU_FEATURES']=j['numpy_disabled_features']
  if j.get('cpu_slot') is not None:env['NUMBA_NUM_THREADS']=str(j['threads'])
+ env.update(j.get('environment',{}))
  env.update(UV_CACHE_DIR=j['workspace']+'/artifacts/uv-cache',TMPDIR=j['workspace']+'/artifacts/tmp')
  for path in [env['UV_CACHE_DIR'],env['TMPDIR']]:Path(path).mkdir(parents=True,exist_ok=True)
  if j.get('tool_memory_gib'):

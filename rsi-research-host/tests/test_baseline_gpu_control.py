@@ -25,7 +25,7 @@ class GPUControlTests(unittest.TestCase):
         backend=module(ROOT/'control/kaggle19-baseline-20261024/gpu_sched.py','queue_reason_test')
         busy={'status':'queued_workspace_busy','blocking_jobs':['owned-plugin-run']}
         with patch.object(backend,'allocate',return_value=busy), \
-             patch.object(backend.time,'time',side_effect=[1,1,3]), \
+             patch.object(backend.time,'time',side_effect=[1,1,1,3]), \
              patch.object(backend.time,'sleep'):
             result=backend.wait_alloc('probe',2048,2)
         self.assertEqual(result['status'],'deadline_exceeded')

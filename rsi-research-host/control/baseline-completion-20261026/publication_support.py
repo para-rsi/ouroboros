@@ -68,3 +68,19 @@ def wait_for_pair(spec, folder, clock, status):
         status('waiting_pair_freeze', pair_states=states)
         time.sleep(min(15, max(0, clock['score_deadline_epoch'] - time.time())))
     raise TimeoutError('Pair did not close within the original score window')
+
+
+from contextlib import contextmanager
+import fcntl
+
+@contextmanager
+def submission_lock(spec):
+    path = spec.get('publication_lock')
+    if not path:
+        yield
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield

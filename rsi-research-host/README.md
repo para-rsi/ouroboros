@@ -10,6 +10,7 @@
 | --- | --- |
 | 搜索、规则、Discuss、公榜、代码 | [search_worker.py](control/kaggle19-baseline-20261024/search_worker.py)、[kaggle_discussions.py](control/kaggle19-baseline-20261024/kaggle_discussions.py)、[kaggle_code.py](control/kaggle19-baseline-20261024/kaggle_code.py) |
 | Dataset/Model/HF 下载与版本回执 | [baseline_assets.py](src/rsi_ml/baseline_assets.py)、[baseline_sources.py](src/rsi_ml/baseline_sources.py) |
+| 本地资产发现、计算池状态与只读接入 | [resources.py](src/rsi_ml/resources.py)，通过主入口 MCP 的 `resources` 调用 |
 | GPU 请求、分配和控制 | [baseline_requests.py](src/rsi_ml/baseline_requests.py)、[gpu_sched.py](control/kaggle19-baseline-20261024/gpu_sched.py)、[baseline_gpu_control.py](src/rsi_ml/baseline_gpu_control.py) |
 | 实际远端 GPU 执行端 | [remote-runtime/](remote-runtime/README.md)，含作业程序、隔离程序和挂载配置示例 |
 | 3LC 官方插件 | [baseline_3lc.py](src/rsi_ml/baseline_3lc.py)、[threelc_job.py](src/rsi_ml/threelc_job.py) |
@@ -51,6 +52,18 @@ uv run python rsi-host worker --workspace /absolute/path/to/workspace
 
 worker 会处理研究者获准的真实下载、GPU/3LC 等请求；它不是只读查询。原截止、GPU 上限和权限来自该工作区的 control/BASELINE_SUPPORT.json，缺少绑定时不能仅写一个请求就执行。
 
+新任务需要本地资产发现时，同时运行资源服务（不修改已冻结任务）：
+
+```bash
+uv run python rsi-host resources --workspace /absolute/task --registry /absolute/deployment/resources.json
+```
+
+登记文件由宿主维护 `roots`、`assets`（ID、类型、来源、版本及副本 locations）、`hosts`、`shared_roots`、`shared_store`，可附 `gpu_ledger` 与不含凭据的 `provided_apis`。目录扫描覆盖及深度会返回给研究者，比赛数据显式登记。服务绑定原截止并向工作区注册 `resources` 能力；主 Agent 的 MCP 客户端要求该服务心跳有效，不把客户端存在当成服务可用。
+
+`search` 返回本地模型/数据的完整性与执行端接入方式，`prepare` 优先复用已有共享副本，否则暂存一次，并写 `control/RESOURCE_REFERENCES.json`、`control/RESOURCE_MOUNTS.json` 与 `artifacts/resources/INDEX.md`。远端部署使用本版 worker，按任务读取资源挂载，资源在执行端只读。模型完整不代表运行库兼容或效果已验证。
+
+后继工作区可由宿主调用 `rsi_ml.resources.restore_references(workspace, registry, references)`，沿资产 ID 恢复视图，保持模型/数据原件与经验树分离；最终交付仍声明来源、许可和真实重放依赖。`request_budget` 只写待审批请求，不自动扩额。中断的资源请求以原 ID、原截止恢复，已暂存部分保留。
+
 查看具体只读 / 下载入口的参数：
 
 ```bash
@@ -59,6 +72,14 @@ uv run python rsi-host code --help
 uv run python rsi-host assets --help
 uv run python rsi-host pipeline --help
 ```
+
+## 多任务GPU预留与控制恢复
+
+同一GPU资源池的所有受管理控制端必须显式设置同一个GPU_SCHED_STATE和RSI_GPU_EVIDENCE_ROOT；不同批次可以使用不同工作区，但不能各写一套预留账本。已冻结部署不原地迁移。新任务绑定可设gpu_avoid_shared=true：分配时要求无其他计算进程和本池活动预留，并登记整卡租约；本池其他任务在租约释放前不会插入，即使首个程序尚未分配CUDA显存。它是协作式预留，不阻止绕过本池直接启动的外部进程，也不保证整机算力隔离。
+
+排队沿用原截止，记录waited_seconds；队列等待不自动补时。远端GPU作业声明、命令、资源和原截止保存在其REQUEST.json，控制端重启先查询原job而不是重新start。相同请求可以收集已完成作业或重新监控运行中的作业；启动回执丢失时先查询状态，无法确认时保留预留并继续有界核对。更换命令或截止必须使用真正的新请求，不通过恢复延长工作。
+
+研究worker在确认旧控制进程已退出后按原job_id和保存的请求截止接管GPU回执；仍活着的控制端不会重复执行。GPU作业停止、日志和释放继续由本任务身份限定。训练优化器检查点、模型恢复及跨卡迁移由实际训练程序支持，此处不提供通用模型迁移框架。
 
 ## 加载经验与运行学习
 

@@ -1,6 +1,6 @@
 """Minimal filesystem/network boundary adapted from the working native pilot."""
 from pathlib import Path
-import json,os,sys,socket,socketserver,select,threading,subprocess
+import json,os,sys,socket,socketserver,select,threading,subprocess,time
 
 def mount(source,target,readonly=True):
  source=Path(source).resolve();target=Path(target)
@@ -92,5 +92,9 @@ def main():
  if j.get('tool_memory_gib'):
   import resource
   size=j['tool_memory_gib']*1024**3;resource.setrlimit(resource.RLIMIT_DATA,(size,size))
- raise SystemExit(subprocess.run(j['command'],input=j.get('prompt',''),text=True,env=env).returncode)
+ completed=subprocess.run(j['command'],input=j.get('prompt',''),text=True,env=env)
+ if j.get('exit_receipt_fd') is not None:
+  os.write(j['exit_receipt_fd'],json.dumps({'exit_code':completed.returncode,'ended_epoch':time.time()}).encode())
+  os.close(j['exit_receipt_fd'])
+ raise SystemExit(completed.returncode)
 if __name__=='__main__':main()

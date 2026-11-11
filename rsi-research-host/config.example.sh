@@ -19,3 +19,8 @@ export RSI_DEPS_SOURCE=/absolute/path/to/prepared-software/artifacts
 # export RSI_3LC_SETUP=/absolute/path/to/existing-3lc-setup
 # export RSI_KAGGLE_READ_PYTHON=/absolute/path/to/playwright-env/bin/python
 # export KAGGLE_READ_CHROMIUM=/absolute/path/to/chromium
+
+# Every controller in one managed GPU pool must use these SAME explicit paths.
+# export GPU_SCHED_STATE=/absolute/path/to/shared-pool/ledger.json
+# export RSI_GPU_EVIDENCE_ROOT=/absolute/path/to/shared-pool/evidence
+# Set gpu_avoid_shared=true in a new task binding for a cooperative whole-card lease.

@@ -24,7 +24,7 @@ import ds41_runtime as runtime
 from delivery_formats import validate
 from rsi_ml.baseline_m0 import validate as validate_m0, check_launch
 from rsi_ml.baseline_learning import MODE as LEARNING_MODE, validate as validate_learning
-from publication_support import authenticate, wait_for_pair
+from publication_support import authenticate, wait_for_pair, submission_lock
 
 BaseServer = runtime.proxy.Server
 
@@ -166,45 +166,48 @@ def traffic_upload(csv, folder):
 
 def publish(spec, folder, csv, clock, status):
     intent_path = folder / 'SUBMISSION_INTENT.json'
-    description = 'm0p002-20261027 ' + spec['task'] + ' fresh baseline'
+    description = spec.get('submission_description') or ('m0p002-20261027 ' + spec['task'] + ' fresh baseline')
     wait_for_pair(spec, folder, clock, status)
     api = authenticate(host_kaggle_api, folder, clock, status)
-    while not intent_path.exists() and time.time() < clock['score_deadline_epoch']:
-        try:
-            available, quota = quota_available(api, spec['competition'])
-            save(folder / 'QUOTA.json', quota)
-            if not available:
-                status('waiting_submission_quota')
+    while not intent_path.exists() and time.time() < min(clock['score_deadline_epoch'], clock.get('submit_deadline_epoch', clock['score_deadline_epoch'])):
+        with submission_lock(spec):
+            if intent_path.exists() or time.time() >= min(clock['score_deadline_epoch'], clock.get('submit_deadline_epoch', clock['score_deadline_epoch'])):
+                break
+            try:
+                available, quota = quota_available(api, spec['competition'])
+                save(folder / 'QUOTA.json', quota)
+                if not available:
+                    status('waiting_submission_quota')
+                    time.sleep(60)
+                    continue
+            except ValueError as error:
+                status('quota_unknown', detail=str(error)[:300])
+                raise
+            except Exception as error:
+                status('waiting_quota_read', error_type=type(error).__name__)
                 time.sleep(60)
                 continue
-        except ValueError as error:
-            status('quota_unknown', detail=str(error)[:300])
-            raise
-        except Exception as error:
-            status('waiting_quota_read', error_type=type(error).__name__)
-            time.sleep(60)
-            continue
-        if spec['task']=='memecoins':
-            import pandas as pd
-            current=folder/'current-submission-template';current.mkdir(exist_ok=True)
-            # MEME changes its test set during the competition. An old template
-            # must not consume the one formal submission with mismatched IDs.
-            api.competition_download_file(spec['competition'],'sample_submission.csv',str(current),quiet=True)
-            expected=pd.read_csv(current/'sample_submission.csv',dtype={'mint':str})
-            actual=pd.read_csv(csv,dtype={'mint':str})
-            if len(actual)!=len(expected) or set(actual.mint)!=set(expected.mint):
-                save(folder/'CURRENT_TEST_CHANGED.json',{'expected_rows':len(expected),'frozen_rows':len(actual),'checked_epoch':time.time(),'submission_attempted':False})
-                raise ValueError('MEME current test IDs changed after freeze; keep the candidate and refresh delivery inputs before submission')
-        upload = traffic_upload(csv, folder) if spec.get('delivery_task') == 'traffic' and csv.suffix == '.csv' else csv
-        # Write before the only API write; an interrupted or unknown write is never replayed.
-        save(intent_path, {'competition': spec['competition'], 'description': description,
-                          'csv': str(upload), 'source_csv': str(csv), 'bytes': upload.stat().st_size, 'attempts': 1,
-                          'started_epoch': time.time()})
-        try:
-            result = api.competition_submit(str(upload), description, spec['competition'], quiet=True)
-            save(folder / 'SUBMISSION_CALL.json', {'returned': True, 'message': getattr(result, 'message', None), 'ended_epoch': time.time()})
-        except Exception as error:
-            save(folder / 'SUBMISSION_CALL.json', {'returned': False, 'error_type': type(error).__name__, 'ended_epoch': time.time()})
+            if spec['task']=='memecoins':
+                import pandas as pd
+                current=folder/'current-submission-template';current.mkdir(exist_ok=True)
+                # MEME changes its test set during the competition. An old template
+                # must not consume the one formal submission with mismatched IDs.
+                api.competition_download_file(spec['competition'],'sample_submission.csv',str(current),quiet=True)
+                expected=pd.read_csv(current/'sample_submission.csv',dtype={'mint':str})
+                actual=pd.read_csv(csv,dtype={'mint':str})
+                if len(actual)!=len(expected) or set(actual.mint)!=set(expected.mint):
+                    save(folder/'CURRENT_TEST_CHANGED.json',{'expected_rows':len(expected),'frozen_rows':len(actual),'checked_epoch':time.time(),'submission_attempted':False})
+                    raise ValueError('MEME current test IDs changed after freeze; keep the candidate and refresh delivery inputs before submission')
+            upload = traffic_upload(csv, folder) if spec.get('delivery_task') == 'traffic' and csv.suffix == '.csv' else csv
+            # Write before the only API write; an interrupted or unknown write is never replayed.
+            save(intent_path, {'competition': spec['competition'], 'description': description,
+                              'csv': str(upload), 'source_csv': str(csv), 'bytes': upload.stat().st_size, 'attempts': 1,
+                              'started_epoch': time.time()})
+            try:
+                result = api.competition_submit(str(upload), description, spec['competition'], quiet=True)
+                save(folder / 'SUBMISSION_CALL.json', {'returned': True, 'message': getattr(result, 'message', None), 'ended_epoch': time.time()})
+            except Exception as error:
+                save(folder / 'SUBMISSION_CALL.json', {'returned': False, 'error_type': type(error).__name__, 'ended_epoch': time.time()})
     collect_score(spec, folder, clock, status, api)
 
 

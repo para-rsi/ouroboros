@@ -29,7 +29,12 @@ def cookies_for_playwright():
 def open_page(url, scroll=True):
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
-    browser = pw.chromium.launch(headless=True, executable_path=CHROME,
+    executable = CHROME
+    if executable is None and Path(pw.chromium.executable_path).is_file():
+        executable = pw.chromium.executable_path
+    proxy = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY')
+    browser = pw.chromium.launch(headless=True, executable_path=executable,
+                                 **({'proxy': {'server': proxy}} if proxy else {}),
                                  args=['--no-sandbox', '--disable-dev-shm-usage'])
     ctx = browser.new_context(viewport={'width': 1400, 'height': 1200})
     ctx.add_cookies(cookies_for_playwright())
@@ -101,12 +106,10 @@ def leaderboard(slug, limit=30):
                     rows.append({'rank': int(line), 'team': team, 'score': float(score)})
                 if len(rows) >= limit:
                     break
-        our = None
-        m = re.search(r'Your Recent Submission.*?Score:\s*([-\d.]+)', text, re.S)
-        if m:
-            our = float(m.group(1))
-        return {'status': 'ok', 'url': url, 'rows': rows, 'our_recent_score': our,
-                'text': text[:12000]}
+        # A research query requests public standings, not the account's
+        # personalized submission panel or browsing history. Own MID feedback
+        # is released separately to the corresponding workspace.
+        return {'status': 'ok', 'url': url, 'rows': rows}
     finally:
         browser.close(); pw.stop()
 

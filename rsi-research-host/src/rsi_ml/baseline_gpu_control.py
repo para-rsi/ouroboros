@@ -22,8 +22,7 @@ def scheduler():
 
 def remote_operation(backend, row, op):
     result = subprocess.run(
-        ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', backend.GPU52,
-         '/usr/bin/python3', backend.GPU52_BASE + '/gpu52_job.py'],
+        backend.remote_command(),
         input=json.dumps({'op': op, 'cid': row['cid'], 'name': row['job_id']}),
         capture_output=True, text=True, timeout=30, check=True)
     value = json.loads(result.stdout)
@@ -84,9 +83,9 @@ def process_control(workspace, backend=None, remote=remote_operation):
             if action not in ('status', 'logs', 'stop'):
                 raise ValueError('Use status, logs or stop')
             view = {k: row.get(k) for k in ('job_id', 'host', 'index', 'mib', 'active', 'deadline_epoch')}
-            started = bool(row.get('unit') if row['host'] == 'gpu52' else row.get('local_pid'))
+            started = bool(row.get('unit') if row['host'] != 'gpu16' else row.get('local_pid'))
             live = None
-            if row['host'] == 'gpu52' and started:
+            if row['host'] != 'gpu16' and started:
                 live = remote(backend, row, 'logs' if action == 'logs' else 'status')
                 view.update({k: live.get(k) for k in ('ActiveState', 'SubState', 'ExecMainStatus', 'Result')})
                 if action == 'logs':
@@ -101,17 +100,17 @@ def process_control(workspace, backend=None, remote=remote_operation):
                                 stream.seek(max(0, path.stat().st_size - 8000))
                                 view[name] = safe_tail(stream.read().decode('utf-8', errors='replace'))
             if action == 'logs':
-                source = backend.LOCAL_BASE / 'workspaces' / workspace.name if row['host'] == 'gpu52' else workspace
+                source = backend.LOCAL_BASE / 'workspaces' / workspace.name if row['host'] != 'gpu16' else workspace
                 view['files'] = [file_view(source, p) for p in request.get('paths', [])[:8]]
                 view['file_scope'] = 'Current owned workspace files; later jobs may replace shared names. Not an immutable job snapshot.'
             if action == 'stop':
-                running = (live or {}).get('ActiveState') in ('active', 'activating') if row['host'] == 'gpu52' else view.get('process_alive')
+                running = (live or {}).get('ActiveState') in ('active', 'activating') if row['host'] != 'gpu16' else view.get('process_alive')
                 if not running:
                     view['stop'] = 'no_running_process'
                 else:
                     save(workspace / 'control/gpu-stop-requests' / (job_id + '.json'),
                          {'job_id': job_id, 'request_id': request['id'], 'requested_epoch': time.time()})
-                    if row['host'] == 'gpu52':
+                    if row['host'] != 'gpu16':
                         remote(backend, row, 'stop')
                     else:
                         if os.getpgid(row['local_pid']) != row['pgid']:

@@ -1,6 +1,6 @@
 """Small GPU offload bridge for the matched GPU52 pilot. No model credentials leave GPU16."""
 from pathlib import Path
-import json,re,subprocess,time
+import json,re,shlex,subprocess,time
 
 def resource_usage(rows,start_epoch=0):
  rows=sorted((r for r in rows if r['epoch']>=start_epoch),key=lambda r:r['epoch'])
@@ -24,14 +24,25 @@ class RemoteGPU:
   if self.settings.get('seed') is not None:value['seed']=self.settings['seed']
   if self.settings.get('kaggle_input'):value['kaggle_input']=self.settings['kaggle_input']
   if self.settings.get('cpu_slot') is not None:value['cpu_slot']=self.settings['cpu_slot']
-  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',self.host,'/usr/bin/python3',self.base+'/gpu52_job.py'],input=json.dumps(value),capture_output=True,text=True,timeout=90)
+  for name in ('threads','memory_gib','cpu_slot'):
+   if name in self.settings:value[name]=self.settings[name]
+  command=['/usr/bin/python3',self.base+'/gpu52_job.py']
+  if self.settings.get('login_user'):
+   command=['sudo','-n','su','-',self.settings['login_user'],'-c',shlex.join(command)]
+  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',self.host,shlex.join(command)],input=json.dumps(value),capture_output=True,text=True,timeout=90)
   if proc.returncode:raise RuntimeError('GPU52 control failed: '+proc.stderr[-2000:])
   return json.loads(proc.stdout)
  def transfer(self,op,paths):
+  shared=self.settings.get('shared_workspace',False)
+  if shared and self.workspace.absolute()!=Path(self.remote_work).absolute():
+   raise ValueError('Shared workspace must use the same absolute path on both hosts')
   for value in paths:
    rel=relative_path(value)
    if rel.split('/')[0] not in ['artifacts','.venv'] and op=='pull':raise ValueError('Pull artifacts or workspace packages, not controller files')
    local=self.workspace/rel
+   if shared:
+    if not local.exists():raise ValueError('Missing shared source: '+rel)
+    continue
    if op=='push':
     if not local.exists():raise ValueError('Missing local source: '+rel)
     self.request({'op':'mkdir','path':str(Path(rel).parent)})
@@ -40,7 +51,7 @@ class RemoteGPU:
     local.parent.mkdir(parents=True,exist_ok=True)
     src=f'{self.host}:{self.remote_work}/{rel}';dst=str(local.parent)+'/'
    subprocess.run(['rsync','-a','-s','--',src,dst],check=True,capture_output=True,text=True,timeout=600)
-  return {'ok':True,'operation':op,'paths':paths}
+  return {'ok':True,'operation':op,'paths':paths,**({'transport':'shared_workspace'} if shared else {})}
  def handle(self,value):
   try:
    op=value['op']
@@ -49,7 +60,8 @@ class RemoteGPU:
     if not re.fullmatch('[a-z0-9-]{1,24}',value['name']):raise ValueError('Job name must use1..24 lowercase letters, digits or hyphens')
     if not value.get('command') or not all(isinstance(a,str) for a in value['command']):raise ValueError('A command argument list is required')
     self.request({'op':'mkdir','path':'.'})
-    subprocess.run(['rsync','-a','--exclude=/artifacts','--exclude=/data','--exclude=/control','--exclude=/.agents','--exclude=/.agent-home','--exclude=/AGENTS.md','--exclude=/POLICY.txt','--exclude=/RUN_STATUS.json',str(self.workspace)+'/',f'{self.host}:{self.remote_work}/'],check=True,capture_output=True,text=True,timeout=600)
+    if not self.settings.get('shared_workspace'):
+     subprocess.run(['rsync','-a','--exclude=/artifacts','--exclude=/data','--exclude=/control','--exclude=/.agents','--exclude=/.agent-home','--exclude=/AGENTS.md','--exclude=/POLICY.txt','--exclude=/RUN_STATUS.json',str(self.workspace)+'/',f'{self.host}:{self.remote_work}/'],check=True,capture_output=True,text=True,timeout=600)
     result=self.request(value)
    elif op in ['status','logs','stop']:result=self.request(value)
    else:raise ValueError('Unknown GPU operation')

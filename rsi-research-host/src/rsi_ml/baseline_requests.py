@@ -4,6 +4,7 @@ Requests live at the writable root; host limits live in read-only control.
 No model key or platform credential is exposed to the researcher.
 """
 from pathlib import Path
+import os
 import time
 import uuid
 from rsi_ml.io import load, save
@@ -82,10 +83,28 @@ def _begin(workspace, kind):
     response_path = workspace / (kind + '_RESPONSE.json')
     if record.exists():
         # Unknown/running work is reconciled by job ID, never silently relaunched.
-        save(response_path, load(record))
+        previous=load(record)
+        if previous.get('request') != request:
+            raise ValueError('The request ID already belongs to different work')
+        owner=previous.get('controller_pid')
+        alive=False
+        if owner:
+            try:os.kill(owner,0);alive=True
+            except ProcessLookupError:pass
+            except PermissionError:alive=True
+        recover=(kind in ('GPU','RESOURCE') and previous.get('status')=='running'
+                 and (owner is not None and not alive)
+                 and time.time()>=previous.get('next_check_epoch',0))
+        if recover:
+            previous.update(controller_pid=os.getpid(),recovered_epoch=time.time(),
+                            recovery_count=previous.get('recovery_count',0)+1)
+            save(record,previous);save(response_path,previous)
+            return request,record,response_path,previous
+        save(response_path, previous)
         return None
     receipt = {'id': request_id, 'status': 'running', 'request': request,
                'started_epoch': time.time()}
+    if kind in ('GPU','RESOURCE'):receipt['controller_pid']=os.getpid()
     save(record, receipt)
     save(response_path, receipt)
     return request, record, response_path, receipt
@@ -127,7 +146,7 @@ def process_gpu(workspace, route=gpu_route):
     if pending is None:
         return None
     request, record, response_path, receipt = pending
-    job = 'base-' + uuid.uuid4().hex[:16]
+    job = receipt.get('job_id') or 'base-' + uuid.uuid4().hex[:16]
     receipt['job_id'] = job
     save(record, receipt)
     save(response_path, receipt)
@@ -142,20 +161,32 @@ def process_gpu(workspace, route=gpu_route):
         seconds = float(request.get('seconds', binding['deadline_epoch'] - time.time()))
         if seconds <= 0:
             raise ValueError('GPU seconds must be positive')
-        deadline = min(binding['deadline_epoch'], time.time() + seconds)
+        deadline = receipt.get('deadline_epoch')
+        if deadline is None:
+            deadline = min(binding['deadline_epoch'], time.time() + seconds)
+            receipt['deadline_epoch']=deadline
+            save(record,receipt);save(response_path,receipt)
         push_paths = list(dict.fromkeys(binding.get('gpu_push_paths', []) + request.get('push_paths', [])))
         result = route(job, requested, command, deadline_epoch=deadline, workspace=workspace,
                        data_view=str((workspace / 'data').resolve()),
                        host=binding.get('gpu_host'), push_paths=push_paths,
-                       outputs=request.get('outputs', []))
+                       outputs=request.get('outputs', []),
+                       avoid_shared=bool(binding.get('gpu_avoid_shared',False)))
         passed = (result.get('local', {}).get('rc') == 0 or result.get('turn', {}).get('completed') is True)
         stopped = workspace / 'control/gpu-stop-requests' / (job + '.json')
-        receipt.update(status='stopped' if stopped.exists() else 'completed' if passed else 'failed', result=result)
+        receipt.update(status='stopped' if stopped.exists() else 'completed' if passed
+                       else 'running' if result.get('status')=='unknown' else 'failed',result=result)
+        if receipt['status']=='running':
+            receipt.update(controller_pid=0,next_check_epoch=time.time()+5)
         if stopped.exists():
             receipt['stop_request'] = load(stopped)
     except Exception as error:
         receipt.update(status='failed', error_type=type(error).__name__)
-    receipt['ended_epoch'] = time.time()
+    if receipt['status']=='running':
+        receipt['checked_epoch']=time.time()
+        receipt.pop('ended_epoch',None)
+    else:
+        receipt['ended_epoch'] = time.time()
     save(record, receipt)
     save(response_path, receipt)
     return receipt
@@ -169,12 +200,16 @@ def main():
     parser.add_argument('--direction', choices=['higher', 'lower'], required=True)
     parser.add_argument('--deadline', type=float, required=True, help='Original absolute epoch, not a duration')
     parser.add_argument('--gpu-mib', type=int, required=True)
-    parser.add_argument('--gpu-host', choices=['gpu16', 'gpu52'])
+    parser.add_argument('--gpu-host', choices=['gpu16', os.environ.get('RSI_GPU_REMOTE_LABEL','gpu52')])
+    parser.add_argument('--gpu-avoid-shared',action='store_true',
+                        help='Cooperative whole-card lease within the registered shared pool')
     args = parser.parse_args()
     value = {'competition': args.competition, 'direction': args.direction,
              'deadline_epoch': args.deadline, 'gpu_mib': args.gpu_mib}
     if args.gpu_host:
         value['gpu_host'] = args.gpu_host
+    if args.gpu_avoid_shared:
+        value['gpu_avoid_shared']=True
     print(configure(args.workspace, value))
 
 

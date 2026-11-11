@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import re
+import queue
 import shlex
 import shutil
 import signal
@@ -64,6 +65,24 @@ class CampaignProxyHandler(proxy.Handler):
             return
         return super().handle()
 
+
+def namespace_exiting(pid):
+    """A wrapper in do_exit may still retain pipes while mounts are cleaned up."""
+    proc = Path('/proc') / str(pid)
+    try:
+        state = (proc/'stat').read_text().rsplit(')',1)[1].split()[0]
+        return (state == 'D' and (proc/'wchan').read_text().strip() == 'flush_workqueue'
+                and not (proc/'task'/str(pid)/'children').read_text().strip())
+    except (FileNotFoundError,PermissionError,ProcessLookupError):
+        return False
+
+
+def read_payload_exit(path):
+    try:
+        value = json.loads(Path(path).read_text())
+        return value if isinstance(value.get('exit_code'),int) else None
+    except (FileNotFoundError,ValueError):
+        return None
 
 def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=16,
              cpu_slot=0, memory_gib=200, seed=2026102101, remote_settings=None,
@@ -146,6 +165,9 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
            'socket': str(socket_path), 'bash': str(shell), 'command': command, 'prompt': '',
            'ds41_agent': command_override is None, 'model': MODEL,
            'model_base_url': os.environ.get('RSI_MODEL_BASE_URL', 'https://cloud.phanthy.com/phanrouter')}
+    receipt_path = evidence/'PAYLOAD_EXIT.json'
+    receipt_fd = os.open(receipt_path, os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600)
+    job['exit_receipt_fd'] = receipt_fd
     save(evidence / 'namespace.json', job)
     save(evidence / 'request.json', {'model': MODEL, 'session': session, 'resume': resume,
                                    'deadline_epoch': deadline, 'prompt': prompt})
@@ -161,6 +183,10 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     process = None
     def terminate():
         if process is not None and process.poll() is None:
+            if result.get('namespace_cleanup_pending'):
+                try:os.killpg(process.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                return
             try:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=5)
@@ -171,7 +197,9 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     timer = threading.Timer(max(0, deadline - time.time()), terminate)
     try:
         process = subprocess.Popen(launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, env=environment, start_new_session=True)
+                                   text=True, env=environment, start_new_session=True, pass_fds=(receipt_fd,))
+        os.close(receipt_fd)
+        receipt_fd = None
         result['pid'] = process.pid
         save(evidence / 'process.json', result)
         timer.daemon = True
@@ -183,8 +211,27 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                     out.flush()
         error_thread = threading.Thread(target=errors, daemon=True)
         error_thread.start()
+        lines = queue.Queue()
+        def output_lines():
+            try:
+                for line in process.stdout:lines.put(line)
+            finally:lines.put(None)
+        threading.Thread(target=output_lines,daemon=True).start()
+        last_line = time.time()
         with (evidence / 'events.jsonl').open('w') as out:
-            for line in process.stdout:
+            while True:
+                try:line = lines.get(timeout=0.5)
+                except queue.Empty:
+                    receipt = read_payload_exit(receipt_path)
+                    if receipt is not None and time.time()-last_line >= 1:
+                        result['payload_exit'] = receipt
+                        break
+                    if namespace_exiting(process.pid) and result['response_models']:
+                        result['namespace_cleanup_pending'] = True
+                        break
+                    continue
+                if line is None:break
+                last_line = time.time()
                 line = line.replace(key, '[REDACTED]') if key else line
                 out.write(line)
                 out.flush()
@@ -204,9 +251,16 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                     result['result_event'] = event
                 if on_event:
                     on_event(event, result)
-        result['exit_code'] = process.wait()
+        receipt = read_payload_exit(receipt_path)
+        if process.poll() is None and (receipt is not None or namespace_exiting(process.pid)):
+            result.update(namespace_cleanup_pending=True,cleanup_pid=process.pid,
+                          exit_code=receipt['exit_code'] if receipt else None)
+            if receipt:result['payload_exit'] = receipt
+        else:
+            result['exit_code'] = process.wait()
         error_thread.join(timeout=2)
     finally:
+        if receipt_fd is not None:os.close(receipt_fd)
         timer.cancel()
         terminate()
         server.shutdown()

@@ -156,7 +156,7 @@ def process_assets(workspace):
     receipt['ended_epoch']=time.time();save(record,receipt);save(response,receipt);return receipt
 
 
-HF_CLI = os.environ.get('HF_CLI', 'hf')
+HF_CLI = os.environ.get('HF_CLI', str(Path(sys.executable).parent / 'hf'))
 
 
 def _download_hf(ref, output, result_path):
