@@ -34,10 +34,11 @@ class CurrentResearchServiceTests(unittest.TestCase):
     self.calls.append(ref);Path(folder,'solution.py').write_text('value='+str(len(self.calls)))
   with tempfile.TemporaryDirectory() as d:
    api=API()
-   with patch.object(code,'CACHE',Path(d)),patch.object(code,'host_kaggle_api',return_value=api),patch.object(code,'current_kernel_version',return_value=None):
+   pull=lambda api,ref,folder,version=None:api.kernels_pull(ref+('/'+str(version) if version is not None else ''),folder)
+   with patch.object(code,'CACHE',Path(d)),patch.object(code,'host_kaggle_api',return_value=api),patch.object(code,'current_kernel_version',return_value=None),patch.object(code,'pull_kernel',side_effect=pull):
     first=code.read_code('owner/kernel',full=True);second=code.read_code('owner/kernel',full=True)
    self.assertEqual(len(api.calls),2);self.assertNotEqual(first['source'],second['source'])
-   with patch.object(code,'CACHE',Path(d)),patch.object(code,'host_kaggle_api',return_value=api),patch.object(code,'current_kernel_version',return_value=3):code.read_code('owner/kernel',full=True)
+   with patch.object(code,'CACHE',Path(d)),patch.object(code,'host_kaggle_api',return_value=api),patch.object(code,'current_kernel_version',return_value=3),patch.object(code,'pull_kernel',side_effect=pull):code.read_code('owner/kernel',full=True)
    self.assertEqual(api.calls[-1],'owner/kernel/3')
 
 class ReviewRegressionTests(unittest.TestCase):

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rsi-skills"
-version = "0.2.1"
-description = "Reusable RSI methods, whole-library snapshots and progressive loading"
+version = "0.3.0"
+description = "Kaggle operations skill, whole-library snapshots and progressive loading"
 requires-python = ">=3.10"
 license = "MIT"
 

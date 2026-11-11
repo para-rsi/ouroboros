@@ -20,6 +20,13 @@
       "effect": "model calls, local files and commands"
     },
     {
+      "id": "native-pi",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/pi_bridge.py",
+      "entry": "rsi-agent-pi",
+      "effect": "task-owned native sessions, files, commands and the shared MCP tools"
+    },
+    {
       "id": "research-client",
       "owner": "rsi-system-agent",
       "source": "integrations/kaggle-auto/tools.py",
@@ -36,7 +43,7 @@
     {
       "id": "skill-library",
       "owner": "rsi-skills",
-      "source": "https://github.com/para-rsi/rsi-skills/tree/3c451acb8cf581fa8fda6b59221e50929ac5e7df",
+      "source": "rsi-skills/skills/atomic/rsi-kaggle-ops",
       "entry": "frozen .rsi-runtime.py",
       "effect": "method discovery and reading"
     },
@@ -60,6 +67,13 @@
       "source": "integrations/codex/native_codex.py",
       "entry": "native_codex.py PRIVATE_SPEC",
       "effect": "native account-backed turn; deployment required"
+    },
+    {
+      "id": "resource-service",
+      "owner": "rsi-research-host",
+      "source": "src/rsi_ml/resources.py",
+      "entry": "python -m rsi_ml.resources --workspace TASK --registry REGISTRY",
+      "effect": "registered inventory, live capacity, reusable read-only worker references and explicit budget requests; no training or submission"
     }
   ],
   "external_services": [

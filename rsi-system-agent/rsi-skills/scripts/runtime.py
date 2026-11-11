@@ -141,14 +141,14 @@ class Snapshot:
                 entry["path"] = str(Path(entry["path"]).relative_to(base))
         command = shlex.join(["python3", str(root / RUNTIME), "read", "SKILL_NAME",
                               "--events", str(event_path), "--scope", scope])
-        return (f"RSI skill catalog for the current {scope} stage. Select zero or more skills "
+        return (f"RSI skill catalog for the current {scope} task. Select zero or more skills "
                 "according to the current problem; read selected bodies before applying them. "
-                "All skills are available. The framework retains stage order, tools, data, "
-                "budget, output contracts and scoring authority; a skill cannot expand them.\n"
+                "All listed skills are available. The task defines tools, data, budget, "
+                "output contracts and feedback access; a skill cannot expand them or impose a research route.\n"
                 + json.dumps(entries, ensure_ascii=False) + "\n"
                 + f"Read a selected skill: {command}\n"
                 "Replace SKILL_NAME with its name. Read references with --resource references/FILE.md "
-                "using the same events and scope. Read referenced atomic skills only as needed. "
+                "using the same events and scope. Read supporting resources only as needed. "
                 "A catalog listing is not a body load or evidence of use.\n\n")
 
     def stage(self, workspace):

@@ -31,9 +31,9 @@ class RuntimeTest(unittest.TestCase):
         shutil.copytree(self.snapshot, moved)
         shutil.rmtree(self.snapshot)
         runtime = self.runtime(moved)
-        self.assertIn("rsi-kaggle-optimize", {s["name"] for s in runtime.entries()})
-        self.assertTrue((moved / "rsi-kaggle-open-sota/scripts/discover.py").is_file())
-        self.assertTrue((moved / "rsi-kaggle-optimize/references/regression-contract.md").is_file())
+        self.assertIn("rsi-kaggle-ops", {s["name"] for s in runtime.entries()})
+        self.assertTrue((moved / "rsi-kaggle-ops/scripts/discover.py").is_file())
+        self.assertTrue((moved / "rsi-kaggle-ops/references/regression-contract.md").is_file())
         for entry in runtime.entries():
             self.assertTrue(Path(entry["path"]).is_relative_to(moved))
 
@@ -42,32 +42,43 @@ class RuntimeTest(unittest.TestCase):
         events = self.root / "events.jsonl"
         runtime.entries()
         self.assertFalse(events.exists())
-        body = runtime.read("rsi-kaggle-optimize", events=events, scope="research")
-        self.assertIn("优化", body)
-        resource = runtime.read("rsi-kaggle-optimize", resource="references/regression-contract.md",
+        body = runtime.read("rsi-kaggle-ops", events=events, scope="research")
+        self.assertEqual(body, (self.snapshot / "rsi-kaggle-ops/SKILL.md").read_text())
+        resource = runtime.read("rsi-kaggle-ops", resource="references/regression-contract.md",
                                 events=events, scope="research")
         self.assertIn("candidate", resource)
         records = [json.loads(line) for line in events.read_text().splitlines()]
         self.assertEqual([e["event"] for e in records], ["skill.loaded", "skill.resource_loaded"])
         self.assertEqual(records[0]["sha256"], next(
-            s["sha256"] for s in runtime.entries() if s["name"] == "rsi-kaggle-optimize"))
+            s["sha256"] for s in runtime.entries() if s["name"] == "rsi-kaggle-ops"))
         self.assertEqual(records[1]["resource"], "references/regression-contract.md")
         with self.assertRaises(ValueError):
-            runtime.read("rsi-kaggle-optimize", resource="../../.rsi-skills.json", events=events)
+            runtime.read("rsi-kaggle-ops", resource="../../.rsi-skills.json", events=events)
         self.assertEqual(len(events.read_text().splitlines()), 2)
 
-    def test_workflow_stages_whole_library_and_expands_only_composite(self):
+    def test_stages_operations_without_adding_a_research_workflow(self):
         staged = self.runtime().stage(self.root / "trial")
         events = self.root / "trial/events.jsonl"
-        prompt = staged.render(["rsi-solve-tabular-task"], events=events, scope="solver")
-        self.assertIn("rsi-validation-design", prompt)
+        prompt = staged.render(["rsi-kaggle-ops"], events=events, scope="solver")
+        self.assertIn("rsi-kaggle-ops", prompt)
         records = [json.loads(line) for line in events.read_text().splitlines()]
-        names = {e["skill"] for e in records}
-        self.assertIn("rsi-solve-tabular-task", names)
-        self.assertIn("rsi-artifact-check", names)
-        self.assertNotIn("rsi-kaggle-optimize", names)
-        self.assertEqual(len(staged.entries()), len(self.runtime().entries()))
+        self.assertEqual([e["skill"] for e in records], ["rsi-kaggle-ops"])
+        self.assertEqual([s["name"] for s in staged.entries()], ["rsi-kaggle-ops"])
         self.runtime().stage(self.root / "trial")
+
+    def test_explicit_composite_consumer_api_still_resolves_its_atomic_dependencies(self):
+        source = self.root / "explicit-source"
+        shutil.copytree(ROOT / "skills", source / "skills")
+        shutil.copytree(ROOT / "scripts", source / "scripts", ignore=shutil.ignore_patterns('__pycache__'))
+        folder = source / "skills/composite/rsi-test-composite"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            '---\nname: rsi-test-composite\ndescription: Test a consumer composition.\n---\nUse `rsi-kaggle-ops`.\n')
+        target = self.root / "explicit-snapshot"
+        subprocess.run([sys.executable, str(ROOT / "scripts/skills.py"), "--source", str(source),
+                        "install", "--target", str(target)], check=True, capture_output=True)
+        self.assertEqual(self.runtime(target).resolve(["rsi-test-composite"]),
+                         ["rsi-test-composite", "rsi-kaggle-ops"])
 
     def test_auto_discovery_exposes_every_skill_but_only_selected_reads_emit_events(self):
         runtime = self.runtime()
@@ -79,10 +90,10 @@ class RuntimeTest(unittest.TestCase):
         self.assertNotIn("Skill rsi-", prompt)
         self.assertFalse(events.exists())
         command = shlex.split(prompt.split("Read a selected skill: ")[1].splitlines()[0])
-        command[command.index("SKILL_NAME")] = "rsi-kaggle-optimize"
+        command[command.index("SKILL_NAME")] = "rsi-kaggle-ops"
         subprocess.run(command, check=True, capture_output=True)
         event = json.loads(events.read_text())
-        self.assertEqual(event["skill"], "rsi-kaggle-optimize")
+        self.assertEqual(event["skill"], "rsi-kaggle-ops")
         self.assertEqual(event["scope"], "optimizer")
 
     def test_discovery_commands_survive_workspace_mount_or_move(self):
@@ -91,18 +102,18 @@ class RuntimeTest(unittest.TestCase):
         prompt = staged.discover(events=workspace / 'events.jsonl', scope='solver', relative_to=workspace)
         self.assertNotIn(str(workspace), prompt)
         command = shlex.split(prompt.split('Read a selected skill: ')[1].splitlines()[0])
-        command[command.index('SKILL_NAME')] = 'rsi-error-analysis'
+        command[command.index('SKILL_NAME')] = 'rsi-kaggle-ops'
         moved = self.root / 'container-workspace'
         workspace.rename(moved)
         result = subprocess.run(command, cwd=moved, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads((moved / 'events.jsonl').read_text())['skill'], 'rsi-error-analysis')
+        self.assertEqual(json.loads((moved / 'events.jsonl').read_text())['skill'], 'rsi-kaggle-ops')
 
     def test_changed_snapshot_and_runtime_are_rejected(self):
         runtime = self.runtime()
-        (self.snapshot / "rsi-kaggle-optimize/references/regression-contract.md").write_text("changed")
+        (self.snapshot / "rsi-kaggle-ops/references/regression-contract.md").write_text("changed")
         with self.assertRaises(ValueError):
-            runtime.read("rsi-kaggle-optimize")
+            runtime.read("rsi-kaggle-ops")
         with self.assertRaises(ValueError):
             self.runtime()
 
@@ -117,15 +128,15 @@ class RuntimeTest(unittest.TestCase):
         helper = self.snapshot / ".rsi-runtime.py"
         helper.write_text(helper.read_text() + "\n# changed\n")
         with self.assertRaises(ValueError):
-            runtime.read("rsi-using-skills")
+            runtime.read("rsi-kaggle-ops")
 
     def test_runtime_cli_is_usable_without_source_imports(self):
         events = self.root / "cli-events.jsonl"
         result = subprocess.run([sys.executable, "-I", str(self.snapshot / ".rsi-runtime.py"),
-                                 "read", "rsi-artifact-check", "--events", str(events), "--scope", "agent"],
+                                 "read", "rsi-kaggle-ops", "--events", str(events), "--scope", "agent"],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("rsi-artifact-check", result.stdout)
+        self.assertIn("rsi-kaggle-ops", result.stdout)
         self.assertEqual(json.loads(events.read_text())["scope"], "agent")
 
     def test_unmanaged_broken_runtime_symlink_is_preserved(self):
@@ -137,7 +148,7 @@ class RuntimeTest(unittest.TestCase):
                                  "--target", str(target)], capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(helper.is_symlink())
-        self.assertFalse((target / "rsi-using-skills").exists())
+        self.assertFalse((target / "rsi-kaggle-ops").exists())
 
 
 if __name__ == "__main__":

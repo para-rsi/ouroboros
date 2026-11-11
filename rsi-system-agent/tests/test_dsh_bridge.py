@@ -15,6 +15,7 @@ assert '--bare' not in sys.argv and '--setting-sources' not in sys.argv
 assert not any(k.startswith('ANTHROPIC_') for k in os.environ)
 assert str(w/'.engine/dsh-home')==os.environ['DSH_HOME']
 prompt=sys.stdin.read();assert 'DeepSeek Harness' in prompt
+(w/'received-prompt.txt').write_text(prompt)
 p=w/'launch-count';n=int(p.read_text())+1 if p.exists() else 1;p.write_text(str(n))
 if mode=='timeout':time.sleep(5)
 if mode=='no-session':raise SystemExit(1)
@@ -50,6 +51,8 @@ class DshBridgeTests(unittest.TestCase):
    root=Path(d);values=self.prepare(root);self.assertEqual(self.invoke(root,values),0)
    result=json.loads((root/'result.json').read_text());self.assertEqual(result['status'],'completed')
    checkpoint=json.loads((values[0]/'.engine/checkpoint.json').read_text());self.assertEqual(checkpoint['session_id'],'session-native-test')
+   prompt=(values[0]/'received-prompt.txt').read_text();self.assertIn('rsi-kaggle-ops',prompt);self.assertNotIn('rsi-tabular-modeling',prompt)
+   self.assertEqual(sorted(p.parent.name for p in (values[0]/'.engine/frozen').rglob('SKILL.md')),['rsi-agent','rsi-kaggle-ops'])
    manifest=json.loads((values[0]/'manifest.json').read_text());self.assertEqual(manifest['paths']['native_trace'],'.engine/dsh.jsonl');self.assertEqual(manifest['versions']['harness'],'dsh')
  def test_completed_resume_never_restarts_the_native_process(self):
   with tempfile.TemporaryDirectory() as d:

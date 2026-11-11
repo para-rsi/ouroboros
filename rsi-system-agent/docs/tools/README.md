@@ -1,12 +1,12 @@
 # 当前工具与部署
 
-Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 为可选执行器。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。整体调用关系见[系统架构](../design.md)。
+Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 和 Pi 为可选执行器。三者使用相同的宿主工具定义和任务绑定，分别通过原生 MCP 接入。这里列实际入口、代码归属与部署条件；不是旧实验功能清单。研究服务源码与客户端都在本分支，无需导入原实验工程。整体调用关系见[系统架构](../design.md)。
 
 | 能力 | 实际调用 | 代码 / 依赖 |
 | --- | --- | --- |
-| 读写文件、Bash、编辑与本地计算 | CC / DSH 各自的原生工具 | 已安装所选执行器与任务环境 |
+| 读写文件、Bash、编辑与本地计算 | CC / DSH / Pi 各自的原生工具 | 已安装所选执行器与任务环境 |
 | 模型调用、会话恢复、冻结 P/M、候选 | `rsi-agent` | [CC 主线](../../integrations/kaggle-auto/bridge.py) / [可选 DSH](../../integrations/kaggle-auto/dsh_bridge.py) |
-| 完整共享技能发现与按需读取 | 冻结库的 `.rsi-runtime.py` | [锁定的 rsi-skills](https://github.com/para-rsi/rsi-skills/tree/3c451acb8cf581fa8fda6b59221e50929ac5e7df) |
+| Kaggle 操作 Skill 发现与按需读取 | 冻结库的 `.rsi-runtime.py` | [rsi-skills 源码](../../rsi-skills/README.md)；版本来自本仓依赖与实际冻结快照 |
 | 搜索和网页正文 | `web_search / web_fetch` | [search.py](../../integrations/kaggle-auto/host_tools/search.py)，DeepSeek Search/Fetch API |
 | 规则、Discuss 列表、正文和评论 | `kaggle_read` | [discussions.py](../../integrations/kaggle-auto/host_tools/discussions.py)，官方 Kaggle SDK |
 | 公榜、公开代码列表 | `kaggle_read` | [web.py](../../integrations/kaggle-auto/host_tools/web.py)，Playwright 与部署方网页登录态 |
@@ -86,6 +86,35 @@ rsi-agent-tools --workspace /absolute/task public_asset \
 
 这些是占位调用，需换成真实对象。`public_asset` 会实际下载；再次查询同一工作必须沿用相同 ID 和参数；已保存的回执可直接按 ID 读取，不会覆盖另一个进行中的请求。返回 running 表示仍在处理，不是下载失败，也不是完成；ready 后核对实际版本、文件目录和大小。固定版本用 pinned，要求更新时用未带版本的 ref 与 latest；解析最新版失败不拿旧缓存冒充最新。原始文件、转换结果与失败记录分开保存。
 
+Pi 的配置转换与原生工具启用见 [Pi 接入](../../integrations/kaggle-auto/pi.md)。DSH 的连接见 [DSH 接入](../../integrations/kaggle-auto/dsh.md)。原生验收应逐项保留真实调用和宿主回执；MCP 列表可见、只运行命令客户端、实际 GPU 计算、正式平台提交是不同验证范围。
+
+指定 notebook 版本的读取使用官方 SDK 请求的 `version_label=vN`，不把 `/N` 拼进 `kernel_slug`。当前锁定的 Kaggle 2.2.4 的高层 pull 对这个字段构造不正确；本仓在宿主读取模块中直接调用同一 SDK 的 GetKernel 接口，保留源码与依赖元数据，不修改共享 SDK 环境。
+
 共享缓存可通过 `RSI_PUBLIC_ASSET_CACHE` 指向部署方 JSON 索引，键为 `dataset:OWNER/DATA/VERSION`、`model:OWNER/MODEL/FRAMEWORK/VARIANT/VERSION` 或 `hf:OWNER/MODEL@REVISION`，值含 `files_directory`、`source_url`、`version`。从缓存给任务复制时不共享可写 inode；自己的微调不能污染公开权重。
 
 Discuss 网络失败不代表论坛为空；正文/评论可能分页或截断，结果会标明。代码已下载不代表复现，版本已固定不代表历史分数属于该版本。当前工具只提供事实与执行能力，路线选择仍由 Skill 和 Agent 决定。
+
+## 本地资源服务
+
+宿主在新任务原有的 `BASELINE_SUPPORT.json` 绑定完成后运行独立服务：
+
+```bash
+/path/research-host/.venv/bin/python -m rsi_ml.resources \
+  --workspace /absolute/task --registry /absolute/deployment/resources.json
+```
+
+服务将 `resources` 加入该工作区 MCP 能力，启动前主入口检查心跳；CC/DSH/PI 使用同一客户端。登记文件由部署方维护，含 `roots`（名称、路径、扫描深度）、`assets`（ID、类型、来源与实际副本 locations）、`hosts`、`shared_roots`、`shared_store`，可附受权 GPU 范围、共享账本和已提供 API。只登记本研究可使用的资产，比赛数据显式登记。
+
+`search` 查看库存及扫描覆盖；`prepare` 返回可用路径并写 `control/RESOURCE_REFERENCES.json`、`control/RESOURCE_MOUNTS.json` 和 `artifacts/resources/INDEX.md`。对应 GPU 部署需使用支持每任务 RESOURCE_MOUNTS 的 worker；底层只读挂载沿用原隔离机制，不放开整个宿主文件系统。后继工作区由宿主 `restore_references(workspace, registry, references)` 恢复引用，优先已有共享副本，不重复打包权重。缺失权重不能标为可用，完整性不能替代加载验证。
+
+旧冻结任务保持原服务与方法；新能力只对显式登记且服务运行的任务提供。预算请求写工作区 `RESOURCE_BUDGET_REQUEST.json`，由外层审批；工具不会自行扩额。
+
+主入口生成部署描述时可一并登记资源服务：
+
+```bash
+rsi-agent --write-engine-config /absolute/engine.json \
+  --resource-registry /absolute/deployment/resources.json \
+  --resource-service-python /absolute/research-host/.venv/bin/python
+```
+
+正式运行该描述时，入口在启动研究者前拉起本任务资源服务，等待真实绑定和心跳；原截止不变。已有同绑定服务会复用，入口只停止自己启动的服务。恢复已完成任务不重开服务。公开资料及 GPU 控制服务仍由宿主按权限提供；研究树通过 task.research_memory 绑定冻结视图，并为本轮 research/ 提供可写副本。

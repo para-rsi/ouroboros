@@ -31,11 +31,11 @@ def deadline(workspace):
  return end
 
 
-def wait_response(path,end,request_id=None):
+def wait_response(path,end,request_id=None,terminal=False):
  while time.time()<end:
   try:record=read(path)
   except ValueError:record={}
-  if record and (request_id is None or record.get('id')==request_id):return record
+  if record and (request_id is None or record.get('id')==request_id) and (not terminal or record.get('status') not in ('running','pending')):return record
   time.sleep(.2)
  raise TimeoutError('No tool response within the original window')
 
@@ -43,6 +43,7 @@ def wait_response(path,end,request_id=None):
 def request(workspace,tool,args):
  workspace=Path(workspace).resolve();end=min(deadline(workspace),time.time()+300)
  available(workspace,tool)
+ if tool=='resources' and not args.get('id'):args={**args,'id':uuid.uuid4().hex}
  if tool in ('web_search','web_fetch','kaggle_read'):
   rid=uuid.uuid4().hex;folder=workspace/'artifacts/mcp-search'
   write(folder/('req-'+rid+'.json'),{'id':rid,'tool':tool,'arguments':args,'deadline_epoch':end,'created_epoch':time.time()})
@@ -55,7 +56,7 @@ def request(workspace,tool,args):
   if old and old!=args:raise ValueError('MID is already staged; preserve it and its receipt')
   if not old:write(path,args)
   return {'status':'staged','note':'Host must replay/validate/publish. This is not a platform receipt.'}
- kinds={'public_sources':'PUBLIC_SOURCE','public_asset':'PUBLIC_ASSET','gpu_run':'GPU','gpu_control':'GPU_CONTROL'}
+ kinds={'public_sources':'PUBLIC_SOURCE','public_asset':'PUBLIC_ASSET','gpu_run':'GPU','gpu_control':'GPU_CONTROL','resources':'RESOURCE'}
  if tool not in kinds:raise ValueError('Unknown bound host tool')
  rid=args.get('id')
  if not isinstance(rid,str) or not rid:raise ValueError('Use a stable request id and reuse it when polling/recovering')
@@ -63,6 +64,8 @@ def request(workspace,tool,args):
  receipt=read(workspace/'control/support-receipts'/kind.lower()/(rid+'.json'))
  if receipt:
   if receipt.get('request')!=args:raise ValueError('The request id already names different work')
+  if tool=='resources' and receipt.get('status') in ('running','pending'):
+   return wait_response(workspace/(kind+'_RESPONSE.json'),end,rid,terminal=True)
   return receipt
  path=workspace/(kind+'_REQUEST.json');response=workspace/(kind+'_RESPONSE.json');old=read(path);previous=read(response)
  if old:
@@ -70,7 +73,7 @@ def request(workspace,tool,args):
   if old.get('id')!=rid and (previous.get('id')!=old.get('id') or previous.get('status') in ('running','pending')):
    raise ValueError('The previous request is still owned by the host; inspect it before replacing it')
  if old!=args:write(path,args)
- return wait_response(response,end,rid)
+ return wait_response(response,end,rid,terminal=tool=='resources')
 
 
 def schema(properties,required=()):return {'type':'object','properties':properties,'required':list(required)}
@@ -83,6 +86,7 @@ TOOLS=[
  {'name':'public_asset','description':'Request/poll the exact public dataset/model/HF asset from the bound host. Reuse id.','inputSchema':schema({'id':S,'kind':S,'ref':S,'mode':S,'version':S},['id','kind','ref'])},
  {'name':'gpu_run','description':'Request/poll an owned job within the host registered devices and budget. Reuse id.','inputSchema':schema({'id':S,'command':A,'mib':I,'seconds':I,'push_paths':A,'outputs':A},['id','command'])},
  {'name':'gpu_control','description':'Inspect logs/status or stop an owned registered job.','inputSchema':schema({'id':S,'job_id':S,'action':{'type':'string','enum':['status','logs','stop']},'paths':A},['id','job_id','action'])},
+ {'name':'resources','description':'Inspect live assigned resources, search registered model/data assets (short case-insensitive substring query), prepare read-only execution paths, inspect references, or request a larger budget. execution_access describes direct reuse or host staging: an asset on another local host is not automatically unusable. No training or allocation is implied.','inputSchema':schema({'id':S,'action':{'type':'string','enum':['status','list','search','prepare','references','request_budget']},'query':S,'asset_id':S,'host':S,'reason':S,'resources':{'type':'object'}},['action'])},
  {'name':'stage_mid','description':'Stage an immutable MID manifest only if the task has an authorized slot. It does not submit or add budget.','inputSchema':schema({'candidate':S,'bundle_dir':S,'submission_csv':S,'replay_argv':A,'replay_gpu_mib':I,'development_evidence':A,'source_references':A},['candidate','bundle_dir','submission_csv','replay_argv','development_evidence','source_references'])},
  {'name':'mid_status','description':'Read this workspace own MID feedback. Missing/pending is not a score.','inputSchema':schema({})},
 ]
@@ -91,8 +95,13 @@ TOOLS=[
 def available(workspace,tool=None):
  binding=read(workspace/'control/BASELINE_SUPPORT.json')
  names=binding.get('tool_capabilities')
- if names is None:return TOOLS  # Existing registered resource hosts provide the original protocol.
+ if names is None:return [item for item in TOOLS if item['name']!='resources']  # Legacy hosts do not provide resource discovery.
  if tool and tool not in names:raise ValueError('Tool is not provided by this registered host')
+ needs_resources=('resources' in names) if tool is None else tool=='resources'
+ if needs_resources:
+  service=read(workspace/'artifacts/resources/service.json')
+  if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
+   raise ValueError('The registered resource service is not running; start it before the research agent')
  needs_public=bool(PUBLIC_TOOLS.intersection(names)) if tool is None else tool in PUBLIC_TOOLS
  if needs_public:
   service=read(workspace/'artifacts/mcp-search/service.json')

@@ -11,7 +11,9 @@ import venv
 from datetime import datetime, timezone
 
 from test_dsh_bridge import FAKE as DSH_FIXTURE
+from test_pi_bridge import FAKE as PI_FIXTURE
 from test_kaggle_auto_bridge import FAKE as CC_FIXTURE
+from test_two_skill_contract import assert_two_skill_context
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,7 +27,12 @@ class InstalledPackageTests(unittest.TestCase):
         cls.base = Path(cls.temp.name)
         wheels = cls.base/'wheels'
         for project in [ROOT, ROOT/'rsi-skills']:
-            result = subprocess.run(['uv', 'build', '--offline', '--wheel', '--out-dir', str(wheels), str(project)],
+            # Deleted package data can survive setuptools' incremental build/ tree.
+            # Exercise a release from clean sources, independently of local caches.
+            source = cls.base / ('source-' + project.name)
+            shutil.copytree(project, source, ignore=shutil.ignore_patterns(
+                '.git', '.venv', '.local', '__pycache__', 'build', 'dist', '*.egg-info'))
+            result = subprocess.run(['uv', 'build', '--offline', '--wheel', '--out-dir', str(wheels), str(source)],
                                     capture_output=True, text=True, timeout=60)
             if result.returncode:
                 raise AssertionError(result.stderr)
@@ -55,7 +62,7 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(json.loads(result.read_text())['status'], 'completed')
         self.assertTrue((work/'.engine/frozen/skills/rsi-agent/SKILL.md').is_file())
-        self.assertTrue((work/'.engine/frozen/library/rsi-artifact-check/SKILL.md').is_file())
+        assert_two_skill_context(self, work/'.engine/frozen')
 
     def test_optional_dsh_wheel_runs_without_checkout_config(self):
         work = self.base/'dsh-work'; work.mkdir()
@@ -75,6 +82,7 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(json.loads(result.read_text())['status'], 'completed')
         self.assertTrue((work/'.engine/frozen/library/.rsi-runtime.py').is_file())
+        assert_two_skill_context(self, work/'.engine/frozen')
 
     def test_explicit_missing_config_is_reported_instead_of_using_default_library(self):
         result = subprocess.run([str(self.python), '-I', '-m', 'rsi_agent.bridge', '--skills-config',
@@ -82,6 +90,24 @@ class InstalledPackageTests(unittest.TestCase):
                                 cwd=self.base, capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.base/'bad.json').exists())
+
+    def test_pi_wheel_runs_without_checkout_config(self):
+        work = self.base / 'pi-work'; work.mkdir()
+        fake = self.base / 'fake-pi.py'; fake.write_text(PI_FIXTURE)
+        config = self.base / 'pi-engine.json'
+        generated = subprocess.run([str(self.python), '-I', '-m', 'rsi_agent.pi_bridge',
+            '--write-engine-config', str(config), '--pi-command', json.dumps([str(self.python), str(fake)])],
+            cwd=self.base, capture_output=True, text=True, timeout=10)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        engine = json.loads(config.read_text())
+        task = self.task(engine, work, 'wheel-pi')
+        result = work / 'engine-result.json'
+        ran = subprocess.run(engine['command'], cwd=self.base, env=self.environment(task, result, work),
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(json.loads(result.read_text())['status'], 'completed')
+        assert_two_skill_context(self, work / '.engine/frozen')
+        self.assertTrue((self.python.parent / 'rsi-agent-pi').is_file())
 
     def task(self, engine, work, run_id):
         payload = {

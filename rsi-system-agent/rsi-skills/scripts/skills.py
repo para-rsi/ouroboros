@@ -113,7 +113,7 @@ def catalog(source):
         if kind == "composite" and (not refs or any(skills[ref]["kind"] != "atomic" for ref in refs)):
             raise ValueError(f"Composite must reference atomic skills only: {name}")
     commit, dirty = revision(source)
-    data = {"schema_version": 1, "library": LIBRARY, "library_version": "0.2.1", "source_commit": commit,
+    data = {"schema_version": 1, "library": LIBRARY, "library_version": "0.3.0", "source_commit": commit,
             "source_dirty": dirty, "skills": [skills[name] for name in sorted(skills)]}
     helper = source / "scripts/runtime.py"
     if helper.exists() or helper.is_symlink():

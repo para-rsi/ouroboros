@@ -1,11 +1,23 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+from contextlib import nullcontext
 
 from rsi_agent.host_tools.sources import metric_direction, ranked_candidates, prepare_sources
+from rsi_agent.host_tools import sources
 
 
 class SourcesTests(unittest.TestCase):
+    def setUp(self):
+        def pull(api, ref, folder, version=None):
+            return api.kernels_pull(ref + ('/' + str(version) if version is not None else ''),
+                                    str(folder), metadata=True, quiet=True)
+        patcher = patch.object(sources, 'pull_kernel', side_effect=pull)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_metric_uses_verified_direction_when_false_is_omitted(self):
         self.assertEqual(metric_direction({'evaluationAlgorithm': {}}, 'lower'), 'lower')
         with self.assertRaisesRegex(ValueError, 'direction'):
@@ -92,3 +104,23 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(result['status'], 'source_access_blocked')
             self.assertEqual(result['candidates'][0]['source_status'], 'failed')
             self.assertEqual(old.read_text(), 'keep')
+
+
+class KernelVersionTransportTests(unittest.TestCase):
+    def test_pinned_version_is_sent_in_the_sdk_version_label_field(self):
+        received = []
+        def get(request):
+            received.append(request)
+            return SimpleNamespace(blob=SimpleNamespace(language='Python', kernel_type='script', source='answer=42'),
+                                   metadata=SimpleNamespace(ref='owner/kernel', language='python',
+                                                            kernel_type='script', dataset_data_sources=['owner/data']))
+        api = SimpleNamespace(build_kaggle_client=lambda: nullcontext(
+            SimpleNamespace(kernels=SimpleNamespace(kernels_api_client=SimpleNamespace(get_kernel=get)))))
+        with tempfile.TemporaryDirectory() as folder, patch.object(sources, 'kernel_request', side_effect=SimpleNamespace):
+            source = sources.pull_kernel(api, 'owner/kernel', Path(folder), '40')
+            self.assertEqual(received[0].kernel_slug, 'kernel')
+            self.assertEqual(received[0].version_label, 'v40')
+            self.assertEqual(source.read_text(), 'answer=42')
+            import json
+            meta = json.loads((Path(folder) / 'kernel-metadata.json').read_text())
+            self.assertEqual(meta['dataset_sources'], ['owner/data'])

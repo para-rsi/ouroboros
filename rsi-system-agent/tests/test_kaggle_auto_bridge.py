@@ -34,15 +34,19 @@ with (engine / 'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(sys.argv[1:]) + '\\n')
 n = len((engine / 'calls.jsonl').read_text().splitlines())
 mode = (work / 'mode').read_text()
+if mode == 'transport-once' and n == 1:
+    print(json.dumps({'type':'result','subtype':'success','is_error':True,
+                      'result':'API Error: Connection dropped (ECONNRESET)'}),flush=True)
+    sys.exit(1)
 if mode.startswith('mcp-'):
     cfg = json.loads(Path(sys.argv[sys.argv.index('--mcp-config')+1]).read_text())
     assert cfg['mcpServers']['research']['command'] == '/synthetic/python'
     print(json.dumps({'type':'system','subtype':'init','mcp_servers':[{'name':'research','status':'connected' if mode=='mcp-ok' else 'failed'}]}),flush=True)
 if mode == 'shared':
     helper = engine / 'frozen/library/.rsi-runtime.py'
-    assert (engine / 'frozen/library/rsi-kaggle-open-sota/scripts/discover.py').is_file()
+    assert (engine / 'frozen/library/rsi-kaggle-ops/scripts/discover.py').is_file()
     assert not (engine / 'frozen/library/rsi-agent').exists()
-    subprocess.run([sys.executable, str(helper), 'read', 'rsi-using-skills',
+    subprocess.run([sys.executable, str(helper), 'read', 'rsi-kaggle-ops',
                     '--events', str(engine / 'skill-events.jsonl'), '--scope', 'agent'], check=True,
                    stdout=subprocess.DEVNULL)
 if mode == 'fail429':
@@ -61,6 +65,10 @@ if mode == 'notebook':
 with (work / 'EXPERIMENTS.jsonl').open('a') as stream:
     stream.write(json.dumps({'schema_version':1,'experiment_id':'fixture','status':'completed','hypothesis':'synthetic fixture','change':'fixed prediction','metrics':None,'decision':'protocol only','artifacts':['prediction.csv'],'cost':None})+'\\n')
 state = {'status':'running' if mode == 'wait' or (mode.startswith('fixed') and n > 1) else 'completed','candidate':candidate}
+if mode.startswith('handoff-') and (n == 1 or mode == 'handoff-stuck'):
+    state['status'] = 'running'
+if mode == 'handoff-failed' and n > 1:
+    state['status'] = 'failed'
 if mode == 'fixed-invalid' and n > 1:
     state['candidate'] = {'path':'missing.csv','validation':{'fixture':True}}
 if mode == 'fixed-empty' and n == 1:
@@ -68,6 +76,8 @@ if mode == 'fixed-empty' and n == 1:
 temp = engine / 'native.tmp'
 temp.write_text(json.dumps(state))
 temp.replace(engine / 'solver-result.json')
+if mode == 'handoff-exit-error':
+    sys.exit(1)
 if mode == 'auth':
     print(json.dumps({'type':'result','error':{'type':'authentication_error','message':'synthetic-run-key'}}),flush=True)
     sys.exit(1)
@@ -141,6 +151,54 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.invoke(resume=True), 0)
         self.assertEqual((self.work / 'trace/events.jsonl').read_bytes(), original)
 
+    def test_transport_interruption_resumes_same_session_without_renewing_deadline(self):
+        (self.work / 'mode').write_text('transport-once')
+        self.assertEqual(self.invoke(), 75)
+        result = self.result_json()
+        self.assertEqual(result['error'], {'code':'PROVIDER_TRANSPORT_INTERRUPTED','resumable':True})
+        interrupted = json.loads((self.work / '.engine/transport-interruption.json').read_text())
+        self.assertEqual(json.loads((self.work / '.engine/research-window.json').read_text())['state'],'interrupted')
+        session = interrupted['session_id']
+        self.assertEqual(self.invoke(resume=True), 0)
+        checkpoint = json.loads((self.work / '.engine/checkpoint.json').read_text())
+        self.assertEqual(checkpoint['session_id'],session)
+        self.assertEqual(self.payload['deadline_at'],json.loads(self.task.read_text())['deadline_at'])
+        self.assertEqual(self.result_json()['status'],'completed')
+        self.assertIn('--resume',self.calls()[1])
+
+    def test_normal_exit_with_running_candidate_gets_one_closeout_turn(self):
+        (self.work / 'mode').write_text('handoff-once')
+        self.assertEqual(self.invoke(), 0)
+        checkpoint = json.loads((self.work / '.engine/checkpoint.json').read_text())
+        calls = [json.loads(row) for row in self.calls()]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index('--resume') + 1], checkpoint['session_id'])
+        self.assertIn('不开展新实验', calls[1][calls[1].index('-p') + 1])
+        self.assertEqual(checkpoint['handoff_recovery']['research_deadline_epoch'],
+                         datetime.fromisoformat(self.payload['deadline_at']).timestamp())
+        self.assertEqual(self.result_json()['status'], 'completed')
+        self.assertEqual(self.invoke(resume=True), 0)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_closeout_still_running_is_explicit_failure_with_candidate(self):
+        (self.work / 'mode').write_text('handoff-stuck')
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.result_json()['error']['code'], 'INCOMPLETE_HANDOFF')
+        self.assertTrue((self.work / self.result_json()['candidate']['path']).is_file())
+
+    def test_closeout_does_not_override_agent_failure(self):
+        (self.work / 'mode').write_text('handoff-failed')
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.result_json()['error']['code'], 'AGENT_REPORTED_FAILED')
+
+    def test_nonzero_native_exit_does_not_start_closeout(self):
+        (self.work / 'mode').write_text('handoff-exit-error')
+        self.assertEqual(self.invoke(), 1)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.result_json()['error']['code'], 'NATIVE_ENGINE_FAILED')
+
     def result_json(self):
         return json.loads(self.result.read_text())
 
@@ -184,12 +242,15 @@ class BridgeTest(unittest.TestCase):
         (self.work / 'mode').write_text('shared')
         self.assertEqual(self.invoke(), 0)
         prompt = json.loads(self.calls()[0])
-        self.assertIn('rsi-kaggle-optimize', str(prompt))
+        self.assertIn('rsi-kaggle-ops', str(prompt))
+        self.assertNotIn('rsi-tabular-modeling', str(prompt))
+        self.assertNotIn('rsi-kaggle-optimize', str(prompt))
+        self.assertEqual(sorted(p.parent.name for p in (self.work/'.engine/frozen').rglob('SKILL.md')), ['rsi-agent', 'rsi-kaggle-ops'])
         self.assertNotIn('Skill rsi-', str(prompt))
         event = json.loads((self.work / '.engine/skill-events.jsonl').read_text())
-        self.assertEqual(event['skill'], 'rsi-using-skills')
+        self.assertEqual(event['skill'], 'rsi-kaggle-ops')
         self.assertEqual(event['scope'], 'agent')
-        shared = self.work / '.engine/frozen/library/rsi-artifact-check/SKILL.md'
+        shared = self.work / '.engine/frozen/library/rsi-kaggle-ops/SKILL.md'
         shared.write_text('changed shared method')
         self.assertEqual(self.invoke(resume=True), 1)
         self.assertEqual(len(self.calls()), 1)

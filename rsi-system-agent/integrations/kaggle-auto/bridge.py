@@ -2,6 +2,7 @@
 """RSI Agent / Claude Code adapter for kaggle-auto engine protocol v1 (stdlib)."""
 import argparse
 import codecs
+from contextlib import contextmanager
 import fcntl
 import hashlib
 from importlib.resources import files
@@ -26,8 +27,14 @@ from rsi_skills import catalog as skills_catalog, fingerprint, install as instal
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-STRATEGY = 'rsi-agent-p0071-u004-v5'
+STRATEGY = 'rsi-agent-p008-u004-v1'
+METHOD_VERSIONS = {'skill': '0.7.0-candidate', 'P': 'p008-candidate', 'U': 'u004-candidate'}
 DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
+HANDOFF_PROMPT = ('上一回合正常退出，但交付状态仍为running。现在只做收尾：'
+                  '先核对现有产物、检查点和本任务已有后台作业，不重复启动作业；'
+                  '不开展新实验、训练或选型，不修改候选预测。'
+                  '确认已经完成就将.engine/solver-result.json原子写为completed；'
+                  '未完成就如实写failed并保留已有候选与未完成原因。原截止不变。')
 
 
 def load_skills_config(value=None):
@@ -36,6 +43,29 @@ def load_skills_config(value=None):
         value = DEFAULT_SKILLS_CONFIG if DEFAULT_SKILLS_CONFIG.is_file() else {
             'library_path': str(files('rsi_skills')), 'selection': 'auto'}
     return load_config(value)
+
+
+def output_token_rejection(event):
+    """Recognize the concrete provider limit error, without storing prompt/error text."""
+    if event.get('api_error_status') != 400:
+        return None
+    text = json.dumps({name: event.get(name) for name in ('result', 'errors', 'error')})
+    match = re.search(r'max_tokens.*?expected a value\s*<=\s*(\d+),\s*but got\s*(\d+)',
+                      text, re.I | re.S)
+    if not match:
+        return None
+    allowed, requested = map(int, match.groups())
+    return {'requested': requested, 'allowed': allowed} if 0 < allowed < requested else None
+
+
+def cc_output_tokens(task):
+    options = task.get('task', {}).get('cc_model_options', {})
+    if not isinstance(options, dict) or set(options) - {'maxTokens'}:
+        raise ValueError('Unsupported CC model option')
+    value = options.get('maxTokens')
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ValueError('CC maxTokens must be a positive integer')
+    return value
 
 
 class NativeEvents:
@@ -52,6 +82,8 @@ class NativeEvents:
         self.required_mcp = set(required_mcp)
         self.mcp_ready = not self.required_mcp
         self.mcp_failed = False
+        self.output_token_rejection = None
+        self.native_version = None
 
     def consume(self, line):
         key = os.environ['KAGGLE_AUTO_API_KEY']
@@ -63,6 +95,8 @@ class NativeEvents:
             self.artifacts.event('native.output', {'text':line})
         try:
             event = json.loads(line)
+            if event.get('type') == 'system' and event.get('subtype') == 'init':
+                self.native_version = event.get('claude_code_version')
             if self.required_mcp and event.get('type') == 'system' and event.get('subtype') == 'init':
                 connected = {item['name'] for item in event.get('mcp_servers', []) if item.get('status') == 'connected'}
                 self.mcp_ready = self.required_mcp <= connected
@@ -82,9 +116,16 @@ class NativeEvents:
                 elif any(word in text for word in ('authentication_error', 'authentication failed', 'invalid_api_key', 'invalid api key', 'refresh token was revoked')) or re.search(r'\b401\b', text):
                     self.failure = 'AUTHENTICATION_FAILED'
                     public['error'] = {'code': self.failure}
+                elif 'econnreset' in text or 'connection dropped' in text or 'connection reset by peer' in text:
+                    self.failure = 'PROVIDER_TRANSPORT_INTERRUPTED'
+                    public['error'] = {'code': self.failure, 'resumable': True}
                 else:
                     self.failure = 'PROVIDER_REQUEST_FAILED'
-                    public['error'] = {'code': self.failure}
+                    self.output_token_rejection = output_token_rejection(event)
+                    if self.output_token_rejection:
+                        public['provider_rejection'] = {**self.output_token_rejection, 'http_status': 400}
+                    else:
+                        public['error'] = {'code': self.failure}
             usage = event.get('usage', {})
             if isinstance(usage, dict):
                 public['usage'] = {k: usage[k] for k in ('input_tokens', 'output_tokens')
@@ -159,7 +200,7 @@ def framework_sources():
                for p in sorted((methods / 'rsi-agent').rglob('*.md'))]
     sources += [(p, Path('memory') / p.relative_to(memory)) for p in sorted(memory.rglob('*.md'))]
     sources += [(HERE / name, Path('integrations/kaggle-auto') / name)
-                for name in ('README.md', 'dsh.md', 'prompt.md', 'dsh_prompt.md', 'engine.example.json')]
+                for name in ('task-guide.md', 'prompt.md', 'dsh_prompt.md')]
     return sources
 
 
@@ -319,6 +360,9 @@ def native_environment(task, work):
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
     for tier in ('HAIKU', 'SONNET', 'OPUS'):
         env[f'ANTHROPIC_DEFAULT_{tier}_MODEL'] = task['model']['name']
+    output_tokens = cc_output_tokens(task)
+    if output_tokens is not None:
+        env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(output_tokens)
     return env
 
 
@@ -375,6 +419,8 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             value['candidate'] = best
         if error:
             value['error'] = {'code': error}
+            if error == 'PROVIDER_TRANSPORT_INTERRUPTED':
+                value['error']['resumable'] = True
         write_json(result_path, value)
         if artifacts:
             artifacts.event('candidate.published' if best else 'engine.status', value)
@@ -445,7 +491,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                           'framework_sha256': framework,
                           'session_id': str(uuid.uuid4()), 'launched': False, 'native_invocations': 0,
                           'research_stop_policy': stop_policy, 'delivery_reserve_seconds': reserve,
-                          'versions': {'skill': '0.6.1-candidate', 'P': 'p007.1-candidate', 'U': 'u004-candidate', 'M': memory_id, 'harness': 'claude-code'},
+                          'versions': {**METHOD_VERSIONS, 'M': memory_id, 'harness': 'claude-code'},
                           'files': manifest}
             write_json(engine / 'task.json', task)
             write_json(checkpoint_path, checkpoint)
@@ -473,6 +519,11 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             publish('failed', 'DEADLINE_REACHED')
             return 1
         env = native_environment(task, work)
+        recovery = checkpoint.get('output_token_recovery')
+        if recovery:
+            configured = cc_output_tokens(task)
+            env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(min(configured, recovery['allowed'])
+                                                       if configured else recovery['allowed'])
         required_mcp = write_mcp_config(engine / 'mcp.json', task, work)
         if required_mcp:
             env['MCP_TOOL_TIMEOUT'] = str(max(item.get('toolCallTimeoutMs', 300000) for item in task['task']['mcp_servers']))
@@ -486,6 +537,8 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
         else:
             prompt += '\n本任务允许依据证据自主完成；有效候选与最终状态按原合同交付。'
         prompt += '\n' + snapshot.discover(events=engine / 'skill-events.jsonl', scope='agent', relative_to=work)
+        if checkpoint.get('handoff_recovery'):
+            prompt = HANDOFF_PROMPT
         native_path = engine / 'solver-result.json'
         while True:
             if stopped:
@@ -518,6 +571,16 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                         return 130
                     exited = process.poll() is not None
                     events.poll(final=exited)
+                    if events.native_version:
+                        old_version = checkpoint.get('native_version')
+                        if old_version and old_version != events.native_version:
+                            publish('failed', 'HARNESS_VERSION_CHANGED')
+                            return 1
+                        if not old_version:
+                            checkpoint['native_version'] = events.native_version
+                            write_json(checkpoint_path, checkpoint)
+                            artifacts.event('harness.initialized', {'version': events.native_version,
+                                'configured_max_output_tokens': env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS')})
                     artifacts.refresh()
                     try:
                         raw = native_path.read_bytes()
@@ -543,8 +606,38 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                         publish('budget_exhausted', 'PROVIDER_QUOTA_EXHAUSTED')
                         return 0
                     if events.failure:
+                        rejection = events.output_token_rejection
+                        current_cap = env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS')
+                        if (rejection and not checkpoint.get('output_token_recovery') and
+                                (current_cap is None or rejection['allowed'] < int(current_cap)) and
+                                time.time() < deadline):
+                            # Recover one concrete transport rejection within this same run.
+                            # The original task, session, candidate and absolute deadline stay fixed.
+                            recovery = {**rejection, 'http_status': 400, 'at': time.time(),
+                                'session_id': checkpoint['session_id'],
+                                'failed_native_invocation': checkpoint['native_invocations'],
+                                'research_deadline_epoch': deadline}
+                            checkpoint['output_token_recovery'] = recovery
+                            write_json(checkpoint_path, checkpoint)
+                            write_json(engine / 'output-token-recovery.json', recovery)
+                            artifacts.event('model.output_limit_recovery', recovery)
+                            stop_tree(process)
+                            events.poll(final=True)
+                            events.close()
+                            events = None
+                            process = None
+                            env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(rejection['allowed'])
+                            break
+                        if events.failure == 'PROVIDER_TRANSPORT_INTERRUPTED':
+                            write_json(engine / 'transport-interruption.json', {
+                                'status': 'interrupted', 'at': time.time(),
+                                'session_id': checkpoint['session_id'],
+                                'native_invocations': checkpoint['native_invocations'],
+                                'original_research_deadline_epoch': deadline,
+                                'candidate_preserved': best is not None,
+                                'resume_requires_existing_job_and_checkpoint_reconciliation': True})
                         publish('failed', events.failure)
-                        return 1
+                        return 75 if events.failure == 'PROVIDER_TRANSPORT_INTERRUPTED' else 1
                     if time.time() >= deadline:
                         research_window_complete = stop_policy == 'fixed-deadline' and best is not None
                         publish('completed' if stop_policy == 'fixed-deadline' and best is not None else 'failed',
@@ -562,6 +655,28 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                         if healthy and state.get('status') == 'completed' and best is not None:
                             publish('completed')
                             return 0
+                        if healthy and state.get('status') == 'running' and best is not None:
+                            if not checkpoint.get('handoff_recovery'):
+                                checkpoint['handoff_recovery'] = {
+                                    'at': time.time(), 'session_id': checkpoint['session_id'],
+                                    'research_deadline_epoch': deadline,
+                                    'after_native_invocation': checkpoint['native_invocations']}
+                                write_json(checkpoint_path, checkpoint)
+                                artifacts.event('handoff.recovery_started', checkpoint['handoff_recovery'])
+                                events.close()
+                                events = None
+                                stop_tree(process)
+                                process = None
+                                prompt = HANDOFF_PROMPT
+                                break
+                            publish('failed', 'INCOMPLETE_HANDOFF')
+                            return 1
+                        if healthy and state.get('status') == 'completed' and best is None:
+                            publish('failed', 'MISSING_CANDIDATE')
+                            return 1
+                        if process.returncode == 0 and events.mcp_ready and state.get('status') == 'failed':
+                            publish('failed', 'AGENT_REPORTED_FAILED')
+                            return 1
                         publish('failed', 'NATIVE_ENGINE_FAILED')
                         return 1
                     time.sleep(0.2)
@@ -584,6 +699,46 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
             signal.signal(sig, handler)
 
 
+@contextmanager
+def resource_service(workspace, registry, executable, completed_resume=False):
+    """Start the deployment's resource service before exposing its MCP tool."""
+    if registry is None or completed_resume:
+        yield
+        return
+    from rsi_agent import tools
+    workspace=Path(workspace).resolve();registry=Path(registry).resolve()
+    end=tools.deadline(workspace)
+    expected={'registry_path':str(registry),'deadline_epoch':tools.read(workspace/'control/BASELINE_SUPPORT.json')['deadline_epoch']}
+    heartbeat=tools.read(workspace/'artifacts/resources/service.json')
+    running=heartbeat.get('status')=='running' and time.time()-heartbeat.get('checked_epoch',0)<15
+    if running:
+        if tools.read(workspace/'control/RESOURCE_BINDING.json')!=expected:
+            raise ValueError('Existing resource service belongs to another binding')
+        yield
+        return
+    logs=workspace/'.engine';logs.mkdir(parents=True,exist_ok=True)
+    with (logs/'resource-service.log').open('a') as log:
+        process=subprocess.Popen([str(executable),'-m','rsi_ml.resources','--workspace',str(workspace),'--registry',str(registry)],stdout=log,stderr=log)
+        try:
+            until=min(end,time.time()+15)
+            while time.time()<until:
+                heartbeat=tools.read(workspace/'artifacts/resources/service.json')
+                if heartbeat.get('status')=='running' and time.time()-heartbeat.get('checked_epoch',0)<15:
+                    if tools.read(workspace/'control/RESOURCE_BINDING.json')!=expected:
+                        raise ValueError('Resource service binding differs')
+                    break
+                if process.poll() is not None:raise RuntimeError('Resource service failed; inspect its task log')
+                time.sleep(.1)
+            else:raise TimeoutError('Resource service was not ready within the original task window')
+            yield
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:process.wait(timeout=5)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+            tools.write(workspace/'artifacts/resources/service.json',{'status':'stopped','checked_epoch':time.time(),'capabilities':['resources']})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--write-engine-config', type=Path, help='Write a local descriptor with absolute paths and exit')
@@ -595,7 +750,11 @@ def main():
     parser.add_argument('--framework-fingerprint', help='Exact main Agent, experience view and adapter identity')
     parser.add_argument('--research-stop-policy', choices=('agent-decides', 'fixed-deadline'), default='agent-decides', help='Ordinary autonomous task or fixed-duration research comparison')
     parser.add_argument('--delivery-reserve-seconds', type=float, default=0, help='Time reserved from the original task deadline for delivery; required for fixed-deadline')
+    parser.add_argument('--resource-registry', type=Path, help='Host-owned inventory for this deployment')
+    parser.add_argument('--resource-service-python', type=Path, help='Explicit research-host interpreter for the resource service')
     args = parser.parse_args()
+    if bool(args.resource_registry)!=bool(args.resource_service_python):
+        parser.error('Supply resource registry and research-host interpreter together')
     try:
         execution_policy(args.research_stop_policy, args.delivery_reserve_seconds)
     except ValueError as error:
@@ -610,13 +769,21 @@ def main():
                    '--research-stop-policy', args.research_stop_policy, '--delivery-reserve-seconds', str(args.delivery_reserve_seconds)]
         if config_path is not None:
             command += ['--skills-config', str(config_path.resolve())]
+        if args.resource_registry is not None:
+            command += ['--resource-registry',str(args.resource_registry.resolve()),'--resource-service-python',str(args.resource_service_python.absolute())]
         write_json(args.write_engine_config, {'name': 'rsi-agent', 'strategy_version': strategy_version(dependency, framework, args.research_stop_policy, args.delivery_reserve_seconds),
                    'command': command,
                    'protocols': ['anthropic-messages']})
         return 0
     if not all((args.task, args.result, args.workspace)):
         parser.error('Supply task, result and workspace paths')
-    return run(args.task, args.result, args.workspace, args.claude, args.skills_fingerprint, args.framework_fingerprint, args.skills_config, args.research_stop_policy, args.delivery_reserve_seconds)
+    completed_resume=(os.environ.get('KAGGLE_AUTO_RESUME')=='1' and args.result.is_file() and read_json(args.result).get('status')=='completed')
+    try:
+        with resource_service(args.workspace,args.resource_registry,args.resource_service_python,completed_resume):
+            return run(args.task, args.result, args.workspace, args.claude, args.skills_fingerprint, args.framework_fingerprint, args.skills_config, args.research_stop_policy, args.delivery_reserve_seconds)
+    except (OSError,ValueError,RuntimeError,TimeoutError):
+        write_json(args.result,{'engine_protocol_version':1,'status':'failed','error':{'code':'RESOURCE_SERVICE_UNAVAILABLE'}})
+        return 1
 
 
 if __name__ == '__main__':

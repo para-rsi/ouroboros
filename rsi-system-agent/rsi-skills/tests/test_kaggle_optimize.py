@@ -8,7 +8,7 @@ import tempfile
 import types
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'skills/composite/rsi-kaggle-optimize/scripts/regression.py'
+SCRIPT = Path(__file__).resolve().parents[1] / 'skills/atomic/rsi-kaggle-ops/scripts/regression.py'
 gate = types.ModuleType('gate')
 exec(compile(SCRIPT.read_bytes(), str(SCRIPT), 'exec'), gate.__dict__)
 

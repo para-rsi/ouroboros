@@ -4,7 +4,7 @@
 
 | 仓库 | 拥有的内容 | 依赖 |
 | --- | --- | --- |
-| rsi-skills | 可复用原子/组合技能、整库快照、渐进加载 API | Python 标准库 |
+| rsi-skills | Kaggle 操作 Skill、整库快照、渐进加载 API | Python 标准库 |
 | rsi-agent | 主 Agent、研究循环、P/U、任务与经验状态、原生会话恢复 | rsi-skills |
 | rsi-workflow | 步骤调度、Solver/Optimizer、评分、预算、候选选择 | rsi-skills |
 | kaggle-auto | 比赛准备、统一引擎协议、截止与平台提交 | 可选 rsi-agent/rsi-workflow 引擎；独立 goal 基线 |
@@ -22,7 +22,7 @@ flowchart TD
 
 ## 安装依赖
 
-两个框架在 pyproject.toml 声明 `rsi-skills>=0.2,<0.3`。本地开发使用显式相邻 checkout：
+当前主 Agent 使用 `rsi-skills>=0.3,<0.4`。仍引用旧技能名称的框架保持自己的旧版依赖，不自动升级。公共读取 API 继续兼容，默认技能目录已精简为一个平台 Skill。本地开发使用显式相邻 checkout：
 
 ```toml
 [tool.uv.sources]
@@ -45,11 +45,11 @@ snapshot = install(Path("/path/to/run/skills"))
 # 恢复：只打开原快照，不从当前源码重建。
 snapshot = open_snapshot(Path("/path/to/run/skills"))
 entries = snapshot.entries()
-body = snapshot.read("rsi-using-skills", events=Path("/path/to/run/skill-events.jsonl"), scope="agent")
+body = snapshot.read("rsi-kaggle-ops", events=Path("/path/to/run/skill-events.jsonl"), scope="agent")
 
 # 固定工作流：资源留在该步骤可见的工作区；只将所选正文放入上下文。
 step = snapshot.stage(Path("/path/to/run/trial-0000"))
-prompt = step.render(["rsi-solve-tabular-task"],
+prompt = step.render(["rsi-kaggle-ops"],
                      events=Path("/path/to/run/trial-0000/skill-events.jsonl"), scope="solver")
 ```
 
@@ -63,9 +63,9 @@ prompt = step.render(["rsi-solve-tabular-task"],
 
 ```bash
 python /path/to/run/skills/.rsi-runtime.py list
-python /path/to/run/skills/.rsi-runtime.py read rsi-using-skills \
+python /path/to/run/skills/.rsi-runtime.py read rsi-kaggle-ops \
   --events /path/to/run/skill-events.jsonl --scope agent
-python /path/to/run/skills/.rsi-runtime.py read rsi-kaggle-optimize \
+python /path/to/run/skills/.rsi-runtime.py read rsi-kaggle-ops \
   --resource references/regression-contract.md \
   --events /path/to/run/skill-events.jsonl --scope agent
 ```

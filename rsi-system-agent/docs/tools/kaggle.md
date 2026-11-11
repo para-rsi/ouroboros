@@ -1,6 +1,6 @@
 # Kaggle 提交、查分与恢复
 
-当前接入由 **kaggle-auto** 正式提交，DS＋DSH 的 RSI Agent 负责产生可评价候选。Notebook 调试、正式提交与按 ID 查分分别记录；不导入旧比赛发布特例。
+当前接入由 **kaggle-auto** 正式提交，CC＋DeepSeek 的 RSI Agent 负责产生可评价候选。Notebook 调试、正式提交与按 ID 查分分别记录；不导入旧比赛发布特例。
 
 实现依据固定为 kaggle-auto `d67d206f917a095f5a6aee95f50c38599b8144a8`：[引擎协议](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/docs/engine-adapter.md)、[Notebook 网关](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/kaggle_gateway.py)、[查分工具](https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/submissions.py)。
 

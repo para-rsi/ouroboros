@@ -14,7 +14,7 @@ from rsi_agent.artifacts import RunArtifacts
 from rsi_skills import catalog, fingerprint, open_snapshot
 
 DSH_VERSION='0.2.1-rc.5'
-STRATEGY='rsi-agent-dsh-p0071-u004-v1'
+STRATEGY='rsi-agent-dsh-p008-u004-v1'
 HERE=Path(__file__).resolve().parent
 
 
@@ -143,7 +143,7 @@ def run_locked(task_path,result_path,work,command,expected_version,skills_id,fra
             memory_id=common.bind_memory(engine/'frozen',manifest,task.get('task',{}).get('research_memory'))
             checkpoint={'task_identity':common.identity(task),'implementation':implementation,'files':manifest,
                         'native_command':command,'dsh_version':expected_version,'session_id':None,'launched':False,
-                        'versions':{'skill':'0.6.1-candidate','P':'p007.1-candidate','U':'u004-candidate','M':memory_id,'harness':'dsh','harness_version':expected_version}}
+                        'versions':{**common.METHOD_VERSIONS,'M':memory_id,'harness':'dsh','harness_version':expected_version}}
             common.write_json(engine/'task.json',task);common.write_json(path,checkpoint)
         if time.time()>=deadline:raise TimeoutError('Original deadline expired')
         env=native_environment(task,work)

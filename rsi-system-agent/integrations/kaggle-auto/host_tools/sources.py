@@ -132,6 +132,48 @@ def current_kernel_version(api, ref):
         return None
 
 
+def kernel_request():
+    from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+    return ApiGetKernelRequest()
+
+
+def pull_kernel(api, ref, folder, version=None):
+    """Use the SDK's explicit version field, not a version appended to its slug.
+
+    Kaggle 2.2.4 kernels_pull constructs kernel_slug='slug/version', which the
+    current GetKernel API rejects. Its supported request has version_label.
+    """
+    owner, slug = ref.split('/')
+    request = kernel_request()
+    request.user_name, request.kernel_slug = owner, slug
+    if version is not None:
+        label = str(version)
+        request.version_label = 'v' + label if label.isdigit() else label
+    with api.build_kaggle_client() as client:
+        response = client.kernels.kernels_api_client.get_kernel(request)
+    blob, metadata = response.blob, response.metadata
+    language, kind = blob.language.lower(), blob.kernel_type.lower()
+    extensions = {('python', 'notebook'): '.ipynb', ('python', 'script'): '.py',
+                  ('r', 'notebook'): '.irnb', ('r', 'script'): '.R',
+                  ('rmarkdown', 'script'): '.Rmd', ('julia', 'notebook'): '.ijlnb',
+                  ('julia', 'script'): '.jl', ('sqlite', 'script'): '.sql'}
+    extension = extensions[(language, kind)]
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    filename = slug + extension
+    (folder / filename).write_text(blob.source, encoding='utf-8')
+    fields = {'id': 'ref', 'id_no': 'id', 'title': 'title', 'language': 'language',
+              'kernel_type': 'kernel_type', 'is_private': 'is_private', 'enable_gpu': 'enable_gpu',
+              'enable_tpu': 'enable_tpu', 'enable_internet': 'enable_internet',
+              'dataset_sources': 'dataset_data_sources', 'kernel_sources': 'kernel_data_sources',
+              'competition_sources': 'competition_data_sources', 'model_sources': 'model_data_sources',
+              'docker_image': 'docker_image', 'machine_shape': 'machine_shape'}
+    value = {key: getattr(metadata, source, None) for key, source in fields.items()}
+    value['code_file'] = filename
+    save(folder / 'kernel-metadata.json', value)
+    return folder / filename
+
+
 def _source_manifest(folder):
     """Describe what came with a pulled notebook: entry, assets, size."""
     folder = Path(folder)
@@ -289,7 +331,7 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
                                              'execution': 'not_run'})
             continue
         try:
-            api.kernels_pull(kernel, str(folder), metadata=True, quiet=True)
+            pull_kernel(api, candidate['ref'], folder, requested)
             sources = list(folder.glob('*.ipynb')) + list(folder.glob('*.py')) + list(folder.glob('*.R'))
             if not sources or not all(p.stat().st_size for p in sources):
                 raise ValueError('No readable notebook or script returned')

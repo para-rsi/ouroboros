@@ -1,6 +1,6 @@
 # RSI Agent repository
 
-本仓库拥有主 Agent 的 `skills/rsi-agent`、执行与恢复、设计文档和经过明确整理的经验文本；通用任务技能通过 rsi-skills 依赖提供，不复制维护。父工作区规则仍适用。
+本仓库拥有主 Agent 的 `skills/rsi-agent`、执行与恢复、设计文档和经过明确整理的经验文本；Kaggle 平台操作 Skill 通过 rsi-skills 依赖提供，不复制维护；通用研究原则仅维护在主 Skill，不另建领域配方或组合研究流程。父工作区规则仍适用。
 
 当前执行主入口是 `rsi_agent.bridge`（CC＋DeepSeek）；`rsi_agent.dsh_bridge` 是可选 DSH 原生接入；公开研究服务在 `integrations/kaggle-auto/host_tools/`。只保留当前能力，不复制旧实验调度、比赛特例、历史方法包或运行结果。平台提交由 kaggle-auto 负责；GPU 等外部服务必须显式绑定。
 

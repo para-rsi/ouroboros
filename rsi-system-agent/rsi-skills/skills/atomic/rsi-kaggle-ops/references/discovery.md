@@ -1,18 +1,13 @@
----
-name: rsi-kaggle-open-sota
-description: Use when a specified Kaggle competition or leaderboard needs its best public notebooks, metric direction and time-stamped leaderboard position estimates, with code and score evidence.
----
-
 # 获取 Kaggle 公开最佳方案
 
 输入是 Kaggle 比赛 slug、比赛 URL 或榜单 URL，以及所需结果数和榜单类型。输出当前可见、按实际指标方向排序的公开方案，以及每个分数对应的当前榜单位置估算、榜单时间、代码链接和 Score 来源。
 
 ## 抓取
 
-运行本技能目录下的 `scripts/discover.py`。只需 Python 3.10+ 标准库；不依赖看板项目、Kaggle SDK 或账号凭据。相对路径以本技能所在目录为基准解析，输出目录放在当前任务工作区，不能放入技能目录。
+运行所属 Skill 目录下的 `scripts/discover.py`。只需 Python 3.10+ 标准库；不依赖看板项目、Kaggle SDK 或账号凭据。相对路径以本技能所在目录为基准解析，输出目录放在当前任务工作区，不能放入技能目录。
 
 ```bash
-python3 /path/to/rsi-kaggle-open-sota/scripts/discover.py \
+python3 /path/to/rsi-kaggle-ops/scripts/discover.py \
   'https://www.kaggle.com/competitions/COMPETITION/leaderboard' \
   --top 10 --max-pages 3 --output-dir /path/to/task/kaggle-discovery
 ```

@@ -18,7 +18,7 @@ uv run rsi-agent-dsh --write-engine-config /tmp/rsi-agent-engine.json \
   --dsh-version 0.2.1-rc.5
 ```
 
-生成配置不会启动模型；运行时检查实际 `--version`。策略前缀为 `rsi-agent-dsh-p0071-u004-v1`，描述同时绑定当前实现、完整共享技能和原生 argv。DSH 配置使用上面的 rsi-agent-dsh 命令单独生成；engine.example.json 描述的是 CC 主线。
+生成配置不会启动模型；运行时检查实际 `--version`。策略前缀为 `rsi-agent-dsh-p008-u004-v1`，描述同时绑定当前实现、完整共享技能和原生 argv。DSH 配置使用上面的 rsi-agent-dsh 命令单独生成；engine.example.json 描述的是 CC 主线。
 
 在 kaggle-auto 仓库使用原授权请求启动；恢复沿用同一配置、请求、工作区和 run ID：
 

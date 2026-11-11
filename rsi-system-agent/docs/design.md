@@ -4,13 +4,19 @@
 
 这是一套自主研究 Skill 加工程工具。P/M/U 的研究判断保留在文本中，工程代码处理实际调用、冻结、恢复和回执。方法细节及论文来源见 [P/M/U 方法](method.md)。
 
+## 两个 Skill 与工具
+
+通用研究入口为 skills/rsi-agent/SKILL.md，P/M/U 的按需参考仍归同一个 Skill。共享依赖 0.3 提供唯一的平台入口 rsi-kaggle-ops；不再提供表格配方、技能路由或组合研究流程。主线与可选 DSH 都冻结这两个入口和必要的 task-guide.md，并由实际目录生成发现提示。
+
+搜索、Discuss、代码/资产获取、GPU/MID 客户端、Notebook 与正式交付能力保持各自归属。平台 Skill 不替 Agent 选研究路线，也不承诺未部署的服务。历史冻结任务不更新，旧版共享库仍由旧任务的固定依赖与快照读取器使用。
+
 ## 先分清四层
 
 | 层 | 负责什么 | 当前代码归属 |
 | --- | --- | --- |
 | 任务与平台 | 比赛输入、允许的工具/资源、原预算、Notebook 调试、正式提交与查分 | 外部 kaggle-auto |
 | 执行适配 | 接收任务，冻结 Skill/M，启动执行器，续接原会话，保存候选与过程 | 本仓 bridge.py、artifacts.py |
-| 自主研究 | 阅读 P/M 与共享技能，调研、写代码、实验、评价并修改当前解法 T | 原生 CC＋DeepSeek，方法在 skills/rsi-agent/ |
+| 自主研究 | 阅读 P/M 与按需平台技能，调研、写代码、实验、评价并修改当前解法 T | 原生 CC＋DeepSeek，方法在 skills/rsi-agent/ |
 | 工具能力 | 文件与命令执行，公开资料、Discuss、源码和资产；外部计算请求 | CC 原生工具、本仓 MCP 客户端与研究服务、已登记资源服务 |
 
 **DeepSeek 是控制研究 Agent 的模型，CC 是给它文件、命令和会话能力的执行器。** 工作区训练的分类器、检测模型等属于当前解法 T，与这个研究模型是两件事。
@@ -22,7 +28,7 @@ flowchart TD
     K["kaggle-auto<br/>任务、模型配置、原预算"] --> A["本仓 CC 适配器<br/>启动、冻结、恢复、候选"]
     A --> C["CC＋DeepSeek<br/>自主调研、实验、评价和改进 T"]
     P["冻结 P＋本次 M<br/>Markdown Skill"] --> C
-    S["锁定的 rsi-skills<br/>目录发现、按需读取"] --> C
+    S["rsi-kaggle-ops<br/>平台操作、按需读取"] --> C
     C --> T["本仓 MCP / 命令客户端"]
     T --> R["本仓研究服务<br/>搜索、Discuss、代码、资产"]
     T -. "已登记时" .-> G["外部 GPU / MID 服务"]
@@ -34,12 +40,14 @@ flowchart TD
 
 S/E/O 分别是解题、评价和改进职责：研究者解题、检查结果，再决定怎样改 T。当前主线由一个研究 Agent 承担这些职责。rsi-system-workflow 是另一套独立引擎，只有操作者选择它时才运行，不属于这条调用链。
 
+解法模型、外部训练数据、训练方式和新构造由研究Agent自主选择；部署方明确授权资源池、任务上限和可用请求渠道。历史实验额度不是新任务默认值，扩大资源也不能靠修改研究提示绕过宿主。
+
 公开研究服务提供事实和资产，不替研究者生成解法。公开方案是否复现、组合或自行构建，由 P 和当前证据决定；服务不存在或读取失败不能当成方法不可执行的证据。
 
 ## 一轮任务的实际过程
 
 1. **任务进入。** kaggle-auto 提供任务合同、模型路由、Key 变量、原截止和允许的工具。适配器生成本次冻结输入与原生会话；M 未指定时使用空视图。
-2. **Agent 研究。** CC 使用本次模型和原生工具，按需读取 Skill、M 和完整共享技能目录，调研并修订 T。工具连接、计算、模型训练和失败都占用本次预算。
+2. **Agent 研究。** CC 使用本次模型和原生工具，读取通用研究 Skill，按需读取 M 与 Kaggle 操作 Skill，调研并修订 T。工具连接、计算、模型训练和失败都占用本次预算。
 3. **形成候选。** Agent 写 solver-result.json，提供真实文件或经过工具调试的 Notebook 操作 ID。适配器固定文件字节并交付，保留原生事件、实验修订与候选。
 4. **平台验收。** kaggle-auto 按已授权额度执行正式提交，保存 submission ID 并查分。本地验证、引擎完成、平台接收和正式得分分别记录。
 
@@ -68,12 +76,13 @@ flowchart LR
 
 第二张图是基本研究与经验更新循环。U 自修改还要使用真实更新经历 R，并比较新旧 U 产生的后继；完整要求见[方法说明](method.md)。**本仓提供方法文本和 M 装载，尚未实现自动调度完整学习闭环的控制器。** 可以在获准的原生 Agent 会话中按 U 复盘，再把批准的研究 M 视图装入新任务；写出候选不等于已经验证有效。
 
-## 三种执行方式的定位
+## 执行方式的定位
 
 | 方式 | 实际入口 | 当前定位 |
 | --- | --- | --- |
 | CC＋DeepSeek | rsi-agent / rsi-agent-claude → bridge.py | 默认主线；对接 kaggle-auto 文件协议 |
 | DSH＋DeepSeek | rsi-agent-dsh → dsh_bridge.py | 可选原生 headless；单独生成描述，保持自己的会话语义 |
+| Pi＋任务模型 | rsi-agent-pi → pi_bridge.py | 可选原生 CLI；同一工具绑定转换为 Pi MCP，保持原会话及总截止 |
 | Codex＋Astra | integrations/codex/native_codex.py | 独立单回合对照助手；需要已准备工作区与登录态，不是可直接替换的 kaggle-auto 引擎描述 |
 
 选定的执行器属于任务条件。恢复已有任务不切换执行器；可选功能不会自动参与 CC 主线。详见 [CC 接入](../integrations/kaggle-auto/README.md)、[可选 DSH](../integrations/kaggle-auto/dsh.md)、[Codex 对照](../integrations/codex/README.md)。
@@ -86,9 +95,10 @@ flowchart LR
 | --- | --- |
 | skills/rsi-agent/ | 主 Skill、研究/公开调研/记忆/学习/评价/执行参考，纯 Markdown |
 | memory/INDEX.md | m000 空经验模板；实际学习所得 M 留在任务目录 |
-| rsi-skills/ | 以 submodule 锁定的完整共享方法库 |
+| rsi-skills/ | 以 submodule 锁定的单一 Kaggle 操作 Skill 与读取器 |
 | [bridge.py](../integrations/kaggle-auto/bridge.py) | CC 主线引擎协议、任务冻结、会话恢复与候选 |
 | [dsh_bridge.py](../integrations/kaggle-auto/dsh_bridge.py) | 可选 DSH 的原生调用和事件语义，复用共享冻结/候选能力 |
+| [pi_bridge.py](../integrations/kaggle-auto/pi_bridge.py) | 可选 Pi 的原生调用、MCP 启用及会话恢复，复用共享冻结/候选能力 |
 | [artifacts.py](../integrations/kaggle-auto/artifacts.py) | 原生事件、实验索引、提交清单与摘要视图 |
 | [tools.py](../integrations/kaggle-auto/tools.py) | MCP/命令客户端、稳定请求 ID 与历史回执读取 |
 | [host_tools/service.py](../integrations/kaggle-auto/host_tools/service.py) | 处理本工作区的公开读取/下载请求，遵守原截止 |

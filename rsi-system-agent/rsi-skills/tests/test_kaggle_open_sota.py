@@ -9,7 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "skills/atomic/rsi-kaggle-open-sota/scripts/discover.py"
+SCRIPT = ROOT / "skills/atomic/rsi-kaggle-ops/scripts/discover.py"
 spec = importlib.util.spec_from_file_location("kaggle_open_sota", SCRIPT)
 discovery = importlib.util.module_from_spec(spec)
 # Do not create bytecode inside the installable skill resource tree.
@@ -140,7 +140,7 @@ class KaggleOpenSota(unittest.TestCase):
             target = Path(temporary) / "runtime skills"
             subprocess.run([sys.executable, str(ROOT / "scripts/skills.py"), "install", "--target", str(target)],
                            check=True, capture_output=True, text=True)
-            helper = target / "rsi-kaggle-open-sota/scripts/discover.py"
+            helper = target / "rsi-kaggle-ops/scripts/discover.py"
             result = subprocess.run([sys.executable, str(helper), "--help"], cwd=temporary, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("--output-dir", result.stdout)

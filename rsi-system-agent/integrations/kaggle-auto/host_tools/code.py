@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 
-from rsi_agent.host_tools.sources import current_kernel_version, host_kaggle_api  # noqa: E402
+from rsi_agent.host_tools.sources import current_kernel_version, host_kaggle_api, pull_kernel  # noqa: E402
 
 CACHE = Path(os.environ.get('RSI_PUBLIC_CODE_CACHE', str(Path.home()/'.cache/rsi/public-code')))
 PREVIEW = 300
@@ -78,7 +78,7 @@ def read_code(ref, version=None, cell=None, full=False):
     if not source_json.is_file():
         folder.mkdir(parents=True, exist_ok=True)
         target = f'{ref}/{resolved}' if resolved else ref
-        api.kernels_pull(target, str(folder), metadata=True, quiet=True)
+        pull_kernel(api, ref, folder, resolved)
         sources = sorted([p for p in folder.iterdir() if p.suffix in ('.ipynb', '.py', '.R')])
         if not sources or not all(p.stat().st_size for p in sources):
             raise ValueError('No readable notebook or script returned')

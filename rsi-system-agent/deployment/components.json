@@ -1,0 +1,19 @@
+{
+  "host": {
+    "repository": "https://github.com/para-rsi/rsi-system-agent.git",
+    "commit": "1c1a422d60fa0c64536bc3a1aa5c61c83bd1ce70",
+    "subdirectory": "research-host",
+    "interpreter": "independent research-host/.venv/bin/python; explicit deployment binding"
+  },
+  "skills": {
+    "repository": "https://github.com/para-rsi/rsi-skills.git",
+    "commit": "7796603e865b1ba596779124a0f0c3a951eda9e1",
+    "submodule": "rsi-skills"
+  },
+  "default_skills": [
+    "rsi-agent",
+    "rsi-kaggle-ops"
+  ],
+  "research_policy": "same text as deployed closeout; experimental key-unknown paragraph not promoted",
+  "release_scope": "local version freeze; no remote push, PR merge or research efficacy claim"
+}

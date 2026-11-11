@@ -22,7 +22,7 @@ class ConfigTest(unittest.TestCase):
             source = root / 'pinned library'
             shutil.copytree(ROOT / 'skills', source / 'skills')
             shutil.copytree(ROOT / 'scripts', source / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
-            body = source / 'skills/atomic/rsi-artifact-check/SKILL.md'
+            body = source / 'skills/atomic/rsi-kaggle-ops/SKILL.md'
             body.write_text(body.read_text() + '\nUnique source fixture.\n')
             config_path = root / 'skills.json'
             config_path.write_text(json.dumps({'library_path': './pinned library', 'selection': 'auto'}))
@@ -30,11 +30,11 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config['library_path'], str(source))
             snapshot = api.install(root / 'run', source=config['library_path'])
             self.assertEqual(snapshot.identity, api.fingerprint(api.catalog(source)))
-            self.assertIn('Unique source fixture.', snapshot.read('rsi-artifact-check'))
+            self.assertIn('Unique source fixture.', snapshot.read('rsi-kaggle-ops'))
             self.assertEqual(len(snapshot.entries()), len(api.catalog()['skills']))
             shutil.rmtree(source)
             self.assertEqual(api.load_config(config_path), config)
-            self.assertIn('Unique source fixture.', api.open_snapshot(root / 'run').read('rsi-artifact-check'))
+            self.assertIn('Unique source fixture.', api.open_snapshot(root / 'run').read('rsi-kaggle-ops'))
 
     def test_rejects_partial_selection_and_duplicate_version(self):
         for value in ({}, {'library_path': '.', 'selection': 'fixed'},

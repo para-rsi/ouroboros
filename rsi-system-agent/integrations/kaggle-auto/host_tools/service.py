@@ -101,7 +101,13 @@ def read_once(workspace, request):
     end = min(policy(workspace)['deadline_epoch'], data['deadline_epoch'])
     if time.time() >= end:
         raise TimeoutError('Original request deadline exhausted')
-    result = execute(data['tool'], data['arguments'], workspace, end)
+    try:
+        result = execute(data['tool'], data['arguments'], workspace, end)
+    except Exception as error:
+        # Keep the actionable failure layer; never serialize headers, keys or raw bodies.
+        result={'status':'error','error_type':type(error).__name__}
+        status=getattr(error,'code',getattr(error,'status',None))
+        if type(status) is int:result['http_status']=status
     response = request.with_name(request.name.replace('req-', 'resp-', 1))
     save(response, {**result, 'checked_epoch': time.time()})
 

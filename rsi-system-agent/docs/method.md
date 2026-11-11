@@ -1,6 +1,6 @@
 # P/M/U 方法与研究来源
 
-当前方法：`0.6.1-candidate / p007.1-candidate / u004-candidate`。研究、公开调研、经验、更新与效果评价分别保存在同一个文本 Skill 的参考文件中；具体行为以当前 [Skill](../skills/rsi-agent/SKILL.md) 为准。
+当前方法：`0.7.0-candidate / p008-candidate / u004-candidate`。研究、公开调研、经验、更新与效果评价分别保存在同一个文本 Skill 的参考文件中；具体行为以当前 [Skill](../skills/rsi-agent/SKILL.md) 为准。
 
 研究方法保持纯 Markdown：主动读规则、Discuss 和关键公开实现，自主选择复现、组合或自研；放弃强公开路线前核实工程卡点，不把所有公开方案原样跑完设成通用门禁。空 M 和 U 关闭是实验条件，不是完整 Skill 的定义。
 
