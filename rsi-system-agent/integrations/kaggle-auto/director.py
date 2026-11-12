@@ -22,7 +22,7 @@ from rsi_agent.bridge import METHOD_VERSIONS, process_identity, read_json, write
 from rsi_agent.director_budget import ModelBudget
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v1'
+ROLE_VERSION = 'director-executor-v2'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -51,6 +51,15 @@ def validate(config):
         raise ValueError('GPU total-ledger binding is not implemented; this version requires gpu_seconds=0')
     if config.get('u_enabled', False):
         raise ValueError('U is disabled in architecture comparisons')
+    reserve = config.get('closeout', {})
+    for key in ('seconds', 'model_requests'):
+        value = reserve.get(key, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError('Closeout reserves must be nonnegative integers')
+    if reserve and config['condition'] != 'D':
+        raise ValueError('Director closeout reserve applies to D; S/I keep their own completion contract')
+    if reserve.get('model_requests', 0) >= budget['model_requests'] or reserve.get('seconds', 0) >= budget['deadline_epoch'] - time.time():
+        raise ValueError('Closeout reserve must fit inside this round total')
     if config['backend'] == 'native':
         if not config.get('authorization_ref'):
             raise ValueError('Native execution needs this task\'s budget authorization reference')
@@ -139,6 +148,7 @@ class Controller:
         self.processes = {}
         self.stop_requested = False
         self.gateway_port = None
+        self.last_live_publish = 0
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / 'CONFIG.json'
         if resume:
@@ -149,6 +159,7 @@ class Controller:
                 if original != config:
                     raise ValueError('Resume configuration changed; the original deadline and conditions remain binding')
             self.state = read_json(self.root / 'STATE.json')
+            self.check_implementation()
         else:
             if path.exists():
                 raise ValueError('Existing run requires --resume; do not overwrite results')
@@ -158,13 +169,16 @@ class Controller:
                     if self.root.is_relative_to(Path(path).resolve()):
                         raise ValueError('Readonly resource mapping would expose this run and sibling investigators')
             self.state = {'schema_version': 1, 'status': 'running', 'tasks': {}, 'decisions': {},
-                          'director': None, 'revision': 0, 'last_director_revision': -1}
+                          'director': None, 'revision': 0, 'last_director_revision': -1,
+                          'director_invocations': 0, 'director_history': {}, 'phase': 'research'}
             write_json(path, self.config)
             self.prepare_inputs()
             self.save()
         self.budget = ModelBudget(self.root, self.config)
         for tid, entry in self.state['tasks'].items():
             self.budget.owner_limits[tid] = entry['task']['budget']
+        (self.root / 'live').mkdir(exist_ok=True)
+        self.publish_live(force=True)
 
     def prepare_inputs(self):
         inputs = self.root / 'inputs'
@@ -175,6 +189,7 @@ class Controller:
             snapshot(source, inputs / 'history' / str(i))
         snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
         write_json(inputs / 'manifest.json', {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
+            'p_entrypoint': str(inputs / 'p_path/SKILL.md'), 'm_entrypoint': str(inputs / 'm_path/INDEX.md'),
             'm_path': str(inputs / 'm_path'), 'startpoint': str(inputs / 'startpoint'),
             'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]})
         for role in ('director', 'executor'):
@@ -195,12 +210,37 @@ class Controller:
             'p_source': self.config['inputs']['p_path'], 'm_source': self.config['inputs']['m_path'],
             'p_version': self.config['inputs']['p_version'], 'm_version': self.config['inputs']['m_version'],
             'role_version': ROLE_VERSION, 'roles': ['inputs/director_role.md', 'inputs/executor_role.md'],
+            'method_delivery': 'exact frozen P/M entry text inline; readonly reference paths',
+            'closeout': self.config.get('closeout', {}), 'director_feedback_protocol': 'revisioned supersession/v2',
             'history_sources': self.config['inputs'].get('history_paths', []),
             'host_commit': git_version(self.config.get('native', {}).get('host_source', HERE)),
             'u_enabled': False, 'backend': self.config['backend']})
 
     def save(self):
+        director = self.state.get('director')
+        if director and director.get('owner'):
+            self.state['director_history'][director['owner']] = dict(director)
         write_json(self.root / 'STATE.json', self.state)
+        if hasattr(self, 'budget'):
+            self.publish_live(force=True)
+
+    def publish_live(self, force=False):
+        if not force and time.time() - self.last_live_publish < .5:
+            return
+        folder = self.root / 'live'
+        folder.mkdir(exist_ok=True)
+        write_json(folder / 'STATE.json', {'revision': self.state['revision'], 'phase': self.state['phase'],
+            'status': self.state['status'], 'tasks': {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
+                for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()})
+        write_json(folder / 'COST.json', {**self.budget_context(), 'view_only': True,
+            'ledger_source': str(self.root / 'COST.json'), 'generated_epoch': time.time()})
+        self.last_live_publish = time.time()
+
+    def method_entries(self):
+        inputs = self.root / 'inputs'
+        return {name: {'path': str(path), 'version': self.config['inputs'][version], 'content': path.read_text()}
+                for name, path, version in [('P', inputs / 'p_path/SKILL.md', 'p_version'),
+                                             ('M', inputs / 'm_path/INDEX.md', 'm_version')]}
 
     def event(self, name, value):
         with (self.root / 'events.jsonl').open('a') as stream:
@@ -217,6 +257,8 @@ class Controller:
             if old['task'] != task:
                 raise ValueError('Task id already identifies different work')
             return  # Repeated report/decision cannot silently restart an executor.
+        if self.config['condition'] == 'D' and (self.state['phase'] == 'closeout' or self.budget.closeout_active()):
+            raise ValueError('Closeout reserve: new research dispatch is closed')
         occupied = sum(e['status'] in ('pending', 'running') for e in self.state['tasks'].values())
         if occupied >= self.config['max_executors']:
             raise ValueError('Active executor limit reached')
@@ -263,9 +305,11 @@ class Controller:
             spec.update(host_namespace=str(self.root / 'implementation/ds41_namespace.py'),
                         host_proxy=str(self.root / 'implementation/host_proxy.py'))
         if role == 'director':
+            spec['readonly'].append(str(self.root / 'live'))
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
             spec['readonly'] += [e['evidence'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
         write_json(evidence / 'SPEC.json', spec)
+        self.budget.owner_phases[owner] = entry.get('phase', 'research')
         command = [sys.executable, '-m', 'rsi_agent.director_native', str(evidence / 'SPEC.json')]
         with (evidence / 'helper.log').open('a') as log:
             process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
@@ -283,9 +327,12 @@ class Controller:
             write_json(work / 'TASK.json', entry['task'])
             entry['deadline_epoch'] = min(self.config['budget']['deadline_epoch'],
                                           time.time() + entry['task']['budget']['seconds'])
+            if self.config['condition'] == 'D' and self.config.get('closeout', {}).get('seconds', 0):
+                entry['deadline_epoch'] = min(entry['deadline_epoch'], self.config['budget']['deadline_epoch'] - self.config['closeout']['seconds'])
             context = {'task': entry['task'], 'global_task': self.config['task'],
                        'inputs': read_json(self.root / 'inputs/manifest.json'), 'execution_startpoint': str(work),
                        'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
+                       'frozen_method_entries': self.method_entries(),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
             # I never receives other investigators' current findings or per-role metadata.
             if self.config['condition'] == 'I':
@@ -296,7 +343,8 @@ class Controller:
             self.start(tid, 'executor', work, prompt, work / 'RETURN.json', entry, fixture)
 
     def start_director(self):
-        number = len(self.state['decisions'])
+        number = self.state['director_invocations']
+        self.state['director_invocations'] += 1
         owner = 'director-' + str(number)
         work = self.root / 'director' / owner
         work.mkdir(parents=True, exist_ok=True)
@@ -304,25 +352,38 @@ class Controller:
                     for tid, e in self.state['tasks'].items()}
         context = {'task': self.config['task'], 'inputs': read_json(self.root / 'inputs/manifest.json'),
                    'feedback': feedback, 'remaining_budget': self.budget_context(),
+                   'frozen_method_entries': self.method_entries(), 'revision': self.state['revision'],
+                   'phase': self.state['phase'], 'closeout': self.config.get('closeout', {}),
+                   'live_state_path': str(self.root / 'live/STATE.json'),
+                   'live_budget_path': str(self.root / 'live/COST.json'),
+                   'previous_decisions': self.state['decisions'], 'last_rejection': self.state.get('last_rejection'),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
         prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
-        entry = {'session': str(uuid.uuid4()), 'deadline_epoch': self.config['budget']['deadline_epoch']}
+        entry = {'session': str(uuid.uuid4()), 'deadline_epoch': self.config['budget']['deadline_epoch'],
+                 'feedback_revision': self.state['revision'], 'phase': self.state['phase'], 'started_epoch': time.time()}
         self.state['director'] = entry
         self.state['last_director_revision'] = self.state['revision']
         fixture = None
         if self.config['backend'] == 'simulation':
-            fixture = self.config['simulation']['decisions'][number]
+            fixture = self.config['simulation']['decisions'][str(self.state['revision'])]
         self.start(owner, 'director', work, prompt, work / 'DECISION.json', entry, fixture)
 
     def budget_context(self):
         limits = self.config['budget']
+        reserve = self.config.get('closeout', {})
+        research_deadline = limits['deadline_epoch'] - reserve.get('seconds', 0)
         return {'limits': limits, 'spent': {k: self.budget.data[k] for k in
             ('model_requests', 'request_bytes', 'input_tokens', 'output_tokens', 'cost_usd')},
             'remaining': {'model_requests': max(0, limits['model_requests'] - self.budget.data['model_requests']),
                           'request_bytes': max(0, limits['request_bytes'] - self.budget.data['request_bytes']),
                           'seconds': max(0, limits['deadline_epoch'] - time.time())},
-            'source': str(self.root / 'COST.json')}
+            'phase': self.state['phase'], 'closeout': self.config.get('closeout', {}),
+            'research_remaining': {
+                'model_requests': max(0, limits['model_requests'] - reserve.get('model_requests', 0) - self.budget.data['model_requests']) if self.state['phase'] == 'research' else 0,
+                'seconds': max(0, research_deadline - time.time()) if self.state['phase'] == 'research' else 0},
+            'research_deadline_epoch': research_deadline,
+            'source': str(self.root / 'live/COST.json')}
 
     def collect_return(self, tid, entry, reason=None):
         path = Path(entry['output'])
@@ -354,7 +415,7 @@ class Controller:
             result = failure(tid, reason or f'Execution/return failure ({type(error).__name__}): {error}; raw output is preserved',
                              'budget_exhausted' if reason == 'allocation_deadline' else 'failed')
         if reason:
-            result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline') else 'failed', 'reason': reason}
+            result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline', 'research_window_closed') else 'failed', 'reason': reason}
         result['backend'] = self.config['backend']
         result['native_records'] = entry['evidence']
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
@@ -384,14 +445,20 @@ class Controller:
         self.finish('completed')
 
     def apply_decision(self, decision):
-        if not {'id', 'action', 'reason', 'evidence_refs'} <= decision.keys():
+        if not {'id', 'action', 'reason', 'evidence_refs', 'based_on_revision'} <= decision.keys():
             raise ValueError('Incomplete Director decision')
         prior = self.state['decisions'].get(decision['id'])
         if prior:
             if prior != decision:
                 raise ValueError('Decision id already identifies different work')
             return
+        if type(decision['based_on_revision']) is not int or decision['based_on_revision'] != self.state['revision']:
+            raise ValueError('Stale Director decision: feedback revision changed')
         action = decision['action']
+        if self.state['phase'] == 'closeout' and action not in ('finish', 'stop'):
+            raise ValueError('Closeout requires finish or stopping existing work; no new research')
+        admission_revision = self.state['revision']
+        admission_budget = self.budget_context()
         if action == 'dispatch':
             for task in decision['tasks']:
                 self.dispatch(task)
@@ -411,7 +478,8 @@ class Controller:
             raise ValueError('Unknown Director action')
         self.state['decisions'][decision['id']] = decision
         self.save()
-        self.event('decision', {'decision': decision})
+        self.event('decision', {'decision': decision, 'admission_revision': admission_revision,
+                               'admission_budget': admission_budget})
 
     def finish(self, status, reason=None):
         self.state.update(status=status, reason=reason)
@@ -427,10 +495,15 @@ class Controller:
             value['error'] = {'code': reason}
         write_json(self.root / 'RESULT.json', value)
 
-    def recover(self):
+    def check_implementation(self):
         for name in ('director.py', 'director_native.py', 'director_budget.py'):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
+
+    def recover(self):
+        self.check_implementation()
+        if self.state['status'] != 'running':
+            return
         for tid, entry in self.state['tasks'].items():
             if entry['status'] == 'running':
                 if process_identity(entry.get('pid', -1)) == entry.get('process_identity') and entry.get('process_identity'):
@@ -441,10 +514,55 @@ class Controller:
             if process_identity(director.get('pid', -1)) == director.get('process_identity') and director.get('process_identity'):
                 raise ValueError('Original Director process is still alive')
             if Path(director['output']).exists():
-                self.apply_decision(read_json(director['output']))
+                try:
+                    self.apply_decision(read_json(director['output']))
+                except ValueError as error:
+                    self.reject_decision(str(error))
                 director['status'] = 'completed'
             else:
-                self.finish('failed', 'Interrupted Director with no durable decision')
+                director['status'] = 'interrupted'
+                director['reason'] = 'Controller recovery: preserve partial native records'
+                self.state['last_director_revision'] = -1
+            self.save()
+
+    def reject_decision(self, reason):
+        self.state['last_rejection'] = {'reason': reason, 'revision': self.state['revision'], 'phase': self.state['phase'], 'epoch': time.time()}
+        self.event('decision.rejected', self.state['last_rejection'])
+        self.state['last_director_revision'] = -1
+        self.save()
+
+    def interrupt_director(self, reason):
+        entry = self.state.get('director')
+        if not entry or entry['status'] != 'running':
+            return
+        process = self.processes.get(entry['owner'])
+        stop_owned(entry, process)
+        if process:
+            process.wait(timeout=3)
+        entry.update(status='superseded', reason=reason, ended_epoch=time.time())
+        self.event('director.superseded', {'owner': entry['owner'], 'reason': reason,
+            'old_revision': entry['feedback_revision'], 'current_revision': self.state['revision']})
+        self.state['last_director_revision'] = -1
+        self.save()
+
+    def enter_closeout(self):
+        if self.state['phase'] == 'closeout':
+            return
+        self.state['phase'] = 'closeout'
+        self.state['revision'] += 1
+        self.interrupt_director('closeout_reserve')
+        for tid, entry in self.state['tasks'].items():
+            if entry['status'] == 'running':
+                stop_owned(entry, self.processes.get(entry['owner']))
+                self.collect_return(tid, entry, 'research_window_closed')
+            elif entry['status'] == 'pending':
+                result = failure(tid, 'Research window closed before launch', 'budget_exhausted')
+                entry.update(status=result['status'], **{'return': result})
+                write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
+                self.state['revision'] += 1
+        self.event('closeout', {'budget': self.budget_context()})
+        self.state['last_director_revision'] = -1
+        self.save()
 
     def run(self):
         self.recover()
@@ -467,33 +585,44 @@ class Controller:
                     self.finish('budget_exhausted' if expired else 'failed',
                                 'Original deadline reached' if expired else 'Interrupted' if self.stop_requested else 'User stop requested')
                     break
-                self.start_pending()
                 for tid, entry in self.state['tasks'].items():
                     if entry['status'] != 'running':
                         continue
                     process = self.processes.get(entry['owner'])
+                    done = process and process.poll() is not None
                     expired = time.time() >= entry['deadline_epoch']
                     exhausted = entry['owner'] in self.budget.denied_owners
-                    if expired or exhausted or (process and process.poll() is not None):
+                    if done or expired or (exhausted and self.budget.denied_reasons.get(entry['owner']) != 'closeout_reserved'):
                         if expired or exhausted:
                             stop_owned(entry, process)
                         elif process:
                             stop_owned(entry, process)  # Reap any remaining descendants of a failed helper.
-                        self.collect_return(tid, entry, 'allocation_deadline' if expired else 'model_allocation_exhausted' if exhausted else None)
+                        self.collect_return(tid, entry, None if done else 'allocation_deadline' if expired else 'model_allocation_exhausted')
                 if self.config['condition'] == 'D':
+                    if self.budget.closeout_active() and self.state['phase'] != 'closeout':
+                        self.enter_closeout()
                     director = self.state.get('director')
                     if director and director['status'] == 'running':
-                        if director['owner'] in self.budget.denied_owners:
+                        process = self.processes.get(director['owner'])
+                        done = process and process.poll() is not None
+                        if not done and (director['feedback_revision'] != self.state['revision'] or director['phase'] != self.state['phase']):
+                            self.interrupt_director('new_return_or_phase')
+                        elif director['owner'] in self.budget.denied_owners:
                             self.finish('budget_exhausted', 'Whole-system model budget exhausted during Director turn')
                             break
-                        process = self.processes.get(director['owner'])
-                        if process and process.poll() is not None:
+                        elif done:
                             director['status'] = 'completed'
                             try:
                                 if read_json(Path(director['evidence']) / 'EXIT.json').get('exit_code') != 0:
-                                    raise ValueError('Director native execution failed; any raw output is retained')
-                                self.apply_decision(read_json(director['output']))
-                            except (OSError, ValueError, KeyError, TypeError) as error:
+                                    raise RuntimeError('Director native execution failed; any raw output is retained')
+                                decision = read_json(director['output'])
+                                # A limit may have been reached during this model response.
+                                if self.budget.closeout_active() and self.state['phase'] != 'closeout':
+                                    self.enter_closeout()
+                                self.apply_decision(decision)
+                            except ValueError as error:
+                                self.reject_decision(str(error))
+                            except (OSError, RuntimeError, KeyError, TypeError) as error:
                                 self.finish('failed', str(error))
                     active = any(e['status'] in ('running', 'pending') for e in self.state['tasks'].values())
                     director = self.state.get('director')
@@ -516,6 +645,9 @@ class Controller:
                         self.choose(candidates[0][0], candidates[0][1]['candidate']['path'])
                     else:
                         self.finish('failed', 'No completed candidate under preregistered selection rule')
+                if self.state['status'] == 'running' and self.state['phase'] == 'research':
+                    self.start_pending()
+                self.publish_live()
                 time.sleep(.05)
         finally:
             for entry in [*self.state['tasks'].values(), self.state.get('director')]:
@@ -523,6 +655,8 @@ class Controller:
                     stop_owned(entry, self.processes.get(entry.get('owner')))
                     if entry.get('owner') in self.state['tasks']:
                         self.collect_return(entry['owner'], entry, 'original_deadline' if self.state['status'] == 'budget_exhausted' else 'Controller closed the run')
+                    else:
+                        entry.update(status='stopped', reason=self.state.get('reason') or 'Controller closed the run', ended_epoch=time.time())
             for process in self.processes.values():
                 try:
                     process.wait(timeout=3)

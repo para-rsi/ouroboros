@@ -10,6 +10,8 @@ import tempfile
 import threading
 import time
 import unittest
+import re
+import uuid
 
 from rsi_agent.bridge import read_json, write_json
 from rsi_agent.director_budget import ModelBudget
@@ -20,6 +22,90 @@ HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '')
 
 @unittest.skipUnless(HOST and Path(HOST).is_dir(), 'Set RSI_TEST_HOST_SOURCE to test the separately deployed Host namespace')
 class NativeNamespaceTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('RSI_TEST_CLAUDE'), 'Set RSI_TEST_CLAUDE for pinned CLI with localhost synthetic provider')
+    def test_actual_cli_reads_late_atomic_live_update_with_real_compound_navigation(self):
+        output = os.environ.get('RSI_CLI_LIVE_TEST_OUTPUT')
+        if output:
+            Path(output).mkdir(parents=True, exist_ok=False)
+        with nullcontext(output) if output else tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            live = root / 'live'
+            live.mkdir()
+            write_json(live / 'STATE.json', {'revision': 0, 'status': 'old'})
+            write_json(live / 'COST.json', {'remaining': {'seconds': 446}, 'view_only': True})
+            records = []
+
+            class Provider(BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_POST(self):
+                    request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    records.append(request)
+                    write_json(root / (str(len(records)) + '.request.json'), request)
+                    if len(records) == 1:
+                        # Replace files after namespace startup: binding one inode
+                        # would hide this update; binding the view directory must not.
+                        write_json(live / 'STATE.json', {'revision': 2, 'status': 'late-return-fixture'})
+                        write_json(live / 'COST.json', {'remaining': {'seconds': 77, 'model_requests': 8}, 'view_only': True})
+                        name = 'Bash'
+                        args = {'command': 'cd ' + str(live) + '; pwd; ls -la; echo ---; date +%s; cat COST.json 2>/dev/null | head -40; cat STATE.json; '
+                                'if echo changed >STATE.json 2>/dev/null; then echo READONLY_BROKEN; exit 1; else echo READONLY_ENFORCED; fi',
+                                'description': 'Read-only time and latest feedback inspection'}
+                    else:
+                        name = 'StructuredOutput'
+                        args = {'id': 'fixture-final', 'based_on_revision': 2, 'action': 'finish',
+                                'reason': 'Synthetic live navigation check, not research', 'evidence_refs': [], 'candidate': None}
+                    values = [
+                        ('message_start', {'type': 'message_start', 'message': {'id': 'fixture-' + str(len(records)), 'type': 'message',
+                            'role': 'assistant', 'content': [], 'model': request['model'], 'stop_reason': None, 'stop_sequence': None,
+                            'usage': {'input_tokens': 1, 'output_tokens': 0}}}),
+                        ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 'tool-' + str(len(records)), 'name': name, 'input': {}}}),
+                        ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(args)}}),
+                        ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+                        ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use', 'stop_sequence': None}, 'usage': {'output_tokens': 1}}),
+                        ('message_stop', {'type': 'message_stop'})]
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    for kind, value in values:
+                        self.wfile.write(('event: ' + kind + '\ndata: ' + json.dumps(value) + '\n\n').encode())
+                    self.wfile.flush()
+
+            server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            work = root / 'workspace'
+            work.mkdir()
+            spec = {'backend': 'native', 'owner': 'director-live-fixture', 'role': 'director',
+                    'workspace': str(work), 'evidence': str(root / 'native'), 'output': str(work / 'DECISION.json'),
+                    'session': str(uuid.uuid4()), 'model': 'deepseek-v4.1-flash-1017',
+                    'native': {'host_source': HOST, 'claude': os.environ['RSI_TEST_CLAUDE'], 'python': sys.executable},
+                    'prompt': 'Synthetic protocol test only: inspect the readonly live files and return structured output.',
+                    'gateway_port': server.server_port, 'max_output_tokens': 256,
+                    'deadline_epoch': time.time() + 25, 'readonly': [str(live)]}
+            path = root / 'SPEC.json'
+            write_json(path, spec)
+            process = subprocess.run([sys.executable, '-m', 'rsi_agent.director_native', str(path)],
+                                     capture_output=True, timeout=35, start_new_session=True)
+            self.assertEqual(process.returncode, 0, (process.stderr, (root / 'native/stderr.log').read_text()))
+            results = [item for request in records for message in request.get('messages', [])
+                       for item in (message.get('content', []) if isinstance(message.get('content'), list) else [])
+                       if isinstance(item, dict) and item.get('type') == 'tool_result']
+            self.assertTrue(results)
+            self.assertFalse(results[-1].get('is_error'), results[-1])
+            text = str(results[-1].get('content'))
+            self.assertIn('late-return-fixture', text)
+            self.assertIn('77', text)
+            self.assertIn('READONLY_ENFORCED', text)
+            self.assertEqual(read_json(live / 'STATE.json')['revision'], 2)
+            stamps = re.findall(r'(?m)^([0-9]{10})$', text)
+            self.assertTrue(stamps, text)
+            self.assertLess(abs(time.time() - int(stamps[-1])), 30)
+            self.assertEqual(read_json(work / 'DECISION.json')['based_on_revision'], 2)
+            self.assertEqual(len(records), 2)
+
     def test_two_isolated_cpu_payloads_preserve_readonly_inputs_and_structured_returns(self):
         class SyntheticProvider(BaseHTTPRequestHandler):
             def log_message(self, *_):

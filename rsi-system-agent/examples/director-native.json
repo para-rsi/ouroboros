@@ -3,6 +3,7 @@
   "condition": "D",
   "backend": "native",
   "max_executors": 2,
+  "closeout": {"seconds": 300, "model_requests": 8},
   "authorization_ref": null,
   "u_enabled": false,
   "preflight_path": "/absolute/new-task/PREFLIGHT.json",

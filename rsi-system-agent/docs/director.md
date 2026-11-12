@@ -2,7 +2,7 @@
 
 `rsi-agent-director` 是任务内的 S/I/D 入口：S 运行一个完整研究 Agent，I 运行最多两个不交换本轮发现的实例，D 由 Director 按真实返回决定下一步。现有 `rsi-agent` 单 Agent / kaggle-auto 入口保持可用。P/M 不在运行中更新，U 关闭。此入口不自动发布或提交平台，也不自动开展架构比较。
 
-研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Python 只管理任务身份、工作区、截止、请求预算、返回和最终候选；不内置研究路线、Selector 或 Reviewer。Director 使用 Read 和受限 Bash 导航（ls/find/rg/cat/head/tail），不授权主线实验命令；Executor 使用 Read/Edit/Bash。固定 CC 2.1.299 的真实工具集合不含此前声明的 Glob/Grep/Write/WebFetch，不能把启动 argv 中的名字当成实际能力。当前接口未附加公网检索或 MCP 服务；需要资料、资源或平台工具的任务须先显式接线。
+研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Python 只管理任务身份、工作区、截止、请求预算、返回和最终候选；不内置研究路线、Selector 或 Reviewer。Director 使用原生 Read/Bash 做导航、时间和记录查询，角色指令要求主线实验交给Executor；Executor使用Read/Edit/Bash。写入边界由现有namespace保护：自己的工作区可写，P/M、输入、实时视图及其他研究线只读。固定 CC 2.1.299 在本入口不暴露此前声明的 Glob/Grep/Write/WebFetch；当前接口也未附加公网检索或 MCP 服务。
 
 ## 启动
 
@@ -29,15 +29,23 @@ rsi-agent-director --run-dir /absolute/new-run --resume
 
 S/I 使用 `independent_tasks`，每项有 `id, question, hypothesis, startpoint, metrics, rules, budget, return_conditions, boundaries`。S 一项；I 与 `max_executors` 一致，最多两项。每项 `budget.seconds` 在全局截止内截断。I 的 `model_requests`、`request_bytes` 各固定为全局总数整除实例数，不能转移未用额度；`selection:{metric,mode:min|max}` 只按开发指标选优，同分按任务 ID。S 允许在单 Agent 内多路线、分支和训练并行。
 
-D 从共同起点开始；Director 写 `DECISION.json`，action 为 `dispatch/stop/wait/finish`。开线、继续、改派和整合都使用显式任务；整合必须指定返回候选所在目录作为起点和重新验证要求，不能共享可写工作区。每项任务的起点是共同输入或此前已返回候选的目录。最终 `finish` 明确选择一个成功返回的文件，没有有效候选就是失败。
+D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、based_on_revision、action、reason、evidence_refs，action为dispatch/stop/wait/finish。开线、继续、改派和整合都使用显式任务；整合必须指定返回候选目录及重验证要求。每项起点是共同输入或此前已返回候选目录，不能共享可写工作区。最终finish明确选择一个成功返回的文件，没有有效候选就是失败。
+
+## 最新反馈与收尾预留
+
+每个研究RETURN推进反馈revision。正在运行的Director回合若基于旧revision，控制器停止该回合、保留原始会话/未完成调用成本，再用现有原生CLI启动同一逻辑Director的新会话，提供完整最新状态和已作决定。每次调用有唯一owner、session和证据目录。决定生效前再次核对based_on_revision、当前截止及预算；旧ID重报不重复执行，过期的新决定不会派发。控制器恢复沿用原截止和账本，不重启已有任务。
+
+Director的live/STATE.json及live/COST.json是持续更新的只读目录视图，包含当前反馈revision、任务状态、时间、总额、已用、剩余和阶段；COST视图标view_only，唯一账本仍为根COST.json，不得重复加和。目录挂载使原子替换的新文件可见。使用原生Read/Bash和--add-dir声明可读目录，普通cd/echo/date及管道可执行；只读写入边界由namespace实际执行，而不是假定命令前缀规则能够覆盖所有组合。
+
+D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最后5分钟和8次请求。任何研究角色（包括研究阶段的Director）都不能消费保留请求；达到任一研究截止/请求边界便进入closeout，停止仍在研究的本轮任务并刷新Director。最终回合只能finish或停止已有工作，不能新派研究/整合；必须由Agent明确选择已有有效候选或如实finish失败。所有重试仍受原总截止、总请求和字节上限限制。这不是额外预算，也不保证模型一定成功。S/I不使用Director专属收尾配置，保留各自的完成合同；正式比较应另行固定公平条件。
 
 ## 边界与记录
 
 各研究者使用现有 Host 的 Linux 用户、挂载、网络和 PID namespace；共同 P/M/初始历史只读，I 不挂载另一实例的本轮结果。CPU 亲和性按槽分配，线程/内存上限来自显式配置。原生工具列表排除 Agent/Task/Team；提示同时禁止从 Bash 启动另一研究 CLI。此限制面向项目合作研究者，不声称阻止恶意绕过原生命令工具。
 
-`inputs/manifest.json` 和每次原生提示明确给出 P、M、历史和实际起点的可见路径；任务的原始起点引用与 namespace 内副本分开。Director 每次决策可见总限额、已用量和剩余请求/字节/时间，不把累计已用量字段误称剩余预算。
+`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v2属于架构版本，独立记录。
 
-全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助模型调用和重试使用同一模型、请求数、累计请求 JSON 字节与绝对截止；每次请求的输出上限也在宿主截断。子任务可设更小请求/字节上限。总 GPU 用量的跨实例接入**尚未实现**，当前明确拒绝 `gpu_seconds != 0`，namespace 不暴露 GPU，也不接入旧 GPU 服务。研究截止就是全局截止，不另发交付窗口或延长预算；需要平台发布预留的任务应在外层合同中显式安排。
+全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助调用和重试使用同一模型、请求数、累计JSON字节和绝对截止；单次输出也在宿主截断。子任务可设更小上限，D的研究子截止还被原总额内收尾预留裁剪。总GPU跨实例接入尚未实现，当前拒绝gpu_seconds!=0，namespace不暴露GPU或旧GPU服务。没有新增交付窗口或延长预算，平台发布仍由外层显式安排。
 
 `COST.json` 是唯一总账，`requests[].owner` 是分项，不能再与总账相加。请求数与字节来自 admission；中断但未确认的请求仍占用预算。tokens 按提供方原值保存：input 是否含缓存不统一归一，cache 字段原样保留；output 是否包含 reasoning 未知。没有实际账单或定价来源，`cost_usd:null`，不能当零；开发 chat 的费用不属于这份运行时账本，另行记未知。CPU 版本的 GPU 执行真实为0；该事实不代表已有 GPU 总账。
 
@@ -51,6 +59,8 @@ D 从共同起点开始；Director 写 `DECISION.json`，action 为 `dispatch/st
 python -m unittest discover -s tests -p 'test_director*.py' -v
 RSI_TEST_HOST_SOURCE=/absolute/host/research-host \
   python -m unittest discover -s tests -p test_director_native.py -v
+RSI_TEST_HOST_SOURCE=/absolute/host/research-host RSI_TEST_CLAUDE=/absolute/pinned/claude \
+  python -m unittest discover -s tests -p test_director_native.py -v
 ```
 
-前者使用模拟控制流和本机合成 HTTP，后者以合成 CLI 验证真实 namespace、只读输入、双线隔离、结构化返回及穿过 Host 代理的共用账本。两者都不调用真实研究模型、不执行 GPU。可用 `RSI_NATIVE_TEST_OUTPUT` 指向一个不存在的新目录保留第二项完整原件。缺独立 Host 时只跳过该显式集成测试。
+这些检查不调用真实研究模型、不执行GPU。合成控制流验证晚到RETURN使旧回合停止、过期决定拒绝及收尾明确选择；实际namespace验证只读输入、双线隔离和共用账本。最后一项使用固定真实CLI加本机合成提供方，实际执行cd/echo/date/管道组合、读取启动后原子替换的新反馈/预算，并尝试写只读文件确认边界。可用RSI_NATIVE_TEST_OUTPUT、RSI_CLI_LIVE_TEST_OUTPUT分别保留原件。缺独立Host或固定CLI时只跳过相应显式集成检查，不能称真实模型闭环已通过。

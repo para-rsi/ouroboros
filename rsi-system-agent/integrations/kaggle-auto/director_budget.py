@@ -24,7 +24,9 @@ class ModelBudget:
         self.started = config['started_epoch']
         self.server = None
         self.owner_limits = {}
+        self.owner_phases = {}
         self.denied_owners = set()
+        self.denied_reasons = {}
         self.save()
 
     def save(self):
@@ -41,7 +43,7 @@ class ModelBudget:
         self.data['token_semantics'] = {'input_tokens': 'provider input_tokens, without cache normalization; raw cache fields remain per request',
                                        'output_tokens': 'provider output_tokens; inclusion of reasoning is unknown',
                                        'cost_usd': 'unknown; no price estimate or actual billing source'}
-        self.data['wall_seconds'] = max(0, time.time() - self.started)
+        self.data['wall_seconds'] = max(0, self.data.get('closed_epoch', time.time()) - self.started)
         write_json(self.path, self.data)
 
     def exhausted(self):
@@ -50,14 +52,27 @@ class ModelBudget:
                 self.data['model_requests'] >= b['model_requests'] or
                 self.data['request_bytes'] >= b['request_bytes'])
 
+    def closeout_active(self):
+        reserve = self.config.get('closeout', {})
+        if self.config.get('condition') != 'D':
+            return False
+        seconds, requests = reserve.get('seconds', 0), reserve.get('model_requests', 0)
+        return ((seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
+                (requests > 0 and self.data['model_requests'] >= self.config['budget']['model_requests'] - requests))
+
     def reserve(self, owner, size):
         with self.lock:
+            if self.closeout_active() and self.owner_phases.get(owner, 'research') != 'closeout':
+                self.denied_owners.add(owner)
+                self.denied_reasons[owner] = 'closeout_reserved'
+                return None
             own = [r for r in self.data['requests'] if r['owner'] == owner]
             limits = self.owner_limits.get(owner, {})
             if (self.exhausted() or self.data['request_bytes'] + size > self.config['budget']['request_bytes'] or
                 len(own) >= limits.get('model_requests', float('inf')) or
                 sum(r['request_bytes'] for r in own) + size > limits.get('request_bytes', float('inf'))):
                 self.denied_owners.add(owner)
+                self.denied_reasons[owner] = 'model_allocation_exhausted'
                 return None
             record = {'index': self.data['model_requests'] + 1, 'owner': owner,
                       'started_epoch': time.time(), 'request_bytes': size,
@@ -149,4 +164,5 @@ class ModelBudget:
             self.server.shutdown()
             self.server.server_close()
         with self.lock:
+            self.data.setdefault('closed_epoch', time.time())
             self.save()

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -28,6 +29,7 @@ class ControllerTests(unittest.TestCase):
             (self.base / name).mkdir()
             (self.base / name / 'INDEX.md').write_text(name)
         (self.base / 'start/solver.py').write_text('print(42)\n')
+        (self.base / 'p/SKILL.md').write_text('Frozen method fixture')
         self.root = self.base / 'run'
         self.config = {'schema_version': 1, 'condition': 'D', 'backend': 'simulation', 'max_executors': 2,
             'budget': {'deadline_epoch': time.time() + 30, 'model_requests': 20,
@@ -37,7 +39,7 @@ class ControllerTests(unittest.TestCase):
                        'history_paths': [str(self.base / 'history')], 'p_version': 'fixture-p', 'm_version': 'fixture-m'},
             'task': {'question': 'CPU fixture', 'hypothesis': 'fixture', 'startpoint': str(self.base / 'start'),
                      'metrics': {'metric': 'dev'}, 'rules': ['CPU fixture'], 'return_conditions': ['fixture'], 'boundaries': []},
-            'simulation': {'decisions': [], 'tasks': {}}}
+            'simulation': {'decisions': {}, 'tasks': {}}}
 
     def task(self, name, seconds=10):
         return dict(self.config['task'], id=name, budget={'seconds': seconds})
@@ -57,13 +59,14 @@ class ControllerTests(unittest.TestCase):
         self.config['simulation'] = {'tasks': {
             'a': {'output': self.result('a'), 'delay_seconds': .05},
             'b': {'output': failure('b', 'fixture execution failure'), 'delay_seconds': .05},
-            'integrate': {'output': self.result('integrate', 2)}}, 'decisions': [
-                {'output': {'id': 'd0', 'action': 'dispatch', 'reason': 'Different questions', 'evidence_refs': [], 'tasks': [first, second]}},
-                {'output': {'id': 'd1', 'action': 'dispatch', 'reason': 'Actual failure and successful return require integration',
+            'integrate': {'output': self.result('integrate', 2)}}, 'decisions': {
+                '0': {'output': {'id': 'd0', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'Different questions', 'evidence_refs': [], 'tasks': [first, second]}},
+                '1': {'output': {'id': 'wait', 'based_on_revision': 1, 'action': 'wait', 'reason': 'Await remaining line', 'evidence_refs': []}},
+                '2': {'output': {'id': 'd1', 'based_on_revision': 2, 'action': 'dispatch', 'reason': 'Actual failure and successful return require integration',
                             'evidence_refs': ['tasks/a/RETURN.json', 'tasks/b/RETURN.json'], 'tasks': [followup]}},
-                {'output': {'id': 'd2', 'action': 'finish', 'reason': 'Returned and rechecked fixture',
+                '3': {'output': {'id': 'd2', 'based_on_revision': 3, 'action': 'finish', 'reason': 'Returned and rechecked fixture',
                             'evidence_refs': ['tasks/integrate/RETURN.json'],
-                            'candidate': {'task_id': 'integrate', 'path': str(self.root / 'tasks/integrate/workspace/solver.py')}}}]}
+                            'candidate': {'task_id': 'integrate', 'path': str(self.root / 'tasks/integrate/workspace/solver.py')}}}}}
         controller = self.controller()
         controller.run()
         self.assertEqual(controller.state['status'], 'completed')
@@ -73,12 +76,12 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(read_json(self.root / 'RESULT.json')['real_minimal_loop_verified'])
         self.assertEqual(read_json(self.root / 'COST.json')['model_requests'], 0)
         self.assertIsNone(read_json(self.root / 'COST.json')['cost_usd'])
-        context = read_json(self.root / 'native/director-1/SPEC.json')['prompt']
-        self.assertIn('fixture execution failure', context)
+        contexts = [read_json(p)['prompt'] for p in (self.root / 'native').glob('director-*/SPEC.json')]
+        self.assertTrue(any('fixture execution failure' in context for context in contexts))
 
     def test_duplicate_dispatch_and_decision_do_not_restart(self):
         controller = self.controller()
-        decision = {'id': 'same', 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a')]}
+        decision = {'id': 'same', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a')]}
         controller.apply_decision(decision)
         session = controller.state['tasks']['a']['session']
         controller.apply_decision(decision)
@@ -199,12 +202,116 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.state['status'], 'failed')
         self.assertEqual(controller.state['reason'], 'User stop requested')
 
-    def test_director_can_navigate_without_experiment_command_permission(self):
+    def test_director_uses_native_bash_and_declares_readonly_working_directories(self):
         command = argv({'native': {'claude': '/fixture'}, 'role': 'director', 'session': 'fixture', 'model': 'fixture', 'prompt': 'fixture'})
         self.assertEqual(command[command.index('--tools') + 1], 'Read,Bash')
         permissions = command[command.index('--allowedTools') + 1]
-        self.assertIn('Bash(ls:*)', permissions)
-        self.assertNotIn('Bash(python', permissions)
+        self.assertEqual(permissions, 'Read,Bash')
+        command = argv({'native': {'claude': '/fixture'}, 'role': 'director', 'session': 'fixture',
+                        'model': 'fixture', 'prompt': 'fixture', 'readonly': ['/fixture/live']})
+        self.assertEqual(command[command.index('--add-dir') + 1], '/fixture/live')
+
+    def test_late_success_interrupts_old_director_and_cannot_redispatch_stale_work(self):
+        self.config['simulation'] = {'tasks': {
+            'a': {'output': failure('a', 'allocation_deadline'), 'delay_seconds': .05},
+            'b': {'output': self.result('b', 80), 'delay_seconds': .6}}, 'decisions': {
+            '0': {'output': {'id': 'initial', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'Two lines', 'evidence_refs': [], 'tasks': [self.task('a'), self.task('b')]}},
+            '1': {'delay_seconds': 5, 'output': {'id': 'stale', 'based_on_revision': 1, 'action': 'dispatch', 'reason': 'Old running snapshot', 'evidence_refs': [], 'tasks': [self.task('unwanted')]}},
+            '2': {'output': {'id': 'choose', 'based_on_revision': 2, 'action': 'finish', 'reason': 'Late actual return', 'evidence_refs': ['tasks/b/RETURN.json'], 'candidate': {'task_id': 'b', 'path': str(self.root / 'tasks/b/workspace/solver.py')}}}}}
+        controller = self.controller()
+        began = time.time()
+        controller.run()
+        self.assertEqual(controller.state['status'], 'completed')
+        self.assertLess(time.time() - began, 4)
+        self.assertNotIn('unwanted', controller.state['tasks'])
+        superseded = [e for e in controller.state['director_history'].values() if e['status'] == 'superseded']
+        self.assertEqual(len(superseded), 1)
+        self.assertTrue(Path(superseded[0]['evidence'], 'SPEC.json').exists())
+        self.assertEqual(controller.state['selection']['task_id'], 'b')
+        self.assertIn('Late actual return', controller.state['decisions']['choose']['reason'])
+
+    def test_stale_decision_is_rejected_before_any_task_is_dispatched(self):
+        controller = self.controller()
+        controller.state['revision'] = 2
+        with self.assertRaisesRegex(ValueError, 'Stale'):
+            controller.apply_decision({'id': 'old', 'based_on_revision': 1, 'action': 'dispatch', 'reason': 'Old snapshot', 'evidence_refs': [], 'tasks': [self.task('bad')]})
+        self.assertFalse(controller.state['tasks'])
+
+    def test_live_view_updates_actual_budget_and_return_state(self):
+        controller = self.controller()
+        self.assertEqual(read_json(self.root / 'live/COST.json')['remaining']['model_requests'], 20)
+        controller.budget.reserve('fixture-owner', 123)
+        controller.state['revision'] = 2
+        controller.publish_live(force=True)
+        current = read_json(self.root / 'live/COST.json')
+        self.assertEqual(current['remaining']['model_requests'], 19)
+        self.assertEqual(current['remaining']['request_bytes'], 99877)
+        self.assertTrue(current['view_only'])
+        self.assertEqual(read_json(self.root / 'live/STATE.json')['revision'], 2)
+
+    def test_research_request_reserve_can_only_be_spent_by_closeout_director(self):
+        self.config['closeout'] = {'seconds': 5, 'model_requests': 3}
+        controller = self.controller()
+        self.assertEqual(controller.budget_context()['research_remaining']['model_requests'], 17)
+        for _ in range(17):
+            self.assertIsNotNone(controller.budget.reserve('research', 1))
+        self.assertIsNone(controller.budget.reserve('research', 1))
+        self.assertEqual(controller.budget.data['model_requests'], 17)
+        controller.enter_closeout()
+        with self.assertRaisesRegex(ValueError, 'Closeout'):
+            controller.dispatch(self.task('too-late'))
+        controller.budget.owner_phases['final-director'] = 'closeout'
+        for _ in range(3):
+            self.assertIsNotNone(controller.budget.reserve('final-director', 1))
+        self.assertIsNone(controller.budget.reserve('final-director', 1))
+        self.assertEqual(controller.budget.data['model_requests'], 20)
+
+    def test_time_reserve_stops_research_and_director_explicitly_finishes(self):
+        self.config['budget']['deadline_epoch'] = time.time() + 2.5
+        self.config['closeout'] = {'seconds': 1, 'model_requests': 3}
+        self.config['simulation'] = {'tasks': {'a': {'output': self.result('a'), 'delay_seconds': .05}}, 'decisions': {
+            '0': {'output': {'id': 'start', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a')]}},
+            '1': {'delay_seconds': 5, 'output': {'id': 'too-late', 'based_on_revision': 1, 'action': 'dispatch', 'reason': 'obsolete quota', 'evidence_refs': [], 'tasks': [self.task('bad')]}},
+            '2': {'output': {'id': 'final', 'based_on_revision': 2, 'action': 'finish', 'reason': 'Use reserved closing budget', 'evidence_refs': ['tasks/a/RETURN.json'], 'candidate': {'task_id': 'a', 'path': str(self.root / 'tasks/a/workspace/solver.py')}}}}}
+        controller = self.controller()
+        controller.run()
+        self.assertEqual(controller.state['status'], 'completed')
+        self.assertEqual(controller.state['phase'], 'closeout')
+        self.assertNotIn('bad', controller.state['tasks'])
+        self.assertEqual(controller.state['selection']['task_id'], 'a')
+
+    def test_terminal_resume_keeps_result_and_cost_without_starting_models(self):
+        self.config.update(condition='S', independent_tasks=[self.task('a')])
+        self.config['simulation']['tasks']['a'] = {'output': self.result('a')}
+        self.controller().run()
+        before = {name: (self.root / name).read_bytes() for name in ('COST.json', 'RESULT.json')}
+        resumed = Controller(self.root, resume=True)
+        resumed.run()
+        self.assertEqual(before, {name: (self.root / name).read_bytes() for name in before})
+        self.assertFalse(resumed.processes)
+
+    def test_old_446_second_estimate_cannot_dispatch_with_only_6_seconds_left(self):
+        self.config['closeout'] = {'seconds': 5, 'model_requests': 3}
+        controller = self.controller()
+        deadline = self.config['budget']['deadline_epoch']
+        with patch('rsi_agent.director.time.time', return_value=deadline - 4):
+            with self.assertRaisesRegex(ValueError, 'Closeout'):
+                controller.apply_decision({'id': 'late', 'based_on_revision': 0, 'action': 'dispatch',
+                    'reason': 'Incorrect old remaining budget estimate', 'evidence_refs': [], 'tasks': [self.task('bad', 100)]})
+        self.assertFalse(controller.state['tasks'])
+
+    def test_closeout_stops_active_research_and_records_explicit_director_failure(self):
+        self.config['budget']['deadline_epoch'] = time.time() + 2.5
+        self.config['closeout'] = {'seconds': 1, 'model_requests': 3}
+        self.config['simulation'] = {'tasks': {'a': {'omit_output': True, 'delay_seconds': 10}}, 'decisions': {
+            '0': {'output': {'id': 'start', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a')]}},
+            '2': {'output': {'id': 'explicit-failure', 'based_on_revision': 2, 'action': 'finish', 'reason': 'No evaluated candidate before closeout', 'evidence_refs': ['tasks/a/RETURN.json'], 'candidate': None}}}}
+        controller = self.controller()
+        controller.run()
+        self.assertEqual(controller.state['status'], 'failed')
+        self.assertEqual(controller.state['tasks']['a']['status'], 'budget_exhausted')
+        self.assertIn('explicit-failure', controller.state['decisions'])
+        self.assertTrue(all(e['status'] != 'running' for e in controller.state['director_history'].values()))
 
     def test_untested_model_does_not_block_first_authorized_native_validation(self):
         config = copy.deepcopy(self.config)

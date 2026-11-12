@@ -15,7 +15,7 @@ from rsi_agent.bridge import write_json
 
 
 TOOLS = {'director': 'Read,Bash', 'executor': 'Read,Edit,Bash'}
-DIRECTOR_PERMISSIONS = 'Read,Bash(ls:*),Bash(find:*),Bash(rg:*),Bash(cat:*),Bash(head:*),Bash(tail:*)'
+DIRECTOR_PERMISSIONS = 'Read,Bash'  # Filesystem writes are confined by the existing namespace mounts.
 
 
 def output_schema(role):
@@ -27,10 +27,11 @@ def output_schema(role):
     task['properties'].update({k: {} for k in ('metrics', 'rules', 'budget', 'return_conditions', 'boundaries')})
     if role == 'director':
         properties = {'id': string, 'action': {'enum': ['dispatch', 'stop', 'wait', 'finish']},
+                      'based_on_revision': {'type': 'integer'},
                       'reason': string, 'evidence_refs': array,
                       'tasks': {'type': 'array', 'items': task}, 'task_ids': array,
                       'candidate': {'type': ['object', 'null']}}
-        required = ['id', 'action', 'reason', 'evidence_refs']
+        required = ['id', 'action', 'reason', 'evidence_refs', 'based_on_revision']
     else:
         properties = {'schema_version': {'const': 1}, 'task_id': string,
             'status': {'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
@@ -43,7 +44,7 @@ def output_schema(role):
 
 
 def argv(spec):
-    return [spec['native']['claude'], '--bare', '--setting-sources', '',
+    command = [spec['native']['claude'], '--bare', '--setting-sources', '',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
             '--model', spec['model'], '--permission-mode', 'dontAsk',
             '--tools', TOOLS[spec['role']], '--allowedTools',
@@ -54,6 +55,9 @@ def argv(spec):
             '--output-format', 'stream-json', '--verbose',
             '--resume' if spec.get('resume') else '--session-id', spec['session'],
             '-p', spec['prompt']]
+    for path in spec.get('readonly', []):
+        command += ['--add-dir', str(path)]
+    return command
 
 
 def run(spec):
