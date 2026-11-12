@@ -260,6 +260,21 @@ def _data_path(workspace, data_view):
     if data_view and not path.exists(): raise ValueError('Data view is missing: ' + str(path))
     return path
 
+def _shared_data_view(workspace, data):
+    """Bind the actual task input, without a competition-specific JOB.case field."""
+    if workspace != LOCAL_BASE / 'workspaces' / workspace.name:
+        raise ValueError('Shared deployment requires an exact workspace path')
+    if not data.is_dir():
+        raise ValueError('Shared data view is missing: ' + str(data))
+    view = LOCAL_BASE / 'data' / workspace.name
+    view.parent.mkdir(parents=True, exist_ok=True)
+    if view.exists() or view.is_symlink():
+        if view.resolve() != data:
+            raise ValueError('Existing shared data view differs from this task input')
+    else:
+        view.symlink_to(data, target_is_directory=True)
+    return GPU52_BASE + '/data/' + workspace.name
+
 def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     runtime = _runtime()
     evidence.mkdir(parents=True, exist_ok=False)
@@ -358,12 +373,11 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
                     gpu_limit_mib=allocation['mib'], deadline_epoch=deadline, cpu_slot=0,
                     accounting_start_epoch=time.time())
     if SHARED_WORKSPACE:
-        if workspace != LOCAL_BASE / 'workspaces' / workspace.name:
-            raise ValueError('Shared deployment requires an exact workspace path')
         settings.update(shared_workspace=True, login_user=LOGIN_USER)
-        contract = json.loads((workspace / 'control/JOB.json').read_text())
+        contract_path = workspace / 'control/JOB.json'
+        contract = json.loads(contract_path.read_text()) if contract_path.exists() else {}
         settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot') if k in contract})
-        settings['data_view'] = GPU52_BASE + '/data/' + contract['case']
+        settings['data_view'] = _shared_data_view(workspace, data)
         return _shared_remote(job, allocation, argv, workspace, evidence, deadline, settings)
     if data.exists():
         target = str(data).replace('/mnt/disk2/', '/mnt/zengzhitao/disk2/', 1)
@@ -455,7 +469,11 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     """
     deadline = deadline_epoch if deadline_epoch is not None else time.time() + 3600
     ws = Path(workspace or workdir or '.').resolve()
-    _data_path(ws, data_view)  # Fail before reserving if an explicit shared-data path is unavailable.
+    data = _data_path(ws, data_view)
+    if SHARED_WORKSPACE:
+        # Bind and validate before reserving a card; malformed task inputs must
+        # not leave an unstarted GPU lease behind.
+        _shared_data_view(ws, data)
     argv = list(command) if isinstance(command, (list, tuple)) else [CUDA_PYTHON, str(command)]
     argv.extend(str(x) for x in (args or ()))
     if not argv or not all(isinstance(x, str) for x in argv): raise ValueError('A command argument list is required')

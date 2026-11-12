@@ -14,6 +14,25 @@ spec.loader.exec_module(worker)
 
 
 class RemoteRuntimeTests(unittest.TestCase):
+    def test_absolute_workspace_data_symlink_gets_a_visible_readonly_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/'runtime';base.mkdir()
+            actual=Path(d)/'official-eeg';actual.mkdir()
+            (actual/'sample.csv').write_text('signal\n1\n')
+            work=base/'workspaces/fixture';work.mkdir(parents=True)
+            (work/'data').symlink_to(actual,target_is_directory=True)
+            view=base/'data/fixture';view.parent.mkdir();view.symlink_to(actual,target_is_directory=True)
+            (base/'mounts.json').write_text('[]')
+            request={'cid':'fixture','name':'probe','op':'start','gpu':'1','gpu_limit_mib':2048,
+                     'deadline_epoch':time.time()+60,'data_view':str(view),'command':['python','probe.py']}
+            with patch.object(worker,'BASE',base),patch.object(worker,'status',return_value={'ActiveState':'active'}),patch.object(worker.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+                reply=worker.handle(request)
+            self.assertTrue(reply['ok'])
+            job=json.loads((base/'jobs/fixture/probe.json').read_text())
+            self.assertIn({'source':str(view),'target':str(actual)},job['readonly'])
+            self.assertEqual((work/'data').resolve(),actual)
+            self.assertEqual((actual/'sample.csv').read_text(),'signal\n1\n')
+
     def test_registered_deadline_and_deployment_limits_reach_the_real_job(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d)

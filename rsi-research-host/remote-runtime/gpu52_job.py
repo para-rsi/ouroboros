@@ -175,7 +175,9 @@ def handle(v):
  mappings += [str(w/n) for n in ('control','.agents','artifacts/deps','artifacts/extra-deps') if (w/n).exists()]
  data=Path(v['data_view']) if v.get('data_view') else BASE/'data'
  if v.get('data_view') and not data.is_relative_to(BASE/'data'):raise ValueError('Data view must belong to this campaign')
- j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':str(w/'.venv/bin'),'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':contract.get('resource_owner',cid),'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(w/'data')}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
+ # Absolute workspace data links must resolve inside the job root as well.
+ data_target=(w/'data').resolve()
+ j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':str(w/'.venv/bin'),'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':contract.get('resource_owner',cid),'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(data_target)}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
  if v.get('kaggle_input'):
   inputs=Path(v['kaggle_input'])
   if not inputs.is_relative_to(BASE/'public-reference'):raise ValueError('Kaggle input must be this project public reference')

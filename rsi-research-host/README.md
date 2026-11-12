@@ -133,3 +133,19 @@ uv run python rsi-host run TASK
 本目录的 control JSON、var、evidence、campaigns 与作业记录均为本地状态并被忽略。旧实验继续保留在原工程，迁入的实现不会自动接管或重启它们。比赛内的解法、模型、生成的实际 M 和历史原始轨迹也继续留在各自工作区。
 
 原 Enveda/MABe 专用旧桥及 E01/E02 等固定批次调度不是当前通用宿主入口；其历史来源继续保留，本目录迁入的是可复用的研究、工具、装载与发布实现。四仓库运行边界保持明确：kaggle-auto 接入时外层拥有正式提交；使用本研究宿主时由其注册 runner 拥有原发布额度，不能两边同时提交同一个任务。
+
+## 共同运行前检查
+
+`check` 无参数仍执行原来的本地模块检查。多研究线可复用同一入口，读取架构的 CONFIG v1：
+
+```bash
+python rsi-host check --preflight /absolute/CONFIG.json \
+  --workspace /absolute/new-prepared-workspace --native-probe \
+  --import numpy --import scipy --output /absolute/PREFLIGHT.json
+```
+
+CONFIG的`task`、`budget`、`inputs`、`native`与主Agent接口一致；相对路径从CONFIG所在目录解析。`native.python`是实际研究用解释器或工作区的`artifacts/python`，`native.readonly_paths`包含它需要的共享运行库和资源。先按部署配置设置`RSI_HOST_ENV`等原生隔离依赖，仅使用新的已准备工作区；检查会在其artifacts下保存独立证据，不恢复旧研究时钟。
+
+无`--native-probe`只检查配置与宿主文件存在性；有此参数则通过原`ds41_runtime`执行最多30秒的CPU命令，记录真实研究身份、只读挂载中的抽样文件访问及显式请求的依赖导入。缺预算不阻止这项合法CPU检查，但总状态仍为blocked。JSON的`status`为ready、blocked或untested，checks区分pass/fail/untested；blocked返回1，untested返回0且必须检查JSON状态。权重加载、推理、训练、模型后端和GPU作业全部保持untested；文件可读不能证明能运行。三组应使用同一份规则、资源说明及自检配置，评测时再对各自实际工作区核对。
+
+共享GPU输入使用任务实际data_view，不要求JOB.case；远端作业将绝对workspace/data链接的目标只读挂入作业根。修改本地源码不自动更新远端worker，后续GPU使用前需在获准的新部署与预算中核验；CPU自检不构成GPU验收。

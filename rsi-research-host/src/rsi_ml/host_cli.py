@@ -71,6 +71,9 @@ def main(argv=None):
     if args.operation == 'init':
         print(json.dumps(initialize(), ensure_ascii=False))
         return 0
+    if args.operation == 'check' and args.arguments:
+        from rsi_ml.preflight import main as preflight
+        return preflight(args.arguments)
     if args.operation == 'check':
         print(json.dumps(local_check(), ensure_ascii=False))
         return 0

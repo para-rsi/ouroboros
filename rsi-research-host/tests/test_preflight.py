@@ -1,0 +1,86 @@
+"""Preflight keeps missing authorization and untested execution visible."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from rsi_ml.preflight import ROOT, check, native_probe
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.input = self.root / 'inputs'
+        self.input.mkdir()
+        (self.input / 'INDEX.md').write_text('fixture')
+        # Fixture values test validation only, never authorize a model call.
+        self.config = {'task': {'rules': ['fixture'], 'metrics': ['fixture'],
+                                'startpoint': 'inputs'},
+                       'budget': {'deadline_epoch': time.time()+60, 'model_requests': 1,
+                                  'request_bytes': 1024, 'max_output_tokens': 16, 'gpu_seconds': 0},
+                       'inputs': {'p_path': 'inputs', 'm_path': 'inputs', 'history_paths': []},
+                       'native': {'host_source': str(ROOT), 'python': sys.executable,
+                                  'claude': '/bin/true', 'readonly_paths': []}}
+        self.config_path = self.root / 'CONFIG.json'
+
+    def run_check(self):
+        self.config_path.write_text(json.dumps(self.config))
+        return check(self.config_path, self.root / 'new-workspace')
+
+    def test_existing_inputs_are_not_reported_as_executable(self):
+        result = self.run_check()
+        self.assertEqual(result['status'], 'untested')
+        self.assertIn('asset_load_execution', result['untested'])
+        self.assertIn('namespace', result['untested'])
+        self.assertEqual(result['identity']['scope'], 'host')
+
+    def test_missing_budget_is_blocked_instead_of_reusing_old_budget(self):
+        self.config['budget']['model_requests'] = None
+        result = self.run_check()
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIn('budget.model_requests', result['blockers'])
+
+    def test_missing_input_blocks_before_native_launch(self):
+        self.config['inputs']['p_path'] = 'missing'
+        result = self.run_check()
+        self.assertIn('exists:' + str(self.root/'missing'), result['blockers'])
+
+    def test_expired_budget_and_nonzero_gpu_are_blocked(self):
+        self.config['budget'].update(deadline_epoch=time.time()-1, gpu_seconds=1)
+        result = self.run_check()
+        self.assertIn('budget.deadline_epoch', result['blockers'])
+        self.assertIn('budget.gpu_seconds', result['blockers'])
+
+    def test_native_payload_reports_read_failure_and_missing_import(self):
+        output = self.root/'probe.json'
+        native_probe([str(self.root/'missing')], ['_rsi_missing_dependency_fixture'], str(output))
+        result = json.loads(output.read_text())
+        self.assertFalse(result['paths'][0]['accessible'])
+        self.assertEqual(result['imports'][0]['status'], 'fail')
+        self.assertTrue(result['cpu_execution'])
+
+    def test_workspace_python_wrapper_is_not_mounted_readonly_as_whole_workspace(self):
+        # Regression: treating artifacts/python as bin/python made the whole
+        # research workspace read-only and prevented writing the probe result.
+        workspace = self.root/'workspace'
+        (workspace/'control').mkdir(parents=True)
+        python = workspace/'artifacts/python'
+        python.parent.mkdir()
+        python.write_text('#!/bin/sh\n')
+        python.chmod(0o700)
+        self.config['native']['python'] = str(python)
+        self.config_path.write_text(json.dumps(self.config))
+        sys.path.insert(0, str(ROOT/'control/housing-v3-ds41-20261023'))
+        import ds41_runtime
+        with patch.object(ds41_runtime, 'run_turn', return_value={'exit_code':1}) as run:
+            check(self.config_path, workspace, native=True)
+        self.assertNotIn(workspace, run.call_args.kwargs['readonly_extra'])
+
+
+if __name__ == '__main__':
+    unittest.main()
