@@ -20,6 +20,7 @@ class ModelBudget:
             'input_tokens': None, 'output_tokens': None, 'cost_usd': None,
             'gpu_seconds': 0, 'wall_seconds': 0, 'metering_status': 'unknown',
             'backend': config.get('backend', 'unknown'),
+            'model_provider_kind': config.get('model', {}).get('provider_kind', 'real_or_unspecified'),
             'source': 'gateway admission; provider usage when available', 'requests': []}
         self.started = config['started_epoch']
         self.server = None

@@ -2,7 +2,7 @@
 
 `rsi-agent-director` 是任务内的 S/I/D 入口：S 运行一个完整研究 Agent，I 运行最多两个不交换本轮发现的实例，D 由 Director 按真实返回决定下一步。现有 `rsi-agent` 单 Agent / kaggle-auto 入口保持可用。P/M 不在运行中更新，U 关闭。此入口不自动发布或提交平台，也不自动开展架构比较。
 
-研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Python 只管理任务身份、工作区、截止、请求预算、返回和最终候选；不内置研究路线、Selector 或 Reviewer。Director 使用原生 Read/Bash 做导航、时间和记录查询，角色指令要求主线实验交给Executor；Executor使用Read/Edit/Bash。写入边界由现有namespace保护：自己的工作区可写，P/M、输入、实时视图及其他研究线只读。固定 CC 2.1.299 在本入口不暴露此前声明的 Glob/Grep/Write/WebFetch；当前接口也未附加公网检索或 MCP 服务。
+研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Main保留任务身份、反馈revision、总预算/截止、返回和最终候选，不内置路线/Selector/Reviewer。director_native仅传角色工具、schema和请求到显式Host的native_execution.run_request；原ds41_runtime.run_turn统一CLI/namespace/环境/代理/回执/日志，Main不再维护第二份执行层。Director用Read/Bash查询，Executor用Read/Edit/Bash；普通命令不额外逐项限制，写入边界由Host namespace和任务授权承担。
 
 ## 启动
 
@@ -27,6 +27,14 @@ rsi-agent-director --run-dir /absolute/new-run --resume
 
 真实 key 只从 `KAGGLE_AUTO_API_KEY` 进入宿主网关，不写配置或传入研究 namespace。命令日志、实际 argv、原生版本、返回模型 ID 和原始提供方使用量保存在本轮目录。恢复继续原截止、账本、冻结输入和已有返回；原生进程仍活着时拒绝重启，先对原 run 停止。中断无返回会保存失败，需要真正的新任务 ID 才能改派。
 
+## 共同MCP绑定
+
+CONFIG.mcp可声明required、tool_capabilities、research_service_python、resource_service_python、resource_registry、host_environment_file、credential_bindings和既有resource_references。S/I/D使用同一配置来源；每实例都有独立workspace、BASELINE_SUPPORT、客户端、请求和回执，不共享可写目录。mcp_binding.prepare复用bridge.write_mcp_config，冻结现有tools.py到control/mcp-tools.py；服务仍是已有host_tools.service和Host resources，执行/服务生命周期由Host统一管理。
+
+stdio metadata使用标准serverName/transport/command/args，现有task.mcp_servers也可显式传入。配置MCP后，required服务器必须真实连接；任一必需服务/依赖缺失明确失败，不能静默用空MCP。凭据只引用Host私有文件/变量，例如credential_bindings:{DEEPSEEK_API_KEY:{file:/absolute/private.env,variable:REGISTERED_SEARCH_KEY}}；Host只在对应服务环境中映射，原件与全局环境不变，不给Agent实际Key或私有文件挂载。
+
+已有同能力/范围绑定保留原期限，角色取更早截止，不重注册或延长。启动前既有resource_references由Host.restore_references恢复、RESOURCE_MOUNTS只读接入；不重复下载本地模型。发现、可访问、可加载和可执行分别记录。运行中新增资源映射仍遵循原Host协议，本接线不提供新的资产迁移框架。
+
 S/I 使用 `independent_tasks`，每项有 `id, question, hypothesis, startpoint, metrics, rules, budget, return_conditions, boundaries`。S 一项；I 与 `max_executors` 一致，最多两项。每项 `budget.seconds` 在全局截止内截断。I 的 `model_requests`、`request_bytes` 各固定为全局总数整除实例数，不能转移未用额度；`selection:{metric,mode:min|max}` 只按开发指标选优，同分按任务 ID。S 允许在单 Agent 内多路线、分支和训练并行。
 
 D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、based_on_revision、action、reason、evidence_refs，action为dispatch/stop/wait/finish。开线、继续、改派和整合都使用显式任务；整合必须指定返回候选目录及重验证要求。每项起点是共同输入或此前已返回候选目录，不能共享可写工作区。最终finish明确选择一个成功返回的文件，没有有效候选就是失败。
@@ -41,7 +49,7 @@ D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最�
 
 ## 边界与记录
 
-各研究者使用现有 Host 的 Linux 用户、挂载、网络和 PID namespace；共同 P/M/初始历史只读，I 不挂载另一实例的本轮结果。CPU 亲和性按槽分配，线程/内存上限来自显式配置。原生工具列表排除 Agent/Task/Team；提示同时禁止从 Bash 启动另一研究 CLI。此限制面向项目合作研究者，不声称阻止恶意绕过原生命令工具。
+各研究者使用现有Host的用户/挂载/网络/PID namespace；共同P/M/初始历史及已登记资源只读，I不挂载另一实例本轮结果。CPU槽、线程/内存和角色截止显式配置。Host配置MCP许可和真实启动确认；原生工具排除Agent/Task/Team，指令禁止Bash启动另一研究CLI。停止时Main只核对本轮helper身份并委托Host回收进程树，覆盖另起session的namespace/服务后代；外部复用服务不取得停止所有权。
 
 `inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v2属于架构版本，独立记录。
 

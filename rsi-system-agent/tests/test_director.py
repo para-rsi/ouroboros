@@ -17,7 +17,7 @@ import urllib.request
 from rsi_agent.bridge import read_json, write_json
 from rsi_agent.director import Controller, failure, validate
 from rsi_agent.director_budget import ModelBudget
-from rsi_agent.director_native import argv
+from rsi_agent.director_native import cli_options
 
 
 class ControllerTests(unittest.TestCase):
@@ -179,10 +179,10 @@ class ControllerTests(unittest.TestCase):
                 validate(config)
 
     def test_native_has_no_recursive_agent_tools(self):
-        command = argv({'native': {'claude': '/fixture/claude'}, 'role': 'executor', 'session': 'fixture', 'model': 'fixture', 'prompt': 'fixture'})
-        self.assertEqual(command[command.index('--tools') + 1], 'Read,Edit,Bash')
-        self.assertIn('Agent,Task,TeamCreate,TeamDelete,SendMessage', command)
-        self.assertIn('--json-schema', command)
+        options = cli_options({'native': {}, 'role': 'executor', 'model': 'fixture', 'max_output_tokens': 256, 'output': '/fixture/result'})
+        self.assertEqual(options['tools'], 'Read,Edit,Bash')
+        self.assertEqual(options['disallowed_tools'], 'Agent,Task,TeamCreate,TeamDelete,SendMessage')
+        self.assertIn('task_id', options['json_schema']['required'])
 
     def test_exact_input_paths_and_budget_limits_are_visible(self):
         controller = self.controller()
@@ -203,13 +203,10 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.state['reason'], 'User stop requested')
 
     def test_director_uses_native_bash_and_declares_readonly_working_directories(self):
-        command = argv({'native': {'claude': '/fixture'}, 'role': 'director', 'session': 'fixture', 'model': 'fixture', 'prompt': 'fixture'})
-        self.assertEqual(command[command.index('--tools') + 1], 'Read,Bash')
-        permissions = command[command.index('--allowedTools') + 1]
-        self.assertEqual(permissions, 'Read,Bash')
-        command = argv({'native': {'claude': '/fixture'}, 'role': 'director', 'session': 'fixture',
-                        'model': 'fixture', 'prompt': 'fixture', 'readonly': ['/fixture/live']})
-        self.assertEqual(command[command.index('--add-dir') + 1], '/fixture/live')
+        options = cli_options({'native': {}, 'role': 'director', 'model': 'fixture', 'max_output_tokens': 256, 'output': '/fixture/result'})
+        self.assertEqual(options['tools'], 'Read,Bash')
+        self.assertEqual(options['allowed_tools'], 'Read,Bash')
+        self.assertIn('based_on_revision', options['json_schema']['required'])
 
     def test_late_success_interrupts_old_director_and_cannot_redispatch_stale_work(self):
         self.config['simulation'] = {'tasks': {

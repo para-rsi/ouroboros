@@ -20,6 +20,7 @@ import uuid
 
 from rsi_agent.bridge import METHOD_VERSIONS, process_identity, read_json, write_json
 from rsi_agent.director_budget import ModelBudget
+from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
 ROLE_VERSION = 'director-executor-v2'
@@ -28,6 +29,10 @@ TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
 RETURN_FIELDS = {'schema_version', 'task_id', 'status', 'conclusion', 'reason',
                  'evidence_level', 'evaluation', 'negative_findings', 'artifacts', 'raw_records', 'candidate'}
+HOST_FILES = {'ds41_namespace.py': 'control/housing-v3-ds41-20261023/ds41_namespace.py',
+              'host_proxy.py': 'src/rsi_ml/proxy.py',
+              'host_native_execution.py': 'src/rsi_ml/native_execution.py',
+              'host_ds41_runtime.py': 'control/housing-v3-ds41-20261023/ds41_runtime.py'}
 
 
 def positive(value):
@@ -125,6 +130,12 @@ def stop_owned(entry, process=None):
     known_child = process is not None and process.pid == pid
     if not pid or (not known_child and process_identity(pid) != entry.get('process_identity')):
         return
+    if entry.get('backend') == 'native':
+        from rsi_agent.director_native import host_api
+        host_api(entry['host_source']).terminate_tree(pid)
+        if process:
+            process.wait(timeout=3)
+        return
     # Each native helper is the leader of a new session, never a shared shell group.
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -196,12 +207,12 @@ class Controller:
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
         implementation.mkdir()
-        for name in ('director.py', 'director_native.py', 'director_budget.py'):
+        for name in ('director.py', 'director_native.py', 'director_budget.py', 'mcp_binding.py'):
             shutil.copyfile(HERE / name, implementation / name)
         if self.config['backend'] == 'native':
             host = Path(self.config['native']['host_source'])
-            shutil.copyfile(host / 'control/housing-v3-ds41-20261023/ds41_namespace.py', implementation / 'ds41_namespace.py')
-            shutil.copyfile(host / 'src/rsi_ml/proxy.py', implementation / 'host_proxy.py')
+            for target, source in HOST_FILES.items():
+                shutil.copyfile(host / source, implementation / target)
         preflight = self.config.get('preflight_path')
         if preflight:
             shutil.copyfile(preflight, inputs / 'PREFLIGHT.json')
@@ -302,8 +313,11 @@ class Controller:
                 'deadline_epoch': entry['deadline_epoch'], 'readonly': [str(self.root / 'inputs')],
                 'fixture': fixture}
         if self.config['backend'] == 'native':
-            spec.update(host_namespace=str(self.root / 'implementation/ds41_namespace.py'),
-                        host_proxy=str(self.root / 'implementation/host_proxy.py'))
+            spec['expected_host_commit'] = read_json(self.root / 'VERSIONS.json')['host_commit']
+            connection = prepare_mcp(workspace, self.config, entry['deadline_epoch'], self.config['native']['host_source'])
+            entry['deadline_epoch'] = connection.pop('effective_deadline_epoch', entry['deadline_epoch'])
+            spec['deadline_epoch'] = entry['deadline_epoch']
+            spec.update(connection)
         if role == 'director':
             spec['readonly'].append(str(self.root / 'live'))
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
@@ -314,7 +328,8 @@ class Controller:
         with (evidence / 'helper.log').open('a') as log:
             process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
         entry.update(pid=process.pid, process_identity=process_identity(process.pid), status='running',
-                     owner=owner, output=str(output), evidence=str(evidence))
+                     owner=owner, output=str(output), evidence=str(evidence), backend=self.config['backend'],
+                     host_source=self.config.get('native', {}).get('host_source'))
         self.processes[owner] = process
         self.save()
 
@@ -496,9 +511,14 @@ class Controller:
         write_json(self.root / 'RESULT.json', value)
 
     def check_implementation(self):
-        for name in ('director.py', 'director_native.py', 'director_budget.py'):
+        for name in ('director.py', 'director_native.py', 'director_budget.py', 'mcp_binding.py'):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
+        if self.config['backend'] == 'native':
+            source = Path(self.config['native']['host_source'])
+            for target, relative in HOST_FILES.items():
+                if (self.root / 'implementation' / target).read_bytes() != (source / relative).read_bytes():
+                    raise ValueError('Host execution implementation changed since startup')
 
     def recover(self):
         self.check_implementation()
@@ -649,6 +669,9 @@ class Controller:
                     self.start_pending()
                 self.publish_live()
                 time.sleep(.05)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            self.finish('failed', type(error).__name__ + ': ' + str(error))
+            self.event('controller.failed', {'error_type': type(error).__name__, 'reason': str(error)})
         finally:
             for entry in [*self.state['tasks'].values(), self.state.get('director')]:
                 if entry and entry.get('status') == 'running':
