@@ -8,6 +8,8 @@ import socketserver
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
 
 B = Path(__file__).resolve().parents[2]
@@ -55,6 +57,32 @@ class Handler(socketserver.StreamRequestHandler):
             if not h or h == b'\r\n':
                 break
             headers.extend(h)
+        if method == 'POST' and host == 'model.rsi' and hasattr(self.server, 'model_gateway'):
+            values = {}
+            for item in headers.split(b'\r\n'):
+                if b':' in item:
+                    name, value = item.decode().split(':', 1)
+                    values[name.lower()] = value.strip()
+            body = self.rfile.read(int(values.get('content-length', 0)))
+            forwarded = {k: v for k, v in values.items() if k in ('content-type', 'anthropic-version', 'anthropic-beta')}
+            gateway = self.server.model_gateway
+            forwarded['X-RSI-Owner'] = gateway['owner']
+            url = 'http://127.0.0.1:' + str(gateway['port']) + urlsplit(target).path
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    remote = opener.open(urllib.request.Request(url, data=body, headers=forwarded), timeout=130)
+                except urllib.error.HTTPError as error:
+                    remote = error
+                self.wfile.write(('HTTP/1.1 ' + str(remote.status) + ' Response\r\nContent-Type: ' +
+                    remote.headers.get('Content-Type', 'text/event-stream') + '\r\nConnection: close\r\n\r\n').encode())
+                with remote:
+                    for row in remote:
+                        self.wfile.write(row)
+                        self.wfile.flush()
+            except (OSError, urllib.error.URLError):
+                return
+            return
         if method=='POST' and host=='gpu52.rsi' and hasattr(self.server,'remote_gpu'):
             try:
                 lengths=[int(h.split(b':',1)[1]) for h in headers.split(b'\r\n') if h.lower().startswith(b'content-length:')]
@@ -70,7 +98,7 @@ class Handler(socketserver.StreamRequestHandler):
         upstream_port = 17890 if host in OPENAI else 17891 if open_internet else None
         allowed = upstream_port is not None and port in [80, 443]
         with LOCK:
-            with (B/'evidence'/self.server.run/'network.jsonl').open('a') as log:
+            with (getattr(self.server, 'evidence_dir', B/'evidence'/self.server.run)/'network.jsonl').open('a') as log:
                 log.write(json.dumps(dict(epoch=time.time(), host=host, port=port,
                                           allowed=allowed, upstream_port=upstream_port))+'\n')
         if not allowed:

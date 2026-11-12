@@ -44,6 +44,18 @@ init 仅创建空的本地登记表，不复制旧作业、不创建时钟、不
 
 ## 给研究者提供工具
 
+### 统一原生执行接口
+
+`python rsi-host native-turn --request /absolute/REQUEST.json`或`rsi_ml.native_execution.run_request`复用原`ds41_runtime.run_turn`，统一CLI、namespace、环境、代理、截止/回执和日志；旧`turn`保持原合同。调用者提供prompt/session/deadline、native路径/资源、cli工具与JSON schema、已有MCP配置和required_servers。结构化结果由Host写回本工作区output_path，Host不承担研究派发或候选选择。
+
+新接口必须提供调用者所有的`model_gateway:{port,owner}`，由其执行跨会话总账；Host只将namespace内model.rsi转到该网关，不生成新预算，也不把真实模型Key传入namespace。MCP通过显式config_path和required_servers连接，缺配置/未连接失败，不降为空服务。stdio客户端继承workspace，`RSI_NATIVE_DEADLINE_EPOCH`使客户端取更早的角色截止，不能延长原绑定。
+
+`services`只启动已有研究/资源服务命令，包含name/command/heartbeat、可选binding、environment_file/pythonpath以及`credential_bindings:{CANONICAL_ENV:{file,variable}}`。凭据引用在Host服务进程局部解析，原件和全局环境不变，原生namespace仅有模型网关局部标记。复用同绑定活服务时不取得其停止所有权；本次新建服务与原生执行都由Host回收。`terminate_tree`按本轮已观察的本地后代回收，覆盖另起session的子进程，不终止外部复用服务。
+
+启动前resource_references沿用原`restore_references`，RESOURCE_MOUNTS纳入同一只读namespace；已有副本保持原位置，是否加载/可执行另外验证。此接口不重写运行中新增资产迁移或原生会话续接体系。
+
+证据包括HOST_REQUEST/HOST_VERSION、SERVICES、LAUNCH、namespace、PAYLOAD_EXIT、events、RESULT及EXIT；其中环境文件仅记录引用、不记录值。CLI/MCP连接、实际工具调用、真实模型行为和GPU/平台结果分别验收。
+
 已有工作区准备会安装 MCP server、HOST_SUPPORT 与请求合同。工具能力及 root 请求示例见 [HOST_SUPPORT.md](control/kaggle19-baseline-20261024/HOST_SUPPORT.md)。实际启动绑定工作区的服务：
 
 ```bash

@@ -86,8 +86,18 @@ def read_payload_exit(path):
 
 def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=16,
              cpu_slot=0, memory_gib=200, seed=2026102101, remote_settings=None,
-             max_turns=96, on_event=None, readonly_extra=(), command_override=None):
+             max_turns=96, on_event=None, readonly_extra=(), command_override=None, execution=None):
     workspace, evidence = Path(workspace).resolve(), Path(evidence).resolve()
+    from rsi_ml.native_execution import build_cli, terminate_tree
+    native = (execution or {}).get('native', {})
+    cli = (execution or {}).get('cli', {})
+    gateway = (execution or {}).get('model_gateway')
+    model = cli.get('model', MODEL)
+    client = Path(native.get('claude', CLIENT))
+    interpreter = str(native.get('python', ENV / 'bin/python'))
+    mounts = workspace / 'control/RESOURCE_MOUNTS.json'
+    if mounts.is_file():
+        readonly_extra = [*readonly_extra, *json.loads(mounts.read_text())]
     from rsi_ml.baseline_m0 import required_for
     if required_for(workspace):
         from rsi_ml.baseline_m0 import validate
@@ -96,10 +106,10 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         if command_override is None:
             from rsi_ml.baseline_m0 import check_launch
             check_launch(workspace)
-    evidence.mkdir(parents=True, exist_ok=False)
+    evidence.mkdir(parents=True, exist_ok=execution is not None)
     if time.time() >= deadline:
         raise RuntimeError('The registered deadline is exhausted')
-    key = provider_key() if command_override is None else None
+    key = ('task-local-gateway' if gateway else provider_key()) if command_override is None else None
     for name in ['artifacts', '.agent-home']:
         (workspace / name).mkdir(exist_ok=True)
     settings = workspace / 'control/agent-settings.json'
@@ -115,6 +125,12 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         socket_path.unlink()
     server = proxy.Server(str(socket_path), CampaignProxyHandler)
     server.run, server.public_hosts = identity, PUBLIC
+    if execution is not None:
+        server.public_hosts = set(native.get('public_hosts', []))
+        server.evidence_dir = evidence / 'network'
+        server.evidence_dir.mkdir(exist_ok=True)
+    if gateway:
+        server.model_gateway = gateway
     socket_path.chmod(0o600)
     remote = RemoteGPU(remote_settings, workspace, evidence) if remote_settings else None
     if remote:
@@ -146,7 +162,12 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                '--resume' if resume else '--session-id', session, '-p', prompt]
     if command_override is not None:
         command = list(command_override)
+    elif execution is not None:
+        command = build_cli(execution, settings)
     readonly = list(dict.fromkeys(str(p.absolute()) for p in [PYTHON, ENV, EXTRA_ENV, CLIENT_ROOT, UV, workspace / 'control'] if p.exists()))
+    if execution is not None:
+        readonly = list(dict.fromkeys(str(p.absolute()) for p in
+            [PYTHON, ENV, Path(interpreter).parent.parent, client.resolve().parent, workspace / 'control'] if p.exists()))
     for executable in [Path(sys.executable), ENV / 'bin/python', EXTRA_ENV / 'bin/python']:
         if executable.is_symlink():
             target = executable.readlink()
@@ -159,26 +180,32 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
             readonly.append(str((workspace / name).resolve()))
     readonly.extend(p if isinstance(p, dict) else str(Path(p).resolve()) for p in readonly_extra)
     job = {'rootfs': str(rootfs), 'workspace': str(workspace), 'config': '/tmp/no-codex',
-           'python_bin': str(workspace / '.venv/bin'), 'threads': threads, 'cpu_slot': cpu_slot,
+           'deadline_epoch': deadline,
+           'python_bin': native.get('python_bin', str(workspace / '.venv/bin')), 'threads': threads, 'cpu_slot': cpu_slot,
            'tool_memory_gib': memory_gib, 'seed': seed, 'gpu': '',
            'readonly': readonly, 'writable': [str(workspace), str((workspace / 'artifacts').resolve())],
            'socket': str(socket_path), 'bash': str(shell), 'command': command, 'prompt': '',
-           'ds41_agent': command_override is None, 'model': MODEL,
-           'model_base_url': os.environ.get('RSI_MODEL_BASE_URL', 'https://cloud.phanthy.com/phanrouter')}
+           'ds41_agent': command_override is None, 'model': model,
+           'model_max_output_tokens': cli.get('max_output_tokens', 16384),
+           'mcp_tool_timeout_ms': min((execution or {}).get('mcp', {}).get('tool_timeout_ms', 300000), max(1, int((deadline-time.time())*1000))),
+           'model_base_url': 'http://model.rsi' if gateway else os.environ.get('RSI_MODEL_BASE_URL', 'https://cloud.phanthy.com/phanrouter')}
     receipt_path = evidence/'PAYLOAD_EXIT.json'
     receipt_fd = os.open(receipt_path, os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600)
     job['exit_receipt_fd'] = receipt_fd
     save(evidence / 'namespace.json', job)
-    save(evidence / 'request.json', {'model': MODEL, 'session': session, 'resume': resume,
+    save(evidence / 'request.json', {'model': model, 'session': session, 'resume': resume,
                                    'deadline_epoch': deadline, 'prompt': prompt})
-    environment = dict(os.environ)
+    environment = ({k: v for k, v in os.environ.items() if k in ('PATH', 'LANG', 'TZ', 'LD_LIBRARY_PATH')}
+                   if execution is not None else dict(os.environ))
     if key:
         environment['RSI_DS41_PROVIDER_KEY'] = key
     launch = ['unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--fork',
-              '--kill-child', str(ENV / 'bin/python'), str(HERE / 'ds41_namespace.py'),
+              '--kill-child', interpreter, str(HERE / 'ds41_namespace.py'),
               str(evidence / 'namespace.json')]
     started = time.time()
-    result = {'model': MODEL, 'session_id': session, 'started_epoch': started,
+    save(evidence / 'LAUNCH.json', {'argv': command, 'namespace_argv': launch, 'session': session,
+        'deadline_epoch': deadline, 'shared_gateway_owner': gateway.get('owner') if gateway else None})
+    result = {'model': model, 'session_id': session, 'started_epoch': started,
               'deadline_epoch': deadline, 'tools': [], 'response_models': [], 'result_event': None}
     process = None
     def terminate():
@@ -187,13 +214,7 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                 try:os.killpg(process.pid,signal.SIGKILL)
                 except ProcessLookupError:pass
                 return
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            terminate_tree(process.pid)
     timer = threading.Timer(max(0, deadline - time.time()), terminate)
     try:
         process = subprocess.Popen(launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -241,6 +262,15 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                     continue
                 if not isinstance(event, dict):
                     continue
+                if event.get('type') == 'system' and event.get('subtype') == 'init':
+                    result['native_version'] = event.get('claude_code_version')
+                    result['mcp_servers'] = event.get('mcp_servers', [])
+                    expected = set((execution or {}).get('mcp', {}).get('required_servers', []))
+                    connected = {s['name'] for s in result['mcp_servers'] if s.get('status') == 'connected'}
+                    if expected - connected:
+                        result['failure'] = 'REQUIRED_MCP_UNAVAILABLE'
+                        terminate()
+                        break
                 if event.get('type') == 'assistant':
                     message = event.get('message', {})
                     if message.get('model') not in result['response_models']:
@@ -267,7 +297,7 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         server.server_close()
         socket_path.unlink(missing_ok=True)
         result.update(ended_epoch=time.time(), seconds=time.time() - started)
-        result['completed'] = bool(result.get('exit_code') == 0 and result['result_event']
+        result['completed'] = bool(not result.get('failure') and result.get('exit_code') == 0 and result['result_event']
                                    and not result['result_event'].get('is_error'))
         save(evidence / 'RESULT.json', result)
     return result

@@ -65,9 +65,12 @@ def local_check():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', *SCRIPTS])
+    parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.operation == 'native-turn':
+        from rsi_ml.native_execution import main as native_turn
+        return native_turn(args.arguments)
     if args.operation == 'init':
         print(json.dumps(initialize(), ensure_ascii=False))
         return 0

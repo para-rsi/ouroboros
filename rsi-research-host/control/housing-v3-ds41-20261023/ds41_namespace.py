@@ -74,6 +74,8 @@ def main():
       'NO_PROXY':'localhost,127.0.0.1,::1','no_proxy':'localhost,127.0.0.1,::1'}
  if j.get('numpy_disabled_features'):env['NPY_DISABLE_CPU_FEATURES']=j['numpy_disabled_features']
  if j.get('cpu_slot') is not None:env['NUMBA_NUM_THREADS']=str(j['threads'])
+ if j.get('deadline_epoch') is not None:env['RSI_NATIVE_DEADLINE_EPOCH']=str(j['deadline_epoch'])
+ if j.get('mcp_tool_timeout_ms') is not None:env['MCP_TOOL_TIMEOUT']=str(j['mcp_tool_timeout_ms'])
  if j.get('ds41_agent'):
   provider_key=os.environ.get('RSI_DS41_PROVIDER_KEY','')
   if not provider_key:raise RuntimeError('Host did not provide DS4.1 credential')
@@ -83,7 +85,8 @@ def main():
    ANTHROPIC_DEFAULT_HAIKU_MODEL=model,ANTHROPIC_DEFAULT_SONNET_MODEL=model,ANTHROPIC_DEFAULT_OPUS_MODEL=model,
    CLAUDE_CONFIG_DIR=j['workspace']+'/.agent-home',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
    CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS='1',CLAUDE_CODE_EFFORT_LEVEL='high',DISABLE_AUTOUPDATER='1',
-   CLAUDE_CODE_MAX_OUTPUT_TOKENS='16384',BASH_MAX_TIMEOUT_MS='600000')
+   CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(j.get('model_max_output_tokens',16384)),BASH_MAX_TIMEOUT_MS='600000',
+   CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS='0')
   for alias in ['HAIKU','SONNET','OPUS']:
    env['ANTHROPIC_DEFAULT_'+alias+'_MODEL_SUPPORTED_CAPABILITIES']='effort,thinking,interleaved_thinking'
   env.update(ANTHROPIC_CUSTOM_MODEL_OPTION=model,ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES='effort,thinking,interleaved_thinking')
