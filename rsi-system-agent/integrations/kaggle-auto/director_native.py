@@ -139,6 +139,9 @@ def run(spec):
            'readonly': list(dict.fromkeys(readonly)), 'writable': [str(workspace)],
            'socket': str(sock), 'bash': str(shell), 'command': command, 'prompt': '',
            'ds41_agent': True, 'model': spec['model'], 'model_base_url': 'http://model.rsi'}
+    receipt = evidence / 'PAYLOAD_EXIT.json'
+    receipt_fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    job['exit_receipt_fd'] = receipt_fd
     write_json(evidence / 'namespace.json', job)
     write_json(evidence / 'LAUNCH.json', {'argv': command, 'session': spec['session'],
                'owner': spec['owner'], 'recursive_agents': False, 'backend': 'native',
@@ -146,12 +149,34 @@ def run(spec):
     environment = {k: v for k, v in os.environ.items() if k in ('PATH', 'LANG', 'TZ')}
     environment['RSI_DS41_PROVIDER_KEY'] = 'task-local-gateway'  # Real credential stays in the controller.
     process = None
+    cleanup_pending = False
     try:
         with (evidence / 'events.jsonl').open('w') as out, (evidence / 'stderr.log').open('w') as err:
             process = subprocess.Popen(['unshare', '--user', '--map-root-user', '--mount', '--net',
                 '--pid', '--fork', '--kill-child', spec['native']['python'], str(namespace),
-                str(evidence / 'namespace.json')], stdout=out, stderr=err, env=environment)
-            code = process.wait(timeout=max(.01, spec['deadline_epoch'] - time.time()))
+                str(evidence / 'namespace.json')], stdout=out, stderr=err, env=environment, pass_fds=(receipt_fd,))
+            os.close(receipt_fd)
+            receipt_fd = None
+            code = None
+            while process.poll() is None:
+                # Host's payload receipt distinguishes completed work from slow
+                # kernel namespace cleanup; cleanup never extends the research window.
+                try:
+                    observed = json.loads(receipt.read_text())
+                except (OSError, ValueError):
+                    observed = {}
+                if type(observed.get('exit_code')) is int:
+                    code = observed['exit_code']
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        cleanup_pending = True
+                    break
+                if time.time() >= spec['deadline_epoch']:
+                    raise subprocess.TimeoutExpired(process.args, 0)
+                time.sleep(.05)
+            if code is None:
+                code = process.returncode
         native_version = None
         response_models = set()
         for line in (evidence / 'events.jsonl').read_text().splitlines():
@@ -169,18 +194,28 @@ def run(spec):
                 elif isinstance(event.get('structured_output'), dict) and code == 0:
                     write_json(spec['output'], event['structured_output'])
         write_json(evidence / 'EXIT.json', {'exit_code': code, 'backend': 'native',
-                   'native_version': native_version, 'response_models': sorted(response_models)})
+                   'native_version': native_version, 'response_models': sorted(response_models),
+                   'namespace_cleanup_pending': cleanup_pending,
+                   'cleanup_pid': process.pid if cleanup_pending else None})
         return code
     except subprocess.TimeoutExpired:
         if process:
             process.kill()
-            process.wait()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                cleanup_pending = True
         write_json(evidence / 'EXIT.json', {'exit_code': 124, 'backend': 'native', 'reason': 'deadline'})
         return 124
     finally:
+        if receipt_fd is not None:
+            os.close(receipt_fd)
         if process is not None and process.poll() is None:
             process.kill()
-            process.wait()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass  # Kernel cleanup can remain pending after the owned payload has exited.
         server.shutdown()
         server.server_close()
         sock.unlink(missing_ok=True)

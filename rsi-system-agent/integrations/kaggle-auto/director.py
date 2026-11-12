@@ -260,6 +260,7 @@ class Controller:
                         host_proxy=str(self.root / 'implementation/host_proxy.py'))
         if role == 'director':
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
+            spec['readonly'] += [e['evidence'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
         write_json(evidence / 'SPEC.json', spec)
         command = [sys.executable, '-m', 'rsi_agent.director_native', str(evidence / 'SPEC.json')]
         with (evidence / 'helper.log').open('a') as log:
