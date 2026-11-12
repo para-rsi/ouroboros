@@ -17,6 +17,7 @@ rsi-agent = "rsi_agent.bridge:main"
 rsi-agent-dsh = "rsi_agent.dsh_bridge:main"
 rsi-agent-pi = "rsi_agent.pi_bridge:main"
 rsi-agent-claude = "rsi_agent.bridge:main"
+rsi-agent-director = "rsi_agent.director:main"
 rsi-agent-tools = "rsi_agent.tools:main"
 rsi-research-service = "rsi_agent.host_tools.service:main"
 
@@ -25,7 +26,7 @@ packages = ["rsi_agent", "rsi_agent.methods", "rsi_agent.memory", "rsi_agent.hos
 package-dir = {rsi_agent = "integrations/kaggle-auto", "rsi_agent.methods" = "skills", "rsi_agent.memory" = "memory"}
 
 [tool.setuptools.package-data]
-rsi_agent = ["prompt.md", "dsh_prompt.md", "pi_prompt.md", "task-guide.md", "dsh.md", "pi.md", "README.md", "engine.example.json"]
+rsi_agent = ["prompt.md", "dsh_prompt.md", "pi_prompt.md", "task-guide.md", "dsh.md", "pi.md", "README.md", "engine.example.json", "director_role.md", "executor_role.md"]
 "rsi_agent.methods" = ["rsi-agent/SKILL.md", "rsi-agent/references/*.md"]
 "rsi_agent.memory" = ["*.md"]
 

@@ -78,6 +78,8 @@ flowchart LR
 
 ## 执行方式的定位
 
+可选 `rsi-agent-director` 在同一主仓提供任务内 S/I/D 实例控制：D 的 Director 根据返回动态派发最多两个自主 Executor；S/I 复用相同的实例和隔离入口。它复用独立 Host 的 namespace，冻结 P/M 与角色指令，用全系统网关限制模型请求，并保存派发、返回、选择和未知成本。它不替代现有单 Agent 入口，不自动触发学习、平台提交或正式比较；首版 GPU 总账尚未接入，只接受 GPU=0。模拟控制流和真实 namespace 的合成 CLI 检查不能证明真实研究闭环。具体格式、入口和限制见 [Director 与独立研究实例](director.md)。
+
 | 方式 | 实际入口 | 当前定位 |
 | --- | --- | --- |
 | CC＋DeepSeek | rsi-agent / rsi-agent-claude → bridge.py | 默认主线；对接 kaggle-auto 文件协议 |
