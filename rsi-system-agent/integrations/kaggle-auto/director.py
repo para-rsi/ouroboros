@@ -327,14 +327,17 @@ class Controller:
                 raise ValueError('Return evidence references must be arrays')
             candidate = result['candidate']
             if candidate:
+                if result['status'] == 'completed' and any(not isinstance(result['evaluation'][k], dict) or
+                        not result['evaluation'][k] for k in ('config', 'results')):
+                    raise ValueError('Completed candidate has no recorded evaluation configuration/results')
                 value = Path(candidate['path'])
                 value = value if value.is_absolute() else Path(entry['workspace']) / value
                 value = value.resolve()
                 if not value.is_relative_to(Path(entry['workspace'])) or not value.is_file():
                     raise ValueError('Candidate is not an artifact in the owned workspace')
                 candidate['path'] = str(value)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            result = failure(tid, reason or 'Missing or invalid return; raw output is preserved',
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            result = failure(tid, reason or f'Execution/return failure ({type(error).__name__}): {error}; raw output is preserved',
                              'budget_exhausted' if reason == 'allocation_deadline' else 'failed')
         if reason:
             result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline') else 'failed', 'reason': reason}

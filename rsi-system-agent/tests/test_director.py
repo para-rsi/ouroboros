@@ -138,6 +138,17 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(controller.state['tasks']['a']['return']['candidate'])
         self.assertTrue((self.root / 'tasks/a/workspace/RETURN.json').exists())
 
+    def test_unevaluated_candidate_is_not_a_valid_final_delivery(self):
+        self.config.update(condition='S', independent_tasks=[self.task('a')])
+        result = self.result('a')
+        result['evaluation'] = {'config': None, 'results': None}
+        self.config['simulation']['tasks']['a'] = {'output': result}
+        controller = self.controller()
+        controller.run()
+        self.assertEqual(controller.state['status'], 'failed')
+        self.assertIn('no recorded evaluation', controller.state['tasks']['a']['return']['reason'])
+        self.assertTrue((self.root / 'tasks/a/workspace/RETURN.json').exists())
+
     def test_independent_selection_uses_only_development_metric(self):
         self.config.update(condition='I', selection={'metric': 'dev', 'mode': 'max'},
                            independent_tasks=[dict(self.task(n), budget={'seconds': 10, 'model_requests': 10, 'request_bytes': 50000}) for n in ('a', 'b')])
