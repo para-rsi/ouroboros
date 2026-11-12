@@ -14,8 +14,8 @@ import urllib.request
 from rsi_agent.bridge import write_json
 
 
-TOOLS = {'director': 'Read,Write,Glob,Grep,WebFetch',
-         'executor': 'Read,Write,Edit,Bash,Glob,Grep,WebFetch'}
+TOOLS = {'director': 'Read,Bash', 'executor': 'Read,Edit,Bash'}
+DIRECTOR_PERMISSIONS = 'Read,Bash(ls:*),Bash(find:*),Bash(rg:*),Bash(cat:*),Bash(head:*),Bash(tail:*)'
 
 
 def output_schema(role):
@@ -46,7 +46,8 @@ def argv(spec):
     return [spec['native']['claude'], '--bare', '--setting-sources', '',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
             '--model', spec['model'], '--permission-mode', 'dontAsk',
-            '--tools', TOOLS[spec['role']], '--allowedTools', TOOLS[spec['role']],
+            '--tools', TOOLS[spec['role']], '--allowedTools',
+            DIRECTOR_PERMISSIONS if spec['role'] == 'director' else TOOLS['executor'],
             '--disallowedTools', 'Agent,Task,TeamCreate,TeamDelete,SendMessage',
             '--max-turns', str(spec['native'].get('max_turns', 48)),
             '--json-schema', json.dumps(output_schema(spec['role'])),

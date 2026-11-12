@@ -177,9 +177,34 @@ class ControllerTests(unittest.TestCase):
 
     def test_native_has_no_recursive_agent_tools(self):
         command = argv({'native': {'claude': '/fixture/claude'}, 'role': 'executor', 'session': 'fixture', 'model': 'fixture', 'prompt': 'fixture'})
-        self.assertEqual(command[command.index('--tools') + 1], 'Read,Write,Edit,Bash,Glob,Grep,WebFetch')
+        self.assertEqual(command[command.index('--tools') + 1], 'Read,Edit,Bash')
         self.assertIn('Agent,Task,TeamCreate,TeamDelete,SendMessage', command)
         self.assertIn('--json-schema', command)
+
+    def test_exact_input_paths_and_budget_limits_are_visible(self):
+        controller = self.controller()
+        manifest = read_json(self.root / 'inputs/manifest.json')
+        self.assertTrue((Path(manifest['p_path']) / 'INDEX.md').exists())
+        self.assertTrue((Path(manifest['startpoint']) / 'solver.py').exists())
+        context = controller.budget_context()
+        self.assertEqual(context['limits']['model_requests'], 20)
+        self.assertEqual(context['remaining']['model_requests'], 20)
+        task = dict(self.task('a'), startpoint=manifest['startpoint'])
+        controller.dispatch(task)
+
+    def test_stop_marker_does_not_claim_deadline_exhaustion(self):
+        controller = self.controller()
+        write_json(self.root / 'STOP', {'requested': True})
+        controller.run()
+        self.assertEqual(controller.state['status'], 'failed')
+        self.assertEqual(controller.state['reason'], 'User stop requested')
+
+    def test_director_can_navigate_without_experiment_command_permission(self):
+        command = argv({'native': {'claude': '/fixture'}, 'role': 'director', 'session': 'fixture', 'model': 'fixture', 'prompt': 'fixture'})
+        self.assertEqual(command[command.index('--tools') + 1], 'Read,Bash')
+        permissions = command[command.index('--allowedTools') + 1]
+        self.assertIn('Bash(ls:*)', permissions)
+        self.assertNotIn('Bash(python', permissions)
 
     def test_untested_model_does_not_block_first_authorized_native_validation(self):
         config = copy.deepcopy(self.config)

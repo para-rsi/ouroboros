@@ -2,7 +2,7 @@
 
 `rsi-agent-director` 是任务内的 S/I/D 入口：S 运行一个完整研究 Agent，I 运行最多两个不交换本轮发现的实例，D 由 Director 按真实返回决定下一步。现有 `rsi-agent` 单 Agent / kaggle-auto 入口保持可用。P/M 不在运行中更新，U 关闭。此入口不自动发布或提交平台，也不自动开展架构比较。
 
-研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Python 只管理任务身份、工作区、截止、请求预算、返回和最终候选；不内置研究路线、Selector 或 Reviewer。Director 有原生读取/公开取证工具；Executor 有文件、命令和公开取证工具。当前接口未附加 MCP 服务；需要现有资料、资源或平台工具的任务须先显式接线，不能将其冒充已有完整工具条件。
+研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Python 只管理任务身份、工作区、截止、请求预算、返回和最终候选；不内置研究路线、Selector 或 Reviewer。Director 使用 Read 和受限 Bash 导航（ls/find/rg/cat/head/tail），不授权主线实验命令；Executor 使用 Read/Edit/Bash。固定 CC 2.1.299 的真实工具集合不含此前声明的 Glob/Grep/Write/WebFetch，不能把启动 argv 中的名字当成实际能力。当前接口未附加公网检索或 MCP 服务；需要资料、资源或平台工具的任务须先显式接线。
 
 ## 启动
 
@@ -34,6 +34,8 @@ D 从共同起点开始；Director 写 `DECISION.json`，action 为 `dispatch/st
 ## 边界与记录
 
 各研究者使用现有 Host 的 Linux 用户、挂载、网络和 PID namespace；共同 P/M/初始历史只读，I 不挂载另一实例的本轮结果。CPU 亲和性按槽分配，线程/内存上限来自显式配置。原生工具列表排除 Agent/Task/Team；提示同时禁止从 Bash 启动另一研究 CLI。此限制面向项目合作研究者，不声称阻止恶意绕过原生命令工具。
+
+`inputs/manifest.json` 和每次原生提示明确给出 P、M、历史和实际起点的可见路径；任务的原始起点引用与 namespace 内副本分开。Director 每次决策可见总限额、已用量和剩余请求/字节/时间，不把累计已用量字段误称剩余预算。
 
 全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助模型调用和重试使用同一模型、请求数、累计请求 JSON 字节与绝对截止；每次请求的输出上限也在宿主截断。子任务可设更小请求/字节上限。总 GPU 用量的跨实例接入**尚未实现**，当前明确拒绝 `gpu_seconds != 0`，namespace 不暴露 GPU，也不接入旧 GPU 服务。研究截止就是全局截止，不另发交付窗口或延长预算；需要平台发布预留的任务应在外层合同中显式安排。
 

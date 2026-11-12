@@ -174,6 +174,9 @@ class Controller:
         for i, source in enumerate(self.config['inputs'].get('history_paths', [])):
             snapshot(source, inputs / 'history' / str(i))
         snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
+        write_json(inputs / 'manifest.json', {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
+            'm_path': str(inputs / 'm_path'), 'startpoint': str(inputs / 'startpoint'),
+            'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]})
         for role in ('director', 'executor'):
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
@@ -226,6 +229,7 @@ class Controller:
             if self.config['condition'] == 'I' and limit != self.config['budget'][key] // self.config['max_executors']:
                 raise ValueError('I instances require fixed equal request/byte allocations without transfer')
         allowed = {str(Path(self.config['task']['startpoint']).resolve()): self.root / 'inputs/startpoint'}
+        allowed[str(self.root / 'inputs/startpoint')] = self.root / 'inputs/startpoint'
         # A new route can start from the common baseline or a returned artifact, never an implicit best.
         for entry in self.state['tasks'].values():
             result = entry.get('return', {})
@@ -280,8 +284,8 @@ class Controller:
             entry['deadline_epoch'] = min(self.config['budget']['deadline_epoch'],
                                           time.time() + entry['task']['budget']['seconds'])
             context = {'task': entry['task'], 'global_task': self.config['task'],
-                       'inputs': str(self.root / 'inputs'), 'return_path': str(work / 'RETURN.json'),
-                       'remaining_budget': self.budget.data,
+                       'inputs': read_json(self.root / 'inputs/manifest.json'), 'execution_startpoint': str(work),
+                       'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
             # I never receives other investigators' current findings or per-role metadata.
             if self.config['condition'] == 'I':
@@ -298,8 +302,8 @@ class Controller:
         work.mkdir(parents=True, exist_ok=True)
         feedback = {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
                     for tid, e in self.state['tasks'].items()}
-        context = {'task': self.config['task'], 'inputs': str(self.root / 'inputs'),
-                   'feedback': feedback, 'remaining_budget': self.budget.data,
+        context = {'task': self.config['task'], 'inputs': read_json(self.root / 'inputs/manifest.json'),
+                   'feedback': feedback, 'remaining_budget': self.budget_context(),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
         prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
@@ -310,6 +314,15 @@ class Controller:
         if self.config['backend'] == 'simulation':
             fixture = self.config['simulation']['decisions'][number]
         self.start(owner, 'director', work, prompt, work / 'DECISION.json', entry, fixture)
+
+    def budget_context(self):
+        limits = self.config['budget']
+        return {'limits': limits, 'spent': {k: self.budget.data[k] for k in
+            ('model_requests', 'request_bytes', 'input_tokens', 'output_tokens', 'cost_usd')},
+            'remaining': {'model_requests': max(0, limits['model_requests'] - self.budget.data['model_requests']),
+                          'request_bytes': max(0, limits['request_bytes'] - self.budget.data['request_bytes']),
+                          'seconds': max(0, limits['deadline_epoch'] - time.time())},
+            'source': str(self.root / 'COST.json')}
 
     def collect_return(self, tid, entry, reason=None):
         path = Path(entry['output'])
@@ -450,7 +463,9 @@ class Controller:
                     self.dispatch(task)
             while self.state['status'] == 'running':
                 if self.stop_requested or (self.root / 'STOP').exists() or time.time() >= self.config['budget']['deadline_epoch']:
-                    self.finish('budget_exhausted' if time.time() >= self.config['budget']['deadline_epoch'] else 'failed', 'Original deadline reached' if not self.stop_requested else 'Interrupted')
+                    expired = time.time() >= self.config['budget']['deadline_epoch']
+                    self.finish('budget_exhausted' if expired else 'failed',
+                                'Original deadline reached' if expired else 'Interrupted' if self.stop_requested else 'User stop requested')
                     break
                 self.start_pending()
                 for tid, entry in self.state['tasks'].items():
