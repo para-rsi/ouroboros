@@ -79,6 +79,8 @@ uv run rsi-agent --write-engine-config /tmp/rsi-agent-fixed.json \
 
 固定对照中的 solver-result.json 是当前有效候选检查点；正常完成一个CC回合后，适配器自动 --resume 原session，直到研究截止。候选文件保持不可变，新版本用新路径；后续候选缺失或未完成时保留上一有效版本。在截止时终止研究进程，交给外层提交最后有效候选。中途Notebook调试权限与正式提交名额仍由kaggle-auto控制，不因保存检查点增加提交次数。
 
+目标为超过公开水平的任务在task内声明`research_objective: exceed_public_frontier`，使用已绑定fixed-deadline和交付预留的引擎描述；配置不一致时在启动研究模型前拒绝。原生S/I/D对照入口统一要求fixed-deadline，不依赖研究者在自由文本中自行解释是否可以提前完成。
+
 普通自主任务中，原生回合正常退出、候选有效但状态仍为running时，适配器最多续接一次同会话收尾。该回合只核对已有产物、检查点与后台作业并明确完成或失败，不新增实验、训练或修改预测；截止不变。仍为running时报INCOMPLETE_HANDOFF，显式failed报AGENT_REPORTED_FAILED，保留已有候选。进程异常退出不使用这个收尾通道，也不因存在候选自动标记完成。
 
 已识别的连接重置返回PROVIDER_TRANSPORT_INTERRUPTED、resumable=true和退出码75。提供自动续接的部署须先核对原检查点与已有作业，沿原会话和截止重试；这与仅修正交付状态的收尾回合分别记录。认证、配额和其他提供方错误不因该标记自动重试。

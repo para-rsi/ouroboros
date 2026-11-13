@@ -41,8 +41,11 @@ def output_schema(role):
             'conclusion': string, 'reason': string, 'evidence_level': string,
             'evaluation': {'type': 'object', 'properties': {'config': {}, 'results': {}}, 'required': ['config', 'results']},
             'negative_findings': array, 'artifacts': array, 'raw_records': array,
+            'route_reviews': {'type':'array','items':{'type':'object','properties':{
+                'claim':string,'investigated':array,'host_facts_relation':{'enum':['consistent','conflict','not_checked']},
+                'remaining_unknowns':array},'required':['claim','investigated','host_facts_relation','remaining_unknowns']}},
             'candidate': {'type': ['object', 'null']}}
-        required = [key for key in properties if key != 'action']
+        required = [key for key in properties if key not in ('action','route_reviews')]
     return {'type': 'object', 'properties': properties, 'required': required}
 
 

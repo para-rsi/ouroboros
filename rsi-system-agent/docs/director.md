@@ -10,7 +10,13 @@
 
 配置`evaluation`后，研究者返回的成品由Host的`evaluate-candidate`异步验分。command使用`{candidate}`、`{output}`、`{workspace}`占位符，输出必须含valid和主指标；expected绑定任务协议。known_results仅引用宿主调用者已核对、且与实际成品字节一致的旧重放，记录复用来源。选优统一读取Host回执，保留研究者原返回。RESULT.gains提供相对旧起点、公共基线的开发分差，来源归因仍依据真实实验记录。
 
-Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkpoint经验证保存后续接同一工作区、原生会话、原截止与请求账本。`research_stop_policy:fixed-deadline`配合`delivery_reserve_seconds`把研究期有效返回作为阶段候选，在研究截止选择已保存的最好候选；没有有效阶段候选时，S/I在原总截止内续接原会话，用文件工具整理已有成果并交付，不再启动研究服务或新实验。默认agent-decides沿用自主收尾。Director也可checkpoint，固定窗口在研究阶段延续、closeout阶段最终选定。副本、评测回执、续接和失败留在本轮目录，输入与其它I实例保持只读隔离。时间预留不另增模型请求；请求耗尽仍可能导致无法交付。
+起点manifest的frontiers分开记录reproduced_public_best、public_page_best、leaderboard_best，每项有value、metric、verified、verification及来源/核查时间。第一项只由Host已验分的public候选导出；页面标分和榜首是独立来源，未提供则明确unknown，不能把badge当复现分。冻结本轮已知视图，实时刷新应另留新来源，不能悄悄改写本轮参照。
+
+续接的previous_checkpoint.research_progress包含：相对实际本轮起点的Host实测增益、距已知最好数字参照的差距、剩余研究秒数和时间占比、剩余请求及占比。I只统计本实例分配，D统计整组；没有Host测量不伪造增益。跨本地估计/平台协议的差值只作描述，页面或榜首参照保留自己的验证状态。新候选未交回时仍使用本线最好已存有效候选。
+
+RETURN.route_reviews承载研究者对不可行或无高收益方向的判断、实际查证/实验引用、与host_resource_facts的consistent/conflict/not_checked关系及未知项。D由Director据此决定改派；S/I用于事后核查。宿主不扫描这些文字决定选路或阻止候选，研究窗口和原总预算仍独立生效。
+
+Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkpoint经验证保存后续接同一工作区、原生会话、原截止与请求账本。`research_stop_policy:fixed-deadline`配合`delivery_reserve_seconds`把研究期有效返回作为阶段候选，在研究截止选择已保存的最好候选；没有有效阶段候选时，S/I在原总截止内续接原会话，用文件工具整理已有成果并交付，不再启动研究服务或新实验。原生S/I/D对照统一要求fixed-deadline并明确原预算内收尾预留；agent-decides仅保留工程模拟fixture的控制流用法。Director也可checkpoint，固定窗口在研究阶段延续、closeout阶段最终选定。副本、评测回执、续接和失败留在本轮目录，输入与其它I实例保持只读隔离。时间预留不另增模型请求；请求耗尽仍可能导致无法交付。
 
 单研究者S可声明非零`budget.gpu_seconds`，同时绑定相同的`mcp.binding.gpu_seconds_budget`、显存和现有GPU服务。此额度按GPU作业墙钟计，含排队；在control/GPU_BUDGET.json按作业预留、结束后结算，跨原生续接保持。实际加速器忙时无法确认时，COST.gpu_seconds为null，作业墙钟和预留单列。I/D继续使用GPU0，跨工作区的GPU总账尚未接入。`native.workspace_root`可使用既有GPU部署的平铺workspaces目录，`gpu_cpu_slot`绑定远端CPU槽，`data_path`提供实际任务数据视图。
 
@@ -72,7 +78,7 @@ D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最�
 
 各研究者使用现有Host的用户/挂载/网络/PID namespace；共同P/M/初始历史及已登记资源只读，I不挂载另一实例本轮结果。CPU槽、线程/内存和角色截止显式配置。Host配置MCP许可和真实启动确认；原生工具排除Agent/Task/Team，指令禁止Bash启动另一研究CLI。停止时Main只核对本轮helper身份并委托Host回收进程树，覆盖另起session的namespace/服务后代；外部复用服务不取得停止所有权。
 
-`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。绑定prepare-startpoint后，prepared_startpoint同时提供Host验收的候选文件、指标、分数和来源覆盖，研究者可直接沿manifest核对，无需寻找隐藏评分信息。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v6属于架构版本，独立记录。
+`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。绑定prepare-startpoint后，prepared_startpoint同时提供Host验收的候选文件、指标、分数和来源覆盖，研究者可直接沿manifest核对，无需寻找隐藏评分信息。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v7属于架构版本，独立记录。
 
 绑定资源服务时，Host在每次原生回合前刷新`control/RESOURCE_CONTEXT.json`及Markdown短索引，实际CPU/内存合同、GPU池观测与本任务余量、完整/缺失的登记资产、执行端准备方式和已有挂载均进入上下文。目录扫描覆盖、加载/训练未知项保持明确，不预选研究路线。每回合原件保存到native证据目录；RETURN的host_resource_facts引用该回合快照，与研究者自己的判断分别保留，下轮再提供更新事实。I只取得自己的任务限额与引用，GPU池占用省略其它研究者的作业/工作区身份。资源查询本身也计在原时间窗口内。
 

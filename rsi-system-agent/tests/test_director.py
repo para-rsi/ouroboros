@@ -103,6 +103,32 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.state['selection']['evaluation']['results']['dev'],3)
         self.assertEqual(controller.state['tasks']['a']['native_invocations'],2)
 
+    def test_checkpoint_progress_uses_host_measurement_and_only_own_i_budget(self):
+        self.config.update(condition='I',max_executors=2,selection={'metric':'dev_score','mode':'max'})
+        self.config['budget'].update(model_requests=4096,request_bytes=1073741824)
+        tasks=[self.task(k) for k in ('i1','i2')]
+        for task in tasks:task['budget'].update(seconds=43200,model_requests=2048,request_bytes=536870912)
+        self.config['independent_tasks']=tasks
+        controller=self.controller()
+        for task in tasks:controller.dispatch(task)
+        write_json(self.root/'inputs/STARTPOINT.json',{'evaluation':{'metric':'dev_score','mode':'max'},
+            'selected':{'evaluation':{'value':27.11044}},'frontiers':{
+                'leaderboard_best':{'value':29.91,'metric':'dev_score','verified':True}}})
+        for tid in ('i1','i2'):
+            receipt=self.root/(tid+'-HOST.json');write_json(receipt,{'valid':True,'metric':'dev_score','value':27.11044})
+            result=self.result(tid);result['host_evaluation']=str(receipt)
+            controller.state['candidates'].append({'task_id':tid,'return':result})
+        controller.budget.data['requests']=[{'owner':'i1'} for _ in range(155)]+[{'owner':'i2'} for _ in range(126)]
+        controller.budget.data['model_requests']=281
+        for tid,used in [('i1',155),('i2',126)]:
+            progress=controller.research_progress(tid)
+            self.assertEqual(progress['measured_gain_from_startpoint'],0)
+            self.assertAlmostEqual(progress['gap_to_known_best'],2.79956)
+            self.assertEqual(progress['remaining_model_requests'],2048-used)
+            self.assertGreater(progress['remaining_request_fraction'],.9)
+            self.assertEqual(progress['request_scope'],'own_independent_allocation')
+        controller.budget.close()
+
     def test_recoverable_native_stream_failure_resumes_original_session_without_reset(self):
         controller=self.controller();controller.dispatch(self.task('a'))
         entry=controller.state['tasks']['a'];work=Path(entry['workspace']);work.mkdir(parents=True)
@@ -447,6 +473,7 @@ class ControllerTests(unittest.TestCase):
     def test_untested_model_does_not_block_first_authorized_native_validation(self):
         config = copy.deepcopy(self.config)
         config.update(backend='native', authorization_ref='test-only authorization fixture',
+                      closeout={'seconds':5,'model_requests':2},
                       native={'host_source': str(self.base), 'claude': sys.executable, 'python': sys.executable},
                       preflight_path=str(self.base / 'PREFLIGHT.json'))
         preflight = {'status': 'untested', 'blockers': [], 'versions': {'host_source': str(self.base)},
@@ -458,6 +485,12 @@ class ControllerTests(unittest.TestCase):
         preflight['blockers'] = ['missing_budget']
         write_json(config['preflight_path'], preflight)
         with self.assertRaises(ValueError):
+            validate(config)
+
+    def test_native_comparison_rejects_agent_decides_before_any_model_call(self):
+        config=copy.deepcopy(self.config)
+        config.update(backend='native',research_stop_policy='agent-decides')
+        with self.assertRaisesRegex(ValueError,'fixed-deadline'):
             validate(config)
 
 

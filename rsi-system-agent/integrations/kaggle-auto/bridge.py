@@ -454,6 +454,8 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
     handlers = {sig: signal.signal(sig, on_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         task = read_json(task_path)
+        if task['task'].get('research_objective')=='exceed_public_frontier' and stop_policy!='fixed-deadline':
+            raise ValueError('Tasks targeting the public frontier require a fixed-deadline engine descriptor')
         reserve = execution_policy(stop_policy, delivery_reserve_seconds)
         if type(task['engine_protocol_version']) is not int or task['engine_protocol_version'] != 1:
             raise ValueError('Unsupported engine protocol')

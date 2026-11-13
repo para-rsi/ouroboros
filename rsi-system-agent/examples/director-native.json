@@ -3,6 +3,8 @@
   "condition": "D",
   "backend": "native",
   "max_executors": 2,
+  "research_stop_policy": "fixed-deadline",
+  "delivery_reserve_seconds": 300,
   "closeout": {"seconds": 300, "model_requests": 8},
   "authorization_ref": null,
   "u_enabled": false,
@@ -26,7 +28,7 @@
   },
   "inputs": {
     "p_path": "/absolute/frozen/P",
-    "p_version": "p008-candidate",
+    "p_version": "p009-candidate",
     "m_path": "/absolute/frozen/M",
     "m_version": "explicit-M-version",
     "history_paths": ["/absolute/approved/initial-history"]

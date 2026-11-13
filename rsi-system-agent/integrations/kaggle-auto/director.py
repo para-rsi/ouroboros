@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v6'
+ROLE_VERSION = 'director-executor-v7'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -48,8 +48,14 @@ def validate(config):
     if type(config.get('max_executors')) is not int or not 1 <= config['max_executors'] <= 2:
         raise ValueError('First version supports one or two active executors')
     budget = config['budget']
-    execution_policy(config.get('research_stop_policy', 'agent-decides'),
-                     config.get('delivery_reserve_seconds', 0))
+    if config['backend']=='native':
+        policy=config.setdefault('research_stop_policy','fixed-deadline')
+        if policy!='fixed-deadline':
+            raise ValueError('Native S/I/D research comparisons require fixed-deadline')
+        config.setdefault('delivery_reserve_seconds',config.get('closeout',{}).get('seconds',0))
+        if config['condition']=='D' and config.get('closeout',{}).get('seconds',0)!=config['delivery_reserve_seconds']:
+            raise ValueError('Use one matching delivery/Director closeout reserve inside the original window')
+    execution_policy(config.get('research_stop_policy', 'agent-decides'),config.get('delivery_reserve_seconds',0))
     for key in ('deadline_epoch', 'model_requests', 'request_bytes', 'max_output_tokens'):
         if not positive(budget.get(key)):
             raise ValueError('Explicit positive whole-system budget required: ' + key)
@@ -279,7 +285,8 @@ class Controller:
             manifest['prepared_startpoint'] = {'manifest':str(prepared_path),
                 'candidate_file':Path(selected['candidate']).name,
                 'metric':selected['evaluation']['metric'],'value':selected['evaluation']['value'],
-                'valid':selected['evaluation']['valid'],'source_coverage':prepared.get('source_coverage',{})}
+                'valid':selected['evaluation']['valid'],'source_coverage':prepared.get('source_coverage',{}),
+                'frontiers':prepared.get('frontiers',{})}
             write_json(inputs/'manifest.json',manifest)
         for role in ('director', 'executor'):
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
@@ -485,6 +492,9 @@ class Controller:
                     'spent': {'model_requests': len(own), 'request_bytes': sum(r['request_bytes'] for r in own)},
                     'deadline_epoch': entry['deadline_epoch'],
                     'seconds': max(0, entry['deadline_epoch'] - time.time())}
+            if context['previous_checkpoint'] is not None:
+                context['previous_checkpoint']={**context['previous_checkpoint'],
+                    'research_progress':self.research_progress(tid)}
             prompt = (self.root / 'inputs/executor_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
             fixture = self.config.get('simulation', {}).get('tasks', {}).get(tid)
             if isinstance(fixture, list):
@@ -494,6 +504,44 @@ class Controller:
 
     def research_deadline(self):
         return self.config['budget']['deadline_epoch'] - self.config.get('delivery_reserve_seconds', 0)
+
+    def research_progress(self,tid=None):
+        """Verified score arithmetic and current original-budget fractions."""
+        path=self.root/'inputs/STARTPOINT.json';manifest=read_json(path) if path.exists() else {}
+        settings=self.config.get('evaluation',manifest.get('evaluation',{}));metric=settings.get('metric')
+        mode=settings.get('mode',self.config['task']['metrics'].get('direction','max'));sign=1 if mode=='max' else -1
+        records=[r for r in self.state.get('candidates',[]) if tid is None or r['task_id']==tid]
+        measured=[]
+        for row in records:
+            path=row['return'].get('host_evaluation')
+            if path and Path(path).is_file():
+                receipt=read_json(path)
+                if receipt.get('valid') is True and (not metric or receipt['metric']==metric):
+                    measured.append((receipt['value'],path,row['task_id']))
+        best=max(measured,key=lambda row:sign*row[0]) if measured else None
+        start=manifest.get('selected',{}).get('evaluation',{}).get('value')
+        frontiers=[]
+        for kind,reference in manifest.get('frontiers',{}).items():
+            value=reference.get('value')
+            if (type(value) in (int,float) and math.isfinite(value) and
+                    (not metric or reference.get('metric',metric)==metric)):
+                frontiers.append({'kind':kind,**reference})
+        known=max(frontiers,key=lambda ref:sign*ref['value']) if frontiers else None
+        limits=self.config['budget'];requests=self.budget.data['requests']
+        if tid is not None and self.config['condition']=='I':
+            request_limit=self.state['tasks'][tid]['task']['budget']['model_requests']
+            used=sum(r['owner']==tid for r in requests);scope='own_independent_allocation'
+        else:request_limit=limits['model_requests'];used=self.budget.data['model_requests'];scope='whole_condition'
+        declared=[t['budget']['seconds'] for t in self.config.get('independent_tasks',[])]
+        total_seconds=limits.get('time_limit_seconds') or max(declared or [limits['deadline_epoch']-self.config['started_epoch']])
+        seconds=max(0,self.research_deadline()-time.time());left=max(0,request_limit-used)
+        return {'measured_gain_from_startpoint':sign*(best[0]-start) if best and start is not None else None,
+            'best_saved_value':best[0] if best else None,'host_receipt':best[1] if best else None,
+            'gap_to_known_best':sign*(known['value']-best[0]) if best and known else None,
+            'known_best_reference':known,
+            'comparison_note':'Gap is descriptive when a platform/page score and local estimator use different protocols; it is not a controlled performance estimate.',
+            'remaining_research_seconds':seconds,'remaining_time_fraction':min(1,seconds/total_seconds) if total_seconds>0 else None,
+            'remaining_model_requests':left,'remaining_request_fraction':left/request_limit,'request_scope':scope}
 
     def start_director(self):
         number = self.state['director_invocations']
@@ -512,6 +560,8 @@ class Controller:
                    'previous_decisions': self.state['decisions'], 'last_rejection': self.state.get('last_rejection'),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
+        context['previous_checkpoint']={'selection':self.state.get('saved_selection'),
+            'research_progress':self.research_progress()}
         prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
         entry = {'session': str(uuid.uuid4()), 'deadline_epoch': self.config['budget']['deadline_epoch'],
                  'feedback_revision': self.state['revision'], 'phase': self.state['phase'], 'started_epoch': time.time()}

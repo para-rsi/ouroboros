@@ -184,6 +184,12 @@ class BridgeTest(unittest.TestCase):
         session=json.loads((self.work/'.engine/checkpoint.json').read_text())['session_id']
         self.assertEqual(calls[1][calls[1].index('--resume')+1],session)
 
+    def test_public_frontier_objective_requires_fixed_deadline_before_launch(self):
+        self.payload['task']['research_objective']='exceed_public_frontier'
+        self.task.write_text(json.dumps(self.payload))
+        self.assertEqual(self.invoke(),1)
+        self.assertFalse((self.work/'.engine/calls.jsonl').exists())
+
     def test_transport_interruption_resumes_same_session_without_renewing_deadline(self):
         (self.work / 'mode').write_text('transport-once')
         self.assertEqual(self.invoke(), 75)
