@@ -84,6 +84,11 @@ class OutputTokenRecoveryTest(unittest.TestCase):
         self.assertEqual(self.f.invoke(),0)
         self.assertEqual([x['cap'] for x in self.calls()],['16384','4096'])
 
+    def test_default_research_cap_is_8192_instead_of_global_settings(self):
+        self.f.env['CLAUDE_CODE_MAX_OUTPUT_TOKENS']='999999'
+        self.assertEqual(self.f.invoke(),0)
+        self.assertEqual([x['cap'] for x in self.calls()],['8192','4096'])
+
     def test_invalid_task_cap_does_not_start_a_model(self):
         self.f.payload['task']['cc_model_options']={'maxTokens':True}
         self.f.task.write_text(json.dumps(self.f.payload))

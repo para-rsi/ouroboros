@@ -72,7 +72,7 @@ def cc_output_tokens(task):
     options = task.get('task', {}).get('cc_model_options', {})
     if not isinstance(options, dict) or set(options) - {'maxTokens'}:
         raise ValueError('Unsupported CC model option')
-    value = options.get('maxTokens')
+    value = options.get('maxTokens',8192)
     if value is not None and (type(value) is not int or value <= 0):
         raise ValueError('CC maxTokens must be a positive integer')
     return value

@@ -12,7 +12,7 @@
     "deadline_epoch": null,
     "model_requests": null,
     "request_bytes": null,
-    "max_output_tokens": null,
+    "max_output_tokens": 8192,
     "gpu_seconds": 0
   },
   "task": {

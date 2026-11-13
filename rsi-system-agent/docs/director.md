@@ -16,6 +16,8 @@ Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkp
 
 从 [配置模板](../examples/director-native.json) 建立本任务配置。模板的预算和授权为空，不能直接启动；绝不借用旧实验额度。所有文件路径用绝对路径，模型 endpoint 不含凭据。`native.host_source` 必须是包含共同自检和原生隔离实现的 Host checkout；具体部署由操作者绑定，不隐式寻找旧实验树。
 
+研究模型单次输出模板为8192 token，与实际量子三组设置一致；CC主入口未显式指定maxTokens时也使用8192，显式任务限额仍随合同绑定。原数学4096配置和其失败原件保留，不原地改写已冻结任务；新的研究配置采用8192。截断后的续接仍受该回合已绑定上限与原总账约束。
+
 先用该 Host 的原入口运行共同自检：
 
 ```bash
