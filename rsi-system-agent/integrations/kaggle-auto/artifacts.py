@@ -75,6 +75,32 @@ class RunArtifacts:
     def write(self, name, value):
         atomic_text(self.work / name, json.dumps(self.clean(value), ensure_ascii=False, allow_nan=False, indent=2))
 
+    def record_plan(self, checkpoint, report, candidate, origin='researcher_return'):
+        """Keep intended work separate from later reports and observed status."""
+        identity=(candidate or {}).get('storage_path') or (candidate or {}).get('path') or (candidate or {}).get('operation_id')
+        marker={'candidate':identity,'next_plan':report.get('next_plan'),'plan_outcome':report.get('plan_outcome'),
+                'status':report.get('status'),'reason':report.get('reason'),'origin':origin}
+        if checkpoint.get('last_plan_report')==marker:return
+        checkpoint['last_plan_report']=marker
+        revision=checkpoint.get('plan_revision',0)+1
+        while (self.work/f'.engine/plan-returns/{revision}.json').exists():revision+=1
+        checkpoint['plan_revision']=revision
+        snapshot=f'.engine/plan-returns/{revision}.json'
+        self.write(snapshot,{'origin':origin,'report':report,'candidate':candidate,
+                            'native_invocation':checkpoint.get('native_invocations')})
+        previous=checkpoint.get('candidate_plan')
+        if previous:
+            self.event('candidate.followup',{'candidate_id':previous['candidate_id'],
+                'planned_next':previous.get('next_plan'),'researcher_reported_outcome':report.get('plan_outcome'),
+                'outcome_status':'reported' if report.get('plan_outcome') else 'not_reported',
+                'observed_status':report.get('status'),'observed_candidate':candidate,
+                'reason':report.get('reason'),'origin':origin,'snapshot':snapshot,'native_records':self.native_log})
+        if candidate and (not previous or previous['candidate_id']!=identity or
+                ('next_plan' in report and previous.get('next_plan')!=report.get('next_plan'))):
+            value={'candidate_id':identity,'next_plan':report.get('next_plan'),
+                'plan_status':'recorded' if report.get('next_plan') else 'not_recorded','snapshot':snapshot}
+            checkpoint['candidate_plan']=value;self.event('candidate.plan',value)
+
     def event(self, kind, data):
         value = {'schema_version':1, **self.identity, 'timestamp':datetime.now(timezone.utc).isoformat(),
                  'kind':kind, 'source':'rsi-agent', 'data':self.clean(data)}

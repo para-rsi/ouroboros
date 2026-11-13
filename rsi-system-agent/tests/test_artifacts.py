@@ -9,6 +9,21 @@ from rsi_agent.artifacts import RunArtifacts
 
 
 class ArtifactsTest(unittest.TestCase):
+    def test_plan_and_actual_return_are_preserved_as_separate_snapshots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work=Path(temporary);tracker=RunArtifacts(work,{'run_id':'fixture','commit_id':'fixture','budget':{},'deadline_at':'original'}, {})
+            checkpoint={'native_invocations':1};candidate={'path':'.engine/candidates/existing.csv','validation':{'fixture':True}}
+            tracker.record_plan(checkpoint,{'status':'running','next_plan':'Measure the alternative'},candidate)
+            actual={'what_happened':'Measured and rejected','evidence_refs':['experiment.json'],'decision_changed':'Keep baseline'}
+            tracker.record_plan(checkpoint,{'status':'running','plan_outcome':actual},candidate)
+            tracker.record_plan(checkpoint,{'status':'running','plan_outcome':actual},candidate)
+            rows=[json.loads(line) for line in (work/'trace/events.jsonl').read_text().splitlines()]
+            pairs=[row['data'] for row in rows if row['kind']=='candidate.followup']
+            self.assertEqual(len(pairs),1);self.assertEqual(pairs[0]['planned_next'],'Measure the alternative')
+            self.assertEqual(pairs[0]['researcher_reported_outcome'],actual)
+            self.assertTrue((work/pairs[0]['snapshot']).is_file())
+            self.assertEqual(checkpoint['candidate_plan']['candidate_id'],candidate['path'])
+
     def test_revisions_failures_redaction_and_interruption(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {'KAGGLE_AUTO_API_KEY':'test-secret','KAGGLE_AUTO_RESUME':'0'}):
             work = Path(temporary)

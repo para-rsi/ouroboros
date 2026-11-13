@@ -90,6 +90,39 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(controller.state['candidates']),2)
         self.assertTrue(Path(controller.state['candidates'][0]['return']['candidate']['path']).is_file())
 
+    def test_saved_candidate_plan_is_paired_with_later_report_and_observed_records(self):
+        self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],selection={'metric':'dev','mode':'max'})
+        first=dict(self.result('a',1),action='checkpoint',next_plan='Measure whether the alternate feature resolves the observed error')
+        actual={'what_happened':'Alternate feature was measured and rejected','evidence_refs':['experiment-2.json'],
+                'decision_changed':'Kept the original feature'}
+        second=dict(self.result('a',2),action='finish',next_plan=None,plan_outcome=actual)
+        self.config['simulation']['tasks']={'a':[{'output':first},{'output':second}]}
+        controller=self.controller();controller.run()
+        record=controller.state['candidates'][0]
+        self.assertEqual(record['id'],'a:1');self.assertEqual(record['next_plan'],first['next_plan'])
+        pair=record['followups'][0]
+        self.assertEqual(pair['researcher_reported_outcome'],actual)
+        self.assertEqual(pair['candidate_id'],'a:1')
+        self.assertTrue((Path(pair['native_records'])/'RETURN.raw.json').is_file())
+        self.assertIsNone(pair['host_evaluation'])  # Self-reported fixture score is not Host verification.
+        events=[json.loads(l) for l in (self.root/'events.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(e['type']=='candidate.followup' for e in events),1)
+
+    def test_plan_followup_can_use_common_code_without_inventing_code_derivation(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];work=Path(entry['workspace']);work.mkdir(parents=True)
+        candidate=work/'candidate.py';candidate.write_text('baseline')
+        evidence=self.root/'native/a';evidence.mkdir(parents=True)
+        entry.update(evidence=str(evidence),native_invocations=1)
+        result=self.result('a');result.update(candidate={'path':str(candidate)},next_plan='Investigate a fresh construction')
+        controller.finish_return('a',entry,result)
+        task=self.task('b');task['followup_candidate_id']='a:1';controller.dispatch(task)
+        child=controller.state['tasks']['b']
+        self.assertEqual(child['plan_followup_candidate_id'],'a:1')
+        self.assertNotIn('inherited_candidate_id',child)
+        self.assertEqual(child['source'],str(self.root/'inputs/startpoint'))
+        controller.budget.close()
+
     def test_fixed_window_preserves_candidate_when_last_turn_hits_research_deadline(self):
         self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],
             selection={'metric':'dev','mode':'max'},research_stop_policy='fixed-deadline',

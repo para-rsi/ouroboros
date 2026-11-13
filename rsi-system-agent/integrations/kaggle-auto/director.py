@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v7'
+ROLE_VERSION = 'director-executor-v8'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -401,15 +401,30 @@ class Controller:
         allowed[str(self.root / 'inputs/startpoint')] = self.root / 'inputs/startpoint'
         # A new route can start from the common baseline or a returned artifact, never an implicit best.
         for entry in self.state['tasks'].values():
+            if self.config['condition']=='I' and entry['task']['id']!=tid:continue
             result = entry.get('return', {})
             if result.get('candidate'):
                 path = Path(result['candidate']['path'])
                 allowed[str(path.parent)] = path.parent
+        for record in self.state.get('candidates',[]):
+            if self.config['condition']=='I' and record['task_id']!=tid:continue
+            path=Path(record['return']['candidate']['path'])
+            allowed[str(path.parent)]=path.parent
         source = str(Path(task['startpoint']).resolve())
         if source not in allowed:
             raise ValueError('Startpoint is not a common input or an explicitly returned candidate directory')
         entry = {'task': task, 'status': 'pending', 'source': str(allowed[source]),
                  'session': str(uuid.uuid4()), 'workspace': str(self.root / 'tasks' / tid / 'workspace')}
+        parent=next((r for r in reversed(self.state.get('candidates',[]))
+                     if str(Path(r['return']['candidate']['path']).parent)==source and r.get('id')),None)
+        if parent:
+            entry['inherited_candidate_id']=parent['id']
+            entry['plan_followup_candidate_id']=parent['id']
+        if task.get('followup_candidate_id'):
+            followup=next((r for r in self.state.get('candidates',[]) if r.get('id')==task['followup_candidate_id']),None)
+            if followup is None or (self.config['condition']=='I' and followup['task_id']!=tid):
+                raise ValueError('Plan followup must identify an accessible saved candidate')
+            entry['plan_followup_candidate_id']=followup['id']
         workspace_root = self.config.get('native', {}).get('workspace_root')
         if workspace_root:
             entry['workspace'] = str(Path(workspace_root) / (self.root.name + '-' + tid))
@@ -499,6 +514,9 @@ class Controller:
                        'delivery_only': entry.get('delivery_only',False),
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
+            if context['previous_checkpoint'] is None and entry.get('plan_followup_candidate_id'):
+                parent=next(r for r in self.state['candidates'] if r.get('id')==entry['plan_followup_candidate_id'])
+                context['previous_checkpoint']=parent['return']
             # I never receives other investigators' current findings or per-role metadata.
             if self.config['condition'] == 'I':
                 own = [r for r in self.budget.data['requests'] if r['owner'] == tid]
@@ -508,7 +526,8 @@ class Controller:
                     'seconds': max(0, entry['deadline_epoch'] - time.time())}
             if context['previous_checkpoint'] is not None:
                 context['previous_checkpoint']={**context['previous_checkpoint'],
-                    'research_progress':self.research_progress(tid)}
+                    'research_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None),
+                    'followup_candidate_id':entry.get('plan_followup_candidate_id')}
             prompt = (self.root / 'inputs/executor_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
             fixture = self.config.get('simulation', {}).get('tasks', {}).get(tid)
             if isinstance(fixture, list):
@@ -702,6 +721,7 @@ class Controller:
         self.finish_return(tid, entry, result)
 
     def finish_return(self, tid, entry, result):
+        followup_id=entry.get('plan_followup_candidate_id')
         context=Path(entry['evidence'])/'RESOURCE_CONTEXT.json'
         if context.is_file():
             facts=read_json(context)
@@ -722,7 +742,24 @@ class Controller:
                 shutil.copyfile(original, saved)
                 saved.chmod(0o400)
                 result['candidate'] = {**result['candidate'], 'path': str(saved), 'original_path': str(original)}
-            self.state['candidates'].append({'task_id': tid, 'return': copy.deepcopy(result)})
+            candidate_id=tid+':'+str(entry.get('native_invocations',0))
+            self.state['candidates'].append({'id':candidate_id,'task_id':tid,'return':copy.deepcopy(result),
+                'next_plan':result.get('next_plan'),
+                'plan_status':'recorded' if result.get('next_plan') else 'not_recorded',
+                'code_parent_candidate_id':entry.get('inherited_candidate_id'),
+                'followups':[]})
+            entry['plan_followup_candidate_id']=candidate_id
+        if followup_id:
+            previous=next((r for r in self.state['candidates'] if r.get('id')==followup_id),None)
+            if previous:
+                observed={'candidate_id':followup_id,'task_id':tid,'native_invocation':entry.get('native_invocations',0),
+                    'planned_next':previous.get('next_plan'),'researcher_reported_outcome':result.get('plan_outcome'),
+                    'actual_return_status':result['status'],'reason':result.get('reason'),
+                    'host_evaluation':result.get('host_evaluation'),'raw_records':result.get('raw_records',[]),
+                    'native_records':entry['evidence'],
+                    'measured_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None)}
+                previous.setdefault('followups',[]).append(observed)
+                self.event('candidate.followup',observed)
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
         entry.update(status=result['status'], **{'return': result})
         if ((result['status'] == 'completed' or result.get('host_evaluation_error') or result.get('native_interruption')) and continuation and

@@ -433,6 +433,9 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                 value['error']['resumable'] = True
         write_json(result_path, value)
         if artifacts:
+            if status in ('completed','failed','budget_exhausted'):
+                artifacts.record_plan(checkpoint,{'status':status,'reason':error or completion_reason},best,'host_status')
+                write_json(engine/'checkpoint.json',checkpoint)
             artifacts.event('candidate.published' if best else 'engine.status', value)
             artifacts.refresh(status, best)
             write_json(engine / 'research-window.json', {
@@ -610,6 +613,7 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                     except (FileNotFoundError, json.JSONDecodeError):
                         state, raw = {}, None
                     if (raw != last or exited) and time.time() < deadline:
+                        observed_candidate=None
                         if state.get('candidate') is not None:
                             try:
                                 candidate = checked_candidate(state['candidate'], work)
@@ -619,7 +623,11 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                                 artifacts.event('candidate.rejected', {'reason': 'INVALID_SUCCESSOR'})
                             else:
                                 best = candidate
+                                observed_candidate=candidate
                                 publish('running')
+                        if state:
+                            artifacts.record_plan(checkpoint,state,observed_candidate)
+                            write_json(checkpoint_path,checkpoint)
                         last = raw
                     if events.mcp_failed:
                         publish('failed', 'MCP_UNAVAILABLE')

@@ -27,6 +27,7 @@ def output_schema(role):
         ('id', 'question', 'hypothesis', 'startpoint')}, 'required': [
         'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules', 'budget', 'return_conditions', 'boundaries']}
     task['properties'].update({k: {} for k in ('metrics', 'rules', 'budget', 'return_conditions', 'boundaries')})
+    task['properties']['followup_candidate_id']=string
     if role == 'director':
         properties = {'id': string, 'action': {'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
                       'based_on_revision': {'type': 'integer'},
@@ -44,8 +45,11 @@ def output_schema(role):
             'route_reviews': {'type':'array','items':{'type':'object','properties':{
                 'claim':string,'investigated':array,'host_facts_relation':{'enum':['consistent','conflict','not_checked']},
                 'remaining_unknowns':array},'required':['claim','investigated','host_facts_relation','remaining_unknowns']}},
+            'next_plan': {'type':['string','null']},
+            'plan_outcome': {'type':['object','null'],'properties':{'what_happened':string,
+                'evidence_refs':array,'decision_changed':string}},
             'candidate': {'type': ['object', 'null']}}
-        required = [key for key in properties if key not in ('action','route_reviews')]
+        required = [key for key in properties if key not in ('action','route_reviews','plan_outcome')]
     return {'type': 'object', 'properties': properties, 'required': required}
 
 

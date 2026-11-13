@@ -133,7 +133,7 @@ class CodexNativeTests(unittest.TestCase):
             records=[]
             result={'schema_version':1,'task_id':'fixture','status':'completed','conclusion':'Local transport fixture',
                 'reason':'No real model used','evidence_level':'localhost_fixture','evaluation':{'config':{},'results':{}},
-                'negative_findings':[],'artifacts':[],'raw_records':[],'candidate':None}
+                'negative_findings':[],'artifacts':[],'raw_records':[],'candidate':None,'next_plan':None}
             def names(tools,prefix=''):
                 found=[]
                 for item in tools:

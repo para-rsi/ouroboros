@@ -2,6 +2,8 @@
 
 本说明随 CC / DSH 任务冻结。真实任务合同在 `.engine/task.json`，原预算、停止约定、资源与反馈权限以该合同和宿主绑定为准。它不规定研究路线。
 
+CC主入口保存候选时，在solver-result.json顶层同时写next_plan；后续报告用plan_outcome:{what_happened,evidence_refs,decision_changed}关联实际调查、实验和决定。适配器在现有checkpoint/trace中保留计划与实际报告快照；宿主终止、失败和未报告的结果分别标记，不把意图当成已执行，也不因此启动U。S/I/D原生入口使用对应RETURN字段和Host回执。
+
 ## 可用工具
 
 文件、命令和编辑使用当前执行器的原生能力。公开研究服务通过已连接 MCP 提供以下工具，也可通过同一客户端调用：
