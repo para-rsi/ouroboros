@@ -1,6 +1,6 @@
 """Download requested public Kaggle inputs without exposing host credentials."""
 from pathlib import Path
-import json,os,re,subprocess,sys,time
+import importlib.metadata,json,os,re,shutil,subprocess,sys,time
 from rsi_agent.host_tools.policy import policy,_begin
 from rsi_agent.host_tools.io import load,save
 CACHE_INDEX=Path(os.environ.get('RSI_PUBLIC_ASSET_CACHE', str(Path.home()/'.cache/rsi/public-assets.json')))
@@ -106,6 +106,13 @@ def process_assets(workspace):
     base = None
     try:
         kind=request['kind'];ref=request['ref']
+        if kind=='python':
+            output=workspace/'artifacts/public-assets/python'/request['id']
+            result_path=workspace/'control/support-receipts/public_asset'/f"{request['id']}-download.json"
+            result=_prepare_python(ref,output,result_path,binding['deadline_epoch'],request.get('version'))
+            receipt.update(status=result['status'],result=result)
+            receipt['ended_epoch']=time.time();save(record,receipt);save(response,receipt)
+            return receipt
         if kind not in ('dataset','model','hf') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
             raise ValueError('Use a Kaggle dataset/model reference, owner/model@revision for HF')
         base=workspace/'artifacts/public-assets'/ref.replace('/','__')
@@ -151,6 +158,55 @@ def process_assets(workspace):
 
 
 HF_CLI = os.environ.get('HF_CLI', str(Path(sys.executable).parent / 'hf'))
+
+def _prepare_python(ref,output,result_path,deadline,version=None):
+    """Resolve one requested wheel into a task-local overlay, reusing uv's cache."""
+    from packaging.requirements import Requirement
+    output=Path(output);target=output/'files';output.mkdir(parents=True,exist_ok=True)
+    try:
+        requirement=Requirement(ref)
+        if requirement.url:raise ValueError('Use a PyPI package requirement, not a direct or authenticated URL')
+        if version:
+            if requirement.specifier and version not in requirement.specifier:
+                raise ValueError('Requested version conflicts with requirement')
+            requirement=Requirement(requirement.name+'=='+str(version))
+        requested=str(requirement)
+        source=output/'SOURCE.json'
+        if source.exists():
+            previous=load(source)
+            if previous['requested_requirement']!=requested:
+                raise ValueError('Preserve the existing package snapshot and use a new request ID')
+            save(result_path,previous);return previous
+        uv=shutil.which('uv')
+        if not uv:raise RuntimeError('uv is required by this Host deployment')
+        if time.time()>=deadline:raise TimeoutError('Original asset preparation deadline exhausted')
+        command=[uv,'--no-config','pip','install','--python',sys.executable,'--target',str(target),
+            '--no-deps','--no-build','--default-index',os.environ.get('UV_DEFAULT_INDEX','https://pypi.org/simple'),requested]
+        save(output/'COMMAND.json',{'argv':command,'deadline_epoch':deadline})
+        with (output/'prepare.log').open('a') as log:
+            done=subprocess.run(command,env=public_download_environment('python'),stdout=log,
+                stderr=subprocess.STDOUT,timeout=max(.1,deadline-time.time()))
+        if done.returncode:raise RuntimeError('Python package preparation failed; inspect task-local prepare.log')
+        distributions=list(importlib.metadata.distributions(path=[str(target)]))
+        matching=[d for d in distributions if re.sub('[-_.]+','-',d.metadata['Name']).lower()==
+                  re.sub('[-_.]+','-',requirement.name).lower()]
+        if len(matching)!=1:raise ValueError('Prepared package metadata is missing or ambiguous')
+        distribution=matching[0]
+        if requirement.specifier and distribution.version not in requirement.specifier:
+            raise ValueError('Prepared package version differs from the request')
+        files=[p for p in target.rglob('*') if p.is_file()]
+        result={'status':'ready','kind':'python','requested_requirement':requested,
+            'resolved_version':distribution.version,'files_directory':str(target),'file_count':len(files),
+            'bytes':sum(p.stat().st_size for p in files),'source_url':'https://pypi.org/project/'+requirement.name+'/'+distribution.version+'/',
+            'requires_dist':distribution.requires or [],'dependencies_installed':False,
+            'target_runtime_validation':'not_run','preparation_python':sys.version.split()[0],
+            'usage':'Prepend files_directory to PYTHONPATH in the chosen execution runtime; verify imports and required dependency versions there.',
+            'retrieved_epoch':time.time()}
+        save(source,result);save(result_path,result);return result
+    except Exception as error:
+        result={'status':'failed','kind':'python','ref':ref,'error_type':type(error).__name__,
+                'error':str(error)[:300],'partial_directory':str(output)}
+        save(result_path,result);return result
 
 
 def _download_hf(ref, output, result_path):

@@ -78,7 +78,7 @@ flowchart LR
 
 ## 执行方式的定位
 
-可选 `rsi-agent-director` 在同一主仓提供任务内 S/I/D 实例控制：D 的 Director 根据返回动态派发最多两个自主 Executor；S/I 复用相同的实例和隔离入口。它复用独立 Host 的 namespace，冻结 P/M 与角色指令，用全系统网关限制模型请求，并保存派发、返回、选择和未知成本。它不替代现有单 Agent 入口，不自动触发学习、平台提交或正式比较；首版 GPU 总账尚未接入，只接受 GPU=0。模拟控制流和真实 namespace 的合成 CLI 检查不能证明真实研究闭环。具体格式、入口和限制见 [Director 与独立研究实例](director.md)。
+可选 `rsi-agent-director` 在同一主仓提供任务内 S/I/D 实例控制：D 的 Director 根据返回动态派发最多两个自主 Executor；S/I 复用相同的实例和隔离入口。它复用独立 Host 的 namespace，冻结 P/M 与角色指令，用全系统网关限制模型请求，并保存派发、返回、选择和未知成本。它不替代现有单 Agent 入口，不自动触发学习、平台提交或正式比较。Host可准备已验分起点、异步评价实际候选并保存回执；阶段候选可在原会话、原预算内续接，指标不依赖研究者自报字段。单S支持显式Host GPU作业墙钟额度，I/D跨实例GPU总账尚未接入，仍要求GPU=0。模拟控制流和真实 namespace 的合成 CLI 检查不能证明真实研究闭环。具体格式、入口和限制见 [Director 与独立研究实例](director.md)。
 
 Director反馈按revision接线：新返回使正在使用旧反馈的回合失效，旧会话和成本保留，新的原生会话取得最新状态；决定生效前复核revision与当前预算。只读live目录提供持续刷新的状态/时间/剩余额度。D可在原总额内保留收尾时间和请求，研究角色不能使用保留请求，收尾阶段禁止再派新实验；候选仍由Director明确选择，不做外层兜底。
 
@@ -88,6 +88,7 @@ Director反馈按revision接线：新返回使正在使用旧反馈的回合失�
 | DSH＋DeepSeek | rsi-agent-dsh → dsh_bridge.py | 可选原生 headless；单独生成描述，保持自己的会话语义 |
 | Pi＋任务模型 | rsi-agent-pi → pi_bridge.py | 可选原生 CLI；同一工具绑定转换为 Pi MCP，保持原会话及总截止 |
 | Codex＋Astra | integrations/codex/native_codex.py | 独立单回合对照助手；需要已准备工作区与登录态，不是可直接替换的 kaggle-auto 引擎描述 |
+| Codex＋任务指定模型 | rsi-agent-director → Host native-turn | 可选S/I/D使用同一Responses网关和MCP；显式绑定native.executor=codex，不改变默认CC入口，需对具体模型/服务另作真实联调 |
 
 选定的执行器属于任务条件。恢复已有任务不切换执行器；可选功能不会自动参与 CC 主线。详见 [CC 接入](../integrations/kaggle-auto/README.md)、[可选 DSH](../integrations/kaggle-auto/dsh.md)、[Codex 对照](../integrations/codex/README.md)。
 

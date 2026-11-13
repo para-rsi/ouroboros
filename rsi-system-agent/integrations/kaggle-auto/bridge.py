@@ -27,9 +27,19 @@ from rsi_skills import catalog as skills_catalog, fingerprint, install as instal
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-STRATEGY = 'rsi-agent-p008-u004-v1'
-METHOD_VERSIONS = {'skill': '0.7.0-candidate', 'P': 'p008-candidate', 'U': 'u004-candidate'}
+STRATEGY = 'rsi-agent-p009-u004-v1'
+METHOD_VERSIONS = {'skill': '0.7.1-candidate', 'P': 'p009-candidate', 'U': 'u004-candidate'}
 DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
+
+
+def transport_interrupted(text):
+    text = str(text).lower()
+    if (any(word in text for word in ('insufficient_quota','usage limit','额度不足',
+            'authentication','invalid_api_key','invalid api key','refresh token was revoked')) or
+            re.search(r'\b(401|403|429)\b',text)):
+        return False
+    return any(word in text for word in ('econnreset','connection dropped','connection reset by peer',
+        'stream disconnected','stream closed before response.completed','error sending request'))
 HANDOFF_PROMPT = ('上一回合正常退出，但交付状态仍为running。现在只做收尾：'
                   '先核对现有产物、检查点和本任务已有后台作业，不重复启动作业；'
                   '不开展新实验、训练或选型，不修改候选预测。'
@@ -116,7 +126,7 @@ class NativeEvents:
                 elif any(word in text for word in ('authentication_error', 'authentication failed', 'invalid_api_key', 'invalid api key', 'refresh token was revoked')) or re.search(r'\b401\b', text):
                     self.failure = 'AUTHENTICATION_FAILED'
                     public['error'] = {'code': self.failure}
-                elif 'econnreset' in text or 'connection dropped' in text or 'connection reset by peer' in text:
+                elif transport_interrupted(text):
                     self.failure = 'PROVIDER_TRANSPORT_INTERRUPTED'
                     public['error'] = {'code': self.failure, 'resumable': True}
                 else:
@@ -549,7 +559,17 @@ def run_locked(task_path, result_path, work, executable, skills_fingerprint=None
                 publish('completed' if stop_policy == 'fixed-deadline' and best is not None else 'failed',
                         None if stop_policy == 'fixed-deadline' and best is not None else 'DEADLINE_REACHED')
                 return 0 if stop_policy == 'fixed-deadline' and best is not None else 1
-            argv = [executable, '--bare', '-p', prompt, '--model', task['model']['name'],
+            launch_prompt=prompt
+            from rsi_agent import tools
+            if 'resources' in tools.read(work/'control/BASELINE_SUPPORT.json').get('tool_capabilities',[]):
+                response=tools.request(work,'resources',{'action':'status'})
+                if response.get('status')!='ready':
+                    raise RuntimeError('Host resource facts unavailable; inspect RESOURCE_RESPONSE.json')
+                for suffix in ('json','md'):
+                    shutil.copyfile(work/('control/RESOURCE_CONTEXT.'+suffix),
+                        engine/('resource-context-'+str(checkpoint['native_invocations']+1)+'.'+suffix))
+                launch_prompt+='\n\n'+(work/'control/RESOURCE_CONTEXT.md').read_text()
+            argv = [executable, '--bare', '-p', launch_prompt, '--model', task['model']['name'],
                     '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json',
                     '--verbose', '--setting-sources', '', '--strict-mcp-config',
                     '--session-id' if not checkpoint['launched'] else '--resume', checkpoint['session_id']]

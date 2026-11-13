@@ -28,7 +28,7 @@ def output_schema(role):
         'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules', 'budget', 'return_conditions', 'boundaries']}
     task['properties'].update({k: {} for k in ('metrics', 'rules', 'budget', 'return_conditions', 'boundaries')})
     if role == 'director':
-        properties = {'id': string, 'action': {'enum': ['dispatch', 'stop', 'wait', 'finish']},
+        properties = {'id': string, 'action': {'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
                       'based_on_revision': {'type': 'integer'},
                       'reason': string, 'evidence_refs': array,
                       'tasks': {'type': 'array', 'items': task}, 'task_ids': array,
@@ -36,12 +36,13 @@ def output_schema(role):
         required = ['id', 'action', 'reason', 'evidence_refs', 'based_on_revision']
     else:
         properties = {'schema_version': {'const': 1}, 'task_id': string,
+            'action': {'enum': ['checkpoint', 'finish']},
             'status': {'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
             'conclusion': string, 'reason': string, 'evidence_level': string,
             'evaluation': {'type': 'object', 'properties': {'config': {}, 'results': {}}, 'required': ['config', 'results']},
             'negative_findings': array, 'artifacts': array, 'raw_records': array,
             'candidate': {'type': ['object', 'null']}}
-        required = list(properties)
+        required = [key for key in properties if key != 'action']
     return {'type': 'object', 'properties': properties, 'required': required}
 
 
@@ -62,7 +63,7 @@ def run(spec):
         return fixture.get('exit_code', 0)
     request = {'schema_version': 1, 'workspace': spec['workspace'], 'evidence': spec['evidence'],
         'prompt': spec['prompt'], 'session': spec['session'], 'resume': spec.get('resume', False),
-        'deadline_epoch': spec['deadline_epoch'], 'native': {**spec['native'], 'cpu_slot': spec.get('cpu_slot', 0)},
+        'deadline_epoch': spec['deadline_epoch'], 'native': {**spec['native'], 'cpu_slot': spec['native'].get('cpu_slot', spec.get('cpu_slot', 0))},
         'cli': cli_options(spec), 'readonly': [*spec['readonly'], *spec['native'].get('readonly_paths', [])],
         'model_gateway': {'port': spec['gateway_port'], 'owner': spec['owner']},
         'expected_host_commit': spec.get('expected_host_commit'),

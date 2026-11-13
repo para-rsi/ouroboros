@@ -101,9 +101,12 @@ def execute(action, target, sort='updated', page=1, limit=30, factory=None):
             transient = (status in (408, 429, 500, 502, 503, 504) or
                          any(x in type(error).__name__ for x in ('Connection', 'Timeout', 'SSL')))
             if not transient or attempt == 2:
-                return {'status': 'error', 'source': 'official_sdk',
+                failure = {'status': 'error', 'source': 'official_sdk',
                         'error_type': type(error).__name__, 'http_status': status,
                         'detail': str(error) if isinstance(error, ValueError) else 'Discussion read failed; do not infer an empty forum.'}
+                if isinstance(error, ModuleNotFoundError):
+                    failure['missing_module'] = error.name
+                return failure
             time.sleep(2 * (attempt + 1))
 
 

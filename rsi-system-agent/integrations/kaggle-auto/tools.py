@@ -64,13 +64,13 @@ def request(workspace,tool,args):
  kind=kinds[tool]
  receipt=read(workspace/'control/support-receipts'/kind.lower()/(rid+'.json'))
  if receipt:
-  if receipt.get('request')!=args:raise ValueError('The request id already names different work')
+  if receipt.get('request')!=args:raise ValueError('The request id already names different work; use a new id for changed arguments. For resources, omit id to generate one automatically.')
   if tool=='resources' and receipt.get('status') in ('running','pending'):
    return wait_response(workspace/(kind+'_RESPONSE.json'),end,rid,terminal=True)
   return receipt
  path=workspace/(kind+'_REQUEST.json');response=workspace/(kind+'_RESPONSE.json');old=read(path);previous=read(response)
  if old:
-  if old.get('id')==rid and old!=args:raise ValueError('The request id already names different work')
+  if old.get('id')==rid and old!=args:raise ValueError('The request id already names different work; use a new id for changed arguments. For resources, omit id to generate one automatically.')
   if old.get('id')!=rid and (previous.get('id')!=old.get('id') or previous.get('status') in ('running','pending')):
    raise ValueError('The previous request is still owned by the host; inspect it before replacing it')
  if old!=args:write(path,args)
@@ -84,10 +84,10 @@ TOOLS=[
  {'name':'web_fetch','description':'Read the requested public page through the bound service.','inputSchema':schema({'url':S},['url'])},
  {'name':'kaggle_read','description':'Read live rules, discussions, public code and standings. Never submits.','inputSchema':schema({'action':{'type':'string','enum':['rules','leaderboard','discussion_list','discussion_read','code_list','code_read']},'competition':S,'url':S,'ref':S,'version':S,'cell':I,'full':{'type':'boolean'},'sort':S,'direction':S,'page':I,'limit':I},['action'])},
  {'name':'public_sources','description':'Request an on-demand public-source snapshot, not a preselected answer.','inputSchema':schema({'id':S},['id'])},
- {'name':'public_asset','description':'Request/poll the exact public dataset/model/HF asset from the bound host. Reuse id.','inputSchema':schema({'id':S,'kind':S,'ref':S,'mode':S,'version':S},['id','kind','ref'])},
+ {'name':'public_asset','description':'Request/poll a public dataset/model/HF asset, or prepare a task-local Python dependency with kind=python and ref as a PyPI requirement (for example package==version). Python preparation reuses the Host cache, does not modify shared environments or install dependencies; verify imports in the execution runtime. Reuse id only for identical work.','inputSchema':schema({'id':S,'kind':S,'ref':S,'mode':S,'version':S},['id','kind','ref'])},
  {'name':'gpu_run','description':'Request/poll an owned job within the host registered devices and budget. Reuse id.','inputSchema':schema({'id':S,'command':A,'mib':I,'seconds':I,'push_paths':A,'outputs':A},['id','command'])},
  {'name':'gpu_control','description':'Inspect logs/status or stop an owned registered job.','inputSchema':schema({'id':S,'job_id':S,'action':{'type':'string','enum':['status','logs','stop']},'paths':A},['id','job_id','action'])},
- {'name':'resources','description':'Inspect live assigned resources, search registered model/data assets (short case-insensitive substring query), prepare read-only execution paths, inspect references, or request a larger budget. execution_access describes direct reuse or host staging: an asset on another local host is not automatically unusable. No training or allocation is implied.','inputSchema':schema({'id':S,'action':{'type':'string','enum':['status','list','search','prepare','references','request_budget']},'query':S,'asset_id':S,'host':S,'reason':S,'resources':{'type':'object'}},['action'])},
+ {'name':'resources','description':'Inspect live assigned resources, search registered model/data assets (short case-insensitive substring query), prepare read-only execution paths, inspect references, or request a larger budget. Omit id for normal calls; reuse an id only to recover the exact same request, never for a different action or query. execution_access describes direct reuse or host staging: an asset on another local host is not automatically unusable. No training or allocation is implied.','inputSchema':schema({'id':{'type':'string','description':'Optional request identity. Omit for a new request; reuse only with identical arguments.'},'action':{'type':'string','enum':['status','list','search','prepare','references','request_budget']},'query':S,'asset_id':S,'host':S,'reason':S,'resources':{'type':'object'}},['action'])},
  {'name':'stage_mid','description':'Stage an immutable MID manifest only if the task has an authorized slot. It does not submit or add budget.','inputSchema':schema({'candidate':S,'bundle_dir':S,'submission_csv':S,'replay_argv':A,'replay_gpu_mib':I,'development_evidence':A,'source_references':A},['candidate','bundle_dir','submission_csv','replay_argv','development_evidence','source_references'])},
  {'name':'mid_status','description':'Read this workspace own MID feedback. Missing/pending is not a score.','inputSchema':schema({})},
 ]

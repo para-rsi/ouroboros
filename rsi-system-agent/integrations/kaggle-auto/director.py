@@ -4,6 +4,7 @@ Research choices live in role instructions. This module owns dispatch identity,
 isolated workspaces, one deadline/ledger, returns, and explicit final selection.
 """
 import argparse
+import copy
 from contextlib import contextmanager
 import fcntl
 import json
@@ -18,12 +19,12 @@ import tempfile
 import time
 import uuid
 
-from rsi_agent.bridge import METHOD_VERSIONS, process_identity, read_json, write_json
+from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, transport_interrupted, write_json
 from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v2'
+ROLE_VERSION = 'director-executor-v6'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -47,15 +48,25 @@ def validate(config):
     if type(config.get('max_executors')) is not int or not 1 <= config['max_executors'] <= 2:
         raise ValueError('First version supports one or two active executors')
     budget = config['budget']
+    execution_policy(config.get('research_stop_policy', 'agent-decides'),
+                     config.get('delivery_reserve_seconds', 0))
     for key in ('deadline_epoch', 'model_requests', 'request_bytes', 'max_output_tokens'):
         if not positive(budget.get(key)):
             raise ValueError('Explicit positive whole-system budget required: ' + key)
     if any(type(budget[k]) is not int for k in ('model_requests', 'request_bytes', 'max_output_tokens')):
         raise ValueError('Request, byte and output limits must be integers')
-    if budget.get('gpu_seconds') != 0:
-        raise ValueError('GPU total-ledger binding is not implemented; this version requires gpu_seconds=0')
+    gpu_seconds = budget.get('gpu_seconds')
+    if gpu_seconds != 0:
+        binding = config.get('mcp', {}).get('binding', {})
+        if (config['condition'] != 'S' or type(gpu_seconds) is not int or gpu_seconds <= 0 or
+                binding.get('gpu_seconds_budget') != gpu_seconds or not binding.get('gpu_mib')):
+            raise ValueError('GPU use requires a single S owner with a matching Host GPU time/memory binding')
     if config.get('u_enabled', False):
         raise ValueError('U is disabled in architecture comparisons')
+    evaluation = config.get('evaluation')
+    if evaluation and (not evaluation.get('metric') or evaluation.get('mode') not in ('min', 'max') or
+                       not isinstance(evaluation.get('command'), list)):
+        raise ValueError('Host evaluation requires an explicit metric, direction and scorer argv')
     reserve = config.get('closeout', {})
     for key in ('seconds', 'model_requests'):
         value = reserve.get(key, 0)
@@ -68,7 +79,10 @@ def validate(config):
     if config['backend'] == 'native':
         if not config.get('authorization_ref'):
             raise ValueError('Native execution needs this task\'s budget authorization reference')
-        for key in ('host_source', 'claude', 'python'):
+        executor = config['native'].get('executor', 'claude')
+        if executor not in ('claude', 'codex'):
+            raise ValueError('Native executor must be claude or codex')
+        for key in ('host_source', executor, 'python'):
             if not Path(config['native'][key]).exists():
                 raise ValueError('Native path does not exist: ' + key)
         preflight = read_json(config['preflight_path'])
@@ -91,6 +105,22 @@ def validate(config):
     return config
 
 
+def bind_startpoint(config):
+    config = copy.deepcopy(config)
+    if config.get('startpoint_manifest'):
+        manifest = read_json(config['startpoint_manifest'])
+        selected = manifest['selected']
+        if manifest.get('status') != 'ready' or selected['evaluation'].get('valid') is not True:
+            raise ValueError('The common starting point needs a valid Host preparation receipt')
+        old = config['task']['startpoint']
+        config['task']['startpoint'] = selected['startpoint']
+        for task in config.get('independent_tasks', []):
+            if task['startpoint'] == old:
+                task['startpoint'] = selected['startpoint']
+        config.setdefault('evaluation', manifest['evaluation'])
+    return config
+
+
 def snapshot(source, destination):
     """Freeze small research inputs, excluding environments and Git internals."""
     source, destination = Path(source).resolve(), Path(destination)
@@ -106,6 +136,11 @@ def snapshot(source, destination):
     with tempfile.TemporaryDirectory(prefix='input-copy-', dir=destination.parent) as staging:
         candidate = Path(staging) / 'complete'
         shutil.copytree(source, candidate, ignore=ignore)
+        # Owned copies must be writable even when the source snapshot is not.
+        # Common inputs remain protected by the native readonly mounts.
+        for copied in candidate.rglob('*'):
+            copied.chmod(copied.stat().st_mode | 0o200)
+        candidate.chmod(candidate.stat().st_mode | 0o200)
         candidate.rename(destination)
 
 
@@ -153,8 +188,37 @@ def failure(task_id, reason, status='failed'):
             'artifacts': [], 'raw_records': [], 'candidate': None}
 
 
+def native_session(evidence):
+    for filename,key in [('EXIT.json','session_id'),('NATIVE_SESSION.json','actual_session')]:
+        path=Path(evidence)/filename
+        if path.exists():
+            value=read_json(path).get(key)
+            if value:return value
+    return None
+
+
+def native_recovery_reason(evidence):
+    evidence=Path(evidence)
+    exit_path=evidence/'EXIT.json'
+    error=read_json(exit_path).get('native_error') if exit_path.exists() else None
+    if not error and (evidence/'events.jsonl').exists():
+        with (evidence/'events.jsonl').open('rb') as stream:
+            stream.seek(max(0,(evidence/'events.jsonl').stat().st_size-65536))
+            for line in stream.read().decode(errors='replace').splitlines():
+                try:event=json.loads(line)
+                except ValueError:continue
+                if event.get('type')=='turn.failed':error=event.get('error')
+    if error and transport_interrupted(json.dumps(error)):
+        return 'provider_transport'
+    message=error.get('message') if isinstance(error,dict) else error
+    if message and message.strip() in ('Incomplete response returned, reason: length',
+                                     'Incomplete response returned, reason: max_output_tokens'):
+        return 'output_length'
+    return None
+
+
 class Controller:
-    def __init__(self, root, config=None, resume=False):
+    def __init__(self, root, config=None, resume=False, budget_parent=None):
         self.root = Path(root).resolve()
         self.processes = {}
         self.stop_requested = False
@@ -167,17 +231,18 @@ class Controller:
             if config is not None:
                 original = dict(self.config)
                 original.pop('started_epoch')
-                if original != config:
+                if original != bind_startpoint(config):
                     raise ValueError('Resume configuration changed; the original deadline and conditions remain binding')
             self.state = read_json(self.root / 'STATE.json')
             self.check_implementation()
         else:
             if path.exists():
                 raise ValueError('Existing run requires --resume; do not overwrite results')
-            self.config = dict(validate(config), started_epoch=time.time())
+            self.config = dict(validate(bind_startpoint(config)), started_epoch=time.time())
             if self.config['backend'] == 'native':
-                for path in self.config['native'].get('readonly_paths', []):
-                    if self.root.is_relative_to(Path(path).resolve()):
+                for reference in self.config['native'].get('readonly_paths', []):
+                    source = reference['source'] if isinstance(reference, dict) else reference
+                    if self.root.is_relative_to(Path(source).resolve()):
                         raise ValueError('Readonly resource mapping would expose this run and sibling investigators')
             self.state = {'schema_version': 1, 'status': 'running', 'tasks': {}, 'decisions': {},
                           'director': None, 'revision': 0, 'last_director_revision': -1,
@@ -185,7 +250,8 @@ class Controller:
             write_json(path, self.config)
             self.prepare_inputs()
             self.save()
-        self.budget = ModelBudget(self.root, self.config)
+        self.budget = ModelBudget(self.root, self.config, parent=budget_parent)
+        self.state.setdefault('candidates', [])
         for tid, entry in self.state['tasks'].items():
             self.budget.owner_limits[tid] = entry['task']['budget']
         (self.root / 'live').mkdir(exist_ok=True)
@@ -199,10 +265,22 @@ class Controller:
         for i, source in enumerate(self.config['inputs'].get('history_paths', [])):
             snapshot(source, inputs / 'history' / str(i))
         snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
+        if self.config.get('startpoint_manifest'):
+            shutil.copyfile(self.config['startpoint_manifest'], inputs / 'STARTPOINT.json')
         write_json(inputs / 'manifest.json', {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
             'p_entrypoint': str(inputs / 'p_path/SKILL.md'), 'm_entrypoint': str(inputs / 'm_path/INDEX.md'),
             'm_path': str(inputs / 'm_path'), 'startpoint': str(inputs / 'startpoint'),
             'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]})
+        prepared_path = inputs/'STARTPOINT.json'
+        if prepared_path.exists():
+            prepared = read_json(prepared_path)
+            selected = prepared['selected']
+            manifest = read_json(inputs/'manifest.json')
+            manifest['prepared_startpoint'] = {'manifest':str(prepared_path),
+                'candidate_file':Path(selected['candidate']).name,
+                'metric':selected['evaluation']['metric'],'value':selected['evaluation']['value'],
+                'valid':selected['evaluation']['valid'],'source_coverage':prepared.get('source_coverage',{})}
+            write_json(inputs/'manifest.json',manifest)
         for role in ('director', 'executor'):
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
@@ -213,16 +291,21 @@ class Controller:
             host = Path(self.config['native']['host_source'])
             for target, source in HOST_FILES.items():
                 shutil.copyfile(host / source, implementation / target)
+        if self.config.get('evaluation'):
+            host = Path(self.config['native']['host_source'])
+            shutil.copyfile(host / 'src/rsi_ml/candidate_evaluation.py', implementation / 'host_candidate_evaluation.py')
         preflight = self.config.get('preflight_path')
         if preflight:
             shutil.copyfile(preflight, inputs / 'PREFLIGHT.json')
         write_json(self.root / 'VERSIONS.json', {
-            'code_commit': git_version(HERE), 'methods': METHOD_VERSIONS,
+            'code_commit': git_version(HERE), 'methods': {**METHOD_VERSIONS, 'P': self.config['inputs']['p_version']},
             'p_source': self.config['inputs']['p_path'], 'm_source': self.config['inputs']['m_path'],
             'p_version': self.config['inputs']['p_version'], 'm_version': self.config['inputs']['m_version'],
             'role_version': ROLE_VERSION, 'roles': ['inputs/director_role.md', 'inputs/executor_role.md'],
             'method_delivery': 'exact frozen P/M entry text inline; readonly reference paths',
             'closeout': self.config.get('closeout', {}), 'director_feedback_protocol': 'revisioned supersession/v2',
+            'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
+            'delivery_reserve_seconds': self.config.get('delivery_reserve_seconds', 0),
             'history_sources': self.config['inputs'].get('history_paths', []),
             'host_commit': git_version(self.config.get('native', {}).get('host_source', HERE)),
             'u_enabled': False, 'backend': self.config['backend']})
@@ -241,11 +324,23 @@ class Controller:
         folder = self.root / 'live'
         folder.mkdir(exist_ok=True)
         write_json(folder / 'STATE.json', {'revision': self.state['revision'], 'phase': self.state['phase'],
-            'status': self.state['status'], 'tasks': {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
+            'status': self.state['status'],
+            'candidates': [{'task_id': row['task_id'], 'candidate': row['return']['candidate'],
+                'evaluation': row['return']['evaluation']} for row in self.state.get('candidates', [])],
+            'tasks': {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
                 for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()})
         write_json(folder / 'COST.json', {**self.budget_context(), 'view_only': True,
             'ledger_source': str(self.root / 'COST.json'), 'generated_epoch': time.time()})
         self.last_live_publish = time.time()
+        if self.config['budget'].get('gpu_seconds'):
+            ledgers = [read_json(Path(e['workspace'])/'control/GPU_BUDGET.json')
+                       for e in self.state['tasks'].values() if (Path(e['workspace'])/'control/GPU_BUDGET.json').exists()]
+            jobs = [job for ledger in ledgers for job in ledger['jobs'].values()]
+            with self.budget.lock:
+                self.budget.data.update(gpu_seconds=None if jobs else 0,
+                    gpu_job_wall_seconds=sum(job.get('charged_seconds',0) for job in jobs),
+                    gpu_job_reserved_seconds=sum(job.get('reserved_seconds',0) for job in jobs))
+                self.budget.save()
 
     def method_entries(self):
         inputs = self.root / 'inputs'
@@ -270,7 +365,7 @@ class Controller:
             return  # Repeated report/decision cannot silently restart an executor.
         if self.config['condition'] == 'D' and (self.state['phase'] == 'closeout' or self.budget.closeout_active()):
             raise ValueError('Closeout reserve: new research dispatch is closed')
-        occupied = sum(e['status'] in ('pending', 'running') for e in self.state['tasks'].values())
+        occupied = sum(e['status'] in ('pending', 'running', 'evaluating') for e in self.state['tasks'].values())
         if occupied >= self.config['max_executors']:
             raise ValueError('Active executor limit reached')
         if not positive(task['budget'].get('seconds')):
@@ -294,7 +389,10 @@ class Controller:
             raise ValueError('Startpoint is not a common input or an explicitly returned candidate directory')
         entry = {'task': task, 'status': 'pending', 'source': str(allowed[source]),
                  'session': str(uuid.uuid4()), 'workspace': str(self.root / 'tasks' / tid / 'workspace')}
-        occupied_slots = {e.get('cpu_slot') for e in self.state['tasks'].values() if e['status'] in ('pending', 'running')}
+        workspace_root = self.config.get('native', {}).get('workspace_root')
+        if workspace_root:
+            entry['workspace'] = str(Path(workspace_root) / (self.root.name + '-' + tid))
+        occupied_slots = {e.get('cpu_slot') for e in self.state['tasks'].values() if e['status'] in ('pending', 'running', 'evaluating')}
         entry['cpu_slot'] = next(slot for slot in range(self.config['max_executors']) if slot not in occupied_slots)
         self.state['tasks'][tid] = entry
         self.budget.owner_limits[tid] = task['budget']
@@ -302,17 +400,22 @@ class Controller:
         self.event('dispatch', {'task': task})
 
     def start(self, owner, role, workspace, prompt, output, entry, fixture=None):
+        invocation = entry.get('native_invocations', 0) + 1
+        entry['native_invocations'] = invocation
         evidence = self.root / 'native' / owner
+        if invocation > 1:
+            evidence = evidence / ('round-' + str(invocation))
         evidence.mkdir(parents=True, exist_ok=True)
         spec = {'backend': self.config['backend'], 'owner': owner, 'role': role,
                 'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
                 'session': entry['session'], 'model': self.config['model']['name'],
+                'resume': entry.get('resume', False),
                 'cpu_slot': entry.get('cpu_slot', 0),
                 'native': self.config.get('native', {}), 'prompt': prompt,
                 'gateway_port': self.gateway_port, 'max_output_tokens': self.config['budget']['max_output_tokens'],
                 'deadline_epoch': entry['deadline_epoch'], 'readonly': [str(self.root / 'inputs')],
                 'fixture': fixture}
-        if self.config['backend'] == 'native':
+        if self.config['backend'] == 'native' and not entry.get('delivery_only'):
             spec['expected_host_commit'] = read_json(self.root / 'VERSIONS.json')['host_commit']
             connection = prepare_mcp(workspace, self.config, entry['deadline_epoch'], self.config['native']['host_source'])
             entry['deadline_epoch'] = connection.pop('effective_deadline_epoch', entry['deadline_epoch'])
@@ -322,6 +425,16 @@ class Controller:
             spec['readonly'].append(str(self.root / 'live'))
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
             spec['readonly'] += [e['evidence'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
+            if (self.root / 'evaluations').exists():
+                spec['readonly'].append(str(self.root / 'evaluations'))
+            if (self.root / 'candidates').exists():
+                spec['readonly'].append(str(self.root / 'candidates'))
+        else:
+            for record in self.state['candidates']:
+                if record['task_id'] == owner:
+                    parent = Path(record['return']['candidate']['path']).parent
+                    if not parent.is_relative_to(Path(workspace)):
+                        spec['readonly'].append(str(parent))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
         command = [sys.executable, '-m', 'rsi_agent.director_native', str(evidence / 'SPEC.json')]
@@ -339,23 +452,48 @@ class Controller:
                 continue
             work = Path(entry['workspace'])
             snapshot(entry['source'], work)
+            if self.config.get('mcp', {}).get('binding', {}).get('gpu_mib'):
+                native = self.config['native']
+                write_json(work/'control/JOB.json', {'resource_owner': work.name,
+                    'threads': native.get('threads', 16), 'memory_gib': native.get('memory_gib',128),
+                    'cpu_slot': native.get('gpu_cpu_slot',0),
+                    'gpu_mib': self.config['mcp']['binding']['gpu_mib'],
+                    'gpu_host': self.config['mcp']['binding'].get('gpu_host'), 'max_mid':0, 'max_final':0})
+                data = native.get('data_path')
+                if data and not (work/'data').exists():
+                    (work/'data').symlink_to(Path(data).resolve(), target_is_directory=True)
             write_json(work / 'TASK.json', entry['task'])
-            entry['deadline_epoch'] = min(self.config['budget']['deadline_epoch'],
-                                          time.time() + entry['task']['budget']['seconds'])
+            entry.setdefault('deadline_epoch', min(self.research_deadline(),
+                                                  time.time() + entry['task']['budget']['seconds']))
             if self.config['condition'] == 'D' and self.config.get('closeout', {}).get('seconds', 0):
                 entry['deadline_epoch'] = min(entry['deadline_epoch'], self.config['budget']['deadline_epoch'] - self.config['closeout']['seconds'])
             context = {'task': entry['task'], 'global_task': self.config['task'],
                        'inputs': read_json(self.root / 'inputs/manifest.json'), 'execution_startpoint': str(work),
                        'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
                        'frozen_method_entries': self.method_entries(),
+                       'previous_checkpoint': entry.get('return') if entry.get('resume_pending') else None,
+                       'continuation_instruction': ('上次回复达到单次输出上限而截断。先核对已有文件和作业，不重做已完成工作；把较长代码与返回拆成小段保存，再继续。原输出上限、截止和请求总额不变。'
+                           if entry.get('return',{}).get('native_interruption')=='output_length' else None),
+                       'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
+                       'delivery_only': entry.get('delivery_only',False),
+                       'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
             # I never receives other investigators' current findings or per-role metadata.
             if self.config['condition'] == 'I':
+                own = [r for r in self.budget.data['requests'] if r['owner'] == tid]
                 context['remaining_budget'] = {'allocation': entry['task']['budget'],
-                                               'deadline_epoch': entry['deadline_epoch']}
+                    'spent': {'model_requests': len(own), 'request_bytes': sum(r['request_bytes'] for r in own)},
+                    'deadline_epoch': entry['deadline_epoch'],
+                    'seconds': max(0, entry['deadline_epoch'] - time.time())}
             prompt = (self.root / 'inputs/executor_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
             fixture = self.config.get('simulation', {}).get('tasks', {}).get(tid)
+            if isinstance(fixture, list):
+                fixture = fixture[entry.get('native_invocations', 0)]
+            entry.pop('resume_pending', None)
             self.start(tid, 'executor', work, prompt, work / 'RETURN.json', entry, fixture)
+
+    def research_deadline(self):
+        return self.config['budget']['deadline_epoch'] - self.config.get('delivery_reserve_seconds', 0)
 
     def start_director(self):
         number = self.state['director_invocations']
@@ -407,6 +545,9 @@ class Controller:
             if exit_record.get('exit_code') != 0:
                 raise ValueError('Native execution failed; preserve any partial artifact')
             result = read_json(path)
+            archive = Path(entry['evidence']) / 'RETURN.raw.json'
+            if not archive.exists():
+                shutil.copyfile(path, archive)
             if not RETURN_FIELDS <= result.keys() or result['schema_version'] != 1:
                 raise ValueError('Incomplete RETURN contract')
             if result['task_id'] != tid or result['status'] not in TERMINAL - {'stopped'}:
@@ -417,7 +558,7 @@ class Controller:
                 raise ValueError('Return evidence references must be arrays')
             candidate = result['candidate']
             if candidate:
-                if result['status'] == 'completed' and any(not isinstance(result['evaluation'][k], dict) or
+                if result['status'] == 'completed' and not self.config.get('evaluation') and any(not isinstance(result['evaluation'][k], dict) or
                         not result['evaluation'][k] for k in ('config', 'results')):
                     raise ValueError('Completed candidate has no recorded evaluation configuration/results')
                 value = Path(candidate['path'])
@@ -426,6 +567,8 @@ class Controller:
                 if not value.is_relative_to(Path(entry['workspace'])) or not value.is_file():
                     raise ValueError('Candidate is not an artifact in the owned workspace')
                 candidate['path'] = str(value)
+            if result.get('action', 'finish') not in ('checkpoint', 'finish'):
+                raise ValueError('Return action must be checkpoint or finish')
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             result = failure(tid, reason or f'Execution/return failure ({type(error).__name__}): {error}; raw output is preserved',
                              'budget_exhausted' if reason == 'allocation_deadline' else 'failed')
@@ -433,18 +576,125 @@ class Controller:
             result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline', 'research_window_closed') else 'failed', 'reason': reason}
         result['backend'] = self.config['backend']
         result['native_records'] = entry['evidence']
+        interruption=native_recovery_reason(entry['evidence'])
+        if reason is None and result['status']=='failed' and native_session(entry['evidence']) and interruption:
+            result['native_interruption']=interruption
+            result['reason']='Native '+interruption+' interrupted before a completed RETURN; original error and partial artifacts remain in '+entry['evidence']
+        if result['status'] == 'completed' and result.get('candidate') and self.config.get('evaluation'):
+            self.start_evaluation(tid, entry, result)
+            return
+        self.finish_return(tid, entry, result)
+
+    def start_evaluation(self, tid, entry, result):
+        folder = self.root / 'evaluations' / (tid + '-' + str(entry.get('native_invocations', 0)))
+        folder.mkdir(parents=True, exist_ok=True)
+        settings = copy.deepcopy(self.config['evaluation'])
+        settings.setdefault('known_results', [])
+        for record in self.state['candidates']:
+            prior = record['return'].get('host_evaluation')
+            if prior:
+                receipt = read_json(prior)
+                settings['known_results'].append({'candidate': receipt['candidate'], 'receipt': prior})
+        request = {'candidate': result['candidate']['path'], 'evaluation': settings,
+            'workspace': entry['workspace'], 'evidence': str(folder),
+            'deadline_epoch': entry['deadline_epoch']}
+        write_json(folder / 'REQUEST.json', request)
+        source = Path(self.config['native']['host_source'])
+        python = self.config['native'].get('host_python', sys.executable)
+        command = [python, '-B', str(source / 'rsi-host'), 'evaluate-candidate', '--request', str(folder / 'REQUEST.json')]
+        with (folder / 'helper.log').open('a') as log:
+            process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
+        key = tid + ':evaluation'
+        self.processes[key] = process
+        entry.update(status='evaluating', pending_return=result,
+            evaluation={'pid': process.pid, 'process_identity': process_identity(process.pid),
+                'backend': 'native', 'host_source': str(source), 'folder': str(folder), 'owner': key})
+        self.save()
+
+    def collect_evaluation(self, tid, entry):
+        operation = entry['evaluation']
+        result = entry.pop('pending_return')
+        try:
+            receipt_path = Path(operation['folder']) / 'RECEIPT.json'
+            receipt = read_json(receipt_path)
+            if receipt.get('valid') is not True:
+                raise ValueError('Host rejected the candidate')
+            result['researcher_evaluation'] = result['evaluation']
+            result['evaluation'] = {'config': {'metric': receipt['metric'], 'mode': receipt['mode'],
+                'protocol': receipt['protocol'], 'receipt': str(receipt_path)},
+                'results': {**receipt['results'], receipt['metric']: receipt['value']}}
+            result['candidate'] = {**result['candidate'], 'original_path': result['candidate']['path'],
+                                   'path': receipt['candidate']}
+            result['host_evaluation'] = str(receipt_path)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            result = failure(tid, 'Host candidate evaluation failed: ' + str(error))
+            scorer_result = Path(operation['folder'])/'SCORER_RESULT.json'
+            if scorer_result.exists():
+                result['host_feedback'] = read_json(scorer_result)
+            error_path = Path(operation['folder']) / 'ERROR.json'
+            if error_path.exists():
+                result['reason'] = 'Host candidate evaluation failed: ' + read_json(error_path)['reason']
+            result['host_evaluation_error'] = str(error_path)
+        self.finish_return(tid, entry, result)
+
+    def finish_return(self, tid, entry, result):
+        context=Path(entry['evidence'])/'RESOURCE_CONTEXT.json'
+        if context.is_file():
+            facts=read_json(context)
+            result['host_resource_facts']={'snapshot':str(context),
+                'index':str(context.with_suffix('.md')),'checked_epoch':facts['checked_epoch'],
+                'observation_scope':'native_turn_start; refresh in the next native turn',
+                'task_limits':facts['status']['task_limits'],
+                'gpu_job_wall_remaining_seconds':facts['status']['gpu_job_wall_remaining_seconds'],
+                'assets':[{'id':a['id'],'complete_on_disk':a.get('complete_on_disk'),
+                           'execution_access':a.get('execution_access',{})} for a in facts['assets']]}
+        continuation = (result.get('action') == 'checkpoint' or result.get('host_evaluation_error') or result.get('native_interruption') or
+            self.config.get('research_stop_policy') == 'fixed-deadline')
+        if result.get('status') == 'completed' and result.get('candidate'):
+            if continuation and not result.get('host_evaluation'):
+                original = Path(result['candidate']['path'])
+                saved = self.root / 'candidates' / (tid + '-' + str(entry.get('native_invocations', 0))) / original.name
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(original, saved)
+                saved.chmod(0o400)
+                result['candidate'] = {**result['candidate'], 'path': str(saved), 'original_path': str(original)}
+            self.state['candidates'].append({'task_id': tid, 'return': copy.deepcopy(result)})
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
         entry.update(status=result['status'], **{'return': result})
+        if ((result['status'] == 'completed' or result.get('host_evaluation_error') or result.get('native_interruption')) and continuation and
+                self.state['status'] == 'running' and not entry.get('stop_requested') and
+                (self.state['phase'] == 'research' or (entry.get('delivery_only') and result.get('native_interruption'))) and time.time() < entry['deadline_epoch'] and
+                tid not in self.budget.denied_owners and not self.budget.exhausted()):
+            actual_session = native_session(entry['evidence'])
+            if actual_session:
+                entry['session'] = actual_session
+                entry['resume'] = True
+            output = Path(entry['output'])
+            if output.exists():
+                output.unlink()  # The original is retained as RETURN.raw.json and the normalized RETURN.
+            entry.update(status='pending', resume_pending=True)
         self.state['revision'] += 1
         self.save()
         self.event('return', {'task_id': tid, 'return': result})
 
-    def choose(self, tid, path):
+    def choose(self, tid, path, final=True):
         entry = self.state['tasks'][tid]
-        result = entry.get('return', {})
+        matches = [record['return'] for record in self.state['candidates']
+                   if record['task_id'] == tid and record['return']['candidate']['path'] == str(Path(path).resolve())]
+        result = matches[-1] if matches else entry.get('return', {})
         candidate = result.get('candidate')
         if result.get('status') != 'completed' or not candidate or str(Path(path).resolve()) != candidate['path']:
             raise ValueError('Final selection must identify a completed, returned candidate')
+        if not final:
+            target = self.root / 'checkpoints' / str(self.state['revision']) / Path(path).name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            target.chmod(0o400)
+            self.state['saved_selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
+                'evaluation': result['evaluation'], 'saved_epoch': time.time()}
+            self.state['revision'] += 1
+            self.save()
+            return
         if self.state.get('selection'):
             if self.state['selection']['task_id'] != tid or self.state['selection']['source'] != str(path):
                 raise ValueError('Final candidate is already locked')
@@ -458,6 +708,29 @@ class Controller:
         self.state['selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
                                    'locked_epoch': time.time(), 'evaluation': result['evaluation']}
         self.finish('completed')
+
+    def choose_best(self):
+        candidates = [(row['task_id'], row['return']) for row in self.state['candidates']]
+        if not candidates:
+            candidates = [(tid, e['return']) for tid, e in self.state['tasks'].items()
+                if e.get('return', {}).get('status') == 'completed' and e['return'].get('candidate')]
+        rule = self.config.get('selection') or {
+            'metric': (self.config.get('evaluation') or {}).get('metric', self.config['task']['metrics'].get('primary', 'dev_score')),
+            'mode': self.config['task']['metrics'].get('direction', 'max')}
+        if self.config.get('evaluation') or self.config.get('selection') or self.config['condition'] == 'I':
+            scored = [(tid, result, result['evaluation']['results'].get(rule['metric']))
+                      for tid, result in candidates if isinstance(result['evaluation']['results'], dict)]
+            eligible = [row for row in scored if type(row[2]) in (int, float) and math.isfinite(row[2])]
+            eligible.sort(key=lambda row: ((-row[2] if rule['mode'] == 'max' else row[2]), row[0]))
+            self.state['selection_audit'] = {'metric': rule['metric'],
+                'eligible': [row[0] for row in eligible],
+                'unscored': [tid for tid, _, value in scored if type(value) not in (int, float) or not math.isfinite(value)]}
+            candidates = [(tid, result) for tid, result, _ in eligible]
+        if candidates:
+            tid, result = candidates[0]
+            self.choose(tid, result['candidate']['path'])
+            return True
+        return False
 
     def apply_decision(self, decision):
         if not {'id', 'action', 'reason', 'evidence_refs', 'based_on_revision'} <= decision.keys():
@@ -480,13 +753,21 @@ class Controller:
         elif action == 'stop':
             for tid in decision['task_ids']:
                 entry = self.state['tasks'][tid]
-                if entry['status'] == 'running':
+                if entry['status'] == 'evaluating':
+                    entry['stop_requested'] = True
+                    operation = entry['evaluation']
+                    stop_owned(operation, self.processes.get(operation['owner']))
+                    self.collect_evaluation(tid, entry)
+                elif entry['status'] == 'running':
                     stop_owned(entry, self.processes.get(entry.get('owner')))
                     self.collect_return(tid, entry, 'Director stopped this line')
-        elif action == 'finish':
+        elif action in ('finish', 'checkpoint'):
             chosen = decision.get('candidate')
             if chosen:
-                self.choose(chosen['task_id'], chosen['path'])
+                final = action == 'finish' and not (
+                    self.config.get('research_stop_policy') == 'fixed-deadline' and
+                    self.state['phase'] == 'research' and time.time() < self.research_deadline())
+                self.choose(chosen['task_id'], chosen['path'], final=final)
             else:
                 self.finish('failed', 'Director finished without a valid candidate')
         elif action != 'wait':
@@ -506,6 +787,13 @@ class Controller:
             value['candidate'] = {'type': 'file', 'path': str(Path(self.state['selection']['path']).relative_to(self.root)),
                                   'validation': self.state['selection']['evaluation']}
             value['platform_delivery_verified'] = False
+            evaluation = self.state['selection']['evaluation']
+            receipt_path = evaluation.get('config', {}).get('receipt')
+            manifest = self.root / 'inputs/STARTPOINT.json'
+            if receipt_path and manifest.exists():
+                from rsi_agent.director_native import host_api
+                host = host_api(self.config['native']['host_source'])
+                value['gains'] = host.candidate_gains(read_json(receipt_path), read_json(manifest))
         if reason:
             value['error'] = {'code': reason}
         write_json(self.root / 'RESULT.json', value)
@@ -519,12 +807,24 @@ class Controller:
             for target, relative in HOST_FILES.items():
                 if (self.root / 'implementation' / target).read_bytes() != (source / relative).read_bytes():
                     raise ValueError('Host execution implementation changed since startup')
+        if self.config.get('evaluation'):
+            source = Path(self.config['native']['host_source']) / 'src/rsi_ml/candidate_evaluation.py'
+            if (self.root / 'implementation/host_candidate_evaluation.py').read_bytes() != source.read_bytes():
+                raise ValueError('Host candidate evaluation changed since startup')
 
     def recover(self):
         self.check_implementation()
         if self.state['status'] != 'running':
             return
         for tid, entry in self.state['tasks'].items():
+            if entry['status'] == 'evaluating':
+                operation = entry['evaluation']
+                own = self.processes.get(operation['owner'])
+                if own and own.poll() is None:
+                    continue
+                if process_identity(operation['pid']) == operation['process_identity']:
+                    raise ValueError('Original candidate evaluation is still alive')
+                self.collect_evaluation(tid, entry)
             if entry['status'] == 'running':
                 if process_identity(entry.get('pid', -1)) == entry.get('process_identity') and entry.get('process_identity'):
                     raise ValueError('Original owned process is still alive; stop it before resuming')
@@ -584,6 +884,30 @@ class Controller:
         self.state['last_director_revision'] = -1
         self.save()
 
+    def independent_closeout(self):
+        self.state['phase']='closeout'
+        self.state['revision']+=1
+        for tid,entry in self.state['tasks'].items():
+            if entry['status']=='running':
+                stop_owned(entry,self.processes.get(entry.get('owner')))
+            elif entry['status']=='evaluating':
+                operation=entry['evaluation']
+                stop_owned(operation,self.processes.get(operation['owner']))
+                self.collect_evaluation(tid,entry)
+            actual=native_session(entry['evidence']) if entry.get('evidence') else None
+            if actual:
+                entry.update(session=actual,resume=True)
+            output=Path(entry.get('output',Path(entry['workspace'])/'RETURN.json'))
+            if output.exists():
+                shutil.copyfile(output,Path(entry['evidence'])/'RETURN.research-end.json')
+                output.unlink()
+            entry.update(status='pending',delivery_only=True,resume_pending=True,
+                phase='closeout',
+                research_deadline_epoch=entry.get('deadline_epoch'),
+                deadline_epoch=self.config['budget']['deadline_epoch'])
+        self.event('closeout',{'scope':'independent final handoff','original_deadline':self.config['budget']['deadline_epoch']})
+        self.save()
+
     def run(self):
         self.recover()
         if self.state['status'] != 'running':
@@ -600,12 +924,26 @@ class Controller:
                 for task in self.config['independent_tasks']:
                     self.dispatch(task)
             while self.state['status'] == 'running':
+                if (self.config['condition'] in ('S','I') and self.state['phase']=='research' and
+                        time.time()>=self.research_deadline()):
+                    if self.choose_best():break
+                    if time.time()<self.config['budget']['deadline_epoch']:
+                        self.independent_closeout()
                 if self.stop_requested or (self.root / 'STOP').exists() or time.time() >= self.config['budget']['deadline_epoch']:
                     expired = time.time() >= self.config['budget']['deadline_epoch']
                     self.finish('budget_exhausted' if expired else 'failed',
                                 'Original deadline reached' if expired else 'Interrupted' if self.stop_requested else 'User stop requested')
                     break
                 for tid, entry in self.state['tasks'].items():
+                    if entry['status'] == 'evaluating':
+                        operation = entry['evaluation']
+                        process = self.processes.get(operation['owner'])
+                        if process and process.poll() is not None:
+                            self.collect_evaluation(tid, entry)
+                        elif time.time() >= entry['deadline_epoch']:
+                            stop_owned(operation, process)
+                            self.collect_evaluation(tid, entry)
+                        continue
                     if entry['status'] != 'running':
                         continue
                     process = self.processes.get(entry['owner'])
@@ -634,6 +972,17 @@ class Controller:
                             director['status'] = 'completed'
                             try:
                                 if read_json(Path(director['evidence']) / 'EXIT.json').get('exit_code') != 0:
+                                    interruption=native_recovery_reason(director['evidence'])
+                                    if (interruption and native_session(director['evidence']) and
+                                            not self.budget.exhausted()):
+                                        old=read_json(Path(director['evidence'])/'SPEC.json')
+                                        director.update(session=native_session(director['evidence']),resume=True)
+                                        prompt=old['prompt']+'\n'+json.dumps({'native_interruption':interruption,
+                                            'continuation_instruction':'核对已有决定和产物后继续；长输出拆段保存。原输出上限、截止和总预算不变。',
+                                            'remaining_budget':self.budget_context(),'revision':self.state['revision']},ensure_ascii=False)
+                                        self.start(director['owner'],'director',old['workspace'],prompt,
+                                            director['output'],director)
+                                        continue
                                     raise RuntimeError('Director native execution failed; any raw output is retained')
                                 decision = read_json(director['output'])
                                 # A limit may have been reached during this model response.
@@ -644,7 +993,7 @@ class Controller:
                                 self.reject_decision(str(error))
                             except (OSError, RuntimeError, KeyError, TypeError) as error:
                                 self.finish('failed', str(error))
-                    active = any(e['status'] in ('running', 'pending') for e in self.state['tasks'].values())
+                    active = any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
                     director = self.state.get('director')
                     if self.state['status'] == 'running' and (not director or director['status'] != 'running'):
                         if self.state['revision'] != self.state['last_director_revision']:
@@ -652,20 +1001,9 @@ class Controller:
                         elif not active:
                             self.finish('failed', 'Director left no active work or final candidate')
                 elif self.state['tasks'] and all(e['status'] in TERMINAL for e in self.state['tasks'].values()):
-                    candidates = [(tid, e['return']) for tid, e in self.state['tasks'].items()
-                                  if e.get('return', {}).get('status') == 'completed' and e['return'].get('candidate')]
-                    if self.config['condition'] == 'I':
-                        rule = self.config['selection']
-                        scored = [(tid, r, r['evaluation']['results'].get(rule['metric'])) for tid, r in candidates
-                                  if isinstance(r['evaluation']['results'], dict)]
-                        scored = [x for x in scored if type(x[2]) in (int, float) and math.isfinite(x[2])]
-                        scored.sort(key=lambda x: ((-x[2] if rule['mode'] == 'max' else x[2]), x[0]))
-                        candidates = [(tid, r) for tid, r, _ in scored]
-                    if candidates:
-                        self.choose(candidates[0][0], candidates[0][1]['candidate']['path'])
-                    else:
+                    if not self.choose_best():
                         self.finish('failed', 'No completed candidate under preregistered selection rule')
-                if self.state['status'] == 'running' and self.state['phase'] == 'research':
+                if self.state['status'] == 'running' and (self.state['phase']=='research' or self.config['condition'] in ('S','I')):
                     self.start_pending()
                 self.publish_live()
                 time.sleep(.05)
@@ -673,6 +1011,11 @@ class Controller:
             self.finish('failed', type(error).__name__ + ': ' + str(error))
             self.event('controller.failed', {'error_type': type(error).__name__, 'reason': str(error)})
         finally:
+            for tid, entry in self.state['tasks'].items():
+                if entry['status'] == 'evaluating':
+                    operation = entry['evaluation']
+                    stop_owned(operation, self.processes.get(operation['owner']))
+                    self.collect_evaluation(tid, entry)
             for entry in [*self.state['tasks'].values(), self.state.get('director')]:
                 if entry and entry.get('status') == 'running':
                     stop_owned(entry, self.processes.get(entry.get('owner')))

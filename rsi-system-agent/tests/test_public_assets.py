@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -9,6 +11,32 @@ from rsi_agent.host_tools import assets
 
 
 class PublicAssetTests(unittest.TestCase):
+    def test_python_asset_uses_a_task_overlay_without_downloading_transitive_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);output=root/'asset';result=root/'result.json';calls=[]
+            def prepare(command,**kwargs):
+                calls.append(command);target=Path(command[command.index('--target')+1])
+                (target/'example_dep').mkdir(parents=True);(target/'example_dep/__init__.py').write_text('')
+                metadata=target/'example_dep-1.2.3.dist-info';metadata.mkdir()
+                (metadata/'METADATA').write_text('Metadata-Version: 2.1\nName: example-dep\nVersion: 1.2.3\nRequires-Dist: torch>=2\n')
+                return SimpleNamespace(returncode=0)
+            with patch.object(assets.shutil,'which',return_value='/fixture/uv'),patch.object(assets.subprocess,'run',side_effect=prepare):
+                value=assets._prepare_python('example-dep>=1.0',output,result,time.time()+30)
+            self.assertEqual(value['status'],'ready');self.assertEqual(value['resolved_version'],'1.2.3')
+            self.assertFalse(value['dependencies_installed']);self.assertEqual(value['target_runtime_validation'],'not_run')
+            self.assertIn('--no-deps',calls[0]);self.assertIn('--no-build',calls[0])
+            self.assertEqual(Path(value['files_directory']),output/'files')
+            with patch.object(assets.subprocess,'run',side_effect=AssertionError('Reuse existing prepared files')):
+                self.assertEqual(assets._prepare_python('example-dep>=1.0',output,result,time.time()+30),value)
+
+    def test_failed_python_preparation_keeps_logs_and_does_not_claim_usable_runtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);output=root/'asset';result=root/'result.json'
+            with patch.object(assets.shutil,'which',return_value='/fixture/uv'),patch.object(assets.subprocess,'run',return_value=SimpleNamespace(returncode=1)):
+                value=assets._prepare_python('example-dep==1.0',output,result,time.time()+30)
+            self.assertEqual(value['status'],'failed')
+            self.assertFalse((output/'SOURCE.json').exists());self.assertTrue((output/'prepare.log').exists())
+
     def test_prepared_model_avoids_duplicate_archive_download(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);cache=root/'cache';cache.mkdir();(cache/'weights.pt').write_bytes(b'public')

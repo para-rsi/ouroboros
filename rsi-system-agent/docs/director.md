@@ -6,6 +6,14 @@
 
 ## 启动
 
+需要强公共起点时，先用显式Host的`rsi-host prepare-startpoint --request REQUEST.json`评价所选实际成品并产生manifest。请求给出`candidates:[{id,role:initial|public,candidate,startpoint}]`、`evaluation:{metric,mode,command,expected,known_results}`、原deadline、evidence和output。代码页分数可登记为未确认线索，实际最强有效成品决定起点。`CONFIG.startpoint_manifest`将选定目录绑定到共同task与独立任务，保留initial/public两个评分参照。
+
+配置`evaluation`后，研究者返回的成品由Host的`evaluate-candidate`异步验分。command使用`{candidate}`、`{output}`、`{workspace}`占位符，输出必须含valid和主指标；expected绑定任务协议。known_results仅引用宿主调用者已核对、且与实际成品字节一致的旧重放，记录复用来源。选优统一读取Host回执，保留研究者原返回。RESULT.gains提供相对旧起点、公共基线的开发分差，来源归因仍依据真实实验记录。
+
+Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkpoint经验证保存后续接同一工作区、原生会话、原截止与请求账本。`research_stop_policy:fixed-deadline`配合`delivery_reserve_seconds`把研究期有效返回作为阶段候选，在研究截止选择已保存的最好候选；没有有效阶段候选时，S/I在原总截止内续接原会话，用文件工具整理已有成果并交付，不再启动研究服务或新实验。默认agent-decides沿用自主收尾。Director也可checkpoint，固定窗口在研究阶段延续、closeout阶段最终选定。副本、评测回执、续接和失败留在本轮目录，输入与其它I实例保持只读隔离。时间预留不另增模型请求；请求耗尽仍可能导致无法交付。
+
+单研究者S可声明非零`budget.gpu_seconds`，同时绑定相同的`mcp.binding.gpu_seconds_budget`、显存和现有GPU服务。此额度按GPU作业墙钟计，含排队；在control/GPU_BUDGET.json按作业预留、结束后结算，跨原生续接保持。实际加速器忙时无法确认时，COST.gpu_seconds为null，作业墙钟和预留单列。I/D继续使用GPU0，跨工作区的GPU总账尚未接入。`native.workspace_root`可使用既有GPU部署的平铺workspaces目录，`gpu_cpu_slot`绑定远端CPU槽，`data_path`提供实际任务数据视图。
+
 从 [配置模板](../examples/director-native.json) 建立本任务配置。模板的预算和授权为空，不能直接启动；绝不借用旧实验额度。所有文件路径用绝对路径，模型 endpoint 不含凭据。`native.host_source` 必须是包含共同自检和原生隔离实现的 Host checkout；具体部署由操作者绑定，不隐式寻找旧实验树。
 
 先用该 Host 的原入口运行共同自检：
@@ -25,11 +33,15 @@ rsi-agent-director --run-dir /absolute/new-run --stop
 rsi-agent-director --run-dir /absolute/new-run --resume
 ```
 
-真实 key 只从 `KAGGLE_AUTO_API_KEY` 进入宿主网关，不写配置或传入研究 namespace。命令日志、实际 argv、原生版本、返回模型 ID 和原始提供方使用量保存在本轮目录。恢复继续原截止、账本、冻结输入和已有返回；原生进程仍活着时拒绝重启，先对原 run 停止。中断无返回会保存失败，需要真正的新任务 ID 才能改派。
+真实 key 只从 `KAGGLE_AUTO_API_KEY` 进入宿主网关，不写配置或传入研究 namespace。命令日志、实际 argv、原生版本、返回模型 ID 和原始提供方使用量保存在本轮目录。恢复继续原截止、账本、冻结输入和已有返回；原生进程仍活着时拒绝重启，先对原 run 停止。可识别的提供方断流和Codex输出长度截断保留失败记录，在剩余额度内续接原生会话，先核对产物与作业；长度截断回合提示拆短输出，不自动提高单次上限。认证与额度错误不作断流重试。已关闭账本不重开，其它无返回失败保留原件，重新派发需要新的任务ID。
 
 ## 共同MCP绑定
 
 CONFIG.mcp可声明required、tool_capabilities、research_service_python、resource_service_python、resource_registry、host_environment_file、credential_bindings和既有resource_references。S/I/D使用同一配置来源；每实例都有独立workspace、BASELINE_SUPPORT、客户端、请求和回执，不共享可写目录。mcp_binding.prepare复用bridge.write_mcp_config，冻结现有tools.py到control/mcp-tools.py；服务仍是已有host_tools.service和Host resources，执行/服务生命周期由Host统一管理。
+
+`native.executor`默认`claude`；显式`codex`时绑定`native.codex`，使用同一Host namespace与服务生命周期。Codex使用任务独有home、Responses模型网关、显式required MCP、JSON schema/每调用独立final文件；禁用内建web search、memories与multi_agent，不装入操作者登录态。原生实际thread ID与调用者逻辑session分别留档，同线程resume保留各次输出；它不替代控制器原有的中断恢复规则。CLI的`configured_required`回执只说明配置，真实工具schema/调用与provider模型ID分别从网关和原生事件核实。
+
+Responses与Messages都经ModelBudget准入、限制单次输出、保存原始请求/响应及已知usage；原生重试每次重新准入。多个条件可通过`Controller(..., budget_parent=batch_budget)`使用同一个`ModelBudget`父账本；父账本先预留真实尝试，条件子额不能增加全批额度。父账本按`S/owner`、`I/owner`、`D/owner`汇总并指向各条件原始证据，子账只是该条件的视图；恢复保留未知请求，已关闭账本不重开，所有条件共用不延长的总截止。协议缓存字段保留原义，费用未知不估算。研究服务使用具有完整依赖的项目解释器；`research_service_pythonpath`用于显式装入冻结源码。仅把另一环境的site-packages拼进不完整环境不算依赖验收，应实际导入并检查服务子进程读取，避免顶层模块可发现但传递依赖缺失。
 
 stdio metadata使用标准serverName/transport/command/args，现有task.mcp_servers也可显式传入。配置MCP后，required服务器必须真实连接；任一必需服务/依赖缺失明确失败，不能静默用空MCP。凭据只引用Host私有文件/变量，例如credential_bindings:{DEEPSEEK_API_KEY:{file:/absolute/private.env,variable:REGISTERED_SEARCH_KEY}}；Host只在对应服务环境中映射，原件与全局环境不变，不给Agent实际Key或私有文件挂载。
 
@@ -41,19 +53,28 @@ D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、
 
 ## 最新反馈与收尾预留
 
+整组CPU/RAM限制由Host的`rsi-host resource-scope --request GROUP.json`交给systemd/cgroup执行。
+该入口创建指定普通用户的临时系统服务，启动原控制器命令之前读取实际cpu.max、memory.max和CPU集合；
+控制器、研究者、普通计算子进程及其自有MCP服务共同受一份上限约束。只写每个角色的线程/内存字段不代表整组限额。
+共享组内，`native.cpu_slot:null`保留组的完整CPU亲和性，线程环境仍使用native.threads；
+S和D可使用同一共享池，I沿原cpu_slot与每实例半额维持固定分配。共享模式须由显式整组限制入口启动。
+CPU/内存配置检查和实际内核限制需分别记录，未委托CPU控制器的用户slice不能冒充CPUQuota已生效。
+
 每个研究RETURN推进反馈revision。正在运行的Director回合若基于旧revision，控制器停止该回合、保留原始会话/未完成调用成本，再用现有原生CLI启动同一逻辑Director的新会话，提供完整最新状态和已作决定。每次调用有唯一owner、session和证据目录。决定生效前再次核对based_on_revision、当前截止及预算；旧ID重报不重复执行，过期的新决定不会派发。控制器恢复沿用原截止和账本，不重启已有任务。
 
 Director的live/STATE.json及live/COST.json是持续更新的只读目录视图，包含当前反馈revision、任务状态、时间、总额、已用、剩余和阶段；COST视图标view_only，唯一账本仍为根COST.json，不得重复加和。目录挂载使原子替换的新文件可见。使用原生Read/Bash和--add-dir声明可读目录，普通cd/echo/date及管道可执行；只读写入边界由namespace实际执行，而不是假定命令前缀规则能够覆盖所有组合。
 
-D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最后5分钟和8次请求。任何研究角色（包括研究阶段的Director）都不能消费保留请求；达到任一研究截止/请求边界便进入closeout，停止仍在研究的本轮任务并刷新Director。最终回合只能finish或停止已有工作，不能新派研究/整合；必须由Agent明确选择已有有效候选或如实finish失败。所有重试仍受原总截止、总请求和字节上限限制。这不是额外预算，也不保证模型一定成功。S/I不使用Director专属收尾配置，保留各自的完成合同；正式比较应另行固定公平条件。
+D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最后5分钟和8次请求。任何研究角色（包括研究阶段的Director）都不能消费保留请求；达到任一研究截止/请求边界便进入closeout，停止仍在研究的本轮任务并刷新Director。最终回合只能finish或停止已有工作，不能新派研究/整合；必须由Agent明确选择已有有效候选或如实finish失败。所有重试仍受原总截止、总请求和字节上限限制。这不是额外预算，也不保证模型一定成功。S/I不使用Director专属closeout配置，固定窗口使用前述delivery_reserve_seconds与各自的完成合同；正式比较应另行固定公平条件。
 
 ## 边界与记录
 
 各研究者使用现有Host的用户/挂载/网络/PID namespace；共同P/M/初始历史及已登记资源只读，I不挂载另一实例本轮结果。CPU槽、线程/内存和角色截止显式配置。Host配置MCP许可和真实启动确认；原生工具排除Agent/Task/Team，指令禁止Bash启动另一研究CLI。停止时Main只核对本轮helper身份并委托Host回收进程树，覆盖另起session的namespace/服务后代；外部复用服务不取得停止所有权。
 
-`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v2属于架构版本，独立记录。
+`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。绑定prepare-startpoint后，prepared_startpoint同时提供Host验收的候选文件、指标、分数和来源覆盖，研究者可直接沿manifest核对，无需寻找隐藏评分信息。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v6属于架构版本，独立记录。
 
-全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助调用和重试使用同一模型、请求数、累计JSON字节和绝对截止；单次输出也在宿主截断。子任务可设更小上限，D的研究子截止还被原总额内收尾预留裁剪。总GPU跨实例接入尚未实现，当前拒绝gpu_seconds!=0，namespace不暴露GPU或旧GPU服务。没有新增交付窗口或延长预算，平台发布仍由外层显式安排。
+绑定资源服务时，Host在每次原生回合前刷新`control/RESOURCE_CONTEXT.json`及Markdown短索引，实际CPU/内存合同、GPU池观测与本任务余量、完整/缺失的登记资产、执行端准备方式和已有挂载均进入上下文。目录扫描覆盖、加载/训练未知项保持明确，不预选研究路线。每回合原件保存到native证据目录；RETURN的host_resource_facts引用该回合快照，与研究者自己的判断分别保留，下轮再提供更新事实。I只取得自己的任务限额与引用，GPU池占用省略其它研究者的作业/工作区身份。资源查询本身也计在原时间窗口内。
+
+全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助调用和重试使用同一模型、请求数、累计JSON字节和绝对截止；单次输出也在宿主截断。子任务可设更小上限，D的研究子截止还被原总额内收尾预留裁剪。GPU作业经显式Host绑定执行，单S按前述作业墙钟账本计量；I/D跨实例GPU总账尚未实现，仍要求gpu_seconds为0。研究namespace本身不暴露GPU设备。没有新增交付窗口或延长预算，平台发布仍由外层显式安排。
 
 `COST.json` 是唯一总账，`requests[].owner` 是分项，不能再与总账相加。请求数与字节来自 admission；中断但未确认的请求仍占用预算。tokens 按提供方原值保存：input 是否含缓存不统一归一，cache 字段原样保留；output 是否包含 reasoning 未知。没有实际账单或定价来源，`cost_usd:null`，不能当零；开发 chat 的费用不属于这份运行时账本，另行记未知。CPU 版本的 GPU 执行真实为0；该事实不代表已有 GPU 总账。
 

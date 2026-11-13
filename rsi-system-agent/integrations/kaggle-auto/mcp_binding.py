@@ -67,6 +67,7 @@ def prepare(workspace, config, deadline, host_source):
         python = settings['research_service_python']
         services.append({'name': 'research', 'command': [python, '-m', 'rsi_agent.host_tools.service', '--workspace', str(work)],
             'heartbeat': str(work / 'artifacts/mcp-search/service.json'),
+            'pythonpath': settings.get('research_service_pythonpath'),
             'environment_file': settings.get('host_environment_file'),
             'credential_bindings': settings.get('credential_bindings', {})})
     if 'resources' in capabilities:
@@ -77,6 +78,13 @@ def prepare(workspace, config, deadline, host_source):
             'environment_file': settings.get('host_environment_file'),
             'binding': {'path': str(control / 'RESOURCE_BINDING.json'),
                         'expected': {'registry_path': registry, 'deadline_epoch': binding['deadline_epoch']}}})
+    if 'gpu_run' in capabilities:
+        services.append({'name':'gpu-worker','command':[settings['resource_service_python'],
+            str(Path(host_source)/'rsi-host'),'worker','--workspace',str(work),
+            '--operations','gpu','gpu_control','--heartbeat',str(work/'artifacts/gpu-worker/service.json')],
+            'pythonpath':str(Path(host_source)/'src'),
+            'heartbeat':str(work/'artifacts/gpu-worker/service.json'),
+            'environment_file':settings.get('host_environment_file')})
     result = {'config_path': str(control / 'mcp.json'), 'required_servers': sorted(names),
               'tool_timeout_ms': max(item.get('toolCallTimeoutMs', 300000) for item in metadata)}
     write_json(control / 'MCP_BINDING.json', {'servers': metadata, 'required_servers': sorted(names),

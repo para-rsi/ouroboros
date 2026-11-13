@@ -170,6 +170,8 @@ def pull_kernel(api, ref, folder, version=None):
               'docker_image': 'docker_image', 'machine_shape': 'machine_shape'}
     value = {key: getattr(metadata, source, None) for key, source in fields.items()}
     value['code_file'] = filename
+    value['requested_version_label'] = getattr(request, 'version_label', None)
+    value['returned_current_version_number'] = getattr(metadata, 'current_version_number', None)
     save(folder / 'kernel-metadata.json', value)
     return folder / filename
 
@@ -215,6 +217,8 @@ def _source_manifest(folder):
         'code_files': [p.name for p in sources],
         'notebook_cells': cells,
         'source_chars': chars,
+        'requested_version_label': meta.get('requested_version_label'),
+        'returned_current_version_number': meta.get('returned_current_version_number'),
     }
 
 
@@ -318,8 +322,11 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
         folder.mkdir()
         candidate['current_version_number'] = current_kernel_version(api, candidate['ref']) if api else None
         requested = versions.get(candidate['ref'])
-        kernel = f"{candidate['ref']}/{requested}" if requested else candidate['ref']
         binding = 'explicit_version' if requested else 'unverified_current_version'
+        if requested is None and type(candidate['current_version_number']) is int and candidate['current_version_number'] > 0:
+            requested = str(candidate['current_version_number'])
+            binding = 'resolved_current_version'
+        kernel = f"{candidate['ref']}/{requested}" if requested else candidate['ref']
         if auth_error:
             candidate.update(source_status='failed', source_error=auth_error,
                              code_version=requested or 'current', pulled_kernel=kernel,
@@ -351,7 +358,7 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
         except Exception as error:
             candidate.update(source_status='failed', source_error=type(error).__name__,
                              code_version=requested or 'current', pulled_kernel=kernel,
-                             code_version_binding=('explicit_version_unavailable' if requested
+                             code_version_binding=(binding + '_unavailable' if requested
                                                    else 'unverified_current_version'),
                              score_version_binding='not_verified',
                              public_score_role='badge_only',
@@ -375,7 +382,8 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
     for c in result['candidates']:
         role = c.get('public_score_role', 'badge_only')
         if c.get('code_version') != 'current':
-            label = f"public {c['public_score']} (score badge; explicit code version {c.get('code_version')}; score binding unverified)"
+            version_kind = 'resolved current' if c.get('code_version_binding') == 'resolved_current_version' else 'explicit'
+            label = f"public {c['public_score']} (score badge; {version_kind} code version {c.get('code_version')}; score binding unverified)"
         else:
             label = f"public {c['public_score']} (score badge; current code; version binding unverified)"
         lines += [f"- [{c.get('title', c['ref'])}]({c['code_url']}): {label}; {c['source_status']}."]

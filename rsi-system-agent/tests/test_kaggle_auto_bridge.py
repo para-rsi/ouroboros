@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -150,6 +151,38 @@ class BridgeTest(unittest.TestCase):
         original = (self.work / 'trace/events.jsonl').read_bytes()
         self.assertEqual(self.invoke(resume=True), 0)
         self.assertEqual((self.work / 'trace/events.jsonl').read_bytes(), original)
+
+    def test_resource_facts_refresh_in_the_actual_cc_prompt_and_original_session(self):
+        (self.work/'mode').write_text('handoff-once')
+        bridge.write_json(self.work/'control/BASELINE_SUPPORT.json',{'deadline_epoch':time.time()+25,
+            'tool_capabilities':['resources']})
+        heartbeat=self.work/'artifacts/resources/service.json'
+        bridge.write_json(heartbeat,{'status':'running','checked_epoch':time.time()})
+        stop=threading.Event();seen=set()
+        def host():
+            while not stop.is_set():
+                bridge.write_json(heartbeat,{'status':'running','checked_epoch':time.time()})
+                path=self.work/'RESOURCE_REQUEST.json'
+                request=json.loads(path.read_text()) if path.exists() else {}
+                if request.get('id') and request['id'] not in seen:
+                    seen.add(request['id']);number=len(seen)
+                    bridge.write_json(self.work/'control/RESOURCE_CONTEXT.json',{'checked_epoch':time.time(),'fixture_round':number})
+                    (self.work/'control/RESOURCE_CONTEXT.md').write_text('Host fixture-resource-'+str(number))
+                    bridge.write_json(self.work/'RESOURCE_RESPONSE.json',{'id':request['id'],'status':'ready','request':request,'result':{}})
+                stop.wait(.01)
+        thread=threading.Thread(target=host);thread.start()
+        try:
+            self.assertEqual(self.invoke(),0)
+        finally:
+            stop.set();thread.join(timeout=2)
+        calls=[json.loads(row) for row in self.calls()]
+        self.assertIn('fixture-resource-1',calls[0][calls[0].index('-p')+1])
+        self.assertIn('fixture-resource-2',calls[1][calls[1].index('-p')+1])
+        self.assertNotIn('fixture-resource-1',calls[1][calls[1].index('-p')+1])
+        self.assertEqual(json.loads((self.work/'.engine/resource-context-1.json').read_text())['fixture_round'],1)
+        self.assertEqual(json.loads((self.work/'.engine/resource-context-2.json').read_text())['fixture_round'],2)
+        session=json.loads((self.work/'.engine/checkpoint.json').read_text())['session_id']
+        self.assertEqual(calls[1][calls[1].index('--resume')+1],session)
 
     def test_transport_interruption_resumes_same_session_without_renewing_deadline(self):
         (self.work / 'mode').write_text('transport-once')

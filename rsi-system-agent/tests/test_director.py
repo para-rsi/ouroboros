@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from rsi_agent.bridge import read_json, write_json
-from rsi_agent.director import Controller, failure, validate
+from rsi_agent.director import Controller, failure, snapshot, validate
 from rsi_agent.director_budget import ModelBudget
 from rsi_agent.director_native import cli_options
 
@@ -44,6 +44,22 @@ class ControllerTests(unittest.TestCase):
     def task(self, name, seconds=10):
         return dict(self.config['task'], id=name, budget={'seconds': seconds})
 
+    def test_readonly_common_input_becomes_a_writable_owned_copy(self):
+        source = self.base/'immutable'
+        source.mkdir()
+        file = source/'solver.py'
+        file.write_text('original')
+        file.chmod(0o444)
+        source.chmod(0o555)
+        try:
+            destination = self.base/'owned'
+            snapshot(source,destination)
+            (destination/'solver.py').write_text('changed in owned workspace')
+            self.assertEqual(file.read_text(),'original')
+            self.assertEqual(file.stat().st_mode & 0o222,0)
+        finally:
+            source.chmod(0o755)
+
     def result(self, name, score=1):
         result = failure(name, '')
         result.update(status='completed', conclusion='Explicit synthetic fixture', evidence_level='simulation',
@@ -53,6 +69,105 @@ class ControllerTests(unittest.TestCase):
 
     def controller(self):
         return Controller(self.root, self.config)
+
+    def test_checkpoint_continues_same_owner_workspace_deadline_and_preserves_candidate(self):
+        self.config.update(condition='S', max_executors=1, independent_tasks=[self.task('a')],
+                           selection={'metric':'dev','mode':'max'})
+        first = dict(self.result('a',1),action='checkpoint')
+        second = dict(self.result('a',2),action='finish')
+        self.config['simulation']['tasks'] = {'a':[{'output':first},{'output':second}]}
+        controller = self.controller()
+        controller.run()
+        entry = controller.state['tasks']['a']
+        self.assertEqual(entry['native_invocations'],2)
+        self.assertEqual(controller.state['selection']['evaluation']['results']['dev'],2)
+        first_spec=read_json(self.root/'native/a/SPEC.json')
+        second_spec=read_json(self.root/'native/a/round-2/SPEC.json')
+        self.assertEqual(first_spec['session'],second_spec['session'])
+        self.assertEqual(first_spec['deadline_epoch'],second_spec['deadline_epoch'])
+        self.assertEqual(first_spec['workspace'],second_spec['workspace'])
+        self.assertEqual(read_json(self.root/'native/a/RETURN.raw.json')['action'],'checkpoint')
+        self.assertEqual(len(controller.state['candidates']),2)
+        self.assertTrue(Path(controller.state['candidates'][0]['return']['candidate']['path']).is_file())
+
+    def test_fixed_window_preserves_candidate_when_last_turn_hits_research_deadline(self):
+        self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],
+            selection={'metric':'dev','mode':'max'},research_stop_policy='fixed-deadline',
+            delivery_reserve_seconds=.2)
+        self.config['budget']['deadline_epoch']=time.time()+1.2
+        self.config['simulation']['tasks']={'a':[{'output':self.result('a',3)},
+            {'delay_seconds':5,'omit_output':True,'output':self.result('a',99)}]}
+        controller=self.controller()
+        controller.run()
+        self.assertEqual(controller.state['status'],'completed')
+        self.assertEqual(controller.state['selection']['evaluation']['results']['dev'],3)
+        self.assertEqual(controller.state['tasks']['a']['native_invocations'],2)
+
+    def test_recoverable_native_stream_failure_resumes_original_session_without_reset(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];work=Path(entry['workspace']);work.mkdir(parents=True)
+        evidence=self.root/'native/a';evidence.mkdir(parents=True)
+        write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'actual-session',
+            'native_error':{'message':'stream disconnected before completion: stream closed before response.completed'}})
+        deadline=time.time()+10
+        entry.update(evidence=str(evidence),output=str(work/'RETURN.json'),deadline_epoch=deadline)
+        controller.collect_return('a',entry)
+        self.assertEqual(entry['status'],'pending');self.assertEqual(entry['session'],'actual-session')
+        self.assertTrue(entry['resume']);self.assertEqual(entry['deadline_epoch'],deadline)
+        self.assertEqual(entry['return']['native_interruption'],'provider_transport')
+        controller.budget.close()
+
+    def test_return_keeps_researcher_claim_next_to_owned_host_resource_snapshot(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];evidence=self.root/'native/a';evidence.mkdir(parents=True)
+        entry['evidence']=str(evidence)
+        facts={'checked_epoch':123,'status':{'task_limits':{'gpu_mib':81920},
+            'gpu_job_wall_remaining_seconds':7200},'assets':[{'id':'existing-model',
+            'complete_on_disk':True,'execution_access':{'gpu3':{'prepare_mode':'existing_path'}}}]}
+        write_json(evidence/'RESOURCE_CONTEXT.json',facts)
+        result=failure('a','Unknown weights path');result['conclusion']='Model weights unavailable'
+        controller.finish_return('a',entry,result)
+        saved=read_json(self.root/'tasks/a/RETURN.json')
+        self.assertEqual(saved['conclusion'],'Model weights unavailable')
+        self.assertEqual(saved['host_resource_facts']['assets'][0]['id'],'existing-model')
+        self.assertEqual(saved['host_resource_facts']['task_limits']['gpu_mib'],81920)
+        self.assertEqual(read_json(evidence/'RESOURCE_CONTEXT.json'),facts)
+        controller.budget.close()
+
+    def test_output_length_resumes_without_changing_cap_deadline_or_partial_files(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];work=Path(entry['workspace']);work.mkdir(parents=True)
+        (work/'partial.py').write_text('saved before truncation')
+        evidence=self.root/'native/a';evidence.mkdir(parents=True)
+        write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'original-native',
+            'native_error':{'message':'Incomplete response returned, reason: length'}})
+        deadline=time.time()+10
+        entry.update(evidence=str(evidence),output=str(work/'RETURN.json'),deadline_epoch=deadline,native_invocations=1)
+        controller.collect_return('a',entry)
+        self.assertEqual(entry['status'],'pending');self.assertTrue(entry['resume'])
+        self.assertEqual(entry['session'],'original-native')
+        self.assertEqual(entry['return']['native_interruption'],'output_length')
+        controller.start_pending()
+        spec=read_json(self.root/'native/a/round-2/SPEC.json')
+        self.assertEqual(spec['deadline_epoch'],deadline)
+        self.assertEqual(spec['max_output_tokens'],256)
+        self.assertIn('原输出上限',spec['prompt'])
+        self.assertEqual((work/'partial.py').read_text(),'saved before truncation')
+        from rsi_agent.director import stop_owned
+        stop_owned(entry,controller.processes.get('a'));controller.budget.close()
+
+    def test_fixed_window_can_resume_for_final_handoff_when_research_turn_has_no_return(self):
+        self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],
+            selection={'metric':'dev','mode':'max'},research_stop_policy='fixed-deadline',delivery_reserve_seconds=.6)
+        self.config['budget']['deadline_epoch']=time.time()+1.5
+        self.config['simulation']['tasks']={'a':[{'delay_seconds':5,'omit_output':True},
+            {'output':self.result('a',2)}]}
+        controller=self.controller();controller.run()
+        self.assertEqual(controller.state['status'],'completed')
+        self.assertEqual(controller.state['selection']['evaluation']['results']['dev'],2)
+        handoff=read_json(self.root/'native/a/round-2/SPEC.json')
+        self.assertIn('"delivery_only": true',handoff['prompt'])
+        self.assertEqual(handoff['deadline_epoch'],self.config['budget']['deadline_epoch'])
 
     def test_two_returns_drive_followup_and_explicit_final_selection(self):
         first, second, followup = self.task('a'), self.task('b'), self.task('integrate')
@@ -309,6 +424,25 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.state['tasks']['a']['status'], 'budget_exhausted')
         self.assertIn('explicit-failure', controller.state['decisions'])
         self.assertTrue(all(e['status'] != 'running' for e in controller.state['director_history'].values()))
+
+    def test_native_initialization_preserves_readonly_files_and_accepts_aliases(self):
+        resource = self.base / 'resource.json'
+        resource.write_text('{"historical_asset":true}\n')
+        self.config.update(backend='native', native={'readonly_paths': [str(resource),
+            {'source': str(self.base/'history'), 'target': '/logical/history'}]})
+        with patch('rsi_agent.director.validate', side_effect=lambda config: config), \
+             patch.object(Controller, 'prepare_inputs'):
+            controller = self.controller()
+            self.assertEqual(read_json(self.root/'CONFIG.json')['condition'], 'D')
+            self.assertEqual(resource.read_text(), '{"historical_asset":true}\n')
+            controller.budget.close()
+
+    def test_native_alias_source_cannot_expose_run_and_sibling_results(self):
+        self.config.update(backend='native', native={'readonly_paths': [
+            {'source': str(self.base), 'target': '/logical/shared'}]})
+        with patch('rsi_agent.director.validate', side_effect=lambda config: config):
+            with self.assertRaisesRegex(ValueError, 'sibling investigators'):
+                self.controller()
 
     def test_untested_model_does_not_block_first_authorized_native_validation(self):
         config = copy.deepcopy(self.config)

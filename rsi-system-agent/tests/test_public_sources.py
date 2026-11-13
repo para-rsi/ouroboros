@@ -88,6 +88,26 @@ class SourcesTests(unittest.TestCase):
             index = next(Path(d).glob('*/INDEX.md')).read_text()
             self.assertIn('explicit code version 3', index)
 
+    def test_resolved_current_version_is_pinned_without_binding_historical_score(self):
+        class Client:
+            def discover(self, *args, **kwargs):
+                return {'competition': 'example', 'direction': 'higher', 'fetched_at': 'now',
+                        'candidates': [{'ref': 'a/b', 'public_score': 0.7,
+                                        'code_url': 'https://www.kaggle.com/code/a/b'}]}
+        class Api:
+            def __init__(self):self.calls=[]
+            def kernels_pull(self,kernel,path,**kwargs):
+                self.calls.append(kernel);Path(path,'source.py').write_text('answer=42')
+        api=Api()
+        with tempfile.TemporaryDirectory() as directory, patch.object(sources,'current_kernel_version',return_value=7):
+            result=prepare_sources('example',Path(directory),direction='higher',client=Client(),api=api)
+            index=next(Path(directory).glob('*/INDEX.md')).read_text()
+        self.assertEqual(api.calls,['a/b/7'])
+        self.assertEqual(result['candidates'][0]['code_version'],'7')
+        self.assertEqual(result['candidates'][0]['code_version_binding'],'resolved_current_version')
+        self.assertEqual(result['candidates'][0]['score_version_binding'],'not_verified')
+        self.assertIn('resolved current code version 7',index)
+
     def test_failed_download_is_explicit_and_does_not_erase_old_packet(self):
         class Client:
             def discover(self, *args, **kwargs):

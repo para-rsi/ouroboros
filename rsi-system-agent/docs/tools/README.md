@@ -86,9 +86,13 @@ rsi-agent-tools --workspace /absolute/task public_asset \
 
 这些是占位调用，需换成真实对象。`public_asset` 会实际下载；再次查询同一工作必须沿用相同 ID 和参数；已保存的回执可直接按 ID 读取，不会覆盖另一个进行中的请求。返回 running 表示仍在处理，不是下载失败，也不是完成；ready 后核对实际版本、文件目录和大小。固定版本用 pinned，要求更新时用未带版本的 ref 与 latest；解析最新版失败不拿旧缓存冒充最新。原始文件、转换结果与失败记录分开保存。
 
+Python依赖使用同一工具的`kind=python`，ref为PyPI需求，例如`compressed-tensors>=0.15.0`，也可给version锁定版本。Host通过uv及既有缓存准备到任务内的`artifacts/public-assets/python/ID/files`，不修改共享环境，不自动安装传递依赖或重复下载Torch。返回实际版本、Requires-Dist、准备端Python和使用路径；研究者将该路径加入计算端PYTHONPATH后核实导入、依赖约束及模型加载。公开包索引可沿部署的标准UV_DEFAULT_INDEX指定；网络路由仍由该服务环境绑定。
+
 Pi 的配置转换与原生工具启用见 [Pi 接入](../../integrations/kaggle-auto/pi.md)。DSH 的连接见 [DSH 接入](../../integrations/kaggle-auto/dsh.md)。原生验收应逐项保留真实调用和宿主回执；MCP 列表可见、只运行命令客户端、实际 GPU 计算、正式平台提交是不同验证范围。
 
 指定 notebook 版本的读取使用官方 SDK 请求的 `version_label=vN`，不把 `/N` 拼进 `kernel_slug`。当前锁定的 Kaggle 2.2.4 的高层 pull 对这个字段构造不正确；本仓在宿主读取模块中直接调用同一 SDK 的 GetKernel 接口，保留源码与依赖元数据，不修改共享 SDK 环境。
+
+`public_sources`查到有效当前代码版本号后，用该版本发起源码读取并记录`resolved_current_version`和实际请求label；查不到版本仍明确标记未固定。显式指定版本保持原合同。固定源码版本不会把历史公榜徽章与该版本绑定，仍标记`score_version_binding=not_verified`。
 
 共享缓存可通过 `RSI_PUBLIC_ASSET_CACHE` 指向部署方 JSON 索引，键为 `dataset:OWNER/DATA/VERSION`、`model:OWNER/MODEL/FRAMEWORK/VARIANT/VERSION` 或 `hf:OWNER/MODEL@REVISION`，值含 `files_directory`、`source_url`、`version`。从缓存给任务复制时不共享可写 inode；自己的微调不能污染公开权重。
 
@@ -105,7 +109,9 @@ Discuss 网络失败不代表论坛为空；正文/评论可能分页或截断�
 
 服务将 `resources` 加入该工作区 MCP 能力，启动前主入口检查心跳；CC/DSH/PI 使用同一客户端。登记文件由部署方维护，含 `roots`（名称、路径、扫描深度）、`assets`（ID、类型、来源与实际副本 locations）、`hosts`、`shared_roots`、`shared_store`，可附受权 GPU 范围、共享账本和已提供 API。只登记本研究可使用的资产，比赛数据显式登记。
 
-`search` 查看库存及扫描覆盖；`prepare` 返回可用路径并写 `control/RESOURCE_REFERENCES.json`、`control/RESOURCE_MOUNTS.json` 和 `artifacts/resources/INDEX.md`。对应 GPU 部署需使用支持每任务 RESOURCE_MOUNTS 的 worker；底层只读挂载沿用原隔离机制，不放开整个宿主文件系统。后继工作区由宿主 `restore_references(workspace, registry, references)` 恢复引用，优先已有共享副本，不重复打包权重。缺失权重不能标为可用，完整性不能替代加载验证。
+CC主入口和Host原生S/I/D在每次研究回合开始时取得Host资源摘要，随实际提示传入并留存回合原件；`resources status`也会刷新`control/RESOURCE_CONTEXT.json`与Markdown索引。摘要展示本任务限额、GPU余量、资产ID/完整性/准备方式和已挂载引用；完整位置、覆盖与未知项按JSON展开。文件齐全不表示模型已加载或可以训练，原生shell和远端计算端分别判断。未绑定资源服务的入口不假定存在这些能力。
+
+`search` 查看库存及扫描覆盖；`prepare` 返回可用路径并写 `control/RESOURCE_REFERENCES.json`、`control/RESOURCE_MOUNTS.json` 和 `artifacts/resources/INDEX.md`。普通资源调用省略id，客户端自动生成；恢复同一次请求才以相同参数复用id，不能把任务ID反复用于不同action或query。返回的native_view区分本回合已经挂载与下个原生回合/计算作业才可见；研究者可保存checkpoint后续接，不把宿主已准备误作当前namespace已可读。对应 GPU 部署需使用支持每任务 RESOURCE_MOUNTS 的 worker；底层只读挂载沿用原隔离机制，不放开整个宿主文件系统。后继工作区由宿主 `restore_references(workspace, registry, references)` 恢复引用，优先已有共享副本，不重复打包权重。缺失权重不能标为可用，完整性不能替代加载验证。
 
 旧冻结任务保持原服务与方法；新能力只对显式登记且服务运行的任务提供。预算请求写工作区 `RESOURCE_BUDGET_REQUEST.json`，由外层审批；工具不会自行扩额。
 
