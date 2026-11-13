@@ -76,6 +76,26 @@ class CandidateEvaluationTests(unittest.TestCase):
             evaluate(self.request())
         self.assertFalse((self.root/'evaluation/RECEIPT.json').exists())
 
+    def test_final_evaluation_executes_once_and_never_uses_development_cache(self):
+        counter=self.root/'final-counter.txt'
+        code="import json,sys;open(sys.argv[2],'a').write('x');json.dump({'valid':True,'dev_score':28,'salts':['dev']},open(sys.argv[1],'w'))"
+        self.settings['command']=[sys.executable,'-c',code,'{output}',str(counter)]
+        request={**self.request(evidence='private-final'),'scope':'final'}
+        receipt=evaluate(request)
+        self.assertEqual(receipt['value'],28);self.assertEqual(receipt['scope'],'final')
+        self.assertEqual(receipt['provenance']['kind'],'host_scorer_execution')
+        self.assertEqual(evaluate(request),receipt);self.assertEqual(counter.read_text(),'x')
+        changed=self.root/'other.txt';changed.write_text('other bytes')
+        with self.assertRaises(ValueError):evaluate({**request,'candidate':str(changed)})
+        self.assertEqual(counter.read_text(),'x')
+
+    def test_failed_final_attempt_is_not_scored_again(self):
+        self.settings['command']=[sys.executable,'-c','raise SystemExit(1)']
+        request={**self.request(evidence='failed-final'),'scope':'final'}
+        with self.assertRaises(ValueError):evaluate(request)
+        self.assertTrue((self.root/'failed-final/FINAL_ATTEMPT.json').is_file())
+        with self.assertRaisesRegex(ValueError,'already attempted'):evaluate(request)
+
 
 if __name__ == '__main__':
     unittest.main()

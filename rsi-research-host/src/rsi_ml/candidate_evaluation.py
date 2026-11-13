@@ -41,9 +41,14 @@ def evaluate(request):
     folder = Path(request['evidence']).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     receipt_path = folder / 'RECEIPT.json'
-    settings = request['evaluation']
+    scope=request.get('scope','development')
+    if scope not in ('development','final'):raise ValueError('Unknown evaluation scope')
+    settings={**request['evaluation']}
+    if scope=='final':settings['known_results']=[]
     if receipt_path.exists():
         receipt = read(receipt_path)
+        if receipt.get('scope','development')!=scope:
+            raise ValueError('Existing receipt belongs to a different evaluation scope')
         if not receipt.get('valid') or not same_file(candidate, receipt['candidate']):
             raise ValueError('Existing evaluation belongs to different or invalid candidate bytes')
         if (receipt['metric'], receipt['mode'], receipt['protocol']) != (settings['metric'], settings['mode'], settings.get('expected', {})):
@@ -87,6 +92,12 @@ def evaluate(request):
         deadline = min(request['deadline_epoch'], started + settings.get('timeout_seconds', 3600))
         if deadline <= time.time():
             raise TimeoutError('No original budget remains for candidate evaluation')
+        if scope=='final':
+            attempt=folder/'FINAL_ATTEMPT.json'
+            if attempt.exists():
+                raise ValueError('Final evaluation was already attempted; preserve its result or failure')
+            save(attempt,{'candidate':str(snapshot),'started_epoch':time.time(),
+                          'protocol':settings.get('expected',{}),'scope':'final'})
         output = folder / 'SCORER_RESULT.json'
         replacements = {'{candidate}': str(snapshot), '{output}': str(output),
                         '{workspace}': request['workspace']}
@@ -110,7 +121,7 @@ def evaluate(request):
                 terminate_tree(process.pid)
                 process.wait(timeout=3)
     value = validate_result(result, settings)
-    receipt = {'schema_version': 1, 'valid': True, 'candidate': str(snapshot),
+    receipt = {'schema_version': 1,'scope':scope,'valid': True, 'candidate': str(snapshot),
         'original_candidate': str(candidate), 'metric': settings['metric'],
         'mode': settings['mode'], 'value': value, 'results': result,
         'protocol': settings.get('expected', {}), 'provenance': provenance,
