@@ -91,16 +91,24 @@ def check(config_path, workspace, *, native=False, modules=()):
                 and value > (time.time() if name == 'deadline_epoch' else 0))
         add('budget.' + name, 'pass' if good else 'fail', value,
             'Explicit new authorization is required; old task budgets are not reused.')
-    add('budget.gpu_seconds', 'pass' if budget.get('gpu_seconds') == 0 else 'fail',
-        budget.get('gpu_seconds'), 'v1 accepts GPU=0 only; nonzero GPU execution is not integrated.')
+    gpu_seconds = budget.get('gpu_seconds')
+    gpu_binding = config.get('mcp', {}).get('binding', {})
+    gpu_bound = (gpu_seconds == 0 or (config.get('condition') == 'S' and type(gpu_seconds) is int and
+        gpu_seconds > 0 and gpu_binding.get('gpu_seconds_budget') == gpu_seconds and gpu_binding.get('gpu_mib',0) > 0))
+    add('budget.gpu_seconds', 'pass' if gpu_bound else 'fail',gpu_seconds,
+        'Nonzero GPU job-wall budget is bound to one S owner; accelerator execution is tested separately.')
     settings = config.get('native', {})
     host = settings.get('host_source')
     add('host_source', 'pass' if host and path(host) == ROOT else 'fail', host,
         'Check the exact Host source used by the run, including local changes.')
     inputs = config.get('inputs', {})
     required = [inputs.get('p_path'), inputs.get('m_path'), task.get('startpoint')]
+    mappings = [item for item in settings.get('readonly_paths', []) if isinstance(item, dict)]
     paths = [path(p) for p in [*required, *inputs.get('history_paths', []),
-                              *settings.get('readonly_paths', [])] if p]
+        *[item.get('source') if isinstance(item, dict) else item
+          for item in settings.get('readonly_paths', [])]] if p]
+    native_paths = list(dict.fromkeys([*paths,
+        *[Path(item['target']).absolute() for item in mappings]]))
     add('input_bindings', 'pass' if all(required) else 'fail', None,
         'Bind P, M and the startpoint explicitly; history is supplied equally to S/I/D.')
     for p in dict.fromkeys(paths):
@@ -110,7 +118,7 @@ def check(config_path, workspace, *, native=False, modules=()):
     python = (Path(executable) if Path(executable).is_absolute() else config_path.parent / executable).absolute() if executable else None
     add('native_python', 'pass' if python and os.access(python, os.X_OK) else 'fail',
         str(python) if python else None, 'The configured interpreter must be executable.')
-    cli = settings.get('claude')
+    cli = settings.get(settings.get('executor', 'claude'))
     add('native_cli', 'pass' if cli and os.access(path(cli), os.X_OK) else 'fail',
         cli, 'Executable presence does not test model routing or authentication.')
     probe_blockers = [name for name in report['blockers'] if name in
@@ -126,12 +134,14 @@ def check(config_path, workspace, *, native=False, modules=()):
             evidence = workspace / 'artifacts' / ('preflight-' + str(time.time_ns()))
             output = workspace / 'artifacts' / (evidence.name + '.json')
             code = inspect.getsource(native_probe) + '\nnative_probe(' + ','.join(
-                [repr([str(p) for p in dict.fromkeys(paths)]), repr(list(modules)), repr(str(output))]) + ')'
+                [repr([str(p) for p in native_paths]), repr(list(modules)), repr(str(output))]) + ')'
             try:
                 result = ds41_runtime.run_turn(workspace, evidence, 'CPU-only preflight',
                     'preflight-no-model', False, time.time() + 30, threads=1, memory_gib=4,
-                    readonly_extra=[*paths, *([python.parent.parent] if python.parent.name == 'bin' else [])],
-                    command_override=[str(python), '-c', code])
+                    readonly_extra=[*paths, *mappings, *([python.parent.parent] if python.parent.name == 'bin' else [])],
+                    command_override=[str(python), '-c', code],
+                    execution={'native': settings,
+                               'cli': {'model': config.get('model', {}).get('name', 'preflight-no-model')}})
                 observed = json.loads(output.read_text()) if output.is_file() else {}
                 ok = result['exit_code'] == 0 and observed.get('cpu_execution') is True
                 add('namespace', 'pass' if ok else 'fail', str(evidence / 'RESULT.json'),

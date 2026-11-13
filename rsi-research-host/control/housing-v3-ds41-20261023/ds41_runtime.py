@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -93,7 +94,8 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     cli = (execution or {}).get('cli', {})
     gateway = (execution or {}).get('model_gateway')
     model = cli.get('model', MODEL)
-    client = Path(native.get('claude', CLIENT))
+    codex = native.get('executor', 'claude') == 'codex'
+    client = Path(native['codex'] if codex else native.get('claude', CLIENT))
     interpreter = str(native.get('python', ENV / 'bin/python'))
     mounts = workspace / 'control/RESOURCE_MOUNTS.json'
     if mounts.is_file():
@@ -116,11 +118,11 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     if not settings.exists():
         save(settings, {'alwaysThinkingEnabled': True, 'effortLevel': 'high', 'autoMemoryEnabled': False})
     identity = 'ds41-' + workspace.name + '-' + evidence.name
-    network = ROOT / 'evidence' / identity
+    network = evidence / 'network' if execution is not None else ROOT / 'evidence' / identity
     network.mkdir(parents=True, exist_ok=True)
     socket_dir = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / ('rsi-host-' + str(os.getuid()))
     socket_dir.mkdir(parents=True, exist_ok=True)
-    socket_path = socket_dir / (str(os.getpid()) + '-' + evidence.name + '.sock')
+    socket_path = socket_dir / (str(os.getpid()) + '-' + uuid.uuid4().hex[:12] + '.sock')
     if socket_path.exists():
         socket_path.unlink()
     server = proxy.Server(str(socket_path), CampaignProxyHandler)
@@ -179,13 +181,13 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         if (workspace / name).exists():
             readonly.append(str((workspace / name).resolve()))
     readonly.extend(p if isinstance(p, dict) else str(Path(p).resolve()) for p in readonly_extra)
-    job = {'rootfs': str(rootfs), 'workspace': str(workspace), 'config': '/tmp/no-codex',
+    job = {'rootfs': str(rootfs), 'workspace': str(workspace), 'config': str(workspace / '.agent-home') if codex else '/tmp/no-codex',
            'deadline_epoch': deadline,
            'python_bin': native.get('python_bin', str(workspace / '.venv/bin')), 'threads': threads, 'cpu_slot': cpu_slot,
            'tool_memory_gib': memory_gib, 'seed': seed, 'gpu': '',
            'readonly': readonly, 'writable': [str(workspace), str((workspace / 'artifacts').resolve())],
            'socket': str(socket_path), 'bash': str(shell), 'command': command, 'prompt': '',
-           'ds41_agent': command_override is None, 'model': model,
+           'ds41_agent': command_override is None and not codex, 'codex_agent': codex and command_override is None, 'model': model,
            'model_max_output_tokens': cli.get('max_output_tokens', 16384),
            'mcp_tool_timeout_ms': min((execution or {}).get('mcp', {}).get('tool_timeout_ms', 300000), max(1, int((deadline-time.time())*1000))),
            'model_base_url': 'http://model.rsi' if gateway else os.environ.get('RSI_MODEL_BASE_URL', 'https://cloud.phanthy.com/phanrouter')}
@@ -207,6 +209,10 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         'deadline_epoch': deadline, 'shared_gateway_owner': gateway.get('owner') if gateway else None})
     result = {'model': model, 'session_id': session, 'started_epoch': started,
               'deadline_epoch': deadline, 'tools': [], 'response_models': [], 'result_event': None}
+    if codex:
+        result['native_version'] = subprocess.run([str(client), '--version'], capture_output=True, text=True, timeout=15).stdout.strip()
+        result['model_evidence'] = 'caller-owned Responses gateway; CLI events do not expose provider model IDs'
+        result['mcp_servers'] = [{'name': name, 'status': 'configured_required'} for name in (execution or {}).get('mcp', {}).get('required_servers', [])]
     process = None
     def terminate():
         if process is not None and process.poll() is None:
@@ -262,6 +268,25 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                     continue
                 if not isinstance(event, dict):
                     continue
+                if codex:
+                    kind = event.get('type')
+                    if kind == 'thread.started':
+                        actual = event['thread_id']
+                        if resume and actual != session:
+                            result['failure'] = 'CODEX_RESUME_SESSION_CHANGED'
+                            terminate()
+                            break
+                        result['session_id'] = actual
+                        save(evidence / 'NATIVE_SESSION.json', {'logical_session': session, 'actual_session': actual})
+                    if kind == 'item.completed':
+                        item = event.get('item', {})
+                        if item.get('type') in ('command_execution', 'mcp_tool_call'):
+                            result['tools'].append(item.get('tool', item['type']))
+                    if kind == 'turn.completed':
+                        result['result_event'] = {'is_error': False, 'usage': event.get('usage', {})}
+                    if kind == 'turn.failed':
+                        result['failure'] = 'CODEX_TURN_FAILED'
+                        result['native_error'] = event.get('error')
                 if event.get('type') == 'system' and event.get('subtype') == 'init':
                     result['native_version'] = event.get('claude_code_version')
                     result['mcp_servers'] = event.get('mcp_servers', [])
@@ -297,6 +322,14 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         server.server_close()
         socket_path.unlink(missing_ok=True)
         result.update(ended_epoch=time.time(), seconds=time.time() - started)
+        if codex and result.get('result_event') and not result.get('failure'):
+            try:
+                structured = json.loads(Path(command[command.index('-o') + 1]).read_text())
+                if not isinstance(structured, dict):
+                    raise ValueError('Expected an object')
+                result['result_event']['structured_output'] = structured
+            except (OSError, ValueError):
+                result['failure'] = 'CODEX_STRUCTURED_OUTPUT_MISSING'
         result['completed'] = bool(not result.get('failure') and result.get('exit_code') == 0 and result['result_event']
                                    and not result['result_event'].get('is_error'))
         save(evidence / 'RESULT.json', result)

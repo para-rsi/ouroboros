@@ -50,6 +50,20 @@ class PreflightTests(unittest.TestCase):
         result = self.run_check()
         self.assertIn('exists:' + str(self.root/'missing'), result['blockers'])
 
+    def test_mapped_readonly_source_is_checked_and_target_is_passed_to_native(self):
+        workspace = self.root / 'workspace'
+        (workspace / 'control').mkdir(parents=True)
+        mapping = {'source': str(self.input), 'target': '/task-only-input'}
+        self.config['native']['readonly_paths'] = [mapping]
+        self.config_path.write_text(json.dumps(self.config))
+        sys.path.insert(0, str(ROOT/'control/housing-v3-ds41-20261023'))
+        import ds41_runtime
+        with patch.object(ds41_runtime, 'run_turn', return_value={'exit_code': 1}) as run:
+            result = check(self.config_path, workspace, native=True)
+        self.assertIn(mapping, run.call_args.kwargs['readonly_extra'])
+        self.assertIn('/task-only-input', run.call_args.kwargs['command_override'][-1])
+        self.assertFalse(any(name.startswith('exists:/task-only-input') for name in result['blockers']))
+
     def test_expired_budget_and_nonzero_gpu_are_blocked(self):
         self.config['budget'].update(deadline_epoch=time.time()-1, gpu_seconds=1)
         result = self.run_check()

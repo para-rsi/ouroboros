@@ -13,9 +13,15 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / 'control/housing-v3-ds41-20261023'
+
+
+def candidate_gains(receipt, manifest):
+    from rsi_ml.candidate_evaluation import gain_report
+    return gain_report(receipt, manifest)
 
 
 def read(path):
@@ -57,6 +63,8 @@ def terminate_tree(pid):
 
 
 def build_cli(request, settings):
+    if request['native'].get('executor', 'claude') == 'codex':
+        return build_codex_cli(request)
     cli, mcp = request['cli'], request.get('mcp', {})
     allowed = cli.get('allowed_tools', cli.get('tools', 'Read,Edit,Bash'))
     required = list(mcp.get('required_servers', []))
@@ -79,6 +87,59 @@ def build_cli(request, settings):
     for path in request.get('readonly', []):
         argv += ['--add-dir', str(path['target'] if isinstance(path, dict) else path)]
     return argv
+
+
+def build_codex_cli(request):
+    """Reuse the native Responses provider/MCP contract from codex_bridge.
+
+    The CLI home belongs to this workspace. Only a local gateway marker enters
+    its namespace, never the user's login home or the provider credential.
+    """
+    work = Path(request['workspace'])
+    home = work / '.agent-home'
+    home.mkdir(exist_ok=True)
+    cli = request['cli']
+    values = {'model': cli['model'], 'model_provider': 'rsi-task',
+        'model_reasoning_effort': 'high', 'model_context_window': 196608,
+        'model_auto_compact_token_limit': 160000, 'approval_policy': 'never',
+        'sandbox_mode': 'danger-full-access', 'project_doc_max_bytes': 0, 'web_search': 'disabled'}
+    lines = [k + ' = ' + json.dumps(v) for k, v in values.items()]
+    provider = {'name': 'RSI task gateway', 'base_url': 'http://model.rsi/v1',
+        'env_key': 'RSI_CODEX_GATEWAY_KEY', 'wire_api': 'responses', 'requires_openai_auth': False,
+        'supports_websockets': False, 'request_max_retries': 1, 'stream_max_retries': 1}
+    lines += ['[model_providers.rsi-task]'] + [k + ' = ' + json.dumps(v) for k, v in provider.items()]
+    mcp = request.get('mcp', {})
+    servers = read(mcp['config_path']).get('mcpServers', {}) if mcp.get('config_path') else {}
+    if set(mcp.get('required_servers', [])) - set(servers):
+        raise ValueError('Required MCP server is absent from the explicit configuration')
+    for name, item in servers.items():
+        lines += ['[mcp_servers.' + json.dumps(name) + ']']
+        values = ({'command': item['command'], 'args': item.get('args', []), 'cwd': str(work)}
+                  if 'command' in item else {'url': item['url']})
+        values.update(required=name in mcp.get('required_servers', []), startup_timeout_sec=30,
+            tool_timeout_sec=min(mcp.get('tool_timeout_ms', 300000) / 1000,
+                                max(1, request['deadline_epoch'] - time.time())))
+        if item.get('env'):
+            values['env'] = item['env']
+        for key, value in values.items():
+            if isinstance(value, dict):
+                lines.append(key + ' = { ' + ', '.join(json.dumps(k) + ' = ' + json.dumps(v) for k, v in value.items()) + ' }')
+            else:
+                lines.append(key + ' = ' + json.dumps(value))
+    lines += ['[features]', 'multi_agent = false', 'memories = false']
+    (home / 'config.toml').write_text('\n'.join(lines) + '\n')
+    schema = work / 'control' / ('codex-schema-' + request['session'] + '.json')
+    save(schema, cli['json_schema'])
+    output = home / ('final-' + uuid.uuid4().hex + '.json')
+    save(Path(request['evidence']) / 'CODEX_CLI.json', {'final_message': str(output),
+        'logical_session': request['session'], 'resume': request.get('resume', False),
+        'config': str(home / 'config.toml'), 'schema': str(schema)})
+    command = [str(Path(request['native']['codex']).resolve()), 'exec']
+    if request.get('resume'):
+        command += ['resume', request['session']]
+    command += ['--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox',
+        '--ignore-rules', '--output-schema', str(schema), '-o', str(output), request['prompt']]
+    return command
 
 
 @contextmanager
@@ -172,9 +233,29 @@ def run_request(request):
     from ds41_runtime import run_turn
     began = time.time()
     try:
+        mounts = workspace / 'control/RESOURCE_MOUNTS.json'
+        active = read(mounts) if mounts.exists() else []
+        active += [item['target'] if isinstance(item, dict) else item for item in request.get('readonly', [])]
+        save(workspace/'control/RESOURCE_ACTIVE_MOUNTS.json', {'paths': active, 'session': request['session']})
+        from rsi_ml.resource_scope import enter_partition
+        n = request['native']
+        partition = enter_partition(n)
+        if partition:
+            save(evidence / 'RESOURCE_PARTITION.json', partition)
+            # The kernel already restricts this process to its own CPU set.
+            n = {**n, 'cpu_slot': None}
         with support_services(request):
-            n = request['native']
-            result = run_turn(workspace, evidence, request['prompt'], request['session'], request.get('resume', False),
+            prompt=request['prompt']
+            registry=request.get('resource_registry')
+            if registry:
+                from rsi_ml.resources import write_context
+                facts=write_context(workspace,read(registry),native=n)
+                save(evidence/'RESOURCE_CONTEXT.json',facts)
+                text=(workspace/'control/RESOURCE_CONTEXT.md').read_text()
+                (evidence/'RESOURCE_CONTEXT.md').write_text(text)
+                prompt+='\n\n'+text
+            (evidence/'PROMPT.txt').write_text(prompt)
+            result = run_turn(workspace, evidence, prompt, request['session'], request.get('resume', False),
                 request['deadline_epoch'], threads=n.get('threads', 2), cpu_slot=n.get('cpu_slot', 0),
                 memory_gib=n.get('memory_gib', 4), max_turns=request['cli'].get('max_turns', 48),
                 readonly_extra=request.get('readonly', []), execution=request)
@@ -188,9 +269,11 @@ def run_request(request):
                 raise ValueError('Structured output must remain in the owned workspace')
             save(output, structured)
         receipt = {'exit_code': code, 'backend': 'native', 'native_version': result.get('native_version'),
+                   'executor': request['native'].get('executor', 'claude'), 'session_id': result.get('session_id'),
                    'response_models': result['response_models'], 'mcp_servers': result.get('mcp_servers', []),
                    'required_mcp': request.get('mcp', {}).get('required_servers', []),
                    'failure': result.get('failure'), 'namespace_cleanup_pending': result.get('namespace_cleanup_pending', False),
+                   'native_error': result.get('native_error'),
                    'cleanup_pid': result.get('cleanup_pid'), 'seconds': time.time() - began}
         save(evidence / 'EXIT.json', receipt)
         return code

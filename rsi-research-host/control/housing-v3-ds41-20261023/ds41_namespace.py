@@ -73,9 +73,10 @@ def main():
       'http_proxy':'http://127.0.0.1:18081','https_proxy':'http://127.0.0.1:18081',
       'NO_PROXY':'localhost,127.0.0.1,::1','no_proxy':'localhost,127.0.0.1,::1'}
  if j.get('numpy_disabled_features'):env['NPY_DISABLE_CPU_FEATURES']=j['numpy_disabled_features']
- if j.get('cpu_slot') is not None:env['NUMBA_NUM_THREADS']=str(j['threads'])
+ env['NUMBA_NUM_THREADS']=str(j['threads'])
  if j.get('deadline_epoch') is not None:env['RSI_NATIVE_DEADLINE_EPOCH']=str(j['deadline_epoch'])
  if j.get('mcp_tool_timeout_ms') is not None:env['MCP_TOOL_TIMEOUT']=str(j['mcp_tool_timeout_ms'])
+ if j.get('codex_agent'):env['RSI_CODEX_GATEWAY_KEY']='task-local-gateway'
  if j.get('ds41_agent'):
   provider_key=os.environ.get('RSI_DS41_PROVIDER_KEY','')
   if not provider_key:raise RuntimeError('Host did not provide DS4.1 credential')

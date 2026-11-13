@@ -1,0 +1,188 @@
+"""Evaluate immutable candidates with the task's explicit scorer and reuse receipts."""
+import argparse
+import json
+import math
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+from rsi_ml.native_execution import read, save, terminate_tree
+
+
+def same_file(left, right):
+    left, right = Path(left), Path(right)
+    if left.stat().st_size != right.stat().st_size:
+        return False
+    if left.resolve() == right.resolve():
+        return True
+    with left.open('rb') as a, right.open('rb') as b:
+        while True:
+            block = a.read(1024 * 1024)
+            if block != b.read(1024 * 1024):
+                return False
+            if not block:
+                return True
+
+
+def validate_result(result, settings):
+    metric = settings['metric']
+    value = result.get(metric)
+    if result.get('valid') is not True or type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError('Scorer must return valid=true and a finite ' + metric)
+    for key, expected in settings.get('expected', {}).items():
+        if result.get(key) != expected:
+            raise ValueError('Scoring protocol differs at ' + key)
+    return value
+
+
+def evaluate(request):
+    candidate = Path(request['candidate']).resolve()
+    folder = Path(request['evidence']).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    receipt_path = folder / 'RECEIPT.json'
+    settings = request['evaluation']
+    if receipt_path.exists():
+        receipt = read(receipt_path)
+        if not receipt.get('valid') or not same_file(candidate, receipt['candidate']):
+            raise ValueError('Existing evaluation belongs to different or invalid candidate bytes')
+        if (receipt['metric'], receipt['mode'], receipt['protocol']) != (settings['metric'], settings['mode'], settings.get('expected', {})):
+            raise ValueError('Existing evaluation uses a different scoring protocol')
+        return receipt
+    snapshot = folder / 'candidate' / candidate.name
+    snapshot.parent.mkdir(exist_ok=True)
+    import shutil
+    if snapshot.exists():
+        if not same_file(candidate, snapshot):
+            raise ValueError('Retain the partial evaluation and use a new invocation for changed bytes')
+    else:
+        shutil.copyfile(candidate, snapshot)
+        snapshot.chmod(0o400)
+    started = time.time()
+    result = None
+    provenance = None
+    for prior in settings.get('known_results', []):
+        original = Path(prior['candidate'])
+        if not original.is_file() or not same_file(snapshot, original):
+            continue
+        if prior.get('receipt'):
+            old_receipt = read(prior['receipt'])
+            if (old_receipt['metric'], old_receipt['mode'], old_receipt['protocol']) != (
+                    settings['metric'], settings['mode'], settings.get('expected', {})):
+                continue
+            validate_result(old_receipt['results'], settings)
+            result = old_receipt['results']
+            provenance = {'kind': 'previous_host_receipt', 'receipt': prior['receipt']}
+            break
+        value = read(prior['result'])
+        # Reuse only an explicitly admitted result bound to the actual evaluated file.
+        evaluated = Path(value['archive'])
+        if not evaluated.is_file() or not same_file(original, evaluated):
+            raise ValueError('Admitted replay is not bound to the candidate bytes')
+        validate_result(value, settings)
+        result = value
+        provenance = {'kind': 'admitted_existing_replay', 'result': str(Path(prior['result']).resolve())}
+        break
+    if result is None:
+        deadline = min(request['deadline_epoch'], started + settings.get('timeout_seconds', 3600))
+        if deadline <= time.time():
+            raise TimeoutError('No original budget remains for candidate evaluation')
+        output = folder / 'SCORER_RESULT.json'
+        replacements = {'{candidate}': str(snapshot), '{output}': str(output),
+                        '{workspace}': request['workspace']}
+        command = settings['command']
+        for key, value in replacements.items():
+            command = [part.replace(key, value) for part in command]
+        save(folder / 'COMMAND.json', {'argv': command, 'deadline_epoch': deadline})
+        process = None
+        try:
+            with (folder / 'scorer.log').open('w') as log:
+                process = subprocess.Popen(command, cwd=request['workspace'], stdout=log,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+                save(folder / 'PROCESS.json', {'pid': process.pid, 'command': command})
+                code = process.wait(timeout=max(.1, deadline - time.time()))
+            if code:
+                raise ValueError('Host scorer failed with exit code ' + str(code))
+            result = read(output)
+            provenance = {'kind': 'host_scorer_execution', 'result': str(output)}
+        finally:
+            if process is not None and process.poll() is None:
+                terminate_tree(process.pid)
+                process.wait(timeout=3)
+    value = validate_result(result, settings)
+    receipt = {'schema_version': 1, 'valid': True, 'candidate': str(snapshot),
+        'original_candidate': str(candidate), 'metric': settings['metric'],
+        'mode': settings['mode'], 'value': value, 'results': result,
+        'protocol': settings.get('expected', {}), 'provenance': provenance,
+        'started_epoch': started, 'ended_epoch': time.time()}
+    save(receipt_path, receipt)
+    return receipt
+
+
+def prepare_startpoint(request):
+    folder = Path(request['evidence']).resolve()
+    receipts = []
+    failures = []
+    for entry in request['candidates']:
+        try:
+            receipt = evaluate({'candidate': entry['candidate'], 'evaluation': request['evaluation'],
+                'workspace': entry['startpoint'], 'evidence': str(folder / entry['id']),
+                'deadline_epoch': request['deadline_epoch']})
+            if not Path(entry['startpoint']).is_dir():
+                raise ValueError('A usable source/startpoint directory is required')
+            receipts.append({**entry, 'evaluation': receipt})
+        except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
+            failures.append({'id': entry['id'], 'reason': str(error)})
+    if not receipts:
+        raise ValueError('No candidate passed the shared Host evaluation')
+    reverse = request['evaluation']['mode'] == 'max'
+    receipts.sort(key=lambda row: ((-1 if reverse else 1) * row['evaluation']['value'], row['id']))
+    public = next((row for row in receipts if row.get('role') == 'public'), None)
+    initial = next((row for row in receipts if row.get('role') == 'initial'), None)
+    manifest = {'schema_version': 1, 'status': 'ready', 'selected': receipts[0],
+        'baselines': {'initial': initial, 'public': public}, 'candidates': receipts,
+        'unverified': failures, 'source_coverage': request.get('source_coverage', {}),
+        'evaluation': request['evaluation'], 'prepared_epoch': time.time()}
+    save(request['output'], manifest)
+    return manifest
+
+
+def gain_report(receipt, manifest):
+    baselines = manifest.get('baselines', {})
+    initial = baselines.get('initial')
+    public = baselines.get('public')
+    starting_point = manifest.get('selected')
+    refs = [row['evaluation'] for row in (initial, public, starting_point) if row]
+    if any(row['metric'] != receipt['metric'] or row['mode'] != receipt['mode'] or
+           row['protocol'] != receipt['protocol'] for row in refs):
+        raise ValueError('Gain comparisons require the same scoring protocol')
+    old = initial['evaluation']['value'] if initial else None
+    frontier = public['evaluation']['value'] if public else None
+    start = starting_point['evaluation']['value'] if starting_point else None
+    sign = 1 if receipt['mode'] == 'max' else -1
+    return {'status': 'comparable_development_scores' if initial and public else 'partial_reference_coverage',
+        'initial': old, 'public_baseline': frontier,'starting_point':start,
+        'candidate': receipt['value'], 'total_gain': sign * (receipt['value'] - old) if old is not None else None,
+        'public_gain': sign * (frontier - old) if frontier is not None and old is not None else None,
+        'research_gain': sign * (receipt['value'] - frontier) if frontier is not None else None,
+        'gain_over_startpoint': sign * (receipt['value']-start) if start is not None else None,
+        'interpretation': 'Arithmetic differences against frozen references; empirical uncertainty and causal attribution need the original evidence.'}
+
+
+def main(operation, argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--request', type=Path, required=True)
+    args = parser.parse_args(argv)
+    request = read(args.request)
+    def interrupted(*_):
+        raise InterruptedError('Owned Host evaluation interrupted')
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        result = prepare_startpoint(request) if operation == 'prepare-startpoint' else evaluate(request)
+        print(json.dumps({'status': 'ready', 'valid': result.get('valid'), 'value': result.get('value')}))
+        return 0
+    except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
+        save(Path(request['evidence']) / 'ERROR.json', {'status': 'failed',
+            'error_type': type(error).__name__, 'reason': str(error), 'ended_epoch': time.time()})
+        return 1

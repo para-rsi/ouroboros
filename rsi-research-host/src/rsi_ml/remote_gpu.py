@@ -18,8 +18,10 @@ class RemoteGPU:
   self.settings=settings;self.workspace=Path(workspace);self.evidence=Path(evidence)
   self.host=settings['host'];self.base=settings['base'];self.cid=self.workspace.name
   self.remote_work=f'{self.base}/workspaces/{self.cid}'
+  self.deadline_clock_offset=0
  def request(self,value):
-  value={**value,'cid':self.cid,'gpu':self.settings['gpu'],'gpu_limit_mib':self.settings['gpu_limit_mib'],'deadline_epoch':self.settings['deadline_epoch']}
+  deadline=self.settings['deadline_epoch']+(self.deadline_clock_offset if value['op']=='start' else 0)
+  value={**value,'cid':self.cid,'gpu':self.settings['gpu'],'gpu_limit_mib':self.settings['gpu_limit_mib'],'deadline_epoch':deadline}
   if self.settings.get('data_view'):value['data_view']=self.settings['data_view']
   if self.settings.get('seed') is not None:value['seed']=self.settings['seed']
   if self.settings.get('kaggle_input'):value['kaggle_input']=self.settings['kaggle_input']
@@ -59,7 +61,12 @@ class RemoteGPU:
    elif op=='start':
     if not re.fullmatch('[a-z0-9-]{1,24}',value['name']):raise ValueError('Job name must use1..24 lowercase letters, digits or hyphens')
     if not value.get('command') or not all(isinstance(a,str) for a in value['command']):raise ValueError('A command argument list is required')
-    self.request({'op':'mkdir','path':'.'})
+    ready=self.request({'op':'mkdir','path':'.'})
+    if not ready.get('ok') or 'server_epoch' not in ready:
+     raise ValueError('Remote GPU runtime must provide server_epoch; deploy the matched runtime before starting a job')
+    # The server timestamp was taken before this reply arrived, so this bound
+    # preserves the local deadline conservatively without changing either clock.
+    self.deadline_clock_offset=ready['server_epoch']-time.time()
     if not self.settings.get('shared_workspace'):
      subprocess.run(['rsync','-a','--exclude=/artifacts','--exclude=/data','--exclude=/control','--exclude=/.agents','--exclude=/.agent-home','--exclude=/AGENTS.md','--exclude=/POLICY.txt','--exclude=/RUN_STATUS.json',str(self.workspace)+'/',f'{self.host}:{self.remote_work}/'],check=True,capture_output=True,text=True,timeout=600)
     result=self.request(value)

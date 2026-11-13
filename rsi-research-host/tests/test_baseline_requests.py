@@ -20,6 +20,27 @@ class RequestsTests(unittest.TestCase):
     def write(self, path, value):
         (self.ws / path).write_text(json.dumps(value))
 
+    def test_gpu_job_wall_budget_is_preserved_across_requests(self):
+        self.binding['gpu_seconds_budget']=5
+        self.write('control/BASELINE_SUPPORT.json',self.binding)
+        calls=[]
+        def route(*args,**kwargs):
+            calls.append(args)
+            time.sleep(.01)
+            return {'local':{'rc':0}}
+        for ident in ('first','second'):
+            self.write('GPU_REQUEST.json',{'id':ident,'command':['python','probe.py'],'mib':512,'seconds':3})
+            receipt=process_gpu(self.ws,route=route)
+            self.assertEqual(receipt['status'],'completed')
+        ledger=json.loads((self.ws/'control/GPU_BUDGET.json').read_text())
+        self.assertEqual(len(ledger['jobs']),2)
+        self.assertTrue(all(row['reserved_seconds']==0 for row in ledger['jobs'].values()))
+        self.write('GPU_REQUEST.json',{'id':'over','command':['python','probe.py'],'mib':512,'seconds':5})
+        result=process_gpu(self.ws,route=route)
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('remaining',result['detail'])
+        self.assertEqual(len(calls),2)
+
     def test_any_registered_workspace_can_use_writable_root_request(self):
         (self.ws / 'RESEARCH_REQUEST.md').write_text('What is the metric?')
         calls = []

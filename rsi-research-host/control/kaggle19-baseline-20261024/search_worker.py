@@ -12,6 +12,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'src'))
 from rsi_ml.baseline_requests import process_research, process_sources, process_gpu, policy
+from rsi_ml.io import save
 from rsi_ml.baseline_gpu_control import process_control
 from rsi_ml.baseline_assets import process_assets
 from rsi_ml.baseline_3lc import process_3lc, process_3lc_control
@@ -165,24 +166,30 @@ def main():
     parser.add_argument('--workspace', type=Path, action='append', default=[])
     parser.add_argument('--registry', type=Path, help='JSON list of explicit workspace paths')
     parser.add_argument('--once', action='store_true')
+    parser.add_argument('--operations', nargs='+', choices=list(HANDLERS))
+    parser.add_argument('--heartbeat', type=Path)
     args = parser.parse_args()
     workspaces = args.workspace + ([Path(p) for p in json.loads(args.registry.read_text())] if args.registry else [])
     if not workspaces:
         parser.error('Supply --workspace or --registry; there is no two-task fallback')
     workspaces = list(dict.fromkeys(p.resolve() for p in workspaces))
+    handlers = {name: HANDLERS[name] for name in args.operations} if args.operations else HANDLERS
     if args.once:
-        serve_once(workspaces)
+        serve_once(workspaces,handlers)
         return
-    with ThreadPoolExecutor(max_workers=len(workspaces) * len(HANDLERS)) as pool:
+    with ThreadPoolExecutor(max_workers=len(workspaces) * len(handlers)) as pool:
         pending = {}
         while workspaces:
+            if args.heartbeat:
+                args.heartbeat.parent.mkdir(parents=True,exist_ok=True)
+                save(args.heartbeat,{'status':'running','checked_epoch':time.time(),'operations':list(handlers)})
             for ws in list(workspaces):
                 try:
                     policy(ws)
                 except TimeoutError:
                     workspaces.remove(ws)
                     continue
-                for name, handler in HANDLERS.items():
+                for name, handler in handlers.items():
                     key = (ws, name)
                     previous = pending.get(key)
                     if previous and not previous.done():

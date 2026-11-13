@@ -1,8 +1,10 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from rsi_ml.remote_gpu import RemoteGPU
@@ -11,6 +13,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GPU3DeploymentTests(unittest.TestCase):
+    def test_short_job_deadline_is_translated_to_the_remote_clock(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);workspace=base/'workspaces/clock-test';workspace.mkdir(parents=True)
+            settings={'host':'gpu3','base':str(base),'gpu':'1','gpu_limit_mib':1024,
+                      'deadline_epoch':125,'shared_workspace':True}
+            client=RemoteGPU(settings,workspace,base);requests=[]
+            def rpc(*args,**kwargs):
+                request=json.loads(kwargs['input']);requests.append(request)
+                answer={'ok':True,'server_epoch':128} if request['op']=='mkdir' else {'ok':True}
+                return SimpleNamespace(returncode=0,stdout=json.dumps(answer),stderr='')
+            with patch('rsi_ml.remote_gpu.subprocess.run',side_effect=rpc),patch('rsi_ml.remote_gpu.time.time',return_value=100):
+                self.assertTrue(client.handle({'op':'start','name':'clock','command':['true']})['ok'])
+            self.assertEqual(requests[-1]['deadline_epoch'],153)
+            self.assertEqual(settings['deadline_epoch'],125)
+
     def test_gpu3_only_pool_never_scans_other_hosts(self):
         spec = importlib.util.spec_from_file_location('gpu3_pool_under_test', ROOT / 'control/kaggle19-baseline-20261024/gpu_sched.py')
         with patch.dict(os.environ, {'RSI_GPU_REMOTE_LABEL': 'gpu3', 'RSI_GPU_SCAN_HOSTS': 'gpu3'}):

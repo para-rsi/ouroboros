@@ -65,9 +65,16 @@ def local_check():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', *SCRIPTS])
+    parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', 'resource-scope',
+                                            'evaluate-candidate', 'prepare-startpoint', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.operation in ('evaluate-candidate', 'prepare-startpoint'):
+        from rsi_ml.candidate_evaluation import main as evaluate
+        return evaluate(args.operation, args.arguments)
+    if args.operation == 'resource-scope':
+        from rsi_ml.resource_scope import main as resource_scope
+        return resource_scope(args.arguments)
     if args.operation == 'native-turn':
         from rsi_ml.native_execution import main as native_turn
         return native_turn(args.arguments)

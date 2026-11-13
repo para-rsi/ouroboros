@@ -4,6 +4,40 @@ from unittest.mock import patch
 from rsi_ml import resources as r
 
 class ResourcesTests(unittest.TestCase):
+ def test_context_exposes_registered_assets_and_distinguishes_mount_from_execution(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d));r.save(w/'control/JOB.json',{'threads':16,'memory_gib':128,'gpu_mib':81920})
+   reference=r.prepare_asset(w,registry,'library/model')
+   snapshot=r.write_context(w,registry,native={'threads':8,'memory_gib':64})
+   self.assertEqual(snapshot['status']['task_limits']['threads'],8)
+   self.assertEqual(snapshot['status']['task_limits']['memory_gib'],64)
+   self.assertEqual(snapshot['assets'][0]['id'],'library/model')
+   self.assertEqual(snapshot['assets'][0]['runtime_compatibility'],'not_checked')
+   self.assertEqual(snapshot['prepared_references'][0]['native_view'],'prepared_for_next_native_turn_or_gpu_job')
+   text=(w/'control/RESOURCE_CONTEXT.md').read_text()
+   self.assertIn('library/model',text);self.assertIn('prepare',text)
+   r.save(w/'control/RESOURCE_ACTIVE_MOUNTS.json',{'paths':[str(model)]})
+   (model/'model-00001.safetensors').unlink()
+   second=r.write_context(w,registry)
+   self.assertEqual(second['prepared_references'][0]['native_view'],'mounted_at_turn_start')
+   self.assertFalse(second['assets'][0]['complete_on_disk'])
+   self.assertTrue(snapshot['assets'][0]['complete_on_disk'])
+ def test_context_excludes_other_investigators_job_identity_and_records_scope_gaps(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d));ledger=Path(d)/'ledger.json'
+   r.save(ledger,{'reservations':{'other':{'active':True,'host':'gpu3','index':1,'mib':2048,
+     'cid':'other-private-investigator','job_id':'private-route-name'}}});registry['gpu_ledger']=str(ledger)
+   value=r.write_context(w,registry)
+   self.assertNotIn('other-private-investigator',json.dumps(value))
+   self.assertNotIn('private-route-name',(w/'control/RESOURCE_CONTEXT.md').read_text())
+   self.assertEqual(value['status']['active_pool_leases'][0]['mib'],2048)
+   self.assertEqual(value['coverage'][0]['depth'],3)
+ def test_status_call_refreshes_context_without_extending_original_binding(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d));before=r.read(w/'control/BASELINE_SUPPORT.json')
+   result=r.execute(w,registry,{'action':'status'})
+   self.assertEqual(r.read(w/'control/RESOURCE_CONTEXT.json')['status'],result)
+   self.assertEqual(r.read(w/'control/BASELINE_SUPPORT.json'),before)
  def test_host_entry_serves_a_resource_request(self):
   from rsi_ml.host_cli import main
   with tempfile.TemporaryDirectory() as d:
@@ -46,6 +80,14 @@ class ResourcesTests(unittest.TestCase):
    self.assertEqual((second/restored['workspace_path']).resolve(),model.resolve())
    self.assertEqual(r.read(second/'control/RESOURCE_MOUNTS.json'),[str(model.resolve())])
    self.assertEqual(len(list(Path(d).rglob('*.safetensors'))),1)
+ def test_prepare_reports_when_a_native_turn_needs_the_new_mount(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d))
+   first=r.prepare_asset(w,registry,'library/model')
+   self.assertEqual(first['native_view'],'prepared_for_next_native_turn_or_gpu_job')
+   r.save(w/'control/RESOURCE_ACTIVE_MOUNTS.json',{'paths':[str(model)]})
+   second=r.prepare_asset(w,registry,'library/model')
+   self.assertEqual(second['native_view'],'mounted_at_turn_start')
  def test_remote_prefers_existing_shared_copy(self):
   with tempfile.TemporaryDirectory() as d:
    model,w,registry=self.setup_assets(Path(d));shared=Path(d)/'shared/model';shared.mkdir(parents=True)

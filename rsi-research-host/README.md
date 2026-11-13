@@ -1,5 +1,7 @@
 # RSI 研究宿主
 
+`rsi-host prepare-startpoint --request REQUEST.json`使用所选实际成品和共同评价协议生成起点manifest；`evaluate-candidate`对冻结副本执行指定评分器，或复用调用者明确核对且字节一致的旧结果。评分回执记录成品、协议、来源、有效性和主分数，留在任务侧。请求可用command中的`{candidate}`、`{output}`、`{workspace}`绑定实际路径；原截止控制整个评分，失败保留日志与部分产物。
+
 这是两周真实实验所用工程能力的源码迁入版本：公开资料与完整 Discuss、代码和资产读取、GPU/3LC、原生 Agent 与隔离执行、P/M/U 装载、冻结重放、Kaggle 发布及取分。实现与回归测试一起保存在本分支，原始运行记录继续留在原实验项目。
 
 研究方法仍是 [P7.1/U004 Skill](../skills/rsi-agent/SKILL.md)。宿主提供能力与原预算约束，不替 Agent 固定研究路线。当前 Kaggle-auto 接入可继续使用；本目录也保留原研究宿主的完整调用方式，便于继续 M/U 实验。
@@ -46,6 +48,16 @@ init 仅创建空的本地登记表，不复制旧作业、不创建时钟、不
 
 ### 统一原生执行接口
 
+整组资源入口为`python rsi-host resource-scope --request GROUP.json`，`--describe`只展示实际启动命令。
+GROUP指定普通用户uid/gid、cpu_count/cpus、memory_gib、wall_seconds、working_directory和现有command argv。
+它使用临时systemd系统服务并以指定普通用户运行；服务内先验证内核实际CPU quota、CPU集合与内存上限，再执行原命令。
+这样原控制器及所有继承的研究/计算/服务进程共享整组限制，不复制每角色额度。
+调用者需要本机现有sudo/systemd权限；不会修改用户slice的控制器委托或其它任务。
+非敏感路径可放environment；凭据只列inherit_environment中的变量名，由调用者既有安全存储装入环境，不能写值到GROUP。
+native.cpu_slot为空时使用外层已限制的共享CPU集合，NUMBA/OMP等线程数仍由threads给出；固定cpu_slot保持原分槽行为。
+
+需要固定均分时，resource-scope请求可用partitions给出互不重合、合计等于整组的CPU集合和内存。仅该任务的临时系统服务委托cpu/cpuset/memory，控制器移入control子组，Host在启动每个角色及其自有工具服务之前按native.cpu_slot进入对应子组，并检查实际内核限额。该角色的全部后代共同受子组限制；RLIMIT_DATA仅作为已有进程限额，不能代替合计内存上限。不配置partitions时保留整组共享方式，系统服务继续拥有整组生命周期和总限额。
+
 `python rsi-host native-turn --request /absolute/REQUEST.json`或`rsi_ml.native_execution.run_request`复用原`ds41_runtime.run_turn`，统一CLI、namespace、环境、代理、截止/回执和日志；旧`turn`保持原合同。调用者提供prompt/session/deadline、native路径/资源、cli工具与JSON schema、已有MCP配置和required_servers。结构化结果由Host写回本工作区output_path，Host不承担研究派发或候选选择。
 
 新接口必须提供调用者所有的`model_gateway:{port,owner}`，由其执行跨会话总账；Host只将namespace内model.rsi转到该网关，不生成新预算，也不把真实模型Key传入namespace。MCP通过显式config_path和required_servers连接，缺配置/未连接失败，不降为空服务。stdio客户端继承workspace，`RSI_NATIVE_DEADLINE_EPOCH`使客户端取更早的角色截止，不能延长原绑定。
@@ -55,6 +67,8 @@ init 仅创建空的本地登记表，不复制旧作业、不创建时钟、不
 启动前resource_references沿用原`restore_references`，RESOURCE_MOUNTS纳入同一只读namespace；已有副本保持原位置，是否加载/可执行另外验证。此接口不重写运行中新增资产迁移或原生会话续接体系。
 
 证据包括HOST_REQUEST/HOST_VERSION、SERVICES、LAUNCH、namespace、PAYLOAD_EXIT、events、RESULT及EXIT；其中环境文件仅记录引用、不记录值。CLI/MCP连接、实际工具调用、真实模型行为和GPU/平台结果分别验收。
+
+`native.executor=codex`与显式`native.codex`选择原生Codex，其余Host合同及CC默认路径不变。Host生成任务独有home与Responses provider配置，仅将本地网关标记传入namespace，禁用Codex内建搜索、记忆和自治子Agent；stdio MCP复用同一配置与宿主服务。每调用保留独立final/schema/原生事件，实际thread ID与逻辑session分别留档；显式resume沿用实际thread ID，不覆盖之前的final。Codex的`configured_required`只表明必需配置，实际工具可达性以原生MCP往返和调用者网关工具schema为证；真实模型ID/用量以调用者Responses原件为证，未确认值保持未知。
 
 已有工作区准备会安装 MCP server、HOST_SUPPORT 与请求合同。工具能力及 root 请求示例见 [HOST_SUPPORT.md](control/kaggle19-baseline-20261024/HOST_SUPPORT.md)。实际启动绑定工作区的服务：
 
@@ -73,6 +87,8 @@ uv run python rsi-host resources --workspace /absolute/task --registry /absolute
 登记文件由宿主维护 `roots`、`assets`（ID、类型、来源、版本及副本 locations）、`hosts`、`shared_roots`、`shared_store`，可附 `gpu_ledger` 与不含凭据的 `provided_apis`。目录扫描覆盖及深度会返回给研究者，比赛数据显式登记。服务绑定原截止并向工作区注册 `resources` 能力；主 Agent 的 MCP 客户端要求该服务心跳有效，不把客户端存在当成服务可用。
 
 `search` 返回本地模型/数据的完整性与执行端接入方式，`prepare` 优先复用已有共享副本，否则暂存一次，并写 `control/RESOURCE_REFERENCES.json`、`control/RESOURCE_MOUNTS.json` 与 `artifacts/resources/INDEX.md`。远端部署使用本版 worker，按任务读取资源挂载，资源在执行端只读。模型完整不代表运行库兼容或效果已验证。
+
+`write_context`沿用同一资源实现，生成`control/RESOURCE_CONTEXT.json`和Markdown短索引；`status`查询也刷新该视图。已绑定资源服务的native-turn在每次回合开始时把摘要附到真实提示，并在本回合证据目录固定原件。当前任务限额、GPU作业余量、资产完整性/执行端准备方式、目录覆盖和已挂载引用分开呈现；池占用省略其它任务身份。调用者可把该快照与研究者返回一起保留，模型加载、训练和收益仍需实际执行验证。
 
 后继工作区可由宿主调用 `rsi_ml.resources.restore_references(workspace, registry, references)`，沿资产 ID 恢复视图，保持模型/数据原件与经验树分离；最终交付仍声明来源、许可和真实重放依赖。`request_budget` 只写待审批请求，不自动扩额。中断的资源请求以原 ID、原截止恢复，已暂存部分保留。
 

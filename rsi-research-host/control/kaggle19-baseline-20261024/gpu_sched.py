@@ -285,6 +285,9 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     shell.chmod(0o700)
     (workspace / 'artifacts/tmp').mkdir(parents=True, exist_ok=True)
     readonly = [str(runtime.PYTHON), str(runtime.ENV), str(runtime.EXTRA_ENV), str(runtime.UV)]
+    resource_mounts = workspace/'control/RESOURCE_MOUNTS.json'
+    if resource_mounts.is_file():
+        readonly += json.loads(resource_mounts.read_text())
     for name in ('control', '.agents'):
         if (workspace / name).exists(): readonly.append(str((workspace / name).resolve()))
     data_target = (workspace / 'data').resolve()
@@ -433,6 +436,11 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
             return result
         receipt = bridge.handle({'op':'start','name':job,'command':argv})
+        if receipt.get('not_started'):
+            result={'turn':{'completed':False},'terminal':True,'remote':receipt,
+                    'release':release(job,{'kind':REMOTE_LABEL,'rc':124,'not_started':True})}
+            (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
+            return result
         if not receipt.get('ok'):
             receipt = bridge.handle({'op':'status','name':job})
     if not receipt.get('ok'):

@@ -142,6 +142,11 @@ def prepare_asset(workspace,registry,asset_id,target=None):
         if view.resolve()!=source.resolve():raise ValueError('Existing resource view points to another asset; preserve it')
     else:view.symlink_to(source.resolve(),target_is_directory=True)
     refs=read(w/'control/RESOURCE_REFERENCES.json');record={'asset_id':asset_id,'kind':asset['kind'],'name':asset['name'],'host':target,'source_path':str(source.resolve()),'workspace_path':str(alias),'read_only_in_worker':True,'complete_on_disk':True,'target_probe':probe,'transfer':transfer,'checked_epoch':time.time(),'source_record':asset.get('source_record'),'revision':asset.get('revision')}
+    active = read(w/'control/RESOURCE_ACTIVE_MOUNTS.json').get('paths', [])
+    visible = any(Path(source.resolve()).is_relative_to(Path(path)) for path in active)
+    record['native_view'] = 'mounted_at_turn_start' if visible else 'prepared_for_next_native_turn_or_gpu_job'
+    record['next_action'] = ('Read the prepared path and verify the required files.' if visible else
+        'Use action=checkpoint to continue the native session with the prepared readonly mount, or use the prepared reference in the next GPU job.')
     refs[asset_id]=record;save(w/'control/RESOURCE_REFERENCES.json',refs)
     mounts=read(w/'control/RESOURCE_MOUNTS.json') or []
     if str(source.resolve()) not in mounts:mounts.append(str(source.resolve()))
@@ -153,7 +158,7 @@ def restore_references(workspace,registry,references):
     return [prepare_asset(workspace,registry,r['asset_id'],r.get('host')) for r in references.values()]
 
 def resource_status(workspace,registry):
-    w=Path(workspace);job=read(w/'control/JOB.json');binding=read(w/'control/BASELINE_SUPPORT.json');memory={}
+    w=Path(workspace);job={**read(w/'control/JOB.json'),**read(w/'control/RESOURCE_NATIVE_LIMITS.json')};binding=read(w/'control/BASELINE_SUPPORT.json');memory={}
     for line in Path('/proc/meminfo').read_text().splitlines():
         k,v=line.split(':',1)
         if k in ['MemTotal','MemAvailable']:memory[k+'_mib']=int(v.split()[0])//1024
@@ -169,11 +174,69 @@ def resource_status(workspace,registry):
                 gpus.append({'host':label,'index':int(row[0]),'name':row[1].strip(),'total_mib':int(row[2]),'free_mib':int(row[3]),'utilization_percent':int(row[4])})
         except (OSError,subprocess.SubprocessError,RuntimeError) as e:errors.append({'host':label,'error_type':type(e).__name__})
     ledger=read(registry.get('gpu_ledger','/nonexistent'))
-    return {'checked_epoch':time.time(),'host_cpu_threads':os.cpu_count(),'host_memory':memory,'task_limits':{k:job[k] for k in ['threads','memory_gib','gpu_mib','gpu_host'] if k in job},'tool_gpu_limit_mib':binding.get('gpu_mib'),'authorized_gpu_pool':gpus,'active_pool_leases':[r for r in ledger.get('reservations',{}).values() if r.get('active')],'query_errors':errors,'provided_apis':registry.get('provided_apis',[]),'note':'Pool availability is a live observation, not a lease or an increase in task quota. gpu_run obtains the actual lease; larger requirements can be requested.'}
+    time_budget = read(w/'control/GPU_BUDGET.json')
+    allocated = sum(row.get('reserved_seconds',0)+row.get('charged_seconds',0)
+                    for row in time_budget.get('jobs',{}).values())
+    limit = binding.get('gpu_seconds_budget')
+    return {'checked_epoch':time.time(),'host_cpu_threads':os.cpu_count(),'host_memory':memory,'task_limits':{k:job[k] for k in ['threads','memory_gib','gpu_mib','gpu_host'] if k in job},'tool_gpu_limit_mib':binding.get('gpu_mib'),
+        'gpu_job_wall_limit_seconds':limit,'gpu_job_wall_remaining_seconds':max(0,limit-allocated) if limit is not None else None,
+        'authorized_gpu_pool':gpus,'active_pool_leases':[r for r in ledger.get('reservations',{}).values() if r.get('active')],'query_errors':errors,'provided_apis':registry.get('provided_apis',[]),'note':'Pool availability is a live observation, not a lease or an increase in task quota. gpu_run obtains the actual lease; larger requirements can be requested.'}
+
+def write_context(workspace,registry,native=None):
+    """Publish current facts for a native turn; do not choose a research route."""
+    w=Path(workspace);control=w/'control';control.mkdir(parents=True,exist_ok=True)
+    if native is not None:
+        save(control/'RESOURCE_NATIVE_LIMITS.json',{k:native[k] for k in ('threads','memory_gib') if k in native})
+    status=resource_status(w,registry)
+    # Pool occupancy is relevant; another investigator's workspace/job identity is not.
+    status['active_pool_leases']=[{k:r[k] for k in ('host','index','mib','active','deadline_epoch') if k in r}
+                                 for r in status['active_pool_leases']]
+    status['provided_apis']=[{k:a[k] for k in ('model','protocol','scope','tested_here') if k in a}
+                             for a in status['provided_apis']]
+    found=inventory(registry);refs=read(control/'RESOURCE_REFERENCES.json')
+    active=read(control/'RESOURCE_ACTIVE_MOUNTS.json').get('paths',[])
+    prepared=[]
+    for value in refs.values():
+        mounted=any(Path(value['source_path']).is_relative_to(Path(p)) for p in active)
+        prepared.append({**value,'native_view':'mounted_at_turn_start' if mounted else 'prepared_for_next_native_turn_or_gpu_job'})
+    assets=[{k:a[k] for k in ('id','name','kind','complete_on_disk','weight_bytes','weight_bits','quant_method',
+        'dtype','architectures','declared_components','license','revision','locations','execution_access','runtime_compatibility') if k in a}
+        for a in found['assets']]
+    binding=read(control/'BASELINE_SUPPORT.json')
+    context={'checked_epoch':time.time(),'support_deadline_epoch':binding.get('deadline_epoch'),
+        'status':status,'assets':assets,'prepared_references':prepared,'coverage':found['coverage'],
+        'coverage_note':found['coverage_note'],'tools':binding.get('tool_capabilities',[]),
+        'execution_note':'Native shell and registered GPU hosts are separate execution endpoints. File completeness is not a model-load or training result.'}
+    save(control/'RESOURCE_CONTEXT.json',context)
+    def cell(value):return str(value).replace('|','\\|').replace('\n',' ')
+    lines=['# Host资源事实','',f"核查时间epoch：{context['checked_epoch']:.3f}；原服务截止epoch：{context['support_deadline_epoch']}。",
+        '当前观测不增加额度，也不保证独占。文件齐全、执行端可准备、当前原生挂载、实际加载/训练分别判断。',
+        '',f"当前任务资源：{json.dumps(status['task_limits'],ensure_ascii=False)}。",
+        f"GPU作业墙钟剩余/总额（秒）：{status['gpu_job_wall_remaining_seconds']}/{status['gpu_job_wall_limit_seconds']}；单作业显存上限MiB：{status['tool_gpu_limit_mib']}。",
+        '', '| 执行端GPU | 型号 | 总/空闲MiB |','| --- | --- | ---: |']
+    lines += [f"| {cell(g['host'])}:{g['index']} | {cell(g['name'])} | {g['total_mib']}/{g['free_mib']} |" for g in status['authorized_gpu_pool']]
+    if status['query_errors']:lines += ['', '实时查询缺口：'+json.dumps(status['query_errors'],ensure_ascii=False)]
+    lines += ['', '| 资产ID | 类型 | 文件齐全 | 权重GiB/量化 | 执行端准备方式 |', '| --- | --- | --- | --- | --- |']
+    for a in assets:
+        size=f"{a['weight_bytes']/1024**3:.2f}" if 'weight_bytes' in a else 'unknown'
+        modes=', '.join(f"{host}:{access['prepare_mode']}" for host,access in a.get('execution_access',{}).items())
+        lines.append('| '+' | '.join(cell(v) for v in (a['id'],a.get('kind'),a.get('complete_on_disk'),
+            size+'/'+str(a.get('quant_method') or 'unknown'),modes))+' |')
+    lines += ['', '已准备引用：']
+    lines += [f"- {cell(r['asset_id'])}：{r['workspace_path']}；执行端{r['host']}；{r['native_view']}。" for r in prepared]
+    if not prepared:lines.append('- 当前没有已准备引用。')
+    lines += ['', '使用resources的list/search核查资产，prepare返回具体路径；新请求省略id。新增挂载在checkpoint续接或后续GPU作业生效。',
+        'gpu_run在登记执行端运行计算；原生shell没有GPU设备或历史路径失效，不能据此判断远端资产不存在。',
+        '因资源或成本排除路线前，核对上述当前事实及与该路线有关的最小证据；未核实的条件记unknown。',
+        '', '资产位置、覆盖、许可未知项与原始事实：control/RESOURCE_CONTEXT.json。库存只覆盖已登记目录；未列出的资产和外部资料仍可按任务权限调查。']
+    if 'public_asset' in context['tools']:
+        lines += ['', '缺失Python依赖可用public_asset(kind=python, ref=包名及版本约束)由Host准备到任务目录；按返回路径加入计算端PYTHONPATH，不修改共享环境。依赖传递项、导入兼容和模型加载仍须实测。']
+    (control/'RESOURCE_CONTEXT.md').write_text('\n'.join(lines)+'\n')
+    return context
 
 def execute(workspace,registry,args):
     action=args.get('action','list')
-    if action=='status':return resource_status(workspace,registry)
+    if action=='status':return write_context(workspace,registry)['status']
     if action in ('list','search'):
         result=inventory(registry);q=args.get('query','').lower()
         result['assets']=[public_card(a) for a in result['assets'] if not q or q in json.dumps(public_card(a),ensure_ascii=False).lower()]

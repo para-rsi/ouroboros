@@ -103,6 +103,13 @@ print(json.dumps(p.allocate(sys.argv[3],50000,time.time()+30)))
         self.assertTrue(result['turn']['completed'])
         self.assertEqual([x['op'] for x in calls],['status','start','status','logs'])
 
+    def test_confirmed_prelaunch_expiry_releases_without_unknown_job_polling(self):
+        result,calls=self.remote([{'ok':False,'error':'Unknown job; it was not started by this arm'},
+                                  {'ok':False,'error':'Original research deadline expired','not_started':True}])
+        self.assertTrue(result['terminal'])
+        self.assertEqual([x['op'] for x in calls],['status','start'])
+        self.assertFalse(self.pool.binding('job')['active'])
+
     def workspace(self):
         w=self.root/'owned';(w/'control/support-receipts/gpu').mkdir(parents=True)
         (w/'data').mkdir()

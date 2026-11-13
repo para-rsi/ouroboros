@@ -140,7 +140,7 @@ def handle(v):
  if op=='mkdir':
   rel=Path(v['path'])
   if rel.is_absolute() or '..' in rel.parts:raise ValueError('Invalid relative path')
-  (w/rel).mkdir(parents=True,exist_ok=True);return {'ok':True}
+  (w/rel).mkdir(parents=True,exist_ok=True);return {'ok':True,'server_epoch':time.time()}
  if op=='stop_all':
   names=[p.stem for p in private.glob('*.json')]
   for name in names:subprocess.run(['systemctl','--user','stop',unit(cid,name)],capture_output=True)
@@ -163,7 +163,7 @@ def handle(v):
  path=private/(name+'.json')
  if path.exists():raise ValueError('Job name already used; inspect it and choose a new name for a new attempt')
  remaining=int(v['deadline_epoch']-time.time())
- if remaining<=10:raise ValueError('Original research deadline expired')
+ if remaining<=10:return {'ok':False,'error':'Original research deadline expired','not_started':True}
  root=private/(name+'-root');root.mkdir()
  contract_path=w/'control/JOB.json'
  contract=json.loads(contract_path.read_text()) if contract_path.exists() else {}
