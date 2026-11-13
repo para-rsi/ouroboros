@@ -139,10 +139,25 @@ def prepare_startpoint(request):
     receipts.sort(key=lambda row: ((-1 if reverse else 1) * row['evaluation']['value'], row['id']))
     public = next((row for row in receipts if row.get('role') == 'public'), None)
     initial = next((row for row in receipts if row.get('role') == 'initial'), None)
+    frontiers={name:{'value':None,'metric':request['evaluation']['metric'],'verified':False,
+                    'verification':'not_supplied'} for name in
+               ('reproduced_public_best','public_page_best','leaderboard_best')}
+    for name in ('public_page_best','leaderboard_best'):
+        value=request.get('frontiers',{}).get(name)
+        if value:
+            score=value.get('value')
+            if score is not None and (type(score) not in (int,float) or not math.isfinite(score)):
+                raise ValueError('Frontier scores must be finite or explicitly unknown')
+            frontiers[name]={**frontiers[name],**value}
+    if public:
+        frontiers['reproduced_public_best']={'value':public['evaluation']['value'],
+            'metric':public['evaluation']['metric'],'verified':True,'verification':'host_replay',
+            'scope':'Best within admitted public candidate pool; global coverage is not established',
+            'candidate':public['candidate'],'provenance':public['evaluation']['provenance']}
     manifest = {'schema_version': 1, 'status': 'ready', 'selected': receipts[0],
         'baselines': {'initial': initial, 'public': public}, 'candidates': receipts,
         'unverified': failures, 'source_coverage': request.get('source_coverage', {}),
-        'evaluation': request['evaluation'], 'prepared_epoch': time.time()}
+        'evaluation': request['evaluation'],'frontiers':frontiers,'prepared_epoch': time.time()}
     save(request['output'], manifest)
     return manifest
 
