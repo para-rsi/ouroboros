@@ -14,6 +14,10 @@
 
 续接的previous_checkpoint.research_progress包含：相对实际本轮起点的Host实测增益、距已知最好数字参照的差距、剩余研究秒数和时间占比、剩余请求及占比。I只统计本实例分配，D统计整组；没有Host测量不伪造增益。跨本地估计/平台协议的差值只作描述，页面或榜首参照保留自己的验证状态。新候选未交回时仍使用本线最好已存有效候选。
 
+需要Host私有最终留出时，CONFIG.final_evaluation给出固定的Host私有evidence目录、private_paths及evaluation评分命令/协议。金标不进入P/M、起点、历史、资源登记或工作区；输入中只提供获准的无标签预测材料。选定成品需包含该任务要求的冻结预测，终评命令只评分，不追加训练或模型调用。控制器锁定最终候选、关闭原生进程后，才在原总截止内调用同一Host evaluate-candidate入口的scope=final；结果只留在结束后的RESULT.final_evaluation及Host私有回执，不用于选择或续接；终评墙钟计入原总截止，并在其后关闭研究账本。
+
+final目录对该留出固定，不能每个候选另建一份。Host排除开发缓存，在评分前写FINAL_ATTEMPT；失败不重评，同一成功候选只读既有回执，不同候选不替换。恢复只可核对既有结果或在原窗口内完成尚未尝试的终评，不重开模型额度。私有路径若被输入、可写工作区或登记资源覆盖则在启动前拒绝。该机制不证明样本从未参与历史训练/选型，真实留出还必须有来源审计，缺失时不配置成已就绪。
+
 RETURN.route_reviews承载研究者对不可行或无高收益方向的判断、实际查证/实验引用、与host_resource_facts的consistent/conflict/not_checked关系及未知项。D由Director据此决定改派；S/I用于事后核查。宿主不扫描这些文字决定选路或阻止候选，研究窗口和原总预算仍独立生效。
 
 Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkpoint经验证保存后续接同一工作区、原生会话、原截止与请求账本。`research_stop_policy:fixed-deadline`配合`delivery_reserve_seconds`把研究期有效返回作为阶段候选，在研究截止选择已保存的最好候选；没有有效阶段候选时，S/I在原总截止内续接原会话，用文件工具整理已有成果并交付，不再启动研究服务或新实验。原生S/I/D对照统一要求fixed-deadline并明确原预算内收尾预留；agent-decides仅保留工程模拟fixture的控制流用法。Director也可checkpoint，固定窗口在研究阶段延续、closeout阶段最终选定。副本、评测回执、续接和失败留在本轮目录，输入与其它I实例保持只读隔离。时间预留不另增模型请求；请求耗尽仍可能导致无法交付。

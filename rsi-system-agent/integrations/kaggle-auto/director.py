@@ -250,6 +250,20 @@ class Controller:
                     source = reference['source'] if isinstance(reference, dict) else reference
                     if self.root.is_relative_to(Path(source).resolve()):
                         raise ValueError('Readonly resource mapping would expose this run and sibling investigators')
+                final=self.config.get('final_evaluation')
+                if final:
+                    private=[Path(p).resolve() for p in [final['evidence'],*final.get('private_paths',[])]]
+                    visible=[self.config['task']['startpoint'],self.config['inputs']['p_path'],self.config['inputs']['m_path'],
+                             *self.config['inputs'].get('history_paths',[]),str(self.root/'tasks'),str(self.root/'director')]
+                    if self.config['native'].get('workspace_root'):visible.append(self.config['native']['workspace_root'])
+                    visible += [r['source'] if isinstance(r,dict) else r for r in self.config['native'].get('readonly_paths',[])]
+                    registry=self.config.get('mcp',{}).get('resource_registry')
+                    if registry:
+                        resources=read_json(registry)
+                        visible += [r['path'] for r in resources.get('roots',[])]
+                        visible += [loc['path'] for a in resources.get('assets',[]) for loc in a.get('locations',[])]
+                    if any(p.is_relative_to(Path(v).resolve()) for p in private for v in visible):
+                        raise ValueError('Private final holdout must not be exposed through inputs, readonly paths or resource inventory')
             self.state = {'schema_version': 1, 'status': 'running', 'tasks': {}, 'decisions': {},
                           'director': None, 'revision': 0, 'last_director_revision': -1,
                           'director_invocations': 0, 'director_history': {}, 'phase': 'research'}
@@ -848,6 +862,35 @@ class Controller:
             value['error'] = {'code': reason}
         write_json(self.root / 'RESULT.json', value)
 
+    def evaluate_final_once(self):
+        settings=self.config.get('final_evaluation')
+        if not settings or self.state['status']!='completed' or not self.state.get('selection'):return
+        folder=Path(settings['evidence']);folder.mkdir(parents=True,exist_ok=True)
+        request={'candidate':self.state['selection']['path'],'workspace':str(self.root),
+            'evidence':str(folder),'scope':'final','evaluation':settings['evaluation'],
+            'deadline_epoch':self.config['budget']['deadline_epoch']}
+        write_json(folder/'REQUEST.json',request)
+        native=self.config['native'];source=Path(native['host_source'])
+        command=[native.get('host_python',sys.executable),'-B',str(source/'rsi-host'),
+                 'evaluate-candidate','--request',str(folder/'REQUEST.json')]
+        outcome={'scope':'final','feedback_to_researcher':False}
+        try:
+            remaining=self.config['budget']['deadline_epoch']-time.time()
+            if remaining<=0:raise TimeoutError('Original final-evaluation window exhausted')
+            with (folder/'helper.log').open('a') as log:
+                process=subprocess.Popen(command,stdout=log,stderr=log,start_new_session=True)
+                try:code=process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    from rsi_agent.director_native import host_api
+                    host_api(source).terminate_tree(process.pid);process.wait(timeout=3);raise
+            receipt=folder/'RECEIPT.json'
+            if code or not receipt.is_file():raise ValueError('Host final scorer failed; preserve its original evidence')
+            outcome.update(status='evaluated',receipt=str(receipt))
+        except (OSError,ValueError,TimeoutError,subprocess.TimeoutExpired) as error:
+            outcome.update(status='failed',reason=str(error),evidence=str(folder))
+        result=read_json(self.root/'RESULT.json');result['final_evaluation']=outcome
+        write_json(self.root/'RESULT.json',result)
+
     def check_implementation(self):
         for name in ('director.py', 'director_native.py', 'director_budget.py', 'mcp_binding.py'):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
@@ -963,6 +1006,8 @@ class Controller:
         if self.state['status'] != 'running':
             if not (self.root / 'RESULT.json').exists():
                 self.finish(self.state['status'], self.state.get('reason'))
+            if self.config.get('final_evaluation') and 'final_evaluation' not in read_json(self.root/'RESULT.json'):
+                self.evaluate_final_once()
             return
         if self.config['backend'] == 'native':
             key = os.environ.get('KAGGLE_AUTO_API_KEY')
@@ -1078,8 +1123,11 @@ class Controller:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     pass
-            self.budget.close()
-            self.save()
+            try:
+                self.evaluate_final_once()
+            finally:
+                self.budget.close()
+                self.save()
 
 
 def main():

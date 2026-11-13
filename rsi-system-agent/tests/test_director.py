@@ -470,6 +470,35 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'sibling investigators'):
                 self.controller()
 
+    def test_native_inputs_cannot_expose_private_final_holdout(self):
+        secret=self.base/'history/private-gold.json';secret.write_text('{"gold":"private"}')
+        self.config.update(backend='native',native={'readonly_paths':[str(self.base/'history')]},
+            final_evaluation={'evidence':str(self.base/'host-final'),'private_paths':[str(secret)]})
+        with patch('rsi_agent.director.validate',side_effect=lambda config:config):
+            with self.assertRaisesRegex(ValueError,'Private final holdout'):
+                self.controller()
+
+    @unittest.skipUnless(os.environ.get('RSI_TEST_HOST_SOURCE'),'Explicit Host required for final evaluation')
+    def test_final_host_evaluation_runs_after_workers_close_without_research_feedback(self):
+        self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')])
+        self.config['simulation']['tasks']={'a':{'output':self.result('a',1)}}
+        counter=self.base/'private-final-counter'
+        code="import json,sys;open(sys.argv[2],'a').write('x');json.dump({'valid':True,'heldout_score':.5},open(sys.argv[1],'w'))"
+        self.config.update(native={'host_source':os.environ['RSI_TEST_HOST_SOURCE']},
+            final_evaluation={'evidence':str(self.base/'host-only-final'),
+                'evaluation':{'metric':'heldout_score','mode':'max','command':[sys.executable,'-c',code,'{output}',str(counter)]}})
+        controller=self.controller();controller.run()
+        result=read_json(self.root/'RESULT.json')
+        self.assertEqual(result['final_evaluation']['status'],'evaluated')
+        self.assertFalse(result['final_evaluation']['feedback_to_researcher'])
+        self.assertTrue(all(p.poll() is not None for p in controller.processes.values()))
+        self.assertEqual(result['candidate']['validation']['results']['dev'],1)
+        self.assertNotIn('heldout_score',json.dumps(read_json(self.root/'tasks/a/RETURN.json')))
+        # Recover a missing summary from the Host receipt without rescoring.
+        result.pop('final_evaluation');write_json(self.root/'RESULT.json',result)
+        Controller(self.root,resume=True).run();self.assertEqual(counter.read_text(),'x')
+        self.assertEqual(read_json(self.root/'RESULT.json')['final_evaluation']['status'],'evaluated')
+
     def test_untested_model_does_not_block_first_authorized_native_validation(self):
         config = copy.deepcopy(self.config)
         config.update(backend='native', authorization_ref='test-only authorization fixture',
