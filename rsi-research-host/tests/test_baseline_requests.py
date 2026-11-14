@@ -41,6 +41,22 @@ class RequestsTests(unittest.TestCase):
         self.assertIn('remaining',result['detail'])
         self.assertEqual(len(calls),2)
 
+    def test_registered_host_and_job_resources_reach_the_same_ledger_and_route(self):
+        self.binding.update(gpu_seconds_budget=30,gpu_hosts=['gpu52','gpu3'],
+            gpu_job_threads_budget=8,gpu_job_memory_gib_budget=96)
+        self.write('control/BASELINE_SUPPORT.json',self.binding)
+        self.write('GPU_REQUEST.json',{'id':'target','command':['probe'],'seconds':5,'host':'gpu52','threads':4,'memory_gib':64})
+        calls=[]
+        def route(*args,**kwargs):calls.append(kwargs);return {'turn':{'completed':True}}
+        result=process_gpu(self.ws,route=route)
+        self.assertEqual(result['status'],'completed');self.assertEqual(calls[0]['host'],'gpu52')
+        self.assertEqual(calls[0]['threads'],4);self.assertEqual(calls[0]['memory_gib'],64)
+        ledger=json.loads((self.ws/'control/GPU_BUDGET.json').read_text())
+        self.assertEqual(ledger['jobs'][result['job_id']]['allocated_resources'],{'threads':4,'memory_gib':64})
+        self.assertEqual(ledger['jobs'][result['job_id']]['reserved_resources'],{})
+        self.write('GPU_REQUEST.json',{'id':'foreign-host','command':['probe'],'host':'not-registered'})
+        self.assertEqual(process_gpu(self.ws,route=route)['status'],'failed');self.assertEqual(len(calls),1)
+
     def test_any_registered_workspace_can_use_writable_root_request(self):
         (self.ws / 'RESEARCH_REQUEST.md').write_text('What is the metric?')
         calls = []

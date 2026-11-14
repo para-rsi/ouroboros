@@ -162,9 +162,18 @@ def process_gpu(workspace, route=gpu_route):
         seconds = float(request.get('seconds', binding['deadline_epoch'] - time.time()))
         if seconds <= 0:
             raise ValueError('GPU seconds must be positive')
+        host=request.get('host',binding.get('gpu_host'))
+        if binding.get('gpu_host') and host!=binding['gpu_host']:raise ValueError('GPU host differs from the fixed task binding')
+        if host and binding.get('gpu_hosts') and host not in binding['gpu_hosts']:raise ValueError('GPU host is not authorized')
+        resources={}
+        if 'gpu_job_threads_budget' in binding:
+            if binding.get('gpu_seconds_budget') is None:raise ValueError('Shared GPU job resources require an explicit time ledger binding')
+            resources={'threads':request.get('threads',binding.get('gpu_job_threads',1)),
+                       'memory_gib':request.get('memory_gib',binding.get('gpu_job_memory_gib',16))}
+            if any(type(v) is not int or v<=0 for v in resources.values()):raise ValueError('GPU job CPU/memory must be positive integers')
         if binding.get('gpu_seconds_budget') is not None:
             from rsi_ml.gpu_budget import reserve
-            seconds = reserve(workspace, binding, job, seconds, explicit='seconds' in request)
+            seconds = reserve(workspace, binding, job, seconds, explicit='seconds' in request,resources=resources)
             budget_reserved = True
         deadline = receipt.get('deadline_epoch')
         if deadline is None:
@@ -174,9 +183,9 @@ def process_gpu(workspace, route=gpu_route):
         push_paths = list(dict.fromkeys(binding.get('gpu_push_paths', []) + request.get('push_paths', [])))
         result = route(job, requested, command, deadline_epoch=deadline, workspace=workspace,
                        data_view=str((workspace / 'data').resolve()),
-                       host=binding.get('gpu_host'), push_paths=push_paths,
+                       host=host, push_paths=push_paths,
                        outputs=request.get('outputs', []),
-                       avoid_shared=bool(binding.get('gpu_avoid_shared',False)))
+                       avoid_shared=bool(binding.get('gpu_avoid_shared',False)),**resources)
         passed = (result.get('local', {}).get('rc') == 0 or result.get('turn', {}).get('completed') is True)
         stopped = workspace / 'control/gpu-stop-requests' / (job + '.json')
         receipt.update(status='stopped' if stopped.exists() else 'completed' if passed

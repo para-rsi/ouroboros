@@ -51,6 +51,13 @@ class MultiHostTests(unittest.TestCase):
             self.pool._nvidia('gpu52');self.pool._nvidia('gpu3')
         self.assertEqual([c.args[0][-2] for c in run.call_args_list],['fixture52','fixture3'])
 
+    def test_queue_cancel_does_not_wait_out_the_whole_deadline(self):
+        stop=self.root/'cancel.json'
+        def busy(*args,**kwargs):stop.write_text('{}');return {'status':'queued_no_card'}
+        with patch.object(self.pool,'allocate',side_effect=busy) as allocate:
+            result=self.pool.wait_alloc('queued',2048,time.time()+30,poll=.001,cancel_path=stop)
+        self.assertEqual(result['status'],'stopped_while_queued');self.assertEqual(allocate.call_count,1)
+
     def test_resource_probe_and_job_mount_use_explicit_target_paths(self):
         from rsi_ml.resources import target_probe
         target={'ssh':'fixture52','path_mappings':[{'source':'/mnt/disk2','target':'/mnt/shared/disk2'}]}

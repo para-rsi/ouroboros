@@ -63,5 +63,15 @@ class GroupBudgetTests(unittest.TestCase):
         self.assertEqual(value['jobs'][job]['reserved_seconds'],0)
         self.assertEqual(value['jobs'][job]['allocation']['host'],'gpu3')
 
+    def test_CPU_RAM_reservations_are_shared_until_a_job_is_settled(self):
+        a={**self.binding('a'),'gpu_job_threads_budget':8,'gpu_job_memory_gib_budget':96}
+        b={**self.binding('b'),'gpu_job_threads_budget':8,'gpu_job_memory_gib_budget':96}
+        gpu_budget.reserve(self.root/'a',a,'a',10,resources={'threads':4,'memory_gib':64})
+        with self.assertRaisesRegex(ValueError,'memory_gib'):
+            gpu_budget.reserve(self.root/'b',b,'b',10,resources={'threads':1,'memory_gib':64})
+        gpu_budget.settle(self.root/'a',a,'a','completed')
+        gpu_budget.reserve(self.root/'b',b,'b',10,resources={'threads':1,'memory_gib':64})
+        self.assertEqual(gpu_budget.snapshot(self.root,b)['jobs']['a']['reserved_resources'],{})
+
 
 if __name__=='__main__':unittest.main()

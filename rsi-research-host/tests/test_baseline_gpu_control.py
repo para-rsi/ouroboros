@@ -52,6 +52,13 @@ class GPUControlTests(unittest.TestCase):
         result=process_control(self.ws,backend,remote=lambda *args:self.fail('foreign operation'))
         self.assertEqual(result['status'],'failed')
 
+    def test_owned_queued_request_can_be_cancelled(self):
+        (self.ws/'GPU_RESPONSE.json').write_text(json.dumps({'job_id':'queued-job','status':'running'}))
+        (self.ws/'GPU_CONTROL_REQUEST.json').write_text(json.dumps({'id':'cancel','job_id':'queued-job','action':'stop'}))
+        result=process_control(self.ws,SimpleNamespace(binding=lambda job:None))
+        self.assertEqual(result['stop'],'requested_while_queued')
+        self.assertTrue((self.ws/'control/gpu-stop-requests/queued-job.json').is_file())
+
     def test_local_stop_terminates_namespace_pid1(self):
         import signal
         row={'job_id':'job1','cid':self.ws.name,'host':'gpu16','local_pid':123,'pgid':123,'active':True}

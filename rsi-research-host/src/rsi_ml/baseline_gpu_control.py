@@ -76,6 +76,10 @@ def process_control(workspace, backend=None, remote=remote_operation):
             if current.get('job_id') != job_id:
                 raise ValueError('Unknown GPU job for this workspace')
             receipt.update(status='observed', job_stage='waiting_allocation')
+            if request.get('action')=='stop':
+                save(workspace/'control/gpu-stop-requests'/(job_id+'.json'),
+                     {'job_id':job_id,'request_id':request['id'],'requested_epoch':time.time()})
+                receipt['stop']='requested_while_queued'
         else:
             if row.get('cid') != workspace.name:
                 raise ValueError('GPU job belongs to another workspace')

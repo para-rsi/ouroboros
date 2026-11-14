@@ -175,7 +175,7 @@ def resource_status(workspace,registry):
             p=subprocess.run(cmd,capture_output=True,text=True,timeout=20)
             if p.returncode:raise RuntimeError('Device query failed')
             for row in csv.reader(p.stdout.splitlines()):
-                gpus.append({'host':label,'index':int(row[0]),'name':row[1].strip(),'total_mib':int(row[2]),'free_mib':int(row[3]),'utilization_percent':int(row[4])})
+                gpus.append({'host':label,'index':int(row[0]),'name':row[1].strip(),'total_mib':int(row[2]),'free_mib':int(row[3]),'usable_for_reservation_mib':max(0,int(row[3])-2048),'utilization_percent':int(row[4])})
         except (OSError,subprocess.SubprocessError,RuntimeError) as e:errors.append({'host':label,'error_type':type(e).__name__})
     ledger=read(registry.get('gpu_ledger','/nonexistent'))
     from rsi_ml.gpu_budget import snapshot, usage
@@ -185,10 +185,18 @@ def resource_status(workspace,registry):
     allocated = usage(time_budget,owner)
     group_limit = binding.get('gpu_seconds_budget')
     group_remaining = max(0,group_limit-usage(time_budget)) if group_limit is not None else None
+    jobs=list(time_budget.get('jobs',{}).values())
+    gpu_resources={k:binding[k] for k in ('gpu_hosts','gpu_job_threads_budget','gpu_job_memory_gib_budget','gpu_owner_threads_budget','gpu_owner_memory_gib_budget') if k in binding}
+    for name,group_key,owner_key in [('threads','gpu_job_threads_budget','gpu_owner_threads_budget'),('memory_gib','gpu_job_memory_gib_budget','gpu_owner_memory_gib_budget')]:
+        if group_key in binding:
+            used=sum(j.get('reserved_resources',{}).get(name,0) for j in jobs)
+            own=sum(j.get('reserved_resources',{}).get(name,0) for j in jobs if j.get('owner')==owner)
+            gpu_resources[name+'_remaining']=max(0,min(binding[group_key]-used,binding.get(owner_key,binding[group_key])-own))
     return {'checked_epoch':time.time(),'host_cpu_threads':os.cpu_count(),'host_memory':memory,'task_limits':{k:job[k] for k in ['threads','memory_gib','gpu_mib','gpu_host'] if k in job},'tool_gpu_limit_mib':binding.get('gpu_mib'),
         'gpu_job_wall_limit_seconds':limit,'gpu_job_wall_remaining_seconds':max(0,min(limit-allocated,group_remaining)) if limit is not None else None,
         'gpu_group_job_wall_limit_seconds':group_limit,'gpu_group_job_wall_remaining_seconds':group_remaining,
-        'authorized_gpu_pool':gpus,'active_pool_leases':[r for r in ledger.get('reservations',{}).values() if r.get('active')],'query_errors':errors,'provided_apis':registry.get('provided_apis',[]),'note':'Pool availability is a live observation, not a lease or an increase in task quota. gpu_run obtains the actual lease; larger requirements can be requested.'}
+        'gpu_job_resources':gpu_resources,
+        'authorized_gpu_pool':gpus,'active_pool_leases':[{k:r[k] for k in ('host','index','mib','active','deadline_epoch') if k in r} for r in ledger.get('reservations',{}).values() if r.get('active')],'query_errors':errors,'provided_apis':registry.get('provided_apis',[]),'note':'Pool availability is a live observation, not a lease or an increase in task quota. gpu_run obtains the actual lease; larger requirements can be requested. Allocation memory excludes the2GiB pool margin.'}
 
 def write_context(workspace,registry,native=None):
     """Publish current facts for a native turn; do not choose a research route."""
@@ -221,6 +229,7 @@ def write_context(workspace,registry,native=None):
         '当前观测不增加额度，也不保证独占。文件齐全、执行端可准备、当前原生挂载、实际加载/训练分别判断。',
         '',f"当前任务资源：{json.dumps(status['task_limits'],ensure_ascii=False)}。",
         f"GPU作业墙钟剩余/总额（秒）：{status['gpu_job_wall_remaining_seconds']}/{status['gpu_job_wall_limit_seconds']}；单作业显存上限MiB：{status['tool_gpu_limit_mib']}。",
+        f"GPU服务CPU/内存与可用余量：{json.dumps(status['gpu_job_resources'],ensure_ascii=False)}。训练执行端与当前研究CLI的限额分别计算。",
         '', '| 执行端GPU | 型号 | 总/空闲MiB |','| --- | --- | ---: |']
     lines += [f"| {cell(g['host'])}:{g['index']} | {cell(g['name'])} | {g['total_mib']}/{g['free_mib']} |" for g in status['authorized_gpu_pool']]
     if status['query_errors']:lines += ['', '实时查询缺口：'+json.dumps(status['query_errors'],ensure_ascii=False)]

@@ -172,7 +172,7 @@ def _reap_finished(state):
                 pass  # Unknown remote state retains its reservation; it is not safe to reuse it.
     if changed: _save(state)
 
-def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True, host=None, cid=None, resource_owner=None):
+def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True, host=None, cid=None, resource_owner=None,threads=None,memory_gib=None):
     if not re.fullmatch(r'[a-z0-9-]{1,24}', job_id or '') or mib <= 0:
         raise ValueError('Use a 1..24 character lowercase job ID and a positive MiB request')
     with _locked():
@@ -211,6 +211,7 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
                           exclusive=bool(avoid_shared),
                           allocated_epoch=time.time(), deadline_epoch=deadline_epoch,
                           owner_pid=os.getpid())
+        if threads is not None:allocation.update(threads=threads,memory_gib=memory_gib,cpu_slot=None)
         if card['host']!='gpu16':
             allocation['remote_deployment']=dict(deployment(card['host']))
         if allocation.get('remote_deployment',{}).get('shared_workspace') and cid:
@@ -241,10 +242,11 @@ def release(job_id, ended=None, **unused):
         _save(state)
         return {'status': 'released', 'job_id': job_id}
 
-def wait_alloc(job_id, mib, deadline_epoch, poll=5, **kwargs):
+def wait_alloc(job_id, mib, deadline_epoch, poll=5, cancel_path=None, **kwargs):
     result = None
     queued = time.time()
     while time.time() < deadline_epoch:
+        if cancel_path and Path(cancel_path).exists():return {'status':'stopped_while_queued','job_id':job_id}
         result = allocate(job_id, mib, deadline_epoch, **kwargs)
         if result['status'] == 'reserved':
             _mark_started(job_id, queue_started_epoch=queued,
@@ -395,6 +397,7 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
         contract_path = workspace / 'control/JOB.json'
         contract = json.loads(contract_path.read_text()) if contract_path.exists() else {}
         settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot') if k in contract})
+        settings.update({k:allocation[k] for k in ('threads','memory_gib','cpu_slot') if k in allocation})
         resource_mounts=workspace/'control/RESOURCE_MOUNTS.json'
         if resource_mounts.is_file():
             from rsi_ml.remote_gpu import execution_path
@@ -510,7 +513,7 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
 
 def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=None,
           data_view=None, host=None, args=None, script_rel=None, push_paths=(), outputs=(),
-          avoid_shared=False, prefer_whole=True):
+          avoid_shared=False, prefer_whole=True,threads=None,memory_gib=None):
     """Execute exact argv in an isolated GPU16/GPU52 workspace.
     Remote input/output files are explicit workspace-relative paths.
     Existing per-workspace serialization is retained; different workspaces may share a card.
@@ -530,6 +533,7 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     request = dict(job_id=job_id,mib=mib,command=argv,workspace=str(ws),data_view=str(data_view) if data_view is not None else None,
                    deadline_epoch=deadline,host=host,push_paths=list(push_paths),
                    outputs=list(outputs),avoid_shared=avoid_shared,prefer_whole=prefer_whole)
+    if threads is not None:request.update(threads=threads,memory_gib=memory_gib)
     recovered = None
     if evidence.exists():
         declared=evidence/'REQUEST.json'
@@ -545,7 +549,8 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     contract = json.loads((ws/'control/JOB.json').read_text()) if resumable and (ws/'control/JOB.json').exists() else {}
     allocation = recovered or wait_alloc(job_id, mib, deadline, avoid_shared=avoid_shared,
                             prefer_whole=prefer_whole, host=host, cid=ws.name,
-                            resource_owner=contract.get('resource_owner',ws.name) if resumable else None)
+                            resource_owner=contract.get('resource_owner',ws.name) if resumable else None,threads=threads,memory_gib=memory_gib,
+                            cancel_path=ws/'control/gpu-stop-requests'/(job_id+'.json'))
     if allocation.get('status') != 'reserved': return {'error': 'allocation', 'detail': allocation}
     if allocation['host'] == 'gpu16':
         return _local(job_id, allocation, argv, ws, evidence, deadline, data_view)

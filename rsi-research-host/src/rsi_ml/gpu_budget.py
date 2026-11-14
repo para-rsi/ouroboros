@@ -26,7 +26,7 @@ def usage(value, owner=None):
     return sum(row.get('charged_seconds', 0) + row.get('reserved_seconds', 0) for row in jobs)
 
 
-def reserve(workspace, binding, job, seconds, explicit=True):
+def reserve(workspace, binding, job, seconds, explicit=True,resources=None):
     path = ledger_path(workspace, binding)
     owner = binding.get('gpu_budget_owner', Path(workspace).name)
     limit = binding['gpu_seconds_budget']
@@ -47,9 +47,16 @@ def reserve(workspace, binding, job, seconds, explicit=True):
             seconds = min(seconds, remaining)
         if seconds <= 0 or seconds > remaining:
             raise ValueError('GPU time request exceeds remaining group/line job-wall budget: ' + str(remaining))
+        resources=resources or {}
+        for name,group_key,owner_key in [('threads','gpu_job_threads_budget','gpu_owner_threads_budget'),('memory_gib','gpu_job_memory_gib_budget','gpu_owner_memory_gib_budget')]:
+            if group_key not in binding:continue
+            used=sum(row.get('reserved_resources',{}).get(name,0) for row in value['jobs'].values())
+            own=sum(row.get('reserved_resources',{}).get(name,0) for row in value['jobs'].values() if row.get('owner')==owner)
+            if resources[name]>min(binding[group_key]-used,binding.get(owner_key,binding[group_key])-own):
+                raise ValueError('GPU job exceeds remaining group/line '+name)
         value['jobs'][job] = {'owner': owner, 'workspace': str(workspace), 'owner_limit_seconds': owner_limit,
             'reserved_seconds': seconds, 'charged_seconds': 0, 'allocated_seconds': seconds,
-            'started_epoch': time.time()}
+            'started_epoch': time.time(),'reserved_resources':resources,'allocated_resources':dict(resources)}
         save(path, value)
     return seconds
 
@@ -65,7 +72,7 @@ def settle(workspace, binding, job, status, result=None):
             return  # A recovered terminal receipt does not charge later downtime again.
         elapsed = max(0, time.time() - item['started_epoch'])
         item.update(reserved_seconds=0, charged_seconds=min(item['allocated_seconds'], elapsed),
-                    observed_wall_seconds=elapsed, status=status)
+                    observed_wall_seconds=elapsed, status=status,reserved_resources={})
         allocation = (result or {}).get('allocation') or {}
         item['allocation'] = {k: allocation[k] for k in ('host', 'index', 'remote_deployment') if k in allocation}
         save(path, value)
