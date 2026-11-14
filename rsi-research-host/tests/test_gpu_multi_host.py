@@ -13,6 +13,18 @@ SOURCE=Path(__file__).resolve().parents[1]/'control/kaggle19-baseline-20261024/g
 
 
 class MultiHostTests(unittest.TestCase):
+    def test_pull_accepts_normal_workspace_results_but_preserves_control_files(self):
+        from rsi_ml.remote_gpu import RemoteGPU
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)/'owned';work.mkdir();(work/'control').mkdir();(work/'control/JOB.json').write_text('{}')
+            bridge=RemoteGPU({'host':'fixture52','base':'/remote'},work,Path(tmp))
+            with patch('rsi_ml.remote_gpu.subprocess.run') as rsync:
+                result=bridge.transfer('pull',['result.csv','work/result.json'])
+                self.assertTrue(result['ok']);self.assertEqual(rsync.call_count,2)
+                with self.assertRaisesRegex(ValueError,'Host control'):bridge.transfer('pull',['control/JOB.json'])
+                self.assertEqual(rsync.call_count,2)
+            self.assertEqual((work/'control/JOB.json').read_text(),'{}')
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         self.pools={'gpu52':{'host':'fixture52','base':'/host52/runtime','indices':[0,1]},

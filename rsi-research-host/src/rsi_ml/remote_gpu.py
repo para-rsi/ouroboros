@@ -48,7 +48,7 @@ class RemoteGPU:
    raise ValueError('Shared workspace must use the same absolute path on both hosts')
   for value in paths:
    rel=relative_path(value)
-   if rel.split('/')[0] not in ['artifacts','.venv'] and op=='pull':raise ValueError('Pull artifacts or workspace packages, not controller files')
+   if rel.split('/')[0] in ['control','.agents','.agent-home'] and op=='pull':raise ValueError('Do not overwrite Host control or frozen Agent files')
    local=self.workspace/rel
    if shared:
     if not local.exists():raise ValueError('Missing shared source: '+rel)
