@@ -1,0 +1,55 @@
+"""Two real scheduler destinations, synthetic device/RPC data only."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+SOURCE=Path(__file__).resolve().parents[1]/'control/kaggle19-baseline-20261024/gpu_sched.py'
+
+
+class MultiHostTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.pools={'gpu52':{'host':'fixture52','base':'/host52/runtime','indices':[0,1]},
+                    'gpu3':{'host':'fixture3','base':'/host3/runtime','indices':[1,2]}}
+        spec=importlib.util.spec_from_file_location('multi_gpu_pool',SOURCE)
+        with patch.dict(os.environ,{'RSI_GPU_REMOTE_POOLS':json.dumps(self.pools),'RSI_GPU_SCAN_HOSTS':'gpu52,gpu3'}):
+            self.pool=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.pool)
+        self.pool.STATE=self.root/'leases.json';self.pool.LOCK=self.root/'leases.lock'
+
+    def cards(self, host):
+        return [{'host':host,'index':i,'uuid':host+'-'+str(i),'free_mib':70000,
+                 'used_mib':0,'processes':[],'utilization_percent':0} for i in range(4)]
+
+    def test_each_card_keeps_its_host_deployment_and_release_evidence(self):
+        with patch.object(self.pool,'_nvidia',side_effect=self.cards):
+            cards=self.pool.scan()
+            self.assertEqual({(c['host'],c['index']) for c in cards},{('gpu52',0),('gpu52',1),('gpu3',1),('gpu3',2)})
+            a=self.pool.allocate('a',2048,time.time()+30,host='gpu52',avoid_shared=True)
+            b=self.pool.allocate('b',2048,time.time()+30,host='gpu3',avoid_shared=True)
+        self.assertEqual(a['remote_deployment']['base'],'/host52/runtime')
+        self.assertEqual(b['remote_deployment']['base'],'/host3/runtime')
+        self.assertIn('fixture3',self.pool.remote_command(b))
+        self.assertIn('/host3/runtime/gpu52_job.py',self.pool.remote_command(b)[-1])
+        self.assertEqual(self.pool.release('b',{'kind':'gpu52','rc':0})['status'],'refused_bad_evidence')
+        self.assertEqual(self.pool.release('b',{'kind':'gpu3','rc':0})['status'],'released')
+
+    def test_compute_busy_card_is_rejected_even_when_memory_is_free(self):
+        busy={**self.cards('gpu52')[0],'utilization_percent':100}
+        with patch.object(self.pool,'scan',return_value=[busy]),patch.object(self.pool,'_nvidia',return_value=[busy]):
+            self.assertEqual(self.pool.allocate('busy',2048,time.time()+30,avoid_shared=True)['status'],'queued_no_card')
+        with patch.object(self.pool,'scan',return_value=[self.cards('gpu52')[0]]),patch.object(self.pool,'_nvidia',return_value=[busy]):
+            self.assertEqual(self.pool.allocate('changed',2048,time.time()+30,avoid_shared=True)['status'],'raced_out')
+
+    def test_remote_probe_uses_each_ssh_target(self):
+        with patch.object(self.pool.subprocess,'run',return_value=SimpleNamespace(stdout='[]')) as run:
+            self.pool._nvidia('gpu52');self.pool._nvidia('gpu3')
+        self.assertEqual([c.args[0][-2] for c in run.call_args_list],['fixture52','fixture3'])
+
+
+if __name__=='__main__':unittest.main()

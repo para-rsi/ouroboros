@@ -93,10 +93,10 @@ def check(config_path, workspace, *, native=False, modules=()):
             'Explicit new authorization is required; old task budgets are not reused.')
     gpu_seconds = budget.get('gpu_seconds')
     gpu_binding = config.get('mcp', {}).get('binding', {})
-    gpu_bound = (gpu_seconds == 0 or (config.get('condition') == 'S' and type(gpu_seconds) is int and
+    gpu_bound = (gpu_seconds == 0 or (type(gpu_seconds) is int and
         gpu_seconds > 0 and gpu_binding.get('gpu_seconds_budget') == gpu_seconds and gpu_binding.get('gpu_mib',0) > 0))
     add('budget.gpu_seconds', 'pass' if gpu_bound else 'fail',gpu_seconds,
-        'Nonzero GPU job-wall budget is bound to one S owner; accelerator execution is tested separately.')
+        'Nonzero GPU job-wall budget uses one group ledger and per-line allocations; accelerator execution is tested separately.')
     settings = config.get('native', {})
     host = settings.get('host_source')
     add('host_source', 'pass' if host and path(host) == ROOT else 'fail', host,

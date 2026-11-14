@@ -150,7 +150,7 @@ def process_gpu(workspace, route=gpu_route):
     receipt['job_id'] = job
     save(record, receipt)
     save(response_path, receipt)
-    gpu_budget = None
+    budget_reserved = False
     try:
         limit = int(binding.get('gpu_mib', 0))
         requested = int(request.get('mib', limit))
@@ -163,23 +163,9 @@ def process_gpu(workspace, route=gpu_route):
         if seconds <= 0:
             raise ValueError('GPU seconds must be positive')
         if binding.get('gpu_seconds_budget') is not None:
-            budget_path = workspace/'control/GPU_BUDGET.json'
-            gpu_budget = load(budget_path) if budget_path.exists() else {
-                'limit_seconds': binding['gpu_seconds_budget'], 'jobs': {},
-                'accounting': 'GPU job wall window, including queueing; actual accelerator busy time remains unknown'}
-            if gpu_budget['limit_seconds'] != binding['gpu_seconds_budget']:
-                raise ValueError('GPU time budget changed during the task')
-            jobs = gpu_budget['jobs']
-            if job not in jobs:
-                used = sum(x.get('charged_seconds',0) + x.get('reserved_seconds',0) for x in jobs.values())
-                remaining = max(0, gpu_budget['limit_seconds']-used)
-                if 'seconds' not in request:
-                    seconds = min(seconds, remaining)
-                if seconds <= 0 or seconds > remaining:
-                    raise ValueError('GPU time request exceeds remaining job-wall budget: '+str(remaining))
-                jobs[job] = {'reserved_seconds': seconds, 'charged_seconds': 0,
-                             'started_epoch': time.time(), 'allocated_seconds': seconds}
-                save(budget_path, gpu_budget)
+            from rsi_ml.gpu_budget import reserve
+            seconds = reserve(workspace, binding, job, seconds, explicit='seconds' in request)
+            budget_reserved = True
         deadline = receipt.get('deadline_epoch')
         if deadline is None:
             deadline = min(binding['deadline_epoch'], time.time() + seconds)
@@ -208,12 +194,9 @@ def process_gpu(workspace, route=gpu_route):
         receipt.pop('ended_epoch',None)
     else:
         receipt['ended_epoch'] = time.time()
-    if gpu_budget is not None and job in gpu_budget['jobs'] and receipt['status'] != 'running':
-        item = gpu_budget['jobs'][job]
-        elapsed = max(0, time.time()-item['started_epoch'])
-        item.update(reserved_seconds=0, charged_seconds=min(item['allocated_seconds'],elapsed),
-                    observed_wall_seconds=elapsed,status=receipt['status'])
-        save(workspace/'control/GPU_BUDGET.json',gpu_budget)
+    if budget_reserved and receipt['status'] != 'running':
+        from rsi_ml.gpu_budget import settle
+        settle(workspace, binding, job, receipt['status'], receipt.get('result'))
     save(record, receipt)
     save(response_path, receipt)
     return receipt

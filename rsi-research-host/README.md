@@ -105,6 +105,10 @@ uv run python rsi-host pipeline --help
 
 ## 多任务GPU预留与控制恢复
 
+`RSI_GPU_REMOTE_POOLS`可登记多个远程部署，JSON按label映射到host、base、indices，以及可选login_user、shared_workspace、local_base、path_mappings、data_view。每张卡及租约带实际主机和部署路径，状态、日志、停止与恢复沿原租约；单值环境供原有部署继续使用。授权indices属于本任务配置，不能把空闲但未授权的卡纳入。整卡租约还检查实时GPU利用率，显存足够但算力繁忙的卡不准入。
+
+多工作区GPU作业时间使用Host已有请求入口，共同绑定gpu_budget_path和gpu_seconds_budget；gpu_budget_owner标识研究线，gpu_owner_seconds_budget是该线的上限。Host加锁预留与结算整组及分项，未知远端作业保留预留，恢复不重置额度，终态结算不重复收取停机时间。I固定均分，D由Director在派发时分配；COST分列作业墙钟与预留，不能称为实际GPU忙时。
+
 同一GPU资源池的所有受管理控制端必须显式设置同一个GPU_SCHED_STATE和RSI_GPU_EVIDENCE_ROOT；不同批次可以使用不同工作区，但不能各写一套预留账本。已冻结部署不原地迁移。新任务绑定可设gpu_avoid_shared=true：分配时要求无其他计算进程和本池活动预留，并登记整卡租约；本池其他任务在租约释放前不会插入，即使首个程序尚未分配CUDA显存。它是协作式预留，不阻止绕过本池直接启动的外部进程，也不保证整机算力隔离。
 
 排队沿用原截止，记录waited_seconds；队列等待不自动补时。远端GPU作业声明、命令、资源和原截止保存在其REQUEST.json，控制端重启先查询原job而不是重新start。相同请求可以收集已完成作业或重新监控运行中的作业；启动回执丢失时先查询状态，无法确认时保留预留并继续有界核对。更换命令或截止必须使用真正的新请求，不通过恢复延长工作。

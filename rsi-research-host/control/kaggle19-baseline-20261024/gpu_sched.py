@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded GPU16/GPU52 jobs. Existing jobs and other projects are never stopped."""
+"""Bounded jobs on explicitly registered GPU hosts; reuse the existing leases."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -27,13 +27,21 @@ SCAN_HOSTS = tuple(os.environ.get('RSI_GPU_SCAN_HOSTS', 'gpu16,gpu52').split(','
 ALLOWED_INDICES = {int(i) for i in os.environ.get('RSI_GPU_ALLOWED_INDICES', '').split(',') if i}
 SHARED_WORKSPACE = os.environ.get('RSI_GPU_SHARED_WORKSPACE') == '1'
 LOGIN_USER = os.environ.get('RSI_GPU_LOGIN_USER', '')
+REMOTE_POOLS = json.loads(os.environ.get('RSI_GPU_REMOTE_POOLS', '{}'))
+if REMOTE_POOLS and 'RSI_GPU_SCAN_HOSTS' not in os.environ:
+    SCAN_HOSTS = tuple(REMOTE_POOLS)
 SAFETY_MARGIN_MIB = 2048
 
+def deployment(label, reservation=None):
+    return (reservation or {}).get('remote_deployment') or REMOTE_POOLS.get(label) or {
+        'host':GPU52,'base':GPU52_BASE,'login_user':LOGIN_USER,
+        'shared_workspace':SHARED_WORKSPACE,'local_base':str(LOCAL_BASE)}
+
 def remote_command(reservation=None):
-    deployment=(reservation or {}).get('remote_deployment',{})
-    base=deployment.get('base',GPU52_BASE)
-    login=deployment.get('login_user',LOGIN_USER)
-    host=deployment.get('host',GPU52)
+    target=deployment((reservation or {}).get('host',REMOTE_LABEL),reservation)
+    base=target['base']
+    login=target.get('login_user','')
+    host=target['host']
     command = ['/usr/bin/python3', base + '/gpu52_job.py']
     if login:
         command = ['sudo', '-n', 'su', '-', login, '-c', shlex.join(command)]
@@ -56,19 +64,20 @@ for line in query('gpu_uuid,pid,used_memory',True).splitlines():
     except OSError: pgid=None
     processes.setdefault(gpu,[]).append(dict(pid=pid,mib=mem,cgroup=group,pgid=pgid))
 cards=[]
-for line in query('index,uuid,name,memory.used,memory.total,memory.free').splitlines():
-    index,gpu,name,used,total,free=[x.strip() for x in line.split(',')]
+for line in query('index,uuid,name,memory.used,memory.total,memory.free,utilization.gpu').splitlines():
+    index,gpu,name,used,total,free,utilization=[x.strip() for x in line.split(',')]
     cards.append(dict(index=int(index),uuid=gpu,name=name,used_mib=int(used),
-                      total_mib=int(total),free_mib=int(free),processes=processes.get(gpu,[])))
+                      total_mib=int(total),free_mib=int(free),utilization_percent=int(utilization),processes=processes.get(gpu,[])))
 print(json.dumps(cards))
 '''
 
 def _nvidia(host):
     command = ['/usr/bin/python3', '-c', SNAPSHOT]
-    if host == REMOTE_LABEL:
-        if not GPU52:
-            raise RuntimeError('Set RSI_GPU_REMOTE_HOST for remote GPU access')
-        command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', GPU52, shlex.join(command)]
+    if host != 'gpu16':
+        target=deployment(host)
+        if not target['host'] or (REMOTE_POOLS and host not in REMOTE_POOLS):
+            raise RuntimeError('Register this GPU host in RSI_GPU_REMOTE_POOLS')
+        command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target['host'], shlex.join(command)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=40, check=True)
     cards = json.loads(result.stdout)
     for card in cards:
@@ -79,7 +88,8 @@ def _nvidia(host):
 def scan():
     cards = []
     for host in SCAN_HOSTS:
-        try: cards.extend(c for c in _nvidia(host) if not ALLOWED_INDICES or c['index'] in ALLOWED_INDICES)
+        allowed=set(REMOTE_POOLS[host]['indices']) if host in REMOTE_POOLS else ALLOWED_INDICES
+        try: cards.extend(c for c in _nvidia(host) if not allowed or c['index'] in allowed)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             cards.append({'host': host, 'error': type(error).__name__})
     return cards
@@ -143,20 +153,20 @@ def _reap_finished(state):
             row.update(active=False, released_epoch=time.time(),
                        ended={'kind': 'local', 'rc': 1, 'reason': 'controller_exited'})
             changed = True
-        elif (row.get('active') and row.get('host') == REMOTE_LABEL and row.get('owner_pid')
+        elif (row.get('active') and row.get('host') != 'gpu16' and row.get('owner_pid')
               and (not _alive(row['owner_pid']) or time.time() >= row.get('deadline_epoch',float('inf')))
               and row.get('unit') and row.get('cid')):
             try:
                 remote = _remote_state(row)
                 if remote.get('ok') and remote.get('ActiveState') in ('inactive', 'failed'):
                     row.update(active=False, released_epoch=time.time(),
-                               ended={'kind': REMOTE_LABEL, 'rc': int(remote.get('ExecMainStatus', 1)),
+                               ended={'kind': row['host'], 'rc': int(remote.get('ExecMainStatus', 1)),
                                       'reason': 'remote_finished_after_controller_exit'})
                     changed = True
                 elif (remote.get('error','').startswith('Unknown job;')
                       and time.time() >= row['deadline_epoch']):
                     row.update(active=False,released_epoch=time.time(),
-                               ended={'kind':REMOTE_LABEL,'rc':124,'reason':'not_started_before_deadline'})
+                               ended={'kind':row['host'],'rc':124,'reason':'not_started_before_deadline'})
                     changed=True
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass  # Unknown remote state retains its reservation; it is not safe to reuse it.
@@ -187,7 +197,7 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
                     and not any(r.get('active') and r.get('exclusive')
                                 and (r['host'],r['index'])==(c['host'],c['index'])
                                 for r in state['reservations'].values())
-                    and (not avoid_shared or (not c.get('processes') and not any(
+                    and (not avoid_shared or (not c.get('processes') and c.get('utilization_percent',0)==0 and not any(
                         r.get('active') and (r['host'],r['index'])==(c['host'],c['index'])
                         for r in state['reservations'].values())))]
         if not eligible: return {'status': 'queued_no_card', 'checked_at': time.time()}
@@ -195,15 +205,16 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
                                           _available(c, state)))
         fresh = next((c for c in _nvidia(card['host']) if c['uuid'] == card['uuid']), None)
         if (fresh is None or _available(fresh, state) < mib
-                or (avoid_shared and fresh.get('processes'))): return {'status': 'raced_out'}
+                or (avoid_shared and (fresh.get('processes') or fresh.get('utilization_percent',0)>0))): return {'status': 'raced_out'}
         allocation = dict(status='reserved', job_id=job_id, host=card['host'], index=card['index'],
                           uuid=card['uuid'], mib=mib, active=True, cid=cid, resource_owner=resource_owner,
                           exclusive=bool(avoid_shared),
                           allocated_epoch=time.time(), deadline_epoch=deadline_epoch,
                           owner_pid=os.getpid())
-        if SHARED_WORKSPACE and card['host']==REMOTE_LABEL and cid:
+        if card['host']!='gpu16':
+            allocation['remote_deployment']=dict(deployment(card['host']))
+        if allocation.get('remote_deployment',{}).get('shared_workspace') and cid:
             allocation['unit']='rsi-g52-'+cid+'-'+job_id+'.service'
-            allocation['remote_deployment']={'host':GPU52,'base':GPU52_BASE,'login_user':LOGIN_USER}
         state['reservations'][job_id] = allocation
         _save(state)
         return allocation
@@ -224,7 +235,7 @@ def release(job_id, ended=None, **unused):
         state = _load()
         row = state['reservations'].get(job_id)
         if not row or not row.get('active'): return {'status': 'not_active'}
-        expected = 'local' if row['host'] == 'gpu16' else REMOTE_LABEL
+        expected = 'local' if row['host'] == 'gpu16' else row['host']
         if ended.get('kind') != expected: return {'status': 'refused_bad_evidence'}
         row.update(active=False, released_epoch=time.time(), ended=ended)
         _save(state)
@@ -260,20 +271,22 @@ def _data_path(workspace, data_view):
     if data_view and not path.exists(): raise ValueError('Data view is missing: ' + str(path))
     return path
 
-def _shared_data_view(workspace, data):
+def _shared_data_view(workspace, data, target=None):
     """Bind the actual task input, without a competition-specific JOB.case field."""
-    if workspace != LOCAL_BASE / 'workspaces' / workspace.name:
+    target=target or deployment(REMOTE_LABEL)
+    local_base=Path(target.get('local_base',str(LOCAL_BASE)))
+    if workspace != local_base / 'workspaces' / workspace.name:
         raise ValueError('Shared deployment requires an exact workspace path')
     if not data.is_dir():
         raise ValueError('Shared data view is missing: ' + str(data))
-    view = LOCAL_BASE / 'data' / workspace.name
+    view = local_base / 'data' / workspace.name
     view.parent.mkdir(parents=True, exist_ok=True)
     if view.exists() or view.is_symlink():
         if view.resolve() != data:
             raise ValueError('Existing shared data view differs from this task input')
     else:
         view.symlink_to(data, target_is_directory=True)
-    return GPU52_BASE + '/data/' + workspace.name
+    return target['base'] + '/data/' + workspace.name
 
 def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     runtime = _runtime()
@@ -372,15 +385,25 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
     folder = workspace / 'artifacts' / ('gpujob-' + job)
     folder.mkdir(parents=True, exist_ok=True)
     data = _data_path(workspace, data_view)
-    settings = dict(host=GPU52, base=GPU52_BASE, gpu=str(allocation['index']),
+    target=deployment(allocation['host'],allocation)
+    settings = dict(host=target['host'], base=target['base'], gpu=str(allocation['index']),
                     gpu_limit_mib=allocation['mib'], deadline_epoch=deadline, cpu_slot=0,
                     accounting_start_epoch=time.time())
-    if SHARED_WORKSPACE:
-        settings.update(shared_workspace=True, login_user=LOGIN_USER)
+    if REMOTE_POOLS or target.get('shared_workspace'):
+        settings.update(shared_workspace=target.get('shared_workspace',False),login_user=target.get('login_user',''),
+                        push_paths=list(push_paths),outputs=list(outputs))
         contract_path = workspace / 'control/JOB.json'
         contract = json.loads(contract_path.read_text()) if contract_path.exists() else {}
         settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot') if k in contract})
-        settings['data_view'] = _shared_data_view(workspace, data)
+        if settings['shared_workspace']:
+            settings['data_view'] = _shared_data_view(workspace, data, target)
+        else:
+            remote_data=str(data)
+            for mapping in target.get('path_mappings',[]):
+                if data.is_relative_to(Path(mapping['source'])):
+                    remote_data=str(Path(mapping['target'])/data.relative_to(mapping['source']))
+                    break
+            settings['data_view']=target.get('data_view',remote_data)
         return _shared_remote(job, allocation, argv, workspace, evidence, deadline, settings)
     if data.exists():
         target = str(data).replace('/mnt/disk2/', '/mnt/zengzhitao/disk2/', 1)
@@ -410,10 +433,10 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
             if status.get('ok') and status.get('ActiveState') in ('active', 'activating'):
                 status = bridge.request({'op': 'stop', 'name': job})
             if status.get('ok') and status.get('ActiveState') not in ('active', 'activating'):
-                ended = {'kind': REMOTE_LABEL, 'unit': binding(job).get('unit'),
+                ended = {'kind': allocation['host'], 'unit': binding(job).get('unit'),
                          'rc': int(status.get('ExecMainStatus', 1))}
             elif not status.get('ok') and 'not started' in status.get('error', ''):
-                ended = {'kind': REMOTE_LABEL, 'rc': 1, 'not_started': True}
+                ended = {'kind': allocation['host'], 'rc': 1, 'not_started': True}
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError): pass
         rel = release(job, ended=ended)
     result = dict(allocation=allocation, turn=turn, release=rel)
@@ -432,13 +455,20 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
     if not receipt.get('ok') and receipt.get('error','').startswith('Unknown job;'):
         if time.time() >= deadline:
             result={'turn':{'completed':False},'terminal':True,
-                    'release':release(job,{'kind':REMOTE_LABEL,'rc':124,'not_started':True})}
+                    'release':release(job,{'kind':allocation['host'],'rc':124,'not_started':True})}
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
             return result
+        if settings.get('push_paths'):
+            pushed=bridge.handle({'op':'push','paths':settings['push_paths']})
+            if not pushed.get('ok'):
+                result={'turn':{'completed':False},'terminal':True,'remote':pushed,
+                    'release':release(job,{'kind':allocation['host'],'rc':1,'not_started':True})}
+                (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
+                return result
         receipt = bridge.handle({'op':'start','name':job,'command':argv})
         if receipt.get('not_started'):
             result={'turn':{'completed':False},'terminal':True,'remote':receipt,
-                    'release':release(job,{'kind':REMOTE_LABEL,'rc':124,'not_started':True})}
+                    'release':release(job,{'kind':allocation['host'],'rc':124,'not_started':True})}
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
             return result
         if not receipt.get('ok'):
@@ -463,8 +493,9 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         (evidence/'stdout.log').write_text(logs.get('stdout',''))
         (evidence/'stderr.log').write_text(logs.get('stderr',''))
         rc = int(status.get('ExecMainStatus',1))
-        result = {'allocation':allocation,'turn':{'completed':rc==0},'remote':status,
-                  'terminal':True,'release':release(job,{'kind':REMOTE_LABEL,'rc':rc})}
+        transferred=bridge.handle({'op':'pull','paths':settings['outputs']}) if settings.get('outputs') else {'ok':True}
+        result = {'allocation':allocation,'turn':{'completed':rc==0 and transferred.get('ok',False)},'remote':status,
+                  'outputs':transferred,'terminal':True,'release':release(job,{'kind':allocation['host'],'rc':rc})}
     (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
     return result
 
@@ -478,7 +509,8 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     deadline = deadline_epoch if deadline_epoch is not None else time.time() + 3600
     ws = Path(workspace or workdir or '.').resolve()
     data = _data_path(ws, data_view)
-    if SHARED_WORKSPACE:
+    resumable=SHARED_WORKSPACE or bool(REMOTE_POOLS)
+    if SHARED_WORKSPACE and not REMOTE_POOLS:
         # Bind and validate before reserving a card; malformed task inputs must
         # not leave an unstarted GPU lease behind.
         _shared_data_view(ws, data)
@@ -492,19 +524,19 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     recovered = None
     if evidence.exists():
         declared=evidence/'REQUEST.json'
-        if not SHARED_WORKSPACE or not declared.is_file() or json.loads(declared.read_text())!=request:
+        if not resumable or not declared.is_file() or json.loads(declared.read_text())!=request:
             raise ValueError('Evidence already exists for different or non-resumable work')
         result=evidence/'POOL_RESULT.json'
         if result.is_file() and json.loads(result.read_text()).get('terminal'):
             return json.loads(result.read_text())
         recovered=binding(job_id)
-    if SHARED_WORKSPACE:
+    if resumable:
         evidence.mkdir(parents=True,exist_ok=True)
         (evidence/'REQUEST.json').write_text(json.dumps(request,indent=2)+'\n')
-    contract = json.loads((ws/'control/JOB.json').read_text()) if SHARED_WORKSPACE and (ws/'control/JOB.json').exists() else {}
+    contract = json.loads((ws/'control/JOB.json').read_text()) if resumable and (ws/'control/JOB.json').exists() else {}
     allocation = recovered or wait_alloc(job_id, mib, deadline, avoid_shared=avoid_shared,
                             prefer_whole=prefer_whole, host=host, cid=ws.name,
-                            resource_owner=contract.get('resource_owner',ws.name) if SHARED_WORKSPACE else None)
+                            resource_owner=contract.get('resource_owner',ws.name) if resumable else None)
     if allocation.get('status') != 'reserved': return {'error': 'allocation', 'detail': allocation}
     if allocation['host'] == 'gpu16':
         return _local(job_id, allocation, argv, ws, evidence, deadline, data_view)
@@ -526,7 +558,7 @@ if __name__ == '__main__':
     parser.add_argument('--job')
     parser.add_argument('--mib', type=int, default=20000)
     parser.add_argument('--deadline', type=float, default=time.time() + 3600)
-    parser.add_argument('--host', choices=['gpu16', 'gpu52'])
+    parser.add_argument('--host', choices=SCAN_HOSTS)
     cli = parser.parse_args()
     if cli.action == 'scan': answer = scan()
     elif cli.action == 'status': answer = status()

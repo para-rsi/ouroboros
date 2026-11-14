@@ -22,7 +22,7 @@ def scheduler():
 
 def remote_operation(backend, row, op):
     result = subprocess.run(
-        backend.remote_command(),
+        backend.remote_command(row),
         input=json.dumps({'op': op, 'cid': row['cid'], 'name': row['job_id']}),
         capture_output=True, text=True, timeout=30, check=True)
     value = json.loads(result.stdout)
