@@ -469,6 +469,10 @@ class Controller:
             else:limit=entry['task']['budget'].get('gpu_seconds',total if config['condition']=='S' else 0)
             config['mcp']['binding'].update(gpu_budget_path=str(self.root/'control/GPU_BUDGET.json'),
                 gpu_budget_owner='director' if role=='director' else owner,gpu_owner_seconds_budget=limit)
+            if config['condition']=='I':
+                binding=config['mcp']['binding']
+                for group_key,owner_key in [('gpu_job_threads_budget','gpu_owner_threads_budget'),('gpu_job_memory_gib_budget','gpu_owner_memory_gib_budget')]:
+                    if group_key in binding:binding[owner_key]=binding[group_key]//config['max_executors']
         return config
 
     def start(self, owner, role, workspace, prompt, output, entry, fixture=None):

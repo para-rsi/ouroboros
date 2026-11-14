@@ -30,6 +30,8 @@ S/I/D可声明非零`budget.gpu_seconds`，绑定相同的`mcp.binding.gpu_secon
 
 `max_executors`为本任务按实际资源登记的正整数容量，不再限制为2；I声明同样数量的独立任务。GPU工作区使用唯一平铺目录名，避免不同线因同名`workspace`误用同一远程身份。`native.workspace_root`可绑定既有GPU部署目录，`data_path`提供任务数据视图。Host的`RSI_GPU_REMOTE_POOLS`按机器登记SSH目标、base、授权indices、shared_workspace、local_base及必要的path_mappings/data_view；租约保存各卡的实际部署，恢复/查状态/停止沿原部署。`gpu_avoid_shared:true`要求无外部进程、无已有租约且GPU利用率为0，分配前再次检查。单值环境配置仍供已有部署使用；授权列表属于任务环境。
 
+GPU请求可通过host选择已登记执行端，threads/memory_gib在已绑定GPU服务组额度内分配；共享账本预留CPU/内存至终态，I固定均分，D共享整组余量。研究CLI条件组与远端作业的CPU/内存应从同一总额分别划定，不能每条线各取得一份整组资源。原生路径、包ABI、原始空闲显存与扣除池余量后的可租显存分别呈现。排队请求可经已有gpu_control停止，后续真正的新工作另用请求ID和原截止。
+
 从 [配置模板](../examples/director-native.json) 建立本任务配置。模板的预算和授权为空，不能直接启动；绝不借用旧实验额度。所有文件路径用绝对路径，模型 endpoint 不含凭据。`native.host_source` 必须是包含共同自检和原生隔离实现的 Host checkout；具体部署由操作者绑定，不隐式寻找旧实验树。
 
 研究模型单次输出模板为8192 token，与实际量子三组设置一致；CC主入口未显式指定maxTokens时也使用8192，显式任务限额仍随合同绑定。原数学4096配置和其失败原件保留，不原地改写已冻结任务；新的研究配置采用8192。截断后的续接仍受该回合已绑定上限与原总账约束。

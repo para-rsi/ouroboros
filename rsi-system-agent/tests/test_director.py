@@ -91,7 +91,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_four_I_instances_keep_equal_gpu_and_request_shares(self):
         self.config.update(condition='I',max_executors=4,selection={'metric':'dev','mode':'max'},
-            mcp={'binding':{'gpu_mib':4096,'gpu_seconds_budget':100}})
+            mcp={'binding':{'gpu_mib':4096,'gpu_seconds_budget':100,'gpu_job_threads_budget':8,'gpu_job_memory_gib_budget':96}})
         self.config['budget'].update(gpu_seconds=100,model_requests=32)
         tasks=[]
         for index in range(4):
@@ -103,6 +103,8 @@ class ControllerTests(unittest.TestCase):
         for tid,entry in controller.state['tasks'].items():
             b=controller.role_mcp_config(tid,'executor',entry)['mcp']['binding']
             self.assertEqual(b['gpu_owner_seconds_budget'],25)
+            self.assertEqual(b['gpu_owner_threads_budget'],2)
+            self.assertEqual(b['gpu_owner_memory_gib_budget'],24)
         controller.budget.close()
 
     def test_checkpoint_continues_same_owner_workspace_deadline_and_preserves_candidate(self):
