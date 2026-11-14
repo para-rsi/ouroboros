@@ -165,6 +165,17 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'fixed research window remains open'):controller.apply_decision(decision)
         self.assertEqual(controller.state['status'],'running');controller.budget.close()
 
+    def test_D_executor_finish_returns_control_without_restarting_a_completed_line(self):
+        self.config.update(research_stop_policy='fixed-deadline',delivery_reserve_seconds=5)
+        controller=self.controller();controller.dispatch(self.task('a'));entry=controller.state['tasks']['a']
+        entry.update(evidence=str(self.root/'native/a'),output=str(self.root/'tasks/a/RETURN.json'),
+                     deadline_epoch=time.time()+20,native_invocations=1)
+        result=self.result('a');result['candidate']['path']=str(self.base/'start/solver.py');result['action']='finish'
+        controller.finish_return('a',entry,result)
+        self.assertEqual(entry['status'],'completed');self.assertFalse(entry.get('resume_pending',False))
+        self.assertEqual(controller.state['status'],'running');self.assertEqual(len(controller.state['candidates']),1)
+        controller.budget.close()
+
     def test_native_breadth_records_deferred_directions_and_requires_idle_reason(self):
         controller=self.controller();controller.config['backend']='native'
         direction={'id':'question-a','hypothesis':'Researcher chosen','expected_gain':'Unknown, evidence needed',

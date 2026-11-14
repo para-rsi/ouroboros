@@ -6,6 +6,8 @@
 
 ## 启动
 
+D的Executor以finish结束当前局部分配，把结果交回Director，不自动反复续接同一已完成路线；显式checkpoint或可恢复的执行中断仍可续接。S/I的整组固定窗口续接和Director整组固定截止保持不变。
+
 新原生工作区使用任务名短前缀与已有会话UUID生成远端campaign ID，避免运行目录的大小写、下划线或长度导致远端拒绝；真实任务名和工作区对应关系保留在STATE中。已有工作区恢复时沿用原路径，不重命名或覆盖旧记录。Host在任何远端启动前识别的非法ID作为确定未启动处理，释放租约与预留，不进入未知作业轮询。
 
 需要强公共起点时，先用显式Host的`rsi-host prepare-startpoint --request REQUEST.json`评价所选实际成品并产生manifest。请求给出`candidates:[{id,role:initial|public,candidate,startpoint}]`、`evaluation:{metric,mode,command,expected,known_results}`、原deadline、evidence和output。代码页分数可登记为未确认线索，实际最强有效成品决定起点。`CONFIG.startpoint_manifest`将选定目录绑定到共同task与独立任务，保留initial/public两个评分参照。

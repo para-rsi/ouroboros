@@ -793,7 +793,7 @@ class Controller:
                 'assets':[{'id':a['id'],'complete_on_disk':a.get('complete_on_disk'),
                            'execution_access':a.get('execution_access',{})} for a in facts['assets']]}
         continuation = (result.get('action') == 'checkpoint' or result.get('host_evaluation_error') or result.get('native_interruption') or
-            self.config.get('research_stop_policy') == 'fixed-deadline')
+            (self.config['condition'] in ('S','I') and self.config.get('research_stop_policy') == 'fixed-deadline'))
         if result.get('status') == 'completed' and result.get('candidate'):
             if continuation and not result.get('host_evaluation'):
                 original = Path(result['candidate']['path'])
