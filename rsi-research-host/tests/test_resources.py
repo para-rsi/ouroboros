@@ -4,6 +4,17 @@ from unittest.mock import patch
 from rsi_ml import resources as r
 
 class ResourcesTests(unittest.TestCase):
+ def test_director_zero_own_allowance_does_not_hide_available_group_budget(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d));binding=r.read(w/'control/BASELINE_SUPPORT.json')
+   ledger=Path(d)/'group-time.json';r.save(ledger,{'limit_seconds':1000,'jobs':{}})
+   binding.update(gpu_seconds_budget=1000,gpu_owner_seconds_budget=0,gpu_budget_owner='director',gpu_budget_path=str(ledger));r.save(w/'control/BASELINE_SUPPORT.json',binding)
+   value=r.write_context(w,registry);text=(w/'control/RESOURCE_CONTEXT.md').read_text()
+   self.assertEqual(value['status']['gpu_job_wall_remaining_seconds'],0)
+   self.assertEqual(value['status']['gpu_group_job_wall_remaining_seconds'],1000)
+   self.assertIn('本角色自身GPU作业墙钟剩余/总额（秒）：0/0',text)
+   self.assertIn('整组共享GPU作业墙钟剩余/总额（秒）：1000/1000',text)
+
  def test_context_exposes_registered_assets_and_distinguishes_mount_from_execution(self):
   with tempfile.TemporaryDirectory() as d:
    model,w,registry=self.setup_assets(Path(d));r.save(w/'control/JOB.json',{'threads':16,'memory_gib':128,'gpu_mib':81920})

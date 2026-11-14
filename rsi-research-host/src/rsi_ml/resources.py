@@ -229,7 +229,8 @@ def write_context(workspace,registry,native=None):
     lines=['# Host资源事实','',f"核查时间epoch：{context['checked_epoch']:.3f}；原服务截止epoch：{context['support_deadline_epoch']}。",
         '当前观测不增加额度，也不保证独占。文件齐全、执行端可准备、当前原生挂载、实际加载/训练分别判断。',
         '',f"当前任务资源：{json.dumps(status['task_limits'],ensure_ascii=False)}。",
-        f"GPU作业墙钟剩余/总额（秒）：{status['gpu_job_wall_remaining_seconds']}/{status['gpu_job_wall_limit_seconds']}；单作业显存上限MiB：{status['tool_gpu_limit_mib']}。",
+        f"本角色自身GPU作业墙钟剩余/总额（秒）：{status['gpu_job_wall_remaining_seconds']}/{status['gpu_job_wall_limit_seconds']}；单作业显存上限MiB：{status['tool_gpu_limit_mib']}。",
+        f"整组共享GPU作业墙钟剩余/总额（秒）：{status['gpu_group_job_wall_remaining_seconds']}/{status['gpu_group_job_wall_limit_seconds']}。本角色自身0/0不表示整组耗尽；Director可在整组剩余额度内向Executor分配。",
         f"GPU服务CPU/内存与可用余量：{json.dumps(status['gpu_job_resources'],ensure_ascii=False)}。训练执行端与当前研究CLI的限额分别计算。",
         '', '| 执行端GPU | 型号 | 总/空闲MiB |','| --- | --- | ---: |']
     lines += [f"| {cell(g['host'])}:{g['index']} | {cell(g['name'])} | {g['total_mib']}/{g['free_mib']} |" for g in status['authorized_gpu_pool']]
