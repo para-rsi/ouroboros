@@ -591,9 +591,12 @@ class Controller:
         start=manifest.get('selected',{}).get('evaluation',{}).get('value')
         frontiers=[]
         for kind,reference in manifest.get('frontiers',{}).items():
+            if not isinstance(reference,dict):continue
             value=reference.get('value')
-            if (type(value) in (int,float) and math.isfinite(value) and
-                    (not metric or reference.get('metric',metric)==metric)):
+            same_family=(settings.get('metric_family') is not None and
+                         settings['metric_family']==reference.get('metric_family'))
+            if (type(value) in (int,float) and math.isfinite(value) and reference.get('verified') is True and
+                    (not metric or reference.get('metric',metric)==metric or same_family)):
                 frontiers.append({'kind':kind,**reference})
         known=max(frontiers,key=lambda ref:sign*ref['value']) if frontiers else None
         limits=self.config['budget'];requests=self.budget.data['requests']
