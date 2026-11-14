@@ -8,7 +8,8 @@ import tempfile
 import time
 import unittest
 
-from rsi_ml.native_execution import build_cli, read, save, support_services, terminate_tree
+from rsi_ml.native_execution import build_cli, decode_native_object, read, run_request, save, support_services, terminate_tree
+from unittest.mock import patch
 
 
 def running(pid):
@@ -19,6 +20,33 @@ def running(pid):
 
 
 class NativeExecutionTests(unittest.TestCase):
+    def test_complete_fenced_json_is_accepted_without_guessing_or_repairing_fields(self):
+        expected={'id':'director-r2','action':'dispatch','tasks':[{'id':'t104'}]}
+        for text in [json.dumps(expected),'```json\n'+json.dumps(expected)+'\n```']:
+            self.assertEqual(decode_native_object(text),expected)
+        for text in ['[]','Explanation\n'+json.dumps(expected),'```json\n{"incomplete":']:
+            with self.assertRaises(ValueError):decode_native_object(text)
+
+    def test_fresh_declared_output_survives_unstructured_final_but_stale_file_does_not(self):
+        runtime=Path(__file__).resolve().parents[1]/'control/housing-v3-ds41-20261023'
+        sys.path.insert(0,str(runtime))
+        for fresh in (True,False):
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp);work=root/'work';work.mkdir();out=work/'DECISION.json'
+                expected={'id':'decision','action':'wait','based_on_revision':8}
+                if not fresh:save(out,expected);os.utime(out,(1,1))
+                def finished(*args,**kwargs):
+                    if fresh:save(out,expected)
+                    return {'exit_code':0,'completed':False,'failure':'CODEX_STRUCTURED_OUTPUT_MISSING',
+                            'result_event':{'is_error':False},'response_models':[]}
+                request={'schema_version':1,'workspace':str(work),'evidence':str(root/'evidence'),
+                         'prompt':'fixture','session':'fixture','deadline_epoch':time.time()+20,
+                         'native':{'executor':'codex'},'model_gateway':{'port':9,'owner':'fixture'},
+                         'cli':{'output_path':str(out)}}
+                with patch('ds41_runtime.run_turn',side_effect=finished):code=run_request(request)
+                self.assertEqual(code,0 if fresh else 1)
+                self.assertEqual((root/'evidence/DECLARED_OUTPUT_RECOVERY.json').exists(),fresh)
+
     def test_mcp_required_config_and_cli_permissions(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'mcp.json'

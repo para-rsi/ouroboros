@@ -28,6 +28,15 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def decode_native_object(text):
+    lines=text.strip().splitlines()
+    if len(lines)>2 and lines[0].lower() in ('```','```json') and lines[-1]=='```':
+        text='\n'.join(lines[1:-1])
+    value=json.loads(text)
+    if not isinstance(value,dict):raise ValueError('Expected a JSON object')
+    return value
+
+
 def save(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +240,9 @@ def run_request(request):
         restore_references(workspace, read(request['resource_registry']), references)
     sys.path.insert(0, str(RUNTIME))
     from ds41_runtime import run_turn
+    declared_output=request['cli'].get('output_path')
+    output_before=(Path(declared_output).stat().st_mtime_ns
+                   if declared_output and Path(declared_output).is_file() else None)
     began = time.time()
     try:
         mounts = workspace / 'control/RESOURCE_MOUNTS.json'
@@ -259,11 +271,22 @@ def run_request(request):
                 request['deadline_epoch'], threads=n.get('threads', 2), cpu_slot=n.get('cpu_slot', 0),
                 memory_gib=n.get('memory_gib', 4), max_turns=request['cli'].get('max_turns', 48),
                 readonly_extra=request.get('readonly', []), execution=request)
+        output = request['cli'].get('output_path')
+        if (result.get('exit_code')==0 and result.get('failure')=='CODEX_STRUCTURED_OUTPUT_MISSING' and output):
+            target=Path(output).resolve()
+            if not target.is_relative_to(workspace):raise ValueError('Structured output must remain in the owned workspace')
+            if target.is_file() and target.stat().st_mtime_ns!=output_before:
+                try:declared=decode_native_object(target.read_text())
+                except ValueError:pass
+                else:
+                    save(evidence/'DECLARED_OUTPUT_RECOVERY.json',{'original_failure':result['failure'],'source':str(target)})
+                    result={**result,'failure':None,'completed':True,
+                        'result_event':{**(result.get('result_event') or {}),'structured_output':declared},
+                        'structured_output_source':'declared_output_file'}
         code = result['exit_code']
         if not result['completed'] or result.get('failure'):
             code = code or 1
         structured = (result.get('result_event') or {}).get('structured_output')
-        output = request['cli'].get('output_path')
         if code == 0 and output and isinstance(structured, dict):
             if not Path(output).resolve().is_relative_to(workspace):
                 raise ValueError('Structured output must remain in the owned workspace')
@@ -275,6 +298,7 @@ def run_request(request):
                    'failure': result.get('failure'), 'namespace_cleanup_pending': result.get('namespace_cleanup_pending', False),
                    'native_error': result.get('native_error'),
                    'cleanup_pid': result.get('cleanup_pid'), 'seconds': time.time() - began}
+        receipt['structured_output_source']=result.get('structured_output_source')
         save(evidence / 'EXIT.json', receipt)
         return code
     except Exception as error:

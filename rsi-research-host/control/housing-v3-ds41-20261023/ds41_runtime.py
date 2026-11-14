@@ -325,9 +325,8 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         result.update(ended_epoch=time.time(), seconds=time.time() - started)
         if codex and result.get('result_event') and not result.get('failure'):
             try:
-                structured = json.loads(Path(command[command.index('-o') + 1]).read_text())
-                if not isinstance(structured, dict):
-                    raise ValueError('Expected an object')
+                from rsi_ml.native_execution import decode_native_object
+                structured = decode_native_object(Path(command[command.index('-o') + 1]).read_text())
                 result['result_event']['structured_output'] = structured
             except (OSError, ValueError):
                 result['failure'] = 'CODEX_STRUCTURED_OUTPUT_MISSING'
