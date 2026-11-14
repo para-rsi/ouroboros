@@ -69,7 +69,8 @@ from pathlib import Path
 from rsi_ml.remote_gpu import RemoteGPU
 rows=json.loads(sys.argv[1]);workspace=Path(sys.argv[2]);out=[]
 for row in rows:
- bridge=RemoteGPU({'host':os.environ['RSI_GPU_REMOTE_HOST'],'login_user':os.environ['RSI_GPU_LOGIN_USER'],'base':os.environ['RSI_REMOTE_BASE'],'gpu':str(row['index']),'gpu_limit_mib':row['mib'],'deadline_epoch':row['deadline_epoch'],'shared_workspace':True},workspace,workspace/'.deployment/gpu-read')
+ target=row.get('remote_deployment') or {'host':os.environ['RSI_GPU_REMOTE_HOST'],'login_user':os.environ.get('RSI_GPU_LOGIN_USER',''),'base':os.environ['RSI_REMOTE_BASE'],'shared_workspace':True}
+ bridge=RemoteGPU({**target,'gpu':str(row['index']),'gpu_limit_mib':row['mib'],'deadline_epoch':row['deadline_epoch']},workspace,workspace/'.deployment/gpu-read')
  status=bridge.request({'op':'status','name':row['job_id']})
  if not status.get('ok'):raise RuntimeError('Existing job status unavailable')
  out.append({'job_id':row['job_id'],'status':status})

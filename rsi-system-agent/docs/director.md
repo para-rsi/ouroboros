@@ -24,7 +24,9 @@ RETURN.route_reviews承载研究者对不可行或无高收益方向的判断、
 
 Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkpoint经验证保存后续接同一工作区、原生会话、原截止与请求账本。`research_stop_policy:fixed-deadline`配合`delivery_reserve_seconds`把研究期有效返回作为阶段候选，在研究截止选择已保存的最好候选；没有有效阶段候选时，S/I在原总截止内续接原会话，用文件工具整理已有成果并交付，不再启动研究服务或新实验。原生S/I/D对照统一要求fixed-deadline并明确原预算内收尾预留；agent-decides仅保留工程模拟fixture的控制流用法。Director也可checkpoint，固定窗口在研究阶段延续、closeout阶段最终选定。副本、评测回执、续接和失败留在本轮目录，输入与其它I实例保持只读隔离。时间预留不另增模型请求；请求耗尽仍可能导致无法交付。
 
-单研究者S可声明非零`budget.gpu_seconds`，同时绑定相同的`mcp.binding.gpu_seconds_budget`、显存和现有GPU服务。此额度按GPU作业墙钟计，含排队；在control/GPU_BUDGET.json按作业预留、结束后结算，跨原生续接保持。实际加速器忙时无法确认时，COST.gpu_seconds为null，作业墙钟和预留单列。I/D继续使用GPU0，跨工作区的GPU总账尚未接入。`native.workspace_root`可使用既有GPU部署的平铺workspaces目录，`gpu_cpu_slot`绑定远端CPU槽，`data_path`提供实际任务数据视图。
+S/I/D可声明非零`budget.gpu_seconds`，绑定相同的`mcp.binding.gpu_seconds_budget`、显存和现有GPU服务。各工作区通过Host在整组`control/GPU_BUDGET.json`中加锁预留、结算GPU作业墙钟，含排队；每条线分别记账，续接不重置。I固定均分，不转移余额；D在子任务`budget.gpu_seconds`中分配上限，未分配的线为0，Director不直接开展GPU实验。未花掉的时间仍属于整组，下一条获分配的线可使用。实际加速器忙时无法确认时，COST.gpu_seconds为null，作业墙钟和预留单列。
+
+`max_executors`为本任务按实际资源登记的正整数容量，不再限制为2；I声明同样数量的独立任务。GPU工作区使用唯一平铺目录名，避免不同线因同名`workspace`误用同一远程身份。`native.workspace_root`可绑定既有GPU部署目录，`data_path`提供任务数据视图。Host的`RSI_GPU_REMOTE_POOLS`按机器登记SSH目标、base、授权indices、shared_workspace、local_base及必要的path_mappings/data_view；租约保存各卡的实际部署，恢复/查状态/停止沿原部署。`gpu_avoid_shared:true`要求无外部进程、无已有租约且GPU利用率为0，分配前再次检查。单值环境配置仍供已有部署使用；授权列表属于任务环境。
 
 从 [配置模板](../examples/director-native.json) 建立本任务配置。模板的预算和授权为空，不能直接启动；绝不借用旧实验额度。所有文件路径用绝对路径，模型 endpoint 不含凭据。`native.host_source` 必须是包含共同自检和原生隔离实现的 Host checkout；具体部署由操作者绑定，不隐式寻找旧实验树。
 

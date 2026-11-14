@@ -45,8 +45,8 @@ def validate(config):
         raise ValueError('Use schema_version 1 and condition S, I or D')
     if config.get('backend') not in ('native', 'simulation'):
         raise ValueError('Choose native or explicitly marked simulation backend')
-    if type(config.get('max_executors')) is not int or not 1 <= config['max_executors'] <= 2:
-        raise ValueError('First version supports one or two active executors')
+    if type(config.get('max_executors')) is not int or config['max_executors'] < 1:
+        raise ValueError('Declare a positive executor capacity for this task resource binding')
     budget = config['budget']
     if config['backend']=='native':
         policy=config.setdefault('research_stop_policy','fixed-deadline')
@@ -64,9 +64,9 @@ def validate(config):
     gpu_seconds = budget.get('gpu_seconds')
     if gpu_seconds != 0:
         binding = config.get('mcp', {}).get('binding', {})
-        if (config['condition'] != 'S' or type(gpu_seconds) is not int or gpu_seconds <= 0 or
+        if (type(gpu_seconds) is not int or gpu_seconds <= 0 or
                 binding.get('gpu_seconds_budget') != gpu_seconds or not binding.get('gpu_mib')):
-            raise ValueError('GPU use requires a single S owner with a matching Host GPU time/memory binding')
+            raise ValueError('GPU use requires a matching whole-group Host GPU time/memory binding')
     if config.get('u_enabled', False):
         raise ValueError('U is disabled in architecture comparisons')
     evaluation = config.get('evaluation')
@@ -354,13 +354,16 @@ class Controller:
             'ledger_source': str(self.root / 'COST.json'), 'generated_epoch': time.time()})
         self.last_live_publish = time.time()
         if self.config['budget'].get('gpu_seconds'):
-            ledgers = [read_json(Path(e['workspace'])/'control/GPU_BUDGET.json')
-                       for e in self.state['tasks'].values() if (Path(e['workspace'])/'control/GPU_BUDGET.json').exists()]
-            jobs = [job for ledger in ledgers for job in ledger['jobs'].values()]
+            path=self.root/'control/GPU_BUDGET.json'
+            ledger=read_json(path) if path.exists() else {}
+            jobs=list(ledger.get('jobs',{}).values())
             with self.budget.lock:
                 self.budget.data.update(gpu_seconds=None if jobs else 0,
                     gpu_job_wall_seconds=sum(job.get('charged_seconds',0) for job in jobs),
-                    gpu_job_reserved_seconds=sum(job.get('reserved_seconds',0) for job in jobs))
+                    gpu_job_reserved_seconds=sum(job.get('reserved_seconds',0) for job in jobs),
+                    gpu_job_wall_by_line={owner:{'charged_seconds':sum(j.get('charged_seconds',0) for j in jobs if j.get('owner')==owner),
+                        'reserved_seconds':sum(j.get('reserved_seconds',0) for j in jobs if j.get('owner')==owner)}
+                        for owner in {j.get('owner') for j in jobs}})
                 self.budget.save()
 
     def method_entries(self):
@@ -397,6 +400,12 @@ class Controller:
                 raise ValueError('Executor allocation exceeds the whole-system budget: ' + key)
             if self.config['condition'] == 'I' and limit != self.config['budget'][key] // self.config['max_executors']:
                 raise ValueError('I instances require fixed equal request/byte allocations without transfer')
+        gpu_total=self.config['budget'].get('gpu_seconds',0)
+        gpu_limit=task['budget'].get('gpu_seconds')
+        if gpu_limit is not None and (type(gpu_limit) is not int or not 0 <= gpu_limit <= gpu_total):
+            raise ValueError('Executor GPU allocation exceeds the group budget')
+        if self.config['condition']=='I' and gpu_limit is not None and gpu_limit!=gpu_total//self.config['max_executors']:
+            raise ValueError('I instances require fixed equal GPU allocations without transfer')
         allowed = {str(Path(self.config['task']['startpoint']).resolve()): self.root / 'inputs/startpoint'}
         allowed[str(self.root / 'inputs/startpoint')] = self.root / 'inputs/startpoint'
         # A new route can start from the common baseline or a returned artifact, never an implicit best.
@@ -426,6 +435,8 @@ class Controller:
                 raise ValueError('Plan followup must identify an accessible saved candidate')
             entry['plan_followup_candidate_id']=followup['id']
         workspace_root = self.config.get('native', {}).get('workspace_root')
+        if not workspace_root and gpu_total:
+            workspace_root=self.root/'gpu-workspaces'
         if workspace_root:
             entry['workspace'] = str(Path(workspace_root) / (self.root.name + '-' + tid))
         occupied_slots = {e.get('cpu_slot') for e in self.state['tasks'].values() if e['status'] in ('pending', 'running', 'evaluating')}
@@ -434,6 +445,17 @@ class Controller:
         self.budget.owner_limits[tid] = task['budget']
         self.save()  # Ownership is durable before launching anything.
         self.event('dispatch', {'task': task})
+
+    def role_mcp_config(self, owner, role, entry):
+        config=copy.deepcopy(self.config)
+        total=config['budget'].get('gpu_seconds',0)
+        if total:
+            if role=='director':limit=0
+            elif config['condition']=='I':limit=total//config['max_executors']
+            else:limit=entry['task']['budget'].get('gpu_seconds',total if config['condition']=='S' else 0)
+            config['mcp']['binding'].update(gpu_budget_path=str(self.root/'control/GPU_BUDGET.json'),
+                gpu_budget_owner='director' if role=='director' else owner,gpu_owner_seconds_budget=limit)
+        return config
 
     def start(self, owner, role, workspace, prompt, output, entry, fixture=None):
         invocation = entry.get('native_invocations', 0) + 1
@@ -453,7 +475,7 @@ class Controller:
                 'fixture': fixture}
         if self.config['backend'] == 'native' and not entry.get('delivery_only'):
             spec['expected_host_commit'] = read_json(self.root / 'VERSIONS.json')['host_commit']
-            connection = prepare_mcp(workspace, self.config, entry['deadline_epoch'], self.config['native']['host_source'])
+            connection = prepare_mcp(workspace, self.role_mcp_config(owner,role,entry), entry['deadline_epoch'], self.config['native']['host_source'])
             entry['deadline_epoch'] = connection.pop('effective_deadline_epoch', entry['deadline_epoch'])
             spec['deadline_epoch'] = entry['deadline_epoch']
             spec.update(connection)

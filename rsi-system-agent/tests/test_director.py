@@ -70,6 +70,41 @@ class ControllerTests(unittest.TestCase):
     def controller(self):
         return Controller(self.root, self.config)
 
+    def test_D_gpu_lines_share_group_ledger_with_director_allocations(self):
+        self.config.update(max_executors=4,mcp={'binding':{'gpu_mib':4096,'gpu_seconds_budget':100}})
+        self.config['budget']['gpu_seconds']=100
+        controller=self.controller()
+        for index,seconds in enumerate((40,30,20,10)):
+            task=self.task('line'+str(index));task['budget']['gpu_seconds']=seconds
+            controller.dispatch(task)
+        with self.assertRaisesRegex(ValueError,'executor limit'):controller.dispatch(self.task('overflow'))
+        bindings=[controller.role_mcp_config(tid,'executor',entry)['mcp']['binding']
+                  for tid,entry in controller.state['tasks'].items()]
+        self.assertEqual(len({b['gpu_budget_path'] for b in bindings}),1)
+        self.assertEqual(len({Path(e['workspace']).name for e in controller.state['tasks'].values()}),4)
+        self.assertEqual([b['gpu_owner_seconds_budget'] for b in bindings],[40,30,20,10])
+        self.assertTrue(all(b['gpu_seconds_budget']==100 for b in bindings))
+        for owner in ('director-0','director-1'):
+            b=controller.role_mcp_config(owner,'director',{})['mcp']['binding']
+            self.assertEqual(b['gpu_owner_seconds_budget'],0);self.assertEqual(b['gpu_budget_owner'],'director')
+        controller.budget.close()
+
+    def test_four_I_instances_keep_equal_gpu_and_request_shares(self):
+        self.config.update(condition='I',max_executors=4,selection={'metric':'dev','mode':'max'},
+            mcp={'binding':{'gpu_mib':4096,'gpu_seconds_budget':100}})
+        self.config['budget'].update(gpu_seconds=100,model_requests=32)
+        tasks=[]
+        for index in range(4):
+            task=self.task('i'+str(index));task['budget'].update(model_requests=8,request_bytes=25000)
+            tasks.append(task)
+        self.config['independent_tasks']=tasks
+        controller=self.controller()
+        for task in tasks:controller.dispatch(task)
+        for tid,entry in controller.state['tasks'].items():
+            b=controller.role_mcp_config(tid,'executor',entry)['mcp']['binding']
+            self.assertEqual(b['gpu_owner_seconds_budget'],25)
+        controller.budget.close()
+
     def test_checkpoint_continues_same_owner_workspace_deadline_and_preserves_candidate(self):
         self.config.update(condition='S', max_executors=1, independent_tasks=[self.task('a')],
                            selection={'metric':'dev','mode':'max'})
