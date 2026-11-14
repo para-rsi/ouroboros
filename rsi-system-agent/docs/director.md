@@ -22,6 +22,8 @@ RETURN.route_reviews承载研究者对不可行或无高收益方向的判断、
 
 起点frontiers同时保存Host实际重放最好reproduced_best、官方榜首leaderboard_best和reported_references列表。每个参照带来源、指标、输入条件、划分、微调和精度及核实状态；缺项为unknown/null。API已执行与开放权重方法可离线、本机离线复现尚未完成分别记录。metric_family可声明本地与平台的同名指标族；跨划分差值仍只作描述，未知或未核实参照不用于确定的差距数值。
 
+可选solution_api在同一既有模型网关下提供`http://model.rsi/task-api/models|forecast|call|cost`的POST接口；密钥留宿主，研究者用原生文件/Bash调用，不新增控制Agent。此任务接口按DS/GLMFlash范围接纳任务预测/数据生成，禁用工具代理；正式调用前登记样本/路数/最大请求及成本预估，调用按ID保存回执，重复查询不重放、未知中断保留。输入可使用已登记数据/自己工作区内图片fileURI，由宿主编码，图像预处理和推理参数仍由研究者决定。EXPERIMENT_API_COST及提供方原始usage与控制调用COST分账，推理窗口服从原研究/子任务截止，最终离线交付合同不变。
+
 每次保存候选保留研究者的next_plan，后续plan_outcome与该候选ID成对写入现有candidates状态和candidate.followup事件；Host分数、原生记录、报告缺口和失败各有来源，旧返回缺少计划时不补造。D从已返回候选目录派发时记录实际code_parent_candidate_id；若仅继续其问题但从共同代码起步，可显式传followup_candidate_id，计划跟进与代码派生分别保存。CC主入口同样在原checkpoint/trace保存计划、实际报告和宿主终态快照。以上只是未来U的真实经历，不调用U。
 
 Executor RETURN可加`action:checkpoint|finish`，旧返回缺省finish。checkpoint经验证保存后续接同一工作区、原生会话、原截止与请求账本。`research_stop_policy:fixed-deadline`配合`delivery_reserve_seconds`把研究期有效返回作为阶段候选，在研究截止选择已保存的最好候选；没有有效阶段候选时，S/I在原总截止内续接原会话，用文件工具整理已有成果并交付，不再启动研究服务或新实验。原生S/I/D对照统一要求fixed-deadline并明确原预算内收尾预留；agent-decides仅保留工程模拟fixture的控制流用法。Director也可checkpoint，固定窗口在研究阶段延续、closeout阶段最终选定。副本、评测回执、续接和失败留在本轮目录，输入与其它I实例保持只读隔离。时间预留不另增模型请求；请求耗尽仍可能导致无法交付。

@@ -274,6 +274,8 @@ class Controller:
         self.state.setdefault('candidates', [])
         for tid, entry in self.state['tasks'].items():
             self.budget.owner_limits[tid] = entry['task']['budget']
+            if entry.get('deadline_epoch'):self.budget.owner_deadlines[tid]=entry['deadline_epoch']
+            self.budget.owner_workspaces[tid]=entry['workspace']
         (self.root / 'live').mkdir(exist_ok=True)
         self.publish_live(force=True)
 
@@ -306,7 +308,7 @@ class Controller:
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
         implementation.mkdir()
-        for name in ('director.py', 'director_native.py', 'director_budget.py', 'mcp_binding.py'):
+        for name in ['director.py','director_native.py','director_budget.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             shutil.copyfile(HERE / name, implementation / name)
         if self.config['backend'] == 'native':
             host = Path(self.config['native']['host_source'])
@@ -513,6 +515,8 @@ class Controller:
                         spec['readonly'].append(str(parent))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
+        self.budget.owner_deadlines[owner]=entry['deadline_epoch']
+        self.budget.owner_workspaces[owner]=str(workspace)
         command = [sys.executable, '-m', 'rsi_agent.director_native', str(evidence / 'SPEC.json')]
         with (evidence / 'helper.log').open('a') as log:
             process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
@@ -554,6 +558,10 @@ class Controller:
                        'delivery_only': entry.get('delivery_only',False),
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
+            if self.config.get('solution_api'):
+                context['task_inference_api']={'virtual_base':'http://model.rsi/task-api',
+                    'guide':self.config['solution_api'].get('guide'),
+                    'purpose':'Task sample prediction/data generation only; report a forecast first, costs separate from control calls; final output must remain offline.'}
             if context['previous_checkpoint'] is None and entry.get('plan_followup_candidate_id'):
                 parent=next(r for r in self.state['candidates'] if r.get('id')==entry['plan_followup_candidate_id'])
                 context['previous_checkpoint']=parent['return']
@@ -638,6 +646,10 @@ class Controller:
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
         context['direction_pool']=self.state.get('direction_pool',[])
         context['research_capacity']=self.state.get('research_capacity',{})
+        if self.config.get('solution_api'):
+            context['task_inference_api']={'virtual_base':'http://model.rsi/task-api',
+                'guide':self.config['solution_api'].get('guide'),'cost':str(self.root/'live/EXPERIMENT_API_COST.json'),
+                'purpose':'Available to Executors for task data/model inference; estimates and actual costs separate from research control calls.'}
         context['previous_checkpoint']={'selection':self.state.get('saved_selection'),
             'research_progress':self.research_progress()}
         prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
@@ -995,7 +1007,7 @@ class Controller:
         write_json(self.root/'RESULT.json',result)
 
     def check_implementation(self):
-        for name in ('director.py', 'director_native.py', 'director_budget.py', 'mcp_binding.py'):
+        for name in ['director.py','director_native.py','director_budget.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
         if self.config['backend'] == 'native':

@@ -33,6 +33,9 @@ class ModelBudget:
         self.upstreams = set()
         self.owner_limits = {}
         self.owner_phases = {}
+        self.owner_deadlines = {}
+        self.owner_workspaces = {}
+        self.task_api = None
         self.denied_owners = set()
         self.denied_reasons = {}
         self.save()
@@ -104,6 +107,9 @@ class ModelBudget:
 
     def start(self, key):
         budget = self
+        if self.config.get('solution_api'):
+            from rsi_agent.task_api import TaskAPI
+            self.task_api=TaskAPI(self,key)
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -112,6 +118,12 @@ class ModelBudget:
             def do_POST(self):
                 owner = self.headers.get('X-RSI-Owner')
                 path = self.path.split('?')[0]
+                if owner and path.startswith('/task-api/') and budget.task_api:
+                    try:body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    except (ValueError,KeyError):self.send_error(400);return
+                    code,result=budget.task_api.handle(owner,path.rsplit('/',1)[-1],body)
+                    encoded=json.dumps(result,ensure_ascii=False).encode();self.send_response(code)
+                    self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(encoded)));self.end_headers();self.wfile.write(encoded);return
                 if not owner or path not in ('/v1/messages', '/v1/responses'):
                     self.send_error(404)
                     return
@@ -213,6 +225,7 @@ class ModelBudget:
             pass
 
     def close(self):
+        if self.task_api:self.task_api.close()
         if self.server:
             self.server.shutdown()
             self.server.server_close()

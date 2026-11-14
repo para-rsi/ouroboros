@@ -70,6 +70,14 @@ class ControllerTests(unittest.TestCase):
     def controller(self):
         return Controller(self.root, self.config)
 
+    def test_solution_api_source_is_part_of_the_frozen_implementation(self):
+        self.config['solution_api']={'base_url':'http://127.0.0.1:9'}
+        controller=self.controller();frozen=self.root/'implementation/task_api.py'
+        self.assertTrue(frozen.is_file());controller.check_implementation()
+        frozen.write_text('different API implementation')
+        with self.assertRaisesRegex(ValueError,'Implementation changed'):controller.check_implementation()
+        controller.budget.close()
+
     def test_D_gpu_lines_share_group_ledger_with_director_allocations(self):
         self.config.update(max_executors=4,mcp={'binding':{'gpu_mib':4096,'gpu_seconds_budget':100}})
         self.config['budget']['gpu_seconds']=100
