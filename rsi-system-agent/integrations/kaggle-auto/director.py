@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v9'
+ROLE_VERSION = 'director-executor-v10'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -73,6 +73,10 @@ def validate(config):
     if evaluation and (not evaluation.get('metric') or evaluation.get('mode') not in ('min', 'max') or
                        not isinstance(evaluation.get('command'), list)):
         raise ValueError('Host evaluation requires an explicit metric, direction and scorer argv')
+    delivery = config.get('delivery_validation')
+    if delivery and (not evaluation or delivery.get('metric') != 'delivery_valid' or
+                     delivery.get('mode') != 'max' or not isinstance(delivery.get('command'), list)):
+        raise ValueError('Delivery qualification needs development evaluation and a delivery_valid scorer')
     reserve = config.get('closeout', {})
     for key in ('seconds', 'model_requests'):
         value = reserve.get(key, 0)
@@ -203,6 +207,22 @@ def native_session(evidence):
     return None
 
 
+def freeze_candidate(candidate, folder):
+    """Keep the scored file and its full bundle together for later inheritance."""
+    folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
+    frozen=dict(candidate)
+    for field in ('path','delivery_path'):
+        if not candidate.get(field):
+            continue
+        source=Path(candidate[field]);name=source.name
+        if field=='delivery_path' and name==Path(candidate['path']).name:
+            name='delivery-'+name
+        target=folder/name
+        shutil.copyfile(source,target);target.chmod(0o400)
+        frozen[field]=str(target)
+    return frozen
+
+
 def native_recovery_reason(evidence):
     evidence=Path(evidence)
     exit_path=evidence/'EXIT.json'
@@ -272,12 +292,34 @@ class Controller:
             self.save()
         self.budget = ModelBudget(self.root, self.config, parent=budget_parent)
         self.state.setdefault('candidates', [])
+        if not resume:
+            self.register_baselines()
         for tid, entry in self.state['tasks'].items():
             self.budget.owner_limits[tid] = entry['task']['budget']
             if entry.get('deadline_epoch'):self.budget.owner_deadlines[tid]=entry['deadline_epoch']
             self.budget.owner_workspaces[tid]=entry['workspace']
         (self.root / 'live').mkdir(exist_ok=True)
         self.publish_live(force=True)
+
+    def register_baselines(self):
+        manifest=self.root/'inputs/STARTPOINT.json'
+        if not self.config.get('delivery_validation') or not manifest.is_file():
+            return
+        for baseline in read_json(manifest).get('candidates',[]):
+            receipt=baseline['evaluation'];delivery=receipt.get('delivery',{})
+            if delivery.get('valid') is not True:
+                continue
+            tid='baseline-'+baseline['id'];folder=self.root/'candidates'/tid
+            paths=freeze_candidate({'path':receipt['candidate'],'delivery_path':delivery['candidate']},folder)
+            result={'status':'completed','task_id':tid,'candidate':paths,'delivery_validation':delivery,
+                'evaluation':{'config':{'metric':receipt['metric'],'mode':receipt['mode'],
+                    'protocol':receipt['protocol'],'receipt':baseline['host_evaluation']},
+                    'results':{**receipt['results'],receipt['metric']:receipt['value']}},
+                'host_evaluation':baseline['host_evaluation']}
+            self.state['candidates'].append({'id':tid,'task_id':tid,'return':result,
+                'source':'host_qualified_startpoint','next_plan':None,'plan_status':'not_applicable',
+                'code_parent_candidate_id':None,'followups':[]})
+        self.save()
 
     def prepare_inputs(self):
         inputs = self.root / 'inputs'
@@ -359,7 +401,8 @@ class Controller:
         write_json(folder / 'STATE.json', {'revision': self.state['revision'], 'phase': self.state['phase'],
             'status': self.state['status'],
             'candidates': [{'task_id': row['task_id'], 'candidate': row['return']['candidate'],
-                'evaluation': row['return']['evaluation']} for row in self.state.get('candidates', [])],
+                'evaluation': row['return']['evaluation'],
+                'delivery_validation':row['return'].get('delivery_validation')} for row in self.state.get('candidates', [])],
             'tasks': {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
                 for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()})
         write_json(folder / 'COST.json', {**self.budget_context(), 'view_only': True,
@@ -648,6 +691,9 @@ class Controller:
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
         context['direction_pool']=self.state.get('direction_pool',[])
+        context['candidate_pool']=[{'task_id':r['task_id'],'candidate':r['return']['candidate'],
+            'evaluation':r['return']['evaluation'],'delivery_validation':r['return'].get('delivery_validation')}
+            for r in self.state.get('candidates',[])]
         context['research_capacity']=self.state.get('research_capacity',{})
         if self.config.get('solution_api'):
             context['task_inference_api']={'virtual_base':'http://model.rsi/task-api',
@@ -710,6 +756,12 @@ class Controller:
                 if not value.is_relative_to(Path(entry['workspace'])) or not value.is_file():
                     raise ValueError('Candidate is not an artifact in the owned workspace')
                 candidate['path'] = str(value)
+                if candidate.get('delivery_path'):
+                    delivery = Path(candidate['delivery_path'])
+                    delivery = (delivery if delivery.is_absolute() else Path(entry['workspace']) / delivery).resolve()
+                    if not delivery.is_relative_to(Path(entry['workspace'])) or not delivery.is_file():
+                        raise ValueError('Delivery is not an artifact in the owned workspace')
+                    candidate['delivery_path'] = str(delivery)
             if result.get('action', 'finish') not in ('checkpoint', 'finish'):
                 raise ValueError('Return action must be checkpoint or finish')
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -741,6 +793,15 @@ class Controller:
         request = {'candidate': result['candidate']['path'], 'evaluation': settings,
             'workspace': entry['workspace'], 'evidence': str(folder),
             'deadline_epoch': entry['deadline_epoch']}
+        if self.config.get('delivery_validation'):
+            delivery_settings=copy.deepcopy(self.config['delivery_validation'])
+            delivery_settings.setdefault('known_results',[])
+            for record in self.state['candidates']:
+                prior=record['return'].get('delivery_validation',{})
+                if prior.get('valid'):
+                    delivery_settings['known_results'].append({'candidate':prior['candidate'],'receipt':prior['receipt']})
+            request.update(delivery_candidate=result['candidate'].get('delivery_path'),
+                           delivery_validation=delivery_settings)
         write_json(folder / 'REQUEST.json', request)
         source = Path(self.config['native']['host_source'])
         python = self.config['native'].get('host_python', sys.executable)
@@ -769,6 +830,11 @@ class Controller:
             result['candidate'] = {**result['candidate'], 'original_path': result['candidate']['path'],
                                    'path': receipt['candidate']}
             result['host_evaluation'] = str(receipt_path)
+            if self.config.get('delivery_validation'):
+                result['delivery_validation']=receipt.get('delivery',{'valid':False,'reason':'No Host delivery qualification'})
+                result['candidate'].pop('delivery_path',None)
+                if result['delivery_validation'].get('valid'):
+                    result['candidate']['delivery_path']=result['delivery_validation']['candidate']
         except (OSError, ValueError, KeyError, TypeError) as error:
             result = failure(tid, 'Host candidate evaluation failed: ' + str(error))
             scorer_result = Path(operation['folder'])/'SCORER_RESULT.json'
@@ -795,7 +861,10 @@ class Controller:
         continuation = (result.get('action') == 'checkpoint' or result.get('host_evaluation_error') or result.get('native_interruption') or
             (self.config['condition'] in ('S','I') and self.config.get('research_stop_policy') == 'fixed-deadline'))
         if result.get('status') == 'completed' and result.get('candidate'):
-            if continuation and not result.get('host_evaluation'):
+            if self.config.get('delivery_validation') and result['candidate'].get('delivery_path'):
+                result['candidate']=freeze_candidate(result['candidate'],self.root/'candidates'/
+                    (tid+'-'+str(entry.get('native_invocations',0))))
+            elif continuation and not result.get('host_evaluation'):
                 original = Path(result['candidate']['path'])
                 saved = self.root / 'candidates' / (tid + '-' + str(entry.get('native_invocations', 0))) / original.name
                 saved.parent.mkdir(parents=True, exist_ok=True)
@@ -839,7 +908,7 @@ class Controller:
         self.event('return', {'task_id': tid, 'return': result})
 
     def choose(self, tid, path, final=True):
-        entry = self.state['tasks'][tid]
+        entry = self.state['tasks'].get(tid,{})
         matches = [record['return'] for record in self.state['candidates']
                    if record['task_id'] == tid and record['return']['candidate']['path'] == str(Path(path).resolve())]
         result = matches[-1] if matches else entry.get('return', {})
@@ -856,18 +925,24 @@ class Controller:
             self.state['revision'] += 1
             self.save()
             return
+        delivery=result.get('delivery_validation',{})
+        if self.config.get('delivery_validation') and delivery.get('valid') is not True:
+            raise ValueError('Candidate has a development score but no qualified delivery: '+delivery.get('reason','incomplete delivery'))
+        selected_path=candidate['delivery_path'] if self.config.get('delivery_validation') else path
         if self.state.get('selection'):
             if self.state['selection']['task_id'] != tid or self.state['selection']['source'] != str(path):
                 raise ValueError('Final candidate is already locked')
             self.finish('completed')
             return
         # Freeze selected bytes before any final evaluator may read them.
-        target = self.root / 'selected' / Path(path).name
+        target = self.root / 'selected' / Path(selected_path).name
         target.parent.mkdir(exist_ok=True)
-        shutil.copyfile(path, target)
+        shutil.copyfile(selected_path, target)
         target.chmod(0o400)
         self.state['selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
                                    'locked_epoch': time.time(), 'evaluation': result['evaluation']}
+        if self.config.get('delivery_validation'):
+            self.state['selection'].update(delivery_source=selected_path,delivery_validation=delivery)
         self.finish('completed')
 
     def choose_best(self):
@@ -881,10 +956,15 @@ class Controller:
         if self.config.get('evaluation') or self.config.get('selection') or self.config['condition'] == 'I':
             scored = [(tid, result, result['evaluation']['results'].get(rule['metric']))
                       for tid, result in candidates if isinstance(result['evaluation']['results'], dict)]
-            eligible = [row for row in scored if type(row[2]) in (int, float) and math.isfinite(row[2])]
+            incomplete=[{'task_id':tid,'reason':result.get('delivery_validation',{}).get('reason','incomplete delivery')}
+                        for tid,result,_ in scored if self.config.get('delivery_validation') and
+                        result.get('delivery_validation',{}).get('valid') is not True]
+            eligible = [row for row in scored if type(row[2]) in (int, float) and math.isfinite(row[2]) and
+                        (not self.config.get('delivery_validation') or row[1].get('delivery_validation',{}).get('valid') is True)]
             eligible.sort(key=lambda row: ((-row[2] if rule['mode'] == 'max' else row[2]), row[0]))
             self.state['selection_audit'] = {'metric': rule['metric'],
                 'eligible': [row[0] for row in eligible],
+                'incomplete_deliveries':incomplete,
                 'unscored': [tid for tid, _, value in scored if type(value) not in (int, float) or not math.isfinite(value)]}
             candidates = [(tid, result) for tid, result, _ in eligible]
         if candidates:

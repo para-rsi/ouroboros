@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 import urllib.error
 import urllib.request
+import zipfile
 
 from rsi_agent.bridge import read_json, write_json
 from rsi_agent.director import Controller, failure, snapshot, validate
@@ -70,6 +71,105 @@ class ControllerTests(unittest.TestCase):
 
     def controller(self):
         return Controller(self.root, self.config)
+
+    def test_final_selection_keeps_development_score_but_exports_qualified_delivery(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];work=Path(entry['workspace'])
+        work.mkdir(parents=True,exist_ok=True)
+        dev=work/'dev.csv';dev.write_text('development predictions')
+        bundle=work/'delivery.zip';bundle.write_bytes(b'qualified full delivery fixture')
+        result=self.result('a',27)
+        result.update(candidate={'path':str(dev),'delivery_path':str(bundle)},
+                      delivery_validation={'valid':True,'candidate':str(bundle),'receipt':'Host receipt'})
+        entry.update(status='completed', **{'return':result})
+        controller.state['candidates']=[{'task_id':'a','return':result}]
+        controller.config['delivery_validation']={'metric':'delivery_valid'}
+        controller.choose('a',str(dev))
+        selected=controller.state['selection']
+        self.assertEqual(Path(selected['path']).read_bytes(),bundle.read_bytes())
+        self.assertEqual(selected['evaluation']['results']['dev'],27)
+        self.assertEqual(selected['source'],str(dev))
+        controller.budget.close()
+
+    def test_incomplete_high_score_does_not_displace_a_qualified_lower_score(self):
+        controller=self.controller()
+        for name,score,complete in [('high',99,False),('ready',27,True)]:
+            controller.dispatch(self.task(name));entry=controller.state['tasks'][name]
+            Path(entry['workspace']).mkdir(parents=True,exist_ok=True)
+            (Path(entry['workspace'])/'solver.py').write_text('solver fixture')
+            result=self.result(name,score);result['candidate']['path']=str(Path(entry['workspace'])/'solver.py')
+            result['delivery_validation']={'valid':complete,'reason':'missing official-test predictions'}
+            if complete:
+                bundle=Path(entry['workspace'])/'delivery.zip';bundle.write_bytes(b'full delivery')
+                result['candidate']['delivery_path']=str(bundle)
+            entry.update(status='completed', **{'return':result})
+            controller.state['candidates'].append({'task_id':name,'return':result})
+        controller.config['delivery_validation']={'metric':'delivery_valid'}
+        controller.config['selection']={'metric':'dev','mode':'max'}
+        self.assertTrue(controller.choose_best())
+        self.assertEqual(controller.state['selection']['task_id'],'ready')
+        self.assertEqual(controller.state['selection_audit']['incomplete_deliveries'][0]['task_id'],'high')
+        controller.budget.close()
+
+    def test_rejected_director_delivery_choice_preserves_candidate_and_allows_feedback(self):
+        controller=self.controller();controller.dispatch(self.task('a'));entry=controller.state['tasks']['a']
+        Path(entry['workspace']).mkdir(parents=True,exist_ok=True)
+        (Path(entry['workspace'])/'solver.py').write_text('solver fixture')
+        result=self.result('a',99);result['candidate']['path']=str(Path(entry['workspace'])/'solver.py')
+        result['delivery_validation']={'valid':False,'reason':'development CSV only'}
+        entry.update(status='completed', **{'return':result})
+        controller.state['candidates']=[{'task_id':'a','return':result}]
+        controller.config['delivery_validation']={'metric':'delivery_valid'}
+        with self.assertRaisesRegex(ValueError,'no qualified delivery'):
+            controller.choose('a',result['candidate']['path'])
+        controller.reject_decision('development CSV only')
+        self.assertEqual(controller.state['status'],'running')
+        self.assertIsNone(controller.state.get('selection'))
+        self.assertEqual(controller.state['candidates'][0]['return']['evaluation']['results']['dev'],99)
+        controller.budget.close()
+
+    def test_only_host_qualified_startpoints_are_registered_as_delivery_backups(self):
+        controller=self.controller();dev=self.base/'baseline.csv';dev.write_text('baseline predictions')
+        bundle=self.base/'baseline.zip';bundle.write_bytes(b'qualified baseline')
+        receipt={'metric':'dev','mode':'max','protocol':{},'value':27,'results':{'dev':27},
+                 'candidate':str(dev),'delivery':{'valid':True,'candidate':str(bundle),'receipt':'qualified'}}
+        write_json(self.root/'inputs/STARTPOINT.json',{'candidates':[
+            {'id':'public','evaluation':receipt,'host_evaluation':'public-host-receipt'},
+            {'id':'api-reference','evaluation':{**receipt,'delivery':{'valid':False}},'host_evaluation':'api-host-receipt'}]})
+        controller.config['delivery_validation']={'metric':'delivery_valid'}
+        controller.register_baselines()
+        self.assertEqual([r['task_id'] for r in controller.state['candidates']],['baseline-public'])
+        result=controller.state['candidates'][0]['return']
+        self.assertEqual(Path(result['candidate']['delivery_path']).read_bytes(),bundle.read_bytes())
+        self.assertEqual(Path(result['candidate']['path']).parent,Path(result['candidate']['delivery_path']).parent)
+        self.assertEqual(result['evaluation']['results']['dev'],27)
+        controller.budget.close()
+
+    @unittest.skipUnless(os.environ.get('RSI_TEST_HOST_SOURCE'),'Explicit Host required for delivery integration')
+    def test_actual_host_scores_development_and_freezes_the_associated_full_bundle(self):
+        dev=self.base/'start/dev.csv';dev.write_text('trace_id,root_code\n1,NONE\n')
+        with zipfile.ZipFile(self.base/'start/delivery.zip','w') as z:
+            z.writestr('dev.csv',dev.read_bytes());z.writestr('submission.csv','official test fixture')
+        score="import json,sys;json.dump({'valid':True,'dev':27},open(sys.argv[1],'w'))"
+        replay=("import json,sys,zipfile;from pathlib import Path;"
+                "z=zipfile.ZipFile(sys.argv[1]);assert z.read('dev.csv')==Path(sys.argv[2]).read_bytes();"
+                "assert z.read('submission.csv');json.dump({'valid':True,'delivery_valid':1},open(sys.argv[3],'w'))")
+        self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],
+            selection={'metric':'dev','mode':'max'},
+            native={'host_source':os.environ['RSI_TEST_HOST_SOURCE'],'host_python':sys.executable},
+            evaluation={'metric':'dev','mode':'max','command':[sys.executable,'-c',score,'{output}']},
+            delivery_validation={'metric':'delivery_valid','mode':'max',
+                'command':[sys.executable,'-c',replay,'{candidate}','{development_candidate}','{output}']})
+        result=self.result('a');result['candidate']={'path':'dev.csv','delivery_path':'delivery.zip'}
+        self.config['simulation']['tasks']={'a':{'output':result}}
+        controller=self.controller();controller.run()
+        self.assertEqual(controller.state['status'],'completed')
+        selected=controller.state['selection']
+        self.assertTrue(selected['delivery_validation']['valid'])
+        self.assertEqual(selected['evaluation']['results']['dev'],27)
+        saved=controller.state['candidates'][0]['return']['candidate']
+        self.assertEqual(Path(saved['path']).parent,Path(saved['delivery_path']).parent)
+        with zipfile.ZipFile(selected['path']) as z:self.assertEqual(z.read('dev.csv'),dev.read_bytes())
 
     def test_solution_api_source_is_part_of_the_frozen_implementation(self):
         self.config['solution_api']={'base_url':'http://127.0.0.1:9'}

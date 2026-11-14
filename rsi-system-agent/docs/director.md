@@ -73,7 +73,7 @@ stdio metadata使用标准serverName/transport/command/args，现有task.mcp_ser
 
 已有同能力/范围绑定保留原期限，角色取更早截止，不重注册或延长。启动前既有resource_references由Host.restore_references恢复、RESOURCE_MOUNTS只读接入；不重复下载本地模型。发现、可访问、可加载和可执行分别记录。运行中新增资源映射仍遵循原Host协议，本接线不提供新的资产迁移框架。
 
-S/I 使用 `independent_tasks`，每项有 `id, question, hypothesis, startpoint, metrics, rules, budget, return_conditions, boundaries`。S 一项；I 与 `max_executors` 一致，最多两项。每项 `budget.seconds` 在全局截止内截断。I 的 `model_requests`、`request_bytes` 各固定为全局总数整除实例数，不能转移未用额度；`selection:{metric,mode:min|max}` 只按开发指标选优，同分按任务 ID。S 允许在单 Agent 内多路线、分支和训练并行。
+S/I 使用 `independent_tasks`，每项有 `id, question, hypothesis, startpoint, metrics, rules, budget, return_conditions, boundaries`。S 一项；I 与 `max_executors` 一致，容量由本轮实际资源配置。每项 `budget.seconds` 在全局截止内截断。I 的 `model_requests`、`request_bytes` 各固定为全局总数整除实例数，不能转移未用额度；`selection:{metric,mode:min|max}` 只按开发指标选优，同分按任务 ID。S 允许在单 Agent 内多路线、分支和训练并行。
 
 D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、based_on_revision、action、reason、evidence_refs，action为dispatch/stop/wait/finish。开线、继续、改派和整合都使用显式任务；整合必须指定返回候选目录及重验证要求。每项起点是共同输入或此前已返回候选目录，不能共享可写工作区。最终finish明确选择一个成功返回的文件，没有有效候选就是失败。
 
@@ -121,3 +121,11 @@ RSI_TEST_HOST_SOURCE=/absolute/host/research-host RSI_TEST_CLAUDE=/absolute/pinn
 这些检查不调用真实研究模型、不执行GPU。合成控制流验证晚到RETURN使旧回合停止、过期决定拒绝及收尾明确选择；实际namespace验证只读输入、双线隔离和共用账本。最后一项使用固定真实CLI加本机合成提供方，实际执行cd/echo/date/管道组合、读取启动后原子替换的新反馈/预算，并尝试写只读文件确认边界。可用RSI_NATIVE_TEST_OUTPUT、RSI_CLI_LIVE_TEST_OUTPUT分别保留原件。缺独立Host或固定CLI时只跳过相应显式集成检查，不能称真实模型闭环已通过。
 
 Director首次派发前登记自主生成的directions候选池，包含各假设的预期收益、成本和依据；未派发的方向也留存。并行任务通过line_id区分假设，同假设接力沿用该身份，不作为新增研究线。有预算和空槽时wait需idle_rationale。宿主只校验这些搜索形状和资源合同，不评价模型/方法是否值得或指定实验顺序。research_capacity累计研究期的槽位秒与空槽秒，RESULT同时保留方向池和实际研究线，GPU利用率另计；这些记录供事后验收，不启动U。
+
+## 开发候选与完整交付
+
+`candidate.path`继续指向开发评分输入；`candidate.delivery_path`可另外提供完整交付包。配置`delivery_validation:{metric:delivery_valid,mode:max,command:[...],expected:{...}}`后，Host在开发评价后用同一入口做独立的`scope=delivery`公开资格检查。命令除原占位符外可用`{development_candidate}`读取已冻结的开发文件，必须核对交付包内的开发预测与其一致，并按任务合同验证测试覆盖、代码/资产和真实离线回放。通过时报告`valid:true,delivery_valid:1`；不完整或回放失败保留开发分及拒收记录，不作为最终可交付候选。通用层不规定CSV行数或必须使用GPU。
+
+Host回执的`delivery`保存资格、完整包快照和收据；控制器以此覆盖研究者自报字段。最终选择仍用开发`candidate.path`标识，锁定输出的是其关联完整包；无合格包不能因开发分高而结束交付。S/I按原开发指标在合格池选优，D明确选择；拒绝的决定返回最新反馈，不扩预算。准备起点时同样可传`delivery_validation`及每项`delivery_path`，Host已验收的起点自动登记为可选保底，只有API历史分的参照不冒充离线保底。
+
+交付资格不读取独立金标，也不替代`final_evaluation`；后者仍只在最终锁定后执行一次，不能把私有终评命令拿来为每个候选预筛选。
