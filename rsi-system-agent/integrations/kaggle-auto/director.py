@@ -928,6 +928,9 @@ class Controller:
                     self.state['phase'] == 'research' and time.time() < self.research_deadline())
                 self.choose(chosen['task_id'], chosen['path'], final=final)
             else:
+                if (self.config.get('research_stop_policy')=='fixed-deadline' and
+                        self.state['phase']=='research' and time.time()<self.research_deadline()):
+                    raise ValueError('The fixed research window remains open; preserve a candidate or explain idle capacity rather than ending without one')
                 self.finish('failed', 'Director finished without a valid candidate')
         elif action != 'wait':
             raise ValueError('Unknown Director action')

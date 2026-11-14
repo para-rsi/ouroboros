@@ -134,6 +134,14 @@ class ControllerTests(unittest.TestCase):
         controller.state['tasks']['a']['status']='completed';controller.dispatch(b)
         controller.budget.close()
 
+    def test_finish_without_candidate_does_not_silently_end_a_fixed_research_window(self):
+        self.config.update(research_stop_policy='fixed-deadline',delivery_reserve_seconds=5)
+        controller=self.controller()
+        decision={'id':'premature','action':'finish','reason':'No current candidate','evidence_refs':[],
+                  'based_on_revision':controller.state['revision']}
+        with self.assertRaisesRegex(ValueError,'fixed research window remains open'):controller.apply_decision(decision)
+        self.assertEqual(controller.state['status'],'running');controller.budget.close()
+
     def test_native_breadth_records_deferred_directions_and_requires_idle_reason(self):
         controller=self.controller();controller.config['backend']='native'
         direction={'id':'question-a','hypothesis':'Researcher chosen','expected_gain':'Unknown, evidence needed',
