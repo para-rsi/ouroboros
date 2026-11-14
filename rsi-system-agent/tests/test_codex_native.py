@@ -164,7 +164,7 @@ class CodexNativeTests(unittest.TestCase):
                         self.wfile.flush();return
                     else:
                         item={'id':'msg_final','type':'message','role':'assistant','status':'completed',
-                              'content':[{'type':'output_text','text':json.dumps(result),'annotations':[]}]}
+                              'content':[{'type':'output_text','text':'```json\n'+json.dumps(result)+'\n```','annotations':[]}]}
                     response(self,item)
             server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
             threading.Thread(target=server.serve_forever,daemon=True).start()
