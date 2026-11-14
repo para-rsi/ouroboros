@@ -14,6 +14,16 @@ def save(path,value):
 
 def unit(cid,name):return 'rsi-g52-'+cid+'-'+name+'.service'
 
+def manager(command):
+ deployment=BASE/'deployment.json'
+ mode=json.loads(deployment.read_text()).get('systemd_manager','user') if deployment.is_file() else 'user'
+ if mode=='system':
+  argv=['sudo','-n',command]
+  if command=='systemd-run':argv+=['--property=User='+str(os.getuid()),'--property=Group='+str(os.getgid())]
+  return argv
+ if mode!='user':raise ValueError('Unknown systemd manager')
+ return [command,'--user']
+
 def queue_save(path,value):
  path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
  temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(value,indent=2));temporary.replace(path)
@@ -94,7 +104,7 @@ def release_gpu(j,code):
   row.update(state='finished',released_epoch=time.time(),exit_code=code);queue_save(queue_path(j),row)
 
 def status(cid,name):
- p=subprocess.run(['systemctl','--user','show',unit(cid,name),'-p','ActiveState','-p','SubState','-p','ExecMainStatus','-p','ControlGroup'],capture_output=True,text=True)
+ p=subprocess.run(manager('systemctl')+['show',unit(cid,name),'-p','ActiveState','-p','SubState','-p','ExecMainStatus','-p','ControlGroup'],capture_output=True,text=True)
  result=dict(line.split('=',1) for line in p.stdout.splitlines() if '=' in line)
  path=queue_path(dict(cid=cid,name=name))
  if path.exists():
@@ -143,7 +153,7 @@ def handle(v):
   (w/rel).mkdir(parents=True,exist_ok=True);return {'ok':True,'server_epoch':time.time()}
  if op=='stop_all':
   names=[p.stem for p in private.glob('*.json')]
-  for name in names:subprocess.run(['systemctl','--user','stop',unit(cid,name)],capture_output=True)
+  for name in names:subprocess.run(manager('systemctl')+['stop',unit(cid,name)],capture_output=True)
   return {'ok':True,'stopped':names,'states':{n:status(cid,n) for n in names}}
  name=v['name']
  if not re.fullmatch('[a-z0-9-]{1,24}',name):raise ValueError('Invalid job name')
@@ -158,7 +168,7 @@ def handle(v):
    reply['stderr']+='\n[HOST RUNTIME NOTICE; not process stderr] '+reply['operator_notice']['message']+'\n'
   return reply
  if op=='stop':
-  subprocess.run(['systemctl','--user','stop',unit(cid,name)],check=True,capture_output=True);return {'ok':True,**status(cid,name)}
+  subprocess.run(manager('systemctl')+['stop',unit(cid,name)],check=True,capture_output=True);return {'ok':True,**status(cid,name)}
  if op!='start':raise ValueError('Unknown operation')
  path=private/(name+'.json')
  if path.exists():raise ValueError('Job name already used; inspect it and choose a new name for a new attempt')
@@ -187,8 +197,8 @@ def handle(v):
   j['writable'].append({'source':str(work),'target':'/kaggle/working'})
  save(path,j)
  slice_name='rsi-g52-'+contract.get('resource_owner',cid)+'.slice'
- subprocess.run(['systemd-run','--user','--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
- subprocess.run(['systemctl','--user','set-property','--runtime',slice_name,'CPUQuota='+str(threads*100)+'%','MemoryMax='+str(memory_gib)+'G'],check=True,capture_output=True)
+ subprocess.run(manager('systemd-run')+['--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
+ subprocess.run(manager('systemctl')+['set-property','--runtime',slice_name,'CPUQuota='+str(threads*100)+'%','MemoryMax='+str(memory_gib)+'G'],check=True,capture_output=True)
  return {'ok':True,'name':name,'unit':unit(cid,name),'workspace':str(w),'deadline_epoch':v['deadline_epoch'],**status(cid,name)}
 
 if __name__=='__main__':

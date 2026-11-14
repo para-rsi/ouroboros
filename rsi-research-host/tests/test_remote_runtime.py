@@ -14,6 +14,17 @@ spec.loader.exec_module(worker)
 
 
 class RemoteRuntimeTests(unittest.TestCase):
+    def test_system_manager_keeps_ordinary_identity_and_controls_the_same_units(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)
+            (base/'deployment.json').write_text(json.dumps({'systemd_manager':'system'}))
+            with patch.object(worker,'BASE',base),patch.object(worker.os,'getuid',return_value=1005),patch.object(worker.os,'getgid',return_value=1004):
+                launch=worker.manager('systemd-run')
+                control=worker.manager('systemctl')
+            self.assertEqual(launch,['sudo','-n','systemd-run','--property=User=1005','--property=Group=1004'])
+            self.assertEqual(control,['sudo','-n','systemctl'])
+            self.assertNotIn('--user',launch+control)
+
     def test_absolute_workspace_data_symlink_gets_a_visible_readonly_target(self):
         with tempfile.TemporaryDirectory() as d:
             base=Path(d)/'runtime';base.mkdir()
