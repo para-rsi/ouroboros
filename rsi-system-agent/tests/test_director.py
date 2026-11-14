@@ -230,6 +230,22 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(b['gpu_owner_memory_gib_budget'],24)
         controller.budget.close()
 
+    def test_I_instances_keep_equal_control_and_solution_dollar_shares(self):
+        self.config['budget']['api_usd_limit']=2
+        self.config['api_pricing']={'fixture':{'source':'Synthetic price fixture','usage_semantics':'total_tokens',
+            'input_usd_per_million':5000,'output_usd_per_million':10000,'max_input_tokens':100,'max_output_tokens':256}}
+        self.config.update(condition='I',selection={'metric':'dev','mode':'max'})
+        tasks=[self.task('i0'),self.task('i1')]
+        for task in tasks:task['budget'].update(model_requests=10,request_bytes=50000)
+        self.config['independent_tasks']=tasks
+        controller=self.controller()
+        for task in tasks:controller.dispatch(task)
+        self.assertEqual([controller.budget.owner_limits[t['id']]['api_usd_limit'] for t in tasks],[1,1])
+        controller.budget.reserve_api('solution','i0','fixture',10,'task-api/1')
+        with self.assertRaisesRegex(ValueError,'Owner API dollar'):
+            controller.budget.reserve_api('solution','i0','fixture',10,'task-api/2')
+        controller.budget.close()
+
     def test_checkpoint_continues_same_owner_workspace_deadline_and_preserves_candidate(self):
         self.config.update(condition='S', max_executors=1, independent_tasks=[self.task('a')],
                            selection={'metric':'dev','mode':'max'})
@@ -747,8 +763,11 @@ class ControllerTests(unittest.TestCase):
 
     def test_untested_model_does_not_block_first_authorized_native_validation(self):
         config = copy.deepcopy(self.config)
+        config['budget']['api_usd_limit']=1
+        config['api_pricing']={'fixture':{'source':'Synthetic fixture','usage_semantics':'total_tokens',
+            'input_usd_per_million':.1,'output_usd_per_million':.1,'max_input_tokens':1000,'max_output_tokens':256}}
         config.update(backend='native', authorization_ref='test-only authorization fixture',
-                      closeout={'seconds':5,'model_requests':2},
+                      closeout={'seconds':5,'model_requests':2,'api_usd':.25},
                       native={'host_source': str(self.base), 'claude': sys.executable, 'python': sys.executable},
                       preflight_path=str(self.base / 'PREFLIGHT.json'))
         preflight = {'status': 'untested', 'blockers': [], 'versions': {'host_source': str(self.base)},

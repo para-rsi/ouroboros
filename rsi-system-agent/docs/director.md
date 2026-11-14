@@ -67,7 +67,7 @@ CONFIG.mcp可声明required、tool_capabilities、research_service_python、reso
 
 `native.executor`默认`claude`；显式`codex`时绑定`native.codex`，使用同一Host namespace与服务生命周期。Codex使用任务独有home、Responses模型网关、显式required MCP、JSON schema/每调用独立final文件；禁用内建web search、memories与multi_agent，不装入操作者登录态。原生实际thread ID与调用者逻辑session分别留档，同线程resume保留各次输出；它不替代控制器原有的中断恢复规则。CLI的`configured_required`回执只说明配置，真实工具schema/调用与provider模型ID分别从网关和原生事件核实。
 
-Responses与Messages都经ModelBudget准入、限制单次输出、保存原始请求/响应及已知usage；原生重试每次重新准入。多个条件可通过`Controller(..., budget_parent=batch_budget)`使用同一个`ModelBudget`父账本；父账本先预留真实尝试，条件子额不能增加全批额度。父账本按`S/owner`、`I/owner`、`D/owner`汇总并指向各条件原始证据，子账只是该条件的视图；恢复保留未知请求，已关闭账本不重开，所有条件共用不延长的总截止。协议缓存字段保留原义，费用未知不估算。研究服务使用具有完整依赖的项目解释器；`research_service_pythonpath`用于显式装入冻结源码。仅把另一环境的site-packages拼进不完整环境不算依赖验收，应实际导入并检查服务子进程读取，避免顶层模块可发现但传递依赖缺失。
+Responses与Messages都经ModelBudget准入、限制单次输出、保存原始请求/响应及已知usage；原生重试每次重新准入。多个条件可通过`Controller(..., budget_parent=batch_budget)`使用同一个`ModelBudget`父账本；父账本先预留真实尝试，条件子额不能增加全批额度。父账本按`S/owner`、`I/owner`、`D/owner`汇总并指向各条件原始证据，子账只是该条件的视图；恢复保留未知请求，已关闭账本不重开，所有条件共用不延长的总截止。协议缓存字段保留原义；供应商账单未知时不编造，配置价表的保守金额与真实账单分开。研究服务使用具有完整依赖的项目解释器；`research_service_pythonpath`用于显式装入冻结源码。仅把另一环境的site-packages拼进不完整环境不算依赖验收，应实际导入并检查服务子进程读取，避免顶层模块可发现但传递依赖缺失。
 
 stdio metadata使用标准serverName/transport/command/args，现有task.mcp_servers也可显式传入。配置MCP后，required服务器必须真实连接；任一必需服务/依赖缺失明确失败，不能静默用空MCP。凭据只引用Host私有文件/变量，例如credential_bindings:{DEEPSEEK_API_KEY:{file:/absolute/private.env,variable:REGISTERED_SEARCH_KEY}}；Host只在对应服务环境中映射，原件与全局环境不变，不给Agent实际Key或私有文件挂载。
 
@@ -129,3 +129,13 @@ Director首次派发前登记自主生成的directions候选池，包含各假�
 Host回执的`delivery`保存资格、完整包快照和收据；控制器以此覆盖研究者自报字段。最终选择仍用开发`candidate.path`标识，锁定输出的是其关联完整包；无合格包不能因开发分高而结束交付。S/I按原开发指标在合格池选优，D明确选择；拒绝的决定返回最新反馈，不扩预算。准备起点时同样可传`delivery_validation`及每项`delivery_path`，Host已验收的起点自动登记为可选保底，只有API历史分的参照不冒充离线保底。
 
 交付资格不读取独立金标，也不替代`final_evaluation`；后者仍只在最终锁定后执行一次，不能把私有终评命令拿来为每个候选预筛选。
+
+## 研究控制与解法API的共同美元上限
+
+新的native任务须明确`budget.api_usd_limit`，并用`api_pricing`按请求模型ID登记`input_usd_per_million`、`output_usd_per_million`、`max_input_tokens`、`max_output_tokens`、`usage_semantics:total_tokens`及有出处的`source`。输入上界包含图像和缓存，输出计费口径包含推理token；无法核实的路由不发起付费调用，目录里仍可标为待补计费条件。控制模型的登记输出上界不得低于本轮研究输出设置。价表与总额随任务冻结，恢复不改价格或扩额。
+
+现有ModelBudget网关同时为控制与solution_api做准入，先按登记输入上界和本次输出上限预留，再按完整提供方usage结算，按未缓存输入费率保守计价。并发在途请求共同占额，解法API不额外增加控制请求计数。未知/中断请求保留全额预留；同ID读取既有结果不重新扣额，真正重试使用新ID。缓存与reasoning细项不重复加总；实际usage超出登记上界时保留事实并停止后续付费准入。
+
+`COST.json`及live预算视图中的`api_dollars`区分priced_usage_usd、reserved_usd、committed_usd、remaining_usd和unknown_requests；provider_bill_usd仍为unknown。逐请求金额原子记录在同一运行的`api-cost/<index>.json`，`live/API_DOLLARS.json`为只读汇总，避免批量50,000条时逐次重写完整金额数组。它们仍由同一个网关和准入锁维护，不新增计费服务。研究者不能修改这些文件。
+
+I按实例数固定均分美元额度，控制和解法调用都占本人的同一份额；D可用task.budget.api_usd_limit给局部线设更小上限，未指定时共享整组余额。D有收尾请求预留时，还须明确closeout.api_usd（在总额内）；研究调用不能动用这笔钱，触及预留会进入现有closeout流程，不能误报成全组已经花光。协调、重试与收尾的实际调用始终占总额。

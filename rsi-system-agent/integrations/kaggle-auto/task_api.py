@@ -45,6 +45,7 @@ class TaskAPI:
     def save(self):
         for field in self.totals:self.data[field]=self.totals[field] if self.known[field] else None
         self.data['request_count']=len(self.data['requests']);self.data['usage_is_lower_bound']=self.unknown>0
+        self.data['shared_api_dollars']=self.budget.api_dollars()
         summary={**self.data,'requests':self.data['requests'][-20:],
                  'complete_request_records':str(self.budget.root/'task-api/*/meta.json')}
         write_json(self.path,summary);write_json(self.budget.root/'live/EXPERIMENT_API_COST.json',summary)
@@ -62,7 +63,8 @@ class TaskAPI:
         whole = self.budget.config.get('condition') == 'D' and owner.startswith('director-')
         return {'forecasts': {k:v for k,v in self.data['forecasts'].items() if whole or v['owner']==owner},
                 'requests': [r for r in self.data['requests'] if whole or r['owner']==owner][-20:],
-                'cost_usd': None, 'separate_from_research_control': True}
+                'cost_usd': None, 'separate_from_research_control': True,
+                'shared_api_dollars':self.budget.api_dollars()}
 
     def images(self, owner, payload):
         result = copy.deepcopy(payload)
@@ -127,12 +129,22 @@ class TaskAPI:
                 try:
                     request=self.images(owner,payload)
                     deadline=self.check(owner)
+                    price=self.budget.api_price(model)
+                    if price:
+                        fields=[k for k in ('max_tokens','max_completion_tokens') if k in request] or ['max_tokens']
+                        limit=min([price['max_output_tokens']]+[int(request[k]) for k in fields if k in request])
+                        if limit<=0:raise ValueError('Output limit must be positive')
+                        for field in fields:request[field]=limit
+                    else:limit=None
+                    api_reservation=self.budget.reserve_api('solution',owner,model,limit,
+                        'task-api/'+str(len(self.data['requests'])+1))
                 except Exception:self.slots.release();raise
                 request['stream']=False;request.pop('stream_options',None)
                 folder=self.budget.root/'task-api'/str(len(self.data['requests'])+1);folder.mkdir(parents=True,exist_ok=True)
                 write_json(folder/'request.json',body)
                 row={'index':len(self.data['requests'])+1,'id':ident,'owner':owner,'forecast':forecast,
-                     'model_requested':model,'started_epoch':time.time(),'request':str(folder/'request.json'),'usage':{}}
+                     'model_requested':model,'started_epoch':time.time(),'request':str(folder/'request.json'),'usage':{},
+                     'api_reservation':api_reservation,'effective_output_limit':limit}
                 self.data['requests'].append(row);self.by_id[(owner,ident)]=row;self.active.add((owner,ident))
                 self.forecast_counts[forecast]=used+1;self.unknown+=1
                 write_json(folder/'meta.json',row);self.save()
@@ -163,6 +175,8 @@ class TaskAPI:
             output=folder/'response.json';write_json(output,result)
             with self.lock:
                 row.update(result=str(output),finished=True,ended_epoch=time.time());self.active.discard((owner,ident))
+                self.budget.settle_api(api_reservation,row.get('usage',{}),'chat-completions',
+                                       row.get('http_status') is not None)
                 self.unknown-=1;self.meter(row);write_json(folder/'meta.json',row);self.slots.release();self.save()
             return 200,result
         except (ValueError,KeyError,TypeError,OSError) as error:

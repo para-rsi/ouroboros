@@ -1,6 +1,8 @@
 """One task-owned admission ledger for every native model request."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from decimal import Decimal, ROUND_CEILING
 import json
+import math
 import socket
 from pathlib import Path
 import threading
@@ -11,6 +13,10 @@ import urllib.request
 from rsi_agent.bridge import read_json, write_json
 
 
+class APICloseoutReserved(ValueError):
+    pass
+
+
 class ModelBudget:
     def __init__(self, root, config, parent=None):
         self.root, self.config = Path(root), config
@@ -19,7 +25,7 @@ class ModelBudget:
                        config['model'] != parent.config['model'] or
                        config['budget']['max_output_tokens'] > parent.config['budget']['max_output_tokens']):
             raise ValueError('A batch condition must keep the shared model and original deadline')
-        self.lock = threading.Lock()
+        self.lock = parent.lock if parent else threading.RLock()
         self.path = self.root / 'COST.json'
         self.data = read_json(self.path) if self.path.exists() else {
             'schema_version': 1, 'model_requests': 0, 'request_bytes': 0,
@@ -29,6 +35,28 @@ class ModelBudget:
             'model_provider_kind': config.get('model', {}).get('provider_kind', 'real_or_unspecified'),
             'source': 'gateway admission; provider usage when available', 'requests': []}
         self.started = config['started_epoch']
+        self.api_enabled = 'api_usd_limit' in config['budget'] or bool(parent and parent.api_enabled)
+        if self.api_enabled:
+            limit=config['budget'].get('api_usd_limit')
+            if limit is not None and (type(limit) not in (int,float) or not math.isfinite(limit) or limit<0):
+                raise ValueError('Declare a finite nonnegative shared API dollar limit')
+            self.pricing=config.get('api_pricing',getattr(parent,'pricing',{}))
+            if parent and parent.api_enabled and self.pricing!=parent.pricing:
+                raise ValueError('Batch conditions must keep the same frozen API prices')
+            if self.data.get('api_pricing',self.pricing)!=self.pricing:
+                raise ValueError('API price binding changed; preserve this run and use a new budget')
+            old_limit=self.data.get('api_dollars',{}).get('limit_usd',limit)
+            if old_limit!=limit:
+                raise ValueError('API dollar limit changed during recovery')
+            self.data['api_pricing']=self.pricing
+            files=sorted((self.root/'api-cost').glob('[0-9]*.json'),key=lambda p:int(p.stem))
+            self.data['api_reservations']=[read_json(p) for p in files]
+            self.api_totals={'settled':Decimal(0),'reserved':Decimal(0),'unknown':0,'by_kind':{},'by_owner':{}}
+            for row in self.data['api_reservations']:
+                if row['status']=='reserved':row['status']='unknown'
+                if row.get('pricing_overrun'):self.data['api_pricing_fault']=row['index']
+                self.adjust_api_totals(row,1)
+            self.api_price(config['model']['name'])
         self.server = None
         self.upstreams = set()
         self.owner_limits = {}
@@ -53,9 +81,129 @@ class ModelBudget:
         self.data['metering_status'] = 'partial' if records else 'unknown'
         self.data['token_semantics'] = {'input_tokens': 'provider input_tokens, without cache normalization; raw cache fields remain per request',
                                        'output_tokens': 'provider output_tokens; inclusion of reasoning is unknown',
-                                       'cost_usd': 'unknown; no price estimate or actual billing source'}
+                                       'cost_usd': 'Provider bill unknown; configured api_dollars separately reports conservative priced usage and reservations'}
         self.data['wall_seconds'] = max(0, self.data.get('closed_epoch', time.time()) - self.started)
-        write_json(self.path, self.data)
+        if self.api_enabled:
+            self.data['api_dollars']=self.api_dollars()
+        # Bulk solution calls have their own small atomic charge records. Do not
+        # rewrite a growing 50,000-request money array on every reservation.
+        write_json(self.path, {k:v for k,v in self.data.items() if k!='api_reservations'})
+
+    def adjust_api_totals(self, row, sign):
+        known=row.get('priced_usage_usd') is not None
+        amount=Decimal(str(row['priced_usage_usd'] if known else row['reserved_usd']))
+        self.api_totals['settled' if known else 'reserved']+=sign*amount
+        self.api_totals['unknown']+=sign*int(row['status']=='unknown')
+        kind=self.api_totals['by_kind'].setdefault(row['kind'],{'priced_usage_usd':Decimal(0),'requests':0})
+        kind['requests']+=sign
+        if known:kind['priced_usage_usd']+=sign*amount
+        owners=self.api_totals['by_owner'];owners[row['owner']]=owners.get(row['owner'],Decimal(0))+sign*amount
+
+    def save_api_charge(self, row):
+        write_json(self.root/'api-cost'/(str(row['index'])+'.json'),row)
+        write_json(self.root/'live/API_DOLLARS.json',self.api_dollars())
+
+    def api_dollars(self):
+        if not self.api_enabled:
+            return {'enforced':False,'limit_usd':None,'provider_bill_usd':None}
+        settled=self.api_totals['settled'];reserved=self.api_totals['reserved'];d=lambda v:Decimal(str(v))
+        limit=self.config['budget'].get('api_usd_limit');committed=settled+reserved
+        return {'enforced':True,'limit_usd':limit,'priced_usage_usd':float(settled),
+            'reserved_usd':float(reserved),'committed_usd':float(committed),
+            'remaining_usd':max(0,float(d(limit)-committed)) if limit is not None else None,
+            'unknown_requests':self.api_totals['unknown'],
+            'provider_bill_usd':None,'pricing_fault':bool(self.data.get('api_pricing_fault')),
+            'reservation_records':str(self.root/'api-cost/[0-9]*.json'),
+            'scope':'Control and solution API together; uncached price upper bound, not a provider bill',
+            'by_kind':{kind:{'priced_usage_usd':float(values['priced_usage_usd']),'requests':values['requests']}
+                       for kind,values in self.api_totals['by_kind'].items()}}
+
+    def api_price(self, model):
+        if not self.api_enabled:
+            return None
+        return self.checked_price(self.pricing,model)
+
+    @staticmethod
+    def checked_price(pricing, model):
+        price=pricing.get(model)
+        if not isinstance(price,dict) or not price.get('source') or price.get('usage_semantics')!='total_tokens':
+            raise ValueError('API pricing/total-token billing is not verified for '+model)
+        for name in ('input_usd_per_million','output_usd_per_million'):
+            value=price.get(name)
+            if type(value) not in (int,float) or not math.isfinite(value) or value<0:
+                raise ValueError('API price must be finite and nonnegative: '+name)
+        if any(type(price.get(k)) is not int or price[k]<=0 for k in ('max_input_tokens','max_output_tokens')):
+            raise ValueError('API model needs verified input/output billing bounds')
+        return price
+
+    @staticmethod
+    def dollars(price, inputs, outputs):
+        amount=(Decimal(str(price['input_usd_per_million']))*inputs+
+                Decimal(str(price['output_usd_per_million']))*outputs)/1_000_000
+        return amount.quantize(Decimal('0.000000001'),rounding=ROUND_CEILING)
+
+    def check_api_admission(self, model, max_output_tokens, owner=None):
+        price=self.api_price(model)
+        if price is None:
+            return None
+        if type(max_output_tokens) is not int or not 0<max_output_tokens<=price['max_output_tokens']:
+            raise ValueError('Requested output exceeds the priced model limit')
+        reserved=self.dollars(price,price['max_input_tokens'],max_output_tokens)
+        committed=self.api_totals['settled']+self.api_totals['reserved']
+        limit=self.config['budget'].get('api_usd_limit')
+        if self.data.get('api_pricing_fault') or (limit is not None and committed+reserved>Decimal(str(limit))):
+            raise ValueError('Shared API dollar limit exhausted or pricing bounds violated')
+        owner_limit=self.owner_limits.get(owner,{}).get('api_usd_limit')
+        if owner_limit is not None:
+            spent=self.api_totals['by_owner'].get(owner,Decimal(0))
+            if spent+reserved>Decimal(str(owner_limit)):
+                raise ValueError('Owner API dollar allocation exhausted')
+        closeout_usd=self.config.get('closeout',{}).get('api_usd',0)
+        if (limit is not None and closeout_usd and self.owner_phases.get(owner,'research')!='closeout' and
+                committed+reserved>Decimal(str(limit))-Decimal(str(closeout_usd))):
+            self.data['api_closeout_requested']=True;self.save()
+            raise APICloseoutReserved('API money is reserved for Director closeout; it is not spent')
+        if self.parent:
+            self.parent.check_api_admission(model,max_output_tokens,self.config.get('condition','batch')+'/'+str(owner))
+        return reserved
+
+    def reserve_api(self, kind, owner, model, max_output_tokens, request_ref):
+        with self.lock:
+            reserved=self.check_api_admission(model,max_output_tokens,owner)
+            if reserved is None:
+                return None
+            parent_index=self.parent.reserve_api(kind,self.config.get('condition','batch')+'/'+owner,
+                model,max_output_tokens,str(self.root/request_ref)) if self.parent else None
+            rows=self.data['api_reservations'];index=len(rows)+1
+            row={'index':index,'kind':kind,'owner':owner,'model':model,'request_ref':request_ref,
+                'reserved_usd':float(reserved),'priced_usage_usd':None,'max_output_tokens':max_output_tokens,
+                'status':'reserved','parent_index':parent_index,'started_epoch':time.time()}
+            rows.append(row);self.adjust_api_totals(row,1);self.save_api_charge(row)
+            return index
+
+    def settle_api(self, index, usage, protocol, complete=True):
+        if index is None:
+            return
+        with self.lock:
+            row=self.data['api_reservations'][index-1];price=self.api_price(row['model'])
+            if row['status']=='settled':return
+            inputs=usage.get('prompt_tokens') if protocol=='chat-completions' else usage.get('input_tokens')
+            outputs=usage.get('completion_tokens') if protocol=='chat-completions' else usage.get('output_tokens')
+            if protocol=='anthropic-messages' and type(inputs) is int:
+                cached=[usage.get(k,0) for k in ('cache_read_input_tokens','cache_creation_input_tokens')]
+                inputs=inputs+sum(cached) if all(type(v) is int and v>=0 for v in cached) else None
+            self.adjust_api_totals(row,-1)
+            if complete and all(type(v) is int and v>=0 for v in (inputs,outputs)):
+                row.update(priced_usage_usd=float(self.dollars(price,inputs,outputs)),status='settled',
+                           input_tokens=inputs,output_tokens=outputs)
+                if inputs>price['max_input_tokens'] or outputs>row['max_output_tokens']:
+                    row['pricing_overrun']=True;self.data['api_pricing_fault']=row['index']
+            else:
+                row['status']='unknown'  # Keep the full reservation for an incomplete/unknown charge.
+            row['ended_epoch']=time.time()
+            if self.parent:
+                self.parent.settle_api(row['parent_index'],usage,protocol,complete)
+            self.adjust_api_totals(row,1);self.save_api_charge(row)
 
     def exhausted(self):
         b = self.config['budget']
@@ -68,10 +216,14 @@ class ModelBudget:
         if self.config.get('condition') != 'D':
             return False
         seconds, requests = reserve.get('seconds', 0), reserve.get('model_requests', 0)
-        return ((seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
+        dollars=reserve.get('api_usd',0)
+        return (bool(self.data.get('api_closeout_requested')) or
+                (dollars>0 and self.api_enabled and self.api_dollars()['remaining_usd'] is not None and
+                 self.api_dollars()['remaining_usd']<=dollars) or
+                (seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
                 (requests > 0 and self.data['model_requests'] >= self.config['budget']['model_requests'] - requests))
 
-    def reserve(self, owner, size):
+    def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True):
         with self.lock:
             if self.closeout_active() and self.owner_phases.get(owner, 'research') != 'closeout':
                 self.denied_owners.add(owner)
@@ -88,8 +240,18 @@ class ModelBudget:
             record = {'index': self.data['model_requests'] + 1, 'owner': owner,
                       'started_epoch': time.time(), 'request_bytes': size,
                       'finished': False, 'usage': {}}
+            model=model or self.config['model'].get('name','')
+            max_output_tokens=max_output_tokens or self.config['budget'].get('max_output_tokens')
+            if meter_api:
+                try:self.check_api_admission(model,max_output_tokens,owner)
+                except APICloseoutReserved:
+                    self.denied_owners.add(owner);self.denied_reasons[owner]='closeout_reserved'
+                    return None
+                except ValueError as error:
+                    self.denied_owners.add(owner);self.denied_reasons[owner]='api_dollar_admission: '+str(error)
+                    return None
             if self.parent:
-                shared = self.parent.reserve(self.config['condition'] + '/' + owner, size)
+                shared = self.parent.reserve(self.config['condition'] + '/' + owner, size,meter_api=False)
                 if shared is None:
                     self.denied_owners.add(owner)
                     self.denied_reasons[owner] = 'batch_budget_exhausted'
@@ -99,6 +261,10 @@ class ModelBudget:
                 shared['evidence_prefix'] = str(self.root / 'model' / str(record['index']))
                 with self.parent.lock:
                     self.parent.save()
+            if meter_api:
+                record['api_reservation']=self.reserve_api('control',owner,model,max_output_tokens,'model/'+str(record['index']))
+                if self.parent and record['api_reservation'] is not None:
+                    shared['api_reservation']=self.data['api_reservations'][record['api_reservation']-1]['parent_index']
             self.data['model_requests'] += 1
             self.data['request_bytes'] += size
             self.data['requests'].append(record)
@@ -133,17 +299,19 @@ class ModelBudget:
                     if request['model'] != budget.config['model']['name']:
                         raise ValueError('Model differs from frozen configuration')
                     field = 'max_output_tokens' if path == '/v1/responses' else 'max_tokens'
+                    price=budget.api_price(request['model'])
+                    cap=min(budget.config['budget']['max_output_tokens'],price['max_output_tokens']) if price else budget.config['budget']['max_output_tokens']
                     request[field] = min(int(request.get(field) or budget.config['budget']['max_output_tokens']),
-                                         budget.config['budget']['max_output_tokens'])
+                                         cap)
                     if request[field] <= 0:
                         raise ValueError('Output limit must be positive')
                     body = json.dumps(request, ensure_ascii=False).encode()
                 except (ValueError, KeyError, TypeError):
                     self.send_error(400)
                     return
-                record = budget.reserve(owner, len(body))
+                record = budget.reserve(owner, len(body),request['model'],request[field])
                 if record is None:
-                    self.send_error(429, 'Whole-system budget exhausted')
+                    self.send_error(429, 'Whole-system request or API dollar budget exhausted')
                     return
                 record['protocol'] = 'responses' if path == '/v1/responses' else 'anthropic-messages'
                 prefix = budget.root / 'model' / str(record['index'])
@@ -189,6 +357,9 @@ class ModelBudget:
                                     record['model'] = message['model']
                                 for usage in (message.get('usage', {}), event.get('usage', {})):
                                     record['usage'].update(usage)
+                                if (event.get('type') in ('response.completed','response.incomplete','response.failed','message_stop') or
+                                        message.get('status') in ('completed','incomplete','failed') or message.get('stop_reason')):
+                                    record['usage_complete']=True
                             except (ValueError, TypeError, AttributeError):
                                 pass
                             try:
@@ -205,11 +376,13 @@ class ModelBudget:
                         budget.upstreams.discard(sock)
                         record.update(finished=True, ended_epoch=time.time())
                         write_json(prefix.with_suffix('.meta.json'), record)
+                        budget.settle_api(record.get('api_reservation'),record['usage'],record['protocol'],
+                                          record.get('usage_complete',False))
                         budget.save()
                         if budget.parent:
                             with budget.parent.lock:
                                 shared = budget.parent.data['requests'][record['batch_index'] - 1]
-                                shared.update({k: v for k, v in record.items() if k not in ('index', 'owner', 'batch_index')})
+                                shared.update({k: v for k, v in record.items() if k not in ('index', 'owner', 'batch_index','api_reservation')})
                                 budget.parent.save()
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)

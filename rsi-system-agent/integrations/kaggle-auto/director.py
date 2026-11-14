@@ -52,6 +52,12 @@ def validate(config):
         policy=config.setdefault('research_stop_policy','fixed-deadline')
         if policy!='fixed-deadline':
             raise ValueError('Native S/I/D research comparisons require fixed-deadline')
+        usd=budget.get('api_usd_limit')
+        if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
+            raise ValueError('New native runs require an explicit shared API dollar limit')
+        price=ModelBudget.checked_price(config.get('api_pricing',{}),config['model']['name'])
+        if price['max_output_tokens']<budget['max_output_tokens']:
+            raise ValueError('Priced model output bound is below the requested research output limit')
         config.setdefault('delivery_reserve_seconds',config.get('closeout',{}).get('seconds',0))
         if config['condition']=='D' and config.get('closeout',{}).get('seconds',0)!=config['delivery_reserve_seconds']:
             raise ValueError('Use one matching delivery/Director closeout reserve inside the original window')
@@ -78,6 +84,10 @@ def validate(config):
                      delivery.get('mode') != 'max' or not isinstance(delivery.get('command'), list)):
         raise ValueError('Delivery qualification needs development evaluation and a delivery_valid scorer')
     reserve = config.get('closeout', {})
+    if config['backend']=='native' and config['condition']=='D' and reserve.get('model_requests',0):
+        dollars=reserve.get('api_usd')
+        if type(dollars) not in (int,float) or not math.isfinite(dollars) or not 0<=dollars<=budget['api_usd_limit']:
+            raise ValueError('Declare Director closeout API dollars inside the shared limit')
     for key in ('seconds', 'model_requests'):
         value = reserve.get(key, 0)
         if type(value) is not int or value < 0:
@@ -459,6 +469,17 @@ class Controller:
                 raise ValueError('Executor allocation exceeds the whole-system budget: ' + key)
             if self.config['condition'] == 'I' and limit != self.config['budget'][key] // self.config['max_executors']:
                 raise ValueError('I instances require fixed equal request/byte allocations without transfer')
+        if self.budget.api_enabled:
+            total=self.config['budget'].get('api_usd_limit')
+            dollars=task['budget'].get('api_usd_limit')
+            if self.config['condition']=='I' and total is not None:
+                share=total/self.config['max_executors']
+                if dollars is not None and dollars!=share:
+                    raise ValueError('I instances require fixed equal API dollar allocations without transfer')
+                task['budget']['api_usd_limit']=share
+            elif dollars is not None and (type(dollars) not in (int,float) or not math.isfinite(dollars) or
+                                          dollars<0 or (total is not None and dollars>total)):
+                raise ValueError('Executor API dollar allocation exceeds the shared budget')
         gpu_total=self.config['budget'].get('gpu_seconds',0)
         gpu_limit=task['budget'].get('gpu_seconds')
         if gpu_limit is not None and (type(gpu_limit) is not int or not 0 <= gpu_limit <= gpu_total):
@@ -720,6 +741,7 @@ class Controller:
             'remaining': {'model_requests': max(0, limits['model_requests'] - self.budget.data['model_requests']),
                           'request_bytes': max(0, limits['request_bytes'] - self.budget.data['request_bytes']),
                           'seconds': max(0, limits['deadline_epoch'] - time.time())},
+            'api_dollars':self.budget.api_dollars(),
             'phase': self.state['phase'], 'closeout': self.config.get('closeout', {}),
             'research_remaining': {
                 'model_requests': max(0, limits['model_requests'] - reserve.get('model_requests', 0) - self.budget.data['model_requests']) if self.state['phase'] == 'research' else 0,
