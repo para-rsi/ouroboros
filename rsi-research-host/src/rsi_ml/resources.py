@@ -204,6 +204,7 @@ def write_context(workspace,registry,native=None):
     if native is not None:
         save(control/'RESOURCE_NATIVE_LIMITS.json',{k:native[k] for k in ('threads','memory_gib') if k in native})
     status=resource_status(w,registry)
+    status['execution_environments']=registry.get('execution_environments',[])
     # Pool occupancy is relevant; another investigator's workspace/job identity is not.
     status['active_pool_leases']=[{k:r[k] for k in ('host','index','mib','active','deadline_epoch') if k in r}
                                  for r in status['active_pool_leases']]
@@ -232,6 +233,8 @@ def write_context(workspace,registry,native=None):
         f"GPU服务CPU/内存与可用余量：{json.dumps(status['gpu_job_resources'],ensure_ascii=False)}。训练执行端与当前研究CLI的限额分别计算。",
         '', '| 执行端GPU | 型号 | 总/空闲MiB |','| --- | --- | ---: |']
     lines += [f"| {cell(g['host'])}:{g['index']} | {cell(g['name'])} | {g['total_mib']}/{g['free_mib']} |" for g in status['authorized_gpu_pool']]
+    if status['execution_environments']:
+        lines += ['', '已登记执行环境（路径与已测范围；不等于模型训练验证）：',json.dumps(status['execution_environments'],ensure_ascii=False)]
     if status['query_errors']:lines += ['', '实时查询缺口：'+json.dumps(status['query_errors'],ensure_ascii=False)]
     lines += ['', '| 资产ID | 类型 | 文件齐全 | 权重GiB/量化 | 执行端准备方式 |', '| --- | --- | --- | --- | --- |']
     for a in assets:

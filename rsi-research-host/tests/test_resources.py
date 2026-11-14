@@ -7,6 +7,7 @@ class ResourcesTests(unittest.TestCase):
  def test_context_exposes_registered_assets_and_distinguishes_mount_from_execution(self):
   with tempfile.TemporaryDirectory() as d:
    model,w,registry=self.setup_assets(Path(d));r.save(w/'control/JOB.json',{'threads':16,'memory_gib':128,'gpu_mib':81920})
+   registry['execution_environments']=[{'host':'gpu52','python':'/task/scientific/bin/python','pythonpath':['/task/overlay'],'verified_scope':'imports_and_small_cuda_only'}]
    reference=r.prepare_asset(w,registry,'library/model')
    snapshot=r.write_context(w,registry,native={'threads':8,'memory_gib':64})
    self.assertEqual(snapshot['status']['task_limits']['threads'],8)
@@ -16,6 +17,7 @@ class ResourcesTests(unittest.TestCase):
    self.assertEqual(snapshot['prepared_references'][0]['native_view'],'prepared_for_next_native_turn_or_gpu_job')
    text=(w/'control/RESOURCE_CONTEXT.md').read_text()
    self.assertIn('library/model',text);self.assertIn('prepare',text)
+   self.assertIn('/task/scientific/bin/python',text);self.assertEqual(snapshot['status']['execution_environments'],registry['execution_environments'])
    r.save(w/'control/RESOURCE_ACTIVE_MOUNTS.json',{'paths':[str(model)]})
    (model/'model-00001.safetensors').unlink()
    second=r.write_context(w,registry)
