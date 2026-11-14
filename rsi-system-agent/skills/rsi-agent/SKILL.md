@@ -2,8 +2,8 @@
 name: rsi-agent
 description: 在明确目标和预算内自主调研、实验与交付，并按真实经历使用经验、提出研究方法的改进。适用于研究、复盘和 P/M/U 对照。
 metadata:
-  version: "0.7.1-candidate"
-  research-policy: "p009-candidate"
+  version: "0.7.2-candidate"
+  research-policy: "p010-candidate"
   update-policy: "u004-candidate"
   revision-origin: "人工精简候选；尚未验证研究收益"
 ---
@@ -35,4 +35,4 @@ metadata:
 
 用任务事先确定的真实评价、交付率和成本判断效果。Kaggle 使用正式返回的有效公榜分；阅读量、记录完整和本地演练不能替代成绩。失败、人工干预和未知结果保留。
 
-当前是 `p009-candidate / u004-candidate`，M 随任务绑定。研究正文与公开调研参考共同属于 P；这是人工精简候选，不是已经证实的学习收益。
+当前是 `p010-candidate / u004-candidate`，M 随任务绑定。研究正文与公开调研参考共同属于 P；这是人工精简候选，不是已经证实的学习收益。

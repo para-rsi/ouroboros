@@ -27,8 +27,8 @@ from rsi_skills import catalog as skills_catalog, fingerprint, install as instal
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-STRATEGY = 'rsi-agent-p009-u004-v1'
-METHOD_VERSIONS = {'skill': '0.7.1-candidate', 'P': 'p009-candidate', 'U': 'u004-candidate'}
+STRATEGY = 'rsi-agent-p010-u004-v1'
+METHOD_VERSIONS = {'skill': '0.7.2-candidate', 'P': 'p010-candidate', 'U': 'u004-candidate'}
 DEFAULT_SKILLS_CONFIG = ROOT / 'skills-config.json'
 
 
