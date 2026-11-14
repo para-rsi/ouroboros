@@ -1,10 +1,12 @@
 # Director 与独立研究实例
 
-`rsi-agent-director` 是任务内的 S/I/D 入口：S 运行一个完整研究 Agent，I 运行最多两个不交换本轮发现的实例，D 由 Director 按真实返回决定下一步。现有 `rsi-agent` 单 Agent / kaggle-auto 入口保持可用。P/M 不在运行中更新，U 关闭。此入口不自动发布或提交平台，也不自动开展架构比较。
+`rsi-agent-director` 是任务内的 S/I/D 入口：S 运行一个完整研究 Agent，I 按本轮 max_executors 运行互不交换发现的实例，D 由 Director 按真实返回决定下一步。现有 `rsi-agent` 单 Agent / kaggle-auto 入口保持可用。P/M 不在运行中更新，U 关闭。此入口不自动发布或提交平台，也不自动开展架构比较。
 
 研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Main保留任务身份、反馈revision、总预算/截止、返回和最终候选，不内置路线/Selector/Reviewer。director_native仅传角色工具、schema和请求到显式Host的native_execution.run_request；原ds41_runtime.run_turn统一CLI/namespace/环境/代理/回执/日志，Main不再维护第二份执行层。Director用Read/Bash查询，Executor用Read/Edit/Bash；普通命令不额外逐项限制，写入边界由Host namespace和任务授权承担。
 
 ## 启动
+
+新原生工作区使用任务名短前缀与已有会话UUID生成远端campaign ID，避免运行目录的大小写、下划线或长度导致远端拒绝；真实任务名和工作区对应关系保留在STATE中。已有工作区恢复时沿用原路径，不重命名或覆盖旧记录。Host在任何远端启动前识别的非法ID作为确定未启动处理，释放租约与预留，不进入未知作业轮询。
 
 需要强公共起点时，先用显式Host的`rsi-host prepare-startpoint --request REQUEST.json`评价所选实际成品并产生manifest。请求给出`candidates:[{id,role:initial|public,candidate,startpoint}]`、`evaluation:{metric,mode,command,expected,known_results}`、原deadline、evidence和output。代码页分数可登记为未确认线索，实际最强有效成品决定起点。`CONFIG.startpoint_manifest`将选定目录绑定到共同task与独立任务，保留initial/public两个评分参照。
 

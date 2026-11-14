@@ -3,6 +3,7 @@ import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -76,6 +77,20 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(frozen.is_file());controller.check_implementation()
         frozen.write_text('different API implementation')
         with self.assertRaisesRegex(ValueError,'Implementation changed'):controller.check_implementation()
+        controller.budget.close()
+
+    def test_remote_workspace_identity_handles_real_D_run_and_supported_task_names(self):
+        self.root=self.base/'math-D-20261114'
+        self.config['native']={'workspace_root':str(self.base/'gpu-workspaces')}
+        controller=self.controller()
+        for tid in ('t01-27b-letter-readout','T02_free_generation_'+'x'*100):
+            task=self.task(tid);controller.dispatch(task)
+            entry=controller.state['tasks'][tid];name=Path(entry['workspace']).name
+            self.assertIsNotNone(re.fullmatch('[a-z0-9-]{1,65}',name))
+            self.assertIn(entry['session'],name)
+            controller.dispatch(task)
+            self.assertEqual(controller.state['tasks'][tid]['workspace'],entry['workspace'])
+        self.assertEqual(len({e['workspace'] for e in controller.state['tasks'].values()}),2)
         controller.budget.close()
 
     def test_D_gpu_lines_share_group_ledger_with_director_allocations(self):

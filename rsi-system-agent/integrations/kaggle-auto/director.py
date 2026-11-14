@@ -454,7 +454,10 @@ class Controller:
         if not workspace_root and gpu_total:
             workspace_root=self.root/'gpu-workspaces'
         if workspace_root:
-            entry['workspace'] = str(Path(workspace_root) / (self.root.name + '-' + tid))
+            # Reuse the session UUID: remote IDs stay unique, lowercase and
+            # bounded even when the run/task names contain capitals or '_'.
+            name=tid[:24].lower().replace('_','-')+'-'+entry['session']
+            entry['workspace'] = str(Path(workspace_root) / name)
         occupied_slots = {e.get('cpu_slot') for e in self.state['tasks'].values() if e['status'] in ('pending', 'running', 'evaluating')}
         entry['cpu_slot'] = next(slot for slot in range(self.config['max_executors']) if slot not in occupied_slots)
         self.state['tasks'][tid] = entry
