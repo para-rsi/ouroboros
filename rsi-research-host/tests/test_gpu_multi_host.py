@@ -51,6 +51,18 @@ class MultiHostTests(unittest.TestCase):
             self.pool._nvidia('gpu52');self.pool._nvidia('gpu3')
         self.assertEqual([c.args[0][-2] for c in run.call_args_list],['fixture52','fixture3'])
 
+    def test_real_uppercase_campaign_failure_is_terminal_and_releases_both_hosts(self):
+        work=self.root/'math-D-20261114-t01-27b-letter-readout';work.mkdir()
+        for host in self.pools:
+            job='bad-'+host
+            with patch.object(self.pool,'_nvidia',side_effect=self.cards):
+                allocation=self.pool.allocate(job,1024,time.time()+30,host=host,cid=work.name)
+            with patch('rsi_ml.remote_gpu.RemoteGPU',side_effect=AssertionError('No RPC for a locally invalid identity')):
+                result=self.pool._shared_remote(job,allocation,['probe'],work,self.root/job,time.time()+30,self.pools[host])
+            self.assertTrue(result['terminal']);self.assertTrue(result['remote']['not_started'])
+            self.assertEqual(result['release']['status'],'released')
+            self.assertFalse(self.pool.binding(job)['active'])
+
     def test_queue_cancel_does_not_wait_out_the_whole_deadline(self):
         stop=self.root/'cancel.json'
         def busy(*args,**kwargs):stop.write_text('{}');return {'status':'queued_no_card'}

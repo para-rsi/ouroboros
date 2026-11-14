@@ -462,6 +462,14 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
 def _shared_remote(job, allocation, argv, workspace, evidence, deadline, settings):
     from rsi_ml.remote_gpu import RemoteGPU
     evidence.mkdir(parents=True, exist_ok=True)
+    if not re.fullmatch('[a-z0-9-]{1,65}',workspace.name):
+        # This local validation precedes any remote admission. A rejected
+        # identity is a definite non-start, not an unknown running job.
+        result={'turn':{'completed':False},'terminal':True,
+                'remote':{'ok':False,'error':'Invalid campaign ID','not_started':True},
+                'release':release(job,{'kind':allocation['host'],'rc':1,'not_started':True})}
+        (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
+        return result
     bridge = RemoteGPU(settings, workspace, evidence)
     # A controller may die after remote admission. Inspect its deterministic job
     # identity before issuing start, including when the start reply was lost.
