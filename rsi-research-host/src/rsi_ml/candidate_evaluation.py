@@ -36,13 +36,13 @@ def validate_result(result, settings):
     return value
 
 
-def evaluate(request):
+def _evaluate(request):
     candidate = Path(request['candidate']).resolve()
     folder = Path(request['evidence']).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     receipt_path = folder / 'RECEIPT.json'
     scope=request.get('scope','development')
-    if scope not in ('development','final'):raise ValueError('Unknown evaluation scope')
+    if scope not in ('development','delivery','final'):raise ValueError('Unknown evaluation scope')
     settings={**request['evaluation']}
     if scope=='final':settings['known_results']=[]
     if receipt_path.exists():
@@ -53,6 +53,8 @@ def evaluate(request):
             raise ValueError('Existing evaluation belongs to different or invalid candidate bytes')
         if (receipt['metric'], receipt['mode'], receipt['protocol']) != (settings['metric'], settings['mode'], settings.get('expected', {})):
             raise ValueError('Existing evaluation uses a different scoring protocol')
+        if scope == 'delivery' and not same_file(request['development_candidate'], receipt['development_candidate']):
+            raise ValueError('Delivery receipt belongs to a different development candidate')
         return receipt
     snapshot = folder / 'candidate' / candidate.name
     snapshot.parent.mkdir(exist_ok=True)
@@ -75,10 +77,15 @@ def evaluate(request):
             if (old_receipt['metric'], old_receipt['mode'], old_receipt['protocol']) != (
                     settings['metric'], settings['mode'], settings.get('expected', {})):
                 continue
+            if scope == 'delivery' and (old_receipt.get('scope') != 'delivery' or
+                    not same_file(request['development_candidate'], old_receipt['development_candidate'])):
+                continue
             validate_result(old_receipt['results'], settings)
             result = old_receipt['results']
             provenance = {'kind': 'previous_host_receipt', 'receipt': prior['receipt']}
             break
+        if scope == 'delivery':
+            continue  # Raw historic scores do not establish a bound replayable delivery.
         value = read(prior['result'])
         # Reuse only an explicitly admitted result bound to the actual evaluated file.
         evaluated = Path(value['archive'])
@@ -101,6 +108,8 @@ def evaluate(request):
         output = folder / 'SCORER_RESULT.json'
         replacements = {'{candidate}': str(snapshot), '{output}': str(output),
                         '{workspace}': request['workspace']}
+        if request.get('development_candidate'):
+            replacements['{development_candidate}'] = request['development_candidate']
         command = settings['command']
         for key, value in replacements.items():
             command = [part.replace(key, value) for part in command]
@@ -126,7 +135,35 @@ def evaluate(request):
         'mode': settings['mode'], 'value': value, 'results': result,
         'protocol': settings.get('expected', {}), 'provenance': provenance,
         'started_epoch': started, 'ended_epoch': time.time()}
+    if scope == 'delivery':
+        receipt['development_candidate'] = request['development_candidate']
     save(receipt_path, receipt)
+    return receipt
+
+
+def evaluate(request):
+    """Keep a useful development score even when its delivery is incomplete."""
+    receipt = _evaluate(request)
+    settings = request.get('delivery_validation')
+    if not settings:
+        return receipt
+    if request.get('scope', 'development') != 'development':
+        raise ValueError('Delivery qualification is separate from private final evaluation')
+    folder = Path(request['evidence']) / 'delivery'
+    delivery = {'valid': False, 'candidate': None, 'receipt': str(folder / 'RECEIPT.json')}
+    try:
+        result = _evaluate({'candidate': request.get('delivery_candidate') or request['candidate'],
+            'development_candidate': receipt['candidate'], 'evaluation': settings,
+            'scope': 'delivery', 'evidence': str(folder), 'workspace': request['workspace'],
+            'deadline_epoch': request['deadline_epoch']})
+        if result['value'] != 1:
+            raise ValueError('Delivery validator must report delivery_valid=1')
+        delivery.update(valid=True, candidate=result['candidate'], results=result['results'])
+    except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
+        delivery['reason'] = str(error)
+        save(folder / 'REJECTION.json', {'valid': False, 'reason': str(error), 'ended_epoch': time.time()})
+    receipt['delivery'] = delivery
+    save(Path(request['evidence']) / 'RECEIPT.json', receipt)
     return receipt
 
 
@@ -136,12 +173,17 @@ def prepare_startpoint(request):
     failures = []
     for entry in request['candidates']:
         try:
-            receipt = evaluate({'candidate': entry['candidate'], 'evaluation': request['evaluation'],
+            evaluation_request = {'candidate': entry['candidate'], 'evaluation': request['evaluation'],
                 'workspace': entry['startpoint'], 'evidence': str(folder / entry['id']),
-                'deadline_epoch': request['deadline_epoch']})
+                'deadline_epoch': request['deadline_epoch']}
+            if request.get('delivery_validation'):
+                evaluation_request.update(delivery_candidate=entry.get('delivery_path'),
+                                          delivery_validation=request['delivery_validation'])
+            receipt = evaluate(evaluation_request)
             if not Path(entry['startpoint']).is_dir():
                 raise ValueError('A usable source/startpoint directory is required')
-            receipts.append({**entry, 'evaluation': receipt})
+            receipts.append({**entry, 'evaluation': receipt,
+                             'host_evaluation':str(folder / entry['id'] / 'RECEIPT.json')})
         except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
             failures.append({'id': entry['id'], 'reason': str(error)})
     if not receipts:

@@ -4,6 +4,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 from rsi_ml.candidate_evaluation import evaluate, gain_report, prepare_startpoint
 
@@ -101,6 +102,57 @@ class CandidateEvaluationTests(unittest.TestCase):
         with self.assertRaises(ValueError):evaluate(request)
         self.assertTrue((self.root/'failed-final/FINAL_ATTEMPT.json').is_file())
         with self.assertRaisesRegex(ValueError,'already attempted'):evaluate(request)
+
+    def delivery_settings(self):
+        code = ("import json,sys,zipfile;from pathlib import Path;"
+                "z=zipfile.ZipFile(sys.argv[1]);"
+                "assert z.read('dev.csv')==Path(sys.argv[2]).read_bytes(),'Development predictions differ';"
+                "assert {'submission.csv','code/infer.py','DELIVERY.json'}<=set(z.namelist());"
+                "json.dump({'valid':True,'delivery_valid':1},open(sys.argv[3],'w'))")
+        return {'metric':'delivery_valid','mode':'max','expected':{'delivery_valid':1},
+                'command':[sys.executable,'-c',code,'{candidate}','{development_candidate}','{output}']}
+
+    def delivery(self):
+        bundle=self.root/'delivery.zip'
+        with zipfile.ZipFile(bundle,'w') as z:
+            for name,value in [('dev.csv',self.candidate.read_bytes()),('submission.csv',b'test predictions'),
+                               ('code/infer.py',b'print(42)'),('DELIVERY.json',b'{}')]:
+                z.writestr(name,value)
+        return bundle
+
+    def test_incomplete_delivery_preserves_the_host_development_score(self):
+        receipt=evaluate({**self.request(), 'delivery_validation':self.delivery_settings()})
+        self.assertTrue(receipt['valid']);self.assertEqual(receipt['value'],27)
+        self.assertFalse(receipt['delivery']['valid'])
+        self.assertTrue((self.root/'evaluation/delivery/REJECTION.json').is_file())
+
+    def test_delivery_qualification_freezes_bundle_and_binds_development_predictions(self):
+        bundle=self.delivery()
+        request={**self.request(),'delivery_candidate':str(bundle),'delivery_validation':self.delivery_settings()}
+        receipt=evaluate(request)
+        self.assertTrue(receipt['delivery']['valid'])
+        qualified=json.loads(Path(receipt['delivery']['receipt']).read_text())
+        self.assertEqual(qualified['scope'],'delivery')
+        self.assertEqual(qualified['development_candidate'],receipt['candidate'])
+        original=Path(receipt['delivery']['candidate']).read_bytes()
+        bundle.write_bytes(b'changed after qualification')
+        self.assertEqual(Path(receipt['delivery']['candidate']).read_bytes(),original)
+        self.assertFalse((self.root/'evaluation/FINAL_ATTEMPT.json').exists())
+
+    def test_bundle_cannot_borrow_a_different_development_score_or_receipt(self):
+        bundle=self.delivery();settings=self.delivery_settings()
+        first=evaluate({**self.request(),'delivery_candidate':str(bundle),'delivery_validation':settings})
+        original_receipt=Path(first['delivery']['receipt']).read_bytes()
+        changed=self.root/'higher-score.csv';changed.write_text('other predictions')
+        self.settings['known_results']=[]
+        self.settings['command']=[sys.executable,'-c',
+            "import json,sys;json.dump({'valid':True,'dev_score':99,'salts':['dev']},open(sys.argv[1],'w'))",'{output}']
+        settings['known_results']=[{'candidate':first['delivery']['candidate'],'receipt':first['delivery']['receipt']}]
+        second=evaluate({**self.request(changed,'other-evaluation'),'delivery_candidate':str(bundle),
+                         'delivery_validation':settings})
+        self.assertEqual(second['value'],99)
+        self.assertFalse(second['delivery']['valid'])
+        self.assertEqual(Path(first['delivery']['receipt']).read_bytes(),original_receipt)
 
 
 if __name__ == '__main__':
