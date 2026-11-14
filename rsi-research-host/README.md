@@ -72,7 +72,7 @@ native.cpu_slot为空时使用外层已限制的共享CPU集合，NUMBA/OMP等�
 
 证据包括HOST_REQUEST/HOST_VERSION、SERVICES、LAUNCH、namespace、PAYLOAD_EXIT、events、RESULT及EXIT；其中环境文件仅记录引用、不记录值。CLI/MCP连接、实际工具调用、真实模型行为和GPU/平台结果分别验收。
 
-`native.executor=codex`与显式`native.codex`选择原生Codex，其余Host合同及CC默认路径不变。Host生成任务独有home与Responses provider配置，仅将本地网关标记传入namespace，禁用Codex内建搜索、记忆和自治子Agent；stdio MCP复用同一配置与宿主服务。每调用保留独立final/schema/原生事件，实际thread ID与逻辑session分别留档；显式resume沿用实际thread ID，不覆盖之前的final。Codex的`configured_required`只表明必需配置，实际工具可达性以原生MCP往返和调用者网关工具schema为证；真实模型ID/用量以调用者Responses原件为证，未确认值保持未知。
+`native.executor=codex`与显式`native.codex`选择原生Codex，其余Host合同及CC默认路径不变。Host生成任务独有home与Responses provider配置，仅将本地网关标记传入namespace，禁用Codex内建搜索、记忆和自治子Agent；stdio MCP复用同一配置与宿主服务。完整提示（含本回合追加的Host资源事实）通过Codex标准输入传入，避免长反馈超过命令行参数限制，首次启动与resume采用同一方式。每调用保留独立final/schema/原生事件，实际thread ID与逻辑session分别留档；显式resume沿用实际thread ID，不覆盖之前的final。Codex的`configured_required`只表明必需配置，实际工具可达性以原生MCP往返和调用者网关工具schema为证；真实模型ID/用量以调用者Responses原件为证，未确认值保持未知。
 
 已有工作区准备会安装 MCP server、HOST_SUPPORT 与请求合同。工具能力及 root 请求示例见 [HOST_SUPPORT.md](control/kaggle19-baseline-20261024/HOST_SUPPORT.md)。实际启动绑定工作区的服务：
 

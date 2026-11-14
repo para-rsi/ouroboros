@@ -138,7 +138,7 @@ def build_codex_cli(request):
     if request.get('resume'):
         command += ['resume', request['session']]
     command += ['--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox',
-        '--ignore-rules', '--output-schema', str(schema), '-o', str(output), request['prompt']]
+        '--ignore-rules', '--output-schema', str(schema), '-o', str(output), '-']
     return command
 
 
