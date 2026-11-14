@@ -167,9 +167,10 @@ def handle(v):
  root=private/(name+'-root');root.mkdir()
  contract_path=w/'control/JOB.json'
  contract=json.loads(contract_path.read_text()) if contract_path.exists() else {}
- threads=int(contract.get('threads',CPU_THREADS));memory_gib=int(contract.get('memory_gib',MEMORY_GIB))
+ threads=int(contract.get('threads',v.get('threads',CPU_THREADS)));memory_gib=int(contract.get('memory_gib',v.get('memory_gib',MEMORY_GIB)))
  shell=private/(name+'-bash');shell.write_text(f"#!/usr/bin/python3\nimport os,sys,resource\nresource.setrlimit(resource.RLIMIT_DATA,({min(SHELL_MEMORY_GIB,memory_gib)}*1024**3,{min(SHELL_MEMORY_GIB,memory_gib)}*1024**3))\na=[x for x in sys.argv[1:] if x not in ['-l','--login']]\na=['-c' if x=='-lc' else x for x in a]\nos.execv('/opt/rsi/real-bash',['bash','--noprofile','--norc',*a])\n");shell.chmod(0o700)
  mappings=json.loads((BASE/'mounts.json').read_text())
+ mappings+=v.get('readonly_paths',[])
  resource_mounts=w/'control/RESOURCE_MOUNTS.json'
  if resource_mounts.is_file():mappings+=json.loads(resource_mounts.read_text())
  mappings += [str(w/n) for n in ('control','.agents','artifacts/deps','artifacts/extra-deps') if (w/n).exists()]

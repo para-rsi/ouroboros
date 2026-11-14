@@ -51,5 +51,21 @@ class MultiHostTests(unittest.TestCase):
             self.pool._nvidia('gpu52');self.pool._nvidia('gpu3')
         self.assertEqual([c.args[0][-2] for c in run.call_args_list],['fixture52','fixture3'])
 
+    def test_resource_probe_and_job_mount_use_explicit_target_paths(self):
+        from rsi_ml.resources import target_probe
+        target={'ssh':'fixture52','path_mappings':[{'source':'/mnt/disk2','target':'/mnt/shared/disk2'}]}
+        with patch('rsi_ml.resources.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout='{"readable":true}')) as run:
+            target_probe('/mnt/disk2/weights/model',target)
+        self.assertIn('/mnt/shared/disk2/weights/model',run.call_args.args[0][-1])
+        work=self.root/'owned';(work/'control').mkdir(parents=True);(work/'data').mkdir()
+        (work/'control/RESOURCE_MOUNTS.json').write_text(json.dumps(['/mnt/disk2/weights/model']))
+        allocation={'index':0,'host':'gpu52','mib':1024,'remote_deployment':{
+            **self.pools['gpu52'],'path_mappings':target['path_mappings'],'data_view':'/host52/runtime/data/math'}}
+        with patch.object(self.pool,'_runtime'),patch.object(self.pool,'_shared_remote',return_value={}) as execute:
+            self.pool._remote('mapped',allocation,['probe'],work,self.root/'evidence',time.time()+30,None,[],[])
+        settings=execute.call_args.args[-1]
+        self.assertIn({'source':'/mnt/shared/disk2/weights/model','target':'/mnt/disk2/weights/model'},settings['readonly_paths'])
+        self.assertEqual(settings['data_view'],'/host52/runtime/data/math')
+
 
 if __name__=='__main__':unittest.main()

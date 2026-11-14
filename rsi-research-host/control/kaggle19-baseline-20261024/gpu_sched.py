@@ -395,6 +395,15 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
         contract_path = workspace / 'control/JOB.json'
         contract = json.loads(contract_path.read_text()) if contract_path.exists() else {}
         settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot') if k in contract})
+        resource_mounts=workspace/'control/RESOURCE_MOUNTS.json'
+        if resource_mounts.is_file():
+            from rsi_ml.remote_gpu import execution_path
+            settings['readonly_paths']=[]
+            for mount in json.loads(resource_mounts.read_text()):
+                source=mount['source'] if isinstance(mount,dict) else mount
+                remote=execution_path(source,target.get('path_mappings',[]))
+                settings['readonly_paths'].append({'source':remote,'target':mount.get('target',source) if isinstance(mount,dict) else source})
+                if remote!=source:settings['readonly_paths'].append(remote)
         if settings['shared_workspace']:
             settings['data_view'] = _shared_data_view(workspace, data, target)
         else:

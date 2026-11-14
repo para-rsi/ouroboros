@@ -76,6 +76,8 @@ def under(path,roots):
     return any(p.is_relative_to(Path(r).resolve()) for r in roots)
 
 def target_probe(path,host,expected_files=(),required_paths=()):
+    from rsi_ml.remote_gpu import execution_path
+    path=execution_path(path,host.get('path_mappings',[]))
     code="""import json,sys,os
 from pathlib import Path
 p=Path(sys.argv[1]);fs=json.loads(sys.argv[2]);req=json.loads(sys.argv[3])
@@ -142,6 +144,8 @@ def prepare_asset(workspace,registry,asset_id,target=None):
         if view.resolve()!=source.resolve():raise ValueError('Existing resource view points to another asset; preserve it')
     else:view.symlink_to(source.resolve(),target_is_directory=True)
     refs=read(w/'control/RESOURCE_REFERENCES.json');record={'asset_id':asset_id,'kind':asset['kind'],'name':asset['name'],'host':target,'source_path':str(source.resolve()),'workspace_path':str(alias),'read_only_in_worker':True,'complete_on_disk':True,'target_probe':probe,'transfer':transfer,'checked_epoch':time.time(),'source_record':asset.get('source_record'),'revision':asset.get('revision')}
+    from rsi_ml.remote_gpu import execution_path
+    record['execution_path']=execution_path(source.resolve(),host.get('path_mappings',[]))
     active = read(w/'control/RESOURCE_ACTIVE_MOUNTS.json').get('paths', [])
     visible = any(Path(source.resolve()).is_relative_to(Path(path)) for path in active)
     record['native_view'] = 'mounted_at_turn_start' if visible else 'prepared_for_next_native_turn_or_gpu_job'

@@ -2,6 +2,13 @@
 from pathlib import Path
 import json,re,shlex,subprocess,time
 
+def execution_path(value,mappings):
+ p=Path(value)
+ for mapping in mappings:
+  source=Path(mapping['source'])
+  if p.is_relative_to(source):return str(Path(mapping['target'])/p.relative_to(source))
+ return str(p)
+
 def resource_usage(rows,start_epoch=0):
  rows=sorted((r for r in rows if r['epoch']>=start_epoch),key=lambda r:r['epoch'])
  return dict(gpu_allocated_seconds_sampled=sum(b['epoch']-a['epoch'] for a,b in zip(rows,rows[1:]) if a.get('own_mib',0)>0),
@@ -26,6 +33,7 @@ class RemoteGPU:
   if self.settings.get('seed') is not None:value['seed']=self.settings['seed']
   if self.settings.get('kaggle_input'):value['kaggle_input']=self.settings['kaggle_input']
   if self.settings.get('cpu_slot') is not None:value['cpu_slot']=self.settings['cpu_slot']
+  if self.settings.get('readonly_paths'):value['readonly_paths']=self.settings['readonly_paths']
   for name in ('threads','memory_gib','cpu_slot'):
    if name in self.settings:value[name]=self.settings[name]
   command=['/usr/bin/python3',self.base+'/gpu52_job.py']
