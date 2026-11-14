@@ -56,7 +56,9 @@ class CandidateEvaluationTests(unittest.TestCase):
         self.settings['known_results'].append({'candidate':str(artifact),'result':str(result)})
         manifest = prepare_startpoint({'evaluation':self.settings,'evidence':str(self.root/'prepare'),
             'frontiers':{'public_page_best':{'value':27.001,'verified':False,'verification':'page_badge_not_replayed'},
-                         'leaderboard_best':{'value':29.8,'verified':True,'verification':'public_board_observed'}},
+                         'leaderboard_best':{'value':29.8,'verified':True,'verification':'public_board_observed'},
+                         'reported_references':[{'id':'external-27b','value':.757,'metric':'unknown',
+                            'source':'primary-figure','input_conditions':{'input':'unknown'},'verified':False}]},
             'deadline_epoch':time.time()+20,'output':str(self.root/'STARTPOINT.json'),'candidates':[
                 {'id':'initial','role':'initial','candidate':str(artifact),'startpoint':str(old)},
                 {'id':'public','role':'public','candidate':str(self.candidate),'startpoint':str(self.public)}]})
@@ -67,6 +69,10 @@ class CandidateEvaluationTests(unittest.TestCase):
         self.assertTrue(manifest['frontiers']['reproduced_public_best']['verified'])
         self.assertFalse(manifest['frontiers']['public_page_best']['verified'])
         self.assertEqual(manifest['frontiers']['leaderboard_best']['value'],29.8)
+        self.assertEqual(manifest['frontiers']['reproduced_best']['value'],27)
+        reference=manifest['frontiers']['reported_references'][0]
+        self.assertEqual(reference['value'],.757);self.assertIsNone(reference['precision'])
+        self.assertFalse(reference['verified'])
 
     def test_scorer_invalid_result_cannot_enter_selection(self):
         self.settings['known_results'] = []

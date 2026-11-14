@@ -165,6 +165,20 @@ def prepare_startpoint(request):
             'metric':public['evaluation']['metric'],'verified':True,'verification':'host_replay',
             'scope':'Best within admitted public candidate pool; global coverage is not established',
             'candidate':public['candidate'],'provenance':public['evaluation']['provenance']}
+    best=receipts[0]
+    frontiers['reproduced_best']={'value':best['evaluation']['value'],'metric':best['evaluation']['metric'],
+        'metric_family':request['evaluation'].get('metric_family'),
+        'verified':True,'verification':'host_replay','candidate_id':best['id'],'candidate':best['candidate'],
+        'source':best['evaluation']['provenance'],
+        'input_conditions':best.get('input_conditions',{'protocol':best['evaluation']['protocol']}),
+        'reproduction_scope':best.get('reproduction_scope','Actual admitted candidate bytes under the stated protocol')}
+    references=request.get('frontiers',{}).get('reported_references',[])
+    for reference in references:
+        score=reference.get('value')
+        if score is not None and (type(score) not in (int,float) or not math.isfinite(score)):
+            raise ValueError('Reported reference scores must be finite or unknown')
+    frontiers['reported_references']=[{'metric':None,'input_conditions':None,'split':None,'fine_tuned':None,
+        'precision':None,'source':None,'verified':False,**reference} for reference in references]
     manifest = {'schema_version': 1, 'status': 'ready', 'selected': receipts[0],
         'baselines': {'initial': initial, 'public': public}, 'candidates': receipts,
         'unverified': failures, 'source_coverage': request.get('source_coverage', {}),

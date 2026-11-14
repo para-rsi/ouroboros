@@ -2,6 +2,8 @@
 
 `rsi-host prepare-startpoint --request REQUEST.json`使用所选实际成品和共同评价协议生成起点manifest；`evaluate-candidate`对冻结副本执行指定评分器，或复用调用者明确核对且字节一致的旧结果。评分回执记录成品、协议、来源、有效性和主分数，留在任务侧。请求可用command中的`{candidate}`、`{output}`、`{workspace}`绑定实际路径；原截止控制整个评分，失败保留日志与部分产物。
 
+起点frontiers记录reproduced_best、leaderboard_best与reported_references。报告参照可以显式保留未知的指标、划分、输入条件、微调与数值精度；报告分数、API成品及本机离线权重复现属于不同证据，不因开放模型通过API执行就归为方法不能离线。
+
 这是两周真实实验所用工程能力的源码迁入版本：公开资料与完整 Discuss、代码和资产读取、GPU/3LC、原生 Agent 与隔离执行、P/M/U 装载、冻结重放、Kaggle 发布及取分。实现与回归测试一起保存在本分支，原始运行记录继续留在原实验项目。
 
 同一evaluate-candidate入口支持scope=final：使用固定Host私有证据目录，忽略开发缓存，在首次评分前记录FINAL_ATTEMPT；失败不再次评分，成功后只允许原候选读取回执。原生研究结束和候选锁定后才由控制器调用，私有金标与结果不进入研究输入。样本是否从未参与历史选型/训练由真实来源审计确定，此标志不能替代数据独立性。
