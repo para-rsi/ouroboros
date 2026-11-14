@@ -28,12 +28,17 @@ def output_schema(role):
         'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules', 'budget', 'return_conditions', 'boundaries']}
     task['properties'].update({k: {} for k in ('metrics', 'rules', 'budget', 'return_conditions', 'boundaries')})
     task['properties']['followup_candidate_id']=string
+    task['properties']['line_id']=string
     if role == 'director':
         properties = {'id': string, 'action': {'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
                       'based_on_revision': {'type': 'integer'},
                       'reason': string, 'evidence_refs': array,
                       'tasks': {'type': 'array', 'items': task}, 'task_ids': array,
-                      'candidate': {'type': ['object', 'null']}}
+                      'candidate': {'type': ['object', 'null']},
+                      'directions':{'type':'array','items':{'type':'object','properties':{
+                          'id':string,'hypothesis':string,'expected_gain':string,'estimated_cost':{},'evidence_refs':array},
+                          'required':['id','hypothesis','expected_gain','estimated_cost','evidence_refs']}},
+                      'idle_rationale':{'type':['string','null']}}
         required = ['id', 'action', 'reason', 'evidence_refs', 'based_on_revision']
     else:
         properties = {'schema_version': {'const': 1}, 'task_id': string,

@@ -125,6 +125,40 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(controller.state['candidates']),2)
         self.assertTrue(Path(controller.state['candidates'][0]['return']['candidate']['path']).is_file())
 
+    def test_hypothesis_handoff_reuses_a_line_without_parallel_duplicate(self):
+        controller=self.controller();a=self.task('a');a['line_id']='same-question';controller.dispatch(a)
+        b=self.task('b');b['line_id']='same-question'
+        with self.assertRaisesRegex(ValueError,'active hypothesis'):controller.dispatch(b)
+        controller.state['tasks']['a']['status']='completed';controller.dispatch(b)
+        controller.budget.close()
+
+    def test_native_breadth_records_deferred_directions_and_requires_idle_reason(self):
+        controller=self.controller();controller.config['backend']='native'
+        direction={'id':'question-a','hypothesis':'Researcher chosen','expected_gain':'Unknown, evidence needed',
+                   'estimated_cost':'Researcher estimate','evidence_refs':[]}
+        deferred={**direction,'id':'question-b','hypothesis':'An alternative, not dispatched'}
+        task=self.task('a');task['line_id']='question-a'
+        decision={'id':'d0','action':'dispatch','tasks':[task],'reason':'Evidence driven fixture',
+                  'evidence_refs':[],'based_on_revision':0}
+        with self.assertRaisesRegex(ValueError,'opening direction inventory'):controller.apply_decision(decision)
+        decision['directions']=[direction,deferred];controller.apply_decision(decision)
+        self.assertEqual(len(controller.state['direction_pool'][0]['directions']),2)
+        wait={'id':'d1','action':'wait','reason':'Fixture','evidence_refs':[],'based_on_revision':controller.state['revision']}
+        with self.assertRaisesRegex(ValueError,'available research slot'):controller.apply_decision(wait)
+        wait['idle_rationale']='The unresolved prerequisite makes another allocation uninformative'
+        controller.apply_decision(wait);controller.budget.close()
+
+    def test_idle_slot_fraction_counts_time_spent_with_available_capacity(self):
+        self.config['max_executors']=4;controller=self.controller();start=controller.config['started_epoch']
+        controller.state['research_capacity']={'last_epoch':start,'occupied':0,'slot_seconds':0,'idle_slot_seconds':0}
+        with patch('rsi_agent.director.time.time',return_value=start+10):
+            controller.dispatch(self.task('a'));controller.dispatch(self.task('b'))
+        with patch('rsi_agent.director.time.time',return_value=start+20):controller.publish_live(force=True)
+        meter=controller.state['research_capacity']
+        self.assertAlmostEqual(meter['slot_seconds'],80)
+        self.assertAlmostEqual(meter['idle_slot_fraction'],.75)
+        controller.budget.close()
+
     def test_saved_candidate_plan_is_paired_with_later_report_and_observed_records(self):
         self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],selection={'metric':'dev','mode':'max'})
         first=dict(self.result('a',1),action='checkpoint',next_plan='Measure whether the alternate feature resolves the observed error')

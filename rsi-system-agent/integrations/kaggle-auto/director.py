@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v8'
+ROLE_VERSION = 'director-executor-v9'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -342,6 +342,16 @@ class Controller:
     def publish_live(self, force=False):
         if not force and time.time() - self.last_live_publish < .5:
             return
+        now=min(time.time(),self.research_deadline())
+        meter=self.state.setdefault('research_capacity',{'last_epoch':self.config['started_epoch'],
+            'occupied':0,'slot_seconds':0,'idle_slot_seconds':0})
+        elapsed=max(0,now-meter['last_epoch']);capacity=self.config['max_executors']
+        meter['slot_seconds']+=capacity*elapsed
+        meter['idle_slot_seconds']+=max(0,capacity-meter['occupied'])*elapsed
+        meter.update(last_epoch=now,occupied=sum(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values()))
+        meter['idle_slot_fraction']=meter['idle_slot_seconds']/meter['slot_seconds'] if meter['slot_seconds'] else None
+        meter['scope']='Controller research slots: pending/running/evaluating; GPU utilization is separate'
+        self.budget.data['research_capacity']=dict(meter)
         folder = self.root / 'live'
         folder.mkdir(exist_ok=True)
         write_json(folder / 'STATE.json', {'revision': self.state['revision'], 'phase': self.state['phase'],
@@ -392,6 +402,10 @@ class Controller:
         occupied = sum(e['status'] in ('pending', 'running', 'evaluating') for e in self.state['tasks'].values())
         if occupied >= self.config['max_executors']:
             raise ValueError('Active executor limit reached')
+        line=task.get('line_id',tid)
+        if any(e['status'] in ('pending','running','evaluating') and e['task'].get('line_id',e['task']['id'])==line
+               for e in self.state['tasks'].values()):
+            raise ValueError('An active hypothesis line already exists; continue it rather than opening a parallel duplicate')
         if not positive(task['budget'].get('seconds')):
             raise ValueError('Every executor needs a bounded allocation within the parent deadline')
         for key in ('model_requests', 'request_bytes'):
@@ -615,6 +629,8 @@ class Controller:
                    'previous_decisions': self.state['decisions'], 'last_rejection': self.state.get('last_rejection'),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
+        context['direction_pool']=self.state.get('direction_pool',[])
+        context['research_capacity']=self.state.get('research_capacity',{})
         context['previous_checkpoint']={'selection':self.state.get('saved_selection'),
             'research_progress':self.research_progress()}
         prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
@@ -866,6 +882,19 @@ class Controller:
         if type(decision['based_on_revision']) is not int or decision['based_on_revision'] != self.state['revision']:
             raise ValueError('Stale Director decision: feedback revision changed')
         action = decision['action']
+        directions=decision.get('directions')
+        if directions:
+            if any(not {'id','hypothesis','expected_gain','estimated_cost','evidence_refs'} <= row.keys() for row in directions):
+                raise ValueError('Direction inventory needs its hypothesis, expected gain, cost and evidence')
+            self.state.setdefault('direction_pool',[]).append({'decision_id':decision['id'],'directions':copy.deepcopy(directions)})
+        if self.config['backend']=='native' and self.config['condition']=='D' and self.state['phase']=='research':
+            if action=='dispatch' and not self.state.get('direction_pool'):
+                raise ValueError('Record the opening direction inventory before dispatch; no particular method or count is prescribed')
+            if action=='dispatch' and any(not t.get('line_id') for t in decision['tasks']):
+                raise ValueError('Identify each hypothesis line with a stable line_id, including later handoffs')
+            occupied=sum(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values())
+            if action=='wait' and occupied<self.config['max_executors'] and not decision.get('idle_rationale'):
+                raise ValueError('Explain why no worthwhile direction should occupy the available research slot')
         if self.state['phase'] == 'closeout' and action not in ('finish', 'stop'):
             raise ValueError('Closeout requires finish or stopping existing work; no new research')
         admission_revision = self.state['revision']
@@ -906,6 +935,11 @@ class Controller:
         value = {'engine_protocol_version': 1, 'status': status, 'backend': self.config['backend'],
                  'real_minimal_loop_verified': False, 'selection': self.state.get('selection'),
                  'cost_path': str(self.root / 'COST.json')}
+        value['research_process']={'directions':self.state.get('direction_pool',[]),
+            'capacity':self.state.get('research_capacity',{}),
+            'lines':[{'line_id':e['task'].get('line_id',tid),'task_id':tid,'status':e['status'],
+                      'hypothesis':e['task']['hypothesis'],'return_path':str(self.root/'tasks'/tid/'RETURN.json')}
+                     for tid,e in self.state['tasks'].items()]}
         if self.state.get('selection'):
             value['candidate'] = {'type': 'file', 'path': str(Path(self.state['selection']['path']).relative_to(self.root)),
                                   'validation': self.state['selection']['evaluation']}
