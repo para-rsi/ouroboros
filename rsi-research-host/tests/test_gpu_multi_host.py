@@ -74,5 +74,17 @@ class MultiHostTests(unittest.TestCase):
         self.assertIn({'source':'/mnt/shared/disk2/weights/model','target':'/mnt/disk2/weights/model'},settings['readonly_paths'])
         self.assertEqual(settings['data_view'],'/host52/runtime/data/math')
 
+    def test_nonshared_prepared_dependencies_are_transferred_to_the_actual_workspace(self):
+        work=self.root/'owned';dep=work/'artifacts/packages/overlay';dep.mkdir(parents=True)
+        (dep/'module.py').write_text('value=1')
+        (work/'control').mkdir();(work/'data').mkdir()
+        (work/'control/RESOURCE_MOUNTS.json').write_text(json.dumps([str(dep)]))
+        allocation={'index':0,'host':'gpu52','mib':1024,'remote_deployment':self.pools['gpu52']}
+        with patch.object(self.pool,'_runtime'),patch.object(self.pool,'_shared_remote',return_value={}) as execute:
+            self.pool._remote('deps',allocation,['probe'],work,self.root/'evidence',time.time()+30,None,[],[])
+        settings=execute.call_args.args[-1]
+        self.assertIn('artifacts/packages/overlay',settings['push_paths'])
+        self.assertIn({'source':'/host52/runtime/workspaces/owned/artifacts/packages/overlay','target':str(dep)},settings['readonly_paths'])
+
 
 if __name__=='__main__':unittest.main()

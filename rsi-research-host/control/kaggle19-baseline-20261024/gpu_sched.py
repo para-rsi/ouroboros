@@ -404,7 +404,11 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
             settings['readonly_paths']=[]
             for mount in json.loads(resource_mounts.read_text()):
                 source=mount['source'] if isinstance(mount,dict) else mount
-                remote=execution_path(source,target.get('path_mappings',[]))
+                if Path(source).is_relative_to(workspace) and not settings['shared_workspace']:
+                    relative=str(Path(source).relative_to(workspace))
+                    if relative not in settings['push_paths']:settings['push_paths'].append(relative)
+                    remote=str(Path(target['base'])/'workspaces'/workspace.name/relative)
+                else:remote=execution_path(source,target.get('path_mappings',[]))
                 settings['readonly_paths'].append({'source':remote,'target':mount.get('target',source) if isinstance(mount,dict) else source})
                 if remote!=source:settings['readonly_paths'].append(remote)
         if settings['shared_workspace']:
