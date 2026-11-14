@@ -170,12 +170,13 @@ class CodexNativeTests(unittest.TestCase):
             threading.Thread(target=server.serve_forever,daemon=True).start()
             self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
             budget=ModelBudget(root,{'started_epoch':time.time(),'model':{'name':'fixture-responses','base_url':f'http://127.0.0.1:{server.server_port}'},
-                'budget':{'deadline_epoch':deadline,'model_requests':7,'request_bytes':1000000,'max_output_tokens':256}})
+                'budget':{'deadline_epoch':deadline,'model_requests':7,'request_bytes':32*1024**2,'max_output_tokens':256}})
             port=budget.start('localhost-fixture-key')
             spec={'backend':'native','owner':'codex-fixture','role':'executor','workspace':str(work),'evidence':str(root/'native'),
                 'output':str(work/'RETURN.json'),'session':str(uuid.uuid4()),'model':'fixture-responses',
                 'native':{'executor':'codex','host_source':host,'codex':codex,'python':sys.executable},
-                'prompt':'Local fixture only.','gateway_port':port,'max_output_tokens':256,'deadline_epoch':deadline,'readonly':[],**binding}
+                'prompt':'Long feedback START\n'+'record '*40000+'\nLong feedback END',
+                'gateway_port':port,'max_output_tokens':256,'deadline_epoch':deadline,'readonly':[],**binding}
             path=root/'SPEC.json';write_json(path,spec)
             done=subprocess.run([sys.executable,'-m','rsi_agent.director_native',str(path)],capture_output=True,timeout=75)
             self.addCleanup(budget.close);write_json(root/'PROVIDER_REQUESTS.json',records)
@@ -185,6 +186,8 @@ class CodexNativeTests(unittest.TestCase):
             self.assertIn('fixture-existing-model',(root/'native/PROMPT.txt').read_text())
             self.assertEqual(read_json(root/'native/RESOURCE_CONTEXT.json')['assets'][0]['id'],'fixture-existing-model')
             self.assertEqual(len(records),2)
+            self.assertIn('Long feedback END',json.dumps(records[0]['input']))
+            self.assertIn('fixture-existing-model',json.dumps(records[0]['input']))
             self.assertTrue(any(item.get('type')=='function_call_output' for item in records[-1].get('input',[])))
             self.assertFalse(any(x.endswith('spawn_agent') for x in names(records[0]['tools'])))
             self.assertTrue(set(capabilities)<={x.rsplit('.',1)[-1] for x in names(records[0]['tools']) if x.startswith('mcp__research.')})
