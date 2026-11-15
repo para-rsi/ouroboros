@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 
 from rsi_agent.bridge import read_json, write_json
+from rsi_agent.director_budget import APIFundsPending
 
 
 class TaskAPI:
@@ -138,6 +139,10 @@ class TaskAPI:
                     else:limit=None
                     api_reservation=self.budget.reserve_api('solution',owner,model,limit,
                         'task-api/'+str(len(self.data['requests'])+1))
+                except APIFundsPending:
+                    self.slots.release()
+                    return 200,{'status':'queued_not_started','id':ident,
+                        'note':'API funds temporarily reserved by in-flight requests; no provider call charged, poll the same ID'}
                 except Exception:self.slots.release();raise
                 request['stream']=False;request.pop('stream_options',None)
                 folder=self.budget.root/'task-api'/str(len(self.data['requests'])+1);folder.mkdir(parents=True,exist_ok=True)

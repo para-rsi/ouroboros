@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from decimal import Decimal, ROUND_CEILING
 import json
 import math
+import select
 import socket
 from pathlib import Path
 import threading
@@ -17,6 +18,10 @@ class APICloseoutReserved(ValueError):
     pass
 
 
+class APIFundsPending(ValueError):
+    pass
+
+
 class ModelBudget:
     def __init__(self, root, config, parent=None):
         self.root, self.config = Path(root), config
@@ -26,6 +31,7 @@ class ModelBudget:
                        config['budget']['max_output_tokens'] > parent.config['budget']['max_output_tokens']):
             raise ValueError('A batch condition must keep the shared model and original deadline')
         self.lock = parent.lock if parent else threading.RLock()
+        self.api_condition=parent.api_condition if parent else threading.Condition(self.lock)
         self.path = self.root / 'COST.json'
         self.data = read_json(self.path) if self.path.exists() else {
             'schema_version': 1, 'model_requests': 0, 'request_bytes': 0,
@@ -51,7 +57,8 @@ class ModelBudget:
             self.data['api_pricing']=self.pricing
             files=sorted((self.root/'api-cost').glob('[0-9]*.json'),key=lambda p:int(p.stem))
             self.data['api_reservations']=[read_json(p) for p in files]
-            self.api_totals={'settled':Decimal(0),'reserved':Decimal(0),'unknown':0,'by_kind':{},'by_owner':{}}
+            self.api_totals={'settled':Decimal(0),'reserved':Decimal(0),'pending':Decimal(0),
+                             'unknown':0,'by_kind':{},'by_owner':{},'by_owner_pending':{}}
             for row in self.data['api_reservations']:
                 if row['status']=='reserved':row['status']='unknown'
                 if row.get('pricing_overrun'):self.data['api_pricing_fault']=row['index']
@@ -98,6 +105,10 @@ class ModelBudget:
         kind['requests']+=sign
         if known:kind['priced_usage_usd']+=sign*amount
         owners=self.api_totals['by_owner'];owners[row['owner']]=owners.get(row['owner'],Decimal(0))+sign*amount
+        if row['status']=='reserved' and not known:
+            self.api_totals['pending']+=sign*amount
+            owners=self.api_totals['by_owner_pending']
+            owners[row['owner']]=owners.get(row['owner'],Decimal(0))+sign*amount
 
     def save_api_charge(self, row):
         write_json(self.root/'api-cost'/(str(row['index'])+'.json'),row)
@@ -110,6 +121,8 @@ class ModelBudget:
         limit=self.config['budget'].get('api_usd_limit');committed=settled+reserved
         return {'enforced':True,'limit_usd':limit,'priced_usage_usd':float(settled),
             'reserved_usd':float(reserved),'committed_usd':float(committed),
+            'inflight_reserved_usd':float(self.api_totals['pending']),
+            'unknown_reserved_usd':float(reserved-self.api_totals['pending']),
             'remaining_usd':max(0,float(d(limit)-committed)) if limit is not None else None,
             'unknown_requests':self.api_totals['unknown'],
             'provider_bill_usd':None,'pricing_fault':bool(self.data.get('api_pricing_fault')),
@@ -151,16 +164,26 @@ class ModelBudget:
         reserved=self.dollars(price,price['max_input_tokens'],max_output_tokens)
         committed=self.api_totals['settled']+self.api_totals['reserved']
         limit=self.config['budget'].get('api_usd_limit')
-        if self.data.get('api_pricing_fault') or (limit is not None and committed+reserved>Decimal(str(limit))):
+        pending=self.api_totals['pending']
+        if self.data.get('api_pricing_fault'):
             raise ValueError('Shared API dollar limit exhausted or pricing bounds violated')
         owner_limit=self.owner_limits.get(owner,{}).get('api_usd_limit')
         if owner_limit is not None:
             spent=self.api_totals['by_owner'].get(owner,Decimal(0))
             if spent+reserved>Decimal(str(owner_limit)):
+                refundable=self.api_totals['by_owner_pending'].get(owner,Decimal(0))
+                if refundable and spent-refundable+reserved<=Decimal(str(owner_limit)):
+                    raise APIFundsPending('Owner API dollar allocation temporarily reserved by in-flight requests')
                 raise ValueError('Owner API dollar allocation exhausted')
+        if limit is not None and committed+reserved>Decimal(str(limit)):
+            if pending and committed-pending+reserved<=Decimal(str(limit)):
+                raise APIFundsPending('Shared API dollar limit temporarily reserved by in-flight requests')
+            raise ValueError('Shared API dollar limit exhausted')
         closeout_usd=self.config.get('closeout',{}).get('api_usd',0)
         if (limit is not None and closeout_usd and self.owner_phases.get(owner,'research')!='closeout' and
                 committed+reserved>Decimal(str(limit))-Decimal(str(closeout_usd))):
+            if pending and committed-pending+reserved<=Decimal(str(limit))-Decimal(str(closeout_usd)):
+                raise APIFundsPending('Research API funds temporarily reserved by in-flight requests')
             self.data['api_closeout_requested']=True;self.save()
             raise APICloseoutReserved('API money is reserved for Director closeout; it is not spent')
         if self.parent:
@@ -204,6 +227,7 @@ class ModelBudget:
             if self.parent:
                 self.parent.settle_api(row['parent_index'],usage,protocol,complete)
             self.adjust_api_totals(row,1);self.save_api_charge(row)
+            self.api_condition.notify_all()
 
     def exhausted(self):
         b = self.config['budget']
@@ -217,14 +241,18 @@ class ModelBudget:
             return False
         seconds, requests = reserve.get('seconds', 0), reserve.get('model_requests', 0)
         dollars=reserve.get('api_usd',0)
+        limit=self.config['budget'].get('api_usd_limit')
+        durable=(self.api_totals['settled']+self.api_totals['reserved']-self.api_totals['pending']) if self.api_enabled else Decimal(0)
         return (bool(self.data.get('api_closeout_requested')) or
-                (dollars>0 and self.api_enabled and self.api_dollars()['remaining_usd'] is not None and
-                 self.api_dollars()['remaining_usd']<=dollars) or
+                (dollars>0 and limit is not None and Decimal(str(limit))-durable<=Decimal(str(dollars))) or
                 (seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
                 (requests > 0 and self.data['model_requests'] >= self.config['budget']['model_requests'] - requests))
 
     def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True):
         with self.lock:
+            if time.time()>=self.owner_deadlines.get(owner,float('inf')):
+                self.denied_owners.add(owner);self.denied_reasons[owner]='owner_deadline'
+                return None
             if self.closeout_active() and self.owner_phases.get(owner, 'research') != 'closeout':
                 self.denied_owners.add(owner)
                 self.denied_reasons[owner] = 'closeout_reserved'
@@ -244,6 +272,8 @@ class ModelBudget:
             max_output_tokens=max_output_tokens or self.config['budget'].get('max_output_tokens')
             if meter_api:
                 try:self.check_api_admission(model,max_output_tokens,owner)
+                except APIFundsPending:
+                    raise
                 except APICloseoutReserved:
                     self.denied_owners.add(owner);self.denied_reasons[owner]='closeout_reserved'
                     return None
@@ -309,10 +339,25 @@ class ModelBudget:
                 except (ValueError, KeyError, TypeError):
                     self.send_error(400)
                     return
-                record = budget.reserve(owner, len(body),request['model'],request[field])
+                waiting=time.monotonic()
+                while True:
+                    readable,_,_=select.select([self.connection],[],[],0)
+                    if readable:
+                        try:
+                            if not self.connection.recv(1,socket.MSG_PEEK):return
+                        except OSError:return
+                    try:
+                        record = budget.reserve(owner, len(body),request['model'],request[field])
+                        break
+                    except APIFundsPending:
+                        deadline=min(budget.config['budget']['deadline_epoch'],budget.owner_deadlines.get(owner,float('inf')))
+                        if time.time()>=deadline:
+                            self.send_error(429,'Original deadline reached while waiting for API funds');return
+                        with budget.api_condition:budget.api_condition.wait(timeout=.2)
                 if record is None:
                     self.send_error(429, 'Whole-system request or API dollar budget exhausted')
                     return
+                record['admission_wait_seconds']=time.monotonic()-waiting
                 record['protocol'] = 'responses' if path == '/v1/responses' else 'anthropic-messages'
                 prefix = budget.root / 'model' / str(record['index'])
                 prefix.parent.mkdir(exist_ok=True)

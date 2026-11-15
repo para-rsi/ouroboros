@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 
 from rsi_agent.director_budget import ModelBudget
+from rsi_agent.task_api import TaskAPI
+from unittest.mock import patch
 
 
 MODEL='deepseek-flash-fixture'
@@ -109,6 +111,37 @@ class APIDollarTests(unittest.TestCase):
         self.assertIsNotNone(budget.reserve('director-final',10))
         self.assertAlmostEqual(budget.api_dollars()['committed_usd'],.67)
 
+    def test_inflight_reservations_do_not_prematurely_trigger_closeout(self):
+        config=copy.deepcopy(self.config);config['budget']['api_usd_limit']=1.8
+        config['closeout']={'api_usd':.6}
+        budget=ModelBudget(self.root,config)
+        budget.reserve_api('solution','e0',MODEL,10,'task-api/1')
+        budget.reserve_api('solution','e1',MODEL,10,'task-api/2')
+        self.assertAlmostEqual(budget.api_dollars()['committed_usd'],1.2)
+        self.assertFalse(budget.closeout_active())
+
+    def test_owner_deadline_blocks_a_delayed_control_request_before_spending(self):
+        budget=ModelBudget(self.root,self.config)
+        budget.owner_deadlines['expired']=time.time()-1
+        self.assertIsNone(budget.reserve('expired',10))
+        self.assertEqual(budget.denied_reasons['expired'],'owner_deadline')
+        self.assertEqual(budget.data['api_reservations'],[])
+        self.assertEqual(budget.data['model_requests'],0)
+
+    def test_solution_request_queues_without_charging_when_funds_are_inflight(self):
+        config=copy.deepcopy(self.config);config['solution_api']={'base_url':'http://127.0.0.1:9'}
+        budget=ModelBudget(self.root,config);budget.owner_limits['e']={}
+        budget.reserve_api('control','director',MODEL,10,'model/1')
+        api=TaskAPI(budget,'fixture-key')
+        api.handle('e','forecast',{'id':'batch','samples':1,'passes':1,'max_requests':1,'purpose':'Synthetic fixture'})
+        with patch('rsi_agent.task_api.urllib.request.urlopen',side_effect=AssertionError('No provider call before admission')):
+            code,result=api.handle('e','call',{'id':'queued','forecast_id':'batch',
+                'payload':{'model':MODEL,'messages':[],'max_tokens':10}})
+        self.assertEqual((code,result['status']),(200,'queued_not_started'))
+        self.assertEqual(api.data['requests'],[])
+        self.assertEqual(budget.data['model_requests'],0)
+        self.assertAlmostEqual(budget.api_dollars()['reserved_usd'],.6)
+
     def test_batch_and_condition_caps_apply_without_counting_solution_as_control(self):
         parent_config=copy.deepcopy(self.config);parent_config['budget']['api_usd_limit']=1.5
         parent=ModelBudget(self.root/'batch',parent_config)
@@ -158,18 +191,20 @@ class APIDollarTests(unittest.TestCase):
         self.assertEqual(post('/v1/responses',{'model':MODEL,'max_output_tokens':10})[0],200)
         post('/task-api/forecast',{'id':'batch','samples':1,'passes':1,'max_requests':1,'purpose':'Synthetic fixture'})
         call={'id':'one','forecast_id':'batch','payload':{'model':MODEL,'messages':[],'max_tokens':999}}
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             future=pool.submit(post,'/task-api/call',call)
             self.assertTrue(started.wait(2))
-            self.assertEqual(post('/v1/responses',{'model':MODEL,'max_output_tokens':10})[0],429)
+            control=pool.submit(post,'/v1/responses',{'model':MODEL,'max_output_tokens':10})
+            with self.assertRaises(TimeoutError):control.result(timeout=.05)
             release.set();self.assertEqual(future.result()[1]['status'],'completed')
+            self.assertEqual(control.result()[0],200)
         self.assertEqual(post('/task-api/call',call)[1]['status'],'completed')
-        self.assertEqual(len(seen),2);self.assertEqual(seen[1]['max_tokens'],10)
-        self.assertAlmostEqual(budget.api_dollars()['priced_usage_usd'],.14)
-        self.assertEqual(len(budget.data['api_reservations']),2)
-        self.assertEqual(budget.data['model_requests'],1)
+        self.assertEqual(len(seen),3);self.assertEqual(seen[1]['max_tokens'],10)
+        self.assertAlmostEqual(budget.api_dollars()['priced_usage_usd'],.21)
+        self.assertEqual(len(budget.data['api_reservations']),3)
+        self.assertEqual(budget.data['model_requests'],2)
         post('/v1/responses',{'model':MODEL,'max_output_tokens':10,'fixture_partial':True})
-        self.assertAlmostEqual(budget.api_dollars()['priced_usage_usd'],.14)
+        self.assertAlmostEqual(budget.api_dollars()['priced_usage_usd'],.21)
         self.assertAlmostEqual(budget.api_dollars()['reserved_usd'],.6)
         self.assertEqual(budget.api_dollars()['unknown_requests'],1)
 

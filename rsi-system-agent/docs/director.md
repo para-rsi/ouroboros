@@ -139,3 +139,5 @@ Host回执的`delivery`保存资格、完整包快照和收据；控制器以此
 `COST.json`及live预算视图中的`api_dollars`区分priced_usage_usd、reserved_usd、committed_usd、remaining_usd和unknown_requests；provider_bill_usd仍为unknown。逐请求金额原子记录在同一运行的`api-cost/<index>.json`，`live/API_DOLLARS.json`为只读汇总，避免批量50,000条时逐次重写完整金额数组。它们仍由同一个网关和准入锁维护，不新增计费服务。研究者不能修改这些文件。
 
 I按实例数固定均分美元额度，控制和解法调用都占本人的同一份额；D可用task.budget.api_usd_limit给局部线设更小上限，未指定时共享整组余额。D有收尾请求预留时，还须明确closeout.api_usd（在总额内）；研究调用不能动用这笔钱，触及预留会进入现有closeout流程，不能误报成全组已经花光。协调、重试与收尾的实际调用始终占总额。
+
+美元余额还区分inflight_reserved_usd与unknown_reserved_usd。只因在途调用暂时占额时，解法API返回queued_not_started供原ID重查，控制请求在原期限内等待结算；没有发起提供方请求就不计费、不增加请求数，也不触发整组提前收尾。只有已结算金额及不能自行释放的未知费用触及收尾边界，才进入原closeout流程。等待期间断开的连接和到期owner不再发起模型请求。
