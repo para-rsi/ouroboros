@@ -215,12 +215,13 @@ def handle(v):
  deployment_cfg=json.loads((BASE/'deployment.json').read_text()) if (BASE/'deployment.json').is_file() else {}
  python_bin=v.get('python_bin') or contract.get('python_bin') or deployment_cfg.get('python_bin')
  if not python_bin and (w/'.venv/bin').is_dir():python_bin=str(w/'.venv/bin')
- if not python_bin:
+ has_opt_rsi_python=any(isinstance(m,dict) and str(m.get('target','')) in ('/opt/rsi','/opt/rsi/python','/opt/rsi/python3') for m in base_mounts)
+ if not python_bin and not has_opt_rsi_python:
   for m in reversed(base_mounts):
    src=Path(m['source'] if isinstance(m,dict) else m);tgt=Path(m.get('target',src) if isinstance(m,dict) else m)
    if (src/'pyvenv.cfg').is_file() and ((src/'bin/python').exists() or (src/'bin/python3').exists()):
     python_bin=str(tgt/'bin');break
- if not python_bin:
+ if not python_bin and not has_opt_rsi_python:
   for m in reversed(base_mounts):
    src=Path(m['source'] if isinstance(m,dict) else m);tgt=Path(m.get('target',src) if isinstance(m,dict) else m)
    if (src/'bin/python').exists() or (src/'bin/python3').exists():

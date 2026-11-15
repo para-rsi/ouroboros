@@ -192,6 +192,27 @@ class RemoteRuntimeTests(unittest.TestCase):
                     mounted_py.parent.mkdir(parents=True);mounted_py.write_text('#!/bin/sh\n')
                     self.assertEqual(ns.python_backing_prefixes('/mnt/venv/bin',rootfs,'/mnt/work'),[])
 
+    def test_start_does_not_shadow_opt_rsi_scientific_python_wrapper_with_backing_interpreter(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/'runtime';(base/'data').mkdir(parents=True)
+            work=base/'workspaces/fixture';work.mkdir(parents=True)
+            backing=Path(d)/'backing-python';(backing/'bin').mkdir(parents=True)
+            (backing/'bin/python3').write_text('#!/bin/sh\n');(backing/'bin/python3').chmod(0o755)
+            wrapper=base/'scientific-python';wrapper.write_text('#!/bin/sh\n');wrapper.chmod(0o755)
+            (base/'mounts.json').write_text(json.dumps([
+                str(backing),
+                {'source':str(wrapper),'target':'/opt/rsi/python'},
+                {'source':str(wrapper),'target':'/opt/rsi/python3'},
+            ]))
+            request={'cid':'fixture','name':'probe','op':'start','gpu':'0','gpu_limit_mib':2048,
+                     'deadline_epoch':time.time()+60,'command':['python3','probe.py']}
+            with patch.object(worker,'BASE',base),patch.object(worker,'status',return_value={'ActiveState':'active'}), \
+                 patch.object(worker.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+                reply=worker.handle(request)
+            self.assertTrue(reply['ok'])
+            job=json.loads((base/'jobs/fixture/probe.json').read_text())
+            self.assertEqual(job['python_bin'],str(work/'.venv/bin'))
+
 
 if __name__ == '__main__':
     unittest.main()
