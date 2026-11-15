@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import socket
 import time
 from types import SimpleNamespace
 import unittest
@@ -14,6 +15,21 @@ spec.loader.exec_module(worker)
 
 
 class RemoteRuntimeTests(unittest.TestCase):
+    def test_long_workspaces_still_allow_the_real_vllm_style_unix_socket(self):
+        spec=importlib.util.spec_from_file_location('gpu_namespace', ROOT/'remote-runtime/namespace.py')
+        namespace=importlib.util.module_from_spec(spec);spec.loader.exec_module(namespace)
+        with tempfile.TemporaryDirectory() as d:
+            work=str(Path(d)/('long-owned-workspace-'+'a'*90))
+            env=namespace.temporary_environment(work)
+            Path(env['TMPDIR']).mkdir(parents=True)
+            self.assertTrue(Path(env['TMPDIR']).is_relative_to(work))
+            rpc=Path(env.get('VLLM_RPC_BASE_PATH',env['TMPDIR']))/('rsi-test-'+Path(d).name)
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as channel:
+                    channel.bind(str(rpc))
+            finally:
+                rpc.unlink(missing_ok=True)
+
     def test_system_manager_keeps_ordinary_identity_and_controls_the_same_units(self):
         with tempfile.TemporaryDirectory() as d:
             base=Path(d)

@@ -33,6 +33,12 @@ def bind_cpus(job):
  if len(chosen)!=count:raise RuntimeError('Not enough allowed CPUs for registered research slot')
  os.sched_setaffinity(0,set(chosen))
 
+def temporary_environment(workspace):
+ # vLLM appends a UUID to this path for AF_UNIX IPC (Linux limit:107 bytes).
+ # /tmp is private to this namespace; large build caches remain in workspace.
+ return {'UV_CACHE_DIR':workspace+'/artifacts/uv-cache','TMPDIR':workspace+'/artifacts/tmp',
+         'VLLM_RPC_BASE_PATH':'/tmp'}
+
 def main():
  j=json.loads(Path(sys.argv[1]).read_text());root=Path(j['rootfs'])
  bind_cpus(j)
@@ -81,7 +87,7 @@ def main():
  if j.get('numpy_disabled_features'):env['NPY_DISABLE_CPU_FEATURES']=j['numpy_disabled_features']
  if j.get('cpu_slot') is not None:env['NUMBA_NUM_THREADS']=str(j['threads'])
  env.update(j.get('environment',{}))
- env.update(UV_CACHE_DIR=j['workspace']+'/artifacts/uv-cache',TMPDIR=j['workspace']+'/artifacts/tmp')
+ env.update(temporary_environment(j['workspace']))
  for path in [env['UV_CACHE_DIR'],env['TMPDIR']]:Path(path).mkdir(parents=True,exist_ok=True)
  if j.get('tool_memory_gib'):
   import resource
