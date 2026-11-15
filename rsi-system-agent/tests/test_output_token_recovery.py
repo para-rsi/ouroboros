@@ -102,7 +102,9 @@ class OutputTokenRecoveryTest(unittest.TestCase):
         until=time.time()+5
         while time.time()<until:
             p=self.f.work/'.engine/calls.jsonl'
-            if p.exists() and len(p.read_text().splitlines())==2:break
+            if p.exists():
+                recorded=p.read_text()
+                if recorded.endswith('\n') and len(recorded.splitlines())==2:break
             time.sleep(.02)
         self.assertEqual(len(self.calls()),2)
         proc.send_signal(signal.SIGTERM);proc.wait(timeout=3)
