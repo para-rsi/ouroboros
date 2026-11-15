@@ -72,6 +72,13 @@ class ControllerTests(unittest.TestCase):
     def controller(self):
         return Controller(self.root, self.config)
 
+    def test_misspelled_owner_dollar_limit_is_rejected_before_dispatch(self):
+        controller=self.controller();task=self.task('a')
+        task['budget']['api_usd_cap']=10
+        with self.assertRaisesRegex(ValueError,'api_usd_limit'):
+            controller.dispatch(task)
+        self.assertEqual(controller.state['tasks'],{})
+
     def test_final_selection_keeps_development_score_but_exports_qualified_delivery(self):
         controller=self.controller();controller.dispatch(self.task('a'))
         entry=controller.state['tasks']['a'];work=Path(entry['workspace'])

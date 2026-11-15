@@ -147,6 +147,11 @@ class ModelBudget:
                 raise ValueError('API price must be finite and nonnegative: '+name)
         if any(type(price.get(k)) is not int or price[k]<=0 for k in ('max_input_tokens','max_output_tokens')):
             raise ValueError('API model needs verified input/output billing bounds')
+        envelope=price.get('request_input_bound')
+        if envelope is not None and (not isinstance(envelope,dict) or not envelope.get('source') or
+                type(envelope.get('overhead_tokens')) is not int or envelope['overhead_tokens']<0 or
+                type(envelope.get('image_tokens')) is not int or envelope['image_tokens']<=0):
+            raise ValueError('Verify the request text/image token envelope before pricing it')
         return price
 
     @staticmethod
@@ -155,13 +160,48 @@ class ModelBudget:
                 Decimal(str(price['output_usd_per_million']))*outputs)/1_000_000
         return amount.quantize(Decimal('0.000000001'),rounding=ROUND_CEILING)
 
-    def check_api_admission(self, model, max_output_tokens, owner=None):
+    def request_input_bound(self, model, request):
+        """Bound this request, using only the explicitly verified model envelope.
+
+        UTF-8 bytes overcount byte-tokenized text. Image payloads are replaced
+        by the vendor's per-image token ceiling, not counted as base64 text.
+        Server-side history and non-image media retain the full context bound.
+        """
+        price=self.api_price(model)
+        if price is None:return None
+        full=price['max_input_tokens'];envelope=price.get('request_input_bound')
+        if (not envelope or not envelope.get('source') or request.get('previous_response_id') or
+                request.get('conversation')):return full
+        overhead=envelope.get('overhead_tokens');image_limit=envelope.get('image_tokens')
+        if type(overhead) is not int or overhead<0 or type(image_limit) is not int or image_limit<=0:
+            raise ValueError('Verify the request text/image token envelope before pricing it')
+        images=0;unsupported=False
+        def visible(value):
+            nonlocal images,unsupported
+            if isinstance(value,dict):
+                kind=value.get('type')
+                if kind in ('image','image_url','input_image'):
+                    images+=1
+                    return {'type':'image'}
+                if kind in ('file','input_file','input_audio','audio','video','video_url','input_video'):
+                    unsupported=True
+                return {k:visible(v) for k,v in value.items()}
+            if isinstance(value,list):return [visible(v) for v in value]
+            return value
+        text=visible(request)
+        if unsupported:return full
+        return min(full,overhead+len(json.dumps(text,ensure_ascii=False).encode('utf-8'))+images*image_limit)
+
+    def check_api_admission(self, model, max_output_tokens, owner=None, input_tokens_bound=None):
         price=self.api_price(model)
         if price is None:
             return None
         if type(max_output_tokens) is not int or not 0<max_output_tokens<=price['max_output_tokens']:
             raise ValueError('Requested output exceeds the priced model limit')
-        reserved=self.dollars(price,price['max_input_tokens'],max_output_tokens)
+        inputs=price['max_input_tokens'] if input_tokens_bound is None else input_tokens_bound
+        if type(inputs) is not int or not 0<inputs<=price['max_input_tokens']:
+            raise ValueError('Request input bound must fit the verified model context')
+        reserved=self.dollars(price,inputs,max_output_tokens)
         committed=self.api_totals['settled']+self.api_totals['reserved']
         limit=self.config['budget'].get('api_usd_limit')
         pending=self.api_totals['pending']
@@ -184,27 +224,27 @@ class ModelBudget:
                 committed+reserved>Decimal(str(limit))-Decimal(str(closeout_usd))):
             if pending and committed-pending+reserved<=Decimal(str(limit))-Decimal(str(closeout_usd)):
                 raise APIFundsPending('Research API funds temporarily reserved by in-flight requests')
-            self.data['api_closeout_requested']=True;self.save()
             raise APICloseoutReserved('API money is reserved for Director closeout; it is not spent')
         if self.parent:
-            self.parent.check_api_admission(model,max_output_tokens,self.config.get('condition','batch')+'/'+str(owner))
+            self.parent.check_api_admission(model,max_output_tokens,self.config.get('condition','batch')+'/'+str(owner),inputs)
         return reserved
 
-    def reserve_api(self, kind, owner, model, max_output_tokens, request_ref):
+    def reserve_api(self, kind, owner, model, max_output_tokens, request_ref, input_tokens_bound=None):
         with self.lock:
-            reserved=self.check_api_admission(model,max_output_tokens,owner)
+            reserved=self.check_api_admission(model,max_output_tokens,owner,input_tokens_bound)
             if reserved is None:
                 return None
             parent_index=self.parent.reserve_api(kind,self.config.get('condition','batch')+'/'+owner,
-                model,max_output_tokens,str(self.root/request_ref)) if self.parent else None
+                model,max_output_tokens,str(self.root/request_ref),input_tokens_bound) if self.parent else None
             rows=self.data['api_reservations'];index=len(rows)+1
             row={'index':index,'kind':kind,'owner':owner,'model':model,'request_ref':request_ref,
                 'reserved_usd':float(reserved),'priced_usage_usd':None,'max_output_tokens':max_output_tokens,
+                'max_input_tokens':input_tokens_bound or self.api_price(model)['max_input_tokens'],
                 'status':'reserved','parent_index':parent_index,'started_epoch':time.time()}
             rows.append(row);self.adjust_api_totals(row,1);self.save_api_charge(row)
             return index
 
-    def settle_api(self, index, usage, protocol, complete=True):
+    def settle_api(self, index, usage, protocol, complete=True, http_status=None):
         if index is None:
             return
         with self.lock:
@@ -219,13 +259,15 @@ class ModelBudget:
             if complete and all(type(v) is int and v>=0 for v in (inputs,outputs)):
                 row.update(priced_usage_usd=float(self.dollars(price,inputs,outputs)),status='settled',
                            input_tokens=inputs,output_tokens=outputs)
-                if inputs>price['max_input_tokens'] or outputs>row['max_output_tokens']:
+                if inputs>row.get('max_input_tokens',price['max_input_tokens']) or outputs>row['max_output_tokens']:
                     row['pricing_overrun']=True;self.data['api_pricing_fault']=row['index']
             else:
                 row['status']='unknown'  # Keep the full reservation for an incomplete/unknown charge.
+                row['unknown_reason']='provider_error_without_usage' if http_status and http_status>=400 else 'incomplete_usage'
+            if http_status is not None:row['http_status']=http_status
             row['ended_epoch']=time.time()
             if self.parent:
-                self.parent.settle_api(row['parent_index'],usage,protocol,complete)
+                self.parent.settle_api(row['parent_index'],usage,protocol,complete,http_status)
             self.adjust_api_totals(row,1);self.save_api_charge(row)
             self.api_condition.notify_all()
 
@@ -248,7 +290,7 @@ class ModelBudget:
                 (seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
                 (requests > 0 and self.data['model_requests'] >= self.config['budget']['model_requests'] - requests))
 
-    def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True):
+    def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True, input_tokens_bound=None):
         with self.lock:
             if time.time()>=self.owner_deadlines.get(owner,float('inf')):
                 self.denied_owners.add(owner);self.denied_reasons[owner]='owner_deadline'
@@ -271,10 +313,11 @@ class ModelBudget:
             model=model or self.config['model'].get('name','')
             max_output_tokens=max_output_tokens or self.config['budget'].get('max_output_tokens')
             if meter_api:
-                try:self.check_api_admission(model,max_output_tokens,owner)
+                try:self.check_api_admission(model,max_output_tokens,owner,input_tokens_bound)
                 except APIFundsPending:
                     raise
                 except APICloseoutReserved:
+                    self.data['api_closeout_requested']=True;self.save()
                     self.denied_owners.add(owner);self.denied_reasons[owner]='closeout_reserved'
                     return None
                 except ValueError as error:
@@ -292,7 +335,7 @@ class ModelBudget:
                 with self.parent.lock:
                     self.parent.save()
             if meter_api:
-                record['api_reservation']=self.reserve_api('control',owner,model,max_output_tokens,'model/'+str(record['index']))
+                record['api_reservation']=self.reserve_api('control',owner,model,max_output_tokens,'model/'+str(record['index']),input_tokens_bound)
                 if self.parent and record['api_reservation'] is not None:
                     shared['api_reservation']=self.data['api_reservations'][record['api_reservation']-1]['parent_index']
             self.data['model_requests'] += 1
@@ -347,7 +390,8 @@ class ModelBudget:
                             if not self.connection.recv(1,socket.MSG_PEEK):return
                         except OSError:return
                     try:
-                        record = budget.reserve(owner, len(body),request['model'],request[field])
+                        record = budget.reserve(owner, len(body),request['model'],request[field],
+                            input_tokens_bound=budget.request_input_bound(request['model'],request))
                         break
                     except APIFundsPending:
                         deadline=min(budget.config['budget']['deadline_epoch'],budget.owner_deadlines.get(owner,float('inf')))
@@ -422,7 +466,7 @@ class ModelBudget:
                         record.update(finished=True, ended_epoch=time.time())
                         write_json(prefix.with_suffix('.meta.json'), record)
                         budget.settle_api(record.get('api_reservation'),record['usage'],record['protocol'],
-                                          record.get('usage_complete',False))
+                                          record.get('usage_complete',False),record.get('http_status'))
                         budget.save()
                         if budget.parent:
                             with budget.parent.lock:

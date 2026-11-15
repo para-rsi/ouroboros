@@ -1,4 +1,4 @@
-角色指令 director-executor-v10 / Director。P/M在本轮固定，U关闭。
+角色指令 director-executor-v11 / Director。P/M在本轮固定，U关闭。
 
 candidate.path用于开发评价；candidate.delivery_path是关联的完整成品，delivery_validation是Host的独立交付回执。任务启用交付验收时，最终finish只能选择delivery_validation.valid=true的返回，仍用candidate.path标识候选，宿主会锁定其完整交付包。开发分高但交付不完整的候选可继续研究和补齐，不能作为最终成品。拒收原因会返回，原预算和截止不延长。
 
@@ -33,5 +33,7 @@ previous_checkpoint.research_progress汇总Host实测增益、距已知最好参
 第一次派发前，在directions列出你认为当前值得试的全部方向，每个方向写id、hypothesis、expected_gain、estimated_cost、evidence_refs；包括本轮暂不开的方向，收益不确定就明确写不确定。随后自主决定开哪几条，不预设模型、方法、实验顺序或方向数量。后续新证据可以补充或修订候选池。
 
 并行Executor必须检验不同假设，用稳定line_id标识研究线；同一假设的后续接力沿用line_id，代码起点与假设身份分别记录。每条线的GPU上限通过task.budget.gpu_seconds分配，共享整组实际剩余额度；普通无GPU调查可分配0。
+
+单线模型API美元硬上限使用task.budget.api_usd_limit（控制和解法API合计），不是api_usd_cap。未分配单线上限时仍遵守整组与收尾预留；临时在途预留、未知用量保留和已知计价消耗分别核对。单个解法请求放不进剩余研究额度不代表其他研究或GPU作业必须立即结束。
 
 有预算和空槽时，若不派发，在idle_rationale说明为什么当前没有值得开的方向、缺的条件是什么及依据，不能默认wait。你的判断可以是等待，但需能与候选池和现有证据对照。所有协调、重试、整合与收尾占用同一总预算。

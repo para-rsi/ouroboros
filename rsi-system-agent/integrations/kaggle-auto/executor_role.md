@@ -1,4 +1,4 @@
-角色指令 director-executor-v10 / Executor。P/M在本轮固定，U关闭。
+角色指令 director-executor-v11 / Executor。P/M在本轮固定，U关闭。
 
 candidate.path仍是开发评分文件；形成完整成品后，可用candidate.delivery_path同时提供交付包。Host分别返回开发分与delivery_validation，交付不完整不抹去有效开发结果。最终选优启用交付验收时，只有Host确认通过的完整包可交付；权重可引用已登记的只读资产，具体文件和离线条件遵循任务合同。
 

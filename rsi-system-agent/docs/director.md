@@ -136,8 +136,12 @@ Host回执的`delivery`保存资格、完整包快照和收据；控制器以此
 
 现有ModelBudget网关同时为控制与solution_api做准入，先按登记输入上界和本次输出上限预留，再按完整提供方usage结算，按未缓存输入费率保守计价。并发在途请求共同占额，解法API不额外增加控制请求计数。未知/中断请求保留全额预留；同ID读取既有结果不重新扣额，真正重试使用新ID。缓存与reasoning细项不重复加总；实际usage超出登记上界时保留事实并停止后续付费准入。
 
+模型价表可附经核实的`request_input_bound:{overhead_tokens,image_tokens,source}`。网关按本次完整JSON的文本UTF-8字节上界、协议余量和逐图token上界预留，图像编码不当作文本重复计数；服务器侧历史、文件或其他媒体继续使用模型完整上下文上界。每笔金额记录本次实际输入包络，502无usage仍保留该笔未知费用，不直接清零。实际用量若超过本次包络，同样停止后续付费准入。单个解法请求因过大而触及收尾预留，只拒绝该请求；不会让仍有研究额度的其他线提前结束。
+
 `COST.json`及live预算视图中的`api_dollars`区分priced_usage_usd、reserved_usd、committed_usd、remaining_usd和unknown_requests；provider_bill_usd仍为unknown。逐请求金额原子记录在同一运行的`api-cost/<index>.json`，`live/API_DOLLARS.json`为只读汇总，避免批量50,000条时逐次重写完整金额数组。它们仍由同一个网关和准入锁维护，不新增计费服务。研究者不能修改这些文件。
 
 I按实例数固定均分美元额度，控制和解法调用都占本人的同一份额；D可用task.budget.api_usd_limit给局部线设更小上限，未指定时共享整组余额。D有收尾请求预留时，还须明确closeout.api_usd（在总额内）；研究调用不能动用这笔钱，触及预留会进入现有closeout流程，不能误报成全组已经花光。协调、重试与收尾的实际调用始终占总额。
+
+`api_usd_cap`不是合同字段，派发会明确拒绝并提示使用`api_usd_limit`，避免口头额度未进入硬账本。研究收尾及控制器退出时，在关闭本地worker后调用已有Host的`close-gpu-jobs`，核实并停止本轮工作区的遗留GPU作业，再结算GPU秒数、CPU/内存与整卡租约；未知远端状态保留预留及失败回执。此清理允许原研究截止已到，但不允许发起新作业或延长原额度。
 
 美元余额还区分inflight_reserved_usd与unknown_reserved_usd。只因在途调用暂时占额时，解法API返回queued_not_started供原ID重查，控制请求在原期限内等待结算；没有发起提供方请求就不计费、不增加请求数，也不触发整组提前收尾。只有已结算金额及不能自行释放的未知费用触及收尾边界，才进入原closeout流程。等待期间断开的连接和到期owner不再发起模型请求。

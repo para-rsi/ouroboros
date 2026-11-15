@@ -138,7 +138,8 @@ class TaskAPI:
                         for field in fields:request[field]=limit
                     else:limit=None
                     api_reservation=self.budget.reserve_api('solution',owner,model,limit,
-                        'task-api/'+str(len(self.data['requests'])+1))
+                        'task-api/'+str(len(self.data['requests'])+1),
+                        self.budget.request_input_bound(model,request))
                 except APIFundsPending:
                     self.slots.release()
                     return 200,{'status':'queued_not_started','id':ident,
@@ -181,7 +182,7 @@ class TaskAPI:
             with self.lock:
                 row.update(result=str(output),finished=True,ended_epoch=time.time());self.active.discard((owner,ident))
                 self.budget.settle_api(api_reservation,row.get('usage',{}),'chat-completions',
-                                       row.get('http_status') is not None)
+                                       row.get('http_status') is not None,row.get('http_status'))
                 self.unknown-=1;self.meter(row);write_json(folder/'meta.json',row);self.slots.release();self.save()
             return 200,result
         except (ValueError,KeyError,TypeError,OSError) as error:

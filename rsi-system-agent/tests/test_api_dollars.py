@@ -31,6 +31,91 @@ class APIDollarTests(unittest.TestCase):
                 'max_input_tokens':100,'max_output_tokens':10,'usage_semantics':'total_tokens',
                 'source':'Synthetic arithmetic fixture, not a real price quote'}}}
 
+    def test_request_sized_502_liabilities_preserve_research_capacity_and_recovery(self):
+        config=copy.deepcopy(self.config)
+        config['budget']['api_usd_limit']=30
+        config['closeout']={'seconds':0,'model_requests':0,'api_usd':3}
+        config['api_pricing'][MODEL].update(input_usd_per_million=.3,output_usd_per_million=1.2,
+            max_input_tokens=1048576,max_output_tokens=8192,
+            request_input_bound={'overhead_tokens':4096,'image_tokens':1024,'source':'Explicit text/vision fixture'})
+        budget=ModelBudget(self.root,config)
+        payload={'model':MODEL,'messages':[{'role':'user','content':[
+            {'type':'text','text':'taxonomy '*1000},
+            {'type':'image_url','image_url':{'url':'data:image/png;base64,'+'x'*100000}}]}]}
+        bound=budget.request_input_bound(MODEL,payload)
+        self.assertLess(bound,20000)  # Encoded image bytes are not text tokens.
+        for i in range(70):
+            index=budget.reserve_api('solution','teacher',MODEL,400,'task-api/'+str(i),bound)
+            budget.settle_api(index,{},'chat-completions',complete=True,http_status=502)
+        view=budget.api_dollars()
+        self.assertEqual(view['unknown_requests'],70)
+        self.assertLess(view['unknown_reserved_usd'],.5)
+        self.assertFalse(budget.closeout_active())
+        recovered=ModelBudget(self.root,config)
+        self.assertAlmostEqual(recovered.api_dollars()['unknown_reserved_usd'],view['unknown_reserved_usd'])
+        self.assertIsNotNone(recovered.reserve('executor',100,input_tokens_bound=10000))
+        self.assertEqual(recovered.data['api_reservations'][0]['http_status'],502)
+
+    def test_stateful_inputs_keep_context_bound_and_bad_bound_halts_admission(self):
+        config=copy.deepcopy(self.config)
+        config['api_pricing'][MODEL]['request_input_bound']={
+            'overhead_tokens':1,'image_tokens':1,'source':'Fixture envelope'}
+        budget=ModelBudget(self.root,config)
+        bound=budget.request_input_bound(MODEL,{'input':'x'})
+        self.assertLess(bound,100)
+        self.assertEqual(budget.request_input_bound(MODEL,{'input':'x','previous_response_id':'old'}),100)
+        self.assertEqual(budget.request_input_bound(MODEL,{'input':[{'type':'input_file','file_id':'old'}]}),100)
+        index=budget.reserve_api('solution','e',MODEL,10,'task-api/1',bound)
+        budget.settle_api(index,{'prompt_tokens':bound+1,'completion_tokens':1},'chat-completions')
+        self.assertTrue(budget.api_dollars()['pricing_fault'])
+
+    def test_large_solution_request_does_not_close_smaller_research_work(self):
+        config=copy.deepcopy(self.config)
+        config['closeout']={'seconds':0,'model_requests':0,'api_usd':.5}
+        budget=ModelBudget(self.root,config)
+        from rsi_agent.director_budget import APICloseoutReserved
+        with self.assertRaises(APICloseoutReserved):
+            budget.reserve_api('solution','e',MODEL,10,'task-api/1')
+        self.assertFalse(budget.closeout_active())
+        self.assertIsNotNone(budget.reserve('e',10,input_tokens_bound=10))
+
+    def test_gateway_502_image_calls_keep_only_request_sized_liabilities(self):
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(502);self.end_headers();self.wfile.write(b'Bad Gateway')
+        upstream=ThreadingHTTPServer(('127.0.0.1',0),Provider)
+        threading.Thread(target=upstream.serve_forever,daemon=True).start()
+        self.addCleanup(upstream.server_close);self.addCleanup(upstream.shutdown)
+        config=copy.deepcopy(self.config);config['budget']['api_usd_limit']=30
+        url='http://127.0.0.1:'+str(upstream.server_port)
+        config['model']['base_url']=url
+        config['solution_api']={'base_url':url}
+        config['api_pricing'][MODEL].update(input_usd_per_million=.3,output_usd_per_million=1.2,
+            max_input_tokens=1048576,max_output_tokens=8192,
+            request_input_bound={'overhead_tokens':4096,'image_tokens':1024,'source':'Explicit fixture envelope'})
+        budget=ModelBudget(self.root,config);budget.owner_limits['e']={}
+        port=budget.start('fixture-secret');self.addCleanup(budget.close)
+        def post(path,body):
+            request=urllib.request.Request('http://127.0.0.1:'+str(port)+path,
+                data=json.dumps(body).encode(),headers={'X-RSI-Owner':'e','Content-Type':'application/json'})
+            try:
+                with urllib.request.urlopen(request,timeout=5) as response:return response.status,json.load(response)
+            except urllib.error.HTTPError as error:return error.code,error.read()
+        post('/task-api/forecast',{'id':'batch','samples':70,'passes':1,'max_requests':70,'purpose':'502 recovery regression'})
+        for i in range(70):
+            code,value=post('/task-api/call',{'id':str(i),'forecast_id':'batch','payload':{
+                'model':MODEL,'max_tokens':400,'messages':[{'role':'user','content':[
+                    {'type':'text','text':'taxonomy '*1000},
+                    {'type':'image_url','image_url':{'url':'data:image/png;base64,'+'x'*10000}}]}]}})
+            self.assertEqual((code,value['http_status']),(200,502))
+        self.assertEqual(post('/v1/responses',{'model':MODEL,'input':'still open','max_output_tokens':8192})[0],502)
+        self.assertEqual(budget.data['model_requests'],1)
+        self.assertEqual(budget.api_dollars()['unknown_requests'],71)
+        self.assertLess(budget.api_dollars()['unknown_reserved_usd'],.5)
+        self.assertFalse(budget.closeout_active())
+
     def test_control_and_solution_reservations_share_one_cap_and_release_only_known_cost(self):
         budget=ModelBudget(self.root,self.config)
         row=budget.reserve('researcher',10)
