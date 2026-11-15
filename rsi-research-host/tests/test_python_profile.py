@@ -3,6 +3,8 @@ from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+import os
+import tempfile
 from unittest.mock import patch
 
 
@@ -13,6 +15,20 @@ spec.loader.exec_module(profile)
 
 
 class PythonProfileTests(unittest.TestCase):
+    def test_installed_library_does_not_imply_its_build_tool_is_on_path(self):
+        with patch.object(profile.shutil, 'which', return_value=None):
+            result=profile.probe([], ['ninja'])
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['missing_executables'], ['ninja'])
+
+    def test_task_mounted_build_tool_is_executable_through_the_default_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            tool=Path(d)/'ninja';tool.write_text('#!/bin/sh\nexit 0\n');tool.chmod(0o755)
+            with patch.dict(os.environ, {'PATH':d}):
+                result=profile.probe([], ['ninja'])
+            self.assertTrue(result['passed'])
+            self.assertEqual(result['executables']['ninja'],str(tool))
+
     def test_existing_vllm_rejects_a_different_torch_abi(self):
         installed = SimpleNamespace(version='0.19.1', requires=['torch==2.10.0'])
         with patch.object(profile.metadata, 'distribution', return_value=installed), \
