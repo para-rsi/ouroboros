@@ -37,6 +37,10 @@ def temporary_environment(workspace):
  # vLLM appends a UUID to this path for AF_UNIX IPC (Linux limit:107 bytes).
  # /tmp is private to this namespace; large build caches remain in workspace.
  return {'UV_CACHE_DIR':workspace+'/artifacts/uv-cache','TMPDIR':workspace+'/artifacts/tmp',
+         'VLLM_CACHE_ROOT':workspace+'/artifacts/vllm-cache',
+         'TORCHINDUCTOR_CACHE_DIR':workspace+'/artifacts/torchinductor-cache',
+         'TRITON_CACHE_DIR':workspace+'/artifacts/triton-cache',
+         'FLASHINFER_WORKSPACE_BASE':workspace+'/artifacts/flashinfer',
          'VLLM_RPC_BASE_PATH':'/tmp'}
 
 def main():

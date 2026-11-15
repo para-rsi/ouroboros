@@ -15,6 +15,19 @@ spec.loader.exec_module(worker)
 
 
 class RemoteRuntimeTests(unittest.TestCase):
+    def test_compiler_caches_use_writable_workspace_instead_of_small_rootfs(self):
+        spec=importlib.util.spec_from_file_location('cache_namespace', ROOT/'remote-runtime/namespace.py')
+        namespace=importlib.util.module_from_spec(spec);spec.loader.exec_module(namespace)
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d)/'owned'
+            env=namespace.temporary_environment(str(work))
+            for name in ['VLLM_CACHE_ROOT','TORCHINDUCTOR_CACHE_DIR','TRITON_CACHE_DIR','FLASHINFER_WORKSPACE_BASE']:
+                cache=Path(env[name])
+                self.assertTrue(cache.is_relative_to(work))
+                cache.mkdir(parents=True,exist_ok=True)
+                (cache/'compiled-result').write_bytes(b'actual writable cache')
+            self.assertNotEqual(env['VLLM_RPC_BASE_PATH'],env['VLLM_CACHE_ROOT'])
+
     def test_long_workspaces_still_allow_the_real_vllm_style_unix_socket(self):
         spec=importlib.util.spec_from_file_location('gpu_namespace', ROOT/'remote-runtime/namespace.py')
         namespace=importlib.util.module_from_spec(spec);spec.loader.exec_module(namespace)
