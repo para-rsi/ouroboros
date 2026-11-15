@@ -1089,6 +1089,7 @@ source = { editable = "." }
 dependencies = [
     { name = "mpmath" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pandas" },
     { name = "pillow" },
     { name = "pyarrow" },
@@ -1111,6 +1112,7 @@ requires-dist = [
     { name = "kaggle", marker = "extra == 'kaggle'", specifier = "==2.2.4" },
     { name = "mpmath", specifier = ">=1.4" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "packaging", specifier = ">=24" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "pillow", specifier = ">=10" },
     { name = "playwright", marker = "extra == 'web'", specifier = ">=1.48" },
