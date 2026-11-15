@@ -338,3 +338,111 @@ class DirectorRegressionTests(unittest.TestCase):
         self.assertEqual(seen[0][0],'/custom/host/python')
         self.assertEqual(receipt['status'],'unknown')
         self.assertEqual(read_json(f.root/'control/GPU_TEST.json')['status'],'unknown')
+
+    def test_fixed_deadline_finish_then_wait_enters_closeout_and_accepts_saved_checkpoint_path(self):
+        f = fixtures.ControllerTests('test_final_selection_keeps_development_score_but_exports_qualified_delivery')
+        f.setUp(); self.addCleanup(f.doCleanups)
+        tid = 't-cpu-pkgfix-r3'
+        task = f.task(tid)
+        cand_path = str(f.root / 'tasks' / tid / 'workspace/solver.py')
+        saved_ckpt_path = str(f.root / 'checkpoints/1/solver.py')
+        f.config['budget']['deadline_epoch'] = time.time() + 2.2
+        f.config.update(research_stop_policy='fixed-deadline', delivery_reserve_seconds=1,
+                        closeout={'seconds': 1, 'model_requests': 4})
+        f.config['simulation'] = {
+            'tasks': {tid: {'output': f.result(tid, 81), 'delay_seconds': 0.05}},
+            'decisions': {
+                '0': {'output': {'id': 'd0-open', 'based_on_revision': 0, 'action': 'dispatch',
+                                 'reason': 'Launch baseline repair line', 'evidence_refs': [], 'tasks': [task]}},
+                '1': {'output': {'id': 'd1-bank', 'based_on_revision': 1, 'action': 'finish',
+                                 'reason': 'Bank completed candidate during open research window',
+                                 'evidence_refs': [f'tasks/{tid}/RETURN.json'],
+                                 'candidate': {'task_id': tid, 'path': cand_path}}},
+                '2': {'output': {'id': 'd2-wait-closeout', 'based_on_revision': 2, 'action': 'wait',
+                                 'idle_rationale': 'Remaining research window is shorter than another run; wait for closeout',
+                                 'reason': 'Hold idle until research deadline triggers closeout', 'evidence_refs': []}},
+                '3': {'output': {'id': 'd3-closeout-lock', 'based_on_revision': 3, 'action': 'finish',
+                                 'reason': 'Lock banked checkpoint selection in closeout',
+                                 'evidence_refs': [saved_ckpt_path],
+                                 'candidate': {'task_id': tid, 'path': saved_ckpt_path}}},
+            },
+        }
+        c = Controller(f.root, f.config); self.addCleanup(c.budget.close)
+        c.run()
+        self.assertEqual(c.state['status'], 'completed', c.state.get('reason'))
+        self.assertEqual(c.state['phase'], 'closeout')
+        self.assertEqual(c.state['selection']['task_id'], tid)
+        self.assertEqual(c.state['selection']['source'], str(Path(cand_path).resolve()))
+        self.assertTrue(Path(c.state['selection']['path']).is_file())
+
+    def test_choose_normalizes_archive_slug_and_candidate_id_and_rejects_unqualified_early_save(self):
+        for supplied_tid in ('t-cpu-pkgfix-r3-1', 't-cpu-pkgfix-r3:1'):
+            with self.subTest(supplied_tid=supplied_tid):
+                f, c = self.fixture()
+                tid = 't-cpu-pkgfix-r3'
+                e, w = self.entry(f, c, tid)
+                arch = f.root / 'candidates/t-cpu-pkgfix-r3-1'
+                arch.mkdir(parents=True)
+                dev = arch / 'candidate.csv'; dev.write_text('id,pred\n1,a\n')
+                bundle = arch / 'delivery.zip'; bundle.write_bytes(b'qualified-zip')
+                res = f.result(tid, 85)
+                res.update(candidate={'path': str(dev), 'delivery_path': str(bundle), 'original_path': str(w / 'dev.csv')},
+                           delivery_validation={'valid': True, 'candidate': str(bundle), 'receipt': 'r'})
+                e.update(status='completed', **{'return': res})
+                c.state['candidates'] = [{'id': 't-cpu-pkgfix-r3:1', 'task_id': tid, 'return': res, 'followups': []}]
+                c.config['delivery_validation'] = {'metric': 'delivery_valid'}
+                c.choose(supplied_tid, str(dev), final=False)
+                self.assertEqual(c.state['saved_selection']['task_id'], tid)
+                c.choose(supplied_tid, c.state['saved_selection']['path'], final=True)
+                self.assertEqual(c.state['status'], 'completed')
+                self.assertEqual(c.state['selection']['task_id'], tid)
+                self.assertEqual(Path(c.state['selection']['path']).read_bytes(), b'qualified-zip')
+        f, c = self.fixture()
+        e, w = self.entry(f, c, 'unqualified')
+        dev = w / 'dev.csv'; dev.write_text('1\n')
+        res = f.result('unqualified', 90)
+        res.update(candidate={'path': str(dev)}, delivery_validation={'valid': False, 'reason': 'missing test rows'})
+        e.update(status='completed', **{'return': res})
+        c.state['candidates'] = [{'id': 'unqualified:1', 'task_id': 'unqualified', 'return': res, 'followups': []}]
+        c.config['delivery_validation'] = {'metric': 'delivery_valid'}
+        with self.assertRaisesRegex(ValueError, 'no qualified delivery'):
+            c.choose('unqualified', str(dev), final=False)
+        self.assertIsNone(c.state.get('saved_selection'))
+        with self.assertRaisesRegex(ValueError, 'available candidates: unqualified'):
+            c.choose('wrong-id', str(w / 'missing.csv'), final=True)
+
+    def test_saved_selection_promotes_to_completed_if_closeout_director_fails_or_deadline_expires(self):
+        for mode in ('closeout_crash', 'deadline_expired'):
+            with self.subTest(mode=mode):
+                f = fixtures.ControllerTests('test_final_selection_keeps_development_score_but_exports_qualified_delivery')
+                f.setUp(); self.addCleanup(f.doCleanups)
+                tid = 't-banked'
+                task = f.task(tid)
+                f.config['budget']['deadline_epoch'] = time.time() + (2.2 if mode == 'closeout_crash' else 1.6)
+                f.config.update(research_stop_policy='fixed-deadline',
+                                delivery_reserve_seconds=1,
+                                closeout={'seconds': 1, 'model_requests': 4})
+                cand_path = str(f.root / 'tasks' / tid / 'workspace/solver.py')
+                f.config['simulation'] = {
+                    'tasks': {tid: {'output': f.result(tid, 77), 'delay_seconds': 0.02}},
+                    'decisions': {
+                        '0': {'output': {'id': 'd0', 'based_on_revision': 0, 'action': 'dispatch',
+                                         'reason': 'open', 'evidence_refs': [], 'tasks': [task]}},
+                        '1': {'output': {'id': 'd1', 'based_on_revision': 1, 'action': 'finish',
+                                         'reason': 'bank', 'evidence_refs': [],
+                                         'candidate': {'task_id': tid, 'path': cand_path}}},
+                        '2': {'output': {'id': 'd2', 'based_on_revision': 2, 'action': 'wait',
+                                         'idle_rationale': 'wait closeout', 'reason': 'wait', 'evidence_refs': []}},
+                        '3': ({'exit_code': 1, 'omit_output': True} if mode == 'closeout_crash'
+                              else {'delay_seconds': 3.0, 'omit_output': True}),
+                    },
+                }
+                c = Controller(f.root, f.config); self.addCleanup(c.budget.close)
+                c.run()
+                self.assertEqual(c.state['status'], 'completed', c.state.get('reason'))
+                self.assertEqual(c.state['selection']['task_id'], tid)
+                self.assertEqual(read_json(f.root / 'RESULT.json')['status'], 'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()

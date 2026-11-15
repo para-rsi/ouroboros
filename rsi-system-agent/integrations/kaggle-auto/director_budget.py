@@ -283,7 +283,9 @@ class ModelBudget:
         reserve = self.config.get('closeout', {})
         if self.config.get('condition') != 'D':
             return False
-        seconds, requests = reserve.get('seconds', 0), reserve.get('model_requests', 0)
+        seconds = max(reserve.get('seconds', 0),
+                      self.config.get('delivery_reserve_seconds', 0) if self.config.get('research_stop_policy') == 'fixed-deadline' else 0)
+        requests = reserve.get('model_requests', 0)
         dollars=reserve.get('api_usd',0)
         limit=self.config['budget'].get('api_usd_limit')
         durable=(self.api_totals['settled']+self.api_totals['reserved']-self.api_totals['pending']) if self.api_enabled else Decimal(0)

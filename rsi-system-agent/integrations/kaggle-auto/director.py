@@ -740,7 +740,9 @@ class Controller:
             self.start(tid, 'executor', work, prompt, work / 'RETURN.json', entry, fixture)
 
     def research_deadline(self):
-        return self.config['budget']['deadline_epoch'] - self.config.get('delivery_reserve_seconds', 0)
+        reserve = max(self.config.get('delivery_reserve_seconds', 0),
+                      self.config.get('closeout', {}).get('seconds', 0) if self.config.get('condition') == 'D' else 0)
+        return self.config['budget']['deadline_epoch'] - reserve
 
     def research_progress(self,tid=None):
         """Verified score arithmetic and current original-budget fractions."""
@@ -824,7 +826,7 @@ class Controller:
     def budget_context(self):
         limits = self.config['budget']
         reserve = self.config.get('closeout', {})
-        research_deadline = limits['deadline_epoch'] - reserve.get('seconds', 0)
+        research_deadline = self.research_deadline()
         return {'limits': limits, 'spent': {k: self.budget.data[k] for k in
             ('model_requests', 'request_bytes', 'input_tokens', 'output_tokens', 'cost_usd')},
             'remaining': {'model_requests': max(0, limits['model_requests'] - self.budget.data['model_requests']),
@@ -1047,13 +1049,39 @@ class Controller:
         self.event('return', {'task_id': tid, 'return': result})
 
     def choose(self, tid, path, final=True):
-        entry = self.state['tasks'].get(tid,{})
-        matches = [record['return'] for record in self.state['candidates']
-                   if record['task_id'] == tid and record['return']['candidate']['path'] == str(Path(path).resolve())]
-        result = matches[-1] if matches else entry.get('return', {})
+        resolved_path = str(Path(path).resolve())
+        saved = self.state.get('saved_selection')
+        if isinstance(saved, dict) and saved.get('path') and resolved_path == str(Path(saved['path']).resolve()):
+            saved_tid = saved['task_id']
+            if tid == saved_tid or (isinstance(tid, str) and (tid.startswith(saved_tid + ':') or tid.startswith(saved_tid + '-'))):
+                tid = saved_tid
+                path = saved['source']
+                resolved_path = str(Path(path).resolve())
+        matches = []
+        for record in self.state['candidates']:
+            cand = (record.get('return') or {}).get('candidate') or {}
+            cand_paths = {str(Path(p).resolve()) for p in (cand.get('path'), cand.get('delivery_path'), cand.get('original_path')) if p}
+            rec_id = record.get('id', '')
+            archive_slug = rec_id.replace(':', '-') if ':' in rec_id else rec_id
+            if resolved_path in cand_paths and tid in (record['task_id'], rec_id, archive_slug):
+                matches.append((record['task_id'], record['return']))
+        if matches:
+            tid, result = matches[-1]
+            path = result['candidate']['path']
+            resolved_path = str(Path(path).resolve())
+        else:
+            entry = self.state['tasks'].get(tid, {})
+            result = entry.get('return', {})
         candidate = result.get('candidate')
-        if result.get('status') != 'completed' or not candidate or str(Path(path).resolve()) != candidate['path']:
-            raise ValueError('Final selection must identify a completed, returned candidate')
+        if result.get('status') != 'completed' or not candidate or resolved_path != str(Path(candidate['path']).resolve()):
+            available = [f"{r['task_id']} ({r['return']['candidate']['path']})"
+                         for r in self.state.get('candidates', [])
+                         if r.get('return', {}).get('status') == 'completed' and (r['return'].get('candidate') or {}).get('path')]
+            hint = '; available candidates: ' + ', '.join(available[:8]) if available else ''
+            raise ValueError('Final selection must identify a completed, returned candidate' + hint)
+        delivery = result.get('delivery_validation', {})
+        if self.config.get('delivery_validation') and delivery.get('valid') is not True:
+            raise ValueError('Candidate has a development score but no qualified delivery: ' + delivery.get('reason', 'incomplete delivery'))
         if not final:
             target = self.root / 'checkpoints' / str(self.state['revision']) / Path(path).name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1061,13 +1089,12 @@ class Controller:
             target.chmod(0o400)
             self.state['saved_selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
                 'evaluation': result['evaluation'], 'saved_epoch': time.time()}
+            if self.config.get('delivery_validation'):
+                self.state['saved_selection'].update(delivery_source=candidate['delivery_path'], delivery_validation=delivery)
             self.state['revision'] += 1
             self.save()
             return
-        delivery=result.get('delivery_validation',{})
-        if self.config.get('delivery_validation') and delivery.get('valid') is not True:
-            raise ValueError('Candidate has a development score but no qualified delivery: '+delivery.get('reason','incomplete delivery'))
-        selected_path=candidate['delivery_path'] if self.config.get('delivery_validation') else path
+        selected_path = candidate['delivery_path'] if self.config.get('delivery_validation') else path
         if self.state.get('selection'):
             if self.state['selection']['task_id'] != tid or self.state['selection']['source'] != str(path):
                 raise ValueError('Final candidate is already locked')
@@ -1081,8 +1108,18 @@ class Controller:
         self.state['selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
                                    'locked_epoch': time.time(), 'evaluation': result['evaluation']}
         if self.config.get('delivery_validation'):
-            self.state['selection'].update(delivery_source=selected_path,delivery_validation=delivery)
+            self.state['selection'].update(delivery_source=selected_path, delivery_validation=delivery)
         self.finish('completed')
+
+    def promote_saved_selection(self):
+        if self.state.get('selection') or not self.state.get('saved_selection'):
+            return False
+        saved = self.state['saved_selection']
+        try:
+            self.choose(saved['task_id'], saved['source'], final=True)
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def choose_best(self):
         candidates = [(row['task_id'], row['return']) for row in self.state['candidates']]
@@ -1440,6 +1477,9 @@ class Controller:
             while self.state['status'] == 'running':
                 if self.stop_requested or (self.root / 'STOP').exists() or time.time() >= self.config['budget']['deadline_epoch']:
                     expired = time.time() >= self.config['budget']['deadline_epoch']
+                    if expired and not self.stop_requested and not (self.root / 'STOP').exists() and self.promote_saved_selection():
+                        self.event('selection.promoted_from_saved', {'reason': 'original_deadline', 'task_id': self.state['selection']['task_id']})
+                        break
                     self.finish('budget_exhausted' if expired else 'failed',
                                 'Original deadline reached' if expired else 'Interrupted' if self.stop_requested else 'User stop requested')
                     break
@@ -1472,7 +1512,7 @@ class Controller:
                         if time.time()<self.config['budget']['deadline_epoch']:
                             self.independent_closeout()
                 if self.config['condition'] == 'D':
-                    if self.budget.closeout_active() and self.state['phase'] != 'closeout':
+                    if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                         self.enter_closeout()
                     director = self.state.get('director')
                     if director and director['status'] == 'running':
@@ -1481,6 +1521,9 @@ class Controller:
                         if not done and (director['feedback_revision'] != self.state['revision'] or director['phase'] != self.state['phase']):
                             self.interrupt_director('new_return_or_phase')
                         elif director['owner'] in self.budget.denied_owners:
+                            if (self.state['phase'] == 'closeout' or time.time() >= self.research_deadline()) and self.promote_saved_selection():
+                                self.event('selection.promoted_from_saved', {'reason': 'closeout_budget_exhausted', 'task_id': self.state['selection']['task_id']})
+                                break
                             self.finish('budget_exhausted', 'Whole-system model budget exhausted during Director turn')
                             break
                         elif done:
@@ -1501,22 +1544,34 @@ class Controller:
                                     raise RuntimeError('Director native execution failed; any raw output is retained')
                                 decision = read_json(director['output'])
                                 # A limit may have been reached during this model response.
-                                if self.budget.closeout_active() and self.state['phase'] != 'closeout':
+                                if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                                     self.enter_closeout()
                                 self.apply_decision(decision)
                             except ValueError as error:
                                 self.reject_decision(str(error))
                             except (OSError, RuntimeError, KeyError, TypeError) as error:
-                                self.finish('failed', str(error))
+                                if self.state['phase'] == 'closeout' and self.promote_saved_selection():
+                                    self.event('selection.promoted_from_saved', {'reason': str(error), 'task_id': self.state['selection']['task_id']})
+                                else:
+                                    self.finish('failed', str(error))
                     active = any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
                     director = self.state.get('director')
                     if self.state['status'] == 'running' and (not director or director['status'] != 'running'):
+                        waiting_for_closeout = (
+                            self.state['phase'] == 'research' and
+                            self.config.get('research_stop_policy') == 'fixed-deadline' and
+                            time.time() < self.research_deadline() and
+                            any(d.get('based_on_revision') == self.state['revision'] and d.get('action') == 'wait'
+                                for d in self.state['decisions'].values()))
                         if self.state['phase'] == 'closeout' and any(e['status'] == 'evaluating' for e in self.state['tasks'].values()):
                             pass
                         elif self.state['revision'] != self.state['last_director_revision']:
                             self.start_director()
-                        elif not active:
-                            self.finish('failed', 'Director left no active work or final candidate')
+                        elif not active and not waiting_for_closeout:
+                            if self.state['phase'] == 'closeout' and self.promote_saved_selection():
+                                self.event('selection.promoted_from_saved', {'reason': 'closeout_idle', 'task_id': self.state['selection']['task_id']})
+                            else:
+                                self.finish('failed', 'Director left no active work or final candidate')
                 elif self.state['tasks'] and all(e['status'] in TERMINAL for e in self.state['tasks'].values()):
                     if not self.choose_best():
                         self.finish('failed', 'No completed candidate under preregistered selection rule')
