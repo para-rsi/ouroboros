@@ -95,6 +95,25 @@ class PreflightTests(unittest.TestCase):
             check(self.config_path, workspace, native=True)
         self.assertNotIn(workspace, run.call_args.kwargs['readonly_extra'])
 
+    def test_native_backend_requires_api_usd_limit_pricing_and_D_closeout_dollars(self):
+        self.config.update(backend='native', condition='D', model={'name': 'fixture-model'},
+                           closeout={'seconds': 60, 'model_requests': 2})
+        blocked = self.run_check()
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('budget.api_usd_limit', blocked['blockers'])
+        self.assertIn('api_pricing', blocked['blockers'])
+        self.assertIn('closeout.api_usd', blocked['blockers'])
+        self.config['budget']['api_usd_limit'] = 10.0
+        self.config['closeout']['api_usd'] = 2.0
+        self.config['api_pricing'] = {'fixture-model': {
+            'input_usd_per_million': 1.0, 'output_usd_per_million': 2.0,
+            'max_input_tokens': 32768, 'max_output_tokens': 8192,
+            'usage_semantics': 'total_tokens', 'source': 'fixture'}}
+        ready = self.run_check()
+        self.assertNotIn('budget.api_usd_limit', ready['blockers'])
+        self.assertNotIn('api_pricing', ready['blockers'])
+        self.assertNotIn('closeout.api_usd', ready['blockers'])
+
 
 if __name__ == '__main__':
     unittest.main()

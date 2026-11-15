@@ -33,6 +33,17 @@ def bind_cpus(job):
  if len(chosen)!=count:raise RuntimeError('Not enough allowed CPUs for registered research slot')
  os.sched_setaffinity(0,set(chosen))
 
+def temporary_environment(workspace):
+ # Keep compiler/model caches in the writable workspace instead of the 256MB
+ # tmpfs rootfs, while keeping AF_UNIX IPC sockets short under private /tmp.
+ workspace=str(workspace)
+ return {'UV_CACHE_DIR':workspace+'/artifacts/uv-cache','TMPDIR':workspace+'/artifacts/tmp',
+         'VLLM_CACHE_ROOT':workspace+'/artifacts/vllm-cache',
+         'TORCHINDUCTOR_CACHE_DIR':workspace+'/artifacts/torchinductor-cache',
+         'TRITON_CACHE_DIR':workspace+'/artifacts/triton-cache',
+         'FLASHINFER_WORKSPACE_BASE':workspace+'/artifacts/flashinfer',
+         'VLLM_RPC_BASE_PATH':'/tmp'}
+
 def main():
  j=json.loads(Path(sys.argv[1]).read_text());root=Path(j['rootfs'])
  bind_cpus(j)
@@ -91,8 +102,9 @@ def main():
   for alias in ['HAIKU','SONNET','OPUS']:
    env['ANTHROPIC_DEFAULT_'+alias+'_MODEL_SUPPORTED_CAPABILITIES']='effort,thinking,interleaved_thinking'
   env.update(ANTHROPIC_CUSTOM_MODEL_OPTION=model,ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES='effort,thinking,interleaved_thinking')
- env.update(UV_CACHE_DIR=j['workspace']+'/artifacts/uv-cache',TMPDIR=j['workspace']+'/artifacts/tmp')
- for path in [env['UV_CACHE_DIR'],env['TMPDIR']]:Path(path).mkdir(parents=True,exist_ok=True)
+ caches=temporary_environment(j['workspace']);env.update(caches)
+ for key in ['UV_CACHE_DIR','TMPDIR','VLLM_CACHE_ROOT','TORCHINDUCTOR_CACHE_DIR','TRITON_CACHE_DIR','FLASHINFER_WORKSPACE_BASE']:
+  Path(env[key]).mkdir(parents=True,exist_ok=True)
  if j.get('tool_memory_gib'):
   import resource
   size=j['tool_memory_gib']*1024**3;resource.setrlimit(resource.RLIMIT_DATA,(size,size))

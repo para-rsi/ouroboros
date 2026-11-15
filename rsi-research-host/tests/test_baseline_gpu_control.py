@@ -153,6 +153,46 @@ class GPUControlTests(unittest.TestCase):
         self.assertEqual(result['outputs_pulled'],['artifacts/checkpoint.pt','artifacts/train.log'])
         self.assertEqual(len(pulls),3)
 
+    def test_local_close_owned_jobs_releases_local_kind_and_never_marks_dead_failure_completed(self):
+        from rsi_ml import gpu_budget
+        binding={'deadline_epoch':time.time()-1,'gpu_mib':4096,'gpu_seconds_budget':120}
+        (self.ws/'control/BASELINE_SUPPORT.json').write_text(json.dumps(binding))
+        for jid in ('unstarted','crashed','refused'):
+            gpu_budget.reserve(self.ws,binding,jid,30)
+        rows={
+            'unstarted':{'job_id':'unstarted','cid':self.ws.name,'host':'gpu16','local_pid':None,'active':True},
+            'crashed':{'job_id':'crashed','cid':self.ws.name,'host':'gpu16','local_pid':99999,'active':True},
+            'refused':{'job_id':'refused','cid':self.ws.name,'host':'gpu16','local_pid':99998,'active':True},
+        }
+        calls=[]
+        def release(job,ended=None):
+            calls.append((job,ended))
+            return {'status':'refused_bad_evidence'} if job=='refused' else {'status':'released'}
+        backend=SimpleNamespace(binding=lambda job:rows[job],_alive=lambda pid:False,release=release)
+        outcomes={item['job_id']:item for item in close_owned_jobs(self.ws,backend)}
+        self.assertEqual(outcomes['unstarted']['status'],'stopped')
+        self.assertEqual(outcomes['crashed']['status'],'failed')
+        self.assertEqual(outcomes['refused']['status'],'unknown')
+        self.assertIn(('unstarted',{'kind':'local','rc':124,'reason':'controller_closed'}),calls)
+        self.assertIn(('crashed',{'kind':'local','rc':1,'reason':'controller_closed'}),calls)
+        jobs=gpu_budget.snapshot(self.ws,binding)['jobs']
+        self.assertEqual(jobs['unstarted']['reserved_seconds'],0)
+        self.assertEqual(jobs['crashed']['reserved_seconds'],0)
+        self.assertEqual(jobs['refused']['reserved_seconds'],30)
+
+    def test_remote_logs_control_forwards_artifact_paths_and_returns_live_files(self):
+        row={'job_id':'job-remote','cid':self.ws.name,'host':'gpu52','index':0,'active':True,'unit':'owned-unit'}
+        backend=SimpleNamespace(binding=lambda job:row)
+        seen={}
+        def remote(b,r,op,extra=None):
+            seen['op']=op;seen['extra']=extra
+            return {'ok':True,'stdout':'ok','stderr':'','files':[{'path':'artifacts/train.log','exists':True,'tail':'step=10'}]}
+        (self.ws/'GPU_CONTROL_REQUEST.json').write_text(json.dumps(
+            {'id':'logs-remote','job_id':'job-remote','action':'logs','paths':['artifacts/train.log']}))
+        result=process_control(self.ws,backend,remote=remote)
+        self.assertEqual(seen,{'op':'logs','extra':{'paths':['artifacts/train.log']}})
+        self.assertEqual(result['job']['files'][0]['tail'],'step=10')
+
 
 if __name__ == '__main__':
     unittest.main()

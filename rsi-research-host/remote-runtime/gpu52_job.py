@@ -160,10 +160,22 @@ def handle(v):
  if op in ['status','logs','stop'] and not (private/(name+'.json')).exists():raise ValueError('Unknown job; it was not started by this arm')
  if op=='status':return {'ok':True,'name':name,**status(cid,name)}
  if op=='logs':
-  def tail(path):
+  def tail(path,limit=20000):
    if not path.exists():return ''
-   with path.open('rb') as f:f.seek(max(0,path.stat().st_size-20000));return f.read().decode(errors='replace')
+   with path.open('rb') as f:f.seek(max(0,path.stat().st_size-limit));return f.read().decode(errors='replace')
+  def inspect_file(rel_str):
+   rel=Path(rel_str)
+   if rel.is_absolute() or not rel.parts or rel.parts[0]!='artifacts' or '..' in rel.parts:
+    raise ValueError('Inspect paths relative to this workspace under artifacts/')
+   target=(w/rel).resolve()
+   if not target.is_relative_to(w.resolve()):raise ValueError('Requested file leaves the owned GPU workspace')
+   if not target.exists():return {'path':rel_str,'exists':False}
+   if target.is_dir():return {'path':rel_str,'exists':True,'children':[p.name for p in sorted(target.iterdir())[:40]]}
+   st=target.stat()
+   return {'path':rel_str,'exists':True,'bytes':st.st_size,'mtime_epoch':st.st_mtime,'tail':tail(target,8000)}
   reply={'ok':True,'stdout':tail(private/(name+'.out')),'stderr':tail(private/(name+'.err')),**status(cid,name)}
+  if v.get('paths') is not None:
+   reply['files']=[inspect_file(p) for p in v['paths'][:8]]
   if reply.get('operator_notice'):
    reply['stderr']+='\n[HOST RUNTIME NOTICE; not process stderr] '+reply['operator_notice']['message']+'\n'
   return reply
@@ -177,21 +189,44 @@ def handle(v):
  root=private/(name+'-root');root.mkdir()
  contract_path=w/'control/JOB.json'
  contract=json.loads(contract_path.read_text()) if contract_path.exists() else {}
+ owner=str(v.get('resource_owner') or contract.get('resource_owner') or cid)
+ if not re.fullmatch('[a-z0-9-]{1,65}',owner):raise ValueError('Invalid resource owner')
  threads=int(v.get('threads',contract.get('threads',CPU_THREADS)));memory_gib=int(v.get('memory_gib',contract.get('memory_gib',MEMORY_GIB)))
  shell=private/(name+'-bash');shell.write_text(f"#!/usr/bin/python3\nimport os,sys,resource\nresource.setrlimit(resource.RLIMIT_DATA,({min(SHELL_MEMORY_GIB,memory_gib)}*1024**3,{min(SHELL_MEMORY_GIB,memory_gib)}*1024**3))\na=[x for x in sys.argv[1:] if x not in ['-l','--login']]\na=['-c' if x=='-lc' else x for x in a]\nos.execv('/opt/rsi/real-bash',['bash','--noprofile','--norc',*a])\n");shell.chmod(0o700)
- mappings=json.loads((BASE/'mounts.json').read_text())
- mappings+=v.get('readonly_paths',[])
- resource_mounts=w/'control/RESOURCE_MOUNTS.json'
- if resource_mounts.is_file():mappings+=json.loads(resource_mounts.read_text())
+ base_mounts=json.loads((BASE/'mounts.json').read_text())
+ mappings=list(base_mounts)
+ if 'readonly_paths' in v:
+  mappings+=v['readonly_paths']
+ else:
+  resource_mounts=w/'control/RESOURCE_MOUNTS.json'
+  if resource_mounts.is_file():mappings+=json.loads(resource_mounts.read_text())
  mappings += [str(w/n) for n in ('control','.agents','artifacts/deps','artifacts/extra-deps') if (w/n).exists()]
  data=Path(v['data_view']) if v.get('data_view') else BASE/'data'
- if v.get('data_view') and not data.is_relative_to(BASE/'data'):raise ValueError('Data view must belong to this campaign')
+ if v.get('data_view'):
+  if not data.is_absolute() or '..' in data.parts or data.is_relative_to(BASE/'jobs'):
+   raise ValueError('Data view must be an explicit host directory')
+  if not data.is_dir():
+   raise ValueError('Data view is missing on target host: '+str(data))
  # Preserve the first logical link target. Resolving an intermediate dataset
  # alias here would leave that alias missing inside the new filesystem root.
  data_link=w/'data'
  target=data_link.readlink() if data_link.is_symlink() else data_link
  data_target=Path(os.path.abspath(target if target.is_absolute() else data_link.parent/target))
- j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':str(w/'.venv/bin'),'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':contract.get('resource_owner',cid),'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(data_target)}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
+ deployment_cfg=json.loads((BASE/'deployment.json').read_text()) if (BASE/'deployment.json').is_file() else {}
+ python_bin=v.get('python_bin') or contract.get('python_bin') or deployment_cfg.get('python_bin')
+ if not python_bin and (w/'.venv/bin').is_dir():python_bin=str(w/'.venv/bin')
+ if not python_bin:
+  for m in reversed(base_mounts):
+   src=Path(m['source'] if isinstance(m,dict) else m);tgt=Path(m.get('target',src) if isinstance(m,dict) else m)
+   if (src/'pyvenv.cfg').is_file() and ((src/'bin/python').exists() or (src/'bin/python3').exists()):
+    python_bin=str(tgt/'bin');break
+ if not python_bin:
+  for m in reversed(base_mounts):
+   src=Path(m['source'] if isinstance(m,dict) else m);tgt=Path(m.get('target',src) if isinstance(m,dict) else m)
+   if (src/'bin/python').exists() or (src/'bin/python3').exists():
+    python_bin=str(tgt/'bin');break
+ python_bin=python_bin or str(w/'.venv/bin')
+ j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':python_bin,'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':owner,'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(data_target)}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
  if v.get('kaggle_input'):
   inputs=Path(v['kaggle_input'])
   if not inputs.is_relative_to(BASE/'public-reference'):raise ValueError('Kaggle input must be this project public reference')
@@ -199,7 +234,7 @@ def handle(v):
   j['readonly'].append({'source':str(inputs),'target':'/kaggle/input'})
   j['writable'].append({'source':str(work),'target':'/kaggle/working'})
  save(path,j)
- slice_name='rsi-g52-'+contract.get('resource_owner',cid)+'.slice'
+ slice_name='rsi-g52-'+owner+'.slice'
  subprocess.run(manager('systemd-run')+['--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
  subprocess.run(manager('systemctl')+['set-property','--runtime',slice_name,'CPUQuota='+str(threads*100)+'%','MemoryMax='+str(memory_gib)+'G'],check=True,capture_output=True)
  return {'ok':True,'name':name,'unit':unit(cid,name),'workspace':str(w),'deadline_epoch':v['deadline_epoch'],**status(cid,name)}

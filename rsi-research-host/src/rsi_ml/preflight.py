@@ -97,6 +97,29 @@ def check(config_path, workspace, *, native=False, modules=()):
         gpu_seconds > 0 and gpu_binding.get('gpu_seconds_budget') == gpu_seconds and gpu_binding.get('gpu_mib',0) > 0))
     add('budget.gpu_seconds', 'pass' if gpu_bound else 'fail',gpu_seconds,
         'Nonzero GPU job-wall budget uses one group ledger and per-line allocations; accelerator execution is tested separately.')
+    if config.get('backend') == 'native':
+        import math
+        usd = budget.get('api_usd_limit')
+        usd_ok = type(usd) in (int, float) and math.isfinite(usd) and usd >= 0
+        add('budget.api_usd_limit', 'pass' if usd_ok else 'fail', usd,
+            'Native runs require an explicit shared API dollar limit.')
+        model_name = config.get('model', {}).get('name')
+        price = (config.get('api_pricing') or {}).get(model_name) if model_name else None
+        price_ok = (isinstance(price, dict) and bool(price.get('source')) and
+            price.get('usage_semantics') in ('uncached_input_plus_cache_fields', 'total_tokens') and
+            all(type(price.get(k)) in (int, float) and math.isfinite(price[k]) and price[k] >= 0
+                for k in ('input_usd_per_million', 'output_usd_per_million')) and
+            all(type(price.get(k)) is int and price[k] > 0 for k in ('max_input_tokens', 'max_output_tokens')) and
+            (not isinstance(budget.get('max_output_tokens'), int) or price['max_output_tokens'] >= budget['max_output_tokens']))
+        add('api_pricing', 'pass' if price_ok else 'fail', model_name,
+            'Native runs require explicit model API pricing covering max_output_tokens.')
+        reserve = config.get('closeout', {})
+        if config.get('condition') == 'D' and reserve.get('model_requests', 0):
+            reserve_usd = reserve.get('api_usd')
+            reserve_ok = (usd_ok and type(reserve_usd) in (int, float) and
+                          math.isfinite(reserve_usd) and 0 <= reserve_usd <= usd)
+            add('closeout.api_usd', 'pass' if reserve_ok else 'fail', reserve_usd,
+                'Director closeout requests require an API dollar reserve within budget.api_usd_limit.')
     settings = config.get('native', {})
     host = settings.get('host_source')
     add('host_source', 'pass' if host and path(host) == ROOT else 'fail', host,

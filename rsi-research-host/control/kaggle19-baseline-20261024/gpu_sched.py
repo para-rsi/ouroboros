@@ -299,7 +299,31 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     shell.write_text('#!/usr/bin/python3\nimport os,sys\na=[x for x in sys.argv[1:] if x not in ["-l","--login"]]\na=["-c" if x=="-lc" else x for x in a]\nos.execv("/opt/rsi/real-bash",["bash","--noprofile","--norc",*a])\n')
     shell.chmod(0o700)
     (workspace / 'artifacts/tmp').mkdir(parents=True, exist_ok=True)
-    readonly = [str(runtime.PYTHON), str(runtime.ENV), str(runtime.EXTRA_ENV), str(runtime.UV)]
+    readonly = [str(p) for p in (runtime.PYTHON, runtime.ENV, runtime.EXTRA_ENV, runtime.UV) if Path(p).exists()]
+    for executable in [Path(sys.executable), runtime.ENV / 'bin/python', runtime.EXTRA_ENV / 'bin/python']:
+        if executable.is_symlink():
+            link = executable.readlink()
+            link = link if link.is_absolute() else executable.parent / link
+            prefix = link.parent.parent.absolute()
+            if prefix.exists() and str(prefix) not in readonly:
+                readonly.append(str(prefix))
+    resource_binding = workspace / 'control/RESOURCE_BINDING.json'
+    if resource_binding.is_file():
+        reg_path = Path(json.loads(resource_binding.read_text()).get('registry_path', ''))
+        if reg_path.is_file():
+            reg = json.loads(reg_path.read_text())
+            local_names = {'gpu16', 'local', reg.get('local_host', 'local'), None}
+            for env_item in reg.get('execution_environments', []):
+                if env_item.get('host') not in local_names:
+                    continue
+                py = Path(env_item.get('python', ''))
+                if py.exists() and py.parent.name == 'bin':
+                    for cand in [py.parent.parent, *( [ (py.readlink() if py.readlink().is_absolute() else py.parent / py.readlink()).parent.parent ] if py.is_symlink() else [] )]:
+                        if cand.exists() and str(cand.absolute()) not in readonly:
+                            readonly.append(str(cand.absolute()))
+                for overlay in env_item.get('pythonpath', []):
+                    if Path(overlay).exists() and str(Path(overlay).resolve()) not in readonly:
+                        readonly.append(str(Path(overlay).resolve()))
     resource_mounts = workspace/'control/RESOURCE_MOUNTS.json'
     if resource_mounts.is_file():
         readonly += json.loads(resource_mounts.read_text())
@@ -309,10 +333,16 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     data = _data_path(workspace, data_view)
     if data.exists():
         readonly.append({'source': str(data), 'target': str(data_target)})
+    contract = json.loads((workspace / 'control/JOB.json').read_text()) if (workspace / 'control/JOB.json').is_file() else {}
+    threads = int(allocation.get('threads') or contract.get('threads', 4))
+    memory_gib = allocation.get('memory_gib') or contract.get('memory_gib')
+    cpu_slot = allocation['cpu_slot'] if 'cpu_slot' in allocation else contract.get('cpu_slot')
     config = dict(rootfs=str(rootfs), workspace=str(workspace), config='/tmp/empty-codex',
-                  python_bin=str(runtime.ENV / 'bin'), threads=4, cpu_slot=0, seed=20261026,
+                  python_bin=str(runtime.ENV / 'bin'), threads=threads, cpu_slot=cpu_slot, seed=20261026,
                   gpu=str(allocation['index']), readonly=readonly, writable=[str(workspace)],
                   socket=None, bash=str(shell), command=command, prompt='')
+    if memory_gib:
+        config['tool_memory_gib'] = int(memory_gib)
     path = evidence / 'namespace.json'
     path.write_text(json.dumps(config, indent=2) + '\n')
     launch = ['setpriv', '--pdeathsig', 'KILL', 'unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--fork',
@@ -392,15 +422,20 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
                     gpu_limit_mib=allocation['mib'], deadline_epoch=deadline, cpu_slot=0,
                     accounting_start_epoch=time.time())
     if REMOTE_POOLS or target.get('shared_workspace'):
+        from rsi_ml.remote_gpu import execution_path
+        settings['cpu_slot'] = None
         settings.update(shared_workspace=target.get('shared_workspace',False),login_user=target.get('login_user',''),
+                        local_base=str(target.get('local_base',LOCAL_BASE)),
                         push_paths=list(push_paths),outputs=list(outputs))
+        if target.get('python_bin'):
+            settings['python_bin'] = target['python_bin']
         contract_path = workspace / 'control/JOB.json'
         contract = json.loads(contract_path.read_text()) if contract_path.exists() else {}
-        settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot') if k in contract})
+        settings['resource_owner'] = allocation.get('resource_owner') or contract.get('resource_owner', workspace.name)
+        settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot','python_bin') if k in contract})
         settings.update({k:allocation[k] for k in ('threads','memory_gib','cpu_slot') if k in allocation})
         resource_mounts=workspace/'control/RESOURCE_MOUNTS.json'
         if resource_mounts.is_file():
-            from rsi_ml.remote_gpu import execution_path
             settings['readonly_paths']=[]
             for mount in json.loads(resource_mounts.read_text()):
                 source=mount['source'] if isinstance(mount,dict) else mount
@@ -411,6 +446,23 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
                 else:remote=execution_path(source,target.get('path_mappings',[]))
                 settings['readonly_paths'].append({'source':remote,'target':mount.get('target',source) if isinstance(mount,dict) else source})
                 if remote!=source:settings['readonly_paths'].append(remote)
+        if not settings['shared_workspace']:
+            public_assets = workspace / 'artifacts/public-assets'
+            if public_assets.is_dir():
+                if 'artifacts/public-assets' not in settings['push_paths']:
+                    settings['push_paths'].append('artifacts/public-assets')
+                remote_pub = str(Path(target['base']) / 'workspaces' / workspace.name / 'artifacts/public-assets')
+                local_pub = str(public_assets.resolve())
+                if remote_pub != local_pub:
+                    settings.setdefault('readonly_paths', []).append({'source': remote_pub, 'target': local_pub})
+            refs_path = workspace / 'control/RESOURCE_REFERENCES.json'
+            if refs_path.is_file():
+                raw_refs = json.loads(refs_path.read_text())
+                for ref in (raw_refs.values() if isinstance(raw_refs, dict) else raw_refs):
+                    if isinstance(ref, dict) and ref.get('source_path') and ref.get('workspace_path'):
+                        remote_src = execution_path(ref['source_path'], target.get('path_mappings', []))
+                        remote_alias = str(Path(target['base']) / 'workspaces' / workspace.name / ref['workspace_path'])
+                        settings.setdefault('readonly_paths', []).append({'source': remote_src, 'target': remote_alias})
         if settings['shared_workspace']:
             settings['data_view'] = _shared_data_view(workspace, data, target)
         else:

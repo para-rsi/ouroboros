@@ -110,5 +110,58 @@ class MultiHostTests(unittest.TestCase):
         self.assertIn('artifacts/packages/overlay',settings['push_paths'])
         self.assertIn({'source':'/host52/runtime/workspaces/owned/artifacts/packages/overlay','target':str(dep)},settings['readonly_paths'])
 
+    def test_shared_workspace_transfer_allows_distinct_local_and_remote_mount_prefixes(self):
+        from rsi_ml.remote_gpu import RemoteGPU
+        local_base=self.root/'gpu16-shared';work=local_base/'workspaces/cid1';(work/'artifacts').mkdir(parents=True)
+        (work/'artifacts/out.csv').write_text('1\n')
+        bridge=RemoteGPU({'host':'fixture52','base':'/mnt/nfs/gpu52-shared','local_base':str(local_base),'shared_workspace':True},
+                         work,self.root/'evidence')
+        with patch('rsi_ml.remote_gpu.subprocess.run',side_effect=AssertionError('Shared workspace must not rsync')):
+            self.assertEqual(bridge.transfer('pull',['artifacts/out.csv'])['transport'],'shared_workspace')
+        wrong=RemoteGPU({'host':'fixture52','base':'/mnt/nfs/gpu52-shared','local_base':str(local_base),'shared_workspace':True},
+                        self.root/'wrong-place/cid1',self.root/'evidence2')
+        with self.assertRaisesRegex(ValueError,'Shared workspace'):
+            wrong.transfer('push',[])
+
+    def test_nonshared_remote_pushes_public_assets_and_mounts_translated_resource_aliases(self):
+        work=self.root/'owned';(work/'control').mkdir(parents=True);(work/'data').mkdir()
+        (work/'artifacts/public-assets/python/dep1/files').mkdir(parents=True)
+        (work/'control/RESOURCE_REFERENCES.json').write_text(json.dumps({
+            'm1':{'asset_id':'m1','alias':'qwen','source_path':'/mnt/disk2/models/qwen','workspace_path':'artifacts/resources/qwen'}}))
+        allocation={'index':0,'host':'gpu52','mib':1024,'remote_deployment':{
+            **self.pools['gpu52'],'path_mappings':[{'source':'/mnt/disk2','target':'/mnt/shared/disk2'}]}}
+        with patch.object(self.pool,'_runtime'),patch.object(self.pool,'_shared_remote',return_value={}) as execute:
+            self.pool._remote('pub',allocation,['probe'],work,self.root/'evidence',time.time()+30,None,[],[])
+        settings=execute.call_args.args[-1]
+        self.assertIn('artifacts/public-assets',settings['push_paths'])
+        self.assertIn({'source':'/host52/runtime/workspaces/owned/artifacts/public-assets',
+                       'target':str((work/'artifacts/public-assets').resolve())},settings['readonly_paths'])
+        self.assertIn({'source':'/mnt/shared/disk2/models/qwen',
+                       'target':'/host52/runtime/workspaces/owned/artifacts/resources/qwen'},settings['readonly_paths'])
+
+    def test_local_job_honors_job_threads_memory_and_unpinned_cpu_slot(self):
+        work=self.root/'local-owned';(work/'control').mkdir(parents=True);(work/'data').mkdir()
+        (work/'control/JOB.json').write_text(json.dumps({'resource_owner':'local-owned','threads':12,'memory_gib':64,'cpu_slot':None}))
+        env_prefix=self.root/'extra-env';(env_prefix/'bin').mkdir(parents=True)
+        (env_prefix/'bin/python').write_text('#!/bin/sh\n')
+        reg=self.root/'registry.json';reg.write_text(json.dumps({'execution_environments':[
+            {'host':'gpu16','python':str(env_prefix/'bin/python'),'pythonpath':[str(self.root/'overlay')]}]}))
+        (self.root/'overlay').mkdir()
+        (work/'control/RESOURCE_BINDING.json').write_text(json.dumps({'registry_path':str(reg)}))
+        fake_rt=SimpleNamespace(PYTHON=env_prefix,ENV=env_prefix,EXTRA_ENV=env_prefix,UV=env_prefix,HERE=self.root)
+        fake_proc=SimpleNamespace(pid=4321,poll=lambda:0,wait=lambda timeout=None:0)
+        ev=self.root/'ev'
+        with patch.object(self.pool,'_runtime',return_value=fake_rt), \
+             patch.object(self.pool.subprocess,'Popen',return_value=fake_proc), \
+             patch.object(self.pool,'_mark_started'), \
+             patch.object(self.pool,'release',return_value={'status':'released'}):
+            self.pool._local('j1',{'index':0,'mib':2048,'uuid':'GPU-0'},['python','train.py'],work,ev,time.time()+30,None)
+        ns_cfg=json.loads((ev/'namespace.json').read_text())
+        self.assertEqual(ns_cfg['threads'],12)
+        self.assertEqual(ns_cfg['tool_memory_gib'],64)
+        self.assertIsNone(ns_cfg['cpu_slot'])
+        self.assertIn(str(env_prefix.resolve()),ns_cfg['readonly'])
+        self.assertIn(str((self.root/'overlay').resolve()),ns_cfg['readonly'])
+
 
 if __name__=='__main__':unittest.main()

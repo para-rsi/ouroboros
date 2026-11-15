@@ -130,3 +130,26 @@ class ResourcesTests(unittest.TestCase):
    self.assertEqual(r.read(w/'control/RESOURCE_BINDING.json'),first)
    r.save(w/'control/BASELINE_SUPPORT.json',{'deadline_epoch':time.time()-1})
    with self.assertRaises(ValueError):r.bind(w,path)
+ def test_omitted_target_stages_local_only_asset_when_pool_contains_remote_hosts(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d))
+   store=Path(d)/'shared/store';registry.update(shared_store=str(store),shared_roots=[str(Path(d)/'shared')])
+   pools={'gpu52':{'host':'fixture52','base':'/host52/runtime','indices':[0]}}
+   with patch.dict('os.environ',{'RSI_GPU_REMOTE_POOLS':json.dumps(pools),'RSI_GPU_SCAN_HOSTS':'local,gpu52'}), \
+        patch.object(r,'target_probe',return_value={'readable':True}):
+    ref=r.prepare_asset(w,registry,'library/model')
+   self.assertTrue(Path(ref['source_path']).is_relative_to(store.resolve()))
+   self.assertEqual(r.read(w/'control/RESOURCE_MOUNTS.json'),[ref['source_path']])
+   self.assertIn('gpu52',ref['execution_paths'])
+ def test_resource_status_uses_login_user_for_remote_gpu_probe(self):
+  with tempfile.TemporaryDirectory() as d:
+   model,w,registry=self.setup_assets(Path(d))
+   registry['hosts']['gpu52']={'ssh':'fixture52','login_user':'worker_user','gpu_indices':[0]}
+   seen=[]
+   def fake_run(cmd,**kw):
+    seen.append(cmd)
+    return unittest.mock.MagicMock(returncode=0,stdout='0, H100, 80000, 78000, 0\n')
+   with patch.dict('os.environ',{'RSI_GPU_SCAN_HOSTS':'gpu52'}),patch.object(r.subprocess,'run',side_effect=fake_run):
+    status=r.resource_status(w,registry)
+   self.assertEqual(status['authorized_gpu_pool'][0]['host'],'gpu52')
+   self.assertIn('sudo -n su - worker_user -c',seen[0][-1])

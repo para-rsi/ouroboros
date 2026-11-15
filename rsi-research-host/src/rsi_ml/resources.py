@@ -75,6 +75,29 @@ def under(path,roots):
     p=Path(path).resolve()
     return any(p.is_relative_to(Path(r).resolve()) for r in roots)
 
+def effective_hosts(registry,binding=None,scan_only=False):
+    hosts={k:dict(v) for k,v in registry.get('hosts',{}).items()}
+    pools=json.loads(os.environ.get('RSI_GPU_REMOTE_POOLS','{}'))
+    for label,pool in pools.items():
+        entry=hosts.setdefault(label,{})
+        if pool.get('host'):entry.setdefault('ssh',pool['host'])
+        if pool.get('login_user'):entry.setdefault('login_user',pool['login_user'])
+        if pool.get('indices'):entry.setdefault('gpu_indices',list(pool['indices']))
+        if pool.get('path_mappings'):entry.setdefault('path_mappings',list(pool['path_mappings']))
+    allowed=None
+    if binding:
+        if binding.get('gpu_hosts'):allowed=set(binding['gpu_hosts'])
+        elif binding.get('gpu_host'):allowed={binding['gpu_host']}
+    if scan_only and 'RSI_GPU_SCAN_HOSTS' in os.environ:
+        scan={h for h in os.environ['RSI_GPU_SCAN_HOSTS'].split(',') if h}
+        allowed=scan if allowed is None else (allowed & scan)
+    elif scan_only and pools and 'RSI_GPU_SCAN_HOSTS' not in os.environ:
+        scan=set(pools)|{k for k,v in registry.get('hosts',{}).items() if v.get('gpu_indices')}
+        allowed=scan if allowed is None else (allowed & scan)
+    if allowed is not None and scan_only:
+        return {k:v for k,v in hosts.items() if k in allowed}
+    return hosts
+
 def target_probe(path,host,expected_files=(),required_paths=()):
     from rsi_ml.remote_gpu import execution_path
     path=execution_path(path,host.get('path_mappings',[]))
@@ -104,20 +127,34 @@ def prepare_asset(workspace,registry,asset_id,target=None):
     w=Path(workspace).resolve();items=inventory(registry)['assets'];asset=next((a for a in items if a['id']==asset_id),None)
     if not asset:raise ValueError('Unknown resource id; search the registered inventory')
     if not asset.get('complete_on_disk'):raise ValueError('Asset files are incomplete; this is not a model capability verdict')
+    explicit_target=target is not None
+    binding=read(w/'control/BASELINE_SUPPORT.json')
+    hosts=effective_hosts(registry,binding)
     target=target or registry.get('default_target') or registry.get('local_host','local')
-    hosts=registry.get('hosts',{});host=hosts.get(target)
+    host=hosts.get(target)
     if host is None:raise ValueError('Target host is not registered')
-    shared=registry.get('shared_roots',[]);remote=bool(host.get('ssh'));existing=[]
+    shared=registry.get('shared_roots',[]);remote=bool(host.get('ssh'))
+    pool_hosts=({target:host} if explicit_target else
+                {k:h for k,h in effective_hosts(registry,binding,scan_only=True).items()
+                 if k==target or h.get('ssh') or h.get('gpu_indices')}) or {target:host}
+    multi_host_remote=not explicit_target and any(h.get('ssh') for h in pool_hosts.values())
+    existing=[];target_existing=[]
     for loc in asset['locations']:
         p=Path(loc['path'])
         if not p.is_dir():continue
-        if not remote or loc.get('host')==target or under(p,shared):existing.append(p)
+        if not remote or loc.get('host')==target or under(p,shared):target_existing.append(p)
+        if all(not h.get('ssh') or loc.get('host')==label or under(p,shared) for label,h in pool_hosts.items()):
+            existing.append(p)
+    if not existing and not multi_host_remote:
+        existing=target_existing
+    elif not existing and multi_host_remote and not registry.get('shared_store') and not remote:
+        existing=target_existing
     transfer={'mode':'existing_path','bytes_copied':0,'hardlinked_files':0}
     if existing:
         source=existing[0]
     else:
         store=Path(registry['shared_store']);store.mkdir(parents=True,exist_ok=True)
-        if remote and not under(store,shared):raise ValueError('Shared asset store is not visible to the target host')
+        if (remote or multi_host_remote) and not under(store,shared):raise ValueError('Shared asset store is not visible to the target host')
         key=re.sub(r'[^A-Za-z0-9_.-]+','-',asset_id);source=store/key;original=Path(next(x['path'] for x in asset['locations'] if Path(x['path']).is_dir()))
         with (store/(key+'.lock')).open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
@@ -137,15 +174,17 @@ def prepare_asset(workspace,registry,asset_id,target=None):
                 partial.rename(source)
             transfer['mode']='shared_store'
     probe=target_probe(source,host,asset.get('source_files',[]),asset.get('required_paths',[]))
-    task_deadline=read(w/'control/BASELINE_SUPPORT.json').get('deadline_epoch')
+    task_deadline=binding.get('deadline_epoch')
     if task_deadline and time.time()>=task_deadline:raise TimeoutError('Original preparation window exhausted')
     alias=Path('artifacts/resources')/re.sub(r'[^A-Za-z0-9_.-]+','-',asset_id);view=w/alias;view.parent.mkdir(parents=True,exist_ok=True)
     if view.exists() or view.is_symlink():
         if view.resolve()!=source.resolve():raise ValueError('Existing resource view points to another asset; preserve it')
     else:view.symlink_to(source.resolve(),target_is_directory=True)
-    refs=read(w/'control/RESOURCE_REFERENCES.json');record={'asset_id':asset_id,'kind':asset['kind'],'name':asset['name'],'host':target,'source_path':str(source.resolve()),'workspace_path':str(alias),'read_only_in_worker':True,'complete_on_disk':True,'target_probe':probe,'transfer':transfer,'checked_epoch':time.time(),'source_record':asset.get('source_record'),'revision':asset.get('revision')}
     from rsi_ml.remote_gpu import execution_path
-    record['execution_path']=execution_path(source.resolve(),host.get('path_mappings',[]))
+    execution_paths={label:execution_path(source.resolve(),h.get('path_mappings',[]))
+                     for label,h in pool_hosts.items()
+                     if not h.get('ssh') or under(source,shared) or any(loc.get('host')==label and Path(loc['path']).resolve()==source.resolve() for loc in asset['locations'])}
+    refs=read(w/'control/RESOURCE_REFERENCES.json');record={'asset_id':asset_id,'kind':asset['kind'],'name':asset['name'],'host':target,'source_path':str(source.resolve()),'workspace_path':str(alias),'read_only_in_worker':True,'complete_on_disk':True,'target_probe':probe,'transfer':transfer,'checked_epoch':time.time(),'source_record':asset.get('source_record'),'revision':asset.get('revision'),'execution_path':execution_path(source.resolve(),host.get('path_mappings',[])),'execution_paths':execution_paths}
     active = read(w/'control/RESOURCE_ACTIVE_MOUNTS.json').get('paths', [])
     visible = any(Path(source.resolve()).is_relative_to(Path(path)) for path in active)
     record['native_view'] = 'mounted_at_turn_start' if visible else 'prepared_for_next_native_turn_or_gpu_job'
@@ -167,10 +206,12 @@ def resource_status(workspace,registry):
         k,v=line.split(':',1)
         if k in ['MemTotal','MemAvailable']:memory[k+'_mib']=int(v.split()[0])//1024
     gpus=[];errors=[]
-    for label,host in registry.get('hosts',{}).items():
+    for label,host in effective_hosts(registry,binding,scan_only=True).items():
         if not host.get('gpu_indices'):continue
         cmd=['nvidia-smi','--query-gpu=index,name,memory.total,memory.free,utilization.gpu','--format=csv,noheader,nounits','-i',','.join(map(str,host['gpu_indices']))]
-        if host.get('ssh'):cmd=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',host['ssh'],shlex.join(cmd)]
+        if host.get('ssh'):
+            if host.get('login_user'):cmd=['sudo','-n','su','-',host['login_user'],'-c',shlex.join(cmd)]
+            cmd=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',host['ssh'],shlex.join(cmd)]
         try:
             p=subprocess.run(cmd,capture_output=True,text=True,timeout=20)
             if p.returncode:raise RuntimeError('Device query failed')

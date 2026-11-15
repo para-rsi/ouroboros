@@ -33,9 +33,9 @@ class RemoteGPU:
   if self.settings.get('seed') is not None:value['seed']=self.settings['seed']
   if self.settings.get('kaggle_input'):value['kaggle_input']=self.settings['kaggle_input']
   if self.settings.get('cpu_slot') is not None:value['cpu_slot']=self.settings['cpu_slot']
-  if self.settings.get('readonly_paths'):value['readonly_paths']=self.settings['readonly_paths']
-  for name in ('threads','memory_gib','cpu_slot'):
-   if name in self.settings:value[name]=self.settings[name]
+  if 'readonly_paths' in self.settings:value['readonly_paths']=self.settings['readonly_paths']
+  for name in ('threads','memory_gib','cpu_slot','resource_owner','python_bin'):
+   if name in self.settings and self.settings[name] is not None:value[name]=self.settings[name]
   command=['/usr/bin/python3',self.base+'/gpu52_job.py']
   if self.settings.get('login_user'):
    command=['sudo','-n','su','-',self.settings['login_user'],'-c',shlex.join(command)]
@@ -44,8 +44,9 @@ class RemoteGPU:
   return json.loads(proc.stdout)
  def transfer(self,op,paths):
   shared=self.settings.get('shared_workspace',False)
-  if shared and self.workspace.absolute()!=Path(self.remote_work).absolute():
-   raise ValueError('Shared workspace must use the same absolute path on both hosts')
+  local_base=Path(self.settings.get('local_base',self.base))
+  if shared and self.workspace.resolve()!=(local_base/'workspaces'/self.cid).resolve():
+   raise ValueError('Shared workspace must reside under the configured shared workspaces root')
   for value in paths:
    rel=relative_path(value)
    if rel.split('/')[0] in ['control','.agents','.agent-home'] and op=='pull':raise ValueError('Do not overwrite Host control or frozen Agent files')

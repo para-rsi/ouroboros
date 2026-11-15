@@ -20,10 +20,11 @@ def scheduler():
     return gpu_sched
 
 
-def remote_operation(backend, row, op):
+def remote_operation(backend, row, op, extra=None):
+    payload = {'op': op, 'cid': row['cid'], 'name': row['job_id'], **(extra or {})}
     result = subprocess.run(
         backend.remote_command(row),
-        input=json.dumps({'op': op, 'cid': row['cid'], 'name': row['job_id']}),
+        input=json.dumps(payload),
         capture_output=True, text=True, timeout=30, check=True)
     value = json.loads(result.stdout)
     if not value.get('ok'):
@@ -95,8 +96,15 @@ def close_owned_jobs(workspace, backend=None, remote=remote_operation):
                     if backend._alive(row.get('local_pid')):
                         if os.getpgid(row['local_pid'])!=row['pgid']:
                             raise ValueError('Owned GPU process group differs from recorded group')
-                        os.killpg(row['pgid'],signal.SIGKILL);stopped=True
-                    live={'ok':True,'ActiveState':'inactive','ExecMainStatus':(137 if stopped else 0)}
+                        os.killpg(row['pgid'],signal.SIGKILL);stopped=True;rc=137
+                    elif row.get('local_pid') is None:
+                        stopped=True;rc=124
+                    else:
+                        recorded=(row.get('ended') or {}).get('rc')
+                        if recorded is None and row.get('evidence') and (Path(row['evidence'])/'RESULT.json').is_file():
+                            recorded=load(Path(row['evidence'])/'RESULT.json').get('local',{}).get('rc')
+                        rc=int(recorded) if isinstance(recorded,int) and not isinstance(recorded,bool) else 1
+                    live={'ok':True,'ActiveState':'inactive','ExecMainStatus':rc}
                 else:
                     live=remote(backend,row,'status')
                     if (not live.get('ok') and live.get('error','').startswith('Unknown job;') and
@@ -110,9 +118,13 @@ def close_owned_jobs(workspace, backend=None, remote=remote_operation):
                     if not live.get('ok') or live.get('ActiveState') not in ('inactive','failed'):
                         report['remote']=live;reports.append(report);continue
                 result['remote']=live
-                result['release']=backend.release(job,ended={
-                    'kind':row['host'],'rc':int(live.get('ExecMainStatus',1)),
+                kind='local' if row['host']=='gpu16' else row['host']
+                rel=backend.release(job,ended={
+                    'kind':kind,'rc':int(live.get('ExecMainStatus',1)),
                     'reason':'controller_closed'})
+                result['release']=rel
+                if isinstance(rel,dict) and rel.get('status') not in ('released','not_active'):
+                    report['remote']=live;report['result']=result;reports.append(report);continue
                 status='stopped' if stopped else 'completed' if str(live.get('ExecMainStatus'))=='0' else 'failed'
             else:
                 status='stopped'  # Cancelled before allocation; no native worker remains to launch it.
@@ -163,7 +175,17 @@ def process_control(workspace, backend=None, remote=remote_operation):
             started = bool(row.get('unit') if row['host'] != 'gpu16' else row.get('local_pid'))
             live = None
             if row['host'] != 'gpu16' and started:
-                live = remote(backend, row, 'logs' if action == 'logs' else 'status')
+                paths = request.get('paths', [])[:8] if action == 'logs' else []
+                for p in paths:
+                    rel = Path(p)
+                    if rel.is_absolute() or not rel.parts or rel.parts[0] != 'artifacts' or '..' in rel.parts:
+                        raise ValueError('Inspect paths relative to this workspace under artifacts/')
+                import inspect
+                params = list(inspect.signature(remote).parameters.values())
+                accepts_extra = len(params) >= 4 or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+                live = (remote(backend, row, 'logs', {'paths': paths})
+                        if action == 'logs' and paths and accepts_extra
+                        else remote(backend, row, 'logs' if action == 'logs' else 'status'))
                 if not live.get('ok'):
                     raise RuntimeError('Owned GPU job has not reached an observable remote state')
                 view.update({k: live.get(k) for k in ('ActiveState', 'SubState', 'ExecMainStatus', 'Result')})
@@ -179,8 +201,18 @@ def process_control(workspace, backend=None, remote=remote_operation):
                                 stream.seek(max(0, path.stat().st_size - 8000))
                                 view[name] = safe_tail(stream.read().decode('utf-8', errors='replace'))
             if action == 'logs':
-                source = backend.LOCAL_BASE / 'workspaces' / workspace.name if row['host'] != 'gpu16' else workspace
-                view['files'] = [file_view(source, p) for p in request.get('paths', [])[:8]]
+                if isinstance((live or {}).get('files'), list):
+                    view['files'] = [{**f, **({'tail': safe_tail(f['tail'])} if 'tail' in f else {})}
+                                     for f in live['files']]
+                else:
+                    if row['host'] == 'gpu16':
+                        source = workspace
+                    else:
+                        target = backend.deployment(row['host'], row) if hasattr(backend, 'deployment') else {}
+                        local_base = Path(target.get('local_base', str(getattr(backend, 'LOCAL_BASE', workspace.parent.parent))))
+                        shared_ws = local_base / 'workspaces' / workspace.name
+                        source = shared_ws if shared_ws.exists() else workspace
+                    view['files'] = [file_view(source, p) for p in request.get('paths', [])[:8]]
                 view['file_scope'] = 'Current owned workspace files; later jobs may replace shared names. Not an immutable job snapshot.'
             if action == 'stop':
                 running = (live or {}).get('ActiveState') in ('active', 'activating') if row['host'] != 'gpu16' else view.get('process_alive')

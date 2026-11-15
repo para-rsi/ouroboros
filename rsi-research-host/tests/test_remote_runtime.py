@@ -116,6 +116,60 @@ class RemoteRuntimeTests(unittest.TestCase):
             self.assertEqual((work/'data').readlink(),alias)
             self.assertEqual(alias.readlink(),actual)
 
+    def test_ds41_namespace_temporary_environment_keeps_compiler_caches_off_tmpfs(self):
+        spec=importlib.util.spec_from_file_location('local_ds41_namespace', ROOT/'control/housing-v3-ds41-20261023/ds41_namespace.py')
+        namespace=importlib.util.module_from_spec(spec);spec.loader.exec_module(namespace)
+        with tempfile.TemporaryDirectory() as d:
+            work=Path(d)/'owned'
+            env=namespace.temporary_environment(work)
+            for name in ['VLLM_CACHE_ROOT','TORCHINDUCTOR_CACHE_DIR','TRITON_CACHE_DIR','FLASHINFER_WORKSPACE_BASE','UV_CACHE_DIR','TMPDIR']:
+                self.assertTrue(Path(env[name]).is_relative_to(work/'artifacts'))
+            self.assertEqual(env['VLLM_RPC_BASE_PATH'],'/tmp')
+
+    def test_start_honors_explicit_readonly_paths_external_data_view_and_registered_venv(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/'runtime';base.mkdir()
+            work=base/'workspaces/fixture';(work/'control').mkdir(parents=True)
+            gpu16_target=Path(d)/'gpu16-data';gpu16_target.mkdir()
+            (work/'data').symlink_to(gpu16_target,target_is_directory=True)
+            (work/'control/RESOURCE_MOUNTS.json').write_text(json.dumps(['/unmapped/gpu16/only/model']))
+            ext_view=Path(d)/'shared-eeg-dataset';ext_view.mkdir()
+            mapped_asset=Path(d)/'shared-model';mapped_asset.mkdir()
+            venv=Path(d)/'remote-venv';(venv/'bin').mkdir(parents=True);(venv/'pyvenv.cfg').write_text('home = /usr/bin\n')
+            (venv/'bin/python').write_text('#!/bin/sh\n');(venv/'bin/python').chmod(0o755)
+            (base/'mounts.json').write_text(json.dumps([str(venv)]))
+            request={'cid':'fixture','name':'train','op':'start','gpu':'0','gpu_limit_mib':2048,
+                     'deadline_epoch':time.time()+60,'resource_owner':'owner-line-a',
+                     'data_view':str(ext_view),
+                     'readonly_paths':[{'source':str(mapped_asset),'target':'/unmapped/gpu16/only/model'}],
+                     'command':['python','train.py']}
+            with patch.object(worker,'BASE',base),patch.object(worker,'status',return_value={'ActiveState':'active'}), \
+                 patch.object(worker.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+                reply=worker.handle(request)
+            self.assertTrue(reply['ok'])
+            job=json.loads((base/'jobs/fixture/train.json').read_text())
+            self.assertEqual(job['resource_owner'],'owner-line-a')
+            self.assertEqual(job['python_bin'],str(venv/'bin'))
+            self.assertNotIn('/unmapped/gpu16/only/model',job['readonly'])
+            self.assertIn({'source':str(mapped_asset),'target':'/unmapped/gpu16/only/model'},job['readonly'])
+            self.assertIn({'source':str(ext_view),'target':str(gpu16_target)},job['readonly'])
+
+    def test_logs_op_reads_requested_workspace_artifact_tails(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/'runtime';(base/'jobs/fixture').mkdir(parents=True)
+            (base/'jobs/fixture/train.json').write_text('{}')
+            (base/'jobs/fixture/train.out').write_text('stdout line\n')
+            (base/'jobs/fixture/train.err').write_text('')
+            art=base/'workspaces/fixture/artifacts';art.mkdir(parents=True)
+            (art/'train.log').write_text('epoch=1 loss=0.42\n')
+            with patch.object(worker,'BASE',base),patch.object(worker,'status',return_value={'ActiveState':'active'}):
+                reply=worker.handle({'cid':'fixture','name':'train','op':'logs','paths':['artifacts/train.log']})
+                with self.assertRaisesRegex(ValueError,'artifacts/'):
+                    worker.handle({'cid':'fixture','name':'train','op':'logs','paths':['../secret']})
+            self.assertTrue(reply['ok'])
+            self.assertEqual(len(reply['files']),1)
+            self.assertIn('loss=0.42',reply['files'][0]['tail'])
+
 
 if __name__ == '__main__':
     unittest.main()
