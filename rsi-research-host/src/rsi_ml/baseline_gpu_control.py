@@ -27,6 +27,8 @@ def remote_operation(backend, row, op):
         capture_output=True, text=True, timeout=30, check=True)
     value = json.loads(result.stdout)
     if not value.get('ok'):
+        if op=='status' and value.get('error','').startswith('Unknown job;'):
+            return value  # An allocation can precede the remote start operation.
         raise RuntimeError('Owned GPU backend operation failed')
     return value
 
@@ -60,6 +62,77 @@ def file_view(root, relative):
             'mtime_epoch': stat.st_mtime, 'tail': safe_tail(tail)}
 
 
+def close_owned_jobs(workspace, backend=None, remote=remote_operation):
+    """Reconcile this closed workspace's GPU jobs, including after its deadline.
+
+    The caller must stop its native workers first. This only inspects/stops
+    existing job identities; it never starts work or renews an allocation.
+    Unknown remote state keeps its resource reservation.
+    """
+    from rsi_ml import gpu_budget
+    workspace=Path(workspace).resolve()
+    binding_path=workspace/'control/BASELINE_SUPPORT.json'
+    if not binding_path.exists():return []
+    binding=load(binding_path)
+    if binding.get('gpu_seconds_budget') is None:return []
+    jobs=gpu_budget.snapshot(workspace,binding).get('jobs',{})
+    pending={job:item for job,item in jobs.items()
+             if item.get('workspace')==str(workspace) and item.get('reserved_seconds',0)>0}
+    if not pending:return []
+    backend=backend or scheduler();reports=[]
+    for job,item in pending.items():
+        report={'job_id':job,'workspace':str(workspace),'status':'unknown'}
+        try:
+            # Cancel a queued intent before examining its existing allocation.
+            save(workspace/'control/gpu-stop-requests'/(job+'.json'),
+                 {'job_id':job,'requested_epoch':time.time(),'reason':'controller_closed'})
+            row=backend.binding(job);result={};stopped=False
+            if row is not None:
+                if row.get('cid')!=workspace.name:
+                    raise ValueError('GPU job belongs to another workspace')
+                result['allocation']=row
+                if row['host']=='gpu16':
+                    if backend._alive(row.get('local_pid')):
+                        if os.getpgid(row['local_pid'])!=row['pgid']:
+                            raise ValueError('Owned GPU process group differs from recorded group')
+                        os.killpg(row['pgid'],signal.SIGKILL);stopped=True
+                    live={'ok':True,'ActiveState':'inactive','ExecMainStatus':(137 if stopped else 0)}
+                else:
+                    live=remote(backend,row,'status')
+                    if (not live.get('ok') and live.get('error','').startswith('Unknown job;') and
+                            row.get('owner_pid') and not backend._alive(row['owner_pid'])):
+                        live={'ok':True,'ActiveState':'inactive','ExecMainStatus':124,
+                              'observation':'No remote job exists after its local controller exited'}
+                        stopped=True
+                    if live.get('ok') and live.get('ActiveState') in ('active','activating'):
+                        remote(backend,row,'stop');stopped=True
+                        live=remote(backend,row,'status')
+                    if not live.get('ok') or live.get('ActiveState') not in ('inactive','failed'):
+                        report['remote']=live;reports.append(report);continue
+                result['remote']=live
+                result['release']=backend.release(job,ended={
+                    'kind':row['host'],'rc':int(live.get('ExecMainStatus',1)),
+                    'reason':'controller_closed'})
+                status='stopped' if stopped else 'completed' if str(live.get('ExecMainStatus'))=='0' else 'failed'
+            else:
+                status='stopped'  # Cancelled before allocation; no native worker remains to launch it.
+            gpu_budget.settle(workspace,binding,job,status,result)
+            # Preserve partial results while making the final observation visible.
+            for record in (workspace/'control/support-receipts/gpu').glob('*.json'):
+                receipt=load(record)
+                if receipt.get('job_id')!=job:continue
+                receipt.update(status=status,ended_epoch=time.time(),
+                               terminal_observation={'reason':'controller_closed','result':result})
+                save(record,receipt)
+                response=workspace/'GPU_RESPONSE.json'
+                if response.exists() and load(response).get('job_id')==job:save(response,receipt)
+            report.update(status=status,result=result)
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as error:
+            report.update(error_type=type(error).__name__,reason=str(error)[:300])
+        reports.append(report)
+    return reports
+
+
 def process_control(workspace, backend=None, remote=remote_operation):
     workspace = Path(workspace).resolve()
     policy(workspace)
@@ -91,6 +164,8 @@ def process_control(workspace, backend=None, remote=remote_operation):
             live = None
             if row['host'] != 'gpu16' and started:
                 live = remote(backend, row, 'logs' if action == 'logs' else 'status')
+                if not live.get('ok'):
+                    raise RuntimeError('Owned GPU job has not reached an observable remote state')
                 view.update({k: live.get(k) for k in ('ActiveState', 'SubState', 'ExecMainStatus', 'Result')})
                 if action == 'logs':
                     view.update(stdout=safe_tail(live.get('stdout', '')), stderr=safe_tail(live.get('stderr', '')))

@@ -66,9 +66,22 @@ def local_check():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', 'resource-scope',
-                                            'evaluate-candidate', 'prepare-startpoint', *SCRIPTS])
+                                            'evaluate-candidate', 'prepare-startpoint', 'close-gpu-jobs', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.operation=='close-gpu-jobs':
+        close=argparse.ArgumentParser(description='Stop/reconcile only existing jobs of closed workspaces')
+        close.add_argument('--workspace',type=Path,action='append',required=True)
+        close.add_argument('--environment-file',type=Path)
+        close.add_argument('--output',type=Path,required=True)
+        value=close.parse_args(args.arguments)
+        if value.environment_file:
+            os.environ.update(json.loads(value.environment_file.read_text()))
+        from rsi_ml.baseline_gpu_control import close_owned_jobs
+        rows=[item for workspace in value.workspace for item in close_owned_jobs(workspace)]
+        result={'checked_epoch':time.time(),'jobs':rows,'unknown_jobs':sum(r['status']=='unknown' for r in rows)}
+        save(value.output,result)
+        return int(result['unknown_jobs']>0)
     if args.operation in ('evaluate-candidate', 'prepare-startpoint'):
         from rsi_ml.candidate_evaluation import main as evaluate
         return evaluate(args.operation, args.arguments)

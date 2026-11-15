@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from rsi_ml.baseline_gpu_control import process_control
+from rsi_ml.baseline_gpu_control import process_control, close_owned_jobs
 from rsi_ml.baseline_requests import process_gpu
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +58,56 @@ class GPUControlTests(unittest.TestCase):
         result=process_control(self.ws,SimpleNamespace(binding=lambda job:None))
         self.assertEqual(result['stop'],'requested_while_queued')
         self.assertTrue((self.ws/'control/gpu-stop-requests/queued-job.json').is_file())
+
+    def test_closed_worker_jobs_stop_and_release_shared_time_CPU_and_RAM(self):
+        from rsi_ml import gpu_budget
+        binding={'deadline_epoch':time.time()-1,'gpu_mib':4096,'gpu_seconds_budget':100,
+                 'gpu_job_threads_budget':8,'gpu_job_memory_gib_budget':96}
+        (self.ws/'control/BASELINE_SUPPORT.json').write_text(json.dumps(binding))
+        gpu_budget.reserve(self.ws,binding,'job1',30,resources={'threads':4,'memory_gib':48})
+        row={'job_id':'job1','cid':self.ws.name,'host':'gpu52','index':0,'active':True}
+        released=[];backend=SimpleNamespace(binding=lambda job:row,
+            release=lambda job,**kw:released.append(job) or {'status':'released'})
+        stopped=False
+        def remote(backend,row,op):
+            nonlocal stopped
+            if op=='stop':stopped=True
+            return {'ok':True,'ActiveState':'inactive' if stopped else 'active','ExecMainStatus':'137'}
+        records=self.ws/'control/support-receipts/gpu';records.mkdir(parents=True)
+        (records/'run.json').write_text(json.dumps({'id':'run','job_id':'job1','status':'running'}))
+        result=close_owned_jobs(self.ws,backend,remote)
+        self.assertEqual(result[0]['status'],'stopped');self.assertEqual(released,['job1'])
+        settled=gpu_budget.snapshot(self.ws,binding)['jobs']['job1']
+        self.assertEqual(settled['reserved_seconds'],0);self.assertEqual(settled['reserved_resources'],{})
+        self.assertEqual(json.loads((records/'run.json').read_text())['status'],'stopped')
+        self.assertEqual(close_owned_jobs(self.ws,backend,remote),[])
+
+    def test_shutdown_retains_unknown_state_and_cannot_stop_other_workspace(self):
+        from rsi_ml import gpu_budget
+        binding={'deadline_epoch':time.time()-1,'gpu_mib':4096,'gpu_seconds_budget':100}
+        (self.ws/'control/BASELINE_SUPPORT.json').write_text(json.dumps(binding))
+        gpu_budget.reserve(self.ws,binding,'job1',30)
+        row={'job_id':'job1','cid':self.ws.name,'host':'gpu52','index':0}
+        backend=SimpleNamespace(binding=lambda job:row,release=lambda *a,**k:self.fail('unknown job released'))
+        result=close_owned_jobs(self.ws,backend,lambda *args:{'ok':False})
+        self.assertEqual(result[0]['status'],'unknown')
+        self.assertEqual(gpu_budget.snapshot(self.ws,binding)['jobs']['job1']['reserved_seconds'],30)
+        row['cid']='another-task'
+        result=close_owned_jobs(self.ws,backend,lambda *args:self.fail('foreign job touched'))
+        self.assertIn('another workspace',result[0]['reason'])
+
+    def test_shutdown_cancels_allocated_but_never_started_job_after_owner_exit(self):
+        from rsi_ml import gpu_budget
+        binding={'deadline_epoch':time.time()-1,'gpu_mib':4096,'gpu_seconds_budget':100}
+        (self.ws/'control/BASELINE_SUPPORT.json').write_text(json.dumps(binding))
+        gpu_budget.reserve(self.ws,binding,'job1',30)
+        row={'job_id':'job1','cid':self.ws.name,'host':'gpu52','owner_pid':123,'index':0}
+        released=[]
+        backend=SimpleNamespace(binding=lambda job:row,_alive=lambda pid:False,
+            release=lambda job,**kw:released.append(job))
+        result=close_owned_jobs(self.ws,backend,lambda *args:{'ok':False,'error':'Unknown job; start first'})
+        self.assertEqual(result[0]['status'],'stopped');self.assertEqual(released,['job1'])
+        self.assertEqual(gpu_budget.snapshot(self.ws,binding)['jobs']['job1']['reserved_seconds'],0)
 
     def test_local_stop_terminates_namespace_pid1(self):
         import signal
