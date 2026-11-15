@@ -4,8 +4,11 @@ import json
 import math
 from pathlib import Path
 import signal
+import shutil
 import subprocess
+import tempfile
 import time
+import zipfile
 
 from rsi_ml.native_execution import read, save, terminate_tree
 
@@ -43,6 +46,19 @@ def _evaluate(request):
     receipt_path = folder / 'RECEIPT.json'
     scope=request.get('scope','development')
     if scope not in ('development','delivery','final'):raise ValueError('Unknown evaluation scope')
+    if scope=='delivery' and candidate.is_dir():
+        # The Host owns one immutable package format; researchers can supply
+        # their complete directory without implementing another archive layer.
+        with tempfile.TemporaryDirectory(prefix='delivery-input-',dir=folder) as staging:
+            archive=Path(staging)/(candidate.name+'.zip')
+            with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as bundle:
+                for source in sorted(candidate.rglob('*')):
+                    if not source.is_file():continue
+                    info=zipfile.ZipInfo(source.relative_to(candidate).as_posix())
+                    info.external_attr=(source.stat().st_mode & 0xffff)<<16
+                    with source.open('rb') as incoming, bundle.open(info,'w',force_zip64=True) as outgoing:
+                        shutil.copyfileobj(incoming,outgoing)
+            return _evaluate({**request,'candidate':str(archive),'original_candidate':str(candidate)})
     settings={**request['evaluation']}
     if scope=='final':settings['known_results']=[]
     if receipt_path.exists():
@@ -58,7 +74,6 @@ def _evaluate(request):
         return receipt
     snapshot = folder / 'candidate' / candidate.name
     snapshot.parent.mkdir(exist_ok=True)
-    import shutil
     if snapshot.exists():
         if not same_file(candidate, snapshot):
             raise ValueError('Retain the partial evaluation and use a new invocation for changed bytes')
@@ -131,7 +146,7 @@ def _evaluate(request):
                 process.wait(timeout=3)
     value = validate_result(result, settings)
     receipt = {'schema_version': 1,'scope':scope,'valid': True, 'candidate': str(snapshot),
-        'original_candidate': str(candidate), 'metric': settings['metric'],
+        'original_candidate': request.get('original_candidate',str(candidate)), 'metric': settings['metric'],
         'mode': settings['mode'], 'value': value, 'results': result,
         'protocol': settings.get('expected', {}), 'provenance': provenance,
         'started_epoch': started, 'ended_epoch': time.time()}
@@ -152,6 +167,8 @@ def evaluate(request):
     folder = Path(request['evidence']) / 'delivery'
     delivery = {'valid': False, 'candidate': None, 'receipt': str(folder / 'RECEIPT.json')}
     try:
+        if request.get('delivery_input_error'):
+            raise ValueError(request['delivery_input_error'])
         result = _evaluate({'candidate': request.get('delivery_candidate') or request['candidate'],
             'development_candidate': receipt['candidate'], 'evaluation': settings,
             'scope': 'delivery', 'evidence': str(folder), 'workspace': request['workspace'],

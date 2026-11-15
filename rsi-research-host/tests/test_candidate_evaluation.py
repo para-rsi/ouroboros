@@ -126,6 +126,32 @@ class CandidateEvaluationTests(unittest.TestCase):
         self.assertFalse(receipt['delivery']['valid'])
         self.assertTrue((self.root/'evaluation/delivery/REJECTION.json').is_file())
 
+    def test_owned_directory_delivery_is_frozen_as_archive_and_reused_by_content(self):
+        directory=self.root/'package'; directory.mkdir()
+        with zipfile.ZipFile(self.delivery()) as source:source.extractall(directory)
+        request={**self.request(),'delivery_candidate':str(directory),
+                 'delivery_validation':self.delivery_settings()}
+        first=evaluate(request)
+        self.assertTrue(first['delivery']['valid'])
+        archive=Path(first['delivery']['candidate']); self.assertTrue(archive.is_file())
+        with zipfile.ZipFile(archive) as frozen:
+            self.assertEqual(frozen.read('dev.csv'),self.candidate.read_bytes())
+            self.assertIn('code/infer.py',frozen.namelist())
+        self.assertEqual(evaluate(request)['delivery'],first['delivery'])
+        (directory/'code/infer.py').write_text('changed code')
+        changed=evaluate(request)
+        self.assertTrue(changed['valid']); self.assertEqual(changed['value'],27)
+        self.assertFalse(changed['delivery']['valid'])
+        self.assertIn('different',changed['delivery']['reason'])
+
+    def test_incomplete_directory_delivery_keeps_development_score(self):
+        directory=self.root/'incomplete-package'; directory.mkdir()
+        (directory/'dev.csv').write_bytes(self.candidate.read_bytes())
+        receipt=evaluate({**self.request(),'delivery_candidate':str(directory),
+                          'delivery_validation':self.delivery_settings()})
+        self.assertTrue(receipt['valid']); self.assertEqual(receipt['value'],27)
+        self.assertFalse(receipt['delivery']['valid'])
+
     def test_delivery_qualification_freezes_bundle_and_binds_development_predictions(self):
         bundle=self.delivery()
         request={**self.request(),'delivery_candidate':str(bundle),'delivery_validation':self.delivery_settings()}

@@ -1,5 +1,7 @@
 # RSI 研究宿主
 
+交付资格评分接收完整目录或归档文件；目录在原`evaluate-candidate`入口统一冻结为ZIP，按内容验证及复用回执。交付拒收保留已有有效开发评分。控制器在每条线终态以及整轮结束时调用现有`close-gpu-jobs`清理对应工作区；该操作只核实/停止已登记作业，不新增或延长GPU授权。
+
 `rsi-host prepare-startpoint --request REQUEST.json`使用所选实际成品和共同评价协议生成起点manifest；`evaluate-candidate`对冻结副本执行指定评分器，或复用调用者明确核对且字节一致的旧结果。评分回执记录成品、协议、来源、有效性和主分数，留在任务侧。请求可用command中的`{candidate}`、`{output}`、`{workspace}`绑定实际路径；原截止控制整个评分，失败保留日志与部分产物。
 
 起点frontiers记录reproduced_best、leaderboard_best与reported_references。报告参照可以显式保留未知的指标、划分、输入条件、微调与数值精度；报告分数、API成品及本机离线权重复现属于不同证据，不因开放模型通过API执行就归为方法不能离线。
