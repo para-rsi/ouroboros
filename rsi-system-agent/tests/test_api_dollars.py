@@ -79,6 +79,19 @@ class APIDollarTests(unittest.TestCase):
         self.assertFalse(budget.closeout_active())
         self.assertIsNotNone(budget.reserve('e',10,input_tokens_bound=10))
 
+    def test_owner_dollar_denial_is_402_with_owner_scope_and_no_provider_request(self):
+        budget=ModelBudget(self.root,self.config);budget.owner_limits['e']={'api_usd_limit':0}
+        port=budget.start('fixture-key');self.addCleanup(budget.close)
+        request=urllib.request.Request('http://127.0.0.1:'+str(port)+'/v1/responses',
+            data=json.dumps({'model':MODEL,'input':'hi','max_output_tokens':10}).encode(),
+            headers={'X-RSI-Owner':'e','Content-Type':'application/json'})
+        with self.assertRaises(urllib.error.HTTPError) as error:urllib.request.urlopen(request)
+        self.assertEqual(error.exception.code,402)
+        denial=json.loads(error.exception.read())['error']
+        self.assertEqual(denial['scope'],'owner');self.assertEqual(denial['owner_api_usd_limit'],0)
+        self.assertEqual(budget.data['model_requests'],0)
+        self.assertFalse(budget.closeout_active())
+
     def test_gateway_502_image_calls_keep_only_request_sized_liabilities(self):
         class Provider(BaseHTTPRequestHandler):
             def log_message(self,*args):pass

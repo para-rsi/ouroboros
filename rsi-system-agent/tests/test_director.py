@@ -79,6 +79,13 @@ class ControllerTests(unittest.TestCase):
             controller.dispatch(task)
         self.assertEqual(controller.state['tasks'],{})
 
+    def test_native_executor_cannot_be_dispatched_with_zero_control_dollars(self):
+        controller=self.controller();controller.config['backend']='native'
+        task=self.task('a');task['budget']['api_usd_limit']=0
+        with self.assertRaisesRegex(ValueError,'control model'):
+            controller.dispatch(task)
+        self.assertEqual(controller.state['tasks'],{})
+
     def test_final_selection_keeps_development_score_but_exports_qualified_delivery(self):
         controller=self.controller();controller.dispatch(self.task('a'))
         entry=controller.state['tasks']['a'];work=Path(entry['workspace'])
@@ -410,6 +417,35 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(entry['status'],'pending');self.assertEqual(entry['session'],'actual-session')
         self.assertTrue(entry['resume']);self.assertEqual(entry['deadline_epoch'],deadline)
         self.assertEqual(entry['return']['native_interruption'],'provider_transport')
+        controller.budget.close()
+
+    def test_native_502_resumes_the_same_session_and_preserves_partial_files(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];work=Path(entry['workspace']);work.mkdir(parents=True)
+        (work/'partial.py').write_text('saved before502')
+        evidence=self.root/'native/a';evidence.mkdir(parents=True)
+        write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'actual-502-session',
+            'native_error':{'message':'unexpected status 502 Bad Gateway: <html>nginx</html>, url: http://model.rsi/v1/responses'}})
+        deadline=time.time()+10
+        entry.update(evidence=str(evidence),output=str(work/'RETURN.json'),deadline_epoch=deadline)
+        controller.collect_return('a',entry)
+        self.assertEqual(entry['status'],'pending');self.assertEqual(entry['session'],'actual-502-session')
+        self.assertTrue(entry['resume']);self.assertEqual(entry['deadline_epoch'],deadline)
+        self.assertEqual(entry['return']['native_interruption'],'provider_transport')
+        self.assertEqual((work/'partial.py').read_text(),'saved before502')
+        controller.budget.close()
+
+    def test_owner_budget_denial_is_returned_with_group_balance_not_called_a_rate_limit(self):
+        controller=self.controller();controller.dispatch(self.task('a'))
+        entry=controller.state['tasks']['a'];work=Path(entry['workspace']);work.mkdir(parents=True)
+        evidence=self.root/'native/a';evidence.mkdir(parents=True)
+        entry.update(evidence=str(evidence),output=str(work/'RETURN.json'),deadline_epoch=time.time()+10)
+        controller.budget.denied_reasons['a']='api_dollar_admission: Owner API dollar allocation exhausted'
+        controller.collect_return('a',entry,'model_allocation_exhausted')
+        denial=entry['return']['budget_denial']
+        self.assertIn('Owner API dollar',denial['reason'])
+        self.assertIn('Owner API dollar',entry['return']['reason'])
+        self.assertIn('group_api_dollars',denial)
         controller.budget.close()
 
     def test_return_keeps_researcher_claim_next_to_owned_host_resource_snapshot(self):

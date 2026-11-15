@@ -399,7 +399,14 @@ class ModelBudget:
                             self.send_error(429,'Original deadline reached while waiting for API funds');return
                         with budget.api_condition:budget.api_condition.wait(timeout=.2)
                 if record is None:
-                    self.send_error(429, 'Whole-system request or API dollar budget exhausted')
+                    reason=budget.denied_reasons.get(owner,'Request budget exhausted')
+                    own='Owner API dollar allocation exhausted' in reason
+                    encoded=json.dumps({'error':{'code':'owner_api_dollar_exhausted' if own else 'budget_admission',
+                        'scope':'owner' if own else 'group_or_deadline','message':reason,
+                        'owner_api_usd_limit':budget.owner_limits.get(owner,{}).get('api_usd_limit')}}).encode()
+                    self.send_response(402 if own else 429)
+                    self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(encoded)))
+                    self.end_headers();self.wfile.write(encoded)
                     return
                 record['admission_wait_seconds']=time.monotonic()-waiting
                 record['protocol'] = 'responses' if path == '/v1/responses' else 'anthropic-messages'

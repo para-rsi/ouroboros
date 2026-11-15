@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v11'
+ROLE_VERSION = 'director-executor-v12'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -247,6 +247,8 @@ def native_recovery_reason(evidence):
     if error and transport_interrupted(json.dumps(error)):
         return 'provider_transport'
     message=error.get('message') if isinstance(error,dict) else error
+    if message and 'unexpected status 502 Bad Gateway' in message:
+        return 'provider_transport'
     if message and message.strip() in ('Incomplete response returned, reason: length',
                                      'Incomplete response returned, reason: max_output_tokens'):
         return 'output_length'
@@ -465,6 +467,8 @@ class Controller:
             raise ValueError('Every executor needs a bounded allocation within the parent deadline')
         if 'api_usd_cap' in task['budget']:
             raise ValueError('Use task.budget.api_usd_limit for the enforced per-line API dollar allocation; api_usd_cap is not a budget field')
+        if self.config['backend']=='native' and task['budget'].get('api_usd_limit')==0:
+            raise ValueError('A native Executor needs API dollars for its control model even when it uses no solution API. Set a positive api_usd_limit or omit it to share the group budget; zero prevents the Executor from thinking')
         for key in ('model_requests', 'request_bytes'):
             limit = task['budget'].get(key)
             if limit is not None and (type(limit) is not int or limit <= 0 or limit > self.config['budget'][key]):
@@ -793,6 +797,12 @@ class Controller:
                              'budget_exhausted' if reason == 'allocation_deadline' else 'failed')
         if reason:
             result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline', 'research_window_closed') else 'failed', 'reason': reason}
+        denial=self.budget.denied_reasons.get(tid)
+        if denial:
+            result['budget_denial']={'owner':tid,'reason':denial,
+                'owner_api_usd_limit':entry['task']['budget'].get('api_usd_limit'),
+                'group_api_dollars':self.budget.api_dollars()}
+            result['reason']+='; Host admission: '+denial
         result['backend'] = self.config['backend']
         result['native_records'] = entry['evidence']
         interruption=native_recovery_reason(entry['evidence'])
