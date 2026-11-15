@@ -20,6 +20,16 @@ def relative_path(value):
  if p.is_absolute() or '..' in p.parts or not p.parts:raise ValueError('Use a relative path inside this workspace')
  return str(p)
 
+def _rsync(cmd,*,allow_vanished=False):
+ try:
+  proc=subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=600)
+  rc=getattr(proc,'returncode',0)
+  if isinstance(rc,int) and rc!=0 and not (allow_vanished and rc==24):
+   raise subprocess.CalledProcessError(rc,cmd,getattr(proc,'stdout',''),getattr(proc,'stderr',''))
+ except subprocess.CalledProcessError as error:
+  if allow_vanished and error.returncode==24:return
+  raise
+
 class RemoteGPU:
  def __init__(self,settings,workspace,evidence):
   self.settings=settings;self.workspace=Path(workspace);self.evidence=Path(evidence)
@@ -47,22 +57,39 @@ class RemoteGPU:
   local_base=Path(self.settings.get('local_base',self.base))
   if shared and self.workspace.resolve()!=(local_base/'workspaces'/self.cid).resolve():
    raise ValueError('Shared workspace must reside under the configured shared workspaces root')
+  rels=[]
   for value in paths:
    rel=relative_path(value)
    if rel.split('/')[0] in ['control','.agents','.agent-home'] and op=='pull':raise ValueError('Do not overwrite Host control or frozen Agent files')
+   rels.append(rel)
+  pulled=[];missing=[];errors={}
+  for rel in rels:
    local=self.workspace/rel
    if shared:
-    if not local.exists():raise ValueError('Missing shared source: '+rel)
+    if not local.exists():
+     if op=='push':raise ValueError('Missing shared source: '+rel)
+     missing.append(rel);errors[rel]='Missing shared output: '+rel;continue
+    if op=='pull':pulled.append(rel)
     continue
    if op=='push':
     if not local.exists():raise ValueError('Missing local source: '+rel)
     self.request({'op':'mkdir','path':str(Path(rel).parent)})
     src=str(local);dst=f'{self.host}:{self.remote_work}/{Path(rel).parent}/'
+    _rsync(['rsync','-a','-s','--exclude=__pycache__','--exclude=*.pyc','--',src,dst],allow_vanished=True)
    else:
     local.parent.mkdir(parents=True,exist_ok=True)
     src=f'{self.host}:{self.remote_work}/{rel}';dst=str(local.parent)+'/'
-   subprocess.run(['rsync','-a','-s','--',src,dst],check=True,capture_output=True,text=True,timeout=600)
-  return {'ok':True,'operation':op,'paths':paths,**({'transport':'shared_workspace'} if shared else {})}
+    try:
+     _rsync(['rsync','-a','-s','--',src,dst])
+     pulled.append(rel)
+    except subprocess.CalledProcessError as error:
+     missing.append(rel)
+     errors[rel]=(error.stderr or str(error)).strip()[-500:]
+  if missing:
+   return {'ok':False,'operation':op,'paths':paths,'pulled':pulled,'missing_outputs':missing,
+           'transfer_errors':errors,'error':'Missing or failed remote outputs: '+', '.join(missing),
+           **({'transport':'shared_workspace'} if shared else {})}
+  return {'ok':True,'operation':op,'paths':paths,**({'pulled':pulled} if op=='pull' else {}),**({'transport':'shared_workspace'} if shared else {})}
  def handle(self,value):
   try:
    op=value['op']
@@ -77,7 +104,7 @@ class RemoteGPU:
     # preserves the local deadline conservatively without changing either clock.
     self.deadline_clock_offset=ready['server_epoch']-time.time()
     if not self.settings.get('shared_workspace'):
-     subprocess.run(['rsync','-a','--exclude=/artifacts','--exclude=/data','--exclude=/control','--exclude=/.agents','--exclude=/.agent-home','--exclude=/AGENTS.md','--exclude=/POLICY.txt','--exclude=/RUN_STATUS.json',str(self.workspace)+'/',f'{self.host}:{self.remote_work}/'],check=True,capture_output=True,text=True,timeout=600)
+     _rsync(['rsync','-a','--exclude=__pycache__','--exclude=*.pyc','--exclude=/artifacts','--exclude=/data','--exclude=/control','--exclude=/.agents','--exclude=/.agent-home','--exclude=/AGENTS.md','--exclude=/POLICY.txt','--exclude=/RUN_STATUS.json',str(self.workspace)+'/',f'{self.host}:{self.remote_work}/'],allow_vanished=True)
     result=self.request(value)
    elif op in ['status','logs','stop']:result=self.request(value)
    else:raise ValueError('Unknown GPU operation')
@@ -89,8 +116,10 @@ class RemoteGPU:
   if self.settings.get('data_view'):
    exists=subprocess.run(['ssh','-o','BatchMode=yes',self.host,'test','-f',self.remote_work+'/artifacts/gpu-resources.jsonl'],capture_output=True,timeout=30)
    if exists.returncode==0:
-    self.transfer('pull',['artifacts/gpu-resources.jsonl'])
-    rows=[json.loads(line) for line in (self.workspace/'artifacts/gpu-resources.jsonl').read_text().splitlines()]
-    result.update(resource_usage(rows,self.settings.get('accounting_start_epoch',0)))
+    pulled=self.transfer('pull',['artifacts/gpu-resources.jsonl'])
+    if pulled.get('ok') and (self.workspace/'artifacts/gpu-resources.jsonl').is_file():
+     rows=[json.loads(line) for line in (self.workspace/'artifacts/gpu-resources.jsonl').read_text().splitlines()]
+     result.update(resource_usage(rows,self.settings.get('accounting_start_epoch',0)))
+    else:result['gpu_allocated_seconds_sampled']=0
    else:result['gpu_allocated_seconds_sampled']=0
   (self.evidence/'remote-cleanup.json').write_text(json.dumps(result,indent=2))

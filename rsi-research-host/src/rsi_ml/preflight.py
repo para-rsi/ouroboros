@@ -97,6 +97,40 @@ def check(config_path, workspace, *, native=False, modules=()):
         gpu_seconds > 0 and gpu_binding.get('gpu_seconds_budget') == gpu_seconds and gpu_binding.get('gpu_mib',0) > 0))
     add('budget.gpu_seconds', 'pass' if gpu_bound else 'fail',gpu_seconds,
         'Nonzero GPU job-wall budget uses one group ledger and per-line allocations; accelerator execution is tested separately.')
+    host_env_ref = config.get('mcp', {}).get('host_environment_file')
+    if type(gpu_seconds) is int and gpu_seconds > 0 and host_env_ref:
+        env_file = path(host_env_ref)
+        if not env_file.is_file():
+            add('host_environment_file', 'fail', str(env_file),
+                'Configured MCP Host environment file must exist before launch.')
+        else:
+            env_data = json.loads(env_file.read_text())
+            raw_pools = env_data.get('RSI_GPU_REMOTE_POOLS')
+            pools = json.loads(raw_pools) if isinstance(raw_pools, str) and raw_pools else (raw_pools if isinstance(raw_pools, dict) else {})
+            active_hosts = gpu_binding.get('gpu_hosts') or ([gpu_binding['gpu_host']] if gpu_binding.get('gpu_host') else None)
+            runtime_targets = []
+            if pools:
+                for label, pool in pools.items():
+                    if active_hosts and label not in active_hosts:
+                        continue
+                    if not isinstance(pool, dict):
+                        continue
+                    local_dir = Path(pool['local_base']) if pool.get('local_base') else None
+                    if local_dir and local_dir.is_dir():
+                        runtime_targets.append((label, local_dir))
+                    else:
+                        add('gpu_runtime_sync:' + label, 'untested', pool.get('base'),
+                            'Remote-only GPU runtime directory is not locally mounted; verify remote deployment separately.')
+            elif env_data.get('RSI_REMOTE_LOCAL_BASE') and Path(env_data['RSI_REMOTE_LOCAL_BASE']).is_dir():
+                runtime_targets.append((env_data.get('RSI_GPU_REMOTE_LABEL', 'gpu52'), Path(env_data['RSI_REMOTE_LOCAL_BASE'])))
+            for label, local_dir in runtime_targets:
+                for script_name in ('gpu52_job.py', 'namespace.py'):
+                    deployed = local_dir / script_name
+                    canonical = ROOT / 'remote-runtime' / script_name
+                    if deployed.is_file() and canonical.is_file():
+                        synced = deployed.read_bytes() == canonical.read_bytes()
+                        add(f'gpu_runtime_sync:{label}:{script_name}', 'pass' if synced else 'fail', str(deployed),
+                            'Locally visible GPU runtime script must match host_source/remote-runtime.')
     if config.get('backend') == 'native':
         import math
         usd = budget.get('api_usd_limit')

@@ -34,14 +34,18 @@ def remote_operation(backend, row, op, extra=None):
     return value
 
 
-def safe_tail(text):
+def sanitize_log(text, limit=65536):
     lines = []
-    for line in text.splitlines():
+    for line in (text or '').splitlines():
         if re.search(r'authorization:|bearer\s|api[_-]?key\s*[=:]|token=', line, re.I):
             lines.append('[credential-like log line omitted]')
         else:
             lines.append(re.sub(r'https?://[^\s]+\?[^\s]+', '[URL query omitted]', line))
-    return '\n'.join(lines)[-8000:]
+    return '\n'.join(lines)[-limit:]
+
+
+def safe_tail(text):
+    return sanitize_log(text, 8000)
 
 
 def file_view(root, relative):

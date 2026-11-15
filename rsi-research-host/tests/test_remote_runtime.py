@@ -170,6 +170,28 @@ class RemoteRuntimeTests(unittest.TestCase):
             self.assertEqual(len(reply['files']),1)
             self.assertIn('loss=0.42',reply['files'][0]['tail'])
 
+    def test_namespace_mounts_only_allocated_gpu_devices_and_resolves_uv_interpreter_backing(self):
+        for rel in ('control/housing-v3-ds41-20261023/ds41_namespace.py','remote-runtime/namespace.py'):
+            with self.subTest(namespace=rel):
+                spec=importlib.util.spec_from_file_location('ns_'+Path(rel).stem,ROOT/rel)
+                ns=importlib.util.module_from_spec(spec);spec.loader.exec_module(ns)
+                with tempfile.TemporaryDirectory() as d:
+                    dev=Path(d)/'dev';dev.mkdir()
+                    for name in ('nvidia0','nvidia1','nvidia2','nvidia3','nvidiactl','nvidia-uvm','nvidia-modeset'):
+                        (dev/name).write_text('')
+                    (dev/'nvidia-caps').mkdir()
+                    self.assertEqual(ns.gpu_device_names('',dev),[])
+                    self.assertEqual(ns.gpu_device_names('2',dev),['nvidia-modeset','nvidia-uvm','nvidia2','nvidiactl'])
+                    self.assertEqual(ns.gpu_device_names('0,3',dev),['nvidia-modeset','nvidia-uvm','nvidia0','nvidia3','nvidiactl'])
+                    rootfs=Path(d)/'rootfs';venv_bin=rootfs/'mnt/venv/bin';venv_bin.mkdir(parents=True)
+                    (venv_bin/'python').symlink_to('python3')
+                    (venv_bin/'python3').symlink_to('/opt/uv-python/cpython-3.12/bin/python3.12')
+                    self.assertEqual(ns.python_backing_prefixes('/mnt/venv/bin',rootfs,'/mnt/work'),
+                                     [Path('/opt/uv-python/cpython-3.12')])
+                    mounted_py=rootfs/'opt/uv-python/cpython-3.12/bin/python3.12'
+                    mounted_py.parent.mkdir(parents=True);mounted_py.write_text('#!/bin/sh\n')
+                    self.assertEqual(ns.python_backing_prefixes('/mnt/venv/bin',rootfs,'/mnt/work'),[])
+
 
 if __name__ == '__main__':
     unittest.main()

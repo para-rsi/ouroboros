@@ -114,6 +114,29 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn('api_pricing', ready['blockers'])
         self.assertNotIn('closeout.api_usd', ready['blockers'])
 
+    def test_gpu_runtime_script_drift_is_blocked_in_preflight_until_synced(self):
+        local_rt = self.root / 'shared-gpu3-runtime'
+        local_rt.mkdir()
+        (local_rt / 'gpu52_job.py').write_text('# outdated worker\n')
+        (local_rt / 'namespace.py').write_bytes((ROOT / 'remote-runtime/namespace.py').read_bytes())
+        env_file = self.root / 'host-env.json'
+        env_file.write_text(json.dumps({'RSI_GPU_REMOTE_POOLS': {
+            'gpu52': {'host': '172.28.4.52', 'base': '/remote/only/runtime', 'indices': [0]},
+            'gpu3': {'host': '172.28.4.3', 'base': str(local_rt), 'local_base': str(local_rt), 'indices': [1]}}}))
+        self.config['budget']['gpu_seconds'] = 60
+        self.config['mcp'] = {'host_environment_file': str(env_file),
+                              'binding': {'gpu_seconds_budget': 60, 'gpu_mib': 2048, 'gpu_hosts': ['gpu52', 'gpu3']}}
+        drifted = self.run_check()
+        self.assertEqual(drifted['status'], 'blocked')
+        self.assertIn('gpu_runtime_sync:gpu3:gpu52_job.py', drifted['blockers'])
+        self.assertIn('gpu_runtime_sync:gpu52', drifted['untested'])
+        (local_rt / 'gpu52_job.py').write_bytes((ROOT / 'remote-runtime/gpu52_job.py').read_bytes())
+        synced = self.run_check()
+        self.assertEqual(synced['blockers'], [])
+        checks = {item['name']: item['status'] for item in synced['checks']}
+        self.assertEqual(checks['gpu_runtime_sync:gpu3:gpu52_job.py'], 'pass')
+        self.assertEqual(checks['gpu_runtime_sync:gpu3:namespace.py'], 'pass')
+
 
 if __name__ == '__main__':
     unittest.main()

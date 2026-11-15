@@ -290,6 +290,21 @@ def _shared_data_view(workspace, data, target=None):
         view.symlink_to(data, target_is_directory=True)
     return target['base'] + '/data/' + workspace.name
 
+def _publish_workspace_logs(workspace, job, stdout_text, stderr_text):
+    src_dir = str(ROOT / 'src')
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from rsi_ml.baseline_gpu_control import sanitize_log
+    clean_out = sanitize_log(stdout_text, 65536)
+    clean_err = sanitize_log(stderr_text, 65536)
+    folder = Path(workspace) / 'artifacts' / ('gpujob-' + job)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'stdout.log').write_text(clean_out + ('\n' if clean_out else ''))
+    (folder / 'stderr.log').write_text(clean_err + ('\n' if clean_err else ''))
+    return {'workspace_logs': 'artifacts/gpujob-' + job,
+            'stdout_tail': clean_out[-4000:],
+            'stderr_tail': clean_err[-4000:]}
+
 def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     runtime = _runtime()
     evidence.mkdir(parents=True, exist_ok=False)
@@ -403,10 +418,13 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
         rel = release(job, ended={'kind': 'local', 'pid': proc.pid if proc else None, 'rc': rc})
+    out_text = (evidence / 'stdout.log').read_text(errors='replace')[-65536:] if (evidence / 'stdout.log').is_file() else ''
+    err_text = (evidence / 'stderr.log').read_text(errors='replace')[-65536:] if (evidence / 'stderr.log').is_file() else ''
+    log_summary = _publish_workspace_logs(workspace, job, out_text, err_text)
     result = dict(local=dict(rc=rc, peak_mib_sampled=peak, stop_reason=reason,
                              stdout_path=str(evidence / 'stdout.log'),
                              stderr_path=str(evidence / 'stderr.log')),
-                  allocation=allocation, release=rel)
+                  allocation=allocation, release=rel, **log_summary)
     (evidence / 'RESULT.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
@@ -566,12 +584,16 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
             return result
         logs = bridge.handle({'op':'logs','name':job})
-        (evidence/'stdout.log').write_text(logs.get('stdout',''))
-        (evidence/'stderr.log').write_text(logs.get('stderr',''))
+        out_text = logs.get('stdout','')
+        err_text = logs.get('stderr','')
+        (evidence/'stdout.log').write_text(out_text)
+        (evidence/'stderr.log').write_text(err_text)
+        log_summary = _publish_workspace_logs(workspace, job, out_text, err_text)
         rc = int(status.get('ExecMainStatus',1))
         transferred=bridge.handle({'op':'pull','paths':settings['outputs']}) if settings.get('outputs') else {'ok':True}
         result = {'allocation':allocation,'turn':{'completed':rc==0 and transferred.get('ok',False)},'remote':status,
-                  'outputs':transferred,'terminal':True,'release':release(job,{'kind':allocation['host'],'rc':rc})}
+                  'outputs':transferred,'terminal':True,'release':release(job,{'kind':allocation['host'],'rc':rc}),
+                  **log_summary}
     (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
     return result
 

@@ -162,6 +162,82 @@ class MultiHostTests(unittest.TestCase):
         self.assertIsNone(ns_cfg['cpu_slot'])
         self.assertIn(str(env_prefix.resolve()),ns_cfg['readonly'])
         self.assertIn(str((self.root/'overlay').resolve()),ns_cfg['readonly'])
+        self.assertTrue((work/'artifacts/gpujob-j1/stderr.log').is_file())
+
+    def test_rsync_push_tolerates_exit_24_excludes_pycache_and_partial_pull_keeps_existing_outputs(self):
+        import subprocess as sp
+        from rsi_ml.remote_gpu import RemoteGPU
+        work=self.root/'rsync-owned';(work/'src').mkdir(parents=True)
+        (work/'src/train.py').write_text('print(1)\n')
+        ev=self.root/'rsync-ev';ev.mkdir()
+        bridge=RemoteGPU({'host':'fixture52','base':'/remote','gpu':'0','gpu_limit_mib':1024,'deadline_epoch':time.time()+60},work,ev)
+        seen_cmds=[]
+        def fake_push(cmd,**kwargs):
+            seen_cmds.append(cmd)
+            raise sp.CalledProcessError(24,cmd,stderr='file has vanished')
+        with patch.object(bridge,'request',return_value={'ok':True,'server_epoch':time.time()}), \
+             patch('rsi_ml.remote_gpu.subprocess.run',side_effect=fake_push):
+            pushed=bridge.transfer('push',['src'])
+        self.assertTrue(pushed['ok'])
+        self.assertIn('--exclude=__pycache__',seen_cmds[0])
+        self.assertIn('--exclude=*.pyc',seen_cmds[0])
+        with patch.object(bridge,'request',return_value={'ok':True,'server_epoch':time.time()}), \
+             patch('rsi_ml.remote_gpu.subprocess.run',side_effect=sp.CalledProcessError(12,seen_cmds[0],stderr='protocol error')):
+            with self.assertRaises(sp.CalledProcessError):
+                bridge.transfer('push',['src'])
+        def fake_pull(cmd,**kwargs):
+            src=cmd[-2];dst=Path(cmd[-1])
+            if src.endswith('missing.csv'):
+                raise sp.CalledProcessError(23,cmd,stderr='rsync: link_stat failed: No such file or directory')
+            (dst/Path(src).name).write_text('pulled-ok\n')
+            return SimpleNamespace(returncode=0)
+        with patch('rsi_ml.remote_gpu.subprocess.run',side_effect=fake_pull):
+            pulled=bridge.transfer('pull',['artifacts/run.log','artifacts/missing.csv','artifacts/metrics.json'])
+        self.assertFalse(pulled['ok'])
+        self.assertEqual(pulled['pulled'],['artifacts/run.log','artifacts/metrics.json'])
+        self.assertEqual(pulled['missing_outputs'],['artifacts/missing.csv'])
+        self.assertTrue((work/'artifacts/run.log').is_file())
+        self.assertTrue((work/'artifacts/metrics.json').is_file())
+
+    def test_remote_crash_propagates_sanitized_stderr_tail_into_workspace_and_gpu_response(self):
+        from rsi_ml.baseline_requests import process_gpu
+        work=self.root/'crash-owned';(work/'control').mkdir(parents=True);(work/'data').mkdir()
+        (work/'control/BASELINE_SUPPORT.json').write_text(json.dumps({
+            'competition':'example','direction':'higher','deadline_epoch':time.time()+60,'gpu_mib':2048}))
+        (work/'GPU_REQUEST.json').write_text(json.dumps({
+            'id':'crash1','command':['python3','train.py'],'mib':1024,'outputs':['artifacts/pred.csv']}))
+        class FakeBridge:
+            def __init__(self,settings,workspace,evidence):
+                self.workspace=workspace
+            def handle(self,req):
+                op=req['op']
+                if op=='status':
+                    if not hasattr(self,'started'):
+                        self.started=True
+                        return {'ok':False,'error':'Unknown job; not started'}
+                    return {'ok':True,'ActiveState':'failed','ExecMainStatus':'1'}
+                if op=='start':
+                    return {'ok':True,'ActiveState':'failed','ExecMainStatus':'1'}
+                if op=='logs':
+                    return {'ok':True,'stdout':'step 1\n',
+                            'stderr':'Traceback (most recent call last):\nValueError: too many values to unpack (expected 2)\nAuthorization: Bearer super-secret-key\n'}
+                if op=='pull':
+                    return {'ok':False,'operation':'pull','paths':req['paths'],'pulled':[],'missing_outputs':req['paths'],'error':'Missing remote output'}
+                return {'ok':True}
+        def fake_route(job_id,mib,command,**kwargs):
+            with patch.object(self.pool,'_nvidia',side_effect=self.cards):
+                alloc=self.pool.allocate(job_id,mib,kwargs['deadline_epoch'],host='gpu52',cid=work.name)
+            with patch('rsi_ml.remote_gpu.RemoteGPU',FakeBridge):
+                return self.pool._shared_remote(job_id,alloc,command,work,self.root/('ev-'+job_id),kwargs['deadline_epoch'],
+                    {**self.pools['gpu52'],'outputs':kwargs['outputs']})
+        receipt=process_gpu(work,route=fake_route)
+        self.assertEqual(receipt['status'],'failed')
+        self.assertIn('ValueError: too many values to unpack',receipt['result']['stderr_tail'])
+        self.assertNotIn('super-secret-key',receipt['result']['stderr_tail'])
+        ws_err=work/receipt['result']['workspace_logs']/'stderr.log'
+        self.assertTrue(ws_err.is_file())
+        self.assertIn('ValueError: too many values to unpack',ws_err.read_text())
+        self.assertNotIn('super-secret-key',ws_err.read_text())
 
 
 if __name__=='__main__':unittest.main()

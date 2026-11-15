@@ -1,6 +1,6 @@
 """Minimal filesystem/network boundary adapted from the working native pilot."""
 from pathlib import Path
-import json,os,sys,socket,socketserver,select,threading,subprocess,time
+import json,os,re,sys,socket,socketserver,select,threading,subprocess,time
 
 def mount(source,target,readonly=True):
  source=Path(source).resolve();target=Path(target)
@@ -44,6 +44,36 @@ def temporary_environment(workspace):
          'FLASHINFER_WORKSPACE_BASE':workspace+'/artifacts/flashinfer',
          'VLLM_RPC_BASE_PATH':'/tmp'}
 
+def gpu_device_names(gpu_spec,dev_root=Path('/dev')):
+ if not gpu_spec:return []
+ allowed={part.strip() for part in str(gpu_spec).split(',') if part.strip().isdigit()}
+ names=[]
+ for p in sorted(Path(dev_root).glob('nvidia*'),key=lambda item:item.name):
+  if not (p.is_file() or not p.is_dir()):continue
+  if re.fullmatch(r'nvidia\d+',p.name) and p.name[6:] not in allowed:continue
+  names.append(p.name)
+ return names
+
+def python_backing_prefixes(python_bin,root,workspace):
+ if not python_bin:return []
+ def dest(p):return Path(root)/str(p).lstrip('/')
+ prefixes=[];ws=Path(workspace)
+ for name in ('python3','python'):
+  cur=Path(python_bin)/name
+  for _ in range(4):
+   in_root=dest(cur)
+   if in_root.is_symlink():
+    link=in_root.readlink()
+    cur=link if link.is_absolute() else Path(os.path.normpath(cur.parent/link))
+    continue
+   if not in_root.exists():
+    prefix=cur.parent.parent if cur.parent.name=='bin' else cur.parent
+    if (str(prefix) not in ('/','/usr','/bin','/sbin','/lib','/lib64','/etc','/tmp','/proc','/dev')
+            and not prefix.is_relative_to(ws) and prefix not in prefixes):
+     prefixes.append(prefix)
+   break
+ return prefixes
+
 def main():
  j=json.loads(Path(sys.argv[1]).read_text());root=Path(j['rootfs'])
  bind_cpus(j)
@@ -57,8 +87,7 @@ def main():
  subprocess.run(['mount','-t','tmpfs','-o','size=1G','tmpfs',str(root/'tmp')],check=True)
  (root/'dev/shm').mkdir()
  subprocess.run(['mount','-t','tmpfs','-o','size=8G,mode=1777','tmpfs',str(root/'dev/shm')],check=True)
- devices=['null','zero','random','urandom','tty']
- if j.get('gpu'):devices += [p.name for p in Path('/dev').glob('nvidia*') if p.is_file() or not p.is_dir()]
+ devices=['null','zero','random','urandom','tty']+gpu_device_names(j.get('gpu'))
  for n in devices:
   if Path('/dev',n).exists():mount(Path('/dev',n),root/'dev'/n,False)
  for p in j['writable']:
@@ -67,6 +96,11 @@ def main():
  for p in j['readonly']:
   if isinstance(p,dict):mount(p['source'],dest(p['target']))
   else:mount(p,dest(p))
+ for prefix in python_backing_prefixes(j.get('python_bin'),root,j['workspace']):
+  try:
+   if prefix.exists():mount(prefix,dest(prefix))
+  except (PermissionError,subprocess.CalledProcessError):
+   pass
  if j.get('socket'):mount(j['socket'],dest('/opt/rsi/proxy.sock'))
  mount('/bin/bash',dest('/opt/rsi/real-bash'))
  mount(j['bash'],dest('/usr/bin/bash'))
