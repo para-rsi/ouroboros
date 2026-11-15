@@ -100,9 +100,9 @@ D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最�
 
 绑定资源服务时，Host在每次原生回合前刷新`control/RESOURCE_CONTEXT.json`及Markdown短索引，实际CPU/内存合同、GPU池观测与本任务余量、完整/缺失的登记资产、执行端准备方式和已有挂载均进入上下文。目录扫描覆盖、加载/训练未知项保持明确，不预选研究路线。每回合原件保存到native证据目录；RETURN的host_resource_facts引用该回合快照，与研究者自己的判断分别保留，下轮再提供更新事实。I只取得自己的任务限额与引用，GPU池占用省略其它研究者的作业/工作区身份。资源查询本身也计在原时间窗口内。
 
-全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助调用和重试使用同一模型、请求数、累计JSON字节和绝对截止；单次输出也在宿主截断。子任务可设更小上限，D的研究子截止还被原总额内收尾预留裁剪。GPU作业经显式Host绑定执行，单S按前述作业墙钟账本计量；I/D跨实例GPU总账尚未实现，仍要求gpu_seconds为0。研究namespace本身不暴露GPU设备。没有新增交付窗口或延长预算，平台发布仍由外层显式安排。
+全系统只有一个模型网关。Director、Executor、报告、整合、选优、辅助调用和重试使用同一模型、请求数、累计JSON字节和绝对截止；单次输出也在宿主截断。子任务可设更小上限，D的研究子截止还被原总额内收尾预留裁剪。S/I/D的GPU作业经显式Host绑定并计入整组作业墙钟总账；I固定均分，D在整组余量内分配。研究namespace本身不暴露GPU设备，实际计算通过已登记Host执行端和既有租约完成。没有新增交付窗口或延长预算，平台发布仍由外层显式安排。
 
-`COST.json` 是唯一总账，`requests[].owner` 是分项，不能再与总账相加。请求数与字节来自 admission；中断但未确认的请求仍占用预算。tokens 按提供方原值保存：input 是否含缓存不统一归一，cache 字段原样保留；output 是否包含 reasoning 未知。没有实际账单或定价来源，`cost_usd:null`，不能当零；开发 chat 的费用不属于这份运行时账本，另行记未知。CPU 版本的 GPU 执行真实为0；该事实不代表已有 GPU 总账。
+`COST.json` 是唯一总账，`requests[].owner` 是分项，不能再与总账相加。请求数与字节来自 admission；中断但未确认的请求仍占用预算。控制与解题请求的提供方返回先保存在请求私有记录中，结束后在各自账本锁内一次写入；实时视图不会遍历仍被流式线程修改的用量字典。在途用量仍属未知，不把尚未结算的记录当零费用。tokens 按提供方原值保存：input 是否含缓存不统一归一，cache 字段原样保留；output 是否包含 reasoning 未知。没有实际账单或定价来源，`cost_usd:null`，不能当零；开发 chat 的费用不属于这份运行时账本，另行记未知。控制器异常事件保留收尾前的原始堆栈，便于区分具体失败位置。CPU 版本的 GPU 执行真实为0；该事实不代表已有 GPU 总账。
 
 主要产物：`CONFIG.json`、`VERSIONS.json`、只读 `inputs/`、实现快照 `implementation/`、`STATE.json`、`events.jsonl`、`tasks/ID/{workspace/,RETURN.json}`、`director/`、`native/OWNER/`、`model/`、`COST.json`、`RESULT.json`。RETURN 保存结论、失败原因、证据层级、评价配置/结果、负面发现、产物和原始引用。最终选择在 `selected/` 保存只读字节及锁定时间；RESULT 沿用 engine v1 的状态/候选外形，候选路径相对 run，validation 指向开发评价。它不代表 Kaggle replay、平台验收或正式分数。
 

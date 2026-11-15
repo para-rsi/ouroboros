@@ -154,6 +154,10 @@ class TaskAPI:
                 self.data['requests'].append(row);self.by_id[(owner,ident)]=row;self.active.add((owner,ident))
                 self.forecast_counts[forecast]=used+1;self.unknown+=1
                 write_json(folder/'meta.json',row);self.save()
+            # Keep provider parsing private while other requests publish the
+            # shared live summary. Commit all completion fields under its lock.
+            shared_row=row
+            row={**row,'usage':{}}
             url=self.settings['base_url'].rstrip('/')+'/v1/chat/completions'
             headers={'Content-Type':'application/json','Authorization':'Bearer '+self.key}
             sock=timer=None
@@ -181,6 +185,7 @@ class TaskAPI:
             output=folder/'response.json';write_json(output,result)
             with self.lock:
                 row.update(result=str(output),finished=True,ended_epoch=time.time());self.active.discard((owner,ident))
+                shared_row.update(row)
                 self.budget.settle_api(api_reservation,row.get('usage',{}),'chat-completions',
                                        row.get('http_status') is not None,row.get('http_status'))
                 self.unknown-=1;self.meter(row);write_json(folder/'meta.json',row);self.slots.release();self.save()

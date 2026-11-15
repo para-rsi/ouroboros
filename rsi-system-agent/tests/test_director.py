@@ -831,6 +831,104 @@ class ControllerTests(unittest.TestCase):
             validate(config)
 
 
+class StreamingControllerTests(unittest.TestCase):
+    setUp = ControllerTests.setUp
+
+    def test_live_gpu_publication_cannot_serialize_a_mutating_stream_record(self):
+        first_seen = threading.Event()
+        release = threading.Event()
+        second_seen = threading.Event()
+        client_errors = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(b'data: {"message":{"usage":{"input_tokens":7}}}\n')
+                self.wfile.flush()
+                if release.wait(5):
+                    self.wfile.write(b'data: {"usage":{"output_tokens":3}}\n'
+                                     b'data: {"type":"message_stop"}\n')
+                    self.wfile.flush()
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        controller = Controller(self.root, self.config)
+        controller.config['budget']['gpu_seconds'] = 10
+        controller.budget.config['model']['base_url'] = f'http://127.0.0.1:{upstream.server_port}'
+        port = controller.budget.start('synthetic-only-key')
+        self.addCleanup(controller.budget.close)
+
+        def client():
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/messages',
+                    data=json.dumps({'model': 'fixture', 'max_tokens': 32}).encode(),
+                    headers={'X-RSI-Owner': 'e'})
+                with opener.open(request, timeout=8) as response:
+                    for line in response:
+                        if b'input_tokens' in line:
+                            first_seen.set()
+                        if b'output_tokens' in line:
+                            second_seen.set()
+            except Exception as error:
+                client_errors.append(error)
+
+        worker = threading.Thread(target=client)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(release.set)
+        self.assertTrue(first_seen.wait(5))
+        original = write_json
+        main_thread = threading.current_thread()
+
+        def streaming_write(path, value):
+            if Path(path) != controller.budget.path or threading.current_thread() != main_thread:
+                return original(path, value)
+            # Pause the actual JSON traversal after the first usage key. The
+            # upstream adds output_tokens while this iterator is still open.
+            parts = []
+            in_usage = False
+            for part in json.JSONEncoder(ensure_ascii=False).iterencode(value):
+                parts.append(part)
+                if part == '"usage"':
+                    in_usage = True
+                elif in_usage and part == '"input_tokens"':
+                    release.set()
+                    self.assertTrue(second_seen.wait(5))
+                    in_usage = False
+            release.set()
+            self.assertTrue(second_seen.wait(5))
+            return original(path, json.loads(''.join(parts)))
+
+        with patch('rsi_agent.director_budget.write_json', side_effect=streaming_write):
+            controller.publish_live(force=True)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(client_errors, [])
+        controller.budget.close()
+        ledger = read_json(controller.budget.path)
+        self.assertEqual((ledger['input_tokens'], ledger['output_tokens']), (7, 3))
+        self.assertTrue(ledger['requests'][0]['finished'])
+
+    def test_controller_failure_keeps_the_original_traceback_before_cleanup(self):
+        controller = Controller(self.root, self.config)
+        with patch.object(controller, 'start_director', side_effect=RuntimeError('stream fixture failure')):
+            controller.run()
+        events = [json.loads(line) for line in (self.root/'events.jsonl').read_text().splitlines()]
+        failure_event = next(row for row in events if row['type'] == 'controller.failed')
+        self.assertIn('start_director', failure_event['traceback'])
+        self.assertIn('RuntimeError: stream fixture failure', failure_event['traceback'])
+        self.assertEqual(read_json(self.root/'RESULT.json')['status'], 'failed')
+
+
 class BudgetTests(unittest.TestCase):
     def test_concurrent_admission_shared_caps_and_unknown_usage(self):
         with tempfile.TemporaryDirectory() as folder:

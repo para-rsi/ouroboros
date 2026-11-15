@@ -76,25 +76,26 @@ class ModelBudget:
         self.save()
 
     def save(self):
-        records = self.data['requests']
-        for key in ('input_tokens', 'output_tokens'):
-            values = [r.get('usage', {}).get(key) for r in records]
-            known = [v for v in values if type(v) is int]
-            self.data[key] = sum(known) if known else None
-        complete = bool(records) and all(r.get('finished') and
-            all(type(r.get('usage', {}).get(k)) is int for k in ('input_tokens', 'output_tokens'))
-            for r in records)
-        self.data['token_metering_status'] = 'known' if complete else 'partial' if records else 'unknown'
-        self.data['metering_status'] = 'partial' if records else 'unknown'
-        self.data['token_semantics'] = {'input_tokens': 'provider input_tokens, without cache normalization; raw cache fields remain per request',
-                                       'output_tokens': 'provider output_tokens; inclusion of reasoning is unknown',
-                                       'cost_usd': 'Provider bill unknown; configured api_dollars separately reports conservative priced usage and reservations'}
-        self.data['wall_seconds'] = max(0, self.data.get('closed_epoch', time.time()) - self.started)
-        if self.api_enabled:
-            self.data['api_dollars']=self.api_dollars()
-        # Bulk solution calls have their own small atomic charge records. Do not
-        # rewrite a growing 50,000-request money array on every reservation.
-        write_json(self.path, {k:v for k,v in self.data.items() if k!='api_reservations'})
+        with self.lock:
+            records = self.data['requests']
+            for key in ('input_tokens', 'output_tokens'):
+                values = [r.get('usage', {}).get(key) for r in records]
+                known = [v for v in values if type(v) is int]
+                self.data[key] = sum(known) if known else None
+            complete = bool(records) and all(r.get('finished') and
+                all(type(r.get('usage', {}).get(k)) is int for k in ('input_tokens', 'output_tokens'))
+                for r in records)
+            self.data['token_metering_status'] = 'known' if complete else 'partial' if records else 'unknown'
+            self.data['metering_status'] = 'partial' if records else 'unknown'
+            self.data['token_semantics'] = {'input_tokens': 'provider input_tokens, without cache normalization; raw cache fields remain per request',
+                                           'output_tokens': 'provider output_tokens; inclusion of reasoning is unknown',
+                                           'cost_usd': 'Provider bill unknown; configured api_dollars separately reports conservative priced usage and reservations'}
+            self.data['wall_seconds'] = max(0, self.data.get('closed_epoch', time.time()) - self.started)
+            if self.api_enabled:
+                self.data['api_dollars']=self.api_dollars()
+            # Bulk solution calls have their own small atomic charge records. Do not
+            # rewrite a growing 50,000-request money array on every reservation.
+            write_json(self.path, {k:v for k,v in self.data.items() if k!='api_reservations'})
 
     def adjust_api_totals(self, row, sign):
         known=row.get('priced_usage_usd') is not None
@@ -117,19 +118,20 @@ class ModelBudget:
     def api_dollars(self):
         if not self.api_enabled:
             return {'enforced':False,'limit_usd':None,'provider_bill_usd':None}
-        settled=self.api_totals['settled'];reserved=self.api_totals['reserved'];d=lambda v:Decimal(str(v))
-        limit=self.config['budget'].get('api_usd_limit');committed=settled+reserved
-        return {'enforced':True,'limit_usd':limit,'priced_usage_usd':float(settled),
-            'reserved_usd':float(reserved),'committed_usd':float(committed),
-            'inflight_reserved_usd':float(self.api_totals['pending']),
-            'unknown_reserved_usd':float(reserved-self.api_totals['pending']),
-            'remaining_usd':max(0,float(d(limit)-committed)) if limit is not None else None,
-            'unknown_requests':self.api_totals['unknown'],
-            'provider_bill_usd':None,'pricing_fault':bool(self.data.get('api_pricing_fault')),
-            'reservation_records':str(self.root/'api-cost/[0-9]*.json'),
-            'scope':'Control and solution API together; uncached price upper bound, not a provider bill',
-            'by_kind':{kind:{'priced_usage_usd':float(values['priced_usage_usd']),'requests':values['requests']}
-                       for kind,values in self.api_totals['by_kind'].items()}}
+        with self.lock:
+            settled=self.api_totals['settled'];reserved=self.api_totals['reserved'];d=lambda v:Decimal(str(v))
+            limit=self.config['budget'].get('api_usd_limit');committed=settled+reserved
+            return {'enforced':True,'limit_usd':limit,'priced_usage_usd':float(settled),
+                'reserved_usd':float(reserved),'committed_usd':float(committed),
+                'inflight_reserved_usd':float(self.api_totals['pending']),
+                'unknown_reserved_usd':float(reserved-self.api_totals['pending']),
+                'remaining_usd':max(0,float(d(limit)-committed)) if limit is not None else None,
+                'unknown_requests':self.api_totals['unknown'],
+                'provider_bill_usd':None,'pricing_fault':bool(self.data.get('api_pricing_fault')),
+                'reservation_records':str(self.root/'api-cost/[0-9]*.json'),
+                'scope':'Control and solution API together; uncached price upper bound, not a provider bill',
+                'by_kind':{kind:{'priced_usage_usd':float(values['priced_usage_usd']),'requests':values['requests']}
+                           for kind,values in self.api_totals['by_kind'].items()}}
 
     def api_price(self, model):
         if not self.api_enabled:
@@ -408,6 +410,11 @@ class ModelBudget:
                     self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(encoded)))
                     self.end_headers();self.wfile.write(encoded)
                     return
+                # Stream parsing owns a private record. Publish the completed
+                # record under the ledger lock, never mutate a dictionary that
+                # the Controller may currently be serializing to COST.json.
+                shared_record = record
+                record = {**record, 'usage': {}}
                 record['admission_wait_seconds']=time.monotonic()-waiting
                 record['protocol'] = 'responses' if path == '/v1/responses' else 'anthropic-messages'
                 prefix = budget.root / 'model' / str(record['index'])
@@ -472,6 +479,7 @@ class ModelBudget:
                         budget.upstreams.discard(sock)
                         record.update(finished=True, ended_epoch=time.time())
                         write_json(prefix.with_suffix('.meta.json'), record)
+                        shared_record.update(record)
                         budget.settle_api(record.get('api_reservation'),record['usage'],record['protocol'],
                                           record.get('usage_complete',False),record.get('http_status'))
                         budget.save()

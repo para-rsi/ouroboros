@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -15,6 +16,63 @@ from rsi_agent.bridge import write_json
 
 
 class TaskAPITests(unittest.TestCase):
+    def test_live_solution_summary_does_not_race_with_a_provider_completion(self):
+        release = threading.Event()
+        provider_waiting = threading.Event()
+        socket_registered = threading.Event()
+        response_saved = threading.Event()
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200);self.end_headers();self.wfile.flush()
+                provider_waiting.set()
+                if not release.wait(5): return
+                body = json.dumps({'model':'fixture', 'usage':{
+                    'prompt_tokens':7,'completion_tokens':3},'choices':[]}).encode()
+                self.wfile.write(body)
+        server = ThreadingHTTPServer(('127.0.0.1',0), Provider)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            config={'started_epoch':time.time(),'budget':{'deadline_epoch':time.time()+15,
+                'model_requests':10,'request_bytes':10000,'max_output_tokens':32},
+                'model':{},'solution_api':{'base_url':f'http://127.0.0.1:{server.server_port}',
+                    'known_models':['deepseek-flash-fixture'],'image_roots':[]}}
+            budget=ModelBudget(tmp,config);budget.owner_limits['e']={}
+            api=TaskAPI(budget,'fixture-only')
+            api.handle('e','forecast',{'id':'batch','samples':1,'passes':1,
+                'max_requests':1,'purpose':'Concurrent ledger regression'})
+            original=write_json;main_thread=threading.current_thread()
+            def write(path,value):
+                if Path(path)==api.path and threading.current_thread()==main_thread:
+                    parts=[]
+                    for part in json.JSONEncoder().iterencode(value):
+                        parts.append(part)
+                        if part=='"model_requested"':
+                            release.set();self.assertTrue(response_saved.wait(5))
+                    return original(path,json.loads(''.join(parts)))
+                return original(path,value)
+            result=[]
+            worker=threading.Thread(target=lambda:result.append(api.handle('e','call',{
+                'id':'once','forecast_id':'batch','payload':{'model':'deepseek-flash-fixture',
+                'messages':[{'role':'user','content':'fixture'}],'max_tokens':16}})))
+            try:
+                with patch('rsi_agent.task_api.write_json',side_effect=write), \
+                     patch('rsi_agent.task_api.threading.Timer') as timer:
+                    timer.return_value.cancel.side_effect=response_saved.set
+                    timer.return_value.start.side_effect=socket_registered.set
+                    worker.start();self.assertTrue(provider_waiting.wait(5))
+                    self.assertTrue(socket_registered.wait(5))
+                    with api.lock:api.save()
+                    worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(result[0][1]['status'],'completed')
+                ledger=json.loads(api.path.read_text())
+                self.assertEqual((ledger['prompt_tokens'],ledger['completion_tokens']),(7,3))
+            finally:
+                release.set();worker.join(5);api.close();budget.close()
+
     def test_resume_recovers_all_records_beyond_the_short_live_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);deadline=time.time()+30

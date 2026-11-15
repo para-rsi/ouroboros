@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 
 from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, transport_interrupted, write_json
@@ -407,7 +408,8 @@ class Controller:
         meter.update(last_epoch=now,occupied=sum(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values()))
         meter['idle_slot_fraction']=meter['idle_slot_seconds']/meter['slot_seconds'] if meter['slot_seconds'] else None
         meter['scope']='Controller research slots: pending/running/evaluating; GPU utilization is separate'
-        self.budget.data['research_capacity']=dict(meter)
+        with self.budget.lock:
+            self.budget.data['research_capacity']=dict(meter)
         folder = self.root / 'live'
         folder.mkdir(exist_ok=True)
         write_json(folder / 'STATE.json', {'revision': self.state['revision'], 'phase': self.state['phase'],
@@ -1386,8 +1388,9 @@ class Controller:
                 self.publish_live()
                 time.sleep(.05)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            self.event('controller.failed', {'error_type': type(error).__name__, 'reason': str(error),
+                'traceback': traceback.format_exc()})
             self.finish('failed', type(error).__name__ + ': ' + str(error))
-            self.event('controller.failed', {'error_type': type(error).__name__, 'reason': str(error)})
         finally:
             for tid, entry in self.state['tasks'].items():
                 if entry['status'] == 'evaluating':
