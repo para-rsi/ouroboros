@@ -109,7 +109,8 @@ def process_assets(workspace):
         if kind=='python':
             output=workspace/'artifacts/public-assets/python'/request['id']
             result_path=workspace/'control/support-receipts/public_asset'/f"{request['id']}-download.json"
-            result=_prepare_python(ref,output,result_path,binding['deadline_epoch'],request.get('version'))
+            result=_prepare_python(ref,output,result_path,binding['deadline_epoch'],request.get('version'),
+                                   workspace=workspace,python_version=request.get('python_version'))
             receipt.update(status=result['status'],result=result)
             receipt['ended_epoch']=time.time();save(record,receipt);save(response,receipt)
             return receipt
@@ -127,6 +128,8 @@ def process_assets(workspace):
         proc=subprocess.run(command,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                             timeout=max(.1,binding['deadline_epoch']-time.time()))
         result=load(result_path) if result_path.exists() else {'status':'failed','exit_code':proc.returncode}
+        if result.get('files_directory') and Path(result['files_directory']).resolve().is_relative_to(workspace.resolve()):
+            result['workspace_relative_directory']=str(Path(result['files_directory']).resolve().relative_to(workspace.resolve()))
         result.update(requested_version=requested,mode=mode,latest_check=latest_check,
                       cache_reused=cache_reused,checked_epoch=time.time())
         if result.get('status')=='ready' and resolved and result.get('resolved_version')!=resolved:
@@ -159,7 +162,7 @@ def process_assets(workspace):
 
 HF_CLI = os.environ.get('HF_CLI', str(Path(sys.executable).parent / 'hf'))
 
-def _prepare_python(ref,output,result_path,deadline,version=None):
+def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=None,python_version=None):
     """Resolve one requested wheel into a task-local overlay, reusing uv's cache."""
     from packaging.requirements import Requirement
     output=Path(output);target=output/'files';output.mkdir(parents=True,exist_ok=True)
@@ -171,16 +174,21 @@ def _prepare_python(ref,output,result_path,deadline,version=None):
                 raise ValueError('Requested version conflicts with requirement')
             requirement=Requirement(requirement.name+'=='+str(version))
         requested=str(requirement)
+        py_ver=python_version or os.environ.get('RSI_TARGET_PYTHON_VERSION')
+        if py_ver and not re.fullmatch(r'3\.\d+(?:\.\d+)?',str(py_ver)):
+            raise ValueError('python_version must be a Python 3 minor/patch version such as 3.12')
+        target_python=os.environ.get('RSI_TARGET_PYTHON') or os.environ.get('RSI_CUDA_PYTHON') or sys.executable
         source=output/'SOURCE.json'
         if source.exists():
             previous=load(source)
-            if previous['requested_requirement']!=requested:
+            if previous['requested_requirement']!=requested or (py_ver and previous.get('target_python_version')!=str(py_ver)):
                 raise ValueError('Preserve the existing package snapshot and use a new request ID')
             save(result_path,previous);return previous
         uv=shutil.which('uv')
         if not uv:raise RuntimeError('uv is required by this Host deployment')
         if time.time()>=deadline:raise TimeoutError('Original asset preparation deadline exhausted')
-        command=[uv,'--no-config','pip','install','--python',sys.executable,'--target',str(target),
+        python_args=['--python-version',str(py_ver)] if py_ver else ['--python',target_python]
+        command=[uv,'--no-config','pip','install',*python_args,'--target',str(target),
             '--no-deps','--no-build','--default-index',os.environ.get('UV_DEFAULT_INDEX','https://pypi.org/simple'),requested]
         save(output/'COMMAND.json',{'argv':command,'deadline_epoch':deadline})
         with (output/'prepare.log').open('a') as log:
@@ -199,9 +207,13 @@ def _prepare_python(ref,output,result_path,deadline,version=None):
             'resolved_version':distribution.version,'files_directory':str(target),'file_count':len(files),
             'bytes':sum(p.stat().st_size for p in files),'source_url':'https://pypi.org/project/'+requirement.name+'/'+distribution.version+'/',
             'requires_dist':distribution.requires or [],'dependencies_installed':False,
-            'target_runtime_validation':'not_run','preparation_python':sys.version.split()[0],
-            'usage':'Prepend files_directory to PYTHONPATH in the chosen execution runtime; verify imports and required dependency versions there.',
+            'target_runtime_validation':'not_run','preparation_python':str(py_ver) if py_ver else sys.version.split()[0],
+            'usage':'Prepend workspace_relative_directory (or files_directory on local runs) to PYTHONPATH in the chosen execution runtime; verify imports and required dependency versions there.',
             'retrieved_epoch':time.time()}
+        if py_ver:
+            result['target_python_version']=str(py_ver)
+        if workspace is not None and target.resolve().is_relative_to(Path(workspace).resolve()):
+            result['workspace_relative_directory']=str(target.resolve().relative_to(Path(workspace).resolve()))
         save(source,result);save(result_path,result);return result
     except Exception as error:
         result={'status':'failed','kind':'python','ref':ref,'error_type':type(error).__name__,

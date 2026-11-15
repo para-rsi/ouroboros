@@ -5,16 +5,18 @@
   "max_executors": 2,
   "research_stop_policy": "fixed-deadline",
   "delivery_reserve_seconds": 300,
-  "closeout": {"seconds": 300, "model_requests": 8},
+  "closeout": {"seconds": 300, "model_requests": 8, "api_usd": null},
   "authorization_ref": null,
   "u_enabled": false,
   "preflight_path": "/absolute/new-task/PREFLIGHT.json",
   "model": {"name": null, "base_url": null},
+  "api_pricing": {},
   "budget": {
     "deadline_epoch": null,
     "model_requests": null,
     "request_bytes": null,
     "max_output_tokens": 8192,
+    "api_usd_limit": null,
     "gpu_seconds": 0
   },
   "task": {

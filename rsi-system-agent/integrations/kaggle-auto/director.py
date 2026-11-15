@@ -142,13 +142,22 @@ def bind_startpoint(config):
     return config
 
 
-def snapshot(source, destination):
+def snapshot(source, destination, workspace_copy=False):
     """Freeze small research inputs, excluding environments and Git internals."""
     source, destination = Path(source).resolve(), Path(destination)
     if destination.exists():
         return
+    excluded = {'.git', '.venv', '__pycache__'}
+    if workspace_copy:
+        excluded |= {'control', 'artifacts', 'RETURN.json', 'TASK.json', '.mcp.json',
+                     '.agents', '.agent-home', '.engine', '.claude', '.codex',
+                     'MID.json', 'MID_FEEDBACK.json'}
     def ignore(folder, names):
-        ignored = {'.git', '.venv', '__pycache__'} & set(names)
+        ignored = excluded & set(names)
+        if workspace_copy and Path(folder) == source:
+            ignored |= {n for n in names if n.endswith(('_REQUEST.json', '_RESPONSE.json'))}
+            if 'data' in names and (Path(folder) / 'data').is_symlink():
+                ignored.add('data')
         for name in set(names) - ignored:
             if (Path(folder) / name).is_symlink():
                 raise ValueError('Put data/model symlinks in explicit readonly_paths: ' + str(Path(folder) / name))
@@ -274,6 +283,9 @@ class Controller:
                     raise ValueError('Resume configuration changed; the original deadline and conditions remain binding')
             self.state = read_json(self.root / 'STATE.json')
             self.check_implementation()
+            if self.state.get('status') == 'running' and (self.root / 'STOP').exists():
+                (self.root / 'STOP').unlink()
+                self.event('resume.cleared_stop', {'epoch': time.time()})
         else:
             if path.exists():
                 raise ValueError('Existing run requires --resume; do not overwrite results')
@@ -288,7 +300,8 @@ class Controller:
                     private=[Path(p).resolve() for p in [final['evidence'],*final.get('private_paths',[])]]
                     visible=[self.config['task']['startpoint'],self.config['inputs']['p_path'],self.config['inputs']['m_path'],
                              *self.config['inputs'].get('history_paths',[]),str(self.root/'tasks'),str(self.root/'director')]
-                    if self.config['native'].get('workspace_root'):visible.append(self.config['native']['workspace_root'])
+                    ws_root=self.default_gpu_workspace_root()
+                    if ws_root is not None:visible.append(str(ws_root))
                     visible += [r['source'] if isinstance(r,dict) else r for r in self.config['native'].get('readonly_paths',[])]
                     registry=self.config.get('mcp',{}).get('resource_registry')
                     if registry:
@@ -445,9 +458,35 @@ class Controller:
         with (self.root / 'events.jsonl').open('a') as stream:
             stream.write(json.dumps({'epoch': time.time(), 'type': name, **value}, ensure_ascii=False) + '\n')
 
+    def default_gpu_workspace_root(self):
+        explicit = self.config.get('native', {}).get('workspace_root')
+        if explicit:
+            return Path(explicit)
+        if not self.config['budget'].get('gpu_seconds', 0):
+            return None
+        env_file = self.config.get('mcp', {}).get('host_environment_file')
+        if env_file and Path(env_file).is_file():
+            host_env = read_json(env_file)
+            if str(host_env.get('RSI_GPU_SHARED_WORKSPACE', '')).lower() in ('1', 'true', 'yes', 'on') and host_env.get('RSI_REMOTE_LOCAL_BASE'):
+                return Path(host_env['RSI_REMOTE_LOCAL_BASE']) / 'workspaces'
+            pools = host_env.get('RSI_GPU_REMOTE_POOLS')
+            if isinstance(pools, str):
+                try:
+                    pools = json.loads(pools)
+                except ValueError:
+                    pools = None
+            if isinstance(pools, dict):
+                local_bases = {str(Path(cfg['local_base'])) for cfg in pools.values()
+                               if isinstance(cfg, dict) and cfg.get('shared_workspace') and cfg.get('local_base')}
+                if len(local_bases) == 1:
+                    return Path(next(iter(local_bases))) / 'workspaces'
+        return self.root / 'gpu-workspaces'
+
     def dispatch(self, task):
-        if not TASK_FIELDS <= task.keys():
+        if not isinstance(task, dict) or not TASK_FIELDS <= task.keys() or not isinstance(task.get('budget'), dict):
             raise ValueError('Incomplete task contract')
+        if not isinstance(task.get('startpoint'), str) or not task['startpoint']:
+            raise ValueError('Task startpoint must be a path string')
         tid = task['id']
         if not isinstance(tid, str) or not tid or tid.startswith('director-') or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for c in tid):
             raise ValueError('Use a simple task id')
@@ -494,37 +533,63 @@ class Controller:
             raise ValueError('Executor GPU allocation exceeds the group budget')
         if self.config['condition']=='I' and gpu_limit is not None and gpu_limit!=gpu_total//self.config['max_executors']:
             raise ValueError('I instances require fixed equal GPU allocations without transfer')
-        allowed = {str(Path(self.config['task']['startpoint']).resolve()): self.root / 'inputs/startpoint'}
-        allowed[str(self.root / 'inputs/startpoint')] = self.root / 'inputs/startpoint'
-        # A new route can start from the common baseline or a returned artifact, never an implicit best.
-        for entry in self.state['tasks'].values():
-            if self.config['condition']=='I' and entry['task']['id']!=tid:continue
-            result = entry.get('return', {})
-            if result.get('candidate'):
-                path = Path(result['candidate']['path'])
-                allowed[str(path.parent)] = path.parent
-        for record in self.state.get('candidates',[]):
-            if self.config['condition']=='I' and record['task_id']!=tid:continue
-            path=Path(record['return']['candidate']['path'])
-            allowed[str(path.parent)]=path.parent
+        common = (self.root / 'inputs/startpoint').resolve()
+        allowed = {str(Path(self.config['task']['startpoint']).resolve()): common, str(common): common}
+        candidate_by_source = {}
+        # A new route can start from the common baseline, a returned artifact, or a terminal line's workspace.
+        for t_id, t_entry in self.state['tasks'].items():
+            if self.config['condition'] == 'I' and t_id != tid:
+                continue
+            ws = Path(t_entry['workspace']).resolve()
+            if t_entry.get('status') in TERMINAL and ws.is_dir():
+                allowed[str(ws)] = ws
+            result = t_entry.get('return') or {}
+            cand = result.get('candidate')
+            if isinstance(cand, dict) and cand.get('path'):
+                c_dir = Path(cand['path']).resolve().parent
+                orig_dir = Path(cand['original_path']).resolve().parent if cand.get('original_path') else None
+                target_dir = ws if ws.is_dir() else (orig_dir if orig_dir and orig_dir.is_dir() else c_dir)
+                allowed[str(c_dir)] = target_dir
+                if orig_dir:
+                    allowed[str(orig_dir)] = target_dir
+        for record in self.state.get('candidates', []):
+            if self.config['condition'] == 'I' and record['task_id'] != tid:
+                continue
+            cand = (record.get('return') or {}).get('candidate')
+            if not isinstance(cand, dict) or not cand.get('path'):
+                continue
+            c_dir = Path(cand['path']).resolve().parent
+            orig_dir = Path(cand['original_path']).resolve().parent if cand.get('original_path') else None
+            t_entry = self.state['tasks'].get(record['task_id'])
+            ws = Path(t_entry['workspace']).resolve() if t_entry else None
+            if record.get('source') == 'host_qualified_startpoint':
+                target_dir = common
+            else:
+                target_dir = ws if ws and ws.is_dir() else (orig_dir if orig_dir and orig_dir.is_dir() else c_dir)
+            allowed[str(c_dir)] = target_dir
+            if orig_dir:
+                allowed[str(orig_dir)] = target_dir
+            if record.get('id'):
+                for key in (str(c_dir), str(orig_dir) if orig_dir else None, str(ws) if ws else None):
+                    if key and key not in (str(common), str(Path(self.config['task']['startpoint']).resolve())):
+                        candidate_by_source[key] = record['id']
         source = str(Path(task['startpoint']).resolve())
         if source not in allowed:
             raise ValueError('Startpoint is not a common input or an explicitly returned candidate directory')
-        entry = {'task': task, 'status': 'pending', 'source': str(allowed[source]),
+        resolved_source = allowed[source]
+        entry = {'task': task, 'status': 'pending', 'source': str(resolved_source),
+                 'workspace_copy': resolved_source != common,
                  'session': str(uuid.uuid4()), 'workspace': str(self.root / 'tasks' / tid / 'workspace')}
-        parent=next((r for r in reversed(self.state.get('candidates',[]))
-                     if str(Path(r['return']['candidate']['path']).parent)==source and r.get('id')),None)
-        if parent:
-            entry['inherited_candidate_id']=parent['id']
-            entry['plan_followup_candidate_id']=parent['id']
+        parent_id = candidate_by_source.get(source)
+        if parent_id:
+            entry['inherited_candidate_id'] = parent_id
+            entry['plan_followup_candidate_id'] = parent_id
         if task.get('followup_candidate_id'):
             followup=next((r for r in self.state.get('candidates',[]) if r.get('id')==task['followup_candidate_id']),None)
             if followup is None or (self.config['condition']=='I' and followup['task_id']!=tid):
                 raise ValueError('Plan followup must identify an accessible saved candidate')
             entry['plan_followup_candidate_id']=followup['id']
-        workspace_root = self.config.get('native', {}).get('workspace_root')
-        if not workspace_root and gpu_total:
-            workspace_root=self.root/'gpu-workspaces'
+        workspace_root = self.default_gpu_workspace_root()
         if workspace_root:
             # Reuse the session UUID: remote IDs stay unique, lowercase and
             # bounded even when the run/task names contain capitals or '_'.
@@ -587,9 +652,12 @@ class Controller:
                 spec['readonly'].append(str(self.root / 'candidates'))
         else:
             for record in self.state['candidates']:
-                if record['task_id'] == owner:
-                    parent = Path(record['return']['candidate']['path']).parent
-                    if not parent.is_relative_to(Path(workspace)):
+                cand = (record.get('return') or {}).get('candidate')
+                if not isinstance(cand, dict) or not cand.get('path'):
+                    continue
+                if record['task_id'] == owner or (self.config['condition'] == 'D' and record.get('id') in (entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id'))):
+                    parent = Path(cand['path']).parent
+                    if parent.exists() and not parent.is_relative_to(Path(workspace)):
                         spec['readonly'].append(str(parent))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
@@ -609,14 +677,24 @@ class Controller:
             if entry['status'] != 'pending':
                 continue
             work = Path(entry['workspace'])
-            snapshot(entry['source'], work)
+            try:
+                snapshot(entry['source'], work, workspace_copy=entry.get('workspace_copy', False))
+            except ValueError as error:
+                self.finish_return(tid, entry, failure(tid, str(error)))
+                continue
             if self.config.get('mcp', {}).get('binding', {}).get('gpu_mib'):
                 native = self.config['native']
+                binding = self.config['mcp']['binding']
+                divisor = self.config['max_executors'] if self.config['condition'] == 'I' else 1
+                gpu_threads = binding.get('gpu_job_threads', native.get('gpu_threads',
+                    binding['gpu_job_threads_budget'] // divisor if 'gpu_job_threads_budget' in binding else 16))
+                gpu_memory = binding.get('gpu_job_memory_gib', native.get('gpu_memory_gib',
+                    binding['gpu_job_memory_gib_budget'] // divisor if 'gpu_job_memory_gib_budget' in binding else 128))
                 write_json(work/'control/JOB.json', {'resource_owner': work.name,
-                    'threads': native.get('threads', 16), 'memory_gib': native.get('memory_gib',128),
-                    'cpu_slot': native.get('gpu_cpu_slot',0),
-                    'gpu_mib': self.config['mcp']['binding']['gpu_mib'],
-                    'gpu_host': self.config['mcp']['binding'].get('gpu_host'), 'max_mid':0, 'max_final':0})
+                    'threads': max(1, gpu_threads), 'memory_gib': max(1, gpu_memory),
+                    'cpu_slot': native.get('gpu_cpu_slot'),
+                    'gpu_mib': binding['gpu_mib'],
+                    'gpu_host': binding.get('gpu_host'), 'max_mid':0, 'max_final':0})
                 data = native.get('data_path')
                 if data and not (work/'data').exists():
                     (work/'data').symlink_to(Path(data).resolve(), target_is_directory=True)
@@ -836,9 +914,15 @@ class Controller:
             if prior:
                 receipt = read_json(prior)
                 settings['known_results'].append({'candidate': receipt['candidate'], 'receipt': prior})
+        whole_deadline = self.config['budget']['deadline_epoch']
+        if self.config['condition'] in ('S', 'I'):
+            eval_deadline = whole_deadline
+        else:
+            reserve_seconds = max(0, self.config.get('closeout', {}).get('seconds', 0))
+            eval_deadline = min(whole_deadline, max(entry['deadline_epoch'], whole_deadline - reserve_seconds // 2))
         request = {'candidate': result['candidate']['path'], 'evaluation': settings,
             'workspace': entry['workspace'], 'evidence': str(folder),
-            'deadline_epoch': entry['deadline_epoch']}
+            'deadline_epoch': eval_deadline}
         if self.config.get('delivery_validation'):
             delivery_settings=copy.deepcopy(self.config['delivery_validation'])
             delivery_settings.setdefault('known_results',[])
@@ -859,7 +943,8 @@ class Controller:
         self.processes[key] = process
         entry.update(status='evaluating', pending_return=result,
             evaluation={'pid': process.pid, 'process_identity': process_identity(process.pid),
-                'backend': 'native', 'host_source': str(source), 'folder': str(folder), 'owner': key})
+                'backend': 'native', 'host_source': str(source), 'folder': str(folder),
+                'owner': key, 'deadline_epoch': eval_deadline})
         self.save()
 
     def collect_evaluation(self, tid, entry):
@@ -1028,8 +1113,10 @@ class Controller:
         return False
 
     def apply_decision(self, decision):
-        if not {'id', 'action', 'reason', 'evidence_refs', 'based_on_revision'} <= decision.keys():
+        if not isinstance(decision, dict) or not {'id', 'action', 'reason', 'evidence_refs', 'based_on_revision'} <= decision.keys():
             raise ValueError('Incomplete Director decision')
+        if not isinstance(decision['id'], str) or not decision['id'] or not isinstance(decision['reason'], str) or not isinstance(decision['evidence_refs'], list):
+            raise ValueError('Invalid Director decision metadata')
         prior = self.state['decisions'].get(decision['id'])
         if prior:
             if prior != decision:
@@ -1039,10 +1126,25 @@ class Controller:
             raise ValueError('Stale Director decision: feedback revision changed')
         action = decision['action']
         directions=decision.get('directions')
-        if directions:
-            if any(not {'id','hypothesis','expected_gain','estimated_cost','evidence_refs'} <= row.keys() for row in directions):
-                raise ValueError('Direction inventory needs its hypothesis, expected gain, cost and evidence')
-            self.state.setdefault('direction_pool',[]).append({'decision_id':decision['id'],'directions':copy.deepcopy(directions)})
+        if directions is not None:
+            if not isinstance(directions, list):
+                raise ValueError('Direction inventory must be a list')
+            if directions:
+                if any(not isinstance(row, dict) or not {'id','hypothesis','expected_gain','estimated_cost','evidence_refs'} <= row.keys() for row in directions):
+                    raise ValueError('Direction inventory needs its hypothesis, expected gain, cost and evidence')
+                self.state.setdefault('direction_pool',[]).append({'decision_id':decision['id'],'directions':copy.deepcopy(directions)})
+        if action == 'dispatch':
+            tasks = decision.get('tasks')
+            if not isinstance(tasks, list) or not tasks or any(not isinstance(t, dict) for t in tasks):
+                raise ValueError('Dispatch requires a non-empty tasks list')
+        elif action == 'stop':
+            task_ids = decision.get('task_ids')
+            if not isinstance(task_ids, list) or not task_ids or any(not isinstance(tid, str) or tid not in self.state['tasks'] for tid in task_ids):
+                raise ValueError('Stop requires known task_ids')
+        elif action in ('finish', 'checkpoint'):
+            chosen = decision.get('candidate')
+            if chosen is not None and (not isinstance(chosen, dict) or not isinstance(chosen.get('task_id'), str) or not isinstance(chosen.get('path'), str)):
+                raise ValueError('Selected candidate requires task_id and path')
         if self.config['backend']=='native' and self.config['condition']=='D' and self.state['phase']=='research':
             if action=='dispatch' and not self.state.get('direction_pool'):
                 raise ValueError('Record the opening direction inventory before dispatch; no particular method or count is prescribed')
@@ -1051,8 +1153,10 @@ class Controller:
             occupied=sum(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values())
             if action=='wait' and occupied<self.config['max_executors'] and not decision.get('idle_rationale'):
                 raise ValueError('Explain why no worthwhile direction should occupy the available research slot')
-        if self.state['phase'] == 'closeout' and action not in ('finish', 'stop'):
-            raise ValueError('Closeout requires finish or stopping existing work; no new research')
+        if self.state['phase'] == 'closeout':
+            evaluating = any(e['status'] == 'evaluating' for e in self.state['tasks'].values())
+            if action not in (('finish', 'stop', 'wait') if evaluating else ('finish', 'stop')):
+                raise ValueError('Closeout requires finish or stopping existing work; no new research')
         admission_revision = self.state['revision']
         admission_budget = self.budget_context()
         if action == 'dispatch':
@@ -1176,12 +1280,15 @@ class Controller:
             if entry['status'] == 'running':
                 if process_identity(entry.get('pid', -1)) == entry.get('process_identity') and entry.get('process_identity'):
                     raise ValueError('Original owned process is still alive; stop it before resuming')
-                self.collect_return(tid, entry, None if Path(entry['output']).exists() else 'Interrupted; explicit redispatch needs a new task id')
+                has_exit = Path(entry['output']).exists() or bool(entry.get('evidence') and (Path(entry['evidence']) / 'EXIT.json').exists())
+                self.collect_return(tid, entry, None if has_exit else 'Interrupted; explicit redispatch needs a new task id')
         director = self.state.get('director')
         if director and director['status'] == 'running':
             if process_identity(director.get('pid', -1)) == director.get('process_identity') and director.get('process_identity'):
                 raise ValueError('Original Director process is still alive')
-            if Path(director['output']).exists():
+            exit_path = Path(director['evidence']) / 'EXIT.json' if director.get('evidence') else None
+            exit_failed = exit_path is not None and exit_path.exists() and read_json(exit_path).get('exit_code') != 0
+            if not exit_failed and Path(director['output']).exists():
                 try:
                     self.apply_decision(read_json(director['output']))
                 except ValueError as error:
@@ -1224,11 +1331,19 @@ class Controller:
                 stop_owned(entry, self.processes.get(entry['owner']))
                 self.collect_return(tid, entry, 'research_window_closed')
             elif entry['status'] == 'pending':
-                result = failure(tid, 'Research window closed before launch', 'budget_exhausted')
-                entry.update(status=result['status'], **{'return': result})
-                write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
+                if entry.get('resume_pending') and entry.get('return'):
+                    prior = entry['return']
+                    entry.pop('resume_pending', None)
+                    entry.update(status=prior['status'] if prior.get('status') in TERMINAL else 'budget_exhausted',
+                                 closeout_stopped=True)
+                else:
+                    result = failure(tid, 'Research window closed before launch', 'budget_exhausted')
+                    entry.update(status=result['status'], **{'return': result})
+                    write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
                 self.state['revision'] += 1
-        self.close_gpu_jobs('GPU_RESEARCH_CLOSEOUT.json')
+        non_evaluating = [e['workspace'] for e in self.state['tasks'].values() if e['status'] != 'evaluating']
+        if non_evaluating:
+            self.close_gpu_jobs('GPU_RESEARCH_CLOSEOUT.json', workspaces=non_evaluating)
         self.event('closeout', {'budget': self.budget_context()})
         self.state['last_director_revision'] = -1
         self.save()
@@ -1247,16 +1362,22 @@ class Controller:
         workspaces=list(dict.fromkeys(w for w in workspaces if Path(w).exists()))
         if not workspaces:return
         output=self.root/'control'/name
-        argv=[self.config['native']['python'],str(Path(self.config['native']['host_source'])/'rsi-host'),
+        python=self.config['native'].get('host_python') or self.config['native'].get('python') or sys.executable
+        argv=[python,str(Path(self.config['native']['host_source'])/'rsi-host'),
               'close-gpu-jobs','--output',str(output)]
         for workspace in workspaces:argv.extend(['--workspace',workspace])
         environment=self.config.get('mcp',{}).get('host_environment_file')
         if environment:argv.extend(['--environment-file',environment])
         try:
             result=subprocess.run(argv,capture_output=True,text=True,timeout=90)
+            if result.returncode!=0 and not output.exists():
+                write_json(output,{'status':'unknown','exit_code':result.returncode,
+                    'stderr':(result.stderr or '')[-300:],
+                    'reason':'Owned GPU reservations are retained until their terminal state is observed'})
             self.event('gpu.closeout',{'receipt':str(output),'exit_code':result.returncode})
+            receipt=read_json(output) if output.exists() else {}
             return {'receipt':str(output),'exit_code':result.returncode,
-                    'unknown_jobs':read_json(output).get('unknown_jobs') if output.exists() else None}
+                    'status':receipt.get('status'),'unknown_jobs':receipt.get('unknown_jobs')}
         except (OSError,subprocess.TimeoutExpired) as error:
             write_json(output,{'status':'unknown','error_type':type(error).__name__,
                 'reason':'Owned GPU reservations are retained until their terminal state is observed'})
@@ -1265,24 +1386,37 @@ class Controller:
     def independent_closeout(self):
         self.state['phase']='closeout'
         self.state['revision']+=1
+        handoff_workspaces=[]
         for tid,entry in self.state['tasks'].items():
-            if entry['status']=='running':
-                stop_owned(entry,self.processes.get(entry.get('owner')))
-            elif entry['status']=='evaluating':
+            if entry['status']=='evaluating':
                 operation=entry['evaluation']
                 stop_owned(operation,self.processes.get(operation['owner']))
                 self.collect_evaluation(tid,entry)
+            if entry['status']=='running':
+                stop_owned(entry,self.processes.get(entry.get('owner')))
+            prior_return=entry.get('return') or {}
+            eligible=(tid not in self.budget.denied_owners and not entry.get('stop_requested') and
+                (entry['status'] in ('running','pending') or entry.get('resume_pending') or
+                 (entry['status']=='budget_exhausted' and prior_return.get('reason') in ('allocation_deadline','research_window_closed')) or
+                 bool(prior_return.get('host_evaluation_error'))))
+            if not eligible:
+                if entry['status']=='running':
+                    self.collect_return(tid,entry,'research_window_closed')
+                continue
+            handoff_workspaces.append(entry['workspace'])
             actual=native_session(entry['evidence']) if entry.get('evidence') else None
             if actual:
                 entry.update(session=actual,resume=True)
             output=Path(entry.get('output',Path(entry['workspace'])/'RETURN.json'))
-            if output.exists():
+            if output.exists() and entry.get('evidence'):
                 shutil.copyfile(output,Path(entry['evidence'])/'RETURN.research-end.json')
                 output.unlink()
             entry.update(status='pending',delivery_only=True,resume_pending=True,
                 phase='closeout',
                 research_deadline_epoch=entry.get('deadline_epoch'),
                 deadline_epoch=self.config['budget']['deadline_epoch'])
+        if handoff_workspaces:
+            self.close_gpu_jobs('GPU_RESEARCH_CLOSEOUT.json',workspaces=handoff_workspaces)
         self.event('closeout',{'scope':'independent final handoff','original_deadline':self.config['budget']['deadline_epoch']})
         self.save()
 
@@ -1304,11 +1438,6 @@ class Controller:
                 for task in self.config['independent_tasks']:
                     self.dispatch(task)
             while self.state['status'] == 'running':
-                if (self.config['condition'] in ('S','I') and self.state['phase']=='research' and
-                        time.time()>=self.research_deadline()):
-                    if self.choose_best():break
-                    if time.time()<self.config['budget']['deadline_epoch']:
-                        self.independent_closeout()
                 if self.stop_requested or (self.root / 'STOP').exists() or time.time() >= self.config['budget']['deadline_epoch']:
                     expired = time.time() >= self.config['budget']['deadline_epoch']
                     self.finish('budget_exhausted' if expired else 'failed',
@@ -1320,7 +1449,7 @@ class Controller:
                         process = self.processes.get(operation['owner'])
                         if process and process.poll() is not None:
                             self.collect_evaluation(tid, entry)
-                        elif time.time() >= entry['deadline_epoch']:
+                        elif time.time() >= operation.get('deadline_epoch', entry['deadline_epoch']):
                             stop_owned(operation, process)
                             self.collect_evaluation(tid, entry)
                         continue
@@ -1336,6 +1465,12 @@ class Controller:
                         elif process:
                             stop_owned(entry, process)  # Reap any remaining descendants of a failed helper.
                         self.collect_return(tid, entry, None if done else 'allocation_deadline' if expired else 'model_allocation_exhausted')
+                if (self.config['condition'] in ('S','I') and self.state['phase']=='research' and
+                        time.time()>=self.research_deadline()):
+                    if not any(e['status'] == 'evaluating' for e in self.state['tasks'].values()):
+                        if self.choose_best():break
+                        if time.time()<self.config['budget']['deadline_epoch']:
+                            self.independent_closeout()
                 if self.config['condition'] == 'D':
                     if self.budget.closeout_active() and self.state['phase'] != 'closeout':
                         self.enter_closeout()
@@ -1376,7 +1511,9 @@ class Controller:
                     active = any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
                     director = self.state.get('director')
                     if self.state['status'] == 'running' and (not director or director['status'] != 'running'):
-                        if self.state['revision'] != self.state['last_director_revision']:
+                        if self.state['phase'] == 'closeout' and any(e['status'] == 'evaluating' for e in self.state['tasks'].values()):
+                            pass
+                        elif self.state['revision'] != self.state['last_director_revision']:
                             self.start_director()
                         elif not active:
                             self.finish('failed', 'Director left no active work or final candidate')
@@ -1437,6 +1574,8 @@ def main():
         for entry in [*state['tasks'].values(), state.get('director')]:
             if entry and entry.get('status') == 'running':
                 stop_owned(entry)
+            elif entry and entry.get('status') == 'evaluating' and entry.get('evaluation'):
+                stop_owned(entry['evaluation'])
         return 0
     config = read_json(args.config) if args.config else None
     with locked(root):

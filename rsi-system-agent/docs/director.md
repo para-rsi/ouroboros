@@ -96,7 +96,7 @@ D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最�
 
 各研究者使用现有Host的用户/挂载/网络/PID namespace；共同P/M/初始历史及已登记资源只读，I不挂载另一实例本轮结果。CPU槽、线程/内存和角色截止显式配置。Host配置MCP许可和真实启动确认；原生工具排除Agent/Task/Team，指令禁止Bash启动另一研究CLI。停止时Main只核对本轮helper身份并委托Host回收进程树，覆盖另起session的namespace/服务后代；外部复用服务不取得停止所有权。
 
-`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。绑定prepare-startpoint后，prepared_startpoint同时提供Host验收的候选文件、指标、分数和来源覆盖，研究者可直接沿manifest核对，无需寻找隐藏评分信息。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v9属于架构版本，独立记录。
+`inputs/manifest.json`和原生提示明确给出P、M入口、参考、历史和实际起点路径。绑定prepare-startpoint后，prepared_startpoint同时提供Host验收的候选文件、指标、分数和来源覆盖，研究者可直接沿manifest核对，无需寻找隐藏评分信息。P/M入口正文按冻结原件原样传入，各角色相同，引用材料继续只读按需查；这改变装载接线，不修改P/M内容或启动U。实际传入内容可在提供方请求原件核对。角色指令director-executor-v13属于架构版本，独立记录。
 
 绑定资源服务时，Host在每次原生回合前刷新`control/RESOURCE_CONTEXT.json`及Markdown短索引，实际CPU/内存合同、GPU池观测与本任务余量、完整/缺失的登记资产、执行端准备方式和已有挂载均进入上下文。目录扫描覆盖、加载/训练未知项保持明确，不预选研究路线。每回合原件保存到native证据目录；RETURN的host_resource_facts引用该回合快照，与研究者自己的判断分别保留，下轮再提供更新事实。I只取得自己的任务限额与引用，GPU池占用省略其它研究者的作业/工作区身份。资源查询本身也计在原时间窗口内。
 

@@ -221,3 +221,120 @@ class DirectorRegressionTests(unittest.TestCase):
                 self.assertTrue(c.state['selection']['delivery_validation']['valid'])
                 self.assertTrue(Path(c.state['selection']['path']).is_file())
                 self.assertEqual(c.budget.data['model_requests'],0)
+
+    def test_stop_halts_evaluating_helper_and_resume_clears_stop_marker_without_sealing_ledger(self):
+        from rsi_agent import director as director_mod
+        f,c=self.fixture(); e,w=self.entry(f,c,'a')
+        e.update(status='evaluating',evaluation={'pid':4242,'process_identity':'eval-id','backend':'native','host_source':'/host'})
+        c.save()
+        stopped=[]
+        with patch.object(director_mod,'stop_owned',side_effect=lambda op,*a:stopped.append(op.get('pid'))), \
+             patch.object(sys,'argv',['director.py','--run-dir',str(f.root),'--stop']):
+            self.assertEqual(director_mod.main(),0)
+        self.assertEqual(stopped,[4242])
+        self.assertTrue((f.root/'STOP').is_file())
+        resumed=Controller(f.root,resume=True);self.addCleanup(resumed.budget.close)
+        self.assertFalse((f.root/'STOP').exists())
+        self.assertEqual(resumed.state['status'],'running')
+
+    def test_D_closeout_preserves_checkpoint_return_and_excludes_evaluating_workspace(self):
+        f,c=self.fixture()
+        ea,wa=self.entry(f,c,'a'); eb,wb=self.entry(f,c,'b')
+        ckpt=f.result('a',5); ckpt.update(action='checkpoint',candidate={'path':str(wa/'solver.py')})
+        write_json(f.root/'tasks/a/RETURN.json',ckpt)
+        ea.update(status='pending',resume_pending=True,**{'return':ckpt})
+        eb.update(status='evaluating',evaluation={'pid':1,'process_identity':'x','owner':'b:evaluation','folder':str(f.root/'eval-b')})
+        with patch.object(c,'close_gpu_jobs',return_value=None) as close:
+            c.enter_closeout()
+        self.assertEqual(ea['return']['evaluation']['results']['dev'],5)
+        self.assertEqual(read_json(f.root/'tasks/a/RETURN.json')['evaluation']['results']['dev'],5)
+        self.assertTrue(ea['closeout_stopped'])
+        close.assert_called_once_with('GPU_RESEARCH_CLOSEOUT.json',workspaces=[str(wa)])
+
+    def test_independent_closeout_skips_denied_or_failed_instances_and_closes_gpu_jobs(self):
+        f,c=self.fixture('I')
+        ea,wa=self.entry(f,c,'a'); eb,wb=self.entry(f,c,'b')
+        ea.update(status='budget_exhausted',**{'return':failure('a','allocation_deadline','budget_exhausted')})
+        eb.update(status='failed',**{'return':failure('b','unrecoverable syntax crash','failed')})
+        c.budget.denied_owners.add('b')
+        with patch.object(c,'close_gpu_jobs',return_value=None) as close:
+            c.independent_closeout()
+        self.assertEqual(ea['status'],'pending')
+        self.assertTrue(ea['delivery_only'])
+        self.assertEqual(eb['status'],'failed')
+        self.assertFalse(eb.get('delivery_only',False))
+        close.assert_called_once_with('GPU_RESEARCH_CLOSEOUT.json',workspaces=[str(wa)])
+
+    def test_candidate_startpoint_copies_workspace_code_and_ignores_host_symlinks(self):
+        f,c=self.fixture()
+        ea,wa=self.entry(f,c,'a')
+        (wa/'solver.py').write_text('print("improved")')
+        (wa/'control/JOB.json').write_text('{}')
+        (wa/'artifacts/big.bin').write_bytes(b'123')
+        data_target=f.base/'shared-data';data_target.mkdir()
+        (wa/'data').symlink_to(data_target,target_is_directory=True)
+        eval_cand=f.root/'evaluations/a-1/candidate';eval_cand.mkdir(parents=True)
+        scored=eval_cand/'submission.csv';scored.write_text('id,y\n1,2\n')
+        res=f.result('a',9)
+        res['candidate']={'path':str(scored),'original_path':str(wa/'submission.csv')}
+        ea.update(status='completed',**{'return':res})
+        c.state['candidates'].append({'id':'a:1','task_id':'a','return':res,'followups':[]})
+        tb=f.task('b'); tb['startpoint']=str(eval_cand)
+        c.dispatch(tb)
+        eb=c.state['tasks']['b']
+        self.assertEqual(eb['inherited_candidate_id'],'a:1')
+        self.assertEqual(Path(eb['source']).resolve(),wa.resolve())
+        with patch.object(c,'start'):
+            c.start_pending()
+        wb=Path(eb['workspace'])
+        self.assertEqual((wb/'solver.py').read_text(),'print("improved")')
+        self.assertFalse((wb/'data').exists())
+        self.assertFalse((wb/'artifacts/big.bin').exists())
+
+    def test_recover_preserves_native_interruption_without_return_and_rejects_malformed_decision(self):
+        f,c=self.fixture(); ea,wa=self.entry(f,c,'a')
+        write_json(Path(ea['evidence'])/'EXIT.json',{'exit_code':1,'session_id':'sess-502',
+            'native_error':{'message':'unexpected status 502 Bad Gateway'}})
+        ea.update(status='running',pid=99999999,process_identity='dead')
+        dir_work=f.root/'director/director-0';dir_work.mkdir(parents=True)
+        dir_ev=f.root/'native/director-0';dir_ev.mkdir(parents=True)
+        write_json(dir_ev/'EXIT.json',{'exit_code':0})
+        write_json(dir_work/'DECISION.json',{'id':'bad','based_on_revision':c.state['revision']+1,
+            'action':'dispatch','reason':'malformed','evidence_refs':[],'tasks':'not-a-list'})
+        c.state['director']={'owner':'director-0','status':'running','pid':99999998,'process_identity':'dead',
+            'output':str(dir_work/'DECISION.json'),'evidence':str(dir_ev),'feedback_revision':0,'phase':'research'}
+        c.save()
+        resumed=Controller(f.root,resume=True);self.addCleanup(resumed.budget.close)
+        resumed.recover()
+        self.assertEqual(resumed.state['tasks']['a']['status'],'pending')
+        self.assertEqual(resumed.state['tasks']['a']['session'],'sess-502')
+        self.assertEqual(resumed.state['tasks']['a']['return']['native_interruption'],'provider_transport')
+        self.assertIn('tasks list',resumed.state['last_rejection']['reason'])
+
+    def test_gpu_job_defaults_shared_workspace_inference_and_close_gpu_jobs_host_python(self):
+        f,c=self.fixture()
+        shared_local=f.base/'shared-mount';shared_local.mkdir()
+        env_file=f.base/'host_env.json'
+        write_json(env_file,{'RSI_GPU_REMOTE_POOLS':{'gpu52':{'host':'h52','base':'/remote','local_base':str(shared_local),'shared_workspace':True}}})
+        c.config['budget']['gpu_seconds']=120
+        c.config.setdefault('native',{}).update(threads=2,memory_gib=4,host_python='/custom/host/python',python='/inner/python',host_source='/host')
+        c.config['mcp']={'host_environment_file':str(env_file),'binding':{'gpu_mib':8192,'gpu_seconds_budget':120,'gpu_job_threads_budget':24,'gpu_job_memory_gib_budget':192}}
+        c.dispatch(f.task('g1'))
+        eg=c.state['tasks']['g1']
+        self.assertTrue(Path(eg['workspace']).is_relative_to(shared_local/'workspaces'))
+        with patch.object(c,'start'):
+            c.start_pending()
+        job=read_json(Path(eg['workspace'])/'control/JOB.json')
+        self.assertEqual(job['threads'],24)
+        self.assertEqual(job['memory_gib'],192)
+        self.assertIsNone(job['cpu_slot'])
+        c.config['backend']='native'
+        seen=[]
+        def fake_run(argv,**kw):
+            seen.append(argv)
+            return SimpleNamespace(returncode=2,stderr='ssh failed')
+        with patch('rsi_agent.director.subprocess.run',side_effect=fake_run):
+            receipt=c.close_gpu_jobs('GPU_TEST.json',workspaces=[eg['workspace']])
+        self.assertEqual(seen[0][0],'/custom/host/python')
+        self.assertEqual(receipt['status'],'unknown')
+        self.assertEqual(read_json(f.root/'control/GPU_TEST.json')['status'],'unknown')

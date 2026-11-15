@@ -56,5 +56,22 @@ class PublicAssetTests(unittest.TestCase):
                 assets.download('dataset','owner/data',root/'out',result)
             value=json.loads(result.read_text());self.assertEqual(value['http_status'],429);self.assertEqual(value['retry_after'],'120')
 
+    def test_python_asset_honors_target_python_version_and_emits_workspace_relative_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);ws=root/'workspace';output=ws/'artifacts/public-assets/python/dep1';result=ws/'result.json';calls=[]
+            def prepare(command,**kwargs):
+                calls.append(command);target=Path(command[command.index('--target')+1])
+                (target/'abi_dep').mkdir(parents=True);(target/'abi_dep/__init__.py').write_text('')
+                metadata=target/'abi_dep-2.0.0.dist-info';metadata.mkdir()
+                (metadata/'METADATA').write_text('Metadata-Version: 2.1\nName: abi-dep\nVersion: 2.0.0\n')
+                return SimpleNamespace(returncode=0)
+            with patch.object(assets.shutil,'which',return_value='/fixture/uv'),patch.object(assets.subprocess,'run',side_effect=prepare):
+                value=assets._prepare_python('abi-dep==2.0.0',output,result,time.time()+30,workspace=ws,python_version='3.11')
+            self.assertEqual(value['status'],'ready')
+            self.assertEqual(value['target_python_version'],'3.11')
+            self.assertEqual(value['workspace_relative_directory'],'artifacts/public-assets/python/dep1/files')
+            self.assertIn('--python-version',calls[0])
+            self.assertEqual(calls[0][calls[0].index('--python-version')+1],'3.11')
+
 
 if __name__=='__main__':unittest.main()
