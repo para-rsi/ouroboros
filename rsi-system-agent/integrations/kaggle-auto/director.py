@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v12'
+ROLE_VERSION = 'director-executor-v13'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -572,10 +572,13 @@ class Controller:
             entry['deadline_epoch'] = connection.pop('effective_deadline_epoch', entry['deadline_epoch'])
             spec['deadline_epoch'] = entry['deadline_epoch']
             spec.update(connection)
+        if role == 'director' or self.config['condition']=='D':
+            spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values()
+                                 if e['status'] in TERMINAL and Path(e['workspace']).exists()]
         if role == 'director':
             spec['readonly'].append(str(self.root / 'live'))
-            spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
-            spec['readonly'] += [e['evidence'] for e in self.state['tasks'].values() if e['status'] in TERMINAL]
+            spec['readonly'] += [e['evidence'] for e in self.state['tasks'].values()
+                                 if e['status'] in TERMINAL and e.get('evidence') and Path(e['evidence']).exists()]
             if (self.root / 'evaluations').exists():
                 spec['readonly'].append(str(self.root / 'evaluations'))
             if (self.root / 'candidates').exists():
@@ -787,9 +790,16 @@ class Controller:
                 if candidate.get('delivery_path'):
                     delivery = Path(candidate['delivery_path'])
                     delivery = (delivery if delivery.is_absolute() else Path(entry['workspace']) / delivery).resolve()
-                    if not delivery.is_relative_to(Path(entry['workspace'])) or not delivery.is_file():
-                        raise ValueError('Delivery is not an artifact in the owned workspace')
-                    candidate['delivery_path'] = str(delivery)
+                    if not delivery.is_relative_to(Path(entry['workspace'])):
+                        result['delivery_input_error']='Delivery path is outside the owned workspace'
+                        candidate.pop('delivery_path')
+                    elif delivery.exists() and not (delivery.is_file() or delivery.is_dir()):
+                        result['delivery_input_error']='Delivery must be a file or directory'
+                        candidate.pop('delivery_path')
+                    else:
+                        # Format/missing-content failures belong to the separate
+                        # Host qualification, not to development-return parsing.
+                        candidate['delivery_path'] = str(delivery)
             if result.get('action', 'finish') not in ('checkpoint', 'finish'):
                 raise ValueError('Return action must be checkpoint or finish')
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
@@ -835,7 +845,8 @@ class Controller:
                 if prior.get('valid'):
                     delivery_settings['known_results'].append({'candidate':prior['candidate'],'receipt':prior['receipt']})
             request.update(delivery_candidate=result['candidate'].get('delivery_path'),
-                           delivery_validation=delivery_settings)
+                           delivery_validation=delivery_settings,
+                           delivery_input_error=result.get('delivery_input_error'))
         write_json(folder / 'REQUEST.json', request)
         source = Path(self.config['native']['host_source'])
         python = self.config['native'].get('host_python', sys.executable)
@@ -882,7 +893,7 @@ class Controller:
 
     def finish_return(self, tid, entry, result):
         followup_id=entry.get('plan_followup_candidate_id')
-        context=Path(entry['evidence'])/'RESOURCE_CONTEXT.json'
+        context=Path(entry.get('evidence') or self.root/'native'/tid)/'RESOURCE_CONTEXT.json'
         if context.is_file():
             facts=read_json(context)
             result['host_resource_facts']={'snapshot':str(context),
@@ -919,7 +930,7 @@ class Controller:
                     'planned_next':previous.get('next_plan'),'researcher_reported_outcome':result.get('plan_outcome'),
                     'actual_return_status':result['status'],'reason':result.get('reason'),
                     'host_evaluation':result.get('host_evaluation'),'raw_records':result.get('raw_records',[]),
-                    'native_records':entry['evidence'],
+                    'native_records':entry.get('evidence'),
                     'measured_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None)}
                 previous.setdefault('followups',[]).append(observed)
                 self.event('candidate.followup',observed)
@@ -937,6 +948,13 @@ class Controller:
             if output.exists():
                 output.unlink()  # The original is retained as RETURN.raw.json and the normalized RETURN.
             entry.update(status='pending', resume_pending=True)
+        if entry['status'] in TERMINAL:
+            cleanup=self.close_gpu_jobs('GPU_LINE-'+tid+'-'+str(entry.get('native_invocations',0))+'.json',
+                                        workspaces=[entry['workspace']])
+            if cleanup is not None:
+                entry['gpu_cleanup']=cleanup
+                result['resource_cleanup']=cleanup
+                write_json(self.root/'tasks'/tid/'RETURN.json',result)
         self.state['revision'] += 1
         self.save()
         self.event('return', {'task_id': tid, 'return': result})
@@ -1049,6 +1067,9 @@ class Controller:
                 elif entry['status'] == 'running':
                     stop_owned(entry, self.processes.get(entry.get('owner')))
                     self.collect_return(tid, entry, 'Director stopped this line')
+                elif entry['status'] == 'pending':
+                    entry['stop_requested']=True
+                    self.finish_return(tid,entry,failure(tid,'Director stopped this line'))
         elif action in ('finish', 'checkpoint'):
             chosen = decision.get('candidate')
             if chosen:
@@ -1210,10 +1231,18 @@ class Controller:
         self.state['last_director_revision'] = -1
         self.save()
 
-    def close_gpu_jobs(self, name):
+    def close_gpu_jobs(self, name, workspaces=None):
         if self.config['backend']!='native' or not self.config['budget'].get('gpu_seconds'):
             return
-        workspaces=[e['workspace'] for e in self.state['tasks'].values() if Path(e['workspace']).exists()]
+        whole_group=workspaces is None
+        workspaces=list(workspaces or [e['workspace'] for e in self.state['tasks'].values()])
+        owners={tid for tid,e in self.state['tasks'].items() if e['workspace'] in workspaces}
+        ledger=self.root/'control/GPU_BUDGET.json'
+        if ledger.exists():
+            # Replay/qualification workspaces also charge the originating owner.
+            workspaces += [r['workspace'] for r in read_json(ledger).get('jobs',{}).values()
+                           if r.get('reserved_seconds',0)>0 and (whole_group or r.get('owner') in owners)]
+        workspaces=list(dict.fromkeys(w for w in workspaces if Path(w).exists()))
         if not workspaces:return
         output=self.root/'control'/name
         argv=[self.config['native']['python'],str(Path(self.config['native']['host_source'])/'rsi-host'),
@@ -1224,9 +1253,12 @@ class Controller:
         try:
             result=subprocess.run(argv,capture_output=True,text=True,timeout=90)
             self.event('gpu.closeout',{'receipt':str(output),'exit_code':result.returncode})
+            return {'receipt':str(output),'exit_code':result.returncode,
+                    'unknown_jobs':read_json(output).get('unknown_jobs') if output.exists() else None}
         except (OSError,subprocess.TimeoutExpired) as error:
             write_json(output,{'status':'unknown','error_type':type(error).__name__,
                 'reason':'Owned GPU reservations are retained until their terminal state is observed'})
+            return {'receipt':str(output),'status':'unknown','error_type':type(error).__name__}
 
     def independent_closeout(self):
         self.state['phase']='closeout'
