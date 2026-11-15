@@ -68,6 +68,25 @@ class RemoteRuntimeTests(unittest.TestCase):
             self.assertIn('--property=CPUQuota=800%', unit)
             self.assertIn('8*1024**3', (base / 'jobs/fixture/train-bash').read_text())
 
+    def test_dataset_alias_is_visible_without_rewriting_the_workspace_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/'runtime';base.mkdir()
+            actual=Path(d)/'actual';actual.mkdir();(actual/'train.csv').write_text('trace_id\n1\n')
+            alias=Path(d)/'official-data';alias.symlink_to(actual,target_is_directory=True)
+            work=base/'workspaces/fixture';work.mkdir(parents=True)
+            (work/'data').symlink_to(alias,target_is_directory=True)
+            view=base/'data/math';view.parent.mkdir();view.symlink_to(actual,target_is_directory=True)
+            (base/'mounts.json').write_text('[]')
+            request={'cid':'fixture','name':'alias','op':'start','gpu':'0','gpu_limit_mib':2048,
+                     'deadline_epoch':time.time()+60,'data_view':str(view),'command':['python3','train.py']}
+            with patch.object(worker,'BASE',base),patch.object(worker,'status',return_value={}), \
+                 patch.object(worker.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+                worker.handle(request)
+            job=json.loads((base/'jobs/fixture/alias.json').read_text())
+            self.assertIn({'source':str(view),'target':str(alias)},job['readonly'])
+            self.assertEqual((work/'data').readlink(),alias)
+            self.assertEqual(alias.readlink(),actual)
+
 
 if __name__ == '__main__':
     unittest.main()

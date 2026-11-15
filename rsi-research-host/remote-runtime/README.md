@@ -11,3 +11,9 @@ mounts.example.json 仅示范映射结构，替换为实际只读依赖路径后
 部署环境可设置 RSI_GPU_WORKER_MEMORY_GIB、RSI_GPU_WORKER_THREADS、RSI_GPU_SHELL_MEMORY_GIB。默认值保留原部署的 200 GiB、16 线程、60 GiB 单命令数据限制；新任务应按当前获准资源配置，不把这些值当比赛默认额度。远端服务需继承这些部署变量；修改原运行资源属于单独的运行操作，本次没有执行。
 
 程序保存独立 job ID、原 deadline、归属单元、队列、日志和实际 GPU 采样。stop/status/logs 只针对其已创建的任务。运行状态、挂载清单、Python、模型和数据不随代码发布；本次只在本地对生成的作业配置做回归测试，未运行真实 GPU 工作。
+
+### 任务内科学Python与数据别名
+
+工作区data若通过逻辑别名指向数据，job namespace将声明的data_view只读挂载到该链接的第一层目标；不提前resolve掉中间别名，也不改写工作区链接。这样原生研究与远程作业可继续使用同一逻辑输入路径。
+
+GPU52现有Torch2.11/H100科学环境在Qwen视觉SDPA中出现cuDNN计划创建错误。`sdpa_sitecustomize.py`可作为该任务科学profile的sitecustomize.py部署，通过项目自身PYTHONPATH关闭cuDNN SDPA，保留Flash/内存高效/数学后端。配置仅作用于该任务默认Python；不修改共享环境或重启模型服务。主机路径、Python入口和实际后端在部署记录与真实GPU回执中另存。
