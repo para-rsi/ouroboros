@@ -170,7 +170,10 @@ class CodexNativeTests(unittest.TestCase):
             threading.Thread(target=server.serve_forever,daemon=True).start()
             self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
             budget=ModelBudget(root,{'started_epoch':time.time(),'model':{'name':'fixture-responses','base_url':f'http://127.0.0.1:{server.server_port}'},
-                'budget':{'deadline_epoch':deadline,'model_requests':7,'request_bytes':32*1024**2,'max_output_tokens':256}})
+                'budget':{'deadline_epoch':deadline,'model_requests':7,'request_bytes':32*1024**2,'max_output_tokens':256,'api_usd_limit':10},
+                'api_pricing':{'fixture-responses':{'source':'Localhost synthetic price; no real charges',
+                    'usage_semantics':'total_tokens','input_usd_per_million':1,'output_usd_per_million':3,
+                    'max_input_tokens':1048576,'max_output_tokens':256}}})
             port=budget.start('localhost-fixture-key')
             spec={'backend':'native','owner':'codex-fixture','role':'executor','workspace':str(work),'evidence':str(root/'native'),
                 'output':str(work/'RETURN.json'),'session':str(uuid.uuid4()),'model':'fixture-responses',
@@ -226,5 +229,7 @@ class CodexNativeTests(unittest.TestCase):
             self.assertTrue(all(x['max_output_tokens']==256 for x in records))
             write_json(root/'PROVIDER_REQUESTS.json',records)
             budget.close()
+            self.assertGreater(budget.api_dollars()['priced_usage_usd'],0)
+            self.assertEqual(budget.api_dollars()['reserved_usd'],0)
 
 if __name__=='__main__':unittest.main()
