@@ -24,7 +24,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v10'
+ROLE_VERSION = 'director-executor-v11'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -463,6 +463,8 @@ class Controller:
             raise ValueError('An active hypothesis line already exists; continue it rather than opening a parallel duplicate')
         if not positive(task['budget'].get('seconds')):
             raise ValueError('Every executor needs a bounded allocation within the parent deadline')
+        if 'api_usd_cap' in task['budget']:
+            raise ValueError('Use task.budget.api_usd_limit for the enforced per-line API dollar allocation; api_usd_cap is not a budget field')
         for key in ('model_requests', 'request_bytes'):
             limit = task['budget'].get(key)
             if limit is not None and (type(limit) is not int or limit <= 0 or limit > self.config['budget'][key]):
@@ -1193,9 +1195,28 @@ class Controller:
                 entry.update(status=result['status'], **{'return': result})
                 write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
                 self.state['revision'] += 1
+        self.close_gpu_jobs('GPU_RESEARCH_CLOSEOUT.json')
         self.event('closeout', {'budget': self.budget_context()})
         self.state['last_director_revision'] = -1
         self.save()
+
+    def close_gpu_jobs(self, name):
+        if self.config['backend']!='native' or not self.config['budget'].get('gpu_seconds'):
+            return
+        workspaces=[e['workspace'] for e in self.state['tasks'].values() if Path(e['workspace']).exists()]
+        if not workspaces:return
+        output=self.root/'control'/name
+        argv=[self.config['native']['python'],str(Path(self.config['native']['host_source'])/'rsi-host'),
+              'close-gpu-jobs','--output',str(output)]
+        for workspace in workspaces:argv.extend(['--workspace',workspace])
+        environment=self.config.get('mcp',{}).get('host_environment_file')
+        if environment:argv.extend(['--environment-file',environment])
+        try:
+            result=subprocess.run(argv,capture_output=True,text=True,timeout=90)
+            self.event('gpu.closeout',{'receipt':str(output),'exit_code':result.returncode})
+        except (OSError,subprocess.TimeoutExpired) as error:
+            write_json(output,{'status':'unknown','error_type':type(error).__name__,
+                'reason':'Owned GPU reservations are retained until their terminal state is observed'})
 
     def independent_closeout(self):
         self.state['phase']='closeout'
@@ -1346,6 +1367,7 @@ class Controller:
             try:
                 self.evaluate_final_once()
             finally:
+                self.close_gpu_jobs('GPU_SHUTDOWN.json')
                 self.budget.close()
                 self.save()
 
