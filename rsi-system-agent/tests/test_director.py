@@ -617,8 +617,8 @@ class ControllerTests(unittest.TestCase):
             Controller(self.root, changed, resume=True)
         self.assertEqual(controller.config['budget']['deadline_epoch'], self.config['budget']['deadline_epoch'])
 
-    def test_nonzero_gpu_or_unknown_budget_rejected(self):
-        for key, value in [('gpu_seconds', 1), ('model_requests', None)]:
+    def test_unbound_gpu_or_missing_deadline_rejected(self):
+        for key, value in [('gpu_seconds', 1), ('deadline_epoch', None)]:
             config = copy.deepcopy(self.config)
             config['budget'][key] = value
             with self.assertRaises(ValueError):

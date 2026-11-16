@@ -144,7 +144,7 @@ Host回执的`delivery`保存资格、完整包快照和收据；控制器以此
 
 ## 时间预算与可选的共同美元上限
 
-新的native任务必须绑定原绝对截止、收尾预留、单次输出和机器资源；`model_requests`、`request_bytes`与`api_usd_limit`可省略。三项都省略时只按时间准入，请求与token继续记账，不用虚构的大额度代替“未设上限”。反馈中的null表示未设置上限，不能解读成零余额；I也不再需要分配不存在的请求或美元份额。研究、协调、重试、测试预测及验收全部计入同一墙钟窗口。旧运行保持其原有上限，不原地改预算。
+新的native任务必须绑定原绝对截止、收尾预留、单次输出和机器资源；`model_requests`、`request_bytes`与`api_usd_limit`可省略，请求与字节上限也可显式为null。三项都未设置时只按时间准入，请求与token继续记账，不用虚构的大额度代替“未设上限”。反馈中的null表示未设置上限，不能解读成零余额；I也不再需要分配不存在的请求或美元份额。研究、协调、重试、测试预测及验收全部计入同一墙钟窗口。旧运行保持其原有上限，不原地改预算。此模式的S/I/D结论限于同墙钟及同整组机器资源的表现；API消耗可能不同，不能称为同美元或同token成本的架构净收益。
 
 有已核实价格时仍通过`api_pricing`记录美元估算；无价格的请求保留原始token记录、不编造美元数，不因价格缺失中断只按时间的任务。模型可用范围仍由已绑定的solution_api资源决定。若明确设置`budget.api_usd_limit`，必须按请求模型ID登记`input_usd_per_million`、`output_usd_per_million`、`max_input_tokens`、`max_output_tokens`、`usage_semantics:total_tokens`及有出处的`source`，控制模型的登记输出上界不得低于本轮研究输出设置。价表与上限随任务冻结，恢复不改价格或扩额。
 

@@ -22,6 +22,11 @@ class APIFundsPending(ValueError):
     pass
 
 
+def optional_limit(values, key):
+    value = values.get(key)
+    return float('inf') if value is None else value
+
+
 class ModelBudget:
     def __init__(self, root, config, parent=None):
         self.root, self.config = Path(root), config
@@ -285,8 +290,8 @@ class ModelBudget:
     def exhausted(self):
         b = self.config['budget']
         return ('closed_epoch' in self.data or (self.parent is not None and self.parent.exhausted()) or time.time() >= b['deadline_epoch'] or
-                self.data['model_requests'] >= b.get('model_requests', float('inf')) or
-                self.data['request_bytes'] >= b.get('request_bytes', float('inf')))
+                self.data['model_requests'] >= optional_limit(b,'model_requests') or
+                self.data['request_bytes'] >= optional_limit(b,'request_bytes'))
 
     def closeout_active(self):
         reserve = self.config.get('closeout', {})
@@ -301,7 +306,7 @@ class ModelBudget:
         return (bool(self.data.get('api_closeout_requested')) or
                 (dollars>0 and limit is not None and Decimal(str(limit))-durable<=Decimal(str(dollars))) or
                 (seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
-                (requests > 0 and self.data['model_requests'] >= self.config['budget'].get('model_requests', float('inf')) - requests))
+                (requests > 0 and self.data['model_requests'] >= optional_limit(self.config['budget'],'model_requests') - requests))
 
     def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True, input_tokens_bound=None):
         with self.lock:
@@ -314,9 +319,9 @@ class ModelBudget:
                 return None
             own = [r for r in self.data['requests'] if r['owner'] == owner]
             limits = self.owner_limits.get(owner, {})
-            if (self.exhausted() or self.data['request_bytes'] + size > self.config['budget'].get('request_bytes', float('inf')) or
-                len(own) >= limits.get('model_requests', float('inf')) or
-                sum(r['request_bytes'] for r in own) + size > limits.get('request_bytes', float('inf'))):
+            if (self.exhausted() or self.data['request_bytes'] + size > optional_limit(self.config['budget'],'request_bytes') or
+                len(own) >= optional_limit(limits,'model_requests') or
+                sum(r['request_bytes'] for r in own) + size > optional_limit(limits,'request_bytes')):
                 self.denied_owners.add(owner)
                 self.denied_reasons[owner] = 'model_allocation_exhausted'
                 return None

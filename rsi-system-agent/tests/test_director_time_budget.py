@@ -120,3 +120,12 @@ class TimeBudgetTests(unittest.TestCase):
                 f.config['mcp']['binding']['gpu_seconds_budget']=0
                 validate(f.config)
 
+    def test_explicit_null_request_limits_mean_unlimited_for_group_and_owner(self):
+        f=self.fixture();f.config['budget'].update(model_requests=None,request_bytes=None)
+        c=self.controller(f)
+        task=f.task('nullable');task['budget'].update(model_requests=None,request_bytes=None)
+        c.dispatch(task)
+        for _ in range(25):self.assertIsNotNone(c.budget.reserve('nullable',200000))
+        self.assertIsNone(c.budget_context()['remaining']['model_requests'])
+        self.assertFalse(c.budget.exhausted())
+

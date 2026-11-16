@@ -21,7 +21,7 @@ import traceback
 import uuid
 
 from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, transport_interrupted, write_json
-from rsi_agent.director_budget import ModelBudget
+from rsi_agent.director_budget import ModelBudget, optional_limit
 from rsi_agent.director_outcomes import outcome_tags
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
@@ -69,9 +69,9 @@ def validate(config):
         if not positive(budget.get(key)):
             raise ValueError('Explicit positive whole-system budget required: ' + key)
     for key in ('model_requests', 'request_bytes'):
-        if key in budget and not positive(budget[key]):
+        if budget.get(key) is not None and not positive(budget[key]):
             raise ValueError('Optional budget limit must be positive: ' + key)
-    if any(type(budget[k]) is not int for k in ('model_requests', 'request_bytes', 'max_output_tokens') if k in budget):
+    if any(type(budget[k]) is not int for k in ('model_requests', 'request_bytes', 'max_output_tokens') if budget.get(k) is not None):
         raise ValueError('Request, byte and output limits must be integers')
     gpu_seconds = budget.get('gpu_seconds')
     binding = config.get('mcp', {}).get('binding', {})
@@ -103,11 +103,11 @@ def validate(config):
             raise ValueError('Closeout reserves must be nonnegative integers')
     if reserve and config['condition'] != 'D':
         raise ValueError('Director closeout reserve applies to D; S/I keep their own completion contract')
-    if reserve.get('model_requests',0) and 'model_requests' not in budget:
+    if reserve.get('model_requests',0) and budget.get('model_requests') is None:
         raise ValueError('Request closeout reserve needs a declared request limit; time-only runs reserve seconds')
     if reserve.get('api_usd',0) and budget.get('api_usd_limit') is None:
         raise ValueError('Dollar closeout reserve needs a declared dollar limit; time-only runs reserve seconds')
-    if reserve.get('model_requests', 0) >= budget.get('model_requests', float('inf')) or reserve.get('seconds', 0) >= budget['deadline_epoch'] - time.time():
+    if reserve.get('model_requests', 0) >= optional_limit(budget,'model_requests') or reserve.get('seconds', 0) >= budget['deadline_epoch'] - time.time():
         raise ValueError('Closeout reserve must fit inside this round total')
     if config['backend'] == 'native':
         if not config.get('authorization_ref'):
@@ -856,7 +856,7 @@ class Controller:
         reserve = self.config.get('closeout', {})
         research_deadline = self.research_deadline()
         def remaining(key, reserve_amount=0):
-            return max(0, limits[key] - reserve_amount - self.budget.data[key]) if key in limits else None
+            return max(0, limits[key] - reserve_amount - self.budget.data[key]) if limits.get(key) is not None else None
         total=limits.get('gpu_seconds',0)
         ledger=self.root/'control/GPU_BUDGET.json'
         jobs=list(read_json(ledger).get('jobs',{}).values()) if ledger.exists() else []
