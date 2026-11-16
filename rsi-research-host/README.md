@@ -1,5 +1,11 @@
 # RSI 研究宿主
 
+新任务可只声明绝对截止、收尾时间与机器资源，不设美元、请求数和字节上限；已有明确上限的冻结任务保持原约束。preflight把未声明的请求/字节上限报告为pass、evidence=null；不能把null当成余额零。价格可用于用量估计，只有设置美元上限时才作为金额准入条件。
+
+交付评分可配置`delivery_validation.coverage_policy:{minimum_usable_fraction:0.95}`。任务的只读Host评分器必须从实际重放、原始缓存或逐行执行记录计算`strategy_coverage`数组，每项包含`id`及`development`/`test`的`eligible`、`attempted`、`parsed`、`usable`，可附`fallback`、`changed`。eligible必须在生成结果可见前按输入规则确定；门控后的模型意见不是缩小分母的理由。Host共享入口核对计数关系，以usable/eligible准入并独立计算回退、解析率，预测不变不等于策略没执行。零触发行显式报告，不要求两个数据集触发比例相同。任务评分器负责覆盖所有声明策略；不能照搬研究者的通过布尔值或汇总数。覆盖协议绑定评分回执，旧包重放通过记录不能绕过新任务要求。
+
+完整输出落盘后，在同一推理/收尾脚本尾部调用`python3 /actual/host/rsi-host save-candidate --request SAVE.json`。SAVE使用`workspace`、`task_id`、`candidate`（开发预测路径）、`delivery_path`（目录或归档）、可选`action:checkpoint|finish`及`next_plan`。该入口只登记已有文件，写`RETURN.json`和独立的`CANDIDATE_CHECKPOINT.json`；不运行模型、不编造分数、不宣称交付合格。真正资格仍由原evaluate-candidate验证。先登记再写长报告，原生会话截断也保留明确检查点，未登记的零散文件不自动参与选优。
+
 交付资格评分接收完整目录或归档文件；目录在原`evaluate-candidate`入口统一冻结为ZIP，按内容验证及复用回执。交付拒收保留已有有效开发评分。控制器在每条线终态以及整轮结束时调用现有`close-gpu-jobs`清理对应工作区；该操作只核实/停止已登记作业，不新增或延长GPU授权。
 
 `rsi-host prepare-startpoint --request REQUEST.json`使用所选实际成品和共同评价协议生成起点manifest；`evaluate-candidate`对冻结副本执行指定评分器，或复用调用者明确核对且字节一致的旧结果。评分回执记录成品、协议、来源、有效性和主分数，留在任务侧。请求可用command中的`{candidate}`、`{output}`、`{workspace}`绑定实际路径；原截止控制整个评分，失败保留日志与部分产物。

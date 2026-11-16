@@ -13,6 +13,52 @@ import zipfile
 from rsi_ml.native_execution import read, save, terminate_tree
 
 
+class StrategyCoverageError(ValueError):
+    reason_code = 'DELIVERY_STRATEGY_COVERAGE'
+
+
+def validate_strategy_coverage(result, policy):
+    """Check counts computed by the task's Host scorer, not researcher pass flags.
+
+    Eligibility is decided before a model response is available. A successful
+    strategy can leave a prediction unchanged; changed rows are not coverage.
+    """
+    minimum = policy.get('minimum_usable_fraction') if isinstance(policy, dict) else None
+    if type(minimum) not in (int, float) or not math.isfinite(minimum) or not 0 < minimum <= 1:
+        raise StrategyCoverageError('Declare a strategy minimum_usable_fraction in (0, 1]')
+    strategies = result.get('strategy_coverage')
+    if not isinstance(strategies, list) or not strategies:
+        raise StrategyCoverageError('Host scorer must report strategy_coverage counts for the candidate')
+    checked = []
+    seen = set()
+    for strategy in strategies:
+        ident = strategy.get('id') if isinstance(strategy, dict) else None
+        if not isinstance(ident, str) or not ident or ident in seen:
+            raise StrategyCoverageError('Coverage needs unique nonempty strategy IDs')
+        seen.add(ident)
+        splits = {}
+        for split in ('development', 'test'):
+            counts = strategy.get(split)
+            if not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0
+                    for k in ('eligible', 'attempted', 'parsed', 'usable')):
+                raise StrategyCoverageError('Missing nonnegative Host counts for '+ident+':'+split)
+            eligible, attempted, parsed, usable = (counts[k] for k in ('eligible', 'attempted', 'parsed', 'usable'))
+            if not usable <= parsed <= attempted <= eligible:
+                raise StrategyCoverageError('Inconsistent strategy counts for '+ident+':'+split)
+            fallback = eligible - usable
+            if 'fallback' in counts and counts['fallback'] != fallback:
+                raise StrategyCoverageError('Fallback count differs for '+ident+':'+split)
+            fraction = usable / eligible if eligible else None
+            splits[split] = {**counts, 'fallback':fallback, 'usable_fraction':fraction,
+                             'parse_fraction':parsed/attempted if attempted else None}
+            if eligible and usable < minimum * eligible:
+                raise StrategyCoverageError('Strategy coverage below declared minimum: '+ident+':'+split+
+                    ' usable '+str(usable)+'/'+str(eligible)+'; minimum '+str(minimum))
+        checked.append({'id':ident, **splits})
+    return {'valid':True, 'minimum_usable_fraction':minimum, 'strategies':checked,
+            'scope':'Task Host scorer counts; unchanged predictions can be successfully processed. No performance claim.'}
+
+
 def same_file(left, right):
     left, right = Path(left), Path(right)
     if left.stat().st_size != right.stat().st_size:
@@ -36,6 +82,8 @@ def validate_result(result, settings):
     for key, expected in settings.get('expected', {}).items():
         if result.get(key) != expected:
             raise ValueError('Scoring protocol differs at ' + key)
+    if settings.get('coverage_policy') is not None:
+        result['strategy_coverage_validation'] = validate_strategy_coverage(result, settings['coverage_policy'])
     return value
 
 
@@ -69,6 +117,9 @@ def _evaluate(request):
             raise ValueError('Existing evaluation belongs to different or invalid candidate bytes')
         if (receipt['metric'], receipt['mode'], receipt['protocol']) != (settings['metric'], settings['mode'], settings.get('expected', {})):
             raise ValueError('Existing evaluation uses a different scoring protocol')
+        if receipt.get('coverage_policy') != settings.get('coverage_policy'):
+            raise ValueError('Existing evaluation uses a different strategy coverage policy')
+        validate_result(receipt['results'], settings)
         if scope == 'delivery' and not same_file(request['development_candidate'], receipt['development_candidate']):
             raise ValueError('Delivery receipt belongs to a different development candidate')
         return receipt
@@ -91,6 +142,8 @@ def _evaluate(request):
             old_receipt = read(prior['receipt'])
             if (old_receipt['metric'], old_receipt['mode'], old_receipt['protocol']) != (
                     settings['metric'], settings['mode'], settings.get('expected', {})):
+                continue
+            if old_receipt.get('coverage_policy') != settings.get('coverage_policy'):
                 continue
             if scope == 'delivery' and (old_receipt.get('scope') != 'delivery' or
                     not same_file(request['development_candidate'], old_receipt['development_candidate'])):
@@ -150,6 +203,8 @@ def _evaluate(request):
         'mode': settings['mode'], 'value': value, 'results': result,
         'protocol': settings.get('expected', {}), 'provenance': provenance,
         'started_epoch': started, 'ended_epoch': time.time()}
+    if settings.get('coverage_policy') is not None:
+        receipt['coverage_policy'] = settings['coverage_policy']
     if scope == 'delivery':
         receipt['development_candidate'] = request['development_candidate']
     save(receipt_path, receipt)
@@ -178,10 +233,48 @@ def evaluate(request):
         delivery.update(valid=True, candidate=result['candidate'], results=result['results'])
     except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
         delivery['reason'] = str(error)
-        save(folder / 'REJECTION.json', {'valid': False, 'reason': str(error), 'ended_epoch': time.time()})
+        delivery['reason_code'] = getattr(error, 'reason_code', 'DELIVERY_INCOMPLETE')
+        save(folder / 'REJECTION.json', {'valid': False, 'reason': str(error),
+            'reason_code':delivery['reason_code'], 'ended_epoch': time.time()})
     receipt['delivery'] = delivery
     save(Path(request['evidence']) / 'RECEIPT.json', receipt)
     return receipt
+
+
+def save_candidate(request):
+    """Register existing outputs immediately, before a narrative/native turn ends.
+
+    No model, replay or score runs here. The existing Host evaluation still
+    decides whether the saved checkpoint can enter final selection.
+    """
+    workspace = Path(request['workspace']).resolve()
+    def owned(value):
+        value = Path(value)
+        value = (workspace/value).resolve() if not value.is_absolute() else value.resolve()
+        if not value.is_relative_to(workspace):
+            raise ValueError('Saved candidate paths must belong to the task workspace')
+        return value
+    candidate = owned(request['candidate'])
+    delivery = owned(request['delivery_path'])
+    if not candidate.is_file() or not (delivery.is_file() or delivery.is_dir()):
+        raise ValueError('Save existing development predictions and a delivery directory/archive')
+    task_id = request['task_id']
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError('Save the actual task_id')
+    action = request.get('action', 'checkpoint')
+    if action not in ('checkpoint', 'finish'):
+        raise ValueError('Saved candidate action must be checkpoint or finish')
+    result = {'schema_version':1, 'task_id':task_id, 'action':action, 'status':'completed',
+        'conclusion':'Candidate files registered; Host scoring and delivery qualification pending.',
+        'reason':'Saved before the native report finishes; no score or delivery success is claimed.',
+        'evidence_level':'unverified_candidate', 'evaluation':{'config':None, 'results':None},
+        'negative_findings':[], 'artifacts':[str(candidate), str(delivery)],
+        'raw_records':request.get('raw_records', []),
+        'candidate':{'path':str(candidate), 'delivery_path':str(delivery)},
+        'next_plan':request.get('next_plan'), 'saved_epoch':time.time()}
+    save(workspace/'CANDIDATE_CHECKPOINT.json', result)
+    save(workspace/'RETURN.json', result)
+    return result
 
 
 def prepare_startpoint(request):
@@ -278,10 +371,15 @@ def main(operation, argv=None):
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
-        result = prepare_startpoint(request) if operation == 'prepare-startpoint' else evaluate(request)
-        print(json.dumps({'status': 'ready', 'valid': result.get('valid'), 'value': result.get('value')}))
+        if operation == 'save-candidate':
+            result = save_candidate(request)
+            print(json.dumps({'status':'registered', 'host_qualified':False, 'task_id':result['task_id']}))
+        else:
+            result = prepare_startpoint(request) if operation == 'prepare-startpoint' else evaluate(request)
+            print(json.dumps({'status': 'ready', 'valid': result.get('valid'), 'value': result.get('value')}))
         return 0
     except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
-        save(Path(request['evidence']) / 'ERROR.json', {'status': 'failed',
+        evidence = request.get('evidence') or str(Path(request['workspace'])/'artifacts/candidate-save')
+        save(Path(evidence) / 'ERROR.json', {'status': 'failed',
             'error_type': type(error).__name__, 'reason': str(error), 'ended_epoch': time.time()})
         return 1

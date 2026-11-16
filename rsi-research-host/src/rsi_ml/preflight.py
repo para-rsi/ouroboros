@@ -87,7 +87,7 @@ def check(config_path, workspace, *, native=False, modules=()):
     budget = config.get('budget', {})
     for name in ('deadline_epoch', 'model_requests', 'request_bytes', 'max_output_tokens'):
         value = budget.get(name)
-        good = (isinstance(value, (int, float)) and not isinstance(value, bool)
+        good = (name in ('model_requests','request_bytes') and name not in budget) or (isinstance(value, (int, float)) and not isinstance(value, bool)
                 and value > (time.time() if name == 'deadline_epoch' else 0))
         add('budget.' + name, 'pass' if good else 'fail', value,
             'Explicit new authorization is required; old task budgets are not reused.')
@@ -134,9 +134,9 @@ def check(config_path, workspace, *, native=False, modules=()):
     if config.get('backend') == 'native':
         import math
         usd = budget.get('api_usd_limit')
-        usd_ok = type(usd) in (int, float) and math.isfinite(usd) and usd >= 0
+        usd_ok = usd is None or (type(usd) in (int, float) and math.isfinite(usd) and usd >= 0)
         add('budget.api_usd_limit', 'pass' if usd_ok else 'fail', usd,
-            'Native runs require an explicit shared API dollar limit.')
+            'An omitted dollar limit means time-only admission; declared limits must be finite and nonnegative.')
         model_name = config.get('model', {}).get('name')
         price = (config.get('api_pricing') or {}).get(model_name) if model_name else None
         price_ok = (isinstance(price, dict) and bool(price.get('source')) and
@@ -145,10 +145,10 @@ def check(config_path, workspace, *, native=False, modules=()):
                 for k in ('input_usd_per_million', 'output_usd_per_million')) and
             all(type(price.get(k)) is int and price[k] > 0 for k in ('max_input_tokens', 'max_output_tokens')) and
             (not isinstance(budget.get('max_output_tokens'), int) or price['max_output_tokens'] >= budget['max_output_tokens']))
-        add('api_pricing', 'pass' if price_ok else 'fail', model_name,
-            'Native runs require explicit model API pricing covering max_output_tokens.')
+        add('api_pricing', 'pass' if price_ok or usd is None else 'fail', model_name,
+            'Pricing is required for dollar admission; time-only runs retain usage without inventing missing prices.')
         reserve = config.get('closeout', {})
-        if config.get('condition') == 'D' and reserve.get('model_requests', 0):
+        if usd is not None and config.get('condition') == 'D' and reserve.get('model_requests', 0):
             reserve_usd = reserve.get('api_usd')
             reserve_ok = (usd_ok and type(reserve_usd) in (int, float) and
                           math.isfinite(reserve_usd) and 0 <= reserve_usd <= usd)

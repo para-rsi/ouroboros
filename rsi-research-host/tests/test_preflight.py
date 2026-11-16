@@ -95,9 +95,10 @@ class PreflightTests(unittest.TestCase):
             check(self.config_path, workspace, native=True)
         self.assertNotIn(workspace, run.call_args.kwargs['readonly_extra'])
 
-    def test_native_backend_requires_api_usd_limit_pricing_and_D_closeout_dollars(self):
+    def test_declared_native_dollar_budget_requires_valid_price_and_closeout_dollars(self):
         self.config.update(backend='native', condition='D', model={'name': 'fixture-model'},
                            closeout={'seconds': 60, 'model_requests': 2})
+        self.config['budget']['api_usd_limit'] = -1
         blocked = self.run_check()
         self.assertEqual(blocked['status'], 'blocked')
         self.assertIn('budget.api_usd_limit', blocked['blockers'])
@@ -113,6 +114,20 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn('budget.api_usd_limit', ready['blockers'])
         self.assertNotIn('api_pricing', ready['blockers'])
         self.assertNotIn('closeout.api_usd', ready['blockers'])
+
+    def test_time_only_native_preflight_does_not_require_money_or_request_caps(self):
+        for condition in ('S','I','D'):
+            with self.subTest(condition=condition):
+                self.config.update(backend='native', condition=condition,
+                                   model={'name':'fixture-model'}, closeout={'seconds':5} if condition=='D' else {})
+                for key in ('model_requests','request_bytes','api_usd_limit'):
+                    self.config['budget'].pop(key,None)
+                result = self.run_check()
+                self.assertFalse(any(k in result['blockers'] for k in
+                    ('budget.model_requests','budget.request_bytes','budget.api_usd_limit','api_pricing','closeout.api_usd')))
+                checks = {r['name']:r for r in result['checks']}
+                self.assertIsNone(checks['budget.model_requests']['evidence'])
+                self.assertEqual(checks['budget.model_requests']['status'],'pass')
 
     def test_gpu_runtime_script_drift_is_blocked_in_preflight_until_synced(self):
         local_rt = self.root / 'shared-gpu3-runtime'
