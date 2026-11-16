@@ -40,10 +40,10 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(result['identity']['scope'], 'host')
 
     def test_missing_budget_is_blocked_instead_of_reusing_old_budget(self):
-        self.config['budget']['model_requests'] = None
+        self.config['budget']['deadline_epoch'] = None
         result = self.run_check()
         self.assertEqual(result['status'], 'blocked')
-        self.assertIn('budget.model_requests', result['blockers'])
+        self.assertIn('budget.deadline_epoch', result['blockers'])
 
     def test_missing_input_blocks_before_native_launch(self):
         self.config['inputs']['p_path'] = 'missing'
@@ -134,6 +134,10 @@ class PreflightTests(unittest.TestCase):
                 checks = {r['name']:r for r in result['checks']}
                 self.assertIsNone(checks['budget.model_requests']['evidence'])
                 self.assertEqual(checks['budget.model_requests']['status'],'pass')
+                self.config['budget'].update(model_requests=None,request_bytes=None)
+                nullable=self.run_check()
+                self.assertNotIn('budget.model_requests',nullable['blockers'])
+                self.assertNotIn('budget.request_bytes',nullable['blockers'])
 
     def test_gpu_runtime_script_drift_is_blocked_in_preflight_until_synced(self):
         local_rt = self.root / 'shared-gpu3-runtime'

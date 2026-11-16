@@ -87,7 +87,7 @@ def check(config_path, workspace, *, native=False, modules=()):
     budget = config.get('budget', {})
     for name in ('deadline_epoch', 'model_requests', 'request_bytes', 'max_output_tokens'):
         value = budget.get(name)
-        good = (name in ('model_requests','request_bytes') and name not in budget) or (isinstance(value, (int, float)) and not isinstance(value, bool)
+        good = (name in ('model_requests','request_bytes') and value is None) or (isinstance(value, (int, float)) and not isinstance(value, bool)
                 and value > (time.time() if name == 'deadline_epoch' else 0))
         add('budget.' + name, 'pass' if good else 'fail', value,
             'Explicit new authorization is required; old task budgets are not reused.')
