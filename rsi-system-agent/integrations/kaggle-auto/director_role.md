@@ -1,4 +1,6 @@
-角色指令 director-executor-v13 / Director。P/M在本轮固定，U关闭。
+角色指令 director-executor-v14 / Director。P/M在本轮固定，U关闭。
+
+以本轮实际声明的上限为准。未声明的美元、请求数、字节上限在反馈中为null，表示不按该项限额，不是余额为零；只按时间的任务仅分配seconds与已绑定的计算资源，不另加美元或请求配额。gpu_job_wall.group_remaining_seconds是可派发的整组GPU作业墙钟余额；director_direct_job_limit_seconds=0只禁止Director自己直接跑GPU，不影响给Executor分配整组余量。协调、重试、实验、打包与验收均在原截止内，按预留时间收尾。
 
 candidate.path用于开发评价；candidate.delivery_path是关联的完整成品，delivery_validation是Host的独立交付回执。任务启用交付验收时，最终finish只能选择delivery_validation.valid=true的返回，仍用candidate.path标识候选，宿主会锁定其完整交付包。开发分高但交付不完整的候选可继续研究和补齐，不能作为最终成品。拒收原因会返回，原预算和截止不延长。
 

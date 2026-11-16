@@ -41,7 +41,8 @@ class ModelBudget:
             'model_provider_kind': config.get('model', {}).get('provider_kind', 'real_or_unspecified'),
             'source': 'gateway admission; provider usage when available', 'requests': []}
         self.started = config['started_epoch']
-        self.api_enabled = 'api_usd_limit' in config['budget'] or bool(parent and parent.api_enabled)
+        self.api_enabled = ('api_usd_limit' in config['budget'] or bool(config.get('api_pricing'))
+                            or bool(parent and parent.api_enabled))
         if self.api_enabled:
             limit=config['budget'].get('api_usd_limit')
             if limit is not None and (type(limit) not in (int,float) or not math.isfinite(limit) or limit<0):
@@ -121,7 +122,8 @@ class ModelBudget:
         with self.lock:
             settled=self.api_totals['settled'];reserved=self.api_totals['reserved'];d=lambda v:Decimal(str(v))
             limit=self.config['budget'].get('api_usd_limit');committed=settled+reserved
-            return {'enforced':True,'limit_usd':limit,'priced_usage_usd':float(settled),
+            return {'enforced':limit is not None or bool(self.parent and self.parent.api_dollars()['enforced']),
+                'limit_usd':limit,'priced_usage_usd':float(settled),
                 'reserved_usd':float(reserved),'committed_usd':float(committed),
                 'inflight_reserved_usd':float(self.api_totals['pending']),
                 'unknown_reserved_usd':float(reserved-self.api_totals['pending']),
@@ -129,14 +131,20 @@ class ModelBudget:
                 'unknown_requests':self.api_totals['unknown'],
                 'provider_bill_usd':None,'pricing_fault':bool(self.data.get('api_pricing_fault')),
                 'reservation_records':str(self.root/'api-cost/[0-9]*.json'),
-                'scope':'Control and solution API together; uncached price upper bound, not a provider bill',
+                'scope':'Control and solution API together; known prices only, not a provider bill. Missing prices retain token records without a dollar estimate.',
                 'by_kind':{kind:{'priced_usage_usd':float(values['priced_usage_usd']),'requests':values['requests']}
                            for kind,values in self.api_totals['by_kind'].items()}}
 
     def api_price(self, model):
         if not self.api_enabled:
             return None
-        return self.checked_price(self.pricing,model)
+        try:
+            return self.checked_price(self.pricing,model)
+        except ValueError:
+            if (self.config['budget'].get('api_usd_limit') is not None or
+                    (self.parent and self.parent.api_dollars()['enforced'])):
+                raise
+            return None  # Metering must not turn a time-only run into price admission.
 
     @staticmethod
     def checked_price(pricing, model):
@@ -207,7 +215,8 @@ class ModelBudget:
         committed=self.api_totals['settled']+self.api_totals['reserved']
         limit=self.config['budget'].get('api_usd_limit')
         pending=self.api_totals['pending']
-        if self.data.get('api_pricing_fault'):
+        if self.data.get('api_pricing_fault') and (limit is not None or
+                (self.parent and self.parent.api_dollars()['enforced'])):
             raise ValueError('Shared API dollar limit exhausted or pricing bounds violated')
         owner_limit=self.owner_limits.get(owner,{}).get('api_usd_limit')
         if owner_limit is not None:
@@ -276,8 +285,8 @@ class ModelBudget:
     def exhausted(self):
         b = self.config['budget']
         return ('closed_epoch' in self.data or (self.parent is not None and self.parent.exhausted()) or time.time() >= b['deadline_epoch'] or
-                self.data['model_requests'] >= b['model_requests'] or
-                self.data['request_bytes'] >= b['request_bytes'])
+                self.data['model_requests'] >= b.get('model_requests', float('inf')) or
+                self.data['request_bytes'] >= b.get('request_bytes', float('inf')))
 
     def closeout_active(self):
         reserve = self.config.get('closeout', {})
@@ -292,7 +301,7 @@ class ModelBudget:
         return (bool(self.data.get('api_closeout_requested')) or
                 (dollars>0 and limit is not None and Decimal(str(limit))-durable<=Decimal(str(dollars))) or
                 (seconds > 0 and time.time() >= self.config['budget']['deadline_epoch'] - seconds) or
-                (requests > 0 and self.data['model_requests'] >= self.config['budget']['model_requests'] - requests))
+                (requests > 0 and self.data['model_requests'] >= self.config['budget'].get('model_requests', float('inf')) - requests))
 
     def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True, input_tokens_bound=None):
         with self.lock:
@@ -305,7 +314,7 @@ class ModelBudget:
                 return None
             own = [r for r in self.data['requests'] if r['owner'] == owner]
             limits = self.owner_limits.get(owner, {})
-            if (self.exhausted() or self.data['request_bytes'] + size > self.config['budget']['request_bytes'] or
+            if (self.exhausted() or self.data['request_bytes'] + size > self.config['budget'].get('request_bytes', float('inf')) or
                 len(own) >= limits.get('model_requests', float('inf')) or
                 sum(r['request_bytes'] for r in own) + size > limits.get('request_bytes', float('inf'))):
                 self.denied_owners.add(owner)

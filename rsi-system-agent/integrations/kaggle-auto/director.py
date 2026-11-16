@@ -25,7 +25,7 @@ from rsi_agent.director_budget import ModelBudget
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v13'
+ROLE_VERSION = 'director-executor-v14'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -54,19 +54,23 @@ def validate(config):
         if policy!='fixed-deadline':
             raise ValueError('Native S/I/D research comparisons require fixed-deadline')
         usd=budget.get('api_usd_limit')
-        if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
-            raise ValueError('New native runs require an explicit shared API dollar limit')
-        price=ModelBudget.checked_price(config.get('api_pricing',{}),config['model']['name'])
-        if price['max_output_tokens']<budget['max_output_tokens']:
-            raise ValueError('Priced model output bound is below the requested research output limit')
+        if usd is not None:
+            if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
+                raise ValueError('Shared API dollar limit must be finite and nonnegative')
+            price=ModelBudget.checked_price(config.get('api_pricing',{}),config['model']['name'])
+            if price['max_output_tokens']<budget['max_output_tokens']:
+                raise ValueError('Priced model output bound is below the requested research output limit')
         config.setdefault('delivery_reserve_seconds',config.get('closeout',{}).get('seconds',0))
         if config['condition']=='D' and config.get('closeout',{}).get('seconds',0)!=config['delivery_reserve_seconds']:
             raise ValueError('Use one matching delivery/Director closeout reserve inside the original window')
     execution_policy(config.get('research_stop_policy', 'agent-decides'),config.get('delivery_reserve_seconds',0))
-    for key in ('deadline_epoch', 'model_requests', 'request_bytes', 'max_output_tokens'):
+    for key in ('deadline_epoch', 'max_output_tokens'):
         if not positive(budget.get(key)):
             raise ValueError('Explicit positive whole-system budget required: ' + key)
-    if any(type(budget[k]) is not int for k in ('model_requests', 'request_bytes', 'max_output_tokens')):
+    for key in ('model_requests', 'request_bytes'):
+        if key in budget and not positive(budget[key]):
+            raise ValueError('Optional budget limit must be positive: ' + key)
+    if any(type(budget[k]) is not int for k in ('model_requests', 'request_bytes', 'max_output_tokens') if k in budget):
         raise ValueError('Request, byte and output limits must be integers')
     gpu_seconds = budget.get('gpu_seconds')
     if gpu_seconds != 0:
@@ -85,7 +89,8 @@ def validate(config):
                      delivery.get('mode') != 'max' or not isinstance(delivery.get('command'), list)):
         raise ValueError('Delivery qualification needs development evaluation and a delivery_valid scorer')
     reserve = config.get('closeout', {})
-    if config['backend']=='native' and config['condition']=='D' and reserve.get('model_requests',0):
+    if (config['backend']=='native' and config['condition']=='D' and
+            budget.get('api_usd_limit') is not None and reserve.get('model_requests',0)):
         dollars=reserve.get('api_usd')
         if type(dollars) not in (int,float) or not math.isfinite(dollars) or not 0<=dollars<=budget['api_usd_limit']:
             raise ValueError('Declare Director closeout API dollars inside the shared limit')
@@ -95,7 +100,11 @@ def validate(config):
             raise ValueError('Closeout reserves must be nonnegative integers')
     if reserve and config['condition'] != 'D':
         raise ValueError('Director closeout reserve applies to D; S/I keep their own completion contract')
-    if reserve.get('model_requests', 0) >= budget['model_requests'] or reserve.get('seconds', 0) >= budget['deadline_epoch'] - time.time():
+    if reserve.get('model_requests',0) and 'model_requests' not in budget:
+        raise ValueError('Request closeout reserve needs a declared request limit; time-only runs reserve seconds')
+    if reserve.get('api_usd',0) and budget.get('api_usd_limit') is None:
+        raise ValueError('Dollar closeout reserve needs a declared dollar limit; time-only runs reserve seconds')
+    if reserve.get('model_requests', 0) >= budget.get('model_requests', float('inf')) or reserve.get('seconds', 0) >= budget['deadline_epoch'] - time.time():
         raise ValueError('Closeout reserve must fit inside this round total')
     if config['backend'] == 'native':
         if not config.get('authorization_ref'):
@@ -115,7 +124,7 @@ def validate(config):
         if preflight.get('versions', {}).get('host_source') != str(Path(config['native']['host_source']).resolve()):
             raise ValueError('Preflight must check this exact Host source')
         for key in ('deadline_epoch', 'model_requests', 'request_bytes', 'max_output_tokens', 'gpu_seconds'):
-            if checks.get('budget.' + key, {}).get('evidence') != budget[key]:
+            if checks.get('budget.' + key, {}).get('evidence') != budget.get(key):
                 raise ValueError('Preflight budget differs: ' + key)
     if config['condition'] in ('S', 'I'):
         tasks = config['independent_tasks']
@@ -512,10 +521,13 @@ class Controller:
             raise ValueError('A native Executor needs API dollars for its control model even when it uses no solution API. Set a positive api_usd_limit or omit it to share the group budget; zero prevents the Executor from thinking')
         for key in ('model_requests', 'request_bytes'):
             limit = task['budget'].get(key)
-            if limit is not None and (type(limit) is not int or limit <= 0 or limit > self.config['budget'][key]):
+            total = self.config['budget'].get(key)
+            if limit is not None and (total is None or type(limit) is not int or limit <= 0 or limit > total):
                 raise ValueError('Executor allocation exceeds the whole-system budget: ' + key)
-            if self.config['condition'] == 'I' and limit != self.config['budget'][key] // self.config['max_executors']:
+            if self.config['condition'] == 'I' and total is not None and limit != total // self.config['max_executors']:
                 raise ValueError('I instances require fixed equal request/byte allocations without transfer')
+        if task['budget'].get('api_usd_limit') is not None and self.config['budget'].get('api_usd_limit') is None:
+            raise ValueError('Time-only runs allocate seconds, not per-line API dollars')
         if self.budget.api_enabled:
             total=self.config['budget'].get('api_usd_limit')
             dollars=task['budget'].get('api_usd_limit')
@@ -771,19 +783,20 @@ class Controller:
         known=max(frontiers,key=lambda ref:sign*ref['value']) if frontiers else None
         limits=self.config['budget'];requests=self.budget.data['requests']
         if tid is not None and self.config['condition']=='I':
-            request_limit=self.state['tasks'][tid]['task']['budget']['model_requests']
+            request_limit=self.state['tasks'][tid]['task']['budget'].get('model_requests')
             used=sum(r['owner']==tid for r in requests);scope='own_independent_allocation'
-        else:request_limit=limits['model_requests'];used=self.budget.data['model_requests'];scope='whole_condition'
+        else:request_limit=limits.get('model_requests');used=self.budget.data['model_requests'];scope='whole_condition'
         declared=[t['budget']['seconds'] for t in self.config.get('independent_tasks',[])]
         total_seconds=limits.get('time_limit_seconds') or max(declared or [limits['deadline_epoch']-self.config['started_epoch']])
-        seconds=max(0,self.research_deadline()-time.time());left=max(0,request_limit-used)
+        seconds=max(0,self.research_deadline()-time.time());left=max(0,request_limit-used) if request_limit is not None else None
         return {'measured_gain_from_startpoint':sign*(best[0]-start) if best and start is not None else None,
             'best_saved_value':best[0] if best else None,'host_receipt':best[1] if best else None,
             'gap_to_known_best':sign*(known['value']-best[0]) if best and known else None,
             'known_best_reference':known,
             'comparison_note':'Gap is descriptive when a platform/page score and local estimator use different protocols; it is not a controlled performance estimate.',
             'remaining_research_seconds':seconds,'remaining_time_fraction':min(1,seconds/total_seconds) if total_seconds>0 else None,
-            'remaining_model_requests':left,'remaining_request_fraction':left/request_limit,'request_scope':scope}
+            'remaining_model_requests':left,'remaining_request_fraction':left/request_limit if request_limit is not None else None,
+            'request_limit_enforced':request_limit is not None,'request_scope':scope}
 
     def start_director(self):
         number = self.state['director_invocations']
@@ -827,15 +840,26 @@ class Controller:
         limits = self.config['budget']
         reserve = self.config.get('closeout', {})
         research_deadline = self.research_deadline()
+        def remaining(key, reserve_amount=0):
+            return max(0, limits[key] - reserve_amount - self.budget.data[key]) if key in limits else None
+        total=limits.get('gpu_seconds',0)
+        ledger=self.root/'control/GPU_BUDGET.json'
+        jobs=list(read_json(ledger).get('jobs',{}).values()) if ledger.exists() else []
+        charged=sum(j.get('charged_seconds',0) for j in jobs)
+        reserved=sum(j.get('reserved_seconds',0) for j in jobs)
         return {'limits': limits, 'spent': {k: self.budget.data[k] for k in
             ('model_requests', 'request_bytes', 'input_tokens', 'output_tokens', 'cost_usd')},
-            'remaining': {'model_requests': max(0, limits['model_requests'] - self.budget.data['model_requests']),
-                          'request_bytes': max(0, limits['request_bytes'] - self.budget.data['request_bytes']),
+            'remaining': {'model_requests': remaining('model_requests'),
+                          'request_bytes': remaining('request_bytes'),
                           'seconds': max(0, limits['deadline_epoch'] - time.time())},
             'api_dollars':self.budget.api_dollars(),
+            'gpu_job_wall':{'limit_seconds':total,'charged_seconds':charged,'reserved_seconds':reserved,
+                'group_remaining_seconds':max(0,total-charged-reserved),
+                'director_direct_job_limit_seconds':0,
+                'scope':'Shared group GPU job wall time; Director may dispatch Executor allocations even though its direct-job limit is zero'},
             'phase': self.state['phase'], 'closeout': self.config.get('closeout', {}),
             'research_remaining': {
-                'model_requests': max(0, limits['model_requests'] - reserve.get('model_requests', 0) - self.budget.data['model_requests']) if self.state['phase'] == 'research' else 0,
+                'model_requests': remaining('model_requests',reserve.get('model_requests',0)) if self.state['phase'] == 'research' else 0,
                 'seconds': max(0, research_deadline - time.time()) if self.state['phase'] == 'research' else 0},
             'research_deadline_epoch': research_deadline,
             'source': str(self.root / 'live/COST.json')}

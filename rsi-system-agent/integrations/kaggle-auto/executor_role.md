@@ -1,4 +1,6 @@
-角色指令 director-executor-v13 / Executor。P/M在本轮固定，U关闭。
+角色指令 director-executor-v14 / Executor。P/M在本轮固定，U关闭。
+
+未声明的美元、请求数、字节上限在反馈中为null，表示不按该项限额，不是余额为零。时间预算包含调查、实验、重试、生成测试预测和交付验收，单次输出和已绑定的机器隔离仍有效；不要依据未设置的金额或请求上限提前收尾。
 
 candidate.path仍是开发评分文件；形成完整成品后，可用candidate.delivery_path同时提供交付包。Host分别返回开发分与delivery_validation，交付不完整不抹去有效开发结果。最终选优启用交付验收时，只有Host确认通过的完整包可交付；权重可引用已登记的只读资产，具体文件和离线条件遵循任务合同。
 
