@@ -95,6 +95,8 @@ def check(config_path, workspace, *, native=False, modules=()):
     gpu_binding = config.get('mcp', {}).get('binding', {})
     gpu_bound = (gpu_seconds == 0 or (type(gpu_seconds) is int and
         gpu_seconds > 0 and gpu_binding.get('gpu_seconds_budget') == gpu_seconds and gpu_binding.get('gpu_mib',0) > 0))
+    if gpu_seconds == 0 and gpu_binding.get('gpu_mib',0) and gpu_binding.get('gpu_seconds_budget') != 0:
+        gpu_bound = False
     add('budget.gpu_seconds', 'pass' if gpu_bound else 'fail',gpu_seconds,
         'Nonzero GPU job-wall budget uses one group ledger and per-line allocations; accelerator execution is tested separately.')
     host_env_ref = config.get('mcp', {}).get('host_environment_file')

@@ -70,6 +70,12 @@ class PreflightTests(unittest.TestCase):
         self.assertIn('budget.deadline_epoch', result['blockers'])
         self.assertIn('budget.gpu_seconds', result['blockers'])
 
+    def test_cpu_only_preflight_rejects_a_stale_gpu_service_allocation(self):
+        self.config['mcp']={'binding':{'gpu_mib':80000,'gpu_seconds_budget':100}}
+        self.assertIn('budget.gpu_seconds',self.run_check()['blockers'])
+        self.config['mcp']['binding']['gpu_seconds_budget']=0
+        self.assertNotIn('budget.gpu_seconds',self.run_check()['blockers'])
+
     def test_native_payload_reports_read_failure_and_missing_import(self):
         output = self.root/'probe.json'
         native_probe([str(self.root/'missing')], ['_rsi_missing_dependency_fixture'], str(output))
