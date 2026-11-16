@@ -1,0 +1,97 @@
+"""Saved deliveries survive native report failure, without guessing files."""
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import test_director_regressions as fixtures
+from rsi_agent.bridge import write_json
+
+
+class SavedCheckpointTests(unittest.TestCase):
+    def fixture(self):
+        owner = fixtures.DirectorRegressionTests('test_D_stop_of_a_pending_line_still_finalizes_its_owned_jobs')
+        self.addCleanup(owner.doCleanups)
+        f, c = owner.fixture()
+        e, w = owner.entry(f,c,'a')
+        c.config['evaluation'] = {'metric':'dev','mode':'max','command':['unused']}
+        (w/'dev.csv').write_text('saved development file')
+        (w/'package').mkdir(); (w/'package/submission.csv').write_text('saved test file')
+        result = f.result('a')
+        result.update(action='checkpoint', candidate={'path':str(w/'dev.csv'), 'delivery_path':str(w/'package')})
+        write_json(w/'CANDIDATE_CHECKPOINT.json',result)
+        return f,c,e,w
+
+    def test_nonzero_native_exit_and_truncated_report_recover_only_the_explicit_checkpoint(self):
+        f,c,e,w = self.fixture()
+        (w/'RETURN.json').write_text('{"partial":')
+        write_json(Path(e['evidence'])/'EXIT.json', {'exit_code':1})
+        with patch.object(c,'start_evaluation') as evaluate:
+            c.collect_return('a',e)
+        evaluate.assert_called_once()
+        result = evaluate.call_args.args[2]
+        self.assertEqual(result['status'],'completed')
+        self.assertEqual(result['native_exit_code'],1)
+        self.assertEqual(result['checkpoint_recovery']['native_exit_code'],1)
+        self.assertEqual(result['candidate']['delivery_path'],str(w/'package'))
+        self.assertTrue((Path(e['evidence'])/'CANDIDATE_CHECKPOINT.raw.json').exists())
+
+    def test_reserved_closeout_can_validate_a_checkpoint_before_the_total_deadline(self):
+        f,c,e,w = self.fixture(); c.state['phase']='closeout'
+        write_json(Path(e['evidence'])/'EXIT.json', {'exit_code':-15})
+        with patch.object(c,'start_evaluation') as evaluate:
+            c.collect_return('a',e,'research_window_closed')
+        self.assertEqual(evaluate.call_args.args[2]['status'],'completed')
+        self.assertEqual(evaluate.call_args.args[2]['host_stop_reason'],'research_window_closed')
+
+    def test_a_user_stop_does_not_launch_new_evaluation(self):
+        f,c,e,w = self.fixture(); c.state.update(status='failed',reason='User stop requested')
+        write_json(Path(e['evidence'])/'EXIT.json', {'exit_code':-15})
+        with patch.object(c,'start_evaluation') as evaluate, patch.object(c,'close_gpu_jobs',return_value=None):
+            c.collect_return('a',e,'Controller closed the run')
+        evaluate.assert_not_called()
+        self.assertEqual(e['status'],'failed')
+        self.assertTrue((w/'CANDIDATE_CHECKPOINT.json').exists())
+
+    def test_unregistered_files_and_foreign_task_checkpoints_do_not_enter_evaluation(self):
+        for kind in ('unregistered','wrong-task'):
+            with self.subTest(kind=kind):
+                f,c,e,w = self.fixture()
+                if kind=='unregistered':(w/'CANDIDATE_CHECKPOINT.json').unlink()
+                else:
+                    from rsi_agent.bridge import read_json
+                    value=read_json(w/'CANDIDATE_CHECKPOINT.json');value['task_id']='other'
+                    write_json(w/'CANDIDATE_CHECKPOINT.json',value)
+                write_json(Path(e['evidence'])/'EXIT.json', {'exit_code':1})
+                with patch.object(c,'start_evaluation') as evaluate, patch.object(c,'close_gpu_jobs',return_value=None):
+                    c.collect_return('a',e)
+                evaluate.assert_not_called()
+                self.assertEqual(e['status'],'failed')
+
+    def test_top_three_unavailable_deliveries_fall_back_to_the_qualified_startpoint(self):
+        f,c,e,w = self.fixture()
+        c.config['selection'] = {'metric':'dev','mode':'max'}
+        c.state['candidates'] = []
+        for name,score in [('bad-a',90),('bad-b',80),('bad-c',70),('T0',10)]:
+            path = f.base/(name+'.csv')
+            if name=='T0':path.write_text('verified starting point')
+            value = f.result(name,score); value['candidate']={'path':str(path)}
+            c.state['candidates'].append({'id':name,'task_id':name,'return':value,
+                'source':'host_qualified_startpoint' if name=='T0' else 'research'})
+        self.assertTrue(c.choose_best())
+        self.assertEqual(c.state['selection']['task_id'],'T0')
+        self.assertEqual(c.state['selection_audit']['attempted'],['bad-a','bad-b','bad-c','T0'])
+        self.assertEqual(len(c.state['selection_audit']['fallback_rejections']),3)
+        from rsi_agent.bridge import read_json
+        self.assertEqual(read_json(f.root/'RESULT.json')['reason_code'],'CTRL_RUN_COMPLETED')
+        self.assertEqual(read_json(f.root/'RESULT.json')['tag_source'],'SYSTEM_PROBE')
+
+    def test_a_failure_after_final_lock_does_not_select_a_second_candidate(self):
+        f,c,e,w = self.fixture()
+        c.config['selection'] = {'metric':'dev','mode':'max'}
+        value = f.result('a',9); value['candidate']={'path':str(w/'dev.csv')}
+        c.state['candidates']=[{'id':'a','task_id':'a','return':value}]
+        with patch.object(c,'finish',side_effect=ValueError('post-lock failure')):
+            with self.assertRaisesRegex(ValueError,'post-lock failure'):
+                c.choose_best()
+        self.assertEqual(c.state['selection']['task_id'],'a')
+

@@ -136,6 +136,12 @@ Host回执的`delivery`保存资格、完整包快照和收据；控制器以此
 
 交付资格不读取独立金标，也不替代`final_evaluation`；后者仍只在最终锁定后执行一次，不能把私有终评命令拿来为每个候选预筛选。
 
+新任务可在delivery_validation配置`coverage_policy:{minimum_usable_fraction:0.95}`。只读任务评分器从真实重放和逐行证据计算各策略在development/test的eligible、attempted、parsed、usable及fallback；eligible须在模型响应可见前确定。Host按usable/eligible核对，changed=0不代表策略未执行，成品行数齐全也不能掩盖新增策略未执行。该合同与回执绑定，旧资格不能替代新覆盖核验。阈值来自具体任务合同，不写入P作为跨任务定律。
+
+原生Executor上下文提供save_candidate命令和请求格式。研究者在全量预测脚本末尾登记已有开发文件及完整目录/归档，Host写RETURN.json与CANDIDATE_CHECKPOINT.json，不代跑模型、不代写科研结论。原生退出异常、报告截断或进入收尾时，只恢复明确登记、身份及路径有效的检查点并走原Host评分；没有登记的目录不猜选。用户停止或总截止已到时不再启动新验收。选优复用已通过的Host资格，依次尝试前三名及已合格共同起点，缺失交付可顺延；最终锁定后不能因私有终评分数或失败换另一个候选。
+
+每份规范化返回附outcome_group、reason_code、tag_source和usable_for_u。Host资格、覆盖拒收、配额拒绝、原生退出、收尾与用户停止分别标记；不从研究者总结中的“OOM/泄漏”等词猜根因。自主修复后通过Host的最终结果不会被旧故障覆盖。usable_for_u只表示未来可检视的证据资格，SCI_REPORTED_RESULT仍是研究者报告，不能直接晋升成通用规则；U继续由独立授权控制。历史记录通过另存派生索引补标签，不覆盖旧事件、评分与账本。
+
 ## 时间预算与可选的共同美元上限
 
 新的native任务必须绑定原绝对截止、收尾预留、单次输出和机器资源；`model_requests`、`request_bytes`与`api_usd_limit`可省略。三项都省略时只按时间准入，请求与token继续记账，不用虚构的大额度代替“未设上限”。反馈中的null表示未设置上限，不能解读成零余额；I也不再需要分配不存在的请求或美元份额。研究、协调、重试、测试预测及验收全部计入同一墙钟窗口。旧运行保持其原有上限，不原地改预算。

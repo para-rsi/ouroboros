@@ -22,6 +22,7 @@ import uuid
 
 from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, transport_interrupted, write_json
 from rsi_agent.director_budget import ModelBudget
+from rsi_agent.director_outcomes import outcome_tags
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
@@ -385,7 +386,7 @@ class Controller:
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
         implementation.mkdir()
-        for name in ['director.py','director_native.py','director_budget.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
+        for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             shutil.copyfile(HERE / name, implementation / name)
         if self.config['backend'] == 'native':
             host = Path(self.config['native']['host_source'])
@@ -651,6 +652,10 @@ class Controller:
             entry['deadline_epoch'] = connection.pop('effective_deadline_epoch', entry['deadline_epoch'])
             spec['deadline_epoch'] = entry['deadline_epoch']
             spec.update(connection)
+        if role == 'executor' and self.config['backend'] == 'native':
+            host = Path(self.config['native']['host_source'])
+            # Expose the checked-in helper code, not Host var/config directories.
+            spec['readonly'] += [str(p) for p in (host/'src', host/'rsi-host') if p.exists()]
         if role == 'director' or self.config['condition']=='D':
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values()
                                  if e['status'] in TERMINAL and Path(e['workspace']).exists()]
@@ -726,6 +731,14 @@ class Controller:
                        'delivery_only': entry.get('delivery_only',False),
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
+            if self.config['backend'] == 'native':
+                context['save_candidate'] = {
+                    'command':['python3','-B',str(Path(native['host_source'])/'rsi-host'),
+                               'save-candidate','--request','SAVE.json'],
+                    'request':{'workspace':str(work),'task_id':tid,
+                               'candidate':'DEVELOPMENT_PREDICTIONS','delivery_path':'COMPLETE_DELIVERY_DIRECTORY',
+                               'action':'checkpoint'},
+                    'scope':'Register existing outputs at the end of the prediction script; Host scoring/qualification still required.'}
             if self.config.get('solution_api'):
                 context['task_inference_api']={'virtual_base':'http://model.rsi/task-api',
                     'guide':self.config['solution_api'].get('guide'),
@@ -866,14 +879,32 @@ class Controller:
 
     def collect_return(self, tid, entry, reason=None):
         path = Path(entry['output'])
+        checkpoint = Path(entry['workspace'])/'CANDIDATE_CHECKPOINT.json'
+        can_recover = (bool(self.config.get('evaluation')) and checkpoint.is_file() and
+                       self.state['status']=='running' and time.time()<self.config['budget']['deadline_epoch'])
+        recovered = False
+        exit_record = {}
         try:
-            exit_record = read_json(Path(entry['evidence']) / 'EXIT.json')
-            if exit_record.get('exit_code') != 0:
+            exit_path = Path(entry['evidence'])/'EXIT.json'
+            exit_record = read_json(exit_path) if exit_path.exists() else {}
+            if can_recover and (reason is not None or exit_record.get('exit_code') != 0):
+                path = checkpoint; recovered = True
+            elif exit_record.get('exit_code') != 0:
                 raise ValueError('Native execution failed; preserve any partial artifact')
-            result = read_json(path)
+            try:
+                result = read_json(path)
+                if not isinstance(result,dict) or not RETURN_FIELDS <= result.keys():
+                    raise ValueError('Incomplete RETURN contract')
+            except (OSError,ValueError,TypeError):
+                if not can_recover or recovered:
+                    raise
+                path = checkpoint; result = read_json(path); recovered = True
             archive = Path(entry['evidence']) / 'RETURN.raw.json'
             if not archive.exists():
-                shutil.copyfile(path, archive)
+                original = Path(entry['output'])
+                shutil.copyfile(original if original.is_file() else path, archive)
+            if recovered:
+                shutil.copyfile(checkpoint, Path(entry['evidence'])/'CANDIDATE_CHECKPOINT.raw.json')
             if not RETURN_FIELDS <= result.keys() or result['schema_version'] != 1:
                 raise ValueError('Incomplete RETURN contract')
             if result['task_id'] != tid or result['status'] not in TERMINAL - {'stopped'}:
@@ -908,11 +939,21 @@ class Controller:
                         candidate['delivery_path'] = str(delivery)
             if result.get('action', 'finish') not in ('checkpoint', 'finish'):
                 raise ValueError('Return action must be checkpoint or finish')
+            if recovered:
+                if result['status']!='completed' or not candidate:
+                    raise ValueError('Saved checkpoint must name an existing candidate awaiting Host validation')
+                result.update(action='checkpoint', checkpoint_recovery={
+                    'source':str(checkpoint),'native_exit_code':exit_record.get('exit_code'),
+                    'host_stop_reason':reason,'scope':'Explicit saved files; not a successful native exit or a qualified delivery'})
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            recovered = False
             result = failure(tid, reason or f'Execution/return failure ({type(error).__name__}): {error}; raw output is preserved',
                              'budget_exhausted' if reason == 'allocation_deadline' else 'failed')
-        if reason:
+        if reason and not recovered:
             result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline', 'research_window_closed') else 'failed', 'reason': reason}
+        result['native_exit_code'] = exit_record.get('exit_code')
+        if reason:
+            result['host_stop_reason'] = reason
         denial=self.budget.denied_reasons.get(tid)
         if denial:
             result['budget_denial']={'owner':tid,'reason':denial,
@@ -1068,6 +1109,13 @@ class Controller:
                 entry['gpu_cleanup']=cleanup
                 result['resource_cleanup']=cleanup
                 write_json(self.root/'tasks'/tid/'RETURN.json',result)
+        tags=outcome_tags(result,controller_reason=self.state.get('reason'),
+                          delivery_required=bool(self.config.get('delivery_validation')))
+        result.update(tags)
+        for record in self.state.get('candidates',[]):
+            if record['task_id']==tid and record.get('id')==tid+':'+str(entry.get('native_invocations',0)):
+                record['return'].update(tags)
+        write_json(self.root/'tasks'/tid/'RETURN.json',result)
         self.state['revision'] += 1
         self.save()
         self.event('return', {'task_id': tid, 'return': result})
@@ -1167,10 +1215,26 @@ class Controller:
                 'incomplete_deliveries':incomplete,
                 'unscored': [tid for tid, _, value in scored if type(value) not in (int, float) or not math.isfinite(value)]}
             candidates = [(tid, result) for tid, result, _ in eligible]
-        if candidates:
-            tid, result = candidates[0]
-            self.choose(tid, result['candidate']['path'])
-            return True
+        queue = candidates[:3]
+        starting = {r['task_id'] for r in self.state.get('candidates',[])
+                    if r.get('source') == 'host_qualified_startpoint'}
+        baseline = next((row for row in candidates if row[0] in starting), None)
+        if baseline and baseline not in queue:
+            queue.append(baseline)
+        audit = self.state.setdefault('selection_audit',{})
+        audit.update(attempted=[],fallback_rejections=[])
+        for tid, result in queue:
+            audit['attempted'].append(tid)
+            try:
+                self.choose(tid, result['candidate']['path'])
+                return True
+            except (OSError,ValueError) as error:
+                # Final/private evaluation is never a reason to try another
+                # candidate. Only pre-lock delivery failures may fall through.
+                if self.state.get('selection'):
+                    raise
+                audit['fallback_rejections'].append({'task_id':tid,'reason':str(error)})
+                self.event('selection.delivery_unavailable',audit['fallback_rejections'][-1])
         return False
 
     def apply_decision(self, decision):
@@ -1280,6 +1344,11 @@ class Controller:
                 value['gains'] = host.candidate_gains(read_json(receipt_path), read_json(manifest))
         if reason:
             value['error'] = {'code': reason}
+        value.update(outcome_tags(value,controller_reason=reason))
+        value['tag_source']='SYSTEM_PROBE'
+        if reason!='User stop requested':
+            value.update(outcome_group='CONTROL',reason_code='CTRL_RUN_'+status.upper(),usable_for_u=False)
+        value['outcome_scope']='Run termination only; U trace eligibility is recorded per task return.'
         write_json(self.root / 'RESULT.json', value)
 
     def evaluate_final_once(self):
@@ -1312,7 +1381,7 @@ class Controller:
         write_json(self.root/'RESULT.json',result)
 
     def check_implementation(self):
-        for name in ['director.py','director_native.py','director_budget.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
+        for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
         if self.config['backend'] == 'native':
