@@ -692,6 +692,7 @@ class Controller:
         self.save()
 
     def start_pending(self):
+        native = self.config.get('native', {})
         for tid, entry in self.state['tasks'].items():
             if entry['status'] != 'pending':
                 continue
@@ -702,7 +703,6 @@ class Controller:
                 self.finish_return(tid, entry, failure(tid, str(error)))
                 continue
             if self.config.get('mcp', {}).get('binding', {}).get('gpu_mib'):
-                native = self.config['native']
                 binding = self.config['mcp']['binding']
                 divisor = self.config['max_executors'] if self.config['condition'] == 'I' else 1
                 gpu_threads = binding.get('gpu_job_threads', native.get('gpu_threads',
@@ -1683,7 +1683,7 @@ class Controller:
                     self.start_pending()
                 self.publish_live()
                 time.sleep(.05)
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        except Exception as error:
             self.event('controller.failed', {'error_type': type(error).__name__, 'reason': str(error),
                 'traceback': traceback.format_exc()})
             self.finish('failed', type(error).__name__ + ': ' + str(error))

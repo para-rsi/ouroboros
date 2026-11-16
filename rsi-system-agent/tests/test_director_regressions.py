@@ -17,6 +17,32 @@ HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '')
 
 
 class DirectorRegressionTests(unittest.TestCase):
+    def test_cpu_native_pending_lines_receive_the_saved_candidate_entrypoint(self):
+        f,c=self.fixture()
+        c.config.update(backend='native',max_executors=4,native={'host_source':str(f.base/'host')})
+        for key in ('model_requests','request_bytes'):
+            c.config['budget'].pop(key)
+        for index in range(4):
+            c.dispatch(f.task('cpu-'+str(index)))
+        with patch.object(c,'start') as start:
+            c.start_pending()
+        self.assertEqual(start.call_count,4)
+        for call in start.call_args_list:
+            context=json.loads(call.args[3].splitlines()[-1])
+            self.assertEqual(context['save_candidate']['command'],
+                ['python3','-B',str(f.base/'host/rsi-host'),'save-candidate','--request','SAVE.json'])
+            self.assertTrue((Path(call.args[2])/'TASK.json').is_file())
+
+    def test_unexpected_executor_start_error_persists_a_failed_controller_result(self):
+        f,c=self.fixture()
+        c.config.update(condition='S',independent_tasks=[f.task('a')])
+        with patch.object(c,'start_pending',side_effect=UnboundLocalError('CPU startup fixture')):
+            c.run()
+        result=read_json(c.root/'RESULT.json')
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('UnboundLocalError',result['error']['code'])
+        self.assertEqual(read_json(c.root/'STATE.json')['status'],'failed')
+
     def fixture(self, condition='D'):
         f = fixtures.ControllerTests('test_final_selection_keeps_development_score_but_exports_qualified_delivery')
         f.setUp(); self.addCleanup(f.doCleanups)
