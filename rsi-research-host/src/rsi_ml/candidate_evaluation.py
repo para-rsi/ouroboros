@@ -29,6 +29,10 @@ def validate_strategy_coverage(result, policy):
     strategies = result.get('strategy_coverage')
     if not isinstance(strategies, list) or not strategies:
         raise StrategyCoverageError('Host scorer must report strategy_coverage counts for the candidate')
+    declared = result.get('declared_strategies')
+    if (not isinstance(declared,list) or not declared or
+            any(not isinstance(v,str) or not v for v in declared) or len(set(declared))!=len(declared)):
+        raise StrategyCoverageError('Host scorer must enumerate the strategies declared by the candidate recipe')
     checked = []
     seen = set()
     for strategy in strategies:
@@ -55,6 +59,8 @@ def validate_strategy_coverage(result, policy):
                 raise StrategyCoverageError('Strategy coverage below declared minimum: '+ident+':'+split+
                     ' usable '+str(usable)+'/'+str(eligible)+'; minimum '+str(minimum))
         checked.append({'id':ident, **splits})
+    if seen != set(declared):
+        raise StrategyCoverageError('Coverage must include every declared strategy, including routes with no cache or output')
     return {'valid':True, 'minimum_usable_fraction':minimum, 'strategies':checked,
             'scope':'Task Host scorer counts; unchanged predictions can be successfully processed. No performance claim.'}
 

@@ -19,7 +19,7 @@ class StrategyCoverageTests(unittest.TestCase):
                     fallback=eligible-usable, changed=0)
 
     def result(self):
-        return {'strategy_coverage':[{'id':'new-route','development':self.counts(5),
+        return {'declared_strategies':['new-route'], 'strategy_coverage':[{'id':'new-route','development':self.counts(5),
                                     'test':self.counts(8)}]}
 
     def test_only_eligible_rows_are_the_denominator_and_changes_are_not_required(self):
@@ -50,6 +50,11 @@ class StrategyCoverageTests(unittest.TestCase):
         result = self.result(); result['strategy_coverage'][0]['test'] = self.counts(0)
         checked = validate_strategy_coverage(result, self.policy)
         self.assertIsNone(checked['strategies'][0]['test']['usable_fraction'])
+
+    def test_a_route_without_cache_cannot_be_omitted_from_the_coverage_report(self):
+        result=self.result();result['declared_strategies'].append('missing-image-route')
+        with self.assertRaisesRegex(StrategyCoverageError,'every declared strategy'):
+            validate_strategy_coverage(result,self.policy)
 
     def test_inconsistent_fallback_counts_and_duplicate_route_ids_are_rejected(self):
         result = self.result(); result['strategy_coverage'][0]['test']['fallback'] = 1
