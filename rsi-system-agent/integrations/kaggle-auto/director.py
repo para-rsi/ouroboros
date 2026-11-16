@@ -1186,14 +1186,23 @@ class Controller:
         self.finish('completed')
 
     def promote_saved_selection(self):
-        if self.state.get('selection') or not self.state.get('saved_selection'):
+        if (self.state.get('selection') or self.stop_requested or
+                (self.root / 'STOP').exists() or self.state['status'] != 'running'):
             return False
-        saved = self.state['saved_selection']
-        try:
-            self.choose(saved['task_id'], saved['source'], final=True)
-            return True
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
+        saved = self.state.get('saved_selection')
+        if saved:
+            try:
+                self.choose(saved['task_id'], saved['source'], final=True)
+                return True
+            except (OSError, ValueError, KeyError, TypeError):
+                if self.state.get('selection'):
+                    raise
+        # Closeout can arrive before the Director checkpoints a selection.
+        # Keep its explicit choice first, then reuse the existing Host-qualified
+        # queue (including T0); never let an unqualified score become delivery.
+        if self.config.get('evaluation') and self.config.get('delivery_validation'):
+            return self.choose_best()
+        return False
 
     def choose_best(self):
         candidates = [(row['task_id'], row['return']) for row in self.state['candidates']]

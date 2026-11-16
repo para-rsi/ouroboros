@@ -90,7 +90,7 @@ CPU/内存配置检查和实际内核限制需分别记录，未委托CPU控制�
 
 Director的live/STATE.json及live/COST.json是持续更新的只读目录视图，包含当前反馈revision、任务状态、时间、总额、已用、剩余和阶段；COST视图标view_only，唯一账本仍为根COST.json，不得重复加和。目录挂载使原子替换的新文件可见。使用原生Read/Bash和--add-dir声明可读目录，普通cd/echo/date及管道可执行；只读写入边界由namespace实际执行，而不是假定命令前缀规则能够覆盖所有组合。
 
-D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最后5分钟和8次请求。任何研究角色（包括研究阶段的Director）都不能消费保留请求；达到任一研究截止/请求边界便进入closeout，停止仍在研究的本轮任务并刷新Director。最终回合只能finish或停止已有工作，不能新派研究/整合；必须由Agent明确选择已有有效候选或如实finish失败。所有重试仍受原总截止、总请求和字节上限限制。这不是额外预算，也不保证模型一定成功。S/I不使用Director专属closeout配置，固定窗口使用前述delivery_reserve_seconds与各自的完成合同；正式比较应另行固定公平条件。
+D配置closeout:{seconds:300,model_requests:8}表示从本轮总额内保留最后5分钟和8次请求。任何研究角色（包括研究阶段的Director）都不能消费保留请求；达到任一研究截止/请求边界便进入closeout，停止仍在研究的本轮任务并刷新Director。最终回合只能finish或停止已有工作，不能新派研究/整合。收尾优先晋升Director已保存的选择；若没有可用选择，配置了Host评分与交付门禁的任务使用既有合格候选队列（含T0）保底。用户停止不触发此回退；最终锁定或私有评测开始后不得换选。所有重试仍受原总截止及已配置的请求、字节上限限制。这不是额外预算，也不保证模型一定成功。S/I不使用Director专属closeout配置，固定窗口使用前述delivery_reserve_seconds与各自的完成合同；正式比较应另行固定公平条件。
 
 ## 边界与记录
 

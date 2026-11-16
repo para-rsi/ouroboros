@@ -95,3 +95,34 @@ class SavedCheckpointTests(unittest.TestCase):
                 c.choose_best()
         self.assertEqual(c.state['selection']['task_id'],'a')
 
+    def test_closeout_without_a_director_selection_keeps_host_qualified_T0(self):
+        f,c,e,w = self.fixture()
+        c.config['delivery_validation']={'metric':'delivery_valid','mode':'max','command':['unused']}
+        c.state['phase']='closeout'
+        value=f.result('T0',10)
+        value['candidate']={'path':str(w/'dev.csv'),'delivery_path':str(w/'package/submission.csv')}
+        value['delivery_validation']={'valid':True}
+        c.state['candidates']=[{'id':'T0','task_id':'T0','return':value,'source':'host_qualified_startpoint'}]
+        self.assertTrue(c.promote_saved_selection())
+        self.assertEqual(c.state['selection']['task_id'],'T0')
+        self.assertEqual(Path(c.state['selection']['path']).read_text(),'saved test file')
+
+    def test_operator_stop_does_not_trigger_an_automatic_closeout_selection(self):
+        f,c,e,w = self.fixture()
+        c.config['delivery_validation']={'metric':'delivery_valid','mode':'max','command':['unused']}
+        (c.root/'STOP').touch()
+        with patch.object(c,'choose_best') as choose:
+            self.assertFalse(c.promote_saved_selection())
+        choose.assert_not_called()
+
+    def test_a_failure_after_saved_final_lock_does_not_fall_back(self):
+        f,c,e,w = self.fixture()
+        c.state['saved_selection']={'task_id':'a','source':str(w/'dev.csv')}
+        def failed(*args,**kwargs):
+            c.state['selection']={'task_id':'a'}
+            raise ValueError('post-lock failure')
+        with patch.object(c,'choose',side_effect=failed),patch.object(c,'choose_best') as choose:
+            with self.assertRaisesRegex(ValueError,'post-lock failure'):
+                c.promote_saved_selection()
+        choose.assert_not_called()
+
