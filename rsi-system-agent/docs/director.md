@@ -146,6 +146,8 @@ Host回执的`delivery`保存资格、完整包快照和收据；控制器以此
 
 `COST.json`及live预算视图中的`api_dollars`区分priced_usage_usd、reserved_usd、committed_usd、remaining_usd和unknown_requests；provider_bill_usd仍为unknown。逐请求金额原子记录在同一运行的`api-cost/<index>.json`，`live/API_DOLLARS.json`为只读汇总，避免批量50,000条时逐次重写完整金额数组。它们仍由同一个网关和准入锁维护，不新增计费服务。研究者不能修改这些文件。
 
+解法API的可用模型声明和已核实的`api_pricing`必须一起绑定；仅在提供方目录或全局价表出现，不代表本次冻结任务已接通。未核实型号留在`unverified_models`，其计价准入拒绝应记录为接线缺口，不能当作模型负结果。接入另一模型须使用该模型的上下文和输出边界，不复制其他模型的图像token估计；没有已验证的图像估计时沿用完整上下文的保守预留。冻结运行不热改价表，配置切换保留旧账本、已合格候选、原绝对截止与累计费用。
+
 I按实例数固定均分美元额度，控制和解法调用都占本人的同一份额；D可用task.budget.api_usd_limit给局部线设更小上限，未指定时共享整组余额。D有收尾请求预留时，还须明确closeout.api_usd（在总额内）；研究调用不能动用这笔钱，触及预留会进入现有closeout流程，不能误报成全组已经花光。协调、重试与收尾的实际调用始终占总额。
 
 `api_usd_cap`不是合同字段，派发会明确拒绝并提示使用`api_usd_limit`，避免口头额度未进入硬账本。研究收尾及控制器退出时，在关闭本地worker后调用已有Host的`close-gpu-jobs`，核实并停止本轮工作区的遗留GPU作业，再结算GPU秒数、CPU/内存与整卡租约；未知远端状态保留预留及失败回执。此清理允许原研究截止已到，但不允许发起新作业或延长原额度。
