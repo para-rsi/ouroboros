@@ -110,3 +110,13 @@ class TimeBudgetTests(unittest.TestCase):
         self.assertEqual(gpu['group_remaining_seconds'], 75)
         self.assertEqual(gpu['director_direct_job_limit_seconds'], 0)
 
+    def test_cpu_only_copy_cannot_keep_an_old_unbounded_or_positive_gpu_binding(self):
+        for seconds in (None,100):
+            with self.subTest(seconds=seconds):
+                f=self.fixture();f.config['mcp']={'binding':{'gpu_mib':80000}}
+                if seconds is not None:f.config['mcp']['binding']['gpu_seconds_budget']=seconds
+                with self.assertRaisesRegex(ValueError,'CPU-only'):
+                    validate(f.config)
+                f.config['mcp']['binding']['gpu_seconds_budget']=0
+                validate(f.config)
+

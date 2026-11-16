@@ -74,8 +74,10 @@ def validate(config):
     if any(type(budget[k]) is not int for k in ('model_requests', 'request_bytes', 'max_output_tokens') if k in budget):
         raise ValueError('Request, byte and output limits must be integers')
     gpu_seconds = budget.get('gpu_seconds')
+    binding = config.get('mcp', {}).get('binding', {})
+    if gpu_seconds == 0 and binding.get('gpu_mib',0) and binding.get('gpu_seconds_budget') != 0:
+        raise ValueError('CPU-only budget must not retain a GPU service time allocation')
     if gpu_seconds != 0:
-        binding = config.get('mcp', {}).get('binding', {})
         if (type(gpu_seconds) is not int or gpu_seconds <= 0 or
                 binding.get('gpu_seconds_budget') != gpu_seconds or not binding.get('gpu_mib')):
             raise ValueError('GPU use requires a matching whole-group Host GPU time/memory binding')
