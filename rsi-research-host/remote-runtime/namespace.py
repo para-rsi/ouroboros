@@ -53,6 +53,11 @@ def gpu_device_names(gpu_spec,dev_root=Path('/dev')):
   names.append(p.name)
  return names
 
+def visible_cuda_devices(gpu_spec,mounted_devices):
+ if not gpu_spec:return ''
+ cards=[n for n in mounted_devices if re.fullmatch(r'nvidia\d+',n)]
+ return ','.join(str(i) for i in range(len(cards)))
+
 def python_backing_prefixes(python_bin,root,workspace):
  if not python_bin:return []
  def dest(p):return Path(root)/str(p).lstrip('/')
@@ -86,7 +91,8 @@ def main():
  subprocess.run(['mount','-t','tmpfs','-o','size=1G','tmpfs',str(root/'tmp')],check=True)
  (root/'dev/shm').mkdir()
  subprocess.run(['mount','-t','tmpfs','-o','size=8G,mode=1777','tmpfs',str(root/'dev/shm')],check=True)
- devices=['null','zero','random','urandom','tty']+gpu_device_names(j.get('gpu'))
+ gpu_devices=gpu_device_names(j.get('gpu'))
+ devices=['null','zero','random','urandom','tty']+gpu_devices
  for n in devices:
   if Path('/dev',n).exists():mount(Path('/dev',n),root/'dev'/n,False)
  for p in j['writable']:
@@ -111,7 +117,7 @@ def main():
   threading.Thread(target=server.serve_forever,daemon=True).start()
  env={'HOME':'/home/zengzhitao','USER':'zengzhitao','LANG':'C.UTF-8','TZ':'Asia/Shanghai','TERM':'dumb',
       'CODEX_HOME':j['config'],'PATH':j['python_bin']+':/opt/rsi:/usr/local/bin:/usr/bin:/bin','SHELL':'/bin/bash',
-      'CUDA_VISIBLE_DEVICES':j.get('gpu',''),'OMP_NUM_THREADS':str(j.get('threads',2)),'OPENBLAS_NUM_THREADS':str(j.get('threads',2)),'MKL_NUM_THREADS':str(j.get('threads',2)),
+      'CUDA_VISIBLE_DEVICES':visible_cuda_devices(j.get('gpu'),gpu_devices),'OMP_NUM_THREADS':str(j.get('threads',2)),'OPENBLAS_NUM_THREADS':str(j.get('threads',2)),'MKL_NUM_THREADS':str(j.get('threads',2)),
       'PYTHONHASHSEED':str(j.get('seed',20261015)),'RSI_SEED':str(j.get('seed',20261015)),
       'HTTP_PROXY':'http://127.0.0.1:18081','HTTPS_PROXY':'http://127.0.0.1:18081',
       'http_proxy':'http://127.0.0.1:18081','https_proxy':'http://127.0.0.1:18081',
