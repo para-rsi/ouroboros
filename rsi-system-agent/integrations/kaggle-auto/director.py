@@ -26,7 +26,7 @@ from rsi_agent.director_outcomes import outcome_tags
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v16'
+ROLE_VERSION = 'director-executor-v17'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -879,7 +879,9 @@ class Controller:
                    'phase': self.state['phase'], 'closeout': self.config.get('closeout', {}),
                    'live_state_path': str(self.root / 'live/STATE.json'),
                    'live_budget_path': str(self.root / 'live/COST.json'),
-                   'previous_decisions': decisions, 'last_rejection': self.state.get('last_rejection'),
+                   'previous_decisions': decisions, 'last_rejection': (
+                       self.state.get('last_rejection') if self.state.get('last_rejection',{}).get('revision') == self.state['revision']
+                       and self.state.get('last_rejection',{}).get('phase') == self.state['phase'] else None),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
         context['direction_pool']=self.state.get('direction_pool',[])
@@ -1249,6 +1251,8 @@ class Controller:
         if self.config.get('delivery_validation') and delivery.get('valid') is not True:
             raise ValueError('Candidate has a development score but no qualified delivery: ' + delivery.get('reason', 'incomplete delivery'))
         if not final:
+            if (saved and saved.get('task_id') == tid and saved.get('source') == str(path)):
+                return
             target = self.root / 'checkpoints' / str(self.state['revision']) / Path(path).name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
@@ -1410,7 +1414,12 @@ class Controller:
                 final = action == 'finish' and not (
                     self.config.get('research_stop_policy') == 'fixed-deadline' and
                     self.state['phase'] == 'research' and time.time() < self.research_deadline())
+                before=self.state['revision']
                 self.choose(chosen['task_id'], chosen['path'], final=final)
+                if (not final and self.state['revision']==before and
+                        not any(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values()) and
+                        not decision.get('idle_rationale')):
+                    raise ValueError('Candidate already saved; dispatch further work or wait with an explicit idle_rationale instead of repeating finish')
             else:
                 if (self.config.get('research_stop_policy')=='fixed-deadline' and
                         self.state['phase']=='research' and time.time()<self.research_deadline()):
@@ -1764,7 +1773,8 @@ class Controller:
                             self.state['phase'] == 'research' and
                             self.config.get('research_stop_policy') == 'fixed-deadline' and
                             time.time() < self.research_deadline() and
-                            any(d.get('based_on_revision') == self.state['revision'] and d.get('action') == 'wait'
+                            any(d.get('based_on_revision') == self.state['revision'] and
+                                (d.get('action') == 'wait' or d.get('action') in ('finish','checkpoint') and d.get('idle_rationale'))
                                 for d in self.state['decisions'].values()))
                         if self.state['phase'] == 'closeout' and any(e['status'] == 'evaluating' for e in self.state['tasks'].values()):
                             pass

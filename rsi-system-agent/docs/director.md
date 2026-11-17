@@ -83,6 +83,8 @@ D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、
 
 Director提示只投影任务现状、结果标量与简短结论、候选和历史动作；完整记录仍在只读live状态与原始任务文件中，按task_id/decision_id定点读取。同一原生会话续接仅补当前事实，不重发全部初始上下文。
 
+保存相同的冻结候选是幂等操作，不复制新检查点或增加反馈revision。无活动线时反复finish同一候选必须给idle_rationale，按明确等待处理；新证据仍会唤醒决策。提示仅携带当前revision/phase的准入错误，旧错误保留在账本中而不冒充当前阻塞。
+
 源码副本未被当前Git库跟踪时，`code_commit`/`host_commit`记为null，不借用上层工作区的HEAD；任务仍保存实际源码副本、补丁、配置和implementation快照。真实checkout继续使用所属仓库版本校验，Host在版本拒绝时也写退出回执。
 
 整组CPU/RAM限制由Host的`rsi-host resource-scope --request GROUP.json`交给systemd/cgroup执行。

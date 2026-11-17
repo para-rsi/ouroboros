@@ -25,11 +25,14 @@ class DirectorRegressionTests(unittest.TestCase):
         c.state['decisions']={'old':{'id':'old','action':'dispatch','reason':'long reason '*10000,
             'based_on_revision':0,'evidence_refs':[],'tasks':[e['task']]}}
         c.config['simulation']['decisions'][str(c.state['revision'])]={}
+        c.state['last_rejection']={'reason':'obsolete admission failure','revision':-1,'phase':'research'}
         c.publish_live(force=True)
         with patch.object(c,'start') as start:
             c.start_director()
         prompt=start.call_args.args[3];context=json.loads(prompt.splitlines()[-1])
         self.assertLess(len(prompt),20000)
+        self.assertIsNone(context['last_rejection'])
+        self.assertEqual(c.state['last_rejection']['reason'],'obsolete admission failure')
         self.assertEqual(context['feedback']['a']['return']['evaluation']['results']['dev'],2)
         self.assertEqual(read_json(c.root/'live/STATE.json')['tasks']['a']['return']['conclusion'],value['conclusion'])
         self.assertEqual(e['return']['evaluation']['config']['known_results'],value['evaluation']['config']['known_results'])

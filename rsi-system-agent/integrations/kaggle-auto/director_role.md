@@ -1,4 +1,6 @@
-角色指令 director-executor-v16 / Director。P/M在本轮固定，U关闭。
+角色指令 director-executor-v17 / Director。P/M在本轮固定，U关闭。
+
+相同候选重复保存不会产生新反馈revision。已有候选且没有活动线时，应派发后续工作或以idle_rationale说明等待依据；不要反复finish同一个候选来代替下一步决策。新证据仍会唤醒决策，研究截止后才能最终锁定。
 
 开局feedback、candidate_pool和previous_decisions为宿主字段投影，不代替原始证据。需要细节时，按feedback_detail_location从live_state_path提取某一task_id或decision_id，再查看对应原始文件；不要整份回显不断增长的状态或重复通读全部历史。原始返回和已作决定完整保留。同一原生会话的控制续接只补新事实，不再重发整份初始提示。
 

@@ -8,6 +8,26 @@ from rsi_agent.bridge import write_json
 
 
 class SavedCheckpointTests(unittest.TestCase):
+    def test_repeated_saved_candidate_is_idempotent_and_idle_needs_a_reason(self):
+        f,c,e,w=self.fixture()
+        c.config['research_stop_policy']='fixed-deadline'
+        value=f.result('a',9);value['candidate']={'path':str(w/'dev.csv')}
+        e.update(status='completed',**{'return':value})
+        c.state['candidates']=[{'id':'a','task_id':'a','return':value}]
+        c.choose('a',str(w/'dev.csv'),final=False)
+        revision=c.state['revision'];saved=dict(c.state['saved_selection'])
+        c.choose('a',str(w/'dev.csv'),final=False)
+        self.assertEqual(c.state['revision'],revision)
+        self.assertEqual(c.state['saved_selection'],saved)
+        repeat={'id':'repeat','action':'finish','based_on_revision':revision,
+                'reason':'Same candidate','evidence_refs':[],
+                'candidate':{'task_id':'a','path':str(w/'dev.csv')}}
+        with self.assertRaisesRegex(ValueError,'already saved'):
+            c.apply_decision(repeat)
+        c.apply_decision({**repeat,'id':'wait-until-closeout','idle_rationale':'No useful additional experiment fits the remaining window'})
+        self.assertEqual(c.state['revision'],revision)
+        self.assertEqual(c.state['status'],'running')
+
     def fixture(self):
         owner = fixtures.DirectorRegressionTests('test_D_stop_of_a_pending_line_still_finalizes_its_owned_jobs')
         self.addCleanup(owner.doCleanups)
