@@ -180,6 +180,21 @@ class AssetVersionsTests(unittest.TestCase):
         self.assertEqual(latest['last_usable_at'], 12)
         self.assertEqual((base / 'SOURCE.json').read_bytes(), original)
 
+    def test_policy_allowed_asset_kinds_and_blocked_substrings_enforced(self):
+        put(self.ws / 'control/BASELINE_SUPPORT.json', {
+            'deadline_epoch': 9999999999, 'gpu_mib': 0,
+            'allowed_asset_kinds': ['hf'],
+            'blocked_asset_substrings': ['spooky-author'],
+        })
+        self.request(id='g1', kind='github', ref='a/b')
+        r1 = assets.process_assets(self.ws)
+        self.assertEqual(r1['status'], 'failed')
+        self.assertIn('disabled by policy', r1['detail'])
+        self.request(id='h1', kind='hf', ref='user/spooky-author-bert')
+        r2 = assets.process_assets(self.ws)
+        self.assertEqual(r2['status'], 'failed')
+        self.assertIn('blocked by policy', r2['detail'])
+
 
 class SourceRecordsTests(unittest.TestCase):
     class Client:

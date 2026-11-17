@@ -147,6 +147,12 @@ def process_assets(workspace):
     base = None
     try:
         kind='kernel_output' if request['kind']=='kernel' else request['kind'];ref=request['ref']
+        allowed_kinds=binding.get('allowed_asset_kinds')
+        if allowed_kinds is not None and kind not in allowed_kinds:
+            raise ValueError(f'Asset kind {kind} is disabled by policy; allowed: {allowed_kinds}')
+        blocked_terms=[t.lower() for t in binding.get('blocked_asset_substrings',[]) if t]
+        if any(term in ref.lower() for term in blocked_terms):
+            raise ValueError('Competition-specific asset reference is blocked by policy')
         if kind not in ('dataset','model','kernel_output','imagenet','hf','github') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
             raise ValueError('Use a Kaggle dataset/model/kernel_output reference, owner/model@revision for HF, owner/repo@revision for GitHub, or a prepared ImageNet encoder')
         base=workspace/'artifacts/public-assets'/ref.replace('/','__')
@@ -178,7 +184,8 @@ def process_assets(workspace):
         if result.get('status')!='ready':save(base/'FAILED.json',result)
         receipt.update(status=result['status'],result=result)
     except Exception as error:
-        receipt.update(status='failed',error_type=type(error).__name__)
+        receipt.update(status='failed',error_type=type(error).__name__,
+                       **({'detail':str(error)} if isinstance(error,ValueError) else {}))
         if base is not None:
             latest=_asset_latest(base)
             failure = {'status': 'failed', 'error_type': type(error).__name__,
