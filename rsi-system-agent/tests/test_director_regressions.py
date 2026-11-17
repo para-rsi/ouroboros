@@ -17,6 +17,23 @@ HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '')
 
 
 class DirectorRegressionTests(unittest.TestCase):
+    def test_director_prompt_projects_large_records_but_preserves_full_live_evidence(self):
+        f,c=self.fixture();e,w=self.entry(f,c,'a');e['status']='completed'
+        value=f.result('a',2);value['conclusion']='evidence '*30000
+        value['evaluation']['config']['known_results']=['raw history '*10000]
+        e['return']=value
+        c.state['decisions']={'old':{'id':'old','action':'dispatch','reason':'long reason '*10000,
+            'based_on_revision':0,'evidence_refs':[],'tasks':[e['task']]}}
+        c.config['simulation']['decisions'][str(c.state['revision'])]={}
+        c.publish_live(force=True)
+        with patch.object(c,'start') as start:
+            c.start_director()
+        prompt=start.call_args.args[3];context=json.loads(prompt.splitlines()[-1])
+        self.assertLess(len(prompt),20000)
+        self.assertEqual(context['feedback']['a']['return']['evaluation']['results']['dev'],2)
+        self.assertEqual(read_json(c.root/'live/STATE.json')['tasks']['a']['return']['conclusion'],value['conclusion'])
+        self.assertEqual(e['return']['evaluation']['config']['known_results'],value['evaluation']['config']['known_results'])
+
     def test_live_feedback_separates_current_recovery_from_the_old_failed_return(self):
         f,c=self.fixture();e,w=self.entry(f,c,'a')
         old=failure('a','output length');old['native_interruption']='output_length'

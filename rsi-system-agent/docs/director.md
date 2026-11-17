@@ -81,6 +81,8 @@ D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、
 
 活动任务的反馈使用`status`和`execution`宿主事实；`return:null`，前一轮结果单独放在`previous_return`。自动续接的截断错误不冒充当前轮失败。Director看不到运行中工作区是隔离策略，不能据此认定任务或产物消失。全部执行槽空闲时，`director_idle_turn_seconds`（默认180秒）限定一次控制回合：到点先处理已保存的决定，否则保留原生会话续接并要求交出调度决定；全局截止、输出与账本不变。
 
+Director提示只投影任务现状、结果标量与简短结论、候选和历史动作；完整记录仍在只读live状态与原始任务文件中，按task_id/decision_id定点读取。同一原生会话续接仅补当前事实，不重发全部初始上下文。
+
 源码副本未被当前Git库跟踪时，`code_commit`/`host_commit`记为null，不借用上层工作区的HEAD；任务仍保存实际源码副本、补丁、配置和implementation快照。真实checkout继续使用所属仓库版本校验，Host在版本拒绝时也写退出回执。
 
 整组CPU/RAM限制由Host的`rsi-host resource-scope --request GROUP.json`交给systemd/cgroup执行。

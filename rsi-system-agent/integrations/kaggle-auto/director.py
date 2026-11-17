@@ -26,7 +26,7 @@ from rsi_agent.director_outcomes import outcome_tags
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v15'
+ROLE_VERSION = 'director-executor-v16'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -841,6 +841,22 @@ class Controller:
             'remaining_model_requests':left,'remaining_request_fraction':left/request_limit if request_limit is not None else None,
             'request_limit_enforced':request_limit is not None,'request_scope':scope}
 
+    def compact_return(self, value):
+        if not value:return None
+        evaluation=value.get('evaluation') or {}
+        results=evaluation.get('results') or {}
+        config=evaluation.get('config') or {}
+        delivery=value.get('delivery_validation') or {}
+        return {'status':value.get('status'),'reason':str(value.get('reason',''))[:400],
+            'conclusion':str(value.get('conclusion',''))[:900],
+            'native_interruption':value.get('native_interruption'),
+            'candidate':value.get('candidate'),'host_evaluation':value.get('host_evaluation'),
+            'evaluation':{'config':{k:config[k] for k in ('metric','mode','receipt') if k in config},
+                'results':{k:v for k,v in results.items() if v is None or type(v) in (int,float,bool) or isinstance(v,str) and len(v)<160}},
+            'delivery_validation':{'valid':delivery.get('valid'),'reason':str(delivery.get('reason',''))[:300]},
+            'next_plan':str(value.get('next_plan',''))[:600],
+            'summary_scope':'Prompt projection only; full return remains in live state and original task records.'}
+
     def start_director(self):
         number = self.state['director_invocations']
         self.state['director_invocations'] += 1
@@ -849,18 +865,28 @@ class Controller:
         work.mkdir(parents=True, exist_ok=True)
         feedback = {tid: self.task_feedback(tid, e)
                     for tid, e in self.state['tasks'].items()}
+        for view in feedback.values():
+            view['task']={k:v for k,v in view['task'].items() if k in ('id','line_id','question','hypothesis','startpoint','budget')}
+            for key in ('question','hypothesis'):
+                if key in view['task']:view['task'][key]=str(view['task'][key])[:400]
+            for key in ('return','previous_return'):view[key]=self.compact_return(view[key])
+        decisions={key:{'id':key,'action':d['action'],'based_on_revision':d['based_on_revision'],
+            'reason':d['reason'][:320],'task_ids':d.get('task_ids',[t['id'] for t in d.get('tasks',[])])}
+            for key,d in self.state['decisions'].items()}
         context = {'task': self.config['task'], 'inputs': read_json(self.root / 'inputs/manifest.json'),
                    'feedback': feedback, 'remaining_budget': self.budget_context(),
                    'frozen_method_entries': self.method_entries(), 'revision': self.state['revision'],
                    'phase': self.state['phase'], 'closeout': self.config.get('closeout', {}),
                    'live_state_path': str(self.root / 'live/STATE.json'),
                    'live_budget_path': str(self.root / 'live/COST.json'),
-                   'previous_decisions': self.state['decisions'], 'last_rejection': self.state.get('last_rejection'),
+                   'previous_decisions': decisions, 'last_rejection': self.state.get('last_rejection'),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
                    'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
         context['direction_pool']=self.state.get('direction_pool',[])
-        context['candidate_pool']=[{'task_id':r['task_id'],'candidate':r['return']['candidate'],
-            'evaluation':r['return']['evaluation'],'delivery_validation':r['return'].get('delivery_validation')}
+        context['feedback_detail_location']={'file':str(self.root/'live/STATE.json'),
+            'task_key':'tasks[task_id]','decisions_key':'decisions[decision_id]',
+            'usage':'Read one selected record, not the entire state file.'}
+        context['candidate_pool']=[{'id':r.get('id'),'task_id':r['task_id'],**self.compact_return(r['return'])}
             for r in self.state.get('candidates',[])]
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
@@ -910,7 +936,7 @@ class Controller:
         session=native_session(evidence)
         if session:entry.update(session=session,resume=True)
         entry['idle_since_epoch']=time.time()
-        prompt=old['prompt']+'\n'+json.dumps({'control_turn_review':
+        prompt=('' if session else old['prompt']+'\n')+json.dumps({'control_turn_review':
             '执行槽空闲。先提交可执行DECISION，或给出有依据的等待理由；需要较长调查时可派Executor。'
             '运行中目录未挂载给Director不表示任务消失；previous_return是前一轮结果，当前状态看execution的宿主事实。',
             'revision':self.state['revision'],'live_state_path':str(self.root/'live/STATE.json'),
@@ -1712,7 +1738,7 @@ class Controller:
                                             not self.budget.exhausted()):
                                         old=read_json(Path(director['evidence'])/'SPEC.json')
                                         director.update(session=native_session(director['evidence']),resume=True)
-                                        prompt=old['prompt']+'\n'+json.dumps({'native_interruption':interruption,
+                                        prompt=json.dumps({'native_interruption':interruption,
                                             'continuation_instruction':'核对已有决定和产物后继续；长输出拆段保存。原输出上限、截止和总预算不变。',
                                             'remaining_budget':self.budget_context(),'revision':self.state['revision']},ensure_ascii=False)
                                         self.start(director['owner'],'director',old['workspace'],prompt,
