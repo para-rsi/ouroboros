@@ -147,5 +147,23 @@ class PublicAssetTests(unittest.TestCase):
             extracted = Path(res['files_directory']) / 'packing/manifest.json'
             self.assertEqual(extracted.stat().st_size, 75000)
 
+    def test_policy_allowed_asset_kinds_and_blocked_substrings_enforced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ws = Path(directory) / 'ws'
+            assets.save(ws / 'control/BASELINE_SUPPORT.json', {
+                'deadline_epoch': 9999999999, 'gpu_mib': 0,
+                'tool_capabilities': ['public_asset'],
+                'allowed_asset_kinds': ['hf', 'python'],
+                'blocked_asset_substrings': ['aerial-cactus'],
+            })
+            assets.save(ws / 'PUBLIC_ASSET_REQUEST.json', {'id': 'k1', 'kind': 'kernel', 'ref': 'a/b'})
+            r1 = assets.process_assets(ws)
+            self.assertEqual(r1['status'], 'failed')
+            self.assertIn('disabled by policy', r1['detail'])
+            assets.save(ws / 'PUBLIC_ASSET_REQUEST.json', {'id': 'h1', 'kind': 'hf', 'ref': 'user/aerial-cactus-ft'})
+            r2 = assets.process_assets(ws)
+            self.assertEqual(r2['status'], 'failed')
+            self.assertIn('blocked by policy', r2['detail'])
+
 
 if __name__=='__main__':unittest.main()
