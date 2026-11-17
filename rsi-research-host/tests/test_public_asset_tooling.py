@@ -28,10 +28,17 @@ def put(path, data):
 
 class AssetVersionsTests(unittest.TestCase):
     def test_download_routes_do_not_inherit_session_proxy(self):
-        with patch.dict(assets.os.environ, {'HTTPS_PROXY': 'http://session-proxy', 'http_proxy': 'http://session-proxy'}):
+        with patch.dict(assets.os.environ, {'HTTPS_PROXY': 'http://session-proxy', 'http_proxy': 'http://session-proxy',
+                                            'NO_PROXY': '172.28.4.3,cloud.phanthy.com'}):
             kaggle = assets.public_download_environment('model')
+            kern = assets.public_download_environment('kernel')
+            gh = assets.public_download_environment('github')
             hf = assets.public_download_environment('hf')
         self.assertEqual(kaggle['HTTPS_PROXY'], 'http://127.0.0.1:17891')
+        self.assertEqual(kern['HTTPS_PROXY'], 'http://127.0.0.1:17891')
+        self.assertEqual(gh['HTTPS_PROXY'], 'http://127.0.0.1:17891')
+        self.assertIn('api.kaggle.com', kaggle['NO_PROXY'].split(','))
+        self.assertIn('172.28.4.3', kaggle['NO_PROXY'].split(','))
         self.assertEqual(kaggle['http_proxy'], 'http://127.0.0.1:17891')
         self.assertNotIn('HTTPS_PROXY', hf)
         self.assertNotIn('http_proxy', hf)
@@ -327,6 +334,68 @@ class SearchDeadlineTests(unittest.TestCase):
             r = json.loads((p / 'artifacts/mcp-search/resp-one.json').read_text())
             self.assertEqual(r['status'], 'error')
             self.assertIn('TimeoutError', r['text'])
+
+    def test_worker_web_fetch_supports_offset_and_max_chars(self):
+        worker = module('control/kaggle19-baseline-20261024/search_worker.py', 'fetch_offset_test')
+        body = 'X' * 60000 + 'Y' * 25000
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            put(p / 'control/BASELINE_SUPPORT.json', {'deadline_epoch': time.time() + 100})
+            put(p / 'artifacts/mcp-search/req-1.json', {'id': '1', 'tool': 'web_fetch', 'arguments': {'url': 'https://example.test/f', 'offset': 60000, 'max_chars': 30000}})
+            with patch('rsi_ml.baseline_search.fetch', return_value=('Cert', body)):
+                worker.serve_mcp_search(p)
+            r = json.loads((p / 'artifacts/mcp-search/resp-1.json').read_text())
+            self.assertEqual(r['status'], 'ok')
+            self.assertIn('offset=60000..85000/85000', r['text'])
+            self.assertTrue(r['text'].endswith('Y' * 25000))
+
+    def test_host_kernel_output_and_github_assets_resolve_and_extract(self):
+        import io, sys, tarfile, types
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); ws = root / 'ws'
+            put(ws / 'control/BASELINE_SUPPORT.json', {'deadline_epoch': time.time() + 120, 'gpu_mib': 0})
+            put(ws / 'PUBLIC_ASSET_REQUEST.json', {'id': 'ko1', 'kind': 'kernel', 'ref': 'owner/nb', 'mode': 'latest'})
+            class FakeKernelsClient:
+                def list_kernel_session_output(_, req):
+                    return SimpleNamespace(files=[SimpleNamespace(file_name='submission.zip', url='https://example.test/s.zip')], log=None, next_page_token=None)
+            class FakeClientCtx:
+                def __enter__(self): return SimpleNamespace(kernels=SimpleNamespace(kernels_api_client=FakeKernelsClient()))
+                def __exit__(self, *a): return False
+            fake_kt = types.ModuleType('kagglesdk.kernels.types.kernels_api_service')
+            fake_kt.ApiListKernelSessionOutputRequest = SimpleNamespace
+            def child(command, **kw):
+                assets.download(*command[2:])
+                return SimpleNamespace(returncode=0)
+            with patch.dict(sys.modules, {'kagglesdk': types.ModuleType('kagglesdk'),
+                                          'kagglesdk.kernels': types.ModuleType('kagglesdk.kernels'),
+                                          'kagglesdk.kernels.types': types.ModuleType('kagglesdk.kernels.types'),
+                                          'kagglesdk.kernels.types.kernels_api_service': fake_kt}), \
+                 patch.object(sources, 'host_kaggle_api', return_value=SimpleNamespace(build_kaggle_client=lambda: FakeClientCtx())), \
+                 patch.object(sources, 'current_kernel_version', return_value=9), \
+                 patch('urllib.request.build_opener', return_value=SimpleNamespace(open=lambda req, timeout=300: io.BytesIO(b'ZIPDATA'))), \
+                 patch.object(assets.subprocess, 'run', side_effect=child), \
+                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                rec = assets.process_assets(ws)
+            self.assertEqual(rec['status'], 'ready')
+            self.assertEqual(rec['result']['kind'], 'kernel_output')
+            self.assertEqual(rec['result']['resolved_version'], '9')
+            self.assertEqual((Path(rec['result']['files_directory']) / 'submission.zip').read_bytes(), b'ZIPDATA')
+
+            sha = 'e' * 40
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+                payload = ('z' * 70000).encode()
+                info = tarfile.TarInfo(name=f'repo-{sha}/data/full.cert')
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            gh_bytes = buf.getvalue()
+            with patch.object(assets, '_github_sha', return_value=sha), \
+                 patch('urllib.request.build_opener', return_value=SimpleNamespace(open=lambda req, timeout=300: io.BytesIO(gh_bytes))), \
+                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                assets.download('github', 'owner/repo', root / 'gh-out', root / 'gh-res.json')
+            gh_res = json.loads((root / 'gh-res.json').read_text())
+            self.assertEqual(gh_res['status'], 'ready')
+            self.assertEqual((Path(gh_res['files_directory']) / 'data/full.cert').stat().st_size, 70000)
 
 
 if __name__ == '__main__':

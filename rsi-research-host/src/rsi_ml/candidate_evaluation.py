@@ -301,7 +301,7 @@ def prepare_startpoint(request):
             receipts.append({**entry, 'evaluation': receipt,
                              'host_evaluation':str(folder / entry['id'] / 'RECEIPT.json')})
         except (OSError, ValueError, KeyError, TimeoutError, subprocess.TimeoutExpired) as error:
-            failures.append({'id': entry['id'], 'reason': str(error)})
+            failures.append({'id': entry['id'], 'source_ref': entry.get('source_ref'), 'reason': str(error)})
     if not receipts:
         raise ValueError('No candidate passed the shared Host evaluation')
     reverse = request['evaluation']['mode'] == 'max'
@@ -323,6 +323,36 @@ def prepare_startpoint(request):
             'metric':public['evaluation']['metric'],'verified':True,'verification':'host_replay',
             'scope':'Best within admitted public candidate pool; global coverage is not established',
             'candidate':public['candidate'],'provenance':public['evaluation']['provenance']}
+    source_coverage = dict(request.get('source_coverage', {}))
+    competition = request.get('competition')
+    if competition and request.get('check_public_frontier', True):
+        discovery = request.get('public_discovery')
+        if discovery is None:
+            from rsi_ml.baseline_sources import PublicCodeClient, _web_code_list
+            direction = 'higher' if reverse else 'lower'
+            try:
+                discovery = PublicCodeClient().discover(competition, direction=direction, max_pages=1)
+            except Exception:
+                discovery = _web_code_list(competition, direction, limit=20)
+        discovered = discovery.get('candidates') or []
+        source_coverage['live_public_discovery'] = {
+            'competition': competition,
+            'fetched_at': discovery.get('fetched_at'),
+            'top_candidates': [{'ref': c.get('ref'), 'public_score': c.get('public_score'),
+                                'code_url': c.get('code_url'), 'title': c.get('title')}
+                               for c in discovered[:5]],
+        }
+        if discovered and isinstance(discovered[0].get('public_score'), (int, float)) and math.isfinite(discovered[0]['public_score']):
+            top = discovered[0]
+            frontiers['public_page_best'] = {
+                'value': top['public_score'],
+                'metric': request['evaluation']['metric'],
+                'verified': False,
+                'verification': 'live_code_list_badge',
+                'ref': top.get('ref'),
+                'code_url': top.get('code_url'),
+                'fetched_at': discovery.get('fetched_at'),
+            }
     best=receipts[0]
     frontiers['reproduced_best']={'value':best['evaluation']['value'],'metric':best['evaluation']['metric'],
         'metric_family':request['evaluation'].get('metric_family'),
@@ -330,6 +360,27 @@ def prepare_startpoint(request):
         'source':best['evaluation']['provenance'],
         'input_conditions':best.get('input_conditions',{'protocol':best['evaluation']['protocol']}),
         'reproduction_scope':best.get('reproduction_scope','Actual admitted candidate bytes under the stated protocol')}
+    page_val = frontiers['public_page_best'].get('value')
+    if isinstance(page_val, (int, float)) and math.isfinite(page_val):
+        sign = 1 if reverse else -1
+        gap = sign * (page_val - best['evaluation']['value'])
+        tolerance = float(request.get('public_frontier_tolerance', 0.0))
+        behind = gap > tolerance
+        frontiers['public_frontier_gap'] = gap
+        frontiers['startpoint_behind_public_badge'] = behind
+        require_current = request.get('require_current_public_frontier',
+                                      bool(competition) and not request.get('allow_stale_startpoint', False))
+        if require_current and behind:
+            top_ref = frontiers['public_page_best'].get('ref')
+            admitted_refs = {row.get('source_ref') or row.get('id') for row in receipts}
+            excluded_refs = set((request.get('excluded_public_refs') or {}).keys())
+            failed_refs = {row.get('source_ref') or row.get('id') for row in failures}
+            if not top_ref or top_ref not in (admitted_refs | excluded_refs | failed_refs):
+                raise ValueError(
+                    f"Startpoint {best['id']} ({best['evaluation']['value']}) trails live public code badge "
+                    f"{top_ref or 'unknown'} ({page_val}); evaluate/admit the current public frontier or "
+                    "record an explicit exclusion before binding a run"
+                )
     references=request.get('frontiers',{}).get('reported_references',[])
     for reference in references:
         score=reference.get('value')
@@ -339,7 +390,7 @@ def prepare_startpoint(request):
         'precision':None,'source':None,'verified':False,**reference} for reference in references]
     manifest = {'schema_version': 1, 'status': 'ready', 'selected': receipts[0],
         'baselines': {'initial': initial, 'public': public}, 'candidates': receipts,
-        'unverified': failures, 'source_coverage': request.get('source_coverage', {}),
+        'unverified': failures, 'source_coverage': source_coverage,
         'evaluation': request['evaluation'],'frontiers':frontiers,'prepared_epoch': time.time()}
     save(request['output'], manifest)
     return manifest

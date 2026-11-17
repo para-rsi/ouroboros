@@ -180,6 +180,44 @@ class CandidateEvaluationTests(unittest.TestCase):
         self.assertFalse(second['delivery']['valid'])
         self.assertEqual(Path(first['delivery']['receipt']).read_bytes(),original_receipt)
 
+    def test_prepare_startpoint_blocks_stale_t0_behind_live_public_frontier_until_admitted_or_excluded(self):
+        stale_req = {
+            'competition': 'google-verifiable-quantum-circuit-compilation',
+            'public_discovery': {
+                'fetched_at': '2026-11-17T06:00:00Z',
+                'candidates': [{'ref': 'maoxin123/qcc-28-14', 'public_score': 28.14429,
+                                'code_url': 'https://www.kaggle.com/code/maoxin123/qcc-28-14', 'title': 'QCC 28.14'}],
+            },
+            'evaluation': self.settings,
+            'evidence': str(self.root / 'prep-stale'),
+            'deadline_epoch': time.time() + 20,
+            'output': str(self.root / 'STARTPOINT_STALE.json'),
+            'candidates': [{'id': 'public-v116', 'role': 'public', 'source_ref': 'old/v116',
+                            'candidate': str(self.candidate), 'startpoint': str(self.public)}],
+        }
+        with self.assertRaisesRegex(ValueError, 'trails live public code badge maoxin123/qcc-28-14'):
+            prepare_startpoint(stale_req)
+
+        # Once the top public candidate is admitted & evaluated (or explicitly excluded), startpoint succeeds
+        fresh_dir = self.root / 'fresh-pub'; fresh_dir.mkdir()
+        fresh_cand = fresh_dir / 'solver.txt'; fresh_cand.write_text('fresh 28.14 bytes')
+        fresh_res = self.root / 'fresh-replay.json'
+        fresh_res.write_text(json.dumps({'archive': str(fresh_cand), 'valid': True, 'dev_score': 28.15, 'salts': ['dev']}))
+        self.settings['known_results'].append({'candidate': str(fresh_cand), 'result': str(fresh_res)})
+        admitted_req = {
+            **stale_req,
+            'evidence': str(self.root / 'prep-fresh'),
+            'output': str(self.root / 'STARTPOINT_FRESH.json'),
+            'candidates': [
+                *stale_req['candidates'],
+                {'id': 'qcc-28-14', 'role': 'public', 'source_ref': 'maoxin123/qcc-28-14',
+                 'candidate': str(fresh_cand), 'startpoint': str(fresh_dir)},
+            ],
+        }
+        manifest = prepare_startpoint(admitted_req)
+        self.assertEqual(manifest['selected']['id'], 'qcc-28-14')
+        self.assertFalse(manifest['frontiers']['startpoint_behind_public_badge'])
+
 
 if __name__ == '__main__':
     unittest.main()

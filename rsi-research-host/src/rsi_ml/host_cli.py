@@ -130,7 +130,7 @@ def main(argv=None):
         return result['exit_code']
     if args.operation == 'assets':
         assets = argparse.ArgumentParser(description='Download one public asset into an explicit local directory.')
-        assets.add_argument('kind', choices=['dataset', 'model', 'hf', 'imagenet'])
+        assets.add_argument('kind', choices=['dataset', 'model', 'kernel_output', 'kernel', 'hf', 'github', 'imagenet'])
         assets.add_argument('ref')
         assets.add_argument('output', type=Path)
         assets.add_argument('result_path', type=Path)

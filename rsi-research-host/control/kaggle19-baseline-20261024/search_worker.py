@@ -83,8 +83,13 @@ def serve_mcp_search(workspace):
                 results = search(a.get('query', ''), count=count, need_content=bool(a.get('need_content')))
                 text, status = facts_block(results, max_items=count), 'ok'
             elif tool == 'web_fetch':
+                offset = max(0, int(a.get('offset') or 0))
+                max_chars = max(1, min(200000, int(a.get('max_chars') or 60000)))
                 title, content = fetch(a.get('url', ''))
-                text, status = ('# %s\n%s' % (title, content[:20000])), ('ok' if content else 'empty')
+                end_idx = min(len(content), offset + max_chars)
+                chunk = content[offset:end_idx]
+                header = '# %s (offset=%d..%d/%d)\n' % (title, offset, end_idx, len(content)) if offset or end_idx < len(content) else '# %s\n' % title
+                text, status = header + chunk, ('ok' if content else 'empty')
             elif tool == 'kaggle_read':
                 action = str(a.get('action') or '')
                 target = str((a.get('url') if action=='discussion_read' else a.get('competition')) or a.get('url') or '')
@@ -100,6 +105,11 @@ def serve_mcp_search(workspace):
                         command += ['--sort', str(a.get('sort') or 'updated'),
                                     '--page', str(max(1, int(a.get('page') or 1))),
                                     '--limit', str(max(1, min(100, int(a.get('limit') or 30))))]
+                    elif action in ('discussion_read', 'rules'):
+                        if a.get('offset') is not None:
+                            command += ['--offset', str(max(0, int(a['offset'])))]
+                        if a.get('max_chars') is not None:
+                            command += ['--max-chars', str(max(1, min(200000, int(a['max_chars']))))]
                     elif action == 'code_list':
                         command += ['--sort', str(a.get('sort') or 'score'),
                                     '--page', str(max(1, int(a.get('page') or 1))),
@@ -130,7 +140,11 @@ def serve_mcp_search(workspace):
                     for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
                                 'http_proxy', 'https_proxy', 'all_proxy'):
                         env[key] = proxy
-                    env['NO_PROXY'] = env['no_proxy'] = '127.0.0.1,localhost'
+                    existing_np = [x.strip() for x in (env.get('NO_PROXY') or env.get('no_proxy') or '').split(',') if x.strip()]
+                    for h in ('127.0.0.1', 'localhost', '::1', 'api.kaggle.com'):
+                        if h not in existing_np:
+                            existing_np.append(h)
+                    env['NO_PROXY'] = env['no_proxy'] = ','.join(existing_np)
                 deadline = min(float(data.get('deadline_epoch') or time.time()+300),
                                policy(workspace)['deadline_epoch'])
                 remaining = deadline - time.time() - 1

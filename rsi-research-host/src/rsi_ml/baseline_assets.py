@@ -9,14 +9,20 @@ CACHE_INDEX=Path(__file__).resolve().parents[2]/'control/baseline-completion-202
 
 
 def public_download_environment(kind):
+    kind = 'kernel_output' if kind == 'kernel' else kind
     environment = os.environ.copy()
+    existing_no_proxy = environment.get('NO_PROXY') or environment.get('no_proxy') or ''
     for key in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):
         environment.pop(key, None)
-        if kind in ('dataset', 'model'):
-            # Direct Kaggle auth/large archive streams have repeatedly stalled.
+        if kind in ('dataset', 'model', 'kernel_output', 'github'):
+            # Direct Kaggle/GitHub large archive streams have repeatedly stalled.
             # Use the authorized public-download proxy, never the session proxy.
             environment[key] = 'http://127.0.0.1:17891'
-    environment['NO_PROXY'] = environment['no_proxy'] = '127.0.0.1,localhost'
+    no_proxy_items = [x.strip() for x in existing_no_proxy.split(',') if x.strip()]
+    for host in ('127.0.0.1', 'localhost', '::1', 'api.kaggle.com'):
+        if host not in no_proxy_items:
+            no_proxy_items.append(host)
+    environment['NO_PROXY'] = environment['no_proxy'] = ','.join(no_proxy_items)
     return environment
 
 
@@ -40,10 +46,30 @@ def _hf_sha(repo, revision='main'):
         return None
 
 
+def _github_sha(repo, revision='HEAD'):
+    from urllib.parse import quote
+    from urllib.request import ProxyHandler, Request, build_opener
+    try:
+        proxy = os.environ.get('RSI_PUBLIC_PROXY', 'http://127.0.0.1:17891')
+        opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy}) if proxy else ProxyHandler())
+        url = f"https://api.github.com/repos/{repo}/commits/{quote(revision, safe='')}"
+        headers = {'User-Agent': 'rsi-assets', 'Accept': 'application/vnd.github+json'}
+        token = os.environ.get('GITHUB_TOKEN')
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        with opener.open(Request(url, headers=headers), timeout=25) as response:
+            sha = json.load(response).get('sha')
+            return sha if isinstance(sha, str) and re.fullmatch(r'[0-9a-fA-F]{40,64}', sha) else None
+    except Exception:
+        return None
+
+
 def _latest_kaggle_version(kind, ref):
-    from rsi_ml.baseline_sources import host_kaggle_api
+    from rsi_ml.baseline_sources import current_kernel_version, host_kaggle_api
     api = host_kaggle_api()
-    if kind == 'dataset':
+    if kind == 'kernel_output':
+        version = current_kernel_version(api, ref)
+    elif kind == 'dataset':
         from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetRequest
         request = ApiGetDatasetRequest()
         request.owner_slug, request.dataset_slug = ref.split('/')
@@ -62,12 +88,15 @@ def _latest_kaggle_version(kind, ref):
 
 
 def _resolve_asset(kind, ref, version=None, mode=None):
+    kind = 'kernel_output' if kind == 'kernel' else kind
     embedded = None
     base_ref = ref
-    if kind == 'hf':
+    if kind in ('hf', 'github'):
         base_ref, _, embedded = ref.partition('@')
-    elif kind in ('dataset', 'model'):
-        size = 2 if kind == 'dataset' else 4
+        if not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', base_ref):
+            raise ValueError(f'Invalid {kind} repository reference')
+    elif kind in ('dataset', 'model', 'kernel_output'):
+        size = 2 if kind in ('dataset', 'kernel_output') else 4
         parts = ref.split('/')
         if len(parts) == size + 1: base_ref, embedded = '/'.join(parts[:size]), parts[-1]
         elif len(parts) != size: raise ValueError('Invalid Kaggle asset reference')
@@ -87,6 +116,11 @@ def _resolve_asset(kind, ref, version=None, mode=None):
         revision = requested or 'main'
         resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _hf_sha(base_ref, revision)
         if not resolved: raise ValueError('HF revision lookup failed; cached version is not confirmed current')
+        download_ref = base_ref+'@'+resolved
+    elif kind == 'github':
+        revision = requested or 'HEAD'
+        resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _github_sha(base_ref, revision)
+        if not resolved: raise ValueError('GitHub revision lookup failed; cached version is not confirmed current')
         download_ref = base_ref+'@'+resolved
     else:
         resolved = requested or _latest_kaggle_version(kind, base_ref)
@@ -112,9 +146,9 @@ def process_assets(workspace):
     request,record,response,receipt=pending
     base = None
     try:
-        kind=request['kind'];ref=request['ref']
-        if kind not in ('dataset','model','imagenet','hf') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
-            raise ValueError('Use a Kaggle dataset/model reference, owner/model@revision for HF, or a prepared ImageNet encoder')
+        kind='kernel_output' if request['kind']=='kernel' else request['kind'];ref=request['ref']
+        if kind not in ('dataset','model','kernel_output','imagenet','hf','github') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
+            raise ValueError('Use a Kaggle dataset/model/kernel_output reference, owner/model@revision for HF, owner/repo@revision for GitHub, or a prepared ImageNet encoder')
         base=workspace/'artifacts/public-assets'/ref.replace('/','__')
         _, download_ref, resolved, mode, latest_check, requested = _resolve_asset(
             kind, ref, request.get('version'), request.get('mode'))
@@ -213,10 +247,186 @@ def _download_hf(ref, output, result_path):
                            'error_type': type(error).__name__, 'error': str(error)[:300]})
 
 
+def _download_github(ref, output, result_path):
+    import shutil, tarfile
+    from urllib.request import ProxyHandler, Request, build_opener
+    output = Path(output); raw = output / 'original'; data = output / 'files'
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        repo, _, revision = ref.partition('@')
+        if not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', repo):
+            raise ValueError('GitHub ref must be owner/repo[@revision]')
+        resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _github_sha(repo, revision or 'HEAD')
+        if not resolved:
+            raise ValueError('Cannot resolve GitHub revision')
+        if (output / 'SOURCE.json').exists():
+            cached = load(output / 'SOURCE.json')
+            if cached.get('resolved_version') != resolved:
+                raise ValueError('Cached revision is unknown or different; preserve it and use a new snapshot')
+            save(result_path, cached); return
+        raw.mkdir(exist_ok=True); data.mkdir(exist_ok=True)
+        if shutil.disk_usage(output).free < 10 * 1024 ** 3:
+            raise RuntimeError('Insufficient free project data disk')
+        index = load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
+        cached = index.get('github:' + repo + '@' + resolved)
+        if cached:
+            source = Path(cached['files_directory'])
+            if not source.is_dir(): raise ValueError('Prepared GitHub cache is missing')
+            subprocess.run(['cp', '-a', '--reflink=auto', str(source) + '/.', str(data)], check=True)
+            files = [p for p in data.rglob('*') if p.is_file()]
+            if not files: raise ValueError('Prepared GitHub cache is empty')
+            result = {'status': 'ready', 'kind': 'github', 'ref': ref, 'repo': repo,
+                      'revision': revision or 'HEAD', 'resolved_version': resolved, 'files_directory': str(data),
+                      'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
+                      'prepared_cache_used': True, 'source_url': 'https://github.com/' + repo,
+                      'retrieved_epoch': time.time()}
+            save(output / 'SOURCE.json', result); save(result_path, result); return
+        proxy = os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+        opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy}) if proxy else ProxyHandler())
+        headers = {'User-Agent': 'rsi-assets'}
+        token = os.environ.get('GITHUB_TOKEN')
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        archive_path = raw / 'repo.tar.gz'
+        with opener.open(Request(f'https://codeload.github.com/{repo}/tar.gz/{resolved}', headers=headers), timeout=300) as resp, \
+                archive_path.open('wb') as stream:
+            shutil.copyfileobj(resp, stream)
+        with tarfile.open(archive_path) as archive:
+            members = archive.getmembers()
+            roots = {m.name.split('/', 1)[0] for m in members if m.name}
+            prefix = (next(iter(roots)) + '/') if len(roots) == 1 else ''
+            stripped = []
+            for member in members:
+                if prefix and member.name == prefix.rstrip('/'):
+                    continue
+                if prefix and member.name.startswith(prefix):
+                    member.name = member.name[len(prefix):]
+                if member.name:
+                    stripped.append(member)
+            archive.extractall(data, members=stripped, filter='data')
+        files = [p for p in data.rglob('*') if p.is_file()]
+        if not files:
+            raise ValueError('Empty GitHub archive')
+        result = {'status': 'ready', 'kind': 'github', 'ref': ref, 'repo': repo,
+                  'revision': revision or 'HEAD', 'resolved_version': resolved, 'files_directory': str(data),
+                  'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
+                  'original_archives': [str(archive_path)], 'source_url': 'https://github.com/' + repo,
+                  'license': 'see repository license notices before redistribution',
+                  'retrieved_epoch': time.time()}
+        save(output / 'SOURCE.json', result); save(result_path, result)
+    except Exception as error:
+        response = getattr(error, 'response', None)
+        headers = getattr(response, 'headers', None) if response is not None else getattr(error, 'headers', None)
+        save(result_path, {'status': 'failed', 'kind': 'github', 'ref': ref,
+                           'error_type': type(error).__name__, 'error': str(error)[:300],
+                           'http_status': getattr(response, 'status_code', getattr(error, 'code', None)),
+                           'retry_after': (headers or {}).get('Retry-After')})
+
+
+def _download_kernel_output(ref, output, result_path):
+    import shutil
+    from urllib.request import ProxyHandler, Request, build_opener
+    from rsi_ml.baseline_sources import host_kaggle_api
+    output = Path(output); raw = output / 'original'; data = output / 'files'
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        parts = ref.split('/')
+        if len(parts) not in (2, 3):
+            raise ValueError('Invalid Kaggle kernel reference')
+        owner, slug = parts[0], parts[1]
+        resolved = parts[2] if len(parts) == 3 else None
+        if (output / 'SOURCE.json').exists():
+            cached = load(output / 'SOURCE.json')
+            if resolved and cached.get('resolved_version') != resolved:
+                raise ValueError('Cached version is unknown or different; preserve it and use a new snapshot')
+            save(result_path, cached); return
+        raw.mkdir(exist_ok=True); data.mkdir(exist_ok=True)
+        if shutil.disk_usage(output).free < 10 * 1024 ** 3:
+            raise RuntimeError('Insufficient free project data disk')
+        index = load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
+        cached = index.get('kernel_output:' + ref)
+        if cached:
+            source = Path(cached['files_directory'])
+            if not source.is_dir(): raise ValueError('Prepared public asset files are missing')
+            subprocess.run(['cp', '-a', '--reflink=auto', str(source) + '/.', str(data)], check=True)
+            files = [p for p in data.rglob('*') if p.is_file()]
+            if not files: raise ValueError('Prepared public asset is empty')
+            result = {'status': 'ready', 'kind': 'kernel_output', 'ref': ref, 'files_directory': str(data),
+                      'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
+                      'source_url': cached.get('source_url', f'https://www.kaggle.com/code/{owner}/{slug}'),
+                      'public_asset_revision': cached.get('version'),
+                      'resolved_version': resolved or cached.get('version'),
+                      'score_version_binding': 'not_verified',
+                      'prepared_cache_used': True, 'original_archives': [],
+                      'retrieved_epoch': time.time()}
+            save(output / 'SOURCE.json', result); save(result_path, result); return
+        api = host_kaggle_api()
+        from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+        items = []
+        page_token = None
+        log_text = None
+        with api.build_kaggle_client() as client:
+            while True:
+                req = ApiListKernelSessionOutputRequest()
+                req.user_name = owner
+                req.kernel_slug = slug
+                if resolved is not None:
+                    req.version_label = 'v' + str(resolved) if str(resolved).isdigit() else str(resolved)
+                if page_token:
+                    req.page_token = page_token
+                req.page_size = 50
+                resp = client.kernels.kernels_api_client.list_kernel_session_output(req)
+                items.extend(resp.files or [])
+                if log_text is None and getattr(resp, 'log', None):
+                    log_text = resp.log
+                page_token = getattr(resp, 'next_page_token', None)
+                if not page_token:
+                    break
+        if not items:
+            raise ValueError('No kernel output files available')
+        proxy = os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+        opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy}) if proxy else ProxyHandler())
+        root_resolved = data.resolve()
+        for item in items:
+            rel_name = getattr(item, 'file_name', None) or ''
+            url = getattr(item, 'url', None) or ''
+            if not rel_name or not url:
+                continue
+            target = (data / rel_name).resolve()
+            if not target.is_relative_to(root_resolved) or target == root_resolved:
+                raise ValueError('Unsafe kernel output path')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with opener.open(Request(url, headers={'User-Agent': 'rsi-assets'}), timeout=300) as dl, \
+                    target.open('wb') as out_f:
+                shutil.copyfileobj(dl, out_f)
+        if log_text:
+            (raw / (slug + '.log')).write_text(log_text, encoding='utf-8')
+        files = [p for p in data.rglob('*') if p.is_file()]
+        if not files:
+            raise ValueError('Empty kernel output')
+        result = {'status': 'ready', 'kind': 'kernel_output', 'ref': ref, 'resolved_version': resolved,
+                  'files_directory': str(data), 'file_count': len(files),
+                  'bytes': sum(p.stat().st_size for p in files), 'original_archives': [],
+                  'source_url': f'https://www.kaggle.com/code/{owner}/{slug}',
+                  'score_version_binding': 'not_verified',
+                  'retrieved_epoch': time.time()}
+        save(output / 'SOURCE.json', result); save(result_path, result)
+    except Exception as error:
+        response = getattr(error, 'response', None)
+        headers = getattr(response, 'headers', None) if response is not None else getattr(error, 'headers', None)
+        save(result_path, {'status': 'failed', 'kind': 'kernel_output', 'ref': ref,
+                           'error_type': type(error).__name__, 'error': str(error)[:300],
+                           'http_status': getattr(response, 'status_code', getattr(error, 'code', None)),
+                           'retry_after': (headers or {}).get('Retry-After')})
+
+
 def download(kind,ref,output,result_path):
     import tarfile,zipfile,shutil
     from rsi_ml.baseline_sources import host_kaggle_api
+    kind = 'kernel_output' if kind == 'kernel' else kind
     if kind=='hf':return _download_hf(ref,output,result_path)
+    if kind=='github':return _download_github(ref,output,result_path)
+    if kind=='kernel_output':return _download_kernel_output(ref,output,result_path)
     output=Path(output);raw=output/'original';data=output/'files'
     try:
         output.mkdir(parents=True,exist_ok=True)
