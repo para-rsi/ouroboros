@@ -59,6 +59,16 @@ class ReviewRegressionTests(unittest.TestCase):
   from rsi_agent.host_tools import search
   with patch.object(search,'search',return_value=[]) as call:service.execute('web_search',{'query':'synthetic'},Path('/unused'),time.time()+.2)
   self.assertLessEqual(call.call_args.kwargs['timeout'],.2)
+ def test_web_fetch_supports_offset_and_max_chars_without_losing_tail(self):
+  from rsi_agent.host_tools import search
+  body='A'*60000+'B'*35000
+  with patch.object(search,'fetch',return_value=('Cert',body)):
+   first=service.execute('web_fetch',{'url':'https://example.test/cert'},Path('/unused'),time.time()+20)
+   second=service.execute('web_fetch',{'url':'https://example.test/cert','offset':first['next_offset']},Path('/unused'),time.time()+20)
+   full=service.execute('web_fetch',{'url':'https://example.test/cert','max_chars':120000},Path('/unused'),time.time()+20)
+  self.assertTrue(first['truncated']);self.assertEqual(first['next_offset'],60000);self.assertEqual(first['total_chars'],95000)
+  self.assertFalse(second['truncated']);self.assertIsNone(second['next_offset']);self.assertEqual(first['text']+second['text'],body)
+  self.assertFalse(full['truncated']);self.assertEqual(full['text'],body)
 
 class ReviewCompletionTests(unittest.TestCase):
  def test_network_route_reaches_the_registered_service(self):

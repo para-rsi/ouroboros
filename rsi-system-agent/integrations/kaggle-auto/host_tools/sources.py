@@ -399,6 +399,9 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
         lines += [f'  - read: kaggle_read code_read ref={c["ref"]}'
                   + (f' version={c.get("code_version")}' if c.get('code_version') != 'current' else '')
                   + ' (structure first; cell=N or full=true for source)']
+        lines += [f'  - outputs: public_asset kind=kernel_output ref={c["ref"]}'
+                  + (f' version={c.get("code_version")} mode=pinned' if c.get('code_version') != 'current' else ' mode=latest')
+                  + ' (score binding remains unverified until locally scored)']
         lines += [f'  - [{p}]({p})' for p in c.get('source_files', [])]
     (packet / 'INDEX.md').write_text('\n'.join(lines) + '\n')
     index = output / 'INDEX.md'

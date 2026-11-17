@@ -29,9 +29,14 @@ def execute(tool, arguments, workspace, end):
         return {'status': 'ok', 'text': facts_block(search(arguments['query'], count, timeout=timeout), max_items=count)}
     if tool == 'web_fetch':
         from rsi_agent.host_tools.search import fetch
+        offset = max(0, int(arguments.get('offset') or 0))
+        max_chars = max(1, min(200000, int(arguments.get('max_chars') or 60000)))
         title, text = fetch(arguments['url'], timeout=max(1, min(60, end-time.time())))
-        return {'status': 'ok' if text else 'empty', 'title': title, 'text': text[:60000],
-                'truncated': len(text) > 60000}
+        end_idx = min(len(text), offset + max_chars)
+        return {'status': 'ok' if text else 'empty', 'title': title,
+                'offset': offset, 'total_chars': len(text),
+                'next_offset': end_idx if end_idx < len(text) else None,
+                'text': text[offset:end_idx], 'truncated': end_idx < len(text)}
     if tool != 'kaggle_read':
         raise ValueError('Unsupported public research tool')
     action = arguments['action']
@@ -43,6 +48,11 @@ def execute(tool, arguments, workspace, end):
             for key in ('sort', 'page', 'limit'):
                 if key in arguments:
                     command += ['--'+key, str(arguments[key])]
+        else:
+            if arguments.get('offset') is not None:
+                command += ['--offset', str(int(arguments['offset']))]
+            if arguments.get('max_chars') is not None:
+                command += ['--max-chars', str(int(arguments['max_chars']))]
     elif action == 'code_read':
         command = [sys.executable, '-m', 'rsi_agent.host_tools.code', arguments['ref']]
         for key in ('version', 'cell'):

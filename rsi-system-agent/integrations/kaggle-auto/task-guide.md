@@ -16,10 +16,10 @@ rsi-agent-tools --workspace /absolute/task TOOL 'JSON_ARGUMENTS'
 
 | 工具 | 用途及最小输入 |
 | --- | --- |
-| `web_search` / `web_fetch` | 搜索与网页正文；`query` / `url` |
+| `web_search` / `web_fetch` | 搜索与网页正文；`query` / `url`（可选 `offset`、`max_chars` 分段读取长文本） |
 | `kaggle_read` | 规则、Discuss、榜单、代码；`action` 加比赛、URL 或源码引用 |
 | `public_sources` | 按需取得公开来源快照；稳定 `id` |
-| `public_asset` | 下载/查询 Dataset、Model、HF 资产；`id`、`kind`、`ref`，按需要指定 `mode` / `version` |
+| `public_asset` | 下载/查询 Dataset、Model、Kernel 输出（`kernel_output`）、HF 或公开 GitHub 仓库（`github`）资产；`id`、`kind`、`ref`，按需要指定 `mode` / `version` |
 | `resources` | 查询额度和本地资产、准备执行端引用；`action` 为 `status/search/prepare/references/request_budget`，搜索用 `query`，接入用 `asset_id` |
 | `gpu_run` | 请求/查询已登记计算；`id`、`command`，资源及输出按宿主 schema |
 | `gpu_control` | 已登记作业状态、日志或停止；`id`、`job_id`、`action` |

@@ -72,6 +72,28 @@ class DiscussionRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'empty'):
             reader.read_topic(api, 'https://www.kaggle.com/competitions/owned/discussion/12')
 
+    def test_topic_and_rules_support_offset_pagination(self):
+        api = Mock()
+        topic = self.topic()
+        topic.content = 'A' * 70000
+        reply = NS(id=2, author_name='User', post_date='today', content='B' * 5000, replies=[])
+        api.forums_topic_show.return_value = (topic, [reply], '')
+        first = reader.read_topic(api, 'https://www.kaggle.com/competitions/owned/discussion/12')
+        self.assertTrue(first['truncated'])
+        self.assertEqual(first['next_offset'], 60000)
+        second = reader.read_topic(api, 'https://www.kaggle.com/competitions/owned/discussion/12',
+                                   offset=first['next_offset'], max_chars=60000)
+        self.assertFalse(second['truncated'])
+        self.assertIsNone(second['next_offset'])
+        self.assertEqual(first['text'] + second['text'],
+                         topic.title + '\n\n' + topic.content + '\n\nComments\n\nUser:\n' + reply.content)
+        api.competition_list_pages.return_value = [NS(name='rules', content='R' * 65000, is_published=True)]
+        r1 = reader.read_rules(api, 'owned', offset=0, max_chars=50000)
+        r2 = reader.read_rules(api, 'owned', offset=r1['next_offset'], max_chars=50000)
+        self.assertTrue(r1['truncated'])
+        self.assertFalse(r2['truncated'])
+        self.assertEqual(len(r1['text']) + len(r2['text']), r1['total_chars'])
+
 
 if __name__ == '__main__':
     unittest.main()

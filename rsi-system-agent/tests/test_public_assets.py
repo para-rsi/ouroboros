@@ -73,5 +73,79 @@ class PublicAssetTests(unittest.TestCase):
             self.assertIn('--python-version',calls[0])
             self.assertEqual(calls[0][calls[0].index('--python-version')+1],'3.11')
 
+    def test_kernel_output_resolves_version_and_preserves_zip_outputs_as_files(self):
+        import io, sys, types
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); ws = root / 'ws'
+            (ws / 'control').mkdir(parents=True)
+            (ws / 'control/BASELINE_SUPPORT.json').write_text(json.dumps({'deadline_epoch': time.time() + 60, 'gpu_mib': 0}))
+            (ws / 'PUBLIC_ASSET_REQUEST.json').write_text(json.dumps({'id': 'k1', 'kind': 'kernel', 'ref': 'owner/nb', 'mode': 'latest'}))
+            seen_labels = []
+            class FakeKernelsClient:
+                def list_kernel_session_output(_, req):
+                    seen_labels.append(getattr(req, 'version_label', None))
+                    return SimpleNamespace(
+                        files=[SimpleNamespace(file_name='submission.zip', url='https://example.test/sub.zip'),
+                               SimpleNamespace(file_name='sub/metrics.json', url='https://example.test/m.json')],
+                        log='ok\n', next_page_token=None,
+                    )
+            class FakeKaggleClient:
+                def __enter__(self): return SimpleNamespace(kernels=SimpleNamespace(kernels_api_client=FakeKernelsClient()))
+                def __exit__(self, *a): return False
+            class FakeAPI:
+                def build_kaggle_client(self): return FakeKaggleClient()
+            class FakeOpener:
+                def open(self, req, timeout=300):
+                    return io.BytesIO(b'PK-zip-bytes' if req.full_url.endswith('.zip') else b'{"score":1}')
+            fake_kt = types.ModuleType('kagglesdk.kernels.types.kernels_api_service')
+            fake_kt.ApiListKernelSessionOutputRequest = SimpleNamespace
+            def child(command, *a, **kw):
+                assets.download(*command[3:])
+                return SimpleNamespace(returncode=0)
+            with patch.dict(sys.modules, {'kagglesdk': types.ModuleType('kagglesdk'),
+                                          'kagglesdk.kernels': types.ModuleType('kagglesdk.kernels'),
+                                          'kagglesdk.kernels.types': types.ModuleType('kagglesdk.kernels.types'),
+                                          'kagglesdk.kernels.types.kernels_api_service': fake_kt}), \
+                 patch('rsi_agent.host_tools.sources.host_kaggle_api', return_value=FakeAPI()), \
+                 patch('rsi_agent.host_tools.sources.current_kernel_version', return_value=14), \
+                 patch('urllib.request.build_opener', return_value=FakeOpener()), \
+                 patch.object(assets.subprocess, 'run', side_effect=child), \
+                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                receipt = assets.process_assets(ws)
+            self.assertEqual(receipt['status'], 'ready')
+            res = receipt['result']
+            self.assertEqual(res['kind'], 'kernel_output')
+            self.assertEqual(res['resolved_version'], '14')
+            self.assertEqual(res['score_version_binding'], 'not_verified')
+            self.assertEqual(seen_labels, ['v14'])
+            files_dir = Path(res['files_directory'])
+            self.assertEqual((files_dir / 'submission.zip').read_bytes(), b'PK-zip-bytes')
+            self.assertEqual((files_dir / 'sub/metrics.json').read_bytes(), b'{"score":1}')
+
+    def test_github_asset_resolves_commit_sha_and_strips_archive_root(self):
+        import io, tarfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); out = root / 'gh'; result = root / 'result.json'
+            sha = 'd' * 40
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+                payload = ('x' * 75000).encode()
+                info = tarfile.TarInfo(name=f'squares-{sha}/packing/manifest.json')
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            archive_bytes = buf.getvalue()
+            class FakeOpener:
+                def open(self, req, timeout=300):
+                    return io.BytesIO(archive_bytes)
+            with patch.object(assets, '_github_sha', return_value=sha), \
+                 patch('urllib.request.build_opener', return_value=FakeOpener()), \
+                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                assets.download('github', 'jlevy/squares', out, result)
+            res = json.loads(result.read_text())
+            self.assertEqual(res['status'], 'ready')
+            self.assertEqual(res['resolved_version'], sha)
+            extracted = Path(res['files_directory']) / 'packing/manifest.json'
+            self.assertEqual(extracted.stat().st_size, 75000)
+
 
 if __name__=='__main__':unittest.main()

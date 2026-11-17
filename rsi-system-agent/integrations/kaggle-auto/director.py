@@ -164,6 +164,7 @@ def snapshot(source, destination, workspace_copy=False):
     excluded = {'.git', '.venv', '__pycache__'}
     if workspace_copy:
         excluded |= {'control', 'artifacts', 'RETURN.json', 'TASK.json', '.mcp.json',
+                     'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json', 'SAVE.json',
                      '.agents', '.agent-home', '.engine', '.claude', '.codex',
                      'MID.json', 'MID_FEEDBACK.json'}
     def ignore(folder, names):
@@ -755,7 +756,7 @@ class Controller:
                        'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
                        'frozen_method_entries': self.method_entries(),
                        'previous_checkpoint': entry.get('return') if entry.get('resume_pending') else None,
-                       'continuation_instruction': ('上次回复达到单次输出上限而截断。先核对已有文件和作业，不重做已完成工作；把较长代码与返回拆成小段保存，再继续。原输出上限、截止和请求总额不变。'
+                       'continuation_instruction': ('上次回复达到单次输出上限而截断。先核对已有文件和作业，不重做已完成工作；把较长代码与返回拆成小段保存，收尾时先用脚本写精简RETURN.json（控制在2KB内）并缩短最终回复推理与正文，再继续。原输出上限、截止和请求总额不变。'
                            if entry.get('return',{}).get('native_interruption')=='output_length' else None),
                        'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
                        'delivery_only': entry.get('delivery_only',False),
@@ -976,15 +977,39 @@ class Controller:
     def collect_return(self, tid, entry, reason=None):
         path = Path(entry['output'])
         checkpoint = Path(entry['workspace'])/'CANDIDATE_CHECKPOINT.json'
-        can_recover = (bool(self.config.get('evaluation')) and checkpoint.is_file() and
-                       self.state['status']=='running' and time.time()<self.config['budget']['deadline_epoch'])
+        checkpoint_owned = False
+        if checkpoint.is_file():
+            try:
+                ckpt_doc = read_json(checkpoint)
+                checkpoint_owned = isinstance(ckpt_doc, dict) and ckpt_doc.get('task_id') == tid
+            except (OSError, ValueError, TypeError):
+                checkpoint_owned = False
+        alive = self.state['status']=='running' and time.time()<self.config['budget']['deadline_epoch']
+        can_recover = bool(self.config.get('evaluation')) and checkpoint_owned and alive
+        interruption = native_recovery_reason(entry['evidence'])
         recovered = False
+        recovered_source = checkpoint
+        output_length_return_recovered = False
         exit_record = {}
         try:
             exit_path = Path(entry['evidence'])/'EXIT.json'
             exit_record = read_json(exit_path) if exit_path.exists() else {}
-            if can_recover and (reason is not None or exit_record.get('exit_code') != 0):
-                path = checkpoint; recovered = True
+            script_return = None
+            if (exit_record.get('exit_code') != 0 and reason is None and interruption == 'output_length'
+                    and alive and path.is_file()):
+                try:
+                    doc = read_json(path)
+                    if isinstance(doc, dict) and RETURN_FIELDS <= doc.keys() and doc.get('task_id') == tid:
+                        script_return = doc
+                except (OSError, ValueError, TypeError):
+                    script_return = None
+            if script_return is not None and script_return.get('candidate') is None:
+                output_length_return_recovered = True
+            elif script_return is not None and script_return.get('candidate') and bool(self.config.get('evaluation')) and not can_recover:
+                recovered = True
+                recovered_source = path
+            elif can_recover and (reason is not None or exit_record.get('exit_code') != 0):
+                path = checkpoint; recovered = True; recovered_source = checkpoint
             elif exit_record.get('exit_code') != 0:
                 raise ValueError('Native execution failed; preserve any partial artifact')
             try:
@@ -994,12 +1019,12 @@ class Controller:
             except (OSError,ValueError,TypeError):
                 if not can_recover or recovered:
                     raise
-                path = checkpoint; result = read_json(path); recovered = True
+                path = checkpoint; result = read_json(path); recovered = True; recovered_source = checkpoint
             archive = Path(entry['evidence']) / 'RETURN.raw.json'
             if not archive.exists():
                 original = Path(entry['output'])
                 shutil.copyfile(original if original.is_file() else path, archive)
-            if recovered:
+            if recovered and recovered_source == checkpoint:
                 shutil.copyfile(checkpoint, Path(entry['evidence'])/'CANDIDATE_CHECKPOINT.raw.json')
             if not RETURN_FIELDS <= result.keys() or result['schema_version'] != 1:
                 raise ValueError('Incomplete RETURN contract')
@@ -1014,16 +1039,22 @@ class Controller:
                 if result['status'] == 'completed' and not self.config.get('evaluation') and any(not isinstance(result['evaluation'][k], dict) or
                         not result['evaluation'][k] for k in ('config', 'results')):
                     raise ValueError('Completed candidate has no recorded evaluation configuration/results')
+                workspace_dir = Path(entry['workspace']).resolve()
                 value = Path(candidate['path'])
-                value = value if value.is_absolute() else Path(entry['workspace']) / value
+                value = value if value.is_absolute() else workspace_dir / value
                 value = value.resolve()
-                if not value.is_relative_to(Path(entry['workspace'])) or not value.is_file():
+                owned_frozen = next((r for r in reversed(self.state.get('candidates', []))
+                    if r.get('task_id') == tid and isinstance((r.get('return') or {}).get('candidate'), dict)
+                    and Path(r['return']['candidate']['path']).resolve() == value), None)
+                if (not value.is_relative_to(workspace_dir) and owned_frozen is None) or not value.is_file():
                     raise ValueError('Candidate is not an artifact in the owned workspace')
                 candidate['path'] = str(value)
                 if candidate.get('delivery_path'):
                     delivery = Path(candidate['delivery_path'])
-                    delivery = (delivery if delivery.is_absolute() else Path(entry['workspace']) / delivery).resolve()
-                    if not delivery.is_relative_to(Path(entry['workspace'])):
+                    delivery = (delivery if delivery.is_absolute() else workspace_dir / delivery).resolve()
+                    frozen_delivery = (Path(owned_frozen['return']['candidate']['delivery_path']).resolve()
+                        if owned_frozen and owned_frozen['return']['candidate'].get('delivery_path') else None)
+                    if not delivery.is_relative_to(workspace_dir) and delivery != frozen_delivery:
                         result['delivery_input_error']='Delivery path is outside the owned workspace'
                         candidate.pop('delivery_path')
                     elif delivery.exists() and not (delivery.is_file() or delivery.is_dir()):
@@ -1035,11 +1066,14 @@ class Controller:
                         candidate['delivery_path'] = str(delivery)
             if result.get('action', 'finish') not in ('checkpoint', 'finish'):
                 raise ValueError('Return action must be checkpoint or finish')
+            if output_length_return_recovered:
+                result['output_length_return_recovery'] = {
+                    'source': str(path), 'native_exit_code': exit_record.get('exit_code')}
             if recovered:
                 if result['status']!='completed' or not candidate:
                     raise ValueError('Saved checkpoint must name an existing candidate awaiting Host validation')
                 result.update(action='checkpoint', checkpoint_recovery={
-                    'source':str(checkpoint),'native_exit_code':exit_record.get('exit_code'),
+                    'source':str(recovered_source),'native_exit_code':exit_record.get('exit_code'),
                     'host_stop_reason':reason,'scope':'Explicit saved files; not a successful native exit or a qualified delivery'})
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             recovered = False
@@ -1058,7 +1092,6 @@ class Controller:
             result['reason']+='; Host admission: '+denial
         result['backend'] = self.config['backend']
         result['native_records'] = entry['evidence']
-        interruption=native_recovery_reason(entry['evidence'])
         if reason is None and result['status']=='failed' and native_session(entry['evidence']) and interruption:
             result['native_interruption']=interruption
             result['reason']='Native '+interruption+' interrupted before a completed RETURN; original error and partial artifacts remain in '+entry['evidence']

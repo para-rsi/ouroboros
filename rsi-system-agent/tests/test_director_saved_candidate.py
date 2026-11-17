@@ -146,3 +146,62 @@ class SavedCheckpointTests(unittest.TestCase):
                 c.promote_saved_selection()
         choose.assert_not_called()
 
+    def test_workspace_copy_excludes_parent_checkpoint_and_foreign_checkpoint_still_resumes_output_length(self):
+        from rsi_agent.bridge import read_json
+        from rsi_agent.director import snapshot
+        f, c, e, w = self.fixture()
+        write_json(w / 'SAVE.json', {'task_id': 'a'})
+        child = f.base / 'child-ws'
+        snapshot(w, child, workspace_copy=True)
+        self.assertFalse((child / 'CANDIDATE_CHECKPOINT.json').exists())
+        self.assertFalse((child / 'SAVE.json').exists())
+        # Even if a foreign checkpoint exists on disk, output_length resumes cleanly without poisoning RETURN.raw.json.
+        stale = read_json(w / 'CANDIDATE_CHECKPOINT.json')
+        stale['task_id'] = 'parent-task'
+        write_json(w / 'CANDIDATE_CHECKPOINT.json', stale)
+        write_json(Path(e['evidence']) / 'EXIT.json', {
+            'exit_code': 1, 'session_id': 'sess-child',
+            'native_error': {'message': 'Incomplete response returned, reason: length'},
+        })
+        e['deadline_epoch'] = f.config['budget']['deadline_epoch']
+        with patch.object(c, 'start_evaluation') as evaluate:
+            c.collect_return('a', e)
+        evaluate.assert_not_called()
+        self.assertEqual(e['status'], 'pending')
+        self.assertTrue(e['resume'])
+        self.assertFalse((Path(e['evidence']) / 'RETURN.raw.json').exists())
+
+    def test_script_written_no_candidate_return_survives_output_length_and_owned_frozen_candidate_accepted(self):
+        f, c, e, w = self.fixture()
+        (w / 'CANDIDATE_CHECKPOINT.json').unlink()
+        neg = f.result('a')
+        neg.update(action='finish', status='completed', candidate=None,
+                   evaluation={'config': {'metric': 'dev'}, 'results': {'dev': 0}})
+        write_json(w / 'RETURN.json', neg)
+        write_json(Path(e['evidence']) / 'EXIT.json', {
+            'exit_code': 1, 'session_id': 'sess-neg',
+            'native_error': {'message': 'Incomplete response returned, reason: length'},
+        })
+        c.collect_return('a', e)
+        self.assertEqual(e['status'], 'completed')
+        self.assertIn('output_length_return_recovery', e['return'])
+        # Re-reporting this task's own Host-frozen candidate in a later round succeeds.
+        f2, c2, e2, w2 = self.fixture()
+        frozen_dir = c2.root / 'candidates/a-1'
+        frozen_dir.mkdir(parents=True)
+        frozen_dev = frozen_dir / 'dev.csv'; frozen_dev.write_text('saved development file')
+        frozen_deliv = frozen_dir / 'delivery.zip'; frozen_deliv.write_bytes(b'zip')
+        prev = f2.result('a', 9)
+        prev['candidate'] = {'path': str(frozen_dev), 'delivery_path': str(frozen_deliv), 'original_path': str(w2 / 'dev.csv')}
+        c2.state['candidates'].append({'id': 'a:1', 'task_id': 'a', 'return': prev, 'followups': []})
+        (w2 / 'CANDIDATE_CHECKPOINT.json').unlink()
+        fin = f2.result('a', 9)
+        fin.update(action='finish', candidate=dict(prev['candidate']))
+        write_json(w2 / 'RETURN.json', fin)
+        write_json(Path(e2['evidence']) / 'EXIT.json', {'exit_code': 0})
+        with patch.object(c2, 'start_evaluation') as evaluate2:
+            c2.collect_return('a', e2)
+        evaluate2.assert_called_once()
+        self.assertEqual(evaluate2.call_args.args[2]['candidate']['path'], str(frozen_dev.resolve()))
+        self.assertEqual(evaluate2.call_args.args[2]['candidate']['delivery_path'], str(frozen_deliv.resolve()))
+

@@ -48,7 +48,9 @@ def comment_row(comment):
             'replies': [comment_row(x) for x in (comment.replies or [])]}
 
 
-def read_topic(api, url):
+def read_topic(api, url, offset=0, max_chars=60000):
+    offset = max(0, int(offset or 0))
+    max_chars = max(1, min(200000, int(max_chars or 60000)))
     slug, tid = topic_identity(url)
     topic, comments, token = api.forums_topic_show(int(tid), page_size=100)
     if topic_identity(topic.url) != (slug, tid):
@@ -65,13 +67,17 @@ def read_topic(api, url):
         return '\n\n'.join([row['author'] + ':\n' + row['content']] +
                             [render(x) for x in row['replies']])
     text = topic.title + '\n\n' + topic.content + '\n\nComments\n\n' + '\n\n'.join(map(render, rows))
+    end_idx = min(len(text), offset + max_chars)
     return {'status': 'ok', 'source': 'official_sdk', 'url': urljoin('https://www.kaggle.com', topic.url),
-            'title': topic.title, 'topic_id': tid, 'text': text[:60000],
+            'title': topic.title, 'topic_id': tid, 'offset': offset, 'total_chars': len(text),
+            'next_offset': end_idx if end_idx < len(text) else None, 'text': text[offset:end_idx],
             'body_chars': len(topic.content), 'comments_read': len(comments),
-            'next_page_token': token, 'truncated': bool(token) or len(text) > 60000}
+            'next_page_token': token, 'truncated': bool(token) or end_idx < len(text)}
 
 
-def read_rules(api, slug):
+def read_rules(api, slug, offset=0, max_chars=60000):
+    offset = max(0, int(offset or 0))
+    max_chars = max(1, min(200000, int(max_chars or 60000)))
     if not re.fullmatch(r'[\w-]+',slug):raise ValueError('Use a competition slug')
     pages=api.competition_list_pages(slug)
     # The SDK getter turns omitted optional publication metadata into False.
@@ -81,21 +87,24 @@ def read_rules(api, slug):
     if 'rules' not in selected or not selected['rules'].content.strip():
         raise ValueError('Competition-specific rules unavailable; no permission is inferred')
     text='\n\n'.join('# '+name+'\n\n'+selected[name].content for name in ('rules','foundational-rules') if name in selected)
+    end_idx = min(len(text), offset + max_chars)
     return {'status':'ok','source':'official_sdk','competition':slug,
             'url':f'https://www.kaggle.com/competitions/{slug}/rules',
-            'pages':list(selected),'text':text[:60000],'truncated':len(text)>60000}
+            'pages':list(selected),'offset':offset,'total_chars':len(text),
+            'next_offset':end_idx if end_idx<len(text) else None,
+            'text':text[offset:end_idx],'truncated':end_idx<len(text)}
 
 
-def execute(action, target, sort='updated', page=1, limit=30, factory=None):
+def execute(action, target, sort='updated', page=1, limit=30, factory=None, offset=0, max_chars=60000):
     if factory is None:
         from rsi_agent.host_tools.sources import host_kaggle_api
         factory = host_kaggle_api
     for attempt in range(3):
         try:
             api = factory()
-            if action=='rules':return read_rules(api,target)
+            if action=='rules':return read_rules(api,target,offset=offset,max_chars=max_chars)
             return (read_list(api, target, sort, page, limit) if action == 'discussion_list'
-                    else read_topic(api, target))
+                    else read_topic(api, target, offset=offset, max_chars=max_chars))
         except Exception as error:
             status = getattr(getattr(error, 'response', None), 'status_code', None)
             transient = (status in (408, 429, 500, 502, 503, 504) or
@@ -117,9 +126,12 @@ def main():
     parser.add_argument('--sort', default='updated', choices=list(SORTS))
     parser.add_argument('--page', type=int, default=1)
     parser.add_argument('--limit', type=int, default=30)
+    parser.add_argument('--offset', type=int, default=0)
+    parser.add_argument('--max-chars', type=int, default=60000)
     args = parser.parse_args()
     with redirect_stdout(sys.stderr):
-        result = execute(args.action, args.target, args.sort, args.page, args.limit)
+        result = execute(args.action, args.target, args.sort, args.page, args.limit,
+                         offset=args.offset, max_chars=args.max_chars)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result['status'] == 'ok' else 1
 

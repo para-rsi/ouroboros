@@ -7,12 +7,12 @@ Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 和 Pi 为可选执行器
 | 读写文件、Bash、编辑与本地计算 | CC / DSH / Pi 各自的原生工具 | 已安装所选执行器与任务环境 |
 | 模型调用、会话恢复、冻结 P/M、候选 | `rsi-agent` | [CC 主线](../../integrations/kaggle-auto/bridge.py) / [可选 DSH](../../integrations/kaggle-auto/dsh_bridge.py) |
 | Kaggle 操作 Skill 发现与按需读取 | 冻结库的 `.rsi-runtime.py` | [rsi-skills 源码](../../rsi-skills/README.md)；版本来自本仓依赖与实际冻结快照 |
-| 搜索和网页正文 | `web_search / web_fetch` | [search.py](../../integrations/kaggle-auto/host_tools/search.py)，DeepSeek Search/Fetch API |
+| 搜索和网页正文 | `web_search / web_fetch` | [search.py](../../integrations/kaggle-auto/host_tools/search.py)，DeepSeek Search/Fetch API；`web_fetch` 支持 `offset` / `max_chars` 分段读取 |
 | 规则、Discuss 列表、正文和评论 | `kaggle_read` | [discussions.py](../../integrations/kaggle-auto/host_tools/discussions.py)，官方 Kaggle SDK |
 | 公榜、公开代码列表 | `kaggle_read` | [web.py](../../integrations/kaggle-auto/host_tools/web.py)，Playwright 与部署方网页登录态 |
 | 代码结构、单个 cell、全文和依赖 | `kaggle_read action=code_read` | [code.py](../../integrations/kaggle-auto/host_tools/code.py)，官方 SDK；版本和分数徽章分开记录 |
 | 按需公开来源快照 | `public_sources` | [sources.py](../../integrations/kaggle-auto/host_tools/sources.py)，不会开局强塞预选资产包 |
-| Dataset、Model、HF 下载与缓存 | `public_asset` | [assets.py](../../integrations/kaggle-auto/host_tools/assets.py)，明确 latest/pinned、实际版本与旧快照 |
+| Dataset、Model、Kernel 输出、HF、GitHub 下载与缓存 | `public_asset` | [assets.py](../../integrations/kaggle-auto/host_tools/assets.py)，明确 latest/pinned、实际版本与旧快照 |
 | 远程 GPU 请求、状态、日志和停止 | `gpu_run / gpu_control` 客户端 | [tools.py](../../integrations/kaggle-auto/tools.py)；依赖部署方已注册资源服务，本仓研究服务不调度 GPU |
 | 中途候选与本组反馈 | `stage_mid / mid_status` 客户端 | 依赖已授权 MID 名额与交付服务；stage 仅暂存，不能冒充提交回执 |
 | Notebook 源码、调试上传、状态和输出 | `KAGGLE_AUTO_TOOLS` | kaggle-auto 的任务网关与 socket |
