@@ -10,13 +10,69 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_director as fixtures
-from rsi_agent.bridge import read_json, write_json
+from rsi_agent.bridge import process_identity, read_json, write_json
 from rsi_agent.director import Controller, failure
 
 HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '')
 
 
 class DirectorRegressionTests(unittest.TestCase):
+    def test_live_feedback_separates_current_recovery_from_the_old_failed_return(self):
+        f,c=self.fixture();e,w=self.entry(f,c,'a')
+        old=failure('a','output length');old['native_interruption']='output_length'
+        e.update(status='running',pid=os.getpid(),process_identity=process_identity(os.getpid()),
+                 native_invocations=2,**{'return':old})
+        view=c.task_feedback('a',e)
+        self.assertIsNone(view['return'])
+        self.assertEqual(view['previous_return'],old)
+        self.assertTrue(view['execution']['host_process_alive'])
+        self.assertTrue(view['execution']['workspace_exists_on_host'])
+        self.assertEqual(view['execution']['workspace_access'],'not_mounted_while_active')
+        self.assertTrue(view['execution']['recovery_in_progress'])
+        c.publish_live(force=True)
+        self.assertIsNone(read_json(c.root/'live/STATE.json')['tasks']['a']['return'])
+        e['status']='failed'
+        self.assertEqual(c.task_feedback('a',e)['return'],old)
+
+    def test_idle_director_review_is_bounded_only_when_executor_slots_are_empty(self):
+        f,c=self.fixture();c.config['backend']='native';c.config['director_idle_turn_seconds']=10
+        entry={'deadline_epoch':c.config['budget']['deadline_epoch']}
+        with patch('rsi_agent.director.time.time',return_value=100):self.assertFalse(c.director_review_due(entry))
+        with patch('rsi_agent.director.time.time',return_value=111):self.assertTrue(c.director_review_due(entry))
+        e,w=self.entry(f,c,'a')
+        with patch('rsi_agent.director.time.time',return_value=112):self.assertFalse(c.director_review_due(entry))
+        self.assertNotIn('idle_since_epoch',entry)
+        self.assertEqual(entry['deadline_epoch'],c.config['budget']['deadline_epoch'])
+
+    def test_idle_review_resumes_the_native_session_without_a_new_budget(self):
+        f,c=self.fixture();work=f.root/'director/control';work.mkdir(parents=True)
+        evidence=f.root/'native/director-control';evidence.mkdir(parents=True)
+        write_json(evidence/'SPEC.json',{'prompt':'Frozen original control prompt','workspace':str(work)})
+        write_json(evidence/'NATIVE_SESSION.json',{'actual_session':'same-native-session'})
+        entry={'owner':'director-control','status':'running','session':'logical-session',
+               'evidence':str(evidence),'output':str(work/'DECISION.json'),
+               'deadline_epoch':c.config['budget']['deadline_epoch']}
+        before=c.budget.data['model_requests'];deadline=c.config['budget']['deadline_epoch']
+        with patch('rsi_agent.director.stop_owned'),patch.object(c,'start') as start:
+            c.review_idle_director(entry)
+        self.assertEqual(entry['session'],'same-native-session');self.assertTrue(entry['resume'])
+        self.assertEqual(start.call_args.args[0],'director-control')
+        self.assertIn('control_turn_review',start.call_args.args[3])
+        self.assertEqual(c.config['budget']['deadline_epoch'],deadline)
+        self.assertEqual(c.budget.data['model_requests'],before)
+
+    def test_idle_review_accepts_an_already_written_decision(self):
+        f,c=self.fixture();work=f.root/'director/control';work.mkdir(parents=True)
+        evidence=f.root/'native/director-control';evidence.mkdir(parents=True)
+        write_json(evidence/'SPEC.json',{'prompt':'Original','workspace':str(work)})
+        decision={'id':'ready','action':'wait','based_on_revision':c.state['revision'],
+                  'reason':'Wait for a specific external condition','evidence_refs':[]}
+        write_json(work/'DECISION.json',decision)
+        entry={'owner':'director-control','status':'running','evidence':str(evidence),'output':str(work/'DECISION.json')}
+        with patch('rsi_agent.director.stop_owned'),patch.object(c,'start') as start:
+            c.review_idle_director(entry)
+        start.assert_not_called();self.assertIn('ready',c.state['decisions'])
+
     def test_missing_director_receipt_preserves_helper_diagnostics(self):
         f,c=self.fixture()
         evidence=f.root/'native/director-fixture';evidence.mkdir(parents=True)

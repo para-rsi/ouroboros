@@ -26,7 +26,7 @@ from rsi_agent.director_outcomes import outcome_tags
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
 HERE = Path(__file__).resolve().parent
-ROLE_VERSION = 'director-executor-v14'
+ROLE_VERSION = 'director-executor-v15'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -51,6 +51,8 @@ def validate(config):
         raise ValueError('Declare a positive executor capacity for this task resource binding')
     budget = config['budget']
     if config['backend']=='native':
+        if type(config.get('director_idle_turn_seconds',180)) is not int or config.get('director_idle_turn_seconds',180)<=0:
+            raise ValueError('Director idle control-turn seconds must be a positive integer')
         policy=config.setdefault('research_stop_policy','fixed-deadline')
         if policy!='fixed-deadline':
             raise ValueError('Native S/I/D research comparisons require fixed-deadline')
@@ -430,6 +432,23 @@ class Controller:
         if hasattr(self, 'budget'):
             self.publish_live(force=True)
 
+    def task_feedback(self, tid, entry):
+        active = entry['status'] in ('pending', 'running', 'evaluating')
+        previous = entry.get('return')
+        pid = entry.get('pid')
+        identity = entry.get('process_identity')
+        process = self.processes.get(entry.get('owner', tid))
+        alive = bool(entry['status'] == 'running' and identity and pid and process_identity(pid) == identity and
+                     (process is None or process.poll() is None))
+        return {'task': entry['task'], 'status': entry['status'],
+            'return': None if active else previous,
+            'previous_return': previous if active else None,
+            'execution': {'source': 'SYSTEM_PROBE', 'native_invocation': entry.get('native_invocations', 0),
+                'host_process_alive': alive if entry['status'] == 'running' else None,
+                'workspace': entry['workspace'], 'workspace_exists_on_host': Path(entry['workspace']).is_dir(),
+                'workspace_access': 'not_mounted_while_active' if active else 'readonly_on_next_director_turn',
+                'recovery_in_progress': bool(active and previous and previous.get('native_interruption'))}}
+
     def publish_live(self, force=False):
         if not force and time.time() - self.last_live_publish < .5:
             return
@@ -451,7 +470,7 @@ class Controller:
             'candidates': [{'task_id': row['task_id'], 'candidate': row['return']['candidate'],
                 'evaluation': row['return']['evaluation'],
                 'delivery_validation':row['return'].get('delivery_validation')} for row in self.state.get('candidates', [])],
-            'tasks': {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
+            'tasks': {tid: self.task_feedback(tid, e)
                 for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()})
         write_json(folder / 'COST.json', {**self.budget_context(), 'view_only': True,
             'ledger_source': str(self.root / 'COST.json'), 'generated_epoch': time.time()})
@@ -828,7 +847,7 @@ class Controller:
         owner = 'director-' + str(number)
         work = self.root / 'director' / owner
         work.mkdir(parents=True, exist_ok=True)
-        feedback = {tid: {'task': e['task'], 'status': e['status'], 'return': e.get('return')}
+        feedback = {tid: self.task_feedback(tid, e)
                     for tid, e in self.state['tasks'].items()}
         context = {'task': self.config['task'], 'inputs': read_json(self.root / 'inputs/manifest.json'),
                    'feedback': feedback, 'remaining_budget': self.budget_context(),
@@ -844,6 +863,7 @@ class Controller:
             'evaluation':r['return']['evaluation'],'delivery_validation':r['return'].get('delivery_validation')}
             for r in self.state.get('candidates',[])]
         context['research_capacity']=self.state.get('research_capacity',{})
+        context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
         if self.config.get('solution_api'):
             context['task_inference_api']={'virtual_base':'http://model.rsi/task-api',
                 'guide':self.config['solution_api'].get('guide'),'cost':str(self.root/'live/EXPERIMENT_API_COST.json'),
@@ -859,6 +879,43 @@ class Controller:
         if self.config['backend'] == 'simulation':
             fixture = self.config['simulation']['decisions'][str(self.state['revision'])]
         self.start(owner, 'director', work, prompt, work / 'DECISION.json', entry, fixture)
+
+    def director_review_due(self, entry):
+        if (self.config['backend'] != 'native' or self.state['phase'] != 'research' or
+                any(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values())):
+            entry.pop('idle_since_epoch',None)
+            return False
+        now=time.time()
+        entry.setdefault('idle_since_epoch',now)
+        return now-entry['idle_since_epoch'] >= self.config.get('director_idle_turn_seconds',180)
+
+    def review_idle_director(self, entry):
+        """Bound an idle control turn, retaining its decision or native session."""
+        owner=entry['owner'];evidence=Path(entry['evidence'])
+        old=read_json(evidence/'SPEC.json')
+        process=self.processes.get(owner)
+        stop_owned(entry,process)
+        if process:process.wait(timeout=3)
+        self.event('director.idle_review',{'owner':owner,'evidence':str(evidence),
+            'revision':self.state['revision'],'deadline_epoch':self.config['budget']['deadline_epoch']})
+        output=Path(entry['output'])
+        if output.is_file():
+            try:
+                decision=read_json(output)
+                entry['status']='completed'
+                self.apply_decision(decision)
+                return
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                self.event('director.idle_decision_rejected',{'owner':owner,'reason':str(error)})
+        session=native_session(evidence)
+        if session:entry.update(session=session,resume=True)
+        entry['idle_since_epoch']=time.time()
+        prompt=old['prompt']+'\n'+json.dumps({'control_turn_review':
+            '执行槽空闲。先提交可执行DECISION，或给出有依据的等待理由；需要较长调查时可派Executor。'
+            '运行中目录未挂载给Director不表示任务消失；previous_return是前一轮结果，当前状态看execution的宿主事实。',
+            'revision':self.state['revision'],'live_state_path':str(self.root/'live/STATE.json'),
+            'remaining_budget':self.budget_context()},ensure_ascii=False)
+        self.start(owner,'director',old['workspace'],prompt,entry['output'],entry)
 
     def budget_context(self):
         limits = self.config['budget']
@@ -1639,6 +1696,9 @@ class Controller:
                                 break
                             self.finish('budget_exhausted', 'Whole-system model budget exhausted during Director turn')
                             break
+                        elif not done and self.director_review_due(director):
+                            self.review_idle_director(director)
+                            continue
                         elif done:
                             director['status'] = 'completed'
                             try:
