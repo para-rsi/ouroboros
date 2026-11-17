@@ -19,6 +19,18 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / 'control/housing-v3-ds41-20261023'
 
 
+def source_revision(source=None):
+    source = Path(source or ROOT).resolve()
+    if not (source / 'pyproject.toml').is_file():
+        return None
+    tracked = subprocess.run(['git', '-C', str(source), 'ls-files', '--error-unmatch', '--', 'pyproject.toml'],
+                             capture_output=True, text=True)
+    if tracked.returncode:
+        return None
+    result = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
 def candidate_gains(receipt, manifest):
     from rsi_ml.candidate_evaluation import gain_report
     return gain_report(receipt, manifest)
@@ -222,9 +234,7 @@ def run_request(request):
     if not request.get('model_gateway'):
         raise ValueError('native-turn requires a caller-owned shared model gateway; legacy turn remains unchanged')
     expected = request.get('expected_host_commit')
-    version = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
-    if expected and expected != version:
-        raise ValueError('Host revision differs from the caller frozen version')
+    version = source_revision()
     workspace, evidence = Path(request['workspace']).resolve(), Path(request['evidence']).resolve()
     if request['deadline_epoch'] <= time.time():
         raise TimeoutError('Original native deadline expired')
@@ -245,6 +255,8 @@ def run_request(request):
                    if declared_output and Path(declared_output).is_file() else None)
     began = time.time()
     try:
+        if expected and expected != version:
+            raise ValueError('Host revision differs from the caller frozen version')
         mounts = workspace / 'control/RESOURCE_MOUNTS.json'
         active = read(mounts) if mounts.exists() else []
         active += [item['target'] if isinstance(item, dict) else item for item in request.get('readonly', [])]

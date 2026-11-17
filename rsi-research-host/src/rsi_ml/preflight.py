@@ -54,10 +54,12 @@ def native_probe(paths, modules, output):
 
 
 def source_version():
+    from rsi_ml.native_execution import source_revision
     def git(*args):
         result = subprocess.run(['git', '-C', str(ROOT), *args], capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else None
-    return {'host_commit': git('rev-parse', 'HEAD'), 'host_changes': git('status', '--short'),
+    revision = source_revision(ROOT)
+    return {'host_commit': revision, 'host_changes': git('status', '--short', '--', '.') if revision else None,
             'host_source': str(ROOT), 'python': sys.version.split()[0]}
 
 

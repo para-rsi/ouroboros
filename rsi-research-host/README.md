@@ -1,5 +1,7 @@
 # RSI 研究宿主
 
+源码导出副本不继承上层工作区的Git身份：只有跟踪本包pyproject.toml的仓库提供host_commit，否则记录null；实际部署源码副本与配置仍由任务固定。Host版本校验拒绝在进入执行前写EXIT.json，保留原始错误，不把无回执误报成科研结果。
+
 新任务可只声明绝对截止、收尾时间与机器资源，不设美元、请求数和字节上限；已有明确上限的冻结任务保持原约束。preflight把未声明的请求/字节上限报告为pass、evidence=null；不能把null当成余额零。价格可用于用量估计，只有设置美元上限时才作为金额准入条件。
 
 交付评分可配置`delivery_validation.coverage_policy:{minimum_usable_fraction:0.95}`。任务的只读Host评分器从候选recipe列出`declared_strategies`，再从实际重放、原始缓存或逐行执行记录计算`strategy_coverage`数组，每项包含`id`及`development`/`test`的`eligible`、`attempted`、`parsed`、`usable`，可附`fallback`、`changed`。没有缓存的声明策略也必须报告，不能从数组中删掉。eligible必须在生成结果可见前按输入规则确定；门控后的模型意见不是缩小分母的理由。Host共享入口核对声明集合和计数关系，以usable/eligible准入并独立计算回退、解析率，预测不变不等于策略没执行。零触发行显式报告，不要求两个数据集触发比例相同。不能照搬研究者的通过布尔值或汇总数。覆盖协议绑定评分回执，旧包重放通过记录不能绕过新任务要求。

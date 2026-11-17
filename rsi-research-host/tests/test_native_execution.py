@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-from rsi_ml.native_execution import build_cli, decode_native_object, read, run_request, save, support_services, terminate_tree
+from rsi_ml.native_execution import build_cli, decode_native_object, read, run_request, save, source_revision, support_services, terminate_tree
 from unittest.mock import patch
 
 
@@ -20,6 +20,47 @@ def running(pid):
 
 
 class NativeExecutionTests(unittest.TestCase):
+    def test_export_does_not_inherit_ancestor_repository_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def git(*args):
+                return subprocess.check_output(['git','-C',str(root),*args],stderr=subprocess.DEVNULL,text=True).strip()
+            git('init')
+            package=root/'research-host';package.mkdir()
+            (package/'pyproject.toml').write_text('[project]\nname="host"\n')
+            git('add','research-host/pyproject.toml')
+            git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','one')
+            self.assertEqual(source_revision(package),git('rev-parse','HEAD'))
+            export=root/'ignored/source/host/research-host';export.mkdir(parents=True)
+            (export/'pyproject.toml').write_text('[project]\nname="copy"\n')
+            self.assertIsNone(source_revision(export))
+            (package/'pyproject.toml').write_text('[project]\nname="host2"\n')
+            git('add','research-host/pyproject.toml')
+            git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','two')
+            self.assertIsNone(source_revision(export))
+            from rsi_ml import preflight
+            with patch.object(preflight,'ROOT',export):
+                exported=preflight.source_version()
+            self.assertIsNone(exported['host_commit'])
+            self.assertIsNone(exported['host_changes'])
+
+    def test_real_revision_mismatch_records_exit_before_any_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);work=root/'work';work.mkdir()
+            request={'schema_version':1,'workspace':str(work),'evidence':str(root/'evidence'),
+                'deadline_epoch':time.time()+30,'session':'mismatch','expected_host_commit':'different-revision',
+                'model_gateway':{'base_url':'http://unused.invalid'},'native':{},'cli':{}}
+            runtime=Path(__file__).resolve().parents[1]/'control/housing-v3-ds41-20261023'
+            sys.path.insert(0,str(runtime))
+            with patch('ds41_runtime.run_turn') as payload:
+                with self.assertRaisesRegex(ValueError,'Host revision differs'):
+                    run_request(request)
+            payload.assert_not_called()
+            exit=read(root/'evidence/EXIT.json')
+            self.assertEqual(exit['exit_code'],1)
+            self.assertEqual(exit['failure'],'ValueError')
+            self.assertIn('Host revision differs',exit['detail'])
+
     def test_complete_fenced_json_is_accepted_without_guessing_or_repairing_fields(self):
         expected={'id':'director-r2','action':'dispatch','tasks':[{'id':'t104'}]}
         for text in [json.dumps(expected),'```json\n'+json.dumps(expected)+'\n```']:
