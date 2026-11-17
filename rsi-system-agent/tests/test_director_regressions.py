@@ -7,7 +7,7 @@ import sys
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_director as fixtures
 from rsi_agent.bridge import read_json, write_json
@@ -17,6 +17,22 @@ HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '')
 
 
 class DirectorRegressionTests(unittest.TestCase):
+    def test_missing_director_receipt_preserves_helper_diagnostics(self):
+        f,c=self.fixture()
+        evidence=f.root/'native/director-fixture';evidence.mkdir(parents=True)
+        (evidence/'helper.log').write_text('Host rejected request before payload launch')
+        c.state['director']={'status':'running','owner':'director-fixture','phase':'research',
+            'feedback_revision':c.state['revision'],'evidence':str(evidence),'output':str(f.root/'DECISION.json')}
+        process=Mock();process.poll.return_value=1;process.wait.return_value=1
+        c.processes['director-fixture']=process
+        with patch.object(c,'recover'):
+            c.run()
+        result=read_json(c.root/'RESULT.json')
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('before Host exit receipt',result['error']['code'])
+        self.assertIn('helper.log',result['error']['code'])
+        self.assertEqual((evidence/'helper.log').read_text(),'Host rejected request before payload launch')
+
     def test_cpu_native_pending_lines_receive_the_saved_candidate_entrypoint(self):
         f,c=self.fixture()
         c.config.update(backend='native',max_executors=4,native={'host_source':str(f.base/'host')})

@@ -187,6 +187,15 @@ def snapshot(source, destination, workspace_copy=False):
 
 
 def git_version(path):
+    path = Path(path).resolve()
+    # A source export can live inside an unrelated workspace repository.
+    # Only a repository tracking this package's marker owns its revision.
+    if not (path / 'pyproject.toml').is_file():
+        return None
+    tracked = subprocess.run(['git', '-C', str(path), 'ls-files', '--error-unmatch', '--', 'pyproject.toml'],
+                             capture_output=True, text=True)
+    if tracked.returncode:
+        return None
     result = subprocess.run(['git', '-C', str(path), 'rev-parse', 'HEAD'], capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else None
 
@@ -401,7 +410,7 @@ class Controller:
         if preflight:
             shutil.copyfile(preflight, inputs / 'PREFLIGHT.json')
         write_json(self.root / 'VERSIONS.json', {
-            'code_commit': git_version(HERE), 'methods': {**METHOD_VERSIONS, 'P': self.config['inputs']['p_version']},
+            'code_commit': git_version(HERE.parent.parent), 'methods': {**METHOD_VERSIONS, 'P': self.config['inputs']['p_version']},
             'p_source': self.config['inputs']['p_path'], 'm_source': self.config['inputs']['m_path'],
             'p_version': self.config['inputs']['p_version'], 'm_version': self.config['inputs']['m_version'],
             'role_version': ROLE_VERSION, 'roles': ['inputs/director_role.md', 'inputs/executor_role.md'],
@@ -1633,7 +1642,11 @@ class Controller:
                         elif done:
                             director['status'] = 'completed'
                             try:
-                                if read_json(Path(director['evidence']) / 'EXIT.json').get('exit_code') != 0:
+                                exit_path = Path(director['evidence']) / 'EXIT.json'
+                                if not exit_path.is_file():
+                                    raise RuntimeError('Director helper ended before Host exit receipt; inspect ' +
+                                                       str(Path(director['evidence']) / 'helper.log'))
+                                if read_json(exit_path).get('exit_code') != 0:
                                     interruption=native_recovery_reason(director['evidence'])
                                     if (interruption and native_session(director['evidence']) and
                                             not self.budget.exhausted()):

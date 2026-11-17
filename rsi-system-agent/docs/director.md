@@ -79,6 +79,8 @@ D 从共同起点开始；Director写DECISION.json或StructuredOutput，含id、
 
 ## 最新反馈与收尾预留
 
+源码副本未被当前Git库跟踪时，`code_commit`/`host_commit`记为null，不借用上层工作区的HEAD；任务仍保存实际源码副本、补丁、配置和implementation快照。真实checkout继续使用所属仓库版本校验，Host在版本拒绝时也写退出回执。
+
 整组CPU/RAM限制由Host的`rsi-host resource-scope --request GROUP.json`交给systemd/cgroup执行。
 该入口创建指定普通用户的临时系统服务，启动原控制器命令之前读取实际cpu.max、memory.max和CPU集合；
 控制器、研究者、普通计算子进程及其自有MCP服务共同受一份上限约束。只写每个角色的线程/内存字段不代表整组限额。
