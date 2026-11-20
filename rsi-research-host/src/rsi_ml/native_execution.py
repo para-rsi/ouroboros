@@ -100,9 +100,12 @@ def build_cli(request, settings):
             '--mcp-config', mcp.get('config_path', '{"mcpServers":{}}'),
             '--settings', str(settings), '--model', cli['model'], '--permission-mode', 'dontAsk',
             '--tools', cli.get('tools', 'Read,Edit,Bash'), '--allowedTools', allowed,
-            '--disallowedTools', cli.get('disallowed_tools', 'Agent,Task,TeamCreate,TeamDelete,SendMessage'),
-            '--max-turns', str(cli.get('max_turns', 48)), '--output-format', 'stream-json', '--verbose',
-            '--resume' if request.get('resume') else '--session-id', request['session'], '-p', request['prompt']]
+            '--disallowedTools', cli.get('disallowed_tools', 'Agent,Task,TeamCreate,TeamDelete,SendMessage')]
+    max_turns = cli.get('max_turns', 48)
+    if max_turns is not None:
+        argv += ['--max-turns', str(max_turns)]
+    argv += ['--output-format', 'stream-json', '--verbose',
+             '--resume' if request.get('resume') else '--session-id', request['session'], '-p', request['prompt']]
     if cli.get('json_schema'):
         argv += ['--json-schema', json.dumps(cli['json_schema'])]
     for path in request.get('readonly', []):
@@ -297,7 +300,10 @@ def run_request(request):
                         'result_event':{**(result.get('result_event') or {}),'structured_output':declared},
                         'structured_output_source':'declared_output_file'}
         code = result['exit_code']
-        if not result['completed'] or result.get('failure'):
+        failure = result.get('failure')
+        if (result.get('result_event') or {}).get('subtype') == 'error_max_turns':
+            failure = 'CLAUDE_MAX_TURNS'
+        if not result['completed'] or failure:
             code = code or 1
         structured = (result.get('result_event') or {}).get('structured_output')
         if code == 0 and output and isinstance(structured, dict):
@@ -308,7 +314,7 @@ def run_request(request):
                    'executor': request['native'].get('executor', 'claude'), 'session_id': result.get('session_id'),
                    'response_models': result['response_models'], 'mcp_servers': result.get('mcp_servers', []),
                    'required_mcp': request.get('mcp', {}).get('required_servers', []),
-                   'failure': result.get('failure'), 'namespace_cleanup_pending': result.get('namespace_cleanup_pending', False),
+                   'failure': failure, 'namespace_cleanup_pending': result.get('namespace_cleanup_pending', False),
                    'native_error': result.get('native_error'),
                    'cleanup_pid': result.get('cleanup_pid'), 'seconds': time.time() - began}
         receipt['structured_output_source']=result.get('structured_output_source')

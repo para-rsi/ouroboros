@@ -102,6 +102,17 @@ class NativeExecutionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_cli(request, '/fixture/settings')
 
+    def test_claude_turn_limit_supports_explicit_deadline_only(self):
+        request = {'native': {'claude': '/fixture'}, 'cli': {'model': 'fixture'},
+                   'session': 'fixture', 'prompt': 'fixture'}
+        argv = build_cli(request, '/fixture/settings')
+        self.assertEqual(argv[argv.index('--max-turns') + 1], '48')
+        request['cli']['max_turns'] = None
+        self.assertNotIn('--max-turns', build_cli(request, '/fixture/settings'))
+        request['cli']['max_turns'] = 12
+        argv = build_cli(request, '/fixture/settings')
+        self.assertEqual(argv[argv.index('--max-turns') + 1], '12')
+
     def test_host_only_credential_mapping_and_reused_service_ownership(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
