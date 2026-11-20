@@ -1,13 +1,54 @@
 """Workspace request bridge, live control and frozen delivery for3LC."""
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import time
 import uuid
 
 from rsi_ml.io import load, save
 from rsi_ml.baseline_requests import _begin, policy
 from rsi_ml.threelc_job import ROOT, SETUP, identifier, completed_receipt, owned_url
+
+
+def release_folder_allocation(folder, rc=1):
+    meta = Path(folder) / 'ALLOCATION.json'
+    if not meta.is_file():
+        return None
+    alloc = load(meta)
+    job_id = alloc.get('job_id')
+    if not job_id:
+        return None
+    sched_dir = str(ROOT / 'control/kaggle19-baseline-20261024')
+    if sched_dir not in sys.path:
+        sys.path.insert(0, sched_dir)
+    import gpu_sched
+    host = alloc.get('host', 'gpu16')
+    return gpu_sched.release(job_id, ended={'kind': 'local' if host == 'gpu16' else host, 'rc': rc})
+
+
+def stop_remote_unit(folder):
+    meta = Path(folder) / 'REMOTE_UNIT.json'
+    if not meta.is_file():
+        return
+    remote = load(meta)
+    ssh_host = remote.get('ssh_host')
+    remote_unit = remote.get('unit')
+    if not ssh_host or not remote_unit:
+        return
+    uid_env = (
+        'XDG_RUNTIME_DIR=/run/user/$(id -u) '
+        'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus'
+    )
+    subprocess.run(
+        ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', ssh_host,
+         f'{uid_env} systemctl --user stop {shlex.quote(remote_unit)}'],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
 
 
 def unit_state(unit):
@@ -57,6 +98,10 @@ def stop_running(workspace):
     if state is None or state in ('active','activating','deactivating'):
         save(folder/'STOP_REQUEST.json',{'requested_epoch':time.time(),'reason':'research_frozen_or_original_deadline'})
         subprocess.run(['systemctl','--user','stop',receipt['unit']],check=True,timeout=30)
+        stop_remote_unit(folder)
+    elif (folder/'REMOTE_UNIT.json').is_file():
+        stop_remote_unit(folder)
+    release_folder_allocation(folder)
     return reconcile(workspace,support,request_id)
 
 
@@ -78,9 +123,16 @@ def run_child(workspace, request, binding, folder, deadline, receipt_path=None, 
           '--property=StandardError=append:'+str(folder/'stderr.log'),
           '--setenv=PYTHONPATH='+str(ROOT/'src')]
     for name in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):
-        args+=['--setenv='+name+'=http://127.0.0.1:17891']
+        args+=['--setenv='+name+'='+os.environ.get(name,'http://127.0.0.1:17891')]
+    no_proxy=os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or '127.0.0.1,localhost,worker,172.28.4.52'
+    for part in ('127.0.0.1','localhost','worker','172.28.4.52'):
+        if part not in no_proxy.split(','):
+            no_proxy=no_proxy+','+part
     for name in ('NO_PROXY','no_proxy'):
-        args+=['--setenv='+name+'=127.0.0.1,localhost,worker']
+        args+=['--setenv='+name+'='+no_proxy]
+    for name,value in sorted(os.environ.items()):
+        if name.startswith(('RSI_','GPU_SCHED_')) or name in ('TZ','PATH','KAGGLE_CONFIG_DIR'):
+            args+=['--setenv='+name+'='+value]
     args += [str(SETUP/'.venv/bin/python'),'-m','rsi_ml.threelc_job','--workspace',str(workspace),
              '--request',str(folder/'REQUEST.json'),'--binding',str(folder/'BINDING.json'),
              '--folder',str(folder),'--deadline',str(deadline),'--unit',unit]
@@ -94,8 +146,10 @@ def run_child(workspace, request, binding, folder, deadline, receipt_path=None, 
         time.sleep(2)
     else:
         subprocess.run(['systemctl','--user','stop',unit],check=True,timeout=30)
+        stop_remote_unit(folder)
     result=folder/'RESULT.json'
     if not result.exists():
+        release_folder_allocation(folder)
         if (folder/'STOP_REQUEST.json').exists():return {'status':'stopped','result':{'unit':unit,'stopped':True}}
         raise RuntimeError('3LC child exited without a completed result; inspect its retained logs')
     value=load(result)
@@ -115,7 +169,7 @@ def process_3lc(workspace):
         if request.get('operation') not in ('import','train','predict'):raise ValueError('3LC supports import/train/predict only')
         seconds=float(request.get('seconds',support['deadline_epoch']-time.time()))
         if seconds<=0:raise ValueError('Operation seconds must be positive')
-        binding={**support['threelc'],'gpu_mib':support['gpu_mib']}
+        binding={'gpu_host':support.get('gpu_host','gpu16'),**support['threelc'],'gpu_mib':support['gpu_mib']}
         folder=Path(binding['job_root'])/request['id']
         result=run_child(workspace,request,binding,folder,min(support['deadline_epoch'],time.time()+seconds),record,response)
         receipt=load(record);receipt.update(result)
@@ -146,9 +200,11 @@ def process_3lc_control(workspace):
         if operation=='stop':
             save(folder/'STOP_REQUEST.json',{'requested_epoch':time.time(),'control_id':request['id']})
             subprocess.run(['systemctl','--user','stop',job['unit']],check=True,timeout=30)
+            stop_remote_unit(folder)
+            release_folder_allocation(folder)
         elif operation!='status':raise ValueError('Control operation must be status or stop')
         logs={}
-        for name in ('stdout.log','stderr.log','events.jsonl'):
+        for name in ('stdout.log','stderr.log','remote-stdout.log','remote-stderr.log','events.jsonl'):
             path=folder/name
             if path.exists():
                 with path.open('rb') as stream:
