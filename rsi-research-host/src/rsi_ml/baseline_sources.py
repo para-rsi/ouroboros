@@ -5,13 +5,17 @@ The source packet deliberately distinguishes a score badge, readable code,
 and execution evidence. Credentials stay in the host's existing Kaggle SDK.
 """
 from datetime import datetime, timezone
+import http.client
 import http.cookiejar
 import json
 import math
 import os
 from pathlib import Path
 import re
+import ssl
 import sys
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import unquote
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
@@ -54,6 +58,20 @@ def ranked_candidates(pages, direction):
     return sorted(found.values(), key=lambda x: ((-1 if direction == 'higher' else 1) * x['public_score'], -x['votes'], x['ref']))
 
 
+def _open_with_retry(opener, request, timeout, delays=(0.8, 2.0)):
+    for attempt in range(len(delays) + 1):
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return response.read()
+        except HTTPError as exc:
+            if exc.code not in (502, 503, 504) or attempt >= len(delays):
+                raise
+        except (URLError, ConnectionError, TimeoutError, ssl.SSLError, http.client.HTTPException):
+            if attempt >= len(delays):
+                raise
+        time.sleep(delays[attempt])
+
+
 class PublicCodeClient:
     def __init__(self, timeout=30):
         self.cookies = http.cookiejar.CookieJar()
@@ -67,15 +85,17 @@ class PublicCodeClient:
         if token:
             headers['X-XSRFToken'] = unquote(token)
         request = Request(f'{BASE}/api/i/{service}', data=json.dumps(body).encode(), headers=headers)
-        with self.opener.open(request, timeout=self.timeout) as response:
-            return json.load(response)
+        raw = _open_with_retry(self.opener, request, self.timeout)
+        return json.loads(raw)
 
     def discover(self, slug, direction=None, max_pages=2):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]+', slug):
             raise ValueError('Use the competition slug')
-        with self.opener.open(Request(f'{BASE}/competitions/{slug}/code',
-                                     headers={'User-Agent': 'rsi-research-host/0.1'}), timeout=self.timeout) as response:
-            response.read()
+        _open_with_retry(
+            self.opener,
+            Request(f'{BASE}/competitions/{slug}/code', headers={'User-Agent': 'rsi-research-host/0.1'}),
+            self.timeout,
+        )
         metadata = self.query('competitions.CompetitionService/GetCompetition', {'competitionName': slug}, slug)
         declared = direction
         direction = metric_direction(metadata, declared)

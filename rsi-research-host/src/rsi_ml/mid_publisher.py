@@ -1,0 +1,881 @@
+"""Dynamic MID quota resolution and asynchronous Host Kaggle MID publisher.
+
+Reads competition submission limits dynamically from Kaggle metadata, enforces a
+run-wide shared quota ledger across parallel Condition S/I/D lines, runs local
+precheck/replay, handles both direct CSV and Kernels-only offline submissions,
+and projects sanitized public feedback without leaking sealed/private fields.
+"""
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import subprocess
+import time
+
+from rsi_ml.io import load, save
+
+NON_QUOTA_PHASES = {'rejected_quota'}
+TERMINAL_PHASES = {'scored', 'failed', 'rejected_quota'}
+_TRANSIENT_NET_TOKENS = (
+    'connectionreseterror',
+    'connection reset',
+    'connection aborted',
+    'remotedisconnected',
+    'sslerror',
+    'ssleoferror',
+    'unexpected_eof',
+    'eof occurred',
+    'timed out',
+    'timeout',
+    'temporarily unavailable',
+    'maxretryerror',
+    'protocolerror',
+    'bad gateway',
+    'service unavailable',
+    'gateway timeout',
+    '502',
+    '503',
+    '504',
+)
+EXCLUDED_BUNDLE_NAMES = {
+    '.git', '.venv', '__pycache__', '.agent-home', '.agents', '.claude', '.codex',
+    'control', 'RETURN.json', 'TASK.json', 'CANDIDATE_CHECKPOINT.json',
+    'MID.json', 'MID_FEEDBACK.json',
+}
+KAGGLE_SLUG_RE = re.compile(r'[^a-z0-9-]+')
+
+
+def _slugify(value, max_len=36):
+    cleaned = KAGGLE_SLUG_RE.sub('-', str(value or '').lower()).strip('-')
+    return (cleaned[:max_len].strip('-') or 'item')
+
+
+def _is_transient_net_error(exc):
+    queue = [exc]
+    seen = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (ConnectionError, TimeoutError, ssl.SSLError)):
+            return True
+        text = f'{type(cur).__name__}: {cur}'.lower()
+        if any(tok in text for tok in _TRANSIENT_NET_TOKENS):
+            return True
+        for attr in ('__cause__', '__context__', 'reason'):
+            nxt = getattr(cur, attr, None)
+            if isinstance(nxt, BaseException):
+                queue.append(nxt)
+    return False
+
+
+def _net_retry_delays():
+    raw = os.environ.get('RSI_MID_NET_RETRY_DELAYS', '').strip()
+    if raw:
+        try:
+            vals = tuple(max(0.0, float(x)) for x in raw.split(',') if x.strip())
+            if vals:
+                return vals
+        except ValueError:
+            pass
+    return (0.5, 1.5)
+
+
+def _retry_net(fn, *, delays=None):
+    schedule = _net_retry_delays() if delays is None else tuple(delays)
+    for attempt in range(len(schedule) + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_transient_net_error(exc) or attempt >= len(schedule):
+                raise
+            delay = schedule[attempt]
+            if delay > 0:
+                time.sleep(delay)
+
+
+def compute_mid_budget(
+    *,
+    daily_limit,
+    used_today=0,
+    reserve_final=1,
+    is_kernels_only=True,
+    submissions_disabled=False,
+    mid_cap=None,
+):
+    """Compute allowed mid submissions from daily quota while preserving final."""
+    daily = max(0, int(daily_limit or 0))
+    used = max(0, int(used_today or 0))
+    reserve = max(1, int(reserve_final or 1))
+    remaining_today = max(0, daily - used)
+    available_for_mid = max(0, remaining_today - reserve)
+    if submissions_disabled:
+        return {
+            'daily_limit': daily,
+            'used_today': used,
+            'remaining_today': remaining_today,
+            'reserve_final': reserve,
+            'available_for_mid': available_for_mid,
+            'max_mid': 0,
+            'is_kernels_only': bool(is_kernels_only),
+            'submissions_disabled': True,
+            'reason': 'submissions_disabled',
+        }
+    if available_for_mid <= 0:
+        return {
+            'daily_limit': daily,
+            'used_today': used,
+            'remaining_today': remaining_today,
+            'reserve_final': reserve,
+            'available_for_mid': 0,
+            'max_mid': 0,
+            'is_kernels_only': bool(is_kernels_only),
+            'submissions_disabled': False,
+            'reason': 'reserve_final_requires_remaining_quota',
+        }
+    if mid_cap is not None:
+        policy_cap = max(0, int(mid_cap))
+    elif is_kernels_only:
+        policy_cap = max(1, daily // 2)
+    else:
+        policy_cap = min(2, max(1, daily // 3))
+    max_mid = min(available_for_mid, policy_cap)
+    return {
+        'daily_limit': daily,
+        'used_today': used,
+        'remaining_today': remaining_today,
+        'reserve_final': reserve,
+        'available_for_mid': available_for_mid,
+        'policy_cap': policy_cap,
+        'max_mid': max_mid,
+        'is_kernels_only': bool(is_kernels_only),
+        'submissions_disabled': False,
+        'reason': 'dynamic_quota_scaled' if mid_cap is None else 'dynamic_with_policy_cap',
+    }
+
+
+def _utc_date_from_value(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    for candidate in (text, text.split('.')[0]):
+        try:
+            dt = datetime.fromisoformat(candidate)
+            dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).date()
+        except ValueError:
+            continue
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def count_utc_today_submissions(submissions, utc_today=None):
+    today = utc_today or datetime.now(timezone.utc).date()
+    count = 0
+    for row in submissions or ():
+        raw_date = row.get('date') if isinstance(row, dict) else getattr(row, 'date', None)
+        if _utc_date_from_value(raw_date) == today:
+            count += 1
+    return count
+
+
+def _find_competition(api, slug):
+    resp = api.competitions_list(search=slug)
+    comps = getattr(resp, 'competitions', resp) or []
+    for comp in comps:
+        ref = comp.get('ref') if isinstance(comp, dict) else getattr(comp, 'ref', '')
+        if str(ref).rstrip('/').split('/')[-1] == slug or str(ref) == slug:
+            return comp
+    raise LookupError(f'Competition metadata not found on Kaggle: {slug}')
+
+
+def _field(obj, *names, default=None):
+    for name in names:
+        if isinstance(obj, dict) and name in obj:
+            return obj[name]
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return default
+
+
+def resolve_mid_quota(competition, *, api=None, settings=None, utc_today=None):
+    """Resolve dynamic or explicit MID quota from competition rules and daily usage."""
+    cfg = dict(settings or {})
+    if not cfg.get('enabled'):
+        return {'status': 'disabled', 'competition': competition, 'max_mid': 0,
+                'reserve_final': int(cfg.get('reserve_final', 1) or 1), 'source': 'config',
+                'checked_epoch': time.time()}
+    mode = cfg.get('mode', 'dynamic')
+    reserve = max(1, int(cfg.get('reserve_final', 1) or 1))
+    mid_cap = cfg.get('mid_cap')
+    if mode == 'fixed':
+        if 'daily_limit' in cfg:
+            budget = compute_mid_budget(
+                daily_limit=cfg['daily_limit'],
+                used_today=cfg.get('used_today', 0),
+                reserve_final=reserve,
+                is_kernels_only=bool(cfg.get('is_kernels_only', True)),
+                submissions_disabled=bool(cfg.get('submissions_disabled', False)),
+                mid_cap=cfg.get('max_mid', mid_cap),
+            )
+            return {'status': 'ready', 'competition': competition, 'source': 'fixed_daily_limit',
+                    'checked_epoch': time.time(), **budget}
+        fixed = max(0, int(cfg.get('max_mid', 0)))
+        return {'status': 'ready', 'competition': competition, 'max_mid': fixed,
+                'reserve_final': reserve, 'is_kernels_only': bool(cfg.get('is_kernels_only', True)),
+                'source': 'fixed_max_mid', 'checked_epoch': time.time()}
+    try:
+        if api is None:
+            from rsi_ml.baseline_sources import host_kaggle_api
+            api = _retry_net(host_kaggle_api)
+        comp = _retry_net(lambda: _find_competition(api, competition))
+        daily_limit = int(_field(comp, 'max_daily_submissions', 'maxDailySubmissions', default=0) or 0)
+        is_kernels_only = bool(_field(comp, 'is_kernels_submissions_only', 'isKernelsSubmissionsOnly',
+                                      default=cfg.get('is_kernels_only', False)))
+        submissions_disabled = bool(_field(comp, 'submissions_disabled', 'submissionsDisabled', default=False))
+        subs_resp = _retry_net(lambda: api.competition_submissions(competition, page_size=50))
+        subs = getattr(subs_resp, 'submissions', subs_resp) or []
+        used_today = count_utc_today_submissions(subs, utc_today=utc_today)
+        budget = compute_mid_budget(
+            daily_limit=daily_limit,
+            used_today=used_today,
+            reserve_final=reserve,
+            is_kernels_only=is_kernels_only,
+            submissions_disabled=submissions_disabled,
+            mid_cap=mid_cap,
+        )
+        return {'status': 'ready', 'competition': competition, 'source': 'live_kaggle_api',
+                'checked_epoch': time.time(), **budget}
+    except Exception as error:
+        fallback_daily = cfg.get('fallback_daily_submissions')
+        if isinstance(fallback_daily, int) and not isinstance(fallback_daily, bool):
+            budget = compute_mid_budget(
+                daily_limit=fallback_daily,
+                used_today=int(cfg.get('used_today', 0) or 0),
+                reserve_final=reserve,
+                is_kernels_only=bool(cfg.get('is_kernels_only', False)),
+                mid_cap=mid_cap,
+            )
+            return {'status': 'ready', 'competition': competition, 'source': 'config_fallback',
+                    'live_query_error': type(error).__name__, 'checked_epoch': time.time(), **budget}
+        return {'status': 'quota_unavailable', 'competition': competition, 'max_mid': 0,
+                'reserve_final': reserve, 'is_kernels_only': bool(cfg.get('is_kernels_only', False)),
+                'source': 'live_kaggle_api_error', 'error_type': type(error).__name__,
+                'error': str(error)[:240], 'checked_epoch': time.time()}
+
+
+@contextmanager
+def _ledger_lock(run_dir):
+    control = Path(run_dir) / 'control'
+    control.mkdir(parents=True, exist_ok=True)
+    lock_path = control / 'MID_LEDGER.lock'
+    with lock_path.open('a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _load_ledger(run_dir, settings, quota=None):
+    path = Path(run_dir) / 'control' / 'MID_LEDGER.json'
+    if path.is_file():
+        return load(path)
+    resolved = dict(quota or {})
+    if not resolved:
+        resolved = resolve_mid_quota((settings or {}).get('competition', ''), settings=settings)
+    return {
+        'schema_version': 1,
+        'competition': (settings or {}).get('competition'),
+        'quota': resolved,
+        'max_mid': int(resolved.get('max_mid', 0) or 0),
+        'is_kernels_only': bool(resolved.get('is_kernels_only', (settings or {}).get('is_kernels_only', False))),
+        'items': {},
+        'updated_epoch': time.time(),
+    }
+
+
+def _quota_consumed_count(ledger):
+    return sum(
+        1 for item in (ledger.get('items') or {}).values()
+        if item.get('phase') not in NON_QUOTA_PHASES
+        and not (item.get('phase') == 'failed' and not item.get('quota_consumed'))
+    )
+
+
+def _discover_workspace_requests(run_dir, workspaces):
+    found = []
+    for task_id, ws in sorted((workspaces or {}).items()):
+        root = Path(ws)
+        candidates = []
+        single = root / 'MID.json'
+        if single.is_file():
+            candidates.append((single, None))
+        req_dir = root / 'control' / 'mid-requests'
+        if req_dir.is_dir():
+            for file in sorted(req_dir.glob('*.json')):
+                candidates.append((file, file.stem))
+        seen_names = set()
+        for path, stem in candidates:
+            try:
+                payload = load(path)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            cand = str(payload.get('candidate') or stem or '').strip()
+            if not cand or cand in seen_names:
+                continue
+            seen_names.add(cand)
+            found.append({'task_id': task_id, 'workspace': str(root), 'candidate': cand,
+                          'request': payload, 'source': 'workspace'})
+    director_dir = Path(run_dir) / 'control' / 'mid-director-requests'
+    if director_dir.is_dir():
+        for file in sorted(director_dir.glob('*.json')):
+            try:
+                payload = load(file)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            task_id = str(payload.get('task_id') or '').strip()
+            cand = str(payload.get('candidate') or file.stem).strip()
+            ws = str((workspaces or {}).get(task_id) or payload.get('workspace') or '')
+            if task_id and cand and ws:
+                found.append({'task_id': task_id, 'workspace': ws, 'candidate': cand,
+                              'request': payload, 'source': 'director'})
+    return found
+
+
+def sync_requests(run_dir, workspaces, settings, *, quota=None):
+    """Ingest workspace and Director MID requests into the run-wide ledger."""
+    ledger = _load_ledger(run_dir, settings, quota=quota)
+    items = ledger.setdefault('items', {})
+    max_mid = int(ledger.get('max_mid', 0) or 0)
+    precheck_failures = sum(1 for v in items.values() if v.get('phase') == 'failed' and not v.get('quota_consumed'))
+    max_attempts = max(4, max_mid * 3)
+    for req in _discover_workspace_requests(run_dir, workspaces):
+        key = f"{req['task_id']}::{req['candidate']}"
+        if key in items:
+            if items[key].get('request') != req['request']:
+                # Preserve the original staged payload without overwriting.
+                items[key]['conflict_detected'] = True
+            continue
+        now = time.time()
+        entry = {
+            'key': key,
+            'task_id': req['task_id'],
+            'workspace': req['workspace'],
+            'candidate': req['candidate'],
+            'request': req['request'],
+            'source': req['source'],
+            'is_kernels_only': bool(ledger.get('is_kernels_only')),
+            'quota_consumed': False,
+            'created_epoch': now,
+            'updated_epoch': now,
+        }
+        if _quota_consumed_count(ledger) >= max_mid or precheck_failures >= max_attempts:
+            entry.update(phase='rejected_quota', error='Run-wide MID slot limit reached')
+        else:
+            entry['phase'] = 'queued'
+        items[key] = entry
+    ledger['updated_epoch'] = time.time()
+    save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
+    return ledger
+
+
+def _resolve_owned(workspace, rel_or_abs, run_dir=None):
+    if not rel_or_abs:
+        return None
+    ws = Path(workspace).resolve()
+    allowed_roots = [ws]
+    if run_dir is not None:
+        run_root = Path(run_dir).resolve()
+        for sub in ('candidates', 'evaluations'):
+            candidate_root = (run_root / sub).resolve()
+            if candidate_root not in allowed_roots:
+                allowed_roots.append(candidate_root)
+    p = Path(rel_or_abs)
+    resolved = (ws / p).resolve() if not p.is_absolute() else p.resolve()
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f'Path must remain inside workspace: {rel_or_abs}')
+    return resolved
+
+
+def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_epoch=None):
+    ws = Path(item['workspace']).resolve()
+    req = item['request']
+    sub_csv = _resolve_owned(ws, req.get('submission_csv'), run_dir=run_dir)
+    if sub_csv is None:
+        raise ValueError('submission_csv is required')
+    is_kernels_only = bool(item.get('is_kernels_only'))
+    bundle_dir = _resolve_owned(ws, req.get('bundle_dir'), run_dir=run_dir) if req.get('bundle_dir') else None
+    replay_argv = list(req.get('replay_argv') or [])
+    if replay_argv:
+        cwd = bundle_dir if (bundle_dir and bundle_dir.is_dir()) else ws
+        timeout = 600
+        if deadline_epoch:
+            timeout = max(5, min(timeout, deadline_epoch - time.time()))
+        env = dict(os.environ)
+        env.setdefault('RSI_MID_PARITY', '1')
+        proc = subprocess.run(replay_argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode != 0:
+            raise RuntimeError('Local MID replay failed: ' + (proc.stderr or proc.stdout)[-300:])
+    if not sub_csv.is_file() or sub_csv.stat().st_size == 0:
+        raise ValueError('Missing or empty submission_csv after local precheck')
+    dv_cfg = (settings or {}).get('delivery_validation')
+    if delivery_validator is not None:
+        dv_cfg = delivery_validator(sub_csv, req, item)
+    if isinstance(dv_cfg, dict) and dv_cfg.get('command'):
+        from rsi_ml.candidate_evaluation import evaluate
+        ev_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key']) / 'delivery-check'
+        raw_dev = req.get('development_candidate')
+        if not raw_dev:
+            for cand_ev in (req.get('development_evidence') or []):
+                if isinstance(cand_ev, str):
+                    try:
+                        p = _resolve_owned(ws, cand_ev, run_dir=run_dir)
+                        if p and p.is_file():
+                            raw_dev = str(p)
+                            break
+                    except ValueError:
+                        continue
+        dev_cand = _resolve_owned(ws, raw_dev, run_dir=run_dir) if raw_dev else None
+        ev_req = {
+            'scope': 'delivery',
+            'workspace': str(ws),
+            'candidate': str(sub_csv),
+            'development_candidate': str(dev_cand) if dev_cand else str(sub_csv),
+            'evaluation': dv_cfg,
+            'evidence': str(ev_dir),
+            'deadline_epoch': deadline_epoch or (time.time() + 120),
+        }
+        receipt = evaluate(ev_req)
+        if receipt.get('valid') is not True:
+            raise ValueError('MID candidate failed delivery validation')
+        item['delivery_check'] = {'valid': True, 'receipt': str(ev_dir / 'RECEIPT.json')}
+    if is_kernels_only:
+        if not bundle_dir or not bundle_dir.is_dir():
+            raise ValueError('Kernels-only MID submission requires an existing bundle_dir')
+        item['bundle_dir'] = str(bundle_dir)
+        item['submission_csv'] = str(sub_csv)
+        return 'dataset_push'
+    item['submission_csv'] = str(sub_csv)
+    return 'submit_pending'
+
+
+def _find_kernel_dir(bundle_dir):
+    root = Path(bundle_dir)
+    if (root / 'kernel-metadata.json').is_file():
+        return root
+    sub = root / 'notebook'
+    if (sub / 'kernel-metadata.json').is_file():
+        return sub
+    raise ValueError('bundle_dir lacks kernel-metadata.json (root or notebook/)')
+
+
+def _stage_dataset_and_kernel(item, settings, run_dir, owner):
+    comp = (settings or {}).get('competition') or ''
+    prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 18)
+    tag = _slugify(item['key'], 22)
+    staging = Path(run_dir) / 'mid-staging' / _slugify(item['key'], 40)
+    upload = staging / 'upload'
+    kernel = staging / 'kernel'
+    if upload.exists():
+        shutil.rmtree(upload)
+    if kernel.exists():
+        shutil.rmtree(kernel)
+    upload.mkdir(parents=True, exist_ok=True)
+    kernel.mkdir(parents=True, exist_ok=True)
+
+    bundle_dir = Path(item['bundle_dir'])
+    k_src = _find_kernel_dir(bundle_dir)
+    orig_meta = load(k_src / 'kernel-metadata.json')
+    code_name = orig_meta.get('code_file')
+    if not code_name or not (k_src / code_name).is_file():
+        raise ValueError('kernel-metadata.json code_file is missing inside bundle_dir')
+
+    dataset_slug = f'{prefix}-{tag}-mid-assets'[:50].strip('-')
+    kernel_slug = f'{prefix}-{tag}-mid-infer'[:50].strip('-')
+    dataset_ref = f'{owner}/{dataset_slug}'
+    kernel_ref = f'{owner}/{kernel_slug}'
+
+    # Copy bundle payload except kernel metadata and workspace internals.
+    for child in sorted(bundle_dir.iterdir()):
+        if child.name in EXCLUDED_BUNDLE_NAMES or child == k_src:
+            if child == k_src:
+                for sub in sorted(child.iterdir()):
+                    if sub.name not in ('kernel-metadata.json', code_name) and sub.name not in EXCLUDED_BUNDLE_NAMES:
+                        dest = upload / sub.name
+                        if sub.is_dir():
+                            shutil.copytree(sub, dest, ignore=shutil.ignore_patterns(*EXCLUDED_BUNDLE_NAMES))
+                        else:
+                            shutil.copy2(sub, dest)
+            continue
+        dest = upload / child.name
+        if child.is_dir():
+            shutil.copytree(child, dest, ignore=shutil.ignore_patterns(*EXCLUDED_BUNDLE_NAMES))
+        else:
+            shutil.copy2(child, dest)
+
+    # Ensure upload directory always contains at least one file so Kaggle dataset upload succeeds.
+    if not any(upload.iterdir()):
+        (upload / 'README.txt').write_text('Self-contained kernel submission.\n')
+    save(upload / 'dataset-metadata.json', {
+        'id': dataset_ref,
+        'title': dataset_slug,
+        'licenses': [{'name': 'other'}],
+        'description': 'Private frozen MID inference assets from RSI run.',
+    })
+
+    # Copy notebook code and prepend lightweight mount symlink helper for /kaggle/input assets.
+    setup = (
+        "from pathlib import Path\n"
+        "import os\n"
+        f"_mid_mounts = [p for p in Path('/kaggle/input').rglob({dataset_slug!r}) if p.is_dir()]\n"
+        "if _mid_mounts:\n"
+        "    os.environ.setdefault('RSI_MID_ASSET_ROOT', str(_mid_mounts[0]))\n"
+        "    for _item in _mid_mounts[0].iterdir():\n"
+        "        _dst = Path.cwd() / _item.name\n"
+        "        if not _dst.exists():\n"
+        "            try: os.symlink(_item, _dst)\n"
+        "            except OSError: pass\n"
+    )
+    code_src = k_src / code_name
+    code_dst = kernel / code_name
+    if code_src.suffix == '.ipynb':
+        nb = json.loads(code_src.read_text())
+        nb.setdefault('cells', []).insert(0, {
+            'id': 'rsi-mid-assets', 'cell_type': 'code', 'execution_count': None,
+            'metadata': {}, 'outputs': [], 'source': setup,
+        })
+        save(code_dst, nb)
+    else:
+        code_dst.write_text(setup + '\n' + code_src.read_text())
+
+    ds_sources = [s for s in (orig_meta.get('dataset_sources') or []) if s and s != dataset_ref]
+    ds_sources.append(dataset_ref)
+    meta = {
+        'id': kernel_ref,
+        'title': kernel_slug,
+        'code_file': code_name,
+        'language': orig_meta.get('language', 'python'),
+        'kernel_type': orig_meta.get('kernel_type', 'script' if code_src.suffix == '.py' else 'notebook'),
+        'is_private': True,
+        'enable_gpu': bool(orig_meta.get('enable_gpu', False)),
+        'enable_tpu': False,
+        'enable_internet': False,
+        'dataset_sources': ds_sources,
+        'model_sources': list(orig_meta.get('model_sources') or []),
+        'competition_sources': [comp],
+        'kernel_sources': [],
+    }
+    if meta['enable_gpu'] and orig_meta.get('machine_shape'):
+        meta['machine_shape'] = orig_meta['machine_shape']
+    if orig_meta.get('docker_image'):
+        meta['docker_image'] = orig_meta['docker_image']
+    save(kernel / 'kernel-metadata.json', meta)
+    return upload, kernel, dataset_ref, kernel_ref
+
+
+def _owner_for_api(api, settings):
+    if (settings or {}).get('kaggle_owner'):
+        return settings['kaggle_owner']
+    cfg_user = getattr(api, 'get_config_value', lambda *_: None)(getattr(api, 'CONFIG_NAME_USER', 'username'))
+    if cfg_user:
+        return cfg_user
+    raise ValueError('kaggle_owner could not be determined from settings or Kaggle credentials')
+
+
+def _live_remaining_before_submit(api, competition, reserve_final):
+    try:
+        comp = _retry_net(lambda: _find_competition(api, competition))
+        daily = int(_field(comp, 'max_daily_submissions', 'maxDailySubmissions', default=0) or 0)
+        subs_resp = _retry_net(lambda: api.competition_submissions(competition, page_size=50))
+        subs = getattr(subs_resp, 'submissions', subs_resp) or []
+        used = count_utc_today_submissions(subs)
+        # Keep reserve_final slots untouched after this submission succeeds.
+        return max(0, daily - used) > max(1, int(reserve_final or 1))
+    except Exception:
+        # Let explicit API response fail cleanly if quota lookup fails transiently at submit time.
+        return True
+
+
+def _mid_submit_message(item, settings):
+    existing = item.get('submit_message')
+    if isinstance(existing, str) and existing:
+        return existing
+    prefix = _slugify((settings or {}).get('prefix') or 'rsi', 16)
+    if item.get('is_kernels_only'):
+        tag = f"kv{int(item.get('kernel_version', 0) or 0)}"
+    else:
+        sub_path = Path(str(item.get('submission_csv') or ''))
+        if sub_path.is_file():
+            tag = hashlib.sha256(sub_path.read_bytes()).hexdigest()[:10]
+        else:
+            tag = 'nofile'
+    msg = f"rsi-mid {prefix} {item['task_id']} {item['candidate']} {tag}"[:120]
+    item['submit_message'] = msg
+    return msg
+
+
+def _reconcile_submission_ref(api, competition, msg):
+    subs_resp = _retry_net(lambda: api.competition_submissions(competition, page_size=30))
+    subs = getattr(subs_resp, 'submissions', subs_resp) or []
+    for sub in subs:
+        desc = str(_field(sub, 'description', 'message', default='') or '')
+        if desc == msg:
+            ref = _field(sub, 'ref')
+            if ref:
+                return str(ref)
+    return None
+
+
+def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None, deadline_epoch=None):
+    phase = item['phase']
+    if phase in TERMINAL_PHASES:
+        return item
+    comp = ledger.get('competition') or (settings or {}).get('competition')
+    reserve = int((ledger.get('quota') or {}).get('reserve_final', (settings or {}).get('reserve_final', 1)) or 1)
+    try:
+        if phase == 'queued':
+            item['phase'] = _run_local_check(item, settings, run_dir, delivery_validator, deadline_epoch)
+        elif phase == 'dataset_push':
+            owner = _owner_for_api(api, settings)
+            upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
+            item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir), upload_dir=str(upload))
+            if item.get('dataset_created'):
+                resp = api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
+                                                  convert_to_csv=False, dir_mode='zip')
+            else:
+                try:
+                    resp = api.dataset_create_new(str(upload), public=False, quiet=True,
+                                                  convert_to_csv=False, dir_mode='zip')
+                    item['dataset_created'] = True
+                except Exception as exc:
+                    if '409' in str(exc) or 'already exists' in str(exc).lower():
+                        resp = api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
+                                                          convert_to_csv=False, dir_mode='zip')
+                        item['dataset_created'] = True
+                    else:
+                        raise
+            err = _field(resp, 'error')
+            if err:
+                raise RuntimeError(f'Dataset push error: {err}')
+            item['phase'] = 'dataset_wait'
+        elif phase == 'dataset_wait':
+            st = str(_retry_net(lambda: api.dataset_status(item['dataset']))).strip().lower()
+            if 'ready' in st:
+                item['phase'] = 'kernel_push'
+            elif 'error' in st or 'fail' in st:
+                raise RuntimeError(f'Dataset indexing failed: {st}')
+        elif phase == 'kernel_push':
+            timeout = str((settings or {}).get('kernel_timeout_seconds', 3600))
+            resp = api.kernels_push(item['kernel_dir'], timeout=timeout)
+            err = _field(resp, 'error')
+            ver = int(_field(resp, 'version_number', 'versionNumber', default=0) or 0)
+            if err or ver <= 0:
+                raise RuntimeError(f'Kernel push failed: {err or "missing version_number"}')
+            item['kernel_version'] = ver
+            item['phase'] = 'kernel_wait'
+        elif phase == 'kernel_wait':
+            resp = _retry_net(lambda: api.kernels_status(item['kernel']))
+            raw_status = str(_field(resp, 'status', default='')).upper()
+            if 'COMPLETE' in raw_status:
+                out_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key'], 40) / 'kernel-output'
+                out_dir.mkdir(parents=True, exist_ok=True)
+                _retry_net(lambda: api.kernels_output(item['kernel'], str(out_dir), file_pattern=r'^submission\.csv$',
+                                                      force=True, quiet=True, page_size=50))
+                sub_out = out_dir / 'submission.csv'
+                if not sub_out.is_file() or sub_out.stat().st_size == 0:
+                    raise RuntimeError('Kaggle kernel completed without submission.csv output')
+                item['phase'] = 'submit_pending'
+            elif 'ERROR' in raw_status or 'CANCEL' in raw_status:
+                msg = _field(resp, 'failure_message', 'failureMessage', default=raw_status)
+                raise RuntimeError(f'Kaggle kernel failed: {msg}')
+        elif phase == 'submit_pending':
+            msg = _mid_submit_message(item, settings)
+            if item.get('submit_attempted'):
+                try:
+                    reconciled = _reconcile_submission_ref(api, comp, msg)
+                except Exception as recon_exc:
+                    if _is_transient_net_error(recon_exc):
+                        item['quota_consumed'] = False
+                        item['last_transient_error'] = str(recon_exc)[:240]
+                        item['updated_epoch'] = time.time()
+                        return item
+                    raise
+                if reconciled:
+                    item['submission_ref'] = reconciled
+                    item['quota_consumed'] = True
+                    item['phase'] = 'score_wait'
+                    item['updated_epoch'] = time.time()
+                    return item
+            if not _live_remaining_before_submit(api, comp, reserve):
+                raise RuntimeError('Daily quota exhausted when reserving final submission slot')
+            item['submit_attempted'] = True
+            try:
+                if item.get('is_kernels_only'):
+                    resp = api.competition_submit_code(
+                        file_name='submission.csv', message=msg, competition=comp,
+                        kernel=item['kernel'], kernel_version=int(item['kernel_version']), quiet=True,
+                    )
+                else:
+                    resp = api.competition_submit(
+                        file_name=str(item['submission_csv']), message=msg, competition=comp, quiet=True,
+                    )
+                ref = _field(resp, 'ref')
+                if not ref:
+                    ref = _reconcile_submission_ref(api, comp, msg)
+                if not ref:
+                    raise RuntimeError('Kaggle submission returned no submission ref')
+                item['submission_ref'] = str(ref)
+                item['quota_consumed'] = True
+                item['phase'] = 'score_wait'
+            except Exception as submit_exc:
+                if not _is_transient_net_error(submit_exc):
+                    raise
+                delays = _net_retry_delays()
+                if delays and delays[0] > 0:
+                    time.sleep(delays[0])
+                try:
+                    reconciled = _reconcile_submission_ref(api, comp, msg)
+                except Exception:
+                    item['quota_consumed'] = False
+                    item['last_transient_error'] = str(submit_exc)[:240]
+                    item['phase'] = 'submit_pending'
+                    item['updated_epoch'] = time.time()
+                    return item
+                if reconciled:
+                    item['submission_ref'] = reconciled
+                    item['quota_consumed'] = True
+                    item['phase'] = 'score_wait'
+                else:
+                    retries = int(item.get('submit_net_retries', 0) or 0) + 1
+                    item['submit_net_retries'] = retries
+                    item['quota_consumed'] = False
+                    item['last_transient_error'] = str(submit_exc)[:240]
+                    max_retries = max(1, int((settings or {}).get('max_submit_net_retries', 3) or 3))
+                    if retries <= max_retries:
+                        item['phase'] = 'submit_pending'
+                    else:
+                        raise RuntimeError(
+                            f'Transient network error after {retries} submit attempts (quota preserved): {submit_exc}'
+                        ) from submit_exc
+        elif phase == 'score_wait':
+            subs_resp = _retry_net(lambda: api.competition_submissions(comp, page_size=50))
+            subs = getattr(subs_resp, 'submissions', subs_resp) or []
+            target = next((s for s in subs if str(_field(s, 'ref', default='')) == str(item['submission_ref'])), None)
+            if target is not None:
+                st = str(_field(target, 'status', default=''))
+                err_desc = _field(target, 'error_description', default='') or ''
+                raw_score = _field(target, 'public_score', default=None)
+                if 'COMPLETE' in st.upper():
+                    try:
+                        val = float(raw_score)
+                        if not math.isfinite(val):
+                            raise ValueError('non-finite public_score')
+                    except (TypeError, ValueError) as exc:
+                        raise RuntimeError(f'Completed submission lacked numeric public_score: {raw_score!r}') from exc
+                    item['public_score'] = val
+                    item['submission_status'] = st
+                    item['phase'] = 'scored'
+                elif 'ERROR' in st.upper() or err_desc:
+                    item['submission_status'] = st
+                    raise RuntimeError(f'Kaggle scoring error: {err_desc or st}')
+    except Exception as error:
+        if phase in ('dataset_wait', 'kernel_wait', 'score_wait') and _is_transient_net_error(error):
+            item['last_transient_error'] = str(error)[:240]
+        else:
+            item['phase'] = 'failed'
+            item['error'] = str(error)[:400]
+    item['updated_epoch'] = time.time()
+    return item
+
+
+def sanitize_feedback(ledger, task_id=None):
+    """Project safe public MID feedback (never exposes private_score or host secrets)."""
+    items = list((ledger.get('items') or {}).values())
+    if task_id is not None:
+        items = [x for x in items if x.get('task_id') == task_id]
+    safe_fields = ('task_id', 'candidate', 'phase', 'is_kernels_only', 'dataset', 'kernel',
+                   'kernel_version', 'submission_ref', 'public_score', 'submission_status',
+                   'error', 'quota_consumed', 'updated_epoch')
+    used = _quota_consumed_count(ledger)
+    max_mid = int(ledger.get('max_mid', 0) or 0)
+    return {
+        'schema_version': 1,
+        'competition': ledger.get('competition'),
+        'max_mid': max_mid,
+        'used_mid': used,
+        'remaining_mid': max(0, max_mid - used),
+        'quota': ledger.get('quota'),
+        'items': [{k: row.get(k) for k in safe_fields if row.get(k) is not None or k in ('task_id', 'candidate', 'phase')}
+                  for row in sorted(items, key=lambda r: (r.get('created_epoch', 0), r.get('key', '')))],
+        'updated_epoch': time.time(),
+    }
+
+
+def write_feedback(run_dir, ledger, workspaces=None):
+    run_path = Path(run_dir)
+    live_payload = sanitize_feedback(ledger)
+    save(run_path / 'live' / 'MID_FEEDBACK.json', live_payload)
+    ws_map = dict(workspaces or {})
+    for item in (ledger.get('items') or {}).values():
+        ws_map.setdefault(item['task_id'], item['workspace'])
+    for tid, ws in ws_map.items():
+        ws_dir = Path(ws)
+        if ws_dir.is_dir():
+            save(ws_dir / 'MID_FEEDBACK.json', sanitize_feedback(ledger, task_id=tid))
+    return live_payload
+
+
+def step_once(
+    run_dir,
+    settings,
+    workspaces,
+    *,
+    api=None,
+    quota=None,
+    delivery_validator=None,
+    deadline_epoch=None,
+):
+    """Synchronize staged MID requests and advance all active items once."""
+    run_path = Path(run_dir)
+    with _ledger_lock(run_path):
+        ledger = sync_requests(run_path, workspaces, settings, quota=quota)
+        items = ledger.get('items') or {}
+        needs_api = any(item.get('phase') in ('dataset_push', 'dataset_wait', 'kernel_push',
+                                              'kernel_wait', 'submit_pending', 'score_wait')
+                        for item in items.values())
+        if needs_api and api is None:
+            from rsi_ml.baseline_sources import host_kaggle_api
+            api = _retry_net(host_kaggle_api)
+        for item in items.values():
+            if deadline_epoch and time.time() >= deadline_epoch:
+                break
+            if item.get('phase') not in TERMINAL_PHASES:
+                _advance_item(item, settings, run_path, ledger, api,
+                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
+        ledger['updated_epoch'] = time.time()
+        save(run_path / 'control' / 'MID_LEDGER.json', ledger)
+        return write_feedback(run_path, ledger, workspaces=workspaces)

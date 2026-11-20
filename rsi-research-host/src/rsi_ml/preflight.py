@@ -220,6 +220,15 @@ def check(config_path, workspace, *, native=False, modules=()):
                     'Native CPU probe failed; inspect the local evidence directory.')
     else:
         add('namespace', 'untested', None, 'Use --native-probe after fixing configuration blockers.')
+    mid_cfg = config.get('mid_submissions')
+    if isinstance(mid_cfg, dict) and mid_cfg.get('enabled'):
+        comp = mid_cfg.get('competition') or gpu_binding.get('competition')
+        reserve = mid_cfg.get('reserve_final', 1)
+        mode = mid_cfg.get('mode', 'dynamic')
+        mid_ok = bool(comp) and mode in ('dynamic', 'fixed') and type(reserve) is int and reserve >= 1
+        add('mid_submissions', 'pass' if mid_ok else 'fail',
+            {'competition': comp, 'mode': mode, 'reserve_final': reserve},
+            'Dynamic MID publishing requires a target competition, valid mode, and reserve_final >= 1.')
     add('model_backend', 'untested', None, 'No model call: routing, authentication and delivery remain untested.')
     add('asset_load_execution', 'untested', None, 'No weight loading, inference, training or GPU execution in this check.')
     report['status'] = 'blocked' if report['blockers'] else 'untested' if report['untested'] else 'ready'

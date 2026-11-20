@@ -66,9 +66,47 @@ def local_check():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', 'resource-scope',
-                                            'evaluate-candidate', 'prepare-startpoint', 'save-candidate', 'close-gpu-jobs', *SCRIPTS])
+                                            'evaluate-candidate', 'prepare-startpoint', 'save-candidate',
+                                            'close-gpu-jobs', 'mid-quota', 'mid-step', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.operation == 'mid-quota':
+        mq = argparse.ArgumentParser(description='Resolve dynamic Kaggle MID quota for one run')
+        mq.add_argument('--competition', required=True)
+        mq.add_argument('--settings-json', type=Path, required=True)
+        mq.add_argument('--environment-file', type=Path)
+        mq.add_argument('--output', type=Path, required=True)
+        value = mq.parse_args(args.arguments)
+        if value.environment_file and value.environment_file.is_file():
+            os.environ.update(json.loads(value.environment_file.read_text()))
+        from rsi_ml.mid_publisher import resolve_mid_quota
+        result = resolve_mid_quota(value.competition, settings=json.loads(value.settings_json.read_text()))
+        save(value.output, result)
+        return 0
+    if args.operation == 'mid-step':
+        ms = argparse.ArgumentParser(description='Synchronize and advance authorized MID submissions once')
+        ms.add_argument('--run-dir', type=Path, required=True)
+        ms.add_argument('--settings-json', type=Path, required=True)
+        ms.add_argument('--workspaces-json', type=Path, required=True)
+        ms.add_argument('--environment-file', type=Path)
+        ms.add_argument('--quota-json', type=Path)
+        ms.add_argument('--deadline-epoch', type=float)
+        ms.add_argument('--output', type=Path)
+        value = ms.parse_args(args.arguments)
+        if value.environment_file and value.environment_file.is_file():
+            os.environ.update(json.loads(value.environment_file.read_text()))
+        from rsi_ml.mid_publisher import step_once
+        quota = json.loads(value.quota_json.read_text()) if value.quota_json and value.quota_json.is_file() else None
+        result = step_once(
+            value.run_dir,
+            json.loads(value.settings_json.read_text()),
+            json.loads(value.workspaces_json.read_text()),
+            quota=quota,
+            deadline_epoch=value.deadline_epoch,
+        )
+        if value.output:
+            save(value.output, result)
+        return 0
     if args.operation=='close-gpu-jobs':
         close=argparse.ArgumentParser(description='Stop/reconcile only existing jobs of closed workspaces')
         close.add_argument('--workspace',type=Path,action='append',required=True)
