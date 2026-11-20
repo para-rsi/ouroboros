@@ -10,7 +10,19 @@ import test_director_regressions as fixtures
 from rsi_agent.bridge import read_json, write_json
 from rsi_agent.director import Controller
 
-HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '') or str(Path(__file__).resolve().parents[2].parent / 'host/research-host')
+def _detect_host_source():
+    candidates = [
+        os.environ.get('RSI_TEST_HOST_SOURCE', ''),
+        str(Path(__file__).resolve().parents[1] / 'research-host'),
+        str(Path(__file__).resolve().parents[2].parent / 'host/research-host'),
+    ]
+    for cand in candidates:
+        if cand and (Path(cand) / 'rsi-host').is_file():
+            return cand
+    return ''
+
+
+HOST = _detect_host_source()
 
 
 class DirectorMidPublisherTests(unittest.TestCase):
@@ -96,6 +108,8 @@ class DirectorMidPublisherTests(unittest.TestCase):
         self.assertEqual(c.state['revision'], rev_before + 1)
 
     def test_real_rsi_host_mid_step_subprocess_updates_feedback_and_bumps_revision(self):
+        if not HOST or not (Path(HOST) / 'rsi-host').is_file():
+            self.skipTest('Set RSI_TEST_HOST_SOURCE for real rsi-host mid-step subprocess integration check')
         f, c = self._mid_fixture(daily_limit=5, is_kernels_only=True)
         ws = c.root / 'tasks/t1'
         ws.mkdir(parents=True)

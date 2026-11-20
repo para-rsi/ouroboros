@@ -563,9 +563,31 @@ class Controller:
                 write_json(output_path, quota)
         else:
             mode = settings.get('mode', 'dynamic')
+            if mode == 'fixed':
+                if 'daily_limit' in settings:
+                    daily = max(0, int(settings.get('daily_limit', 0) or 0))
+                    used = max(0, int(settings.get('used_today', 0) or 0))
+                    reserve = max(1, int(settings.get('reserve_final', 1) or 1))
+                    avail = max(0, daily - used - reserve)
+                    is_k = bool(settings.get('is_kernels_only', False))
+                    if bool(settings.get('submissions_disabled', False)) or avail <= 0:
+                        fixed_slots = 0
+                    else:
+                        cap_raw = settings.get('max_mid', settings.get('mid_cap'))
+                        if cap_raw is not None:
+                            cap = max(0, int(cap_raw))
+                        elif is_k:
+                            cap = max(1, daily // 2)
+                        else:
+                            cap = min(2, max(1, daily // 3))
+                        fixed_slots = min(avail, cap)
+                else:
+                    fixed_slots = max(0, int(settings.get('max_mid', 0) or 0))
+            else:
+                fixed_slots = 0
             quota = {'status': 'ready' if mode == 'fixed' else 'quota_unavailable',
                      'competition': settings.get('competition'),
-                     'max_mid': max(0, int(settings.get('max_mid', 0) or 0)) if mode == 'fixed' else 0,
+                     'max_mid': fixed_slots,
                      'is_kernels_only': bool(settings.get('is_kernels_only', False)),
                      'source': 'controller_fixed' if mode == 'fixed' else 'missing_host_source',
                      'checked_epoch': time.time()}
