@@ -1,9 +1,8 @@
 {
   "host": {
-    "repository": "https://github.com/para-rsi/rsi-system-agent.git",
-    "commit": "1c1a422d60fa0c64536bc3a1aa5c61c83bd1ce70",
-    "subdirectory": "research-host",
-    "interpreter": "independent research-host/.venv/bin/python; explicit deployment binding"
+    "repository": "https://github.com/zhitao-zeng/rsi-research-host.git",
+    "commit": "76da8f97a60ff6559f2835bcd8dbf56cafd3efbb",
+    "interpreter": "independent rsi-research-host/.venv/bin/python; explicit deployment binding"
   },
   "skills": {
     "repository": "https://github.com/para-rsi/rsi-skills.git",

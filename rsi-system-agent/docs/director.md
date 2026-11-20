@@ -2,7 +2,7 @@
 
 `rsi-agent-director` 是任务内的 S/I/D 入口：S 运行一个完整研究 Agent，I 按本轮 max_executors 运行互不交换发现的实例，D 由 Director 按真实返回决定下一步。现有 `rsi-agent` 单 Agent / kaggle-auto 入口保持可用。P/M 不在运行中更新，U 关闭。此入口不自动发布或提交平台，也不自动开展架构比较。
 
-研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Main保留任务身份、反馈revision、总预算/截止、返回和最终候选，不内置路线/Selector/Reviewer。director_native仅传角色工具、schema和请求到显式Host的native_execution.run_request；原ds41_runtime.run_turn统一CLI/namespace/环境/代理/回执/日志，Main不再维护第二份执行层。Director用Read/Bash查询，Executor用Read/Edit/Bash；普通命令不额外逐项限制，写入边界由Host namespace和任务授权承担。
+研究判断在 `director_role.md`、`executor_role.md` 和冻结 P/M 中。Main保留任务身份、反馈revision、总预算/截止、返回和最终候选，不内置路线/Selector/Reviewer。director_native仅通过显式Host CLI接口（`rsi-host native-turn` / `terminate-tree` / `implementation-snapshot` / `candidate-gains`）传递角色工具、schema、请求与快照校验，不直接导入Host内部Python模块或硬编码其源码目录；原ds41_runtime.run_turn统一CLI/namespace/环境/代理/回执/日志，Main不再维护第二份执行层。Director用Read/Bash查询，Executor用Read/Edit/Bash；普通命令不额外逐项限制，写入边界由Host namespace和任务授权承担。
 
 ## 启动
 

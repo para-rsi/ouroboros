@@ -64,28 +64,22 @@ def reconcile(bound, workspace, task, env):
         save(workspace / '.deployment/RESUME_JOB_STATUS.json',
              {'checked_epoch': time.time(), 'resource_owner': owner, 'jobs': []})
         return
-    code = '''import json,os,sys
-from pathlib import Path
-from rsi_ml.remote_gpu import RemoteGPU
-rows=json.loads(sys.argv[1]);workspace=Path(sys.argv[2]);out=[]
-for row in rows:
- target=row.get('remote_deployment') or {'host':os.environ['RSI_GPU_REMOTE_HOST'],'login_user':os.environ.get('RSI_GPU_LOGIN_USER',''),'base':os.environ['RSI_REMOTE_BASE'],'shared_workspace':True}
- bridge=RemoteGPU({**target,'gpu':str(row['index']),'gpu_limit_mib':row['mib'],'deadline_epoch':row['deadline_epoch']},workspace,workspace/'.deployment/gpu-read')
- status=bridge.request({'op':'status','name':row['job_id']})
- if not status.get('ok'):raise RuntimeError('Existing job status unavailable')
- out.append({'job_id':row['job_id'],'status':status})
-print(json.dumps(out))
-'''
+    rows_path = workspace / '.deployment/RESUME_JOB_ROWS.json'
+    raw_status = workspace / '.deployment/RESUME_JOB_STATUS_RAW.json'
+    save(rows_path, rows)
+    host_python = deployment.get('host_python') or str(Path(deployment['host_source']) / '.venv/bin/python')
     deadline = datetime.fromisoformat(task['deadline_at'].replace('Z', '+00:00')).timestamp()
-    result = subprocess.run([str(Path(deployment['host_source']) / '.venv/bin/python'),
-                             '-c', code, json.dumps(rows), str(workspace)],
+    result = subprocess.run([str(host_python), '-B', str(Path(deployment['host_source']) / 'rsi-host'),
+                             'gpu-job-status', '--rows-json', str(rows_path),
+                             '--workspace', str(workspace), '--output', str(raw_status)],
                             env=env, capture_output=True, text=True,
                             timeout=max(.1, min(30, deadline - time.time())))
     if result.returncode:
         raise RuntimeError('Existing job status unavailable; no resume started')
+    payload = read(raw_status) if raw_status.is_file() else json.loads(result.stdout)
     save(workspace / '.deployment/RESUME_JOB_STATUS.json',
          {'checked_epoch': time.time(), 'resource_owner': owner,
-          'jobs': json.loads(result.stdout)})
+          'jobs': payload.get('jobs', [])})
 
 
 def run(profile, task_path, result_path, workspace, resume=False):

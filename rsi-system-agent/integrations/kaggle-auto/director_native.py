@@ -1,8 +1,8 @@
-"""Thin role/schema adapter to the existing Research Host native executor."""
-import importlib
+"""Thin role/schema/CLI adapter to the decoupled Research Host executable."""
 import json
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 
@@ -11,13 +11,49 @@ from rsi_agent.bridge import write_json
 TOOLS = {'director': 'Read,Bash', 'executor': 'Read,Edit,Bash'}
 
 
-def host_api(source):
-    source = Path(source).resolve()
-    sys.path.insert(0, str(source / 'src'))
-    api = importlib.import_module('rsi_ml.native_execution')
-    if api.ROOT != source:
-        raise ValueError('A different Host source is already imported; use the explicit task Host')
-    return api
+def host_cli_command(host_source, operation, *args, host_python=None):
+    return [
+        str(host_python or sys.executable),
+        '-B',
+        str(Path(host_source) / 'rsi-host'),
+        operation,
+        *args,
+    ]
+
+
+def terminate_host_tree(host_source, pid, host_python=None):
+    if not host_source or not (Path(host_source) / 'rsi-host').is_file():
+        return False
+    subprocess.run(
+        host_cli_command(host_source, 'terminate-tree', '--pid', str(pid), host_python=host_python),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return True
+
+
+def run_native_turn(host_source, request, evidence, host_python=None):
+    evidence_dir = Path(evidence)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    request_path = evidence_dir / 'NATIVE_REQUEST.json'
+    write_json(request_path, request)
+    process = subprocess.Popen(
+        host_cli_command(host_source, 'native-turn', '--request', str(request_path), host_python=host_python),
+    )
+    try:
+        return process.wait()
+    except BaseException:
+        if process.poll() is None:
+            if not terminate_host_tree(host_source, process.pid, host_python=host_python):
+                process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        raise
 
 
 def output_schema(role):
@@ -81,7 +117,12 @@ def run(spec):
         'expected_host_commit': spec.get('expected_host_commit'),
         'mcp': spec.get('mcp', {}), 'services': spec.get('services', []),
         'resource_registry': spec.get('resource_registry'), 'resource_references': spec.get('resource_references')}
-    return host_api(spec['native']['host_source']).run_request(request)
+    return run_native_turn(
+        spec['native']['host_source'],
+        request,
+        spec['evidence'],
+        host_python=spec['native'].get('host_python'),
+    )
 
 
 if __name__ == '__main__':

@@ -85,8 +85,9 @@ def prepare(workspace, config, deadline, host_source):
             'credential_bindings': settings.get('credential_bindings', {})})
     if 'resources' in capabilities:
         registry = str(Path(settings['resource_registry']).resolve())
-        services.append({'name': 'resources', 'command': [settings['resource_service_python'], '-m', 'rsi_ml.resources',
-            '--workspace', str(work), '--registry', registry], 'pythonpath': str(Path(host_source) / 'src'),
+        services.append({'name': 'resources', 'command': [settings['resource_service_python'],
+            '-B', str(Path(host_source) / 'rsi-host'), 'resources',
+            '--workspace', str(work), '--registry', registry],
             'heartbeat': str(work / 'artifacts/resources/service.json'),
             'environment_file': settings.get('host_environment_file'),
             'binding': {'path': str(control / 'RESOURCE_BINDING.json'),
@@ -101,7 +102,6 @@ def prepare(workspace, config, deadline, host_source):
         services.append({'name':'gpu-worker','command':[settings['resource_service_python'],
             str(Path(host_source)/'rsi-host'),'worker','--workspace',str(work),
             '--operations',*ops,'--heartbeat',str(work/'artifacts/gpu-worker/service.json')],
-            'pythonpath':str(Path(host_source)/'src'),
             'heartbeat':str(work/'artifacts/gpu-worker/service.json'),
             'environment_file':settings.get('host_environment_file')})
     result = {'config_path': str(control / 'mcp.json'), 'required_servers': sorted(names),

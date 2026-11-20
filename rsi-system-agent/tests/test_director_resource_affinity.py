@@ -11,13 +11,12 @@ class ResourceAffinityTests(unittest.TestCase):
             'deadline_epoch': 100, 'native': {'host_source': '/fixture/host', 'cpu_slot': None},
             'model': 'fixture', 'output': '/fixture/work/result.json', 'max_output_tokens': 32,
             'readonly': [], 'gateway_port': 1234, 'owner': 'e1', 'cpu_slot': 1}
-        with patch('rsi_agent.director_native.host_api') as api:
-            api.return_value.run_request.return_value = 0
-            run(spec)
-            self.assertIsNone(api.return_value.run_request.call_args.args[0]['native']['cpu_slot'])
+        with patch('rsi_agent.director_native.run_native_turn', return_value=0) as launch:
+            self.assertEqual(run(spec), 0)
+            self.assertIsNone(launch.call_args.args[1]['native']['cpu_slot'])
             del spec['native']['cpu_slot']
-            run(spec)
-            self.assertEqual(api.return_value.run_request.call_args.args[0]['native']['cpu_slot'], 1)
+            self.assertEqual(run(spec), 0)
+            self.assertEqual(launch.call_args.args[1]['native']['cpu_slot'], 1)
 
 
 if __name__ == '__main__':

@@ -36,6 +36,10 @@ class MCPBindingTests(unittest.TestCase):
             self.assertNotIn('env', command)
             self.assertTrue((work / 'control/mcp-tools.py').exists())
             self.assertEqual(len(value['services']), 2)
+            resources_service = next(s for s in value['services'] if s['name'] == 'resources')
+            self.assertIn('/fixture/host/rsi-host', resources_service['command'])
+            self.assertIn('resources', resources_service['command'])
+            self.assertNotIn('pythonpath', resources_service)
         self.assertEqual(len({x['mcp']['config_path'] for x in prepared}), 6)
 
     def test_missing_required_capabilities_and_rebinding_deadline_fail(self):
@@ -90,6 +94,7 @@ class MCPBindingTests(unittest.TestCase):
         worker = next(s for s in res['services'] if s['name'] == 'gpu-worker')
         self.assertIn('threelc', worker['command'])
         self.assertIn('threelc_control', worker['command'])
+        self.assertNotIn('pythonpath', worker)
         support = read_json(work / 'control/BASELINE_SUPPORT.json')
         self.assertEqual(support['threelc']['project_name'], 'task-one')
         tool_names = {t['name'] for t in tools.available(work)}

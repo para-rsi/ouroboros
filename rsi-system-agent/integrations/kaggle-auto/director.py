@@ -23,6 +23,7 @@ import uuid
 
 from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, transport_interrupted, write_json
 from rsi_agent.director_budget import ModelBudget, optional_limit
+from rsi_agent.director_native import host_cli_command, terminate_host_tree
 from rsi_agent.director_outcomes import outcome_tags
 from rsi_agent.mcp_binding import prepare as prepare_mcp
 
@@ -33,10 +34,13 @@ TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
 RETURN_FIELDS = {'schema_version', 'task_id', 'status', 'conclusion', 'reason',
                  'evidence_level', 'evaluation', 'negative_findings', 'artifacts', 'raw_records', 'candidate'}
-HOST_FILES = {'ds41_namespace.py': 'control/housing-v3-ds41-20261023/ds41_namespace.py',
-              'host_proxy.py': 'src/rsi_ml/proxy.py',
-              'host_native_execution.py': 'src/rsi_ml/native_execution.py',
-              'host_ds41_runtime.py': 'control/housing-v3-ds41-20261023/ds41_runtime.py'}
+
+
+def _host_python(config):
+    return (config.get('native', {}).get('host_python')
+            or config.get('mcp', {}).get('resource_service_python')
+            or config.get('native', {}).get('python')
+            or sys.executable)
 
 
 def positive(value):
@@ -220,9 +224,9 @@ def stop_owned(entry, process=None):
     known_child = process is not None and process.pid == pid
     if not pid or (not known_child and process_identity(pid) != entry.get('process_identity')):
         return
-    if entry.get('backend') == 'native':
-        from rsi_agent.director_native import host_api
-        host_api(entry['host_source']).terminate_tree(pid)
+    if entry.get('backend') == 'native' and terminate_host_tree(
+        entry.get('host_source'), pid, host_python=entry.get('host_python')
+    ):
         if process:
             process.wait(timeout=3)
         return
@@ -406,13 +410,24 @@ class Controller:
         implementation.mkdir()
         for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             shutil.copyfile(HERE / name, implementation / name)
-        if self.config['backend'] == 'native':
-            host = Path(self.config['native']['host_source'])
-            for target, source in HOST_FILES.items():
-                shutil.copyfile(host / source, implementation / target)
-        if self.config.get('evaluation'):
-            host = Path(self.config['native']['host_source'])
-            shutil.copyfile(host / 'src/rsi_ml/candidate_evaluation.py', implementation / 'host_candidate_evaluation.py')
+        scope = (
+            'all' if self.config['backend'] == 'native' and self.config.get('evaluation')
+            else ('native' if self.config['backend'] == 'native'
+                  else ('evaluation' if self.config.get('evaluation') else None))
+        )
+        if scope:
+            subprocess.run(
+                host_cli_command(
+                    self.config['native']['host_source'],
+                    'implementation-snapshot',
+                    '--output', str(implementation),
+                    '--scope', scope,
+                    host_python=_host_python(self.config),
+                ),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
         preflight = self.config.get('preflight_path')
         if preflight:
             shutil.copyfile(preflight, inputs / 'PREFLIGHT.json')
@@ -1051,8 +1066,14 @@ class Controller:
             spec.update(connection)
         if role == 'executor' and self.config['backend'] == 'native':
             host = Path(self.config['native']['host_source'])
-            # Expose the checked-in helper code, not Host var/config directories.
-            spec['readonly'] += [str(p) for p in (host/'src', host/'rsi-host') if p.exists()]
+            # Expose helper paths reported by the Host snapshot, never hardcoded internal directories.
+            snapshot = self.root / 'implementation/HOST_IMPLEMENTATION.json'
+            if snapshot.is_file():
+                spec['readonly'] += [
+                    p for p in read_json(snapshot).get('readonly_helper_paths', []) if Path(p).exists()
+                ]
+            elif (host / 'rsi-host').exists():
+                spec['readonly'].append(str(host / 'rsi-host'))
         if role == 'director' or self.config['condition']=='D':
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values()
                                  if e['status'] in TERMINAL and Path(e['workspace']).exists()]
@@ -1082,7 +1103,8 @@ class Controller:
             process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
         entry.update(pid=process.pid, process_identity=process_identity(process.pid), status='running',
                      owner=owner, output=str(output), evidence=str(evidence), backend=self.config['backend'],
-                     host_source=self.config.get('native', {}).get('host_source'))
+                     host_source=self.config.get('native', {}).get('host_source'),
+                     host_python=_host_python(self.config))
         self.processes[owner] = process
         self.save()
 
@@ -1862,9 +1884,19 @@ class Controller:
             receipt_path = evaluation.get('config', {}).get('receipt')
             manifest = self.root / 'inputs/STARTPOINT.json'
             if receipt_path and manifest.exists():
-                from rsi_agent.director_native import host_api
-                host = host_api(self.config['native']['host_source'])
-                value['gains'] = host.candidate_gains(read_json(receipt_path), read_json(manifest))
+                gains = subprocess.run(
+                    host_cli_command(
+                        self.config['native']['host_source'],
+                        'candidate-gains',
+                        '--receipt', str(receipt_path),
+                        '--manifest', str(manifest),
+                        host_python=_host_python(self.config),
+                    ),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                value['gains'] = json.loads(gains.stdout)
         if reason:
             value['error'] = {'code': reason}
         value.update(outcome_tags(value,controller_reason=reason))
@@ -1893,8 +1925,9 @@ class Controller:
                 process=subprocess.Popen(command,stdout=log,stderr=log,start_new_session=True)
                 try:code=process.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
-                    from rsi_agent.director_native import host_api
-                    host_api(source).terminate_tree(process.pid);process.wait(timeout=3);raise
+                    if not terminate_host_tree(source, process.pid, host_python=native.get('host_python')):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=3);raise
             receipt=folder/'RECEIPT.json'
             if code or not receipt.is_file():raise ValueError('Host final scorer failed; preserve its original evidence')
             outcome.update(status='evaluated',receipt=str(receipt))
@@ -1907,15 +1940,22 @@ class Controller:
         for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
-        if self.config['backend'] == 'native':
-            source = Path(self.config['native']['host_source'])
-            for target, relative in HOST_FILES.items():
-                if (self.root / 'implementation' / target).read_bytes() != (source / relative).read_bytes():
-                    raise ValueError('Host execution implementation changed since startup')
-        if self.config.get('evaluation'):
-            source = Path(self.config['native']['host_source']) / 'src/rsi_ml/candidate_evaluation.py'
-            if (self.root / 'implementation/host_candidate_evaluation.py').read_bytes() != source.read_bytes():
-                raise ValueError('Host candidate evaluation changed since startup')
+        if self.config['backend'] == 'native' or self.config.get('evaluation'):
+            implementation = self.root / 'implementation'
+            if not (implementation / 'HOST_IMPLEMENTATION.json').is_file():
+                raise ValueError('Host implementation snapshot missing since startup')
+            verify = subprocess.run(
+                host_cli_command(
+                    self.config['native']['host_source'],
+                    'implementation-snapshot',
+                    '--verify', str(implementation),
+                    host_python=_host_python(self.config),
+                ),
+                capture_output=True,
+                text=True,
+            )
+            if verify.returncode:
+                raise ValueError('Host implementation changed since startup')
 
     def recover(self):
         self.check_implementation()

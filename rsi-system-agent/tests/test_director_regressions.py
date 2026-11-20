@@ -561,6 +561,33 @@ class DirectorRegressionTests(unittest.TestCase):
                 self.assertEqual(c.state['selection']['task_id'], tid)
                 self.assertEqual(read_json(f.root / 'RESULT.json')['status'], 'completed')
 
+    def test_director_exposes_only_cli_contract_without_host_internal_imports(self):
+        from rsi_agent import director as director_mod
+        from rsi_agent import director_native
+
+        self.assertFalse(hasattr(director_native, 'host_api'))
+        self.assertFalse(hasattr(director_mod, 'HOST_FILES'))
+
+    @unittest.skipUnless(HOST, 'Explicit Host needed for implementation-snapshot CLI integration')
+    def test_host_implementation_snapshot_verification_detects_tampering(self):
+        f = fixtures.ControllerTests('test_final_selection_keeps_development_score_but_exports_qualified_delivery')
+        f.setUp(); self.addCleanup(f.doCleanups)
+        score = "import json,sys;json.dump({'valid':True,'dev':1},open(sys.argv[1],'w'))"
+        f.config.update(
+            native={'host_source': HOST, 'host_python': sys.executable},
+            evaluation={'metric': 'dev', 'mode': 'max', 'command': [sys.executable, '-c', score, '{output}']},
+        )
+        c = Controller(f.root, f.config)
+        self.addCleanup(c.budget.close)
+        manifest = f.root / 'implementation/HOST_IMPLEMENTATION.json'
+        self.assertTrue(manifest.is_file())
+        self.assertEqual(read_json(manifest)['scope'], 'evaluation')
+        c.check_implementation()
+        frozen = f.root / 'implementation/host_candidate_evaluation.py'
+        frozen.write_text('# tampered evaluation implementation\n')
+        with self.assertRaisesRegex(ValueError, 'Host implementation changed'):
+            c.check_implementation()
+
 
 if __name__ == '__main__':
     unittest.main()

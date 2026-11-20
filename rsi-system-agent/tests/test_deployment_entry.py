@@ -143,15 +143,21 @@ class DefaultDeploymentTest(unittest.TestCase):
     def gpu_stub(self, ok=True):
         host=self.root/'host';(host/'.venv/bin').mkdir(parents=True)
         (host/'.venv/bin/python').symlink_to(sys.executable)
-        modules=self.root/'modules';package=modules/'rsi_ml';package.mkdir(parents=True)
-        (package/'__init__.py').write_text('')
-        (package/'remote_gpu.py').write_text(
-            'import json\nfrom pathlib import Path\nclass RemoteGPU:\n'
-            ' def __init__(self,config,workspace,evidence):self.workspace=workspace\n'
-            ' def request(self,command):\n'
-            '  assert command["op"]=="status"\n'
-            '  (self.workspace/"queried-job.json").write_text(json.dumps(command))\n'
-            '  return {"ok":'+repr(ok)+',"ActiveState":"active"}\n')
+        (host/'rsi-host').write_text(
+            'import argparse,json,sys,time\nfrom pathlib import Path\n'
+            'assert sys.argv[1]=="gpu-job-status"\n'
+            'ap=argparse.ArgumentParser()\n'
+            'ap.add_argument("--rows-json",required=True);ap.add_argument("--workspace",required=True);ap.add_argument("--output")\n'
+            'a=ap.parse_args(sys.argv[2:])\n'
+            'rows=json.loads(Path(a.rows_json).read_text());ws=Path(a.workspace);out=[]\n'
+            'for row in rows:\n'
+            ' cmd={"op":"status","name":row["job_id"]}\n'
+            ' (ws/"queried-job.json").write_text(json.dumps(cmd))\n'
+            ' if not '+repr(ok)+': raise SystemExit(1)\n'
+            ' out.append({"job_id":row["job_id"],"status":{"ok":True,"ActiveState":"active"}})\n'
+            'payload={"checked_epoch":time.time(),"jobs":out}\n'
+            'if a.output: Path(a.output).write_text(json.dumps(payload))\n'
+            'print(json.dumps(payload))\n')
         profile=json.loads(self.profile.read_text());profile['host_source']=str(host)
         self.profile.write_text(json.dumps(profile))
         ledger={'reservations':{'own':{'job_id':'own','resource_owner':self.payload['run_id'],
@@ -159,7 +165,7 @@ class DefaultDeploymentTest(unittest.TestCase):
             'other':{'job_id':'other','resource_owner':'someone-else','active':True}}}
         (self.root/'LEDGER.json').write_text(json.dumps(ledger))
         (self.root/'REGISTRY.json').write_text(json.dumps({'gpu_ledger':str(self.root/'LEDGER.json')}))
-        (self.root/'ENV.json').write_text(json.dumps({'PYTHONPATH':str(modules),
+        (self.root/'ENV.json').write_text(json.dumps({
             'RSI_GPU_REMOTE_HOST':'synthetic','RSI_GPU_LOGIN_USER':'synthetic',
             'RSI_REMOTE_BASE':str(self.root)}))
 
