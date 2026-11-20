@@ -336,7 +336,10 @@ def freeze_candidate(candidate, folder, *, run_root=None):
 def native_recovery_reason(evidence):
     evidence=Path(evidence)
     exit_path=evidence/'EXIT.json'
-    error=read_json(exit_path).get('native_error') if exit_path.exists() else None
+    receipt = read_json(exit_path) if exit_path.exists() else {}
+    if receipt.get('failure') == 'CODEX_STRUCTURED_OUTPUT_MISSING':
+        return 'structured_output_missing'
+    error=receipt.get('native_error')
     if not error and (evidence/'events.jsonl').exists():
         with (evidence/'events.jsonl').open('rb') as stream:
             stream.seek(max(0,(evidence/'events.jsonl').stat().st_size-65536))
@@ -353,6 +356,18 @@ def native_recovery_reason(evidence):
                                      'Incomplete response returned, reason: max_output_tokens'):
         return 'output_length'
     return None
+
+
+def native_retry_session(entry, interruption):
+    if not interruption:
+        return None
+    missing_output = interruption == 'structured_output_missing'
+    if missing_output and entry.get('structured_output_retry_used'):
+        return None
+    session = native_session(entry['evidence'])
+    if session and missing_output:
+        entry['structured_output_retry_used'] = True
+    return session
 
 
 class Controller:
@@ -1327,8 +1342,10 @@ class Controller:
                        'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
                        'frozen_method_entries': self.method_entries(),
                        'previous_checkpoint': entry.get('return') if entry.get('resume_pending') else None,
-                       'continuation_instruction': ('上次回复达到单次输出上限而截断。先核对已有文件和作业，不重做已完成工作；把较长代码与返回拆成小段保存，收尾时先用脚本写精简RETURN.json（控制在2KB内）并缩短最终回复推理与正文，再继续。原输出上限、截止和请求总额不变。'
-                           if entry.get('return',{}).get('native_interruption')=='output_length' else None),
+                       'continuation_instruction': {
+                           'output_length': '上次回复达到单次输出上限而截断。先核对已有文件和作业，不重做已完成工作；把较长代码与返回拆成小段保存，收尾时先用脚本写精简RETURN.json（控制在2KB内）并缩短最终回复推理与正文，再继续。原输出上限、截止和请求总额不变。',
+                           'structured_output_missing': '上次回传为空。核对已有文件和作业回执，写入完整的 RETURN.json，再用简短 JSON 回传。本次只补交，沿用原截止和预算。',
+                       }.get(entry.get('return', {}).get('native_interruption')),
                        'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
                        'delivery_only': entry.get('delivery_only',False),
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
@@ -1709,9 +1726,14 @@ class Controller:
             result['reason']+='; Host admission: '+denial
         result['backend'] = self.config['backend']
         result['native_records'] = entry['evidence']
-        if reason is None and result['status']=='failed' and native_session(entry['evidence']) and interruption:
-            result['native_interruption']=interruption
-            result['reason']='Native '+interruption+' interrupted before a completed RETURN; original error and partial artifacts remain in '+entry['evidence']
+        if reason is None and result['status'] == 'failed' and not denial:
+            if interruption:
+                result['reason'] = ('Native ' + interruption + ' interrupted before a completed RETURN; '
+                                    'original error and partial artifacts remain in ' + entry['evidence'])
+                if native_retry_session(entry, interruption):
+                    result['native_interruption'] = interruption
+            elif exit_record.get('failure') == 'CLAUDE_MAX_TURNS':
+                result['reason'] = 'Claude reached the configured invocation turn limit; raw output is preserved'
         if result['status'] == 'completed' and result.get('candidate') and self.config.get('evaluation'):
             self.start_evaluation(tid, entry, result)
             return
@@ -1876,7 +1898,10 @@ class Controller:
                 entry['resume'] = True
             output = Path(entry['output'])
             if output.exists():
-                output.unlink()  # The original is retained as RETURN.raw.json and the normalized RETURN.
+                archive = Path(entry['evidence']) / 'RETURN.raw.json'
+                if not archive.exists():
+                    shutil.copyfile(output, archive)
+                output.unlink()
             entry.update(status='pending', resume_pending=True)
         if entry['status'] in TERMINAL:
             cleanup=self.close_gpu_jobs('GPU_LINE-'+tid+'-'+str(entry.get('native_invocations',0))+'.json',
@@ -2443,12 +2468,16 @@ class Controller:
                                                        str(Path(director['evidence']) / 'helper.log'))
                                 if read_json(exit_path).get('exit_code') != 0:
                                     interruption=native_recovery_reason(director['evidence'])
-                                    if (interruption and native_session(director['evidence']) and
-                                            not self.budget.exhausted()):
+                                    session = (native_retry_session(director, interruption)
+                                               if not self.budget.exhausted() else None)
+                                    if session:
                                         old=read_json(Path(director['evidence'])/'SPEC.json')
-                                        director.update(session=native_session(director['evidence']),resume=True)
+                                        director.update(session=session,resume=True)
+                                        instruction = '核对已有决定和产物后继续；长输出拆段保存。原输出上限、截止和总预算不变。'
+                                        if interruption == 'structured_output_missing':
+                                            instruction = '上次回传为空。核对已有决定，写入当前 revision 的完整 DECISION.json，再用简短 JSON 回传。沿用原截止和预算。'
                                         prompt=json.dumps({'native_interruption':interruption,
-                                            'continuation_instruction':'核对已有决定和产物后继续；长输出拆段保存。原输出上限、截止和总预算不变。',
+                                            'continuation_instruction':instruction,
                                             'remaining_budget':self.budget_context(),'revision':self.state['revision']},ensure_ascii=False)
                                         self.start(director['owner'],'director',old['workspace'],prompt,
                                             director['output'],director)

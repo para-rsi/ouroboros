@@ -245,7 +245,7 @@ def output_schema(role):
 def cli_options(spec):
     return {'model': spec['model'], 'tools': TOOLS[spec['role']], 'allowed_tools': TOOLS[spec['role']],
             'disallowed_tools': 'Agent,Task,TeamCreate,TeamDelete,SendMessage',
-            'max_turns': spec['native'].get('max_turns', 48), 'max_output_tokens': spec['max_output_tokens'],
+            'max_turns': spec['native'].get('max_turns'), 'max_output_tokens': spec['max_output_tokens'],
             'json_schema': output_schema(spec['role']), 'output_path': spec['output']}
 
 

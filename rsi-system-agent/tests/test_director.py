@@ -487,6 +487,46 @@ class ControllerTests(unittest.TestCase):
         from rsi_agent.director import stop_owned
         stop_owned(entry,controller.processes.get('a'));controller.budget.close()
 
+    def test_empty_codex_return_after_length_retry_resumes_once_with_original_deadline(self):
+        controller = self.controller()
+        controller.dispatch(self.task('a'))
+        entry = controller.state['tasks']['a']
+        work = Path(entry['workspace'])
+        work.mkdir(parents=True)
+        partial = work / 'partial.py'
+        partial.write_text('saved before interruption')
+        deadline = time.time() + 10
+        entry.update(output=str(work / 'RETURN.json'), deadline_epoch=deadline)
+        for invocation, failure_code in enumerate(
+                ('CODEX_TURN_FAILED', 'CODEX_STRUCTURED_OUTPUT_MISSING', 'CODEX_STRUCTURED_OUTPUT_MISSING'), 1):
+            evidence = self.root / 'native/a' / f'round-{invocation}'
+            evidence.mkdir(parents=True)
+            receipt = {'exit_code': 1, 'failure': failure_code, 'session_id': 'actual-session'}
+            if invocation == 1:
+                receipt['native_error'] = {'message': 'Incomplete response returned, reason: length'}
+            if invocation == 2:
+                (work / 'RETURN.json').write_text('{"partial":')
+            write_json(evidence / 'EXIT.json', receipt)
+            entry.update(evidence=str(evidence), native_invocations=invocation, status='running')
+            controller.collect_return('a', entry)
+            self.assertEqual(entry['status'], 'pending' if invocation < 3 else 'failed')
+            self.assertEqual(entry['session'], 'actual-session')
+            self.assertTrue(entry['resume'])
+            self.assertEqual(entry['deadline_epoch'], deadline)
+            self.assertEqual(partial.read_text(), 'saved before interruption')
+            if invocation == 2:
+                self.assertEqual((evidence / 'RETURN.raw.json').read_text(), '{"partial":')
+                self.assertFalse((work / 'RETURN.json').exists())
+        self.assertIn('structured_output_missing', entry['return']['reason'])
+        self.assertNotIn('native_interruption', entry['return'])
+
+    def test_director_cli_uses_wall_deadline_unless_turn_limit_is_explicit(self):
+        spec = {'native': {}, 'role': 'executor', 'model': 'fixture',
+                'max_output_tokens': 256, 'output': '/fixture/result'}
+        self.assertIsNone(cli_options(spec)['max_turns'])
+        spec['native']['max_turns'] = 48
+        self.assertEqual(cli_options(spec)['max_turns'], 48)
+
     def test_fixed_window_can_resume_for_final_handoff_when_research_turn_has_no_return(self):
         self.config.update(condition='S',max_executors=1,independent_tasks=[self.task('a')],
             selection={'metric':'dev','mode':'max'},research_stop_policy='fixed-deadline',delivery_reserve_seconds=.6)
