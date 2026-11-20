@@ -1,9 +1,11 @@
 """Small entry point for the existing host implementations; no new task loop."""
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -25,6 +27,160 @@ SCRIPTS = {
     'inspect': 'control/meta/inspect_public_notebook.py',
     'runtime': 'control/baseline-completion-20261026/model_runtime_prepare.py',
 }
+RUNTIME_SNAPSHOT_FILES = {
+    'native': {
+        'ds41_namespace.py': 'control/housing-v3-ds41-20261023/ds41_namespace.py',
+        'host_proxy.py': 'src/rsi_ml/proxy.py',
+        'host_native_execution.py': 'src/rsi_ml/native_execution.py',
+        'host_ds41_runtime.py': 'control/housing-v3-ds41-20261023/ds41_runtime.py',
+    },
+    'evaluation': {
+        'host_candidate_evaluation.py': 'src/rsi_ml/candidate_evaluation.py',
+    },
+}
+
+
+def _selected_snapshot_files(scope):
+    if scope == 'all':
+        return {**RUNTIME_SNAPSHOT_FILES['native'], **RUNTIME_SNAPSHOT_FILES['evaluation']}
+    if scope in RUNTIME_SNAPSHOT_FILES:
+        return dict(RUNTIME_SNAPSHOT_FILES[scope])
+    raise ValueError('Unsupported snapshot scope: ' + str(scope))
+
+
+def _implementation_snapshot_output(directory, scope):
+    from rsi_ml.native_execution import source_revision
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for target, relative in _selected_snapshot_files(scope).items():
+        source = ROOT / relative
+        shutil.copyfile(source, directory / target)
+        files[target] = hashlib.sha256(source.read_bytes()).hexdigest()
+    payload = {
+        'schema_version': 1,
+        'scope': scope,
+        'host_source': str(ROOT),
+        'host_commit': source_revision(),
+        'readonly_helper_paths': [str(p) for p in (ROOT / 'src', ROOT / 'rsi-host') if p.exists()],
+        'files': files,
+    }
+    save(directory / 'HOST_IMPLEMENTATION.json', payload)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def _implementation_snapshot_verify(directory):
+    directory = Path(directory)
+    manifest_path = directory / 'HOST_IMPLEMENTATION.json'
+    if not manifest_path.is_file():
+        print('Host implementation snapshot manifest missing', file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text())
+    scope = manifest.get('scope')
+    recorded = manifest.get('files')
+    if scope not in ('native', 'evaluation', 'all') or not isinstance(recorded, dict):
+        print('Malformed Host implementation snapshot manifest', file=sys.stderr)
+        return 1
+    selected = _selected_snapshot_files(scope)
+    if set(recorded) != set(selected):
+        print('Host implementation snapshot file list differs from scope', file=sys.stderr)
+        return 1
+    for target, relative in selected.items():
+        frozen = directory / target
+        source = ROOT / relative
+        if not frozen.is_file() or not source.is_file():
+            print('Missing Host implementation file: ' + target, file=sys.stderr)
+            return 1
+        frozen_bytes = frozen.read_bytes()
+        if hashlib.sha256(frozen_bytes).hexdigest() != recorded[target]:
+            print('Host implementation snapshot modified: ' + target, file=sys.stderr)
+            return 1
+        if frozen_bytes != source.read_bytes():
+            print('Host implementation changed since startup: ' + target, file=sys.stderr)
+            return 1
+    return 0
+
+
+def _handle_terminate_tree(arguments):
+    ap = argparse.ArgumentParser(description='Terminate one process and its local descendants')
+    ap.add_argument('--pid', type=int, required=True)
+    value = ap.parse_args(arguments)
+    from rsi_ml.native_execution import terminate_tree
+    terminate_tree(value.pid)
+    return 0
+
+
+def _handle_candidate_gains(arguments):
+    ap = argparse.ArgumentParser(description='Compute candidate gains from receipt and startpoint manifest')
+    ap.add_argument('--receipt', type=Path, required=True)
+    ap.add_argument('--manifest', type=Path, required=True)
+    ap.add_argument('--output', type=Path)
+    value = ap.parse_args(arguments)
+    from rsi_ml.candidate_evaluation import gain_report
+    report = gain_report(
+        json.loads(value.receipt.read_text()),
+        json.loads(value.manifest.read_text()),
+    )
+    if value.output:
+        save(value.output, report)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def _handle_implementation_snapshot(arguments):
+    ap = argparse.ArgumentParser(description='Export or verify frozen Host implementation files')
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path)
+    mode.add_argument('--verify', type=Path)
+    ap.add_argument('--scope', choices=('native', 'evaluation', 'all'), default='native')
+    value = ap.parse_args(arguments)
+    if value.output:
+        return _implementation_snapshot_output(value.output, value.scope)
+    return _implementation_snapshot_verify(value.verify)
+
+
+def _handle_gpu_job_status(arguments):
+    ap = argparse.ArgumentParser(description='Query active RemoteGPU reservation statuses once')
+    ap.add_argument('--rows-json', type=Path, required=True)
+    ap.add_argument('--workspace', type=Path, required=True)
+    ap.add_argument('--output', type=Path)
+    value = ap.parse_args(arguments)
+    from rsi_ml.remote_gpu import RemoteGPU
+
+    rows = json.loads(value.rows_json.read_text())
+    if not isinstance(rows, list):
+        raise ValueError('Reservation rows JSON must contain a list')
+    workspace = value.workspace
+    out = []
+    for row in rows:
+        target = row.get('remote_deployment') or {
+            'host': os.environ['RSI_GPU_REMOTE_HOST'],
+            'login_user': os.environ.get('RSI_GPU_LOGIN_USER', ''),
+            'base': os.environ['RSI_REMOTE_BASE'],
+            'shared_workspace': True,
+        }
+        bridge = RemoteGPU(
+            {
+                **target,
+                'gpu': str(row['index']),
+                'gpu_limit_mib': row['mib'],
+                'deadline_epoch': row['deadline_epoch'],
+            },
+            workspace,
+            workspace / '.deployment/gpu-read',
+        )
+        status = bridge.request({'op': 'status', 'name': row['job_id']})
+        if not status.get('ok'):
+            print('Existing job status unavailable for ' + str(row.get('job_id')), file=sys.stderr)
+            return 1
+        out.append({'job_id': row['job_id'], 'status': status})
+    payload = {'checked_epoch': time.time(), 'jobs': out}
+    if value.output:
+        save(value.output, payload)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
 
 
 def initialize():
@@ -67,9 +223,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', 'resource-scope',
                                             'evaluate-candidate', 'prepare-startpoint', 'save-candidate',
-                                            'close-gpu-jobs', 'mid-quota', 'mid-step', *SCRIPTS])
+                                            'close-gpu-jobs', 'mid-quota', 'mid-step',
+                                            'terminate-tree', 'candidate-gains', 'implementation-snapshot',
+                                            'gpu-job-status', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.operation == 'terminate-tree':
+        return _handle_terminate_tree(args.arguments)
+    if args.operation == 'candidate-gains':
+        return _handle_candidate_gains(args.arguments)
+    if args.operation == 'implementation-snapshot':
+        return _handle_implementation_snapshot(args.arguments)
+    if args.operation == 'gpu-job-status':
+        return _handle_gpu_job_status(args.arguments)
+    if args.operation == 'resources':
+        from rsi_ml.resources import main as resources_main
+        return resources_main(args.arguments) or 0
     if args.operation == 'mid-quota':
         mq = argparse.ArgumentParser(description='Resolve dynamic Kaggle MID quota for one run')
         mq.add_argument('--competition', required=True)

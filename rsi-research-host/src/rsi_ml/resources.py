@@ -320,8 +320,8 @@ def bind(workspace,registry_path):
     if 'resources' not in names:names.append('resources')
     save(w/'control/BASELINE_SUPPORT.json',{**binding,'tool_capabilities':names})
 
-def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--workspace',type=Path,required=True);ap.add_argument('--registry',type=Path,required=True);ap.add_argument('--once',action='store_true');a=ap.parse_args();bind(a.workspace,a.registry)
+def main(argv=None):
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--workspace',type=Path,required=True);ap.add_argument('--registry',type=Path,required=True);ap.add_argument('--once',action='store_true');a=ap.parse_args(argv);bind(a.workspace,a.registry)
     from rsi_ml.baseline_requests import _begin
     heartbeat=a.workspace/'artifacts/resources/service.json'
     stop=threading.Event()
