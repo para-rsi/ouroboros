@@ -65,6 +65,25 @@ class SharedDataTests(unittest.TestCase):
                     workspace=self.work, data_view=str(self.base/'missing'), host='gpu3')
         allocate.assert_not_called()
 
+    def test_shared_cache_mount_under_local_base_maps_to_remote_base(self):
+        shared_cache = self.base / 'shared-cache'
+        shared_cache.mkdir()
+        (self.work / 'control/RESOURCE_MOUNTS.json').write_text(json.dumps([
+            {'source': str(shared_cache), 'target': str(shared_cache)}
+        ]))
+        allocation = {'status': 'reserved', 'host': 'gpu3', 'index': 1, 'mib': 2048}
+        with patch.object(self.pool, '_runtime'), patch.object(self.pool, 'wait_alloc', return_value=allocation), patch.object(self.pool, '_shared_remote', return_value={'turn': {'completed': True}}) as remote:
+            result = self.pool.route(
+                'job-sc', 2048, ['artifacts/python', 'train.py'],
+                time.time() + 60, workspace=self.work, data_view=str(self.work / 'data'), host='gpu3',
+            )
+        self.assertTrue(result['turn']['completed'])
+        settings = remote.call_args.args[-1]
+        self.assertEqual(settings['readonly_paths'], [
+            {'source': '/remote/runtime/shared-cache', 'target': str(shared_cache)},
+            '/remote/runtime/shared-cache',
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

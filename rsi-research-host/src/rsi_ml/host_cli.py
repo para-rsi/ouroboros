@@ -223,7 +223,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', 'resource-scope',
                                             'evaluate-candidate', 'prepare-startpoint', 'save-candidate',
-                                            'close-gpu-jobs', 'mid-quota', 'mid-step',
+                                            'publish-shared', 'close-gpu-jobs', 'mid-quota', 'mid-step',
                                             'terminate-tree', 'candidate-gains', 'implementation-snapshot',
                                             'gpu-job-status', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
@@ -289,7 +289,7 @@ def main(argv=None):
         result={'checked_epoch':time.time(),'jobs':rows,'unknown_jobs':sum(r['status']=='unknown' for r in rows)}
         save(value.output,result)
         return int(result['unknown_jobs']>0)
-    if args.operation in ('evaluate-candidate', 'prepare-startpoint', 'save-candidate'):
+    if args.operation in ('evaluate-candidate', 'prepare-startpoint', 'save-candidate', 'publish-shared'):
         from rsi_ml.candidate_evaluation import main as evaluate
         return evaluate(args.operation, args.arguments)
     if args.operation == 'resource-scope':

@@ -2,7 +2,9 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
@@ -67,10 +69,13 @@ def validate_strategy_coverage(result, policy):
 
 def same_file(left, right):
     left, right = Path(left), Path(right)
+    try:
+        if os.path.samefile(left, right):
+            return True
+    except OSError:
+        return False
     if left.stat().st_size != right.stat().st_size:
         return False
-    if left.resolve() == right.resolve():
-        return True
     with left.open('rb') as a, right.open('rb') as b:
         while True:
             block = a.read(1024 * 1024)
@@ -78,6 +83,23 @@ def same_file(left, right):
                 return False
             if not block:
                 return True
+
+
+def _freeze_snapshot(source, snapshot, *, reusable_immutable=False):
+    snapshot.parent.mkdir(exist_ok=True)
+    if snapshot.exists():
+        if not same_file(source, snapshot):
+            raise ValueError('Retain the partial evaluation and use a new invocation for changed bytes')
+        return snapshot
+    if reusable_immutable and (source.stat().st_mode & 0o222) == 0:
+        try:
+            os.link(source, snapshot)
+            return snapshot
+        except OSError:
+            pass
+    shutil.copyfile(source, snapshot)
+    snapshot.chmod(0o400)
+    return snapshot
 
 
 def validate_result(result, settings):
@@ -130,19 +152,16 @@ def _evaluate(request):
             raise ValueError('Delivery receipt belongs to a different development candidate')
         return receipt
     snapshot = folder / 'candidate' / candidate.name
-    snapshot.parent.mkdir(exist_ok=True)
-    if snapshot.exists():
-        if not same_file(candidate, snapshot):
-            raise ValueError('Retain the partial evaluation and use a new invocation for changed bytes')
-    else:
-        shutil.copyfile(candidate, snapshot)
-        snapshot.chmod(0o400)
+    if snapshot.exists() and not same_file(candidate, snapshot):
+        raise ValueError('Retain the partial evaluation and use a new invocation for changed bytes')
+    compare_source = snapshot if snapshot.exists() else candidate
     started = time.time()
     result = None
     provenance = None
+    reusable_source = None
     for prior in settings.get('known_results', []):
         original = Path(prior['candidate'])
-        if not original.is_file() or not same_file(snapshot, original):
+        if not original.is_file() or not same_file(compare_source, original):
             continue
         if prior.get('receipt'):
             old_receipt = read(prior['receipt'])
@@ -157,6 +176,9 @@ def _evaluate(request):
             validate_result(old_receipt['results'], settings)
             result = old_receipt['results']
             provenance = {'kind': 'previous_host_receipt', 'receipt': prior['receipt']}
+            old_candidate = Path(old_receipt['candidate']) if old_receipt.get('candidate') else original
+            reusable_source = (old_candidate if old_candidate.is_file() and same_file(compare_source, old_candidate)
+                               else original)
             break
         if scope == 'delivery':
             continue  # Raw historic scores do not establish a bound replayable delivery.
@@ -169,6 +191,11 @@ def _evaluate(request):
         result = value
         provenance = {'kind': 'admitted_existing_replay', 'result': str(Path(prior['result']).resolve())}
         break
+    if not snapshot.exists():
+        if reusable_source is not None:
+            _freeze_snapshot(reusable_source, snapshot, reusable_immutable=((reusable_source.stat().st_mode & 0o222) == 0))
+        else:
+            _freeze_snapshot(candidate, snapshot, reusable_immutable=False)
     if result is None:
         deadline = min(request['deadline_epoch'], started + settings.get('timeout_seconds', 3600))
         if deadline <= time.time():
@@ -418,6 +445,101 @@ def gain_report(receipt, manifest):
         'interpretation': 'Arithmetic differences against frozen references; empirical uncertainty and causal attribution need the original evidence.'}
 
 
+def _link_or_copy_readonly(source, destination):
+    mode = source.stat().st_mode
+    if mode & 0o222:
+        try:
+            source.chmod((mode & ~0o222) | 0o400)
+        except OSError:
+            pass
+    if (source.stat().st_mode & 0o222) == 0:
+        try:
+            os.link(source, destination)
+            return 'hardlink'
+        except OSError:
+            pass
+    shutil.copyfile(source, destination)
+    destination.chmod(0o444)
+    return 'copy'
+
+
+def publish_shared(request):
+    """Publish write-once read-only workspace outputs into a run-level shared cache."""
+    workspace = Path(request['workspace']).resolve()
+    shared_root = Path(request['shared_root']).resolve()
+    task_id = str(request.get('task_id') or '')
+    if not task_id:
+        raise ValueError('Shared artifact publication requires task_id')
+    items = request.get('items')
+    if items is None and request.get('name') and request.get('path'):
+        items = [{'name': request['name'], 'path': request['path']}]
+    if not isinstance(items, list) or not items:
+        raise ValueError('Declare shared artifact items to publish')
+    shared_root.mkdir(parents=True, exist_ok=True)
+    manifests_dir = shared_root / '.manifests'
+    manifests_dir.mkdir(exist_ok=True)
+    published = []
+    name_re = re.compile(r'^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$')
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get('name'), str) or not isinstance(item.get('path'), (str, Path)):
+            raise ValueError('Each shared item requires string name and path')
+        name = item['name']
+        if not name_re.fullmatch(name):
+            raise ValueError('Invalid shared artifact name: ' + name)
+        raw_path = Path(item['path'])
+        raw_full = workspace / raw_path if not raw_path.is_absolute() else raw_path
+        if raw_full.is_symlink():
+            raise ValueError('Shared artifact must not be a symlink: ' + str(raw_path))
+        source = raw_full.resolve()
+        if not source.is_relative_to(workspace) or source == workspace:
+            raise ValueError('Shared artifact must belong to a subdirectory/file inside the task workspace')
+        if not source.exists():
+            raise ValueError('Missing shared artifact source: ' + str(raw_path))
+        if any(p.is_symlink() for p in ([source] if source.is_file() else [source, *source.rglob('*')])):
+            raise ValueError('Shared artifact must not contain symlinks: ' + str(raw_path))
+        target = shared_root / name
+        if target.exists() or target.is_symlink():
+            raise ValueError('Shared artifact already exists: ' + name)
+        file_count = 0
+        total_bytes = 0
+        modes = {}
+        with tempfile.TemporaryDirectory(prefix='shared-stage-', dir=shared_root) as staging:
+            staged = Path(staging) / name
+            if source.is_file():
+                mode = _link_or_copy_readonly(source, staged)
+                modes[mode] = modes.get(mode, 0) + 1
+                file_count = 1
+                total_bytes = source.stat().st_size
+            else:
+                staged.mkdir()
+                for entry in sorted(source.rglob('*')):
+                    rel = entry.relative_to(source)
+                    dst = staged / rel
+                    if entry.is_dir():
+                        dst.mkdir(parents=True, exist_ok=True)
+                    elif entry.is_file():
+                        mode = _link_or_copy_readonly(entry, dst)
+                        modes[mode] = modes.get(mode, 0) + 1
+                        file_count += 1
+                        total_bytes += entry.stat().st_size
+            staged.rename(target)
+        manifest = {
+            'schema_version': 1,
+            'name': name,
+            'task_id': task_id,
+            'target': str(target),
+            'source': str(source),
+            'kind': 'file' if source.is_file() else 'dir',
+            'files': file_count,
+            'bytes': total_bytes,
+            'transfer_modes': modes,
+            'published_epoch': time.time(),
+        }
+        save(manifests_dir / (name + '.json'), manifest)
+        published.append(manifest)
+    return {'status': 'published', 'shared_root': str(shared_root), 'published': published}
+
+
 def main(operation, argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request', type=Path, required=True)
@@ -431,6 +553,9 @@ def main(operation, argv=None):
         if operation == 'save-candidate':
             result = save_candidate(request)
             print(json.dumps({'status':'registered', 'host_qualified':False, 'task_id':result['task_id']}))
+        elif operation == 'publish-shared':
+            result = publish_shared(request)
+            print(json.dumps(result))
         else:
             result = prepare_startpoint(request) if operation == 'prepare-startpoint' else evaluate(request)
             print(json.dumps({'status': 'ready', 'valid': result.get('valid'), 'value': result.get('value')}))

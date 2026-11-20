@@ -258,7 +258,8 @@ def run_request(request):
         if expected and expected != version:
             raise ValueError('Host revision differs from the caller frozen version')
         mounts = workspace / 'control/RESOURCE_MOUNTS.json'
-        active = read(mounts) if mounts.exists() else []
+        active = [item['target'] if isinstance(item, dict) else item
+                  for item in (read(mounts) if mounts.exists() else [])]
         active += [item['target'] if isinstance(item, dict) else item for item in request.get('readonly', [])]
         save(workspace/'control/RESOURCE_ACTIVE_MOUNTS.json', {'paths': active, 'session': request['session']})
         from rsi_ml.resource_scope import enter_partition

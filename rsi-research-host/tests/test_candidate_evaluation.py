@@ -1,12 +1,14 @@
 import json
 from pathlib import Path
+import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import zipfile
 
-from rsi_ml.candidate_evaluation import evaluate, gain_report, prepare_startpoint
+from rsi_ml.candidate_evaluation import evaluate, gain_report, prepare_startpoint, publish_shared
 
 
 class CandidateEvaluationTests(unittest.TestCase):
@@ -217,6 +219,100 @@ class CandidateEvaluationTests(unittest.TestCase):
         manifest = prepare_startpoint(admitted_req)
         self.assertEqual(manifest['selected']['id'], 'qcc-28-14')
         self.assertFalse(manifest['frontiers']['startpoint_behind_public_badge'])
+
+    def test_reused_host_receipt_hardlinks_immutable_snapshot_without_duplicating_bytes(self):
+        counter = self.root / 'eval-count.txt'
+        scorer = (
+            "import json, sys; from pathlib import Path; "
+            "p = Path(sys.argv[2]); p.write_text((p.read_text() if p.exists() else '') + 'x'); "
+            "json.dump({'valid': True, 'dev_score': 31, 'salts': ['dev']}, open(sys.argv[1], 'w'))"
+        )
+        ws_cand = self.root / 'ws_dev.csv'
+        ws_cand.write_text('pred-v1')
+        ws_bundle = self.root / 'ws_bundle.zip'
+        with zipfile.ZipFile(ws_bundle, 'w') as zf:
+            zf.writestr('dev.csv', b'pred-v1')
+            zf.writestr('submission.csv', b'test-v1')
+            zf.writestr('code/infer.py', b'print(1)')
+            zf.writestr('DELIVERY.json', b'{}')
+        eval_cfg = {'metric': 'dev_score', 'mode': 'max', 'expected': {'salts': ['dev']},
+                    'command': [sys.executable, '-c', scorer, '{output}', str(counter)],
+                    'known_results': []}
+        deliv_cfg = {'metric': 'delivery_valid', 'mode': 'max', 'expected': {'delivery_valid': 1},
+                     'command': [sys.executable, '-c',
+                                 "import json, sys; json.dump({'valid': True, 'delivery_valid': 1}, open(sys.argv[1], 'w'))",
+                                 '{output}'],
+                     'known_results': []}
+
+        first_dir = self.root / 'eval-1'
+        first = evaluate({
+            'candidate': str(ws_cand), 'evaluation': eval_cfg,
+            'delivery_candidate': str(ws_bundle), 'delivery_validation': deliv_cfg,
+            'workspace': str(self.root), 'evidence': str(first_dir), 'deadline_epoch': time.time() + 20,
+        })
+        self.assertTrue(first['valid'])
+        self.assertTrue(first['delivery']['valid'])
+        self.assertFalse(os.path.samefile(ws_cand, first['candidate']))
+
+        # Second evaluation referencing previous host receipt reuses the immutable snapshot via hardlink.
+        eval_cfg_reuse = {**eval_cfg, 'known_results': [{'candidate': first['candidate'], 'receipt': str(first_dir / 'RECEIPT.json')}]}
+        deliv_cfg_reuse = {**deliv_cfg, 'known_results': [{'candidate': first['delivery']['candidate'], 'receipt': first['delivery']['receipt']}]}
+        second_dir = self.root / 'eval-2'
+        second = evaluate({
+            'candidate': str(ws_cand), 'evaluation': eval_cfg_reuse,
+            'delivery_candidate': str(ws_bundle), 'delivery_validation': deliv_cfg_reuse,
+            'workspace': str(self.root), 'evidence': str(second_dir), 'deadline_epoch': time.time() + 20,
+        })
+        self.assertEqual(second['provenance']['kind'], 'previous_host_receipt')
+        self.assertEqual(counter.read_text(), 'x')
+        self.assertTrue(os.path.samefile(first['candidate'], second['candidate']))
+        self.assertTrue(os.path.samefile(first['delivery']['candidate'], second['delivery']['candidate']))
+
+        # Mutating mutable workspace files never mutates frozen snapshots.
+        ws_cand.write_text('mutated')
+        ws_bundle.write_bytes(b'mutated')
+        self.assertEqual(Path(first['candidate']).read_text(), 'pred-v1')
+        self.assertEqual(Path(second['candidate']).read_text(), 'pred-v1')
+
+    def test_publish_shared_cli_hardlinks_readonly_and_enforces_boundaries(self):
+        host_cli = Path(__file__).resolve().parents[1] / 'rsi-host'
+        ws = self.root / 'task-a-ws'
+        (ws / 'work/feats').mkdir(parents=True)
+        feat_file = ws / 'work/feats/tr_base.bin'
+        feat_file.write_bytes(b'feature-payload-123')
+        shared_root = self.root / 'shared-cache'
+        req_path = self.root / 'pub-req.json'
+        req_path.write_text(json.dumps({
+            'workspace': str(ws),
+            'shared_root': str(shared_root),
+            'task_id': 'task-a',
+            'items': [{'name': 'base_feats', 'path': 'work/feats'}],
+        }))
+        proc = subprocess.run(
+            [sys.executable, '-B', str(host_cli), 'publish-shared', '--request', str(req_path)],
+            capture_output=True, text=True, check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out['status'], 'published')
+        pub_file = shared_root / 'base_feats/tr_base.bin'
+        self.assertTrue(pub_file.is_file())
+        self.assertTrue(os.path.samefile(feat_file, pub_file))
+        self.assertEqual(pub_file.stat().st_mode & 0o222, 0)
+        self.assertTrue((shared_root / '.manifests/base_feats.json').is_file())
+
+        # Duplicate target name is rejected (write-once).
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            publish_shared({'workspace': str(ws), 'shared_root': str(shared_root), 'task_id': 'task-b',
+                            'items': [{'name': 'base_feats', 'path': 'work/feats'}]})
+
+        # Symlink & path escape are rejected.
+        (ws / 'link.bin').symlink_to(self.candidate)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            publish_shared({'workspace': str(ws), 'shared_root': str(shared_root), 'task_id': 'task-b',
+                            'items': [{'name': 'bad_link', 'path': 'link.bin'}]})
+        with self.assertRaisesRegex(ValueError, 'inside the task workspace'):
+            publish_shared({'workspace': str(ws), 'shared_root': str(shared_root), 'task_id': 'task-b',
+                            'items': [{'name': 'escape', 'path': '../ws_dev.csv'}]})
 
 
 if __name__ == '__main__':
