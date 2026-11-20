@@ -4,8 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rsi_agent.bridge import read_json
+from rsi_agent.bridge import read_json, write_json
 from rsi_agent.mcp_binding import prepare
+from rsi_agent import tools
 
 
 class MCPBindingTests(unittest.TestCase):
@@ -62,6 +63,40 @@ class MCPBindingTests(unittest.TestCase):
             'args': ['{client_script}', '--serve', '--workspace', '{workspace}'], 'toolCallTimeoutMs': 300000}]
         prepare(work, config, 1234567890, '/fixture/host')
         self.assertEqual(read_json(work / 'control/mcp.json')['mcpServers']['research']['args'][-1], str(work))
+
+    def test_3lc_capabilities_placeholders_and_tools_dispatch(self):
+        import time
+        work = self.root / 'Task_One'
+        work.mkdir()
+        cfg = {'mcp': {
+            'tool_capabilities': ['gpu_run', 'gpu_control', '3lc_run', '3lc_control'],
+            'binding': {
+                'gpu_mib': 76000,
+                'gpu_host': 'gpu52',
+                'threelc': {
+                    'gpu_host': 'gpu52',
+                    'project_root': '/p/{workspace_name}',
+                    'project_name': '{workspace_name}',
+                    'home': '/h/{workspace_name}',
+                    'job_root': '/j/{workspace_name}',
+                },
+            },
+            'research_service_python': '/usr/bin/python3',
+            'resource_service_python': '/usr/bin/python3',
+        }}
+        res = prepare(work, cfg, time.time() + 120, '/fixture/host')
+        # Resume idempotency succeeds with resolved placeholders
+        prepare(work, cfg, time.time() + 120, '/fixture/host')
+        worker = next(s for s in res['services'] if s['name'] == 'gpu-worker')
+        self.assertIn('threelc', worker['command'])
+        self.assertIn('threelc_control', worker['command'])
+        support = read_json(work / 'control/BASELINE_SUPPORT.json')
+        self.assertEqual(support['threelc']['project_name'], 'task-one')
+        tool_names = {t['name'] for t in tools.available(work)}
+        self.assertTrue({'3lc_run', '3lc_control'}.issubset(tool_names))
+        write_json(work / 'THREELC_RESPONSE.json', {'id': 'orig', 'status': 'running'})
+        resp = tools.request(work, '3lc_run', {'id': 'orig', 'operation': 'import'})
+        self.assertEqual(resp['status'], 'running')
 
 
 if __name__ == '__main__':

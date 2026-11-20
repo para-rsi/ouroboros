@@ -4,12 +4,24 @@ Services themselves remain the existing research service and Research Host.
 Their processes and namespace are owned by the Host native execution API.
 """
 from pathlib import Path
+import re
 import shutil
 
 from rsi_agent.bridge import read_json, write_json, write_mcp_config
 from rsi_agent.tools import PUBLIC_TOOLS, TOOLS
 
 HERE = Path(__file__).resolve().parent
+
+
+def _resolve_workspace_placeholders(value, work):
+    safe_name = re.sub(r'[^a-z0-9-]+', '-', work.name.lower()).strip('-') or 'workspace'
+    if isinstance(value, str):
+        return value.replace('{workspace}', str(work)).replace('{workspace_name}', safe_name)
+    if isinstance(value, list):
+        return [_resolve_workspace_placeholders(item, work) for item in value]
+    if isinstance(value, dict):
+        return {k: _resolve_workspace_placeholders(v, work) for k, v in value.items()}
+    return value
 
 
 def prepare(workspace, config, deadline, host_source):
@@ -47,13 +59,14 @@ def prepare(workspace, config, deadline, host_source):
     if capabilities:
         if set(capabilities) - {tool['name'] for tool in TOOLS}:
             raise ValueError('Unknown registered MCP capability')
-        binding = {**settings.get('binding', {}), 'deadline_epoch': deadline,
-                   'gpu_mib': settings.get('binding', {}).get('gpu_mib', 0), 'tool_capabilities': capabilities}
+        resolved_binding = _resolve_workspace_placeholders(settings.get('binding', {}), work)
+        binding = {**resolved_binding, 'deadline_epoch': deadline,
+                   'gpu_mib': resolved_binding.get('gpu_mib', 0), 'tool_capabilities': capabilities}
         path = control / 'BASELINE_SUPPORT.json'
         if path.exists():
             existing = read_json(path)
             if (set(existing.get('tool_capabilities', [])) != set(capabilities) or
-                any(existing.get(k) != v for k, v in settings.get('binding', {}).items()) or
+                any(existing.get(k) != v for k, v in resolved_binding.items()) or
                 existing.get('gpu_mib', 0) != binding['gpu_mib']):
                 raise ValueError('Existing task MCP binding differs; do not extend or replace it')
             deadline = min(deadline, existing['deadline_epoch'])
@@ -78,10 +91,16 @@ def prepare(workspace, config, deadline, host_source):
             'environment_file': settings.get('host_environment_file'),
             'binding': {'path': str(control / 'RESOURCE_BINDING.json'),
                         'expected': {'registry_path': registry, 'deadline_epoch': binding['deadline_epoch']}}})
-    if 'gpu_run' in capabilities:
+    if 'gpu_run' in capabilities or 'gpu_control' in capabilities or '3lc_run' in capabilities or '3lc_control' in capabilities:
+        ops = [op for op, req in (
+            ('gpu', ('gpu_run',)),
+            ('gpu_control', ('gpu_run', 'gpu_control')),
+            ('threelc', ('3lc_run',)),
+            ('threelc_control', ('3lc_run', '3lc_control')),
+        ) if any(cap in capabilities for cap in req)]
         services.append({'name':'gpu-worker','command':[settings['resource_service_python'],
             str(Path(host_source)/'rsi-host'),'worker','--workspace',str(work),
-            '--operations','gpu','gpu_control','--heartbeat',str(work/'artifacts/gpu-worker/service.json')],
+            '--operations',*ops,'--heartbeat',str(work/'artifacts/gpu-worker/service.json')],
             'pythonpath':str(Path(host_source)/'src'),
             'heartbeat':str(work/'artifacts/gpu-worker/service.json'),
             'environment_file':settings.get('host_environment_file')})

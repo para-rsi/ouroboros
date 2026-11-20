@@ -28,6 +28,15 @@ class CurrentToolClientsTests(unittest.TestCase):
    tools.write(p/'control/JOB.json',{'max_mid':1});r=tools.request(p,'stage_mid',{'candidate':'one'})
    self.assertEqual(r['status'],'staged');self.assertNotIn('submission_ref',r)
    with self.assertRaisesRegex(ValueError,'already staged'):tools.request(p,'stage_mid',{'candidate':'two'})
+ def test_mid_supports_multiple_slots_when_authorized_and_reads_feedback(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d);self.setup_workspace(p);tools.write(p/'control/JOB.json',{'max_mid':2})
+   self.assertEqual(tools.request(p,'mid_status',{})['max_mid'],2)
+   r1=tools.request(p,'stage_mid',{'candidate':'one'});self.assertEqual(r1['staged_count'],1)
+   r2=tools.request(p,'stage_mid',{'candidate':'two'});self.assertEqual(r2['staged_count'],2)
+   with self.assertRaisesRegex(ValueError,'already staged'):tools.request(p,'stage_mid',{'candidate':'three'})
+   tools.write(p/'MID_FEEDBACK.json',{'items':[{'candidate':'one','phase':'scored','public_score':0.55}]})
+   self.assertEqual(tools.request(p,'mid_status',{})['items'][0]['public_score'],0.55)
  def test_expired_original_clock_prevents_a_new_request(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d);self.setup_workspace(p);tools.write(p/'control/CLOCK.json',{'research_deadline_epoch':time.time()-1})

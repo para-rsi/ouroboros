@@ -3,7 +3,7 @@
 This module calls an explicitly bound host. It does not implement an old
 experiment runner, allocate resources itself, or directly submit to Kaggle.
 """
-import argparse,json,os,time,uuid
+import argparse,json,os,re,time,uuid
 from pathlib import Path
 
 PUBLIC_TOOLS = {'web_search', 'web_fetch', 'kaggle_read', 'public_sources', 'public_asset'}
@@ -49,15 +49,30 @@ def request(workspace,tool,args):
   rid=uuid.uuid4().hex;folder=workspace/'artifacts/mcp-search'
   write(folder/('req-'+rid+'.json'),{'id':rid,'tool':tool,'arguments':args,'deadline_epoch':end,'created_epoch':time.time()})
   return wait_response(folder/('resp-'+rid+'.json'),end)
- if tool=='mid_status':return read(workspace/'MID_FEEDBACK.json') or {'status':'not_requested_or_pending'}
+ if tool=='mid_status':
+  fb=read(workspace/'MID_FEEDBACK.json')
+  if fb:return fb
+  max_mid=int(read(workspace/'control/JOB.json').get('max_mid',0) or 0)
+  return {'status':'not_requested_or_pending','max_mid':max_mid}
  if tool=='stage_mid':
   job=read(workspace/'control/JOB.json')
-  if int(job.get('max_mid',0))<1:raise ValueError('This registered task has no MID submission slot')
-  path=workspace/'MID.json';old=read(path)
-  if old and old!=args:raise ValueError('MID is already staged; preserve it and its receipt')
-  if not old:write(path,args)
-  return {'status':'staged','note':'Host must replay/validate/publish. This is not a platform receipt.'}
- kinds={'public_sources':'PUBLIC_SOURCE','public_asset':'PUBLIC_ASSET','gpu_run':'GPU','gpu_control':'GPU_CONTROL','resources':'RESOURCE'}
+  max_mid=int(job.get('max_mid',0) or 0)
+  if max_mid<1:raise ValueError('This registered task has no MID submission slot')
+  cand=args.get('candidate')
+  if not isinstance(cand,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}',cand):
+   raise ValueError('Use a short candidate identifier for stage_mid')
+  req_dir=workspace/'control'/'mid-requests'
+  cand_path=req_dir/(cand+'.json');old_cand=read(cand_path)
+  if old_cand and old_cand!=args:raise ValueError('MID is already staged; preserve it and its receipt')
+  existing=sorted(req_dir.glob('*.json')) if req_dir.is_dir() else []
+  legacy=workspace/'MID.json';old_legacy=read(legacy)
+  if max_mid==1 and old_legacy and old_legacy!=args:raise ValueError('MID is already staged; preserve it and its receipt')
+  if not old_cand and len(existing)>=max_mid:raise ValueError('MID is already staged; preserve it and its receipt')
+  if not old_cand:write(cand_path,args)
+  if not old_legacy:write(legacy,args)
+  staged_count=len(existing)+(0 if old_cand else 1)
+  return {'status':'staged','candidate':cand,'staged_count':staged_count,'max_mid':max_mid,'note':'Host must replay/validate/publish. This is not a platform receipt.'}
+ kinds={'public_sources':'PUBLIC_SOURCE','public_asset':'PUBLIC_ASSET','gpu_run':'GPU','gpu_control':'GPU_CONTROL','resources':'RESOURCE','3lc_run':'THREELC','3lc_control':'THREELC_CONTROL'}
  if tool not in kinds:raise ValueError('Unknown bound host tool')
  rid=args.get('id')
  if not isinstance(rid,str) or not rid:raise ValueError('Use a stable request id and reuse it when polling/recovering')
@@ -87,6 +102,8 @@ TOOLS=[
  {'name':'public_asset','description':'Request/poll a public Kaggle dataset/model/kernel_output (alias kernel) asset, HF asset (owner/model@revision), public GitHub repository snapshot (kind=github, ref=owner/repo[@revision]), or prepare a task-local Python dependency with kind=python and ref as a PyPI requirement (for example package==version; optional python_version selects the target ABI such as 3.12). Python preparation reuses the Host cache, does not modify shared environments or install dependencies; verify imports in the execution runtime. Reuse id only for identical work.','inputSchema':schema({'id':S,'kind':S,'ref':S,'mode':S,'version':S,'python_version':S},['id','kind','ref'])},
  {'name':'gpu_run','description':'Request/poll an owned job. host selects the registered machine/environment; threads and memory_gib allocate from the shared GPU-job group. Reuse id.','inputSchema':schema({'id':S,'command':A,'mib':I,'seconds':I,'host':S,'threads':I,'memory_gib':I,'push_paths':A,'outputs':A},['id','command'])},
  {'name':'gpu_control','description':'Inspect logs/status or stop an owned registered job.','inputSchema':schema({'id':S,'job_id':S,'action':{'type':'string','enum':['status','logs','stop']},'paths':A},['id','job_id','action'])},
+ {'name':'3lc_run','description':'Run/poll a bounded official 3LC plugin operation (import, train, predict) via the Host service. Reuse id only for identical arguments.','inputSchema':schema({'id':S,'operation':{'type':'string','enum':['import','train','predict']},'data_id':S,'edits_file':S,'train_id':S,'mib':I,'seconds':I,'conf':{'type':'number'},'parameters':{'type':'object'}},['id','operation'])},
+ {'name':'3lc_control','description':'Inspect logs/status or stop an owned 3LC job.','inputSchema':schema({'id':S,'request_id':S,'operation':{'type':'string','enum':['status','stop']}},['id','request_id','operation'])},
  {'name':'resources','description':'Inspect live assigned resources, search registered model/data assets (short case-insensitive substring query), prepare read-only execution paths, inspect references, or request a larger budget. Omit id for normal calls; reuse an id only to recover the exact same request, never for a different action or query. execution_access describes direct reuse or host staging: an asset on another local host is not automatically unusable. No training or allocation is implied.','inputSchema':schema({'id':{'type':'string','description':'Optional request identity. Omit for a new request; reuse only with identical arguments.'},'action':{'type':'string','enum':['status','list','search','prepare','references','request_budget']},'query':S,'asset_id':S,'host':S,'reason':S,'resources':{'type':'object'}},['action'])},
  {'name':'stage_mid','description':'Stage an immutable MID manifest only if the task has an authorized slot. It does not submit or add budget.','inputSchema':schema({'candidate':S,'bundle_dir':S,'submission_csv':S,'replay_argv':A,'replay_gpu_mib':I,'development_evidence':A,'source_references':A},['candidate','bundle_dir','submission_csv','replay_argv','development_evidence','source_references'])},
  {'name':'mid_status','description':'Read this workspace own MID feedback. Missing/pending is not a score.','inputSchema':schema({})},
