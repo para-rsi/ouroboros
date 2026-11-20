@@ -30,6 +30,7 @@ from rsi_agent.mcp_binding import prepare as prepare_mcp
 HERE = Path(__file__).resolve().parent
 ROLE_VERSION = 'director-executor-v17'
 TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
+LARGE_WORKSPACE_FILE_BYTES = 64 * 1024 * 1024
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
 RETURN_FIELDS = {'schema_version', 'task_id', 'status', 'conclusion', 'reason',
@@ -161,7 +162,7 @@ def bind_startpoint(config):
     return config
 
 
-def snapshot(source, destination, workspace_copy=False):
+def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARGE_WORKSPACE_FILE_BYTES):
     """Freeze small research inputs, excluding environments and Git internals."""
     source, destination = Path(source).resolve(), Path(destination)
     if destination.exists():
@@ -172,6 +173,25 @@ def snapshot(source, destination, workspace_copy=False):
                      'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json', 'SAVE.json',
                      '.agents', '.agent-home', '.engine', '.claude', '.codex',
                      'MID.json', 'MID_FEEDBACK.json'}
+    readonly_linked = set()
+
+    def copy_workspace_entry(src, dst):
+        src_path = Path(src)
+        if workspace_copy and src_path.is_file():
+            try:
+                st = src_path.stat()
+                if st.st_size >= large_file_bytes:
+                    if st.st_mode & 0o222:
+                        src_path.chmod((st.st_mode & ~0o222) | 0o400)
+                        st = src_path.stat()
+                    if (st.st_mode & 0o222) == 0:
+                        os.link(src, dst)
+                        readonly_linked.add(Path(dst).resolve())
+                        return dst
+            except OSError:
+                pass
+        return shutil.copy2(src, dst)
+
     def ignore(folder, names):
         ignored = excluded & set(names)
         if workspace_copy and Path(folder) == source:
@@ -185,10 +205,13 @@ def snapshot(source, destination, workspace_copy=False):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='input-copy-', dir=destination.parent) as staging:
         candidate = Path(staging) / 'complete'
-        shutil.copytree(source, candidate, ignore=ignore)
-        # Owned copies must be writable even when the source snapshot is not.
-        # Common inputs remain protected by the native readonly mounts.
+        shutil.copytree(source, candidate, ignore=ignore,
+                        copy_function=copy_workspace_entry if workspace_copy else shutil.copy2)
+        # Owned copies must be writable even when the source snapshot is not,
+        # except large immutable files hardlinked from an upstream workspace.
         for copied in candidate.rglob('*'):
+            if copied.is_file() and copied.resolve() in readonly_linked:
+                continue
             copied.chmod(copied.stat().st_mode | 0o200)
         candidate.chmod(candidate.stat().st_mode | 0o200)
         candidate.rename(destination)
@@ -256,7 +279,36 @@ def native_session(evidence):
     return None
 
 
-def freeze_candidate(candidate, folder):
+def _is_frozen_readonly(path, run_root=None):
+    target = Path(path)
+    if not target.is_file() or (target.stat().st_mode & 0o222) != 0:
+        return False
+    if run_root is None:
+        return True
+    resolved = target.resolve()
+    root = Path(run_root).resolve()
+    return resolved.is_relative_to(root / 'evaluations') or resolved.is_relative_to(root / 'candidates')
+
+
+def freeze_file(source, target, *, run_root=None):
+    source, target = Path(source), Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if os.path.samefile(source, target):
+            return target
+        target.unlink()
+    if _is_frozen_readonly(source, run_root=run_root):
+        try:
+            os.link(source, target)
+            return target
+        except OSError:
+            pass
+    shutil.copyfile(source, target)
+    target.chmod(0o400)
+    return target
+
+
+def freeze_candidate(candidate, folder, *, run_root=None):
     """Keep the scored file and its full bundle together for later inheritance."""
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     frozen=dict(candidate)
@@ -267,7 +319,7 @@ def freeze_candidate(candidate, folder):
         if field=='delivery_path' and name==Path(candidate['path']).name:
             name='delivery-'+name
         target=folder/name
-        shutil.copyfile(source,target);target.chmod(0o400)
+        freeze_file(source, target, run_root=run_root)
         frozen[field]=str(target)
     return frozen
 
@@ -333,6 +385,8 @@ class Controller:
                              *self.config['inputs'].get('history_paths',[]),str(self.root/'tasks'),str(self.root/'director')]
                     ws_root=self.default_gpu_workspace_root()
                     if ws_root is not None:visible.append(str(ws_root))
+                    shared_root=self.shared_cache_root()
+                    if shared_root is not None:visible.append(str(shared_root))
                     visible += [r['source'] if isinstance(r,dict) else r for r in self.config['native'].get('readonly_paths',[])]
                     registry=self.config.get('mcp',{}).get('resource_registry')
                     if registry:
@@ -904,6 +958,12 @@ class Controller:
                     return Path(next(iter(local_bases))) / 'workspaces'
         return self.root / 'gpu-workspaces'
 
+    def shared_cache_root(self):
+        if self.config['condition'] == 'I':
+            return None
+        ws_root = self.default_gpu_workspace_root()
+        return (Path(ws_root).parent / 'shared-cache') if ws_root is not None else (self.root / 'shared-cache')
+
     def dispatch(self, task):
         if not isinstance(task, dict) or not TASK_FIELDS <= task.keys() or not isinstance(task.get('budget'), dict):
             raise ValueError('Incomplete task contract')
@@ -1154,6 +1214,25 @@ class Controller:
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
             if self._mid_enabled():
                 context['mid_submissions'] = self._mid_feedback_summary()
+            shared_root = None if (work / 'control/SKILL_BINDING.json').is_file() else self.shared_cache_root()
+            if shared_root is not None:
+                shared_root.mkdir(parents=True, exist_ok=True)
+                shared_str = str(shared_root.resolve())
+                (work / 'control').mkdir(parents=True, exist_ok=True)
+                mounts_path = work / 'control/RESOURCE_MOUNTS.json'
+                mounts = read_json(mounts_path) if mounts_path.is_file() else []
+                if not any((m['source'] if isinstance(m, dict) else m) == shared_str for m in mounts):
+                    mounts.append(shared_str)
+                    write_json(mounts_path, mounts)
+                manifests_dir = shared_root / '.manifests'
+                available = ([read_json(p) for p in sorted(manifests_dir.glob('*.json'))]
+                             if manifests_dir.is_dir() else [])
+                context['shared_cache'] = {
+                    'path': shared_str,
+                    'available': available,
+                    'publish_field': 'RETURN.json -> shared_artifacts: [{"name": "...", "path": "relative/path"}]',
+                    'scope': 'Run-level read-only cache mounted across native and GPU workers; declare reusable >=64MiB feature dirs in RETURN.json shared_artifacts instead of duplicating per workspace.',
+                }
             if self.config['backend'] == 'native':
                 context['save_candidate'] = {
                     'command':['python3','-B',str(Path(native['host_source'])/'rsi-host'),
@@ -1585,7 +1664,7 @@ class Controller:
         if result.get('status') == 'completed' and result.get('candidate'):
             if self.config.get('delivery_validation') and result['candidate'].get('delivery_path'):
                 result['candidate']=freeze_candidate(result['candidate'],self.root/'candidates'/
-                    (tid+'-'+str(entry.get('native_invocations',0))))
+                    (tid+'-'+str(entry.get('native_invocations',0))),run_root=self.root)
             elif continuation and not result.get('host_evaluation'):
                 original = Path(result['candidate']['path'])
                 saved = self.root / 'candidates' / (tid + '-' + str(entry.get('native_invocations', 0))) / original.name
@@ -1600,6 +1679,33 @@ class Controller:
                 'code_parent_candidate_id':entry.get('inherited_candidate_id'),
                 'followups':[]})
             entry['plan_followup_candidate_id']=candidate_id
+        if (self.config['backend'] == 'native' and result.get('status') == 'completed'
+                and result.get('shared_artifacts') and (shared_root := self.shared_cache_root()) is not None):
+            try:
+                evidence_dir = Path(entry.get('evidence') or self.root / 'native' / tid) / 'publish-shared'
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                req_path = evidence_dir / 'PUBLISH_SHARED.json'
+                write_json(req_path, {
+                    'workspace': entry['workspace'],
+                    'shared_root': str(shared_root),
+                    'task_id': tid,
+                    'items': result['shared_artifacts'],
+                    'evidence': str(evidence_dir),
+                })
+                proc = subprocess.run(
+                    host_cli_command(self.config['native']['host_source'], 'publish-shared',
+                                     '--request', str(req_path), host_python=_host_python(self.config)),
+                    capture_output=True, text=True, check=False,
+                )
+                if proc.returncode == 0:
+                    result['published_shared_artifacts'] = json.loads(proc.stdout)
+                else:
+                    err_file = evidence_dir / 'ERROR.json'
+                    detail = (read_json(err_file).get('reason') if err_file.is_file()
+                              else (proc.stderr or proc.stdout).strip())
+                    result['shared_artifact_error'] = detail or f'publish-shared exit {proc.returncode}'
+            except (OSError, ValueError, TypeError) as error:
+                result['shared_artifact_error'] = str(error)
         if followup_id:
             previous=next((r for r in self.state['candidates'] if r.get('id')==followup_id),None)
             if previous:
@@ -1681,9 +1787,7 @@ class Controller:
             if (saved and saved.get('task_id') == tid and saved.get('source') == str(path)):
                 return
             target = self.root / 'checkpoints' / str(self.state['revision']) / Path(path).name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-            target.chmod(0o400)
+            freeze_file(path, target, run_root=self.root)
             self.state['saved_selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
                 'evaluation': result['evaluation'], 'saved_epoch': time.time()}
             if self.config.get('delivery_validation'):
@@ -1699,9 +1803,7 @@ class Controller:
             return
         # Freeze selected bytes before any final evaluator may read them.
         target = self.root / 'selected' / Path(selected_path).name
-        target.parent.mkdir(exist_ok=True)
-        shutil.copyfile(selected_path, target)
-        target.chmod(0o400)
+        freeze_file(selected_path, target, run_root=self.root)
         self.state['selection'] = {'task_id': tid, 'path': str(target), 'source': str(path),
                                    'locked_epoch': time.time(), 'evaluation': result['evaluation']}
         if self.config.get('delivery_validation'):
