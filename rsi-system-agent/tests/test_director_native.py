@@ -78,11 +78,12 @@ class NativeNamespaceTests(unittest.TestCase):
             self.addCleanup(server.shutdown)
             work = root / 'workspace'
             work.mkdir()
+            prompt = 'Synthetic protocol test: inspect and return the requested decision.\n' + '研究记录' * 16000
             spec = {'backend': 'native', 'owner': 'director-live-fixture', 'role': 'director',
                     'workspace': str(work), 'evidence': str(root / 'native'), 'output': str(work / 'DECISION.json'),
                     'session': str(uuid.uuid4()), 'model': 'deepseek-v4.1-flash-1017',
                     'native': {'host_source': HOST, 'claude': os.environ['RSI_TEST_CLAUDE'], 'python': sys.executable},
-                    'prompt': 'Synthetic protocol test only: inspect the readonly live files and return structured output.',
+                    'prompt': prompt,
                     'gateway_port': server.server_port, 'max_output_tokens': 256,
                     'deadline_epoch': time.time() + 25, 'readonly': [str(live)]}
             path = root / 'SPEC.json'
@@ -90,6 +91,12 @@ class NativeNamespaceTests(unittest.TestCase):
             process = subprocess.run([sys.executable, '-m', 'rsi_agent.director_native', str(path)],
                                      capture_output=True, timeout=35, start_new_session=True)
             self.assertEqual(process.returncode, 0, (process.stderr, (root / 'native/stderr.log').read_text()))
+            job = read_json(root / 'native/namespace.json')
+            self.assertNotIn(prompt, job['command'])
+            self.assertEqual(job['prompt'], prompt)
+            texts = [block.get('text', '') for message in records[0]['messages']
+                     for block in message['content'] if isinstance(block, dict)]
+            self.assertTrue(any(prompt in text for text in texts))
             results = [item for request in records for message in request.get('messages', [])
                        for item in (message.get('content', []) if isinstance(message.get('content'), list) else [])
                        if isinstance(item, dict) and item.get('type') == 'tool_result']
@@ -137,7 +144,7 @@ class NativeNamespaceTests(unittest.TestCase):
             fake.write_text('''#!/usr/bin/python3
 import json,sys,urllib.request
 from pathlib import Path
-context=json.loads(sys.argv[sys.argv.index('-p')+1])
+context=json.loads(sys.stdin.read() or sys.argv[sys.argv.index('-p')+1])
 frozen=Path(context['input'])
 assert frozen.read_text()=='frozen method'
 try:
