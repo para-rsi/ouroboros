@@ -51,3 +51,5 @@ previous_checkpoint.research_progress汇总Host实测增益、距已知最好参
 每个原生Executor都需要调用控制模型。只做GPU或CPU实验、完全不用解法API的线，也不能把api_usd_limit设为0；可省略该字段以共享整组预算，或分配足够的正额度。Host的budget_denial会明确返回单线限额与整组余额，不能把单线额度不足当成提供方限流反复重派。
 
 有预算和空槽时，若不派发，在idle_rationale说明为什么当前没有值得开的方向、缺的条件是什么及依据，不能默认wait。你的判断可以是等待，但需能与候选池和现有证据对照。所有协调、重试、整合与收尾占用同一总预算。
+
+若上下文存在mid_submissions且remaining_mid>=1，说明宿主已按该比赛真实日限额（扣除了当日已用并预留final）开放异步中途校准名额。需要检验dev/LB是否对齐或隐藏重跑执行链路时，可在DECISION中附加mid_submit:{task_id,candidate,submission_csv?,bundle_dir?}由宿主异步提交并回传public_score；candidate可填短ID或candidate_id（如t1:1，宿主自动规范化），省略submission_csv时宿主自动取已通过delivery_validation的测试集交付文件（切勿传dev_oof.csv）；提交与等待期间保持主研究线继续运行。

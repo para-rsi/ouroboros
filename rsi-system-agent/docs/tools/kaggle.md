@@ -135,6 +135,6 @@ python3 -I scripts/submissions.py score \
 
 有中途取分需要时，任务必须显式登记名额、阶段和发布服务。客户端 `stage_mid` 仅暂存 MID.json，`mid_status` 仅读取本组 MID_FEEDBACK.json；它们不执行上传、不增加额度，也不能单靠文件存在证明平台已接收。
 
-本仓公开研究服务不提供 MID publisher。使用 kaggle-auto 或另一资源宿主时，先核实该部署实际支持的中途交付协议；没有绑定就不能声称已接通。中途与最终发布共享本次原预算，反馈只进入本组获准上下文。
+公开研究服务 `host_tools/service.py` 不直接提供 MID publisher；当任务显式配置 `mid_submissions.enabled=true` 时，由 Host `rsi-ml.mid_publisher`（`rsi-host mid-quota` / `mid-step`）依据比赛真实 `max_daily_submissions` 与当日 UTC 已用额度（保留至少 1 次 `final`）动态核定 `max_mid`，异步执行本地预检、私有资产/Notebook 推送（代码赛）或文件直交（CSV 赛），并把剔除私榜字段后的结果回写 `live/MID_FEEDBACK.json` 与工作区 `MID_FEEDBACK.json`。中途与最终发布共享本次原预算，反馈只进入本组获准上下文。
 
 候选、发布意图、正式 receipt、评分分别保存。已有 submission ID 后继续查该 ID；最终若沿用同一产物，按控制器合同复用回执，不为取分重复提交。3LC 等比赛专用来源验证由对应插件与部署负责，不纳入通用发布示例。

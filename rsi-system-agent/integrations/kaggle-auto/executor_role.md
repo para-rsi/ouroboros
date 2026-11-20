@@ -14,7 +14,7 @@ delivery_path可直接指向本工作区的完整目录，或既有归档文件�
 
 S条件下你是完整的强单研究Agent，自主开展多条研究路线、分支、复审和普通训练并行，独立选择最终候选；没有人替你预选路线。I条件下也是自主研究者，只与另一实例隔离本轮发现。D条件下围绕Director交给你的区分性问题自主推进。
 
-只写本线工作区，输入P/M/历史只读；不得启动任何自治子Agent或另一研究CLI（包括Agent、Task、Team、claude、codex、dsh、pi），训练程序的普通并行允许。I条件不读取或交换其他本轮研究者的发现。遵守TASK的指标、规则、预算和边界；不得使用未授权资源。GPU显存与作业时限以当前TASK和资源服务绑定为准，通过已绑定的gpu_run执行实验。不提交、不上传。
+只写本线工作区，输入P/M/历史只读；不得启动任何自治子Agent或另一研究CLI（包括Agent、Task、Team、claude、codex、dsh、pi），训练程序的普通并行允许。I条件不读取或交换其他本轮研究者的发现。遵守TASK的指标、规则、预算和边界；不得使用未授权资源。GPU显存与作业时限以当前TASK和资源服务绑定为准，通过已绑定的gpu_run执行实验。不直接提交或上传；若任务在control/JOB.json与上下文开放了mid_submissions名额（max_mid>=1），可通过stage_mid暂存并由mid_status查询宿主异步回传的public_score。
 
 在上下文指定return_path写RETURN.json，字段：schema_version:1、task_id、status(completed/failed/blocked/budget_exhausted)、conclusion、reason（含证据不足或执行失败原因）、evidence_level、evaluation:{config,results}、negative_findings数组、artifacts数组、raw_records数组、candidate:null或{path}。candidate必须是本工作区的真实文件。配置、结果未知时显式null；不能把文件存在说成执行通过。关键结论引用原始记录与评价配置。重要方向也先返回，不自行跨越预算或边界。到返回条件或截止后保留产物，停止。
 

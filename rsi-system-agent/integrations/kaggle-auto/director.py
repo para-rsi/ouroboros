@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -293,6 +294,8 @@ class Controller:
     def __init__(self, root, config=None, resume=False, budget_parent=None):
         self.root = Path(root).resolve()
         self.processes = {}
+        self.mid_process = None
+        self.next_mid_poll_epoch = 0
         self.stop_requested = False
         self.gateway_port = None
         self.last_live_publish = 0
@@ -344,6 +347,7 @@ class Controller:
         self.state.setdefault('candidates', [])
         if not resume:
             self.register_baselines()
+        self._ensure_mid_quota()
         for tid, entry in self.state['tasks'].items():
             self.budget.owner_limits[tid] = entry['task']['budget']
             if entry.get('deadline_epoch'):self.budget.owner_deadlines[tid]=entry['deadline_epoch']
@@ -466,13 +470,16 @@ class Controller:
             self.budget.data['research_capacity']=dict(meter)
         folder = self.root / 'live'
         folder.mkdir(exist_ok=True)
-        write_json(folder / 'STATE.json', {'revision': self.state['revision'], 'phase': self.state['phase'],
+        live_payload = {'revision': self.state['revision'], 'phase': self.state['phase'],
             'status': self.state['status'],
             'candidates': [{'task_id': row['task_id'], 'candidate': row['return']['candidate'],
                 'evaluation': row['return']['evaluation'],
                 'delivery_validation':row['return'].get('delivery_validation')} for row in self.state.get('candidates', [])],
             'tasks': {tid: self.task_feedback(tid, e)
-                for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()})
+                for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()}
+        if self._mid_enabled():
+            live_payload['mid_submissions'] = self._mid_feedback_summary()
+        write_json(folder / 'STATE.json', live_payload)
         write_json(folder / 'COST.json', {**self.budget_context(), 'view_only': True,
             'ledger_source': str(self.root / 'COST.json'), 'generated_epoch': time.time()})
         self.last_live_publish = time.time()
@@ -494,6 +501,343 @@ class Controller:
         return {name: {'path': str(path), 'version': self.config['inputs'][version], 'content': path.read_text()}
                 for name, path, version in [('P', inputs / 'p_path/SKILL.md', 'p_version'),
                                              ('M', inputs / 'm_path/INDEX.md', 'm_version')]}
+
+    def _mid_config(self):
+        value = self.config.get('mid_submissions')
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _mid_enabled(self):
+        return bool(self._mid_config().get('enabled'))
+
+    def _mid_host_python(self):
+        return (self.config.get('mcp', {}).get('resource_service_python')
+                or self.config.get('native', {}).get('host_python')
+                or sys.executable)
+
+    def _mid_settings(self):
+        cfg = self._mid_config()
+        comp = cfg.get('competition') or self.config.get('mcp', {}).get('binding', {}).get('competition')
+        return {**cfg, 'competition': comp, 'prefix': cfg.get('prefix') or self.root.name,
+                'delivery_validation': self.config.get('delivery_validation')}
+
+    def mid_max_slots(self):
+        return int((self.state.get('mid_quota') or {}).get('max_mid', 0) or 0)
+
+    def _ensure_mid_quota(self):
+        if not self._mid_enabled():
+            return {'status': 'disabled', 'max_mid': 0}
+        existing = self.state.get('mid_quota')
+        if isinstance(existing, dict):
+            retryable = (
+                existing.get('status') == 'quota_unavailable'
+                and existing.get('source') in ('live_kaggle_api_error', None)
+            )
+            if not retryable:
+                return existing
+            retry_sec = float(self._mid_config().get('quota_retry_seconds', 120) or 0)
+            if time.time() - float(existing.get('checked_epoch') or 0) < retry_sec:
+                return existing
+        settings = self._mid_settings()
+        control = self.root / 'control'
+        control.mkdir(exist_ok=True)
+        settings_path = control / 'MID_SETTINGS.json'
+        output_path = control / 'MID_QUOTA.json'
+        write_json(settings_path, settings)
+        host_source = Path(self.config.get('native', {}).get('host_source', ''))
+        rsi_host = host_source / 'rsi-host'
+        if settings.get('competition') and rsi_host.is_file():
+            argv = [self._mid_host_python(), '-B', str(rsi_host), 'mid-quota',
+                    '--competition', str(settings['competition']),
+                    '--settings-json', str(settings_path),
+                    '--output', str(output_path)]
+            env_file = self.config.get('mcp', {}).get('host_environment_file')
+            if env_file and Path(env_file).is_file():
+                argv.extend(['--environment-file', str(env_file)])
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            if proc.returncode == 0 and output_path.is_file():
+                quota = read_json(output_path)
+            else:
+                quota = {'status': 'quota_unavailable', 'max_mid': 0, 'competition': settings.get('competition'),
+                         'source': 'live_kaggle_api_error', 'checked_epoch': time.time(),
+                         'error': (proc.stderr or proc.stdout)[-240:]}
+                write_json(output_path, quota)
+        else:
+            mode = settings.get('mode', 'dynamic')
+            quota = {'status': 'ready' if mode == 'fixed' else 'quota_unavailable',
+                     'competition': settings.get('competition'),
+                     'max_mid': max(0, int(settings.get('max_mid', 0) or 0)) if mode == 'fixed' else 0,
+                     'is_kernels_only': bool(settings.get('is_kernels_only', False)),
+                     'source': 'controller_fixed' if mode == 'fixed' else 'missing_host_source',
+                     'checked_epoch': time.time()}
+            write_json(output_path, quota)
+        self.state['mid_quota'] = quota
+        self.event('mid.quota_resolved', quota)
+        self.save()
+        return quota
+
+    def _mid_feedback_summary(self):
+        if not self._mid_enabled():
+            return None
+        path = self.root / 'live' / 'MID_FEEDBACK.json'
+        if path.is_file():
+            return read_json(path)
+        max_mid = self.mid_max_slots()
+        return {'schema_version': 1, 'competition': self._mid_settings().get('competition'),
+                'max_mid': max_mid, 'used_mid': 0, 'remaining_mid': max_mid,
+                'quota': self.state.get('mid_quota'), 'items': []}
+
+    def _allowed_mid_roots(self, tid, entry):
+        roots = []
+        for raw in (
+            entry.get('workspace'),
+            self.root / 'tasks' / tid / 'workspace',
+            self.root / 'candidates',
+            self.root / 'evaluations',
+        ):
+            if raw:
+                p = Path(raw).resolve()
+                if p not in roots:
+                    roots.append(p)
+        return roots
+
+    @staticmethod
+    def _normalize_mid_candidate_id(raw_cand_str, tid, sub_csv):
+        generic_dirs = {'', '.', 'candidate', 'candidates', 'workspace', 'ws', 'output', 'outputs', tid}
+        text = str(raw_cand_str or '').strip()
+        if ('/' in text or text.lower().endswith(('.csv', '.parquet'))) and not text.endswith(':'):
+            p = Path(text)
+            text = p.parent.name if p.parent.name not in generic_dirs else p.stem
+        if not text and isinstance(sub_csv, str) and sub_csv:
+            p = Path(sub_csv)
+            text = p.parent.name if p.parent.name not in generic_dirs else p.stem
+        text = re.sub(r'[^A-Za-z0-9._-]+', '-', text).lstrip('._-')
+        text = text[:64].rstrip('._-')
+        if not text or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', text):
+            return None
+        return text
+
+    def queue_director_mid(self, spec):
+        if not self._mid_enabled() or self.mid_max_slots() < 1:
+            raise ValueError('This task has no authorized MID submission slots')
+        if not isinstance(spec, dict):
+            raise ValueError('mid_submit must be an object')
+        tid = spec.get('task_id')
+        if not isinstance(tid, str) or tid not in self.state['tasks']:
+            raise ValueError('mid_submit requires a known task_id')
+        entry = self.state['tasks'][tid]
+        ws = Path(entry['workspace']).resolve()
+        roots = self._allowed_mid_roots(tid, entry)
+
+        raw_cand = spec.get('candidate')
+        sub_csv = spec.get('submission_csv')
+        raw_cand_str = ''
+        if isinstance(raw_cand, dict):
+            raw_cand_str = str(raw_cand.get('id') or raw_cand.get('candidate') or '').strip()
+            if not sub_csv:
+                sub_csv = raw_cand.get('delivery_path') or raw_cand.get('submission_csv') or raw_cand.get('path')
+        elif isinstance(raw_cand, str):
+            raw_cand_str = raw_cand.strip()
+            if not sub_csv and ('/' in raw_cand_str or raw_cand_str.lower().endswith(('.csv', '.parquet'))):
+                sub_csv = raw_cand_str
+        else:
+            raise ValueError('mid_submit requires a short candidate identifier')
+
+        cand = self._normalize_mid_candidate_id(raw_cand_str, tid, sub_csv)
+        if not cand:
+            raise ValueError('mid_submit requires a short candidate identifier')
+
+        def _pick_owned_test_file(raw_path):
+            if not isinstance(raw_path, str) or not raw_path:
+                return None
+            p = Path(raw_path)
+            p = (ws / p).resolve() if not p.is_absolute() else p.resolve()
+            if not p.is_file() or not any(p.is_relative_to(r) for r in roots):
+                return None
+            if 'oof' in p.name.lower():
+                return None
+            return str(p)
+
+        if not sub_csv:
+            ret = entry.get('return') or {}
+            dv = ret.get('delivery_validation') or {}
+            if dv.get('valid') is not False:
+                sub_csv = _pick_owned_test_file(dv.get('candidate'))
+            if not sub_csv and isinstance(ret.get('candidate'), dict):
+                sub_csv = _pick_owned_test_file(ret['candidate'].get('delivery_path'))
+            if not sub_csv:
+                matched_records = [
+                    r for r in reversed(self.state.get('candidates') or [])
+                    if r.get('id') in (raw_cand_str, cand) or raw_cand_str.replace('-', ':') == r.get('id')
+                ]
+                if not matched_records:
+                    matched_records = [r for r in reversed(self.state.get('candidates') or []) if r.get('task_id') == tid]
+                for rec in matched_records:
+                    c_ret = rec.get('return') or {}
+                    c_dv = c_ret.get('delivery_validation') or {}
+                    c_obj = c_ret.get('candidate') if isinstance(c_ret.get('candidate'), dict) else {}
+                    for candidate_raw in (
+                        c_dv.get('candidate') if c_dv.get('valid') is not False else None,
+                        c_obj.get('delivery_path'),
+                        c_obj.get('path'),
+                    ):
+                        picked = _pick_owned_test_file(candidate_raw)
+                        if picked:
+                            sub_csv = picked
+                            break
+                    if sub_csv:
+                        break
+            if not sub_csv and isinstance(ret.get('candidate'), dict):
+                sub_csv = _pick_owned_test_file(ret['candidate'].get('path'))
+            if not sub_csv:
+                art_candidates = []
+                for art in (ret.get('artifacts') or []):
+                    if isinstance(art, str) and art.lower().endswith(('.csv', '.parquet')):
+                        picked = _pick_owned_test_file(art)
+                        if picked:
+                            name_l = Path(picked).name.lower()
+                            priority = 0 if ('sub' in name_l or 'deliver' in name_l) else 1
+                            art_candidates.append((priority, picked))
+                if art_candidates:
+                    art_candidates.sort(key=lambda item: item[0])
+                    sub_csv = art_candidates[0][1]
+
+        if not isinstance(sub_csv, str) or not sub_csv:
+            raise ValueError('mid_submit requires submission_csv or a delivery-validated candidate')
+        resolved_sub = Path(sub_csv)
+        resolved_sub = (ws / resolved_sub).resolve() if not resolved_sub.is_absolute() else resolved_sub.resolve()
+        if not resolved_sub.is_file() or not any(resolved_sub.is_relative_to(r) for r in roots):
+            raise ValueError('mid_submit submission_csv must exist inside the task workspace')
+        bundle_raw = spec.get('bundle_dir', '')
+        bundle_val = ''
+        if isinstance(bundle_raw, str) and bundle_raw:
+            resolved_bundle = Path(bundle_raw)
+            resolved_bundle = (ws / resolved_bundle).resolve() if not resolved_bundle.is_absolute() else resolved_bundle.resolve()
+            if not resolved_bundle.is_dir() or not any(resolved_bundle.is_relative_to(r) for r in roots):
+                raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
+            bundle_val = str(resolved_bundle)
+        req_path = self.root / 'control' / 'mid-director-requests' / (cand + '.json')
+        payload = {
+            'task_id': tid, 'workspace': str(ws), 'candidate': cand,
+            'submission_csv': str(resolved_sub),
+            'bundle_dir': bundle_val,
+            'replay_argv': list(spec.get('replay_argv') or []),
+            'replay_gpu_mib': int(spec.get('replay_gpu_mib', 0) or 0),
+            'development_evidence': list(spec.get('development_evidence') or []),
+            'source_references': list(spec.get('source_references') or []),
+        }
+        if req_path.exists() and read_json(req_path) != payload:
+            raise ValueError('MID is already staged for this candidate')
+        write_json(req_path, payload)
+        self.next_mid_poll_epoch = 0
+
+    def _has_pending_mid_work(self):
+        ledger_path = self.root / 'control' / 'MID_LEDGER.json'
+        ledger = read_json(ledger_path) if ledger_path.is_file() else {}
+        items = ledger.get('items') or {}
+        if any(row.get('phase') not in ('scored', 'failed', 'rejected_quota') for row in items.values()):
+            return True, False
+        dir_req = self.root / 'control' / 'mid-director-requests'
+        if dir_req.is_dir():
+            for path in dir_req.glob('*.json'):
+                payload = read_json(path)
+                key = f"{payload.get('task_id')}::{payload.get('candidate') or path.stem}"
+                if key not in items:
+                    return True, True
+        for tid, entry in self.state['tasks'].items():
+            ws = Path(entry['workspace'])
+            if (ws / 'MID.json').is_file():
+                payload = read_json(ws / 'MID.json')
+                cand = payload.get('candidate')
+                if cand and f'{tid}::{cand}' not in items:
+                    return True, True
+            req_dir = ws / 'control' / 'mid-requests'
+            if req_dir.is_dir():
+                for path in req_dir.glob('*.json'):
+                    payload = read_json(path)
+                    cand = payload.get('candidate') or path.stem
+                    if f'{tid}::{cand}' not in items:
+                        return True, True
+        return False, False
+
+    def poll_mid_publisher(self):
+        if not self._mid_enabled():
+            return
+        if self.mid_max_slots() < 1:
+            quota_state = self.state.get('mid_quota') or {}
+            if (quota_state.get('status') == 'quota_unavailable'
+                    and quota_state.get('source') in ('live_kaggle_api_error', None)
+                    and time.time() < self.config['budget']['deadline_epoch']):
+                retry_sec = float(self._mid_config().get('quota_retry_seconds', 120) or 0)
+                if time.time() - float(quota_state.get('checked_epoch') or 0) >= retry_sec:
+                    self._ensure_mid_quota()
+                    if self.mid_max_slots() >= 1:
+                        fb_path = self.root / 'live' / 'MID_FEEDBACK.json'
+                        if not fb_path.is_file():
+                            write_json(fb_path, self._mid_feedback_summary())
+                        self.state['revision'] += 1
+                        self.save()
+                    else:
+                        return
+                else:
+                    return
+            else:
+                return
+        if self.mid_process is not None:
+            if self.mid_process.poll() is None:
+                return
+            self.mid_process = None
+            fb_path = self.root / 'live' / 'MID_FEEDBACK.json'
+            if fb_path.is_file():
+                fb = read_json(fb_path)
+                seen = self.state.setdefault('mid_seen_terminal', {})
+                changed = []
+                for row in fb.get('items', []):
+                    phase = row.get('phase')
+                    if phase in ('scored', 'failed', 'rejected_quota'):
+                        key = f"{row.get('task_id')}::{row.get('candidate')}"
+                        snap = {'phase': phase, 'public_score': row.get('public_score'), 'error': row.get('error')}
+                        if seen.get(key) != snap:
+                            seen[key] = snap
+                            changed.append({'key': key, **snap})
+                if changed:
+                    self.event('mid.feedback', {'updates': changed})
+                    self.state['revision'] += 1
+                    self.save()
+            return
+        has_work, has_new = self._has_pending_mid_work()
+        if not has_work:
+            return
+        if not has_new and time.time() < self.next_mid_poll_epoch:
+            return
+        if time.time() >= self.config['budget']['deadline_epoch']:
+            return
+        host_source = Path(self.config.get('native', {}).get('host_source', ''))
+        rsi_host = host_source / 'rsi-host'
+        if not rsi_host.is_file():
+            return
+        control = self.root / 'control'
+        control.mkdir(exist_ok=True)
+        settings_path = control / 'MID_SETTINGS.json'
+        workspaces_path = control / 'MID_WORKSPACES.json'
+        quota_path = control / 'MID_QUOTA.json'
+        write_json(settings_path, self._mid_settings())
+        write_json(workspaces_path, {tid: e['workspace'] for tid, e in self.state['tasks'].items() if Path(e['workspace']).is_dir()})
+        if self.state.get('mid_quota'):
+            write_json(quota_path, self.state['mid_quota'])
+        log_path = control / 'mid-step.log'
+        argv = [self._mid_host_python(), '-B', str(rsi_host), 'mid-step',
+                '--run-dir', str(self.root), '--settings-json', str(settings_path),
+                '--workspaces-json', str(workspaces_path),
+                '--deadline-epoch', str(self.config['budget']['deadline_epoch'])]
+        if quota_path.is_file():
+            argv.extend(['--quota-json', str(quota_path)])
+        env_file = self.config.get('mcp', {}).get('host_environment_file')
+        if env_file and Path(env_file).is_file():
+            argv.extend(['--environment-file', str(env_file)])
+        with log_path.open('a') as log:
+            self.mid_process = subprocess.Popen(argv, stdout=log, stderr=log, start_new_session=True)
+        poll_interval = float(self._mid_config().get('poll_interval_seconds', 20))
+        self.next_mid_poll_epoch = time.time() + max(0.5, poll_interval)
 
     def event(self, name, value):
         with (self.root / 'events.jsonl').open('a') as stream:
@@ -731,8 +1075,10 @@ class Controller:
             except ValueError as error:
                 self.finish_return(tid, entry, failure(tid, str(error)))
                 continue
-            if self.config.get('mcp', {}).get('binding', {}).get('gpu_mib'):
-                binding = self.config['mcp']['binding']
+            binding = self.config.get('mcp', {}).get('binding', {})
+            gpu_mib = binding.get('gpu_mib', 0)
+            mid_slots = self.mid_max_slots()
+            if gpu_mib or mid_slots > 0:
                 divisor = self.config['max_executors'] if self.config['condition'] == 'I' else 1
                 gpu_threads = binding.get('gpu_job_threads', native.get('gpu_threads',
                     binding['gpu_job_threads_budget'] // divisor if 'gpu_job_threads_budget' in binding else 16))
@@ -741,8 +1087,8 @@ class Controller:
                 write_json(work/'control/JOB.json', {'resource_owner': work.name,
                     'threads': max(1, gpu_threads), 'memory_gib': max(1, gpu_memory),
                     'cpu_slot': native.get('gpu_cpu_slot'),
-                    'gpu_mib': binding['gpu_mib'],
-                    'gpu_host': binding.get('gpu_host'), 'max_mid':0, 'max_final':0})
+                    'gpu_mib': gpu_mib,
+                    'gpu_host': binding.get('gpu_host'), 'max_mid': mid_slots, 'max_final': 0})
                 data = native.get('data_path')
                 if data and not (work/'data').exists():
                     (work/'data').symlink_to(Path(data).resolve(), target_is_directory=True)
@@ -762,6 +1108,8 @@ class Controller:
                        'delivery_only': entry.get('delivery_only',False),
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
+            if self._mid_enabled():
+                context['mid_submissions'] = self._mid_feedback_summary()
             if self.config['backend'] == 'native':
                 context['save_candidate'] = {
                     'command':['python3','-B',str(Path(native['host_source'])/'rsi-host'),
@@ -899,6 +1247,8 @@ class Controller:
                 'purpose':'Available to Executors for task data/model inference; estimates and actual costs separate from research control calls.'}
         context['previous_checkpoint']={'selection':self.state.get('saved_selection'),
             'research_progress':self.research_progress()}
+        if self._mid_enabled():
+            context['mid_submissions'] = self._mid_feedback_summary()
         prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
         entry = {'session': str(uuid.uuid4()), 'deadline_epoch': self.config['budget']['deadline_epoch'],
                  'feedback_revision': self.state['revision'], 'phase': self.state['phase'], 'started_epoch': time.time()}
@@ -1422,6 +1772,8 @@ class Controller:
             evaluating = any(e['status'] == 'evaluating' for e in self.state['tasks'].values())
             if action not in (('finish', 'stop', 'wait') if evaluating else ('finish', 'stop')):
                 raise ValueError('Closeout requires finish or stopping existing work; no new research')
+        if decision.get('mid_submit') is not None and self.state['phase'] == 'closeout':
+            raise ValueError('Closeout phase forbids staging new MID submissions')
         admission_revision = self.state['revision']
         admission_budget = self.budget_context()
         if action == 'dispatch':
@@ -1460,6 +1812,10 @@ class Controller:
                 self.finish('failed', 'Director finished without a valid candidate')
         elif action != 'wait':
             raise ValueError('Unknown Director action')
+        if decision.get('mid_submit') is not None:
+            if self.state['phase'] == 'closeout':
+                raise ValueError('Closeout phase forbids staging new MID submissions')
+            self.queue_director_mid(decision['mid_submit'])
         self.state['decisions'][decision['id']] = decision
         self.save()
         self.event('decision', {'decision': decision, 'admission_revision': admission_revision,
@@ -1823,6 +2179,8 @@ class Controller:
                         self.finish('failed', 'No completed candidate under preregistered selection rule')
                 if self.state['status'] == 'running' and (self.state['phase']=='research' or self.config['condition'] in ('S','I')):
                     self.start_pending()
+                if self.state['status'] == 'running':
+                    self.poll_mid_publisher()
                 self.publish_live()
                 time.sleep(.05)
         except Exception as error:
@@ -1830,6 +2188,13 @@ class Controller:
                 'traceback': traceback.format_exc()})
             self.finish('failed', type(error).__name__ + ': ' + str(error))
         finally:
+            if self.mid_process is not None and self.mid_process.poll() is None:
+                stop_owned({'pid': self.mid_process.pid, 'backend': 'subprocess'}, self.mid_process)
+                try:
+                    self.mid_process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                self.mid_process = None
             for tid, entry in self.state['tasks'].items():
                 if entry['status'] == 'evaluating':
                     operation = entry['evaluation']
