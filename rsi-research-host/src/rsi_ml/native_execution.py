@@ -105,7 +105,7 @@ def build_cli(request, settings):
     if max_turns is not None:
         argv += ['--max-turns', str(max_turns)]
     argv += ['--output-format', 'stream-json', '--verbose',
-             '--resume' if request.get('resume') else '--session-id', request['session'], '-p', request['prompt']]
+             '--resume' if request.get('resume') else '--session-id', request['session'], '-p']
     if cli.get('json_schema'):
         argv += ['--json-schema', json.dumps(cli['json_schema'])]
     for path in request.get('readonly', []):

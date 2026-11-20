@@ -161,7 +161,7 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                '--tools', 'Read,Write,Edit,Bash,Glob,Grep,WebFetch',
                '--allowedTools', allowed,
                '--max-turns', str(max_turns), '--output-format', 'stream-json', '--verbose',
-               '--resume' if resume else '--session-id', session, '-p', prompt]
+               '--resume' if resume else '--session-id', session, '-p']
     if command_override is not None:
         command = list(command_override)
     elif execution is not None:
@@ -187,7 +187,7 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
            'tool_memory_gib': memory_gib, 'seed': seed, 'gpu': '',
            'readonly': readonly, 'writable': [str(workspace), str((workspace / 'artifacts').resolve())],
            'socket': str(socket_path), 'bash': str(shell), 'command': command,
-           'prompt': prompt if codex and command_override is None else '',
+           'prompt': prompt if command_override is None else '',
            'ds41_agent': command_override is None and not codex, 'codex_agent': codex and command_override is None, 'model': model,
            'model_max_output_tokens': cli.get('max_output_tokens', 16384),
            'mcp_tool_timeout_ms': min((execution or {}).get('mcp', {}).get('tool_timeout_ms', 300000), max(1, int((deadline-time.time())*1000))),

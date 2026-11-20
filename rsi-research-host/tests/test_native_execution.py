@@ -113,6 +113,18 @@ class NativeExecutionTests(unittest.TestCase):
         argv = build_cli(request, '/fixture/settings')
         self.assertEqual(argv[argv.index('--max-turns') + 1], '12')
 
+    def test_long_claude_prompt_stays_out_of_exec_arguments_on_start_and_resume(self):
+        prompt = '研究记录' * 16000
+        request = {'native': {'claude': '/fixture'}, 'cli': {'model': 'fixture'},
+                   'session': 'fixture-session', 'prompt': prompt}
+        for resume in (False, True):
+            request['resume'] = resume
+            argv = build_cli(request, '/fixture/settings')
+            self.assertNotIn(prompt, argv)
+            self.assertIn('-p', argv)
+            session_flag = '--resume' if resume else '--session-id'
+            self.assertEqual(argv[argv.index(session_flag) + 1], 'fixture-session')
+
     def test_host_only_credential_mapping_and_reused_service_ownership(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
