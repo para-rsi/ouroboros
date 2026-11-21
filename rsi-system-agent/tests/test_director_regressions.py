@@ -11,12 +11,175 @@ from unittest.mock import Mock, patch
 
 import test_director as fixtures
 from rsi_agent.bridge import process_identity, read_json, write_json
-from rsi_agent.director import Controller, failure
+from rsi_agent.director import Controller, defer_transport_retry, failure, native_recovery_reason
 
 HOST = os.environ.get('RSI_TEST_HOST_SOURCE', '')
 
 
 class DirectorRegressionTests(unittest.TestCase):
+    def test_empty_transport_retry_keeps_director_revision_and_audits_the_failure(self):
+        for executor in ('claude', 'codex'):
+            with self.subTest(executor=executor):
+                f, c = self.fixture()
+                entry, work = self.entry(f, c, 'a')
+                evidence = Path(entry['evidence'])
+                reset = 'API Error: Connection dropped (ECONNRESET)'
+                receipt = {'exit_code':1, 'session_id':'original-session'}
+                if executor == 'claude':
+                    (evidence/'events.jsonl').write_text(json.dumps(
+                        {'type':'result','is_error':True,'subtype':'success','result':reset})+'\n')
+                else:
+                    receipt['native_error'] = {'message':'stream disconnected before completion: error sending request'}
+                write_json(evidence/'EXIT.json', receipt)
+                entry['plan_followup_candidate_id']='existing'
+                c.state['candidates'].append({'id':'existing','task_id':'seed','return':f.result('seed'),'followups':[]})
+                revision = c.state['revision']
+                deadline = entry['deadline_epoch']
+                now = time.time()
+                c.collect_return('a', entry)
+                self.assertEqual(entry['status'], 'pending')
+                self.assertEqual(entry['session'], 'original-session')
+                self.assertEqual(entry['deadline_epoch'], deadline)
+                self.assertEqual(entry['transport_retry_delay'], 2)
+                self.assertGreaterEqual(entry['transport_retry_at'], now+2)
+                self.assertEqual(c.state['revision'], revision)
+                self.assertEqual(c.state['candidates'][0]['followups'], [])
+                last=json.loads((f.root/'events.jsonl').read_text().splitlines()[-1])
+                self.assertFalse(last['feedback_changed'])
+                self.assertEqual(last['return']['native_interruption'], 'provider_transport')
+                self.assertEqual(read_json(f.root/'tasks/a/RETURN.json')['native_records'], str(evidence))
+                # A reloaded controller honors the persisted delay; the other slot can work.
+                resumed=Controller(f.root,resume=True)
+                self.addCleanup(resumed.budget.close)
+                resumed.dispatch(f.task('b'))
+                with patch.object(resumed,'start') as start:
+                    resumed.start_pending()
+                    self.assertEqual([v.args[0] for v in start.call_args_list], ['b'])
+                with patch('rsi_agent.director.time.time',return_value=entry['transport_retry_at']+.01), patch.object(resumed,'start') as start:
+                    resumed.start_pending()
+                    self.assertIn('a',[v.args[0] for v in start.call_args_list])
+                # A real research checkpoint must still be visible to the Director.
+                (work/'solver.py').write_text('fixture')
+                checkpoint=f.result('a')
+                checkpoint.update(action='checkpoint',candidate={'path':str(work/'solver.py')})
+                c.finish_return('a',entry,checkpoint)
+                self.assertEqual(c.state['revision'],revision+1)
+                self.assertNotIn('transport_retry_at',entry)
+                self.assertEqual(len(c.state['candidates'][0]['followups']),1)
+
+    def test_transport_expiry_and_permanent_errors_notify_the_director(self):
+        f, c = self.fixture()
+        entry, _ = self.entry(f, c, 'a')
+        evidence = Path(entry['evidence'])
+        message='API Error: Connection dropped (ECONNRESET)'
+        for event in ({'type':'result','is_error':False,'result':message},
+                      {'type':'result','is_error':True,'result':message,'api_error_status':429},
+                      {'type':'result','is_error':True,'result':'401 authentication: '+message}):
+            write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'old'})
+            (evidence/'events.jsonl').write_text(json.dumps(event)+'\n')
+            self.assertIsNone(native_recovery_reason(evidence))
+        write_json(evidence/'EXIT.json',{'exit_code':1,'native_error':{'message':message}})
+        revision=c.state['revision']
+        c.collect_return('a',entry)
+        self.assertEqual(entry['status'],'failed')  # No resumable session.
+        self.assertEqual(c.state['revision'],revision+1)
+        write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'old','native_error':{'message':message}})
+        entry['deadline_epoch']=time.time()+.2
+        c.collect_return('a',entry)
+        self.assertEqual(entry['status'],'failed')  # No time left for a retry.
+        self.assertEqual(c.state['revision'],revision+2)
+        entry['deadline_epoch']=time.time()+30
+        c.collect_return('a',entry)
+        self.assertEqual(entry['status'],'pending')
+        with patch('rsi_agent.director.time.time',return_value=entry['deadline_epoch']+1),patch.object(c,'start') as start:
+            c.start_pending()
+            start.assert_not_called()
+        self.assertEqual(entry['status'],'budget_exhausted')
+        self.assertEqual(c.state['revision'],revision+3)
+
+    def test_backoff_caps_and_closeout_supersedes_a_waiting_director(self):
+        f,c=self.fixture()
+        d={'owner':'director-0','status':'pending','feedback_revision':0,'phase':'research',
+           'deadline_epoch':time.time()+500}
+        for expected in (2,4,8,16,32,60,60):
+            self.assertTrue(defer_transport_retry(d))
+            self.assertEqual(d['transport_retry_delay'],expected)
+        c.state['director']=d
+        with patch('rsi_agent.director.stop_owned') as stop:
+            c.enter_closeout()
+            stop.assert_not_called()
+        self.assertEqual(d['status'],'superseded')
+        self.assertEqual(c.state['phase'],'closeout')
+        self.assertNotIn('transport_retry_at',d)
+
+    def test_restored_director_backoff_yields_immediately_to_a_real_result(self):
+        f,c=self.fixture()
+        seed,work=self.entry(f,c,'seed')
+        ev=f.root/'native/director-0'
+        write_json(ev/'EXIT.json',{'exit_code':1,'session_id':'same-session',
+                                    'native_error':{'message':'stream disconnected before completion'}})
+        d={'owner':'director-0','status':'running','pid':99999998,'process_identity':'exited',
+           'phase':'research','feedback_revision':c.state['revision'],'evidence':str(ev),
+           'output':str(f.root/'director/director-0/DECISION.json'),'deadline_epoch':c.config['budget']['deadline_epoch']}
+        c.state.update(director=d,director_invocations=1)
+        c.save()
+        restored=Controller(f.root,resume=True)
+        self.addCleanup(restored.budget.close)
+        restored.recover()
+        pending=restored.state['director']
+        self.assertEqual((pending['status'],pending['session']),('pending','same-session'))
+        due=pending['transport_retry_at']
+        restored.recover()
+        self.assertEqual(pending['transport_retry_at'],due)
+        candidate=f.result('seed')
+        path=work/'solver.py';path.write_text('fixture');candidate['candidate']['path']=str(path)
+        restored.finish_return('seed',restored.state['tasks']['seed'],candidate)
+        revision=restored.state['revision']
+        restored.config['simulation']['decisions'][str(revision)]={'output':{
+            'id':'use-new-result','action':'finish','based_on_revision':revision,'reason':'new evidence',
+            'evidence_refs':[],'candidate':{'task_id':'seed','path':str(path)}}}
+        restored.run()
+        self.assertEqual(restored.state['status'],'completed')
+        self.assertEqual(restored.state['director_history']['director-0']['status'],'superseded')
+        self.assertEqual(restored.state['director']['owner'],'director-1')
+        self.assertIn('use-new-result',restored.state['decisions'])
+
+    def test_director_run_resumes_legacy_cc_failure_in_the_same_session(self):
+        f,c=self.fixture()
+        entry,work=self.entry(f,c,'seed')
+        path=work/'solver.py';path.write_text('fixture')
+        candidate=f.result('seed');candidate['candidate']['path']=str(path)
+        c.finish_return('seed',entry,candidate)
+        revision=c.state['revision']
+        c.config['simulation']['decisions'][str(revision)]={}
+        calls=[]
+        def start(owner,role,workspace,prompt,output,entry,fixture=None):
+            calls.append((time.time(),owner,entry['session'],entry['deadline_epoch']))
+            ev=f.root/'native'/owner
+            ev=ev if len(calls)==1 else ev/'round-2'
+            write_json(ev/'SPEC.json',{'workspace':str(workspace)})
+            if len(calls)==1:
+                write_json(ev/'EXIT.json',{'exit_code':1,'session_id':'actual-cc-session'})
+                (ev/'events.jsonl').write_text(json.dumps({'type':'result','is_error':True,
+                    'result':'API Error: Connection dropped (ECONNRESET)'})+'\n')
+            else:
+                self.assertEqual(len(calls),2)
+                self.assertTrue(entry['resume'])
+                self.assertEqual(json.loads(prompt)['native_interruption'],'provider_transport')
+                write_json(ev/'EXIT.json',{'exit_code':0})
+                write_json(output,{'id':'finish','action':'finish','based_on_revision':revision,
+                    'reason':'validated fixture','evidence_refs':[],'candidate':{'task_id':'seed','path':str(path)}})
+            entry.update(owner=owner,status='running',evidence=str(ev),output=str(output))
+            c.processes[owner]=Mock()
+            c.processes[owner].poll.return_value=0
+        with patch.object(c,'start',side_effect=start):
+            c.run()
+        self.assertEqual(c.state['status'],'completed')
+        self.assertEqual([row[1] for row in calls],['director-0','director-0'])
+        self.assertEqual(calls[1][2],'actual-cc-session')
+        self.assertGreaterEqual(calls[1][0]-calls[0][0],2)
+        self.assertEqual(calls[0][3],calls[1][3])
+
     def test_director_prompt_projects_large_records_but_preserves_full_live_evidence(self):
         f,c=self.fixture();e,w=self.entry(f,c,'a');e['status']='completed'
         value=f.result('a',2);value['conclusion']='evidence '*30000
@@ -417,7 +580,7 @@ class DirectorRegressionTests(unittest.TestCase):
         dir_work=f.root/'director/director-0';dir_work.mkdir(parents=True)
         dir_ev=f.root/'native/director-0';dir_ev.mkdir(parents=True)
         write_json(dir_ev/'EXIT.json',{'exit_code':0})
-        write_json(dir_work/'DECISION.json',{'id':'bad','based_on_revision':c.state['revision']+1,
+        write_json(dir_work/'DECISION.json',{'id':'bad','based_on_revision':c.state['revision'],
             'action':'dispatch','reason':'malformed','evidence_refs':[],'tasks':'not-a-list'})
         c.state['director']={'owner':'director-0','status':'running','pid':99999998,'process_identity':'dead',
             'output':str(dir_work/'DECISION.json'),'evidence':str(dir_ev),'feedback_revision':0,'phase':'research'}

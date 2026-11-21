@@ -339,6 +339,8 @@ def native_recovery_reason(evidence):
     receipt = read_json(exit_path) if exit_path.exists() else {}
     if receipt.get('failure') == 'CODEX_STRUCTURED_OUTPUT_MISSING':
         return 'structured_output_missing'
+    if receipt.get('exit_code') == 0 or receipt.get('failure') == 'CLAUDE_MAX_TURNS':
+        return None
     error=receipt.get('native_error')
     if not error and (evidence/'events.jsonl').exists():
         with (evidence/'events.jsonl').open('rb') as stream:
@@ -346,7 +348,20 @@ def native_recovery_reason(evidence):
             for line in stream.read().decode(errors='replace').splitlines():
                 try:event=json.loads(line)
                 except ValueError:continue
-                if event.get('type')=='turn.failed':error=event.get('error')
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get('type')
+                if kind == 'turn.failed':
+                    error = event.get('error')
+                elif kind == 'turn.completed':
+                    error = None
+                elif kind == 'result':
+                    # Older Hosts kept the CC error in the raw terminal event only.
+                    error = None
+                    if event.get('is_error') is True and isinstance(event.get('result'), str):
+                        error = {'message': event['result'], 'status': event.get('api_error_status')}
+    if isinstance(error, dict) and str(error.get('status')) in ('401', '403', '429'):
+        return None
     if error and transport_interrupted(json.dumps(error)):
         return 'provider_transport'
     message=error.get('message') if isinstance(error,dict) else error
@@ -368,6 +383,21 @@ def native_retry_session(entry, interruption):
     if session and missing_output:
         entry['structured_output_retry_used'] = True
     return session
+
+
+def defer_transport_retry(entry):
+    delay = min(60, 2 * entry.get('transport_retry_delay', 1))
+    entry['transport_retry_delay'] = delay
+    entry['transport_retry_at'] = min(entry['deadline_epoch'], time.time() + delay)
+    return entry['transport_retry_at'] < entry['deadline_epoch']
+
+
+def transport_retry_only(result, requeued):
+    """This return kept the same research slot, with no candidate or evaluation to review."""
+    return (requeued and result.get('status') == 'failed'
+            and result.get('native_interruption') == 'provider_transport'
+            and not result.get('candidate') and not result.get('host_evaluation')
+            and not result.get('host_evaluation_error'))
 
 
 class Controller:
@@ -521,7 +551,7 @@ class Controller:
             'p_version': self.config['inputs']['p_version'], 'm_version': self.config['inputs']['m_version'],
             'role_version': ROLE_VERSION, 'roles': ['inputs/director_role.md', 'inputs/executor_role.md'],
             'method_delivery': 'exact frozen P/M entry text inline; readonly reference paths',
-            'closeout': self.config.get('closeout', {}), 'director_feedback_protocol': 'revisioned supersession/v2',
+            'closeout': self.config.get('closeout', {}), 'director_feedback_protocol': 'revisioned supersession/v3',
             'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
             'delivery_reserve_seconds': self.config.get('delivery_reserve_seconds', 0),
             'history_sources': self.config['inputs'].get('history_paths', []),
@@ -1304,6 +1334,15 @@ class Controller:
         for tid, entry in self.state['tasks'].items():
             if entry['status'] != 'pending':
                 continue
+            if 'transport_retry_at' in entry:
+                now = time.time()
+                if now >= entry['deadline_epoch'] or tid in self.budget.denied_owners or self.budget.exhausted():
+                    why = 'allocation_deadline' if now >= entry['deadline_epoch'] else 'model_allocation_exhausted'
+                    self.finish_return(tid, entry, failure(tid, why, 'budget_exhausted'))
+                    continue
+                if now < entry['transport_retry_at']:
+                    continue
+                entry.pop('transport_retry_at')
             work = Path(entry['workspace'])
             try:
                 snapshot(entry['source'], work, workspace_copy=entry.get('workspace_copy', False))
@@ -1543,6 +1582,32 @@ class Controller:
             fixture = self.config['simulation']['decisions'][str(self.state['revision'])]
         self.start(owner, 'director', work, prompt, work / 'DECISION.json', entry, fixture)
 
+    def queue_director_transport(self, entry):
+        session = native_session(entry['evidence'])
+        if (not session or self.budget.exhausted() or entry['owner'] in self.budget.denied_owners
+                or time.time() >= entry['deadline_epoch']):
+            return False
+        entry.update(status='pending', session=session, resume=True)
+        defer_transport_retry(entry)
+        self.save()
+        self.event('director.transport_retry', {'owner': entry['owner'], 'evidence': entry['evidence'],
+                   'retry_at': entry['transport_retry_at'], 'deadline_epoch': entry['deadline_epoch']})
+        return True
+
+    def resume_director(self, entry, interruption):
+        old = read_json(Path(entry['evidence']) / 'SPEC.json')
+        instruction = {
+            'provider_transport': '核对原会话的决定、产物及当前反馈后继续，沿用原截止与预算。',
+            'structured_output_missing': '上次回传为空。核对已有决定，写入当前 revision 的完整 DECISION.json，再用简短 JSON 回传。沿用原截止和预算。',
+        }.get(interruption, '核对已有决定和产物后继续，长输出拆段保存。原输出上限、截止和总预算不变。')
+        entry.pop('transport_retry_at', None)
+        if interruption != 'provider_transport':
+            entry.pop('transport_retry_delay', None)
+        prompt = json.dumps({'native_interruption': interruption, 'continuation_instruction': instruction,
+                             'remaining_budget': self.budget_context(), 'revision': self.state['revision']},
+                            ensure_ascii=False)
+        self.start(entry['owner'], 'director', old['workspace'], prompt, entry['output'], entry)
+
     def director_review_due(self, entry):
         if (self.config['backend'] != 'native' or self.state['phase'] != 'research' or
                 any(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values())):
@@ -1713,6 +1778,8 @@ class Controller:
             recovered = False
             result = failure(tid, reason or f'Execution/return failure ({type(error).__name__}): {error}; raw output is preserved',
                              'budget_exhausted' if reason == 'allocation_deadline' else 'failed')
+        # Recovery is a Host observation, including when a researcher reused an old RETURN.
+        result.pop('native_interruption', None)
         if reason and not recovered:
             result = {**result, 'status': 'budget_exhausted' if reason in ('allocation_deadline', 'model_allocation_exhausted', 'original_deadline', 'research_window_closed') else 'failed', 'reason': reason}
         result['native_exit_code'] = exit_record.get('exit_code')
@@ -1875,24 +1942,16 @@ class Controller:
                     result['shared_artifact_error'] = detail or f'publish-shared exit {proc.returncode}'
             except (OSError, ValueError, TypeError) as error:
                 result['shared_artifact_error'] = str(error)
-        if followup_id:
-            previous=next((r for r in self.state['candidates'] if r.get('id')==followup_id),None)
-            if previous:
-                observed={'candidate_id':followup_id,'task_id':tid,'native_invocation':entry.get('native_invocations',0),
-                    'planned_next':previous.get('next_plan'),'researcher_reported_outcome':result.get('plan_outcome'),
-                    'actual_return_status':result['status'],'reason':result.get('reason'),
-                    'host_evaluation':result.get('host_evaluation'),'raw_records':result.get('raw_records',[]),
-                    'native_records':entry.get('evidence'),
-                    'measured_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None)}
-                previous.setdefault('followups',[]).append(observed)
-                self.event('candidate.followup',observed)
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
         entry.update(status=result['status'], **{'return': result})
-        if ((result['status'] == 'completed' or result.get('host_evaluation_error') or result.get('native_interruption')) and continuation and
+        requeue = ((result['status'] == 'completed' or result.get('host_evaluation_error') or result.get('native_interruption')) and continuation and
                 self.state['status'] == 'running' and not entry.get('stop_requested') and
                 (self.state['phase'] == 'research' or (entry.get('delivery_only') and result.get('native_interruption'))) and time.time() < entry['deadline_epoch'] and
-                tid not in self.budget.denied_owners and not self.budget.exhausted()):
-            actual_session = native_session(entry['evidence'])
+                tid not in self.budget.denied_owners and not self.budget.exhausted())
+        actual_session = native_session(entry['evidence']) if requeue else None
+        if requeue and result.get('native_interruption') == 'provider_transport':
+            requeue = bool(actual_session) and defer_transport_retry(entry)
+        if requeue:
             if actual_session:
                 entry['session'] = actual_session
                 entry['resume'] = True
@@ -1903,6 +1962,24 @@ class Controller:
                     shutil.copyfile(output, archive)
                 output.unlink()
             entry.update(status='pending', resume_pending=True)
+        else:
+            entry.pop('resume_pending', None)
+        retry_only = transport_retry_only(result, bool(requeue))
+        if not retry_only:
+            entry.pop('transport_retry_delay', None)
+            entry.pop('transport_retry_at', None)
+        feedback_changed = not (retry_only and self.config['condition'] == 'D' and self.state['phase'] == 'research')
+        if followup_id and feedback_changed:
+            previous=next((r for r in self.state['candidates'] if r.get('id')==followup_id),None)
+            if previous:
+                observed={'candidate_id':followup_id,'task_id':tid,'native_invocation':entry.get('native_invocations',0),
+                    'planned_next':previous.get('next_plan'),'researcher_reported_outcome':result.get('plan_outcome'),
+                    'actual_return_status':result['status'],'reason':result.get('reason'),
+                    'host_evaluation':result.get('host_evaluation'),'raw_records':result.get('raw_records',[]),
+                    'native_records':entry.get('evidence'),
+                    'measured_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None)}
+                previous.setdefault('followups',[]).append(observed)
+                self.event('candidate.followup',observed)
         if entry['status'] in TERMINAL:
             cleanup=self.close_gpu_jobs('GPU_LINE-'+tid+'-'+str(entry.get('native_invocations',0))+'.json',
                                         workspaces=[entry['workspace']])
@@ -1917,9 +1994,11 @@ class Controller:
             if record['task_id']==tid and record.get('id')==tid+':'+str(entry.get('native_invocations',0)):
                 record['return'].update(tags)
         write_json(self.root/'tasks'/tid/'RETURN.json',result)
-        self.state['revision'] += 1
+        if feedback_changed:
+            self.state['revision'] += 1
         self.save()
-        self.event('return', {'task_id': tid, 'return': result})
+        self.event('return', {'task_id': tid, 'return': result, 'feedback_changed': feedback_changed,
+                              'transport_retry_at': entry.get('transport_retry_at')})
 
     def choose(self, tid, path, final=True):
         resolved_path = str(Path(path).resolve())
@@ -2255,6 +2334,9 @@ class Controller:
                 raise ValueError('Original Director process is still alive')
             exit_path = Path(director['evidence']) / 'EXIT.json' if director.get('evidence') else None
             exit_failed = exit_path is not None and exit_path.exists() and read_json(exit_path).get('exit_code') != 0
+            if (exit_failed and native_recovery_reason(director['evidence']) == 'provider_transport'
+                    and self.queue_director_transport(director)):
+                return
             if not exit_failed and Path(director['output']).exists():
                 try:
                     self.apply_decision(read_json(director['output']))
@@ -2275,12 +2357,14 @@ class Controller:
 
     def interrupt_director(self, reason):
         entry = self.state.get('director')
-        if not entry or entry['status'] != 'running':
+        if not entry or entry['status'] not in ('running', 'pending'):
             return
-        process = self.processes.get(entry['owner'])
-        stop_owned(entry, process)
-        if process:
-            process.wait(timeout=3)
+        if entry['status'] == 'running':
+            process = self.processes.get(entry['owner'])
+            stop_owned(entry, process)
+            if process:
+                process.wait(timeout=3)
+        entry.pop('transport_retry_at', None)
         entry.update(status='superseded', reason=reason, ended_epoch=time.time())
         self.event('director.superseded', {'owner': entry['owner'], 'reason': reason,
             'old_revision': entry['feedback_revision'], 'current_revision': self.state['revision']})
@@ -2298,6 +2382,7 @@ class Controller:
                 stop_owned(entry, self.processes.get(entry['owner']))
                 self.collect_return(tid, entry, 'research_window_closed')
             elif entry['status'] == 'pending':
+                entry.pop('transport_retry_at', None)
                 if entry.get('resume_pending') and entry.get('return'):
                     prior = entry['return']
                     entry.pop('resume_pending', None)
@@ -2378,6 +2463,8 @@ class Controller:
             if output.exists() and entry.get('evidence'):
                 shutil.copyfile(output,Path(entry['evidence'])/'RETURN.research-end.json')
                 output.unlink()
+            entry.pop('transport_retry_at', None)
+            entry.pop('transport_retry_delay', None)
             entry.update(status='pending',delivery_only=True,resume_pending=True,
                 phase='closeout',
                 research_deadline_epoch=entry.get('deadline_epoch'),
@@ -2445,17 +2532,22 @@ class Controller:
                     if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                         self.enter_closeout()
                     director = self.state.get('director')
-                    if director and director['status'] == 'running':
+                    if director and director['status'] in ('running', 'pending'):
+                        waiting_retry = director['status'] == 'pending'
                         process = self.processes.get(director['owner'])
-                        done = process and process.poll() is not None
+                        done = not waiting_retry and process and process.poll() is not None
                         if not done and (director['feedback_revision'] != self.state['revision'] or director['phase'] != self.state['phase']):
                             self.interrupt_director('new_return_or_phase')
-                        elif director['owner'] in self.budget.denied_owners:
+                        elif director['owner'] in self.budget.denied_owners or (waiting_retry and
+                                (self.budget.exhausted() or time.time() >= director['deadline_epoch'])):
                             if (self.state['phase'] == 'closeout' or time.time() >= self.research_deadline()) and self.promote_saved_selection():
                                 self.event('selection.promoted_from_saved', {'reason': 'closeout_budget_exhausted', 'task_id': self.state['selection']['task_id']})
                                 break
                             self.finish('budget_exhausted', 'Whole-system model budget exhausted during Director turn')
                             break
+                        elif waiting_retry:
+                            if time.time() >= director['transport_retry_at']:
+                                self.resume_director(director, 'provider_transport')
                         elif not done and self.director_review_due(director):
                             self.review_idle_director(director)
                             continue
@@ -2468,19 +2560,13 @@ class Controller:
                                                        str(Path(director['evidence']) / 'helper.log'))
                                 if read_json(exit_path).get('exit_code') != 0:
                                     interruption=native_recovery_reason(director['evidence'])
+                                    if interruption == 'provider_transport' and self.queue_director_transport(director):
+                                        continue
                                     session = (native_retry_session(director, interruption)
-                                               if not self.budget.exhausted() else None)
+                                               if interruption != 'provider_transport' and not self.budget.exhausted() else None)
                                     if session:
-                                        old=read_json(Path(director['evidence'])/'SPEC.json')
                                         director.update(session=session,resume=True)
-                                        instruction = '核对已有决定和产物后继续；长输出拆段保存。原输出上限、截止和总预算不变。'
-                                        if interruption == 'structured_output_missing':
-                                            instruction = '上次回传为空。核对已有决定，写入当前 revision 的完整 DECISION.json，再用简短 JSON 回传。沿用原截止和预算。'
-                                        prompt=json.dumps({'native_interruption':interruption,
-                                            'continuation_instruction':instruction,
-                                            'remaining_budget':self.budget_context(),'revision':self.state['revision']},ensure_ascii=False)
-                                        self.start(director['owner'],'director',old['workspace'],prompt,
-                                            director['output'],director)
+                                        self.resume_director(director, interruption)
                                         continue
                                     raise RuntimeError('Director native execution failed; any raw output is retained')
                                 decision = read_json(director['output'])
@@ -2497,7 +2583,7 @@ class Controller:
                                     self.finish('failed', str(error))
                     active = any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
                     director = self.state.get('director')
-                    if self.state['status'] == 'running' and (not director or director['status'] != 'running'):
+                    if self.state['status'] == 'running' and (not director or director['status'] not in ('running', 'pending')):
                         waiting_for_closeout = (
                             self.state['phase'] == 'research' and
                             self.config.get('research_stop_policy') == 'fixed-deadline' and
@@ -2540,6 +2626,15 @@ class Controller:
                     operation = entry['evaluation']
                     stop_owned(operation, self.processes.get(operation['owner']))
                     self.collect_evaluation(tid, entry)
+                if entry['status'] == 'pending' and 'transport_retry_at' in entry:
+                    expired = self.state['status'] == 'budget_exhausted'
+                    self.finish_return(tid, entry, failure(tid, self.state.get('reason') or 'Controller closed the run',
+                                                         'budget_exhausted' if expired else 'stopped'))
+            director = self.state.get('director')
+            if director and director['status'] == 'pending':
+                director.pop('transport_retry_at', None)
+                director.update(status='stopped', reason=self.state.get('reason') or 'Controller closed the run',
+                                ended_epoch=time.time())
             for entry in [*self.state['tasks'].values(), self.state.get('director')]:
                 if entry and entry.get('status') == 'running':
                     stop_owned(entry, self.processes.get(entry.get('owner')))

@@ -94,7 +94,9 @@ Director提示只投影任务现状、结果标量与简短结论、候选和历
 S和D可使用同一共享池，I沿原cpu_slot与每实例半额维持固定分配。共享模式须由显式整组限制入口启动。
 CPU/内存配置检查和实际内核限制需分别记录，未委托CPU控制器的用户slice不能冒充CPUQuota已生效。
 
-每个研究RETURN推进反馈revision。正在运行的Director回合若基于旧revision，控制器停止该回合、保留原始会话/未完成调用成本，再用现有原生CLI启动同一逻辑Director的新会话，提供完整最新状态和已作决定。每次调用有唯一owner、session和证据目录。决定生效前再次核对based_on_revision、当前截止及预算；旧ID重报不重复执行，过期的新决定不会派发。控制器恢复沿用原截止和账本，不重启已有任务。
+D 组的研究返回、执行位释放和阶段切换推进反馈 revision。CC 或 Codex 遇到已确认的模型连接中断后，控制器保留完整失败回执。若 Executor 没有新候选或评分，并已排队续接原任务与会话，当次事件标记为 `feedback_changed=false`，正在做决定的 Director 可以继续。发现候选、任务真正结束或进入收尾时仍按新 revision 审核决定。
+
+Director 和 Executor 的连续传输重试从 2 秒开始退避，逐次翻倍，最高 60 秒。等待状态持久化到任务账本，其他执行位可以继续工作。重试沿用原截止、会话和预算。Director 的旧反馈失效时，控制器保留原始会话和已用成本，使用最新状态重新调度。每次原生调用单独保留证据目录。决定生效前再次核对 based_on_revision、截止和剩余预算，同一决定 ID 只执行一次。
 
 Director的live/STATE.json及live/COST.json是持续更新的只读目录视图，包含当前反馈revision、任务状态、时间、总额、已用、剩余和阶段；COST视图标view_only，唯一账本仍为根COST.json，不得重复加和。目录挂载使原子替换的新文件可见。使用原生Read/Bash和--add-dir声明可读目录，普通cd/echo/date及管道可执行；只读写入边界由namespace实际执行，而不是假定命令前缀规则能够覆盖所有组合。
 
