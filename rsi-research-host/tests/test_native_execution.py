@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,39 @@ def running(pid):
 
 
 class NativeExecutionTests(unittest.TestCase):
+    def test_claude_terminal_result_preserves_native_error_in_exit_receipt(self):
+        if not all(shutil.which(name) for name in ('unshare', 'mount', 'ip')):
+            self.skipTest('Native namespace tools unavailable')
+        if subprocess.run(['unshare', '--user', '--map-root-user', 'true'], capture_output=True).returncode:
+            self.skipTest('Native user namespaces unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            binary = base/'bin/claude-fixture'
+            binary.parent.mkdir()
+            binary.write_text("#!/usr/bin/python3\nimport json\nfrom pathlib import Path\n"
+                              "event=json.loads(Path('event.json').read_text())\n"
+                              "print(json.dumps(event))\nraise SystemExit(int(event['is_error']))\n")
+            binary.chmod(0o700)
+            for name, failed, status in [('reset', True, None), ('auth', True, 401), ('successful', False, None)]:
+                with self.subTest(name=name):
+                    work = base/name
+                    evidence = base/(name+'-evidence')
+                    work.mkdir()
+                    message = 'API Error: Connection dropped (ECONNRESET)'
+                    save(work/'event.json', {'type':'result', 'subtype':'success', 'is_error':failed,
+                                             'result':message, 'api_error_status':status})
+                    request = {'schema_version':1, 'workspace':str(work), 'evidence':str(evidence),
+                               'session':name, 'deadline_epoch':time.time()+20, 'prompt':'fixture',
+                               'model_gateway':{'port':9,'owner':name},
+                               'native':{'claude':str(binary),'python':sys.executable,'threads':1,'memory_gib':2},
+                               'cli':{'model':'fixture'}}
+                    self.assertEqual(run_request(request), int(failed))
+                    expected = {'message':message} if failed else None
+                    if status is not None:
+                        expected['status'] = status
+                    self.assertEqual(read(evidence/'EXIT.json')['native_error'], expected)
+                    self.assertEqual(read(evidence/'RESULT.json')['result_event']['is_error'], failed)
+
     def test_export_does_not_inherit_ancestor_repository_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

@@ -305,6 +305,13 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
                                         if isinstance(x, dict) and x.get('type') == 'tool_use']
                 if event.get('type') == 'result':
                     result['result_event'] = event
+                    message = event.get('result')
+                    if event.get('is_error') is True and isinstance(message, str):
+                        result['native_error'] = {'message': message}
+                        if event.get('api_error_status') is not None:
+                            result['native_error']['status'] = event['api_error_status']
+                    else:
+                        result.pop('native_error', None)
                 if on_event:
                     on_event(event, result)
         receipt = read_payload_exit(receipt_path)

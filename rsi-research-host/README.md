@@ -62,6 +62,8 @@ init 仅创建空的本地登记表，不复制旧作业、不创建时钟、不
 
 ### 统一原生执行接口
 
+原生 CC 通过终态 `result.is_error` 标记错误，Codex 通过 `turn.failed` 标记错误。Host 将错误保存在 `EXIT.json` 的 `native_error`，CC 提供的 API 状态码一并保留。调用方可结合原会话标识和剩余预算决定是否续接。
+
 整组资源入口为`python rsi-host resource-scope --request GROUP.json`，`--describe`只展示实际启动命令。
 GROUP指定普通用户uid/gid、cpu_count/cpus、memory_gib、wall_seconds、working_directory和现有command argv。
 它使用临时systemd系统服务并以指定普通用户运行；服务内先验证内核实际CPU quota、CPU集合与内存上限，再执行原命令。
