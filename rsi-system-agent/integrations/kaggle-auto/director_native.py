@@ -58,40 +58,182 @@ def run_native_turn(host_source, request, evidence, host_python=None):
 
 def output_schema(role):
     string = {'type': 'string'}
+    nullable_string = {'type': ['string', 'null']}
+    nullable_int = {'type': ['integer', 'null']}
+    nullable_number = {'type': ['number', 'null']}
     array = {'type': 'array', 'items': string}
-    task = {'type': 'object', 'properties': {k: string for k in
-        ('id', 'question', 'hypothesis', 'startpoint')}, 'required': [
-        'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules', 'budget', 'return_conditions', 'boundaries']}
-    task['properties'].update({k: {} for k in ('metrics', 'rules', 'budget', 'return_conditions', 'boundaries')})
-    task['properties']['followup_candidate_id']=string
-    task['properties']['line_id']=string
     if role == 'director':
-        properties = {'id': string, 'action': {'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
-                      'based_on_revision': {'type': 'integer'},
-                      'reason': string, 'evidence_refs': array,
-                      'tasks': {'type': 'array', 'items': task}, 'task_ids': array,
-                      'candidate': {'type': ['object', 'null']},
-                      'directions':{'type':'array','items':{'type':'object','properties':{
-                          'id':string,'hypothesis':string,'expected_gain':string,'estimated_cost':{},'evidence_refs':array},
-                          'required':['id','hypothesis','expected_gain','estimated_cost','evidence_refs']}},
-                      'idle_rationale':{'type':['string','null']}}
-        required = ['id', 'action', 'reason', 'evidence_refs', 'based_on_revision']
+        task = {
+            'type': 'object',
+            'properties': {
+                'id': string,
+                'question': string,
+                'hypothesis': string,
+                'startpoint': string,
+                'metrics': {
+                    'type': 'object',
+                    'properties': {
+                        'primary': string,
+                        'direction': string,
+                        'threshold_reference': nullable_number,
+                    },
+                    'required': ['primary', 'direction', 'threshold_reference'],
+                    'additionalProperties': False,
+                },
+                'rules': array,
+                'budget': {
+                    'type': 'object',
+                    'properties': {
+                        'seconds': {'type': 'integer'},
+                        'gpu_seconds': {'type': 'integer'},
+                        'api_usd_limit': nullable_number,
+                        'model_requests': nullable_int,
+                        'request_bytes': nullable_int,
+                    },
+                    'required': ['seconds', 'gpu_seconds', 'api_usd_limit', 'model_requests', 'request_bytes'],
+                    'additionalProperties': False,
+                },
+                'return_conditions': array,
+                'boundaries': array,
+                'followup_candidate_id': nullable_string,
+                'line_id': string,
+            },
+            'required': ['id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
+                         'budget', 'return_conditions', 'boundaries', 'followup_candidate_id', 'line_id'],
+            'additionalProperties': False,
+        }
+        direction = {
+            'type': 'object',
+            'properties': {
+                'id': string,
+                'hypothesis': string,
+                'expected_gain': string,
+                'estimated_cost': string,
+                'evidence_refs': array,
+            },
+            'required': ['id', 'hypothesis', 'expected_gain', 'estimated_cost', 'evidence_refs'],
+            'additionalProperties': False,
+        }
+        candidate = {
+            'anyOf': [
+                {'type': 'null'},
+                {
+                    'type': 'object',
+                    'properties': {'task_id': string, 'path': string},
+                    'required': ['task_id', 'path'],
+                    'additionalProperties': False,
+                },
+            ]
+        }
+        mid_submit = {
+            'anyOf': [
+                {'type': 'null'},
+                {
+                    'type': 'object',
+                    'properties': {
+                        'task_id': string,
+                        'candidate': string,
+                        'submission_csv': nullable_string,
+                        'bundle_dir': nullable_string,
+                    },
+                    'required': ['task_id', 'candidate', 'submission_csv', 'bundle_dir'],
+                    'additionalProperties': False,
+                },
+            ]
+        }
+        properties = {
+            'id': string,
+            'action': {'type': 'string', 'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
+            'based_on_revision': {'type': 'integer'},
+            'reason': string,
+            'evidence_refs': array,
+            'tasks': {'type': 'array', 'items': task},
+            'task_ids': array,
+            'candidate': candidate,
+            'directions': {'type': 'array', 'items': direction},
+            'idle_rationale': nullable_string,
+            'mid_submit': mid_submit,
+        }
+        required = list(properties.keys())
+        return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
     else:
-        properties = {'schema_version': {'const': 1}, 'task_id': string,
-            'action': {'enum': ['checkpoint', 'finish']},
-            'status': {'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
-            'conclusion': string, 'reason': string, 'evidence_level': string,
-            'evaluation': {'type': 'object', 'properties': {'config': {}, 'results': {}}, 'required': ['config', 'results']},
-            'negative_findings': array, 'artifacts': array, 'raw_records': array,
-            'route_reviews': {'type':'array','items':{'type':'object','properties':{
-                'claim':string,'investigated':array,'host_facts_relation':{'enum':['consistent','conflict','not_checked']},
-                'remaining_unknowns':array},'required':['claim','investigated','host_facts_relation','remaining_unknowns']}},
-            'next_plan': {'type':['string','null']},
-            'plan_outcome': {'type':['object','null'],'properties':{'what_happened':string,
-                'evidence_refs':array,'decision_changed':string}},
-            'candidate': {'type': ['object', 'null']}}
-        required = [key for key in properties if key not in ('action','route_reviews','plan_outcome')]
-    return {'type': 'object', 'properties': properties, 'required': required}
+        shared_artifact = {
+            'type': 'object',
+            'properties': {'name': string, 'path': string},
+            'required': ['name', 'path'],
+            'additionalProperties': False,
+        }
+        properties = {
+            'schema_version': {'type': 'integer', 'enum': [1]},
+            'task_id': string,
+            'action': {'type': 'string', 'enum': ['checkpoint', 'finish']},
+            'status': {'type': 'string', 'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
+            'conclusion': string,
+            'reason': string,
+            'evidence_level': string,
+            'evaluation': {
+                'type': 'object',
+                'properties': {
+                    'config': {
+                        'type': 'object',
+                        'properties': {'metric': string, 'mode': string, 'notes': string},
+                        'required': ['metric', 'mode', 'notes'],
+                        'additionalProperties': False,
+                    },
+                    'results': {
+                        'type': 'object',
+                        'properties': {'dev_score': nullable_number, 'summary': string},
+                        'required': ['dev_score', 'summary'],
+                        'additionalProperties': False,
+                    },
+                },
+                'required': ['config', 'results'],
+                'additionalProperties': False,
+            },
+            'negative_findings': array,
+            'artifacts': array,
+            'raw_records': array,
+            'route_reviews': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'claim': string,
+                        'investigated': array,
+                        'host_facts_relation': {'type': 'string', 'enum': ['consistent', 'conflict', 'not_checked']},
+                        'remaining_unknowns': array,
+                    },
+                    'required': ['claim', 'investigated', 'host_facts_relation', 'remaining_unknowns'],
+                    'additionalProperties': False,
+                },
+            },
+            'next_plan': nullable_string,
+            'plan_outcome': {
+                'anyOf': [
+                    {'type': 'null'},
+                    {
+                        'type': 'object',
+                        'properties': {'what_happened': string, 'evidence_refs': array, 'decision_changed': string},
+                        'required': ['what_happened', 'evidence_refs', 'decision_changed'],
+                        'additionalProperties': False,
+                    },
+                ]
+            },
+            'candidate': {
+                'anyOf': [
+                    {'type': 'null'},
+                    {
+                        'type': 'object',
+                        'properties': {'path': string, 'delivery_path': nullable_string},
+                        'required': ['path', 'delivery_path'],
+                        'additionalProperties': False,
+                    },
+                ]
+            },
+            'shared_artifacts': {'type': 'array', 'items': shared_artifact},
+        }
+        required = list(properties.keys())
+        return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
 
 
 def cli_options(spec):

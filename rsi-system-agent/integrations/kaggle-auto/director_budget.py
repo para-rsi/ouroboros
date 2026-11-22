@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from decimal import Decimal, ROUND_CEILING
 import json
 import math
+import os
 import select
 import socket
 from pathlib import Path
@@ -70,6 +71,8 @@ class ModelBudget:
                 if row.get('pricing_overrun'):self.data['api_pricing_fault']=row['index']
                 self.adjust_api_totals(row,1)
             self.api_price(config['model']['name'])
+            if config.get('director_model'):
+                self.api_price(config['director_model']['name'])
         self.server = None
         self.upstreams = set()
         self.owner_limits = {}
@@ -79,6 +82,7 @@ class ModelBudget:
         self.task_api = None
         self.denied_owners = set()
         self.denied_reasons = {}
+        self.primary_exhausted_until = {}
         self.save()
 
     def save(self):
@@ -387,7 +391,10 @@ class ModelBudget:
                 try:
                     body = self.rfile.read(int(self.headers['Content-Length']))
                     request = json.loads(body)
-                    if request['model'] != budget.config['model']['name']:
+                    is_director = owner == 'director' or str(owner).startswith('director-')
+                    active_model_cfg = (budget.config.get('director_model') or budget.config['model']) if is_director else budget.config['model']
+                    expected_model = active_model_cfg['name']
+                    if request['model'] != expected_model:
                         raise ValueError('Model differs from frozen configuration')
                     field = 'max_output_tokens' if path == '/v1/responses' else 'max_tokens'
                     price=budget.api_price(request['model'])
@@ -436,20 +443,67 @@ class ModelBudget:
                 prefix = budget.root / 'model' / str(record['index'])
                 prefix.parent.mkdir(exist_ok=True)
                 prefix.with_suffix('.request.json').write_bytes(body)
-                headers = {'Content-Type': 'application/json', 'x-api-key': key,
-                           'anthropic-version': self.headers.get('anthropic-version', '2023-06-01')}
-                if self.headers.get('anthropic-beta'):
-                    headers['anthropic-beta'] = self.headers['anthropic-beta']
-                if path == '/v1/responses':
-                    headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key}
-                url = budget.config['model']['base_url'].rstrip('/') + path
+                primary_base = active_model_cfg.get('base_url') or budget.config['model']['base_url']
+                fallback_base = active_model_cfg.get('fallback_base_url') or budget.config['model'].get('fallback_base_url')
+                fallback_key = os.environ.get('KAGGLE_AUTO_FALLBACK_API_KEY')
+                use_fallback = bool(fallback_base and fallback_key and time.time() < budget.primary_exhausted_until.get(primary_base, 0.0))
+                active_base = fallback_base if use_fallback else primary_base
+                active_key = fallback_key if use_fallback else key
+                record['upstream'] = 'fallback' if use_fallback else 'primary'
+
+                def make_headers(tok):
+                    if path == '/v1/responses':
+                        return {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok}
+                    h = {'Content-Type': 'application/json', 'x-api-key': tok,
+                         'anthropic-version': self.headers.get('anthropic-version', '2023-06-01')}
+                    if self.headers.get('anthropic-beta'):
+                        h['anthropic-beta'] = self.headers['anthropic-beta']
+                    return h
+
+                url = active_base.rstrip('/') + path
+                headers = make_headers(active_key)
+                req_timeout = max(1, min(120, budget.config['budget']['deadline_epoch'] - time.time()))
                 timer = sock = None
                 try:
+                    remote = None
+                    failover_status = None
                     try:
-                        remote = urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers),
-                            timeout=max(1, min(120, budget.config['budget']['deadline_epoch'] - time.time())))
+                        remote = urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=req_timeout)
                     except urllib.error.HTTPError as error:
-                        remote = error
+                        if (not use_fallback and fallback_base and fallback_key
+                                and error.code in (401, 402, 403, 429, 502, 503, 504)):
+                            failover_status = error.code
+                            err_body = ''
+                            try:
+                                err_body = error.read(1024).decode('utf-8', 'replace').lower()
+                            except Exception:
+                                pass
+                            try:
+                                error.close()
+                            except Exception:
+                                pass
+                            is_quota = (error.code in (401, 402) or any(w in err_body for w in ('quota', 'balance', 'credit', 'insufficient', 'exhaust', 'billing', 'limit')))
+                            with budget.lock:
+                                cooldown = 86400.0 if (error.code in (401, 402) or is_quota) else 300.0
+                                budget.primary_exhausted_until[primary_base] = max(budget.primary_exhausted_until.get(primary_base, 0.0), time.time() + cooldown)
+                        else:
+                            remote = error
+                    except urllib.error.URLError:
+                        if not use_fallback and fallback_base and fallback_key:
+                            failover_status = 'URLError'
+                            with budget.lock:
+                                budget.primary_exhausted_until[primary_base] = max(budget.primary_exhausted_until.get(primary_base, 0.0), time.time() + 120.0)
+                        else:
+                            raise
+                    if remote is None and failover_status is not None:
+                        record['upstream'] = 'fallback'
+                        record['primary_failover_status'] = failover_status
+                        fb_url = fallback_base.rstrip('/') + path
+                        fb_headers = make_headers(fallback_key)
+                        try:
+                            remote = urllib.request.urlopen(urllib.request.Request(fb_url, data=body, headers=fb_headers), timeout=req_timeout)
+                        except urllib.error.HTTPError as error:
+                            remote = error
                     record['http_status'] = remote.status
                     sock = getattr(getattr(getattr(remote, 'fp', None), 'raw', None), '_sock', None)
                     if sock is not None:

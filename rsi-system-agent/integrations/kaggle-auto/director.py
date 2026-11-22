@@ -66,9 +66,12 @@ def validate(config):
         if usd is not None:
             if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
                 raise ValueError('Shared API dollar limit must be finite and nonnegative')
-            price=ModelBudget.checked_price(config.get('api_pricing',{}),config['model']['name'])
-            if price['max_output_tokens']<budget['max_output_tokens']:
-                raise ValueError('Priced model output bound is below the requested research output limit')
+            for m in (config['model'], config.get('director_model')):
+                if not m:
+                    continue
+                price=ModelBudget.checked_price(config.get('api_pricing',{}),m['name'])
+                if price['max_output_tokens']<budget['max_output_tokens']:
+                    raise ValueError('Priced model output bound is below the requested research output limit')
         config.setdefault('delivery_reserve_seconds',config.get('closeout',{}).get('seconds',0))
         if config['condition']=='D' and config.get('closeout',{}).get('seconds',0)!=config['delivery_reserve_seconds']:
             raise ValueError('Use one matching delivery/Director closeout reserve inside the original window')
@@ -1111,7 +1114,8 @@ class Controller:
         evidence.mkdir(parents=True, exist_ok=True)
         spec = {'backend': self.config['backend'], 'owner': owner, 'role': role,
                 'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
-                'session': entry['session'], 'model': self.config['model']['name'],
+                'session': entry['session'],
+                'model': (self.config.get('director_model') or self.config['model'])['name'] if role == 'director' else self.config['model']['name'],
                 'resume': entry.get('resume', False),
                 'cpu_slot': entry.get('cpu_slot', 0),
                 'native': self.config.get('native', {}), 'prompt': prompt,
