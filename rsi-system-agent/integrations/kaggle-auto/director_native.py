@@ -97,9 +97,14 @@ def output_schema(role):
                 'boundaries': array,
                 'followup_candidate_id': nullable_string,
                 'line_id': string,
+                'executor_tier': nullable_string,
+                'family': nullable_string,
+                'deanchor': {'type': 'boolean'},
+                'inspiration_ids': array,
             },
             'required': ['id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
-                         'budget', 'return_conditions', 'boundaries', 'followup_candidate_id', 'line_id'],
+                         'budget', 'return_conditions', 'boundaries', 'followup_candidate_id',
+                         'line_id', 'executor_tier', 'family', 'deanchor', 'inspiration_ids'],
             'additionalProperties': False,
         }
         direction = {
@@ -231,6 +236,7 @@ def output_schema(role):
                 ]
             },
             'shared_artifacts': {'type': 'array', 'items': shared_artifact},
+            'family': nullable_string,
         }
         required = list(properties.keys())
         return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
@@ -251,10 +257,14 @@ def run(spec):
             write_json(spec['output'], fixture['output'])
         write_json(Path(spec['evidence']) / 'EXIT.json', {'exit_code': fixture.get('exit_code', 0), 'backend': 'simulation'})
         return fixture.get('exit_code', 0)
+    clean_readonly_paths = [
+        {k: v for k, v in item.items() if k != 'anchor'} if isinstance(item, dict) else item
+        for item in spec['native'].get('readonly_paths', [])
+    ]
     request = {'schema_version': 1, 'workspace': spec['workspace'], 'evidence': spec['evidence'],
         'prompt': spec['prompt'], 'session': spec['session'], 'resume': spec.get('resume', False),
-        'deadline_epoch': spec['deadline_epoch'], 'native': {**spec['native'], 'cpu_slot': spec['native'].get('cpu_slot', spec.get('cpu_slot', 0))},
-        'cli': cli_options(spec), 'readonly': [*spec['readonly'], *spec['native'].get('readonly_paths', [])],
+        'deadline_epoch': spec['deadline_epoch'], 'native': {**spec['native'], 'readonly_paths': clean_readonly_paths, 'cpu_slot': spec['native'].get('cpu_slot', spec.get('cpu_slot', 0))},
+        'cli': cli_options(spec), 'readonly': [*spec['readonly'], *clean_readonly_paths],
         'model_gateway': {'port': spec['gateway_port'], 'owner': spec['owner']},
         'expected_host_commit': spec.get('expected_host_commit'),
         'mcp': spec.get('mcp', {}), 'services': spec.get('services', []),

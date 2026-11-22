@@ -55,6 +55,12 @@ def validate(config):
         raise ValueError('Choose native or explicitly marked simulation backend')
     if type(config.get('max_executors')) is not int or config['max_executors'] < 1:
         raise ValueError('Declare a positive executor capacity for this task resource binding')
+    tiers = config.get('executor_tiers')
+    if tiers is not None:
+        if not isinstance(tiers, dict) or not tiers or any(
+                not isinstance(k, str) or not k or not isinstance(v, dict) or not isinstance(v.get('name'), str) or not v['name']
+                for k, v in tiers.items()):
+            raise ValueError('executor_tiers must map non-empty tier names to model configs with a name')
     budget = config['budget']
     if config['backend']=='native':
         if type(config.get('director_idle_turn_seconds',180)) is not int or config.get('director_idle_turn_seconds',180)<=0:
@@ -66,7 +72,7 @@ def validate(config):
         if usd is not None:
             if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
                 raise ValueError('Shared API dollar limit must be finite and nonnegative')
-            for m in (config['model'], config.get('director_model')):
+            for m in (config['model'], config.get('director_model'), *(tiers or {}).values()):
                 if not m:
                     continue
                 price=ModelBudget.checked_price(config.get('api_pricing',{}),m['name'])
@@ -413,6 +419,9 @@ class Controller:
             self.budget.owner_limits[tid] = entry['task']['budget']
             if entry.get('deadline_epoch'):self.budget.owner_deadlines[tid]=entry['deadline_epoch']
             self.budget.owner_workspaces[tid]=entry['workspace']
+            tier = entry.get('executor_tier') or (entry.get('task') or {}).get('executor_tier')
+            if tier and tier in (self.config.get('executor_tiers') or {}):
+                self.budget.owner_models[tid] = self.config['executor_tiers'][tier]
         (self.root / 'live').mkdir(exist_ok=True)
         self.publish_live(force=True)
 
@@ -433,7 +442,8 @@ class Controller:
                 'host_evaluation':baseline['host_evaluation']}
             self.state['candidates'].append({'id':tid,'task_id':tid,'return':result,
                 'source':'host_qualified_startpoint','next_plan':None,'plan_status':'not_applicable',
-                'code_parent_candidate_id':None,'followups':[]})
+                'code_parent_candidate_id':None,'family':'baseline','deanchored':False,
+                'inspiration_ids':[],'followups':[]})
         self.save()
 
     def prepare_inputs(self):
@@ -444,6 +454,8 @@ class Controller:
         for i, source in enumerate(self.config['inputs'].get('history_paths', [])):
             snapshot(source, inputs / 'history' / str(i))
         snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
+        if self.config['inputs'].get('deanchor_startpoint'):
+            snapshot(self.config['inputs']['deanchor_startpoint'], inputs / 'deanchor_startpoint')
         if self.config.get('startpoint_manifest'):
             shutil.copyfile(self.config['startpoint_manifest'], inputs / 'STARTPOINT.json')
         write_json(inputs / 'manifest.json', {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
@@ -1065,8 +1077,30 @@ class Controller:
         if source not in allowed:
             raise ValueError('Startpoint is not a common input or an explicitly returned candidate directory')
         resolved_source = allowed[source]
+        tier = task.get('executor_tier')
+        tiers = self.config.get('executor_tiers') or {}
+        if tier is not None:
+            if not isinstance(tier, str) or tier not in tiers:
+                raise ValueError('Unknown executor_tier: ' + str(tier))
+        deanchor = bool(task.get('deanchor', False))
+        raw_inspirations = task.get('inspiration_ids') or []
+        if not isinstance(raw_inspirations, list) or any(not isinstance(cid, str) or not cid for cid in raw_inspirations):
+            raise ValueError('inspiration_ids must be a list of candidate ids')
+        insp_ids = list(dict.fromkeys(raw_inspirations))
+        if insp_ids:
+            if self.config['condition'] == 'I':
+                raise ValueError('Condition I forbids cross-instance inspiration_ids')
+            known_ids = {r.get('id') for r in self.state.get('candidates', []) if r.get('id')}
+            missing = [cid for cid in insp_ids if cid not in known_ids]
+            if missing:
+                raise ValueError('Unknown inspiration candidate_id: ' + ', '.join(missing))
+        deanchor_sp = (self.root / 'inputs/deanchor_startpoint').resolve()
+        if deanchor and resolved_source == common and deanchor_sp.is_dir():
+            resolved_source = deanchor_sp
+        family = task.get('family') if isinstance(task.get('family'), str) and task.get('family') else (task.get('line_id') or tid)
         entry = {'task': task, 'status': 'pending', 'source': str(resolved_source),
-                 'workspace_copy': resolved_source != common,
+                 'workspace_copy': resolved_source not in (common, deanchor_sp),
+                 'executor_tier': tier, 'family': family, 'deanchor': deanchor, 'inspiration_ids': insp_ids,
                  'session': str(uuid.uuid4()), 'workspace': str(self.root / 'tasks' / tid / 'workspace')}
         parent_id = candidate_by_source.get(source)
         if parent_id:
@@ -1087,8 +1121,57 @@ class Controller:
         entry['cpu_slot'] = next(slot for slot in range(self.config['max_executors']) if slot not in occupied_slots)
         self.state['tasks'][tid] = entry
         self.budget.owner_limits[tid] = task['budget']
+        if tier:
+            self.budget.owner_models[tid] = tiers[tier]
         self.save()  # Ownership is durable before launching anything.
         self.event('dispatch', {'task': task})
+
+    def _resolve_model_cfg(self, role, entry):
+        if role == 'director':
+            return self.config.get('director_model') or self.config['model']
+        tier = entry.get('executor_tier') or (entry.get('task') or {}).get('executor_tier')
+        tiers = self.config.get('executor_tiers') or {}
+        if tier and tier in tiers:
+            return tiers[tier]
+        return self.config['model']
+
+    def _archive_children_counts(self):
+        counts = {}
+        for t_id, t_entry in self.state.get('tasks', {}).items():
+            parents = set()
+            for key in ('inherited_candidate_id', 'plan_followup_candidate_id'):
+                pid = t_entry.get(key)
+                if pid and not pid.startswith(t_id + ':'):
+                    parents.add(pid)
+            for pid in parents:
+                counts[pid] = counts.get(pid, 0) + 1
+        return counts
+
+    def _inspiration_records(self, inspiration_ids):
+        records = []
+        by_id = {r.get('id'): r for r in self.state.get('candidates', []) if r.get('id')}
+        for cid in inspiration_ids or []:
+            rec = by_id.get(cid)
+            if not rec:
+                continue
+            compact = self.compact_return(rec.get('return')) or {}
+            cand = compact.get('candidate') or {}
+            t_entry = self.state['tasks'].get(rec['task_id'])
+            ws = (t_entry['workspace'] if t_entry and t_entry.get('status') in TERMINAL
+                  and Path(t_entry['workspace']).exists() else None)
+            c_dir = str(Path(cand['path']).parent) if isinstance(cand, dict) and cand.get('path') else None
+            records.append({
+                'id': cid,
+                'task_id': rec['task_id'],
+                'family': rec.get('family'),
+                'parent_id': rec.get('code_parent_candidate_id'),
+                'workspace': ws,
+                'candidate_dir': c_dir,
+                'candidate_path': cand.get('path') if isinstance(cand, dict) else None,
+                'evaluation': compact.get('evaluation'),
+                'conclusion': compact.get('conclusion'),
+            })
+        return records
 
     def role_mcp_config(self, owner, role, entry):
         config=copy.deepcopy(self.config)
@@ -1112,15 +1195,35 @@ class Controller:
         if invocation > 1:
             evidence = evidence / ('round-' + str(invocation))
         evidence.mkdir(parents=True, exist_ok=True)
+        deanchor = role == 'executor' and bool(entry.get('deanchor'))
+        task_native = copy.deepcopy(self.config.get('native', {}))
+        if 'readonly_paths' in task_native:
+            filtered_ro = []
+            for item in task_native.get('readonly_paths', []):
+                if deanchor and isinstance(item, dict) and item.get('anchor'):
+                    continue
+                filtered_ro.append({k: v for k, v in item.items() if k != 'anchor'} if isinstance(item, dict) else item)
+            task_native['readonly_paths'] = filtered_ro
+        if deanchor:
+            inputs_dir = self.root / 'inputs'
+            base_readonly = [
+                str(p) for p in (
+                    inputs_dir / 'p_path', inputs_dir / 'm_path', inputs_dir / 'startpoint',
+                    inputs_dir / 'deanchor_startpoint', inputs_dir / 'manifest.json',
+                    inputs_dir / 'STARTPOINT.json', inputs_dir / 'executor_role.md',
+                ) if p.exists()
+            ]
+        else:
+            base_readonly = [str(self.root / 'inputs')]
         spec = {'backend': self.config['backend'], 'owner': owner, 'role': role,
                 'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
                 'session': entry['session'],
-                'model': (self.config.get('director_model') or self.config['model'])['name'] if role == 'director' else self.config['model']['name'],
+                'model': self._resolve_model_cfg(role, entry)['name'],
                 'resume': entry.get('resume', False),
                 'cpu_slot': entry.get('cpu_slot', 0),
-                'native': self.config.get('native', {}), 'prompt': prompt,
+                'native': task_native, 'prompt': prompt,
                 'gateway_port': self.gateway_port, 'max_output_tokens': self.config['budget']['max_output_tokens'],
-                'deadline_epoch': entry['deadline_epoch'], 'readonly': [str(self.root / 'inputs')],
+                'deadline_epoch': entry['deadline_epoch'], 'readonly': base_readonly,
                 'fixture': fixture}
         if self.config['backend'] == 'native' and not entry.get('delivery_only'):
             spec['expected_host_commit'] = read_json(self.root / 'VERSIONS.json')['host_commit']
@@ -1138,7 +1241,7 @@ class Controller:
                 ]
             elif (host / 'rsi-host').exists():
                 spec['readonly'].append(str(host / 'rsi-host'))
-        if role == 'director' or self.config['condition']=='D':
+        if role == 'director' or (self.config['condition']=='D' and not deanchor):
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values()
                                  if e['status'] in TERMINAL and Path(e['workspace']).exists()]
         if role == 'director':
@@ -1150,14 +1253,23 @@ class Controller:
             if (self.root / 'candidates').exists():
                 spec['readonly'].append(str(self.root / 'candidates'))
         else:
+            insp_ids = set(entry.get('inspiration_ids') or [])
+            mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id'), *insp_ids}
             for record in self.state['candidates']:
                 cand = (record.get('return') or {}).get('candidate')
                 if not isinstance(cand, dict) or not cand.get('path'):
                     continue
-                if record['task_id'] == owner or (self.config['condition'] == 'D' and record.get('id') in (entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id'))):
+                if record['task_id'] == owner or (self.config['condition'] == 'D' and record.get('id') in mounted_ids):
                     parent = Path(cand['path']).parent
                     if parent.exists() and not parent.is_relative_to(Path(workspace)):
                         spec['readonly'].append(str(parent))
+                    if record.get('id') in insp_ids:
+                        src_entry = self.state['tasks'].get(record['task_id'])
+                        if src_entry and src_entry.get('status') in TERMINAL and Path(src_entry['workspace']).exists():
+                            src_ws = Path(src_entry['workspace'])
+                            if not src_ws.is_relative_to(Path(workspace)):
+                                spec['readonly'].append(str(src_ws))
+            spec['readonly'] = list(dict.fromkeys(spec['readonly']))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
         self.budget.owner_deadlines[owner]=entry['deadline_epoch']
@@ -1205,8 +1317,13 @@ class Controller:
                                                   time.time() + entry['task']['budget']['seconds']))
             if self.config['condition'] == 'D' and self.config.get('closeout', {}).get('seconds', 0):
                 entry['deadline_epoch'] = min(entry['deadline_epoch'], self.config['budget']['deadline_epoch'] - self.config['closeout']['seconds'])
+            inputs_view = read_json(self.root / 'inputs/manifest.json')
+            if entry.get('deanchor'):
+                inputs_view = {**inputs_view, 'history_paths': []}
             context = {'task': entry['task'], 'global_task': self.config['task'],
-                       'inputs': read_json(self.root / 'inputs/manifest.json'), 'execution_startpoint': str(work),
+                       'inputs': inputs_view, 'execution_startpoint': str(work),
+                       'deanchor': bool(entry.get('deanchor', False)),
+                       'inspirations': self._inspiration_records(entry.get('inspiration_ids')),
                        'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
                        'frozen_method_entries': self.method_entries(),
                        'previous_checkpoint': entry.get('return') if entry.get('resume_pending') else None,
@@ -1342,7 +1459,7 @@ class Controller:
         feedback = {tid: self.task_feedback(tid, e)
                     for tid, e in self.state['tasks'].items()}
         for view in feedback.values():
-            view['task']={k:v for k,v in view['task'].items() if k in ('id','line_id','question','hypothesis','startpoint','budget')}
+            view['task']={k:v for k,v in view['task'].items() if k in ('id','line_id','question','hypothesis','startpoint','budget','executor_tier','family','deanchor','inspiration_ids')}
             for key in ('question','hypothesis'):
                 if key in view['task']:view['task'][key]=str(view['task'][key])[:400]
             for key in ('return','previous_return'):view[key]=self.compact_return(view[key])
@@ -1364,8 +1481,31 @@ class Controller:
         context['feedback_detail_location']={'file':str(self.root/'live/STATE.json'),
             'task_key':'tasks[task_id]','decisions_key':'decisions[decision_id]',
             'usage':'Read one selected record, not the entire state file.'}
-        context['candidate_pool']=[{'id':r.get('id'),'task_id':r['task_id'],**self.compact_return(r['return'])}
-            for r in self.state.get('candidates',[])]
+        child_counts = self._archive_children_counts()
+        context['candidate_pool']=[]
+        for r in self.state.get('candidates',[]):
+            t_entry = self.state['tasks'].get(r['task_id'])
+            ws = (t_entry['workspace'] if t_entry and t_entry.get('status') in TERMINAL
+                  and Path(t_entry['workspace']).exists() else None)
+            context['candidate_pool'].append({
+                'id':r.get('id'),'task_id':r['task_id'],
+                'parent_id':r.get('code_parent_candidate_id'),
+                'family':r.get('family'),
+                'children_count':child_counts.get(r.get('id'), 0),
+                'deanchored':bool(r.get('deanchored', False)),
+                'inspiration_ids':list(r.get('inspiration_ids') or []),
+                'workspace':ws,
+                **self.compact_return(r['return']),
+            })
+        if self.config.get('executor_tiers'):
+            context['executor_tiers']={k:v['name'] for k,v in self.config['executor_tiers'].items()}
+        anchor_targets = [
+            item.get('target') or item.get('source')
+            for item in self.config.get('native', {}).get('readonly_paths', [])
+            if isinstance(item, dict) and item.get('anchor')
+        ]
+        if anchor_targets:
+            context['deanchor_anchor_targets'] = anchor_targets
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
         if self.config.get('solution_api'):
@@ -1677,10 +1817,13 @@ class Controller:
                 saved.chmod(0o400)
                 result['candidate'] = {**result['candidate'], 'path': str(saved), 'original_path': str(original)}
             candidate_id=tid+':'+str(entry.get('native_invocations',0))
+            family = result.get('family') if isinstance(result.get('family'), str) and result.get('family') else (entry.get('family') or entry['task'].get('line_id') or tid)
             self.state['candidates'].append({'id':candidate_id,'task_id':tid,'return':copy.deepcopy(result),
                 'next_plan':result.get('next_plan'),
                 'plan_status':'recorded' if result.get('next_plan') else 'not_recorded',
                 'code_parent_candidate_id':entry.get('inherited_candidate_id'),
+                'family':family,'deanchored':bool(entry.get('deanchor',False)),
+                'inspiration_ids':list(entry.get('inspiration_ids') or []),
                 'followups':[]})
             entry['plan_followup_candidate_id']=candidate_id
         if (self.config['backend'] == 'native' and result.get('status') == 'completed'

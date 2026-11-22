@@ -73,9 +73,13 @@ class ModelBudget:
             self.api_price(config['model']['name'])
             if config.get('director_model'):
                 self.api_price(config['director_model']['name'])
+            for tier_cfg in (config.get('executor_tiers') or {}).values():
+                if isinstance(tier_cfg, dict) and tier_cfg.get('name'):
+                    self.api_price(tier_cfg['name'])
         self.server = None
         self.upstreams = set()
         self.owner_limits = {}
+        self.owner_models = {}
         self.owner_phases = {}
         self.owner_deadlines = {}
         self.owner_workspaces = {}
@@ -392,7 +396,11 @@ class ModelBudget:
                     body = self.rfile.read(int(self.headers['Content-Length']))
                     request = json.loads(body)
                     is_director = owner == 'director' or str(owner).startswith('director-')
-                    active_model_cfg = (budget.config.get('director_model') or budget.config['model']) if is_director else budget.config['model']
+                    active_model_cfg = (
+                        (budget.config.get('director_model') or budget.config['model'])
+                        if is_director
+                        else (budget.owner_models.get(owner) or budget.config['model'])
+                    )
                     expected_model = active_model_cfg['name']
                     if request['model'] != expected_model:
                         raise ValueError('Model differs from frozen configuration')
