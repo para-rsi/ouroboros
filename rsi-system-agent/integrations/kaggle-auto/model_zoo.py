@@ -19,9 +19,21 @@ from typing import Any
 SKIP_WORKSPACE_DIRS = {
     '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.git',
     'control', 'uv-cache', 'tmp', 'vllm-cache', 'torchinductor-cache',
-    'triton-cache', 'flashinfer', 'venvs',
+    'triton-cache', 'flashinfer', 'venvs', 'public-assets',
 }
-MAX_WORKSPACE_FILE_BYTES = 50 * 1024 * 1024  # Skip >50MB raw scratch/cache dumps when archiving code
+SKIP_BULK_EXTENSIONS = {
+    '.parquet', '.npz', '.npy', '.nc', '.tif', '.tiff', '.h5', '.hdf5',
+    '.zip', '.tar', '.gz', '.tgz', '.zst', '.bin', '.whl',
+}
+MAX_WORKSPACE_FILE_BYTES = 5 * 1024 * 1024       # 5 MB per workspace file (verified delivery lives in candidate/)
+MAX_WORKSPACE_TOTAL_BYTES = 64 * 1024 * 1024     # 64 MB cap per archived family workspace
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 def _safe_family(name: str) -> str:
@@ -47,15 +59,17 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def _extract_eval_score(cand: dict, metric_name: str | None = None) -> tuple[bool, float | None, bool]:
-    ev = cand.get('evaluation') or {}
+    ret = cand.get('return') if isinstance(cand.get('return'), dict) else {}
+    ev = cand.get('evaluation') or ret.get('evaluation') or {}
     if not isinstance(ev, dict):
         return False, None, False
+    cfg = ev.get('config') if isinstance(ev.get('config'), dict) else {}
     res = ev.get('results') if isinstance(ev.get('results'), dict) else ev
     valid = bool(ev.get('valid', res.get('valid', False)))
     val = ev.get('value')
     if val is None and isinstance(res, dict):
         keys = ([metric_name] if metric_name else []) + [
-            ev.get('config', {}).get('metric') if isinstance(ev.get('config'), dict) else None,
+            cfg.get('metric'),
             'oof_mcrmse', 'dev_resolution_rate', 'heldout_rnnse', 'score', 'value',
             'mean_mae', 'accuracy', 'macro_f1', 'roc_auc',
         ]
@@ -64,6 +78,16 @@ def _extract_eval_score(cand: dict, metric_name: str | None = None) -> tuple[boo
                 val = res[k]
                 break
     delivery = ev.get('delivery')
+    if delivery is None and cfg.get('receipt') and Path(cfg['receipt']).is_file():
+        try:
+            rcpt = _read_json(Path(cfg['receipt']))
+            delivery = rcpt.get('delivery')
+            if val is None and rcpt.get('value') is not None:
+                val = rcpt.get('value')
+            if not valid and rcpt.get('valid'):
+                valid = True
+        except Exception:
+            delivery = None
     if isinstance(delivery, dict):
         deliv_ok = bool(delivery.get('valid'))
     else:
@@ -76,17 +100,17 @@ def _extract_eval_score(cand: dict, metric_name: str | None = None) -> tuple[boo
 
 
 def _copy_clean_workspace(src: Path, dst: Path) -> None:
-    """Copy a workspace cleanly into the zoo with zero external symlinks and no bloated scratch caches."""
+    """Copy a workspace's code/configs cleanly into the zoo (0 symlinks, no multi-GB scratch dumps)."""
     if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True, exist_ok=True)
     src_resolved = src.resolve()
+    total_bytes = 0
     for root_s, dirs, files in os.walk(src_resolved, followlinks=False):
         root_p = Path(root_s)
         rel_root = root_p.relative_to(src_resolved)
-        # Prune scratch/cache/control subtrees
         kept_dirs = []
-        for d in dirs:
+        for d in sorted(dirs):
             if d in SKIP_WORKSPACE_DIRS or d.endswith('.egg-info'):
                 continue
             dp = root_p / d
@@ -95,19 +119,26 @@ def _copy_clean_workspace(src: Path, dst: Path) -> None:
             kept_dirs.append(d)
         dirs[:] = kept_dirs
         target_dir = dst / rel_root
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for f in files:
+        created_dir = False
+        for f in sorted(files):
             if f.endswith(('.pyc', '.pyo')):
                 continue
             fp = root_p / f
             if fp.is_symlink():
                 continue
+            if fp.suffix.lower() in SKIP_BULK_EXTENSIONS:
+                continue
             try:
-                if fp.stat().st_size > MAX_WORKSPACE_FILE_BYTES:
-                    continue
+                sz = fp.stat().st_size
             except OSError:
                 continue
+            if sz > MAX_WORKSPACE_FILE_BYTES or total_bytes + sz > MAX_WORKSPACE_TOTAL_BYTES:
+                continue
+            if not created_dir:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                created_dir = True
             shutil.copy2(fp, target_dir / f)
+            total_bytes += sz
 
 
 def rebuild_zoo_index(zoo_dir: Path, mode: str = 'min', metric: str = 'score') -> dict[str, Any]:
@@ -184,7 +215,10 @@ def export_run_to_zoo(
             metric_mode = metric_mode or cfg.get('mode')
             metric_name = metric_name or cfg.get('metric')
         for c in cand_list:
-            ev_cfg = (c.get('evaluation') or {}).get('config') if isinstance(c, dict) else None
+            if not isinstance(c, dict):
+                continue
+            ev_obj = c.get('evaluation') or (c.get('return') or {}).get('evaluation') or {}
+            ev_cfg = ev_obj.get('config') if isinstance(ev_obj, dict) else None
             if isinstance(ev_cfg, dict):
                 metric_mode = metric_mode or ev_cfg.get('mode')
                 metric_name = metric_name or ev_cfg.get('metric')
@@ -249,7 +283,7 @@ def export_run_to_zoo(
             if src_s and Path(src_s).is_file():
                 src_p = Path(src_s)
                 dst_p = stage / 'candidate' / src_p.name
-                shutil.copyfile(src_p, dst_p)
+                _link_or_copy(src_p, dst_p)
                 if out_key == 'cand':
                     cand_rel = f'{fam}/candidate/{src_p.name}'
                 else:
@@ -279,7 +313,7 @@ def export_run_to_zoo(
             'candidate_rel': cand_rel,
             'delivery_rel': deliv_rel,
             'workspace_rel': ws_rel,
-            'summary': str(ret.get('summary') or ret.get('notes') or '')[:400],
+            'summary': str(ret.get('conclusion') or ret.get('summary') or ret.get('notes') or '')[:400],
         }
         _write_json(stage / 'METADATA.json', meta)
         if fam_dir.exists():
