@@ -103,6 +103,34 @@ class MCPBindingTests(unittest.TestCase):
         resp = tools.request(work, '3lc_run', {'id': 'orig', 'operation': 'import'})
         self.assertEqual(resp['status'], 'running')
 
+    def test_gpu_control_wait_seconds_wakes_early_and_strips_host_payload(self):
+        import threading, time
+        work = self.root / 'GpuWait'
+        work.mkdir()
+        cfg = {'mcp': {
+            'tool_capabilities': ['gpu_run', 'gpu_control'],
+            'binding': {'gpu_mib': 76000, 'gpu_host': 'gpu03'},
+            'research_service_python': '/usr/bin/python3',
+            'resource_service_python': '/usr/bin/python3',
+        }}
+        prepare(work, cfg, time.time() + 120, '/fixture/host')
+        write_json(work / 'GPU_RESPONSE.json', {'id': 'train-1', 'job_id': 'job-42', 'status': 'running'})
+        write_json(work / 'GPU_CONTROL_RESPONSE.json', {'id': 'wait-1', 'status': 'observed', 'job': {'job_id': 'job-42', 'status': 'completed'}})
+        def finish_soon():
+            time.sleep(0.35)
+            write_json(work / 'GPU_RESPONSE.json', {'id': 'train-1', 'job_id': 'job-42', 'status': 'completed'})
+        t = threading.Thread(target=finish_soon, daemon=True)
+        t.start()
+        t0 = time.time()
+        resp = tools.request(work, 'gpu_control', {'id': 'wait-1', 'job_id': 'job-42', 'action': 'status', 'wait_seconds': 20})
+        elapsed = time.time() - t0
+        t.join(timeout=2)
+        self.assertEqual(resp['status'], 'observed')
+        self.assertLess(elapsed, 5.0)
+        sent = read_json(work / 'GPU_CONTROL_REQUEST.json')
+        self.assertNotIn('wait_seconds', sent)
+        self.assertEqual(sent, {'id': 'wait-1', 'job_id': 'job-42', 'action': 'status'})
+
 
 if __name__ == '__main__':
     unittest.main()

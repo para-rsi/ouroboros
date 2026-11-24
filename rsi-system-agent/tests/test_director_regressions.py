@@ -78,6 +78,14 @@ class DirectorRegressionTests(unittest.TestCase):
             write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'old'})
             (evidence/'events.jsonl').write_text(json.dumps(event)+'\n')
             self.assertIsNone(native_recovery_reason(evidence))
+        # Transient upstream Codex 429 Too Many Requests (without quota exhaustion) resumes with backoff.
+        write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'old','failure':'CODEX_TURN_FAILED',
+                                         'native_error':{'message':'exceeded retry limit, last status: 429 Too Many Requests'}})
+        self.assertEqual(native_recovery_reason(evidence),'provider_transport')
+        # Quota exhaustion with 429 text remains non-retryable.
+        write_json(evidence/'EXIT.json',{'exit_code':1,'session_id':'old','failure':'CODEX_TURN_FAILED',
+                                         'native_error':{'message':'429 Too Many Requests: insufficient_quota'}})
+        self.assertIsNone(native_recovery_reason(evidence))
         write_json(evidence/'EXIT.json',{'exit_code':1,'native_error':{'message':message}})
         revision=c.state['revision']
         c.collect_return('a',entry)

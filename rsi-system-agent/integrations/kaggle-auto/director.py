@@ -365,7 +365,13 @@ def native_recovery_reason(evidence):
     if error and transport_interrupted(json.dumps(error)):
         return 'provider_transport'
     message=error.get('message') if isinstance(error,dict) else error
-    if message and 'unexpected status 502 Bad Gateway' in message:
+    msg_low=str(message or '').lower()
+    if message and (
+            'unexpected status 502 bad gateway' in msg_low
+            or 'unexpected status 503' in msg_low
+            or 'unexpected status 504' in msg_low
+            or ('429 too many requests' in msg_low and not any(
+                w in msg_low for w in ('insufficient_quota', 'usage limit', '额度不足', 'quota exceeded', 'billing')))):
         return 'provider_transport'
     if message and message.strip() in ('Incomplete response returned, reason: length',
                                      'Incomplete response returned, reason: max_output_tokens'):
