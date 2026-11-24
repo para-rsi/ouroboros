@@ -15,25 +15,56 @@ def public_download_environment(kind):
     return environment
 
 
-def _hf_sha(repo, revision='main'):
-    """Resolve HF revision using the deployment's public network route."""
+DEFAULT_PYTHON_DEP_EXCLUDES = (
+    'torch', 'torchvision', 'torchaudio', 'triton',
+    'numpy', 'scipy', 'pandas', 'scikit-learn',
+)
+
+
+def _hf_token():
+    token = os.environ.get('HF_TOKEN')
+    if not token:
+        token_path = Path.home() / '.cache/huggingface/token'
+        if token_path.is_file():
+            token = token_path.read_text().strip()
+    return token or None
+
+
+def _hf_routes():
+    """Return ordered (endpoint, proxy_or_none) routes: direct mirror first, then official hub via proxy."""
+    proxy = os.environ.get('RSI_PUBLIC_PROXY') or os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+    explicit = os.environ.get('HF_ENDPOINT', '').strip().rstrip('/')
+    routes = []
+    if explicit:
+        routes.append((explicit, None if 'hf-mirror.com' in explicit else proxy))
+        if explicit != 'https://huggingface.co':
+            routes.append(('https://huggingface.co', proxy))
+    else:
+        routes.append(('https://hf-mirror.com', None))
+        routes.append(('https://huggingface.co', proxy))
+    return routes
+
+
+def _hf_sha(repo, revision='main', repo_type='model'):
+    """Resolve HF model or dataset revision across direct mirror and official hub routes."""
+    from urllib.parse import quote
     from urllib.request import Request, build_opener, ProxyHandler
-    endpoint=os.environ.get('HF_ENDPOINT','https://hf-mirror.com').rstrip('/')
-    try:
-        proxy=os.environ.get('RSI_PUBLIC_PROXY')
-        opener=build_opener(ProxyHandler({'http':proxy,'https':proxy}) if proxy else ProxyHandler())
-        from urllib.parse import quote
-        url = endpoint+'/api/models/'+repo+'/revision/'+quote(revision, safe='')
-        headers = {'User-Agent': 'rsi-assets'}
-        token = os.environ.get('HF_TOKEN')
-        if not token:
-            token_path = Path.home()/'.cache/huggingface/token'
-            if token_path.is_file(): token = token_path.read_text().strip()
-        if token: headers['Authorization'] = 'Bearer '+token
-        with opener.open(Request(url,headers=headers),timeout=25) as response:
-            return json.load(response).get('sha')
-    except Exception:
-        return None
+    api_kind = 'datasets' if repo_type == 'dataset' else 'models'
+    headers = {'User-Agent': 'rsi-assets'}
+    token = _hf_token()
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    for endpoint, proxy in _hf_routes():
+        try:
+            opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy} if proxy else {}))
+            url = f"{endpoint}/api/{api_kind}/{repo}/revision/{quote(revision, safe='')}"
+            with opener.open(Request(url, headers=headers), timeout=25) as response:
+                sha = json.load(response).get('sha')
+                if sha:
+                    return sha
+        except Exception:
+            continue
+    return None
 
 
 def _github_sha(repo, revision='HEAD'):
@@ -82,7 +113,7 @@ def _resolve_asset(kind, ref, version=None, mode=None):
     kind = 'kernel_output' if kind == 'kernel' else kind
     embedded = None
     base_ref = ref
-    if kind in ('hf', 'github'):
+    if kind in ('hf', 'hf_dataset', 'github'):
         base_ref, _, embedded = ref.partition('@')
         if not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', base_ref):
             raise ValueError(f'Invalid {kind} repository reference')
@@ -100,9 +131,10 @@ def _resolve_asset(kind, ref, version=None, mode=None):
         raise ValueError('latest mode requires an unversioned ref; use pinned for a specified version')
     if mode == 'pinned' and not requested:
         raise ValueError('Pinned mode requires a version')
-    if kind == 'hf':
+    if kind in ('hf', 'hf_dataset'):
         revision = requested or 'main'
-        resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _hf_sha(base_ref, revision)
+        repo_type = 'dataset' if kind == 'hf_dataset' else 'model'
+        resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _hf_sha(base_ref, revision, repo_type=repo_type)
         if not resolved: raise ValueError('HF revision lookup failed; cached version is not confirmed current')
         download_ref = base_ref+'@'+resolved
     elif kind == 'github':
@@ -145,13 +177,16 @@ def process_assets(workspace):
             output=workspace/'artifacts/public-assets/python'/request['id']
             result_path=workspace/'control/support-receipts/public_asset'/f"{request['id']}-download.json"
             result=_prepare_python(ref,output,result_path,binding['deadline_epoch'],request.get('version'),
-                                   workspace=workspace,python_version=request.get('python_version'))
+                                   workspace=workspace,python_version=request.get('python_version'),
+                                   include_deps=bool(request.get('include_deps', False)),
+                                   exclude_packages=request.get('exclude_packages'))
             receipt.update(status=result['status'],result=result)
             receipt['ended_epoch']=time.time();save(record,receipt);save(response,receipt)
             return receipt
-        if kind not in ('dataset','model','kernel_output','hf','github') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
-            raise ValueError('Use a Kaggle dataset/model/kernel_output reference, owner/model@revision for HF, or owner/repo@revision for GitHub')
-        base=workspace/'artifacts/public-assets'/ref.replace('/','__')
+        if kind not in ('dataset','model','kernel_output','hf','hf_dataset','github') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
+            raise ValueError('Use a Kaggle dataset/model/kernel_output reference, owner/repo[@revision] for hf/hf_dataset, or owner/repo[@revision] for github')
+        slug_name = ('hf-dataset__' + ref.replace('/', '__')) if kind == 'hf_dataset' else ref.replace('/', '__')
+        base=workspace/'artifacts/public-assets'/slug_name
         _, download_ref, resolved, mode, latest_check, requested = _resolve_asset(
             kind, ref, request.get('version'), request.get('mode'))
         output=base/'versions'/resolved if resolved else base
@@ -198,18 +233,70 @@ def process_assets(workspace):
 
 HF_CLI = os.environ.get('HF_CLI', str(Path(sys.executable).parent / 'hf'))
 
-def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=None,python_version=None):
-    """Resolve one requested wheel into a task-local overlay, reusing uv's cache."""
-    from packaging.requirements import Requirement
+def _parse_python_requirement(ref, version=None):
+    """Parse a PyPI package requirement with stdlib fallback when `packaging` is absent."""
+    raw = str(ref or '').strip()
+    if not raw:
+        raise ValueError('PyPI package requirement is required')
+    try:
+        from packaging.requirements import Requirement
+        req = Requirement(raw)
+        if req.url:
+            raise ValueError('Use a PyPI package requirement, not a direct or authenticated URL')
+        if version:
+            if req.specifier and str(version) not in req.specifier:
+                raise ValueError('Requested version conflicts with requirement')
+            req = Requirement(req.name + '==' + str(version))
+        return req.name, str(req), (lambda v: (not req.specifier) or (str(v) in req.specifier))
+    except ImportError:
+        if '@' in raw or '://' in raw or raw.startswith(('/', '.', '~')):
+            raise ValueError('Use a PyPI package requirement, not a direct or authenticated URL')
+        m = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([A-Za-z0-9._,-]+)\])?\s*(.*)', raw)
+        if not m:
+            raise ValueError(f'Invalid PyPI package requirement: {raw}')
+        name, extras, spec = m.group(1), m.group(2), m.group(3).strip()
+        if spec and not re.fullmatch(r'([<>!=~]=?\s*[A-Za-z0-9.*+-]+)(\s*,\s*[<>!=~]=?\s*[A-Za-z0-9.*+-]+)*', spec):
+            raise ValueError(f'Invalid PyPI version specifier: {spec}')
+        def _vkey(v):
+            parts = []
+            for tok in re.split(r'[._-]', str(v).strip()):
+                parts.append((0, int(tok)) if tok.isdigit() else (1, tok.lower()))
+            return tuple(parts)
+        def _matches(ver, sp=spec):
+            if not sp:
+                return True
+            vk = _vkey(ver)
+            for clause in sp.split(','):
+                cm = re.fullmatch(r'(==|!=|>=|<=|>|<|~=)\s*([A-Za-z0-9.*+-]+)', clause.strip())
+                if not cm:
+                    return False
+                op, rhs = cm.group(1), cm.group(2)
+                if op == '==' and rhs.endswith('.*'):
+                    if not str(ver).startswith(rhs[:-1]):
+                        return False
+                    continue
+                rk = _vkey(rhs)
+                if op == '==' and vk != rk: return False
+                elif op == '!=' and vk == rk: return False
+                elif op == '>=' and not (vk >= rk): return False
+                elif op == '<=' and not (vk <= rk): return False
+                elif op == '>' and not (vk > rk): return False
+                elif op == '<' and not (vk < rk): return False
+                elif op == '~=' and not (vk >= rk): return False
+            return True
+        if version:
+            if spec and not _matches(str(version), spec):
+                raise ValueError('Requested version conflicts with requirement')
+            spec = '==' + str(version)
+        requested = name + (f'[{extras}]' if extras else '') + spec
+        return name, requested, (lambda v, sp=spec: _matches(v, sp))
+
+
+def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=None,python_version=None,include_deps=False,exclude_packages=None):
+    """Resolve one requested wheel (and optional lightweight deps) into a task-local overlay, reusing uv's cache."""
     output=Path(output);target=output/'files';output.mkdir(parents=True,exist_ok=True)
     try:
-        requirement=Requirement(ref)
-        if requirement.url:raise ValueError('Use a PyPI package requirement, not a direct or authenticated URL')
-        if version:
-            if requirement.specifier and version not in requirement.specifier:
-                raise ValueError('Requested version conflicts with requirement')
-            requirement=Requirement(requirement.name+'=='+str(version))
-        requested=str(requirement)
+        req_name, requested, version_matches = _parse_python_requirement(ref, version)
         py_ver=python_version or os.environ.get('RSI_TARGET_PYTHON_VERSION')
         if py_ver and not re.fullmatch(r'3\.\d+(?:\.\d+)?',str(py_ver)):
             raise ValueError('python_version must be a Python 3 minor/patch version such as 3.12')
@@ -217,15 +304,28 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
         source=output/'SOURCE.json'
         if source.exists():
             previous=load(source)
-            if previous['requested_requirement']!=requested or (py_ver and previous.get('target_python_version')!=str(py_ver)):
+            if (previous['requested_requirement']!=requested
+                    or (py_ver and previous.get('target_python_version')!=str(py_ver))
+                    or bool(previous.get('dependencies_installed'))!=bool(include_deps)):
                 raise ValueError('Preserve the existing package snapshot and use a new request ID')
             save(result_path,previous);return previous
         uv=shutil.which('uv')
         if not uv:raise RuntimeError('uv is required by this Host deployment')
         if time.time()>=deadline:raise TimeoutError('Original asset preparation deadline exhausted')
         python_args=['--python-version',str(py_ver)] if py_ver else ['--python',target_python]
+        dep_args=['--no-deps']
+        excluded=[]
+        if include_deps:
+            dep_args=[]
+            raw_excludes=DEFAULT_PYTHON_DEP_EXCLUDES if exclude_packages is None else exclude_packages
+            req_norm=re.sub('[-_.]+','-',req_name).lower()
+            excluded=[str(p).strip() for p in raw_excludes if str(p).strip() and re.sub('[-_.]+','-',str(p).strip()).lower()!=req_norm]
+            if excluded:
+                ex_file=output/'excludes.txt'
+                ex_file.write_text('\n'.join(excluded)+'\n',encoding='utf-8')
+                dep_args=['--excludes',str(ex_file)]
         command=[uv,'--no-config','pip','install',*python_args,'--target',str(target),
-            '--no-deps','--no-build','--default-index',os.environ.get('UV_DEFAULT_INDEX','https://pypi.org/simple'),requested]
+            *dep_args,'--no-build','--default-index',os.environ.get('UV_DEFAULT_INDEX','https://pypi.org/simple'),requested]
         save(output/'COMMAND.json',{'argv':command,'deadline_epoch':deadline})
         with (output/'prepare.log').open('a') as log:
             done=subprocess.run(command,env=public_download_environment('python'),stdout=log,
@@ -233,16 +333,18 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
         if done.returncode:raise RuntimeError('Python package preparation failed; inspect task-local prepare.log')
         distributions=list(importlib.metadata.distributions(path=[str(target)]))
         matching=[d for d in distributions if re.sub('[-_.]+','-',d.metadata['Name']).lower()==
-                  re.sub('[-_.]+','-',requirement.name).lower()]
+                  re.sub('[-_.]+','-',req_name).lower()]
         if len(matching)!=1:raise ValueError('Prepared package metadata is missing or ambiguous')
         distribution=matching[0]
-        if requirement.specifier and distribution.version not in requirement.specifier:
+        if not version_matches(distribution.version):
             raise ValueError('Prepared package version differs from the request')
         files=[p for p in target.rglob('*') if p.is_file()]
         result={'status':'ready','kind':'python','requested_requirement':requested,
             'resolved_version':distribution.version,'files_directory':str(target),'file_count':len(files),
-            'bytes':sum(p.stat().st_size for p in files),'source_url':'https://pypi.org/project/'+requirement.name+'/'+distribution.version+'/',
-            'requires_dist':distribution.requires or [],'dependencies_installed':False,
+            'bytes':sum(p.stat().st_size for p in files),'source_url':'https://pypi.org/project/'+req_name+'/'+distribution.version+'/',
+            'requires_dist':distribution.requires or [],'dependencies_installed':bool(include_deps),
+            'installed_distributions':sorted(f"{d.metadata['Name']}=={d.version}" for d in distributions),
+            'excluded_dependencies':excluded,
             'target_runtime_validation':'not_run','preparation_python':str(py_ver) if py_ver else sys.version.split()[0],
             'usage':'Prepend workspace_relative_directory (or files_directory on local runs) to PYTHONPATH in the chosen execution runtime; verify imports and required dependency versions there.',
             'retrieved_epoch':time.time()}
@@ -257,14 +359,15 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
         save(result_path,result);return result
 
 
-def _download_hf(ref, output, result_path):
+def _download_hf(ref, output, result_path, repo_type='model'):
     output = Path(output); data = output / 'files'
+    kind_label = 'hf_dataset' if repo_type == 'dataset' else 'hf'
     try:
         output.mkdir(parents=True, exist_ok=True)
         repo, _, revision = ref.partition('@')
         if not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', repo):
-            raise ValueError('HF ref must be owner/model[@revision]')
-        resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _hf_sha(repo, revision or 'main')
+            raise ValueError('HF ref must be owner/repo[@revision]')
+        resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _hf_sha(repo, revision or 'main', repo_type=repo_type)
         if not resolved: raise ValueError('Cannot resolve HF revision')
         if (output / 'SOURCE.json').exists():
             cached = load(output / 'SOURCE.json')
@@ -273,39 +376,57 @@ def _download_hf(ref, output, result_path):
             save(result_path, cached); return
         data.mkdir(exist_ok=True)
         index = load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
-        cached = index.get('hf:'+repo+'@'+resolved)
+        source_url = ('https://huggingface.co/datasets/' if repo_type == 'dataset' else 'https://huggingface.co/') + repo
+        cached = index.get(f'{kind_label}:{repo}@{resolved}')
         if cached:
             source = Path(cached['files_directory'])
             if not source.is_dir(): raise ValueError('Prepared HF cache is missing')
             subprocess.run(['cp', '-a', '--reflink=auto', str(source)+'/.', str(data)], check=True)
             files = [p for p in data.rglob('*') if p.is_file()]
             if not files: raise ValueError('Prepared HF cache is empty')
-            result = {'status':'ready', 'kind':'hf', 'ref':ref, 'repo':repo,
+            result = {'status':'ready', 'kind':kind_label, 'repo_type':repo_type, 'ref':ref, 'repo':repo,
                       'revision':revision, 'resolved_version':resolved, 'files_directory':str(data),
                       'file_count':len(files), 'bytes':sum(p.stat().st_size for p in files),
-                      'prepared_cache_used':True, 'source_url':'https://huggingface.co/'+repo,
+                      'prepared_cache_used':True, 'source_url':source_url,
                       'retrieved_epoch':time.time()}
             save(output/'SOURCE.json',result);save(result_path,result);return
-        environment = os.environ.copy()
-        environment['HF_ENDPOINT'] = os.environ.get('HF_ENDPOINT', 'https://hf-mirror.com')
-        environment['HF_HUB_DISABLE_TELEMETRY'] = '1'
-        command = [HF_CLI, 'download', repo, '--local-dir', str(data)]
-        command += ['--revision', resolved]
-        proc = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=4 * 3600)
-        if proc.returncode != 0:
-            raise RuntimeError('hf download failed: ' + (proc.stderr or proc.stdout)[-300:])
+        last_err = ''
+        used_endpoint = None
+        token = _hf_token()
+        for endpoint, route_proxy in _hf_routes():
+            environment = os.environ.copy()
+            for key in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):
+                if route_proxy:
+                    environment[key] = route_proxy
+                else:
+                    environment.pop(key, None)
+            environment['HF_ENDPOINT'] = endpoint
+            environment['HF_HUB_DISABLE_TELEMETRY'] = '1'
+            if token:
+                environment['HF_TOKEN'] = token
+            command = [HF_CLI, 'download', repo]
+            if repo_type == 'dataset':
+                command += ['--repo-type', 'dataset']
+            command += ['--local-dir', str(data), '--revision', resolved]
+            proc = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=4 * 3600)
+            if proc.returncode == 0:
+                used_endpoint = endpoint
+                break
+            last_err = (proc.stderr or proc.stdout)[-300:]
+        if used_endpoint is None:
+            raise RuntimeError('hf download failed: ' + last_err)
         files = [p for p in data.rglob('*') if p.is_file()]
         if not files:
             raise ValueError('Empty HF download')
-        result = {'status': 'ready', 'kind': 'hf', 'ref': ref, 'repo': repo,
+        result = {'status': 'ready', 'kind': kind_label, 'repo_type': repo_type, 'ref': ref, 'repo': repo,
                   'revision': revision or 'main', 'resolved_version': resolved, 'files_directory': str(data),
                   'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
-                  'source_url': 'https://huggingface.co/' + repo,
-                  'license': 'see model card; verify before redistribution',
+                  'source_url': source_url, 'download_endpoint': used_endpoint,
+                  'license': 'see model/dataset card; verify before redistribution',
                   'retrieved_epoch': time.time()}
         save(output / 'SOURCE.json', result); save(result_path, result)
     except Exception as error:
-        save(result_path, {'status': 'failed', 'kind': 'hf', 'ref': ref,
+        save(result_path, {'status': 'failed', 'kind': kind_label, 'ref': ref,
                            'error_type': type(error).__name__, 'error': str(error)[:300]})
 
 
@@ -481,7 +602,8 @@ def download(kind,ref,output,result_path):
     import tarfile,zipfile
     from rsi_agent.host_tools.sources import host_kaggle_api
     kind = 'kernel_output' if kind == 'kernel' else kind
-    if kind=='hf':return _download_hf(ref,output,result_path)
+    if kind=='hf':return _download_hf(ref,output,result_path,repo_type='model')
+    if kind=='hf_dataset':return _download_hf(ref,output,result_path,repo_type='dataset')
     if kind=='github':return _download_github(ref,output,result_path)
     if kind=='kernel_output':return _download_kernel_output(ref,output,result_path)
     output=Path(output);raw=output/'original';data=output/'files'

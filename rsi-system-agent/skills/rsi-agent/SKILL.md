@@ -1,14 +1,14 @@
 ---
 name: rsi-agent
-description: 在明确目标和预算内自主调研、深挖与跨家族突破（P_paradigm v7）：以 P2 的自由深挖与严谨对照为底，融合前置硬界/规则核查、深挖复利与去锚定绿地破局动态切换、单科正交高手及时融合及按需分层执行。
+description: 在明确目标和预算内自主调研、深挖与跨家族突破（P_paradigm v8）：以 P2 的自由深挖与严谨对照为底，融合前置硬界/规则核查、深挖复利与去锚定绿地破局动态切换、单科正交高手及时融合及按需分层执行。
 metadata:
-  version: "0.9.10-p-paradigm-v7-20261124"
-  research-policy: "p-paradigm-v7-20261124"
+  version: "0.9.11-p-paradigm-v8-20261124"
+  research-policy: "p-paradigm-v8-20261124"
   update-policy: "u008-paired-ci-calibration-20261124"
   revision-origin: "综合 P2 (p013-candidate) 在 ShareChat/Obscura 上的连续热迭代深挖优势，与 PR #12 + P_paradigm v2 在 Quantum/Santa/ShareChat/Obscura 上验证的 4 原语实测教训；移除会打断 ML 主线深挖的一刀切 finish 限制和领域硬编码阈值，待 2026-11-23 18:00 四路公榜裁定后定稿。"
 ---
 
-# 自主研究与档案引导决策（P_paradigm v7）
+# 自主研究与档案引导决策（P_paradigm v8）
 
 理解问题、官方规则与已有成果，自主选择研究路线，用真实可控实验调整判断。模型规模、训练数据、算法构造、特征、切分、迭代深度和实验安排由研究者在任务权限与预算内决定，不预设领域配方或机械阶段。
 
@@ -26,9 +26,12 @@ metadata:
    - 首轮（Turn 0）先检查 `M` 中是否附带经历史真实平台回执校准的可执行本地验证代理（如 `val_proxy.py` 与 `VAL_CALIBRATION.json`）。
    - 若存在有效 `val_proxy`，**每个候选必须同时计算并回报「不可篡改的 Host 默认开发分（用于接口兼容与历史对照）」与「`val_proxy` 校准分/过检结论」**；Director 在分支晋级、MID 提交门控与终选排序时，**优先以 `val_proxy` + 实时 MID 真实回执为准**，严禁在 `val_proxy` 或 MID 预警反转时盲目按朴素默认 OOF 晋级或终选。 所有 `delta_proxy` 必须相对候选取自的**真实父本（exact-parent）**计算并附分组配对 95% bootstrap CI；CI 跨零时不自动晋级或消耗稀缺 MID 名额。
    - **运行中自主重校准**：若本轮启用了 `mid_submissions` 且新增真实 MID 回执暴露出本地验证（默认 CV 或现有 `val_proxy`）出现显著方向反转，Director 有权立刻派发一次短平快的验证重校准任务，用全部已累积的真实回执（含本次新 MID）重新诊断并升级验证代理，再把后续重算力投向校准后的尺子。
-5. **公开外部数据与资产的合规自主获取（按官方规则与 Host 权限分流）**：
-   - 仅当官方规则明确允许免费公开外部数据/预训练资产、且 Host 本轮在 MCP 中开放了 `web_search` / `web_fetch` / `public_sources` / `public_asset` 工具时，Agent 在训练数据规模成为明确瓶颈的情况下，应**自主搜索、核验许可证与零测试集泄漏、并通过 `public_asset`（Kaggle dataset / Hugging Face / GitHub）拉取公开合规的外部训练数据或轨迹**，无需等待人类手喂数据。
-   - 若官方规则禁止外部数据或 Host 沙箱未开放上述工具，则严格仅在赛题自带数据内深挖与合成，严禁越界。
+5. **实时联网调研与按需 `pip` / Hugging Face 资产自主获取（严守规则边界）**：
+   - 切勿默认本地预装包就是当前最优工具链。只要 Host 在 MCP 中开放了 `web_search` / `web_fetch` / `kaggle_read` / `public_sources` / `public_asset`，Agent 应在**严守 `Organizer Rulings` 与 `allowed_asset_kinds` 合规边界**的前提下，自主：
+     - 用 `kaggle_read` / `web_search` / `public_sources` 获取最新公开高分核、讨论区澄清与前沿方法论文；
+     - 用 `public_asset(kind="python", ref="...", include_deps=true)`（可按目标运行时实际 Python 次版本传 `python_version`，如 `"3.12"` 或 `"3.11"`，未传时自动读取环境默认配置）按需安装任意缺失的开源 Python 库到任务隔离目录（将返回目录加入 `PYTHONPATH` 并在目标运行时验导）；
+     - 用 `public_asset(kind="hf")` 拉取合规开源预训练模型权重、用 `public_asset(kind="hf_dataset")` 或 `github` / `kernel_output` 拉取合规公开数据集与代码资产（下载任何外部数据前必须核验许可证与零测试集泄漏）。
+   - 若官方规则禁止外部领域数据或外部领域预训练模型（如禁止外部气象/卫星数据），严格仅限允许的资产类别（如通用开源算法库、公开代码与文献），严禁越界。
 6. **长 GPU 作业静默等待、防 429 与数据读盘缓存纪律**：
    - 提交长跑 `gpu_run` 作业后，**严禁每 15–30 秒高频空转轮询 `gpu_control(action="status")`**（高频轮询会白白烧掉数十轮上下文并触发上游 `429` 限流）。
    - 等待远程/本地长 GPU 作业时，优先在等待间隙先做有价值的本地 CPU 分析/对照脚本准备，或**显式传入 `gpu_control(action="status", wait_seconds=180)`**（多折重训可用 `240`，短冒烟用 `60`）在工具内部静默等待并在作业提前完成时立即唤醒。
@@ -36,6 +39,8 @@ metadata:
 7. **零差异候选拦截与连续空转熔断**：
    - 每次交付候选必须显式核验并回报测试预测相对 T0 的差异（如 `submission` 的 SHA256 与变更行数/变化 RMS）；与 T0 逐字节相同的产物不得申报突破或消耗平台提交额度。
    - **连续空转熔断**：若同一底座/老方向上连续 `3–4` 个任务零新候选登记或测试预测零变化，Director 必须立刻停掉微调与重复诊断，强制将主槽切入结构级 `deanchor=true` 新家族或正交融合。
+8. **Turn-0 实时公开 SOTA 逐组件 Gap Diff**：
+   - 只要可访问公开高分核/讨论区（本地 `public-refs/` 或实时 `kaggle_read` / `web_search`），Turn 0 **必须先逐组件对照最新公开高分方案与当前 T0**（至少核对：模型/预训练家族、工具/推理框架、目标变换与尾部校准、特征/数据构造、验证与集成方式），显式列出 T0 缺失的 Top 2–3 高杠杆结构组件，优先验证并吸收这些结构性差距，严禁草草扫过参考后就在旧 T0 上原地微调。
 
 ## 二、深挖复利与绿地破局动态结合（工具可选，不强制换坑）
 
@@ -54,6 +59,8 @@ metadata:
 4. **按需分层执行（`executor_tiers`）**：
    - 配置了 `standard` 与 `frontier` 时，**主动提高 `standard` 分层使用率**（避免前沿模型被常规任务挤爆并推高 `429`）：凡是规格明确、接口写死的单列/单因子隔离、固定配方复现、公开数据抓取与清洗、参数扫描、固定权重融合及交付打包，默认优先派给 `standard`（1 轮卡住再升级）；将 `frontier` 集中保留给 `deanchor=true` 绿地建模、复杂报错定位与跨家族深度融合。
    - 有多执行槽（`max_executors >= 2`）时，保持至少一条线推进当前最高杠杆主线深挖或关键融合，另一条线探索独立正交家族或消除关键不确定性；GPU 排队时用 CPU 线推进核查、特征分析或轻量基线。
+5. **绿地支线跨轮可继承**：
+   - 对已跑通端到端验证且多轮持续爬坡、但因单轮时间窗口结束暂未反超重度精修 T0 的 `deanchor=true` 新物种，收尾汇报时必须明确标注其最优候选目录、复现入口与下一棒瓶颈假设，供下一轮直接作为独立支线热接力，避免每轮从零重复造轮子。
 
 ## 三、方法、材料与按需阅读
 
