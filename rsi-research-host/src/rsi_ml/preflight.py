@@ -179,7 +179,8 @@ def check(config_path, workspace, *, native=False, modules=()):
     python = (Path(executable) if Path(executable).is_absolute() else config_path.parent / executable).absolute() if executable else None
     add('native_python', 'pass' if python and os.access(python, os.X_OK) else 'fail',
         str(python) if python else None, 'The configured interpreter must be executable.')
-    cli = settings.get(settings.get('executor', 'claude'))
+    executor = settings.get('executor', 'claude')
+    cli = settings.get(executor) or (executable if executor == 'thin_loop' else None)
     add('native_cli', 'pass' if cli and os.access(path(cli), os.X_OK) else 'fail',
         cli, 'Executable presence does not test model routing or authentication.')
     probe_blockers = [name for name in report['blockers'] if name in

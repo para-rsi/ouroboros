@@ -94,8 +94,10 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     cli = (execution or {}).get('cli', {})
     gateway = (execution or {}).get('model_gateway')
     model = cli.get('model', MODEL)
-    codex = native.get('executor', 'claude') == 'codex'
-    client = Path(native['codex'] if codex else native.get('claude', CLIENT))
+    executor = native.get('executor', 'claude')
+    codex = executor == 'codex'
+    thin_loop = executor == 'thin_loop'
+    client = Path(native['codex'] if codex else (native.get('python', ENV / 'bin/python') if thin_loop else native.get('claude', CLIENT)))
     interpreter = str(native.get('python', ENV / 'bin/python'))
     mounts = workspace / 'control/RESOURCE_MOUNTS.json'
     if mounts.is_file():
@@ -181,6 +183,9 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         if (workspace / name).exists():
             readonly.append(str((workspace / name).resolve()))
     readonly.extend(p if isinstance(p, dict) else str(Path(p).resolve()) for p in readonly_extra)
+    extra_env = {}
+    if thin_loop and native.get('thin_loop_pythonpath'):
+        extra_env['PYTHONPATH'] = ':'.join(str(p) for p in native['thin_loop_pythonpath'])
     job = {'rootfs': str(rootfs), 'workspace': str(workspace), 'config': str(workspace / '.agent-home') if codex else '/tmp/no-codex',
            'deadline_epoch': deadline,
            'python_bin': native.get('python_bin', str(workspace / '.venv/bin')), 'threads': threads, 'cpu_slot': cpu_slot,
@@ -188,7 +193,11 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
            'readonly': readonly, 'writable': [str(workspace), str((workspace / 'artifacts').resolve())],
            'socket': str(socket_path), 'bash': str(shell), 'command': command,
            'prompt': prompt if command_override is None else '',
-           'ds41_agent': command_override is None and not codex, 'codex_agent': codex and command_override is None, 'model': model,
+           'ds41_agent': command_override is None and not codex and not thin_loop,
+           'codex_agent': codex and command_override is None,
+           'thin_loop_agent': thin_loop and command_override is None,
+           'extra_env': extra_env,
+           'model': model,
            'model_max_output_tokens': cli.get('max_output_tokens', 16384),
            'mcp_tool_timeout_ms': min((execution or {}).get('mcp', {}).get('tool_timeout_ms', 300000), max(1, int((deadline-time.time())*1000))),
            'model_base_url': 'http://model.rsi' if gateway else os.environ.get('RSI_MODEL_BASE_URL', 'https://cloud.phanthy.com/phanrouter')}

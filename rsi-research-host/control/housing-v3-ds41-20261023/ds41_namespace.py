@@ -128,6 +128,10 @@ def main():
  if j.get('deadline_epoch') is not None:env['RSI_NATIVE_DEADLINE_EPOCH']=str(j['deadline_epoch'])
  if j.get('mcp_tool_timeout_ms') is not None:env['MCP_TOOL_TIMEOUT']=str(j['mcp_tool_timeout_ms'])
  if j.get('codex_agent'):env['RSI_CODEX_GATEWAY_KEY']='task-local-gateway'
+ if j.get('thin_loop_agent'):
+  env['RSI_THIN_LOOP_GATEWAY_KEY']='task-local-gateway'
+  env['RSI_MODEL_BASE_URL']=j['model_base_url']
+ if j.get('extra_env'):env.update({str(k):str(v) for k,v in j['extra_env'].items()})
  if j.get('ds41_agent'):
   provider_key=os.environ.get('RSI_DS41_PROVIDER_KEY','')
   if not provider_key:raise RuntimeError('Host did not provide DS4.1 credential')

@@ -84,8 +84,11 @@ def terminate_tree(pid):
 
 
 def build_cli(request, settings):
-    if request['native'].get('executor', 'claude') == 'codex':
+    executor = request['native'].get('executor', 'claude')
+    if executor == 'codex':
         return build_codex_cli(request)
+    if executor == 'thin_loop':
+        return build_thin_loop_cli(request)
     cli, mcp = request['cli'], request.get('mcp', {})
     allowed = cli.get('allowed_tools', cli.get('tools', 'Read,Edit,Bash'))
     required = list(mcp.get('required_servers', []))
@@ -164,6 +167,51 @@ def build_codex_cli(request):
     command += ['--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox',
         '--ignore-rules', '--output-schema', str(schema), '-o', str(output), '-']
     return command
+
+
+def build_thin_loop_cli(request):
+    """Launch the white-box Python thin_loop runtime inside the isolated Host namespace."""
+    work = Path(request['workspace'])
+    home = work / '.agent-home'
+    home.mkdir(exist_ok=True)
+    cli = request['cli']
+    mcp = request.get('mcp', {})
+    required = list(mcp.get('required_servers', []))
+    if required:
+        path = Path(mcp['config_path'])
+        configured = set(read(path).get('mcpServers', {}))
+        if not set(required) <= configured:
+            raise ValueError('Required MCP server is absent from the explicit configuration')
+    script = request['native'].get('thin_loop_script')
+    if not script or not Path(script).is_file():
+        raise ValueError('thin_loop executor requires an existing native.thin_loop_script path')
+    spec_path = home / ('thin-loop-spec-' + uuid.uuid4().hex + '.json')
+    spec = {
+        'workspace': str(work),
+        'session': request['session'],
+        'resume': bool(request.get('resume', False)),
+        'model': cli['model'],
+        'protocol': request['native'].get('protocol', 'responses'),
+        'base_url': 'http://model.rsi',
+        'max_output_tokens': cli.get('max_output_tokens', 8192),
+        'max_turns': cli.get('max_turns'),
+        'tools': cli.get('tools', 'Read,Edit,Bash'),
+        'json_schema': cli.get('json_schema'),
+        'output_path': cli.get('output_path'),
+        'mcp_config_path': mcp.get('config_path'),
+        'required_servers': required,
+        'deadline_epoch': request['deadline_epoch'],
+        'middlewares': request['native'].get('thin_loop_middlewares'),
+    }
+    save(spec_path, spec)
+    save(Path(request['evidence']) / 'THIN_LOOP_CLI.json', {
+        'spec': str(spec_path),
+        'script': str(Path(script).resolve()),
+        'logical_session': request['session'],
+        'resume': bool(request.get('resume', False)),
+        'protocol': spec['protocol'],
+    })
+    return [str(Path(request['native']['python']).resolve()), '-B', str(Path(script).resolve()), '--spec', str(spec_path)]
 
 
 @contextmanager
