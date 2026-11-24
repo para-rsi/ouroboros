@@ -222,6 +222,13 @@ def process_control(workspace, backend=None, remote=remote_operation):
                 running = (live or {}).get('ActiveState') in ('active', 'activating') if row['host'] != 'gpu16' else view.get('process_alive')
                 if not running:
                     view['stop'] = 'no_running_process'
+                    if (row.get('active') and row['host'] != 'gpu16' and hasattr(backend, 'release')
+                            and (live or {}).get('ok') and live.get('ActiveState') in ('inactive', 'failed')):
+                        rel = backend.release(job_id, ended={'kind': row['host'], 'rc': int(live.get('ExecMainStatus', 1)),
+                                                             'reason': 'released_inactive_on_stop'})
+                        view['release'] = rel
+                        if (rel or {}).get('status') == 'released':
+                            view['active'] = False
                 else:
                     save(workspace / 'control/gpu-stop-requests' / (job_id + '.json'),
                          {'job_id': job_id, 'request_id': request['id'], 'requested_epoch': time.time()})

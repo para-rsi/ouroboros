@@ -154,7 +154,7 @@ def _reap_finished(state):
                        ended={'kind': 'local', 'rc': 1, 'reason': 'controller_exited'})
             changed = True
         elif (row.get('active') and row.get('host') != 'gpu16' and row.get('owner_pid')
-              and (not _alive(row['owner_pid']) or time.time() >= row.get('deadline_epoch',float('inf')))
+              and (not _alive(row['owner_pid']) or row.get('retained_unknown') or time.time() >= row.get('deadline_epoch',float('inf')))
               and row.get('unit') and row.get('cid')):
             try:
                 remote = _remote_state(row)
@@ -484,7 +484,8 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
                         remote_alias = str(Path(target['base']) / 'workspaces' / workspace.name / ref['workspace_path'])
                         settings.setdefault('readonly_paths', []).append({'source': remote_src, 'target': remote_alias})
         if settings['shared_workspace']:
-            settings['data_view'] = _shared_data_view(workspace, data, target)
+            if data_view is not None or data.is_dir():
+                settings['data_view'] = _shared_data_view(workspace, data, target)
         else:
             remote_data=str(data)
             for mapping in target.get('path_mappings',[]):
@@ -570,6 +571,7 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         if not receipt.get('ok'):
             receipt = bridge.handle({'op':'status','name':job})
     if not receipt.get('ok'):
+        _mark_started(job, retained_unknown=True)
         result={'turn':{'completed':False},'status':'unknown','remote':receipt,
                 'terminal':False,'release':{'status':'retained_unknown'}}
     else:
@@ -581,6 +583,7 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         if status.get('ActiveState') in ('active','activating'):
             status = bridge.handle({'op':'stop','name':job})
         if not status.get('ok') or status.get('ActiveState') not in ('inactive','failed'):
+            _mark_started(job, retained_unknown=True)
             result={'allocation':allocation,'turn':{'completed':False},'status':'unknown',
                     'terminal':False,'remote':status,'release':{'status':'retained_unknown'}}
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
@@ -610,7 +613,7 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     ws = Path(workspace or workdir or '.').resolve()
     data = _data_path(ws, data_view)
     resumable=SHARED_WORKSPACE or bool(REMOTE_POOLS)
-    if SHARED_WORKSPACE and not REMOTE_POOLS:
+    if SHARED_WORKSPACE and not REMOTE_POOLS and (data_view is not None or data.is_dir()):
         # Bind and validate before reserving a card; malformed task inputs must
         # not leave an unstarted GPU lease behind.
         _shared_data_view(ws, data)

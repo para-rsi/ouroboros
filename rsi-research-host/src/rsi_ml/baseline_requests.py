@@ -182,7 +182,7 @@ def process_gpu(workspace, route=gpu_route):
             save(record,receipt);save(response_path,receipt)
         push_paths = list(dict.fromkeys(binding.get('gpu_push_paths', []) + request.get('push_paths', [])))
         result = route(job, requested, command, deadline_epoch=deadline, workspace=workspace,
-                       data_view=str((workspace / 'data').resolve()),
+                       data_view=(str((workspace / 'data').resolve()) if (workspace / 'data').exists() else None),
                        host=host, push_paths=push_paths,
                        outputs=request.get('outputs', []),
                        avoid_shared=bool(binding.get('gpu_avoid_shared',False)),**resources)

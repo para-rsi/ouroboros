@@ -193,6 +193,43 @@ class GPUControlTests(unittest.TestCase):
         self.assertEqual(seen,{'op':'logs','extra':{'paths':['artifacts/train.log']}})
         self.assertEqual(result['job']['files'][0]['tail'],'step=10')
 
+    def test_stop_releases_already_inactive_remote_reservation(self):
+        row={'job_id':'stale-job','cid':self.ws.name,'host':'gpu52','index':0,'active':True,'unit':'owned-unit'}
+        released=[]
+        backend=SimpleNamespace(binding=lambda job:row,
+                                release=lambda job,ended=None:released.append((job,ended)) or {'status':'released'})
+        (self.ws/'GPU_CONTROL_REQUEST.json').write_text(json.dumps({'id':'stop-stale','job_id':'stale-job','action':'stop'}))
+        result=process_control(self.ws,backend,remote=lambda b,r,op:{'ok':True,'ActiveState':'inactive','ExecMainStatus':'1'})
+        self.assertEqual(result['status'],'observed')
+        self.assertEqual(result['job']['stop'],'no_running_process')
+        self.assertFalse(result['job']['active'])
+        self.assertEqual(len(released),1)
+        self.assertEqual(released[0][0],'stale-job')
+
+    def test_reap_finished_releases_retained_unknown_even_while_owner_alive(self):
+        backend=module(ROOT/'control/kaggle19-baseline-20261024/gpu_sched.py','reap_retained_test')
+        state={'reservations':{'z1':{'job_id':'z1','host':'gpu52','cid':self.ws.name,'unit':'u1',
+                                     'owner_pid':12345,'active':True,'retained_unknown':True,
+                                     'deadline_epoch':time.time()+600}}}
+        saved=[]
+        with patch.object(backend,'_alive',return_value=True), \
+             patch.object(backend,'_remote_state',return_value={'ok':True,'ActiveState':'inactive','ExecMainStatus':'0'}), \
+             patch.object(backend,'_save',side_effect=lambda s:saved.append(s)):
+            backend._reap_finished(state)
+        self.assertFalse(state['reservations']['z1']['active'])
+        self.assertEqual(len(saved),1)
+
+    def test_process_gpu_allows_missing_workspace_data_when_readonly_mounts_used(self):
+        (self.ws/'data').rmdir()
+        (self.ws/'GPU_REQUEST.json').write_text(json.dumps({'id':'nodata-1','command':['echo','ok'],'mib':1024,'seconds':30}))
+        seen={}
+        def fake_route(job,mib,cmd,**kw):
+            seen['data_view']=kw.get('data_view')
+            return {'local':{'rc':0}}
+        result=process_gpu(self.ws,route=fake_route)
+        self.assertEqual(result['status'],'completed')
+        self.assertIsNone(seen['data_view'])
+
 
 if __name__ == '__main__':
     unittest.main()
