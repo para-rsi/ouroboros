@@ -31,14 +31,18 @@ def _hf_token():
 
 
 def _hf_routes():
-    """Return ordered (endpoint, proxy_or_none) routes: direct mirror first, then official hub via proxy."""
-    proxy = os.environ.get('RSI_PUBLIC_PROXY') or os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+    """Return ordered (endpoint, proxy_or_none) routes honoring explicit HF_ENDPOINT or RSI_PUBLIC_PROXY first."""
+    explicit_proxy = os.environ.get('RSI_PUBLIC_PROXY')
+    proxy = explicit_proxy or os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
     explicit = os.environ.get('HF_ENDPOINT', '').strip().rstrip('/')
     routes = []
     if explicit:
         routes.append((explicit, None if 'hf-mirror.com' in explicit else proxy))
         if explicit != 'https://huggingface.co':
             routes.append(('https://huggingface.co', proxy))
+    elif explicit_proxy:
+        routes.append(('https://huggingface.co', explicit_proxy))
+        routes.append(('https://hf-mirror.com', None))
     else:
         routes.append(('https://hf-mirror.com', None))
         routes.append(('https://huggingface.co', proxy))
