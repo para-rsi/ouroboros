@@ -1,6 +1,6 @@
 """Download requested public Kaggle inputs without exposing host credentials."""
 from pathlib import Path
-import importlib.metadata,json,os,re,shutil,subprocess,sys,time
+import hashlib,importlib.metadata,json,os,re,shutil,subprocess,sys,time
 from rsi_agent.host_tools.policy import policy,_begin
 from rsi_agent.host_tools.io import load,save
 CACHE_INDEX=Path(os.environ.get('RSI_PUBLIC_ASSET_CACHE', str(Path.home()/'.cache/rsi/public-assets.json')))
@@ -168,7 +168,7 @@ def process_assets(workspace):
     try:
         kind='kernel_output' if request['kind']=='kernel' else request['kind'];ref=request['ref']
         allowed_kinds=binding.get('allowed_asset_kinds')
-        if allowed_kinds is not None and kind not in allowed_kinds:
+        if allowed_kinds is not None and kind not in allowed_kinds and not (kind == 'python_venv' and 'python' in allowed_kinds):
             raise ValueError(f'Asset kind {kind} is disabled by policy; allowed: {allowed_kinds}')
         blocked_terms=[t.lower() for t in binding.get('blocked_asset_substrings',[]) if t]
         if any(term in ref.lower() for term in blocked_terms):
@@ -183,16 +183,39 @@ def process_assets(workspace):
             receipt.update(status=result['status'],result=result)
             receipt['ended_epoch']=time.time();save(record,receipt);save(response,receipt)
             return receipt
+        if kind=='python_venv':
+            output=workspace/'artifacts/public-assets/venvs'/request['id']
+            result_path=workspace/'control/support-receipts/public_asset'/f"{request['id']}-download.json"
+            result=_prepare_python_venv(ref,output,result_path,binding['deadline_epoch'],
+                                        packages=request.get('packages'),
+                                        workspace=workspace,python_version=request.get('python_version'),
+                                        inherit_runtime_site=request.get('inherit_runtime_site'),
+                                        exclude_packages=request.get('exclude_packages'))
+            receipt.update(status=result['status'],result=result)
+            receipt['ended_epoch']=time.time();save(record,receipt);save(response,receipt)
+            return receipt
         if kind not in ('dataset','model','kernel_output','hf','hf_dataset','github') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
             raise ValueError('Use a Kaggle dataset/model/kernel_output reference, owner/repo[@revision] for hf/hf_dataset, or owner/repo[@revision] for github')
         slug_name = ('hf-dataset__' + ref.replace('/', '__')) if kind == 'hf_dataset' else ref.replace('/', '__')
         base=workspace/'artifacts/public-assets'/slug_name
         _, download_ref, resolved, mode, latest_check, requested = _resolve_asset(
             kind, ref, request.get('version'), request.get('mode'))
-        output=base/'versions'/resolved if resolved else base
+        allow_pats = _normalize_globs(request.get('allow_patterns')) if kind in ('hf', 'hf_dataset') else []
+        ignore_pats = _normalize_globs(request.get('ignore_patterns')) if kind in ('hf', 'hf_dataset') else []
+        pat_tag = _pattern_tag(allow_pats, ignore_pats)
+        version_dir = (f'{resolved}-{pat_tag}' if pat_tag else resolved) if resolved else None
+        output=base/'versions'/version_dir if version_dir else base
         cache_reused=(output/'SOURCE.json').exists()
         result_path=workspace/'control/support-receipts/public_asset'/f"{request['id']}-download.json"
         environment=public_download_environment(kind)
+        if allow_pats:
+            environment['RSI_HF_ALLOW_PATTERNS'] = json.dumps(allow_pats)
+        else:
+            environment.pop('RSI_HF_ALLOW_PATTERNS', None)
+        if ignore_pats:
+            environment['RSI_HF_IGNORE_PATTERNS'] = json.dumps(ignore_pats)
+        else:
+            environment.pop('RSI_HF_IGNORE_PATTERNS', None)
         command=[sys.executable,'-m','rsi_agent.host_tools.assets',kind,download_ref,str(output),str(result_path)]
         # The service owns this entire process group, including version lookup.
         proc=subprocess.run(command,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -359,7 +382,158 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
         save(result_path,result);return result
 
 
-def _download_hf(ref, output, result_path, repo_type='model'):
+def _normalize_globs(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise ValueError('Glob patterns must be a list of non-empty strings')
+    cleaned = []
+    for item in items:
+        s = str(item or '').strip()
+        if not s or '..' in s.split('/') or s.startswith('/'):
+            raise ValueError(f'Invalid glob pattern: {item!r}')
+        cleaned.append(s)
+    return cleaned
+
+
+def _pattern_tag(allow_patterns, ignore_patterns):
+    if not allow_patterns and not ignore_patterns:
+        return ''
+    blob = json.dumps({'allow': sorted(allow_patterns), 'ignore': sorted(ignore_patterns)}, sort_keys=True)
+    return hashlib.sha256(blob.encode('utf-8')).hexdigest()[:10]
+
+
+def _prepare_python_venv(
+    ref, output, result_path, deadline, *,
+    packages=None, workspace=None, python_version=None,
+    inherit_runtime_site=None, exclude_packages=None,
+):
+    """Create an isolated task-local uv virtualenv with zero external symlinks."""
+    output = Path(output)
+    venv_dir = output / 'venv'
+    output.mkdir(parents=True, exist_ok=True)
+    try:
+        raw_pkgs = list(packages) if isinstance(packages, list) and packages else [p.strip() for p in re.split(r'[\n,]+', str(ref or '')) if p.strip()]
+        if not raw_pkgs:
+            raise ValueError('Provide at least one PyPI package requirement in ref or packages')
+        parsed = [_parse_python_requirement(p) for p in raw_pkgs]
+        req_names = [p[0] for p in parsed]
+        requested_reqs = [p[1] for p in parsed]
+
+        py_ver = python_version or os.environ.get('RSI_TARGET_PYTHON_VERSION')
+        if py_ver and not re.fullmatch(r'3\.\d+(?:\.\d+)?', str(py_ver)):
+            raise ValueError('python_version must be a Python 3 minor/patch version such as 3.12')
+        base_python = os.environ.get('RSI_TARGET_PYTHON') or os.environ.get('RSI_CUDA_PYTHON') or sys.executable
+        base_sites_raw = os.environ.get('RSI_BASE_SITE_PACKAGES', '')
+        base_sites = [s.strip() for s in base_sites_raw.split(':') if s.strip() and Path(s.strip()).is_dir()]
+        inherit = bool(base_sites) if inherit_runtime_site is None else bool(inherit_runtime_site)
+
+        source = output / 'SOURCE.json'
+        if source.exists():
+            previous = load(source)
+            if (previous.get('requested_requirements') != requested_reqs
+                    or (py_ver and previous.get('target_python_version') != str(py_ver))
+                    or bool(previous.get('inherit_runtime_site')) != inherit):
+                raise ValueError('Preserve the existing venv snapshot and use a new request ID')
+            save(result_path, previous)
+            return previous
+
+        uv = shutil.which('uv')
+        if not uv:
+            raise RuntimeError('uv is required by this Host deployment')
+        if time.time() >= deadline:
+            raise TimeoutError('Original asset preparation deadline exhausted')
+
+        py_selector = base_python if (not py_ver or Path(base_python).exists()) else str(py_ver)
+        venv_cmd = [uv, '--no-config', 'venv', '--python', py_selector, str(venv_dir)]
+        with (output / 'prepare.log').open('a') as log:
+            done_v = subprocess.run(venv_cmd, env=public_download_environment('python'), stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=max(.1, deadline - time.time()))
+        if done_v.returncode:
+            raise RuntimeError('uv venv creation failed; inspect task-local prepare.log')
+
+        # Replace external symlink on venv/bin/python with a real file copy so workspace_copy has 0 external symlinks
+        py_bin = venv_dir / 'bin/python'
+        if py_bin.is_symlink():
+            real_py = py_bin.resolve()
+            py_bin.unlink()
+            shutil.copy2(real_py, py_bin)
+
+        dep_args = []
+        excluded = []
+        if inherit:
+            raw_excludes = DEFAULT_PYTHON_DEP_EXCLUDES if exclude_packages is None else exclude_packages
+            req_norms = {re.sub('[-_.]+', '-', n).lower() for n in req_names}
+            excluded = [str(p).strip() for p in raw_excludes if str(p).strip() and re.sub('[-_.]+', '-', str(p).strip()).lower() not in req_norms]
+            if excluded:
+                ex_file = output / 'excludes.txt'
+                ex_file.write_text('\n'.join(excluded) + '\n', encoding='utf-8')
+                dep_args = ['--excludes', str(ex_file)]
+        elif exclude_packages:
+            req_norms = {re.sub('[-_.]+', '-', n).lower() for n in req_names}
+            excluded = [str(p).strip() for p in exclude_packages if str(p).strip() and re.sub('[-_.]+', '-', str(p).strip()).lower() not in req_norms]
+            if excluded:
+                ex_file = output / 'excludes.txt'
+                ex_file.write_text('\n'.join(excluded) + '\n', encoding='utf-8')
+                dep_args = ['--excludes', str(ex_file)]
+
+        install_cmd = [
+            uv, '--no-config', 'pip', 'install', '--python', str(py_bin),
+            *dep_args, '--no-build', '--default-index',
+            os.environ.get('UV_DEFAULT_INDEX', 'https://pypi.org/simple'), *requested_reqs,
+        ]
+        save(output / 'COMMAND.json', {'venv_argv': venv_cmd, 'install_argv': install_cmd, 'deadline_epoch': deadline})
+        with (output / 'prepare.log').open('a') as log:
+            done_i = subprocess.run(install_cmd, env=public_download_environment('python'), stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=max(.1, deadline - time.time()))
+        if done_i.returncode:
+            raise RuntimeError('Python venv package install failed; inspect task-local prepare.log')
+
+        site_dirs = sorted(venv_dir.glob('lib/python*/site-packages'))
+        site_dir = site_dirs[0] if site_dirs else (venv_dir / 'lib/site-packages')
+        if inherit and base_sites and site_dir.is_dir():
+            (site_dir / 'rsi_base_fallback.pth').write_text('\n'.join(base_sites) + '\n', encoding='utf-8')
+
+        distributions = list(importlib.metadata.distributions(path=[str(site_dir)])) if site_dir.is_dir() else []
+        installed = sorted(f"{d.metadata['Name']}=={d.version}" for d in distributions)
+        files = [p for p in venv_dir.rglob('*') if p.is_file()]
+        result = {
+            'status': 'ready',
+            'kind': 'python_venv',
+            'requested_requirements': requested_reqs,
+            'python_executable': str(py_bin),
+            'venv_directory': str(venv_dir),
+            'site_packages': str(site_dir),
+            'inherit_runtime_site': inherit,
+            'inherited_site_paths': base_sites if inherit else [],
+            'excluded_dependencies': excluded,
+            'installed_distributions': installed,
+            'file_count': len(files),
+            'bytes': sum(p.stat().st_size for p in files),
+            'target_runtime_validation': 'not_run',
+            'usage': 'Execute scripts directly with workspace_relative_python (or python_executable); venv packages take priority over any inherited base site-packages.',
+            'retrieved_epoch': time.time(),
+        }
+        if py_ver:
+            result['target_python_version'] = str(py_ver)
+        if workspace is not None and py_bin.resolve().is_relative_to(Path(workspace).resolve()):
+            result['workspace_relative_python'] = str(py_bin.resolve().relative_to(Path(workspace).resolve()))
+            result['workspace_relative_directory'] = str(venv_dir.resolve().relative_to(Path(workspace).resolve()))
+        save(source, result)
+        save(result_path, result)
+        return result
+    except Exception as error:
+        result = {'status': 'failed', 'kind': 'python_venv', 'ref': ref, 'error_type': type(error).__name__,
+                  'error': str(error)[:300], 'partial_directory': str(output)}
+        save(result_path, result)
+        return result
+
+
+def _download_hf(ref, output, result_path, repo_type='model', allow_patterns=None, ignore_patterns=None):
     output = Path(output); data = output / 'files'
     kind_label = 'hf_dataset' if repo_type == 'dataset' else 'hf'
     try:
@@ -367,6 +541,9 @@ def _download_hf(ref, output, result_path, repo_type='model'):
         repo, _, revision = ref.partition('@')
         if not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', repo):
             raise ValueError('HF ref must be owner/repo[@revision]')
+        allow_pats = _normalize_globs(allow_patterns if allow_patterns is not None else json.loads(os.environ.get('RSI_HF_ALLOW_PATTERNS', '[]')))
+        ignore_pats = _normalize_globs(ignore_patterns if ignore_patterns is not None else json.loads(os.environ.get('RSI_HF_IGNORE_PATTERNS', '[]')))
+        pat_tag = _pattern_tag(allow_pats, ignore_pats)
         resolved = revision if re.fullmatch(r'[0-9a-fA-F]{40,64}', revision) else _hf_sha(repo, revision or 'main', repo_type=repo_type)
         if not resolved: raise ValueError('Cannot resolve HF revision')
         if (output / 'SOURCE.json').exists():
@@ -377,7 +554,8 @@ def _download_hf(ref, output, result_path, repo_type='model'):
         data.mkdir(exist_ok=True)
         index = load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
         source_url = ('https://huggingface.co/datasets/' if repo_type == 'dataset' else 'https://huggingface.co/') + repo
-        cached = index.get(f'{kind_label}:{repo}@{resolved}')
+        cache_key = f'{kind_label}:{repo}@{resolved}' + (f'#{pat_tag}' if pat_tag else '')
+        cached = index.get(cache_key) if pat_tag else index.get(f'{kind_label}:{repo}@{resolved}')
         if cached:
             source = Path(cached['files_directory'])
             if not source.is_dir(): raise ValueError('Prepared HF cache is missing')
@@ -386,10 +564,34 @@ def _download_hf(ref, output, result_path, repo_type='model'):
             if not files: raise ValueError('Prepared HF cache is empty')
             result = {'status':'ready', 'kind':kind_label, 'repo_type':repo_type, 'ref':ref, 'repo':repo,
                       'revision':revision, 'resolved_version':resolved, 'files_directory':str(data),
+                      'allow_patterns':allow_pats, 'ignore_patterns':ignore_pats,
                       'file_count':len(files), 'bytes':sum(p.stat().st_size for p in files),
                       'prepared_cache_used':True, 'source_url':source_url,
                       'retrieved_epoch':time.time()}
             save(output/'SOURCE.json',result);save(result_path,result);return
+
+        # Optional persistent shared HF cache (resumable across runs & tasks, zero duplicate multi-GB downloads)
+        shared_root = os.environ.get('RSI_HF_SHARED_CACHE', '').strip()
+        shared_entry = None
+        if shared_root:
+            ver_slug = f'{resolved}-{pat_tag}' if pat_tag else resolved
+            shared_entry = Path(shared_root) / kind_label / repo.replace('/', '__') / ver_slug
+            if (shared_entry / 'SOURCE.json').is_file() and (shared_entry / 'files').is_dir():
+                subprocess.run(['cp', '-a', '--reflink=auto', str(shared_entry / 'files') + '/.', str(data)], check=True)
+                files = [p for p in data.rglob('*') if p.is_file()]
+                if files:
+                    result = {'status': 'ready', 'kind': kind_label, 'repo_type': repo_type, 'ref': ref, 'repo': repo,
+                              'revision': revision or 'main', 'resolved_version': resolved, 'files_directory': str(data),
+                              'allow_patterns': allow_pats, 'ignore_patterns': ignore_pats,
+                              'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
+                              'shared_cache_used': True, 'source_url': source_url,
+                              'retrieved_epoch': time.time()}
+                    save(output / 'SOURCE.json', result); save(result_path, result); return
+            (shared_entry / 'files').mkdir(parents=True, exist_ok=True)
+            dl_target = shared_entry / 'files'
+        else:
+            dl_target = data
+
         last_err = ''
         used_endpoint = None
         token = _hf_token()
@@ -407,7 +609,11 @@ def _download_hf(ref, output, result_path, repo_type='model'):
             command = [HF_CLI, 'download', repo]
             if repo_type == 'dataset':
                 command += ['--repo-type', 'dataset']
-            command += ['--local-dir', str(data), '--revision', resolved]
+            for pat in allow_pats:
+                command += ['--include', pat]
+            for pat in ignore_pats:
+                command += ['--exclude', pat]
+            command += ['--local-dir', str(dl_target), '--revision', resolved]
             proc = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=4 * 3600)
             if proc.returncode == 0:
                 used_endpoint = endpoint
@@ -415,13 +621,26 @@ def _download_hf(ref, output, result_path, repo_type='model'):
             last_err = (proc.stderr or proc.stdout)[-300:]
         if used_endpoint is None:
             raise RuntimeError('hf download failed: ' + last_err)
+        if shared_entry is not None:
+            files_shared = [p for p in dl_target.rglob('*') if p.is_file()]
+            if not files_shared:
+                raise ValueError('Empty HF download')
+            save(shared_entry / 'SOURCE.json', {
+                'status': 'ready', 'kind': kind_label, 'repo': repo, 'resolved_version': resolved,
+                'allow_patterns': allow_pats, 'ignore_patterns': ignore_pats,
+                'download_endpoint': used_endpoint, 'file_count': len(files_shared),
+                'bytes': sum(p.stat().st_size for p in files_shared), 'retrieved_epoch': time.time(),
+            })
+            subprocess.run(['cp', '-a', '--reflink=auto', str(dl_target) + '/.', str(data)], check=True)
         files = [p for p in data.rglob('*') if p.is_file()]
         if not files:
             raise ValueError('Empty HF download')
         result = {'status': 'ready', 'kind': kind_label, 'repo_type': repo_type, 'ref': ref, 'repo': repo,
                   'revision': revision or 'main', 'resolved_version': resolved, 'files_directory': str(data),
+                  'allow_patterns': allow_pats, 'ignore_patterns': ignore_pats,
                   'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
                   'source_url': source_url, 'download_endpoint': used_endpoint,
+                  'shared_cache_used': bool(shared_entry is not None),
                   'license': 'see model/dataset card; verify before redistribution',
                   'retrieved_epoch': time.time()}
         save(output / 'SOURCE.json', result); save(result_path, result)

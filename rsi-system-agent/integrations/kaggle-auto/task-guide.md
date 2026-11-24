@@ -19,7 +19,7 @@ rsi-agent-tools --workspace /absolute/task TOOL 'JSON_ARGUMENTS'
 | `web_search` / `web_fetch` | 搜索与网页正文；`query` / `url`（可选 `offset`、`max_chars` 分段读取长文本） |
 | `kaggle_read` | 规则、Discuss、榜单、代码；`action` 加比赛、URL 或源码引用 |
 | `public_sources` | 按需取得公开来源快照；稳定 `id` |
-| `public_asset` | 按需下载/准备 Kaggle Dataset/Model/Kernel 输出（`kernel_output`）、HF 模型（`hf`）、HF 数据集（`hf_dataset`）、GitHub 仓库（`github`）或任务隔离 Python 依赖包（`python`，支持 `python_version` 如 `"3.11"` 与 `include_deps: true` 自动补齐轻量传递依赖）；`id`、`kind`、`ref`，按需要指定 `mode` / `version` |
+| `public_asset` | 按需下载/准备 Kaggle Dataset/Model/Kernel 输出（`kernel_output`）、HF 模型（`hf`）与 HF 数据集（`hf_dataset`，均支持 `allow_patterns`/`ignore_patterns` 分片过滤与共享持久化缓存）、GitHub 仓库（`github`）、轻量依赖覆盖层（`python`，`include_deps: true`）或完全隔离的独立 `uv` 虚拟环境（`python_venv`，直接返回可执行 `workspace_relative_python`，彻底避免与底包版本冲突） |
 | `resources` | 查询额度和本地资产、准备执行端引用；`action` 为 `status/search/prepare/references/request_budget`，搜索用 `query`，接入用 `asset_id` |
 | `gpu_run` | 请求/查询已登记计算；`id`、`command`，资源及输出按宿主 schema |
 | `gpu_control` | 已登记作业状态、日志或停止；`id`、`job_id`、`action` |

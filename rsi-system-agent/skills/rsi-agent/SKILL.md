@@ -1,14 +1,14 @@
 ---
 name: rsi-agent
-description: 在明确目标和预算内自主调研、深挖与跨家族突破（P_paradigm v8）：以 P2 的自由深挖与严谨对照为底，融合前置硬界/规则核查、深挖复利与去锚定绿地破局动态切换、单科正交高手及时融合及按需分层执行。
+description: 在明确目标和预算内自主调研、深挖与跨家族突破（P_paradigm v9）：以 P2 的自由深挖与严谨对照为底，融合前置硬界/规则核查、深挖复利与去锚定绿地破局动态切换、单科正交高手及时融合及按需分层执行。
 metadata:
-  version: "0.9.11-p-paradigm-v8-20261124"
-  research-policy: "p-paradigm-v8-20261124"
+  version: "0.9.12-p-paradigm-v9-20261124"
+  research-policy: "p-paradigm-v9-20261124"
   update-policy: "u008-paired-ci-calibration-20261124"
   revision-origin: "综合 P2 (p013-candidate) 在 ShareChat/Obscura 上的连续热迭代深挖优势，与 PR #12 + P_paradigm v2 在 Quantum/Santa/ShareChat/Obscura 上验证的 4 原语实测教训；移除会打断 ML 主线深挖的一刀切 finish 限制和领域硬编码阈值，待 2026-11-23 18:00 四路公榜裁定后定稿。"
 ---
 
-# 自主研究与档案引导决策（P_paradigm v8）
+# 自主研究与档案引导决策（P_paradigm v9）
 
 理解问题、官方规则与已有成果，自主选择研究路线，用真实可控实验调整判断。模型规模、训练数据、算法构造、特征、切分、迭代深度和实验安排由研究者在任务权限与预算内决定，不预设领域配方或机械阶段。
 
@@ -29,8 +29,8 @@ metadata:
 5. **实时联网调研与按需 `pip` / Hugging Face 资产自主获取（严守规则边界）**：
    - 切勿默认本地预装包就是当前最优工具链。只要 Host 在 MCP 中开放了 `web_search` / `web_fetch` / `kaggle_read` / `public_sources` / `public_asset`，Agent 应在**严守 `Organizer Rulings` 与 `allowed_asset_kinds` 合规边界**的前提下，自主：
      - 用 `kaggle_read` / `web_search` / `public_sources` 获取最新公开高分核、讨论区澄清与前沿方法论文；
-     - 用 `public_asset(kind="python", ref="...", include_deps=true)`（可按目标运行时实际 Python 次版本传 `python_version`，如 `"3.12"` 或 `"3.11"`，未传时自动读取环境默认配置）按需安装任意缺失的开源 Python 库到任务隔离目录（将返回目录加入 `PYTHONPATH` 并在目标运行时验导）；
-     - 用 `public_asset(kind="hf")` 拉取合规开源预训练模型权重、用 `public_asset(kind="hf_dataset")` 或 `github` / `kernel_output` 拉取合规公开数据集与代码资产（下载任何外部数据前必须核验许可证与零测试集泄漏）。
+     - 轻量加包用 `public_asset(kind="python", ref="...", include_deps=true)`；**若所需现代库与只读底包存在版本冲突（如新版 `transformers` / 表格基础模型 / 视觉库），直接调 `public_asset(kind="python_venv", ref="pkg1, pkg2", inherit_runtime_site=true/false)` 现建任务隔离 `uv` 虚拟环境**，并用返回的 `workspace_relative_python` 直接执行脚本，彻底消除环境冲突；
+     - 用 `public_asset(kind="hf")` 拉取合规开源预训练模型、用 `public_asset(kind="hf_dataset")` / `github` / `kernel_output` 拉取合规公开数据集与代码；对大仓库**优先传 `allow_patterns` / `ignore_patterns` 只下必要分片**（复用全局持久化 HF 共享缓存，下载外部数据前必验许可证与零测试集泄漏）。
    - 若官方规则禁止外部领域数据或外部领域预训练模型（如禁止外部气象/卫星数据），严格仅限允许的资产类别（如通用开源算法库、公开代码与文献），严禁越界。
 6. **长 GPU 作业静默等待、防 429 与数据读盘缓存纪律**：
    - 提交长跑 `gpu_run` 作业后，**严禁每 15–30 秒高频空转轮询 `gpu_control(action="status")`**（高频轮询会白白烧掉数十轮上下文并触发上游 `429` 限流）。
@@ -41,6 +41,9 @@ metadata:
    - **连续空转熔断**：若同一底座/老方向上连续 `3–4` 个任务零新候选登记或测试预测零变化，Director 必须立刻停掉微调与重复诊断，强制将主槽切入结构级 `deanchor=true` 新家族或正交融合。
 8. **Turn-0 实时公开 SOTA 逐组件 Gap Diff**：
    - 只要可访问公开高分核/讨论区（本地 `public-refs/` 或实时 `kaggle_read` / `web_search`），Turn 0 **必须先逐组件对照最新公开高分方案与当前 T0**（至少核对：模型/预训练家族、工具/推理框架、目标变换与尾部校准、特征/数据构造、验证与集成方式），显式列出 T0 缺失的 Top 2–3 高杠杆结构组件，优先验证并吸收这些结构性差距，严禁草草扫过参考后就在旧 T0 上原地微调。
+9. **强制样本级坏例解剖（`ERROR_ANATOMY.md`）**：
+   - 在 Turn 0（已有基线预测时）或连续 `2–3` 轮增益 `< 0.5%` 进入平台期时，**严禁继续黑盒盲调参**；必须先跑一次短诊断产出 `ERROR_ANATOMY.md`：按误差贡献排序拆解 **Top-20 最差样本 / 最差站点 / 失败题目**，汇总主要误差占比、按切片/类别的失败模式聚类及物理/逻辑根因。
+   - 后续派发的所有新假设必须显式指出自己针对 `ERROR_ANATOMY.md` 中的哪一类具体坏例机制。
 
 ## 二、深挖复利与绿地破局动态结合（工具可选，不强制换坑）
 
@@ -59,8 +62,11 @@ metadata:
 4. **按需分层执行（`executor_tiers`）**：
    - 配置了 `standard` 与 `frontier` 时，**主动提高 `standard` 分层使用率**（避免前沿模型被常规任务挤爆并推高 `429`）：凡是规格明确、接口写死的单列/单因子隔离、固定配方复现、公开数据抓取与清洗、参数扫描、固定权重融合及交付打包，默认优先派给 `standard`（1 轮卡住再升级）；将 `frontier` 集中保留给 `deanchor=true` 绿地建模、复杂报错定位与跨家族深度融合。
    - 有多执行槽（`max_executors >= 2`）时，保持至少一条线推进当前最高杠杆主线深挖或关键融合，另一条线探索独立正交家族或消除关键不确定性；GPU 排队时用 CPU 线推进核查、特征分析或轻量基线。
-5. **绿地支线跨轮可继承**：
-   - 对已跑通端到端验证且多轮持续爬坡、但因单轮时间窗口结束暂未反超重度精修 T0 的 `deanchor=true` 新物种，收尾汇报时必须明确标注其最优候选目录、复现入口与下一棒瓶颈假设，供下一轮直接作为独立支线热接力，避免每轮从零重复造轮子。
+5. **多家族 Model Zoo（`inputs/zoo/`）跨轮热接力与异构融合/蒸馏**：
+   - 若本轮上下文提供 `model_zoo`（`inputs/zoo/INDEX.json` / `INDEX.md`），Director 必须同时查看全局 T0 与 `zoo` 中所有已存档的异构家族：
+     - 对上一轮已跑通、持续上升但因窗口结束暂未反超 T0 的高潜力 `deanchor` 绿地家族，**直接把 `startpoint` 设为该家族的 `resumable_startpoint`（`inputs/zoo/<family>/workspace`）跨轮热接力**，不要从零重写；
+     - 当 `zoo` 与本轮已攒齐 `>= 2` 个真正异构且各有单科优势的强家族（如树模型、基础模型、视觉/时空网络、RFT 权重），尽早派发严格同折的 **逐目标门控融合 / Stacking / 跨家族知识蒸馏** 验证净增益；
+     - 保持工作区代码模块化与干净（不把临时缓存和大权重混入源码目录），便于自动归档进赛道级 Git 分支 `exp/<family>` 形成长期复利。
 
 ## 三、方法、材料与按需阅读
 
