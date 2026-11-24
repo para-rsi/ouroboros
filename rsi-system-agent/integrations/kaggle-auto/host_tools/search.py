@@ -17,12 +17,13 @@ _TIMEOUT = 60
 
 
 def _key():
-    key = os.environ.get('DEEPSEEK_API_KEY')
+    key = os.environ.get('DEEPSEEK_API_KEY') or os.environ.get('DSH_SMOKE_DEEPSEEK_API_KEY')
     if key:
         return key.strip()
-    if KEY_FILE:
-        for line in Path(KEY_FILE).read_text().splitlines():
-            m = re.match(r'\s*(?:export\s+)?DEEPSEEK_API_KEY\s*=\s*(.*)', line)
+    key_file = os.environ.get('RSI_SEARCH_PROVIDER_FILE') or KEY_FILE
+    if key_file:
+        for line in Path(key_file).read_text().splitlines():
+            m = re.match(r'\s*(?:export\s+)?(?:DSH_SMOKE_)?DEEPSEEK_API_KEY\s*=\s*(.*)', line)
             if m:
                 return m.group(1).strip().strip('"').strip("'")
     raise RuntimeError('No DeepSeek API key (set DEEPSEEK_API_KEY)')
