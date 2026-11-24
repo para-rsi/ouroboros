@@ -21,11 +21,20 @@ import time
 import traceback
 import uuid
 
-from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, transport_interrupted, write_json
+from rsi_agent.bridge import METHOD_VERSIONS, execution_policy, process_identity, read_json, write_json
 from rsi_agent.director_budget import ModelBudget, optional_limit
 from rsi_agent.director_native import host_cli_command, terminate_host_tree
 from rsi_agent.director_outcomes import outcome_tags
+from rsi_agent.harnesses.base import load_harness
 from rsi_agent.mcp_binding import prepare as prepare_mcp
+from rsi_agent.plugins.plugin_api import PluginManager
+from rsi_agent.plugins.transport_recovery import (
+    classify_interruption as native_recovery_reason,
+    defer_transport_retry,
+    native_retry_session,
+    native_session,
+    transport_retry_only,
+)
 
 HERE = Path(__file__).resolve().parent
 ROLE_VERSION = 'director-executor-v17'
@@ -55,12 +64,7 @@ def validate(config):
         raise ValueError('Choose native or explicitly marked simulation backend')
     if type(config.get('max_executors')) is not int or config['max_executors'] < 1:
         raise ValueError('Declare a positive executor capacity for this task resource binding')
-    tiers = config.get('executor_tiers')
-    if tiers is not None:
-        if not isinstance(tiers, dict) or not tiers or any(
-                not isinstance(k, str) or not k or not isinstance(v, dict) or not isinstance(v.get('name'), str) or not v['name']
-                for k, v in tiers.items()):
-            raise ValueError('executor_tiers must map non-empty tier names to model configs with a name')
+    plugins = PluginManager.from_config(config)
     budget = config['budget']
     if config['backend']=='native':
         if type(config.get('director_idle_turn_seconds',180)) is not int or config.get('director_idle_turn_seconds',180)<=0:
@@ -72,15 +76,13 @@ def validate(config):
         if usd is not None:
             if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
                 raise ValueError('Shared API dollar limit must be finite and nonnegative')
-            for m in (config['model'], config.get('director_model'), *(tiers or {}).values()):
-                if not m:
-                    continue
-                price=ModelBudget.checked_price(config.get('api_pricing',{}),m['name'])
-                if price['max_output_tokens']<budget['max_output_tokens']:
-                    raise ValueError('Priced model output bound is below the requested research output limit')
+            price=ModelBudget.checked_price(config.get('api_pricing',{}),config['model']['name'])
+            if price['max_output_tokens']<budget['max_output_tokens']:
+                raise ValueError('Priced model output bound is below the requested research output limit')
         config.setdefault('delivery_reserve_seconds',config.get('closeout',{}).get('seconds',0))
         if config['condition']=='D' and config.get('closeout',{}).get('seconds',0)!=config['delivery_reserve_seconds']:
             raise ValueError('Use one matching delivery/Director closeout reserve inside the original window')
+    plugins.dispatch_hook('validate_config', config)
     execution_policy(config.get('research_stop_policy', 'agent-decides'),config.get('delivery_reserve_seconds',0))
     for key in ('deadline_epoch', 'max_output_tokens'):
         if not positive(budget.get(key)):
@@ -130,11 +132,7 @@ def validate(config):
         if not config.get('authorization_ref'):
             raise ValueError('Native execution needs this task\'s budget authorization reference')
         executor = config['native'].get('executor', 'claude')
-        if executor not in ('claude', 'codex'):
-            raise ValueError('Native executor must be claude or codex')
-        for key in ('host_source', executor, 'python'):
-            if not Path(config['native'][key]).exists():
-                raise ValueError('Native path does not exist: ' + key)
+        load_harness(executor).validate_native_config(config['native'], config)
         preflight = read_json(config['preflight_path'])
         checks = {item['name']: item for item in preflight.get('checks', [])}
         if preflight.get('status') not in ('ready', 'untested') or preflight.get('blockers'):
@@ -292,15 +290,6 @@ def failure(task_id, reason, status='failed'):
             'artifacts': [], 'raw_records': [], 'candidate': None}
 
 
-def native_session(evidence):
-    for filename,key in [('EXIT.json','session_id'),('NATIVE_SESSION.json','actual_session')]:
-        path=Path(evidence)/filename
-        if path.exists():
-            value=read_json(path).get(key)
-            if value:return value
-    return None
-
-
 def _is_frozen_readonly(path, run_root=None):
     target = Path(path)
     if not target.is_file() or (target.stat().st_mode & 0o222) != 0:
@@ -346,85 +335,10 @@ def freeze_candidate(candidate, folder, *, run_root=None):
     return frozen
 
 
-def native_recovery_reason(evidence):
-    evidence=Path(evidence)
-    exit_path=evidence/'EXIT.json'
-    receipt = read_json(exit_path) if exit_path.exists() else {}
-    if receipt.get('failure') == 'CODEX_STRUCTURED_OUTPUT_MISSING':
-        return 'structured_output_missing'
-    if receipt.get('exit_code') == 0 or receipt.get('failure') == 'CLAUDE_MAX_TURNS':
-        return None
-    error=receipt.get('native_error')
-    if not error and (evidence/'events.jsonl').exists():
-        with (evidence/'events.jsonl').open('rb') as stream:
-            stream.seek(max(0,(evidence/'events.jsonl').stat().st_size-65536))
-            for line in stream.read().decode(errors='replace').splitlines():
-                try:event=json.loads(line)
-                except ValueError:continue
-                if not isinstance(event, dict):
-                    continue
-                kind = event.get('type')
-                if kind == 'turn.failed':
-                    error = event.get('error')
-                elif kind == 'turn.completed':
-                    error = None
-                elif kind == 'result':
-                    # Older Hosts kept the CC error in the raw terminal event only.
-                    error = None
-                    if event.get('is_error') is True and isinstance(event.get('result'), str):
-                        error = {'message': event['result'], 'status': event.get('api_error_status')}
-    if isinstance(error, dict) and str(error.get('status')) in ('401', '403', '429'):
-        return None
-    if error and transport_interrupted(json.dumps(error)):
-        return 'provider_transport'
-    message=error.get('message') if isinstance(error,dict) else error
-    msg_low=str(message or '').lower()
-    if message and (
-            'unexpected status 502 bad gateway' in msg_low
-            or 'unexpected status 503' in msg_low
-            or 'unexpected status 504' in msg_low
-            or ('429 too many requests' in msg_low and not any(
-                w in msg_low for w in ('insufficient_quota', 'usage limit', '额度不足', 'quota exceeded', 'billing')))):
-        return 'provider_transport'
-    if message and message.strip() in ('Incomplete response returned, reason: length',
-                                     'Incomplete response returned, reason: max_output_tokens'):
-        return 'output_length'
-    return None
-
-
-def native_retry_session(entry, interruption):
-    if not interruption:
-        return None
-    missing_output = interruption == 'structured_output_missing'
-    if missing_output and entry.get('structured_output_retry_used'):
-        return None
-    session = native_session(entry['evidence'])
-    if session and missing_output:
-        entry['structured_output_retry_used'] = True
-    return session
-
-
-def defer_transport_retry(entry):
-    delay = min(60, 2 * entry.get('transport_retry_delay', 1))
-    entry['transport_retry_delay'] = delay
-    entry['transport_retry_at'] = min(entry['deadline_epoch'], time.time() + delay)
-    return entry['transport_retry_at'] < entry['deadline_epoch']
-
-
-def transport_retry_only(result, requeued):
-    """This return kept the same research slot, with no candidate or evaluation to review."""
-    return (requeued and result.get('status') == 'failed'
-            and result.get('native_interruption') == 'provider_transport'
-            and not result.get('candidate') and not result.get('host_evaluation')
-            and not result.get('host_evaluation_error'))
-
-
 class Controller:
     def __init__(self, root, config=None, resume=False, budget_parent=None):
         self.root = Path(root).resolve()
         self.processes = {}
-        self.mid_process = None
-        self.next_mid_poll_epoch = 0
         self.stop_requested = False
         self.gateway_port = None
         self.last_live_publish = 0
@@ -437,6 +351,7 @@ class Controller:
                 original.pop('started_epoch')
                 if original != bind_startpoint(config):
                     raise ValueError('Resume configuration changed; the original deadline and conditions remain binding')
+            self.plugins = PluginManager.from_config(self.config)
             self.state = read_json(self.root / 'STATE.json')
             self.check_implementation()
             if self.state.get('status') == 'running' and (self.root / 'STOP').exists():
@@ -446,6 +361,7 @@ class Controller:
             if path.exists():
                 raise ValueError('Existing run requires --resume; do not overwrite results')
             self.config = dict(validate(bind_startpoint(config)), started_epoch=time.time())
+            self.plugins = PluginManager.from_config(self.config)
             if self.config['backend'] == 'native':
                 for reference in self.config['native'].get('readonly_paths', []):
                     source = reference['source'] if isinstance(reference, dict) else reference
@@ -478,14 +394,11 @@ class Controller:
         self.state.setdefault('candidates', [])
         if not resume:
             self.register_baselines()
-        self._ensure_mid_quota()
         for tid, entry in self.state['tasks'].items():
             self.budget.owner_limits[tid] = entry['task']['budget']
             if entry.get('deadline_epoch'):self.budget.owner_deadlines[tid]=entry['deadline_epoch']
             self.budget.owner_workspaces[tid]=entry['workspace']
-            tier = entry.get('executor_tier') or (entry.get('task') or {}).get('executor_tier')
-            if tier and tier in (self.config.get('executor_tiers') or {}):
-                self.budget.owner_models[tid] = self.config['executor_tiers'][tier]
+        self.plugins.dispatch_hook('on_init', self, resume)
         (self.root / 'live').mkdir(exist_ok=True)
         self.publish_live(force=True)
 
@@ -518,8 +431,7 @@ class Controller:
         for i, source in enumerate(self.config['inputs'].get('history_paths', [])):
             snapshot(source, inputs / 'history' / str(i))
         snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
-        if self.config['inputs'].get('deanchor_startpoint'):
-            snapshot(self.config['inputs']['deanchor_startpoint'], inputs / 'deanchor_startpoint')
+        self.plugins.dispatch_hook('on_prepare_inputs', self, inputs)
         if self.config.get('startpoint_manifest'):
             shutil.copyfile(self.config['startpoint_manifest'], inputs / 'STARTPOINT.json')
         write_json(inputs / 'manifest.json', {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
@@ -543,6 +455,12 @@ class Controller:
         implementation.mkdir()
         for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             shutil.copyfile(HERE / name, implementation / name)
+        plugin_files = {}
+        for src in self.plugins.source_files():
+            plugin_files[str(src)] = __import__('hashlib').sha256(src.read_bytes()).hexdigest()
+        write_json(implementation / 'PLUGIN_SNAPSHOT.json', {
+            'schema_version': 1, 'plugins': self.plugins.names(), 'files': plugin_files,
+        })
         scope = (
             'all' if self.config['backend'] == 'native' and self.config.get('evaluation')
             else ('native' if self.config['backend'] == 'native'
@@ -625,8 +543,7 @@ class Controller:
                 'delivery_validation':row['return'].get('delivery_validation')} for row in self.state.get('candidates', [])],
             'tasks': {tid: self.task_feedback(tid, e)
                 for tid, e in self.state['tasks'].items()}, 'decisions': self.state['decisions'], 'generated_epoch': time.time()}
-        if self._mid_enabled():
-            live_payload['mid_submissions'] = self._mid_feedback_summary()
+        self.plugins.dispatch_hook('on_publish_live', self, live_payload)
         write_json(folder / 'STATE.json', live_payload)
         write_json(folder / 'COST.json', {**self.budget_context(), 'view_only': True,
             'ledger_source': str(self.root / 'COST.json'), 'generated_epoch': time.time()})
@@ -650,364 +567,57 @@ class Controller:
                 for name, path, version in [('P', inputs / 'p_path/SKILL.md', 'p_version'),
                                              ('M', inputs / 'm_path/INDEX.md', 'm_version')]}
 
-    def _mid_config(self):
-        value = self.config.get('mid_submissions')
-        return dict(value) if isinstance(value, dict) else {}
+    def _mid_plugin(self):
+        return self.plugins.get('mid_publisher')
+
+    @property
+    def mid_process(self):
+        plugin = self._mid_plugin()
+        return plugin.mid_process if plugin is not None else None
+
+    @mid_process.setter
+    def mid_process(self, value):
+        plugin = self._mid_plugin()
+        if plugin is not None:
+            plugin.mid_process = value
+
+    @property
+    def next_mid_poll_epoch(self):
+        plugin = self._mid_plugin()
+        return plugin.next_mid_poll_epoch if plugin is not None else 0
+
+    @next_mid_poll_epoch.setter
+    def next_mid_poll_epoch(self, value):
+        plugin = self._mid_plugin()
+        if plugin is not None:
+            plugin.next_mid_poll_epoch = value
 
     def _mid_enabled(self):
-        return bool(self._mid_config().get('enabled'))
-
-    def _mid_host_python(self):
-        return (self.config.get('mcp', {}).get('resource_service_python')
-                or self.config.get('native', {}).get('host_python')
-                or sys.executable)
-
-    def _mid_settings(self):
-        cfg = self._mid_config()
-        comp = cfg.get('competition') or self.config.get('mcp', {}).get('binding', {}).get('competition')
-        return {**cfg, 'competition': comp, 'prefix': cfg.get('prefix') or self.root.name,
-                'delivery_validation': self.config.get('delivery_validation')}
-
-    def mid_max_slots(self):
-        return int((self.state.get('mid_quota') or {}).get('max_mid', 0) or 0)
-
-    def _ensure_mid_quota(self):
-        if not self._mid_enabled():
-            return {'status': 'disabled', 'max_mid': 0}
-        existing = self.state.get('mid_quota')
-        if isinstance(existing, dict):
-            retryable = (
-                existing.get('status') == 'quota_unavailable'
-                and existing.get('source') in ('live_kaggle_api_error', None)
-            )
-            if not retryable:
-                return existing
-            retry_sec = float(self._mid_config().get('quota_retry_seconds', 120) or 0)
-            if time.time() - float(existing.get('checked_epoch') or 0) < retry_sec:
-                return existing
-        settings = self._mid_settings()
-        control = self.root / 'control'
-        control.mkdir(exist_ok=True)
-        settings_path = control / 'MID_SETTINGS.json'
-        output_path = control / 'MID_QUOTA.json'
-        write_json(settings_path, settings)
-        host_source = Path(self.config.get('native', {}).get('host_source', ''))
-        rsi_host = host_source / 'rsi-host'
-        if settings.get('competition') and rsi_host.is_file():
-            argv = [self._mid_host_python(), '-B', str(rsi_host), 'mid-quota',
-                    '--competition', str(settings['competition']),
-                    '--settings-json', str(settings_path),
-                    '--output', str(output_path)]
-            env_file = self.config.get('mcp', {}).get('host_environment_file')
-            if env_file and Path(env_file).is_file():
-                argv.extend(['--environment-file', str(env_file)])
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-            if proc.returncode == 0 and output_path.is_file():
-                quota = read_json(output_path)
-            else:
-                quota = {'status': 'quota_unavailable', 'max_mid': 0, 'competition': settings.get('competition'),
-                         'source': 'live_kaggle_api_error', 'checked_epoch': time.time(),
-                         'error': (proc.stderr or proc.stdout)[-240:]}
-                write_json(output_path, quota)
-        else:
-            mode = settings.get('mode', 'dynamic')
-            if mode == 'fixed':
-                if 'daily_limit' in settings:
-                    daily = max(0, int(settings.get('daily_limit', 0) or 0))
-                    used = max(0, int(settings.get('used_today', 0) or 0))
-                    reserve = max(1, int(settings.get('reserve_final', 1) or 1))
-                    avail = max(0, daily - used - reserve)
-                    is_k = bool(settings.get('is_kernels_only', False))
-                    if bool(settings.get('submissions_disabled', False)) or avail <= 0:
-                        fixed_slots = 0
-                    else:
-                        cap_raw = settings.get('max_mid', settings.get('mid_cap'))
-                        if cap_raw is not None:
-                            cap = max(0, int(cap_raw))
-                        elif is_k:
-                            cap = max(1, daily // 2)
-                        else:
-                            cap = min(2, max(1, daily // 3))
-                        fixed_slots = min(avail, cap)
-                else:
-                    fixed_slots = max(0, int(settings.get('max_mid', 0) or 0))
-            else:
-                fixed_slots = 0
-            quota = {'status': 'ready' if mode == 'fixed' else 'quota_unavailable',
-                     'competition': settings.get('competition'),
-                     'max_mid': fixed_slots,
-                     'is_kernels_only': bool(settings.get('is_kernels_only', False)),
-                     'source': 'controller_fixed' if mode == 'fixed' else 'missing_host_source',
-                     'checked_epoch': time.time()}
-            write_json(output_path, quota)
-        self.state['mid_quota'] = quota
-        self.event('mid.quota_resolved', quota)
-        self.save()
-        return quota
+        plugin = self._mid_plugin()
+        return plugin.enabled(self) if plugin is not None else False
 
     def _mid_feedback_summary(self):
-        if not self._mid_enabled():
-            return None
-        path = self.root / 'live' / 'MID_FEEDBACK.json'
-        if path.is_file():
-            return read_json(path)
-        max_mid = self.mid_max_slots()
-        return {'schema_version': 1, 'competition': self._mid_settings().get('competition'),
-                'max_mid': max_mid, 'used_mid': 0, 'remaining_mid': max_mid,
-                'quota': self.state.get('mid_quota'), 'items': []}
+        plugin = self._mid_plugin()
+        return plugin.feedback_summary(self) if plugin is not None else None
 
-    def _allowed_mid_roots(self, tid, entry):
-        roots = []
-        for raw in (
-            entry.get('workspace'),
-            self.root / 'tasks' / tid / 'workspace',
-            self.root / 'candidates',
-            self.root / 'evaluations',
-        ):
-            if raw:
-                p = Path(raw).resolve()
-                if p not in roots:
-                    roots.append(p)
-        return roots
+    def mid_max_slots(self):
+        plugin = self._mid_plugin()
+        return plugin.max_slots(self) if plugin is not None else 0
 
-    @staticmethod
-    def _normalize_mid_candidate_id(raw_cand_str, tid, sub_csv):
-        generic_dirs = {'', '.', 'candidate', 'candidates', 'workspace', 'ws', 'output', 'outputs', tid}
-        text = str(raw_cand_str or '').strip()
-        if ('/' in text or text.lower().endswith(('.csv', '.parquet'))) and not text.endswith(':'):
-            p = Path(text)
-            text = p.parent.name if p.parent.name not in generic_dirs else p.stem
-        if not text and isinstance(sub_csv, str) and sub_csv:
-            p = Path(sub_csv)
-            text = p.parent.name if p.parent.name not in generic_dirs else p.stem
-        text = re.sub(r'[^A-Za-z0-9._-]+', '-', text).lstrip('._-')
-        text = text[:64].rstrip('._-')
-        if not text or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', text):
-            return None
-        return text
+    def _ensure_mid_quota(self):
+        plugin = self._mid_plugin()
+        return plugin.ensure_quota(self) if plugin is not None else {'status': 'disabled', 'max_mid': 0}
 
     def queue_director_mid(self, spec):
-        if not self._mid_enabled() or self.mid_max_slots() < 1:
-            raise ValueError('This task has no authorized MID submission slots')
-        if not isinstance(spec, dict):
-            raise ValueError('mid_submit must be an object')
-        tid = spec.get('task_id')
-        if not isinstance(tid, str) or tid not in self.state['tasks']:
-            raise ValueError('mid_submit requires a known task_id')
-        entry = self.state['tasks'][tid]
-        ws = Path(entry['workspace']).resolve()
-        roots = self._allowed_mid_roots(tid, entry)
-
-        raw_cand = spec.get('candidate')
-        sub_csv = spec.get('submission_csv')
-        raw_cand_str = ''
-        if isinstance(raw_cand, dict):
-            raw_cand_str = str(raw_cand.get('id') or raw_cand.get('candidate') or '').strip()
-            if not sub_csv:
-                sub_csv = raw_cand.get('delivery_path') or raw_cand.get('submission_csv') or raw_cand.get('path')
-        elif isinstance(raw_cand, str):
-            raw_cand_str = raw_cand.strip()
-            if not sub_csv and ('/' in raw_cand_str or raw_cand_str.lower().endswith(('.csv', '.parquet'))):
-                sub_csv = raw_cand_str
-        else:
-            raise ValueError('mid_submit requires a short candidate identifier')
-
-        cand = self._normalize_mid_candidate_id(raw_cand_str, tid, sub_csv)
-        if not cand:
-            raise ValueError('mid_submit requires a short candidate identifier')
-
-        def _pick_owned_test_file(raw_path):
-            if not isinstance(raw_path, str) or not raw_path:
-                return None
-            p = Path(raw_path)
-            p = (ws / p).resolve() if not p.is_absolute() else p.resolve()
-            if not p.is_file() or not any(p.is_relative_to(r) for r in roots):
-                return None
-            if 'oof' in p.name.lower():
-                return None
-            return str(p)
-
-        if not sub_csv:
-            ret = entry.get('return') or {}
-            dv = ret.get('delivery_validation') or {}
-            if dv.get('valid') is not False:
-                sub_csv = _pick_owned_test_file(dv.get('candidate'))
-            if not sub_csv and isinstance(ret.get('candidate'), dict):
-                sub_csv = _pick_owned_test_file(ret['candidate'].get('delivery_path'))
-            if not sub_csv:
-                matched_records = [
-                    r for r in reversed(self.state.get('candidates') or [])
-                    if r.get('id') in (raw_cand_str, cand) or raw_cand_str.replace('-', ':') == r.get('id')
-                ]
-                if not matched_records:
-                    matched_records = [r for r in reversed(self.state.get('candidates') or []) if r.get('task_id') == tid]
-                for rec in matched_records:
-                    c_ret = rec.get('return') or {}
-                    c_dv = c_ret.get('delivery_validation') or {}
-                    c_obj = c_ret.get('candidate') if isinstance(c_ret.get('candidate'), dict) else {}
-                    for candidate_raw in (
-                        c_dv.get('candidate') if c_dv.get('valid') is not False else None,
-                        c_obj.get('delivery_path'),
-                        c_obj.get('path'),
-                    ):
-                        picked = _pick_owned_test_file(candidate_raw)
-                        if picked:
-                            sub_csv = picked
-                            break
-                    if sub_csv:
-                        break
-            if not sub_csv and isinstance(ret.get('candidate'), dict):
-                sub_csv = _pick_owned_test_file(ret['candidate'].get('path'))
-            if not sub_csv:
-                art_candidates = []
-                for art in (ret.get('artifacts') or []):
-                    if isinstance(art, str) and art.lower().endswith(('.csv', '.parquet')):
-                        picked = _pick_owned_test_file(art)
-                        if picked:
-                            name_l = Path(picked).name.lower()
-                            priority = 0 if ('sub' in name_l or 'deliver' in name_l) else 1
-                            art_candidates.append((priority, picked))
-                if art_candidates:
-                    art_candidates.sort(key=lambda item: item[0])
-                    sub_csv = art_candidates[0][1]
-
-        if not isinstance(sub_csv, str) or not sub_csv:
-            raise ValueError('mid_submit requires submission_csv or a delivery-validated candidate')
-        resolved_sub = Path(sub_csv)
-        resolved_sub = (ws / resolved_sub).resolve() if not resolved_sub.is_absolute() else resolved_sub.resolve()
-        if not resolved_sub.is_file() or not any(resolved_sub.is_relative_to(r) for r in roots):
-            raise ValueError('mid_submit submission_csv must exist inside the task workspace')
-        bundle_raw = spec.get('bundle_dir', '')
-        bundle_val = ''
-        if isinstance(bundle_raw, str) and bundle_raw:
-            resolved_bundle = Path(bundle_raw)
-            resolved_bundle = (ws / resolved_bundle).resolve() if not resolved_bundle.is_absolute() else resolved_bundle.resolve()
-            if not resolved_bundle.is_dir() or not any(resolved_bundle.is_relative_to(r) for r in roots):
-                raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
-            bundle_val = str(resolved_bundle)
-        req_path = self.root / 'control' / 'mid-director-requests' / (cand + '.json')
-        payload = {
-            'task_id': tid, 'workspace': str(ws), 'candidate': cand,
-            'submission_csv': str(resolved_sub),
-            'bundle_dir': bundle_val,
-            'replay_argv': list(spec.get('replay_argv') or []),
-            'replay_gpu_mib': int(spec.get('replay_gpu_mib', 0) or 0),
-            'development_evidence': list(spec.get('development_evidence') or []),
-            'source_references': list(spec.get('source_references') or []),
-        }
-        if req_path.exists() and read_json(req_path) != payload:
-            raise ValueError('MID is already staged for this candidate')
-        write_json(req_path, payload)
-        self.next_mid_poll_epoch = 0
-
-    def _has_pending_mid_work(self):
-        ledger_path = self.root / 'control' / 'MID_LEDGER.json'
-        ledger = read_json(ledger_path) if ledger_path.is_file() else {}
-        items = ledger.get('items') or {}
-        if any(row.get('phase') not in ('scored', 'failed', 'rejected_quota') for row in items.values()):
-            return True, False
-        dir_req = self.root / 'control' / 'mid-director-requests'
-        if dir_req.is_dir():
-            for path in dir_req.glob('*.json'):
-                payload = read_json(path)
-                key = f"{payload.get('task_id')}::{payload.get('candidate') or path.stem}"
-                if key not in items:
-                    return True, True
-        for tid, entry in self.state['tasks'].items():
-            ws = Path(entry['workspace'])
-            if (ws / 'MID.json').is_file():
-                payload = read_json(ws / 'MID.json')
-                cand = payload.get('candidate')
-                if cand and f'{tid}::{cand}' not in items:
-                    return True, True
-            req_dir = ws / 'control' / 'mid-requests'
-            if req_dir.is_dir():
-                for path in req_dir.glob('*.json'):
-                    payload = read_json(path)
-                    cand = payload.get('candidate') or path.stem
-                    if f'{tid}::{cand}' not in items:
-                        return True, True
-        return False, False
+        plugin = self._mid_plugin()
+        if plugin is None:
+            raise ValueError('mid_publisher plugin is disabled')
+        return plugin.queue_director_mid(self, spec)
 
     def poll_mid_publisher(self):
-        if not self._mid_enabled():
-            return
-        if self.mid_max_slots() < 1:
-            quota_state = self.state.get('mid_quota') or {}
-            if (quota_state.get('status') == 'quota_unavailable'
-                    and quota_state.get('source') in ('live_kaggle_api_error', None)
-                    and time.time() < self.config['budget']['deadline_epoch']):
-                retry_sec = float(self._mid_config().get('quota_retry_seconds', 120) or 0)
-                if time.time() - float(quota_state.get('checked_epoch') or 0) >= retry_sec:
-                    self._ensure_mid_quota()
-                    if self.mid_max_slots() >= 1:
-                        fb_path = self.root / 'live' / 'MID_FEEDBACK.json'
-                        if not fb_path.is_file():
-                            write_json(fb_path, self._mid_feedback_summary())
-                        self.state['revision'] += 1
-                        self.save()
-                    else:
-                        return
-                else:
-                    return
-            else:
-                return
-        if self.mid_process is not None:
-            if self.mid_process.poll() is None:
-                return
-            self.mid_process = None
-            fb_path = self.root / 'live' / 'MID_FEEDBACK.json'
-            if fb_path.is_file():
-                fb = read_json(fb_path)
-                seen = self.state.setdefault('mid_seen_terminal', {})
-                changed = []
-                for row in fb.get('items', []):
-                    phase = row.get('phase')
-                    if phase in ('scored', 'failed', 'rejected_quota'):
-                        key = f"{row.get('task_id')}::{row.get('candidate')}"
-                        snap = {'phase': phase, 'public_score': row.get('public_score'), 'error': row.get('error')}
-                        if seen.get(key) != snap:
-                            seen[key] = snap
-                            changed.append({'key': key, **snap})
-                if changed:
-                    self.event('mid.feedback', {'updates': changed})
-                    self.state['revision'] += 1
-                    self.save()
-            return
-        has_work, has_new = self._has_pending_mid_work()
-        if not has_work:
-            return
-        if not has_new and time.time() < self.next_mid_poll_epoch:
-            return
-        if time.time() >= self.config['budget']['deadline_epoch']:
-            return
-        host_source = Path(self.config.get('native', {}).get('host_source', ''))
-        rsi_host = host_source / 'rsi-host'
-        if not rsi_host.is_file():
-            return
-        control = self.root / 'control'
-        control.mkdir(exist_ok=True)
-        settings_path = control / 'MID_SETTINGS.json'
-        workspaces_path = control / 'MID_WORKSPACES.json'
-        quota_path = control / 'MID_QUOTA.json'
-        write_json(settings_path, self._mid_settings())
-        write_json(workspaces_path, {tid: e['workspace'] for tid, e in self.state['tasks'].items() if Path(e['workspace']).is_dir()})
-        if self.state.get('mid_quota'):
-            write_json(quota_path, self.state['mid_quota'])
-        log_path = control / 'mid-step.log'
-        argv = [self._mid_host_python(), '-B', str(rsi_host), 'mid-step',
-                '--run-dir', str(self.root), '--settings-json', str(settings_path),
-                '--workspaces-json', str(workspaces_path),
-                '--deadline-epoch', str(self.config['budget']['deadline_epoch'])]
-        if quota_path.is_file():
-            argv.extend(['--quota-json', str(quota_path)])
-        env_file = self.config.get('mcp', {}).get('host_environment_file')
-        if env_file and Path(env_file).is_file():
-            argv.extend(['--environment-file', str(env_file)])
-        with log_path.open('a') as log:
-            self.mid_process = subprocess.Popen(argv, stdout=log, stderr=log, start_new_session=True)
-        poll_interval = float(self._mid_config().get('poll_interval_seconds', 20))
-        self.next_mid_poll_epoch = time.time() + max(0.5, poll_interval)
+        plugin = self._mid_plugin()
+        if plugin is not None:
+            return plugin.poll(self)
 
     def event(self, name, value):
         with (self.root / 'events.jsonl').open('a') as stream:
@@ -1141,31 +751,10 @@ class Controller:
         if source not in allowed:
             raise ValueError('Startpoint is not a common input or an explicitly returned candidate directory')
         resolved_source = allowed[source]
-        tier = task.get('executor_tier')
-        tiers = self.config.get('executor_tiers') or {}
-        if tier is not None:
-            if not isinstance(tier, str) or tier not in tiers:
-                raise ValueError('Unknown executor_tier: ' + str(tier))
-        deanchor = bool(task.get('deanchor', False))
-        raw_inspirations = task.get('inspiration_ids') or []
-        if not isinstance(raw_inspirations, list) or any(not isinstance(cid, str) or not cid for cid in raw_inspirations):
-            raise ValueError('inspiration_ids must be a list of candidate ids')
-        insp_ids = list(dict.fromkeys(raw_inspirations))
-        if insp_ids:
-            if self.config['condition'] == 'I':
-                raise ValueError('Condition I forbids cross-instance inspiration_ids')
-            known_ids = {r.get('id') for r in self.state.get('candidates', []) if r.get('id')}
-            missing = [cid for cid in insp_ids if cid not in known_ids]
-            if missing:
-                raise ValueError('Unknown inspiration candidate_id: ' + ', '.join(missing))
-        deanchor_sp = (self.root / 'inputs/deanchor_startpoint').resolve()
-        if deanchor and resolved_source == common and deanchor_sp.is_dir():
-            resolved_source = deanchor_sp
-        family = task.get('family') if isinstance(task.get('family'), str) and task.get('family') else (task.get('line_id') or tid)
         entry = {'task': task, 'status': 'pending', 'source': str(resolved_source),
-                 'workspace_copy': resolved_source not in (common, deanchor_sp),
-                 'executor_tier': tier, 'family': family, 'deanchor': deanchor, 'inspiration_ids': insp_ids,
+                 'workspace_copy': resolved_source != common,
                  'session': str(uuid.uuid4()), 'workspace': str(self.root / 'tasks' / tid / 'workspace')}
+        self.plugins.dispatch_hook('on_dispatch', self, task, entry, allowed, candidate_by_source)
         parent_id = candidate_by_source.get(source)
         if parent_id:
             entry['inherited_candidate_id'] = parent_id
@@ -1185,57 +774,22 @@ class Controller:
         entry['cpu_slot'] = next(slot for slot in range(self.config['max_executors']) if slot not in occupied_slots)
         self.state['tasks'][tid] = entry
         self.budget.owner_limits[tid] = task['budget']
-        if tier:
-            self.budget.owner_models[tid] = tiers[tier]
         self.save()  # Ownership is durable before launching anything.
         self.event('dispatch', {'task': task})
 
     def _resolve_model_cfg(self, role, entry):
-        if role == 'director':
-            return self.config.get('director_model') or self.config['model']
-        tier = entry.get('executor_tier') or (entry.get('task') or {}).get('executor_tier')
-        tiers = self.config.get('executor_tiers') or {}
-        if tier and tier in tiers:
-            return tiers[tier]
+        plugin = self.plugins.get('tier_routing')
+        if plugin is not None:
+            return plugin.resolve_model_cfg(self, role, entry)
         return self.config['model']
 
     def _archive_children_counts(self):
-        counts = {}
-        for t_id, t_entry in self.state.get('tasks', {}).items():
-            parents = set()
-            for key in ('inherited_candidate_id', 'plan_followup_candidate_id'):
-                pid = t_entry.get(key)
-                if pid and not pid.startswith(t_id + ':'):
-                    parents.add(pid)
-            for pid in parents:
-                counts[pid] = counts.get(pid, 0) + 1
-        return counts
+        plugin = self.plugins.get('archive_lineage')
+        return plugin.children_counts(self.state) if plugin is not None else {}
 
     def _inspiration_records(self, inspiration_ids):
-        records = []
-        by_id = {r.get('id'): r for r in self.state.get('candidates', []) if r.get('id')}
-        for cid in inspiration_ids or []:
-            rec = by_id.get(cid)
-            if not rec:
-                continue
-            compact = self.compact_return(rec.get('return')) or {}
-            cand = compact.get('candidate') or {}
-            t_entry = self.state['tasks'].get(rec['task_id'])
-            ws = (t_entry['workspace'] if t_entry and t_entry.get('status') in TERMINAL
-                  and Path(t_entry['workspace']).exists() else None)
-            c_dir = str(Path(cand['path']).parent) if isinstance(cand, dict) and cand.get('path') else None
-            records.append({
-                'id': cid,
-                'task_id': rec['task_id'],
-                'family': rec.get('family'),
-                'parent_id': rec.get('code_parent_candidate_id'),
-                'workspace': ws,
-                'candidate_dir': c_dir,
-                'candidate_path': cand.get('path') if isinstance(cand, dict) else None,
-                'evaluation': compact.get('evaluation'),
-                'conclusion': compact.get('conclusion'),
-            })
-        return records
+        plugin = self.plugins.get('deanchor_inspirations')
+        return plugin.inspiration_records(self, inspiration_ids) if plugin is not None else []
 
     def role_mcp_config(self, owner, role, entry):
         config=copy.deepcopy(self.config)
@@ -1259,30 +813,15 @@ class Controller:
         if invocation > 1:
             evidence = evidence / ('round-' + str(invocation))
         evidence.mkdir(parents=True, exist_ok=True)
-        deanchor = role == 'executor' and bool(entry.get('deanchor'))
         task_native = copy.deepcopy(self.config.get('native', {}))
-        if 'readonly_paths' in task_native:
-            filtered_ro = []
-            for item in task_native.get('readonly_paths', []):
-                if deanchor and isinstance(item, dict) and item.get('anchor'):
-                    continue
-                filtered_ro.append({k: v for k, v in item.items() if k != 'anchor'} if isinstance(item, dict) else item)
-            task_native['readonly_paths'] = filtered_ro
-        if deanchor:
-            inputs_dir = self.root / 'inputs'
-            base_readonly = [
-                str(p) for p in (
-                    inputs_dir / 'p_path', inputs_dir / 'm_path', inputs_dir / 'startpoint',
-                    inputs_dir / 'deanchor_startpoint', inputs_dir / 'manifest.json',
-                    inputs_dir / 'STARTPOINT.json', inputs_dir / 'executor_role.md',
-                ) if p.exists()
-            ]
-        else:
-            base_readonly = [str(self.root / 'inputs')]
+        base_readonly = [str(self.root / 'inputs')]
+        model_cfg = self._resolve_model_cfg(role, entry)
         spec = {'backend': self.config['backend'], 'owner': owner, 'role': role,
                 'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
                 'session': entry['session'],
-                'model': self._resolve_model_cfg(role, entry)['name'],
+                'model': model_cfg['name'],
+                'protocol': model_cfg.get('protocol') or self.config.get('model', {}).get('protocol', 'responses'),
+                'plugins': self.config.get('plugins'),
                 'resume': entry.get('resume', False),
                 'cpu_slot': entry.get('cpu_slot', 0),
                 'native': task_native, 'prompt': prompt,
@@ -1305,7 +844,7 @@ class Controller:
                 ]
             elif (host / 'rsi-host').exists():
                 spec['readonly'].append(str(host / 'rsi-host'))
-        if role == 'director' or (self.config['condition']=='D' and not deanchor):
+        if role == 'director' or self.config['condition'] == 'D':
             spec['readonly'] += [e['workspace'] for e in self.state['tasks'].values()
                                  if e['status'] in TERMINAL and Path(e['workspace']).exists()]
         if role == 'director':
@@ -1317,8 +856,7 @@ class Controller:
             if (self.root / 'candidates').exists():
                 spec['readonly'].append(str(self.root / 'candidates'))
         else:
-            insp_ids = set(entry.get('inspiration_ids') or [])
-            mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id'), *insp_ids}
+            mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id')}
             for record in self.state['candidates']:
                 cand = (record.get('return') or {}).get('candidate')
                 if not isinstance(cand, dict) or not cand.get('path'):
@@ -1327,13 +865,9 @@ class Controller:
                     parent = Path(cand['path']).parent
                     if parent.exists() and not parent.is_relative_to(Path(workspace)):
                         spec['readonly'].append(str(parent))
-                    if record.get('id') in insp_ids:
-                        src_entry = self.state['tasks'].get(record['task_id'])
-                        if src_entry and src_entry.get('status') in TERMINAL and Path(src_entry['workspace']).exists():
-                            src_ws = Path(src_entry['workspace'])
-                            if not src_ws.is_relative_to(Path(workspace)):
-                                spec['readonly'].append(str(src_ws))
             spec['readonly'] = list(dict.fromkeys(spec['readonly']))
+        self.plugins.dispatch_hook('on_start_turn', self, owner, role, workspace, entry, spec)
+        spec['readonly'] = list(dict.fromkeys(spec['readonly']))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
         self.budget.owner_deadlines[owner]=entry['deadline_epoch']
@@ -1391,12 +925,8 @@ class Controller:
             if self.config['condition'] == 'D' and self.config.get('closeout', {}).get('seconds', 0):
                 entry['deadline_epoch'] = min(entry['deadline_epoch'], self.config['budget']['deadline_epoch'] - self.config['closeout']['seconds'])
             inputs_view = read_json(self.root / 'inputs/manifest.json')
-            if entry.get('deanchor'):
-                inputs_view = {**inputs_view, 'history_paths': []}
             context = {'task': entry['task'], 'global_task': self.config['task'],
                        'inputs': inputs_view, 'execution_startpoint': str(work),
-                       'deanchor': bool(entry.get('deanchor', False)),
-                       'inspirations': self._inspiration_records(entry.get('inspiration_ids')),
                        'return_path': str(work / 'RETURN.json'), 'remaining_budget': self.budget_context(),
                        'frozen_method_entries': self.method_entries(),
                        'previous_checkpoint': entry.get('return') if entry.get('resume_pending') else None,
@@ -1408,27 +938,7 @@ class Controller:
                        'delivery_only': entry.get('delivery_only',False),
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
-            if self._mid_enabled():
-                context['mid_submissions'] = self._mid_feedback_summary()
-            shared_root = None if (work / 'control/SKILL_BINDING.json').is_file() else self.shared_cache_root()
-            if shared_root is not None:
-                shared_root.mkdir(parents=True, exist_ok=True)
-                shared_str = str(shared_root.resolve())
-                (work / 'control').mkdir(parents=True, exist_ok=True)
-                mounts_path = work / 'control/RESOURCE_MOUNTS.json'
-                mounts = read_json(mounts_path) if mounts_path.is_file() else []
-                if not any((m['source'] if isinstance(m, dict) else m) == shared_str for m in mounts):
-                    mounts.append(shared_str)
-                    write_json(mounts_path, mounts)
-                manifests_dir = shared_root / '.manifests'
-                available = ([read_json(p) for p in sorted(manifests_dir.glob('*.json'))]
-                             if manifests_dir.is_dir() else [])
-                context['shared_cache'] = {
-                    'path': shared_str,
-                    'available': available,
-                    'publish_field': 'RETURN.json -> shared_artifacts: [{"name": "...", "path": "relative/path"}]',
-                    'scope': 'Run-level read-only cache mounted across native and GPU workers; declare reusable >=64MiB feature dirs in RETURN.json shared_artifacts instead of duplicating per workspace.',
-                }
+            self.plugins.dispatch_hook('on_build_executor_context', self, tid, entry, work, context)
             if self.config['backend'] == 'native':
                 context['save_candidate'] = {
                     'command':['python3','-B',str(Path(native['host_source'])/'rsi-host'),
@@ -1455,7 +965,11 @@ class Controller:
                 context['previous_checkpoint']={**context['previous_checkpoint'],
                     'research_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None),
                     'followup_candidate_id':entry.get('plan_followup_candidate_id')}
-            prompt = (self.root / 'inputs/executor_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
+            extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'executor', self) if g]
+            role_text = (self.root / 'inputs/executor_role.md').read_text()
+            if extra_guidance:
+                role_text = role_text + '\n\n' + '\n\n'.join(extra_guidance)
+            prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
             fixture = self.config.get('simulation', {}).get('tasks', {}).get(tid)
             if isinstance(fixture, list):
                 fixture = fixture[entry.get('native_invocations', 0)]
@@ -1556,31 +1070,10 @@ class Controller:
         context['feedback_detail_location']={'file':str(self.root/'live/STATE.json'),
             'task_key':'tasks[task_id]','decisions_key':'decisions[decision_id]',
             'usage':'Read one selected record, not the entire state file.'}
-        child_counts = self._archive_children_counts()
-        context['candidate_pool']=[]
-        for r in self.state.get('candidates',[]):
-            t_entry = self.state['tasks'].get(r['task_id'])
-            ws = (t_entry['workspace'] if t_entry and t_entry.get('status') in TERMINAL
-                  and Path(t_entry['workspace']).exists() else None)
-            context['candidate_pool'].append({
-                'id':r.get('id'),'task_id':r['task_id'],
-                'parent_id':r.get('code_parent_candidate_id'),
-                'family':r.get('family'),
-                'children_count':child_counts.get(r.get('id'), 0),
-                'deanchored':bool(r.get('deanchored', False)),
-                'inspiration_ids':list(r.get('inspiration_ids') or []),
-                'workspace':ws,
-                **self.compact_return(r['return']),
-            })
-        if self.config.get('executor_tiers'):
-            context['executor_tiers']={k:v['name'] for k,v in self.config['executor_tiers'].items()}
-        anchor_targets = [
-            item.get('target') or item.get('source')
-            for item in self.config.get('native', {}).get('readonly_paths', [])
-            if isinstance(item, dict) and item.get('anchor')
+        context['candidate_pool'] = [
+            {'id': r.get('id'), 'task_id': r['task_id'], **self.compact_return(r['return'])}
+            for r in self.state.get('candidates', [])
         ]
-        if anchor_targets:
-            context['deanchor_anchor_targets'] = anchor_targets
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
         if self.config.get('solution_api'):
@@ -1589,9 +1082,12 @@ class Controller:
                 'purpose':'Available to Executors for task data/model inference; estimates and actual costs separate from research control calls.'}
         context['previous_checkpoint']={'selection':self.state.get('saved_selection'),
             'research_progress':self.research_progress()}
-        if self._mid_enabled():
-            context['mid_submissions'] = self._mid_feedback_summary()
-        prompt = (self.root / 'inputs/director_role.md').read_text() + '\n' + json.dumps(context, ensure_ascii=False)
+        self.plugins.dispatch_hook('on_build_director_context', self, context)
+        extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
+        role_text = (self.root / 'inputs/director_role.md').read_text()
+        if extra_guidance:
+            role_text = role_text + '\n\n' + '\n\n'.join(extra_guidance)
+        prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
         entry = {'session': str(uuid.uuid4()), 'deadline_epoch': self.config['budget']['deadline_epoch'],
                  'feedback_revision': self.state['revision'], 'phase': self.state['phase'], 'started_epoch': time.time()}
         self.state['director'] = entry
@@ -1925,47 +1421,21 @@ class Controller:
                 saved.chmod(0o400)
                 result['candidate'] = {**result['candidate'], 'path': str(saved), 'original_path': str(original)}
             candidate_id=tid+':'+str(entry.get('native_invocations',0))
-            family = result.get('family') if isinstance(result.get('family'), str) and result.get('family') else (entry.get('family') or entry['task'].get('line_id') or tid)
-            self.state['candidates'].append({'id':candidate_id,'task_id':tid,'return':copy.deepcopy(result),
+            candidate_record = {'id':candidate_id,'task_id':tid,'return':copy.deepcopy(result),
                 'next_plan':result.get('next_plan'),
                 'plan_status':'recorded' if result.get('next_plan') else 'not_recorded',
                 'code_parent_candidate_id':entry.get('inherited_candidate_id'),
-                'family':family,'deanchored':bool(entry.get('deanchor',False)),
-                'inspiration_ids':list(entry.get('inspiration_ids') or []),
-                'followups':[]})
+                'followups':[]}
+            self.plugins.dispatch_hook('on_record_candidate', self, tid, entry, result, candidate_record)
+            self.state['candidates'].append(candidate_record)
             entry['plan_followup_candidate_id']=candidate_id
-        if (self.config['backend'] == 'native' and result.get('status') == 'completed'
-                and result.get('shared_artifacts') and (shared_root := self.shared_cache_root()) is not None):
-            try:
-                evidence_dir = Path(entry.get('evidence') or self.root / 'native' / tid) / 'publish-shared'
-                evidence_dir.mkdir(parents=True, exist_ok=True)
-                req_path = evidence_dir / 'PUBLISH_SHARED.json'
-                write_json(req_path, {
-                    'workspace': entry['workspace'],
-                    'shared_root': str(shared_root),
-                    'task_id': tid,
-                    'items': result['shared_artifacts'],
-                    'evidence': str(evidence_dir),
-                })
-                proc = subprocess.run(
-                    host_cli_command(self.config['native']['host_source'], 'publish-shared',
-                                     '--request', str(req_path), host_python=_host_python(self.config)),
-                    capture_output=True, text=True, check=False,
-                )
-                if proc.returncode == 0:
-                    result['published_shared_artifacts'] = json.loads(proc.stdout)
-                else:
-                    err_file = evidence_dir / 'ERROR.json'
-                    detail = (read_json(err_file).get('reason') if err_file.is_file()
-                              else (proc.stderr or proc.stdout).strip())
-                    result['shared_artifact_error'] = detail or f'publish-shared exit {proc.returncode}'
-            except (OSError, ValueError, TypeError) as error:
-                result['shared_artifact_error'] = str(error)
+        self.plugins.dispatch_hook('on_finish_return', self, tid, entry, result)
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
         entry.update(status=result['status'], **{'return': result})
-        requeue = ((result['status'] == 'completed' or result.get('host_evaluation_error') or result.get('native_interruption')) and continuation and
+        recovery_enabled = self.plugins.has('transport_recovery')
+        requeue = ((result['status'] == 'completed' or result.get('host_evaluation_error') or (recovery_enabled and result.get('native_interruption'))) and continuation and
                 self.state['status'] == 'running' and not entry.get('stop_requested') and
-                (self.state['phase'] == 'research' or (entry.get('delivery_only') and result.get('native_interruption'))) and time.time() < entry['deadline_epoch'] and
+                (self.state['phase'] == 'research' or (entry.get('delivery_only') and recovery_enabled and result.get('native_interruption'))) and time.time() < entry['deadline_epoch'] and
                 tid not in self.budget.denied_owners and not self.budget.exhausted())
         actual_session = native_session(entry['evidence']) if requeue else None
         if requeue and result.get('native_interruption') == 'provider_transport':
@@ -2188,8 +1658,7 @@ class Controller:
             evaluating = any(e['status'] == 'evaluating' for e in self.state['tasks'].values())
             if action not in (('finish', 'stop', 'wait') if evaluating else ('finish', 'stop')):
                 raise ValueError('Closeout requires finish or stopping existing work; no new research')
-        if decision.get('mid_submit') is not None and self.state['phase'] == 'closeout':
-            raise ValueError('Closeout phase forbids staging new MID submissions')
+        self.plugins.dispatch_hook('on_validate_decision', self, decision)
         admission_revision = self.state['revision']
         admission_budget = self.budget_context()
         if action == 'dispatch':
@@ -2228,10 +1697,7 @@ class Controller:
                 self.finish('failed', 'Director finished without a valid candidate')
         elif action != 'wait':
             raise ValueError('Unknown Director action')
-        if decision.get('mid_submit') is not None:
-            if self.state['phase'] == 'closeout':
-                raise ValueError('Closeout phase forbids staging new MID submissions')
-            self.queue_director_mid(decision['mid_submit'])
+        self.plugins.dispatch_hook('on_apply_decision', self, decision)
         self.state['decisions'][decision['id']] = decision
         self.save()
         self.event('decision', {'decision': decision, 'admission_revision': admission_revision,
@@ -2312,6 +1778,15 @@ class Controller:
         for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
+        plugin_snap = self.root / 'implementation' / 'PLUGIN_SNAPSHOT.json'
+        if plugin_snap.is_file():
+            recorded = read_json(plugin_snap)
+            if recorded.get('plugins') != self.plugins.names():
+                raise ValueError('Active plugins changed since startup; preserve this run and use a new batch')
+            for src_str, digest in (recorded.get('files') or {}).items():
+                src_path = Path(src_str)
+                if not src_path.is_file() or __import__('hashlib').sha256(src_path.read_bytes()).hexdigest() != digest:
+                    raise ValueError('Plugin implementation changed since startup; preserve this run and use a new batch')
         if self.config['backend'] == 'native' or self.config.get('evaluation'):
             implementation = self.root / 'implementation'
             if not (implementation / 'HOST_IMPLEMENTATION.json').is_file():
@@ -2578,7 +2053,8 @@ class Controller:
                                     raise RuntimeError('Director helper ended before Host exit receipt; inspect ' +
                                                        str(Path(director['evidence']) / 'helper.log'))
                                 if read_json(exit_path).get('exit_code') != 0:
-                                    interruption=native_recovery_reason(director['evidence'])
+                                    interruption=(native_recovery_reason(director['evidence'])
+                                                  if self.plugins.has('transport_recovery') else None)
                                     if interruption == 'provider_transport' and self.queue_director_transport(director):
                                         continue
                                     session = (native_retry_session(director, interruption)
@@ -2625,7 +2101,7 @@ class Controller:
                 if self.state['status'] == 'running' and (self.state['phase']=='research' or self.config['condition'] in ('S','I')):
                     self.start_pending()
                 if self.state['status'] == 'running':
-                    self.poll_mid_publisher()
+                    self.plugins.dispatch_hook('on_tick', self)
                 self.publish_live()
                 time.sleep(.05)
         except Exception as error:
@@ -2633,13 +2109,7 @@ class Controller:
                 'traceback': traceback.format_exc()})
             self.finish('failed', type(error).__name__ + ': ' + str(error))
         finally:
-            if self.mid_process is not None and self.mid_process.poll() is None:
-                stop_owned({'pid': self.mid_process.pid, 'backend': 'subprocess'}, self.mid_process)
-                try:
-                    self.mid_process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
-                self.mid_process = None
+            self.plugins.dispatch_hook('on_shutdown', self)
             for tid, entry in self.state['tasks'].items():
                 if entry['status'] == 'evaluating':
                     operation = entry['evaluation']

@@ -1,7 +1,8 @@
 """Credential-free clients for the currently deployed workspace tool protocol.
 
-This module calls an explicitly bound host. It does not implement an old
-experiment runner, allocate resources itself, or directly submit to Kaggle.
+Delegates to `rsi_agent.tool_plugins.ToolPluginRegistry` when available (enabling
+declarative built-in and custom ToolPlugins), while keeping a self-contained
+fallback for standalone frozen `control/mcp-tools.py` execution under `/usr/bin/python3`.
 """
 import argparse,json,os,re,time,uuid
 from pathlib import Path
@@ -41,9 +42,23 @@ def wait_response(path,end,request_id=None,terminal=False):
  raise TimeoutError('No tool response within the original window')
 
 
+def _registry(workspace=None):
+ extra = read(Path(workspace)/'control/BASELINE_SUPPORT.json').get('tool_plugins') if workspace else None
+ try:
+  from rsi_agent.tool_plugins.base import ToolPluginRegistry
+  return ToolPluginRegistry.load(extra)
+ except ImportError:
+  if extra:
+   raise ValueError('Configured mcp.tool_plugins require rsi_agent in Python environment')
+  return None
+
+
 def request(workspace,tool,args):
  workspace=Path(workspace).resolve();end=min(deadline(workspace),time.time()+300)
  available(workspace,tool)
+ reg=_registry(workspace)
+ if reg is not None:
+  return reg.invoke(workspace,tool,args,end)
  if tool=='resources' and not args.get('id'):args={**args,'id':uuid.uuid4().hex}
  if tool in ('web_search','web_fetch','kaggle_read'):
   rid=uuid.uuid4().hex;folder=workspace/'artifacts/mcp-search'
@@ -129,19 +144,24 @@ TOOLS=[
 def available(workspace,tool=None):
  binding=read(workspace/'control/BASELINE_SUPPORT.json')
  names=binding.get('tool_capabilities')
- if names is None:return [item for item in TOOLS if item['name']!='resources']  # Legacy hosts do not provide resource discovery.
+ reg=_registry(workspace)
+ all_tools=reg.all_schemas() if reg is not None else TOOLS
+ if names is None:return [item for item in all_tools if item['name']!='resources']  # Legacy hosts do not provide resource discovery.
  if tool and tool not in names:raise ValueError('Tool is not provided by this registered host')
- needs_resources=('resources' in names) if tool is None else tool=='resources'
- if needs_resources:
-  service=read(workspace/'artifacts/resources/service.json')
-  if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
-   raise ValueError('The registered resource service is not running; start it before the research agent')
- needs_public=bool(PUBLIC_TOOLS.intersection(names)) if tool is None else tool in PUBLIC_TOOLS
- if needs_public:
-  service=read(workspace/'artifacts/mcp-search/service.json')
-  if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
-   raise ValueError('The registered research service is not running; start it before the research agent')
- return [item for item in TOOLS if item['name'] in names]
+ if reg is not None:
+  reg.check_health(workspace,names,requested_tool=tool)
+ else:
+  needs_resources=('resources' in names) if tool is None else tool=='resources'
+  if needs_resources:
+   service=read(workspace/'artifacts/resources/service.json')
+   if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
+    raise ValueError('The registered resource service is not running; start it before the research agent')
+  needs_public=bool(PUBLIC_TOOLS.intersection(names)) if tool is None else tool in PUBLIC_TOOLS
+  if needs_public:
+   service=read(workspace/'artifacts/mcp-search/service.json')
+   if service.get('status')!='running' or time.time()-service.get('checked_epoch',0)>15:
+    raise ValueError('The registered research service is not running; start it before the research agent')
+ return [item for item in all_tools if item['name'] in names]
 
 
 def serve(workspace):

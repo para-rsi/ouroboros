@@ -1,0 +1,63 @@
+"""Public research MCP tool plugin: web_search, web_fetch, kaggle_read, public_sources, public_asset."""
+import time
+import uuid
+
+from rsi_agent.tool_plugins.base import (
+    I, S, ToolPlugin, file_queue_request, read_json_or_empty, schema, wait_file_response, write_json_atomic,
+)
+
+PUBLIC_TOOLS = {'web_search', 'web_fetch', 'kaggle_read', 'public_sources', 'public_asset'}
+
+
+class PublicResearchToolPlugin(ToolPlugin):
+    name = 'public_research'
+
+    def tool_schemas(self):
+        return [
+            {'name': 'web_search', 'description': 'Search public sources through the bound factual service. No strategy generation.',
+             'inputSchema': schema({'query': S, 'count': I}, ['query'])},
+            {'name': 'web_fetch', 'description': 'Read the requested public page through the bound service. Supports optional offset and max_chars (up to 200000) to paginate large texts without truncation.',
+             'inputSchema': schema({'url': S, 'offset': I, 'max_chars': I}, ['url'])},
+            {'name': 'kaggle_read', 'description': 'Read live rules, discussions, public code and standings (discussion_read/rules support optional offset and max_chars up to 200000). Never submits.',
+             'inputSchema': schema({'action': {'type': 'string', 'enum': ['rules', 'leaderboard', 'discussion_list', 'discussion_read', 'code_list', 'code_read']},
+                                    'competition': S, 'url': S, 'ref': S, 'version': S, 'cell': I, 'full': {'type': 'boolean'},
+                                    'sort': S, 'direction': S, 'page': I, 'limit': I, 'offset': I, 'max_chars': I}, ['action'])},
+            {'name': 'public_sources', 'description': 'Request an on-demand public-source snapshot, not a preselected answer.',
+             'inputSchema': schema({'id': S}, ['id'])},
+            {'name': 'public_asset', 'description': 'Request/poll a public Kaggle dataset/model/kernel_output (alias kernel) asset, HF asset (owner/model@revision), public GitHub repository snapshot (kind=github, ref=owner/repo[@revision]), or prepare a task-local Python dependency with kind=python and ref as a PyPI requirement (for example package==version; optional python_version selects the target ABI such as 3.12). Python preparation reuses the Host cache, does not modify shared environments or install dependencies; verify imports in the execution runtime. Reuse id only for identical work.',
+             'inputSchema': schema({'id': S, 'kind': S, 'ref': S, 'mode': S, 'version': S, 'python_version': S}, ['id', 'kind', 'ref'])},
+        ]
+
+    def check_health(self, workspace, active_caps, requested_tool=None):
+        needs = bool(PUBLIC_TOOLS.intersection(active_caps)) if requested_tool is None else requested_tool in PUBLIC_TOOLS
+        if needs:
+            service = read_json_or_empty(workspace / 'artifacts/mcp-search/service.json')
+            if service.get('status') != 'running' or time.time() - service.get('checked_epoch', 0) > 15:
+                raise ValueError('The registered research service is not running; start it before the research agent')
+
+    def invoke(self, workspace, tool, args, deadline):
+        if tool in ('web_search', 'web_fetch', 'kaggle_read'):
+            rid = uuid.uuid4().hex
+            folder = workspace / 'artifacts/mcp-search'
+            write_json_atomic(folder / ('req-' + rid + '.json'), {
+                'id': rid, 'tool': tool, 'arguments': args,
+                'deadline_epoch': deadline, 'created_epoch': time.time(),
+            })
+            return wait_file_response(folder / ('resp-' + rid + '.json'), deadline)
+        kind = {'public_sources': 'PUBLIC_SOURCE', 'public_asset': 'PUBLIC_ASSET'}[tool]
+        rid = args.get('id')
+        if not isinstance(rid, str) or not rid:
+            raise ValueError('Use a stable request id and reuse it when polling/recovering')
+        return file_queue_request(workspace, kind, rid, args, deadline, terminal=False)
+
+    def host_services(self, workspace, settings, binding, host_source, active_caps):
+        if not (set(active_caps) & PUBLIC_TOOLS):
+            return []
+        return [{
+            'name': 'research',
+            'command': [settings['research_service_python'], '-m', 'rsi_agent.host_tools.service', '--workspace', str(workspace)],
+            'heartbeat': str(workspace / 'artifacts/mcp-search/service.json'),
+            'pythonpath': settings.get('research_service_pythonpath'),
+            'environment_file': settings.get('host_environment_file'),
+            'credential_bindings': settings.get('credential_bindings', {}),
+        }]

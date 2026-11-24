@@ -7,8 +7,10 @@ import sys
 import time
 
 from rsi_agent.bridge import write_json
+from rsi_agent.harnesses.base import TOOLS_BY_ROLE, load_harness
+from rsi_agent.plugins.plugin_api import PluginManager
 
-TOOLS = {'director': 'Read,Bash', 'executor': 'Read,Edit,Bash'}
+TOOLS = dict(TOOLS_BY_ROLE)
 
 
 def host_cli_command(host_source, operation, *args, host_python=None):
@@ -56,7 +58,8 @@ def run_native_turn(host_source, request, evidence, host_python=None):
         raise
 
 
-def output_schema(role):
+def base_output_schema(role):
+    """Minimal core schema before ControllerPlugins register their extension fields."""
     string = {'type': 'string'}
     nullable_string = {'type': ['string', 'null']}
     nullable_int = {'type': ['integer', 'null']}
@@ -97,14 +100,9 @@ def output_schema(role):
                 'boundaries': array,
                 'followup_candidate_id': nullable_string,
                 'line_id': string,
-                'executor_tier': nullable_string,
-                'family': nullable_string,
-                'deanchor': {'type': 'boolean'},
-                'inspiration_ids': array,
             },
             'required': ['id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
-                         'budget', 'return_conditions', 'boundaries', 'followup_candidate_id',
-                         'line_id', 'executor_tier', 'family', 'deanchor', 'inspiration_ids'],
+                         'budget', 'return_conditions', 'boundaries', 'followup_candidate_id', 'line_id'],
             'additionalProperties': False,
         }
         direction = {
@@ -130,22 +128,6 @@ def output_schema(role):
                 },
             ]
         }
-        mid_submit = {
-            'anyOf': [
-                {'type': 'null'},
-                {
-                    'type': 'object',
-                    'properties': {
-                        'task_id': string,
-                        'candidate': string,
-                        'submission_csv': nullable_string,
-                        'bundle_dir': nullable_string,
-                    },
-                    'required': ['task_id', 'candidate', 'submission_csv', 'bundle_dir'],
-                    'additionalProperties': False,
-                },
-            ]
-        }
         properties = {
             'id': string,
             'action': {'type': 'string', 'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
@@ -157,96 +139,91 @@ def output_schema(role):
             'candidate': candidate,
             'directions': {'type': 'array', 'items': direction},
             'idle_rationale': nullable_string,
-            'mid_submit': mid_submit,
         }
-        required = list(properties.keys())
-        return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
-    else:
-        shared_artifact = {
+        return {'type': 'object', 'properties': properties, 'required': list(properties.keys()), 'additionalProperties': False}
+    properties = {
+        'schema_version': {'type': 'integer', 'enum': [1]},
+        'task_id': string,
+        'action': {'type': 'string', 'enum': ['checkpoint', 'finish']},
+        'status': {'type': 'string', 'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
+        'conclusion': string,
+        'reason': string,
+        'evidence_level': string,
+        'evaluation': {
             'type': 'object',
-            'properties': {'name': string, 'path': string},
-            'required': ['name', 'path'],
-            'additionalProperties': False,
-        }
-        properties = {
-            'schema_version': {'type': 'integer', 'enum': [1]},
-            'task_id': string,
-            'action': {'type': 'string', 'enum': ['checkpoint', 'finish']},
-            'status': {'type': 'string', 'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
-            'conclusion': string,
-            'reason': string,
-            'evidence_level': string,
-            'evaluation': {
-                'type': 'object',
-                'properties': {
-                    'config': {
-                        'type': 'object',
-                        'properties': {'metric': string, 'mode': string, 'notes': string},
-                        'required': ['metric', 'mode', 'notes'],
-                        'additionalProperties': False,
-                    },
-                    'results': {
-                        'type': 'object',
-                        'properties': {'dev_score': nullable_number, 'summary': string},
-                        'required': ['dev_score', 'summary'],
-                        'additionalProperties': False,
-                    },
-                },
-                'required': ['config', 'results'],
-                'additionalProperties': False,
-            },
-            'negative_findings': array,
-            'artifacts': array,
-            'raw_records': array,
-            'route_reviews': {
-                'type': 'array',
-                'items': {
+            'properties': {
+                'config': {
                     'type': 'object',
-                    'properties': {
-                        'claim': string,
-                        'investigated': array,
-                        'host_facts_relation': {'type': 'string', 'enum': ['consistent', 'conflict', 'not_checked']},
-                        'remaining_unknowns': array,
-                    },
-                    'required': ['claim', 'investigated', 'host_facts_relation', 'remaining_unknowns'],
+                    'properties': {'metric': string, 'mode': string, 'notes': string},
+                    'required': ['metric', 'mode', 'notes'],
+                    'additionalProperties': False,
+                },
+                'results': {
+                    'type': 'object',
+                    'properties': {'dev_score': nullable_number, 'summary': string},
+                    'required': ['dev_score', 'summary'],
                     'additionalProperties': False,
                 },
             },
-            'next_plan': nullable_string,
-            'plan_outcome': {
-                'anyOf': [
-                    {'type': 'null'},
-                    {
-                        'type': 'object',
-                        'properties': {'what_happened': string, 'evidence_refs': array, 'decision_changed': string},
-                        'required': ['what_happened', 'evidence_refs', 'decision_changed'],
-                        'additionalProperties': False,
-                    },
-                ]
+            'required': ['config', 'results'],
+            'additionalProperties': False,
+        },
+        'negative_findings': array,
+        'artifacts': array,
+        'raw_records': array,
+        'route_reviews': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'claim': string,
+                    'investigated': array,
+                    'host_facts_relation': {'type': 'string', 'enum': ['consistent', 'conflict', 'not_checked']},
+                    'remaining_unknowns': array,
+                },
+                'required': ['claim', 'investigated', 'host_facts_relation', 'remaining_unknowns'],
+                'additionalProperties': False,
             },
-            'candidate': {
-                'anyOf': [
-                    {'type': 'null'},
-                    {
-                        'type': 'object',
-                        'properties': {'path': string, 'delivery_path': nullable_string},
-                        'required': ['path', 'delivery_path'],
-                        'additionalProperties': False,
-                    },
-                ]
-            },
-            'shared_artifacts': {'type': 'array', 'items': shared_artifact},
-            'family': nullable_string,
-        }
-        required = list(properties.keys())
-        return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
+        },
+        'next_plan': nullable_string,
+        'plan_outcome': {
+            'anyOf': [
+                {'type': 'null'},
+                {
+                    'type': 'object',
+                    'properties': {'what_happened': string, 'evidence_refs': array, 'decision_changed': string},
+                    'required': ['what_happened', 'evidence_refs', 'decision_changed'],
+                    'additionalProperties': False,
+                },
+            ]
+        },
+        'candidate': {
+            'anyOf': [
+                {'type': 'null'},
+                {
+                    'type': 'object',
+                    'properties': {'path': string, 'delivery_path': nullable_string},
+                    'required': ['path', 'delivery_path'],
+                    'additionalProperties': False,
+                },
+            ]
+        },
+    }
+    return {'type': 'object', 'properties': properties, 'required': list(properties.keys()), 'additionalProperties': False}
+
+
+def output_schema(role, plugins=None):
+    schema = base_output_schema(role)
+    manager = plugins if isinstance(plugins, PluginManager) else PluginManager.from_config({'plugins': plugins})
+    manager.dispatch_hook('extend_schema', role, schema)
+    return schema
 
 
 def cli_options(spec):
-    return {'model': spec['model'], 'tools': TOOLS[spec['role']], 'allowed_tools': TOOLS[spec['role']],
-            'disallowed_tools': 'Agent,Task,TeamCreate,TeamDelete,SendMessage',
-            'max_turns': spec['native'].get('max_turns'), 'max_output_tokens': spec['max_output_tokens'],
-            'json_schema': output_schema(spec['role']), 'output_path': spec['output']}
+    executor = spec.get('native', {}).get('executor', 'claude')
+    harness = load_harness(executor)
+    schema = output_schema(spec['role'], plugins=spec.get('plugins'))
+    return harness.build_cli_options(spec, schema)
 
 
 def run(spec):
@@ -257,18 +234,32 @@ def run(spec):
             write_json(spec['output'], fixture['output'])
         write_json(Path(spec['evidence']) / 'EXIT.json', {'exit_code': fixture.get('exit_code', 0), 'backend': 'simulation'})
         return fixture.get('exit_code', 0)
+    executor = spec['native'].get('executor', 'claude')
+    harness = load_harness(executor)
     clean_readonly_paths = [
         {k: v for k, v in item.items() if k != 'anchor'} if isinstance(item, dict) else item
         for item in spec['native'].get('readonly_paths', [])
     ]
-    request = {'schema_version': 1, 'workspace': spec['workspace'], 'evidence': spec['evidence'],
-        'prompt': spec['prompt'], 'session': spec['session'], 'resume': spec.get('resume', False),
-        'deadline_epoch': spec['deadline_epoch'], 'native': {**spec['native'], 'readonly_paths': clean_readonly_paths, 'cpu_slot': spec['native'].get('cpu_slot', spec.get('cpu_slot', 0))},
-        'cli': cli_options(spec), 'readonly': [*spec['readonly'], *clean_readonly_paths],
+    request = {
+        'schema_version': 1,
+        'workspace': spec['workspace'],
+        'evidence': spec['evidence'],
+        'prompt': spec['prompt'],
+        'session': spec['session'],
+        'resume': spec.get('resume', False),
+        'deadline_epoch': spec['deadline_epoch'],
+        'native': {**spec['native'], 'readonly_paths': clean_readonly_paths,
+                   'cpu_slot': spec['native'].get('cpu_slot', spec.get('cpu_slot', 0))},
+        'cli': cli_options(spec),
+        'readonly': [*spec['readonly'], *clean_readonly_paths],
         'model_gateway': {'port': spec['gateway_port'], 'owner': spec['owner']},
         'expected_host_commit': spec.get('expected_host_commit'),
-        'mcp': spec.get('mcp', {}), 'services': spec.get('services', []),
-        'resource_registry': spec.get('resource_registry'), 'resource_references': spec.get('resource_references')}
+        'mcp': spec.get('mcp', {}),
+        'services': spec.get('services', []),
+        'resource_registry': spec.get('resource_registry'),
+        'resource_references': spec.get('resource_references'),
+    }
+    request = harness.adapt_request(spec, request)
     return run_native_turn(
         spec['native']['host_source'],
         request,

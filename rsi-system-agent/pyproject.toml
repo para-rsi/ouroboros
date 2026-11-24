@@ -22,7 +22,16 @@ rsi-agent-tools = "rsi_agent.tools:main"
 rsi-research-service = "rsi_agent.host_tools.service:main"
 
 [tool.setuptools]
-packages = ["rsi_agent", "rsi_agent.methods", "rsi_agent.memory", "rsi_agent.host_tools"]
+packages = [
+    "rsi_agent",
+    "rsi_agent.methods",
+    "rsi_agent.memory",
+    "rsi_agent.host_tools",
+    "rsi_agent.plugins",
+    "rsi_agent.harnesses",
+    "rsi_agent.harnesses.middlewares",
+    "rsi_agent.tool_plugins",
+]
 package-dir = {rsi_agent = "integrations/kaggle-auto", "rsi_agent.methods" = "skills", "rsi_agent.memory" = "memory"}
 
 [tool.setuptools.package-data]

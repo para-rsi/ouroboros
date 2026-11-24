@@ -1,14 +1,16 @@
-"""Materialize existing common MCP configuration for one isolated workspace.
+"""Materialize common MCP configuration via the declarative ToolPlugin registry.
 
-Services themselves remain the existing research service and Research Host.
-Their processes and namespace are owned by the Host native execution API.
+Built-in and external ToolPlugins declare tool schemas, client handlers, and
+Host support services. Standard built-in tools remain runnable via frozen
+`control/mcp-tools.py`; external ToolPlugins declared in `CONFIG.mcp.tool_plugins`
+register into `BASELINE_SUPPORT.json` and run seamlessly through the same MCP server.
 """
 from pathlib import Path
 import re
 import shutil
 
 from rsi_agent.bridge import read_json, write_json, write_mcp_config
-from rsi_agent.tools import PUBLIC_TOOLS, TOOLS
+from rsi_agent.tool_plugins.base import ToolPluginRegistry
 
 HERE = Path(__file__).resolve().parent
 
@@ -31,6 +33,8 @@ def prepare(workspace, config, deadline, host_source):
     if settings is None and not custom:
         return {}
     settings = settings or {}
+    extra_tool_plugins = list(settings.get('tool_plugins') or [])
+    registry = ToolPluginRegistry.load(extra_tool_plugins)
     control = work / 'control'
     control.mkdir(exist_ok=True)
     client = control / 'mcp-tools.py'
@@ -39,8 +43,18 @@ def prepare(workspace, config, deadline, host_source):
         raise ValueError('Existing MCP client differs; preserve the prior workspace')
     if not client.exists():
         shutil.copyfile(source, client)
-    metadata = custom or [{'serverName': 'research', 'transport': 'stdio', 'command': '/usr/bin/python3',
-                           'args': [str(client), '--serve', '--workspace', str(work)]}]
+    if custom:
+        metadata = custom
+    elif extra_tool_plugins:
+        python_cmd = settings.get('research_service_python') or config.get('native', {}).get('python') or '/usr/bin/python3'
+        server_entry = {'serverName': 'research', 'transport': 'stdio', 'command': python_cmd,
+                        'args': [str(client), '--serve', '--workspace', str(work)]}
+        if settings.get('tool_plugins_pythonpath'):
+            server_entry['env'] = {'PYTHONPATH': settings['tool_plugins_pythonpath']}
+        metadata = [server_entry]
+    else:
+        metadata = [{'serverName': 'research', 'transport': 'stdio', 'command': '/usr/bin/python3',
+                     'args': [str(client), '--serve', '--workspace', str(work)]}]
     resolved = []
     for item in metadata:
         record = {}
@@ -57,17 +71,20 @@ def prepare(workspace, config, deadline, host_source):
         raise ValueError('Required MCP has no configured servers')
     capabilities = list(settings.get('tool_capabilities', []))
     if capabilities:
-        if set(capabilities) - {tool['name'] for tool in TOOLS}:
+        if set(capabilities) - registry.all_names():
             raise ValueError('Unknown registered MCP capability')
         resolved_binding = _resolve_workspace_placeholders(settings.get('binding', {}), work)
         binding = {**resolved_binding, 'deadline_epoch': deadline,
                    'gpu_mib': resolved_binding.get('gpu_mib', 0), 'tool_capabilities': capabilities}
+        if extra_tool_plugins:
+            binding['tool_plugins'] = extra_tool_plugins
         path = control / 'BASELINE_SUPPORT.json'
         if path.exists():
             existing = read_json(path)
             if (set(existing.get('tool_capabilities', [])) != set(capabilities) or
                 any(existing.get(k) != v for k, v in resolved_binding.items()) or
-                existing.get('gpu_mib', 0) != binding['gpu_mib']):
+                existing.get('gpu_mib', 0) != binding['gpu_mib'] or
+                list(existing.get('tool_plugins') or []) != list(binding.get('tool_plugins') or [])):
                 raise ValueError('Existing task MCP binding differs; do not extend or replace it')
             deadline = min(deadline, existing['deadline_epoch'])
             binding = existing
@@ -75,39 +92,11 @@ def prepare(workspace, config, deadline, host_source):
             write_json(path, binding)
     elif not custom:
         raise ValueError('Standard research MCP requires explicit registered tool_capabilities')
-    services = []
-    if set(capabilities) & PUBLIC_TOOLS:
-        python = settings['research_service_python']
-        services.append({'name': 'research', 'command': [python, '-m', 'rsi_agent.host_tools.service', '--workspace', str(work)],
-            'heartbeat': str(work / 'artifacts/mcp-search/service.json'),
-            'pythonpath': settings.get('research_service_pythonpath'),
-            'environment_file': settings.get('host_environment_file'),
-            'credential_bindings': settings.get('credential_bindings', {})})
-    if 'resources' in capabilities:
-        registry = str(Path(settings['resource_registry']).resolve())
-        services.append({'name': 'resources', 'command': [settings['resource_service_python'],
-            '-B', str(Path(host_source) / 'rsi-host'), 'resources',
-            '--workspace', str(work), '--registry', registry],
-            'heartbeat': str(work / 'artifacts/resources/service.json'),
-            'environment_file': settings.get('host_environment_file'),
-            'binding': {'path': str(control / 'RESOURCE_BINDING.json'),
-                        'expected': {'registry_path': registry, 'deadline_epoch': binding['deadline_epoch']}}})
-    if 'gpu_run' in capabilities or 'gpu_control' in capabilities or '3lc_run' in capabilities or '3lc_control' in capabilities:
-        ops = [op for op, req in (
-            ('gpu', ('gpu_run',)),
-            ('gpu_control', ('gpu_run', 'gpu_control')),
-            ('threelc', ('3lc_run',)),
-            ('threelc_control', ('3lc_run', '3lc_control')),
-        ) if any(cap in capabilities for cap in req)]
-        services.append({'name':'gpu-worker','command':[settings['resource_service_python'],
-            str(Path(host_source)/'rsi-host'),'worker','--workspace',str(work),
-            '--operations',*ops,'--heartbeat',str(work/'artifacts/gpu-worker/service.json')],
-            'heartbeat':str(work/'artifacts/gpu-worker/service.json'),
-            'environment_file':settings.get('host_environment_file')})
+    services = registry.host_services(work, settings, binding if capabilities else {}, host_source, capabilities)
     result = {'config_path': str(control / 'mcp.json'), 'required_servers': sorted(names),
               'tool_timeout_ms': max(item.get('toolCallTimeoutMs', 300000) for item in metadata)}
     write_json(control / 'MCP_BINDING.json', {'servers': metadata, 'required_servers': sorted(names),
-        'tool_capabilities': capabilities, 'deadline_epoch': deadline,
+        'tool_capabilities': capabilities, 'tool_plugins': extra_tool_plugins, 'deadline_epoch': deadline,
         'registry': settings.get('resource_registry'), 'configuration_source': 'CONFIG.mcp'})
     return {'mcp': result, 'services': services, 'effective_deadline_epoch': deadline,
             'resource_registry': settings.get('resource_registry'),
