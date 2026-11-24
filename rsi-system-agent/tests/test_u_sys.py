@@ -114,7 +114,7 @@ class USysStage1Tests(unittest.TestCase):
 
             reg = td / "PAIRED_REPOS.json"
             reg.write_text(json.dumps({
-                "pairs": {
+                "registered_pairs": {
                     "v4-zoo-venv-20261124": {
                         "agent": {"repository": "https://example.invalid/agent.git"},
                         "host": {"commit": "2fbc8a2"},
@@ -131,11 +131,11 @@ class USysStage1Tests(unittest.TestCase):
             ok_rep.write_text(json.dumps({"all_gates_passed": True, "head_commit": head}), encoding="utf-8")
             dry = u_sys.promote_worktree(repo, ok_rep, "v5-test", reg, "test scope", "v4-zoo-venv-20261124", apply=False)
             self.assertFalse(dry["applied"])
-            self.assertNotIn("v5-test", json.loads(reg.read_text())["pairs"])
+            self.assertNotIn("v5-test", json.loads(reg.read_text())["registered_pairs"])
 
             applied = u_sys.promote_worktree(repo, ok_rep, "v5-test", reg, "test scope", "v4-zoo-venv-20261124", apply=True)
             self.assertTrue(applied["applied"])
-            self.assertEqual(json.loads(reg.read_text())["pairs"]["v5-test"]["agent"]["commit"], head)
+            self.assertEqual(json.loads(reg.read_text())["registered_pairs"]["v5-test"]["agent"]["commit"], head)
 
 
 if __name__ == "__main__":

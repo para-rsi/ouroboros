@@ -849,9 +849,12 @@ def promote_worktree(
         sub_commit = subprocess.check_output(["git", "-C", str(worktree / "rsi-skills"), "rev-parse", "HEAD"], text=True).strip()
 
     reg = _safe_load_json(registry_path)
-    if not isinstance(reg, dict) or "pairs" not in reg:
+    pairs_key = "registered_pairs" if (isinstance(reg, dict) and isinstance(reg.get("registered_pairs"), dict)) else (
+        "pairs" if (isinstance(reg, dict) and isinstance(reg.get("pairs"), dict)) else None
+    )
+    if pairs_key is None:
         raise RuntimeError(f"Invalid PAIRED_REPOS.json structure at {registry_path}")
-    base_entry = reg["pairs"].get(based_on)
+    base_entry = reg[pairs_key].get(based_on)
     if not isinstance(base_entry, dict):
         raise RuntimeError(f"based_on release '{based_on}' not found in {registry_path}")
 
@@ -871,7 +874,9 @@ def promote_worktree(
     }
 
     if apply:
-        reg["pairs"][release_id] = new_entry
+        reg[pairs_key][release_id] = new_entry
+        if "updated_at" in reg:
+            reg["updated_at"] = new_entry["registered_at"]
         tmp = registry_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, registry_path)
