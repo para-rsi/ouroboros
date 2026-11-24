@@ -165,5 +165,57 @@ class PublicAssetTests(unittest.TestCase):
             self.assertEqual(r2['status'], 'failed')
             self.assertIn('blocked by policy', r2['detail'])
 
+    def test_python_asset_include_deps_writes_excludes_and_omits_no_deps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); output = root / 'asset'; result = root / 'result.json'; calls = []
+            def prepare(command, **kwargs):
+                calls.append(command); target = Path(command[command.index('--target') + 1])
+                (target / 'pkg_a').mkdir(parents=True); (target / 'pkg_a/__init__.py').write_text('')
+                m1 = target / 'pkg_a-1.0.0.dist-info'; m1.mkdir()
+                (m1 / 'METADATA').write_text('Metadata-Version: 2.1\nName: pkg-a\nVersion: 1.0.0\nRequires-Dist: dep-b\n')
+                m2 = target / 'dep_b-0.2.0.dist-info'; m2.mkdir()
+                (m2 / 'METADATA').write_text('Metadata-Version: 2.1\nName: dep-b\nVersion: 0.2.0\n')
+                return SimpleNamespace(returncode=0)
+            with patch.object(assets.shutil, 'which', return_value='/fixture/uv'), \
+                 patch.object(assets.subprocess, 'run', side_effect=prepare):
+                val = assets._prepare_python('pkg-a==1.0.0', output, result, time.time() + 30,
+                                             python_version='3.11', include_deps=True)
+            self.assertEqual(val['status'], 'ready')
+            self.assertTrue(val['dependencies_installed'])
+            self.assertEqual(val['installed_distributions'], ['dep-b==0.2.0', 'pkg-a==1.0.0'])
+            self.assertNotIn('--no-deps', calls[0])
+            self.assertIn('--excludes', calls[0])
+            ex_txt = Path(calls[0][calls[0].index('--excludes') + 1]).read_text()
+            self.assertIn('torch', ex_txt)
+
+    def test_hf_dataset_and_dual_route_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); out = root / 'ds'; result = root / 'result.json'
+            sha = 'a' * 40
+            seen = []
+            def fake_run(cmd, env=None, **kwargs):
+                seen.append((cmd, env.get('HF_ENDPOINT'), env.get('HTTPS_PROXY')))
+                if len(seen) == 1:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='mirror 404')
+                d = Path(cmd[cmd.index('--local-dir') + 1])
+                d.mkdir(parents=True, exist_ok=True)
+                (d / 'data.parquet').write_bytes(b'PAR1')
+                return SimpleNamespace(returncode=0, stdout='ok', stderr='')
+            with patch.object(assets, '_hf_sha', return_value=sha), \
+                 patch.object(assets, '_hf_routes', return_value=[('https://hf-mirror.com', None), ('https://huggingface.co', 'http://127.0.0.1:17891')]), \
+                 patch.object(assets.subprocess, 'run', side_effect=fake_run), \
+                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                assets.download('hf_dataset', 'org/demo-ds', out, result)
+            res = json.loads(result.read_text())
+            self.assertEqual(res['status'], 'ready')
+            self.assertEqual(res['kind'], 'hf_dataset')
+            self.assertEqual(res['repo_type'], 'dataset')
+            self.assertEqual(res['download_endpoint'], 'https://huggingface.co')
+            self.assertIn('--repo-type', seen[0][0])
+            self.assertEqual(seen[0][1], 'https://hf-mirror.com')
+            self.assertIsNone(seen[0][2])
+            self.assertEqual(seen[1][1], 'https://huggingface.co')
+            self.assertEqual(seen[1][2], 'http://127.0.0.1:17891')
+
 
 if __name__=='__main__':unittest.main()

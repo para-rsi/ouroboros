@@ -3,7 +3,7 @@ import time
 import uuid
 
 from rsi_agent.tool_plugins.base import (
-    I, S, ToolPlugin, file_queue_request, read_json_or_empty, schema, wait_file_response, write_json_atomic,
+    A, I, S, ToolPlugin, file_queue_request, read_json_or_empty, schema, wait_file_response, write_json_atomic,
 )
 
 PUBLIC_TOOLS = {'web_search', 'web_fetch', 'kaggle_read', 'public_sources', 'public_asset'}
@@ -24,8 +24,10 @@ class PublicResearchToolPlugin(ToolPlugin):
                                     'sort': S, 'direction': S, 'page': I, 'limit': I, 'offset': I, 'max_chars': I}, ['action'])},
             {'name': 'public_sources', 'description': 'Request an on-demand public-source snapshot, not a preselected answer.',
              'inputSchema': schema({'id': S}, ['id'])},
-            {'name': 'public_asset', 'description': 'Request/poll a public Kaggle dataset/model/kernel_output (alias kernel) asset, HF asset (owner/model@revision), public GitHub repository snapshot (kind=github, ref=owner/repo[@revision]), or prepare a task-local Python dependency with kind=python and ref as a PyPI requirement (for example package==version; optional python_version selects the target ABI such as 3.12). Python preparation reuses the Host cache, does not modify shared environments or install dependencies; verify imports in the execution runtime. Reuse id only for identical work.',
-             'inputSchema': schema({'id': S, 'kind': S, 'ref': S, 'mode': S, 'version': S, 'python_version': S}, ['id', 'kind', 'ref'])},
+            {'name': 'public_asset', 'description': 'Request/poll a public Kaggle dataset/model/kernel_output (alias kernel) asset, HF model (kind=hf, ref=owner/model[@revision], optional allow_patterns/ignore_patterns globs), HF dataset (kind=hf_dataset, ref=owner/dataset[@revision], optional allow_patterns/ignore_patterns), public GitHub repo (kind=github), task-local Python package overlay (kind=python, optional python_version, include_deps=true, exclude_packages), or isolated task-local uv virtualenv (kind=python_venv, ref/packages as PyPI requirements, optional inherit_runtime_site=true/false, exclude_packages — returns workspace_relative_python with zero external symlinks). Reuse id only for identical work.',
+             'inputSchema': schema({'id': S, 'kind': S, 'ref': S, 'mode': S, 'version': S, 'python_version': S,
+                                    'include_deps': {'type': 'boolean'}, 'exclude_packages': A, 'packages': A,
+                                    'inherit_runtime_site': {'type': 'boolean'}, 'allow_patterns': A, 'ignore_patterns': A}, ['id', 'kind', 'ref'])},
         ]
 
     def check_health(self, workspace, active_caps, requested_tool=None):

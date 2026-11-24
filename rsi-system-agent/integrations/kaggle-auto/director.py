@@ -432,12 +432,20 @@ class Controller:
             snapshot(source, inputs / 'history' / str(i))
         snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
         self.plugins.dispatch_hook('on_prepare_inputs', self, inputs)
+        zoo_src = self.config['inputs'].get('zoo_path')
+        if zoo_src and Path(zoo_src).is_dir():
+            snapshot(zoo_src, inputs / 'zoo', workspace_copy=True)
         if self.config.get('startpoint_manifest'):
             shutil.copyfile(self.config['startpoint_manifest'], inputs / 'STARTPOINT.json')
-        write_json(inputs / 'manifest.json', {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
+        manifest_doc = {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
             'p_entrypoint': str(inputs / 'p_path/SKILL.md'), 'm_entrypoint': str(inputs / 'm_path/INDEX.md'),
             'm_path': str(inputs / 'm_path'), 'startpoint': str(inputs / 'startpoint'),
-            'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]})
+            'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]}
+        if (inputs / 'zoo').is_dir():
+            manifest_doc['zoo_path'] = str(inputs / 'zoo')
+            if (inputs / 'zoo/INDEX.md').is_file():
+                manifest_doc['zoo_entrypoint'] = str(inputs / 'zoo/INDEX.md')
+        write_json(inputs / 'manifest.json', manifest_doc)
         prepared_path = inputs/'STARTPOINT.json'
         if prepared_path.exists():
             prepared = read_json(prepared_path)
@@ -453,7 +461,7 @@ class Controller:
             shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
         implementation.mkdir()
-        for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
+        for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py','model_zoo.py','comp_repo.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             shutil.copyfile(HERE / name, implementation / name)
         plugin_files = {}
         for src in self.plugins.source_files():
@@ -709,6 +717,22 @@ class Controller:
             raise ValueError('I instances require fixed equal GPU allocations without transfer')
         common = (self.root / 'inputs/startpoint').resolve()
         allowed = {str(Path(self.config['task']['startpoint']).resolve()): common, str(common): common}
+        if self.config['condition'] != 'I':
+            zoo_snap = (self.root / 'inputs/zoo').resolve()
+            zoo_orig = Path(self.config['inputs']['zoo_path']).resolve() if self.config['inputs'].get('zoo_path') else None
+            if (zoo_snap / 'INDEX.json').is_file():
+                try:
+                    for fam in read_json(zoo_snap / 'INDEX.json').get('families', []):
+                        ws_rel = fam.get('workspace_rel')
+                        if not ws_rel:
+                            continue
+                        snap_ws = (zoo_snap / ws_rel).resolve()
+                        if snap_ws.is_dir():
+                            allowed[str(snap_ws)] = snap_ws
+                            if zoo_orig is not None:
+                                allowed[str((zoo_orig / ws_rel).resolve())] = snap_ws
+                except (OSError, ValueError, TypeError):
+                    pass
         candidate_by_source = {}
         # A new route can start from the common baseline, a returned artifact, or a terminal line's workspace.
         for t_id, t_entry in self.state['tasks'].items():
@@ -1082,6 +1106,31 @@ class Controller:
                 'purpose':'Available to Executors for task data/model inference; estimates and actual costs separate from research control calls.'}
         context['previous_checkpoint']={'selection':self.state.get('saved_selection'),
             'research_progress':self.research_progress()}
+        zoo_index_p = self.root / 'inputs/zoo/INDEX.json'
+        if zoo_index_p.is_file():
+            try:
+                z_idx = read_json(zoo_index_p)
+                zoo_root = (self.root / 'inputs/zoo').resolve()
+                context['model_zoo'] = {
+                    'index_md': str(zoo_root / 'INDEX.md'),
+                    'metric': z_idx.get('metric'),
+                    'mode': z_idx.get('mode'),
+                    'families': [
+                        {
+                            'family': f.get('family'),
+                            'value': f.get('value'),
+                            'deanchored': f.get('deanchored'),
+                            'candidate_id': f.get('candidate_id'),
+                            'source_run': f.get('source_run'),
+                            'candidate_path': str(zoo_root / f['candidate_rel']) if f.get('candidate_rel') else None,
+                            'delivery_path': str(zoo_root / f['delivery_rel']) if f.get('delivery_rel') else None,
+                            'resumable_startpoint': str(zoo_root / f['workspace_rel']) if f.get('workspace_rel') else None,
+                        }
+                        for f in z_idx.get('families', [])
+                    ],
+                }
+            except (OSError, ValueError, TypeError):
+                pass
         self.plugins.dispatch_hook('on_build_director_context', self, context)
         extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
         role_text = (self.root / 'inputs/director_role.md').read_text()
@@ -1742,6 +1791,28 @@ class Controller:
         if reason!='User stop requested':
             value.update(outcome_group='CONTROL',reason_code='CTRL_RUN_'+status.upper(),usable_for_u=False)
         value['outcome_scope']='Run termination only; U trace eligibility is recorded per task return.'
+        zoo_export_dir = self.config.get('zoo_export_path')
+        if zoo_export_dir:
+            try:
+                from rsi_agent.model_zoo import export_run_to_zoo
+                sel_cfg = self.config.get('selection') or {}
+                value['zoo_export'] = export_run_to_zoo(
+                    self.root, zoo_export_dir,
+                    metric_mode=sel_cfg.get('mode'),
+                    metric_name=sel_cfg.get('metric'),
+                    require_delivery=bool(self.config.get('delivery_validation')),
+                )
+            except Exception as error:
+                value['zoo_export'] = {'status': 'failed', 'error': str(error)[:240]}
+        comp_repo_dir = self.config.get('competition_repo_path')
+        if comp_repo_dir:
+            try:
+                from rsi_agent.comp_repo import export_run_to_repo
+                value['competition_repo_commits'] = export_run_to_repo(
+                    self.root, comp_repo_dir, zoo_dir=zoo_export_dir,
+                )
+            except Exception as error:
+                value['competition_repo_commits'] = {'status': 'failed', 'error': str(error)[:240]}
         write_json(self.root / 'RESULT.json', value)
 
     def evaluate_final_once(self):
@@ -1775,7 +1846,7 @@ class Controller:
         write_json(self.root/'RESULT.json',result)
 
     def check_implementation(self):
-        for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py']+(['task_api.py'] if self.config.get('solution_api') else []):
+        for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py','model_zoo.py','comp_repo.py']+(['task_api.py'] if self.config.get('solution_api') else []):
             if (self.root / 'implementation' / name).read_bytes() != (HERE / name).read_bytes():
                 raise ValueError('Implementation changed since startup; preserve this run and use a new batch')
         plugin_snap = self.root / 'implementation' / 'PLUGIN_SNAPSHOT.json'

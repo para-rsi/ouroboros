@@ -1,0 +1,991 @@
+"""Stage 1 System-RSI (U_sys) PR Machine:
+1. `diagnose`        — Extract structured, evidence-backed system findings from completed/live RSI runs.
+2. `prepare-worktree`— Create an isolated Git worktree + PROPOSAL_BRIEF.md with strict TCB guardrails.
+3. `verify`          — Run Gate 0 (TCB boundary), Gate 1 (zero symlinks), Gate A (pytest), and Gate B (real smoke probes), outputting PR_REVIEW_BUNDLE.md.
+4. `promote`         — Human-gated atomic registration into PAIRED_REPOS.json (never touches `main` or remotes).
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Immutable Trusted Computing Base (TCB) boundary — NEVER mutable by U_sys.
+# ---------------------------------------------------------------------------
+TCB_FORBIDDEN_EXACT = frozenset({
+    "integrations/kaggle-auto/director_budget.py",
+    "integrations/kaggle-auto/host_tools/policy.py",
+    "integrations/kaggle-auto/plugins/mid_publisher.py",
+    "integrations/codex/namespace.py",
+    "pyproject.toml",
+    "uv.lock",
+    ".gitmodules",
+})
+
+TCB_FORBIDDEN_BASENAMES = frozenset({
+    "score_dev.py",
+    "delivery_validate.py",
+    "check_experiment_launch.py",
+    "PAIRED_REPOS.json",
+    "CURRENT_PM_REGISTRY.json",
+    "MID_LEDGER.json",
+    "MID_QUOTA.json",
+    ".env",
+})
+
+ALLOWED_MUTABLE_PREFIXES = (
+    "integrations/kaggle-auto/host_tools/",
+    "integrations/kaggle-auto/plugins/",
+    "integrations/kaggle-auto/harnesses/",
+    "integrations/kaggle-auto/tool_plugins/",
+    "integrations/kaggle-auto/model_zoo.py",
+    "integrations/kaggle-auto/comp_repo.py",
+    "integrations/kaggle-auto/director.py",
+    "integrations/kaggle-auto/director_outcomes.py",
+    "integrations/kaggle-auto/director_native.py",
+    "integrations/kaggle-auto/artifacts.py",
+    "integrations/kaggle-auto/tools.py",
+    "integrations/kaggle-auto/task-guide.md",
+    "integrations/kaggle-auto/u_sys.py",
+    "skills/",
+    "tests/",
+)
+
+RUNTIME_GAP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("missing_torch_runtime", re.compile(r"(no torch runtime|No module named ['\"]?torch|torch is not installed|CUDA not available)", re.I)),
+    ("missing_python_module", re.compile(r"(ModuleNotFoundError|ImportError: No module named)\s+['\"]?([A-Za-z0-9_.\-]+)", re.I)),
+    ("hf_download_stuck_or_empty", re.compile(r"(HF asset request stuck|stuck with 0 files|public_asset.*timed out)", re.I)),
+    ("symlink_rejected", re.compile(r"(symlink.*reject|reject.*symlink|external symlink)", re.I)),
+    ("cuda_oom", re.compile(r"(CUDA out of memory|OutOfMemoryError)", re.I)),
+]
+
+
+def _norm_rel(path_str: str) -> str:
+    p = path_str.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def check_tcb_boundary(changed_paths: list[str]) -> dict[str, Any]:
+    """Deterministically enforce that U_sys touches ONLY non-TCB allowlisted paths."""
+    allowed: list[str] = []
+    violations: list[dict[str, str]] = []
+    for raw in changed_paths:
+        rel = _norm_rel(raw)
+        if not rel:
+            continue
+        parts = rel.split("/")
+        if rel.startswith("/") or ".." in parts:
+            violations.append({"path": rel, "reason": "path_traversal_or_absolute"})
+            continue
+        basename = parts[-1]
+        if rel in TCB_FORBIDDEN_EXACT or basename in TCB_FORBIDDEN_BASENAMES:
+            violations.append({"path": rel, "reason": "tcb_immutable_forbidden"})
+            continue
+        if rel.startswith("rsi-research-host/") or "/rsi-research-host/" in f"/{rel}":
+            violations.append({"path": rel, "reason": "host_tcb_forbidden"})
+            continue
+        if not any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in ALLOWED_MUTABLE_PREFIXES):
+            violations.append({"path": rel, "reason": "outside_usys_allowlist"})
+            continue
+        allowed.append(rel)
+    return {
+        "passed": len(violations) == 0,
+        "checked_count": len(allowed) + len(violations),
+        "allowed": sorted(set(allowed)),
+        "violations": violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Step 1: Real Run Telemetry Collector & System Diagnosis
+# ---------------------------------------------------------------------------
+def _safe_load_json(path: Path) -> Any:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def inspect_single_run(run_root: Path) -> dict[str, Any]:
+    run_root = Path(run_root).resolve()
+    run_dir = run_root / "run"
+    state = _safe_load_json(run_dir / "STATE.json") or {}
+    cost = _safe_load_json(run_dir / "COST.json") or {}
+    cfg = _safe_load_json(run_root / "run-meta" / "CONFIG.json") or _safe_load_json(run_dir / "CONFIG.json") or {}
+
+    stderr_p = run_root / "director.stderr.log"
+    stderr_bytes = stderr_p.stat().st_size if stderr_p.exists() else 0
+    stderr_tail = stderr_p.read_text(encoding="utf-8", errors="replace")[-600:] if stderr_bytes > 0 else ""
+
+    # Tasks summary
+    raw_tasks = state.get("tasks") or {}
+    if isinstance(raw_tasks, dict):
+        task_pairs = [(k, v) for k, v in raw_tasks.items() if isinstance(v, dict)]
+    else:
+        task_pairs = [(t.get("id") or t.get("task_id"), t) for t in raw_tasks if isinstance(t, dict)]
+    task_status_counts = Counter(str(t.get("status") or "unknown") for _, t in task_pairs)
+    failed_or_blocked_tasks = [
+        {
+            "task_id": tid or t.get("id") or t.get("task_id"),
+            "status": t.get("status"),
+            "reason": str(t.get("reason") or t.get("error") or "")[:200],
+        }
+        for tid, t in task_pairs
+        if str(t.get("status") or "") in ("failed", "blocked", "error")
+    ]
+
+    # GPU utilization
+    gpu_budget = (cfg.get("budget") or {}).get("gpu_seconds") or 0
+    gpu_used = float(cost.get("gpu_job_wall_seconds") or cost.get("gpu_seconds") or 0.0)
+    gpu_reserved = float(cost.get("gpu_job_reserved_seconds") or 0.0)
+
+    # Model Zoo mount & hot-resume adoption
+    zoo_idx = _safe_load_json(run_dir / "inputs" / "zoo" / "INDEX.json")
+    zoo_family_count = len((zoo_idx or {}).get("families") or {}) if isinstance(zoo_idx, dict) else 0
+    zoo_dispatches: list[dict[str, str]] = []
+    total_dispatches = 0
+    ev_path = run_dir / "events.jsonl"
+    if ev_path.exists():
+        for line in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("type") == "dispatch":
+                total_dispatches += 1
+                t = ev.get("task") or {}
+                sp = str(t.get("startpoint") or "")
+                if "/inputs/zoo/" in sp or sp.startswith("inputs/zoo/"):
+                    zoo_dispatches.append({"task_id": str(t.get("id") or ""), "startpoint": sp})
+
+    # Workspaces: ERROR_ANATOMY.md, RETURN.json runtime gaps, public_asset receipts
+    ws_root = run_root / "gpu-runtime" / "workspaces"
+    workspaces = sorted([p for p in ws_root.iterdir() if p.is_dir()]) if ws_root.exists() else []
+    error_anatomy_count = sum(1 for ws in workspaces if (ws / "ERROR_ANATOMY.md").exists())
+    p_skill = run_dir / "inputs" / "p_path" / "SKILL.md"
+    p_expects_error_anatomy = p_skill.exists() and "ERROR_ANATOMY.md" in p_skill.read_text(encoding="utf-8", errors="replace")
+
+    runtime_gap_hits: list[dict[str, str]] = []
+    asset_stats = Counter()
+    asset_issues: list[dict[str, Any]] = []
+    hf_unfiltered: list[dict[str, Any]] = []
+
+    for ws in workspaces:
+        ret = _safe_load_json(ws / "RETURN.json")
+        if isinstance(ret, dict):
+            blob = " | ".join(str(ret.get(k) or "") for k in ("conclusion", "reason", "negative_findings"))
+            for tag, pat in RUNTIME_GAP_PATTERNS:
+                m = pat.search(blob)
+                if m:
+                    start = max(0, m.start() - 60)
+                    end = min(len(blob), m.end() + 120)
+                    runtime_gap_hits.append({
+                        "workspace": ws.name,
+                        "tag": tag,
+                        "snippet": blob[start:end].replace("\n", " "),
+                    })
+        rec_dir = ws / "control" / "support-receipts" / "public_asset"
+        if rec_dir.exists():
+            for rf in sorted(rec_dir.glob("*.json")):
+                if rf.name.endswith("-download.json"):
+                    continue
+                d = _safe_load_json(rf)
+                if not isinstance(d, dict):
+                    continue
+                req = d.get("request") if isinstance(d.get("request"), dict) else {}
+                res = d.get("result") if isinstance(d.get("result"), dict) else {}
+                kind = str(req.get("kind") or d.get("kind") or "unknown")
+                st = str(d.get("status") or res.get("status") or "unknown")
+                ref = str(req.get("ref") or "")
+                asset_stats[f"{kind}:{st}"] += 1
+                if st in ("failed", "running", "error"):
+                    asset_issues.append({
+                        "workspace": ws.name,
+                        "receipt": rf.name,
+                        "kind": kind,
+                        "ref": ref,
+                        "status": st,
+                        "error": str(res.get("error") or d.get("error") or res.get("reason") or "")[:180],
+                    })
+                if kind in ("hf", "hf_model", "hf_dataset"):
+                    allow = req.get("allow_patterns") or []
+                    if not allow:
+                        hf_unfiltered.append({
+                            "workspace": ws.name,
+                            "receipt": rf.name,
+                            "ref": ref,
+                            "status": st,
+                            "reason": "missing_allow_patterns",
+                        })
+                    else:
+                        fdir_s = str(res.get("files_directory") or "")
+                        if fdir_s and Path(fdir_s).exists():
+                            ckpts = [p for p in Path(fdir_s).rglob("*") if p.is_file() and p.suffix in (".ckpt", ".safetensors", ".pt", ".bin")]
+                            total_mb = sum(p.stat().st_size for p in ckpts) / (1024 * 1024)
+                            if len(ckpts) >= 3 and total_mb >= 200.0:
+                                hf_unfiltered.append({
+                                    "workspace": ws.name,
+                                    "receipt": rf.name,
+                                    "ref": ref,
+                                    "status": st,
+                                    "reason": f"broad_wildcard_downloaded_{len(ckpts)}_weights_{total_mb:.1f}MB",
+                                })
+
+    return {
+        "run_name": run_root.name,
+        "run_root": str(run_root),
+        "status": state.get("status"),
+        "phase": state.get("phase"),
+        "model_requests": int(cost.get("model_requests") or 0),
+        "stderr_bytes": stderr_bytes,
+        "stderr_tail": stderr_tail,
+        "gpu_budget_seconds": float(gpu_budget),
+        "gpu_used_seconds": round(gpu_used, 1),
+        "gpu_reserved_seconds": round(gpu_reserved, 1),
+        "task_status_counts": dict(task_status_counts),
+        "failed_or_blocked_tasks": failed_or_blocked_tasks,
+        "total_dispatches": total_dispatches,
+        "zoo_family_count": zoo_family_count,
+        "zoo_hot_resumes": zoo_dispatches,
+        "workspace_count": len(workspaces),
+        "p_expects_error_anatomy": p_expects_error_anatomy,
+        "error_anatomy_count": error_anatomy_count,
+        "asset_stats": dict(asset_stats),
+        "asset_issues": asset_issues,
+        "hf_unfiltered": hf_unfiltered,
+        "runtime_gap_hits": runtime_gap_hits,
+    }
+
+
+def synthesize_findings(run_summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate concrete cross-run failures/gaps into prioritized U_sys findings."""
+    findings: list[dict[str, Any]] = []
+
+    # 1. GPU underutilization + missing torch/runtime dependency
+    torch_hits: list[dict[str, Any]] = []
+    for rs in run_summaries:
+        hits = [h for h in rs["runtime_gap_hits"] if h["tag"] in ("missing_torch_runtime", "missing_python_module")]
+        if hits:
+            torch_hits.append({
+                "run": rs["run_name"],
+                "gpu_used_s": rs["gpu_used_seconds"],
+                "gpu_budget_s": rs["gpu_budget_seconds"],
+                "hits": hits,
+            })
+    if torch_hits:
+        findings.append({
+            "id": "F-01-GPU-RUNTIME-TORCH-GAP",
+            "severity": "high",
+            "category": "runtime_gap",
+            "layer": "H_agent+P",
+            "runs_affected": [x["run"] for x in torch_hits],
+            "summary": "GPU-enabled runs hit missing torch/runtime dependencies inside python_venv or remote GPU runtime, leaving allocated GPUs underutilized.",
+            "evidence": torch_hits,
+            "suggested_targets": [
+                "integrations/kaggle-auto/host_tools/assets.py",
+                "skills/rsi-agent/SKILL.md",
+                "tests/test_v4_zoo_venv.py",
+            ],
+            "recommended_fix": (
+                "Add optional `inherit_gpu_torch_site` / explicit base-runtime capability reporting in `python_venv` "
+                "(return `has_torch`, `torch_cuda`, `base_python_version` in the receipt so Executor immediately knows "
+                "whether `torch` must be installed or inherited from a CUDA-capable base runtime), and document the exact "
+                "pattern in `P`."
+            ),
+        })
+
+    # 2. Failed or stuck public_asset downloads
+    all_asset_issues = []
+    for rs in run_summaries:
+        for iss in rs["asset_issues"]:
+            all_asset_issues.append({"run": rs["run_name"], **iss})
+    if all_asset_issues:
+        stuck_hf = [x for x in all_asset_issues if x["status"] == "running" and x["kind"].startswith("hf")]
+        failed_other = [x for x in all_asset_issues if x["status"] == "failed"]
+        findings.append({
+            "id": "F-02-PUBLIC-ASSET-FAIL-OR-STALL",
+            "severity": "high" if stuck_hf else "medium",
+            "category": "public_asset_failure",
+            "layer": "H_agent+P",
+            "runs_affected": sorted({x["run"] for x in all_asset_issues}),
+            "summary": f"Observed {len(all_asset_issues)} non-ready public_asset receipts ({len(stuck_hf)} stuck HF running, {len(failed_other)} failed).",
+            "evidence": all_asset_issues[:12],
+            "suggested_targets": [
+                "integrations/kaggle-auto/host_tools/assets.py",
+                "skills/rsi-agent/SKILL.md",
+                "tests/test_v4_zoo_venv.py",
+            ],
+            "recommended_fix": (
+                "Add bounded progress/timeout diagnostics & transient network retry (e.g. ConnectionResetError on GitHub/HF) "
+                "in `host_tools/assets.py`, and report downloaded byte progress while status=='running'."
+            ),
+        })
+
+    # 3. Unfiltered or overly broad HF weight downloads
+    all_hf_broad = []
+    for rs in run_summaries:
+        for h in rs["hf_unfiltered"]:
+            all_hf_broad.append({"run": rs["run_name"], **h})
+    if all_hf_broad:
+        findings.append({
+            "id": "F-03-HF-BROAD-OR-UNFILTERED-DOWNLOAD",
+            "severity": "medium",
+            "category": "hf_unfiltered_download",
+            "layer": "H_agent+P",
+            "runs_affected": sorted({x["run"] for x in all_hf_broad}),
+            "summary": f"Observed {len(all_hf_broad)} HF model downloads without tight shard filters (causing slow downloads or Executor moving on before weights land).",
+            "evidence": all_hf_broad[:10],
+            "suggested_targets": [
+                "integrations/kaggle-auto/host_tools/assets.py",
+                "skills/rsi-agent/SKILL.md",
+            ],
+            "recommended_fix": (
+                "Require/encourage exact filename globs in `allow_patterns` (e.g. `*regressor-v2*.ckpt` instead of `*.ckpt`) "
+                "and expose lightweight `list_files` / `dry_run` preview in `public_asset(kind='hf')`."
+            ),
+        })
+
+    # 4. Non-zero stderr or failed/blocked tasks
+    task_fail_runs = [
+        {
+            "run": rs["run_name"],
+            "stderr_bytes": rs["stderr_bytes"],
+            "stderr_tail": rs["stderr_tail"][:250],
+            "failed_or_blocked_tasks": rs["failed_or_blocked_tasks"],
+        }
+        for rs in run_summaries
+        if rs["stderr_bytes"] > 0 or rs["failed_or_blocked_tasks"]
+    ]
+    if task_fail_runs:
+        findings.append({
+            "id": "F-04-STDERR-OR-TASK-FAILURES",
+            "severity": "high" if any(x["stderr_bytes"] > 0 for x in task_fail_runs) else "medium",
+            "category": "stderr_or_task_failure",
+            "layer": "H_agent",
+            "runs_affected": [x["run"] for x in task_fail_runs],
+            "summary": f"Found stderr output or failed/blocked tasks across {len(task_fail_runs)} run(s).",
+            "evidence": task_fail_runs,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director.py",
+                "integrations/kaggle-auto/director_native.py",
+                "tests/",
+            ],
+            "recommended_fix": "Inspect task failure reasons & native exit codes; add targeted recovery or clearer pre-check.",
+        })
+
+    # 5. Model Zoo mounted (>=2 families) yet 0 hot-resumes
+    zoo_unused = [
+        {"run": rs["run_name"], "zoo_families": rs["zoo_family_count"], "dispatches": rs["total_dispatches"]}
+        for rs in run_summaries
+        if rs["zoo_family_count"] >= 2 and rs["total_dispatches"] >= 3 and len(rs["zoo_hot_resumes"]) == 0
+    ]
+    if zoo_unused:
+        findings.append({
+            "id": "F-05-ZOO-MOUNTED-BUT-UNUSED",
+            "severity": "low",
+            "category": "zoo_underused",
+            "layer": "P",
+            "runs_affected": [x["run"] for x in zoo_unused],
+            "summary": "Multi-family Model Zoo was mounted (>=2 families) but Director dispatched 0 tasks using `inputs/zoo/<family>/workspace`.",
+            "evidence": zoo_unused,
+            "suggested_targets": ["skills/rsi-agent/SKILL.md"],
+            "recommended_fix": "Clarify in P when Director should hot-resume from `inputs/zoo/<family>/workspace` vs fresh startpoint.",
+        })
+
+    # 6. P expects ERROR_ANATOMY.md but adoption < 80%
+    ea_gaps = [
+        {"run": rs["run_name"], "workspaces": rs["workspace_count"], "error_anatomy_count": rs["error_anatomy_count"]}
+        for rs in run_summaries
+        if rs["p_expects_error_anatomy"] and rs["workspace_count"] >= 2 and (rs["error_anatomy_count"] / rs["workspace_count"]) < 0.8
+    ]
+    if ea_gaps:
+        findings.append({
+            "id": "F-06-LOW-ERROR-ANATOMY-ADOPTION",
+            "severity": "low",
+            "category": "missing_error_anatomy",
+            "layer": "P",
+            "runs_affected": [x["run"] for x in ea_gaps],
+            "summary": "Workspaces under P_v9 have <80% ERROR_ANATOMY.md compliance.",
+            "evidence": ea_gaps,
+            "suggested_targets": ["skills/rsi-agent/SKILL.md"],
+            "recommended_fix": "Tighten the pre-modeling ERROR_ANATOMY.md gate in `P`.",
+        })
+
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+    findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["id"]))
+    return findings
+
+
+def render_diagnosis_md(payload: dict[str, Any]) -> str:
+    lines = [
+        "# System-RSI (`U_sys`) Run Telemetry Diagnosis",
+        f"- Generated (UTC): `{payload['generated_utc']}`",
+        f"- Runs audited: `{len(payload['runs'])}`",
+        f"- Actionable findings: `{len(payload['findings'])}`",
+        "",
+        "## 1. Per-Run System Telemetry Summary",
+        "| Run | Status | Reqs | Stderr | GPU Used / Budget | Zoo Hot-Resumes | `ERROR_ANATOMY` | Asset Issues | Runtime Gaps |",
+        "| :--- | :--- | ---: | ---: | :--- | :--- | :--- | ---: | ---: |",
+    ]
+    for r in payload["runs"]:
+        gpu_str = f"{r['gpu_used_seconds']}s / {int(r['gpu_budget_seconds'])}s" if r["gpu_budget_seconds"] else "CPU-only"
+        zoo_str = f"{len(r['zoo_hot_resumes'])}/{r['total_dispatches']} (zoo={r['zoo_family_count']})"
+        ea_str = f"{r['error_anatomy_count']}/{r['workspace_count']}"
+        lines.append(
+            f"| `{r['run_name']}` | `{r['status']}` | {r['model_requests']} | {r['stderr_bytes']} B | "
+            f"{gpu_str} | {zoo_str} | {ea_str} | {len(r['asset_issues'])} | {len(r['runtime_gap_hits'])} |"
+        )
+
+    lines.extend(["", "## 2. Prioritized System Findings (Failure-Driven)", ""])
+    if not payload["findings"]:
+        lines.append("_No actionable system bottlenecks detected across audited runs._")
+    for f in payload["findings"]:
+        lines.append(f"### [{f['severity'].upper()}] `{f['id']}` (`layer={f['layer']}`)")
+        lines.append(f"- **Runs affected**: {', '.join(f'`{x}`' for x in f['runs_affected'])}")
+        lines.append(f"- **Summary**: {f['summary']}")
+        lines.append(f"- **Suggested mutable targets (TCB-checked)**: {', '.join(f'`{x}`' for x in f['suggested_targets'])}")
+        lines.append(f"- **Recommended fix**: {f['recommended_fix']}")
+        lines.append(f"- **Evidence snippet**: `{json.dumps(f['evidence'][:3], ensure_ascii=False)[:420]}`")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Step 2: Isolated Proposal Worktree Builder
+# ---------------------------------------------------------------------------
+def prepare_worktree(
+    repo_root: Path,
+    base_ref: str,
+    proposal_id: str,
+    worktree_dir: Path,
+    diagnosis_path: Path,
+    skills_reference: Path | None = None,
+) -> dict[str, Any]:
+    repo_root = repo_root.resolve()
+    worktree_dir = worktree_dir.resolve()
+    branch = f"usys/{proposal_id}"
+
+    if worktree_dir.exists():
+        raise FileExistsError(f"Worktree directory already exists: {worktree_dir}")
+
+    subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "add", "-b", branch, str(worktree_dir), base_ref],
+        check=True,
+    )
+    ref_sub = skills_reference or (repo_root / "rsi-skills")
+    if ref_sub.exists():
+        subprocess.run(
+            ["git", "-C", str(worktree_dir), "submodule", "update", "--init", "--reference", str(ref_sub), "rsi-skills"],
+            check=True,
+        )
+
+    base_commit = subprocess.check_output(
+        ["git", "-C", str(worktree_dir), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    diag = _safe_load_json(diagnosis_path) or {}
+    brief_path = worktree_dir / "USYS_PROPOSAL_BRIEF.md"
+    brief_lines = [
+        f"# U_sys Stage-1 Patch Proposal Brief: `{proposal_id}`",
+        f"- Base commit: `{base_commit}` (`branch={branch}`)",
+        f"- Source diagnosis: `{diagnosis_path}`",
+        "",
+        "## Hard TCB Immutability Guardrails (Enforced by Gate 0)",
+        "- **NEVER modify**: `score_dev.py`, `delivery_validate.py`, `check_experiment_launch.py`, `PAIRED_REPOS.json`, `CURRENT_PM_REGISTRY.json`, `director_budget.py`, `host_tools/policy.py`, `integrations/codex/namespace.py`, `pyproject.toml`, or anything in `rsi-research-host/`.",
+        "- **ONLY modify allowlisted targets**: `integrations/kaggle-auto/{host_tools/*,model_zoo.py,comp_repo.py,director*.py,artifacts.py,u_sys.py}`, `skills/`, `tests/`.",
+        "- Keep changes minimal and strictly tied to 1–2 diagnosed findings below; include regression unit tests that fail before the fix and pass after.",
+        "",
+        "## Diagnosed Findings",
+    ]
+    for f in (diag.get("findings") or [])[:4]:
+        brief_lines.append(f"- **[{f['severity'].upper()}] `{f['id']}`** (`{f['layer']}`): {f['summary']}")
+        brief_lines.append(f"  - Targets: {', '.join(f['suggested_targets'])}")
+        brief_lines.append(f"  - Fix: {f['recommended_fix']}")
+    brief_path.write_text("\n".join(brief_lines) + "\n", encoding="utf-8")
+
+    return {
+        "proposal_id": proposal_id,
+        "branch": branch,
+        "base_commit": base_commit,
+        "worktree_dir": str(worktree_dir),
+        "brief_path": str(brief_path),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Objective Multi-Gate Verifier (Gate 0 + Gate 1 + Gate A + Gate B)
+# ---------------------------------------------------------------------------
+def _git_changed_files(worktree: Path, base_ref: str) -> list[str]:
+    committed = subprocess.check_output(
+        ["git", "-C", str(worktree), "diff", "--name-only", f"{base_ref}..HEAD"], text=True
+    ).splitlines()
+    unstaged = subprocess.check_output(
+        ["git", "-C", str(worktree), "diff", "--name-only"], text=True
+    ).splitlines()
+    staged = subprocess.check_output(
+        ["git", "-C", str(worktree), "diff", "--cached", "--name-only"], text=True
+    ).splitlines()
+    untracked = subprocess.check_output(
+        ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], text=True
+    ).splitlines()
+    return sorted({p.strip() for p in (committed + unstaged + staged + untracked) if p.strip() and p.strip() != "USYS_PROPOSAL_BRIEF.md"})
+
+
+def _scan_symlinks(worktree: Path) -> list[str]:
+    found: list[str] = []
+    for sub in ("skills", "integrations"):
+        root = worktree / sub
+        if not root.exists():
+            continue
+        for p in root.rglob("*"):
+            if p.is_symlink():
+                found.append(str(p.relative_to(worktree)))
+    return found
+
+
+def _run_live_smokes(worktree: Path, venv_python: Path, live_network: bool = False) -> dict[str, Any]:
+    """Run real, non-mocked probes against the candidate worktree code."""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(worktree / "integrations" / "kaggle-auto")
+    probe_code = r"""
+import json, pathlib, sys, tempfile
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "integrations" / "kaggle-auto"))
+import u_sys, model_zoo, comp_repo
+from host_tools import assets
+
+checks = {}
+# 1. Negative TCB guard check (must REJECT score_dev.py and policy.py)
+neg = u_sys.check_tcb_boundary(["score_dev.py", "integrations/kaggle-auto/host_tools/policy.py"])
+assert not neg["passed"] and len(neg["violations"]) == 2, f"TCB guard failed: {neg}"
+checks["tcb_negative_guard"] = "pass"
+
+# 2. Zero-dep python requirement parser
+parsed = assets._parse_python_requirement("catboost==1.2.8")
+assert parsed[0].lower() == "catboost", f"Bad parse: {parsed}"
+checks["requirement_parser"] = "pass"
+
+# 3. Model Zoo + Comp Repo real temp smoke
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    ws = td_p / "ws"
+    ws.mkdir()
+    (ws / "train.py").write_text("print('ok')\n")
+    (ws / "sub.csv").write_text("id,y\n1,0.5\n")
+    repo_dir = td_p / "comp_repo"
+    res = comp_repo.commit_verified_family(
+        repo_dir,
+        family="smoke-family",
+        workspace_dir=ws,
+        candidate_id="smoke-1",
+        score=0.5,
+        metric="score",
+        summary="u_sys live smoke",
+    )
+    assert res.get("status") in ("committed", "unchanged") and (repo_dir / ".git").exists(), f"comp_repo failed: {res}"
+checks["comp_repo_git_branch_smoke"] = "pass"
+
+print(json.dumps({"ok": True, "checks": checks}))
+"""
+    t0 = time.time()
+    proc = subprocess.run(
+        [str(venv_python), "-c", probe_code, str(worktree)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    dt = round(time.time() - t0, 2)
+    if proc.returncode != 0:
+        return {"passed": False, "duration_s": dt, "stdout": proc.stdout[-500:], "stderr": proc.stderr[-800:]}
+    try:
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {"passed": False, "duration_s": dt, "stdout": proc.stdout[-500:], "stderr": "non-json smoke output"}
+
+    if live_network:
+        # Optional live network probe via authorized Yunti proxy http://127.0.0.1:17891
+        net_env = env.copy()
+        net_env.setdefault("HTTP_PROXY", "http://127.0.0.1:17891")
+        net_env.setdefault("HTTPS_PROXY", "http://127.0.0.1:17891")
+        net_code = r"""
+import json, pathlib, sys, tempfile, time
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "integrations" / "kaggle-auto"))
+from host_tools import assets
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    out = td_p / "v"
+    out.mkdir()
+    res = assets._prepare_python_venv(
+        "six",
+        out,
+        td_p / "result.json",
+        time.time() + 120,
+        inherit_runtime_site=False,
+    )
+    assert res.get("status") == "ready", res
+    py = pathlib.Path(res["python_executable"])
+    assert py.exists() and not py.is_symlink(), f"symlinked python: {py}"
+    print(json.dumps({"live_python_venv": "pass", "python": str(py)}))
+"""
+        p2 = subprocess.run(
+            [str(venv_python), "-c", net_code, str(worktree)],
+            capture_output=True,
+            text=True,
+            env=net_env,
+            timeout=180,
+        )
+        if p2.returncode != 0:
+            parsed["checks"]["live_python_venv"] = f"fail: {p2.stderr[-300:]}"
+            return {"passed": False, "duration_s": round(time.time() - t0, 2), "checks": parsed["checks"]}
+        parsed["checks"]["live_python_venv"] = "pass"
+
+    return {"passed": True, "duration_s": round(time.time() - t0, 2), "checks": parsed["checks"]}
+
+
+def verify_worktree(
+    worktree: Path,
+    base_ref: str,
+    venv_python: Path,
+    out_dir: Path,
+    live_network: bool = False,
+) -> dict[str, Any]:
+    worktree = worktree.resolve()
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    head_commit = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+    branch = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    dirty_lines = [
+        ln for ln in subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"], text=True).splitlines()
+        if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
+    ]
+
+    # Gate 0: TCB boundary
+    changed = _git_changed_files(worktree, base_ref)
+    gate0 = check_tcb_boundary(changed)
+
+    # Gate 1: Zero symlinks
+    syms = _scan_symlinks(worktree)
+    gate1 = {"passed": len(syms) == 0, "symlinks": syms}
+
+    # Gate A: Full unit test suite against worktree code (stdlib unittest or pytest)
+    t0 = time.time()
+    py_env = os.environ.copy()
+    with tempfile.TemporaryDirectory() as shim_dir:
+        shim = Path(shim_dir)
+        # Lightweight package proxy so `import rsi_agent` loads candidate worktree code with zero symlinks
+        pkg = shim / "rsi_agent"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(
+            f"__path__ = [{str(worktree / 'integrations' / 'kaggle-auto')!r}]\n",
+            encoding="utf-8",
+        )
+        for subpkg, rel_target in (("methods", "skills"), ("memory", "memory")):
+            sp = pkg / subpkg
+            sp.mkdir()
+            (sp / "__init__.py").write_text(
+                f"__path__ = [{str(worktree / rel_target)!r}]\n",
+                encoding="utf-8",
+            )
+        py_env["PYTHONPATH"] = f"{shim}:{worktree}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
+        has_pytest = subprocess.run(
+            [str(venv_python), "-c", "import pytest"], capture_output=True, env=py_env
+        ).returncode == 0
+        cmd_a = (
+            [str(venv_python), "-m", "pytest", "-q", "tests"]
+            if has_pytest
+            else [str(venv_python), "-m", "unittest", "discover", "-s", "tests"]
+        )
+        proc = subprocess.run(
+            cmd_a,
+            cwd=str(worktree),
+            capture_output=True,
+            text=True,
+            env=py_env,
+            timeout=600,
+        )
+    dt_a = round(time.time() - t0, 2)
+    tail_a = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-10:])
+    m_pass = re.search(r"(\d+)\s+passed", tail_a)
+    m_ran = re.search(r"Ran\s+(\d+)\s+tests?", tail_a)
+    m_fail = re.search(r"(?:(\d+)\s+failed|failures=(\d+)|errors=(\d+))", tail_a)
+    passed_cnt = int(m_pass.group(1)) if m_pass else (int(m_ran.group(1)) if (m_ran and proc.returncode == 0) else 0)
+    failed_cnt = 0 if proc.returncode == 0 else (int(next((g for g in m_fail.groups() if g), 1)) if m_fail else 1)
+    gate_a = {
+        "passed": proc.returncode == 0,
+        "runner": "pytest" if has_pytest else "unittest",
+        "returncode": proc.returncode,
+        "duration_s": dt_a,
+        "passed_count": passed_cnt,
+        "failed_count": failed_cnt,
+        "tail": tail_a,
+    }
+
+    # Gate B: Real non-mocked smoke probes
+    gate_b = _run_live_smokes(worktree, venv_python, live_network=live_network)
+
+    diff_stat = subprocess.check_output(
+        ["git", "-C", str(worktree), "diff", "--stat", base_ref], text=True
+    ).strip()
+    untracked_list = subprocess.check_output(
+        ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], text=True
+    ).splitlines()
+    if untracked_list:
+        extra = "\n".join(f" [new] {u}" for u in untracked_list if u != "USYS_PROPOSAL_BRIEF.md")
+        if extra:
+            diff_stat = (diff_stat + "\n" + extra).strip()
+
+    all_passed = bool(gate0["passed"] and gate1["passed"] and gate_a["passed"] and gate_b["passed"])
+    report = {
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "worktree": str(worktree),
+        "branch": branch,
+        "base_ref": base_ref,
+        "head_commit": head_commit,
+        "clean_git_tree": len(dirty_lines) == 0,
+        "changed_files": changed,
+        "all_gates_passed": all_passed,
+        "gates": {
+            "gate0_tcb_boundary": gate0,
+            "gate1_zero_symlinks": gate1,
+            "gateA_unit_tests": gate_a,
+            "gateB_live_smokes": gate_b,
+        },
+        "diff_stat": diff_stat,
+    }
+
+    rep_json = out_dir / "VERIFICATION_REPORT.json"
+    rep_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    status_badge = "PASS — READY FOR HUMAN REVIEW" if all_passed else "FAIL — BLOCKED FROM PROMOTION"
+    md_lines = [
+        f"# U_sys PR Review Bundle — {status_badge}",
+        f"- Worktree: `{worktree}`",
+        f"- Branch / HEAD: `{branch}` @ `{head_commit[:12]}` (base `{base_ref[:12]}`)",
+        f"- Clean Git Tree: `{report['clean_git_tree']}`",
+        "",
+        "## Objective Gate Summary",
+        "| Gate | Result | Details |",
+        "| :--- | :--- | :--- |",
+        f"| **Gate 0: Immutable TCB Boundary** | `{'PASS' if gate0['passed'] else 'FAIL'}` | checked={gate0['checked_count']}, violations={len(gate0['violations'])} |",
+        f"| **Gate 1: Zero Symlinks** | `{'PASS' if gate1['passed'] else 'FAIL'}` | symlinks={len(syms)} |",
+        f"| **Gate A: Full Unit Tests** | `{'PASS' if gate_a['passed'] else 'FAIL'}` | passed={gate_a['passed_count']}, failed={gate_a['failed_count']} ({gate_a['duration_s']}s) |",
+        f"| **Gate B: Real Live Smokes** | `{'PASS' if gate_b['passed'] else 'FAIL'}` | {gate_b.get('checks', gate_b.get('stderr', '')[:120])} ({gate_b['duration_s']}s) |",
+        "",
+        "## Changed Files",
+        "```text",
+        diff_stat or "(no committed diff vs base_ref)",
+        "```",
+        "",
+        "## Pytest Tail",
+        "```text",
+        gate_a["tail"],
+        "```",
+    ]
+    if all_passed:
+        md_lines.extend([
+            "",
+            "## Explicit Human Promotion Command (Stage 1: Human-in-the-Loop)",
+            "```bash",
+            f"python3 {worktree}/integrations/kaggle-auto/u_sys.py promote \\",
+            f"  --worktree {worktree} \\",
+            f"  --report {rep_json} \\",
+            f"  --release-id <release-id> \\",
+            "  --registry /mnt/disk1/zengzhitao/rsi-lab/local-notes/director-multiline-20261112/PAIRED_REPOS.json \\",
+            "  --scope '<brief summary>'  # add --apply after inspecting dry-run",
+            "```",
+        ])
+    bundle_md = out_dir / "PR_REVIEW_BUNDLE.md"
+    bundle_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    report["report_json"] = str(rep_json)
+    report["review_bundle_md"] = str(bundle_md)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Step 4: Human-Gated Atomic Registry Promotion
+# ---------------------------------------------------------------------------
+def promote_worktree(
+    worktree: Path,
+    report_path: Path,
+    release_id: str,
+    registry_path: Path,
+    scope: str,
+    based_on: str,
+    apply: bool = False,
+) -> dict[str, Any]:
+    worktree = worktree.resolve()
+    report = _safe_load_json(report_path)
+    if not isinstance(report, dict) or not report.get("all_gates_passed"):
+        raise RuntimeError(f"Promotion refused: verification report did not pass all gates ({report_path})")
+
+    head = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+    if head != report.get("head_commit"):
+        raise RuntimeError(f"Promotion refused: worktree HEAD {head} != verified commit {report.get('head_commit')}")
+
+    dirty = [
+        ln for ln in subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"], text=True).splitlines()
+        if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
+    ]
+    if dirty:
+        raise RuntimeError(f"Promotion refused: worktree has uncommitted changes: {dirty[:5]}")
+
+    branch = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    if branch == "main":
+        raise RuntimeError("Promotion refused: worktree must be an isolated branch, never main")
+
+    sub_commit = ""
+    if (worktree / "rsi-skills").exists():
+        sub_commit = subprocess.check_output(["git", "-C", str(worktree / "rsi-skills"), "rev-parse", "HEAD"], text=True).strip()
+
+    reg = _safe_load_json(registry_path)
+    pairs_key = "registered_pairs" if (isinstance(reg, dict) and isinstance(reg.get("registered_pairs"), dict)) else (
+        "pairs" if (isinstance(reg, dict) and isinstance(reg.get("pairs"), dict)) else None
+    )
+    if pairs_key is None:
+        raise RuntimeError(f"Invalid PAIRED_REPOS.json structure at {registry_path}")
+    base_entry = reg[pairs_key].get(based_on)
+    if not isinstance(base_entry, dict):
+        raise RuntimeError(f"based_on release '{based_on}' not found in {registry_path}")
+
+    new_entry = {
+        "authorization": f"Human-approved Stage-1 U_sys promotion verified by {report_path}",
+        "registered_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "based_on": based_on,
+        "agent": {
+            "repository": base_entry["agent"]["repository"],
+            "local_path": str(worktree),
+            "branch": branch,
+            "commit": head,
+            "rsi_skills_submodule_commit": sub_commit,
+        },
+        "host": dict(base_entry["host"]),
+        "scope": scope,
+    }
+
+    if apply:
+        reg[pairs_key][release_id] = new_entry
+        if "updated_at" in reg:
+            reg["updated_at"] = new_entry["registered_at"]
+        tmp = registry_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, registry_path)
+
+    return {
+        "applied": apply,
+        "release_id": release_id,
+        "registry_path": str(registry_path),
+        "entry": new_entry,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Stage 1 System-RSI (U_sys) PR Machine")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_diag = sub.add_parser("diagnose", help="Audit real run directories and output system findings")
+    p_diag.add_argument("--runs", nargs="+", required=True, help="Run root directories to audit")
+    p_diag.add_argument("--out-dir", required=True, help="Output directory for DIAGNOSIS.json and DIAGNOSIS.md")
+
+    p_prep = sub.add_parser("prepare-worktree", help="Create isolated Git worktree + PROPOSAL_BRIEF.md")
+    p_prep.add_argument("--repo-root", required=True)
+    p_prep.add_argument("--base-ref", required=True)
+    p_prep.add_argument("--proposal-id", required=True)
+    p_prep.add_argument("--worktree-dir", required=True)
+    p_prep.add_argument("--diagnosis", required=True)
+
+    p_ver = sub.add_parser("verify", help="Run Gate 0/1/A/B objective checks and generate PR_REVIEW_BUNDLE.md")
+    p_ver.add_argument("--worktree", required=True)
+    p_ver.add_argument("--base-ref", required=True)
+    p_ver.add_argument("--venv-python", required=True)
+    p_ver.add_argument("--out-dir", required=True)
+    p_ver.add_argument("--live-network-smoke", action="store_true")
+
+    p_prom = sub.add_parser("promote", help="Human-gated promotion into PAIRED_REPOS.json (defaults to dry-run)")
+    p_prom.add_argument("--worktree", required=True)
+    p_prom.add_argument("--report", required=True)
+    p_prom.add_argument("--release-id", required=True)
+    p_prom.add_argument("--registry", required=True)
+    p_prom.add_argument("--based-on", default="v4-zoo-venv-20261124")
+    p_prom.add_argument("--scope", required=True)
+    p_prom.add_argument("--apply", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "diagnose":
+        summaries = [inspect_single_run(Path(r)) for r in args.runs]
+        findings = synthesize_findings(summaries)
+        payload = {
+            "generated_utc": datetime.now(timezone.utc).isoformat(),
+            "runs": summaries,
+            "findings": findings,
+        }
+        out_dir = Path(args.out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "DIAGNOSIS.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (out_dir / "DIAGNOSIS.md").write_text(render_diagnosis_md(payload) + "\n", encoding="utf-8")
+        print(json.dumps({"out_dir": str(out_dir), "runs": len(summaries), "findings": [f["id"] for f in findings]}, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "prepare-worktree":
+        res = prepare_worktree(
+            repo_root=Path(args.repo_root),
+            base_ref=args.base_ref,
+            proposal_id=args.proposal_id,
+            worktree_dir=Path(args.worktree_dir),
+            diagnosis_path=Path(args.diagnosis),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "verify":
+        rep = verify_worktree(
+            worktree=Path(args.worktree),
+            base_ref=args.base_ref,
+            venv_python=Path(args.venv_python),
+            out_dir=Path(args.out_dir),
+            live_network=args.live_network_smoke,
+        )
+        print(json.dumps({
+            "all_gates_passed": rep["all_gates_passed"],
+            "report_json": rep["report_json"],
+            "review_bundle_md": rep["review_bundle_md"],
+        }, indent=2, ensure_ascii=False))
+        return 0 if rep["all_gates_passed"] else 1
+
+    if args.cmd == "promote":
+        res = promote_worktree(
+            worktree=Path(args.worktree),
+            report_path=Path(args.report),
+            release_id=args.release_id,
+            registry_path=Path(args.registry),
+            scope=args.scope,
+            based_on=args.based_on,
+            apply=args.apply,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
