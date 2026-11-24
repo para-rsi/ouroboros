@@ -201,6 +201,8 @@ def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARG
                 pass
         return shutil.copy2(src, dst)
 
+    source_resolved = source.resolve()
+
     def ignore(folder, names):
         ignored = excluded & set(names)
         if workspace_copy and Path(folder) == source:
@@ -208,17 +210,28 @@ def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARG
             if 'data' in names and (Path(folder) / 'data').is_symlink():
                 ignored.add('data')
         for name in set(names) - ignored:
-            if (Path(folder) / name).is_symlink():
-                raise ValueError('Put data/model symlinks in explicit readonly_paths: ' + str(Path(folder) / name))
+            entry = Path(folder) / name
+            if entry.is_symlink():
+                link_target = os.readlink(entry)
+                if workspace_copy and not os.path.isabs(link_target):
+                    try:
+                        resolved = (entry.parent / link_target).resolve(strict=False)
+                        if resolved.is_relative_to(source_resolved):
+                            continue
+                    except OSError:
+                        pass
+                raise ValueError('Put data/model symlinks in explicit readonly_paths: ' + str(entry))
         return ignored
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='input-copy-', dir=destination.parent) as staging:
         candidate = Path(staging) / 'complete'
-        shutil.copytree(source, candidate, ignore=ignore,
+        shutil.copytree(source, candidate, ignore=ignore, symlinks=bool(workspace_copy),
                         copy_function=copy_workspace_entry if workspace_copy else shutil.copy2)
         # Owned copies must be writable even when the source snapshot is not,
         # except large immutable files hardlinked from an upstream workspace.
         for copied in candidate.rglob('*'):
+            if copied.is_symlink():
+                continue
             if copied.is_file() and copied.resolve() in readonly_linked:
                 continue
             copied.chmod(copied.stat().st_mode | 0o200)

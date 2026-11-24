@@ -759,6 +759,33 @@ class DirectorRegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Host implementation changed'):
             c.check_implementation()
 
+    def test_workspace_copy_preserves_internal_relative_symlinks_but_rejects_escapes(self):
+        import os, tempfile
+        from rsi_agent.director import snapshot
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'parent_ws'
+            (src / 'work/repo/tests/certs/expired').mkdir(parents=True)
+            (src / 'work/repo/tests/certs/expired/ca').write_text('cert')
+            (src / 'work/repo/tests/certs/valid').mkdir(parents=True)
+            os.symlink('../expired/ca', src / 'work/repo/tests/certs/valid/ca')
+            # Internal relative symlink succeeds on workspace_copy=True
+            dst = root / 'child_ws'
+            snapshot(src, dst, workspace_copy=True)
+            copied_link = dst / 'work/repo/tests/certs/valid/ca'
+            self.assertTrue(copied_link.is_symlink())
+            self.assertEqual(os.readlink(copied_link), '../expired/ca')
+            self.assertEqual(copied_link.read_text(), 'cert')
+            # Non-workspace snapshot input still rejects all symlinks
+            with self.assertRaisesRegex(ValueError, 'Put data/model symlinks'):
+                snapshot(src, root / 'snap_dst', workspace_copy=False)
+            # Escaping relative symlink on workspace_copy=True is still rejected
+            outside = root / 'secret.txt'
+            outside.write_text('nope')
+            os.symlink('../secret.txt', src / 'escape_link')
+            with self.assertRaisesRegex(ValueError, 'Put data/model symlinks'):
+                snapshot(src, root / 'child_escape', workspace_copy=True)
+
 
 if __name__ == '__main__':
     unittest.main()
