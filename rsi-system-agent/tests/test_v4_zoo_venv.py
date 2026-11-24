@@ -26,7 +26,8 @@ class V4ZooVenvTests(unittest.TestCase):
             root = Path(d)
             ws = root / 'ws'
             base_site = root / 'base_site'
-            base_site.mkdir()
+            (base_site / 'torch').mkdir(parents=True)
+            (base_site / 'numpy').mkdir(parents=True)
             calls = []
 
             def fake_run(cmd, **kwargs):
@@ -268,6 +269,80 @@ class V4ZooVenvTests(unittest.TestCase):
             entry = ctrl.state['tasks']['t-resume-neural']
             self.assertTrue(entry['workspace_copy'])
             self.assertEqual(entry['source'], resumable_sp)
+
+    def test_f01_python_venv_only_excludes_present_base_pkgs_and_inherits_torch_site(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ws = root / 'ws'
+            base_site = root / 'base_site'
+            (base_site / 'numpy').mkdir(parents=True)
+            torch_site = root / 'torch_site'
+            (torch_site / 'torch').mkdir(parents=True)
+
+            def fake_run(cmd, **kwargs):
+                if 'venv' in cmd:
+                    vdir = Path(cmd[-1])
+                    (vdir / 'bin').mkdir(parents=True, exist_ok=True)
+                    (vdir / 'bin/python').write_text('#!/bin/sh\n', encoding='utf-8')
+                    (vdir / 'lib/python3.12/site-packages').mkdir(parents=True, exist_ok=True)
+                return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+            # Case 1: base_site has numpy ONLY (no torch), no RSI_TORCH_SITE_PACKAGES -> torch MUST NOT be excluded!
+            out1 = ws / 'artifacts/v_notorch'
+            with patch.dict(os.environ, {'RSI_BASE_SITE_PACKAGES': str(base_site), 'RSI_TORCH_SITE_PACKAGES': ''}), \
+                 patch.object(assets.shutil, 'which', return_value='/usr/bin/uv'), \
+                 patch.object(assets.subprocess, 'run', side_effect=fake_run):
+                r1 = assets._prepare_python_venv('tabicl==2.2.0', out1, out1 / 'res.json', time.time() + 60, workspace=ws, inherit_runtime_site=True)
+            self.assertEqual(r1['status'], 'ready')
+            self.assertIn('numpy', r1['excluded_dependencies'])
+            self.assertNotIn('torch', r1['excluded_dependencies'])
+            self.assertIn('runtime_capabilities', r1)
+
+            # Case 2: RSI_TORCH_SITE_PACKAGES provided -> torch_site auto-appended to .pth & torch excluded!
+            out2 = ws / 'artifacts/v_withtorch'
+            with patch.dict(os.environ, {'RSI_BASE_SITE_PACKAGES': str(base_site), 'RSI_TORCH_SITE_PACKAGES': str(torch_site)}), \
+                 patch.object(assets.shutil, 'which', return_value='/usr/bin/uv'), \
+                 patch.object(assets.subprocess, 'run', side_effect=fake_run):
+                r2 = assets._prepare_python_venv('tabicl==2.2.0', out2, out2 / 'res.json', time.time() + 60, workspace=ws, inherit_runtime_site=True)
+            self.assertEqual(r2['status'], 'ready')
+            self.assertIn(str(torch_site), r2['inherited_site_paths'])
+            self.assertIn('torch', r2['excluded_dependencies'])
+            pth = (Path(r2['site_packages']) / 'rsi_base_fallback.pth').read_text()
+            self.assertIn(str(torch_site), pth)
+
+    def test_f02_retry_transient_recovers_connection_reset_and_hf_retry(self):
+        attempts = {'n': 0}
+        def flaky():
+            attempts['n'] += 1
+            if attempts['n'] < 2:
+                raise ConnectionResetError(104, 'Connection reset by peer')
+            return 'ok'
+        self.assertEqual(assets._retry_transient(flaky, attempts=3, backoff=0.01), 'ok')
+        self.assertEqual(attempts['n'], 2)
+
+        # Verify _download_hf retries once on transient failure before falling back
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / 'hf_out'
+            res_p = root / 'res.json'
+            calls = {'n': 0}
+            def fake_hf_run(cmd, **kwargs):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    return SimpleNamespace(returncode=1, stdout='', stderr='ConnectionResetError: 104')
+                ld = Path(cmd[cmd.index('--local-dir') + 1])
+                ld.mkdir(parents=True, exist_ok=True)
+                (ld / 'weights.ckpt').write_text('ok', encoding='utf-8')
+                return SimpleNamespace(returncode=0, stdout='ok', stderr='')
+            sha = 'b' * 40
+            with patch.object(assets, '_hf_sha', return_value=sha), \
+                 patch.object(assets, '_hf_routes', return_value=[('https://huggingface.co', 'http://127.0.0.1:17891')]), \
+                 patch.object(assets.time, 'sleep', return_value=None), \
+                 patch.object(assets.subprocess, 'run', side_effect=fake_hf_run):
+                assets._download_hf('owner/repo', out, res_p, allow_patterns=['*weights*.ckpt'])
+            res = json.loads(res_p.read_text())
+            self.assertEqual(res['status'], 'ready')
+            self.assertEqual(calls['n'], 2)
 
 
 if __name__ == '__main__':

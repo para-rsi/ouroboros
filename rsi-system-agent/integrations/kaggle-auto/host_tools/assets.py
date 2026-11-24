@@ -20,6 +20,69 @@ DEFAULT_PYTHON_DEP_EXCLUDES = (
     'numpy', 'scipy', 'pandas', 'scikit-learn',
 )
 
+_DIST_IMPORT_MAP = {'scikit-learn': 'sklearn'}
+
+
+def _retry_transient(fn, attempts=3, backoff=1.5):
+    """Retry transient network/proxy resets (e.g., Errno 104, IncompleteRead, URLError) with bounded backoff."""
+    import http.client
+    import urllib.error
+    last_err = None
+    for idx in range(max(1, int(attempts))):
+        try:
+            return fn()
+        except (ConnectionResetError, TimeoutError, http.client.IncompleteRead, urllib.error.URLError, OSError) as err:
+            # Do not retry HTTP 4xx client errors (401/403/404)
+            if isinstance(err, urllib.error.HTTPError) and 400 <= int(getattr(err, 'code', 0) or 0) < 500:
+                raise
+            last_err = err
+            if idx + 1 >= attempts:
+                raise
+            time.sleep(backoff * (idx + 1))
+    if last_err is not None:
+        raise last_err
+
+
+def _site_has_package(site_dirs, dist_name):
+    """Return True if `dist_name` is actually installed in any directory in `site_dirs`."""
+    norm = re.sub(r'[-_.]+', '_', str(dist_name).strip()).lower()
+    imp = _DIST_IMPORT_MAP.get(str(dist_name).strip().lower(), norm)
+    for sd in site_dirs:
+        p = Path(sd)
+        if not p.is_dir():
+            continue
+        if (p / imp).is_dir() or (p / f'{imp}.py').is_file():
+            return True
+        if any(p.glob(f'{norm}-*.dist-info')) or any(p.glob(f'{str(dist_name).strip()}-*.dist-info')):
+            return True
+    return False
+
+
+def _probe_venv_capabilities(py_bin):
+    """Fast, safe probe of created venv Python capabilities (version, torch, CUDA availability)."""
+    py_path = Path(py_bin)
+    if not py_path.is_file() or not os.access(py_path, os.X_OK):
+        return {'probed': False, 'has_torch': None, 'torch_version': None, 'torch_cuda': None}
+    probe_src = (
+        "import importlib.util, json, sys; "
+        "has_t = importlib.util.find_spec('torch') is not None; "
+        "t_ver = None; t_cuda = False\n"
+        "if has_t:\n"
+        " try:\n"
+        "  import torch; t_ver = getattr(torch, '__version__', None); t_cuda = bool(torch.cuda.is_available())\n"
+        " except Exception:\n"
+        "  has_t = False\n"
+        "print(json.dumps({'probed': True, 'python_version': sys.version.split()[0], "
+        "'has_torch': has_t, 'torch_version': t_ver, 'torch_cuda': t_cuda}))"
+    )
+    try:
+        done = subprocess.run([str(py_path), '-c', probe_src], capture_output=True, text=True, timeout=20)
+        if done.returncode == 0 and done.stdout.strip():
+            return json.loads(done.stdout.strip().splitlines()[-1])
+    except Exception:
+        pass
+    return {'probed': False, 'has_torch': None, 'torch_version': None, 'torch_cuda': None}
+
 
 def _hf_token():
     token = os.environ.get('HF_TOKEN')
@@ -83,7 +146,7 @@ def _github_sha(repo, revision='HEAD'):
         token = os.environ.get('GITHUB_TOKEN')
         if token:
             headers['Authorization'] = 'Bearer ' + token
-        with opener.open(Request(url, headers=headers), timeout=25) as response:
+        with _retry_transient(lambda: opener.open(Request(url, headers=headers), timeout=25), attempts=3, backoff=1.0) as response:
             sha = json.load(response).get('sha')
             return sha if isinstance(sha, str) and re.fullmatch(r'[0-9a-fA-F]{40,64}', sha) else None
     except Exception:
@@ -434,7 +497,13 @@ def _prepare_python_venv(
         base_python = os.environ.get('RSI_TARGET_PYTHON') or os.environ.get('RSI_CUDA_PYTHON') or sys.executable
         base_sites_raw = os.environ.get('RSI_BASE_SITE_PACKAGES', '')
         base_sites = [s.strip() for s in base_sites_raw.split(':') if s.strip() and Path(s.strip()).is_dir()]
-        inherit = bool(base_sites) if inherit_runtime_site is None else bool(inherit_runtime_site)
+        torch_sites_raw = os.environ.get('RSI_TORCH_SITE_PACKAGES', '')
+        torch_sites = [s.strip() for s in re.split(r'[:,]+', torch_sites_raw) if s.strip() and Path(s.strip()).is_dir()]
+        inherit = bool(base_sites or torch_sites) if inherit_runtime_site is None else bool(inherit_runtime_site)
+        if inherit and torch_sites and not _site_has_package(base_sites, 'torch'):
+            for ts in torch_sites:
+                if ts not in base_sites:
+                    base_sites.append(ts)
 
         source = output / 'SOURCE.json'
         if source.exists():
@@ -470,7 +539,11 @@ def _prepare_python_venv(
         dep_args = []
         excluded = []
         if inherit:
-            raw_excludes = DEFAULT_PYTHON_DEP_EXCLUDES if exclude_packages is None else exclude_packages
+            if exclude_packages is None:
+                # Only exclude core packages that are ACTUALLY present in inherited base_sites (fixes F-01 missing torch)
+                raw_excludes = [p for p in DEFAULT_PYTHON_DEP_EXCLUDES if _site_has_package(base_sites, p)]
+            else:
+                raw_excludes = exclude_packages
             req_norms = {re.sub('[-_.]+', '-', n).lower() for n in req_names}
             excluded = [str(p).strip() for p in raw_excludes if str(p).strip() and re.sub('[-_.]+', '-', str(p).strip()).lower() not in req_norms]
             if excluded:
@@ -505,6 +578,7 @@ def _prepare_python_venv(
         distributions = list(importlib.metadata.distributions(path=[str(site_dir)])) if site_dir.is_dir() else []
         installed = sorted(f"{d.metadata['Name']}=={d.version}" for d in distributions)
         files = [p for p in venv_dir.rglob('*') if p.is_file()]
+        runtime_caps = _probe_venv_capabilities(py_bin)
         result = {
             'status': 'ready',
             'kind': 'python_venv',
@@ -516,10 +590,11 @@ def _prepare_python_venv(
             'inherited_site_paths': base_sites if inherit else [],
             'excluded_dependencies': excluded,
             'installed_distributions': installed,
+            'runtime_capabilities': runtime_caps,
             'file_count': len(files),
             'bytes': sum(p.stat().st_size for p in files),
-            'target_runtime_validation': 'not_run',
-            'usage': 'Execute scripts directly with workspace_relative_python (or python_executable); venv packages take priority over any inherited base site-packages.',
+            'target_runtime_validation': 'probed' if runtime_caps.get('probed') else 'not_run',
+            'usage': 'Execute scripts directly with workspace_relative_python (or python_executable); check runtime_capabilities.has_torch/torch_cuda before GPU runs.',
             'retrieved_epoch': time.time(),
         }
         if py_ver:
@@ -599,30 +674,41 @@ def _download_hf(ref, output, result_path, repo_type='model', allow_patterns=Non
         last_err = ''
         used_endpoint = None
         token = _hf_token()
-        for endpoint, route_proxy in _hf_routes():
-            environment = os.environ.copy()
-            for key in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):
-                if route_proxy:
-                    environment[key] = route_proxy
-                else:
-                    environment.pop(key, None)
-            environment['HF_ENDPOINT'] = endpoint
-            environment['HF_HUB_DISABLE_TELEMETRY'] = '1'
-            if token:
-                environment['HF_TOKEN'] = token
-            command = [HF_CLI, 'download', repo]
-            if repo_type == 'dataset':
-                command += ['--repo-type', 'dataset']
-            for pat in allow_pats:
-                command += ['--include', pat]
-            for pat in ignore_pats:
-                command += ['--exclude', pat]
-            command += ['--local-dir', str(dl_target), '--revision', resolved]
-            proc = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=4 * 3600)
-            if proc.returncode == 0:
-                used_endpoint = endpoint
+        routes = _hf_routes()
+        for pass_idx in range(2):
+            for endpoint, route_proxy in routes:
+                environment = os.environ.copy()
+                for key in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):
+                    if route_proxy:
+                        environment[key] = route_proxy
+                    else:
+                        environment.pop(key, None)
+                environment['HF_ENDPOINT'] = endpoint
+                environment['HF_HUB_DISABLE_TELEMETRY'] = '1'
+                if token:
+                    environment['HF_TOKEN'] = token
+                command = [HF_CLI, 'download', repo]
+                if repo_type == 'dataset':
+                    command += ['--repo-type', 'dataset']
+                for pat in allow_pats:
+                    command += ['--include', pat]
+                for pat in ignore_pats:
+                    command += ['--exclude', pat]
+                command += ['--local-dir', str(dl_target), '--revision', resolved]
+                proc = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=4 * 3600)
+                if proc.returncode == 0:
+                    used_endpoint = endpoint
+                    break
+                last_err = (proc.stderr or proc.stdout)[-300:]
+            if used_endpoint is not None:
                 break
-            last_err = (proc.stderr or proc.stdout)[-300:]
+            if pass_idx == 0:
+                dl_bytes = sum(p.stat().st_size for p in dl_target.rglob('*') if p.is_file()) if dl_target.is_dir() else 0
+                save(result_path, {
+                    'status': 'running', 'kind': kind_label, 'ref': ref, 'repo': repo,
+                    'attempt': pass_idx + 1, 'downloaded_bytes': dl_bytes, 'last_error': last_err[:160],
+                })
+                time.sleep(1.5)
         if used_endpoint is None:
             raise RuntimeError('hf download failed: ' + last_err)
         if shared_entry is not None:
@@ -692,9 +778,13 @@ def _download_github(ref, output, result_path):
         if token:
             headers['Authorization'] = 'Bearer ' + token
         archive_path = raw / 'repo.tar.gz'
-        with opener.open(Request(f'https://codeload.github.com/{repo}/tar.gz/{resolved}', headers=headers), timeout=300) as resp, \
-                archive_path.open('wb') as stream:
-            shutil.copyfileobj(resp, stream)
+        archive_part = raw / 'repo.tar.gz.part'
+        def _fetch_tarball():
+            with opener.open(Request(f'https://codeload.github.com/{repo}/tar.gz/{resolved}', headers=headers), timeout=300) as resp, \
+                    archive_part.open('wb') as stream:
+                shutil.copyfileobj(resp, stream)
+            os.replace(archive_part, archive_path)
+        _retry_transient(_fetch_tarball, attempts=3, backoff=1.5)
         with tarfile.open(archive_path) as archive:
             members = archive.getmembers()
             roots = {m.name.split('/', 1)[0] for m in members if m.name}

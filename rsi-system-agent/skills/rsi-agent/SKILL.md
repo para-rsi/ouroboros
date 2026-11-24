@@ -29,8 +29,8 @@ metadata:
 5. **实时联网调研与按需 `pip` / Hugging Face 资产自主获取（严守规则边界）**：
    - 切勿默认本地预装包就是当前最优工具链。只要 Host 在 MCP 中开放了 `web_search` / `web_fetch` / `kaggle_read` / `public_sources` / `public_asset`，Agent 应在**严守 `Organizer Rulings` 与 `allowed_asset_kinds` 合规边界**的前提下，自主：
      - 用 `kaggle_read` / `web_search` / `public_sources` 获取最新公开高分核、讨论区澄清与前沿方法论文；
-     - 轻量加包用 `public_asset(kind="python", ref="...", include_deps=true)`；**若所需现代库与只读底包存在版本冲突（如新版 `transformers` / 表格基础模型 / 视觉库），直接调 `public_asset(kind="python_venv", ref="pkg1, pkg2", inherit_runtime_site=true/false)` 现建任务隔离 `uv` 虚拟环境**，并用返回的 `workspace_relative_python` 直接执行脚本，彻底消除环境冲突；
-     - 用 `public_asset(kind="hf")` 拉取合规开源预训练模型、用 `public_asset(kind="hf_dataset")` / `github` / `kernel_output` 拉取合规公开数据集与代码；对大仓库**优先传 `allow_patterns` / `ignore_patterns` 只下必要分片**（复用全局持久化 HF 共享缓存，下载外部数据前必验许可证与零测试集泄漏）。
+     - 轻量加包用 `public_asset(kind="python", ref="...", include_deps=true)`；**若所需现代库与只读底包存在版本冲突（如新版 `transformers` / 表格基础模型 / 视觉库 / 化学质谱包），直接调 `public_asset(kind="python_venv", ref="pkg1, pkg2", inherit_runtime_site=true/false)` 现建任务隔离 `uv` 虚拟环境**，先核对回执里的 `runtime_capabilities.has_torch / torch_cuda`（仅当底座真有对应包时才排除依赖），并用 `workspace_relative_python` 直接执行脚本，彻底消除环境冲突；
+     - 用 `public_asset(kind="hf")` 拉取合规开源预训练模型、用 `public_asset(kind="hf_dataset")` / `github` / `kernel_output` 拉取合规公开数据集与代码；对含多套权重的大仓库**优先传精确文件名 `allow_patterns`（如 `["*regressor-v2*.ckpt", "config.json"]`，不要宽泛 `["*.ckpt"]` 拉满冗余分片）**（复用全局持久化 HF 共享缓存，下载外部数据前必验许可证与零测试集泄漏）。
    - 若官方规则禁止外部领域数据或外部领域预训练模型（如禁止外部气象/卫星数据），严格仅限允许的资产类别（如通用开源算法库、公开代码与文献），严禁越界。
 6. **长 GPU 作业静默等待、防 429 与数据读盘缓存纪律**：
    - 提交长跑 `gpu_run` 作业后，**严禁每 15–30 秒高频空转轮询 `gpu_control(action="status")`**（高频轮询会白白烧掉数十轮上下文并触发上游 `429` 限流）。
