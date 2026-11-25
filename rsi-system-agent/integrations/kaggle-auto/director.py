@@ -1268,9 +1268,10 @@ class Controller:
         extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
         if (context.get('model_zoo') or {}).get('families'):
             extra_guidance.append(
-                '模型库热继承（model_zoo）：当前已挂载历史最优家族快照。开局优先将 1–2 条主力研究线的 '
-                'startpoint 直接指向 model_zoo.families[*].resumable_startpoint 实现代码与产物热继承，'
-                '避免从空白基线重复实现；仅保留 1 条线使用 deanchor=true 做白纸绿地探索。'
+                '模型库与多起点档案（model_zoo）：当前已挂载可复现强基线/历史家族快照，'
+                '可将 startpoint 指向 model_zoo.families[*].resumable_startpoint 直接热继承代码与产物，'
+                '同时保留 deanchor=true 供白纸绿地探索。具体哪些方向热继承、哪些方向去锚破局以及何时跨族融合，'
+                '结合误差切片与残差自主决定。'
             )
         role_text = (self.root / 'inputs/director_role.md').read_text()
         if extra_guidance:
@@ -1324,6 +1325,8 @@ class Controller:
             }
             if 'mid_feedback' in context:
                 delta_ctx['mid_feedback'] = context['mid_feedback']
+            if 'archive_frontier' in context:
+                delta_ctx['archive_frontier'] = context['archive_frontier']
             if self.state['phase'] == 'closeout':
                 delta_ctx['candidate_pool'] = context['candidate_pool']
             prompt = (
@@ -1460,14 +1463,21 @@ class Controller:
         path = Path(entry['output'])
         checkpoint = Path(entry['workspace'])/'CANDIDATE_CHECKPOINT.json'
         checkpoint_owned = False
+        checkpoint_mtime_ns = None
         if checkpoint.is_file():
             try:
+                checkpoint_mtime_ns = checkpoint.stat().st_mtime_ns
                 ckpt_doc = read_json(checkpoint)
                 checkpoint_owned = isinstance(ckpt_doc, dict) and ckpt_doc.get('task_id') == tid
             except (OSError, ValueError, TypeError):
                 checkpoint_owned = False
+                checkpoint_mtime_ns = None
+        prev_ckpt_mtime_ns = entry.get('_seen_checkpoint_mtime_ns')
+        checkpoint_fresh = checkpoint_mtime_ns is not None and (
+            prev_ckpt_mtime_ns is None or checkpoint_mtime_ns != prev_ckpt_mtime_ns
+        )
         alive = self.state['status']=='running' and time.time()<self.config['budget']['deadline_epoch']
-        can_recover = bool(self.config.get('evaluation')) and checkpoint_owned and alive
+        can_recover = bool(self.config.get('evaluation')) and checkpoint_owned and checkpoint_fresh and alive
         interruption = native_recovery_reason(entry['evidence'])
         recovered = False
         recovered_source = checkpoint
@@ -1594,6 +1604,8 @@ class Controller:
                     result['native_interruption'] = interruption
             elif exit_record.get('failure') == 'CLAUDE_MAX_TURNS':
                 result['reason'] = 'Claude reached the configured invocation turn limit; raw output is preserved'
+        if checkpoint_mtime_ns is not None:
+            entry['_seen_checkpoint_mtime_ns'] = checkpoint_mtime_ns
         if result['status'] == 'completed' and result.get('candidate') and self.config.get('evaluation'):
             self.start_evaluation(tid, entry, result)
             return

@@ -65,16 +65,78 @@ class ArchiveLineagePlugin(ControllerPlugin):
         counts = self.children_counts(controller.state)
         by_id = {r.get('id'): r for r in controller.state.get('candidates', []) if r.get('id')}
         terminal = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
+        sel = controller.config.get('selection') or {}
+        metric = sel.get('metric')
+        mode = sel.get('mode', 'max')
+        higher_is_better = mode != 'min'
+
+        def _better(a, b):
+            return (a > b) if higher_is_better else (a < b)
+
+        overall_best = None
+        best_by_family = {}
+        best_by_slice = {}
+        skip_slice_keys = {metric, 'valid', 'rows', 'molecules', 'samples', 'delivery_valid', 'distinct_test_curves', 'query_rows', 'competition_rows'}
+
         for item in context.get('candidate_pool', []):
-            rec = by_id.get(item.get('id'))
+            cid = item.get('id')
+            rec = by_id.get(cid)
             if rec is None:
                 continue
             t_entry = controller.state['tasks'].get(rec['task_id'])
             ws = (t_entry['workspace'] if t_entry and t_entry.get('status') in terminal
                   and Path(t_entry['workspace']).exists() else None)
+            fam = rec.get('family')
             item.update({
                 'parent_id': rec.get('code_parent_candidate_id'),
-                'family': rec.get('family'),
-                'children_count': counts.get(rec.get('id'), 0),
+                'family': fam,
+                'children_count': counts.get(cid, 0),
                 'workspace': ws,
             })
+            res = ((rec.get('return') or {}).get('evaluation') or {}).get('results')
+            if not isinstance(res, dict) or res.get('valid') is False:
+                continue
+            val = res.get(metric) if metric else None
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if overall_best is None or _better(val, overall_best[0]):
+                    overall_best = (val, cid)
+                if fam:
+                    cur = best_by_family.get(fam)
+                    if cur is None or _better(val, cur[0]):
+                        best_by_family[fam] = (val, cid)
+            slices_map = {}
+            for k, v in res.items():
+                if k in skip_slice_keys or isinstance(v, bool):
+                    continue
+                if isinstance(v, (int, float)):
+                    slices_map[k] = v
+                elif isinstance(v, dict) and k in ('slices', 'fold_slices', 'source_slices'):
+                    for sk, sv in v.items():
+                        if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                            slices_map[f'{k}.{sk}'] = sv
+            for sk, sv in slices_map.items():
+                cur = best_by_slice.get(sk)
+                if cur is None or _better(sv, cur[0]):
+                    best_by_slice[sk] = (sv, cid)
+
+        roles_by_id = {}
+        if overall_best is not None:
+            roles_by_id.setdefault(overall_best[1], []).append('overall_best')
+        for fam, (_, cid) in best_by_family.items():
+            roles_by_id.setdefault(cid, []).append(f'family_best:{fam}')
+        for sk, (_, cid) in best_by_slice.items():
+            roles_by_id.setdefault(cid, []).append(f'slice_best:{sk}')
+
+        for item in context.get('candidate_pool', []):
+            roles = roles_by_id.get(item.get('id'))
+            if roles:
+                item['archive_roles'] = roles
+
+        if overall_best is not None or best_by_family:
+            context['archive_frontier'] = {
+                'metric': metric,
+                'mode': mode,
+                'overall_best': {'id': overall_best[1], 'value': overall_best[0]} if overall_best else None,
+                'by_family': {fam: {'id': cid, 'value': val} for fam, (val, cid) in best_by_family.items()},
+                'by_slice': {sk: {'id': cid, 'value': val} for sk, (val, cid) in list(best_by_slice.items())[:12]},
+            }

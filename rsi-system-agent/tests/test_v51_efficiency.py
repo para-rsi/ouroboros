@@ -514,6 +514,93 @@ class V51EfficiencyTests(unittest.TestCase):
         leftover_tmps = list(gh_parent.glob('.*.tmp')) if gh_parent.exists() else []
         self.assertEqual(leftover_tmps, [])
 
+    # --- 12. Stale CANDIDATE_CHECKPOINT.json is not re-harvested on a failed subsequent round ---
+    def test_stale_candidate_checkpoint_not_reharvested_on_failed_round(self):
+        cfg = copy.deepcopy(self.config)
+        ctrl = Controller(self.root, cfg)
+        self.addCleanup(ctrl.budget.close)
+        ctrl.config['evaluation'] = {'metric': 'score', 'mode': 'min', 'command': ['true']}
+        ws = self.base / 'ws-stale-ckpt'
+        ws.mkdir(parents=True, exist_ok=True)
+        cand_file = ws / 'pred.csv'
+        cand_file.write_text('a,b\n1,2\n')
+        ckpt = ws / 'CANDIDATE_CHECKPOINT.json'
+        ckpt_doc = {
+            'schema_version': 1,
+            'task_id': 't-stale',
+            'action': 'checkpoint',
+            'status': 'completed',
+            'conclusion': 'ok',
+            'reason': 'saved',
+            'evidence_level': 'local',
+            'evaluation': {'config': {}, 'results': {}},
+            'negative_findings': [],
+            'artifacts': [],
+            'raw_records': [],
+            'candidate': {'path': str(cand_file)},
+        }
+        ckpt.write_text(json.dumps(ckpt_doc))
+        ev1 = self.root / 'native/t-stale/round-1'
+        ev1.mkdir(parents=True, exist_ok=True)
+        (ev1 / 'EXIT.json').write_text(json.dumps({'exit_code': 1, 'failure': 'ValueError'}))
+        entry = {
+            'task': {'id': 't-stale', 'budget': {}},
+            'workspace': str(ws),
+            'output': str(ws / 'RETURN.json'),
+            'evidence': str(ev1),
+            'deadline_epoch': time.time() + 600,
+            'native_invocations': 1,
+            'status': 'running',
+        }
+        ctrl.state['tasks']['t-stale'] = entry
+        with patch.object(ctrl, 'start_evaluation') as mock_eval, \
+             patch.object(ctrl, 'finish_return') as mock_finish:
+            ctrl.collect_return('t-stale', entry)
+            self.assertEqual(mock_eval.call_count, 1)
+            self.assertEqual(mock_finish.call_count, 0)
+
+        # Round 2 fails immediately without updating CANDIDATE_CHECKPOINT.json -> must fail, not spin!
+        ev2 = self.root / 'native/t-stale/round-2'
+        ev2.mkdir(parents=True, exist_ok=True)
+        (ev2 / 'EXIT.json').write_text(json.dumps({'exit_code': 1, 'failure': 'ValueError'}))
+        entry['evidence'] = str(ev2)
+        entry['native_invocations'] = 2
+        with patch.object(ctrl, 'start_evaluation') as mock_eval, \
+             patch.object(ctrl, 'finish_return') as mock_finish:
+            ctrl.collect_return('t-stale', entry)
+            self.assertEqual(mock_eval.call_count, 0)
+            self.assertEqual(mock_finish.call_count, 1)
+            res = mock_finish.call_args[0][2]
+            self.assertEqual(res['status'], 'failed')
+
+    # --- 13. Archive lineage annotates Quality-Diversity frontier & slice stepping stones ---
+    def test_archive_lineage_annotates_quality_diversity_frontier(self):
+        cfg = copy.deepcopy(self.config)
+        cfg['selection'] = {'metric': 'weighted_emd', 'mode': 'min'}
+        ctrl = Controller(self.root, cfg)
+        self.addCleanup(ctrl.budget.close)
+        ctrl.state['candidates'] = [
+            {
+                'id': 'c1', 'task_id': 't1', 'family': 'fusion',
+                'return': {'evaluation': {'results': {'valid': True, 'weighted_emd': 33.1, 'worst_fold_emd': 60.2, 'mid_band_emd': 13.3}}},
+            },
+            {
+                'id': 'c2', 'task_id': 't2', 'family': 'paired-camera',
+                'return': {'evaluation': {'results': {'valid': True, 'weighted_emd': 34.2, 'worst_fold_emd': 52.3, 'mid_band_emd': 14.0}}},
+            },
+        ]
+        ctx = {'candidate_pool': [{'id': 'c1', 'task_id': 't1'}, {'id': 'c2', 'task_id': 't2'}]}
+        plugin = ctrl.plugins.get('archive_lineage')
+        plugin.on_build_director_context(ctrl, ctx)
+        by_id = {x['id']: x for x in ctx['candidate_pool']}
+        self.assertIn('overall_best', by_id['c1']['archive_roles'])
+        self.assertIn('family_best:fusion', by_id['c1']['archive_roles'])
+        self.assertIn('slice_best:mid_band_emd', by_id['c1']['archive_roles'])
+        self.assertIn('family_best:paired-camera', by_id['c2']['archive_roles'])
+        self.assertIn('slice_best:worst_fold_emd', by_id['c2']['archive_roles'])
+        self.assertEqual(ctx['archive_frontier']['overall_best']['id'], 'c1')
+        self.assertEqual(ctx['archive_frontier']['by_slice']['worst_fold_emd']['id'], 'c2')
+
 
 if __name__ == '__main__':
     unittest.main()
