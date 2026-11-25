@@ -1,12 +1,38 @@
 """Model tier routing plugin: director_model + executor_tiers (standard/frontier)."""
+from pathlib import Path
 from rsi_agent.director_budget import ModelBudget
 from rsi_agent.plugins.plugin_api import ControllerPlugin
+
+
+def _validate_model_cfg(model_cfg, label, config):
+    if not isinstance(model_cfg, dict) or not isinstance(model_cfg.get('name'), str) or not model_cfg['name']:
+        raise ValueError(f'{label} must be a dict with non-empty model name')
+    auth_mode = model_cfg.get('auth_mode')
+    if auth_mode not in (None, 'gateway', 'chatgpt'):
+        raise ValueError(f'{label}.auth_mode must be "gateway" or "chatgpt": {auth_mode}')
+    fb = model_cfg.get('fallback_model')
+    if fb is not None:
+        if not isinstance(fb, dict) or not isinstance(fb.get('name'), str) or not fb['name']:
+            raise ValueError(f'{label}.fallback_model must be a dict with non-empty model name')
+        if fb.get('auth_mode') not in (None, 'gateway'):
+            raise ValueError(f'{label}.fallback_model.auth_mode must be gateway')
+    if auth_mode == 'chatgpt' and config.get('backend') == 'native':
+        native = config.get('native', {})
+        if native.get('executor', 'claude') != 'codex':
+            raise ValueError(f'{label}.auth_mode="chatgpt" requires native.executor="codex"')
+        auth_file = Path(native.get('codex_auth_file') or (Path.home() / '.codex/auth.json')).expanduser()
+        if not auth_file.is_file():
+            raise ValueError(f'Codex subscription auth file missing for {label}: {auth_file}')
 
 
 class TierRoutingPlugin(ControllerPlugin):
     name = 'tier_routing'
 
     def validate_config(self, config):
+        if config.get('model'):
+            _validate_model_cfg(config['model'], 'model', config)
+        if config.get('director_model'):
+            _validate_model_cfg(config['director_model'], 'director_model', config)
         tiers = config.get('executor_tiers')
         if tiers is not None:
             if not isinstance(tiers, dict) or not tiers or any(
@@ -14,12 +40,17 @@ class TierRoutingPlugin(ControllerPlugin):
                     or not isinstance(v.get('name'), str) or not v['name']
                     for k, v in tiers.items()):
                 raise ValueError('executor_tiers must map non-empty tier names to model configs with a name')
+            for k, v in tiers.items():
+                _validate_model_cfg(v, f'executor_tiers.{k}', config)
         budget = config['budget']
         if config['backend'] == 'native' and budget.get('api_usd_limit') is not None:
             for model_cfg in (config.get('director_model'), *(tiers or {}).values()):
                 if not model_cfg:
                     continue
-                price = ModelBudget.checked_price(config.get('api_pricing', {}), model_cfg['name'])
+                target = model_cfg.get('fallback_model') if model_cfg.get('auth_mode') == 'chatgpt' else model_cfg
+                if not target:
+                    continue
+                price = ModelBudget.checked_price(config.get('api_pricing', {}), target['name'])
                 if price['max_output_tokens'] < budget['max_output_tokens']:
                     raise ValueError('Priced model output bound is below the requested research output limit')
 
@@ -47,7 +78,7 @@ class TierRoutingPlugin(ControllerPlugin):
             if tier and tier in tiers:
                 controller.budget.owner_models[tid] = tiers[tier]
 
-    def resolve_model_cfg(self, controller, role, entry):
+    def resolve_raw_model_cfg(self, controller, role, entry):
         if role == 'director':
             return controller.config.get('director_model') or controller.config['model']
         tier = entry.get('executor_tier') or (entry.get('task') or {}).get('executor_tier')
@@ -55,6 +86,12 @@ class TierRoutingPlugin(ControllerPlugin):
         if tier and tier in tiers:
             return tiers[tier]
         return controller.config['model']
+
+    def resolve_model_cfg(self, controller, role, entry):
+        raw = self.resolve_raw_model_cfg(controller, role, entry)
+        if hasattr(controller, '_effective_model_cfg'):
+            return controller._effective_model_cfg(raw)
+        return raw
 
     def on_dispatch(self, controller, task, entry, allowed_sources, candidate_by_source):
         tier = task.get('executor_tier')
@@ -64,10 +101,17 @@ class TierRoutingPlugin(ControllerPlugin):
                 raise ValueError('Unknown executor_tier: ' + str(tier))
         entry['executor_tier'] = tier
         if tier:
-            controller.budget.owner_models[task['id']] = tiers[tier]
+            effective = self.resolve_model_cfg(controller, 'executor', entry)
+            controller.budget.owner_models[task['id']] = effective
 
     def on_start_turn(self, controller, owner, role, workspace, entry, spec):
-        spec['model'] = self.resolve_model_cfg(controller, role, entry)['name']
+        effective = self.resolve_model_cfg(controller, role, entry)
+        spec['model'] = effective['name']
+        spec['auth_mode'] = effective.get('auth_mode') or controller.config.get('native', {}).get('codex_auth_mode') or 'gateway'
+        if effective.get('reasoning_effort'):
+            spec['reasoning_effort'] = effective['reasoning_effort']
+        if spec['auth_mode'] == 'gateway':
+            controller.budget.owner_models[owner] = effective
 
     def on_build_director_context(self, controller, context):
         if controller.config.get('executor_tiers'):

@@ -9,6 +9,24 @@ from rsi_agent.bridge import read_json, transport_interrupted
 TOOLS_BY_ROLE = {'director': 'Read,Bash', 'executor': 'Read,Edit,Bash'}
 
 
+def classify_subscription_quota(error):
+    """Detect ChatGPT/Codex subscription usage-limit or 429 quota exhaustion."""
+    if not error:
+        return False
+    if isinstance(error, dict) and str(error.get('status')) == '429':
+        return True
+    message = error.get('message') if isinstance(error, dict) else error
+    msg_low = str(message or '').lower()
+    if not msg_low:
+        return False
+    return any(marker in msg_low for marker in (
+        'usage limit', 'usage_limit', 'rate limit', 'rate_limit',
+        'too many requests', '429', 'quota exceeded', 'insufficient_quota',
+        'limit reached', 'weekly limit', 'hit your limit', 'try again in',
+        'out of usage',
+    ))
+
+
 def classify_transient_error(error):
     """Shared transient transport / output-length classifier across harnesses."""
     if not error:
@@ -68,7 +86,7 @@ class HarnessPlugin:
 
     def build_cli_options(self, spec, schema):
         role = spec['role']
-        return {
+        opts = {
             'model': spec['model'],
             'tools': TOOLS_BY_ROLE[role],
             'allowed_tools': TOOLS_BY_ROLE[role],
@@ -78,6 +96,11 @@ class HarnessPlugin:
             'json_schema': schema,
             'output_path': spec['output'],
         }
+        if spec.get('auth_mode'):
+            opts['auth_mode'] = spec['auth_mode']
+        if spec.get('reasoning_effort'):
+            opts['reasoning_effort'] = spec['reasoning_effort']
+        return opts
 
     def adapt_request(self, spec, request):
         return request

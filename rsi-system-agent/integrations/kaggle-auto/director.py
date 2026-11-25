@@ -76,9 +76,12 @@ def validate(config):
         if usd is not None:
             if type(usd) not in (int,float) or not math.isfinite(usd) or usd<0:
                 raise ValueError('Shared API dollar limit must be finite and nonnegative')
-            price=ModelBudget.checked_price(config.get('api_pricing',{}),config['model']['name'])
-            if price['max_output_tokens']<budget['max_output_tokens']:
-                raise ValueError('Priced model output bound is below the requested research output limit')
+            priced_model = (config['model'].get('fallback_model')
+                            if config['model'].get('auth_mode') == 'chatgpt' else config['model'])
+            if priced_model and priced_model.get('name'):
+                price=ModelBudget.checked_price(config.get('api_pricing',{}),priced_model['name'])
+                if price['max_output_tokens']<budget['max_output_tokens']:
+                    raise ValueError('Priced model output bound is below the requested research output limit')
         config.setdefault('delivery_reserve_seconds',config.get('closeout',{}).get('seconds',0))
         if config['condition']=='D' and config.get('closeout',{}).get('seconds',0)!=config['delivery_reserve_seconds']:
             raise ValueError('Use one matching delivery/Director closeout reserve inside the original window')
@@ -801,11 +804,71 @@ class Controller:
         self.save()  # Ownership is durable before launching anything.
         self.event('dispatch', {'task': task})
 
+    def _raw_model_cfg(self, role, entry):
+        plugin = self.plugins.get('tier_routing')
+        if plugin is not None and hasattr(plugin, 'resolve_raw_model_cfg'):
+            return plugin.resolve_raw_model_cfg(self, role, entry)
+        if role == 'director':
+            return self.config.get('director_model') or self.config['model']
+        return self.config['model']
+
+    def _effective_model_cfg(self, model_cfg):
+        if (isinstance(model_cfg, dict) and model_cfg.get('auth_mode') == 'chatgpt'
+                and time.time() < self.state.get('chatgpt_cooldown_until', 0)):
+            fb = model_cfg.get('fallback_model')
+            if isinstance(fb, dict) and fb.get('name'):
+                return {**fb, 'auth_mode': fb.get('auth_mode') or 'gateway'}
+        return model_cfg
+
     def _resolve_model_cfg(self, role, entry):
         plugin = self.plugins.get('tier_routing')
         if plugin is not None:
             return plugin.resolve_model_cfg(self, role, entry)
-        return self.config['model']
+        return self._effective_model_cfg(self._raw_model_cfg(role, entry))
+
+    def _record_subscription_usage(self, owner, evidence_dir):
+        ev = Path(evidence_dir)
+        exit_path = ev / 'EXIT.json'
+        if not exit_path.is_file():
+            return
+        try:
+            receipt = read_json(exit_path)
+        except (OSError, ValueError):
+            return
+        if receipt.get('auth_mode') != 'chatgpt' or not isinstance(receipt.get('usage'), dict):
+            return
+        recorded = self.state.setdefault('subscription_usage_recorded', [])
+        key = str(ev)
+        if key in recorded:
+            return
+        model_name = self.config['model']['name']
+        spec_path = ev / 'SPEC.json'
+        if spec_path.is_file():
+            try:
+                model_name = read_json(spec_path).get('model') or model_name
+            except (OSError, ValueError):
+                pass
+        ended = time.time()
+        started = max(0.0, ended - float(receipt.get('seconds') or 0.0))
+        if self.budget.record_external_usage(owner, model_name, receipt['usage'],
+                                             upstream='codex_subscription',
+                                             started_epoch=started, ended_epoch=ended):
+            recorded.append(key)
+
+    def _handle_subscription_quota(self, role, entry):
+        raw_cfg = self._raw_model_cfg(role, entry)
+        cooldown = int(raw_cfg.get('cooldown_seconds', 1800)) if isinstance(raw_cfg, dict) else 1800
+        until = time.time() + max(60, cooldown)
+        self.state['chatgpt_cooldown_until'] = max(self.state.get('chatgpt_cooldown_until', 0), until)
+        fb = raw_cfg.get('fallback_model') if isinstance(raw_cfg, dict) else None
+        has_fallback = bool(isinstance(fb, dict) and fb.get('name'))
+        self.event('chatgpt.subscription_cooldown', {
+            'role': role, 'owner': entry.get('owner'), 'cooldown_seconds': cooldown,
+            'until_epoch': self.state['chatgpt_cooldown_until'],
+            'fallback_model': fb.get('name') if has_fallback else None,
+        })
+        self.save()
+        return has_fallback
 
     def _archive_children_counts(self):
         plugin = self.plugins.get('archive_lineage')
@@ -840,10 +903,12 @@ class Controller:
         task_native = copy.deepcopy(self.config.get('native', {}))
         base_readonly = [str(self.root / 'inputs')]
         model_cfg = self._resolve_model_cfg(role, entry)
+        auth_mode = model_cfg.get('auth_mode') or self.config.get('native', {}).get('codex_auth_mode') or 'gateway'
         spec = {'backend': self.config['backend'], 'owner': owner, 'role': role,
                 'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
                 'session': entry['session'],
                 'model': model_cfg['name'],
+                'auth_mode': auth_mode,
                 'protocol': model_cfg.get('protocol') or self.config.get('model', {}).get('protocol', 'responses'),
                 'plugins': self.config.get('plugins'),
                 'resume': entry.get('resume', False),
@@ -852,6 +917,8 @@ class Controller:
                 'gateway_port': self.gateway_port, 'max_output_tokens': self.config['budget']['max_output_tokens'],
                 'deadline_epoch': entry['deadline_epoch'], 'readonly': base_readonly,
                 'fixture': fixture}
+        if model_cfg.get('reasoning_effort'):
+            spec['reasoning_effort'] = model_cfg['reasoning_effort']
         if self.config['backend'] == 'native' and not entry.get('delivery_only'):
             spec['expected_host_commit'] = read_json(self.root / 'VERSIONS.json')['host_commit']
             connection = prepare_mcp(workspace, self.role_mcp_config(owner,role,entry), entry['deadline_epoch'], self.config['native']['host_source'])
@@ -891,6 +958,17 @@ class Controller:
                         spec['readonly'].append(str(parent))
             spec['readonly'] = list(dict.fromkeys(spec['readonly']))
         self.plugins.dispatch_hook('on_start_turn', self, owner, role, workspace, entry, spec)
+        active_auth = spec.get('auth_mode') or 'gateway'
+        if entry.get('resume') and entry.get('last_auth_mode') and entry['last_auth_mode'] != active_auth:
+            spec['resume'] = False
+            spec['session'] = str(uuid.uuid4())
+            entry['session'] = spec['session']
+            entry['resume'] = False
+        entry['last_auth_mode'] = active_auth
+        if active_auth == 'gateway':
+            eff = self._resolve_model_cfg(role, entry)
+            if isinstance(eff, dict) and eff.get('name'):
+                self.budget.owner_models[owner] = eff
         spec['readonly'] = list(dict.fromkeys(spec['readonly']))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
@@ -957,6 +1035,7 @@ class Controller:
                        'continuation_instruction': {
                            'output_length': '上次回复达到单次输出上限而截断。先核对已有文件和作业，不重做已完成工作；把较长代码与返回拆成小段保存，收尾时先用脚本写精简RETURN.json（控制在2KB内）并缩短最终回复推理与正文，再继续。原输出上限、截止和请求总额不变。',
                            'structured_output_missing': '上次回传为空。核对已有文件和作业回执，写入完整的 RETURN.json，再用简短 JSON 回传。本次只补交，沿用原截止和预算。',
+                           'subscription_quota': 'Codex 订阅配额触发冷却，已自动切换至备用模型在同一工作区继续。先核对已有文件、代码与后台 GPU 作业回执，直接续接进度，不重做已完成工作。',
                        }.get(entry.get('return', {}).get('native_interruption')),
                        'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
                        'delivery_only': entry.get('delivery_only',False),
@@ -1167,9 +1246,12 @@ class Controller:
         entry.pop('transport_retry_at', None)
         if interruption != 'provider_transport':
             entry.pop('transport_retry_delay', None)
-        prompt = json.dumps({'native_interruption': interruption, 'continuation_instruction': instruction,
-                             'remaining_budget': self.budget_context(), 'revision': self.state['revision']},
-                            ensure_ascii=False)
+        if interruption == 'subscription_quota':
+            prompt = old['prompt']
+        else:
+            prompt = json.dumps({'native_interruption': interruption, 'continuation_instruction': instruction,
+                                 'remaining_budget': self.budget_context(), 'revision': self.state['revision']},
+                                ensure_ascii=False)
         self.start(entry['owner'], 'director', old['workspace'], prompt, entry['output'], entry)
 
     def director_review_due(self, entry):
@@ -1257,6 +1339,7 @@ class Controller:
         try:
             exit_path = Path(entry['evidence'])/'EXIT.json'
             exit_record = read_json(exit_path) if exit_path.exists() else {}
+            self._record_subscription_usage(tid, entry['evidence'])
             script_return = None
             if (exit_record.get('exit_code') != 0 and reason is None and interruption == 'output_length'
                     and alive and path.is_file()):
@@ -1358,7 +1441,16 @@ class Controller:
         result['backend'] = self.config['backend']
         result['native_records'] = entry['evidence']
         if reason is None and result['status'] == 'failed' and not denial:
-            if interruption:
+            if interruption == 'subscription_quota':
+                has_fallback = self._handle_subscription_quota('executor', entry)
+                if has_fallback:
+                    result['reason'] = ('Codex subscription quota reached; switching to fallback_model via gateway; '
+                                        'original error and partial artifacts remain in ' + entry['evidence'])
+                    result['native_interruption'] = 'subscription_quota'
+                else:
+                    result['reason'] = ('Codex subscription quota reached with no fallback_model configured; '
+                                        'original error and partial artifacts remain in ' + entry['evidence'])
+            elif interruption:
                 result['reason'] = ('Native ' + interruption + ' interrupted before a completed RETURN; '
                                     'original error and partial artifacts remain in ' + entry['evidence'])
                 if native_retry_session(entry, interruption):
@@ -1489,8 +1581,14 @@ class Controller:
         actual_session = native_session(entry['evidence']) if requeue else None
         if requeue and result.get('native_interruption') == 'provider_transport':
             requeue = bool(actual_session) and defer_transport_retry(entry)
+        elif requeue and result.get('native_interruption') == 'subscription_quota':
+            entry['transport_retry_at'] = min(entry['deadline_epoch'], time.time() + 5)
+            requeue = entry['transport_retry_at'] < entry['deadline_epoch']
         if requeue:
-            if actual_session:
+            if result.get('native_interruption') == 'subscription_quota':
+                entry['session'] = str(uuid.uuid4())
+                entry['resume'] = False
+            elif actual_session:
                 entry['session'] = actual_session
                 entry['resume'] = True
             output = Path(entry['output'])
@@ -2049,8 +2147,18 @@ class Controller:
             return
         if self.config['backend'] == 'native':
             key = os.environ.get('KAGGLE_AUTO_API_KEY')
+            all_models = [self.config.get('model'), self.config.get('director_model'),
+                          *(self.config.get('executor_tiers') or {}).values()]
+            all_models = [m for m in all_models if isinstance(m, dict)]
+            needs_gateway = any(
+                (m.get('auth_mode') or self.config.get('native', {}).get('codex_auth_mode') or 'gateway') != 'chatgpt'
+                or bool(m.get('fallback_model'))
+                for m in all_models
+            ) or bool(self.config.get('solution_api'))
             if not key:
-                raise ValueError('Set KAGGLE_AUTO_API_KEY for the task-owned gateway')
+                if needs_gateway:
+                    raise ValueError('Set KAGGLE_AUTO_API_KEY for the task-owned gateway')
+                key = 'codex-subscription-only'
             self.gateway_port = self.budget.start(key)
         try:
             if self.config['condition'] in ('S', 'I') and not self.state['tasks']:
@@ -2123,9 +2231,16 @@ class Controller:
                                 if not exit_path.is_file():
                                     raise RuntimeError('Director helper ended before Host exit receipt; inspect ' +
                                                        str(Path(director['evidence']) / 'helper.log'))
+                                self._record_subscription_usage(director['owner'], director['evidence'])
                                 if read_json(exit_path).get('exit_code') != 0:
                                     interruption=(native_recovery_reason(director['evidence'])
                                                   if self.plugins.has('transport_recovery') else None)
+                                    if interruption == 'subscription_quota':
+                                        has_fallback = self._handle_subscription_quota('director', director)
+                                        if has_fallback and not self.budget.exhausted() and time.time() < director['deadline_epoch']:
+                                            director.update(session=str(uuid.uuid4()), resume=False)
+                                            self.resume_director(director, 'subscription_quota')
+                                            continue
                                     if interruption == 'provider_transport' and self.queue_director_transport(director):
                                         continue
                                     session = (native_retry_session(director, interruption)

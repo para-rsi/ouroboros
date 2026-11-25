@@ -65,7 +65,7 @@ def defer_transport_retry(entry):
 def transport_retry_only(result, requeued):
     """This return kept the same research slot, with no candidate or evaluation to review."""
     return (requeued and result.get('status') == 'failed'
-            and result.get('native_interruption') == 'provider_transport'
+            and result.get('native_interruption') in ('provider_transport', 'subscription_quota')
             and not result.get('candidate') and not result.get('host_evaluation')
             and not result.get('host_evaluation_error'))
 

@@ -70,12 +70,19 @@ class ModelBudget:
                 if row['status']=='reserved':row['status']='unknown'
                 if row.get('pricing_overrun'):self.data['api_pricing_fault']=row['index']
                 self.adjust_api_totals(row,1)
-            self.api_price(config['model']['name'])
-            if config.get('director_model'):
-                self.api_price(config['director_model']['name'])
+            def _check_model_price(cfg_item):
+                if not isinstance(cfg_item, dict) or not cfg_item.get('name'):
+                    return
+                if cfg_item.get('auth_mode') == 'chatgpt':
+                    fb = cfg_item.get('fallback_model')
+                    if isinstance(fb, dict) and fb.get('name'):
+                        self.api_price(fb['name'])
+                    return
+                self.api_price(cfg_item['name'])
+            _check_model_price(config['model'])
+            _check_model_price(config.get('director_model'))
             for tier_cfg in (config.get('executor_tiers') or {}).values():
-                if isinstance(tier_cfg, dict) and tier_cfg.get('name'):
-                    self.api_price(tier_cfg['name'])
+                _check_model_price(tier_cfg)
         self.server = None
         self.upstreams = set()
         self.owner_limits = {}
@@ -110,6 +117,51 @@ class ModelBudget:
             # Bulk solution calls have their own small atomic charge records. Do not
             # rewrite a growing 50,000-request money array on every reservation.
             write_json(self.path, {k:v for k,v in self.data.items() if k!='api_reservations'})
+
+    def record_external_usage(self, owner, model, usage, *, upstream='codex_subscription',
+                              started_epoch=None, ended_epoch=None):
+        """Record non-gateway CLI turn usage (e.g. Codex subscription) into COST.json."""
+        if not isinstance(usage, dict):
+            return None
+        inp = usage.get('input_tokens')
+        out = usage.get('output_tokens')
+        if type(inp) is not int or type(out) is not int:
+            return None
+        norm = {
+            'input_tokens': inp,
+            'output_tokens': out,
+            'total_tokens': inp + out,
+        }
+        in_details = {}
+        if isinstance(usage.get('cached_input_tokens'), int):
+            in_details['cached_tokens'] = usage['cached_input_tokens']
+        if isinstance(usage.get('cache_write_input_tokens'), int):
+            in_details['cache_write_tokens'] = usage['cache_write_input_tokens']
+        if in_details:
+            norm['input_tokens_details'] = in_details
+        if isinstance(usage.get('reasoning_output_tokens'), int):
+            norm['output_tokens_details'] = {'reasoning_tokens': usage['reasoning_output_tokens']}
+        now = time.time()
+        with self.lock:
+            record = {
+                'index': len(self.data['requests']) + 1,
+                'owner': owner,
+                'started_epoch': started_epoch or now,
+                'ended_epoch': ended_epoch or now,
+                'request_bytes': 0,
+                'finished': True,
+                'usage': norm,
+                'api_reservation': None,
+                'protocol': upstream,
+                'upstream': upstream,
+                'http_status': 200,
+                'model': model,
+                'usage_complete': True,
+            }
+            self.data['requests'].append(record)
+            self.data['model_requests'] += 1
+            self.save()
+            return record
 
     def adjust_api_totals(self, row, sign):
         known=row.get('priced_usage_usd') is not None
