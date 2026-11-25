@@ -416,6 +416,59 @@ class MidPublisherTests(unittest.TestCase):
             self.assertEqual(fb_ok['items'][0]['phase'], 'scored')
             self.assertEqual(fb_ok['items'][0]['public_score'], 0.612)
 
+    def test_mid_delivery_validation_resolves_paired_development_candidate(self):
+        with tempfile.TemporaryDirectory() as d:
+            run_dir = Path(d) / 'run'
+            ws = run_dir / 'tasks' / 't1' / 'workspace'
+            ws.mkdir(parents=True)
+            cand_dir = run_dir / 'candidates' / 't1-1'
+            cand_dir.mkdir(parents=True)
+            sub_csv = cand_dir / 'submission.csv'
+            dev_csv = cand_dir / 'dev_oof.csv'
+            sub_csv.write_text('id,y\ntest1,0.5\n')
+            dev_csv.write_text('id,y\ntrain1,0.4\n')
+            (run_dir / 'STATE.json').write_text(json.dumps({
+                'candidates': [{
+                    'id': 't1:1',
+                    'task_id': 't1',
+                    'return': {'candidate': {'path': str(dev_csv), 'delivery_path': str(sub_csv)}},
+                }]
+            }))
+            req_dir = run_dir / 'control' / 'mid-director-requests'
+            req_dir.mkdir(parents=True)
+            (req_dir / 't1-1.json').write_text(json.dumps({
+                'task_id': 't1', 'workspace': str(ws), 'candidate': 't1-1',
+                'submission_csv': str(sub_csv), 'bundle_dir': '',
+                'replay_argv': [], 'replay_gpu_mib': 0, 'development_evidence': [], 'source_references': [],
+            }))
+            validator = Path(d) / 'val.py'
+            validator.write_text(
+                'import json, pathlib, sys\n'
+                'cand = pathlib.Path(sys.argv[1]).read_text()\n'
+                'dev = pathlib.Path(sys.argv[2]).read_text()\n'
+                'out = pathlib.Path(sys.argv[3])\n'
+                'ok = ("test1" in cand) and ("train1" in dev)\n'
+                'out.write_text(json.dumps({"valid": ok, "delivery_valid": 1 if ok else 0}))\n'
+                'raise SystemExit(0 if ok else 1)\n'
+            )
+            api = FakeKaggleApi(daily_limit=5, is_kernels=False)
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 2,
+                     'reserve_final': 1, 'is_kernels_only': False}
+            settings = {
+                'enabled': True, 'competition': 'csv-comp', 'prefix': 'devpair',
+                'delivery_validation': {
+                    'metric': 'delivery_valid', 'mode': 'max',
+                    'command': [sys.executable, str(validator), '{candidate}', '{development_candidate}', '{output}'],
+                    'timeout_seconds': 30,
+                },
+            }
+            fb = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb['items'][0]['phase'], 'submit_pending')
+            fb2 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb2['items'][0]['phase'], 'score_wait')
+            fb3 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb3['items'][0]['phase'], 'scored')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -459,6 +459,39 @@ def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_
                             break
                     except ValueError:
                         continue
+        if not raw_dev:
+            state_path = Path(run_dir) / 'STATE.json'
+            if state_path.is_file():
+                try:
+                    st_data = json.loads(state_path.read_text(encoding='utf-8'))
+                    cand_key = str(item.get('candidate') or '')
+                    for rec in reversed(st_data.get('candidates') or []):
+                        if not isinstance(rec, dict):
+                            continue
+                        rec_id = str(rec.get('id') or '')
+                        c_obj = (rec.get('return') or {}).get('candidate')
+                        if not isinstance(c_obj, dict):
+                            continue
+                        c_deliv = c_obj.get('delivery_path')
+                        if rec_id == cand_key or _slugify(rec_id) == cand_key or (c_deliv and Path(c_deliv).resolve() == sub_csv.resolve()):
+                            c_path = c_obj.get('path')
+                            if isinstance(c_path, str) and c_path:
+                                try:
+                                    p = _resolve_owned(ws, c_path, run_dir=run_dir)
+                                    if p and p.is_file() and p.resolve() != sub_csv.resolve():
+                                        raw_dev = str(p)
+                                        break
+                                except ValueError:
+                                    pass
+                except (OSError, ValueError, TypeError):
+                    pass
+        if not raw_dev:
+            cands_root = (Path(run_dir) / 'candidates').resolve()
+            cand_dir = sub_csv.parent.resolve()
+            if cand_dir != cands_root and cand_dir.is_relative_to(cands_root):
+                siblings = [p for p in sorted(cand_dir.iterdir()) if p.is_file() and p.resolve() != sub_csv.resolve() and p.suffix.lower() in ('.csv', '.parquet', '.json', '.npz')]
+                if len(siblings) == 1:
+                    raw_dev = str(siblings[0])
         dev_cand = _resolve_owned(ws, raw_dev, run_dir=run_dir) if raw_dev else None
         ev_req = {
             'scope': 'delivery',
