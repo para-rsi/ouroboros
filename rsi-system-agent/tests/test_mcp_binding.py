@@ -103,8 +103,8 @@ class MCPBindingTests(unittest.TestCase):
         resp = tools.request(work, '3lc_run', {'id': 'orig', 'operation': 'import'})
         self.assertEqual(resp['status'], 'running')
 
-    def test_gpu_control_wait_seconds_wakes_early_and_strips_host_payload(self):
-        import threading, time
+    def test_gpu_control_wait_seconds_forwards_to_host_and_strips_when_already_terminal(self):
+        import time
         work = self.root / 'GpuWait'
         work.mkdir()
         cfg = {'mcp': {
@@ -114,22 +114,31 @@ class MCPBindingTests(unittest.TestCase):
             'resource_service_python': '/usr/bin/python3',
         }}
         prepare(work, cfg, time.time() + 120, '/fixture/host')
+        # Case 1: Job is running -> wait_seconds is capped at 900 and forwarded to Host process_control.
         write_json(work / 'GPU_RESPONSE.json', {'id': 'train-1', 'job_id': 'job-42', 'status': 'running'})
-        write_json(work / 'GPU_CONTROL_RESPONSE.json', {'id': 'wait-1', 'status': 'observed', 'job': {'job_id': 'job-42', 'status': 'completed'}})
-        def finish_soon():
-            time.sleep(0.35)
-            write_json(work / 'GPU_RESPONSE.json', {'id': 'train-1', 'job_id': 'job-42', 'status': 'completed'})
-        t = threading.Thread(target=finish_soon, daemon=True)
-        t.start()
-        t0 = time.time()
-        resp = tools.request(work, 'gpu_control', {'id': 'wait-1', 'job_id': 'job-42', 'action': 'status', 'wait_seconds': 20})
-        elapsed = time.time() - t0
-        t.join(timeout=2)
+        write_json(work / 'GPU_CONTROL_RESPONSE.json', {
+            'id': 'wait-1', 'status': 'observed',
+            'job': {'job_id': 'job-42', 'ActiveState': 'inactive', 'ExecMainStatus': '0', 'waited_seconds': 0.2},
+        })
+        resp = tools.request(work, 'gpu_control', {'id': 'wait-1', 'job_id': 'job-42', 'action': 'status', 'wait_seconds': 1800})
         self.assertEqual(resp['status'], 'observed')
-        self.assertLess(elapsed, 5.0)
         sent = read_json(work / 'GPU_CONTROL_REQUEST.json')
-        self.assertNotIn('wait_seconds', sent)
-        self.assertEqual(sent, {'id': 'wait-1', 'job_id': 'job-42', 'action': 'status'})
+        self.assertEqual(sent, {'id': 'wait-1', 'job_id': 'job-42', 'action': 'status', 'wait_seconds': 900})
+
+        # Case 2: Job is already terminal in local GPU_RESPONSE -> wait_seconds is stripped so Host returns immediately.
+        work2 = self.root / 'GpuWaitTerminal'
+        work2.mkdir()
+        prepare(work2, cfg, time.time() + 120, '/fixture/host')
+        write_json(work2 / 'GPU_RESPONSE.json', {'id': 'train-1', 'job_id': 'job-42', 'status': 'completed'})
+        write_json(work2 / 'GPU_CONTROL_RESPONSE.json', {
+            'id': 'wait-2', 'status': 'observed',
+            'job': {'job_id': 'job-42', 'ActiveState': 'inactive', 'ExecMainStatus': '0'},
+        })
+        resp2 = tools.request(work2, 'gpu_control', {'id': 'wait-2', 'job_id': 'job-42', 'action': 'status', 'wait_seconds': 300})
+        self.assertEqual(resp2['status'], 'observed')
+        sent2 = read_json(work2 / 'GPU_CONTROL_REQUEST.json')
+        self.assertNotIn('wait_seconds', sent2)
+        self.assertEqual(sent2, {'id': 'wait-2', 'job_id': 'job-42', 'action': 'status'})
 
 
 if __name__ == '__main__':

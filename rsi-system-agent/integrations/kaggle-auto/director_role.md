@@ -51,3 +51,5 @@ previous_checkpoint.research_progress汇总Host实测增益、距已知最好参
 每个原生Executor都需要调用控制模型。只做GPU或CPU实验、完全不用解法API的线，也不能把api_usd_limit设为0；可省略该字段以共享整组预算，或分配足够的正额度。Host的budget_denial会明确返回单线限额与整组余额，不能把单线额度不足当成提供方限流反复重派。
 
 有预算和空槽时，若不派发，在idle_rationale说明为什么当前没有值得开的方向、缺的条件是什么及依据，不能默认wait。你的判断可以是等待，但需能与候选池和现有证据对照。所有协调、重试、整合与收尾占用同一总预算。
+
+避免把单轮切成大量<20分钟且不产候选的碎片微任务：同类假设下的子探针应在同一工作区通过checkpoint续跑完成，减少冷启动与上下文重置损耗；上下文存在非空model_zoo时，开局优先从resumable_startpoint热继承1–2条主力家族，留1条做deanchor绿地探索。

@@ -14,6 +14,38 @@ import urllib.request
 
 from rsi_agent.bridge import read_json, write_json
 
+_DEFAULT_WRITE_JSON = write_json
+
+_KEEP_USAGE_KEYS = (
+    'input_tokens', 'output_tokens', 'total_tokens',
+    'prompt_tokens', 'completion_tokens',
+    'input_tokens_details', 'output_tokens_details',
+    'prompt_tokens_details', 'completion_tokens_details',
+    'cache_read_input_tokens', 'cache_creation_input_tokens',
+    'cached_tokens', 'reasoning_tokens',
+)
+
+
+def _compact_usage(usage):
+    if not isinstance(usage, dict):
+        return {}
+    return {k: usage[k] for k in _KEEP_USAGE_KEYS if k in usage}
+
+
+def _write_json_atomic(path, payload_bytes, *, fsync=True):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        with tmp.open('wb') as stream:
+            stream.write(payload_bytes)
+            stream.flush()
+            if fsync:
+                os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
 
 class APICloseoutReserved(ValueError):
     pass
@@ -94,9 +126,13 @@ class ModelBudget:
         self.denied_owners = set()
         self.denied_reasons = {}
         self.primary_exhausted_until = {}
-        self.save()
+        self._io_lock = threading.Lock()
+        self._save_seq = 0
+        self._written_seq = 0
+        self._last_fsync_epoch = 0.0
+        self.save(sync=True)
 
-    def save(self):
+    def save(self, *, sync=False):
         with self.lock:
             records = self.data['requests']
             for key in ('input_tokens', 'output_tokens'):
@@ -116,7 +152,32 @@ class ModelBudget:
                 self.data['api_dollars']=self.api_dollars()
             # Bulk solution calls have their own small atomic charge records. Do not
             # rewrite a growing 50,000-request money array on every reservation.
-            write_json(self.path, {k:v for k,v in self.data.items() if k!='api_reservations'})
+            # Snapshot shallowly under self.lock so JSON serialization and disk I/O
+            # never block concurrent LLM admission requests.
+            snapshot = {k: v for k, v in self.data.items() if k != 'api_reservations'}
+            snapshot['requests'] = [
+                {**r, 'usage': dict(r['usage'])} if isinstance(r.get('usage'), dict) else dict(r)
+                for r in records
+            ]
+            self._save_seq += 1
+            seq = self._save_seq
+        payload_bytes = (
+            None if write_json is not _DEFAULT_WRITE_JSON
+            else json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        )
+        with self._io_lock:
+            if seq < self._written_seq and not sync:
+                return
+            now = time.time()
+            do_fsync = bool(sync or (now - self._last_fsync_epoch >= 10.0))
+            if payload_bytes is None:
+                write_json(self.path, snapshot)
+            else:
+                _write_json_atomic(self.path, payload_bytes, fsync=do_fsync)
+            if seq > self._written_seq:
+                self._written_seq = seq
+            if do_fsync:
+                self._last_fsync_epoch = now
 
     def record_external_usage(self, owner, model, usage, *, upstream='codex_subscription',
                               started_epoch=None, ended_epoch=None):
@@ -160,8 +221,8 @@ class ModelBudget:
             }
             self.data['requests'].append(record)
             self.data['model_requests'] += 1
-            self.save()
-            return record
+        self.save()
+        return record
 
     def adjust_api_totals(self, row, sign):
         known=row.get('priced_usage_usd') is not None
@@ -369,6 +430,9 @@ class ModelBudget:
                 (requests > 0 and self.data['model_requests'] >= optional_limit(self.config['budget'],'model_requests') - requests))
 
     def reserve(self, owner, size, model=None, max_output_tokens=None, meter_api=True, input_tokens_bound=None):
+        need_save = False
+        need_parent_save = False
+        record = None
         with self.lock:
             if time.time()>=self.owner_deadlines.get(owner,float('inf')):
                 self.denied_owners.add(owner);self.denied_reasons[owner]='owner_deadline'
@@ -395,32 +459,37 @@ class ModelBudget:
                 except APIFundsPending:
                     raise
                 except APICloseoutReserved:
-                    self.data['api_closeout_requested']=True;self.save()
+                    self.data['api_closeout_requested']=True
                     self.denied_owners.add(owner);self.denied_reasons[owner]='closeout_reserved'
-                    return None
+                    record = None
+                    need_save = True
                 except ValueError as error:
                     self.denied_owners.add(owner);self.denied_reasons[owner]='api_dollar_admission: '+str(error)
                     return None
-            if self.parent:
-                shared = self.parent.reserve(self.config['condition'] + '/' + owner, size,meter_api=False)
-                if shared is None:
-                    self.denied_owners.add(owner)
-                    self.denied_reasons[owner] = 'batch_budget_exhausted'
-                    return None
-                record['batch_index'] = shared['index']
-                shared['condition'] = self.config['condition']
-                shared['evidence_prefix'] = str(self.root / 'model' / str(record['index']))
-                with self.parent.lock:
-                    self.parent.save()
-            if meter_api:
-                record['api_reservation']=self.reserve_api('control',owner,model,max_output_tokens,'model/'+str(record['index']),input_tokens_bound)
-                if self.parent and record['api_reservation'] is not None:
-                    shared['api_reservation']=self.data['api_reservations'][record['api_reservation']-1]['parent_index']
-            self.data['model_requests'] += 1
-            self.data['request_bytes'] += size
-            self.data['requests'].append(record)
+            if record is not None:
+                if self.parent:
+                    shared = self.parent.reserve(self.config['condition'] + '/' + owner, size,meter_api=False)
+                    if shared is None:
+                        self.denied_owners.add(owner)
+                        self.denied_reasons[owner] = 'batch_budget_exhausted'
+                        return None
+                    record['batch_index'] = shared['index']
+                    shared['condition'] = self.config['condition']
+                    shared['evidence_prefix'] = str(self.root / 'model' / str(record['index']))
+                    need_parent_save = True
+                if meter_api:
+                    record['api_reservation']=self.reserve_api('control',owner,model,max_output_tokens,'model/'+str(record['index']),input_tokens_bound)
+                    if self.parent and record['api_reservation'] is not None:
+                        shared['api_reservation']=self.data['api_reservations'][record['api_reservation']-1]['parent_index']
+                self.data['model_requests'] += 1
+                self.data['request_bytes'] += size
+                self.data['requests'].append(record)
+                need_save = True
+        if need_parent_save and self.parent:
+            self.parent.save()
+        if need_save:
             self.save()  # An interrupted/unknown upstream request still consumes its reservation.
-            return record
+        return record
 
     def start(self, key):
         budget = self
@@ -589,7 +658,7 @@ class ModelBudget:
                                 if message.get('model'):
                                     record['model'] = message['model']
                                 for usage in (message.get('usage', {}), event.get('usage', {})):
-                                    record['usage'].update(usage)
+                                    record['usage'].update(_compact_usage(usage))
                                 if (event.get('type') in ('response.completed','response.incomplete','response.failed','message_stop') or
                                         message.get('status') in ('completed','incomplete','failed') or message.get('stop_reason')):
                                     record['usage_complete']=True
@@ -605,19 +674,21 @@ class ModelBudget:
                 finally:
                     if timer:
                         timer.cancel()
+                    record.update(finished=True, ended_epoch=time.time())
+                    meta_bytes = json.dumps(record, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                    _write_json_atomic(prefix.with_suffix('.meta.json'), meta_bytes, fsync=False)
                     with budget.lock:
                         budget.upstreams.discard(sock)
-                        record.update(finished=True, ended_epoch=time.time())
-                        write_json(prefix.with_suffix('.meta.json'), record)
                         shared_record.update(record)
                         budget.settle_api(record.get('api_reservation'),record['usage'],record['protocol'],
                                           record.get('usage_complete',False),record.get('http_status'))
-                        budget.save()
                         if budget.parent:
                             with budget.parent.lock:
                                 shared = budget.parent.data['requests'][record['batch_index'] - 1]
                                 shared.update({k: v for k, v in record.items() if k not in ('index', 'owner', 'batch_index','api_reservation')})
-                                budget.parent.save()
+                    budget.save()
+                    if budget.parent:
+                        budget.parent.save()
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
@@ -642,4 +713,4 @@ class ModelBudget:
             self.interrupt(sock)
         with self.lock:
             self.data.setdefault('closed_epoch', time.time())
-            self.save()
+        self.save(sync=True)

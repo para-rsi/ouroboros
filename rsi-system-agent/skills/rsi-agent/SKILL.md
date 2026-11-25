@@ -32,10 +32,10 @@ metadata:
      - 轻量加包用 `public_asset(kind="python", ref="...", include_deps=true)`；**若所需现代库与只读底包存在版本冲突（如新版 `transformers` / 表格基础模型 / 视觉库 / 化学质谱包），直接调 `public_asset(kind="python_venv", ref="pkg1, pkg2", inherit_runtime_site=true/false)` 现建任务隔离 `uv` 虚拟环境**，先核对回执里的 `runtime_capabilities.has_torch / torch_cuda`（仅当底座真有对应包时才排除依赖），并用 `workspace_relative_python` 直接执行脚本，彻底消除环境冲突；
      - 用 `public_asset(kind="hf")` 拉取合规开源预训练模型、用 `public_asset(kind="hf_dataset")` / `github` / `kernel_output` 拉取合规公开数据集与代码；对含多套权重的大仓库**优先传精确文件名 `allow_patterns`（如 `["*regressor-v2*.ckpt", "config.json"]`，不要宽泛 `["*.ckpt"]` 拉满冗余分片）**（复用全局持久化 HF 共享缓存，下载外部数据前必验许可证与零测试集泄漏）。
    - 若官方规则禁止外部领域数据或外部领域预训练模型（如禁止外部气象/卫星数据），严格仅限允许的资产类别（如通用开源算法库、公开代码与文献），严禁越界。
-6. **长 GPU 作业静默等待、防 429 与数据读盘缓存纪律**：
-   - 提交长跑 `gpu_run` 作业后，**严禁每 15–30 秒高频空转轮询 `gpu_control(action="status")`**（高频轮询会白白烧掉数十轮上下文并触发上游 `429` 限流）。
-   - 等待远程/本地长 GPU 作业时，优先在等待间隙先做有价值的本地 CPU 分析/对照脚本准备，或**显式传入 `gpu_control(action="status", wait_seconds=180)`**（多折重训可用 `240`，短冒烟用 `60`）在工具内部静默等待并在作业提前完成时立即唤醒。
-   - 需在多轮实验反复读取大量原始图像/大文件时，首轮即在工作区内保存无损压缩/预处理缓存，避免每次实验重复数分钟冷读盘。
+6. **长 GPU 作业静默等待、防损落盘与上下文精简纪律**：
+   - 提交预计超过 5 分钟的 `gpu_run` 作业前，**必须先跑 ≤30 秒端到端冒烟**（核验 import、数据路径、写盘与交付格式），主循环捕获 `SIGTERM` 或距 `deadline` 剩 90 秒自动 flush 阶段产物，并将 `save-candidate` 与重算力主进程解耦，避免算完数千秒后因末行断言失败丢弃成果。
+   - **严禁每 15–30 秒高频空转轮询 `gpu_control(action="status")`**。等待长 GPU 作业时，优先在等待间隙推进本地 CPU 分析，或**显式传入 `gpu_control(action="status", wait_seconds=300)`**（长训/全量评估用 `600–900`，短冒烟用 `60`）由 Host 在后台静默轮询并在作业结束/崩溃时立即唤醒并附带脱敏日志尾。
+   - 需在多轮实验反复读取大量原始图像/大文件时，首轮即在工作区内保存无损压缩/预处理缓存；每完成一个子阶段顺手刷新 `<80 行` 的 `WORKSPACE_MAP.md`（入口脚本、关键参数、产物路径），防止上下文压缩后重复数十次 `sed`/`cat` 重读源码。
 7. **零差异候选拦截与连续空转熔断**：
    - 每次交付候选必须显式核验并回报测试预测相对 T0 的差异（如 `submission` 的 SHA256 与变更行数/变化 RMS）；与 T0 逐字节相同的产物不得申报突破或消耗平台提交额度。
    - **连续空转熔断**：若同一底座/老方向上连续 `3–4` 个任务零新候选登记或测试预测零变化，Director 必须立刻停掉微调与重复诊断，强制将主槽切入结构级 `deanchor=true` 新家族或正交融合。

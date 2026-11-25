@@ -15,7 +15,7 @@ class GpuPoolToolPlugin(ToolPlugin):
         return [
             {'name': 'gpu_run', 'description': 'Request/poll an owned job. host selects the registered machine/environment; threads and memory_gib allocate from the shared GPU-job group. Reuse id.',
              'inputSchema': schema({'id': S, 'command': A, 'mib': I, 'seconds': I, 'host': S, 'threads': I, 'memory_gib': I, 'push_paths': A, 'outputs': A}, ['id', 'command'])},
-            {'name': 'gpu_control', 'description': 'Inspect logs/status or stop an owned registered job. For action=status on long-running jobs, pass wait_seconds (up to 240) to wait quietly inside the tool until the job finishes or the window elapses instead of tight-polling every 30s.',
+            {'name': 'gpu_control', 'description': 'Inspect logs/status or stop an owned registered job. For action=status on long-running jobs, pass wait_seconds (up to 900) to wait quietly inside Host control until the job finishes (attaching stdout/stderr tails immediately on exit) or the window elapses instead of tight-polling.',
              'inputSchema': schema({'id': S, 'job_id': S, 'action': {'type': 'string', 'enum': ['status', 'logs', 'stop']}, 'paths': A, 'wait_seconds': I}, ['id', 'job_id', 'action'])},
             {'name': 'resources', 'description': 'Inspect live assigned resources, search registered model/data assets (short case-insensitive substring query), prepare read-only execution paths, inspect references, or request a larger budget. Omit id for normal calls; reuse an id only to recover the exact same request, never for a different action or query. execution_access describes direct reuse or host staging: an asset on another local host is not automatically unusable. No training or allocation is implied.',
              'inputSchema': schema({'id': {'type': 'string', 'description': 'Optional request identity. Omit for a new request; reuse only with identical arguments.'},
@@ -39,27 +39,32 @@ class GpuPoolToolPlugin(ToolPlugin):
             raw_wait = args.get('wait_seconds')
             if not isinstance(raw_wait, (int, float)) or isinstance(raw_wait, bool) or raw_wait < 0:
                 raise ValueError('wait_seconds must be a non-negative number')
-            wait_sec = min(float(raw_wait), 240.0)
-            args = {k: v for k, v in args.items() if k != 'wait_seconds'}
+            wait_sec = min(float(raw_wait), 900.0)
+            args = {**args, 'wait_seconds': int(wait_sec)} if wait_sec > 0 else {k: v for k, v in args.items() if k != 'wait_seconds'}
         rid = args.get('id')
         if not isinstance(rid, str) or not rid:
             raise ValueError('Use a stable request id and reuse it when polling/recovering')
         receipt = read_json_or_empty(workspace / 'control/support-receipts' / kind.lower() / (rid + '.json'))
         if receipt:
-            return file_queue_request(workspace, kind, rid, args, deadline, terminal=(tool == 'resources'))
+            return file_queue_request(
+                workspace, kind, rid, args, deadline,
+                terminal=(tool == 'resources' or (tool == 'gpu_control' and wait_sec > 0)),
+            )
         if tool == 'gpu_control' and args.get('action') == 'status' and wait_sec > 0:
-            wait_end = min(deadline - 10.0, time.time() + wait_sec)
+            # Skip waiting if the local GPU_RESPONSE already shows this job in a terminal state.
             target_job = args.get('job_id')
-            while time.time() < wait_end:
-                gpu_resp = read_json_or_empty(workspace / 'GPU_RESPONSE.json')
-                alloc_job = ((gpu_resp.get('result') or {}).get('allocation', {}).get('job_id')
-                             if isinstance(gpu_resp.get('result'), dict) else None)
-                if (gpu_resp
-                        and (not target_job or gpu_resp.get('job_id') == target_job or alloc_job == target_job)
-                        and gpu_resp.get('status') not in ('running', 'pending')):
-                    break
-                time.sleep(min(2.0, max(0.1, wait_end - time.time())))
-        return file_queue_request(workspace, kind, rid, args, deadline, terminal=(tool == 'resources'))
+            gpu_resp = read_json_or_empty(workspace / 'GPU_RESPONSE.json')
+            alloc_job = ((gpu_resp.get('result') or {}).get('allocation', {}).get('job_id')
+                         if isinstance(gpu_resp.get('result'), dict) else None)
+            if (gpu_resp
+                    and (not target_job or gpu_resp.get('job_id') == target_job or alloc_job == target_job)
+                    and gpu_resp.get('status') not in ('running', 'pending')):
+                args = {k: v for k, v in args.items() if k != 'wait_seconds'}
+                wait_sec = 0.0
+        return file_queue_request(
+            workspace, kind, rid, args, deadline,
+            terminal=(tool == 'resources' or (tool == 'gpu_control' and wait_sec > 0)),
+        )
 
     def host_services(self, workspace, settings, binding, host_source, active_caps):
         services = []

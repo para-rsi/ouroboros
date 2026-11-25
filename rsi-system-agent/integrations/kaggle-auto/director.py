@@ -532,7 +532,7 @@ class Controller:
                 'recovery_in_progress': bool(active and previous and previous.get('native_interruption'))}}
 
     def publish_live(self, force=False):
-        if not force and time.time() - self.last_live_publish < .5:
+        if not force and time.time() - self.last_live_publish < 2.0:
             return
         now=min(time.time(),self.research_deadline())
         meter=self.state.setdefault('research_capacity',{'last_epoch':self.config['started_epoch'],
@@ -561,16 +561,22 @@ class Controller:
         self.last_live_publish = time.time()
         if self.config['budget'].get('gpu_seconds'):
             path=self.root/'control/GPU_BUDGET.json'
-            ledger=read_json(path) if path.exists() else {}
-            jobs=list(ledger.get('jobs',{}).values())
-            with self.budget.lock:
-                self.budget.data.update(gpu_seconds=None if jobs else 0,
-                    gpu_job_wall_seconds=sum(job.get('charged_seconds',0) for job in jobs),
-                    gpu_job_reserved_seconds=sum(job.get('reserved_seconds',0) for job in jobs),
-                    gpu_job_wall_by_line={owner:{'charged_seconds':sum(j.get('charged_seconds',0) for j in jobs if j.get('owner')==owner),
-                        'reserved_seconds':sum(j.get('reserved_seconds',0) for j in jobs if j.get('owner')==owner)}
-                        for owner in {j.get('owner') for j in jobs}})
+            sig=(path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
+            last_sig=getattr(self, '_last_gpu_budget_sig', object())
+            last_save=getattr(self, '_last_gpu_budget_save', 0.0)
+            if sig != last_sig and (force or (time.time() - last_save >= 15.0)):
+                ledger=read_json(path) if path.exists() else {}
+                jobs=list(ledger.get('jobs',{}).values())
+                with self.budget.lock:
+                    self.budget.data.update(gpu_seconds=None if jobs else 0,
+                        gpu_job_wall_seconds=sum(job.get('charged_seconds',0) for job in jobs),
+                        gpu_job_reserved_seconds=sum(job.get('reserved_seconds',0) for job in jobs),
+                        gpu_job_wall_by_line={owner:{'charged_seconds':sum(j.get('charged_seconds',0) for j in jobs if j.get('owner')==owner),
+                            'reserved_seconds':sum(j.get('reserved_seconds',0) for j in jobs if j.get('owner')==owner)}
+                            for owner in {j.get('owner') for j in jobs}})
                 self.budget.save()
+                self._last_gpu_budget_sig = sig
+                self._last_gpu_budget_save = time.time()
 
     def method_entries(self):
         inputs = self.root / 'inputs'
@@ -1008,7 +1014,16 @@ class Controller:
             gpu_mib = binding.get('gpu_mib', 0)
             mid_slots = self.mid_max_slots()
             if gpu_mib or mid_slots > 0:
-                divisor = self.config['max_executors'] if self.config['condition'] == 'I' else 1
+                split_gpu_budget = binding.get(
+                    'split_gpu_job_budget_by_executors',
+                    self.config.get(
+                        'split_gpu_job_budget_by_executors',
+                        self.config['backend'] == 'native' and self.config['max_executors'] >= 2,
+                    ),
+                )
+                divisor = (self.config['max_executors']
+                           if (self.config['condition'] == 'I' or (self.config['condition'] == 'D' and split_gpu_budget))
+                           else 1)
                 gpu_threads = binding.get('gpu_job_threads', native.get('gpu_threads',
                     binding['gpu_job_threads_budget'] // divisor if 'gpu_job_threads_budget' in binding else 16))
                 gpu_memory = binding.get('gpu_job_memory_gib', native.get('gpu_memory_gib',
@@ -1146,8 +1161,17 @@ class Controller:
         number = self.state['director_invocations']
         self.state['director_invocations'] += 1
         owner = 'director-' + str(number)
-        work = self.root / 'director' / owner
-        work.mkdir(parents=True, exist_ok=True)
+        reuse_enabled = bool(self.config.get('director_session_reuse', self.config['backend'] == 'native'))
+        max_reuse_turns = int(self.config.get('director_session_max_turns', 12))
+        archive_dir = self.root / 'director' / owner
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        if reuse_enabled:
+            work = self.root / 'director' / 'workspace'
+            work.mkdir(parents=True, exist_ok=True)
+            output = work / f'DECISION-{number}.json'
+        else:
+            work = archive_dir
+            output = work / 'DECISION.json'
         feedback = {tid: self.task_feedback(tid, e)
                     for tid, e in self.state['tasks'].items()}
         for view in feedback.values():
@@ -1168,7 +1192,7 @@ class Controller:
                        self.state.get('last_rejection') if self.state.get('last_rejection',{}).get('revision') == self.state['revision']
                        and self.state.get('last_rejection',{}).get('phase') == self.state['phase'] else None),
                    'deadline_epoch': self.config['budget']['deadline_epoch'],
-                   'max_executors': self.config['max_executors'], 'decision_path': str(work / 'DECISION.json')}
+                   'max_executors': self.config['max_executors'], 'decision_path': str(output)}
         context['direction_pool']=self.state.get('direction_pool',[])
         context['feedback_detail_location']={'file':str(self.root/'live/STATE.json'),
             'task_key':'tasks[task_id]','decisions_key':'decisions[decision_id]',
@@ -1212,18 +1236,101 @@ class Controller:
                 pass
         self.plugins.dispatch_hook('on_build_director_context', self, context)
         extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
+        if (context.get('model_zoo') or {}).get('families'):
+            extra_guidance.append(
+                '模型库热继承（model_zoo）：当前已挂载历史最优家族快照。开局优先将 1–2 条主力研究线的 '
+                'startpoint 直接指向 model_zoo.families[*].resumable_startpoint 实现代码与产物热继承，'
+                '避免从空白基线重复实现；仅保留 1 条线使用 deanchor=true 做白纸绿地探索。'
+            )
         role_text = (self.root / 'inputs/director_role.md').read_text()
         if extra_guidance:
             role_text = role_text + '\n\n' + '\n\n'.join(extra_guidance)
-        prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
-        entry = {'session': str(uuid.uuid4()), 'deadline_epoch': self.config['budget']['deadline_epoch'],
-                 'feedback_revision': self.state['revision'], 'phase': self.state['phase'], 'started_epoch': time.time()}
+
+        provisional = {'director_invocation': number, 'phase': self.state['phase']}
+        next_model_cfg = self._resolve_model_cfg('director', provisional)
+        next_auth = (next_model_cfg.get('auth_mode') if isinstance(next_model_cfg, dict) else None) or self.config.get('native', {}).get('codex_auth_mode') or 'gateway'
+        next_model_name = next_model_cfg.get('name') if isinstance(next_model_cfg, dict) else None
+        prev_ds = self.state.get('director_session') if reuse_enabled else None
+        can_resume = bool(
+            isinstance(prev_ds, dict)
+            and prev_ds.get('session')
+            and int(prev_ds.get('turns', 0)) < max_reuse_turns
+            and prev_ds.get('auth_mode') == next_auth
+            and prev_ds.get('model') == next_model_name
+            and prev_ds.get('workspace') == str(work)
+        )
+        task_sigs = {
+            tid: [e.get('status'), e.get('native_invocations', 0), (e.get('return') or {}).get('host_evaluation')]
+            for tid, e in self.state['tasks'].items()
+        }
+        seen_cand_ids = [r.get('id') for r in self.state.get('candidates', [])]
+        if can_resume:
+            prev_sigs = prev_ds.get('task_sigs') or {}
+            prev_cands = set(prev_ds.get('seen_candidate_ids') or [])
+            changed_tids = [tid for tid, sig in task_sigs.items() if prev_sigs.get(tid) != sig]
+            active_tasks = {tid: feedback[tid] for tid, e in self.state['tasks'].items() if e['status'] in ('pending', 'running', 'evaluating')}
+            changed_tasks = {tid: feedback[tid] for tid in changed_tids if tid in feedback}
+            new_candidates = [c for c in context['candidate_pool'] if c.get('id') not in prev_cands]
+            recent_decs = dict(list(decisions.items())[-3:])
+            delta_ctx = {
+                'delta_update': True,
+                'revision': self.state['revision'],
+                'previous_revision': prev_ds.get('last_revision'),
+                'phase': self.state['phase'],
+                'closeout': self.config.get('closeout', {}),
+                'decision_path': str(output),
+                'live_state_path': str(self.root / 'live/STATE.json'),
+                'live_budget_path': str(self.root / 'live/COST.json'),
+                'max_executors': self.config['max_executors'],
+                'remaining_budget': context['remaining_budget'],
+                'research_capacity': context['research_capacity'],
+                'active_tasks': active_tasks,
+                'changed_tasks': changed_tasks,
+                'new_candidates': new_candidates,
+                'candidate_count': len(context['candidate_pool']),
+                'recent_decisions': recent_decs,
+                'last_rejection': context['last_rejection'],
+                'previous_checkpoint': context['previous_checkpoint'],
+            }
+            if 'mid_feedback' in context:
+                delta_ctx['mid_feedback'] = context['mid_feedback']
+            if self.state['phase'] == 'closeout':
+                delta_ctx['candidate_pool'] = context['candidate_pool']
+            prompt = (
+                '复用同一 Director 原生会话（增量事实更新；冻结 P/M 与既有历史已在会话上下文中，无需重复通读）。'
+                '基于以下最新反馈与余额，将当前 revision 的完整 DECISION JSON 写入 decision_path 并结构化返回。\n'
+                + json.dumps(delta_ctx, ensure_ascii=False)
+            )
+            session_id = prev_ds['session']
+            resume_flag = True
+        else:
+            prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
+            session_id = str(uuid.uuid4())
+            resume_flag = False
+
+        entry = {
+            'session': session_id,
+            'resume': resume_flag,
+            'director_invocation': number,
+            'deadline_epoch': self.config['budget']['deadline_epoch'],
+            'feedback_revision': self.state['revision'],
+            'phase': self.state['phase'],
+            'started_epoch': time.time(),
+            'archive_output': str(archive_dir / 'DECISION.json'),
+            '_snapshot_meta': {
+                'seen_candidate_ids': seen_cand_ids,
+                'task_sigs': task_sigs,
+                'model': next_model_name,
+                'auth_mode': next_auth,
+                'workspace': str(work),
+            },
+        }
         self.state['director'] = entry
         self.state['last_director_revision'] = self.state['revision']
         fixture = None
         if self.config['backend'] == 'simulation':
             fixture = self.config['simulation']['decisions'][str(self.state['revision'])]
-        self.start(owner, 'director', work, prompt, work / 'DECISION.json', entry, fixture)
+        self.start(owner, 'director', work, prompt, output, entry, fixture)
 
     def queue_director_transport(self, entry):
         session = native_session(entry['evidence'])
@@ -1536,6 +1643,80 @@ class Controller:
             result['host_evaluation_error'] = str(error_path)
         self.finish_return(tid, entry, result)
 
+    def _primary_score(self, result):
+        ev = (result or {}).get('evaluation') or {}
+        res = ev.get('results') or {}
+        cfg = ev.get('config') or {}
+        metric = cfg.get('metric') or (self.config.get('evaluation') or {}).get('metric') or (self.config.get('selection') or {}).get('metric')
+        mode = cfg.get('mode') or (self.config.get('evaluation') or {}).get('mode') or (self.config.get('selection') or {}).get('mode') or self.config['task']['metrics'].get('direction', 'max')
+        val = res.get(metric) if (metric and isinstance(res, dict)) else None
+        if res.get('valid') is False or type(val) not in (int, float) or not math.isfinite(val):
+            return None, mode
+        return float(val), mode
+
+    def _update_best_tracker(self, result):
+        val, mode = self._primary_score(result)
+        if val is None:
+            return False
+        sign = 1.0 if mode == 'max' else -1.0
+        prev = self.state.get('best_tracked_score')
+        if prev is None or sign * (val - prev) > 1e-12:
+            self.state['best_tracked_score'] = val
+            self.state['last_best_epoch'] = time.time()
+            return True
+        return False
+
+    def _should_defer_director_wake(self, tid, entry, result, requeue, improved):
+        if self.config['condition'] != 'D' or self.state['phase'] != 'research':
+            return False
+        coalesce_s = float(self.config.get(
+            'director_checkpoint_coalesce_seconds',
+            1500 if self.config['backend'] == 'native' else 0,
+        ) or 0)
+        if coalesce_s <= 0:
+            return False
+        if not (requeue and result.get('status') == 'completed' and result.get('action') == 'checkpoint'):
+            return False
+        if result.get('host_evaluation_error') or result.get('native_interruption'):
+            return False
+        occupied = sum(e['status'] in ('pending', 'running', 'evaluating') for e in self.state['tasks'].values())
+        if occupied < self.config['max_executors']:
+            return False
+        if improved and self._mid_enabled():
+            return False
+        last_dir = self.state.get('last_director_completed_epoch') or self.config['started_epoch']
+        return (time.time() - last_dir) < coalesce_s
+
+    def _check_early_stop(self):
+        early = self.config.get('early_stop')
+        if (not isinstance(early, dict) or not early.get('enabled')
+                or self.config['condition'] != 'D' or self.state['phase'] != 'research'):
+            return False
+        tasks = list(self.state['tasks'].values())
+        if any(e['status'] == 'evaluating' for e in tasks):
+            return False
+        candidates = self.state.get('candidates', [])
+        if not candidates:
+            return False
+        now = time.time()
+        min_gpu = early.get('on_gpu_exhausted_min_seconds')
+        if min_gpu is not None and self.config['budget'].get('gpu_seconds', 0) > 0:
+            gpu_ctx = self.budget_context().get('gpu_job_wall') or {}
+            rem = float(gpu_ctx.get('group_remaining_seconds', 0))
+            resv = float(gpu_ctx.get('reserved_seconds', 0))
+            if resv <= 0 and rem < float(min_gpu):
+                self.event('early_stop.triggered', {'reason': 'gpu_budget_exhausted', 'gpu_remaining_seconds': rem, 'threshold': float(min_gpu)})
+                self.enter_closeout()
+                return True
+        plateau_s = early.get('plateau_seconds')
+        if plateau_s is not None and float(plateau_s) > 0:
+            anchor = max(float(self.config['started_epoch']), float(self.state.get('last_best_epoch') or self.config['started_epoch']))
+            if (now - anchor) >= float(plateau_s):
+                self.event('early_stop.triggered', {'reason': 'score_plateau', 'since_last_best_seconds': round(now - anchor, 1), 'threshold': float(plateau_s)})
+                self.enter_closeout()
+                return True
+        return False
+
     def finish_return(self, tid, entry, result):
         followup_id=entry.get('plan_followup_candidate_id')
         context=Path(entry.get('evidence') or self.root/'native'/tid)/'RESOURCE_CONTEXT.json'
@@ -1629,11 +1810,26 @@ class Controller:
         for record in self.state.get('candidates',[]):
             if record['task_id']==tid and record.get('id')==tid+':'+str(entry.get('native_invocations',0)):
                 record['return'].update(tags)
+        improved = False
+        if result.get('status') == 'completed' and result.get('candidate'):
+            improved = self._update_best_tracker(result)
         write_json(self.root/'tasks'/tid/'RETURN.json',result)
+        deferred = False
         if feedback_changed:
-            self.state['revision'] += 1
+            if self._should_defer_director_wake(tid, entry, result, bool(requeue), improved):
+                deferred = True
+                self.state['deferred_director_wake'] = True
+                self.event('director.wake_deferred', {
+                    'task_id': tid,
+                    'occupied': sum(e['status'] in ('pending', 'running', 'evaluating') for e in self.state['tasks'].values()),
+                    'max_executors': self.config['max_executors'],
+                })
+            else:
+                self.state['revision'] += 1
+                self.state['deferred_director_wake'] = False
         self.save()
         self.event('return', {'task_id': tid, 'return': result, 'feedback_changed': feedback_changed,
+                              'deferred_director_wake': deferred,
                               'transport_retry_at': entry.get('transport_retry_at')})
 
     def choose(self, tid, path, final=True):
@@ -2009,6 +2205,7 @@ class Controller:
             else:
                 director['status'] = 'interrupted'
                 director['reason'] = 'Controller recovery: preserve partial native records'
+                self.state['director_session'] = None
                 self.state['last_director_revision'] = -1
             self.save()
 
@@ -2029,6 +2226,7 @@ class Controller:
                 process.wait(timeout=3)
         entry.pop('transport_retry_at', None)
         entry.update(status='superseded', reason=reason, ended_epoch=time.time())
+        self.state['director_session'] = None
         self.event('director.superseded', {'owner': entry['owner'], 'reason': reason,
             'old_revision': entry['feedback_revision'], 'current_revision': self.state['revision']})
         self.state['last_director_revision'] = -1
@@ -2202,6 +2400,19 @@ class Controller:
                         if time.time()<self.config['budget']['deadline_epoch']:
                             self.independent_closeout()
                 if self.config['condition'] == 'D':
+                    if self.state['phase'] == 'research' and self.state.get('deferred_director_wake'):
+                        coalesce_s = float(self.config.get(
+                            'director_checkpoint_coalesce_seconds',
+                            1500 if self.config['backend'] == 'native' else 0,
+                        ) or 0)
+                        occupied_now = sum(e['status'] in ('pending', 'running', 'evaluating') for e in self.state['tasks'].values())
+                        last_dir_done = self.state.get('last_director_completed_epoch') or self.config['started_epoch']
+                        if occupied_now < self.config['max_executors'] or (time.time() - last_dir_done) >= coalesce_s:
+                            self.state['deferred_director_wake'] = False
+                            self.state['revision'] += 1
+                            self.save()
+                    if self.state['phase'] == 'research':
+                        self._check_early_stop()
                     if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                         self.enter_closeout()
                     director = self.state.get('director')
@@ -2233,11 +2444,19 @@ class Controller:
                                                        str(Path(director['evidence']) / 'helper.log'))
                                 self._record_subscription_usage(director['owner'], director['evidence'])
                                 if read_json(exit_path).get('exit_code') != 0:
+                                    self.state['director_session'] = None
                                     interruption=(native_recovery_reason(director['evidence'])
                                                   if self.plugins.has('transport_recovery') else None)
                                     if interruption == 'subscription_quota':
                                         has_fallback = self._handle_subscription_quota('director', director)
                                         if has_fallback and not self.budget.exhausted() and time.time() < director['deadline_epoch']:
+                                            if director.get('resume'):
+                                                # Cannot replay a delta_update prompt onto a brand-new gateway session;
+                                                # re-enter start_director() for a full-context turn on fallback_model.
+                                                director['status'] = 'failed'
+                                                self.state['last_director_revision'] = -1
+                                                self.save()
+                                                continue
                                             director.update(session=str(uuid.uuid4()), resume=False)
                                             self.resume_director(director, 'subscription_quota')
                                             continue
@@ -2251,6 +2470,25 @@ class Controller:
                                         continue
                                     raise RuntimeError('Director native execution failed; any raw output is retained')
                                 decision = read_json(director['output'])
+                                archive_out = director.get('archive_output')
+                                if archive_out and str(Path(archive_out).resolve()) != str(Path(director['output']).resolve()):
+                                    Path(archive_out).parent.mkdir(parents=True, exist_ok=True)
+                                    shutil.copyfile(director['output'], archive_out)
+                                self.state['last_director_completed_epoch'] = time.time()
+                                meta = director.get('_snapshot_meta') or {}
+                                actual_sess = native_session(director['evidence']) or director.get('session')
+                                if self.config.get('director_session_reuse', self.config['backend'] == 'native') and actual_sess:
+                                    prev_turns = int((self.state.get('director_session') or {}).get('turns', 0)) if director.get('resume') else 0
+                                    self.state['director_session'] = {
+                                        'session': actual_sess,
+                                        'turns': prev_turns + 1,
+                                        'last_revision': director['feedback_revision'],
+                                        'seen_candidate_ids': meta.get('seen_candidate_ids', []),
+                                        'task_sigs': meta.get('task_sigs', {}),
+                                        'model': meta.get('model'),
+                                        'auth_mode': meta.get('auth_mode'),
+                                        'workspace': meta.get('workspace'),
+                                    }
                                 # A limit may have been reached during this model response.
                                 if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                                     self.enter_closeout()
@@ -2258,6 +2496,7 @@ class Controller:
                             except ValueError as error:
                                 self.reject_decision(str(error))
                             except (OSError, RuntimeError, KeyError, TypeError) as error:
+                                self.state['director_session'] = None
                                 if self.state['phase'] == 'closeout' and self.promote_saved_selection():
                                     self.event('selection.promoted_from_saved', {'reason': str(error), 'task_id': self.state['selection']['task_id']})
                                 else:

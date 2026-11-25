@@ -108,8 +108,14 @@ class TierRoutingPlugin(ControllerPlugin):
         effective = self.resolve_model_cfg(controller, role, entry)
         spec['model'] = effective['name']
         spec['auth_mode'] = effective.get('auth_mode') or controller.config.get('native', {}).get('codex_auth_mode') or 'gateway'
-        if effective.get('reasoning_effort'):
-            spec['reasoning_effort'] = effective['reasoning_effort']
+        effort = effective.get('reasoning_effort')
+        if (role == 'director'
+                and entry.get('director_invocation', 0) > 0
+                and entry.get('phase', 'research') == 'research'
+                and effective.get('routine_reasoning_effort')):
+            effort = effective['routine_reasoning_effort']
+        if effort:
+            spec['reasoning_effort'] = effort
         if spec['auth_mode'] == 'gateway':
             controller.budget.owner_models[owner] = effective
 

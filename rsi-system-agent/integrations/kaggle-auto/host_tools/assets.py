@@ -323,6 +323,64 @@ def process_assets(workspace):
 
 HF_CLI = os.environ.get('HF_CLI', str(Path(sys.executable).parent / 'hf'))
 
+
+def _shared_asset_cache_root():
+    raw = os.environ.get('RSI_SHARED_ASSET_CACHE', '').strip()
+    if raw:
+        return Path(raw)
+    hf_raw = os.environ.get('RSI_HF_SHARED_CACHE', '').strip()
+    if hf_raw:
+        return Path(hf_raw) / 'public-assets'
+    return None
+
+
+def _split_requirement_specs(raw):
+    """Split comma/newline/whitespace-separated PyPI package specs while preserving version range commas and extras."""
+    text = str(raw or '').strip()
+    if not text:
+        return []
+    if '@' in text or '://' in text:
+        return [text]
+    parts = []
+    buf = []
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == '[':
+            depth += 1
+            buf.append(ch)
+        elif ch == ']':
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and ch in ('\n', ';'):
+            tok = ''.join(buf).strip()
+            if tok:
+                parts.append(tok)
+            buf = []
+        elif depth == 0 and ch == ',':
+            rest = text[i + 1:].lstrip()
+            if rest and rest[0] in '<>=!~':
+                buf.append(ch)
+            else:
+                tok = ''.join(buf).strip()
+                if tok:
+                    parts.append(tok)
+                buf = []
+        elif depth == 0 and ch in (' ', '\t'):
+            rest = text[i + 1:].lstrip()
+            cur = ''.join(buf).rstrip()
+            if cur and rest and cur[-1] not in '<>=!~,' and rest[0] not in '<>=!~,':
+                parts.append(cur)
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+    tok = ''.join(buf).strip()
+    if tok:
+        parts.append(tok)
+    return parts
+
+
 def _parse_python_requirement(ref, version=None):
     """Parse a PyPI package requirement with stdlib fallback when `packaging` is absent."""
     raw = str(ref or '').strip()
@@ -383,10 +441,19 @@ def _parse_python_requirement(ref, version=None):
 
 
 def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=None,python_version=None,include_deps=False,exclude_packages=None):
-    """Resolve one requested wheel (and optional lightweight deps) into a task-local overlay, reusing uv's cache."""
+    """Resolve one or more requested wheels (and optional lightweight deps) into a task-local overlay, reusing uv/shared caches."""
     output=Path(output);target=output/'files';output.mkdir(parents=True,exist_ok=True)
     try:
-        req_name, requested, version_matches = _parse_python_requirement(ref, version)
+        raw_specs = _split_requirement_specs(ref)
+        if not raw_specs:
+            raise ValueError('PyPI package requirement is required')
+        if len(raw_specs) > 1 and version:
+            raise ValueError('Omit top-level version when passing multiple package requirements; pin each requirement directly')
+        parsed = [_parse_python_requirement(spec, version if len(raw_specs) == 1 else None) for spec in raw_specs]
+        req_names = [p[0] for p in parsed]
+        requested_reqs = [p[1] for p in parsed]
+        req_name = req_names[0]
+        requested = requested_reqs[0] if len(requested_reqs) == 1 else ', '.join(requested_reqs)
         py_ver=python_version or os.environ.get('RSI_TARGET_PYTHON_VERSION')
         if py_ver and not re.fullmatch(r'3\.\d+(?:\.\d+)?',str(py_ver)):
             raise ValueError('python_version must be a Python 3 minor/patch version such as 3.12')
@@ -399,42 +466,78 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
                     or bool(previous.get('dependencies_installed'))!=bool(include_deps)):
                 raise ValueError('Preserve the existing package snapshot and use a new request ID')
             save(result_path,previous);return previous
-        uv=shutil.which('uv')
-        if not uv:raise RuntimeError('uv is required by this Host deployment')
-        if time.time()>=deadline:raise TimeoutError('Original asset preparation deadline exhausted')
-        python_args=['--python-version',str(py_ver)] if py_ver else ['--python',target_python]
         dep_args=['--no-deps']
         excluded=[]
         if include_deps:
             dep_args=[]
             raw_excludes=DEFAULT_PYTHON_DEP_EXCLUDES if exclude_packages is None else exclude_packages
-            req_norm=re.sub('[-_.]+','-',req_name).lower()
-            excluded=[str(p).strip() for p in raw_excludes if str(p).strip() and re.sub('[-_.]+','-',str(p).strip()).lower()!=req_norm]
+            req_norms={re.sub('[-_.]+','-',n).lower() for n in req_names}
+            excluded=[str(p).strip() for p in raw_excludes if str(p).strip() and re.sub('[-_.]+','-',str(p).strip()).lower() not in req_norms]
             if excluded:
                 ex_file=output/'excludes.txt'
                 ex_file.write_text('\n'.join(excluded)+'\n',encoding='utf-8')
                 dep_args=['--excludes',str(ex_file)]
-        command=[uv,'--no-config','pip','install',*python_args,'--target',str(target),
-            *dep_args,'--no-build','--default-index',os.environ.get('UV_DEFAULT_INDEX','https://pypi.org/simple'),requested]
-        save(output/'COMMAND.json',{'argv':command,'deadline_epoch':deadline})
-        with (output/'prepare.log').open('a') as log:
-            done=subprocess.run(command,env=public_download_environment('python'),stdout=log,
-                stderr=subprocess.STDOUT,timeout=max(.1,deadline-time.time()))
-        if done.returncode:raise RuntimeError('Python package preparation failed; inspect task-local prepare.log')
+        # Optional shared overlay cache across sibling workspaces (zero symlinks via reflink copy)
+        shared_root = _shared_asset_cache_root()
+        shared_entry = None
+        shared_cache_hit = False
+        if shared_root is not None:
+            key_blob = json.dumps({
+                'reqs': sorted(requested_reqs), 'py_ver': str(py_ver or target_python),
+                'include_deps': bool(include_deps), 'excluded': sorted(excluded),
+            }, sort_keys=True)
+            cache_key = hashlib.sha256(key_blob.encode('utf-8')).hexdigest()[:16]
+            shared_entry = shared_root / 'python' / cache_key
+            if (shared_entry / 'SOURCE.json').is_file() and (shared_entry / 'files').is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                subprocess.run(['cp', '-a', '--reflink=auto', str(shared_entry / 'files') + '/.', str(target)], check=True)
+                shared_cache_hit = True
+        if not shared_cache_hit:
+            uv=shutil.which('uv')
+            if not uv:raise RuntimeError('uv is required by this Host deployment')
+            if time.time()>=deadline:raise TimeoutError('Original asset preparation deadline exhausted')
+            python_args=['--python-version',str(py_ver)] if py_ver else ['--python',target_python]
+            command=[uv,'--no-config','pip','install',*python_args,'--target',str(target),
+                *dep_args,'--no-build','--default-index',os.environ.get('UV_DEFAULT_INDEX','https://pypi.org/simple'),*requested_reqs]
+            save(output/'COMMAND.json',{'argv':command,'deadline_epoch':deadline})
+            with (output/'prepare.log').open('a') as log:
+                done=subprocess.run(command,env=public_download_environment('python'),stdout=log,
+                    stderr=subprocess.STDOUT,timeout=max(.1,deadline-time.time()))
+            if done.returncode:raise RuntimeError('Python package preparation failed; inspect task-local prepare.log')
         distributions=list(importlib.metadata.distributions(path=[str(target)]))
-        matching=[d for d in distributions if re.sub('[-_.]+','-',d.metadata['Name']).lower()==
-                  re.sub('[-_.]+','-',req_name).lower()]
-        if len(matching)!=1:raise ValueError('Prepared package metadata is missing or ambiguous')
-        distribution=matching[0]
-        if not version_matches(distribution.version):
-            raise ValueError('Prepared package version differs from the request')
+        matched_primary = None
+        for idx, (rname, _, vmatch) in enumerate(parsed):
+            matching=[d for d in distributions if re.sub('[-_.]+','-',d.metadata['Name']).lower()==
+                      re.sub('[-_.]+','-',rname).lower()]
+            if len(matching)!=1:raise ValueError('Prepared package metadata is missing or ambiguous: ' + rname)
+            if not vmatch(matching[0].version):
+                raise ValueError('Prepared package version differs from the request: ' + rname)
+            if idx == 0:
+                matched_primary = matching[0]
+        distribution=matched_primary
         files=[p for p in target.rglob('*') if p.is_file()]
+        if shared_entry is not None and not shared_cache_hit and files:
+            try:
+                tmp_shared = shared_entry.parent / f'.{shared_entry.name}.{os.getpid()}.tmp'
+                if tmp_shared.exists():
+                    shutil.rmtree(tmp_shared, ignore_errors=True)
+                (tmp_shared / 'files').mkdir(parents=True, exist_ok=True)
+                subprocess.run(['cp', '-a', '--reflink=auto', str(target) + '/.', str(tmp_shared / 'files')], check=True)
+                save(tmp_shared / 'SOURCE.json', {'status': 'ready', 'requested_requirements': requested_reqs, 'retrieved_epoch': time.time()})
+                if not (shared_entry / 'SOURCE.json').is_file():
+                    tmp_shared.replace(shared_entry)
+                else:
+                    shutil.rmtree(tmp_shared, ignore_errors=True)
+            except OSError:
+                pass
         result={'status':'ready','kind':'python','requested_requirement':requested,
+            'requested_requirements':requested_reqs,
             'resolved_version':distribution.version,'files_directory':str(target),'file_count':len(files),
             'bytes':sum(p.stat().st_size for p in files),'source_url':'https://pypi.org/project/'+req_name+'/'+distribution.version+'/',
             'requires_dist':distribution.requires or [],'dependencies_installed':bool(include_deps),
             'installed_distributions':sorted(f"{d.metadata['Name']}=={d.version}" for d in distributions),
             'excluded_dependencies':excluded,
+            'shared_cache_used':shared_cache_hit,
             'target_runtime_validation':'not_run','preparation_python':str(py_ver) if py_ver else sys.version.split()[0],
             'usage':'Prepend workspace_relative_directory (or files_directory on local runs) to PYTHONPATH in the chosen execution runtime; verify imports and required dependency versions there.',
             'retrieved_epoch':time.time()}
@@ -484,7 +587,7 @@ def _prepare_python_venv(
     venv_dir = output / 'venv'
     output.mkdir(parents=True, exist_ok=True)
     try:
-        raw_pkgs = list(packages) if isinstance(packages, list) and packages else [p.strip() for p in re.split(r'[\n,]+', str(ref or '')) if p.strip()]
+        raw_pkgs = list(packages) if isinstance(packages, list) and packages else _split_requirement_specs(ref)
         if not raw_pkgs:
             raise ValueError('Provide at least one PyPI package requirement in ref or packages')
         parsed = [_parse_python_requirement(p) for p in raw_pkgs]
@@ -771,6 +874,19 @@ def _download_github(ref, output, result_path):
                       'prepared_cache_used': True, 'source_url': 'https://github.com/' + repo,
                       'retrieved_epoch': time.time()}
             save(output / 'SOURCE.json', result); save(result_path, result); return
+        shared_root = _shared_asset_cache_root()
+        shared_entry = (shared_root / 'github' / repo.replace('/', '__') / resolved) if shared_root is not None else None
+        if shared_entry is not None and (shared_entry / 'SOURCE.json').is_file() and (shared_entry / 'files').is_dir():
+            subprocess.run(['cp', '-a', '--reflink=auto', str(shared_entry / 'files') + '/.', str(data)], check=True)
+            files = [p for p in data.rglob('*') if p.is_file()]
+            if files:
+                result = {'status': 'ready', 'kind': 'github', 'ref': ref, 'repo': repo,
+                          'revision': revision or 'HEAD', 'resolved_version': resolved, 'files_directory': str(data),
+                          'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
+                          'shared_cache_used': True, 'source_url': 'https://github.com/' + repo,
+                          'license': 'see repository license notices before redistribution',
+                          'retrieved_epoch': time.time()}
+                save(output / 'SOURCE.json', result); save(result_path, result); return
         proxy = os.environ.get('RSI_PUBLIC_PROXY') or os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
         opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy}) if proxy else ProxyHandler())
         headers = {'User-Agent': 'rsi-assets'}
@@ -801,10 +917,25 @@ def _download_github(ref, output, result_path):
         files = [p for p in data.rglob('*') if p.is_file()]
         if not files:
             raise ValueError('Empty GitHub archive')
+        if shared_entry is not None:
+            try:
+                tmp_shared = shared_entry.parent / f'.{shared_entry.name}.{os.getpid()}.tmp'
+                if tmp_shared.exists():
+                    shutil.rmtree(tmp_shared, ignore_errors=True)
+                (tmp_shared / 'files').mkdir(parents=True, exist_ok=True)
+                subprocess.run(['cp', '-a', '--reflink=auto', str(data) + '/.', str(tmp_shared / 'files')], check=True)
+                save(tmp_shared / 'SOURCE.json', {'status': 'ready', 'repo': repo, 'resolved_version': resolved, 'retrieved_epoch': time.time()})
+                if not (shared_entry / 'SOURCE.json').is_file():
+                    tmp_shared.replace(shared_entry)
+                else:
+                    shutil.rmtree(tmp_shared, ignore_errors=True)
+            except OSError:
+                pass
         result = {'status': 'ready', 'kind': 'github', 'ref': ref, 'repo': repo,
                   'revision': revision or 'HEAD', 'resolved_version': resolved, 'files_directory': str(data),
                   'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
                   'original_archives': [str(archive_path)], 'source_url': 'https://github.com/' + repo,
+                  'shared_cache_used': False,
                   'license': 'see repository license notices before redistribution',
                   'retrieved_epoch': time.time()}
         save(output / 'SOURCE.json', result); save(result_path, result)

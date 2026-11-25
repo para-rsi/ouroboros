@@ -93,8 +93,9 @@ def prepare(workspace, config, deadline, host_source):
     elif not custom:
         raise ValueError('Standard research MCP requires explicit registered tool_capabilities')
     services = registry.host_services(work, settings, binding if capabilities else {}, host_source, capabilities)
+    default_tool_timeout = int(settings.get('tool_timeout_ms', 960000))
     result = {'config_path': str(control / 'mcp.json'), 'required_servers': sorted(names),
-              'tool_timeout_ms': max(item.get('toolCallTimeoutMs', 300000) for item in metadata)}
+              'tool_timeout_ms': max([default_tool_timeout, *(item.get('toolCallTimeoutMs', default_tool_timeout) for item in metadata)])}
     write_json(control / 'MCP_BINDING.json', {'servers': metadata, 'required_servers': sorted(names),
         'tool_capabilities': capabilities, 'tool_plugins': extra_tool_plugins, 'deadline_epoch': deadline,
         'registry': settings.get('resource_registry'), 'configuration_source': 'CONFIG.mcp'})
