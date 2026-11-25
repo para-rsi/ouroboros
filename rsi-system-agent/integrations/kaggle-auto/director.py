@@ -847,6 +847,34 @@ class Controller:
         key = str(ev)
         if key in recorded:
             return
+        raw_usage = receipt['usage']
+        usage_to_record = raw_usage
+        sess_id = receipt.get('session_id') or native_session(ev)
+        sess_watermark = None
+        if isinstance(sess_id, str) and sess_id:
+            prev_by_sess = self.state.setdefault('subscription_session_usage', {})
+            prev = prev_by_sess.get(sess_id)
+            usage_keys = (
+                'input_tokens', 'output_tokens',
+                'cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens',
+            )
+            if (isinstance(prev, dict)
+                    and type(raw_usage.get('input_tokens')) is int
+                    and type(raw_usage.get('output_tokens')) is int
+                    and type(prev.get('input_tokens')) is int
+                    and type(prev.get('output_tokens')) is int
+                    and raw_usage['input_tokens'] >= prev['input_tokens']
+                    and raw_usage['output_tokens'] >= prev['output_tokens']):
+                delta = {
+                    'input_tokens': raw_usage['input_tokens'] - prev['input_tokens'],
+                    'output_tokens': raw_usage['output_tokens'] - prev['output_tokens'],
+                }
+                for opt_key in ('cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens'):
+                    if type(raw_usage.get(opt_key)) is int:
+                        prev_v = prev.get(opt_key) if type(prev.get(opt_key)) is int else 0
+                        delta[opt_key] = max(0, raw_usage[opt_key] - prev_v)
+                usage_to_record = delta
+            sess_watermark = {k: raw_usage[k] for k in usage_keys if type(raw_usage.get(k)) is int}
         model_name = self.config['model']['name']
         spec_path = ev / 'SPEC.json'
         if spec_path.is_file():
@@ -856,10 +884,12 @@ class Controller:
                 pass
         ended = time.time()
         started = max(0.0, ended - float(receipt.get('seconds') or 0.0))
-        if self.budget.record_external_usage(owner, model_name, receipt['usage'],
+        if self.budget.record_external_usage(owner, model_name, usage_to_record,
                                              upstream='codex_subscription',
                                              started_epoch=started, ended_epoch=ended):
             recorded.append(key)
+            if isinstance(sess_id, str) and sess_id and sess_watermark:
+                self.state.setdefault('subscription_session_usage', {})[sess_id] = sess_watermark
 
     def _handle_subscription_quota(self, role, entry):
         raw_cfg = self._raw_model_cfg(role, entry)

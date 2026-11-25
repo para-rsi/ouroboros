@@ -400,6 +400,120 @@ class V51EfficiencyTests(unittest.TestCase):
         self.assertEqual((out / 'files/README.md').read_text(), 'cached repo')
         self.assertFalse((out / 'files/README.md').is_symlink())
 
+    # --- 9. Codex subscription session-cumulative usage delta (prevents O(k^2) overcount) ---
+    def test_subscription_usage_records_per_turn_delta_for_resumed_sessions(self):
+        c = Controller(self.root, self.config)
+        self.addCleanup(c.budget.close)
+        sess_a = '01a2129c-49df-73e0-aa7c-84966233f936'
+        sess_b = '01a212d3-1111-2222-3333-444444444444'
+        turns = [
+            ('director-0', sess_a, {'input_tokens': 1000, 'cached_input_tokens': 800, 'output_tokens': 100, 'reasoning_output_tokens': 40}),
+            ('director-1', sess_a, {'input_tokens': 2500, 'cached_input_tokens': 2100, 'output_tokens': 250, 'reasoning_output_tokens': 90}),
+            ('director-2', sess_a, {'input_tokens': 4000, 'cached_input_tokens': 3500, 'output_tokens': 400, 'reasoning_output_tokens': 120}),
+            ('director-3', sess_b, {'input_tokens': 600, 'cached_input_tokens': 400, 'output_tokens': 60, 'reasoning_output_tokens': 10}),
+        ]
+        for owner, sid, usage in turns:
+            ev_dir = self.root / 'native' / owner
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            write_json(ev_dir / 'SPEC.json', {'model': 'gpt-6.2-sol'})
+            write_json(ev_dir / 'EXIT.json', {
+                'exit_code': 0, 'auth_mode': 'chatgpt', 'session_id': sid,
+                'seconds': 12.0, 'usage': usage,
+            })
+            c._record_subscription_usage(owner, ev_dir)
+
+        reqs = c.budget.data['requests']
+        self.assertEqual([r['usage']['input_tokens'] for r in reqs], [1000, 1500, 1500, 600])
+        self.assertEqual([r['usage']['output_tokens'] for r in reqs], [100, 150, 150, 60])
+        self.assertEqual([r['usage']['input_tokens_details']['cached_tokens'] for r in reqs], [800, 1300, 1400, 400])
+        self.assertEqual([r['usage']['output_tokens_details']['reasoning_tokens'] for r in reqs], [40, 50, 30, 10])
+        # Total across sess_a + sess_b equals final watermarks (4000 + 600 = 4600), not quadratic sum.
+        self.assertEqual(c.budget.data['input_tokens'], 4600)
+        self.assertEqual(c.budget.data['output_tokens'], 460)
+
+    # --- 10. Agent mid_publisher resolves OOF development_candidate for hyphenated task IDs ---
+    def test_mid_publisher_resolves_oof_development_candidate_for_hyphenated_task_id(self):
+        from rsi_agent.plugins.mid_publisher import MidPublisherPlugin
+
+        cfg = copy.deepcopy(self.config)
+        cfg['mid_submissions'] = {'enabled': True, 'competition': 'soil-grain-size-from-photos'}
+        c = Controller(self.root, cfg)
+        self.addCleanup(c.budget.close)
+        c.state['mid_quota'] = {'status': 'ready', 'max_mid': 3}
+        tid = 'soil-spectrum-v1'
+        ws = self.root / 'tasks' / tid / 'workspace'
+        cand_dir = self.root / 'candidates' / 'soil-spectrum-v1-1'
+        eval_deliv = self.root / 'evaluations' / 'soil-spectrum-v1-1' / 'delivery' / 'candidate'
+        ws.mkdir(parents=True)
+        cand_dir.mkdir(parents=True)
+        eval_deliv.mkdir(parents=True)
+        dev_oof = cand_dir / 'dev_oof.csv'
+        sub_csv = eval_deliv / 'submission.csv'
+        dev_oof.write_text('id,y\ntrain1,0.4\n')
+        sub_csv.write_text('id,y\ntest1,0.5\n')
+        c.state['tasks'][tid] = {'workspace': str(ws), 'status': 'running', 'return': {}}
+        c.state['candidates'].append({
+            'id': 'soil-spectrum-v1:1',
+            'task_id': tid,
+            'return': {
+                'candidate': {'path': str(dev_oof), 'delivery_path': str(sub_csv)},
+                'delivery_validation': {'valid': True, 'candidate': str(sub_csv)},
+            },
+        })
+        plugin = MidPublisherPlugin()
+        plugin.queue_director_mid(c, {
+            'task_id': tid,
+            'candidate': 'soil-spectrum-v1-1',
+            'submission_csv': None,
+            'bundle_dir': None,
+        })
+        staged = read_json(self.root / 'control' / 'mid-director-requests' / 'soil-spectrum-v1-1.json')
+        self.assertEqual(staged['submission_csv'], str(sub_csv.resolve()))
+        self.assertEqual(staged['development_candidate'], str(dev_oof.resolve()))
+
+    # --- 11. Shared asset cache handles cp CalledProcessError & cleans tmp dir ---
+    def test_shared_asset_cache_handles_cp_error_and_cleans_tmp_on_race(self):
+        import io
+        import tarfile
+
+        shared_cache = self.base / 'shared-cache-err'
+        sha = 'b' * 40
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode='w:gz') as tf:
+            content = b'hello repo\n'
+            info = tarfile.TarInfo(name='org-repo-' + sha + '/README.md')
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+        tar_bytes = tar_buf.getvalue()
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._buf = io.BytesIO(payload)
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                return _FakeResp(tar_bytes)
+
+        out = self.base / 'gh-cp-err'
+        res_path = self.base / 'gh-cp-err.json'
+        with patch.dict(os.environ, {'RSI_SHARED_ASSET_CACHE': str(shared_cache)}), \
+             patch('urllib.request.build_opener', return_value=_FakeOpener()), \
+             patch.object(assets.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['cp'])):
+            assets._download_github(f'org/repo@{sha}', out, res_path)
+        res = read_json(res_path)
+        self.assertEqual(res['status'], 'ready')
+        self.assertFalse(res['shared_cache_used'])
+        self.assertEqual((out / 'files/README.md').read_text(), 'hello repo\n')
+        gh_parent = shared_cache / 'github/org__repo'
+        leftover_tmps = list(gh_parent.glob('.*.tmp')) if gh_parent.exists() else []
+        self.assertEqual(leftover_tmps, [])
+
 
 if __name__ == '__main__':
     unittest.main()

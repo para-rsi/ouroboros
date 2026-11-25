@@ -228,16 +228,28 @@ class MidPublisherPlugin(ControllerPlugin):
         if not cand:
             raise ValueError('mid_submit requires a short candidate identifier')
 
-        def _pick_owned_test_file(raw_path):
+        def _pick_owned_file(raw_path, *, reject_oof=False):
             if not isinstance(raw_path, str) or not raw_path:
                 return None
             p = Path(raw_path)
             p = (ws / p).resolve() if not p.is_absolute() else p.resolve()
             if not p.is_file() or not any(p.is_relative_to(r) for r in roots):
                 return None
-            if 'oof' in p.name.lower():
+            if reject_oof and 'oof' in p.name.lower():
                 return None
             return str(p)
+
+        def _pick_owned_test_file(raw_path):
+            return _pick_owned_file(raw_path, reject_oof=True)
+
+        def _matches_candidate_id(rec):
+            rec_id = str(rec.get('id') or '')
+            if not rec_id:
+                return False
+            return (
+                rec_id in (raw_cand_str, cand)
+                or self.normalize_candidate_id(rec_id, tid, None) == cand
+            )
 
         if not sub_csv:
             ret = entry.get('return') or {}
@@ -249,7 +261,7 @@ class MidPublisherPlugin(ControllerPlugin):
             if not sub_csv:
                 matched_records = [
                     r for r in reversed(controller.state.get('candidates') or [])
-                    if r.get('id') in (raw_cand_str, cand) or raw_cand_str.replace('-', ':') == r.get('id')
+                    if _matches_candidate_id(r)
                 ]
                 if not matched_records:
                     matched_records = [r for r in reversed(controller.state.get('candidates') or []) if r.get('task_id') == tid]
@@ -297,6 +309,31 @@ class MidPublisherPlugin(ControllerPlugin):
             if not resolved_bundle.is_dir() or not any(resolved_bundle.is_relative_to(r) for r in roots):
                 raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
             bundle_val = str(resolved_bundle)
+        dev_cand_val = ''
+        raw_dev_spec = spec.get('development_candidate')
+        if isinstance(raw_dev_spec, str) and raw_dev_spec:
+            picked_dev = _pick_owned_file(raw_dev_spec)
+            if picked_dev and Path(picked_dev).resolve() != resolved_sub:
+                dev_cand_val = picked_dev
+        if not dev_cand_val:
+            for rec in reversed(controller.state.get('candidates') or []):
+                c_ret = rec.get('return') or {}
+                c_obj = c_ret.get('candidate')
+                if not isinstance(c_obj, dict):
+                    continue
+                c_deliv = _pick_owned_file(c_obj.get('delivery_path'))
+                c_dv_path = _pick_owned_file((c_ret.get('delivery_validation') or {}).get('candidate'))
+                matched = (
+                    _matches_candidate_id(rec)
+                    or (c_deliv is not None and Path(c_deliv).resolve() == resolved_sub)
+                    or (c_dv_path is not None and Path(c_dv_path).resolve() == resolved_sub)
+                )
+                if not matched:
+                    continue
+                picked_dev = _pick_owned_file(c_obj.get('path'))
+                if picked_dev and Path(picked_dev).resolve() != resolved_sub:
+                    dev_cand_val = picked_dev
+                    break
         req_path = controller.root / 'control' / 'mid-director-requests' / (cand + '.json')
         payload = {
             'task_id': tid, 'workspace': str(ws), 'candidate': cand,
@@ -307,6 +344,8 @@ class MidPublisherPlugin(ControllerPlugin):
             'development_evidence': list(spec.get('development_evidence') or []),
             'source_references': list(spec.get('source_references') or []),
         }
+        if dev_cand_val:
+            payload['development_candidate'] = dev_cand_val
         if req_path.exists() and read_json(req_path) != payload:
             raise ValueError('MID is already staged for this candidate')
         write_json(req_path, payload)

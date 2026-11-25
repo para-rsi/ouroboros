@@ -517,8 +517,8 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
         distribution=matched_primary
         files=[p for p in target.rglob('*') if p.is_file()]
         if shared_entry is not None and not shared_cache_hit and files:
+            tmp_shared = shared_entry.parent / f'.{shared_entry.name}.{os.getpid()}.tmp'
             try:
-                tmp_shared = shared_entry.parent / f'.{shared_entry.name}.{os.getpid()}.tmp'
                 if tmp_shared.exists():
                     shutil.rmtree(tmp_shared, ignore_errors=True)
                 (tmp_shared / 'files').mkdir(parents=True, exist_ok=True)
@@ -528,8 +528,8 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
                     tmp_shared.replace(shared_entry)
                 else:
                     shutil.rmtree(tmp_shared, ignore_errors=True)
-            except OSError:
-                pass
+            except (OSError, subprocess.CalledProcessError):
+                shutil.rmtree(tmp_shared, ignore_errors=True)
         result={'status':'ready','kind':'python','requested_requirement':requested,
             'requested_requirements':requested_reqs,
             'resolved_version':distribution.version,'files_directory':str(target),'file_count':len(files),
@@ -918,8 +918,8 @@ def _download_github(ref, output, result_path):
         if not files:
             raise ValueError('Empty GitHub archive')
         if shared_entry is not None:
+            tmp_shared = shared_entry.parent / f'.{shared_entry.name}.{os.getpid()}.tmp'
             try:
-                tmp_shared = shared_entry.parent / f'.{shared_entry.name}.{os.getpid()}.tmp'
                 if tmp_shared.exists():
                     shutil.rmtree(tmp_shared, ignore_errors=True)
                 (tmp_shared / 'files').mkdir(parents=True, exist_ok=True)
@@ -929,8 +929,8 @@ def _download_github(ref, output, result_path):
                     tmp_shared.replace(shared_entry)
                 else:
                     shutil.rmtree(tmp_shared, ignore_errors=True)
-            except OSError:
-                pass
+            except (OSError, subprocess.CalledProcessError):
+                shutil.rmtree(tmp_shared, ignore_errors=True)
         result = {'status': 'ready', 'kind': 'github', 'ref': ref, 'repo': repo,
                   'revision': revision or 'HEAD', 'resolved_version': resolved, 'files_directory': str(data),
                   'file_count': len(files), 'bytes': sum(p.stat().st_size for p in files),
