@@ -149,9 +149,9 @@ def close_owned_jobs(workspace, backend=None, remote=remote_operation):
     return reports
 
 
-def process_control(workspace, backend=None, remote=remote_operation):
+def process_control(workspace, backend=None, remote=remote_operation, *, poll_interval=15.0):
     workspace = Path(workspace).resolve()
-    policy(workspace)
+    binding = policy(workspace)
     pending = _begin(workspace, 'GPU_CONTROL')
     if pending is None:
         return None
@@ -175,35 +175,82 @@ def process_control(workspace, backend=None, remote=remote_operation):
             action = request.get('action', 'status')
             if action not in ('status', 'logs', 'stop'):
                 raise ValueError('Use status, logs or stop')
-            view = {k: row.get(k) for k in ('job_id', 'host', 'index', 'mib', 'active', 'deadline_epoch')}
-            started = bool(row.get('unit') if row['host'] != 'gpu16' else row.get('local_pid'))
-            live = None
-            if row['host'] != 'gpu16' and started:
-                paths = request.get('paths', [])[:8] if action == 'logs' else []
-                for p in paths:
-                    rel = Path(p)
-                    if rel.is_absolute() or not rel.parts or rel.parts[0] != 'artifacts' or '..' in rel.parts:
-                        raise ValueError('Inspect paths relative to this workspace under artifacts/')
-                import inspect
-                params = list(inspect.signature(remote).parameters.values())
-                accepts_extra = len(params) >= 4 or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
-                live = (remote(backend, row, 'logs', {'paths': paths})
-                        if action == 'logs' and paths and accepts_extra
-                        else remote(backend, row, 'logs' if action == 'logs' else 'status'))
-                if not live.get('ok'):
-                    raise RuntimeError('Owned GPU job has not reached an observable remote state')
-                view.update({k: live.get(k) for k in ('ActiveState', 'SubState', 'ExecMainStatus', 'Result')})
-                if action == 'logs':
-                    view.update(stdout=safe_tail(live.get('stdout', '')), stderr=safe_tail(live.get('stderr', '')))
-            elif row['host'] == 'gpu16':
-                view['process_alive'] = backend._alive(row.get('local_pid'))
-                if action == 'logs' and row.get('evidence'):
-                    for name in ('stdout.log', 'stderr.log'):
-                        path = Path(row['evidence']) / name
-                        if path.exists():
-                            with path.open('rb') as stream:
-                                stream.seek(max(0, path.stat().st_size - 8000))
-                                view[name] = safe_tail(stream.read().decode('utf-8', errors='replace'))
+            raw_wait = request.get('wait_seconds', 0)
+            wait_sec = 0.0
+            if action == 'status' and raw_wait:
+                if not isinstance(raw_wait, (int, float)) or isinstance(raw_wait, bool) or raw_wait < 0:
+                    raise ValueError('wait_seconds must be a non-negative number')
+                wait_sec = min(float(raw_wait), 900.0)
+            wait_end = min(
+                float(binding.get('deadline_epoch', time.time() + wait_sec)) - 15.0,
+                float(row.get('deadline_epoch') or (time.time() + wait_sec)) + 10.0,
+                time.time() + wait_sec,
+            ) if wait_sec > 0 else 0.0
+            wait_started = time.time()
+            poll_count = 0
+            while True:
+                poll_count += 1
+                view = {k: row.get(k) for k in ('job_id', 'host', 'index', 'mib', 'active', 'deadline_epoch')}
+                started = bool(row.get('unit') if row['host'] != 'gpu16' else row.get('local_pid'))
+                live = None
+                if row['host'] != 'gpu16' and started:
+                    paths = request.get('paths', [])[:8] if action == 'logs' else []
+                    for p in paths:
+                        rel = Path(p)
+                        if rel.is_absolute() or not rel.parts or rel.parts[0] != 'artifacts' or '..' in rel.parts:
+                            raise ValueError('Inspect paths relative to this workspace under artifacts/')
+                    import inspect
+                    params = list(inspect.signature(remote).parameters.values())
+                    accepts_extra = len(params) >= 4 or any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+                    live = (remote(backend, row, 'logs', {'paths': paths})
+                            if action == 'logs' and paths and accepts_extra
+                            else remote(backend, row, 'logs' if action == 'logs' else 'status'))
+                    if not live.get('ok'):
+                        raise RuntimeError('Owned GPU job has not reached an observable remote state')
+                    view.update({k: live.get(k) for k in ('ActiveState', 'SubState', 'ExecMainStatus', 'Result')})
+                    if action == 'logs':
+                        view.update(stdout=safe_tail(live.get('stdout', '')), stderr=safe_tail(live.get('stderr', '')))
+                elif row['host'] == 'gpu16':
+                    view['process_alive'] = backend._alive(row.get('local_pid'))
+                    if action == 'logs' and row.get('evidence'):
+                        for name in ('stdout.log', 'stderr.log'):
+                            path = Path(row['evidence']) / name
+                            if path.exists():
+                                with path.open('rb') as stream:
+                                    stream.seek(max(0, path.stat().st_size - 8000))
+                                    view[name] = safe_tail(stream.read().decode('utf-8', errors='replace'))
+                still_running = (
+                    ((live or {}).get('ActiveState') in ('active', 'activating') if started else bool(row.get('active')))
+                    if row['host'] != 'gpu16'
+                    else (bool(view.get('process_alive')) if row.get('local_pid') is not None else bool(row.get('active')))
+                )
+                stop_requested = (workspace / 'control/gpu-stop-requests' / (job_id + '.json')).is_file()
+                if action != 'status' or wait_sec <= 0 or not still_running or stop_requested or time.time() >= wait_end:
+                    # On quiet-wait terminal exit, attach compact stdout/stderr tails to save an extra logs roundtrip.
+                    if action == 'status' and wait_sec > 0 and not still_running:
+                        if row['host'] != 'gpu16' and started:
+                            try:
+                                tail_live = remote(backend, row, 'logs')
+                                if isinstance(tail_live, dict) and tail_live.get('ok'):
+                                    view['stdout_tail'] = sanitize_log(tail_live.get('stdout', ''), 2000)
+                                    view['stderr_tail'] = sanitize_log(tail_live.get('stderr', ''), 2000)
+                            except Exception:
+                                pass
+                        elif row['host'] == 'gpu16' and row.get('evidence'):
+                            for src_name, dst_key in (('stdout.log', 'stdout_tail'), ('stderr.log', 'stderr_tail')):
+                                p = Path(row['evidence']) / src_name
+                                if p.exists():
+                                    with p.open('rb') as stream:
+                                        stream.seek(max(0, p.stat().st_size - 2000))
+                                        view[dst_key] = sanitize_log(stream.read().decode('utf-8', errors='replace'), 2000)
+                    if wait_sec > 0:
+                        view['waited_seconds'] = round(max(0.0, time.time() - wait_started), 2)
+                        view['wait_polls'] = poll_count
+                    break
+                time.sleep(min(float(poll_interval), max(0.05, wait_end - time.time())))
+                refreshed = backend.binding(job_id)
+                if refreshed is not None:
+                    row = refreshed
             if action == 'logs':
                 if isinstance((live or {}).get('files'), list):
                     view['files'] = [{**f, **({'tail': safe_tail(f['tail'])} if 'tail' in f else {})}
