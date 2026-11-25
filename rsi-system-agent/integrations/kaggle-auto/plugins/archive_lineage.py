@@ -66,8 +66,9 @@ class ArchiveLineagePlugin(ControllerPlugin):
         by_id = {r.get('id'): r for r in controller.state.get('candidates', []) if r.get('id')}
         terminal = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
         sel = controller.config.get('selection') or {}
-        metric = sel.get('metric')
-        mode = sel.get('mode', 'max')
+        ev_cfg = controller.config.get('evaluation') or {}
+        metric = sel.get('metric') or ev_cfg.get('metric')
+        mode = sel.get('mode') or ev_cfg.get('mode') or 'max'
         higher_is_better = mode != 'min'
 
         def _better(a, b):
@@ -76,7 +77,11 @@ class ArchiveLineagePlugin(ControllerPlugin):
         overall_best = None
         best_by_family = {}
         best_by_slice = {}
-        skip_slice_keys = {metric, 'valid', 'rows', 'molecules', 'samples', 'delivery_valid', 'distinct_test_curves', 'query_rows', 'competition_rows'}
+        skip_slice_keys = {
+            metric, 'valid', 'rows', 'molecules', 'samples', 'delivery_valid',
+            'distinct_test_curves', 'query_rows', 'competition_rows',
+            'unique_prompts', 'pred_unique_classes', 'n_folds', 'elapsed_seconds',
+        }
 
         for item in context.get('candidate_pool', []):
             cid = item.get('id')
