@@ -127,7 +127,7 @@ def main():
  env['NUMBA_NUM_THREADS']=str(j['threads'])
  if j.get('deadline_epoch') is not None:env['RSI_NATIVE_DEADLINE_EPOCH']=str(j['deadline_epoch'])
  if j.get('mcp_tool_timeout_ms') is not None:env['MCP_TOOL_TIMEOUT']=str(j['mcp_tool_timeout_ms'])
- if j.get('codex_agent'):env['RSI_CODEX_GATEWAY_KEY']='task-local-gateway'
+ if j.get('codex_agent') and not j.get('codex_chatgpt_auth'):env['RSI_CODEX_GATEWAY_KEY']='task-local-gateway'
  if j.get('thin_loop_agent'):
   env['RSI_THIN_LOOP_GATEWAY_KEY']='task-local-gateway'
   env['RSI_MODEL_BASE_URL']=j['model_base_url']

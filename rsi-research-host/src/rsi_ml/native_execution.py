@@ -119,22 +119,31 @@ def build_cli(request, settings):
 def build_codex_cli(request):
     """Reuse the native Responses provider/MCP contract from codex_bridge.
 
-    The CLI home belongs to this workspace. Only a local gateway marker enters
-    its namespace, never the user's login home or the provider credential.
+    The CLI home belongs to this workspace. In gateway mode only a local gateway
+    marker enters its namespace; in explicit chatgpt subscription mode the user's
+    auth.json is bind-mounted read-only inside the ephemeral namespace and routed
+    through the dedicated OpenAI proxy.
     """
     work = Path(request['workspace'])
     home = work / '.agent-home'
     home.mkdir(exist_ok=True)
     cli = request['cli']
-    values = {'model': cli['model'], 'model_provider': 'rsi-task',
-        'model_reasoning_effort': 'high', 'model_context_window': 196608,
+    native = request.get('native', {})
+    auth_mode = cli.get('auth_mode') or native.get('codex_auth_mode') or 'gateway'
+    if auth_mode not in ('gateway', 'chatgpt'):
+        raise ValueError('Unsupported codex auth_mode: ' + str(auth_mode))
+    reasoning_effort = cli.get('reasoning_effort') or native.get('codex_reasoning_effort') or 'high'
+    values = {'model': cli['model'],
+        'model_provider': 'openai' if auth_mode == 'chatgpt' else 'rsi-task',
+        'model_reasoning_effort': reasoning_effort, 'model_context_window': 196608,
         'model_auto_compact_token_limit': 160000, 'approval_policy': 'never',
         'sandbox_mode': 'danger-full-access', 'project_doc_max_bytes': 0, 'web_search': 'disabled'}
     lines = [k + ' = ' + json.dumps(v) for k, v in values.items()]
-    provider = {'name': 'RSI task gateway', 'base_url': 'http://model.rsi/v1',
-        'env_key': 'RSI_CODEX_GATEWAY_KEY', 'wire_api': 'responses', 'requires_openai_auth': False,
-        'supports_websockets': False, 'request_max_retries': 1, 'stream_max_retries': 1}
-    lines += ['[model_providers.rsi-task]'] + [k + ' = ' + json.dumps(v) for k, v in provider.items()]
+    if auth_mode == 'gateway':
+        provider = {'name': 'RSI task gateway', 'base_url': 'http://model.rsi/v1',
+            'env_key': 'RSI_CODEX_GATEWAY_KEY', 'wire_api': 'responses', 'requires_openai_auth': False,
+            'supports_websockets': False, 'request_max_retries': 1, 'stream_max_retries': 1}
+        lines += ['[model_providers.rsi-task]'] + [k + ' = ' + json.dumps(v) for k, v in provider.items()]
     mcp = request.get('mcp', {})
     servers = read(mcp['config_path']).get('mcpServers', {}) if mcp.get('config_path') else {}
     if set(mcp.get('required_servers', [])) - set(servers):
@@ -160,6 +169,7 @@ def build_codex_cli(request):
     output = home / ('final-' + uuid.uuid4().hex + '.json')
     save(Path(request['evidence']) / 'CODEX_CLI.json', {'final_message': str(output),
         'logical_session': request['session'], 'resume': request.get('resume', False),
+        'auth_mode': auth_mode,
         'config': str(home / 'config.toml'), 'schema': str(schema)})
     command = [str(Path(request['native']['codex']).resolve()), 'exec']
     if request.get('resume'):
@@ -359,11 +369,15 @@ def run_request(request):
                 raise ValueError('Structured output must remain in the owned workspace')
             save(output, structured)
         receipt = {'exit_code': code, 'backend': 'native', 'native_version': result.get('native_version'),
-                   'executor': request['native'].get('executor', 'claude'), 'session_id': result.get('session_id'),
+                   'executor': request['native'].get('executor', 'claude'),
+                   'auth_mode': (request['cli'].get('auth_mode') or request['native'].get('codex_auth_mode')
+                                 or ('gateway' if request['native'].get('executor') == 'codex' else None)),
+                   'session_id': result.get('session_id'),
                    'response_models': result['response_models'], 'mcp_servers': result.get('mcp_servers', []),
                    'required_mcp': request.get('mcp', {}).get('required_servers', []),
                    'failure': failure, 'namespace_cleanup_pending': result.get('namespace_cleanup_pending', False),
                    'native_error': result.get('native_error'),
+                   'usage': (result.get('result_event') or {}).get('usage'),
                    'cleanup_pid': result.get('cleanup_pid'), 'seconds': time.time() - began}
         receipt['structured_output_source']=result.get('structured_output_source')
         save(evidence / 'EXIT.json', receipt)

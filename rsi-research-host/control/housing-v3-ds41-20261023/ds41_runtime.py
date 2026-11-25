@@ -59,11 +59,12 @@ def provider_key():
 
 class CampaignProxyHandler(proxy.Handler):
     def handle(self):
-        # Model traffic is DS4.1-only; there is no GPT auth or OpenAI traffic in this campaign.
-        first = self.rfile.peek(8192).split(b'\r\n', 1)[0].lower()
-        if any(host in first for host in [b'api.openai.com', b'chatgpt.com', b'auth.openai.com']):
-            self.wfile.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
-            return
+        # Default campaigns are gateway-only; only explicit chatgpt subscription turns open OpenAI via proxy:17890.
+        if not getattr(self.server, 'allow_openai_subscription', False):
+            first = self.rfile.peek(8192).split(b'\r\n', 1)[0].lower()
+            if any(host in first for host in [b'api.openai.com', b'chatgpt.com', b'auth.openai.com']):
+                self.wfile.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                return
         return super().handle()
 
 
@@ -96,6 +97,8 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     model = cli.get('model', MODEL)
     executor = native.get('executor', 'claude')
     codex = executor == 'codex'
+    codex_auth_mode = (cli.get('auth_mode') or native.get('codex_auth_mode') or 'gateway') if codex else None
+    codex_chatgpt = codex and command_override is None and codex_auth_mode == 'chatgpt'
     thin_loop = executor == 'thin_loop'
     client = Path(native['codex'] if codex else (native.get('python', ENV / 'bin/python') if thin_loop else native.get('claude', CLIENT)))
     interpreter = str(native.get('python', ENV / 'bin/python'))
@@ -135,6 +138,14 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         server.evidence_dir.mkdir(exist_ok=True)
     if gateway:
         server.model_gateway = gateway
+    auth_target = workspace / '.agent-home' / 'auth.json'
+    auth_existed_before = auth_target.exists()
+    codex_auth_src = None
+    if codex_chatgpt:
+        codex_auth_src = Path(native.get('codex_auth_file') or (Path.home() / '.codex/auth.json')).expanduser().resolve()
+        if not codex_auth_src.is_file():
+            raise FileNotFoundError('Codex subscription auth file missing: ' + str(codex_auth_src))
+        server.allow_openai_subscription = True
     socket_path.chmod(0o600)
     remote = RemoteGPU(remote_settings, workspace, evidence) if remote_settings else None
     if remote:
@@ -183,6 +194,8 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         if (workspace / name).exists():
             readonly.append(str((workspace / name).resolve()))
     readonly.extend(p if isinstance(p, dict) else str(Path(p).resolve()) for p in readonly_extra)
+    if codex_chatgpt and codex_auth_src is not None:
+        readonly.append({'source': str(codex_auth_src), 'target': str(auth_target)})
     extra_env = {}
     if thin_loop and native.get('thin_loop_pythonpath'):
         extra_env['PYTHONPATH'] = ':'.join(str(p) for p in native['thin_loop_pythonpath'])
@@ -195,6 +208,7 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
            'prompt': prompt if command_override is None else '',
            'ds41_agent': command_override is None and not codex and not thin_loop,
            'codex_agent': codex and command_override is None,
+           'codex_chatgpt_auth': codex_chatgpt,
            'thin_loop_agent': thin_loop and command_override is None,
            'extra_env': extra_env,
            'model': model,
@@ -221,7 +235,11 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
               'deadline_epoch': deadline, 'tools': [], 'response_models': [], 'result_event': None}
     if codex:
         result['native_version'] = subprocess.run([str(client), '--version'], capture_output=True, text=True, timeout=15).stdout.strip()
-        result['model_evidence'] = 'caller-owned Responses gateway; CLI events do not expose provider model IDs'
+        result['model_evidence'] = (
+            'codex subscription (chatgpt auth) via proxy:17890; usage from CLI turn.completed'
+            if codex_chatgpt else
+            'caller-owned Responses gateway; CLI events do not expose provider model IDs'
+        )
         result['mcp_servers'] = [{'name': name, 'status': 'configured_required'} for name in (execution or {}).get('mcp', {}).get('required_servers', [])]
     process = None
     def terminate():
@@ -335,6 +353,12 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         if receipt_fd is not None:os.close(receipt_fd)
         timer.cancel()
         terminate()
+        if codex_chatgpt and not auth_existed_before:
+            try:
+                if auth_target.is_file() and auth_target.stat().st_size == 0:
+                    auth_target.unlink(missing_ok=True)
+            except OSError:
+                pass
         server.shutdown()
         server.server_close()
         socket_path.unlink(missing_ok=True)
