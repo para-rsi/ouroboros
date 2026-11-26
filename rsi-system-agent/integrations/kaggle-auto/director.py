@@ -7,6 +7,7 @@ import argparse
 import copy
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -44,6 +45,20 @@ TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
 RETURN_FIELDS = {'schema_version', 'task_id', 'status', 'conclusion', 'reason',
                  'evidence_level', 'evaluation', 'negative_findings', 'artifacts', 'raw_records', 'candidate'}
+
+
+def _file_sha256_prefix(path):
+    try:
+        target = Path(path)
+        if not target.is_file():
+            return None
+        digest = hashlib.sha256()
+        with target.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(65536), b''):
+                digest.update(chunk)
+        return digest.hexdigest()[:16]
+    except OSError:
+        return None
 
 
 def _host_python(config):
@@ -488,11 +503,205 @@ class Controller:
     def _board_path(self):
         return self.root / 'live' / 'board' / 'BOARD.md'
 
+    def _exploration_health(self, scores=None):
+        scores = self._mid_public_score_map() if scores is None else scores
+        mode = ((self.config.get('selection') or {}).get('mode')
+                or (self.config.get('evaluation') or {}).get('mode')
+                or (self.config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
+        sign = 1.0 if mode == 'max' else -1.0
+        common_sp = str((self.root / 'inputs/startpoint').resolve())
+        tasks = self.state.get('tasks', {})
+        candidates = self.state.get('candidates', [])
+
+        seen_shas = {}
+        noop_of = {}
+        best_key = None
+        best_rec = None
+        cand_by_task = {}
+        for idx, rec in enumerate(candidates):
+            rec_id = rec.get('id') or rec.get('task_id') or str(idx)
+            tid = rec.get('task_id', '')
+            ret = rec.get('return') or {}
+            dev_val, _ = self._primary_score(ret)
+            pub_val = self._candidate_public_score(tid, rec_id, scores=scores) if self._is_competition() else None
+            sha = rec.get('candidate_sha256')
+            if not sha:
+                cpath = (ret.get('candidate') or {}).get('path')
+                sha = _file_sha256_prefix(cpath) if cpath else None
+            if sha:
+                if sha in seen_shas:
+                    noop_of[rec_id] = seen_shas[sha]
+                else:
+                    seen_shas[sha] = rec_id
+            cand_by_task.setdefault(tid, []).append((rec_id, dev_val, pub_val, sha, rec))
+            if pub_val is not None or dev_val is not None:
+                key = (
+                    0 if pub_val is not None else 1,
+                    (-sign * pub_val) if pub_val is not None else 0.0,
+                    (-sign * dev_val) if dev_val is not None else 0.0,
+                    idx,
+                )
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_rec = (rec_id, tid, dev_val, pub_val, sha, rec)
+
+        best_id = best_rec[0] if best_rec else None
+        best_tid = best_rec[1] if best_rec else None
+        best_sha = best_rec[4] if best_rec else None
+        best_family = best_rec[5].get('family') if best_rec else None
+        best_ws = None
+        if best_tid and best_tid in tasks:
+            best_ws = str(Path(tasks[best_tid]['workspace']).resolve())
+        elif best_rec is not None:
+            best_ws = common_sp
+
+        # Transitive anchored descendant set rooted at best_ws (excluding deanchor=True branches).
+        anchored_ws = {best_ws} if best_ws else {common_sp}
+        for entry in tasks.values():
+            is_deanchor = bool(entry.get('deanchor') or (entry.get('task') or {}).get('deanchor'))
+            src = str(Path(entry.get('source') or (entry.get('task') or {}).get('startpoint') or common_sp).resolve())
+            if not is_deanchor and src in anchored_ws and entry.get('workspace'):
+                anchored_ws.add(str(Path(entry['workspace']).resolve()))
+
+        stepping_by_fam = {}
+        stepping_ws = set()
+        for rec in candidates:
+            rec_id = rec.get('id') or rec.get('task_id') or ''
+            if rec_id == best_id or rec_id in noop_of or rec.get('source') == 'host_qualified_startpoint':
+                continue
+            tid = rec.get('task_id', '')
+            t_entry = tasks.get(tid)
+            if not t_entry or t_entry.get('status') not in TERMINAL:
+                continue
+            ws_path = Path(t_entry['workspace']).resolve()
+            if not ws_path.is_dir():
+                continue
+            ws = str(ws_path)
+            if ws in anchored_ws or ws == common_sp:
+                continue
+            dev_val, _ = self._primary_score(rec.get('return') or {})
+            if dev_val is None:
+                continue
+            sha = rec.get('candidate_sha256')
+            if best_sha and sha and sha == best_sha:
+                continue
+            fam = rec.get('family') or (t_entry.get('task') or {}).get('line_id') or tid
+            if not best_sha and best_family and fam == best_family:
+                continue
+            stepping_ws.add(ws)
+            prev = stepping_by_fam.get(fam)
+            if prev is None or sign * (dev_val - prev['local_dev']) > 1e-12:
+                stepping_by_fam[fam] = {'id': rec_id, 'family': fam, 'local_dev': dev_val, 'workspace': ws}
+
+        running_dev = None
+        running_pub = None
+        for rec in candidates:
+            if rec.get('source') == 'host_qualified_startpoint':
+                dv, _ = self._primary_score(rec.get('return') or {})
+                if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
+                    running_dev = dv
+        streak = 0
+        deanchor_count = 0
+        active_explore = False
+        for tid, entry in tasks.items():
+            is_deanchor = bool(entry.get('deanchor') or (entry.get('task') or {}).get('deanchor'))
+            if is_deanchor:
+                deanchor_count += 1
+            src = str(Path(entry.get('source') or (entry.get('task') or {}).get('startpoint') or common_sp).resolve())
+            is_explore = is_deanchor or (src in stepping_ws) or bool(entry.get('research_explore'))
+            if entry.get('status') in ('pending', 'running', 'evaluating'):
+                if is_explore:
+                    active_explore = True
+                continue
+            if entry.get('status') not in TERMINAL:
+                continue
+            improved = False
+            for _, dv, pv, _, _ in cand_by_task.get(tid, []):
+                if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
+                    running_dev = dv
+                    improved = True
+                if pv is not None and (running_pub is None or sign * (pv - running_pub) > 1e-9):
+                    running_pub = pv
+                    improved = True
+            if improved or (is_explore and entry.get('status') == 'completed'):
+                streak = 0
+            else:
+                streak += 1
+
+        stepping_stones = sorted(stepping_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:5]
+        return {
+            'best_candidate': best_id,
+            'best_workspace': best_ws,
+            'anchor_no_gain_streak': streak,
+            'noop_count': len(noop_of),
+            'noop_of': noop_of,
+            'deanchor_count': deanchor_count,
+            'total_dispatches': len(tasks),
+            'active_explore_slot': active_explore,
+            'stepping_stones': stepping_stones,
+            'stepping_stone_workspaces': sorted(stepping_ws),
+            'dual_island_gate_active': streak >= 3 and not active_explore,
+        }
+
+    def _has_fresh_deep_research_ref(self, decision):
+        prior_refs = {
+            str(ref)
+            for d in self.state.get('decisions', {}).values()
+            if d.get('action') == 'dispatch'
+            for ref in (d.get('evidence_refs') or [])
+        }
+        for ref in (decision.get('evidence_refs') or []):
+            sref = str(ref)
+            if 'deep-research-' in sref and sref not in prior_refs:
+                try:
+                    if Path(sref).is_file():
+                        return True
+                except OSError:
+                    pass
+        return False
+
+    def _validate_dual_island_dispatch(self, decision):
+        health = self._exploration_health()
+        if not health['dual_island_gate_active']:
+            return False
+        stepping_ws = set(health['stepping_stone_workspaces'])
+        for task in (decision.get('tasks') or []):
+            if bool(task.get('deanchor')):
+                return False
+            sp = task.get('startpoint')
+            if isinstance(sp, str) and sp:
+                try:
+                    resolved = str(Path(sp).resolve())
+                    if resolved in stepping_ws or any(
+                        resolved == str(Path(r['return']['candidate']['path']).resolve().parent)
+                        and str(Path(self.state['tasks'][r['task_id']]['workspace']).resolve()) in stepping_ws
+                        for r in self.state.get('candidates', [])
+                        if r.get('task_id') in self.state.get('tasks', {})
+                        and isinstance((r.get('return') or {}).get('candidate'), dict)
+                        and r['return']['candidate'].get('path')
+                    ):
+                        return False
+                except OSError:
+                    pass
+        if self._has_fresh_deep_research_ref(decision):
+            return True
+        stones_hint = ', '.join(
+            f"{s['family']}({s['workspace']})" for s in health['stepping_stones'][:3]
+        ) or 'none yet'
+        raise ValueError(
+            f"Dual-Island anti-anchoring gate: {health['anchor_no_gain_streak']} consecutive anchored tasks "
+            f"made no gain over best={health['best_candidate'] or 't0-baseline'} (no_op={health['noop_count']}). "
+            f"At least one dispatched task must explore off-anchor: set deanchor=true, start from a non-best "
+            f"stepping-stone workspace [{stones_hint}], or cite a new deep_research report in evidence_refs."
+        )
+
     def refresh_shared_board(self):
         live = self.root / 'live'
         board_dir = live / 'board'
         board_dir.mkdir(parents=True, exist_ok=True)
         scores = self._mid_public_score_map()
+        health = self._exploration_health(scores=scores)
+        noop_of = health['noop_of']
         mode = ((self.config.get('selection') or {}).get('mode')
                 or (self.config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
         t0_lb = scores.get('t0-baseline::t0-baseline')
@@ -515,6 +724,8 @@ class Controller:
             ws = (self.state.get('tasks', {}).get(tid) or {}).get('workspace', '-')
             line = (self.state.get('tasks', {}).get(tid) or {}).get('task', {}).get('line_id', rec.get('family', '-'))
             summary = str(ret.get('conclusion') or ret.get('reason') or '').replace('\n', ' ').replace('|', '/')[:100]
+            if rec_id in noop_of:
+                summary = f"[NO-OP={noop_of[rec_id]}] {summary}"[:100]
             entries.append((idx, pub_val, dev_val, (
                 str(rec_id), str(line), str(ret.get('status') or '-'),
                 f'{dev_val:.6f}' if dev_val is not None else '-',
@@ -547,8 +758,18 @@ class Controller:
         pinned_ids = {e[0] for e in scored_entries[:5]}
         pinned_rows = [e[3] for e in scored_entries[:5]]
         recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
+        stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
+        gate_note = ' | **DUAL-ISLAND GATE ACTIVE** (need >=1 explore slot: deanchor=true / stepping-stone / fresh deep_research)' if health['dual_island_gate_active'] else ''
+        health_line = (
+            f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'} | "
+            f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
+            f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
+            f"stepping_stones={stones_note}{gate_note}"
+        )
         header = [
             '# Shared Progress Board (BOARD.md)',
+            '',
+            health_line,
             '',
             '| candidate | line | status | local_dev | real_LB | summary | workspace |',
             '|---|---|---|---:|---:|---|---|',
@@ -574,6 +795,7 @@ class Controller:
                     'results':{**receipt['results'],receipt['metric']:receipt['value']}},
                 'host_evaluation':baseline['host_evaluation']}
             self.state['candidates'].append({'id':tid,'task_id':tid,'return':result,
+                'candidate_sha256':_file_sha256_prefix(paths.get('path')),
                 'source':'host_qualified_startpoint','next_plan':None,'plan_status':'not_applicable',
                 'code_parent_candidate_id':None,'family':'baseline','deanchored':False,
                 'inspiration_ids':[],'followups':[]})
@@ -1484,8 +1706,17 @@ class Controller:
             }
             for r in self.state.get('candidates', [])
         ]
-        if self._is_competition() and self.state.get('best_public_score') is not None:
-            context['best_public_score'] = self.state['best_public_score']
+        if self._is_competition():
+            if self.state.get('best_public_score') is not None:
+                context['best_public_score'] = self.state['best_public_score']
+            health = self._exploration_health(scores=scores_map)
+            context['exploration_health'] = {
+                k: health[k] for k in (
+                    'best_candidate', 'anchor_no_gain_streak', 'noop_count',
+                    'deanchor_count', 'total_dispatches', 'active_explore_slot',
+                    'dual_island_gate_active', 'stepping_stones',
+                )
+            }
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
         if self.config.get('solution_api'):
@@ -2060,6 +2291,7 @@ class Controller:
                 result['candidate'] = {**result['candidate'], 'path': str(saved), 'original_path': str(original)}
             candidate_id=tid+':'+str(entry.get('native_invocations',0))
             candidate_record = {'id':candidate_id,'task_id':tid,'return':copy.deepcopy(result),
+                'candidate_sha256':_file_sha256_prefix((result.get('candidate') or {}).get('path')),
                 'next_plan':result.get('next_plan'),
                 'plan_status':'recorded' if result.get('next_plan') else 'not_recorded',
                 'code_parent_candidate_id':entry.get('inherited_candidate_id'),
@@ -2339,12 +2571,18 @@ class Controller:
             evaluating = any(e['status'] == 'evaluating' for e in self.state['tasks'].values())
             if action not in (('finish', 'stop', 'wait') if evaluating else ('finish', 'stop')):
                 raise ValueError('Closeout requires finish or stopping existing work; no new research')
+        research_explore_dispatch = False
+        if (self._is_competition() and self.config['condition'] == 'D'
+                and self.state['phase'] == 'research' and action == 'dispatch'):
+            research_explore_dispatch = self._validate_dual_island_dispatch(decision)
         self.plugins.dispatch_hook('on_validate_decision', self, decision)
         admission_revision = self.state['revision']
         admission_budget = self.budget_context()
         if action == 'dispatch':
             for task in decision['tasks']:
                 self.dispatch(task)
+                if research_explore_dispatch and task['id'] in self.state['tasks']:
+                    self.state['tasks'][task['id']]['research_explore'] = True
         elif action == 'stop':
             for tid in decision['task_ids']:
                 entry = self.state['tasks'][tid]

@@ -216,6 +216,178 @@ class CompetitionHardeningTests(unittest.TestCase):
             self.assertEqual(parsed['frozen_method_entries']['P']['version'], 'competition')
             self.assertEqual(parsed['revision'], 3)
 
+    def test_dual_island_noop_detection_stepping_stones_and_anti_anchoring_gate(self):
+        from rsi_agent import director
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_dir, m_dir, sp_dir = root / 'p_src', root / 'm_src', root / 'sp_src'
+            for d in (p_dir, m_dir, sp_dir):
+                d.mkdir(parents=True)
+            (p_dir / 'SKILL.md').write_text('# Slim P\n', encoding='utf-8')
+            (m_dir / 'INDEX.md').write_text('# Clean M\n', encoding='utf-8')
+            (sp_dir / 'solve.py').write_text('print(1)\n', encoding='utf-8')
+            goal = root / 'GOAL.md'
+            goal.write_text('# Goal\nBeat 0.80\n', encoding='utf-8')
+            cfg = {
+                'schema_version': 1, 'condition': 'D', 'profile': 'competition',
+                'backend': 'simulation', 'max_executors': 2,
+                'inputs': {'p_version': 'competition', 'p_path': str(p_dir),
+                           'm_version': 'competition', 'm_path': str(m_dir),
+                           'goal_md': str(goal), 'history_paths': []},
+                'task': {'question': 'Beat 0.80', 'hypothesis': 'H',
+                         'startpoint': str(sp_dir),
+                         'metrics': {'primary': 'dev_score', 'direction': 'max'}, 'rules': ['r1']},
+                'budget': {'deadline_epoch': 9999999999.0, 'model_requests': None,
+                           'request_bytes': None, 'max_output_tokens': 4096, 'gpu_seconds': 0},
+                'selection': {'metric': 'dev_score', 'mode': 'max'},
+                'simulation': {'decisions': {}, 'tasks': {}},
+            }
+            ctrl = director.Controller(root / 'run', cfg)
+            sp_in = str(ctrl.root / 'inputs/startpoint')
+
+            def _mk_task(tid, startpoint, *, line_id=None, family=None, deanchor=False):
+                return {
+                    'id': tid, 'line_id': line_id or tid, 'family': family or tid,
+                    'deanchor': deanchor, 'inspiration_ids': [],
+                    'question': f'q-{tid}', 'hypothesis': f'h-{tid}',
+                    'startpoint': startpoint,
+                    'metrics': {'primary': 'dev_score', 'direction': 'max'},
+                    'rules': ['r1'], 'budget': {'seconds': 600},
+                    'return_conditions': ['done'], 'boundaries': ['offline'],
+                }
+
+            def _complete(tid, score, payload_bytes, family=None):
+                entry = ctrl.state['tasks'][tid]
+                ws = Path(entry['workspace'])
+                ws.mkdir(parents=True, exist_ok=True)
+                pred = ws / 'pred.csv'
+                pred.write_bytes(payload_bytes)
+                entry['native_invocations'] = 1
+                res = {
+                    'schema_version': 1, 'task_id': tid, 'status': 'completed',
+                    'conclusion': f'{tid} score {score}', 'reason': 'ok',
+                    'evidence_level': 'measured', 'family': family or tid,
+                    'evaluation': {'config': {'metric': 'dev_score', 'mode': 'max'}, 'results': {'dev_score': score}},
+                    'negative_findings': [], 'artifacts': [], 'raw_records': [],
+                    'candidate': {'path': str(pred)},
+                }
+                ctrl.finish_return(tid, entry, res)
+
+            # 1. t1 establishes the best floor (0.84)
+            ctrl.apply_decision({
+                'id': 'd1', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                'reason': 'start', 'evidence_refs': [], 'mid_submit': None,
+                'tasks': [_mk_task('t1', sp_in, family='conv')],
+            })
+            _complete('t1', 0.84, b'BEST_PRED_BYTES', family='conv')
+            best_ws = ctrl.state['tasks']['t1']['workspace']
+
+            # 2. Three consecutive anchored no-gain tasks (t2 exact NO-OP, t3 slight tweak, t4 failed tweak)
+            for idx, (tid, sc, raw) in enumerate([
+                ('t2', 0.84, b'BEST_PRED_BYTES'),   # exact byte NO-OP copy of t1
+                ('t3', 0.835, b'SLIGHT_TWEAK_T3'),  # anchored child of t1 -> NOT a stepping stone
+                ('t4', 0.830, b'SLIGHT_TWEAK_T4'),
+            ], start=2):
+                ctrl.apply_decision({
+                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                    'reason': 'anchored tweak', 'evidence_refs': [], 'mid_submit': None,
+                    'tasks': [_mk_task(tid, best_ws, family=f'fake-fam-{tid}')],
+                })
+                _complete(tid, sc, raw, family=f'fake-fam-{tid}')
+
+            health = ctrl._exploration_health()
+            self.assertEqual(health['best_candidate'], 't1:1')
+            self.assertEqual(health['noop_count'], 1)
+            self.assertEqual(health['noop_of'].get('t2:1'), 't1:1')
+            self.assertEqual(health['anchor_no_gain_streak'], 3)
+            self.assertEqual(health['stepping_stones'], [])  # t3/t4 are anchored children of best_ws
+            self.assertTrue(health['dual_island_gate_active'])
+            board_txt = (ctrl.root / 'live/BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('[NO-OP=t1:1]', board_txt)
+            self.assertIn('DUAL-ISLAND GATE ACTIVE', board_txt)
+
+            # 3. Attempting another all-anchored dispatch MUST be rejected by Dual-Island gate
+            with self.assertRaisesRegex(ValueError, 'Dual-Island anti-anchoring gate'):
+                ctrl.apply_decision({
+                    'id': 'd5-bad', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                    'reason': 'more tweaks', 'evidence_refs': [], 'mid_submit': None,
+                    'tasks': [_mk_task('t5-bad', best_ws, deanchor=False)],
+                })
+
+            # 4. Dispatching a deanchor=True explore task (even alongside an anchored task) MUST succeed
+            ctrl.apply_decision({
+                'id': 'd5-ok', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                'reason': 'dual island', 'evidence_refs': [], 'mid_submit': None,
+                'tasks': [
+                    _mk_task('t5-explore', sp_in, family='riemann', deanchor=True),
+                    _mk_task('t5-exploit', best_ws, family='conv-b', deanchor=False),
+                ],
+            })
+            # While t5-explore is active, dual_island_gate_active is False
+            self.assertTrue(ctrl._exploration_health()['active_explore_slot'])
+            self.assertFalse(ctrl._exploration_health()['dual_island_gate_active'])
+
+            # Complete t5-explore with a valid lower-score stepping stone (0.81) -> resets streak & creates stepping stone!
+            _complete('t5-explore', 0.81, b'RIEMANN_STEPPING_STONE', family='riemann')
+            _complete('t5-exploit', 0.838, b'CONV_B_BYTES', family='conv-b')
+            h2 = ctrl._exploration_health()
+            self.assertEqual(len(h2['stepping_stones']), 1)
+            self.assertEqual(h2['stepping_stones'][0]['family'], 'riemann')
+            stone_ws = h2['stepping_stones'][0]['workspace']
+
+            # Push streak back to 3 with anchored tasks
+            for idx, tid in enumerate(['t6', 't7'], start=6):
+                ctrl.apply_decision({
+                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                    'reason': 'tweak', 'evidence_refs': [], 'mid_submit': None,
+                    'tasks': [_mk_task(tid, best_ws)],
+                })
+                _complete(tid, 0.83, f'TWEAK_{tid}'.encode())
+            self.assertTrue(ctrl._exploration_health()['dual_island_gate_active'])
+
+            # 5. Branching from the non-best stepping-stone workspace MUST satisfy the gate!
+            ctrl.apply_decision({
+                'id': 'd8-stone', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                'reason': 'refine stepping stone', 'evidence_refs': [], 'mid_submit': None,
+                'tasks': [_mk_task('t8-stone', stone_ws, family='riemann', deanchor=False)],
+            })
+            _complete('t8-stone', 0.825, b'RIEMANN_V2', family='riemann')
+            self.assertEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 0)
+
+            # 6. Push streak to 3 again -> fresh deep-research report satisfies gate ONCE, not twice
+            for idx, tid in enumerate(['t9', 't10', 't11'], start=9):
+                ctrl.apply_decision({
+                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                    'reason': 'tweak', 'evidence_refs': [], 'mid_submit': None,
+                    'tasks': [_mk_task(tid, best_ws)],
+                })
+                _complete(tid, 0.82, f'TWEAK_{tid}'.encode())
+            self.assertTrue(ctrl._exploration_health()['dual_island_gate_active'])
+            dr_report = root / 'deep-research-20261127.md'
+            dr_report.write_text('# Deep Research\nNew paper insight.\n', encoding='utf-8')
+            ctrl.apply_decision({
+                'id': 'd12-dr', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                'reason': 'implement deep research', 'evidence_refs': [str(dr_report)], 'mid_submit': None,
+                'tasks': [_mk_task('t12-dr', best_ws)],
+            })
+            self.assertTrue(ctrl.state['tasks']['t12-dr'].get('research_explore'))
+            _complete('t12-dr', 0.839, b'DR_ATTEMPT')
+            self.assertEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 0)
+            for idx, tid in enumerate(['t13', 't14', 't15'], start=13):
+                ctrl.apply_decision({
+                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                    'reason': 'tweak', 'evidence_refs': [], 'mid_submit': None,
+                    'tasks': [_mk_task(tid, best_ws)],
+                })
+                _complete(tid, 0.82, f'TWEAK_{tid}'.encode())
+            # Re-citing the exact same old deep-research report MUST NOT bypass the gate again!
+            with self.assertRaisesRegex(ValueError, 'Dual-Island anti-anchoring gate'):
+                ctrl.apply_decision({
+                    'id': 'd16-stale-dr', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                    'reason': 'reuse old report', 'evidence_refs': [str(dr_report)], 'mid_submit': None,
+                    'tasks': [_mk_task('t16', best_ws)],
+                })
+
 
 if __name__ == '__main__':
     unittest.main()
