@@ -1,10 +1,6 @@
 ---
 name: rsi-agent-competition
 description: 面向真实竞赛冲榜的极简通用研究方法（P）与真实 LB 驱动的跨轮自进化（U）规范。不预设领域配方。
-metadata:
-  version: "1.2.0-competition"
-  research-policy: "p-comp-v2"
-  update-policy: "u-comp-lb-v1"
 ---
 
 # 竞赛实战通用研究方法（P）

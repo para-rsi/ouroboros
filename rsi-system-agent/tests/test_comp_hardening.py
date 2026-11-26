@@ -128,8 +128,8 @@ class CompetitionHardeningTests(unittest.TestCase):
             cfg = {
                 'schema_version': 1, 'condition': 'D', 'profile': 'competition',
                 'backend': 'simulation', 'max_executors': 1,
-                'inputs': {'p_version': 'p-comp-v2', 'p_path': str(p_dir),
-                           'm_version': 'm-comp-v1', 'm_path': str(m_dir),
+                'inputs': {'p_version': 'competition', 'p_path': str(p_dir),
+                           'm_version': 'competition', 'm_path': str(m_dir),
                            'goal_md': str(goal), 'history_paths': []},
                 'task': {'question': 'Beat SOTA', 'hypothesis': 'H',
                          'startpoint': str(sp_dir),
@@ -157,9 +157,9 @@ class CompetitionHardeningTests(unittest.TestCase):
             }
             rendered = ctrl._render_competition_prompt('# Role Header', ctx)
             self.assertIn('## 本场目标 (GOAL)\n\n# Goal\nBeat SOTA 0.724.', rendered)
-            self.assertIn('## 研究方法 (P: p-comp-v2)\n\n# Slim P\nUse arXiv primitives.', rendered)
+            self.assertIn('## 研究方法 (P: competition)\n\n# Slim P\nUse arXiv primitives.', rendered)
             self.assertNotIn('description: test', rendered)  # YAML frontmatter stripped from inline P
-            self.assertIn('## 跨赛经验索引 (M: m-comp-v1)\n\n# Warm M', rendered)
+            self.assertIn('## 跨赛经验索引 (M: competition)\n\n# Warm M', rendered)
             self.assertIn('## 共享进展板摘要 (BOARD.md)', rendered)
             json_part = rendered.split('```json\n', 1)[1].rsplit('\n```', 1)[0]
             parsed = json.loads(json_part)
@@ -167,7 +167,7 @@ class CompetitionHardeningTests(unittest.TestCase):
             self.assertNotIn('shared_board_tail', parsed)
             self.assertNotIn('content', parsed['frozen_method_entries']['P'])
             self.assertNotIn('content', parsed['frozen_method_entries']['M'])
-            self.assertEqual(parsed['frozen_method_entries']['P']['version'], 'p-comp-v2')
+            self.assertEqual(parsed['frozen_method_entries']['P']['version'], 'competition')
             self.assertEqual(parsed['revision'], 3)
 
 

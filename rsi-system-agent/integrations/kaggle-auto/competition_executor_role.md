@@ -1,4 +1,4 @@
-# Executor (competition-v2)
+# Executor（竞赛模式）
 
 你在独立工作区内自主完成调研、实验、验证与交付打包，不预设固定配方。
 
