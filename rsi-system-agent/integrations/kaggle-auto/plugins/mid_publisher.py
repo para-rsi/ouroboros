@@ -204,11 +204,19 @@ class MidPublisherPlugin(ControllerPlugin):
         if not isinstance(spec, dict):
             raise ValueError('mid_submit must be an object')
         tid = spec.get('task_id')
-        if not isinstance(tid, str) or tid not in controller.state['tasks']:
-            raise ValueError('mid_submit requires a known task_id')
-        entry = controller.state['tasks'][tid]
-        ws = Path(entry['workspace']).resolve()
-        roots = self._allowed_mid_roots(controller, tid, entry)
+        sp_dir = controller.root / 'inputs' / 'startpoint'
+        if tid == 't0-baseline' and sp_dir.is_dir():
+            ws = sp_dir.resolve()
+            entry = {'workspace': str(ws), 'return': {}}
+            roots = [ws, (controller.root / 'candidates').resolve(), (controller.root / 'evaluations').resolve()]
+        else:
+            if not isinstance(tid, str) or tid not in controller.state['tasks']:
+                raise ValueError('mid_submit requires a known task_id')
+            entry = controller.state['tasks'][tid]
+            ws = Path(entry['workspace']).resolve()
+            roots = list(self._allowed_mid_roots(controller, tid, entry))
+            if sp_dir.is_dir():
+                roots.append(sp_dir.resolve())
 
         raw_cand = spec.get('candidate')
         sub_csv = spec.get('submission_csv')
@@ -295,12 +303,12 @@ class MidPublisherPlugin(ControllerPlugin):
                     art_candidates.sort(key=lambda item: item[0])
                     sub_csv = art_candidates[0][1]
 
-        if not isinstance(sub_csv, str) or not sub_csv:
-            raise ValueError('mid_submit requires submission_csv or a delivery-validated candidate')
-        resolved_sub = Path(sub_csv)
-        resolved_sub = (ws / resolved_sub).resolve() if not resolved_sub.is_absolute() else resolved_sub.resolve()
-        if not resolved_sub.is_file() or not any(resolved_sub.is_relative_to(r) for r in roots):
-            raise ValueError('mid_submit submission_csv must exist inside the task workspace')
+        is_kernels_only = bool(
+            (controller.state.get('mid_quota') or {}).get(
+                'is_kernels_only',
+                self._mid_config(controller).get('is_kernels_only', False),
+            )
+        )
         bundle_raw = spec.get('bundle_dir', '')
         bundle_val = ''
         if isinstance(bundle_raw, str) and bundle_raw:
@@ -309,11 +317,22 @@ class MidPublisherPlugin(ControllerPlugin):
             if not resolved_bundle.is_dir() or not any(resolved_bundle.is_relative_to(r) for r in roots):
                 raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
             bundle_val = str(resolved_bundle)
+
+        resolved_sub = None
+        if isinstance(sub_csv, str) and sub_csv:
+            cand_sub = Path(sub_csv)
+            cand_sub = (ws / cand_sub).resolve() if not cand_sub.is_absolute() else cand_sub.resolve()
+            if not cand_sub.is_file() or not any(cand_sub.is_relative_to(r) for r in roots):
+                raise ValueError('mid_submit submission_csv must exist inside the task workspace')
+            resolved_sub = cand_sub
+        elif not (is_kernels_only and bundle_val):
+            raise ValueError('mid_submit requires submission_csv or a delivery-validated candidate')
+
         dev_cand_val = ''
         raw_dev_spec = spec.get('development_candidate')
         if isinstance(raw_dev_spec, str) and raw_dev_spec:
             picked_dev = _pick_owned_file(raw_dev_spec)
-            if picked_dev and Path(picked_dev).resolve() != resolved_sub:
+            if picked_dev and (resolved_sub is None or Path(picked_dev).resolve() != resolved_sub):
                 dev_cand_val = picked_dev
         if not dev_cand_val:
             for rec in reversed(controller.state.get('candidates') or []):
@@ -325,19 +344,19 @@ class MidPublisherPlugin(ControllerPlugin):
                 c_dv_path = _pick_owned_file((c_ret.get('delivery_validation') or {}).get('candidate'))
                 matched = (
                     _matches_candidate_id(rec)
-                    or (c_deliv is not None and Path(c_deliv).resolve() == resolved_sub)
-                    or (c_dv_path is not None and Path(c_dv_path).resolve() == resolved_sub)
+                    or (resolved_sub is not None and c_deliv is not None and Path(c_deliv).resolve() == resolved_sub)
+                    or (resolved_sub is not None and c_dv_path is not None and Path(c_dv_path).resolve() == resolved_sub)
                 )
                 if not matched:
                     continue
                 picked_dev = _pick_owned_file(c_obj.get('path'))
-                if picked_dev and Path(picked_dev).resolve() != resolved_sub:
+                if picked_dev and (resolved_sub is None or Path(picked_dev).resolve() != resolved_sub):
                     dev_cand_val = picked_dev
                     break
         req_path = controller.root / 'control' / 'mid-director-requests' / (cand + '.json')
         payload = {
             'task_id': tid, 'workspace': str(ws), 'candidate': cand,
-            'submission_csv': str(resolved_sub),
+            'submission_csv': str(resolved_sub) if resolved_sub is not None else '',
             'bundle_dir': bundle_val,
             'replay_argv': list(spec.get('replay_argv') or []),
             'replay_gpu_mib': int(spec.get('replay_gpu_mib', 0) or 0),
@@ -355,7 +374,7 @@ class MidPublisherPlugin(ControllerPlugin):
         ledger_path = controller.root / 'control' / 'MID_LEDGER.json'
         ledger = read_json(ledger_path) if ledger_path.is_file() else {}
         items = ledger.get('items') or {}
-        if any(row.get('phase') not in ('scored', 'failed', 'rejected_quota') for row in items.values()):
+        if any(row.get('phase') not in ('scored', 'failed', 'rejected_quota', 'deduped_existing') for row in items.values()):
             return True, False
         dir_req = controller.root / 'control' / 'mid-director-requests'
         if dir_req.is_dir():
@@ -414,15 +433,19 @@ class MidPublisherPlugin(ControllerPlugin):
                 changed = []
                 for row in fb.get('items', []):
                     phase = row.get('phase')
-                    if phase in ('scored', 'failed', 'rejected_quota'):
+                    if phase in ('scored', 'failed', 'rejected_quota', 'deduped_existing'):
                         key = f"{row.get('task_id')}::{row.get('candidate')}"
                         snap = {'phase': phase, 'public_score': row.get('public_score'), 'error': row.get('error')}
+                        if row.get('public_score') is not None:
+                            controller.state.setdefault('mid_public_scores', {})[key] = row['public_score']
                         if seen.get(key) != snap:
                             seen[key] = snap
                             changed.append({'key': key, **snap})
                 if changed:
                     controller.event('mid.feedback', {'updates': changed})
                     controller.state['revision'] += 1
+                    if hasattr(controller, 'refresh_shared_board'):
+                        controller.refresh_shared_board()
                     controller.save()
             return
         has_work, has_new = self._has_pending_mid_work(controller)
@@ -442,7 +465,11 @@ class MidPublisherPlugin(ControllerPlugin):
         workspaces_path = control / 'MID_WORKSPACES.json'
         quota_path = control / 'MID_QUOTA.json'
         write_json(settings_path, self._mid_settings(controller))
-        write_json(workspaces_path, {tid: e['workspace'] for tid, e in controller.state['tasks'].items() if Path(e['workspace']).is_dir()})
+        ws_map = {tid: e['workspace'] for tid, e in controller.state['tasks'].items() if Path(e['workspace']).is_dir()}
+        sp_dir = controller.root / 'inputs' / 'startpoint'
+        if sp_dir.is_dir():
+            ws_map.setdefault('t0-baseline', str(sp_dir))
+        write_json(workspaces_path, ws_map)
         if controller.state.get('mid_quota'):
             write_json(quota_path, controller.state['mid_quota'])
         log_path = control / 'mid-step.log'
@@ -460,8 +487,37 @@ class MidPublisherPlugin(ControllerPlugin):
         poll_interval = float(self._mid_config(controller).get('poll_interval_seconds', 20))
         self.next_mid_poll_epoch = time.time() + max(0.5, poll_interval)
 
+    def _maybe_stage_t0_calibration(self, controller):
+        cfg = self._mid_config(controller)
+        if not self.enabled(controller) or not cfg.get('auto_calibrate_t0'):
+            return
+        if cfg.get('t0_public_score') is not None or self.max_slots(controller) < 1:
+            return
+        sp_dir = controller.root / 'inputs' / 'startpoint'
+        if not sp_dir.is_dir():
+            return
+        has_kernel_meta = (sp_dir / 'kernel-metadata.json').is_file() or (sp_dir / 'notebook' / 'kernel-metadata.json').is_file()
+        if not has_kernel_meta:
+            return
+        ledger_path = controller.root / 'control' / 'MID_LEDGER.json'
+        if ledger_path.is_file():
+            ledger = read_json(ledger_path)
+            if 't0-baseline::t0-baseline' in (ledger.get('items') or {}):
+                return
+        req_path = controller.root / 'control' / 'mid-director-requests' / 't0-baseline.json'
+        if req_path.is_file():
+            return
+        self.queue_director_mid(controller, {
+            'task_id': 't0-baseline',
+            'candidate': 't0-baseline',
+            'submission_csv': None,
+            'bundle_dir': str(sp_dir),
+        })
+        controller.event('mid.t0_calibration_staged', {'bundle_dir': str(sp_dir)})
+
     def on_init(self, controller, resume):
         self.ensure_quota(controller)
+        self._maybe_stage_t0_calibration(controller)
 
     def on_build_executor_context(self, controller, tid, entry, work, context):
         if self.enabled(controller):
