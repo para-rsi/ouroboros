@@ -747,6 +747,62 @@ class Controller:
                 for name, path, version in [('P', inputs / 'p_path/SKILL.md', 'p_version'),
                                              ('M', inputs / 'm_path/INDEX.md', 'm_version')]}
 
+    @staticmethod
+    def _strip_frontmatter(text):
+        raw = str(text or '')
+        if raw.startswith('---\n'):
+            end = raw.find('\n---\n', 4)
+            if end != -1:
+                return raw[end + 5:].lstrip('\n')
+        return raw
+
+    def _install_native_skills(self, workspace):
+        """Mount frozen P/M sub-skills into <workspace>/.agents/skills for native progressive disclosure."""
+        if not self._is_competition():
+            return []
+        installed = []
+        dst_root = Path(workspace) / '.agents' / 'skills'
+        for base in (self.root / 'inputs/p_path/skills', self.root / 'inputs/m_path/skills'):
+            if not base.is_dir():
+                continue
+            for skill_dir in sorted(base.iterdir()):
+                if not skill_dir.is_dir() or skill_dir.is_symlink() or not (skill_dir / 'SKILL.md').is_file():
+                    continue
+                target = dst_root / skill_dir.name
+                if not target.exists():
+                    dst_root.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(skill_dir, target, symlinks=False)
+                installed.append(skill_dir.name)
+        return installed
+
+    def _render_competition_prompt(self, role_text, context):
+        """Render competition prompts as readable Markdown sections plus a pure-data trailing JSON block."""
+        slim = dict(context)
+        goal_md = slim.pop('goal_md', None)
+        board_tail = slim.pop('shared_board_tail', None)
+        entries = slim.get('frozen_method_entries')
+        p_entry = entries.get('P') if isinstance(entries, dict) else None
+        m_entry = entries.get('M') if isinstance(entries, dict) else None
+        if isinstance(entries, dict):
+            slim['frozen_method_entries'] = {
+                k: {mk: mv for mk, mv in v.items() if mk != 'content'}
+                for k, v in entries.items()
+                if isinstance(v, dict)
+            }
+        sections = [role_text.strip()]
+        if goal_md and str(goal_md).strip():
+            sections.append('## 本场目标 (GOAL)\n\n' + str(goal_md).strip())
+        if isinstance(p_entry, dict) and str(p_entry.get('content') or '').strip():
+            p_ver = p_entry.get('version') or 'P'
+            sections.append(f'## 研究方法 (P: {p_ver})\n\n' + self._strip_frontmatter(p_entry['content']).strip())
+        if isinstance(m_entry, dict) and str(m_entry.get('content') or '').strip():
+            m_ver = m_entry.get('version') or 'M'
+            sections.append(f'## 跨赛经验索引 (M: {m_ver})\n\n' + self._strip_frontmatter(m_entry['content']).strip())
+        if board_tail and str(board_tail).strip():
+            sections.append('## 共享进展板摘要 (BOARD.md)\n\n' + str(board_tail).strip())
+        sections.append('## 运行态上下文 (JSON)\n\n```json\n' + json.dumps(slim, ensure_ascii=False) + '\n```')
+        return '\n\n'.join(sections) + '\n'
+
     def _mid_plugin(self):
         return self.plugins.get('mid_publisher')
 
@@ -1172,6 +1228,8 @@ class Controller:
             eff = self._resolve_model_cfg(role, entry)
             if isinstance(eff, dict) and eff.get('name'):
                 self.budget.owner_models[owner] = eff
+        if self._is_competition():
+            self._install_native_skills(workspace)
         spec['readonly'] = list(dict.fromkeys(spec['readonly']))
         write_json(evidence / 'SPEC.json', spec)
         self.budget.owner_phases[owner] = entry.get('phase', 'research')
@@ -1302,7 +1360,10 @@ class Controller:
             role_text = (self.root / 'inputs/executor_role.md').read_text()
             if extra_guidance:
                 role_text = role_text + '\n\n' + '\n\n'.join(extra_guidance)
-            prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
+            if self._is_competition():
+                prompt = self._render_competition_prompt(role_text, context)
+            else:
+                prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
             fixture = self.config.get('simulation', {}).get('tasks', {}).get(tid)
             if isinstance(fixture, list):
                 fixture = fixture[entry.get('native_invocations', 0)]
@@ -1543,7 +1604,10 @@ class Controller:
             session_id = prev_ds['session']
             resume_flag = True
         else:
-            prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
+            if self._is_competition():
+                prompt = self._render_competition_prompt(role_text, context)
+            else:
+                prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
             session_id = str(uuid.uuid4())
             resume_flag = False
 

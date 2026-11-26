@@ -93,8 +93,78 @@ class CompetitionHardeningTests(unittest.TestCase):
         self.assertLess(skill.stat().st_size, 3072, f'skill too big: {skill.stat().st_size}B')
         self.assertIn('inputs/startpoint', d_role.read_text(encoding='utf-8'))
         self.assertIn('checkpoint', e_role.read_text(encoding='utf-8'))
+        self.assertIn('.agents/skills/', e_role.read_text(encoding='utf-8'))
+        self.assertIn('arXiv', skill.read_text(encoding='utf-8'))
         self.assertIn('600–1200s', skill.read_text(encoding='utf-8'))
         self.assertIn('files', skill.read_text(encoding='utf-8'))
+
+    def test_competition_prompt_renders_markdown_and_mounts_native_skills(self):
+        from rsi_agent import director
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_dir = root / 'p_src'
+            m_dir = root / 'm_src'
+            sp_dir = root / 'sp_src'
+            for d in (p_dir, m_dir, sp_dir):
+                d.mkdir(parents=True)
+            (p_dir / 'SKILL.md').write_text(
+                '---\nname: rsi-agent-competition\ndescription: test\n---\n\n# Slim P\nUse arXiv primitives.\n',
+                encoding='utf-8',
+            )
+            (m_dir / 'INDEX.md').write_text('# Warm M\n- G1 check ruler.\n', encoding='utf-8')
+            skill_sub = m_dir / 'skills' / 'comp-demo'
+            skill_sub.mkdir(parents=True)
+            (skill_sub / 'SKILL.md').write_text(
+                '---\nname: comp-demo\ndescription: Demo paradigm skill.\n---\n# Demo\nRule 1.\n',
+                encoding='utf-8',
+            )
+            (sp_dir / 'solve.py').write_text('print(1)\n', encoding='utf-8')
+            goal = root / 'GOAL.md'
+            goal.write_text('# Goal\nBeat SOTA 0.724.\n', encoding='utf-8')
+            cfg = {
+                'schema_version': 1, 'condition': 'D', 'profile': 'competition',
+                'backend': 'simulation', 'max_executors': 1,
+                'inputs': {'p_version': 'p-comp-v2', 'p_path': str(p_dir),
+                           'm_version': 'm-comp-v1', 'm_path': str(m_dir),
+                           'goal_md': str(goal), 'history_paths': []},
+                'task': {'question': 'Beat SOTA', 'hypothesis': 'H',
+                         'startpoint': str(sp_dir),
+                         'metrics': {'primary': 'dev_score', 'direction': 'max'}, 'rules': ['r1']},
+                'budget': {'deadline_epoch': 9999999999.0, 'model_requests': None,
+                           'request_bytes': None, 'max_output_tokens': 4096, 'gpu_seconds': 0},
+                'selection': {'metric': 'dev_score', 'mode': 'max'},
+                'simulation': {'decisions': {}, 'tasks': {}},
+            }
+            run_dir = root / 'run'
+            ctrl = director.Controller(run_dir, cfg)
+            # 1. Verify native skill mounting into any workspace (idempotent)
+            ws = root / 'fake_ws'
+            ws.mkdir()
+            mounted = ctrl._install_native_skills(ws)
+            self.assertEqual(mounted, ['comp-demo'])
+            self.assertTrue((ws / '.agents/skills/comp-demo/SKILL.md').is_file())
+            self.assertEqual(ctrl._install_native_skills(ws), ['comp-demo'])
+            # 2. Verify clean Markdown prompt rendering with zero escaped prose in JSON
+            ctx = {
+                'goal_md': goal.read_text(encoding='utf-8'),
+                'shared_board_tail': '| task | score |\n| t1 | 0.8 |',
+                'frozen_method_entries': ctrl.method_entries(),
+                'revision': 3,
+            }
+            rendered = ctrl._render_competition_prompt('# Role Header', ctx)
+            self.assertIn('## 本场目标 (GOAL)\n\n# Goal\nBeat SOTA 0.724.', rendered)
+            self.assertIn('## 研究方法 (P: p-comp-v2)\n\n# Slim P\nUse arXiv primitives.', rendered)
+            self.assertNotIn('description: test', rendered)  # YAML frontmatter stripped from inline P
+            self.assertIn('## 跨赛经验索引 (M: m-comp-v1)\n\n# Warm M', rendered)
+            self.assertIn('## 共享进展板摘要 (BOARD.md)', rendered)
+            json_part = rendered.split('```json\n', 1)[1].rsplit('\n```', 1)[0]
+            parsed = json.loads(json_part)
+            self.assertNotIn('goal_md', parsed)
+            self.assertNotIn('shared_board_tail', parsed)
+            self.assertNotIn('content', parsed['frozen_method_entries']['P'])
+            self.assertNotIn('content', parsed['frozen_method_entries']['M'])
+            self.assertEqual(parsed['frozen_method_entries']['P']['version'], 'p-comp-v2')
+            self.assertEqual(parsed['revision'], 3)
 
 
 if __name__ == '__main__':
