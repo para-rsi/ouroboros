@@ -34,7 +34,12 @@ _SOFT_FILLER = {
     'method', 'methods', 'optimization', 'optimize', 'optimizing', 'reduce',
     'reducing', 'reduction', 'study', 'technique', 'techniques',
 }
-_ARXIV_ID_RE = re.compile(r'(?:arxiv\.org/(?:abs|pdf|html)/|arXiv:\s*)?(\d{4}\.\d{4,5})(v\d+)?\b', re.I)
+_YYMM_ID = r'(?:0[7-9]|[1-3]\d)(?:0[1-9]|1[0-2])\.\d{4,5}'
+_EXPLICIT_ARXIV_RE = re.compile(
+    rf'(?:arxiv\.org/(?:abs|pdf|html)/|10\.48550/arxiv\.|arXiv:\s*)({_YYMM_ID})(v\d+)?\b',
+    re.I,
+)
+_BARE_ARXIV_FULL_RE = re.compile(rf'^\s*({_YYMM_ID})(?:v\d+)?\s*$', re.I)
 
 
 def _http_get(url, timeout=20.0, attempts=3):
@@ -66,9 +71,9 @@ def _http_get(url, timeout=20.0, attempts=3):
 
 
 def extract_arxiv_ids(text):
-    """Return deduplicated bare arXiv IDs (e.g. '2611.08907') found in text/URLs."""
+    """Return deduplicated bare arXiv IDs (e.g. '2611.08907') with explicit arXiv markers."""
     seen = []
-    for match in _ARXIV_ID_RE.finditer(text or ''):
+    for match in _EXPLICIT_ARXIV_RE.finditer(text or ''):
         bare = match.group(1)
         if bare not in seen:
             seen.append(bare)
@@ -78,7 +83,11 @@ def extract_arxiv_ids(text):
 def _bare_arxiv_id(raw):
     if not raw:
         return ''
-    m = _ARXIV_ID_RE.search(str(raw))
+    s = str(raw)
+    m = _EXPLICIT_ARXIV_RE.search(s)
+    if m:
+        return m.group(1)
+    m = _BARE_ARXIV_FULL_RE.match(s)
     return m.group(1) if m else ''
 
 
@@ -216,13 +225,9 @@ def _parse_openalex_work(work):
     pdf_url = str(primary_loc.get('pdf_url') or '')
     bare_arxiv = ''
     for candidate in (landing, pdf_url, doi):
-        m = re.search(r'10\.48550/arxiv\.(\d{4}\.\d{4,5})', candidate, re.I)
-        if m:
-            bare_arxiv = m.group(1)
-            break
-        found = _bare_arxiv_id(candidate)
+        found = extract_arxiv_ids(candidate)
         if found:
-            bare_arxiv = found
+            bare_arxiv = found[0]
             break
     url = (
         f'https://arxiv.org/abs/{bare_arxiv}' if bare_arxiv

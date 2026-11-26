@@ -103,6 +103,21 @@ class AcademicSearchTests(unittest.TestCase):
         self.assertEqual(merged['cited_by_count'], 7)
         self.assertEqual(set(merged['sources']), {'arxiv', 'openalex'})
 
+    def test_arxiv_id_extraction_rejects_non_arxiv_dois_and_invalid_yymm(self):
+        non_arxiv = {
+            **SAMPLE_OPENALEX_WORK,
+            'id': 'https://openalex.org/W123456',
+            'doi': 'https://doi.org/10.5194/8976.2025',
+            'primary_location': {'landing_page_url': 'https://journal.example/article/5010.2025'},
+        }
+        parsed = academic._parse_openalex_work(non_arxiv)
+        self.assertEqual(parsed['arxiv_id'], '')
+        self.assertEqual(parsed['url'], 'https://journal.example/article/5010.2025')
+        self.assertEqual(academic.extract_arxiv_ids('See 8976.2025 and 2611.08907 and https://arxiv.org/abs/2610.02321v1'), ['2610.02321'])
+        self.assertEqual(academic._bare_arxiv_id('2605.20334'), '2605.20334')
+        self.assertEqual(academic._bare_arxiv_id('arXiv:2611.08907v1'), '2611.08907')
+        self.assertEqual(academic._bare_arxiv_id('8976.2025'), '')
+
     def test_paper_search_tolerates_single_source_failure(self):
         with patch.object(academic, 'search_arxiv', return_value=academic._parse_arxiv_xml(SAMPLE_ARXIV_XML)), \
              patch.object(academic, 'search_openalex', side_effect=TimeoutError('oa timeout')):
