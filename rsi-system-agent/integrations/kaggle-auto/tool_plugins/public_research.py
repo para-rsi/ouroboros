@@ -24,10 +24,11 @@ class PublicResearchToolPlugin(ToolPlugin):
                                     'sort': S, 'direction': S, 'page': I, 'limit': I, 'offset': I, 'max_chars': I}, ['action'])},
             {'name': 'public_sources', 'description': 'Request an on-demand public-source snapshot, not a preselected answer.',
              'inputSchema': schema({'id': S}, ['id'])},
-            {'name': 'public_asset', 'description': 'Request/poll a public Kaggle dataset/model/kernel_output (alias kernel) asset, HF model (kind=hf, ref=owner/model[@revision], optional allow_patterns/ignore_patterns globs), HF dataset (kind=hf_dataset, ref=owner/dataset[@revision], optional allow_patterns/ignore_patterns), public GitHub repo (kind=github), task-local Python package overlay (kind=python, optional python_version, include_deps=true, exclude_packages), or isolated task-local uv virtualenv (kind=python_venv, ref/packages as PyPI requirements, optional inherit_runtime_site=true/false, exclude_packages — returns workspace_relative_python with zero external symlinks). Reuse id only for identical work.',
+            {'name': 'public_asset', 'description': 'Request/poll a public Kaggle dataset (optional files/file_name for targeted single-file download instead of whole archive)/model/kernel_output (alias kernel) asset, HF model (kind=hf, ref=owner/model[@revision], optional allow_patterns/ignore_patterns globs), HF dataset (kind=hf_dataset, ref=owner/dataset[@revision], optional allow_patterns/ignore_patterns), public GitHub repo (kind=github), task-local Python package overlay (kind=python, optional python_version, include_deps=true, exclude_packages), or isolated task-local uv virtualenv (kind=python_venv, ref/packages as PyPI requirements, optional inherit_runtime_site=true/false, exclude_packages — returns workspace_relative_python with zero external symlinks). Reuse id only for identical work.',
              'inputSchema': schema({'id': S, 'kind': S, 'ref': S, 'mode': S, 'version': S, 'python_version': S,
                                     'include_deps': {'type': 'boolean'}, 'exclude_packages': A, 'packages': A,
-                                    'inherit_runtime_site': {'type': 'boolean'}, 'allow_patterns': A, 'ignore_patterns': A}, ['id', 'kind', 'ref'])},
+                                    'inherit_runtime_site': {'type': 'boolean'}, 'allow_patterns': A, 'ignore_patterns': A,
+                                    'files': A, 'file_name': S}, ['id', 'kind', 'ref'])},
         ]
 
     def check_health(self, workspace, active_caps, requested_tool=None):

@@ -269,7 +269,14 @@ def process_assets(workspace):
             kind, ref, request.get('version'), request.get('mode'))
         allow_pats = _normalize_globs(request.get('allow_patterns')) if kind in ('hf', 'hf_dataset') else []
         ignore_pats = _normalize_globs(request.get('ignore_patterns')) if kind in ('hf', 'hf_dataset') else []
-        pat_tag = _pattern_tag(allow_pats, ignore_pats)
+        raw_kaggle_files = []
+        if kind == 'dataset':
+            if request.get('file_name'):
+                raw_kaggle_files.append(request['file_name'])
+            if request.get('files'):
+                raw_kaggle_files.extend(request['files'] if isinstance(request['files'], list) else [request['files']])
+        selected_files = _normalize_kaggle_files(raw_kaggle_files) if raw_kaggle_files else []
+        pat_tag = _pattern_tag(allow_pats or selected_files, ignore_pats)
         version_dir = (f'{resolved}-{pat_tag}' if pat_tag else resolved) if resolved else None
         output=base/'versions'/version_dir if version_dir else base
         cache_reused=(output/'SOURCE.json').exists()
@@ -283,6 +290,10 @@ def process_assets(workspace):
             environment['RSI_HF_IGNORE_PATTERNS'] = json.dumps(ignore_pats)
         else:
             environment.pop('RSI_HF_IGNORE_PATTERNS', None)
+        if selected_files:
+            environment['RSI_KAGGLE_FILES'] = json.dumps(selected_files)
+        else:
+            environment.pop('RSI_KAGGLE_FILES', None)
         command=[sys.executable,'-m','rsi_agent.host_tools.assets',kind,download_ref,str(output),str(result_path)]
         # The service owns this entire process group, including version lookup.
         proc=subprocess.run(command,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -1042,6 +1053,43 @@ def _download_kernel_output(ref, output, result_path):
                            'retry_after': (headers or {}).get('Retry-After')})
 
 
+def _normalize_kaggle_files(raw):
+    items = []
+    seen = set()
+    for val in (raw or []):
+        s = str(val or '').strip().replace('\\', '/')
+        if not s:
+            continue
+        if s.startswith('/') or Path(s).is_absolute():
+            raise ValueError(f'Unsafe Kaggle file path: {val!r}')
+        while s.startswith('./'):
+            s = s[2:]
+        if not s:
+            continue
+        p = Path(s)
+        if p.is_absolute() or '..' in p.parts:
+            raise ValueError(f'Unsafe Kaggle file path: {val!r}')
+        norm = p.as_posix()
+        if norm not in seen:
+            seen.add(norm)
+            items.append(norm)
+    return items
+
+
+def _record_cache_entry(cache_key, entry):
+    try:
+        CACHE_INDEX.parent.mkdir(parents=True, exist_ok=True)
+        index = load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
+        if not isinstance(index, dict):
+            index = {}
+        index[cache_key] = entry
+        tmp = CACHE_INDEX.with_suffix(f'.tmp.{os.getpid()}')
+        tmp.write_text(json.dumps(index, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        os.replace(tmp, CACHE_INDEX)
+    except OSError:
+        pass
+
+
 def download(kind,ref,output,result_path):
     import tarfile,zipfile
     from rsi_agent.host_tools.sources import host_kaggle_api
@@ -1056,6 +1104,7 @@ def download(kind,ref,output,result_path):
         parts=ref.split('/')
         size=2 if kind=='dataset' else 4
         resolved=parts[-1] if kind in ('dataset','model') and len(parts)==size+1 else None
+        selected_files = _normalize_kaggle_files(json.loads(os.environ.get('RSI_KAGGLE_FILES', '[]'))) if kind == 'dataset' else []
         if (output/'SOURCE.json').exists():
             cached=load(output/'SOURCE.json')
             if resolved and cached.get('resolved_version')!=resolved:
@@ -1063,7 +1112,8 @@ def download(kind,ref,output,result_path):
             save(result_path,cached);return
         raw.mkdir(exist_ok=True);data.mkdir(exist_ok=True)
         index=load(CACHE_INDEX) if CACHE_INDEX.exists() else {}
-        cached=index.get(kind+':'+ref)
+        cache_key = f'{kind}:{ref}' if not selected_files else f'{kind}:{ref}:files=' + ','.join(selected_files)
+        cached=index.get(cache_key)
         if cached:
             source=Path(cached['files_directory'])
             if not source.is_dir():raise ValueError('Prepared public asset files are missing')
@@ -1076,30 +1126,75 @@ def download(kind,ref,output,result_path):
                     'file_count':len(files),'bytes':sum(p.stat().st_size for p in files),
                     'source_url':cached['source_url'],'public_asset_revision':cached.get('version'),
                     'resolved_version':resolved or cached.get('version'),
+                    'selected_files':selected_files,
                     'prepared_cache_used':True,'original_archives':[],
                     'retrieved_epoch':time.time()}
             save(output/'SOURCE.json',result);save(result_path,result);return
         api=host_kaggle_api()
-        if kind=='dataset':api.dataset_download_files(ref,str(raw),quiet=True,unzip=False)
-        else:api.model_instance_version_download(ref,str(raw),quiet=True,untar=False)
-        archives=[p for p in raw.iterdir() if p.is_file()]
-        if not archives:raise ValueError('No downloaded archive')
-        for p in archives:
-            if zipfile.is_zipfile(p):
-                with zipfile.ZipFile(p) as archive:archive.extractall(data)
-            elif tarfile.is_tarfile(p):
-                with tarfile.open(p) as archive:archive.extractall(data,filter='data')
-            else:raise ValueError('Unrecognized public archive')
+        if kind=='dataset' and selected_files:
+            ds_ref = '/'.join(parts[:2]) if len(parts) >= 2 else ref
+            data_root = data.resolve()
+            archives = []
+            for idx, fname in enumerate(selected_files):
+                sub_raw = raw / f'file_{idx}'
+                if sub_raw.exists():
+                    shutil.rmtree(sub_raw)
+                sub_raw.mkdir(parents=True, exist_ok=True)
+                _retry_transient(
+                    lambda f=fname, d=sub_raw: api.dataset_download_file(ds_ref, f, path=str(d), force=True, quiet=True),
+                    attempts=4,
+                    backoff=2.0,
+                )
+                got = [p for p in sub_raw.iterdir() if p.is_file() and not p.name.endswith('.kaggle-partial')]
+                if not got:
+                    raise ValueError(f'No file downloaded for {fname}')
+                src_file = got[0]
+                target = (data / fname).resolve()
+                if not target.is_relative_to(data_root) or target == data_root:
+                    raise ValueError(f'Unsafe extracted path for {fname}')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if src_file.suffix == '.zip' and zipfile.is_zipfile(src_file) and not target.name.endswith('.zip'):
+                    archives.append(str(src_file))
+                    extract_dir = sub_raw / 'unpacked'
+                    extract_dir.mkdir(exist_ok=True)
+                    with zipfile.ZipFile(src_file) as archive:
+                        archive.extractall(extract_dir)
+                    unpacked = extract_dir / Path(fname).name
+                    if not unpacked.is_file():
+                        cands = [p for p in extract_dir.rglob('*') if p.is_file()]
+                        if not cands:
+                            raise ValueError(f'Empty archive for {fname}')
+                        unpacked = cands[0]
+                    shutil.copy2(unpacked, target)
+                else:
+                    shutil.copy2(src_file, target)
+        else:
+            if kind=='dataset':
+                _retry_transient(lambda: api.dataset_download_files(ref,str(raw),quiet=True,unzip=False),attempts=3,backoff=2.0)
+            else:
+                _retry_transient(lambda: api.model_instance_version_download(ref,str(raw),quiet=True,untar=False),attempts=3,backoff=2.0)
+            archives=[p for p in raw.iterdir() if p.is_file() and not p.name.endswith('.kaggle-partial')]
+            if not archives:raise ValueError('No downloaded archive')
+            for p in archives:
+                if zipfile.is_zipfile(p):
+                    with zipfile.ZipFile(p) as archive:archive.extractall(data)
+                elif tarfile.is_tarfile(p):
+                    with tarfile.open(p) as archive:archive.extractall(data,filter='data')
+                else:raise ValueError('Unrecognized public archive')
         files=[p for p in data.rglob('*') if p.is_file()]
         if not files:raise ValueError('Empty extracted asset')
+        source_url = f'https://www.kaggle.com/datasets/{"/".join(parts[:2])}' if kind == 'dataset' and len(parts) >= 2 else ref
         result={'status':'ready','kind':kind,'ref':ref,'resolved_version':resolved,'files_directory':str(data),'file_count':len(files),
                 'bytes':sum(p.stat().st_size for p in files),'original_archives':[str(p) for p in archives],
+                'selected_files':selected_files,'source_url':source_url,
                 'retrieved_epoch':time.time()}
         save(output/'SOURCE.json',result)
+        _record_cache_entry(cache_key, {'files_directory': str(data.resolve()), 'version': resolved, 'source_url': source_url})
     except Exception as error:
         response=getattr(error,'response',None)
         headers=getattr(response,'headers',None) if response is not None else getattr(error,'headers',None)
         result={'status':'failed','kind':kind,'ref':ref,'error_type':type(error).__name__,
+                'error':str(error)[:300],
                 'http_status':getattr(response,'status_code',getattr(error,'code',None)),
                 'retry_after':(headers or {}).get('Retry-After')}
     save(result_path,result)
