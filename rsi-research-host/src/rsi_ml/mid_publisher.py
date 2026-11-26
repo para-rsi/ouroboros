@@ -21,8 +21,8 @@ import time
 
 from rsi_ml.io import load, save
 
-NON_QUOTA_PHASES = {'rejected_quota'}
-TERMINAL_PHASES = {'scored', 'failed', 'rejected_quota'}
+NON_QUOTA_PHASES = {'rejected_quota', 'deduped_existing'}
+TERMINAL_PHASES = {'scored', 'failed', 'rejected_quota', 'deduped_existing'}
 _TRANSIENT_NET_TOKENS = (
     'connectionreseterror',
     'connection reset',
@@ -410,7 +410,7 @@ def _resolve_owned(workspace, rel_or_abs, run_dir=None):
     allowed_roots = [ws]
     if run_dir is not None:
         run_root = Path(run_dir).resolve()
-        for sub in ('candidates', 'evaluations'):
+        for sub in ('candidates', 'evaluations', 'inputs'):
             candidate_root = (run_root / sub).resolve()
             if candidate_root not in allowed_roots:
                 allowed_roots.append(candidate_root)
@@ -421,14 +421,78 @@ def _resolve_owned(workspace, rel_or_abs, run_dir=None):
     return resolved
 
 
-def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_epoch=None):
+def _is_external_symlink(entry, root_resolved):
+    if not entry.is_symlink():
+        return False
+    try:
+        return not entry.resolve(strict=False).is_relative_to(root_resolved)
+    except OSError:
+        return True
+
+
+def _compute_bundle_fingerprint(bundle_dir):
+    root = Path(bundle_dir).resolve()
+    h = hashlib.sha256()
+    for p in sorted(root.rglob('*')):
+        rel_parts = p.relative_to(root).parts
+        if any(part in EXCLUDED_BUNDLE_NAMES for part in rel_parts):
+            continue
+        if _is_external_symlink(p, root) or not p.is_file():
+            continue
+        h.update(p.relative_to(root).as_posix().encode('utf-8'))
+        h.update(b'\0')
+        with p.open('rb') as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b'\0')
+    return h.hexdigest()
+
+
+def _compute_file_fingerprint(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _has_custom_payload(bundle_dir, k_src, code_name):
+    root = Path(bundle_dir).resolve()
+    k_resolved = Path(k_src).resolve()
+    for child in sorted(root.iterdir()):
+        if child.name in EXCLUDED_BUNDLE_NAMES or _is_external_symlink(child, root):
+            continue
+        if k_resolved == root and child.name in ('kernel-metadata.json', code_name):
+            continue
+        if child.resolve() == k_resolved:
+            for sub in sorted(child.iterdir()):
+                if sub.name in ('kernel-metadata.json', code_name) or sub.name in EXCLUDED_BUNDLE_NAMES:
+                    continue
+                if _is_external_symlink(sub, root):
+                    continue
+                return True
+            continue
+        return True
+    return False
+
+
+def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=None, deadline_epoch=None):
     ws = Path(item['workspace']).resolve()
     req = item['request']
-    sub_csv = _resolve_owned(ws, req.get('submission_csv'), run_dir=run_dir)
-    if sub_csv is None:
-        raise ValueError('submission_csv is required')
     is_kernels_only = bool(item.get('is_kernels_only'))
+    raw_sub = req.get('submission_csv')
+    sub_csv = _resolve_owned(ws, raw_sub, run_dir=run_dir) if raw_sub else None
+    if not is_kernels_only and sub_csv is None:
+        raise ValueError('submission_csv is required')
     bundle_dir = _resolve_owned(ws, req.get('bundle_dir'), run_dir=run_dir) if req.get('bundle_dir') else None
+    if is_kernels_only and (not bundle_dir or not bundle_dir.is_dir()):
+        raise ValueError('Kernels-only MID submission requires an existing bundle_dir')
     replay_argv = list(req.get('replay_argv') or [])
     if replay_argv:
         cwd = bundle_dir if (bundle_dir and bundle_dir.is_dir()) else ws
@@ -440,11 +504,12 @@ def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_
         proc = subprocess.run(replay_argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout)
         if proc.returncode != 0:
             raise RuntimeError('Local MID replay failed: ' + (proc.stderr or proc.stdout)[-300:])
-    if not sub_csv.is_file() or sub_csv.stat().st_size == 0:
+    if sub_csv is not None and (not sub_csv.is_file() or sub_csv.stat().st_size == 0):
         raise ValueError('Missing or empty submission_csv after local precheck')
+    dv_target = sub_csv if sub_csv is not None else bundle_dir
     dv_cfg = (settings or {}).get('delivery_validation')
     if delivery_validator is not None:
-        dv_cfg = delivery_validator(sub_csv, req, item)
+        dv_cfg = delivery_validator(dv_target, req, item)
     if isinstance(dv_cfg, dict) and dv_cfg.get('command'):
         from rsi_ml.candidate_evaluation import evaluate
         ev_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key']) / 'delivery-check'
@@ -459,7 +524,7 @@ def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_
                             break
                     except ValueError:
                         continue
-        if not raw_dev:
+        if not raw_dev and sub_csv is not None:
             state_path = Path(run_dir) / 'STATE.json'
             if state_path.is_file():
                 try:
@@ -485,7 +550,7 @@ def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_
                                     pass
                 except (OSError, ValueError, TypeError):
                     pass
-        if not raw_dev:
+        if not raw_dev and sub_csv is not None:
             cands_root = (Path(run_dir) / 'candidates').resolve()
             cand_dir = sub_csv.parent.resolve()
             if cand_dir != cands_root and cand_dir.is_relative_to(cands_root):
@@ -496,22 +561,46 @@ def _run_local_check(item, settings, run_dir, delivery_validator=None, deadline_
         ev_req = {
             'scope': 'delivery',
             'workspace': str(ws),
-            'candidate': str(sub_csv),
-            'development_candidate': str(dev_cand) if dev_cand else str(sub_csv),
+            'candidate': str(dv_target),
+            'development_candidate': str(dev_cand) if dev_cand else str(dv_target),
             'evaluation': dv_cfg,
             'evidence': str(ev_dir),
             'deadline_epoch': deadline_epoch or (time.time() + 120),
         }
+        if (settings or {}).get('allow_readonly_symlinks'):
+            ev_req['allow_readonly_symlinks'] = True
+        if (settings or {}).get('forbidden_symlink_roots'):
+            ev_req['forbidden_symlink_roots'] = list(settings['forbidden_symlink_roots'])
         receipt = evaluate(ev_req)
         if receipt.get('valid') is not True:
             raise ValueError('MID candidate failed delivery validation')
         item['delivery_check'] = {'valid': True, 'receipt': str(ev_dir / 'RECEIPT.json')}
+
+    fp = _compute_bundle_fingerprint(bundle_dir) if is_kernels_only else _compute_file_fingerprint(sub_csv)
+    item['bundle_fingerprint'] = fp
+    dedup_enabled = bool((settings or {}).get('dedup_by_content', is_kernels_only))
+    if dedup_enabled and isinstance(ledger, dict):
+        for other_key, other in (ledger.get('items') or {}).items():
+            if other_key == item.get('key'):
+                continue
+            if other.get('bundle_fingerprint') == fp and other.get('phase') not in ('failed', 'rejected_quota', 'deduped_existing'):
+                item['deduped_from'] = other_key
+                if other.get('public_score') is not None:
+                    item['public_score'] = other['public_score']
+                item['quota_consumed'] = False
+                return 'deduped_existing'
+
     if is_kernels_only:
-        if not bundle_dir or not bundle_dir.is_dir():
-            raise ValueError('Kernels-only MID submission requires an existing bundle_dir')
         item['bundle_dir'] = str(bundle_dir)
-        item['submission_csv'] = str(sub_csv)
-        return 'dataset_push'
+        item['submission_csv'] = str(sub_csv) if sub_csv is not None else ''
+        k_src = _find_kernel_dir(bundle_dir)
+        orig_meta = load(k_src / 'kernel-metadata.json')
+        code_name = orig_meta.get('code_file')
+        if not code_name or not (k_src / code_name).is_file():
+            raise ValueError('kernel-metadata.json code_file is missing inside bundle_dir')
+        if _has_custom_payload(bundle_dir, k_src, code_name):
+            return 'dataset_push'
+        return 'kernel_push'
     item['submission_csv'] = str(sub_csv)
     return 'submit_pending'
 
@@ -552,17 +641,25 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     dataset_ref = f'{owner}/{dataset_slug}'
     kernel_ref = f'{owner}/{kernel_slug}'
 
-    # Copy bundle payload except kernel metadata and workspace internals.
-    for child in sorted(bundle_dir.iterdir()):
-        if child.name in EXCLUDED_BUNDLE_NAMES or child == k_src:
-            if child == k_src:
-                for sub in sorted(child.iterdir()):
-                    if sub.name not in ('kernel-metadata.json', code_name) and sub.name not in EXCLUDED_BUNDLE_NAMES:
-                        dest = upload / sub.name
-                        if sub.is_dir():
-                            shutil.copytree(sub, dest, ignore=shutil.ignore_patterns(*EXCLUDED_BUNDLE_NAMES))
-                        else:
-                            shutil.copy2(sub, dest)
+    # Copy bundle payload except kernel metadata, workspace internals, and external read-only symlinks.
+    bundle_root = bundle_dir.resolve()
+    k_resolved = k_src.resolve()
+    for child in sorted(bundle_root.iterdir()):
+        if child.name in EXCLUDED_BUNDLE_NAMES or _is_external_symlink(child, bundle_root):
+            continue
+        if k_resolved == bundle_root and child.name in ('kernel-metadata.json', code_name):
+            continue
+        if child.resolve() == k_resolved:
+            for sub in sorted(child.iterdir()):
+                if sub.name in ('kernel-metadata.json', code_name) or sub.name in EXCLUDED_BUNDLE_NAMES:
+                    continue
+                if _is_external_symlink(sub, bundle_root):
+                    continue
+                dest = upload / sub.name
+                if sub.is_dir():
+                    shutil.copytree(sub, dest, ignore=shutil.ignore_patterns(*EXCLUDED_BUNDLE_NAMES))
+                else:
+                    shutil.copy2(sub, dest)
             continue
         dest = upload / child.name
         if child.is_dir():
@@ -570,43 +667,43 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
         else:
             shutil.copy2(child, dest)
 
-    # Ensure upload directory always contains at least one file so Kaggle dataset upload succeeds.
-    if not any(upload.iterdir()):
-        (upload / 'README.txt').write_text('Self-contained kernel submission.\n')
-    save(upload / 'dataset-metadata.json', {
-        'id': dataset_ref,
-        'title': dataset_slug,
-        'licenses': [{'name': 'other'}],
-        'description': 'Private frozen MID inference assets from RSI run.',
-    })
-
-    # Copy notebook code and prepend lightweight mount symlink helper for /kaggle/input assets.
-    setup = (
-        "from pathlib import Path\n"
-        "import os\n"
-        f"_mid_mounts = [p for p in Path('/kaggle/input').rglob({dataset_slug!r}) if p.is_dir()]\n"
-        "if _mid_mounts:\n"
-        "    os.environ.setdefault('RSI_MID_ASSET_ROOT', str(_mid_mounts[0]))\n"
-        "    for _item in _mid_mounts[0].iterdir():\n"
-        "        _dst = Path.cwd() / _item.name\n"
-        "        if not _dst.exists():\n"
-        "            try: os.symlink(_item, _dst)\n"
-        "            except OSError: pass\n"
-    )
+    has_payload = any(upload.iterdir())
     code_src = k_src / code_name
     code_dst = kernel / code_name
-    if code_src.suffix == '.ipynb':
-        nb = json.loads(code_src.read_text())
-        nb.setdefault('cells', []).insert(0, {
-            'id': 'rsi-mid-assets', 'cell_type': 'code', 'execution_count': None,
-            'metadata': {}, 'outputs': [], 'source': setup,
-        })
-        save(code_dst, nb)
-    else:
-        code_dst.write_text(setup + '\n' + code_src.read_text())
-
     ds_sources = [s for s in (orig_meta.get('dataset_sources') or []) if s and s != dataset_ref]
-    ds_sources.append(dataset_ref)
+
+    if has_payload:
+        save(upload / 'dataset-metadata.json', {
+            'id': dataset_ref,
+            'title': dataset_slug,
+            'licenses': [{'name': 'other'}],
+            'description': 'Private frozen MID inference assets from RSI run.',
+        })
+        setup = (
+            "from pathlib import Path\n"
+            "import os\n"
+            f"_mid_mounts = [p for p in Path('/kaggle/input').rglob({dataset_slug!r}) if p.is_dir()]\n"
+            "if _mid_mounts:\n"
+            "    os.environ.setdefault('RSI_MID_ASSET_ROOT', str(_mid_mounts[0]))\n"
+            "    for _item in _mid_mounts[0].iterdir():\n"
+            "        _dst = Path.cwd() / _item.name\n"
+            "        if not _dst.exists():\n"
+            "            try: os.symlink(_item, _dst)\n"
+            "            except OSError: pass\n"
+        )
+        if code_src.suffix == '.ipynb':
+            nb = json.loads(code_src.read_text())
+            nb.setdefault('cells', []).insert(0, {
+                'id': 'rsi-mid-assets', 'cell_type': 'code', 'execution_count': None,
+                'metadata': {}, 'outputs': [], 'source': setup,
+            })
+            save(code_dst, nb)
+        else:
+            code_dst.write_text(setup + '\n' + code_src.read_text())
+        ds_sources.append(dataset_ref)
+    else:
+        shutil.copy2(code_src, code_dst)
+
     meta = {
         'id': kernel_ref,
         'title': kernel_slug,
@@ -620,14 +717,14 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
         'dataset_sources': ds_sources,
         'model_sources': list(orig_meta.get('model_sources') or []),
         'competition_sources': [comp],
-        'kernel_sources': [],
+        'kernel_sources': list(orig_meta.get('kernel_sources') or []),
     }
     if meta['enable_gpu'] and orig_meta.get('machine_shape'):
         meta['machine_shape'] = orig_meta['machine_shape']
     if orig_meta.get('docker_image'):
         meta['docker_image'] = orig_meta['docker_image']
     save(kernel / 'kernel-metadata.json', meta)
-    return upload, kernel, dataset_ref, kernel_ref
+    return (upload if has_payload else None), kernel, (dataset_ref if has_payload else None), kernel_ref
 
 
 def _owner_for_api(api, settings):
@@ -691,11 +788,16 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
     reserve = int((ledger.get('quota') or {}).get('reserve_final', (settings or {}).get('reserve_final', 1)) or 1)
     try:
         if phase == 'queued':
-            item['phase'] = _run_local_check(item, settings, run_dir, delivery_validator, deadline_epoch)
+            item['phase'] = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
         elif phase == 'dataset_push':
             owner = _owner_for_api(api, settings)
             upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
-            item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir), upload_dir=str(upload))
+            item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir),
+                        upload_dir=str(upload) if upload is not None else None)
+            if upload is None or dataset_ref is None:
+                item['phase'] = 'kernel_push'
+                item['updated_epoch'] = time.time()
+                return item
             if item.get('dataset_created'):
                 resp = api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
                                                   convert_to_csv=False, dir_mode='zip')
@@ -722,6 +824,11 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             elif 'error' in st or 'fail' in st:
                 raise RuntimeError(f'Dataset indexing failed: {st}')
         elif phase == 'kernel_push':
+            if not item.get('kernel_dir') or not Path(str(item['kernel_dir'])).is_dir():
+                owner = _owner_for_api(api, settings)
+                upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
+                item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir),
+                            upload_dir=str(upload) if upload is not None else None)
             timeout = str((settings or {}).get('kernel_timeout_seconds', 3600))
             resp = api.kernels_push(item['kernel_dir'], timeout=timeout)
             err = _field(resp, 'error')
@@ -734,13 +841,15 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             resp = _retry_net(lambda: api.kernels_status(item['kernel']))
             raw_status = str(_field(resp, 'status', default='')).upper()
             if 'COMPLETE' in raw_status:
+                sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
                 out_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key'], 40) / 'kernel-output'
                 out_dir.mkdir(parents=True, exist_ok=True)
-                _retry_net(lambda: api.kernels_output(item['kernel'], str(out_dir), file_pattern=r'^submission\.csv$',
+                _retry_net(lambda: api.kernels_output(item['kernel'], str(out_dir),
+                                                      file_pattern=rf'^{re.escape(sub_name)}$',
                                                       force=True, quiet=True, page_size=50))
-                sub_out = out_dir / 'submission.csv'
+                sub_out = out_dir / sub_name
                 if not sub_out.is_file() or sub_out.stat().st_size == 0:
-                    raise RuntimeError('Kaggle kernel completed without submission.csv output')
+                    raise RuntimeError(f'Kaggle kernel completed without {sub_name} output')
                 item['phase'] = 'submit_pending'
             elif 'ERROR' in raw_status or 'CANCEL' in raw_status:
                 msg = _field(resp, 'failure_message', 'failureMessage', default=raw_status)
@@ -768,8 +877,9 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             item['submit_attempted'] = True
             try:
                 if item.get('is_kernels_only'):
+                    sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
                     resp = api.competition_submit_code(
-                        file_name='submission.csv', message=msg, competition=comp,
+                        file_name=sub_name, message=msg, competition=comp,
                         kernel=item['kernel'], kernel_version=int(item['kernel_version']), quiet=True,
                     )
                 else:
@@ -821,7 +931,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             if target is not None:
                 st = str(_field(target, 'status', default=''))
                 err_desc = _field(target, 'error_description', default='') or ''
-                raw_score = _field(target, 'public_score', default=None)
+                raw_score = _field(target, 'public_score', 'publicScore', default=None)
                 if 'COMPLETE' in st.upper():
                     try:
                         val = float(raw_score)
@@ -852,7 +962,7 @@ def sanitize_feedback(ledger, task_id=None):
         items = [x for x in items if x.get('task_id') == task_id]
     safe_fields = ('task_id', 'candidate', 'phase', 'is_kernels_only', 'dataset', 'kernel',
                    'kernel_version', 'submission_ref', 'public_score', 'submission_status',
-                   'error', 'quota_consumed', 'updated_epoch')
+                   'deduped_from', 'error', 'quota_consumed', 'updated_epoch')
     used = _quota_consumed_count(ledger)
     max_mid = int(ledger.get('max_mid', 0) or 0)
     return {

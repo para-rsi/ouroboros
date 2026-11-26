@@ -114,5 +114,225 @@ class TypeCValidatorTests(unittest.TestCase):
             self.assertIn("empty", res["error"].lower())
 
 
+class FakeTypeCKaggleAPI:
+    def __init__(self, output_filename="submission.parquet", score=0.731):
+        self.output_filename = output_filename
+        self.score = score
+        self.dataset_created = []
+        self.pushed_kernels = []
+        self.submitted = []
+
+    def get_config_value(self, key):
+        return "testowner"
+
+    def dataset_create_new(self, folder, **kwargs):
+        self.dataset_created.append(folder)
+        return {"error": None}
+
+    def dataset_status(self, ref):
+        return "ready"
+
+    def kernels_push(self, folder, **kwargs):
+        meta = json.loads((Path(folder) / "kernel-metadata.json").read_text())
+        self.pushed_kernels.append(meta)
+        return {"versionNumber": 1, "error": None}
+
+    def kernels_status(self, ref):
+        return {"status": "COMPLETE"}
+
+    def kernels_output(self, ref, path, file_pattern=None, **kwargs):
+        out = Path(path) / self.output_filename
+        out.write_bytes(b"PAR1fake")
+
+    def competition_submissions(self, comp, page_size=50):
+        subs = []
+        for idx, sub in enumerate(self.submitted, 1):
+            subs.append({
+                "ref": str(90000 + idx),
+                "description": sub["message"],
+                "status": "COMPLETE",
+                "publicScore": str(self.score),
+            })
+        return subs
+
+    def competition_submit_code(self, file_name, message, competition, kernel, kernel_version, quiet=True):
+        self.submitted.append({
+            "file_name": file_name,
+            "message": message,
+            "competition": competition,
+            "kernel": kernel,
+            "kernel_version": kernel_version,
+        })
+        return {"ref": str(90000 + len(self.submitted))}
+
+    def competitions_list(self, search=None):
+        return [{"ref": search, "maxDailySubmissions": 5, "isKernelsSubmissionsOnly": True, "submissionsDisabled": False}]
+
+
+class MidPublisherTypeCTests(unittest.TestCase):
+    def test_type_c_parquet_preserves_kernel_sources_and_skips_empty_dataset(self):
+        from rsi_ml import mid_publisher
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            ws = run_dir / "inputs" / "startpoint"
+            ws.mkdir(parents=True)
+            (ws / "solve.py").write_text("print('hi')\n")
+            (ws / "kernel-metadata.json").write_text(json.dumps({
+                "id": "orig/ntl-0724",
+                "code_file": "solve.py",
+                "enable_gpu": True,
+                "enable_internet": False,
+                "dataset_sources": ["jamesliebel/glm53-iq3xxs-segs-a-mirror"],
+                "model_sources": ["qwen-lm/qwen-3/Transformers/8b/1"],
+                "kernel_sources": ["estopadilla/ntl-glm-prefix-ab", "lucasboesen/name-that-llm-glm4-9b-trunc25"],
+            }))
+            dir_req = run_dir / "control" / "mid-director-requests"
+            dir_req.mkdir(parents=True)
+            (dir_req / "t0-baseline.json").write_text(json.dumps({
+                "task_id": "t0-baseline",
+                "workspace": str(ws),
+                "candidate": "t0-baseline",
+                "submission_csv": "",
+                "bundle_dir": str(ws),
+            }))
+            api = FakeTypeCKaggleAPI(output_filename="submission.parquet", score=0.724)
+            settings = {
+                "enabled": True,
+                "competition": "name-that-llm",
+                "mode": "fixed",
+                "daily_limit": 5,
+                "used_today": 0,
+                "reserve_final": 1,
+                "is_kernels_only": True,
+                "submission_filename": "submission.parquet",
+                "kaggle_owner": "testowner",
+            }
+            fb = None
+            for _ in range(8):
+                fb = mid_publisher.step_once(run_dir, settings, {"t0-baseline": str(ws)}, api=api)
+                if fb["items"] and fb["items"][0]["phase"] in ("scored", "failed"):
+                    break
+            self.assertEqual(fb["items"][0]["phase"], "scored", fb)
+            self.assertAlmostEqual(fb["items"][0]["public_score"], 0.724)
+            self.assertEqual(len(api.dataset_created), 0)
+            self.assertEqual(len(api.pushed_kernels), 1)
+            self.assertEqual(
+                api.pushed_kernels[0]["kernel_sources"],
+                ["estopadilla/ntl-glm-prefix-ab", "lucasboesen/name-that-llm-glm4-9b-trunc25"],
+            )
+            self.assertEqual(api.submitted[0]["file_name"], "submission.parquet")
+
+    def test_content_hash_dedup_blocks_duplicate_bundle_across_candidate_ids(self):
+        from rsi_ml import mid_publisher
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            ws = run_dir / "tasks" / "t1" / "workspace"
+            ws.mkdir(parents=True)
+            (ws / "solve.py").write_text("print('same')\n")
+            (ws / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/s", "code_file": "solve.py", "enable_internet": False
+            }))
+            dir_req = run_dir / "control" / "mid-director-requests"
+            dir_req.mkdir(parents=True)
+            (dir_req / "c1.json").write_text(json.dumps({
+                "task_id": "t1", "workspace": str(ws), "candidate": "c1",
+                "submission_csv": "", "bundle_dir": str(ws),
+            }))
+            api = FakeTypeCKaggleAPI(output_filename="submission.csv", score=0.515)
+            settings = {
+                "enabled": True,
+                "competition": "enveda", "mode": "fixed", "daily_limit": 5,
+                "used_today": 0, "reserve_final": 1, "is_kernels_only": True,
+                "kaggle_owner": "testowner",
+            }
+            fb = None
+            for _ in range(8):
+                fb = mid_publisher.step_once(run_dir, settings, {"t1": str(ws)}, api=api)
+                if fb["items"] and fb["items"][0]["phase"] in ("scored", "failed"):
+                    break
+            self.assertEqual(fb["items"][0]["phase"], "scored", fb)
+            self.assertEqual(len(api.submitted), 1)
+            (dir_req / "c2.json").write_text(json.dumps({
+                "task_id": "t1", "workspace": str(ws), "candidate": "c2",
+                "submission_csv": "", "bundle_dir": str(ws),
+            }))
+            fb = mid_publisher.step_once(run_dir, settings, {"t1": str(ws)}, api=api)
+            c2 = next(x for x in fb["items"] if x["candidate"] == "c2")
+            self.assertEqual(c2["phase"], "deduped_existing", c2)
+            self.assertAlmostEqual(c2["public_score"], 0.515)
+            self.assertEqual(len(api.submitted), 1)
+            self.assertEqual(fb["used_mid"], 1)
+
+    def test_candidate_evaluation_skips_external_ro_symlink_and_blocks_forbidden_symlink(self):
+        import os, sys
+        from rsi_ml.candidate_evaluation import evaluate as eval_candidate
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ro_data = root / "ro_models"
+            ro_data.mkdir()
+            (ro_data / "big.bin").write_bytes(b"X" * 1024)
+            truth = root / "host-private-truth"
+            truth.mkdir()
+            (truth / "ans.csv").write_text("id,y\n1,1\n")
+
+            ws = root / "ws"
+            ws.mkdir()
+            dev_pred = ws / "dev.csv"
+            dev_pred.write_text("id,y\n1,1\n")
+            bdir = ws / "bundle"
+            bdir.mkdir()
+            (bdir / "run.py").write_text("print('ok')\n")
+            (bdir / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/s", "code_file": "run.py", "enable_internet": False
+            }))
+            os.symlink(ro_data, bdir / "models")
+
+            scorer = root / "score.py"
+            scorer.write_text(
+                "import json, sys; from pathlib import Path\n"
+                "Path(sys.argv[4]).write_text(json.dumps({'valid': True, 'dev_score': 0.5}))\n"
+            )
+            val_script = Path(__file__).resolve().parents[1] / "src/rsi_ml/type_c_validator.py"
+            ev = eval_candidate({
+                "candidate": str(dev_pred),
+                "delivery_candidate": str(bdir),
+                "workspace": str(ws),
+                "evidence": str(root / "ev1"),
+                "deadline_epoch": 9999999999.0,
+                "allow_readonly_symlinks": True,
+                "forbidden_symlink_roots": [str(truth)],
+                "evaluation": {"metric": "dev_score", "mode": "max", "command": [
+                    sys.executable, str(scorer), "--candidate", "{candidate}", "--output", "{output}"
+                ]},
+                "delivery_validation": {"metric": "delivery_valid", "mode": "max", "command": [
+                    sys.executable, str(val_script), "--candidate", "{candidate}", "--output", "{output}"
+                ]},
+            })
+            self.assertTrue(ev["delivery"]["valid"], ev["delivery"])
+            with zipfile.ZipFile(ev["delivery"]["candidate"]) as zf:
+                self.assertNotIn("models/big.bin", zf.namelist())
+
+            os.symlink(truth / "ans.csv", bdir / "leak.csv")
+            ev2 = eval_candidate({
+                "candidate": str(dev_pred),
+                "delivery_candidate": str(bdir),
+                "workspace": str(ws),
+                "evidence": str(root / "ev2"),
+                "deadline_epoch": 9999999999.0,
+                "allow_readonly_symlinks": True,
+                "forbidden_symlink_roots": [str(truth)],
+                "evaluation": {"metric": "dev_score", "mode": "max", "command": [
+                    sys.executable, str(scorer), "--candidate", "{candidate}", "--output", "{output}"
+                ]},
+                "delivery_validation": {"metric": "delivery_valid", "mode": "max", "command": [
+                    sys.executable, str(val_script), "--candidate", "{candidate}", "--output", "{output}"
+                ]},
+            })
+            self.assertFalse(ev2["delivery"]["valid"])
+            self.assertIn("forbidden", ev2["delivery"]["reason"].lower())
+
+
 if __name__ == "__main__":
     unittest.main()

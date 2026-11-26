@@ -125,10 +125,18 @@ def _evaluate(request):
     if scope=='delivery' and candidate.is_dir():
         # The Host owns one immutable package format; researchers can supply
         # their complete directory without implementing another archive layer.
+        allow_ro = bool(request.get('allow_readonly_symlinks', False))
+        forbidden = [Path(r).resolve() for r in (request.get('forbidden_symlink_roots') or []) if r]
         with tempfile.TemporaryDirectory(prefix='delivery-input-',dir=folder) as staging:
             archive=Path(staging)/(candidate.name+'.zip')
             with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as bundle:
                 for source in sorted(candidate.rglob('*')):
+                    if source.is_symlink():
+                        target = source.resolve(strict=False)
+                        if any(target.is_relative_to(f) for f in forbidden):
+                            raise ValueError('Symlink targets forbidden root: ' + str(source))
+                        if allow_ro and not target.is_relative_to(candidate):
+                            continue
                     if not source.is_file():continue
                     info=zipfile.ZipInfo(source.relative_to(candidate).as_posix())
                     info.external_attr=(source.stat().st_mode & 0xffff)<<16
@@ -257,10 +265,15 @@ def evaluate(request):
     try:
         if request.get('delivery_input_error'):
             raise ValueError(request['delivery_input_error'])
-        result = _evaluate({'candidate': request.get('delivery_candidate') or request['candidate'],
+        deliv_req = {'candidate': request.get('delivery_candidate') or request['candidate'],
             'development_candidate': receipt['candidate'], 'evaluation': settings,
             'scope': 'delivery', 'evidence': str(folder), 'workspace': request['workspace'],
-            'deadline_epoch': request['deadline_epoch']})
+            'deadline_epoch': request['deadline_epoch']}
+        if request.get('allow_readonly_symlinks'):
+            deliv_req['allow_readonly_symlinks'] = True
+        if request.get('forbidden_symlink_roots'):
+            deliv_req['forbidden_symlink_roots'] = list(request['forbidden_symlink_roots'])
+        result = _evaluate(deliv_req)
         if result['value'] != 1:
             raise ValueError('Delivery validator must report delivery_valid=1')
         delivery.update(valid=True, candidate=result['candidate'], results=result['results'])
