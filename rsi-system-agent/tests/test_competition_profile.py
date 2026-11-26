@@ -296,6 +296,119 @@ class DirectorCompetitionProfileTests(unittest.TestCase):
             self.assertTrue(ctrl.choose_best())
             self.assertEqual(ctrl.state["selection"]["task_id"], "t2")
 
+    def test_review_regressions_c2_c3_c5_i5_i6_i7(self):
+        import os
+        import director
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # I6: relative external symlink survives 1st snapshot -> 2nd snapshot!
+            ext_models = root / "shared_models"
+            ext_models.mkdir()
+            (ext_models / "w.bin").write_bytes(b"weights")
+            cfg, sp_dir = self._make_base_config(root)
+            os.symlink(os.path.relpath(ext_models, sp_dir), sp_dir / "models")
+            run_dir = root / "run"
+            ctrl = director.Controller(run_dir, cfg)
+            # 2nd snapshot from inputs/startpoint -> executor workspace must NOT raise Broken symlink
+            ws_dst = run_dir / "tasks" / "t_snap" / "workspace"
+            director.snapshot(
+                run_dir / "inputs" / "startpoint",
+                ws_dst,
+                allow_readonly_symlinks=True,
+            )
+            self.assertTrue((ws_dst / "models" / "w.bin").is_file())
+
+            # C3: dedicated live/board/BOARD.md exists for Executor RO chroot mount
+            self.assertTrue((run_dir / "live" / "board" / "BOARD.md").is_file())
+
+            # I5: Turn-0 dispatch in competition profile does NOT require opening directions inventory
+            ctrl.config["backend"] = "native"
+            ctrl.apply_decision({
+                "id": "d0",
+                "based_on_revision": ctrl.state["revision"],
+                "action": "dispatch",
+                "reason": "Launch floor line directly",
+                "evidence_refs": ["GOAL.md"],
+                "mid_submit": None,
+                "tasks": [{
+                    "id": "t1",
+                    "line_id": "line-floor",
+                    "question": "q1",
+                    "hypothesis": "h1",
+                    "startpoint": str(run_dir / "inputs" / "startpoint"),
+                    "metrics": {"primary": "dev_score", "direction": "max"},
+                    "rules": ["zero-nist"],
+                    "budget": {"seconds": 600},
+                    "return_conditions": ["done"],
+                    "boundaries": ["offline"],
+                }],
+            })
+            self.assertIn("t1", ctrl.state["tasks"])
+
+            # C2: Type C mid_submit with submission_csv=None, bundle_dir=<dir> must NOT be hijacked by dev_preds.csv
+            ws1 = Path(ctrl.state["tasks"]["t1"]["workspace"])
+            bundle_v2 = ws1 / "bundle_v2"
+            bundle_v2.mkdir(parents=True)
+            (bundle_v2 / "solve.py").write_text("print('v2')\n")
+            (bundle_v2 / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/s", "code_file": "solve.py", "enable_internet": False
+            }))
+            dev_csv = ws1 / "dev_preds.csv"
+            dev_csv.write_text("id,y\n1,0.5\n")
+            ctrl.state["tasks"]["t1"]["return"] = {
+                "status": "completed",
+                "candidate": {"path": str(dev_csv)},
+                "artifacts": [str(dev_csv)],
+            }
+            ctrl.config["mid_submissions"] = {
+                "enabled": True, "competition": "enveda", "is_kernels_only": True,
+            }
+            ctrl.state["mid_quota"] = {"status": "ready", "max_mid": 2, "is_kernels_only": True}
+            plugin = MidPublisherPlugin()
+            plugin.queue_director_mid(ctrl, {
+                "task_id": "t1",
+                "candidate": "t1:2",
+                "submission_csv": None,
+                "bundle_dir": str(bundle_v2),
+            })
+            staged = json.loads((run_dir / "control" / "mid-director-requests" / "t1-2.json").read_text())
+            self.assertEqual(staged["submission_csv"], "")
+            self.assertEqual(staged["bundle_dir"], str(bundle_v2.resolve()))
+
+            # C5: multi-checkpoint same task_id must NOT misattribute LB score to unsubmitted checkpoint!
+            f1 = run_dir / "t1_c1.csv"
+            f2 = run_dir / "t1_c2.csv"
+            f1.write_text("id,y\n1,0.99\n")
+            f2.write_text("id,y\n1,0.52\n")
+            ctrl.state["candidates"] = [
+                {
+                    "id": "t1:1", "task_id": "t1",
+                    "return": {"status": "completed", "candidate": {"path": str(f1)}, "evaluation": {"results": {"dev_score": 0.99}}},
+                },
+                {
+                    "id": "t1:2", "task_id": "t1",
+                    "return": {"status": "completed", "candidate": {"path": str(f2)}, "evaluation": {"results": None}},
+                },
+            ]
+            # Only t1:2 was submitted (even under a custom short slug, tied via rec::t1:2)
+            ctrl.state["mid_public_scores"] = {"t1::t1-reg": 0.560, "rec::t1:2": 0.560}
+            self.assertIsNone(ctrl._candidate_public_score("t1", "t1:1"))
+            self.assertAlmostEqual(ctrl._candidate_public_score("t1", "t1:2"), 0.560)
+            self.assertTrue(ctrl.choose_best())
+            self.assertEqual(ctrl.state["selection"]["source"], str(f2))
+
+            # I7: failed task without candidate appears in BOARD.md as dead end
+            ctrl.state["tasks"]["t_fail"] = {
+                "status": "failed",
+                "workspace": str(run_dir / "tasks" / "t_fail" / "workspace"),
+                "task": {"line_id": "line-breakthrough"},
+                "return": {"status": "failed", "reason": "OOM on batch 64"},
+            }
+            ctrl.refresh_shared_board()
+            btxt = (run_dir / "live" / "board" / "BOARD.md").read_text(encoding="utf-8")
+            self.assertIn("t_fail", btxt)
+            self.assertIn("OOM on batch 64", btxt)
+
 
 if __name__ == "__main__":
     unittest.main()

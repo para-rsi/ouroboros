@@ -44,6 +44,13 @@ class MidPublisherPlugin(ControllerPlugin):
     def prompt_guidance(self, role, controller):
         if controller is not None and not self.enabled(controller):
             return None
+        if controller is not None and hasattr(controller, '_is_competition') and controller._is_competition():
+            if role == 'director':
+                return (
+                    'MID校准已开启（remaining_mid>=1 且已预留 final）：Type C 里程碑直接在 DECISION 中写 '
+                    'mid_submit:{task_id,candidate,submission_csv:null,bundle_dir}，宿主异步推 Kaggle 离线运行并回传 public_score。'
+                )
+            return None
         if role == 'director':
             return (
                 '若上下文存在mid_submissions且remaining_mid>=1，说明宿主已按该比赛真实日限额（扣除了当日已用并预留final）'
@@ -259,7 +266,22 @@ class MidPublisherPlugin(ControllerPlugin):
                 or self.normalize_candidate_id(rec_id, tid, None) == cand
             )
 
-        if not sub_csv:
+        is_kernels_only = bool(
+            (controller.state.get('mid_quota') or {}).get(
+                'is_kernels_only',
+                self._mid_config(controller).get('is_kernels_only', False),
+            )
+        )
+        bundle_raw = spec.get('bundle_dir', '')
+        bundle_val = ''
+        if isinstance(bundle_raw, str) and bundle_raw:
+            resolved_bundle = Path(bundle_raw)
+            resolved_bundle = (ws / resolved_bundle).resolve() if not resolved_bundle.is_absolute() else resolved_bundle.resolve()
+            if not resolved_bundle.is_dir() or not any(resolved_bundle.is_relative_to(r) for r in roots):
+                raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
+            bundle_val = str(resolved_bundle)
+
+        if not sub_csv and not (is_kernels_only and bundle_val):
             ret = entry.get('return') or {}
             dv = ret.get('delivery_validation') or {}
             if dv.get('valid') is not False:
@@ -303,21 +325,6 @@ class MidPublisherPlugin(ControllerPlugin):
                     art_candidates.sort(key=lambda item: item[0])
                     sub_csv = art_candidates[0][1]
 
-        is_kernels_only = bool(
-            (controller.state.get('mid_quota') or {}).get(
-                'is_kernels_only',
-                self._mid_config(controller).get('is_kernels_only', False),
-            )
-        )
-        bundle_raw = spec.get('bundle_dir', '')
-        bundle_val = ''
-        if isinstance(bundle_raw, str) and bundle_raw:
-            resolved_bundle = Path(bundle_raw)
-            resolved_bundle = (ws / resolved_bundle).resolve() if not resolved_bundle.is_absolute() else resolved_bundle.resolve()
-            if not resolved_bundle.is_dir() or not any(resolved_bundle.is_relative_to(r) for r in roots):
-                raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
-            bundle_val = str(resolved_bundle)
-
         resolved_sub = None
         if isinstance(sub_csv, str) and sub_csv:
             cand_sub = Path(sub_csv)
@@ -328,34 +335,39 @@ class MidPublisherPlugin(ControllerPlugin):
         elif not (is_kernels_only and bundle_val):
             raise ValueError('mid_submit requires submission_csv or a delivery-validated candidate')
 
+        matched_rec_id = ''
         dev_cand_val = ''
         raw_dev_spec = spec.get('development_candidate')
         if isinstance(raw_dev_spec, str) and raw_dev_spec:
             picked_dev = _pick_owned_file(raw_dev_spec)
             if picked_dev and (resolved_sub is None or Path(picked_dev).resolve() != resolved_sub):
                 dev_cand_val = picked_dev
-        if not dev_cand_val:
-            for rec in reversed(controller.state.get('candidates') or []):
-                c_ret = rec.get('return') or {}
-                c_obj = c_ret.get('candidate')
-                if not isinstance(c_obj, dict):
-                    continue
-                c_deliv = _pick_owned_file(c_obj.get('delivery_path'))
-                c_dv_path = _pick_owned_file((c_ret.get('delivery_validation') or {}).get('candidate'))
-                matched = (
-                    _matches_candidate_id(rec)
-                    or (resolved_sub is not None and c_deliv is not None and Path(c_deliv).resolve() == resolved_sub)
-                    or (resolved_sub is not None and c_dv_path is not None and Path(c_dv_path).resolve() == resolved_sub)
-                )
-                if not matched:
-                    continue
+        for rec in reversed(controller.state.get('candidates') or []):
+            c_ret = rec.get('return') or {}
+            c_obj = c_ret.get('candidate')
+            if not isinstance(c_obj, dict):
+                continue
+            c_deliv = _pick_owned_file(c_obj.get('delivery_path'))
+            c_dv_path = _pick_owned_file((c_ret.get('delivery_validation') or {}).get('candidate'))
+            matched = (
+                _matches_candidate_id(rec)
+                or (resolved_sub is not None and c_deliv is not None and Path(c_deliv).resolve() == resolved_sub)
+                or (resolved_sub is not None and c_dv_path is not None and Path(c_dv_path).resolve() == resolved_sub)
+            )
+            if not matched:
+                continue
+            if not matched_rec_id and rec.get('id'):
+                matched_rec_id = str(rec['id'])
+            if not dev_cand_val:
                 picked_dev = _pick_owned_file(c_obj.get('path'))
                 if picked_dev and (resolved_sub is None or Path(picked_dev).resolve() != resolved_sub):
                     dev_cand_val = picked_dev
-                    break
+            if matched_rec_id and dev_cand_val:
+                break
         req_path = controller.root / 'control' / 'mid-director-requests' / (cand + '.json')
         payload = {
             'task_id': tid, 'workspace': str(ws), 'candidate': cand,
+            'candidate_record_id': matched_rec_id or None,
             'submission_csv': str(resolved_sub) if resolved_sub is not None else '',
             'bundle_dir': bundle_val,
             'replay_argv': list(spec.get('replay_argv') or []),
@@ -437,7 +449,16 @@ class MidPublisherPlugin(ControllerPlugin):
                         key = f"{row.get('task_id')}::{row.get('candidate')}"
                         snap = {'phase': phase, 'public_score': row.get('public_score'), 'error': row.get('error')}
                         if row.get('public_score') is not None:
-                            controller.state.setdefault('mid_public_scores', {})[key] = row['public_score']
+                            pub_val = float(row['public_score'])
+                            scores = controller.state.setdefault('mid_public_scores', {})
+                            scores[key] = pub_val
+                            if row.get('candidate_record_id'):
+                                scores[f"rec::{row['candidate_record_id']}"] = pub_val
+                            mode = ((controller.config.get('selection') or {}).get('mode')
+                                    or (controller.config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
+                            prev_best = controller.state.get('best_public_score')
+                            if prev_best is None or (pub_val > prev_best if mode == 'max' else pub_val < prev_best):
+                                controller.state['best_public_score'] = pub_val
                         if seen.get(key) != snap:
                             seen[key] = snap
                             changed.append({'key': key, **snap})

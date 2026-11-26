@@ -247,8 +247,17 @@ def snapshot(
                         copy_function=copy_workspace_entry if workspace_copy else shutil.copy2)
         # Owned copies must be writable even when the source snapshot is not,
         # except large immutable files hardlinked from an upstream workspace.
+        # Rewrite relative external symlinks to absolute targets so later re-snapshots stay valid.
         for copied in candidate.rglob('*'):
             if copied.is_symlink():
+                if allow_readonly_symlinks:
+                    rel = copied.relative_to(candidate)
+                    orig = source_resolved / rel
+                    if orig.is_symlink() and not os.path.isabs(os.readlink(orig)):
+                        resolved = orig.resolve(strict=False)
+                        if resolved.exists() and not resolved.is_relative_to(source_resolved):
+                            copied.unlink()
+                            copied.symlink_to(resolved)
                 continue
             if copied.is_file() and copied.resolve() in readonly_linked:
                 continue
@@ -443,8 +452,11 @@ class Controller:
             try:
                 for row in (read_json(fb_path).get('items') or []):
                     if row.get('public_score') is not None:
+                        val = float(row['public_score'])
                         key = f"{row.get('task_id')}::{row.get('candidate')}"
-                        scores[key] = float(row['public_score'])
+                        scores[key] = val
+                        if row.get('candidate_record_id'):
+                            scores[f"rec::{row['candidate_record_id']}"] = val
             except (OSError, ValueError, TypeError):
                 pass
         return scores
@@ -453,39 +465,49 @@ class Controller:
         score_map = self._mid_public_score_map() if scores is None else scores
         if not score_map:
             return None
-        cand_keys = []
+        exact_keys = []
         if rec_id:
-            cand_keys.extend([f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"])
-        cand_keys.append(f'{tid}::{tid}')
-        for k in cand_keys:
+            exact_keys.extend([f'rec::{rec_id}', f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"])
+        for k in exact_keys:
             val = score_map.get(k)
             if type(val) in (int, float) and math.isfinite(val):
                 return float(val)
-        matching = [
-            float(v) for k, v in score_map.items()
-            if k.startswith(f'{tid}::') and type(v) in (int, float) and math.isfinite(v)
-        ]
-        return matching[-1] if len(matching) == 1 else None
+        same_task_records = [r for r in self.state.get('candidates', []) if r.get('task_id') == tid]
+        if len(same_task_records) <= 1:
+            direct = score_map.get(f'{tid}::{tid}')
+            if type(direct) in (int, float) and math.isfinite(direct):
+                return float(direct)
+            matching = [
+                float(v) for k, v in score_map.items()
+                if k.startswith(f'{tid}::') and type(v) in (int, float) and math.isfinite(v)
+            ]
+            if len(matching) == 1:
+                return matching[0]
+        return None
+
+    def _board_path(self):
+        return self.root / 'live' / 'board' / 'BOARD.md'
 
     def refresh_shared_board(self):
         live = self.root / 'live'
-        live.mkdir(parents=True, exist_ok=True)
+        board_dir = live / 'board'
+        board_dir.mkdir(parents=True, exist_ok=True)
         scores = self._mid_public_score_map()
-        rows = []
+        mode = ((self.config.get('selection') or {}).get('mode')
+                or (self.config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
         t0_lb = scores.get('t0-baseline::t0-baseline')
         if t0_lb is None:
             t0_lb = (self.config.get('mid_submissions') or {}).get('t0_public_score')
-        rows.append((
-            't0-baseline',
-            'baseline',
-            'ready',
-            '-',
+        t0_row = (
+            't0-baseline', 'baseline', 'ready', '-',
             f'{float(t0_lb):.6f}' if type(t0_lb) in (int, float) and math.isfinite(t0_lb) else 'pending',
-            'Live open-source SOTA startpoint',
-            str(self.root / 'inputs/startpoint'),
-        ))
-        for rec in self.state.get('candidates', []):
+            'Live open-source SOTA startpoint', str(self.root / 'inputs/startpoint'),
+        )
+        entries = []
+        cand_tids = set()
+        for idx, rec in enumerate(self.state.get('candidates', [])):
             tid = rec.get('task_id', '')
+            cand_tids.add(tid)
             rec_id = rec.get('id', tid)
             ret = rec.get('return') or {}
             dev_val, _ = self._primary_score(ret)
@@ -493,25 +515,48 @@ class Controller:
             ws = (self.state.get('tasks', {}).get(tid) or {}).get('workspace', '-')
             line = (self.state.get('tasks', {}).get(tid) or {}).get('task', {}).get('line_id', rec.get('family', '-'))
             summary = str(ret.get('conclusion') or ret.get('reason') or '').replace('\n', ' ').replace('|', '/')[:100]
-            rows.append((
-                str(rec_id),
-                str(line),
-                str(ret.get('status') or '-'),
+            entries.append((idx, pub_val, dev_val, (
+                str(rec_id), str(line), str(ret.get('status') or '-'),
                 f'{dev_val:.6f}' if dev_val is not None else '-',
                 f'{pub_val:.6f}' if pub_val is not None else '-',
-                summary or '-',
-                str(ws),
-            ))
+                summary or '-', str(ws),
+            )))
+        # Include terminal failed/blocked/stopped tasks with no candidate so peers see dead ends.
+        offset = len(entries)
+        for tid, t_entry in self.state.get('tasks', {}).items():
+            if tid in cand_tids or t_entry.get('status') not in TERMINAL:
+                continue
+            ret = t_entry.get('return') or {}
+            line = (t_entry.get('task') or {}).get('line_id', tid)
+            summary = str(ret.get('reason') or ret.get('conclusion') or t_entry.get('status') or '').replace('\n', ' ').replace('|', '/')[:100]
+            entries.append((offset, None, None, (
+                str(tid), str(line), str(t_entry.get('status') or '-'), '-', '-',
+                summary or '-', str(t_entry.get('workspace', '-')),
+            )))
+            offset += 1
+
+        # Pin top-5 scored entries (real_LB first, then local_dev) + latest 35 rows.
+        scored_entries = [e for e in entries if e[1] is not None or e[2] is not None]
+        sign = -1.0 if mode == 'max' else 1.0
+        scored_entries.sort(key=lambda e: (
+            0 if e[1] is not None else 1,
+            sign * e[1] if e[1] is not None else 0.0,
+            sign * e[2] if e[2] is not None else 0.0,
+            e[0],
+        ))
+        pinned_ids = {e[0] for e in scored_entries[:5]}
+        pinned_rows = [e[3] for e in scored_entries[:5]]
+        recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
         header = [
             '# Shared Progress Board (BOARD.md)',
             '',
             '| candidate | line | status | local_dev | real_LB | summary | workspace |',
             '|---|---|---|---:|---:|---|---|',
         ]
-        # Keep T0 + latest 40 rows to keep board compact
-        shown = rows[:1] + rows[1:][-40:]
-        body = [f'| {" | ".join(r)} |' for r in shown]
-        (live / 'BOARD.md').write_text('\n'.join(header + body) + '\n', encoding='utf-8')
+        all_rows = [t0_row] + pinned_rows + recent_rows
+        content = '\n'.join(header + [f'| {" | ".join(r)} |' for r in all_rows]) + '\n'
+        (board_dir / 'BOARD.md').write_text(content, encoding='utf-8')
+        (live / 'BOARD.md').write_text(content, encoding='utf-8')
 
     def register_baselines(self):
         manifest=self.root/'inputs/STARTPOINT.json'
@@ -1103,6 +1148,8 @@ class Controller:
             if (self.root / 'candidates').exists():
                 spec['readonly'].append(str(self.root / 'candidates'))
         else:
+            if (self.config['condition'] == 'D' or self._is_competition()) and (self.root / 'live/board').is_dir():
+                spec['readonly'].append(str(self.root / 'live/board'))
             mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id')}
             for record in self.state['candidates']:
                 cand = (record.get('return') or {}).get('candidate')
@@ -1216,7 +1263,7 @@ class Controller:
             goal_file = self.root / 'inputs/GOAL.md'
             if goal_file.is_file():
                 context['goal_md'] = goal_file.read_text(encoding='utf-8')[:4096]
-            board_file = self.root / 'live/BOARD.md'
+            board_file = self._board_path()
             if board_file.is_file():
                 context['shared_board_path'] = str(board_file)
                 context['shared_board_tail'] = board_file.read_text(encoding='utf-8')[-3000:]
@@ -1246,7 +1293,12 @@ class Controller:
                 context['previous_checkpoint']={**context['previous_checkpoint'],
                     'research_progress':self.research_progress(tid if self.config['condition'] in ('S','I') else None),
                     'followup_candidate_id':entry.get('plan_followup_candidate_id')}
-            extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'executor', self) if g]
+            if self._is_competition():
+                mid_p = self._mid_plugin()
+                g = mid_p.prompt_guidance('executor', self) if mid_p is not None else None
+                extra_guidance = [g] if g else []
+            else:
+                extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'executor', self) if g]
             role_text = (self.root / 'inputs/executor_role.md').read_text()
             if extra_guidance:
                 role_text = role_text + '\n\n' + '\n\n'.join(extra_guidance)
@@ -1360,10 +1412,19 @@ class Controller:
         context['feedback_detail_location']={'file':str(self.root/'live/STATE.json'),
             'task_key':'tasks[task_id]','decisions_key':'decisions[decision_id]',
             'usage':'Read one selected record, not the entire state file.'}
+        scores_map = self._mid_public_score_map() if self._is_competition() else {}
         context['candidate_pool'] = [
-            {'id': r.get('id'), 'task_id': r['task_id'], **self.compact_return(r['return'])}
+            {
+                'id': r.get('id'),
+                'task_id': r['task_id'],
+                **({'public_score': self._candidate_public_score(r['task_id'], r.get('id'), scores=scores_map)}
+                   if self._is_competition() else {}),
+                **self.compact_return(r['return']),
+            }
             for r in self.state.get('candidates', [])
         ]
+        if self._is_competition() and self.state.get('best_public_score') is not None:
+            context['best_public_score'] = self.state['best_public_score']
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
         if self.config.get('solution_api'):
@@ -1401,18 +1462,23 @@ class Controller:
         goal_file = self.root / 'inputs/GOAL.md'
         if goal_file.is_file():
             context['goal_md'] = goal_file.read_text(encoding='utf-8')[:4096]
-        board_file = self.root / 'live/BOARD.md'
+        board_file = self._board_path()
         if board_file.is_file():
             context['shared_board_path'] = str(board_file)
             context['shared_board_tail'] = board_file.read_text(encoding='utf-8')[-3000:]
-        extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
-        if (context.get('model_zoo') or {}).get('families'):
-            extra_guidance.append(
-                '模型库与多起点档案（model_zoo）：当前已挂载可复现强基线/历史家族快照，'
-                '可将 startpoint 指向 model_zoo.families[*].resumable_startpoint 直接热继承代码与产物，'
-                '同时保留 deanchor=true 供白纸绿地探索。具体哪些方向热继承、哪些方向去锚破局以及何时跨族融合，'
-                '结合误差切片与残差自主决定。'
-            )
+        if self._is_competition():
+            mid_p = self._mid_plugin()
+            g = mid_p.prompt_guidance('director', self) if mid_p is not None else None
+            extra_guidance = [g] if g else []
+        else:
+            extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
+            if (context.get('model_zoo') or {}).get('families'):
+                extra_guidance.append(
+                    '模型库与多起点档案（model_zoo）：当前已挂载可复现强基线/历史家族快照，'
+                    '可将 startpoint 指向 model_zoo.families[*].resumable_startpoint 直接热继承代码与产物，'
+                    '同时保留 deanchor=true 供白纸绿地探索。具体哪些方向热继承、哪些方向去锚破局以及何时跨族融合，'
+                    '结合误差切片与残差自主决定。'
+                )
         role_text = (self.root / 'inputs/director_role.md').read_text()
         if extra_guidance:
             role_text = role_text + '\n\n' + '\n\n'.join(extra_guidance)
@@ -2111,11 +2177,15 @@ class Controller:
             'mode': self.config['task']['metrics'].get('direction', 'max')}
         if self.config.get('evaluation') or self.config.get('selection') or self.config['condition'] == 'I':
             scores = self._mid_public_score_map() if self._is_competition() else {}
-            scored = [
-                (tid, result, result['evaluation']['results'].get(rule['metric']),
-                 self._candidate_public_score(tid, rec_id, scores=scores) if self._is_competition() else None)
-                for tid, result, rec_id in candidates if isinstance(result['evaluation']['results'], dict)
-            ]
+            scored = []
+            for tid, result, rec_id in candidates:
+                ev_res = (result.get('evaluation') or {}).get('results')
+                pub_val = self._candidate_public_score(tid, rec_id, scores=scores) if self._is_competition() else None
+                if isinstance(ev_res, dict):
+                    dev_val = ev_res.get(rule['metric'])
+                    scored.append((tid, result, dev_val, pub_val))
+                elif pub_val is not None:
+                    scored.append((tid, result, None, pub_val))
             incomplete=[{'task_id':tid,'reason':result.get('delivery_validation',{}).get('reason','incomplete delivery')}
                         for tid,result,_,_ in scored if self.config.get('delivery_validation') and
                         result.get('delivery_validation',{}).get('valid') is not True]
@@ -2194,7 +2264,7 @@ class Controller:
             if chosen is not None and (not isinstance(chosen, dict) or not isinstance(chosen.get('task_id'), str) or not isinstance(chosen.get('path'), str)):
                 raise ValueError('Selected candidate requires task_id and path')
         if self.config['backend']=='native' and self.config['condition']=='D' and self.state['phase']=='research':
-            if action=='dispatch' and not self.state.get('direction_pool'):
+            if action=='dispatch' and not self.state.get('direction_pool') and not self._is_competition():
                 raise ValueError('Record the opening direction inventory before dispatch; no particular method or count is prescribed')
             if action=='dispatch' and any(not t.get('line_id') for t in decision['tasks']):
                 raise ValueError('Identify each hypothesis line with a stable line_id, including later handoffs')
@@ -2681,7 +2751,7 @@ class Controller:
                                 self.state['last_director_completed_epoch'] = time.time()
                                 meta = director.get('_snapshot_meta') or {}
                                 actual_sess = native_session(director['evidence']) or director.get('session')
-                                if self.config.get('director_session_reuse', self.config['backend'] == 'native') and actual_sess:
+                                if self._director_session_reuse_enabled() and actual_sess:
                                     prev_turns = int((self.state.get('director_session') or {}).get('turns', 0)) if director.get('resume') else 0
                                     self.state['director_session'] = {
                                         'session': actual_sess,
