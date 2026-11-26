@@ -224,10 +224,13 @@ def main(argv=None):
     parser.add_argument('operation', choices=['init', 'check', 'memory', 'turn', 'native-turn', 'resource-scope',
                                             'evaluate-candidate', 'prepare-startpoint', 'save-candidate',
                                             'publish-shared', 'close-gpu-jobs', 'mid-quota', 'mid-step',
-                                            'terminate-tree', 'candidate-gains', 'implementation-snapshot',
-                                            'gpu-job-status', *SCRIPTS])
+                                            'validate-type-c', 'terminate-tree', 'candidate-gains',
+                                            'implementation-snapshot', 'gpu-job-status', *SCRIPTS])
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.operation == 'validate-type-c':
+        from rsi_ml.type_c_validator import main as validate_type_c_main
+        return validate_type_c_main(args.arguments)
     if args.operation == 'terminate-tree':
         return _handle_terminate_tree(args.arguments)
     if args.operation == 'candidate-gains':

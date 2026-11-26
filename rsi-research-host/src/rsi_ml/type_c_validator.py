@@ -1,0 +1,198 @@
+"""Tier-2 static bundle contract validator for Kaggle Type C (kernels-only) submissions."""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import zipfile
+from pathlib import Path
+
+from rsi_ml.io import save
+
+EXCLUDED_NAMES = {
+    '.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+    'control', 'artifacts', 'RETURN.json', 'TASK.json', '.mcp.json',
+    'MID.json', 'MID_FEEDBACK.json', 'SAVE.json',
+    'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json',
+}
+TEXT_SCAN_EXTS = {'.py', '.ipynb', '.json', '.sh', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt'}
+MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024
+
+
+def _strip_ipython_cell(source: str) -> tuple[str | None, str]:
+    """Prepare a Jupyter code cell for ast.parse.
+
+    For ``%%writefile <target>``, validates the body when target ends with ``.py``
+    and skips AST parsing for non-Python files or shell/other cell magics.
+    Line magics (``%...``, ``!...``) are replaced with ``pass`` preserving indent.
+    """
+    lines = source.splitlines()
+    first_nonempty = next((ln.strip() for ln in lines if ln.strip()), '')
+    if first_nonempty.startswith('%%'):
+        parts = first_nonempty.split()
+        magic = parts[0]
+        if magic == '%%writefile':
+            target = next((p for p in parts[1:] if not p.startswith('-')), '')
+            idx = next(i for i, ln in enumerate(lines) if ln.strip() == first_nonempty)
+            body = '\n'.join(lines[idx + 1:])
+            if target.endswith('.py'):
+                return body, 'writefile_py'
+            return None, 'writefile_other'
+        return None, 'cell_magic'
+    cleaned = []
+    for ln in lines:
+        stripped = ln.lstrip()
+        if stripped.startswith(('%', '!')) or (stripped.endswith('?') and not stripped.startswith('#')):
+            cleaned.append(ln[:len(ln) - len(stripped)] + 'pass')
+        else:
+            cleaned.append(ln)
+    return '\n'.join(cleaned), 'python'
+
+
+def _check_python_syntax(code_name: str, raw_bytes: bytes) -> None:
+    text = raw_bytes.decode('utf-8')
+    if code_name.endswith('.py'):
+        ast.parse(text, filename=code_name)
+        return
+    if code_name.endswith('.ipynb'):
+        nb = json.loads(text)
+        cells = nb.get('cells')
+        if not isinstance(cells, list):
+            raise ValueError('Notebook missing cells list')
+        for idx, cell in enumerate(cells):
+            if not isinstance(cell, dict) or cell.get('cell_type') != 'code':
+                continue
+            src = cell.get('source', '')
+            if isinstance(src, list):
+                src = ''.join(src)
+            py_src, _ = _strip_ipython_cell(str(src))
+            if py_src is not None and py_src.strip():
+                ast.parse(py_src, filename=f'{code_name}:cell[{idx}]')
+        return
+    raise ValueError(f'Unsupported code_file extension: {code_name}')
+
+
+def _validate_metadata(meta: dict) -> str:
+    if not isinstance(meta, dict):
+        raise ValueError('kernel-metadata.json must be a JSON object')
+    code_file = meta.get('code_file')
+    if not isinstance(code_file, str) or not code_file.strip():
+        raise ValueError('kernel-metadata.json missing code_file')
+    if bool(meta.get('enable_internet', False)):
+        raise ValueError('Type C offline bundle must set enable_internet=false')
+    for field in ('dataset_sources', 'model_sources', 'kernel_sources', 'competition_sources'):
+        val = meta.get(field)
+        if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
+            raise ValueError(f'kernel-metadata.json field {field} must be a list of strings')
+    return code_file.strip()
+
+
+def _scan_forbidden(rel_name: str, data: bytes, compiled: list[tuple[str, re.Pattern]]) -> None:
+    if not compiled or len(data) > MAX_TEXT_SCAN_BYTES:
+        return
+    if Path(rel_name).suffix.lower() not in TEXT_SCAN_EXTS:
+        return
+    text = data.decode('utf-8', errors='replace')
+    for raw, pat in compiled:
+        if pat.search(text):
+            raise ValueError(f'Forbidden pattern {raw!r} matched in {rel_name}')
+
+
+def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None]], str]:
+    """Return map of posix_rel -> (size, bytes_if_text_under_cap), plus kernel prefix."""
+    entries: dict[str, tuple[int, bytes | None]] = {}
+    if candidate.is_dir():
+        for p in sorted(candidate.rglob('*')):
+            rel_parts = p.relative_to(candidate).parts
+            if any(part in EXCLUDED_NAMES for part in rel_parts):
+                continue
+            if p.is_symlink() and not p.exists():
+                raise ValueError(f'Broken symlink inside bundle: {p.relative_to(candidate).as_posix()}')
+            if not p.is_file():
+                continue
+            rel = p.relative_to(candidate).as_posix()
+            sz = p.stat().st_size
+            data = p.read_bytes() if (p.suffix.lower() in TEXT_SCAN_EXTS and sz <= MAX_TEXT_SCAN_BYTES) else None
+            entries[rel] = (sz, data)
+    elif candidate.is_file() and candidate.suffix.lower() == '.zip':
+        with zipfile.ZipFile(candidate, 'r') as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = info.filename.lstrip('./')
+                rel_parts = Path(rel).parts
+                if any(part in EXCLUDED_NAMES for part in rel_parts):
+                    continue
+                sz = info.file_size
+                data = zf.read(info.filename) if (Path(rel).suffix.lower() in TEXT_SCAN_EXTS and sz <= MAX_TEXT_SCAN_BYTES) else None
+                entries[rel] = (sz, data)
+    else:
+        raise ValueError(f'Bundle candidate must be a directory or .zip archive: {candidate}')
+
+    if 'kernel-metadata.json' in entries:
+        prefix = ''
+    elif 'notebook/kernel-metadata.json' in entries:
+        prefix = 'notebook/'
+    else:
+        raise ValueError('Bundle lacks kernel-metadata.json (root or notebook/)')
+    return entries, prefix
+
+
+def validate_type_c_bundle(candidate: str | Path, *, forbid_patterns: list[str] | None = None) -> dict:
+    path = Path(candidate)
+    compiled = [(p, re.compile(p, re.I)) for p in (forbid_patterns or []) if p]
+    try:
+        entries, prefix = _collect_entries(path)
+        meta_rel = f'{prefix}kernel-metadata.json'
+        _, meta_bytes = entries[meta_rel]
+        meta = json.loads((meta_bytes or b'').decode('utf-8'))
+        code_file = _validate_metadata(meta)
+        code_rel = f'{prefix}{code_file}'
+        if code_rel not in entries:
+            raise ValueError(f'Declared code_file missing inside bundle: {code_rel}')
+        code_sz, code_bytes = entries[code_rel]
+        if code_sz <= 0 or code_bytes is None:
+            raise ValueError(f'Empty or unreadable code_file: {code_rel}')
+        _check_python_syntax(code_file, code_bytes)
+
+        custom_files = 0
+        for rel, (sz, data) in entries.items():
+            if sz <= 0:
+                raise ValueError(f'Empty file inside bundle: {rel}')
+            if data is not None:
+                _scan_forbidden(rel, data, compiled)
+            if rel not in (meta_rel, code_rel):
+                custom_files += 1
+        return {
+            'valid': True,
+            'delivery_valid': 1,
+            'code_file': code_rel,
+            'kernel_type': str(meta.get('kernel_type') or ('notebook' if code_file.endswith('.ipynb') else 'script')),
+            'custom_files': custom_files,
+            'dataset_sources': len(meta.get('dataset_sources') or []),
+            'model_sources': len(meta.get('model_sources') or []),
+            'kernel_sources': len(meta.get('kernel_sources') or []),
+            'error': None,
+        }
+    except Exception as exc:
+        return {
+            'valid': False,
+            'delivery_valid': 0,
+            'error': f'{type(exc).__name__}: {exc}',
+        }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--candidate', type=Path, required=True)
+    ap.add_argument('--output', type=Path, required=True)
+    ap.add_argument('--forbid-pattern', action='append', default=[])
+    args = ap.parse_args(argv)
+    res = validate_type_c_bundle(args.candidate, forbid_patterns=args.forbid_pattern)
+    save(args.output, res)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
