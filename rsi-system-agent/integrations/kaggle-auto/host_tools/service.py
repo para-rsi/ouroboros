@@ -37,6 +37,31 @@ def execute(tool, arguments, workspace, end):
                 'offset': offset, 'total_chars': len(text),
                 'next_offset': end_idx if end_idx < len(text) else None,
                 'text': text[offset:end_idx], 'truncated': end_idx < len(text)}
+    if tool == 'paper_search':
+        from rsi_agent.host_tools.academic import paper_search
+        timeout = max(2.0, min(60.0, end - time.time()))
+        return paper_search(
+            query=arguments.get('query', ''),
+            sources=arguments.get('sources'),
+            sort=arguments.get('sort') or 'relevance',
+            year_from=arguments.get('year_from'),
+            citations_of=arguments.get('citations_of'),
+            count=arguments.get('count') or 10,
+            timeout=timeout,
+        )
+    if tool == 'deep_research':
+        from rsi_agent.host_tools.deep_research import deep_research
+        timeout = max(10.0, min(180.0, end - time.time()))
+        return deep_research(
+            question=arguments['question'],
+            seed_papers=arguments.get('seed_papers'),
+            domains=arguments.get('domains'),
+            year_from=arguments.get('year_from'),
+            max_papers=arguments.get('max_papers') or 12,
+            fetch_top=arguments.get('fetch_top') if arguments.get('fetch_top') is not None else 2,
+            workspace=workspace,
+            timeout=timeout,
+        )
     if tool != 'kaggle_read':
         raise ValueError('Unsupported public research tool')
     action = arguments['action']

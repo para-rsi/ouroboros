@@ -1,4 +1,4 @@
-"""Public research MCP tool plugin: web_search, web_fetch, kaggle_read, public_sources, public_asset."""
+"""Public research MCP tool plugin: web_search, web_fetch, paper_search, deep_research, kaggle_read, public_sources, public_asset."""
 import time
 import uuid
 
@@ -6,7 +6,10 @@ from rsi_agent.tool_plugins.base import (
     A, I, S, ToolPlugin, file_queue_request, read_json_or_empty, schema, wait_file_response, write_json_atomic,
 )
 
-PUBLIC_TOOLS = {'web_search', 'web_fetch', 'kaggle_read', 'public_sources', 'public_asset'}
+PUBLIC_TOOLS = {
+    'web_search', 'web_fetch', 'paper_search', 'deep_research',
+    'kaggle_read', 'public_sources', 'public_asset',
+}
 
 
 class PublicResearchToolPlugin(ToolPlugin):
@@ -18,6 +21,13 @@ class PublicResearchToolPlugin(ToolPlugin):
              'inputSchema': schema({'query': S, 'count': I}, ['query'])},
             {'name': 'web_fetch', 'description': 'Read the requested public page through the bound service. Supports optional offset and max_chars (up to 200000) to paginate large texts without truncation.',
              'inputSchema': schema({'url': S, 'offset': I, 'max_chars': I}, ['url'])},
+            {'name': 'paper_search', 'description': 'Search arXiv and OpenAlex scholarly papers (short 2-5 word queries, sort=relevance|date|citations, optional year_from) or run 1-hop forward citation snowballing via citations_of (arXiv ID, OpenAlex ID, DOI, or title) to uncover recent citing breakthroughs.',
+             'inputSchema': schema({'query': S, 'citations_of': S, 'sources': A,
+                                    'sort': {'type': 'string', 'enum': ['relevance', 'date', 'citations']},
+                                    'year_from': I, 'count': I})},
+            {'name': 'deep_research', 'description': 'Run a host-side 4-step deep literature/web research loop (short-query EN+ZH decomposition -> parallel arXiv + OpenAlex + 1-hop citation snowballing + web search -> targeted fetch -> isolated synthesis) and return a compact cited brief plus saved report_path without bloating context.',
+             'inputSchema': schema({'question': S, 'seed_papers': A, 'domains': A,
+                                    'year_from': I, 'max_papers': I, 'fetch_top': I}, ['question'])},
             {'name': 'kaggle_read', 'description': 'Read live rules, discussions, public code and standings (discussion_read/rules support optional offset and max_chars up to 200000). Never submits.',
              'inputSchema': schema({'action': {'type': 'string', 'enum': ['rules', 'leaderboard', 'discussion_list', 'discussion_read', 'code_list', 'code_read']},
                                     'competition': S, 'url': S, 'ref': S, 'version': S, 'cell': I, 'full': {'type': 'boolean'},
@@ -39,7 +49,7 @@ class PublicResearchToolPlugin(ToolPlugin):
                 raise ValueError('The registered research service is not running; start it before the research agent')
 
     def invoke(self, workspace, tool, args, deadline):
-        if tool in ('web_search', 'web_fetch', 'kaggle_read'):
+        if tool in ('web_search', 'web_fetch', 'paper_search', 'deep_research', 'kaggle_read'):
             rid = uuid.uuid4().hex
             folder = workspace / 'artifacts/mcp-search'
             write_json_atomic(folder / ('req-' + rid + '.json'), {
