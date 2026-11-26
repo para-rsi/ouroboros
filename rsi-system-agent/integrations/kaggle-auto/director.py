@@ -172,11 +172,20 @@ def bind_startpoint(config):
     return config
 
 
-def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARGE_WORKSPACE_FILE_BYTES):
+def snapshot(
+    source,
+    destination,
+    workspace_copy=False,
+    *,
+    large_file_bytes=LARGE_WORKSPACE_FILE_BYTES,
+    allow_readonly_symlinks=False,
+    forbidden_symlink_roots=(),
+):
     """Freeze small research inputs, excluding environments and Git internals."""
     source, destination = Path(source).resolve(), Path(destination)
     if destination.exists():
         return
+    forbidden = [Path(r).resolve() for r in (forbidden_symlink_roots or ()) if r]
     excluded = {'.git', '.venv', '__pycache__'}
     if workspace_copy:
         excluded |= {'control', 'artifacts', 'RETURN.json', 'TASK.json', '.mcp.json',
@@ -187,7 +196,7 @@ def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARG
 
     def copy_workspace_entry(src, dst):
         src_path = Path(src)
-        if workspace_copy and src_path.is_file():
+        if workspace_copy and src_path.is_file() and not src_path.is_symlink():
             try:
                 st = src_path.stat()
                 if st.st_size >= large_file_bytes:
@@ -214,6 +223,13 @@ def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARG
             entry = Path(folder) / name
             if entry.is_symlink():
                 link_target = os.readlink(entry)
+                if allow_readonly_symlinks:
+                    resolved = entry.resolve(strict=False)
+                    if not resolved.exists():
+                        raise ValueError('Broken symlink in snapshot source: ' + str(entry))
+                    if any(resolved.is_relative_to(f) for f in forbidden):
+                        raise ValueError('Symlink targets forbidden root: ' + str(entry))
+                    continue
                 if workspace_copy and not os.path.isabs(link_target):
                     try:
                         resolved = (entry.parent / link_target).resolve(strict=False)
@@ -224,9 +240,10 @@ def snapshot(source, destination, workspace_copy=False, *, large_file_bytes=LARG
                 raise ValueError('Put data/model symlinks in explicit readonly_paths: ' + str(entry))
         return ignored
     destination.parent.mkdir(parents=True, exist_ok=True)
+    preserve_links = bool(workspace_copy or allow_readonly_symlinks)
     with tempfile.TemporaryDirectory(prefix='input-copy-', dir=destination.parent) as staging:
         candidate = Path(staging) / 'complete'
-        shutil.copytree(source, candidate, ignore=ignore, symlinks=bool(workspace_copy),
+        shutil.copytree(source, candidate, ignore=ignore, symlinks=preserve_links,
                         copy_function=copy_workspace_entry if workspace_copy else shutil.copy2)
         # Owned copies must be writable even when the source snapshot is not,
         # except large immutable files hardlinked from an upstream workspace.
@@ -403,7 +420,98 @@ class Controller:
             self.budget.owner_workspaces[tid]=entry['workspace']
         self.plugins.dispatch_hook('on_init', self, resume)
         (self.root / 'live').mkdir(exist_ok=True)
+        self.refresh_shared_board()
         self.publish_live(force=True)
+
+    def _is_competition(self):
+        return self.config.get('profile') == 'competition'
+
+    def _allow_readonly_symlinks(self):
+        return bool(self.config.get('allow_readonly_symlinks', self._is_competition()))
+
+    def _forbidden_symlink_roots(self):
+        return list(self.config.get('forbidden_symlink_roots') or [])
+
+    def _director_session_reuse_enabled(self):
+        default_reuse = False if self._is_competition() else (self.config['backend'] == 'native')
+        return bool(self.config.get('director_session_reuse', default_reuse))
+
+    def _mid_public_score_map(self):
+        scores = dict(self.state.get('mid_public_scores') or {})
+        fb_path = self.root / 'live' / 'MID_FEEDBACK.json'
+        if fb_path.is_file():
+            try:
+                for row in (read_json(fb_path).get('items') or []):
+                    if row.get('public_score') is not None:
+                        key = f"{row.get('task_id')}::{row.get('candidate')}"
+                        scores[key] = float(row['public_score'])
+            except (OSError, ValueError, TypeError):
+                pass
+        return scores
+
+    def _candidate_public_score(self, tid, rec_id=None, scores=None):
+        score_map = self._mid_public_score_map() if scores is None else scores
+        if not score_map:
+            return None
+        cand_keys = []
+        if rec_id:
+            cand_keys.extend([f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"])
+        cand_keys.append(f'{tid}::{tid}')
+        for k in cand_keys:
+            val = score_map.get(k)
+            if type(val) in (int, float) and math.isfinite(val):
+                return float(val)
+        matching = [
+            float(v) for k, v in score_map.items()
+            if k.startswith(f'{tid}::') and type(v) in (int, float) and math.isfinite(v)
+        ]
+        return matching[-1] if len(matching) == 1 else None
+
+    def refresh_shared_board(self):
+        live = self.root / 'live'
+        live.mkdir(parents=True, exist_ok=True)
+        scores = self._mid_public_score_map()
+        rows = []
+        t0_lb = scores.get('t0-baseline::t0-baseline')
+        if t0_lb is None:
+            t0_lb = (self.config.get('mid_submissions') or {}).get('t0_public_score')
+        rows.append((
+            't0-baseline',
+            'baseline',
+            'ready',
+            '-',
+            f'{float(t0_lb):.6f}' if type(t0_lb) in (int, float) and math.isfinite(t0_lb) else 'pending',
+            'Live open-source SOTA startpoint',
+            str(self.root / 'inputs/startpoint'),
+        ))
+        for rec in self.state.get('candidates', []):
+            tid = rec.get('task_id', '')
+            rec_id = rec.get('id', tid)
+            ret = rec.get('return') or {}
+            dev_val, _ = self._primary_score(ret)
+            pub_val = self._candidate_public_score(tid, rec_id, scores=scores)
+            ws = (self.state.get('tasks', {}).get(tid) or {}).get('workspace', '-')
+            line = (self.state.get('tasks', {}).get(tid) or {}).get('task', {}).get('line_id', rec.get('family', '-'))
+            summary = str(ret.get('conclusion') or ret.get('reason') or '').replace('\n', ' ').replace('|', '/')[:100]
+            rows.append((
+                str(rec_id),
+                str(line),
+                str(ret.get('status') or '-'),
+                f'{dev_val:.6f}' if dev_val is not None else '-',
+                f'{pub_val:.6f}' if pub_val is not None else '-',
+                summary or '-',
+                str(ws),
+            ))
+        header = [
+            '# Shared Progress Board (BOARD.md)',
+            '',
+            '| candidate | line | status | local_dev | real_LB | summary | workspace |',
+            '|---|---|---|---:|---:|---|---|',
+        ]
+        # Keep T0 + latest 40 rows to keep board compact
+        shown = rows[:1] + rows[1:][-40:]
+        body = [f'| {" | ".join(r)} |' for r in shown]
+        (live / 'BOARD.md').write_text('\n'.join(header + body) + '\n', encoding='utf-8')
 
     def register_baselines(self):
         manifest=self.root/'inputs/STARTPOINT.json'
@@ -429,21 +537,30 @@ class Controller:
     def prepare_inputs(self):
         inputs = self.root / 'inputs'
         inputs.mkdir()
+        snap_kw = dict(
+            allow_readonly_symlinks=self._allow_readonly_symlinks(),
+            forbidden_symlink_roots=self._forbidden_symlink_roots(),
+        )
         for key in ('p_path', 'm_path'):
-            snapshot(self.config['inputs'][key], inputs / key)
+            snapshot(self.config['inputs'][key], inputs / key, **snap_kw)
         for i, source in enumerate(self.config['inputs'].get('history_paths', [])):
-            snapshot(source, inputs / 'history' / str(i))
-        snapshot(self.config['task']['startpoint'], inputs / 'startpoint')
+            snapshot(source, inputs / 'history' / str(i), **snap_kw)
+        snapshot(self.config['task']['startpoint'], inputs / 'startpoint', **snap_kw)
         self.plugins.dispatch_hook('on_prepare_inputs', self, inputs)
         zoo_src = self.config['inputs'].get('zoo_path')
         if zoo_src and Path(zoo_src).is_dir():
-            snapshot(zoo_src, inputs / 'zoo', workspace_copy=True)
+            snapshot(zoo_src, inputs / 'zoo', workspace_copy=True, **snap_kw)
+        goal_src = self.config['inputs'].get('goal_md')
+        if goal_src and Path(goal_src).is_file():
+            shutil.copyfile(goal_src, inputs / 'GOAL.md')
         if self.config.get('startpoint_manifest'):
             shutil.copyfile(self.config['startpoint_manifest'], inputs / 'STARTPOINT.json')
         manifest_doc = {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
             'p_entrypoint': str(inputs / 'p_path/SKILL.md'), 'm_entrypoint': str(inputs / 'm_path/INDEX.md'),
             'm_path': str(inputs / 'm_path'), 'startpoint': str(inputs / 'startpoint'),
             'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]}
+        if (inputs / 'GOAL.md').is_file():
+            manifest_doc['goal_md'] = str(inputs / 'GOAL.md')
         if (inputs / 'zoo').is_dir():
             manifest_doc['zoo_path'] = str(inputs / 'zoo')
             if (inputs / 'zoo/INDEX.md').is_file():
@@ -460,8 +577,9 @@ class Controller:
                 'valid':selected['evaluation']['valid'],'source_coverage':prepared.get('source_coverage',{}),
                 'frontiers':prepared.get('frontiers',{})}
             write_json(inputs/'manifest.json',manifest)
+        role_prefix = 'competition_' if self._is_competition() else ''
         for role in ('director', 'executor'):
-            shutil.copyfile(HERE / f'{role}_role.md', inputs / f'{role}_role.md')
+            shutil.copyfile(HERE / f'{role_prefix}{role}_role.md', inputs / f'{role}_role.md')
         implementation = self.root / 'implementation'
         implementation.mkdir()
         for name in ['director.py','director_native.py','director_budget.py','director_outcomes.py','mcp_binding.py','model_zoo.py','comp_repo.py']+(['task_api.py'] if self.config.get('solution_api') else []):
@@ -696,6 +814,8 @@ class Controller:
             raise ValueError('Every executor needs a bounded allocation within the parent deadline')
         if 'api_usd_cap' in task['budget']:
             raise ValueError('Use task.budget.api_usd_limit for the enforced per-line API dollar allocation; api_usd_cap is not a budget field')
+        if self._is_competition() and task['budget'].get('api_usd_limit') == 0:
+            task['budget'].pop('api_usd_limit', None)
         if self.config['backend']=='native' and task['budget'].get('api_usd_limit')==0:
             raise ValueError('A native Executor needs API dollars for its control model even when it uses no solution API. Set a positive api_usd_limit or omit it to share the group budget; zero prevents the Executor from thinking')
         for key in ('model_requests', 'request_bytes'):
@@ -1036,7 +1156,13 @@ class Controller:
                 entry.pop('transport_retry_at')
             work = Path(entry['workspace'])
             try:
-                snapshot(entry['source'], work, workspace_copy=entry.get('workspace_copy', False))
+                snapshot(
+                    entry['source'],
+                    work,
+                    workspace_copy=entry.get('workspace_copy', False),
+                    allow_readonly_symlinks=self._allow_readonly_symlinks(),
+                    forbidden_symlink_roots=self._forbidden_symlink_roots(),
+                )
             except ValueError as error:
                 self.finish_return(tid, entry, failure(tid, str(error)))
                 continue
@@ -1087,6 +1213,13 @@ class Controller:
                        'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
             self.plugins.dispatch_hook('on_build_executor_context', self, tid, entry, work, context)
+            goal_file = self.root / 'inputs/GOAL.md'
+            if goal_file.is_file():
+                context['goal_md'] = goal_file.read_text(encoding='utf-8')[:4096]
+            board_file = self.root / 'live/BOARD.md'
+            if board_file.is_file():
+                context['shared_board_path'] = str(board_file)
+                context['shared_board_tail'] = board_file.read_text(encoding='utf-8')[-3000:]
             if self.config['backend'] == 'native':
                 context['save_candidate'] = {
                     'command':['python3','-B',str(Path(native['host_source'])/'rsi-host'),
@@ -1191,7 +1324,7 @@ class Controller:
         number = self.state['director_invocations']
         self.state['director_invocations'] += 1
         owner = 'director-' + str(number)
-        reuse_enabled = bool(self.config.get('director_session_reuse', self.config['backend'] == 'native'))
+        reuse_enabled = self._director_session_reuse_enabled()
         max_reuse_turns = int(self.config.get('director_session_max_turns', 12))
         archive_dir = self.root / 'director' / owner
         archive_dir.mkdir(parents=True, exist_ok=True)
@@ -1265,6 +1398,13 @@ class Controller:
             except (OSError, ValueError, TypeError):
                 pass
         self.plugins.dispatch_hook('on_build_director_context', self, context)
+        goal_file = self.root / 'inputs/GOAL.md'
+        if goal_file.is_file():
+            context['goal_md'] = goal_file.read_text(encoding='utf-8')[:4096]
+        board_file = self.root / 'live/BOARD.md'
+        if board_file.is_file():
+            context['shared_board_path'] = str(board_file)
+            context['shared_board_tail'] = board_file.read_text(encoding='utf-8')[-3000:]
         extra_guidance = [g for g in self.plugins.dispatch_hook('prompt_guidance', 'director', self) if g]
         if (context.get('model_zoo') or {}).get('families'):
             extra_guidance.append(
@@ -1640,6 +1780,10 @@ class Controller:
             request.update(delivery_candidate=result['candidate'].get('delivery_path'),
                            delivery_validation=delivery_settings,
                            delivery_input_error=result.get('delivery_input_error'))
+            if self._allow_readonly_symlinks():
+                request['allow_readonly_symlinks'] = True
+            if self._forbidden_symlink_roots():
+                request['forbidden_symlink_roots'] = self._forbidden_symlink_roots()
         write_json(folder / 'REQUEST.json', request)
         source = Path(self.config['native']['host_source'])
         python = self.config['native'].get('host_python', sys.executable)
@@ -1855,6 +1999,7 @@ class Controller:
         improved = False
         if result.get('status') == 'completed' and result.get('candidate'):
             improved = self._update_best_tracker(result)
+        self.refresh_shared_board()
         write_json(self.root/'tasks'/tid/'RETURN.json',result)
         deferred = False
         if feedback_changed:
@@ -1955,27 +2100,44 @@ class Controller:
         return False
 
     def choose_best(self):
-        candidates = [(row['task_id'], row['return']) for row in self.state['candidates']]
-        if not candidates:
-            candidates = [(tid, e['return']) for tid, e in self.state['tasks'].items()
+        cand_rows = list(self.state['candidates'])
+        if cand_rows:
+            candidates = [(row['task_id'], row['return'], row.get('id')) for row in cand_rows]
+        else:
+            candidates = [(tid, e['return'], tid) for tid, e in self.state['tasks'].items()
                 if e.get('return', {}).get('status') == 'completed' and e['return'].get('candidate')]
         rule = self.config.get('selection') or {
             'metric': (self.config.get('evaluation') or {}).get('metric', self.config['task']['metrics'].get('primary', 'dev_score')),
             'mode': self.config['task']['metrics'].get('direction', 'max')}
         if self.config.get('evaluation') or self.config.get('selection') or self.config['condition'] == 'I':
-            scored = [(tid, result, result['evaluation']['results'].get(rule['metric']))
-                      for tid, result in candidates if isinstance(result['evaluation']['results'], dict)]
+            scores = self._mid_public_score_map() if self._is_competition() else {}
+            scored = [
+                (tid, result, result['evaluation']['results'].get(rule['metric']),
+                 self._candidate_public_score(tid, rec_id, scores=scores) if self._is_competition() else None)
+                for tid, result, rec_id in candidates if isinstance(result['evaluation']['results'], dict)
+            ]
             incomplete=[{'task_id':tid,'reason':result.get('delivery_validation',{}).get('reason','incomplete delivery')}
-                        for tid,result,_ in scored if self.config.get('delivery_validation') and
+                        for tid,result,_,_ in scored if self.config.get('delivery_validation') and
                         result.get('delivery_validation',{}).get('valid') is not True]
-            eligible = [row for row in scored if type(row[2]) in (int, float) and math.isfinite(row[2]) and
+            eligible = [row for row in scored if (type(row[2]) in (int, float) and math.isfinite(row[2]) or row[3] is not None) and
                         (not self.config.get('delivery_validation') or row[1].get('delivery_validation',{}).get('valid') is True)]
-            eligible.sort(key=lambda row: ((-row[2] if rule['mode'] == 'max' else row[2]), row[0]))
+            if self._is_competition():
+                eligible.sort(key=lambda row: (
+                    0 if row[3] is not None else 1,
+                    (-row[3] if rule['mode'] == 'max' else row[3]) if row[3] is not None else 0.0,
+                    (-row[2] if rule['mode'] == 'max' else row[2]) if (type(row[2]) in (int, float) and math.isfinite(row[2])) else 0.0,
+                    row[0],
+                ))
+            else:
+                eligible.sort(key=lambda row: ((-row[2] if rule['mode'] == 'max' else row[2]), row[0]))
             self.state['selection_audit'] = {'metric': rule['metric'],
                 'eligible': [row[0] for row in eligible],
+                'dual_ruler_public_scores': {row[0]: row[3] for row in eligible if row[3] is not None},
                 'incomplete_deliveries':incomplete,
-                'unscored': [tid for tid, _, value in scored if type(value) not in (int, float) or not math.isfinite(value)]}
-            candidates = [(tid, result) for tid, result, _ in eligible]
+                'unscored': [tid for tid, _, value, pub in scored if pub is None and (type(value) not in (int, float) or not math.isfinite(value))]}
+            candidates = [(tid, result) for tid, result, _, _ in eligible]
+        else:
+            candidates = [(tid, result) for tid, result, _ in candidates]
         queue = candidates[:3]
         starting = {r['task_id'] for r in self.state.get('candidates',[])
                     if r.get('source') == 'host_qualified_startpoint'}

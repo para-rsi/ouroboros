@@ -133,5 +133,169 @@ class CompetitionProfileAssetsAndMidPluginTests(unittest.TestCase):
             self.assertFalse(req_path.exists(), "Restart must NOT re-stage already-recorded t0-baseline")
 
 
+class DirectorCompetitionProfileTests(unittest.TestCase):
+    def _make_base_config(self, root: Path, *, truth_dir: Path | None = None):
+        p_dir = root / "p_src"
+        m_dir = root / "m_src"
+        sp_dir = root / "startpoint_src"
+        for d in (p_dir, m_dir, sp_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (p_dir / "SKILL.md").write_text("# Slim P\n")
+        (m_dir / "INDEX.md").write_text("# Clean M\n")
+        (sp_dir / "solve.py").write_text("print('sota')\n")
+        (sp_dir / "kernel-metadata.json").write_text(json.dumps({
+            "id": "o/sota", "code_file": "solve.py", "enable_internet": False
+        }))
+        goal = root / "GOAL.md"
+        goal.write_text("# Goal\nBeat SOTA 0.724 on real Kaggle LB.\n")
+        cfg = {
+            "schema_version": 1,
+            "condition": "D",
+            "profile": "competition",
+            "backend": "simulation",
+            "max_executors": 2,
+            "inputs": {
+                "p_version": "p-comp-v1",
+                "p_path": str(p_dir),
+                "m_version": "m-comp-clean-r1",
+                "m_path": str(m_dir),
+                "goal_md": str(goal),
+                "history_paths": [],
+            },
+            "task": {
+                "question": "Beat SOTA 0.724",
+                "hypothesis": "Start from SOTA",
+                "startpoint": str(sp_dir),
+                "metrics": {"primary": "dev_score", "direction": "max"},
+                "rules": ["zero-nist"],
+            },
+            "budget": {
+                "deadline_epoch": 9999999999.0,
+                "model_requests": None,
+                "request_bytes": None,
+                "max_output_tokens": 4096,
+                "gpu_seconds": 0,
+            },
+            "selection": {"metric": "dev_score", "mode": "max"},
+            "forbidden_symlink_roots": [str(truth_dir)] if truth_dir else [],
+            "simulation": {"director": [], "tasks": {}},
+        }
+        return cfg, sp_dir
+
+    def test_snapshot_allows_readonly_symlinks_and_blocks_forbidden_roots(self):
+        import os
+        import director
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ro_models = root / "ro_models"
+            ro_models.mkdir()
+            (ro_models / "weights.bin").write_bytes(b"123456")
+            truth = root / "host-private-truth"
+            truth.mkdir()
+            (truth / "truth.csv").write_text("id,y\n1,1\n")
+
+            src = root / "src"
+            src.mkdir()
+            (src / "code.py").write_text("x = 1\n")
+            os.symlink(ro_models, src / "models")
+
+            dst = root / "dst_ok"
+            director.snapshot(src, dst, allow_readonly_symlinks=True, forbidden_symlink_roots=[str(truth)])
+            self.assertTrue((dst / "models").is_symlink())
+            self.assertEqual((dst / "models").resolve(), ro_models.resolve())
+
+            # Now place symlink targeting forbidden truth root
+            os.symlink(truth / "truth.csv", src / "leak.csv")
+            with self.assertRaises(ValueError) as ctx:
+                director.snapshot(src, root / "dst_bad", allow_readonly_symlinks=True, forbidden_symlink_roots=[str(truth)])
+            self.assertIn("forbidden", str(ctx.exception).lower())
+
+    def test_competition_profile_loads_slim_roles_goal_board_and_normalizes_api_usd_zero(self):
+        import os
+        import director
+        import u_sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ro_models = root / "ro_models"
+            ro_models.mkdir()
+            (ro_models / "big.pt").write_bytes(b"abc")
+            truth = root / "host-private-truth"
+            truth.mkdir()
+
+            cfg, sp_dir = self._make_base_config(root, truth_dir=truth)
+            os.symlink(ro_models, sp_dir / "models")
+            run_dir = root / "run"
+
+            ctrl = director.Controller(run_dir, cfg)
+            self.assertTrue(ctrl._is_competition())
+            self.assertLess((run_dir / "inputs" / "director_role.md").stat().st_size, 2048)
+            self.assertLess((run_dir / "inputs" / "executor_role.md").stat().st_size, 2048)
+            self.assertTrue((run_dir / "inputs" / "GOAL.md").is_file())
+            self.assertTrue((run_dir / "inputs" / "startpoint" / "models").is_symlink())
+            self.assertTrue((run_dir / "live" / "BOARD.md").is_file())
+            self.assertFalse(ctrl._director_session_reuse_enabled())
+
+            # api_usd_limit == 0 must be normalized cleanly in competition profile (even for native backend)
+            ctrl.config["backend"] = "native"
+            ctrl.dispatch({
+                "id": "t1",
+                "line_id": "line-floor",
+                "question": "q1",
+                "hypothesis": "h1",
+                "startpoint": str(run_dir / "inputs" / "startpoint"),
+                "metrics": {"primary": "dev_score", "direction": "max"},
+                "rules": ["zero-nist"],
+                "budget": {"seconds": 600, "api_usd_limit": 0},
+                "return_conditions": ["done"],
+                "boundaries": ["offline"],
+            })
+            self.assertIsNone(ctrl.state["tasks"]["t1"]["task"]["budget"].get("api_usd_limit"))
+
+            # Verify u_sys telemetry compatibility
+            report = u_sys.inspect_single_run(root)
+            self.assertEqual(report["total_dispatches"], 1)
+            self.assertEqual(report["task_status_counts"].get("pending"), 1)
+            self.assertFalse(report["p_expects_error_anatomy"])
+
+    def test_dual_ruler_choose_best_prefers_verified_kaggle_public_score(self):
+        import director
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _ = self._make_base_config(root)
+            run_dir = root / "run"
+            ctrl = director.Controller(run_dir, cfg)
+
+            f_a = run_dir / "cand_a.csv"
+            f_b = run_dir / "cand_b.csv"
+            f_a.write_text("id,y\n1,0.95\n")
+            f_b.write_text("id,y\n1,0.53\n")
+            ctrl.state["candidates"] = [
+                {
+                    "id": "t1:1",
+                    "task_id": "t1",
+                    "return": {
+                        "status": "completed",
+                        "candidate": {"path": str(f_a)},
+                        "evaluation": {"results": {"dev_score": 0.95}},
+                    },
+                },
+                {
+                    "id": "t2:1",
+                    "task_id": "t2",
+                    "return": {
+                        "status": "completed",
+                        "candidate": {"path": str(f_b)},
+                        "evaluation": {"results": {"dev_score": 0.41}},
+                    },
+                },
+            ]
+            ctrl.state["mid_public_scores"] = {"t2::t2-1": 0.530}
+            ctrl.refresh_shared_board()
+            board_text = (run_dir / "live" / "BOARD.md").read_text(encoding="utf-8")
+            self.assertIn("0.530", board_text)
+            self.assertTrue(ctrl.choose_best())
+            self.assertEqual(ctrl.state["selection"]["task_id"], "t2")
+
+
 if __name__ == "__main__":
     unittest.main()
