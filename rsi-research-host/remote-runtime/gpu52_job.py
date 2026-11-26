@@ -194,7 +194,14 @@ def handle(v):
  threads=int(v.get('threads',contract.get('threads',CPU_THREADS)));memory_gib=int(v.get('memory_gib',contract.get('memory_gib',MEMORY_GIB)))
  shell=private/(name+'-bash');shell.write_text(f"#!/usr/bin/python3\nimport os,sys,resource\nresource.setrlimit(resource.RLIMIT_DATA,({min(SHELL_MEMORY_GIB,memory_gib)}*1024**3,{min(SHELL_MEMORY_GIB,memory_gib)}*1024**3))\na=[x for x in sys.argv[1:] if x not in ['-l','--login']]\na=['-c' if x=='-lc' else x for x in a]\nos.execv('/opt/rsi/real-bash',['bash','--noprofile','--norc',*a])\n");shell.chmod(0o700)
  base_mounts=json.loads((BASE/'mounts.json').read_text())
- mappings=list(base_mounts)
+ mappings=[]
+ for m in base_mounts:
+  if isinstance(m,dict) and m.get('optional'):
+   src=m.get('source','')
+   if not src or not Path(src).exists():continue
+   mappings.append({'source':src,'target':m.get('target',src)})
+  else:
+   mappings.append(m)
  if 'readonly_paths' in v:
   mappings+=v['readonly_paths']
  else:

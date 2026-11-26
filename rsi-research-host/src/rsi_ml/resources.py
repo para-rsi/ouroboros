@@ -75,6 +75,18 @@ def under(path,roots):
     p=Path(path).resolve()
     return any(p.is_relative_to(Path(r).resolve()) for r in roots)
 
+def _load_pool_policy():
+    path_str = os.environ.get('RSI_GPU_POOL_POLICY', '').strip()
+    if not path_str:
+        return None
+    try:
+        data = json.loads(Path(path_str).read_text())
+        if not isinstance(data, dict) or not isinstance(data.get('hosts'), dict):
+            return {'_error': 'MalformedPoolPolicy'}
+        return data
+    except (OSError, ValueError, TypeError) as error:
+        return {'_error': type(error).__name__}
+
 def effective_hosts(registry,binding=None,scan_only=False):
     hosts={k:dict(v) for k,v in registry.get('hosts',{}).items()}
     pools=json.loads(os.environ.get('RSI_GPU_REMOTE_POOLS','{}'))
@@ -82,7 +94,7 @@ def effective_hosts(registry,binding=None,scan_only=False):
         entry=hosts.setdefault(label,{})
         if pool.get('host'):entry.setdefault('ssh',pool['host'])
         if pool.get('login_user'):entry.setdefault('login_user',pool['login_user'])
-        if pool.get('indices'):entry.setdefault('gpu_indices',list(pool['indices']))
+        if pool.get('indices'):entry['gpu_indices']=list(pool['indices'])
         if pool.get('path_mappings'):entry.setdefault('path_mappings',list(pool['path_mappings']))
     allowed=None
     if binding:
@@ -95,7 +107,40 @@ def effective_hosts(registry,binding=None,scan_only=False):
         scan=set(pools)|{k for k,v in registry.get('hosts',{}).items() if v.get('gpu_indices')}
         allowed=scan if allowed is None else (allowed & scan)
     if allowed is not None and scan_only:
-        return {k:v for k,v in hosts.items() if k in allowed}
+        hosts={k:v for k,v in hosts.items() if k in allowed}
+    if scan_only:
+        policy=_load_pool_policy()
+        if policy is not None:
+            if '_error' in policy:
+                return {}
+            filtered={}
+            for label,entry in hosts.items():
+                hp=policy['hosts'].get(label)
+                if not isinstance(hp,dict) or not hp.get('enabled',True):
+                    continue
+                pol_exc={int(i) for i in (hp.get('exclude_indices') or [])}
+                pol_inc={int(i) for i in hp['indices']} if ('indices' in hp and hp['indices'] is not None) else None
+                exp_inc={int(i) for i in entry['gpu_indices']} if entry.get('gpu_indices') else None
+                if exp_inc is not None and pol_inc is not None:
+                    final=sorted((exp_inc & pol_inc) - pol_exc)
+                elif pol_inc is not None:
+                    final=sorted(pol_inc - pol_exc)
+                elif exp_inc is not None:
+                    final=sorted(exp_inc - pol_exc)
+                else:
+                    final=None
+                if final is not None and not final:
+                    continue
+                updated=dict(entry)
+                if final is not None:
+                    updated['gpu_indices']=final
+                elif pol_exc:
+                    updated['gpu_exclude_indices']=sorted(pol_exc)
+                    updated['gpu_scan_all']=True
+                else:
+                    updated['gpu_scan_all']=True
+                filtered[label]=updated
+            return filtered
     return hosts
 
 def target_probe(path,host,expected_files=(),required_paths=()):
@@ -207,18 +252,23 @@ def resource_status(workspace,registry):
         if k in ['MemTotal','MemAvailable']:memory[k+'_mib']=int(v.split()[0])//1024
     gpus=[];errors=[]
     for label,host in effective_hosts(registry,binding,scan_only=True).items():
-        if not host.get('gpu_indices'):continue
-        cmd=['nvidia-smi','--query-gpu=index,name,memory.total,memory.free,utilization.gpu','--format=csv,noheader,nounits','-i',','.join(map(str,host['gpu_indices']))]
+        if not host.get('gpu_indices') and not host.get('gpu_scan_all'):continue
+        cmd=['nvidia-smi','--query-gpu=index,name,memory.total,memory.free,utilization.gpu','--format=csv,noheader,nounits']
+        if host.get('gpu_indices'):
+            cmd+=['-i',','.join(map(str,host['gpu_indices']))]
         if host.get('ssh'):
             if host.get('login_user'):cmd=['sudo','-n','su','-',host['login_user'],'-c',shlex.join(cmd)]
             cmd=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',host['ssh'],shlex.join(cmd)]
         try:
             p=subprocess.run(cmd,capture_output=True,text=True,timeout=20)
             if p.returncode:raise RuntimeError('Device query failed')
+            excluded=set(host.get('gpu_exclude_indices') or [])
             for row in csv.reader(p.stdout.splitlines()):
-                gpus.append({'host':label,'index':int(row[0]),'name':row[1].strip(),'total_mib':int(row[2]),'free_mib':int(row[3]),'usable_for_reservation_mib':max(0,int(row[3])-2048),'utilization_percent':int(row[4])})
+                idx=int(row[0])
+                if idx in excluded:continue
+                gpus.append({'host':label,'index':idx,'name':row[1].strip(),'total_mib':int(row[2]),'free_mib':int(row[3]),'usable_for_reservation_mib':max(0,int(row[3])-2048),'utilization_percent':int(row[4])})
         except (OSError,subprocess.SubprocessError,RuntimeError) as e:errors.append({'host':label,'error_type':type(e).__name__})
-    ledger=read(registry.get('gpu_ledger','/nonexistent'))
+    ledger=read(registry.get('gpu_ledger') or os.environ.get('GPU_SCHED_STATE') or '/nonexistent')
     from rsi_ml.gpu_budget import snapshot, usage
     time_budget = snapshot(w,binding)
     owner = binding.get('gpu_budget_owner',w.name)

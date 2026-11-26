@@ -109,6 +109,18 @@ def check(config_path, workspace, *, native=False, modules=()):
                 'Configured MCP Host environment file must exist before launch.')
         else:
             env_data = json.loads(env_file.read_text())
+            policy_ref = str(env_data.get('RSI_GPU_POOL_POLICY') or '').strip()
+            if policy_ref:
+                policy_path = path(policy_ref)
+                policy_ok = False
+                if policy_path.is_file():
+                    try:
+                        parsed = json.loads(policy_path.read_text())
+                        policy_ok = isinstance(parsed, dict) and isinstance(parsed.get('hosts'), dict)
+                    except (OSError, ValueError, TypeError):
+                        policy_ok = False
+                add('gpu_pool_policy', 'pass' if policy_ok else 'fail', str(policy_path),
+                    'Configured dynamic GPU pool policy file must exist and declare a hosts map.')
             raw_pools = env_data.get('RSI_GPU_REMOTE_POOLS')
             pools = json.loads(raw_pools) if isinstance(raw_pools, str) and raw_pools else (raw_pools if isinstance(raw_pools, dict) else {})
             active_hosts = gpu_binding.get('gpu_hosts') or ([gpu_binding['gpu_host']] if gpu_binding.get('gpu_host') else None)

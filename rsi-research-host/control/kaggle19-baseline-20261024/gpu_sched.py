@@ -28,9 +28,84 @@ ALLOWED_INDICES = {int(i) for i in os.environ.get('RSI_GPU_ALLOWED_INDICES', '')
 SHARED_WORKSPACE = os.environ.get('RSI_GPU_SHARED_WORKSPACE') == '1'
 LOGIN_USER = os.environ.get('RSI_GPU_LOGIN_USER', '')
 REMOTE_POOLS = json.loads(os.environ.get('RSI_GPU_REMOTE_POOLS', '{}'))
+POOL_POLICY = os.environ.get('RSI_GPU_POOL_POLICY', '').strip()
 if REMOTE_POOLS and 'RSI_GPU_SCAN_HOSTS' not in os.environ:
     SCAN_HOSTS = tuple(REMOTE_POOLS)
 SAFETY_MARGIN_MIB = 2048
+IDLE_VRAM_THRESHOLD_MIB = 512
+WAITER_STALE_SECONDS = 30.0
+
+
+def _policy_path():
+    if POOL_POLICY:
+        return str(POOL_POLICY).strip()
+    return os.environ.get('RSI_GPU_POOL_POLICY', '').strip()
+
+
+def _load_pool_policy():
+    path_str = _policy_path()
+    if not path_str:
+        return None
+    try:
+        data = json.loads(Path(path_str).read_text())
+        if not isinstance(data, dict) or not isinstance(data.get('hosts'), dict):
+            return {'_error': 'MalformedPoolPolicy'}
+        return data
+    except (OSError, ValueError, TypeError) as error:
+        return {'_error': type(error).__name__}
+
+
+def _host_policy_filter(host, policy):
+    """Return (enabled, allowed_set_or_None, excluded_set) for one host."""
+    if host in REMOTE_POOLS:
+        raw = REMOTE_POOLS[host].get('indices')
+        exp_allowed = {int(i) for i in raw} if raw else None
+    else:
+        exp_allowed = set(ALLOWED_INDICES) if ALLOWED_INDICES else None
+    if policy is None:
+        return True, exp_allowed, set()
+    if '_error' in policy:
+        return False, set(), set()
+    hp = policy['hosts'].get(host)
+    if not isinstance(hp, dict) or not hp.get('enabled', True):
+        return False, set(), set()
+    pol_exc = {int(i) for i in (hp.get('exclude_indices') or [])}
+    if 'indices' in hp and hp['indices'] is not None:
+        pol_inc = {int(i) for i in hp['indices']}
+    else:
+        pol_inc = None
+    if exp_allowed is not None and pol_inc is not None:
+        allowed = (exp_allowed & pol_inc) - pol_exc
+    elif pol_inc is not None:
+        allowed = pol_inc - pol_exc
+    elif exp_allowed is not None:
+        allowed = exp_allowed - pol_exc
+    else:
+        allowed = None
+    if allowed is not None and not allowed:
+        return False, set(), pol_exc
+    return True, allowed, pol_exc
+
+
+def _same_card(reservation, host, index, card_uuid=None):
+    r_uuid = reservation.get('uuid')
+    if r_uuid and card_uuid:
+        return r_uuid == card_uuid
+    return (reservation.get('host'), reservation.get('index')) == (host, index)
+
+
+def _card_is_idle(card):
+    return (not card.get('processes')
+            and card.get('utilization_percent', 0) == 0
+            and card.get('used_mib', 0) < IDLE_VRAM_THRESHOLD_MIB)
+
+
+def _host_priority(card_host, prefer_hosts):
+    if not prefer_hosts:
+        return 0
+    if card_host in prefer_hosts:
+        return -prefer_hosts.index(card_host)
+    return -(len(prefer_hosts) + 1)
 
 def deployment(label, reservation=None):
     return (reservation or {}).get('remote_deployment') or REMOTE_POOLS.get(label) or {
@@ -55,14 +130,18 @@ def query(fields,apps=False):
     return subprocess.check_output(['nvidia-smi',flag+fields,'--format=csv,noheader,nounits'],text=True)
 processes={}
 for line in query('gpu_uuid,pid,used_memory',True).splitlines():
-    gpu,pid,mem=[x.strip() for x in line.split(',')]
-    try: pid=int(pid);mem=int(mem)
+    parts=[x.strip() for x in line.split(',')]
+    if len(parts)<3: continue
+    gpu,pid_s,mem_s=parts[:3]
+    try: pid=int(pid_s)
     except ValueError: continue
+    try: mem=int(mem_s);mem_unknown=False
+    except ValueError: mem=0;mem_unknown=True
     try: group=Path('/proc/'+str(pid)+'/cgroup').read_text()
     except OSError: group=''
     try: pgid=os.getpgid(pid)
     except OSError: pgid=None
-    processes.setdefault(gpu,[]).append(dict(pid=pid,mib=mem,cgroup=group,pgid=pgid))
+    processes.setdefault(gpu,[]).append(dict(pid=pid,mib=mem,mem_unknown=mem_unknown,cgroup=group,pgid=pgid))
 cards=[]
 for line in query('index,uuid,name,memory.used,memory.total,memory.free,utilization.gpu').splitlines():
     index,gpu,name,used,total,free,utilization=[x.strip() for x in line.split(',')]
@@ -86,10 +165,19 @@ def _nvidia(host):
     return cards
 
 def scan():
+    policy = _load_pool_policy()
+    if policy is not None and '_error' in policy:
+        return [{'host': 'pool-policy', 'error': policy['_error']}]
     cards = []
     for host in SCAN_HOSTS:
-        allowed=set(REMOTE_POOLS[host]['indices']) if host in REMOTE_POOLS else ALLOWED_INDICES
-        try: cards.extend(c for c in _nvidia(host) if not allowed or c['index'] in allowed)
+        enabled, allowed, excluded = _host_policy_filter(host, policy)
+        if not enabled:
+            continue
+        try:
+            cards.extend(
+                c for c in _nvidia(host)
+                if (allowed is None or c['index'] in allowed) and c['index'] not in excluded
+            )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             cards.append({'host': host, 'error': type(error).__name__})
     return cards
@@ -117,10 +205,10 @@ def _owns(reservation, process):
         return reservation['pgid'] == process.get('pgid')
     return bool(reservation.get('local_pid') and reservation['local_pid'] == process.get('pid'))
 
-def _project_reserved(state, host, index, card_used_mib=0, card_proc_mib=None, processes=()):
+def _project_reserved(state, host, index, card_used_mib=0, card_proc_mib=None, processes=(), card_uuid=None):
     pending = 0
     for reservation in state['reservations'].values():
-        if not reservation.get('active') or (reservation['host'], reservation['index']) != (host, index):
+        if not reservation.get('active') or not _same_card(reservation, host, index, card_uuid):
             continue
         actual = sum(p['mib'] for p in processes if _owns(reservation, p))
         pending += max(0, reservation['mib'] - actual)
@@ -128,7 +216,26 @@ def _project_reserved(state, host, index, card_used_mib=0, card_proc_mib=None, p
 
 def _available(card, state):
     return card['free_mib'] - _project_reserved(
-        state, card['host'], card['index'], processes=card.get('processes', ()))
+        state, card['host'], card['index'], processes=card.get('processes', ()), card_uuid=card.get('uuid'))
+
+def _card_eligible(card, state, mib, avoid_shared=False, host=None, hosts=None):
+    if 'error' in card:
+        return False
+    if host and card['host'] != host:
+        return False
+    if hosts is not None and card['host'] not in hosts:
+        return False
+    if _available(card, state) < mib:
+        return False
+    active_on_card = [
+        r for r in state['reservations'].values()
+        if r.get('active') and _same_card(r, card['host'], card['index'], card.get('uuid'))
+    ]
+    if any(r.get('exclusive') for r in active_on_card):
+        return False
+    if avoid_shared and (active_on_card or not _card_is_idle(card)):
+        return False
+    return True
 
 def _alive(pid):
     if not pid: return False
@@ -170,42 +277,128 @@ def _reap_finished(state):
                     changed=True
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass  # Unknown remote state retains its reservation; it is not safe to reuse it.
+    waiters = state.get('waiters')
+    if isinstance(waiters, dict):
+        now = time.time()
+        stale = [
+            jid for jid, row in waiters.items()
+            if not _alive(row.get('owner_pid')) or now >= row.get('deadline_epoch', 0)
+        ]
+        for jid in stale:
+            waiters.pop(jid, None)
+            changed = True
     if changed: _save(state)
 
-def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True, host=None, cid=None, resource_owner=None,threads=None,memory_gib=None):
+def _unregister_waiter(job_id):
+    if not STATE.exists():
+        return
+    with _locked():
+        state = _load()
+        waiters = state.get('waiters')
+        if isinstance(waiters, dict) and job_id in waiters:
+            waiters.pop(job_id, None)
+            _save(state)
+
+def _workspace_busy(state, cid, resource_owner):
+    if not cid:
+        return []
+    return [
+        r for r in state['reservations'].values()
+        if r.get('active') and (
+            r.get('cid') == cid
+            or (resource_owner and (r.get('resource_owner') or r.get('cid')) == resource_owner)
+        )
+    ]
+
+def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True, host=None, cid=None, resource_owner=None,threads=None,memory_gib=None, hosts=None, queued_epoch=None):
     if not re.fullmatch(r'[a-z0-9-]{1,24}', job_id or '') or mib <= 0:
         raise ValueError('Use a 1..24 character lowercase job ID and a positive MiB request')
+    allowed_hosts = tuple(hosts) if hosts is not None else None
     with _locked():
         state = _load()
         _reap_finished(state)
         if time.time() >= deadline_epoch:
+            if isinstance(state.get('waiters'), dict) and state['waiters'].pop(job_id, None) is not None:
+                _save(state)
             return {'status': 'deadline_exceeded'}
         old = state['reservations'].get(job_id)
         if old:
-            if old.get('active') and old['mib'] == mib: return old
+            if old.get('active') and old['mib'] == mib:
+                if isinstance(state.get('waiters'), dict) and state['waiters'].pop(job_id, None) is not None:
+                    _save(state)
+                return old
             raise ValueError('Job ID already used; preserve its result and use a new ID')
         # The existing remote controller accounts per workspace. Independent workspaces may run concurrently.
-        blockers = [r for r in state['reservations'].values()
-                    if cid and r.get('active') and (r.get('cid') == cid or (resource_owner and (r.get('resource_owner') or r.get('cid')) == resource_owner))]
+        blockers = _workspace_busy(state, cid, resource_owner)
         if blockers:
             return {'status': 'queued_workspace_busy',
                     'blocking_jobs': [r['job_id'] for r in blockers],
                     'detail': 'An owned job is still using this workspace; this is not a GPU capacity failure.'}
-        cards = [c for c in scan() if 'error' not in c and (not host or c['host'] == host)]
-        if time.time() >= deadline_epoch: return {'status': 'deadline_exceeded'}
-        eligible = [c for c in cards if _available(c, state) >= mib
-                    and not any(r.get('active') and r.get('exclusive')
-                                and (r['host'],r['index'])==(c['host'],c['index'])
-                                for r in state['reservations'].values())
-                    and (not avoid_shared or (not c.get('processes') and c.get('utilization_percent',0)==0 and not any(
-                        r.get('active') and (r['host'],r['index'])==(c['host'],c['index'])
-                        for r in state['reservations'].values())))]
-        if not eligible: return {'status': 'queued_no_card', 'checked_at': time.time()}
-        card = max(eligible, key=lambda c: ((c['used_mib'] == 0) if prefer_whole else False,
-                                          _available(c, state)))
+        now = time.time()
+        waiter_dirty = False
+        if queued_epoch is not None:
+            waiters = state.setdefault('waiters', {})
+            waiters[job_id] = dict(
+                job_id=job_id, queued_epoch=queued_epoch, heartbeat_epoch=now,
+                deadline_epoch=deadline_epoch, owner_pid=os.getpid(),
+                mib=mib, avoid_shared=bool(avoid_shared), prefer_whole=bool(prefer_whole),
+                host=host, hosts=list(allowed_hosts) if allowed_hosts is not None else None,
+                cid=cid, resource_owner=resource_owner,
+            )
+            waiter_dirty = True
+        policy = _load_pool_policy()
+        prefer_hosts = list(policy.get('prefer_hosts') or []) if isinstance(policy, dict) and '_error' not in policy else []
+        cards = [c for c in scan() if 'error' not in c
+                 and (not host or c['host'] == host)
+                 and (allowed_hosts is None or c['host'] in allowed_hosts)]
+        if time.time() >= deadline_epoch:
+            if isinstance(state.get('waiters'), dict) and state['waiters'].pop(job_id, None) is not None:
+                _save(state)
+            return {'status': 'deadline_exceeded'}
+        eligible = [c for c in cards if _card_eligible(c, state, mib, avoid_shared=avoid_shared, host=host, hosts=allowed_hosts)]
+        if not eligible:
+            if waiter_dirty:
+                _save(state)
+            return {'status': 'queued_no_card', 'checked_at': time.time()}
+        my_order = (queued_epoch if queued_epoch is not None else now, job_id)
+        older_waiters = [
+            w for jid, w in (state.get('waiters') or {}).items()
+            if jid != job_id
+            and (w.get('queued_epoch', 0), jid) < my_order
+            and (now - w.get('heartbeat_epoch', w.get('queued_epoch', 0))) <= WAITER_STALE_SECONDS
+            and not _workspace_busy(state, w.get('cid'), w.get('resource_owner'))
+        ]
+        remaining = list(eligible)
+        for w in sorted(older_waiters, key=lambda item: (item.get('queued_epoch', 0), item['job_id'])):
+            w_hosts = tuple(w['hosts']) if w.get('hosts') is not None else None
+            w_cards = [
+                c for c in remaining
+                if _card_eligible(c, state, w['mib'], avoid_shared=w.get('avoid_shared', False),
+                                  host=w.get('host'), hosts=w_hosts)
+            ]
+            if w_cards:
+                claimed = max(w_cards, key=lambda c: (
+                    (_card_is_idle(c) if w.get('prefer_whole', True) else False),
+                    _host_priority(c['host'], prefer_hosts),
+                    _available(c, state),
+                ))
+                remaining.remove(claimed)
+                if not remaining:
+                    break
+        if not remaining:
+            if waiter_dirty:
+                _save(state)
+            return {'status': 'queued_fifo', 'checked_at': time.time()}
+        card = max(remaining, key=lambda c: (
+            (_card_is_idle(c) if prefer_whole else False),
+            _host_priority(c['host'], prefer_hosts),
+            _available(c, state),
+        ))
         fresh = next((c for c in _nvidia(card['host']) if c['uuid'] == card['uuid']), None)
-        if (fresh is None or _available(fresh, state) < mib
-                or (avoid_shared and (fresh.get('processes') or fresh.get('utilization_percent',0)>0))): return {'status': 'raced_out'}
+        if fresh is None or not _card_eligible(fresh, state, mib, avoid_shared=avoid_shared, host=host, hosts=allowed_hosts):
+            if waiter_dirty:
+                _save(state)
+            return {'status': 'raced_out'}
         allocation = dict(status='reserved', job_id=job_id, host=card['host'], index=card['index'],
                           uuid=card['uuid'], mib=mib, active=True, cid=cid, resource_owner=resource_owner,
                           exclusive=bool(avoid_shared),
@@ -214,9 +407,13 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
         if threads is not None:allocation.update(threads=threads,memory_gib=memory_gib,cpu_slot=None)
         if card['host']!='gpu16':
             allocation['remote_deployment']=dict(deployment(card['host']))
+        elif 'gpu16' in REMOTE_POOLS:
+            allocation['local_deployment']=dict(REMOTE_POOLS['gpu16'])
         if allocation.get('remote_deployment',{}).get('shared_workspace') and cid:
             allocation['unit']='rsi-g52-'+cid+'-'+job_id+'.service'
         state['reservations'][job_id] = allocation
+        if isinstance(state.get('waiters'), dict):
+            state['waiters'].pop(job_id, None)
         _save(state)
         return allocation
 
@@ -245,16 +442,20 @@ def release(job_id, ended=None, **unused):
 def wait_alloc(job_id, mib, deadline_epoch, poll=5, cancel_path=None, **kwargs):
     result = None
     queued = time.time()
-    while time.time() < deadline_epoch:
-        if cancel_path and Path(cancel_path).exists():return {'status':'stopped_while_queued','job_id':job_id}
-        result = allocate(job_id, mib, deadline_epoch, **kwargs)
-        if result['status'] == 'reserved':
-            _mark_started(job_id, queue_started_epoch=queued,
-                          waited_seconds=max(0,time.time()-queued))
-            return binding(job_id)
-        time.sleep(min(poll, max(0, deadline_epoch - time.time())))
-    return {'status': 'deadline_exceeded', 'last_queue_state': result,
-            'detail': 'Queue time used the original request window; the task clock is unchanged.'}
+    try:
+        while time.time() < deadline_epoch:
+            if cancel_path and Path(cancel_path).exists():return {'status':'stopped_while_queued','job_id':job_id}
+            result = allocate(job_id, mib, deadline_epoch, queued_epoch=queued, **kwargs)
+            if result['status'] == 'reserved':
+                _mark_started(job_id, queue_started_epoch=queued,
+                              waited_seconds=max(0,time.time()-queued))
+                return binding(job_id)
+            time.sleep(min(poll, max(0, deadline_epoch - time.time())))
+        return {'status': 'deadline_exceeded', 'last_queue_state': result,
+                'detail': 'Queue time used the original request window; the task clock is unchanged.'}
+    finally:
+        if not (isinstance(result, dict) and result.get('status') == 'reserved'):
+            _unregister_waiter(job_id)
 
 def _runtime():
     sys.path.insert(0, str(ROOT / 'control/housing-v3-ds41-20261023'))
@@ -339,10 +540,26 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
                 for overlay in env_item.get('pythonpath', []):
                     if Path(overlay).exists() and str(Path(overlay).resolve()) not in readonly:
                         readonly.append(str(Path(overlay).resolve()))
+    local_dep = allocation.get('local_deployment') or REMOTE_POOLS.get('gpu16') or {}
+    local_base = local_dep.get('local_base') or local_dep.get('base')
+    if local_base:
+        mounts_file = Path(local_base) / 'mounts.json'
+        if mounts_file.is_file():
+            for entry in json.loads(mounts_file.read_text()):
+                if isinstance(entry, dict):
+                    src = Path(entry['source'])
+                    if entry.get('optional') and not src.exists():
+                        continue
+                    norm = {'source': entry['source'], 'target': entry.get('target', entry['source'])}
+                    if src.exists() and norm not in readonly:
+                        readonly.append(norm)
+                else:
+                    if Path(entry).exists() and entry not in readonly:
+                        readonly.append(entry)
     resource_mounts = workspace/'control/RESOURCE_MOUNTS.json'
     if resource_mounts.is_file():
         readonly += json.loads(resource_mounts.read_text())
-    for name in ('control', '.agents'):
+    for name in ('control', '.agents', 'artifacts/deps', 'artifacts/extra-deps'):
         if (workspace / name).exists(): readonly.append(str((workspace / name).resolve()))
     data_target = (workspace / 'data').resolve()
     data = _data_path(workspace, data_view)
@@ -352,8 +569,9 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     threads = int(allocation.get('threads') or contract.get('threads', 4))
     memory_gib = allocation.get('memory_gib') or contract.get('memory_gib')
     cpu_slot = allocation['cpu_slot'] if 'cpu_slot' in allocation else contract.get('cpu_slot')
+    python_bin = local_dep.get('python_bin') or contract.get('python_bin') or str(runtime.ENV / 'bin')
     config = dict(rootfs=str(rootfs), workspace=str(workspace), config='/tmp/empty-codex',
-                  python_bin=str(runtime.ENV / 'bin'), threads=threads, cpu_slot=cpu_slot, seed=20261026,
+                  python_bin=str(python_bin), threads=threads, cpu_slot=cpu_slot, seed=20261026,
                   gpu=str(allocation['index']), readonly=readonly, writable=[str(workspace)],
                   socket=None, bash=str(shell), command=command, prompt='')
     if memory_gib:
@@ -603,9 +821,9 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
     return result
 
 def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=None,
-          data_view=None, host=None, args=None, script_rel=None, push_paths=(), outputs=(),
+          data_view=None, host=None, hosts=None, args=None, script_rel=None, push_paths=(), outputs=(),
           avoid_shared=False, prefer_whole=True,threads=None,memory_gib=None):
-    """Execute exact argv in an isolated GPU16/GPU52 workspace.
+    """Execute exact argv in an isolated GPU16/GPU52/GPU03 workspace.
     Remote input/output files are explicit workspace-relative paths.
     Existing per-workspace serialization is retained; different workspaces may share a card.
     """
@@ -624,6 +842,8 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
     request = dict(job_id=job_id,mib=mib,command=argv,workspace=str(ws),data_view=str(data_view) if data_view is not None else None,
                    deadline_epoch=deadline,host=host,push_paths=list(push_paths),
                    outputs=list(outputs),avoid_shared=avoid_shared,prefer_whole=prefer_whole)
+    if hosts is not None:
+        request['hosts'] = list(hosts)
     if threads is not None:request.update(threads=threads,memory_gib=memory_gib)
     recovered = None
     if evidence.exists():
@@ -639,7 +859,7 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
         (evidence/'REQUEST.json').write_text(json.dumps(request,indent=2)+'\n')
     contract = json.loads((ws/'control/JOB.json').read_text()) if resumable and (ws/'control/JOB.json').exists() else {}
     allocation = recovered or wait_alloc(job_id, mib, deadline, avoid_shared=avoid_shared,
-                            prefer_whole=prefer_whole, host=host, cid=ws.name,
+                            prefer_whole=prefer_whole, host=host, hosts=hosts, cid=ws.name,
                             resource_owner=contract.get('resource_owner',ws.name) if resumable else None,threads=threads,memory_gib=memory_gib,
                             cancel_path=ws/'control/gpu-stop-requests'/(job_id+'.json'))
     if allocation.get('status') != 'reserved': return {'error': 'allocation', 'detail': allocation}
