@@ -89,6 +89,15 @@ class MidPublisherPlugin(ControllerPlugin):
     def max_slots(self, controller):
         return int((controller.state.get('mid_quota') or {}).get('max_mid', 0) or 0)
 
+    @staticmethod
+    def _utc_day_rolled_over(quota_state):
+        if not isinstance(quota_state, dict):
+            return False
+        if quota_state.get('source') == 'controller_fixed':
+            return False
+        checked = float(quota_state.get('checked_epoch') or 0)
+        return checked > 0 and time.gmtime(checked)[:3] < time.gmtime()[:3]
+
     def ensure_quota(self, controller):
         if not self.enabled(controller):
             return {'status': 'disabled', 'max_mid': 0}
@@ -98,11 +107,13 @@ class MidPublisherPlugin(ControllerPlugin):
                 existing.get('status') == 'quota_unavailable'
                 and existing.get('source') in ('live_kaggle_api_error', None)
             )
-            if not retryable:
+            rolled_over = int(existing.get('max_mid', 0) or 0) < 1 and self._utc_day_rolled_over(existing)
+            if not retryable and not rolled_over:
                 return existing
-            retry_sec = float(self._mid_config(controller).get('quota_retry_seconds', 120) or 0)
-            if time.time() - float(existing.get('checked_epoch') or 0) < retry_sec:
-                return existing
+            if retryable and not rolled_over:
+                retry_sec = float(self._mid_config(controller).get('quota_retry_seconds', 120) or 0)
+                if time.time() - float(existing.get('checked_epoch') or 0) < retry_sec:
+                    return existing
         settings = self._mid_settings(controller)
         control = controller.root / 'control'
         control.mkdir(exist_ok=True)
@@ -122,6 +133,7 @@ class MidPublisherPlugin(ControllerPlugin):
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
             if proc.returncode == 0 and output_path.is_file():
                 quota = read_json(output_path)
+                quota.setdefault('checked_epoch', time.time())
             else:
                 quota = {'status': 'quota_unavailable', 'max_mid': 0, 'competition': settings.get('competition'),
                          'source': 'live_kaggle_api_error', 'checked_epoch': time.time(),
@@ -416,16 +428,27 @@ class MidPublisherPlugin(ControllerPlugin):
             return
         if self.max_slots(controller) < 1:
             quota_state = controller.state.get('mid_quota') or {}
-            if (quota_state.get('status') == 'quota_unavailable'
-                    and quota_state.get('source') in ('live_kaggle_api_error', None)
-                    and time.time() < controller.config['budget']['deadline_epoch']):
+            retryable_err = (
+                quota_state.get('status') == 'quota_unavailable'
+                and quota_state.get('source') in ('live_kaggle_api_error', None)
+            )
+            rolled_over = self._utc_day_rolled_over(quota_state)
+            if (retryable_err or rolled_over) and time.time() < controller.config['budget']['deadline_epoch']:
                 retry_sec = float(self._mid_config(controller).get('quota_retry_seconds', 120) or 0)
-                if time.time() - float(quota_state.get('checked_epoch') or 0) >= retry_sec:
+                if rolled_over or time.time() - float(quota_state.get('checked_epoch') or 0) >= retry_sec:
                     self.ensure_quota(controller)
                     if self.max_slots(controller) >= 1:
                         fb_path = controller.root / 'live' / 'MID_FEEDBACK.json'
-                        if not fb_path.is_file():
-                            write_json(fb_path, self.feedback_summary(controller))
+                        write_json(fb_path, {
+                            **(read_json(fb_path) if fb_path.is_file() else {}),
+                            'schema_version': 1,
+                            'competition': self._mid_settings(controller).get('competition'),
+                            'max_mid': self.max_slots(controller),
+                            'used_mid': len((read_json(fb_path).get('items') if fb_path.is_file() else []) or []),
+                            'remaining_mid': max(0, self.max_slots(controller) - len((read_json(fb_path).get('items') if fb_path.is_file() else []) or [])),
+                            'quota': controller.state.get('mid_quota'),
+                            'items': (read_json(fb_path).get('items') if fb_path.is_file() else []) or [],
+                        })
                         controller.state['revision'] += 1
                         controller.save()
                     else:

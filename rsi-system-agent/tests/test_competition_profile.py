@@ -132,6 +132,15 @@ class CompetitionProfileAssetsAndMidPluginTests(unittest.TestCase):
             plugin.on_init(ctrl, resume=True)
             self.assertFalse(req_path.exists(), "Restart must NOT re-stage already-recorded t0-baseline")
 
+    def test_mid_quota_refreshes_after_utc_day_rollover(self):
+        import time
+        from unittest.mock import patch
+        plugin = MidPublisherPlugin()
+        yesterday = time.time() - 86400.0
+        self.assertTrue(plugin._utc_day_rolled_over({'checked_epoch': yesterday, 'source': 'kaggle_api', 'max_mid': 0}))
+        self.assertFalse(plugin._utc_day_rolled_over({'checked_epoch': time.time(), 'source': 'kaggle_api', 'max_mid': 0}))
+        self.assertFalse(plugin._utc_day_rolled_over({'checked_epoch': yesterday, 'source': 'controller_fixed', 'max_mid': 0}))
+
 
 class DirectorCompetitionProfileTests(unittest.TestCase):
     def _make_base_config(self, root: Path, *, truth_dir: Path | None = None):
