@@ -8,12 +8,15 @@ Never print or persist the key; this module runs on the host, not in sandboxes.
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 BASE = 'https://api.deepseek.com'
 KEY_FILE = os.environ.get('RSI_SEARCH_PROVIDER_FILE')
 _TIMEOUT = 60
+_RETRY_HTTP_CODES = {429, 500, 502, 503, 504}
 
 
 def _key():
@@ -29,13 +32,28 @@ def _key():
     raise RuntimeError('No DeepSeek API key (set DEEPSEEK_API_KEY)')
 
 
-def _post(path, payload, timeout=_TIMEOUT):
-    req = urllib.request.Request(BASE + path, data=json.dumps(payload).encode(), method='POST')
-    req.add_header('Authorization', 'Bearer ' + _key())
-    req.add_header('Content-Type', 'application/json')
+def _post(path, payload, timeout=_TIMEOUT, attempts=4):
+    body = json.dumps(payload).encode()
+    api_key = _key()
     opener = urllib.request.build_opener()
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode('utf-8', 'replace'))
+    last_exc = None
+    for attempt in range(max(1, attempts)):
+        req = urllib.request.Request(BASE + path, data=body, method='POST')
+        req.add_header('Authorization', 'Bearer ' + api_key)
+        req.add_header('Content-Type', 'application/json')
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRY_HTTP_CODES or attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+            if attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+        time.sleep(min(4.0, 0.5 * (2 ** attempt)))
+    raise last_exc
 
 
 def search(query, count=10, need_content=False, ori_question=None, timeout=_TIMEOUT):

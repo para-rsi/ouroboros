@@ -100,7 +100,53 @@ class CompetitionHardeningTests(unittest.TestCase):
         research_sub = repo / 'skills/rsi-agent-competition/skills/comp-literature-public-research/SKILL.md'
         self.assertTrue(research_sub.is_file())
         self.assertLess(research_sub.stat().st_size, 2048)
-        self.assertIn('public_asset', research_sub.read_text(encoding='utf-8'))
+        r_txt = research_sub.read_text(encoding='utf-8')
+        self.assertIn('public_asset', r_txt)
+        self.assertIn('二阶段', r_txt)
+        self.assertIn('4–7', r_txt)
+
+    def test_search_post_retries_transient_connection_reset_and_fails_fast_on_401(self):
+        import io
+        import urllib.error
+        from rsi_agent.host_tools import search
+
+        calls = {'n': 0}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"results": [{"title": "ok"}]}'
+
+        class FakeOpener:
+            def open(self, req, timeout=60):
+                calls['n'] += 1
+                if calls['n'] < 3:
+                    raise urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer'))
+                return FakeResp()
+
+        with patch.object(search, '_key', return_value='dummy'), \
+             patch.object(search.urllib.request, 'build_opener', return_value=FakeOpener()), \
+             patch.object(search.time, 'sleep', return_value=None):
+            res = search.search('fewer Toffoli gates 2026', count=3)
+        self.assertEqual(res, [{'title': 'ok'}])
+        self.assertEqual(calls['n'], 3)
+
+        # 401 must NOT retry
+        calls_401 = {'n': 0}
+        class AuthFailOpener:
+            def open(self, req, timeout=60):
+                calls_401['n'] += 1
+                raise urllib.error.HTTPError('https://api.deepseek.com/v1/tools/search', 401, 'Unauthorized', {}, io.BytesIO(b''))
+
+        with patch.object(search, '_key', return_value='bad'), \
+             patch.object(search.urllib.request, 'build_opener', return_value=AuthFailOpener()), \
+             patch.object(search.time, 'sleep', return_value=None):
+            with self.assertRaises(urllib.error.HTTPError):
+                search.search('test', count=1)
+        self.assertEqual(calls_401['n'], 1)
 
     def test_competition_prompt_renders_markdown_and_mounts_native_skills(self):
         from rsi_agent import director
