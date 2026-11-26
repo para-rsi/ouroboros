@@ -97,6 +97,10 @@ class CompetitionHardeningTests(unittest.TestCase):
         self.assertIn('arXiv', skill.read_text(encoding='utf-8'))
         self.assertIn('600–1200s', skill.read_text(encoding='utf-8'))
         self.assertIn('files', skill.read_text(encoding='utf-8'))
+        research_sub = repo / 'skills/rsi-agent-competition/skills/comp-literature-public-research/SKILL.md'
+        self.assertTrue(research_sub.is_file())
+        self.assertLess(research_sub.stat().st_size, 2048)
+        self.assertIn('public_asset', research_sub.read_text(encoding='utf-8'))
 
     def test_competition_prompt_renders_markdown_and_mounts_native_skills(self):
         from rsi_agent import director
