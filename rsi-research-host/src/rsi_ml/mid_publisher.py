@@ -21,7 +21,7 @@ import time
 
 from rsi_ml.io import load, save
 
-NON_QUOTA_PHASES = {'rejected_quota', 'deduped_existing'}
+NON_QUOTA_PHASES = {'rejected_quota', 'deduped_existing', 'dedup_wait'}
 TERMINAL_PHASES = {'scored', 'failed', 'rejected_quota', 'deduped_existing'}
 _TRANSIENT_NET_TOKENS = (
     'connectionreseterror',
@@ -45,8 +45,10 @@ _TRANSIENT_NET_TOKENS = (
     '504',
 )
 EXCLUDED_BUNDLE_NAMES = {
-    '.git', '.venv', '__pycache__', '.agent-home', '.agents', '.claude', '.codex',
-    'control', 'RETURN.json', 'TASK.json', 'CANDIDATE_CHECKPOINT.json',
+    '.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+    '.agent-home', '.agents', '.claude', '.codex', '.engine',
+    'artifacts', 'control', 'RETURN.json', 'TASK.json', '.mcp.json', 'SAVE.json',
+    'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json',
     'MID.json', 'MID_FEEDBACK.json',
 }
 KAGGLE_SLUG_RE = re.compile(r'[^a-z0-9-]+')
@@ -386,6 +388,7 @@ def sync_requests(run_dir, workspaces, settings, *, quota=None):
             'task_id': req['task_id'],
             'workspace': req['workspace'],
             'candidate': req['candidate'],
+            'candidate_record_id': (req.get('request') or {}).get('candidate_record_id'),
             'request': req['request'],
             'source': req['source'],
             'is_kernels_only': bool(ledger.get('is_kernels_only')),
@@ -465,18 +468,14 @@ def _compute_file_fingerprint(path):
 def _has_custom_payload(bundle_dir, k_src, code_name):
     root = Path(bundle_dir).resolve()
     k_resolved = Path(k_src).resolve()
-    for child in sorted(root.iterdir()):
-        if child.name in EXCLUDED_BUNDLE_NAMES or _is_external_symlink(child, root):
+    skip_files = {(k_resolved / 'kernel-metadata.json').resolve(), (k_resolved / code_name).resolve()}
+    for p in sorted(root.rglob('*')):
+        rel_parts = p.relative_to(root).parts
+        if any(part in EXCLUDED_BUNDLE_NAMES for part in rel_parts):
             continue
-        if k_resolved == root and child.name in ('kernel-metadata.json', code_name):
+        if _is_external_symlink(p, root) or not p.is_file():
             continue
-        if child.resolve() == k_resolved:
-            for sub in sorted(child.iterdir()):
-                if sub.name in ('kernel-metadata.json', code_name) or sub.name in EXCLUDED_BUNDLE_NAMES:
-                    continue
-                if _is_external_symlink(sub, root):
-                    continue
-                return True
+        if p.resolve() in skip_files:
             continue
         return True
     return False
@@ -506,8 +505,12 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
             raise RuntimeError('Local MID replay failed: ' + (proc.stderr or proc.stdout)[-300:])
     if sub_csv is not None and (not sub_csv.is_file() or sub_csv.stat().st_size == 0):
         raise ValueError('Missing or empty submission_csv after local precheck')
-    dv_target = sub_csv if sub_csv is not None else bundle_dir
     dv_cfg = (settings or {}).get('delivery_validation')
+    is_type_c_dv = (
+        isinstance(dv_cfg, dict)
+        and any('validate-type-c' in str(part) or 'type_c_validator' in str(part) for part in (dv_cfg.get('command') or []))
+    )
+    dv_target = bundle_dir if (is_kernels_only and bundle_dir is not None and (sub_csv is None or is_type_c_dv)) else (sub_csv if sub_csv is not None else bundle_dir)
     if delivery_validator is not None:
         dv_cfg = delivery_validator(dv_target, req, item)
     if isinstance(dv_cfg, dict) and dv_cfg.get('command'):
@@ -583,12 +586,14 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
         for other_key, other in (ledger.get('items') or {}).items():
             if other_key == item.get('key'):
                 continue
-            if other.get('bundle_fingerprint') == fp and other.get('phase') not in ('failed', 'rejected_quota', 'deduped_existing'):
+            if other.get('bundle_fingerprint') == fp and other.get('phase') not in ('failed', 'rejected_quota', 'deduped_existing', 'dedup_wait'):
                 item['deduped_from'] = other_key
-                if other.get('public_score') is not None:
-                    item['public_score'] = other['public_score']
                 item['quota_consumed'] = False
-                return 'deduped_existing'
+                if other.get('phase') == 'scored':
+                    if other.get('public_score') is not None:
+                        item['public_score'] = other['public_score']
+                    return 'deduped_existing'
+                return 'dedup_wait'
 
     if is_kernels_only:
         item['bundle_dir'] = str(bundle_dir)
@@ -641,9 +646,20 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     dataset_ref = f'{owner}/{dataset_slug}'
     kernel_ref = f'{owner}/{kernel_slug}'
 
-    # Copy bundle payload except kernel metadata, workspace internals, and external read-only symlinks.
+    # Copy bundle payload except kernel metadata, workspace internals, and external read-only symlinks (recursively).
     bundle_root = bundle_dir.resolve()
     k_resolved = k_src.resolve()
+
+    def _copytree_ignore(folder, names):
+        base = Path(folder)
+        ignored = set(EXCLUDED_BUNDLE_NAMES) & set(names)
+        for n in names:
+            if n in ignored:
+                continue
+            if _is_external_symlink(base / n, bundle_root):
+                ignored.add(n)
+        return ignored
+
     for child in sorted(bundle_root.iterdir()):
         if child.name in EXCLUDED_BUNDLE_NAMES or _is_external_symlink(child, bundle_root):
             continue
@@ -657,13 +673,13 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
                     continue
                 dest = upload / sub.name
                 if sub.is_dir():
-                    shutil.copytree(sub, dest, ignore=shutil.ignore_patterns(*EXCLUDED_BUNDLE_NAMES))
+                    shutil.copytree(sub, dest, ignore=_copytree_ignore)
                 else:
                     shutil.copy2(sub, dest)
             continue
         dest = upload / child.name
         if child.is_dir():
-            shutil.copytree(child, dest, ignore=shutil.ignore_patterns(*EXCLUDED_BUNDLE_NAMES))
+            shutil.copytree(child, dest, ignore=_copytree_ignore)
         else:
             shutil.copy2(child, dest)
 
@@ -789,6 +805,16 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
     try:
         if phase == 'queued':
             item['phase'] = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
+        elif phase == 'dedup_wait':
+            orig = (ledger.get('items') or {}).get(item.get('deduped_from'))
+            if not orig or orig.get('phase') in ('failed', 'rejected_quota'):
+                item.pop('deduped_from', None)
+                item['phase'] = 'queued'
+            elif orig.get('phase') == 'scored':
+                if orig.get('public_score') is not None:
+                    item['public_score'] = orig['public_score']
+                item['quota_consumed'] = False
+                item['phase'] = 'deduped_existing'
         elif phase == 'dataset_push':
             owner = _owner_for_api(api, settings)
             upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
@@ -960,7 +986,7 @@ def sanitize_feedback(ledger, task_id=None):
     items = list((ledger.get('items') or {}).values())
     if task_id is not None:
         items = [x for x in items if x.get('task_id') == task_id]
-    safe_fields = ('task_id', 'candidate', 'phase', 'is_kernels_only', 'dataset', 'kernel',
+    safe_fields = ('task_id', 'candidate', 'candidate_record_id', 'phase', 'is_kernels_only', 'dataset', 'kernel',
                    'kernel_version', 'submission_ref', 'public_score', 'submission_status',
                    'deduped_from', 'error', 'quota_consumed', 'updated_epoch')
     used = _quota_consumed_count(ledger)
@@ -985,9 +1011,17 @@ def write_feedback(run_dir, ledger, workspaces=None):
     ws_map = dict(workspaces or {})
     for item in (ledger.get('items') or {}).values():
         ws_map.setdefault(item['task_id'], item['workspace'])
+    inputs_root = (run_path / 'inputs').resolve()
     for tid, ws in ws_map.items():
+        if tid == 't0-baseline':
+            continue
         ws_dir = Path(ws)
         if ws_dir.is_dir():
+            try:
+                if ws_dir.resolve().is_relative_to(inputs_root):
+                    continue
+            except OSError:
+                pass
             save(ws_dir / 'MID_FEEDBACK.json', sanitize_feedback(ledger, task_id=tid))
     return live_payload
 
@@ -1007,16 +1041,35 @@ def step_once(
     with _ledger_lock(run_path):
         ledger = sync_requests(run_path, workspaces, settings, quota=quota)
         items = ledger.get('items') or {}
-        needs_api = any(item.get('phase') in ('dataset_push', 'dataset_wait', 'kernel_push',
-                                              'kernel_wait', 'submit_pending', 'score_wait')
-                        for item in items.values())
+        active_phases = {'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'}
+        needs_api = any(item.get('phase') in active_phases for item in items.values())
         if needs_api and api is None:
             from rsi_ml.baseline_sources import host_kaggle_api
             api = _retry_net(host_kaggle_api)
+        # First advance already active in-flight items and dedup_wait items.
         for item in items.values():
             if deadline_epoch and time.time() >= deadline_epoch:
                 break
-            if item.get('phase') not in TERMINAL_PHASES:
+            if item.get('phase') in active_phases or item.get('phase') == 'dedup_wait':
+                _advance_item(item, settings, run_path, ledger, api,
+                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
+        # Enforce max_in_flight (default 1 for Type C / kernels-only; configurable).
+        default_in_flight = 1 if ledger.get('is_kernels_only') else max(1, int(ledger.get('max_mid', 1) or 1))
+        max_in_flight = max(1, int((settings or {}).get('max_in_flight', default_in_flight) or 1))
+        in_flight = sum(1 for v in items.values() if v.get('phase') in active_phases)
+        for item in items.values():
+            if deadline_epoch and time.time() >= deadline_epoch:
+                break
+            if item.get('phase') == 'queued':
+                if in_flight >= max_in_flight:
+                    continue
+                _advance_item(item, settings, run_path, ledger, api,
+                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
+                if item.get('phase') in active_phases:
+                    in_flight += 1
+        # Re-check dedup_wait after any active item finished in this step.
+        for item in items.values():
+            if item.get('phase') == 'dedup_wait':
                 _advance_item(item, settings, run_path, ledger, api,
                               delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
         ledger['updated_epoch'] = time.time()

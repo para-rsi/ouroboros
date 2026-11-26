@@ -294,7 +294,7 @@ class MidPublisherTypeCTests(unittest.TestCase):
                 "import json, sys; from pathlib import Path\n"
                 "Path(sys.argv[4]).write_text(json.dumps({'valid': True, 'dev_score': 0.5}))\n"
             )
-            val_script = Path(__file__).resolve().parents[1] / "src/rsi_ml/type_c_validator.py"
+            rsi_host = Path(__file__).resolve().parents[1] / "rsi-host"
             ev = eval_candidate({
                 "candidate": str(dev_pred),
                 "delivery_candidate": str(bdir),
@@ -307,7 +307,7 @@ class MidPublisherTypeCTests(unittest.TestCase):
                     sys.executable, str(scorer), "--candidate", "{candidate}", "--output", "{output}"
                 ]},
                 "delivery_validation": {"metric": "delivery_valid", "mode": "max", "command": [
-                    sys.executable, str(val_script), "--candidate", "{candidate}", "--output", "{output}"
+                    sys.executable, "-B", str(rsi_host), "validate-type-c", "--candidate", "{candidate}", "--output", "{output}"
                 ]},
             })
             self.assertTrue(ev["delivery"]["valid"], ev["delivery"])
@@ -327,11 +327,128 @@ class MidPublisherTypeCTests(unittest.TestCase):
                     sys.executable, str(scorer), "--candidate", "{candidate}", "--output", "{output}"
                 ]},
                 "delivery_validation": {"metric": "delivery_valid", "mode": "max", "command": [
-                    sys.executable, str(val_script), "--candidate", "{candidate}", "--output", "{output}"
+                    sys.executable, "-B", str(rsi_host), "validate-type-c", "--candidate", "{candidate}", "--output", "{output}"
                 ]},
             })
             self.assertFalse(ev2["delivery"]["valid"])
             self.assertIn("forbidden", ev2["delivery"]["reason"].lower())
+
+            # M1: broken symlink inside delivery dir must fail
+            (bdir / "leak.csv").unlink()
+            os.symlink(root / "does_not_exist.bin", bdir / "broken.bin")
+            ev3 = eval_candidate({
+                "candidate": str(dev_pred),
+                "delivery_candidate": str(bdir),
+                "workspace": str(ws),
+                "evidence": str(root / "ev3"),
+                "deadline_epoch": 9999999999.0,
+                "allow_readonly_symlinks": True,
+                "forbidden_symlink_roots": [str(truth)],
+                "evaluation": {"metric": "dev_score", "mode": "max", "command": [
+                    sys.executable, str(scorer), "--candidate", "{candidate}", "--output", "{output}"
+                ]},
+                "delivery_validation": {"metric": "delivery_valid", "mode": "max", "command": [
+                    sys.executable, "-B", str(rsi_host), "validate-type-c", "--candidate", "{candidate}", "--output", "{output}"
+                ]},
+            })
+            self.assertFalse(ev3["delivery"]["valid"])
+            self.assertIn("broken", ev3["delivery"]["reason"].lower())
+
+    def test_review_regressions_i1_i2_i3_i4_c4(self):
+        import os
+        from rsi_ml import mid_publisher
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # I4: trailing ? in comment, zero-byte __init__.py, >4MB notebook, and .agent-home excluded (C4)
+            bdir = root / "bundle_i4"
+            (bdir / "pkg").mkdir(parents=True)
+            (bdir / "pkg" / "__init__.py").write_bytes(b"")
+            (bdir / ".agent-home").mkdir()
+            (bdir / ".agent-home" / "transcript.txt").write_text("nist23 hengck23/embedding_model_state_dict")
+            (bdir / ".agent-home" / "empty.log").write_bytes(b"")
+            nb = _make_nb([
+                ("code", ["if True:  # worth trying?\n", "    x = 1\n", "len?\n"]),
+                ("markdown", ["A" * (5 * 1024 * 1024)]),
+            ])
+            (bdir / "big.ipynb").write_text(json.dumps(nb))
+            (bdir / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/s", "code_file": "big.ipynb", "enable_internet": False
+            }))
+            res = validate_type_c_bundle(bdir, forbid_patterns=[r"nist23"])
+            self.assertTrue(res["valid"], res)
+
+            # I1 (no MID_FEEDBACK.json in inputs/startpoint), I2 (in-flight dedup_wait backfill), I3 (max 1 in-flight), C4 (artifacts + nested symlink skipped)
+            run_dir = root / "run"
+            sp = run_dir / "inputs" / "startpoint"
+            (sp / "artifacts" / "cache").mkdir(parents=True)
+            (sp / "artifacts" / "cache" / "junk.bin").write_bytes(b"junk")
+            ext_models = root / "ext_models"
+            ext_models.mkdir()
+            (ext_models / "huge.bin").write_bytes(b"huge")
+            (sp / "sub").mkdir()
+            os.symlink(ext_models, sp / "sub" / "models")
+            (sp / "solve.py").write_text("print('sota')\n")
+            (sp / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/sota", "code_file": "solve.py", "enable_internet": False
+            }))
+            ws2 = run_dir / "tasks" / "t2" / "workspace"
+            ws2.mkdir(parents=True)
+            (ws2 / "solve.py").write_text("print('different')\n")
+            (ws2 / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/t2", "code_file": "solve.py", "enable_internet": False
+            }))
+            dir_req = run_dir / "control" / "mid-director-requests"
+            dir_req.mkdir(parents=True)
+            (dir_req / "t0-baseline.json").write_text(json.dumps({
+                "task_id": "t0-baseline", "workspace": str(sp), "candidate": "t0-baseline",
+                "submission_csv": "", "bundle_dir": str(sp),
+            }))
+            (dir_req / "t2-cand.json").write_text(json.dumps({
+                "task_id": "t2", "workspace": str(ws2), "candidate": "t2-cand",
+                "candidate_record_id": "t2:1", "submission_csv": "", "bundle_dir": str(ws2),
+            }))
+            # Also queue a duplicate of t0-baseline while t0-baseline is still in-flight!
+            ws_dup = run_dir / "tasks" / "t3" / "workspace"
+            ws_dup.mkdir(parents=True)
+            (ws_dup / "solve.py").write_text("print('sota')\n")
+            (ws_dup / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/sota", "code_file": "solve.py", "enable_internet": False
+            }))
+            (dir_req / "t3-dup.json").write_text(json.dumps({
+                "task_id": "t3", "workspace": str(ws_dup), "candidate": "t3-dup",
+                "submission_csv": "", "bundle_dir": str(ws_dup),
+            }))
+
+            api = FakeTypeCKaggleAPI(output_filename="submission.csv", score=0.520)
+            settings = {
+                "enabled": True, "competition": "enveda", "mode": "fixed",
+                "daily_limit": 5, "used_today": 0, "reserve_final": 1, "max_mid": 3,
+                "is_kernels_only": True, "kaggle_owner": "testowner",
+            }
+            # Step 1: only 1 item may leave 'queued' (I3: max_in_flight=1)
+            fb1 = mid_publisher.step_once(run_dir, settings, {"t0-baseline": str(sp), "t2": str(ws2), "t3": str(ws_dup)}, api=api)
+            active_now = [x for x in fb1["items"] if x["phase"] not in ("queued", "scored", "failed", "rejected_quota", "deduped_existing", "dedup_wait")]
+            self.assertEqual(len(active_now), 1, fb1)
+            # I1: inputs/startpoint must NEVER be polluted with MID_FEEDBACK.json
+            self.assertFalse((sp / "MID_FEEDBACK.json").exists())
+
+            # Advance until all reach terminal
+            fb = fb1
+            for _ in range(15):
+                fb = mid_publisher.step_once(run_dir, settings, {"t0-baseline": str(sp), "t2": str(ws2), "t3": str(ws_dup)}, api=api)
+                if all(x["phase"] in ("scored", "deduped_existing", "failed") for x in fb["items"]):
+                    break
+            by_cand = {x["candidate"]: x for x in fb["items"]}
+            self.assertEqual(by_cand["t0-baseline"]["phase"], "scored", fb)
+            self.assertEqual(by_cand["t2-cand"]["phase"], "scored", fb)
+            self.assertEqual(by_cand["t2-cand"]["candidate_record_id"], "t2:1")
+            # I2: duplicate of t0-baseline got deduped with backfilled public_score!
+            self.assertEqual(by_cand["t3-dup"]["phase"], "deduped_existing", by_cand["t3-dup"])
+            self.assertAlmostEqual(by_cand["t3-dup"]["public_score"], 0.520)
+            self.assertEqual(len(api.submitted), 2)
+            # C4: artifacts/ & nested external symlink were NOT uploaded as dataset!
+            self.assertEqual(len(api.dataset_created), 0)
+            self.assertFalse((sp / "MID_FEEDBACK.json").exists())
 
 
 if __name__ == "__main__":

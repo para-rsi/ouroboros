@@ -12,12 +12,15 @@ from rsi_ml.io import save
 
 EXCLUDED_NAMES = {
     '.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache',
-    'control', 'artifacts', 'RETURN.json', 'TASK.json', '.mcp.json',
+    '.agent-home', '.agents', '.claude', '.codex', '.engine',
+    'artifacts', 'control', 'RETURN.json', 'TASK.json', '.mcp.json',
     'MID.json', 'MID_FEEDBACK.json', 'SAVE.json',
     'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json',
 }
+ZERO_BYTE_ALLOWED_NAMES = {'__init__.py', '.gitkeep'}
 TEXT_SCAN_EXTS = {'.py', '.ipynb', '.json', '.sh', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt'}
-MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024
+MAX_TEXT_SCAN_BYTES = 32 * 1024 * 1024
+IPYTHON_HELP_RE = re.compile(r'^[A-Za-z_][\w.]*\?\??$')
 
 
 def _strip_ipython_cell(source: str) -> tuple[str | None, str]:
@@ -25,7 +28,8 @@ def _strip_ipython_cell(source: str) -> tuple[str | None, str]:
 
     For ``%%writefile <target>``, validates the body when target ends with ``.py``
     and skips AST parsing for non-Python files or shell/other cell magics.
-    Line magics (``%...``, ``!...``) are replaced with ``pass`` preserving indent.
+    Line magics (``%...``, ``!...``) and bare help queries (``obj?``) are replaced
+    with ``pass`` preserving indent.
     """
     lines = source.splitlines()
     first_nonempty = next((ln.strip() for ln in lines if ln.strip()), '')
@@ -43,7 +47,7 @@ def _strip_ipython_cell(source: str) -> tuple[str | None, str]:
     cleaned = []
     for ln in lines:
         stripped = ln.lstrip()
-        if stripped.startswith(('%', '!')) or (stripped.endswith('?') and not stripped.startswith('#')):
+        if stripped.startswith(('%', '!')) or IPYTHON_HELP_RE.match(stripped):
             cleaned.append(ln[:len(ln) - len(stripped)] + 'pass')
         else:
             cleaned.append(ln)
@@ -99,22 +103,28 @@ def _scan_forbidden(rel_name: str, data: bytes, compiled: list[tuple[str, re.Pat
             raise ValueError(f'Forbidden pattern {raw!r} matched in {rel_name}')
 
 
-def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None]], str]:
-    """Return map of posix_rel -> (size, bytes_if_text_under_cap), plus kernel prefix."""
+def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None]], str, dict[str, Path]]:
+    """Return map of posix_rel -> (size, bytes_if_text_under_cap), kernel prefix, and file paths."""
     entries: dict[str, tuple[int, bytes | None]] = {}
+    file_paths: dict[str, Path] = {}
     if candidate.is_dir():
+        root = candidate.resolve()
         for p in sorted(candidate.rglob('*')):
             rel_parts = p.relative_to(candidate).parts
             if any(part in EXCLUDED_NAMES for part in rel_parts):
                 continue
-            if p.is_symlink() and not p.exists():
-                raise ValueError(f'Broken symlink inside bundle: {p.relative_to(candidate).as_posix()}')
+            if p.is_symlink():
+                if not p.exists():
+                    raise ValueError(f'Broken symlink inside bundle: {p.relative_to(candidate).as_posix()}')
+                if not p.resolve(strict=False).is_relative_to(root):
+                    continue
             if not p.is_file():
                 continue
             rel = p.relative_to(candidate).as_posix()
             sz = p.stat().st_size
             data = p.read_bytes() if (p.suffix.lower() in TEXT_SCAN_EXTS and sz <= MAX_TEXT_SCAN_BYTES) else None
             entries[rel] = (sz, data)
+            file_paths[rel] = p
     elif candidate.is_file() and candidate.suffix.lower() == '.zip':
         with zipfile.ZipFile(candidate, 'r') as zf:
             for info in zf.infolist():
@@ -136,14 +146,14 @@ def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None
         prefix = 'notebook/'
     else:
         raise ValueError('Bundle lacks kernel-metadata.json (root or notebook/)')
-    return entries, prefix
+    return entries, prefix, file_paths
 
 
 def validate_type_c_bundle(candidate: str | Path, *, forbid_patterns: list[str] | None = None) -> dict:
     path = Path(candidate)
     compiled = [(p, re.compile(p, re.I)) for p in (forbid_patterns or []) if p]
     try:
-        entries, prefix = _collect_entries(path)
+        entries, prefix, file_paths = _collect_entries(path)
         meta_rel = f'{prefix}kernel-metadata.json'
         _, meta_bytes = entries[meta_rel]
         meta = json.loads((meta_bytes or b'').decode('utf-8'))
@@ -152,15 +162,28 @@ def validate_type_c_bundle(candidate: str | Path, *, forbid_patterns: list[str] 
         if code_rel not in entries:
             raise ValueError(f'Declared code_file missing inside bundle: {code_rel}')
         code_sz, code_bytes = entries[code_rel]
-        if code_sz <= 0 or code_bytes is None:
+        if code_sz <= 0:
             raise ValueError(f'Empty or unreadable code_file: {code_rel}')
+        if code_bytes is None:
+            if code_rel in file_paths:
+                code_bytes = file_paths[code_rel].read_bytes()
+            elif path.is_file() and path.suffix.lower() == '.zip':
+                with zipfile.ZipFile(path, 'r') as zf:
+                    code_bytes = zf.read(code_rel)
+            else:
+                raise ValueError(f'Empty or unreadable code_file: {code_rel}')
         _check_python_syntax(code_file, code_bytes)
+        if compiled:
+            text = code_bytes.decode('utf-8', errors='replace')
+            for raw, pat in compiled:
+                if pat.search(text):
+                    raise ValueError(f'Forbidden pattern {raw!r} matched in {code_rel}')
 
         custom_files = 0
         for rel, (sz, data) in entries.items():
-            if sz <= 0:
+            if sz <= 0 and Path(rel).name not in ZERO_BYTE_ALLOWED_NAMES:
                 raise ValueError(f'Empty file inside bundle: {rel}')
-            if data is not None:
+            if data is not None and rel != code_rel:
                 _scan_forbidden(rel, data, compiled)
             if rel not in (meta_rel, code_rel):
                 custom_files += 1

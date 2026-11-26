@@ -127,14 +127,20 @@ def _evaluate(request):
         # their complete directory without implementing another archive layer.
         allow_ro = bool(request.get('allow_readonly_symlinks', False))
         forbidden = [Path(r).resolve() for r in (request.get('forbidden_symlink_roots') or []) if r]
+        from rsi_ml.type_c_validator import EXCLUDED_NAMES as _DELIV_EXCLUDED
         with tempfile.TemporaryDirectory(prefix='delivery-input-',dir=folder) as staging:
             archive=Path(staging)/(candidate.name+'.zip')
             with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as bundle:
                 for source in sorted(candidate.rglob('*')):
+                    rel_parts = source.relative_to(candidate).parts
+                    if any(part in _DELIV_EXCLUDED for part in rel_parts):
+                        continue
                     if source.is_symlink():
                         target = source.resolve(strict=False)
                         if any(target.is_relative_to(f) for f in forbidden):
                             raise ValueError('Symlink targets forbidden root: ' + str(source))
+                        if not source.exists():
+                            raise ValueError('Broken symlink in delivery bundle: ' + str(source))
                         if allow_ro and not target.is_relative_to(candidate):
                             continue
                     if not source.is_file():continue
