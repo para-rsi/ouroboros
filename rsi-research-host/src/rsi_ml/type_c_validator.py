@@ -149,7 +149,45 @@ def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None
     return entries, prefix, file_paths
 
 
-def validate_type_c_bundle(candidate: str | Path, *, forbid_patterns: list[str] | None = None) -> dict:
+def _load_baseline_metadata(baseline_ref: str | Path) -> dict:
+    p = Path(baseline_ref)
+    if p.is_dir():
+        if (p / 'kernel-metadata.json').is_file():
+            p = p / 'kernel-metadata.json'
+        elif (p / 'notebook' / 'kernel-metadata.json').is_file():
+            p = p / 'notebook' / 'kernel-metadata.json'
+    if not p.is_file():
+        raise ValueError(f'Baseline kernel-metadata.json not found: {baseline_ref}')
+    data = json.loads(p.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError(f'Baseline kernel-metadata.json must be a JSON object: {p}')
+    return data
+
+
+def _check_required_sources(meta: dict, baseline_meta: dict, *, require_gpu: bool = False) -> None:
+    for field in ('kernel_sources', 'dataset_sources', 'model_sources'):
+        expected = [str(x).strip() for x in (baseline_meta.get(field) or []) if str(x).strip()]
+        if not expected:
+            continue
+        actual = {str(x).strip() for x in (meta.get(field) or []) if str(x).strip()}
+        missing = [src for src in expected if src not in actual]
+        if missing:
+            preview = ', '.join(missing[:5])
+            suffix = f' (+{len(missing) - 5} more)' if len(missing) > 5 else ''
+            raise ValueError(
+                f'Type C delivery dropped required SOTA {field} from startpoint: {preview}{suffix}'
+            )
+    if (require_gpu or bool(baseline_meta.get('enable_gpu', False))) and not bool(meta.get('enable_gpu', False)):
+        raise ValueError('Type C delivery must keep enable_gpu=true matching SOTA startpoint')
+
+
+def validate_type_c_bundle(
+    candidate: str | Path,
+    *,
+    forbid_patterns: list[str] | None = None,
+    require_sources_from: str | Path | None = None,
+    require_gpu: bool = False,
+) -> dict:
     path = Path(candidate)
     compiled = [(p, re.compile(p, re.I)) for p in (forbid_patterns or []) if p]
     try:
@@ -158,6 +196,11 @@ def validate_type_c_bundle(candidate: str | Path, *, forbid_patterns: list[str] 
         _, meta_bytes = entries[meta_rel]
         meta = json.loads((meta_bytes or b'').decode('utf-8'))
         code_file = _validate_metadata(meta)
+        if require_sources_from:
+            baseline_meta = _load_baseline_metadata(require_sources_from)
+            _check_required_sources(meta, baseline_meta, require_gpu=require_gpu)
+        elif require_gpu and not bool(meta.get('enable_gpu', False)):
+            raise ValueError('Type C delivery must set enable_gpu=true')
         code_rel = f'{prefix}{code_file}'
         if code_rel not in entries:
             raise ValueError(f'Declared code_file missing inside bundle: {code_rel}')
@@ -211,8 +254,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--candidate', type=Path, required=True)
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--forbid-pattern', action='append', default=[])
+    ap.add_argument('--require-sources-from', type=Path, default=None)
+    ap.add_argument('--require-gpu', action='store_true')
     args = ap.parse_args(argv)
-    res = validate_type_c_bundle(args.candidate, forbid_patterns=args.forbid_pattern)
+    res = validate_type_c_bundle(
+        args.candidate,
+        forbid_patterns=args.forbid_pattern,
+        require_sources_from=args.require_sources_from,
+        require_gpu=args.require_gpu,
+    )
     save(args.output, res)
     return 0
 

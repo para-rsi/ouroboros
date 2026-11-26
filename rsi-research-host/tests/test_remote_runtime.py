@@ -218,6 +218,26 @@ class RemoteRuntimeTests(unittest.TestCase):
             job=json.loads((base/'jobs/fixture/probe.json').read_text())
             self.assertEqual(job['python_bin'],str(work/'.venv/bin'))
 
+    def test_owner_slice_flattens_hyphens_and_matches_gpu_sample(self):
+        long_owner = 'r1-t01-sota-rerank-df5b9d4a-1453-49f6-9e9e-3acbd54746a0'
+        s = worker.owner_slice(long_owner)
+        self.assertEqual(s, 'rsi-g52-r1_t01_sota_rerank_df5b9d4a_1453_49f6_9e9e_3acbd54746a0.slice')
+        # Only 2 hyphens (rsi-g52-<flat>) so systemd creates 3 slices instead of 14 nested slices
+        self.assertEqual(s.count('-'), 2)
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            (base / 'mounts.json').write_text('[]')
+            request = {'cid': 'fixture', 'name': 'train', 'op': 'start',
+                       'gpu': '0', 'gpu_limit_mib': 1024, 'deadline_epoch': time.time() + 60,
+                       'resource_owner': long_owner, 'command': ['/usr/bin/python3', 'train.py']}
+            with patch.object(worker, 'BASE', base), \
+                 patch.object(worker, 'status', return_value={'ActiveState': 'active'}), \
+                 patch.object(worker.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as execute:
+                reply = worker.handle(request)
+            self.assertTrue(reply['ok'])
+            cmd = execute.call_args_list[0].args[0]
+            self.assertIn('--slice=' + s, cmd)
+
 
 if __name__ == '__main__':
     unittest.main()

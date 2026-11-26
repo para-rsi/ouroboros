@@ -49,7 +49,8 @@ class RemoteGPU:
   command=['/usr/bin/python3',self.base+'/gpu52_job.py']
   if self.settings.get('login_user'):
    command=['sudo','-n','su','-',self.settings['login_user'],'-c',shlex.join(command)]
-  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',self.host,shlex.join(command)],input=json.dumps(value),capture_output=True,text=True,timeout=90)
+  timeout_sec=120 if value.get('op')=='start' else 90
+  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',self.host,shlex.join(command)],input=json.dumps(value),capture_output=True,text=True,timeout=timeout_sec)
   if proc.returncode:raise RuntimeError('GPU52 control failed: '+proc.stderr[-2000:])
   return json.loads(proc.stdout)
  def transfer(self,op,paths):

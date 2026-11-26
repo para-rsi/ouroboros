@@ -113,6 +113,52 @@ class TypeCValidatorTests(unittest.TestCase):
             self.assertEqual(res["delivery_valid"], 0)
             self.assertIn("empty", res["error"].lower())
 
+    def test_require_sources_from_enforces_sota_upstream_inheritance_and_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "sota_startpoint"
+            base.mkdir()
+            (base / "sota.ipynb").write_text(json.dumps(_make_nb([("code", ["x = 1\n"])])))
+            (base / "kernel-metadata.json").write_text(json.dumps({
+                "id": "owner/sota", "code_file": "sota.ipynb", "enable_gpu": True, "enable_internet": False,
+                "dataset_sources": ["ds/a", "ds/b"], "model_sources": ["m/1"], "kernel_sources": ["k/v80"],
+            }))
+
+            # Full SOTA-inheriting candidate passes
+            good = Path(tmp) / "good"
+            good.mkdir()
+            (good / "sota_plus.ipynb").write_text(json.dumps(_make_nb([("code", ["x = 2\n"])])))
+            (good / "kernel-metadata.json").write_text(json.dumps({
+                "id": "owner/good", "code_file": "sota_plus.ipynb", "enable_gpu": True, "enable_internet": False,
+                "dataset_sources": ["ds/a", "ds/b", "ds/extra"], "model_sources": ["m/1"], "kernel_sources": ["k/v80"],
+            }))
+            res_ok = validate_type_c_bundle(good, require_sources_from=base)
+            self.assertEqual(res_ok["delivery_valid"], 1, res_ok)
+
+            # Stripped CPU proxy dropping kernel_sources fails with clear reason
+            proxy = Path(tmp) / "proxy"
+            proxy.mkdir()
+            (proxy / "inference.ipynb").write_text(json.dumps(_make_nb([("code", ["x = 1\n"])])))
+            (proxy / "kernel-metadata.json").write_text(json.dumps({
+                "id": "owner/proxy", "code_file": "inference.ipynb", "enable_gpu": False, "enable_internet": False,
+                "dataset_sources": ["ds/a"], "model_sources": [], "kernel_sources": [],
+            }))
+            res_bad = validate_type_c_bundle(proxy, require_sources_from=base)
+            self.assertEqual(res_bad["delivery_valid"], 0)
+            self.assertIn("kernel_sources", res_bad["error"])
+            self.assertIn("k/v80", res_bad["error"])
+
+            # Candidate keeping sources but silently disabling GPU fails
+            cpu_only = Path(tmp) / "cpu_only"
+            cpu_only.mkdir()
+            (cpu_only / "sota.ipynb").write_text(json.dumps(_make_nb([("code", ["x = 1\n"])])))
+            (cpu_only / "kernel-metadata.json").write_text(json.dumps({
+                "id": "owner/cpu", "code_file": "sota.ipynb", "enable_gpu": False, "enable_internet": False,
+                "dataset_sources": ["ds/a", "ds/b"], "model_sources": ["m/1"], "kernel_sources": ["k/v80"],
+            }))
+            res_nogpu = validate_type_c_bundle(cpu_only, require_sources_from=base)
+            self.assertEqual(res_nogpu["delivery_valid"], 0)
+            self.assertIn("enable_gpu", res_nogpu["error"])
+
 
 class FakeTypeCKaggleAPI:
     def __init__(self, output_filename="submission.parquet", score=0.731):

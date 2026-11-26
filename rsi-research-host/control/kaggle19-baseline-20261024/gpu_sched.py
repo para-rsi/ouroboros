@@ -761,6 +761,7 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
                 'release':release(job,{'kind':allocation['host'],'rc':1,'not_started':True})}
         (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
         return result
+    setup_started = time.time()
     bridge = RemoteGPU(settings, workspace, evidence)
     # A controller may die after remote admission. Inspect its deterministic job
     # identity before issuing start, including when the start reply was lost.
@@ -780,6 +781,21 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
                     'release':release(job,{'kind':allocation['host'],'rc':1,'not_started':True})}
                 (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
                 return result
+        setup_overhead = max(0.0, min(60.0, time.time() - setup_started))
+        if setup_overhead >= 1.0:
+            hard_cap = None
+            bs_path = workspace / 'control/BASELINE_SUPPORT.json'
+            if bs_path.is_file():
+                try:
+                    hard_cap = json.loads(bs_path.read_text()).get('deadline_epoch')
+                except (OSError, ValueError):
+                    hard_cap = None
+            adjusted = deadline + setup_overhead
+            if isinstance(hard_cap, (int, float)):
+                adjusted = min(adjusted, float(hard_cap))
+            if adjusted > deadline:
+                deadline = adjusted
+                bridge.settings['deadline_epoch'] = deadline
         receipt = bridge.handle({'op':'start','name':job,'command':argv})
         if receipt.get('not_started'):
             result={'turn':{'completed':False},'terminal':True,'remote':receipt,

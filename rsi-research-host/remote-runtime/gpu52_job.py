@@ -13,6 +13,7 @@ def save(path,value):
  path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(value,indent=2))
 
 def unit(cid,name):return 'rsi-g52-'+cid+'-'+name+'.service'
+def owner_slice(owner):return 'rsi-g52-'+re.sub(r'[^a-zA-Z0-9_]+','_',str(owner))+'.slice'
 
 def manager(command):
  deployment=BASE/'deployment.json'
@@ -61,7 +62,7 @@ def gpu_sample(gpu,owners):
   try:group=Path('/proc/'+str(pid)+'/cgroup').read_text()
   except OSError:continue
   for cid in owners:
-   if 'rsi-g52-'+cid+'.slice' in group:usage[cid]+=mem;break
+   if owner_slice(cid) in group or ('rsi-g52-'+cid+'.slice') in group:usage[cid]+=mem;break
  return dict(free_mib=free,own_mib=usage)
 
 def queue_decision(job,rows,sample):
@@ -242,7 +243,7 @@ def handle(v):
   j['readonly'].append({'source':str(inputs),'target':'/kaggle/input'})
   j['writable'].append({'source':str(work),'target':'/kaggle/working'})
  save(path,j)
- slice_name='rsi-g52-'+owner+'.slice'
+ slice_name=owner_slice(owner)
  subprocess.run(manager('systemd-run')+['--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
  subprocess.run(manager('systemctl')+['set-property','--runtime',slice_name,'CPUQuota='+str(threads*100)+'%','MemoryMax='+str(memory_gib)+'G'],check=True,capture_output=True)
  return {'ok':True,'name':name,'unit':unit(cid,name),'workspace':str(w),'deadline_epoch':v['deadline_epoch'],**status(cid,name)}
