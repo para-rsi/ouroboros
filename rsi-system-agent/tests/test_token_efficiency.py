@@ -685,20 +685,36 @@ class TestWave3QualityWrapUpRefutedAndGpuTelemetry(unittest.TestCase):
             self.assertTrue(r_p['lb_tie_break']['applied'])
             self.assertEqual(r_p['eligible'][0]['task_id'], 'c4')
 
-    def test_board_reports_gpu_idle_fraction_for_gpu_runs(self):
+    def test_board_reports_gpu_usage_by_pool_mode_shared_vs_dedicated(self):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)
-            cfg = _make_comp_config(tmp)
-            cfg['budget']['gpu_seconds'] = 3600
-            cfg['gpu_count'] = 2
-            cfg['mcp']['tool_capabilities'].extend(['gpu_run', 'gpu_control'])
-            cfg['mcp']['binding'].update(gpu_seconds_budget=3600, gpu_mib=16000, gpu_count=2)
-            ctrl = Controller(tmp / 'run', cfg)
-            ctrl.config['started_epoch'] = time.time() - 1000.0
-            ctrl.budget.data['gpu_job_wall_seconds'] = 500.0  # 500 / (1000 * 2) = 25% util -> 75% idle
-            ctrl.refresh_shared_board()
-            board_txt = (tmp / 'run/live/board/BOARD.md').read_text(encoding='utf-8')
-            self.assertIn('gpu_idle=75%', board_txt)
+            # 1. Default on-demand shared pool -> reports gpu_used (on-demand), NEVER gpu_idle
+            cfg_pool = _make_comp_config(tmp / 'pool')
+            cfg_pool['budget']['gpu_seconds'] = 3600
+            cfg_pool['mcp']['tool_capabilities'].extend(['gpu_run', 'gpu_control'])
+            cfg_pool['mcp']['binding'].update(gpu_seconds_budget=3600, gpu_mib=16000)
+            ctrl_pool = Controller(tmp / 'pool/run', cfg_pool)
+            ctrl_pool.config['started_epoch'] = time.time() - 1000.0
+            ctrl_pool.budget.data['gpu_job_wall_seconds'] = 500.0
+            ctrl_pool.refresh_shared_board()
+            pool_board = (tmp / 'pool/run/live/board/BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('gpu_used=500s/3600s (on-demand)', pool_board)
+            self.assertNotIn('gpu_idle=', pool_board)
+
+            # 2. Explicit dedicated GPU mode -> reports gpu_used AND gpu_idle
+            cfg_ded = _make_comp_config(tmp / 'ded')
+            cfg_ded['budget']['gpu_seconds'] = 3600
+            cfg_ded['gpu_mode'] = 'dedicated'
+            cfg_ded['gpu_count'] = 2
+            cfg_ded['mcp']['tool_capabilities'].extend(['gpu_run', 'gpu_control'])
+            cfg_ded['mcp']['binding'].update(gpu_seconds_budget=3600, gpu_mib=16000, gpu_count=2)
+            ctrl_ded = Controller(tmp / 'ded/run', cfg_ded)
+            ctrl_ded.config['started_epoch'] = time.time() - 1000.0
+            ctrl_ded.budget.data['gpu_job_wall_seconds'] = 500.0  # 500 / (1000 * 2) = 25% util -> 75% idle
+            ctrl_ded.refresh_shared_board()
+            ded_board = (tmp / 'ded/run/live/board/BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('gpu_used=500s/3600s', ded_board)
+            self.assertIn('gpu_idle=75%', ded_board)
 
 
 if __name__ == '__main__':
