@@ -91,6 +91,7 @@ def _import_symbol(spec):
 def _builtin_registry():
     from rsi_agent.plugins.archive_lineage import ArchiveLineagePlugin
     from rsi_agent.plugins.deanchor_inspirations import DeanchorInspirationsPlugin
+    from rsi_agent.plugins.hard_gates import HardGatesPlugin
     from rsi_agent.plugins.mid_publisher import MidPublisherPlugin
     from rsi_agent.plugins.shared_cache import SharedCachePlugin
     from rsi_agent.plugins.tier_routing import TierRoutingPlugin
@@ -100,6 +101,7 @@ def _builtin_registry():
         TierRoutingPlugin,
         ArchiveLineagePlugin,
         DeanchorInspirationsPlugin,
+        HardGatesPlugin,
         MidPublisherPlugin,
         SharedCachePlugin,
         TransportRecoveryPlugin,

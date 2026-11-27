@@ -34,6 +34,7 @@ class TierRoutingPlugin(ControllerPlugin):
         if config.get('director_model'):
             _validate_model_cfg(config['director_model'], 'director_model', config)
         tiers = config.get('executor_tiers')
+        run_out_cap = (config.get('budget') or {}).get('max_output_tokens')
         if tiers is not None:
             if not isinstance(tiers, dict) or not tiers or any(
                     not isinstance(k, str) or not k or not isinstance(v, dict)
@@ -42,6 +43,12 @@ class TierRoutingPlugin(ControllerPlugin):
                 raise ValueError('executor_tiers must map non-empty tier names to model configs with a name')
             for k, v in tiers.items():
                 _validate_model_cfg(v, f'executor_tiers.{k}', config)
+                tier_cap = v.get('max_output_tokens')
+                if tier_cap is not None:
+                    if type(tier_cap) is not int or tier_cap <= 0:
+                        raise ValueError(f'executor_tiers.{k}.max_output_tokens must be a positive integer')
+                    if type(run_out_cap) is int and tier_cap > run_out_cap:
+                        raise ValueError(f'executor_tiers.{k}.max_output_tokens exceeds budget.max_output_tokens')
         budget = config['budget']
         if config['backend'] == 'native' and budget.get('api_usd_limit') is not None:
             for model_cfg in (config.get('director_model'), *(tiers or {}).values()):
@@ -61,13 +68,18 @@ class TierRoutingPlugin(ControllerPlugin):
             task_props['executor_tier'] = {'type': ['string', 'null']}
             if 'executor_tier' not in task_req:
                 task_req.append('executor_tier')
+            budget_schema = task_props.get('budget')
+            if isinstance(budget_schema, dict) and isinstance(budget_schema.get('properties'), dict):
+                budget_schema['properties']['max_output_tokens'] = {'type': ['integer', 'null']}
+                b_req = budget_schema.setdefault('required', [])
+                if 'max_output_tokens' not in b_req:
+                    b_req.append('max_output_tokens')
 
     def prompt_guidance(self, role, controller):
         if role == 'director':
             return (
-                '模型分层路由（executor_tier）：当上下文声明executor_tiers时，派发任务可按需指定executor_tier——'
-                '规格清晰、接口与断言写死的训练复现/参数扫描/固定协议对照/机械合并可派standard（1轮受阻即升级）；'
-                '开放探索、绿地构造、强耦合重构与复杂跨家族融合派frontier。'
+                '模型分层与输出上限路由（executor_tier / budget.max_output_tokens）：当上下文声明executor_tiers时，'
+                '派发任务可按需指定executor_tier与任务级budget.max_output_tokens（不超过全局上限），按任务复杂度与预算自主分配。'
             )
         return None
 
@@ -99,6 +111,22 @@ class TierRoutingPlugin(ControllerPlugin):
         if tier is not None:
             if not isinstance(tier, str) or tier not in tiers:
                 raise ValueError('Unknown executor_tier: ' + str(tier))
+        task_out_cap = (task.get('budget') or {}).get('max_output_tokens')
+        if task_out_cap is not None:
+            if type(task_out_cap) is not int or task_out_cap <= 0:
+                raise ValueError(f'Executor budget.max_output_tokens ({task_out_cap}) must be a positive integer')
+            run_out_cap = controller.config['budget']['max_output_tokens']
+            # Enforce strict run & tier ceilings whenever executor_tiers or competition profile is configured;
+            # legacy non-tiered configs clamp safely at turn start for backwards compatibility.
+            if tiers or controller.config.get('profile') == 'competition':
+                tier_cfg = tiers.get(tier) if tier else None
+                tier_cap = tier_cfg.get('max_output_tokens') if isinstance(tier_cfg, dict) else None
+                allowed_cap = min(run_out_cap, tier_cap) if (type(tier_cap) is int and tier_cap > 0) else run_out_cap
+                if task_out_cap > allowed_cap:
+                    scope = f"tier '{tier}' ceiling" if (type(tier_cap) is int and tier_cap < run_out_cap) else 'run ceiling'
+                    raise ValueError(
+                        f'Executor budget.max_output_tokens ({task_out_cap}) exceeds {scope} ({allowed_cap})'
+                    )
         entry['executor_tier'] = tier
         if tier:
             effective = self.resolve_model_cfg(controller, 'executor', entry)
@@ -116,9 +144,41 @@ class TierRoutingPlugin(ControllerPlugin):
             effort = effective['routine_reasoning_effort']
         if effort:
             spec['reasoning_effort'] = effort
+        run_cap = int(controller.config['budget']['max_output_tokens'])
+        tier_cap = effective.get('max_output_tokens')
+        task_cap = (entry.get('task') or {}).get('budget', {}).get('max_output_tokens') if role == 'executor' else None
+        effective_cap = run_cap
+        if type(tier_cap) is int and tier_cap > 0:
+            effective_cap = min(effective_cap, tier_cap)
+        if type(task_cap) is int and task_cap > 0:
+            effective_cap = min(effective_cap, task_cap)
+        spec['max_output_tokens'] = effective_cap
+        if role == 'executor' and entry.get('executor_tier'):
+            spec['executor_tier'] = entry['executor_tier']
+        entry['effective_invocation'] = {
+            'invocation': entry.get('native_invocations'),
+            'role': role,
+            'model': spec['model'],
+            'auth_mode': spec['auth_mode'],
+            'executor_tier': entry.get('executor_tier') if role == 'executor' else None,
+            'reasoning_effort': spec.get('reasoning_effort'),
+            'max_output_tokens': spec['max_output_tokens'],
+            'spec_path': (str(spec['evidence']) + '/SPEC.json') if spec.get('evidence') else None,
+        }
         if spec['auth_mode'] == 'gateway':
             controller.budget.owner_models[owner] = effective
 
     def on_build_director_context(self, controller, context):
-        if controller.config.get('executor_tiers'):
-            context['executor_tiers'] = {k: v['name'] for k, v in controller.config['executor_tiers'].items()}
+        tiers = controller.config.get('executor_tiers')
+        if tiers:
+            run_cap = int(controller.config['budget']['max_output_tokens'])
+            context['executor_tiers'] = {k: v['name'] for k, v in tiers.items()}
+            context['executor_tier_specs'] = {
+                k: {
+                    'model': v['name'],
+                    'auth_mode': v.get('auth_mode') or controller.config.get('native', {}).get('codex_auth_mode') or 'gateway',
+                    'reasoning_effort': v.get('reasoning_effort'),
+                    'max_output_tokens_cap': int(v.get('max_output_tokens') or run_cap),
+                }
+                for k, v in tiers.items()
+            }
