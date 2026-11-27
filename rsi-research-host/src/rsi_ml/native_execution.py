@@ -116,6 +116,10 @@ def build_cli(request, settings):
     return argv
 
 
+DEFAULT_CODEX_CONTEXT_WINDOW = 872000
+DEFAULT_CODEX_AUTO_COMPACT_LIMIT = 750000
+
+
 def build_codex_cli(request):
     """Reuse the native Responses provider/MCP contract from codex_bridge.
 
@@ -133,10 +137,19 @@ def build_codex_cli(request):
     if auth_mode not in ('gateway', 'chatgpt'):
         raise ValueError('Unsupported codex auth_mode: ' + str(auth_mode))
     reasoning_effort = cli.get('reasoning_effort') or native.get('codex_reasoning_effort') or 'high'
+    raw_window = cli.get('model_context_window') or native.get('codex_context_window')
+    ctx_window = int(raw_window) if raw_window else DEFAULT_CODEX_CONTEXT_WINDOW
+    raw_compact = cli.get('model_auto_compact_token_limit') or native.get('codex_auto_compact_token_limit')
+    if raw_compact:
+        auto_compact = int(raw_compact)
+    elif ctx_window >= DEFAULT_CODEX_CONTEXT_WINDOW:
+        auto_compact = DEFAULT_CODEX_AUTO_COMPACT_LIMIT
+    else:
+        auto_compact = max(1, int(ctx_window * 0.85))
     values = {'model': cli['model'],
         'model_provider': 'openai' if auth_mode == 'chatgpt' else 'rsi-task',
-        'model_reasoning_effort': reasoning_effort, 'model_context_window': 196608,
-        'model_auto_compact_token_limit': 160000, 'approval_policy': 'never',
+        'model_reasoning_effort': reasoning_effort, 'model_context_window': ctx_window,
+        'model_auto_compact_token_limit': auto_compact, 'approval_policy': 'never',
         'sandbox_mode': 'danger-full-access', 'project_doc_max_bytes': 0, 'web_search': 'disabled'}
     lines = [k + ' = ' + json.dumps(v) for k, v in values.items()]
     if auth_mode == 'gateway':

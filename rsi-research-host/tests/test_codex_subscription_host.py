@@ -74,6 +74,31 @@ class TestCodexSubscriptionHost(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_codex_cli(req)
 
+    def test_codex_1m_context_window_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            req = self._base_request(tmp, auth_mode='chatgpt')
+            build_codex_cli(req)
+            cfg = (Path(req['workspace']) / '.agent-home/config.toml').read_text()
+            self.assertIn('model_context_window = 872000', cfg)
+            self.assertIn('model_auto_compact_token_limit = 750000', cfg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            req = self._base_request(tmp, auth_mode='gateway')
+            req['cli']['model_context_window'] = 1000000
+            req['cli']['model_auto_compact_token_limit'] = 800000
+            build_codex_cli(req)
+            cfg = (Path(req['workspace']) / '.agent-home/config.toml').read_text()
+            self.assertIn('model_context_window = 1000000', cfg)
+            self.assertIn('model_auto_compact_token_limit = 800000', cfg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            req = self._base_request(tmp, auth_mode='gateway')
+            req['cli']['model_context_window'] = 196608
+            build_codex_cli(req)
+            cfg = (Path(req['workspace']) / '.agent-home/config.toml').read_text()
+            self.assertIn('model_context_window = 196608', cfg)
+            self.assertIn('model_auto_compact_token_limit = 167116', cfg)
+
     def test_campaign_proxy_blocks_openai_by_default_and_allows_when_opted_in(self):
         class FakeRFile:
             def __init__(self, payload):
