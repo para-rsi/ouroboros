@@ -42,10 +42,129 @@ HERE = Path(__file__).resolve().parent
 ROLE_VERSION = 'director-executor-v17'
 TERMINAL = {'completed', 'refuted', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 LARGE_WORKSPACE_FILE_BYTES = 64 * 1024 * 1024
+DEFAULT_DIRECTOR_SESSION_MAX_INPUT_TOKENS = 100_000
+DEFAULT_DIRECTOR_SESSION_MAX_WINDOW_FRACTION = 0.60
+DEFAULT_DIRECTOR_COMPACTION_LOOP_LIMIT = 2
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
 RETURN_FIELDS = {'schema_version', 'task_id', 'status', 'conclusion', 'reason',
                  'evidence_level', 'evaluation', 'negative_findings', 'artifacts', 'raw_records', 'candidate'}
+
+
+def _find_codex_rollout_file(workspace, session_id):
+    """Locate the active Codex rollout JSONL file for session_id under workspace/.agent-home/sessions."""
+    if not workspace or not session_id:
+        return None
+    sess_dir = Path(workspace) / '.agent-home' / 'sessions'
+    if not sess_dir.is_dir():
+        return None
+    needle = str(session_id)
+    matches = []
+    try:
+        for path in sess_dir.rglob('*.jsonl'):
+            if needle in path.name and path.is_file():
+                try:
+                    matches.append((path.stat().st_mtime_ns, path))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
+
+
+def _inspect_codex_rollout(rollout_path):
+    """Extract compaction count and single-request context token stats from a Codex rollout JSONL."""
+    info = {
+        'rollout_path': str(rollout_path) if rollout_path else None,
+        'compaction_count': 0,
+        'last_input_tokens': None,
+        'max_input_tokens': None,
+        'model_context_window': None,
+    }
+    if not rollout_path:
+        return info
+    path = Path(rollout_path)
+    if not path.is_file():
+        return info
+    try:
+        raw_lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return info
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get('type')
+        payload = ev.get('payload') if isinstance(ev.get('payload'), dict) else {}
+        p_type = payload.get('type')
+        if ev_type == 'compacted' or p_type in ('compacted', 'context_compacted'):
+            info['compaction_count'] += 1
+        elif p_type == 'token_count' and isinstance(payload.get('info'), dict):
+            tinfo = payload['info']
+            cw = tinfo.get('model_context_window')
+            if isinstance(cw, int) and cw > 0:
+                info['model_context_window'] = cw
+            lu = tinfo.get('last_token_usage')
+            if isinstance(lu, dict):
+                inp = lu.get('input_tokens')
+                # Ignore Codex's synthetic post-compaction 0-input marker so real context length is preserved.
+                if isinstance(inp, int) and inp > 0:
+                    info['last_input_tokens'] = inp
+                    if info['max_input_tokens'] is None or inp > info['max_input_tokens']:
+                        info['max_input_tokens'] = inp
+    return info
+
+
+def _is_codex_compaction_error(evidence_dir):
+    """Detect Codex remote compaction failure in native evidence events/RESULT."""
+    if not evidence_dir:
+        return False
+    root = Path(evidence_dir)
+    for fname in ('RESULT.json', 'events.jsonl'):
+        p = root / fname
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding='utf-8', errors='replace').lower()
+        except OSError:
+            continue
+        if 'remote compact' in text or 'error running remote compact' in text:
+            return True
+    return False
+
+
+def _live_codex_session_id(evidence_dir, fallback_session=None):
+    """Resolve live Codex thread/session ID from EXIT/NATIVE_SESSION or streaming events.jsonl."""
+    if evidence_dir:
+        resolved = native_session(evidence_dir)
+        if resolved:
+            return resolved
+        ev_path = Path(evidence_dir) / 'events.jsonl'
+        if ev_path.is_file():
+            try:
+                with ev_path.open('r', encoding='utf-8', errors='replace') as fh:
+                    for idx, line in enumerate(fh):
+                        if idx >= 32:
+                            break
+                        if 'thread.started' not in line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict) and ev.get('type') == 'thread.started' and ev.get('thread_id'):
+                            return str(ev['thread_id'])
+            except OSError:
+                pass
+    return fallback_session
 
 
 def _file_sha256_full(path):
@@ -691,8 +810,89 @@ class Controller:
         return list(self.config.get('forbidden_symlink_roots') or [])
 
     def _director_session_reuse_enabled(self):
-        default_reuse = False if self._is_competition() else (self.config['backend'] == 'native')
+        default_reuse = (self.config['backend'] == 'native')
         return bool(self.config.get('director_session_reuse', default_reuse))
+
+    def _director_session_token_limit(self, model_context_window=None):
+        raw_max = self.config.get('director_session_max_input_tokens', DEFAULT_DIRECTOR_SESSION_MAX_INPUT_TOKENS)
+        if raw_max is None or int(raw_max) <= 0:
+            limit = None
+        else:
+            limit = int(raw_max)
+        raw_frac = self.config.get('director_session_max_window_fraction', DEFAULT_DIRECTOR_SESSION_MAX_WINDOW_FRACTION)
+        if isinstance(model_context_window, int) and model_context_window > 0 and raw_frac is not None:
+            try:
+                frac = float(raw_frac)
+            except (TypeError, ValueError):
+                frac = 0.0
+            if 0.0 < frac < 1.0:
+                window_cap = int(model_context_window * frac)
+                if window_cap > 0:
+                    limit = window_cap if limit is None else min(limit, window_cap)
+        return limit
+
+    def _director_rotation_reason(self, prev_ds, max_reuse_turns):
+        """Return (reason, effective_token_limit) if prev_ds should rotate to a fresh session."""
+        limit = self._director_session_token_limit(prev_ds.get('model_context_window'))
+        if prev_ds.get('compacted_in_turn') or int(prev_ds.get('compaction_count') or 0) > 0:
+            return ('codex_compacted', limit)
+        measured_in = max(int(prev_ds.get('last_input_tokens') or 0), int(prev_ds.get('max_input_tokens') or 0))
+        if limit is not None and measured_in >= limit:
+            return ('input_tokens_threshold', limit)
+        if int(prev_ds.get('turns', 0)) >= max_reuse_turns:
+            return ('max_turns', limit)
+        return (None, limit)
+
+    def _collect_director_session_telemetry(self, director, actual_sess):
+        """Collect single-request context tokens & compaction count from Codex rollout (or gateway ledger)."""
+        rollout_path = _find_codex_rollout_file(director.get('workspace'), actual_sess)
+        tele = _inspect_codex_rollout(rollout_path)
+        if tele['last_input_tokens'] is None:
+            owner = director.get('owner')
+            if owner and hasattr(self, 'budget') and isinstance(self.budget.data.get('requests'), list):
+                for req in self.budget.data['requests']:
+                    if not isinstance(req, dict) or req.get('owner') != owner:
+                        continue
+                    usage = req.get('usage') if isinstance(req.get('usage'), dict) else {}
+                    inp = usage.get('input_tokens')
+                    if isinstance(inp, int) and inp > 0:
+                        tele['last_input_tokens'] = inp
+                        if tele['max_input_tokens'] is None or inp > tele['max_input_tokens']:
+                            tele['max_input_tokens'] = inp
+        baseline = int(director.get('baseline_compacts') or 0)
+        tele['compacted_in_turn'] = tele['compaction_count'] > baseline
+        tele['new_compacts'] = max(0, tele['compaction_count'] - baseline)
+        return tele
+
+    def _director_compaction_loop_check(self, director, *, throttle_seconds=2.0):
+        """Monitor active Director rollout for >=N Codex compactions inside one decision turn."""
+        if not director or director.get('status') != 'running':
+            return None
+        now = time.time()
+        if throttle_seconds > 0 and (now - float(director.get('_last_compaction_poll') or 0.0)) < throttle_seconds:
+            return None
+        director['_last_compaction_poll'] = now
+        limit = int(self.config.get('director_compaction_loop_limit', DEFAULT_DIRECTOR_COMPACTION_LOOP_LIMIT) or 0)
+        if limit < 1:
+            return None
+        sess = _live_codex_session_id(director.get('evidence'), director.get('session'))
+        rollout_path = _find_codex_rollout_file(director.get('workspace'), sess)
+        if rollout_path is None:
+            return None
+        info = _inspect_codex_rollout(rollout_path)
+        baseline = int(director.get('baseline_compacts') or 0)
+        new_compacts = max(0, info['compaction_count'] - baseline)
+        if new_compacts >= limit:
+            return {
+                'session': sess,
+                'rollout_path': str(rollout_path),
+                'baseline_compacts': baseline,
+                'total_compacts': info['compaction_count'],
+                'new_compacts': new_compacts,
+                'limit': limit,
+                'last_input_tokens': info['last_input_tokens'],
+            }
+        return None
 
     def _mid_public_score_map(self):
         scores = dict(self.state.get('mid_public_scores') or {})
@@ -3779,19 +3979,37 @@ class Controller:
         next_auth = (next_model_cfg.get('auth_mode') if isinstance(next_model_cfg, dict) else None) or self.config.get('native', {}).get('codex_auth_mode') or 'gateway'
         next_model_name = next_model_cfg.get('name') if isinstance(next_model_cfg, dict) else None
         prev_ds = self.state.get('director_session') if reuse_enabled else None
-        can_resume = bool(
+        compatible_prev = bool(
             isinstance(prev_ds, dict)
             and prev_ds.get('session')
-            and int(prev_ds.get('turns', 0)) < max_reuse_turns
             and prev_ds.get('auth_mode') == next_auth
             and prev_ds.get('model') == next_model_name
             and prev_ds.get('workspace') == str(work)
         )
+        rot_reason, tok_limit = (
+            self._director_rotation_reason(prev_ds, max_reuse_turns)
+            if compatible_prev
+            else (None, self._director_session_token_limit(None))
+        )
+        can_resume = compatible_prev and rot_reason is None
+        if compatible_prev and rot_reason is not None:
+            self.event('director.session_rotated', {
+                'reason': rot_reason,
+                'prev_session': prev_ds.get('session'),
+                'turns': prev_ds.get('turns'),
+                'last_input_tokens': prev_ds.get('last_input_tokens'),
+                'max_input_tokens': prev_ds.get('max_input_tokens'),
+                'token_limit': tok_limit,
+                'model_context_window': prev_ds.get('model_context_window'),
+                'compaction_count': prev_ds.get('compaction_count', 0),
+                'compacted_in_turn': bool(prev_ds.get('compacted_in_turn', False)),
+            })
         task_sigs = {
             tid: [e.get('status'), e.get('native_invocations', 0), (e.get('return') or {}).get('host_evaluation')]
             for tid, e in self.state['tasks'].items()
         }
         seen_cand_ids = [r.get('id') for r in self.state.get('candidates', [])]
+        research_count = len(self.state.get('async_research_jobs') or {})
         if can_resume:
             prev_sigs = prev_ds.get('task_sigs') or {}
             prev_cands = set(prev_ds.get('seen_candidate_ids') or [])
@@ -3800,6 +4018,7 @@ class Controller:
             changed_tasks = {tid: feedback[tid] for tid in changed_tids if tid in feedback}
             new_candidates = [c for c in context['candidate_pool'] if c.get('id') not in prev_cands]
             recent_decs = dict(list(decisions.items())[-3:])
+            prev_in = max(int(prev_ds.get('last_input_tokens') or 0), int(prev_ds.get('max_input_tokens') or 0))
             delta_ctx = {
                 'delta_update': True,
                 'revision': self.state['revision'],
@@ -3809,6 +4028,8 @@ class Controller:
                 'decision_path': str(output),
                 'live_state_path': str(self.root / 'live/STATE.json'),
                 'live_budget_path': str(self.root / 'live/COST.json'),
+                'director_notes_path': str(self.root / 'live/DIRECTOR_NOTES.md'),
+                'director_notes_count': len(self.state.get('director_notes') or []),
                 'max_executors': self.config['max_executors'],
                 'remaining_budget': context['remaining_budget'],
                 'research_capacity': context['research_capacity'],
@@ -3820,19 +4041,34 @@ class Controller:
                 'last_rejection': context['last_rejection'],
                 'previous_checkpoint': context['previous_checkpoint'],
             }
+            if prev_in > 0:
+                delta_ctx['session_context_tokens'] = prev_in
+            if tok_limit is not None:
+                delta_ctx['session_rotation_limit'] = tok_limit
+            if tok_limit and prev_in >= int(tok_limit * 0.80):
+                delta_ctx['handbook_consolidation_hint'] = (
+                    f'当前会话上下文已达 {prev_in}/{tok_limit} tokens，接近主动轮换线；'
+                    '本轮请在 notes_delta 补全未闭环假设、关键实测结论与已证伪死路，下轮开新会话时将自动带入完整 DIRECTOR_NOTES.md 手册。'
+                )
             if 'mid_feedback' in context:
                 delta_ctx['mid_feedback'] = context['mid_feedback']
+            if 'exploration_health' in context:
+                delta_ctx['exploration_health'] = context['exploration_health']
             if 'archive_frontier' in context:
                 delta_ctx['archive_frontier'] = context['archive_frontier']
+            if context.get('research_archive_md') and research_count != int(prev_ds.get('research_count') or 0):
+                delta_ctx['research_archive_md'] = context['research_archive_md']
             if self.state['phase'] == 'closeout':
                 delta_ctx['candidate_pool'] = context['candidate_pool']
             prompt = (
-                '复用同一 Director 原生会话（增量事实更新；冻结 P/M 与既有历史已在会话上下文中，无需重复通读）。'
+                '复用同一 Director 原生会话（增量事实更新；冻结 P/M 与既有历史已在会话上下文中，无需重复通读；'
+                '请持续通过 notes_delta 维护 DIRECTOR_NOTES.md 手册以备会话轮换无损交接）。'
                 '基于以下最新反馈与余额，将当前 revision 的完整 DECISION JSON 写入 decision_path 并结构化返回。\n'
                 + json.dumps(delta_ctx, ensure_ascii=False)
             )
             session_id = prev_ds['session']
             resume_flag = True
+            baseline_compacts = int(prev_ds.get('compaction_count') or 0)
         else:
             if self._is_competition():
                 prompt = self._render_competition_prompt(role_text, context)
@@ -3840,10 +4076,12 @@ class Controller:
                 prompt = role_text + '\n' + json.dumps(context, ensure_ascii=False)
             session_id = str(uuid.uuid4())
             resume_flag = False
+            baseline_compacts = 0
 
         entry = {
             'session': session_id,
             'resume': resume_flag,
+            'baseline_compacts': baseline_compacts,
             'director_invocation': number,
             'deadline_epoch': self.config['budget']['deadline_epoch'],
             'feedback_revision': self.state['revision'],
@@ -3853,6 +4091,7 @@ class Controller:
             '_snapshot_meta': {
                 'seen_candidate_ids': seen_cand_ids,
                 'task_sigs': task_sigs,
+                'research_count': research_count,
                 'model': next_model_name,
                 'auth_mode': next_auth,
                 'workspace': str(work),
@@ -5121,6 +5360,31 @@ class Controller:
                         elif waiting_retry:
                             if time.time() >= director['transport_retry_at']:
                                 self.resume_director(director, 'provider_transport')
+                        elif not done and (loop_hit := self._director_compaction_loop_check(director)) is not None:
+                            rev_key = str(self.state['revision'])
+                            retries_map = self.state.setdefault('director_compaction_retries', {})
+                            retries = int(retries_map.get(rev_key, 0))
+                            max_retries = int(self.config.get('director_compaction_max_retries', 1))
+                            self.event('director.compaction_loop_aborted', {
+                                **(loop_hit or {}),
+                                'owner': director['owner'],
+                                'resume': bool(director.get('resume')),
+                                'retry': retries,
+                                'max_retries': max_retries,
+                            })
+                            if retries < max_retries and not self.budget.exhausted() and time.time() < director['deadline_epoch']:
+                                retries_map[rev_key] = retries + 1
+                                self.interrupt_director('compaction_loop')
+                                continue
+                            stop_owned(director, process)
+                            if process:
+                                process.wait(timeout=3)
+                            self.state['director_session'] = None
+                            if self.state['phase'] == 'closeout' and self.promote_saved_selection():
+                                self.event('selection.promoted_from_saved', {'reason': 'compaction_loop_exhausted', 'task_id': self.state['selection']['task_id']})
+                                break
+                            self.finish('failed', f"Director compaction loop persisted after fresh-session retry ({(loop_hit or {}).get('new_compacts')} compactions)")
+                            break
                         elif not done and self.director_review_due(director):
                             self.review_idle_director(director)
                             continue
@@ -5134,6 +5398,27 @@ class Controller:
                                 self._record_subscription_usage(director['owner'], director['evidence'])
                                 if read_json(exit_path).get('exit_code') != 0:
                                     self.state['director_session'] = None
+                                    if director.get('resume'):
+                                        actual_fail_sess = _live_codex_session_id(director['evidence'], director.get('session'))
+                                        fail_tele = self._collect_director_session_telemetry(director, actual_fail_sess)
+                                        if (fail_tele['compacted_in_turn'] or _is_codex_compaction_error(director['evidence'])) and not self.budget.exhausted() and time.time() < director['deadline_epoch']:
+                                            rev_key = str(self.state['revision'])
+                                            retries_map = self.state.setdefault('director_compaction_retries', {})
+                                            retries = int(retries_map.get(rev_key, 0))
+                                            max_retries = int(self.config.get('director_compaction_max_retries', 1))
+                                            if retries < max_retries:
+                                                retries_map[rev_key] = retries + 1
+                                                self.event('director.compaction_failure_retry', {
+                                                    'owner': director['owner'],
+                                                    'session': actual_fail_sess,
+                                                    'new_compacts': fail_tele['new_compacts'],
+                                                    'remote_compact_error': _is_codex_compaction_error(director['evidence']),
+                                                    'retry': retries,
+                                                })
+                                                director['status'] = 'failed'
+                                                self.state['last_director_revision'] = -1
+                                                self.save()
+                                                continue
                                     interruption=(native_recovery_reason(director['evidence'])
                                                   if self.plugins.has('transport_recovery') else None)
                                     if interruption == 'subscription_quota':
@@ -5165,19 +5450,37 @@ class Controller:
                                     shutil.copyfile(director['output'], archive_out)
                                 self.state['last_director_completed_epoch'] = time.time()
                                 meta = director.get('_snapshot_meta') or {}
-                                actual_sess = native_session(director['evidence']) or director.get('session')
+                                actual_sess = _live_codex_session_id(director['evidence'], director.get('session'))
                                 if self._director_session_reuse_enabled() and actual_sess:
                                     prev_turns = int((self.state.get('director_session') or {}).get('turns', 0)) if director.get('resume') else 0
+                                    tele = self._collect_director_session_telemetry(director, actual_sess)
                                     self.state['director_session'] = {
                                         'session': actual_sess,
                                         'turns': prev_turns + 1,
                                         'last_revision': director['feedback_revision'],
                                         'seen_candidate_ids': meta.get('seen_candidate_ids', []),
                                         'task_sigs': meta.get('task_sigs', {}),
+                                        'research_count': meta.get('research_count', 0),
                                         'model': meta.get('model'),
                                         'auth_mode': meta.get('auth_mode'),
                                         'workspace': meta.get('workspace'),
+                                        'last_input_tokens': tele['last_input_tokens'],
+                                        'max_input_tokens': tele['max_input_tokens'],
+                                        'model_context_window': tele['model_context_window'],
+                                        'compaction_count': tele['compaction_count'],
+                                        'compacted_in_turn': tele['compacted_in_turn'],
                                     }
+                                    self.event('director.session_metrics', {
+                                        'owner': director['owner'],
+                                        'session': actual_sess,
+                                        'resume': bool(director.get('resume')),
+                                        'turns': prev_turns + 1,
+                                        'last_input_tokens': tele['last_input_tokens'],
+                                        'max_input_tokens': tele['max_input_tokens'],
+                                        'model_context_window': tele['model_context_window'],
+                                        'compaction_count': tele['compaction_count'],
+                                        'compacted_in_turn': tele['compacted_in_turn'],
+                                    })
                                 # A limit may have been reached during this model response.
                                 if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                                     self.enter_closeout()

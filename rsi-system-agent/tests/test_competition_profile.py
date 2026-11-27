@@ -246,6 +246,7 @@ class DirectorCompetitionProfileTests(unittest.TestCase):
 
             # api_usd_limit == 0 must be normalized cleanly in competition profile (even for native backend)
             ctrl.config["backend"] = "native"
+            self.assertTrue(ctrl._director_session_reuse_enabled())
             ctrl.dispatch({
                 "id": "t1",
                 "line_id": "line-floor",
