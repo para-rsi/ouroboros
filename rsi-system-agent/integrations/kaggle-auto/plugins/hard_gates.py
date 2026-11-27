@@ -13,6 +13,7 @@ overriding Director's autonomy or auto-stopping/rejecting research lines:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import math
 from pathlib import Path
@@ -81,23 +82,27 @@ def _parse_csv_stream(text_stream) -> tuple[str, list[float] | None, list[str], 
     return cols[pred_idx], (nums if all_numeric and nums else None), raw_vals, nonfinite
 
 
-def _read_csv_prediction_series(path: Path) -> tuple[str, list[float] | None, list[str], int] | None:
-    """Extract primary prediction column from a CSV using stdlib only."""
+def _read_csv_prediction_series(path: Path) -> tuple[str, list[float] | None, list[str], int, str] | None:
+    """Extract primary prediction column + full SHA-256 from a CSV using stdlib only."""
     if not path.is_file() or path.suffix.lower() != '.csv':
         return None
     try:
         if path.stat().st_size == 0 or path.stat().st_size > _MAX_PARITY_CSV_BYTES:
             return None
-        with path.open('r', encoding='utf-8', errors='replace', newline='') as fh:
-            return _parse_csv_stream(fh)
+        raw_bytes = path.read_bytes()
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        parsed = _parse_csv_stream(io.StringIO(raw_bytes.decode('utf-8', errors='replace'), newline=''))
+        if parsed is None:
+            return None
+        return (*parsed, sha)
     except OSError:
         return None
 
 
 def _read_csv_prediction_series_from_zip(
-    zip_path: Path, submission_filename: str | None = None
-) -> tuple[str, list[float] | None, list[str], int] | None:
-    """Extract prediction column from the submission CSV member inside a delivery.zip."""
+    zip_path: Path, submission_filename: str | None = None, *, member_name: str | None = None,
+) -> tuple[tuple[str, list[float] | None, list[str], int, str], str] | None:
+    """Extract prediction column, SHA-256, and exact member name from a CSV inside a delivery.zip."""
     if not zip_path.is_file() or zip_path.suffix.lower() != '.zip':
         return None
     try:
@@ -105,24 +110,40 @@ def _read_csv_prediction_series_from_zip(
             infos = [i for i in zf.infolist() if not i.is_dir() and i.filename.lower().endswith('.csv')]
             if not infos:
                 return None
-            probe_names = [submission_filename] if submission_filename else ['submission.csv']
             chosen = None
-            for want in probe_names:
-                if not want or not str(want).lower().endswith('.csv'):
-                    continue
+            if member_name:
+                target_norm = str(member_name).replace('\\', '/').lstrip('./')
+                target_base = target_norm.rsplit('/', 1)[-1]
                 for info in infos:
-                    if info.filename == want or info.filename.rsplit('/', 1)[-1] == want:
+                    if info.filename.replace('\\', '/').lstrip('./') == target_norm:
                         chosen = info
                         break
-                if chosen is not None:
-                    break
-            if chosen is None and len(infos) == 1:
-                chosen = infos[0]
+                if chosen is None:
+                    for info in infos:
+                        if info.filename.rsplit('/', 1)[-1] == target_base:
+                            chosen = info
+                            break
+            else:
+                probe_names = [submission_filename] if submission_filename else ['submission.csv']
+                for want in probe_names:
+                    if not want or not str(want).lower().endswith('.csv'):
+                        continue
+                    for info in infos:
+                        if info.filename == want or info.filename.rsplit('/', 1)[-1] == want:
+                            chosen = info
+                            break
+                    if chosen is not None:
+                        break
+                if chosen is None and len(infos) == 1:
+                    chosen = infos[0]
             if chosen is None or chosen.file_size == 0 or chosen.file_size > _MAX_PARITY_CSV_BYTES:
                 return None
-            with zf.open(chosen, 'r') as raw_stream:
-                with io.TextIOWrapper(raw_stream, encoding='utf-8', errors='replace', newline='') as fh:
-                    return _parse_csv_stream(fh)
+            raw_bytes = zf.read(chosen)
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            parsed = _parse_csv_stream(io.StringIO(raw_bytes.decode('utf-8', errors='replace'), newline=''))
+            if parsed is None:
+                return None
+            return (*parsed, sha), chosen.filename
     except (OSError, zipfile.BadZipFile):
         return None
 
@@ -132,8 +153,9 @@ def compute_oof_test_parity(
     delivery_path: str | Path | None,
     *,
     submission_filename: str | None = None,
+    zip_member: str | None = None,
 ) -> dict:
-    """Deterministic stdlib OOF vs Test distribution parity check (supports CSV and CSV-in-ZIP deliveries)."""
+    """Deterministic stdlib OOF vs Test distribution parity check (records exact audited file/member & SHA-256)."""
     if not oof_path or not delivery_path:
         return {'status': 'SKIPPED', 'reason': 'missing_path'}
     p_oof = Path(oof_path)
@@ -141,15 +163,24 @@ def compute_oof_test_parity(
     if p_oof.suffix.lower() != '.csv':
         return {'status': 'SKIPPED', 'reason': 'non_csv_oof'}
     sub_suf = p_sub.suffix.lower()
+    audited_file: str | None = None
+    audited_zip_member: str | None = None
     if sub_suf == '.csv':
         s_sub = _read_csv_prediction_series(p_sub)
+        audited_file = p_sub.name
     elif sub_suf == '.zip':
-        s_sub = _read_csv_prediction_series_from_zip(p_sub, submission_filename=submission_filename)
-        if s_sub is None:
+        zip_res = _read_csv_prediction_series_from_zip(
+            p_sub, submission_filename=submission_filename, member_name=zip_member,
+        )
+        if zip_res is None:
             return {'status': 'SKIPPED', 'reason': 'non_csv_delivery'}
+        s_sub, audited_zip_member = zip_res
+        audited_file = Path(audited_zip_member).name
     elif p_sub.is_dir():
         probe = submission_filename if (submission_filename and submission_filename.lower().endswith('.csv')) else 'submission.csv'
-        s_sub = _read_csv_prediction_series(p_sub / probe)
+        target_csv = p_sub / probe
+        s_sub = _read_csv_prediction_series(target_csv)
+        audited_file = target_csv.name
         if s_sub is None:
             return {'status': 'SKIPPED', 'reason': 'non_csv_delivery'}
     else:
@@ -158,8 +189,13 @@ def compute_oof_test_parity(
     if s_oof is None or s_sub is None:
         return {'status': 'SKIPPED', 'reason': 'unreadable_or_oversize_csv'}
 
-    oof_col, oof_nums, oof_raw, oof_bad = s_oof
-    sub_col, sub_nums, sub_raw, sub_bad = s_sub
+    oof_col, oof_nums, oof_raw, oof_bad, _ = s_oof
+    sub_col, sub_nums, sub_raw, sub_bad, sub_sha = s_sub
+    provenance = {
+        'audited_file': audited_file,
+        'audited_zip_member': audited_zip_member,
+        'audited_sha256': sub_sha,
+    }
     issues: list[str] = []
     status = 'OK'
 
@@ -169,6 +205,7 @@ def compute_oof_test_parity(
             'oof_col': oof_col, 'test_col': sub_col,
             'oof_nonfinite': oof_bad, 'test_nonfinite': sub_bad,
             'issues': [f'nonfinite predictions (oof={oof_bad}, test={sub_bad})'],
+            **provenance,
         }
 
     # Case A: Both numeric (continuous scores/probs/regression)
@@ -180,6 +217,7 @@ def compute_oof_test_parity(
                 'oof_col': oof_col, 'test_col': sub_col,
                 'test_unique': uniq_sub,
                 'issues': ['test predictions collapsed to a single constant value'],
+                **provenance,
             }
         # If OOF is continuous probability in [0,1] and test is binary 0/1, compare positive rate.
         oof_in_01 = min(oof_nums) >= -1e-6 and max(oof_nums) <= 1.0 + 1e-6
@@ -196,6 +234,7 @@ def compute_oof_test_parity(
                 'oof_col': oof_col, 'test_col': sub_col,
                 'oof_pos_rate': round(oof_rate, 4), 'test_pos_rate': round(sub_rate, 4),
                 'issues': issues,
+                **provenance,
             }
 
         oof_mean = sum(oof_nums) / len(oof_nums)
@@ -213,6 +252,7 @@ def compute_oof_test_parity(
             'oof_mean': round(oof_mean, 5), 'test_mean': round(sub_mean, 5),
             'std_ratio': round(std_ratio, 4), 'mean_z_shift': round(mean_z, 4),
             'issues': issues,
+            **provenance,
         }
 
     # Case B: Categorical / binary labels (e.g. 'move'/'rest')
@@ -223,6 +263,7 @@ def compute_oof_test_parity(
             'oof_col': oof_col, 'test_col': sub_col,
             'test_classes': uniq_sub_str,
             'issues': [f'test predictions collapsed to single class: {uniq_sub_str}'],
+            **provenance,
         }
     if len(uniq_sub_str) == 2:
         pos_lbl = uniq_sub_str[1]
@@ -240,8 +281,13 @@ def compute_oof_test_parity(
             'oof_col': oof_col, 'test_col': sub_col,
             'oof_rate': round(oof_rate, 4), 'test_rate': round(sub_rate, 4),
             'issues': issues,
+            **provenance,
         }
-    return {'status': 'OK', 'mode': 'categorical_multi', 'oof_col': oof_col, 'test_col': sub_col, 'issues': []}
+    return {
+        'status': 'OK', 'mode': 'categorical_multi',
+        'oof_col': oof_col, 'test_col': sub_col, 'issues': [],
+        **provenance,
+    }
 
 
 def compute_protocol_validity(points: list[tuple[str, float, float]], mode: str = 'max', *, min_pairs: int = 3) -> dict:
@@ -371,15 +417,72 @@ class HardGatesPlugin(ControllerPlugin):
                     seen_ids.add(rec_id)
         return compute_protocol_validity(pts, mode=mode)
 
+    def _audit_mid_scored_files(self, controller, ranking) -> None:
+        """When a candidate's MID-scored file differs from the default audited file, run parity on that exact file once."""
+        if not isinstance(ranking, dict) or not isinstance(ranking.get('scored'), list):
+            return
+        for row in ranking['scored']:
+            if row.get('public_score') is None or row.get('file_match') is not False:
+                continue
+            rec = row.get('record')
+            if not isinstance(rec, dict):
+                continue
+            scored_sha = (row.get('scored_sha256') or '').lower()
+            parity = rec.get('parity') if isinstance(rec.get('parity'), dict) else {}
+            if scored_sha and (parity.get('audited_sha256') or '').lower() == scored_sha:
+                continue
+            existing_sec = parity.get('scored_file_parity')
+            if isinstance(existing_sec, dict) and scored_sha and (existing_sec.get('audited_sha256') or '').lower() == scored_sha:
+                continue
+            cand = ((rec.get('return') or {}).get('candidate') or {})
+            oof_path = cand.get('path')
+            default_deliv = cand.get('delivery_path') or oof_path
+            scored_deliv = row.get('scored_delivery_path')
+            scored_zip_member = row.get('scored_zip_member')
+            if scored_deliv and Path(scored_deliv).is_file():
+                sec = compute_oof_test_parity(oof_path, scored_deliv, submission_filename=row.get('scored_file'))
+            elif scored_zip_member and default_deliv and Path(default_deliv).is_file():
+                sec = compute_oof_test_parity(
+                    oof_path, default_deliv,
+                    submission_filename=row.get('scored_file'),
+                    zip_member=scored_zip_member,
+                )
+            else:
+                continue
+            if not isinstance(rec.get('parity'), dict):
+                rec['parity'] = {'status': 'SKIPPED', 'reason': 'default_not_audited'}
+            rec['parity']['scored_file_parity'] = sec
+
     def summary(self, controller, ranking=None) -> dict:
+        if ranking is None and hasattr(controller, 'rank_candidates'):
+            ranking = controller.rank_candidates()
+        self._audit_mid_scored_files(controller, ranking)
         streaks = self._task_consecutive_noops(controller)
         flagged = self.exhausted_tasks(controller)
         pv = self.protocol_validity(controller, ranking=ranking)
-        parity_alerts = [
-            {'candidate_id': rec.get('id'), 'status': rec['parity'].get('status'), 'issues': rec['parity'].get('issues', [])}
-            for rec in controller.state.get('candidates', [])
-            if isinstance(rec.get('parity'), dict) and rec['parity'].get('status') in ('WARN', 'FAIL')
-        ]
+        parity_alerts = []
+        for rec in controller.state.get('candidates', []):
+            p = rec.get('parity')
+            if not isinstance(p, dict):
+                continue
+            if p.get('status') in ('WARN', 'FAIL'):
+                parity_alerts.append({
+                    'candidate_id': rec.get('id'),
+                    'status': p.get('status'),
+                    'audited_file': p.get('audited_file'),
+                    'audited_zip_member': p.get('audited_zip_member'),
+                    'issues': p.get('issues', []),
+                })
+            sec = p.get('scored_file_parity')
+            if isinstance(sec, dict) and sec.get('status') in ('WARN', 'FAIL'):
+                parity_alerts.append({
+                    'candidate_id': rec.get('id'),
+                    'scope': 'mid_scored_file',
+                    'status': sec.get('status'),
+                    'audited_file': sec.get('audited_file'),
+                    'audited_zip_member': sec.get('audited_zip_member'),
+                    'issues': sec.get('issues', []),
+                })
         return {
             'mode': 'diagnostic_only',
             'protocol_validity': pv,

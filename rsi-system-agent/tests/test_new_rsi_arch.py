@@ -695,7 +695,7 @@ class TestP03ConfigFulfillmentAndPureDiagnostics(unittest.TestCase):
                 require_sota_sources=False, readonly_path=[], forbidden_symlink_root=[], rule=[],
                 score_command=None, gpu_pool_policy='', gpu_mib=0, host_env_file='', resource_registry='',
                 p_path=str(REPO_ROOT / 'skills/rsi-agent-competition-u1'), m_path='', blank_m=True,
-                t0_public_score=0.84, hours=2.0, max_executors=2, reserve_final=1,
+                t0_public_score=0.84, hours=2.0, max_executors=2, reserve_final=1, mid_prefix='',
                 model_name='gpt-6.2-astra', worker_model='deepseek-v4.1-flash-1017',
                 standard_worker_model='deepseek-v4.1-flash-1017', standard_worker_auth='gateway',
                 standard_reasoning_effort='max', standard_max_output_tokens=16384,
@@ -1090,6 +1090,7 @@ class TestP04TraceableUtoPLoopAndTelemetry(unittest.TestCase):
                 zf.writestr('submission.csv', 'ID,TARGET\n' + '\n'.join(f'{i},move' for i in range(20)) + '\n')
             self.assertEqual(compute_oof_test_parity(oof, z_ok)['status'], 'OK')
             self.assertEqual(compute_oof_test_parity(oof, z_bad)['status'], 'FAIL')
+            self.assertEqual(compute_oof_test_parity(oof, z_ok)['audited_zip_member'], 'submission.csv')
 
         if WAVE3_EEG_CROSS.is_dir():
             st = json.loads((WAVE3_EEG_CROSS / 'run/STATE.json').read_text(encoding='utf-8'))
@@ -1100,6 +1101,213 @@ class TestP04TraceableUtoPLoopAndTelemetry(unittest.TestCase):
                 if res.get('status') in ('OK', 'WARN', 'FAIL'):
                     evaluated += 1
             self.assertGreaterEqual(evaluated, 15, f'Expected EEG ZIP candidates to run parity, got evaluated={evaluated}')
+
+    def test_multi_receipt_same_candidate_is_order_invariant_across_queue_and_ledger(self):
+        """P1: Same candidate with multiple MID receipts (e.g. 0.83 & 0.86 vs 0.84 baseline) MUST select 0.86 in either order."""
+        from rsi_agent.bridge import read_json, write_json
+        from rsi_agent.director import _file_sha256_full
+        for order_name, receipt_order in (('low_first', (0.83, 0.86)), ('high_first', (0.86, 0.83))):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = _sim_cfg(root, t0_public_score=0.84)
+                cfg['mid_submissions'].update(enabled=True, mode='fixed', daily_limit=5, reserve_final=1)
+                ctrl = Controller(root / 'run', cfg)
+                ws = root / 'run/tasks/t1/workspace'
+                ws.mkdir(parents=True, exist_ok=True)
+                oof = ws / 'dev_oof.csv'
+                oof.write_text('id,prob\n1,0.9\n2,0.1\n')
+                v_low = ws / 'sub_v1_low.csv'
+                v_low.write_text('id,pred\n1,0.83\n2,0.17\n')
+                v_high = ws / 'sub_v2_high.csv'
+                v_high.write_text('id,pred\n1,0.86\n2,0.14\n')
+                default_sub = ws / 'submission.csv'
+                default_sub.write_text('id,pred\n1,0.80\n2,0.20\n')
+                ctrl.state['tasks']['t1'] = {
+                    'task': {'id': 't1', 'line_id': 't1', 'hypothesis': 'h1', 'budget': {'seconds': 60}},
+                    'status': 'completed', 'workspace': str(ws), 'native_invocations': 1,
+                    'return': {
+                        'status': 'completed', 'task_id': 't1', 'conclusion': 'dual variants',
+                        'candidate': {'path': str(oof), 'delivery_path': str(default_sub)},
+                        'delivery_validation': {'valid': True, 'reason': 'ok'},
+                        'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.81, 'valid': True}},
+                    },
+                }
+                ctrl.state['candidates'].append({
+                    'id': 't1:1', 'task_id': 't1', 'return': ctrl.state['tasks']['t1']['return'],
+                    'candidate_sha256': _file_sha256_full(oof)[:16],
+                })
+                # Enqueue two variants for the SAME candidate via the real queue_director_mid API
+                ctrl.queue_director_mid({'task_id': 't1', 'candidate': 't1-v1', 'submission_csv': str(v_low), 'bundle_dir': None})
+                ctrl.queue_director_mid({'task_id': 't1', 'candidate': 't1-v2', 'submission_csv': str(v_high), 'bundle_dir': None})
+                staged_reqs = sorted((root / 'run/control/mid-director-requests').glob('*.json'))
+                self.assertEqual(len(staged_reqs), 2)
+                req_by_cand = {read_json(p)['candidate']: read_json(p) for p in staged_reqs}
+
+                s_low, s_high = receipt_order
+                entries = [
+                    ('t1::t1-v1', req_by_cand['t1-v1'], v_low, s_low) if s_low < s_high else ('t1::t1-v2', req_by_cand['t1-v2'], v_high, s_low),
+                    ('t1::t1-v2', req_by_cand['t1-v2'], v_high, s_high) if s_low < s_high else ('t1::t1-v1', req_by_cand['t1-v1'], v_low, s_high),
+                ]
+                ledger_items = {}
+                for key_k, req_doc, csv_p, score_v in entries:
+                    ledger_items[key_k] = {
+                        'key': key_k, 'task_id': req_doc['task_id'], 'candidate': req_doc['candidate'],
+                        'candidate_record_id': req_doc.get('candidate_record_id'), 'phase': 'scored', 'public_score': score_v,
+                        'submission_csv': req_doc['submission_csv'], 'bundle_fingerprint': _file_sha256_full(csv_p),
+                    }
+                write_json(root / 'run/control/MID_LEDGER.json', {'items': ledger_items})
+                self.assertTrue(ctrl.choose_best(), f'choose_best failed for {order_name}')
+                self.assertEqual(ctrl.state['selection']['task_id'], 't1', f'Wrong task for {order_name}')
+                locked = Path(ctrl.state['selection']['path'])
+                self.assertEqual(_file_sha256_full(locked), _file_sha256_full(v_high), f'Locked wrong variant for {order_name}')
+                res_doc = read_json(root / 'run/RESULT.json')
+                self.assertEqual(res_doc['candidate']['type'], 'file')
+
+        # Also verify unretrievable higher receipt (0.86 deleted) falls back cleanly to retrievable 0.85 (> 0.84 baseline)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _sim_cfg(root, t0_public_score=0.84)
+            ctrl = Controller(root / 'run', cfg)
+            ws = root / 'run/tasks/t1/workspace'
+            ws.mkdir(parents=True, exist_ok=True)
+            oof = ws / 'dev_oof.csv'
+            oof.write_text('id,prob\n1,0.9\n')
+            v_ok = ws / 'sub_085.csv'
+            v_ok.write_text('id,pred\n1,0.85\n')
+            v_gone = ws / 'sub_086_deleted.csv'
+            default_sub = ws / 'submission.csv'
+            default_sub.write_text('id,pred\n1,0.80\n')
+            ret = {
+                'status': 'completed', 'task_id': 't1', 'conclusion': 'fallback',
+                'candidate': {'path': str(oof), 'delivery_path': str(default_sub)},
+                'delivery_validation': {'valid': True, 'reason': 'ok'},
+                'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.81, 'valid': True}},
+            }
+            ctrl.state['tasks']['t1'] = {'task': {'id': 't1', 'line_id': 't1', 'hypothesis': 'h1', 'budget': {'seconds': 60}}, 'status': 'completed', 'workspace': str(ws), 'return': ret}
+            ctrl.state['candidates'].append({'id': 't1:1', 'task_id': 't1', 'return': ret})
+            write_json(root / 'run/control/MID_LEDGER.json', {'items': {
+                't1::v_gone': {'key': 't1::v_gone', 'task_id': 't1', 'candidate_record_id': 't1:1', 'phase': 'scored', 'public_score': 0.86, 'submission_csv': str(v_gone), 'bundle_fingerprint': 'deadbeef' * 8},
+                't1::v_ok': {'key': 't1::v_ok', 'task_id': 't1', 'candidate_record_id': 't1:1', 'phase': 'scored', 'public_score': 0.85, 'submission_csv': str(v_ok), 'bundle_fingerprint': _file_sha256_full(v_ok)},
+            }})
+            self.assertTrue(ctrl.choose_best())
+            self.assertEqual(ctrl.state['selection']['task_id'], 't1')
+            self.assertEqual(_file_sha256_full(ctrl.state['selection']['path']), _file_sha256_full(v_ok))
+
+    def test_type_c_directory_delivery_freezes_to_submittable_zip_with_file_manifest(self):
+        """P1: Type C scored bundle directory MUST freeze to a .zip file matching bundle fingerprint and RESULT.json candidate.type=='file'."""
+        from rsi_agent.bridge import read_json, write_json
+        from rsi_agent.director import _bundle_dir_sha256, _bundle_zip_sha256
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _sim_cfg(root, t0_public_score=0.70)
+            cfg['mid_submissions']['is_kernels_only'] = True
+            ctrl = Controller(root / 'run', cfg)
+            bundle = root / 'run/tasks/t1/workspace/bundle'
+            bundle.mkdir(parents=True, exist_ok=True)
+            (bundle / 'kernel-metadata.json').write_text(json.dumps({'id': 'u/k', 'enable_internet': False}))
+            (bundle / 'infer.py').write_text('print("type-c-v1")\n')
+            (bundle / 'RETURN.json').write_text('{"ignored": true}\n')  # Must be excluded like Host fingerprint
+            scored_fp = _bundle_dir_sha256(bundle)
+            oof = root / 'run/tasks/t1/workspace/dev_oof.csv'
+            oof.write_text('id,y\n1,0.9\n')
+            ret = {
+                'status': 'completed', 'task_id': 't1', 'conclusion': 'type c dir bundle',
+                'candidate': {'path': str(oof), 'delivery_path': str(bundle)},
+                'delivery_validation': {'valid': True, 'reason': 'type-c-static-ok'},
+                'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.82, 'valid': True}},
+            }
+            ctrl.state['tasks']['t1'] = {'task': {'id': 't1', 'line_id': 't1', 'hypothesis': 'h1', 'budget': {'seconds': 60}}, 'status': 'completed', 'workspace': str(bundle.parent), 'return': ret}
+            ctrl.state['candidates'].append({'id': 't1:1', 'task_id': 't1', 'return': ret})
+            write_json(root / 'run/control/MID_LEDGER.json', {
+                'is_kernels_only': True,
+                'items': {
+                    't1::t1:1': {
+                        'key': 't1::t1:1', 'task_id': 't1', 'candidate_record_id': 't1:1',
+                        'phase': 'scored', 'public_score': 0.88, 'is_kernels_only': True,
+                        'bundle_dir': str(bundle), 'bundle_fingerprint': scored_fp,
+                    },
+                },
+            })
+            self.assertTrue(ctrl.choose_best())
+            res_doc = read_json(root / 'run/RESULT.json')
+            self.assertEqual(res_doc['candidate']['type'], 'file')
+            locked = root / 'run' / res_doc['candidate']['path']
+            self.assertTrue(locked.is_file(), f'Expected frozen .zip file, got: {locked}')
+            self.assertEqual(locked.suffix.lower(), '.zip')
+            self.assertEqual(_bundle_zip_sha256(locked), scored_fp)
+            with zipfile.ZipFile(locked, 'r') as zf:
+                names = set(zf.namelist())
+                self.assertIn('kernel-metadata.json', names)
+                self.assertIn('infer.py', names)
+                self.assertNotIn('RETURN.json', names)
+
+    def test_parity_records_audited_member_and_audits_alternate_mid_scored_file(self):
+        """P2: Parity records audited member/SHA and audits alternate MID-scored file (synthetic + Wave-3 ee-mi-r2 t19)."""
+        from rsi_agent.bridge import write_json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _sim_cfg(root, t0_public_score=0.84)
+            ctrl = Controller(root / 'run', cfg)
+            ws = root / 'run/tasks/t1/workspace'
+            ws.mkdir(parents=True, exist_ok=True)
+            oof = ws / 'dev_oof.csv'
+            oof.write_text('id,prob\n' + '\n'.join(f'{i},{0.9 if i % 2 == 0 else 0.1}' for i in range(20)) + '\n')
+            deliv_zip = ws / 'delivery.zip'
+            ok_csv = 'id,pred\n' + '\n'.join(f'{i},{"move" if i % 2 == 0 else "rest"}' for i in range(20)) + '\n'
+            bad_csv = 'id,pred\n' + '\n'.join(f'{i},move' for i in range(20)) + '\n'
+            with zipfile.ZipFile(deliv_zip, 'w') as zf:
+                zf.writestr('submission.csv', ok_csv)
+                zf.writestr('submission_fusion.csv', bad_csv)
+            bad_sha = hashlib.sha256(bad_csv.encode('utf-8')).hexdigest()
+            ret = {
+                'status': 'completed', 'task_id': 't1', 'conclusion': 'fusion alt',
+                'candidate': {'path': str(oof), 'delivery_path': str(deliv_zip)},
+                'delivery_validation': {'valid': True, 'reason': 'ok'},
+                'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.85, 'valid': True}},
+            }
+            rec = {'id': 't1:1', 'task_id': 't1', 'return': ret}
+            ctrl.state['tasks']['t1'] = {'task': {'id': 't1', 'line_id': 't1', 'hypothesis': 'h1', 'budget': {'seconds': 60}}, 'status': 'completed', 'workspace': str(ws), 'return': ret}
+            ctrl.state['candidates'].append(rec)
+            diag = ctrl.plugins.get('diagnostics')
+            diag.on_record_candidate(ctrl, 't1', ctrl.state['tasks']['t1'], ret, rec)
+            self.assertEqual(rec['parity']['status'], 'OK')
+            self.assertEqual(rec['parity']['audited_zip_member'], 'submission.csv')
+
+            # Attach MID receipt pointing to the collapsed fusion member inside the ZIP
+            write_json(root / 'run/control/MID_LEDGER.json', {'items': {
+                't1::t1:1': {
+                    'key': 't1::t1:1', 'task_id': 't1', 'candidate_record_id': 't1:1',
+                    'phase': 'scored', 'public_score': 0.83,
+                    'submission_csv': str(ws / 'missing_fusion.csv'),
+                    'bundle_fingerprint': bad_sha,
+                },
+            }})
+            summary = diag.summary(ctrl)
+            sec = rec['parity'].get('scored_file_parity')
+            self.assertIsInstance(sec, dict)
+            self.assertEqual(sec['status'], 'FAIL')
+            self.assertEqual(sec['audited_file'], 'submission_fusion.csv')
+            self.assertEqual(sec['audited_zip_member'], 'submission_fusion.csv')
+            self.assertEqual(sec['audited_sha256'], bad_sha)
+            self.assertTrue(any(
+                a.get('candidate_id') == 't1:1' and a.get('scope') == 'mid_scored_file' and a.get('status') == 'FAIL'
+                for a in summary['parity_alerts']
+            ))
+
+        # Replay real Wave-3 ee-mi-r2 t19: default parity checks submission.csv, MID secondary parity checks submission_crossrecord_fusion.csv!
+        if WAVE3_EEG_CROSS.is_dir():
+            with tempfile.TemporaryDirectory() as td:
+                ctrl = _clone_frozen_run_metadata(WAVE3_EEG_CROSS, Path(td))
+                diag = ctrl.plugins.get('diagnostics')
+                t19_rec = next(r for r in ctrl.state['candidates'] if str(r.get('task_id', '')).startswith('t19'))
+                diag.on_record_candidate(ctrl, t19_rec['task_id'], ctrl.state['tasks'][t19_rec['task_id']], t19_rec['return'], t19_rec)
+                self.assertEqual(t19_rec['parity']['audited_zip_member'], 'submission.csv')
+                diag.summary(ctrl)
+                sec19 = t19_rec['parity'].get('scored_file_parity')
+                self.assertIsInstance(sec19, dict)
+                self.assertEqual(sec19['audited_file'], 'submission_crossrecord_fusion.csv')
+                self.assertNotEqual(sec19['audited_sha256'], t19_rec['parity']['audited_sha256'])
+                self.assertIn(sec19['status'], ('OK', 'WARN', 'FAIL'))
 
 
 class TestDirectorContextSlimming(unittest.TestCase):

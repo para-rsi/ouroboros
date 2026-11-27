@@ -184,6 +184,49 @@ def _bundle_zip_sha256(zip_path):
         return None
 
 
+def _freeze_bundle_dir_to_zip(src_dir, target_zip, *, allow_readonly_symlinks=False, forbidden_symlink_roots=()):
+    """Freeze a Type C bundle directory into a deterministic submittable .zip matching _bundle_dir_sha256."""
+    root = Path(src_dir).resolve()
+    if not root.is_dir():
+        raise ValueError(f'Bundle directory does not exist: {src_dir}')
+    forbidden = [Path(p).resolve() for p in (forbidden_symlink_roots or ())]
+    target_zip = Path(target_zip)
+    target_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_zip.with_name(f'.{target_zip.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp')
+    try:
+        with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(root.rglob('*')):
+                rel_parts = p.relative_to(root).parts
+                if any(part in _EXCLUDED_BUNDLE_NAMES for part in rel_parts):
+                    continue
+                if p.is_symlink():
+                    try:
+                        resolved = p.resolve(strict=False)
+                    except OSError:
+                        continue
+                    if any(resolved.is_relative_to(fb) for fb in forbidden):
+                        raise ValueError(f'Symlink targets forbidden root: {p}')
+                    if not resolved.is_relative_to(root):
+                        if allow_readonly_symlinks:
+                            continue
+                        raise ValueError(f'External symlink inside bundle directory: {p}')
+                if not p.is_file():
+                    continue
+                arcname = p.relative_to(root).as_posix()
+                info = zipfile.ZipInfo(filename=arcname, date_time=(2026, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(info, p.read_bytes())
+        tmp.chmod(0o400)
+        os.replace(tmp, target_zip)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return target_zip
+
+
 def _delivery_artifact_info(path, submission_filename=None, *, is_kernels_only=False):
     """Resolve the default deliverable filename and full SHA-256 for a file, Type C bundle dir/zip, or delivery.zip."""
     if not path:
@@ -869,9 +912,24 @@ class Controller:
 
     def _t0_public_score(self, scores=None, ledger_receipts=None):
         receipts = self._mid_ledger_receipts() if ledger_receipts is None else ledger_receipts
-        for r in receipts:
-            if r.get('task_id') == 't0-baseline' or r.get('key') == 't0-baseline::t0-baseline':
-                return r['public_score'], r.get('bundle_fingerprint') or None, r.get('scored_file'), 'ledger_t0'
+        t0_receipts = [
+            r for r in receipts
+            if r.get('task_id') == 't0-baseline' or r.get('key') == 't0-baseline::t0-baseline'
+        ]
+        if t0_receipts:
+            mode = ((self.config.get('selection') or {}).get('mode')
+                    or (self.config.get('evaluation') or {}).get('mode')
+                    or self.config['task']['metrics'].get('direction', 'max'))
+            sign = 1.0 if mode == 'max' else -1.0
+            best_t0 = max(
+                t0_receipts,
+                key=lambda r: (
+                    sign * float(r['public_score']),
+                    str(r.get('bundle_fingerprint') or ''),
+                    str(r.get('scored_file') or ''),
+                ),
+            )
+            return best_t0['public_score'], best_t0.get('bundle_fingerprint') or None, best_t0.get('scored_file'), 'ledger_t0'
         score_map = self._mid_public_score_map() if scores is None else scores
         val = score_map.get('t0-baseline::t0-baseline')
         if type(val) in (int, float) and math.isfinite(val):
@@ -996,91 +1054,124 @@ class Controller:
                 }
 
         receipts = self._mid_ledger_receipts() if ledger_receipts is None else ledger_receipts
-        matched = None
+        matched_receipts = []
         if receipts:
             exact_keys = set()
             if rec_id:
                 exact_keys.update({f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"})
-            for r in receipts:
+            seen_idx = set()
+            # Collect ALL matching receipts across exact candidate_record_id, exact key, and single-record task fallback.
+            for idx_r, r in enumerate(receipts):
                 if rec_id and r.get('candidate_record_id') == rec_id:
-                    matched = r
-                    break
-            if matched is None and exact_keys:
-                for r in receipts:
-                    if r.get('key') in exact_keys:
-                        matched = r
-                        break
-            if matched is None:
-                same_task_records = [r for r in self.state.get('candidates', []) if r.get('task_id') == tid]
-                if len(same_task_records) <= 1:
-                    task_matches = [r for r in receipts if r.get('task_id') == tid]
-                    if len(task_matches) == 1:
-                        matched = task_matches[0]
+                    seen_idx.add(idx_r)
+                    matched_receipts.append(r)
+            if exact_keys:
+                for idx_r, r in enumerate(receipts):
+                    if idx_r not in seen_idx and r.get('key') in exact_keys:
+                        seen_idx.add(idx_r)
+                        matched_receipts.append(r)
+            same_task_records = [r for r in self.state.get('candidates', []) if r.get('task_id') == tid]
+            if len(same_task_records) <= 1:
+                for idx_r, r in enumerate(receipts):
+                    if idx_r in seen_idx or r.get('task_id') != tid:
+                        continue
+                    r_cid = r.get('candidate_record_id')
+                    if r_cid and rec_id and r_cid != rec_id:
+                        continue
+                    seen_idx.add(idx_r)
+                    matched_receipts.append(r)
 
-        if matched is not None:
-            receipt_is_kernels = bool(matched.get('is_kernels_only')) or is_kernels_cfg
-            # Candidate has a verified MID ledger receipt -> resolve & cache its exact file/bundle identity once.
-            if deliv_path:
-                deliv_info = self._cached_delivery_artifact_info(
-                    deliv_path, sub_name, rec=rec, is_kernels_only=receipt_is_kernels,
-                )
-                default_file = deliv_info['file'] or default_file
-                default_sha = deliv_info['sha256']
-            fp = matched.get('bundle_fingerprint') or None
-            sub_csv = matched.get('submission_csv') or None
-            bundle_dir = matched.get('bundle_dir') or None
-            scored_file = matched.get('scored_file') or default_file
-            file_match = (fp.lower() == default_sha.lower()) if (fp and default_sha) else None
-            scored_delivery_path = None
-            scored_zip_member = None
-            if file_match is False:
-                if receipt_is_kernels:
-                    if bundle_dir and Path(bundle_dir).is_dir():
-                        b_info = self._cached_delivery_artifact_info(
-                            bundle_dir, sub_name, is_kernels_only=True,
-                        )
-                        b_sha = b_info.get('sha256')
-                        if not fp or (b_sha and b_sha.lower() == fp.lower()):
-                            scored_delivery_path = bundle_dir
+        if matched_receipts:
+            mode = ((self.config.get('selection') or {}).get('mode')
+                    or (self.config.get('evaluation') or {}).get('mode')
+                    or self.config['task']['metrics'].get('direction', 'max'))
+            sign = 1.0 if mode == 'max' else -1.0
+            evaluated = []
+            for matched in matched_receipts:
+                receipt_is_kernels = bool(matched.get('is_kernels_only')) or is_kernels_cfg
+                r_default_file = default_file
+                r_default_sha = default_sha
+                if deliv_path:
+                    deliv_info = self._cached_delivery_artifact_info(
+                        deliv_path, sub_name, rec=rec, is_kernels_only=receipt_is_kernels,
+                    )
+                    r_default_file = deliv_info['file'] or r_default_file
+                    r_default_sha = deliv_info['sha256']
+                fp = matched.get('bundle_fingerprint') or None
+                sub_csv = matched.get('submission_csv') or None
+                bundle_dir = matched.get('bundle_dir') or None
+                scored_file = matched.get('scored_file') or r_default_file
+                file_match = (fp.lower() == r_default_sha.lower()) if (fp and r_default_sha) else None
+                scored_delivery_path = None
+                scored_zip_member = None
+                if file_match is False:
+                    if receipt_is_kernels:
+                        if bundle_dir and Path(bundle_dir).is_dir():
+                            b_info = self._cached_delivery_artifact_info(
+                                bundle_dir, sub_name, is_kernels_only=True,
+                            )
+                            b_sha = b_info.get('sha256')
+                            if not fp or (b_sha and b_sha.lower() == fp.lower()):
+                                scored_delivery_path = bundle_dir
+                    else:
+                        if sub_csv and Path(sub_csv).is_file():
+                            csv_sha = self._cached_file_sha256(sub_csv)
+                            if not fp or (csv_sha and csv_sha.lower() == fp.lower()):
+                                scored_delivery_path = sub_csv
+                        if deliv_path and fp:
+                            scored_zip_member = self._cached_zip_find_member_by_sha256(deliv_path, fp)
+                    scored_file_available = bool(scored_delivery_path or scored_zip_member)
+                    if not scored_file_available:
+                        evaluated.append({
+                            'public_score': None,
+                            'unretrievable_public_score': matched['public_score'],
+                            'scored_file': scored_file,
+                            'scored_sha256': fp or r_default_sha,
+                            'scored_delivery_path': None,
+                            'scored_zip_member': None,
+                            'scored_file_available': False,
+                            'default_delivery_file': r_default_file,
+                            'default_delivery_sha256': r_default_sha,
+                            'file_match': False,
+                            'source': 'ledger_unretrievable',
+                        })
+                        continue
                 else:
-                    if sub_csv and Path(sub_csv).is_file():
-                        csv_sha = self._cached_file_sha256(sub_csv)
-                        if not fp or (csv_sha and csv_sha.lower() == fp.lower()):
-                            scored_delivery_path = sub_csv
-                    if deliv_path and fp:
-                        scored_zip_member = self._cached_zip_find_member_by_sha256(deliv_path, fp)
-                scored_file_available = bool(scored_delivery_path or scored_zip_member)
-                if not scored_file_available:
-                    # Scored bytes are unavailable: drop deliverable public_score so ranking falls back to dev_score.
-                    return {
-                        'public_score': None,
-                        'unretrievable_public_score': matched['public_score'],
-                        'scored_file': scored_file,
-                        'scored_sha256': fp or default_sha,
-                        'scored_delivery_path': None,
-                        'scored_zip_member': None,
-                        'scored_file_available': False,
-                        'default_delivery_file': default_file,
-                        'default_delivery_sha256': default_sha,
-                        'file_match': False,
-                        'source': 'ledger_unretrievable',
-                    }
-            else:
-                scored_delivery_path = deliv_path if (deliv_path and Path(deliv_path).exists()) else None
-                scored_file_available = bool(scored_delivery_path)
-            return {
-                'public_score': matched['public_score'],
-                'unretrievable_public_score': None,
-                'scored_file': scored_file,
-                'scored_sha256': fp or default_sha,
-                'scored_delivery_path': scored_delivery_path,
-                'scored_zip_member': scored_zip_member,
-                'scored_file_available': scored_file_available,
-                'default_delivery_file': default_file,
-                'default_delivery_sha256': default_sha,
-                'file_match': file_match,
-                'source': 'ledger_file_mismatch' if file_match is False else 'ledger_exact',
-            }
+                    scored_delivery_path = deliv_path if (deliv_path and Path(deliv_path).exists()) else None
+                    scored_file_available = bool(scored_delivery_path)
+                evaluated.append({
+                    'public_score': matched['public_score'],
+                    'unretrievable_public_score': None,
+                    'scored_file': scored_file,
+                    'scored_sha256': fp or r_default_sha,
+                    'scored_delivery_path': scored_delivery_path,
+                    'scored_zip_member': scored_zip_member,
+                    'scored_file_available': scored_file_available,
+                    'default_delivery_file': r_default_file,
+                    'default_delivery_sha256': r_default_sha,
+                    'file_match': file_match,
+                    'source': 'ledger_file_mismatch' if file_match is False else 'ledger_exact',
+                })
+
+            retrievable = [ev for ev in evaluated if ev['public_score'] is not None and ev['scored_file_available'] is not False]
+            if retrievable:
+                return max(
+                    retrievable,
+                    key=lambda ev: (
+                        sign * float(ev['public_score']),
+                        1 if ev['file_match'] is True else 0,
+                        str(ev.get('scored_sha256') or ''),
+                        str(ev.get('scored_file') or ''),
+                    ),
+                )
+            return max(
+                evaluated,
+                key=lambda ev: (
+                    sign * float(ev['unretrievable_public_score']) if ev.get('unretrievable_public_score') is not None else -math.inf,
+                    str(ev.get('scored_sha256') or ''),
+                    str(ev.get('scored_file') or ''),
+                ),
+            )
 
         pub_val = self._candidate_public_score(tid, rec_id, scores=scores)
         if pub_val is not None:
@@ -4097,7 +4188,11 @@ class Controller:
 
     def _resolve_final_delivery_for_selection(self, tid, rec_id, source, result, candidate, path):
         """Unified file-exact delivery resolution shared by explicit finish, promote_saved_selection, and choose_best."""
-        default_deliv = candidate['delivery_path'] if self.config.get('delivery_validation') else path
+        default_deliv = (
+            (candidate.get('delivery_path') or path)
+            if (self.config.get('delivery_validation') or self._is_competition())
+            else path
+        )
         if not self._is_competition():
             return default_deliv, None, None
         lb = self._resolve_candidate_lb(tid, rec_id, result, source=source)
@@ -4211,11 +4306,30 @@ class Controller:
                 target.write_bytes(zf.read(zip_member_override))
             target.chmod(0o400)
         elif Path(selected_path).is_dir():
-            target = self.root / 'selected' / Path(selected_path).name
-            if target.exists():
-                shutil.rmtree(target)
-            snapshot(selected_path, target, allow_readonly_symlinks=self._allow_readonly_symlinks(),
-                     forbidden_symlink_roots=self._forbidden_symlink_roots())
+            if self._is_competition():
+                target = self.root / 'selected' / (Path(selected_path).name + '.zip')
+                if target.exists():
+                    target.unlink()
+                _freeze_bundle_dir_to_zip(
+                    selected_path,
+                    target,
+                    allow_readonly_symlinks=self._allow_readonly_symlinks(),
+                    forbidden_symlink_roots=self._forbidden_symlink_roots(),
+                )
+                scored_sha = (lb_info.get('scored_sha256') or '').lower() if isinstance(lb_info, dict) else ''
+                frozen_sha = (_bundle_zip_sha256(target) or '').lower()
+                if scored_sha and frozen_sha and frozen_sha != scored_sha:
+                    target.unlink(missing_ok=True)
+                    raise ValueError(
+                        f'Frozen Type C ZIP fingerprint ({frozen_sha[:12]}) does not match verified scored '
+                        f'bundle fingerprint ({scored_sha[:12]})'
+                    )
+            else:
+                target = self.root / 'selected' / Path(selected_path).name
+                if target.exists():
+                    shutil.rmtree(target)
+                snapshot(selected_path, target, allow_readonly_symlinks=self._allow_readonly_symlinks(),
+                         forbidden_symlink_roots=self._forbidden_symlink_roots())
         else:
             target = self.root / 'selected' / Path(selected_path).name
             freeze_file(selected_path, target, run_root=self.root)
@@ -4413,8 +4527,12 @@ class Controller:
                       'hypothesis':e['task']['hypothesis'],'return_path':str(self.root/'tasks'/tid/'RETURN.json')}
                      for tid,e in self.state['tasks'].items()]}
         if self.state.get('selection'):
-            value['candidate'] = {'type': 'file', 'path': str(Path(self.state['selection']['path']).relative_to(self.root)),
-                                  'validation': self.state['selection']['evaluation']}
+            sel_path = Path(self.state['selection']['path'])
+            value['candidate'] = {
+                'type': 'directory' if sel_path.is_dir() else 'file',
+                'path': str(sel_path.relative_to(self.root)),
+                'validation': self.state['selection']['evaluation'],
+            }
             value['platform_delivery_verified'] = False
             evaluation = self.state['selection']['evaluation']
             receipt_path = evaluation.get('config', {}).get('receipt')
