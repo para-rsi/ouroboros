@@ -139,6 +139,19 @@ class DeanchorInspirationsPlugin(ControllerPlugin):
         from rsi_agent.director import snapshot
         if controller.config['inputs'].get('deanchor_startpoint'):
             snapshot(controller.config['inputs']['deanchor_startpoint'], inputs_dir / 'deanchor_startpoint')
+        elif (
+            (hasattr(controller, '_is_competition') and controller._is_competition())
+            or controller.config['inputs'].get('cold_start_deanchor')
+        ) and not (inputs_dir / 'deanchor_startpoint').exists():
+            cold_dir = inputs_dir / 'deanchor_startpoint'
+            cold_dir.mkdir(parents=True, exist_ok=True)
+            (cold_dir / 'COLD_START.md').write_text(
+                '# Cold-Start Paradigm-Break Workspace\n\n'
+                'Anchor `inputs/startpoint` is intentionally hidden (`deanchor=true`).\n'
+                'Build an independent algorithm, construction family, or solver from scratch using official task tools, '
+                'DISCUSSIONS_BRIEF, and RESIDUAL_DIAGNOSIS.\n',
+                encoding='utf-8',
+            )
 
     def inspiration_records(self, controller, inspiration_ids):
         records = []
@@ -292,14 +305,22 @@ class DeanchorInspirationsPlugin(ControllerPlugin):
             inputs_dir = controller.root / 'inputs'
             inputs_root = str(inputs_dir)
             spec['readonly'] = [p for p in spec['readonly'] if p != inputs_root]
-            allowed_inputs = [
-                str(p) for p in (
-                    inputs_dir / 'p_path', inputs_dir / 'm_path', inputs_dir / 'startpoint',
-                    inputs_dir / 'deanchor_startpoint', inputs_dir / 'manifest.json',
-                    inputs_dir / 'STARTPOINT.json', inputs_dir / 'executor_role.md',
-                ) if p.exists()
+            hide_startpoint = (inputs_dir / 'deanchor_startpoint').is_dir()
+            allowed_candidates = [
+                inputs_dir / 'p_path', inputs_dir / 'm_path',
+                inputs_dir / 'deanchor_startpoint', inputs_dir / 'manifest.json',
+                inputs_dir / 'STARTPOINT.json', inputs_dir / 'executor_role.md',
+                inputs_dir / 'GOAL.md', inputs_dir / 'DISCUSSIONS_BRIEF.md',
+                inputs_dir / 'RESIDUAL_DIAGNOSIS.md',
             ]
+            if not hide_startpoint:
+                allowed_candidates.insert(2, inputs_dir / 'startpoint')
+            allowed_inputs = [str(p) for p in allowed_candidates if p.exists()]
             spec['readonly'] = allowed_inputs + spec['readonly']
+            if hide_startpoint:
+                sp_raw = str(inputs_dir / 'startpoint')
+                sp_res = str((inputs_dir / 'startpoint').resolve())
+                spec['readonly'] = [p for p in spec['readonly'] if p not in (sp_raw, sp_res)]
             # Remove terminal sibling workspaces not explicitly selected as inspirations/dependencies.
             terminal_ws = {e['workspace'] for e in controller.state['tasks'].values() if e['status'] in _TERMINAL}
             spec['readonly'] = [p for p in spec['readonly'] if p not in terminal_ws]

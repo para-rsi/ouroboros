@@ -1633,6 +1633,19 @@ class Controller:
             if prev is None or sign * (dev_val - prev['local_dev']) > 1e-12:
                 stepping_by_fam[fam] = {'id': rec_id, 'family': fam, 'local_dev': dev_val, 'workspace': ws}
 
+        target_sota = None
+        for src_cfg in (self.config.get('selection') or {}, self.config.get('task') or {}):
+            raw_t = src_cfg.get('target_sota') if isinstance(src_cfg, dict) else None
+            if type(raw_t) in (int, float) and math.isfinite(raw_t):
+                target_sota = float(raw_t)
+                break
+        min_closure_ratio = 0.01
+        for src_cfg in (self.config.get('selection') or {}, self.config.get('task') or {}):
+            raw_r = src_cfg.get('min_gap_closure_ratio') if isinstance(src_cfg, dict) else None
+            if type(raw_r) in (int, float) and math.isfinite(raw_r) and float(raw_r) > 0:
+                min_closure_ratio = float(raw_r)
+                break
+
         running_dev = None
         running_pub = None
         for rec in candidates:
@@ -1641,6 +1654,8 @@ class Controller:
                 if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
                     running_dev = dv
         streak = 0
+        micro_gain_count = 0
+        last_gap_closure = None
         deanchor_count = 0
         active_explore = False
         for tid, entry in tasks.items():
@@ -1655,24 +1670,64 @@ class Controller:
                 continue
             if entry.get('status') not in TERMINAL:
                 continue
+            prev_dev = running_dev
+            prev_pub = running_pub
             improved = False
+            meaningful_improved = False
             for _, dv, pv, _, _ in cand_by_task.get(tid, []):
                 if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
+                    gain = sign * (dv - prev_dev) if prev_dev is not None else None
+                    rem_gap = sign * (target_sota - prev_dev) if (target_sota is not None and prev_dev is not None) else None
                     running_dev = dv
                     improved = True
+                    if rem_gap is not None and rem_gap > 1e-6 and gain is not None:
+                        closure = gain / rem_gap
+                        last_gap_closure = closure
+                        if closure >= min_closure_ratio:
+                            meaningful_improved = True
+                    else:
+                        meaningful_improved = True
                 if pv is not None and (running_pub is None or sign * (pv - running_pub) > 1e-9):
+                    gain = sign * (pv - prev_pub) if prev_pub is not None else None
+                    rem_gap = sign * (target_sota - prev_pub) if (target_sota is not None and prev_pub is not None) else None
                     running_pub = pv
                     improved = True
-            if improved or (is_explore and entry.get('status') == 'completed'):
+                    if rem_gap is not None and rem_gap > 1e-6 and gain is not None:
+                        closure = gain / rem_gap
+                        last_gap_closure = closure
+                        if closure >= min_closure_ratio:
+                            meaningful_improved = True
+                    else:
+                        meaningful_improved = True
+            if meaningful_improved or (is_explore and entry.get('status') == 'completed'):
                 streak = 0
             else:
                 streak += 1
+                if improved and not meaningful_improved:
+                    micro_gain_count += 1
 
+        current_best = running_pub if running_pub is not None else running_dev
+        remaining_gap = (
+            sign * (target_sota - current_best)
+            if (target_sota is not None and current_best is not None)
+            else None
+        )
+        principle_collapse = bool(
+            target_sota is not None
+            and remaining_gap is not None
+            and remaining_gap > 1e-6
+            and streak >= 3
+        )
         stepping_stones = sorted(stepping_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:5]
         return {
             'best_candidate': best_id,
             'best_workspace': best_ws,
             'anchor_no_gain_streak': streak,
+            'micro_gain_count': micro_gain_count,
+            'target_sota': target_sota,
+            'remaining_gap': round(remaining_gap, 8) if remaining_gap is not None else None,
+            'last_gap_closure_pct': round(last_gap_closure * 100.0, 3) if last_gap_closure is not None else None,
+            'principle_collapse': principle_collapse,
             'noop_count': len(noop_of),
             'noop_of': noop_of,
             'deanchor_count': deanchor_count,
@@ -1728,11 +1783,18 @@ class Controller:
         stones_hint = ', '.join(
             f"{s['family']}({s['workspace']})" for s in health['stepping_stones'][:3]
         ) or 'none yet'
+        collapse_hint = (
+            f" [PRINCIPLE_COLLAPSE: remaining_gap_to_sota={health['remaining_gap']:.5f}, "
+            f"micro_gains={health['micro_gain_count']}, last_closure={health['last_gap_closure_pct']}%]"
+            if health.get('principle_collapse')
+            else ''
+        )
         raise ValueError(
             f"Dual-Island anti-anchoring gate: {health['anchor_no_gain_streak']} consecutive anchored tasks "
-            f"made no gain over best={health['best_candidate'] or 't0-baseline'} (no_op={health['noop_count']}). "
-            f"At least one dispatched task must explore off-anchor: set deanchor=true, start from a non-best "
-            f"stepping-stone workspace [{stones_hint}], or cite a new deep_research report in evidence_refs."
+            f"made no meaningful gain over best={health['best_candidate'] or 't0-baseline'} "
+            f"(no_op={health['noop_count']}){collapse_hint}. "
+            f"At least one dispatched task must explore off-anchor: set deanchor=true (true cold-start island), "
+            f"start from a non-best stepping-stone workspace [{stones_hint}], or cite a new deep_research report in evidence_refs."
         )
 
     def _mid_timing_facts(self):
@@ -2003,6 +2065,13 @@ class Controller:
         pinned_rows = [e[3] for e in scored_entries[:5]]
         recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
         stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
+        sota_note = ''
+        if health.get('remaining_gap') is not None:
+            sota_note = f" | gap_to_sota={health['remaining_gap']:.5f}"
+            if health.get('last_gap_closure_pct') is not None:
+                sota_note += f"(last_closure={health['last_gap_closure_pct']:.2f}%)"
+            if health.get('principle_collapse'):
+                sota_note += ' | **PRINCIPLE_COLLAPSE**'
         gate_note = ' | **DUAL-ISLAND GATE ACTIVE** (need >=1 explore slot: deanchor=true / stepping-stone / fresh deep_research)' if health['dual_island_gate_active'] else ''
         diag_note = ''
         if isinstance(dg, dict):
@@ -2033,7 +2102,7 @@ class Controller:
             f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'} | "
             f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
             f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
-            f"stepping_stones={stones_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}"
+            f"stepping_stones={stones_note}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}"
         )
         header = [
             '# Shared Progress Board (BOARD.md)',
@@ -2097,6 +2166,12 @@ class Controller:
         goal_src = self.config['inputs'].get('goal_md')
         if goal_src and Path(goal_src).is_file():
             shutil.copyfile(goal_src, inputs / 'GOAL.md')
+        disc_src = self.config['inputs'].get('discussions_brief')
+        if disc_src and Path(disc_src).is_file():
+            shutil.copyfile(disc_src, inputs / 'DISCUSSIONS_BRIEF.md')
+        diag_src = self.config['inputs'].get('residual_diagnosis')
+        if diag_src and Path(diag_src).is_file():
+            shutil.copyfile(diag_src, inputs / 'RESIDUAL_DIAGNOSIS.md')
         if self.config.get('startpoint_manifest'):
             shutil.copyfile(self.config['startpoint_manifest'], inputs / 'STARTPOINT.json')
         manifest_doc = {'root': str(inputs), 'p_path': str(inputs / 'p_path'),
@@ -2105,6 +2180,12 @@ class Controller:
             'history_paths': [str(inputs / 'history' / str(i)) for i, _ in enumerate(self.config['inputs'].get('history_paths', []))]}
         if (inputs / 'GOAL.md').is_file():
             manifest_doc['goal_md'] = str(inputs / 'GOAL.md')
+        if (inputs / 'DISCUSSIONS_BRIEF.md').is_file():
+            manifest_doc['discussions_brief'] = str(inputs / 'DISCUSSIONS_BRIEF.md')
+        if (inputs / 'RESIDUAL_DIAGNOSIS.md').is_file():
+            manifest_doc['residual_diagnosis'] = str(inputs / 'RESIDUAL_DIAGNOSIS.md')
+        if (inputs / 'deanchor_startpoint').is_dir():
+            manifest_doc['deanchor_startpoint'] = str(inputs / 'deanchor_startpoint')
         if (inputs / 'zoo').is_dir():
             manifest_doc['zoo_path'] = str(inputs / 'zoo')
             if (inputs / 'zoo/INDEX.md').is_file():
@@ -2630,10 +2711,15 @@ class Controller:
             slim_items.append(row)
         return slim_items, 0
 
-    def _collect_prior_findings_docs(self):
-        """Deterministically gather PRIOR_FINDINGS*.md full texts (never truncated) for cacheable prefix."""
-        roots = [self.root / 'inputs/m_path', self.root / 'inputs/startpoint']
+    def _collect_prior_findings_docs(self, *, deanchor=False):
+        """Deterministically gather PRIOR_FINDINGS*, DISCUSSIONS_BRIEF*, and RESIDUAL_DIAGNOSIS*.md for cacheable prefix."""
+        prefixes = ('PRIOR_FINDINGS', 'DISCUSSIONS_BRIEF', 'RESIDUAL_DIAGNOSIS')
+        roots = [self.root / 'inputs', self.root / 'inputs/m_path']
+        if not deanchor:
+            roots.append(self.root / 'inputs/startpoint')
         for item in self.config.get('native', {}).get('readonly_paths', []) or []:
+            if deanchor and isinstance(item, dict) and item.get('anchor'):
+                continue
             raw = (item.get('source') or item.get('path')) if isinstance(item, dict) else item
             if raw:
                 roots.append(Path(raw))
@@ -2641,14 +2727,14 @@ class Controller:
         seen = set()
         for src in roots:
             try:
-                if src.is_file() and src.name.upper().startswith('PRIOR_FINDINGS') and src.suffix.lower() == '.md':
+                if src.is_file() and src.name.upper().startswith(prefixes) and src.suffix.lower() == '.md':
                     res = src.resolve()
                     if res not in seen:
                         seen.add(res)
                         found.append(src)
                 elif src.is_dir():
                     for p in sorted(src.glob('*.md'), key=lambda x: x.name):
-                        if p.is_file() and p.name.upper().startswith('PRIOR_FINDINGS'):
+                        if p.is_file() and p.name.upper().startswith(prefixes):
                             res = p.resolve()
                             if res not in seen:
                                 seen.add(res)
@@ -3676,6 +3762,10 @@ class Controller:
             goal_file = self.root / 'inputs/GOAL.md'
             if goal_file.is_file():
                 context['goal_md'] = goal_file.read_text(encoding='utf-8')
+            if self._is_competition():
+                prior_docs = self._collect_prior_findings_docs(deanchor=bool(entry.get('deanchor')))
+                if prior_docs:
+                    context['prior_findings_docs'] = prior_docs
             if self.config['condition'] == 'D' or self._is_competition():
                 r_dir = self._research_store_dir()
                 r_dir.mkdir(parents=True, exist_ok=True)
@@ -3893,7 +3983,9 @@ class Controller:
             context['exploration_health'] = {
                 **{
                     k: health[k] for k in (
-                        'best_candidate', 'anchor_no_gain_streak', 'noop_count',
+                        'best_candidate', 'anchor_no_gain_streak', 'micro_gain_count',
+                        'target_sota', 'remaining_gap', 'last_gap_closure_pct',
+                        'principle_collapse', 'noop_count',
                         'deanchor_count', 'total_dispatches', 'active_explore_slot',
                         'dual_island_gate_active', 'stepping_stones',
                     )
@@ -3946,7 +4038,12 @@ class Controller:
         r_dir = self._research_store_dir()
         r_dir.mkdir(parents=True, exist_ok=True)
         context['research_archive_dir'] = str(r_dir)
-        _, research_md = self._research_archive_summary()
+        research_items, research_md = self._research_archive_summary()
+        seen_research_ids = [
+            str(it.get('id') or it.get('report_file') or '')
+            for it in research_items
+            if isinstance(it, dict) and (it.get('id') or it.get('report_file'))
+        ]
         if research_md:
             context['research_archive_md'] = research_md
         context['director_notes_path'] = str(self.root / 'live/DIRECTOR_NOTES.md')
@@ -4057,8 +4154,14 @@ class Controller:
                 delta_ctx['exploration_health'] = context['exploration_health']
             if 'archive_frontier' in context:
                 delta_ctx['archive_frontier'] = context['archive_frontier']
-            if context.get('research_archive_md') and research_count != int(prev_ds.get('research_count') or 0):
+            prev_research_ids = set(prev_ds.get('seen_research_ids') or [])
+            new_research_ids = [rid for rid in seen_research_ids if rid not in prev_research_ids]
+            if context.get('research_archive_md') and (
+                new_research_ids or research_count != int(prev_ds.get('research_count') or 0)
+            ):
                 delta_ctx['research_archive_md'] = context['research_archive_md']
+                if new_research_ids:
+                    delta_ctx['new_research_ids'] = new_research_ids
             if self.state['phase'] == 'closeout':
                 delta_ctx['candidate_pool'] = context['candidate_pool']
             prompt = (
@@ -4091,6 +4194,7 @@ class Controller:
             'archive_output': str(archive_dir / 'DECISION.json'),
             '_snapshot_meta': {
                 'seen_candidate_ids': seen_cand_ids,
+                'seen_research_ids': seen_research_ids,
                 'task_sigs': task_sigs,
                 'research_count': research_count,
                 'model': next_model_name,
@@ -5460,6 +5564,7 @@ class Controller:
                                         'turns': prev_turns + 1,
                                         'last_revision': director['feedback_revision'],
                                         'seen_candidate_ids': meta.get('seen_candidate_ids', []),
+                                        'seen_research_ids': meta.get('seen_research_ids', []),
                                         'task_sigs': meta.get('task_sigs', {}),
                                         'research_count': meta.get('research_count', 0),
                                         'model': meta.get('model'),
