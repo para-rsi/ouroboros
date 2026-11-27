@@ -1670,6 +1670,7 @@ class Controller:
             'history_sources': self.config['inputs'].get('history_paths', []),
             'host_commit': git_version(self.config.get('native', {}).get('host_source', HERE)),
             'u_enabled': False, 'backend': self.config['backend']})
+        self._ensure_orientation_skeleton()
 
     def save(self):
         director = self.state.get('director')
@@ -2080,6 +2081,155 @@ class Controller:
 
     def _research_store_dir(self):
         return self.root / 'live' / 'research'
+
+    def _orientation_path(self):
+        return self.root / 'live' / 'orientation' / 'ORIENTATION.md'
+
+    def _ensure_orientation_skeleton(self):
+        """Generate Host-maintained live/ORIENTATION.md skeleton once (idempotent)."""
+        orient_p = self._orientation_path()
+        mirror_p = self.root / 'live' / 'ORIENTATION.md'
+        if orient_p.is_file():
+            if not mirror_p.is_file():
+                try:
+                    mirror_p.write_text(orient_p.read_text(encoding='utf-8'), encoding='utf-8')
+                except OSError:
+                    pass
+            return orient_p
+        orient_p.parent.mkdir(parents=True, exist_ok=True)
+        task_cfg = self.config.get('task') or {}
+        metrics = task_cfg.get('metrics') or {}
+        native = self.config.get('native') or {}
+        mcp_cfg = self.config.get('mcp') or {}
+        binding = mcp_cfg.get('binding') if isinstance(mcp_cfg.get('binding'), dict) else {}
+        caps = list(mcp_cfg.get('tool_capabilities') or [])
+        mid_cfg = self.config.get('mid_submissions') if isinstance(self.config.get('mid_submissions'), dict) else {}
+        sp_dir = self.root / 'inputs/startpoint'
+        sp_files = []
+        if sp_dir.is_dir():
+            try:
+                sp_files = sorted(p.name for p in sp_dir.iterdir() if not p.name.startswith('.'))[:12]
+            except OSError:
+                sp_files = []
+        data_hint = str(native.get('data_path') or 'workspace/data (if mounted)')
+        sub_name = (
+            mid_cfg.get('submission_filename')
+            or binding.get('submission_filename')
+            or ('kernel-metadata.json + offline bundle' if self._is_kernels_only_competition() else 'submission.csv')
+        )
+        lines = [
+            '# Environment & Task Orientation (ORIENTATION.md)',
+            '',
+            '## Host Facts',
+            f"- **Primary Metric**: `{metrics.get('primary', 'score')}` (`direction={metrics.get('direction', 'max')}`)",
+            f"- **Data Path**: `{data_hint}`",
+            f"- **Startpoint Entries**: {', '.join(f'`{n}`' for n in sp_files) if sp_files else '(none)'}",
+            f"- **Delivery Contract**: `{'Type C (kernels-only offline bundle)' if self._is_kernels_only_competition() else 'Direct submission'}` | expected target: `{sub_name}` | `delivery_validation={bool(self.config.get('delivery_validation'))}`",
+            f"- **Bound Tools**: {', '.join(caps) if caps else '(local workspace tools)'}",
+        ]
+        if binding.get('gpu_host') or binding.get('gpu_mib'):
+            lines.append(f"- **GPU Pool**: host=`{binding.get('gpu_host') or 'dynamic'}`, gpu_mib=`{binding.get('gpu_mib', 0)}` (pass `wait_seconds=300..900` on `gpu_control(action=status)`)")
+        lines += [
+            f"- **Shared Research Archive**: `{self._research_store_dir()}` (read-only)",
+            '',
+            '## Executor-Reported Environment Facts (Append-Only)',
+            '',
+        ]
+        content = '\n'.join(lines)
+        orient_p.write_text(content, encoding='utf-8')
+        mirror_p.write_text(content, encoding='utf-8')
+        return orient_p
+
+    def _append_orientation_env_facts(self, tid, env_facts):
+        """Deduplicate and append verified Executor env_facts to ORIENTATION.md (capped at ~4 KB)."""
+        if not isinstance(env_facts, list) or not env_facts:
+            return
+        orient_p = self._ensure_orientation_skeleton()
+        mirror_p = self.root / 'live' / 'ORIENTATION.md'
+        max_bytes = 4096
+        try:
+            current_text = orient_p.read_text(encoding='utf-8')
+        except OSError:
+            return
+        cur_bytes = len(current_text.encode('utf-8'))
+        recorded = self.state.setdefault('orientation_env_facts', [])
+        seen_norm = {re.sub(r'\s+', ' ', str(x).strip().lower()) for x in recorded if str(x).strip()}
+        new_lines = []
+        for raw in env_facts:
+            if not isinstance(raw, str):
+                continue
+            clean = re.sub(r'\s+', ' ', raw.strip())[:240]
+            if not clean:
+                continue
+            norm = clean.lower()
+            if norm in seen_norm or norm in current_text.lower():
+                continue
+            line = f'- [{tid}] {clean}\n'
+            line_bytes = len(line.encode('utf-8'))
+            if cur_bytes + line_bytes > max_bytes:
+                break
+            seen_norm.add(norm)
+            recorded.append(clean)
+            new_lines.append(line)
+            cur_bytes += line_bytes
+        if not new_lines:
+            return
+        updated = current_text + ''.join(new_lines)
+        orient_p.write_text(updated, encoding='utf-8')
+        mirror_p.write_text(updated, encoding='utf-8')
+
+    def _collect_handoff_cards(self, entry):
+        """Collect <=2KB HANDOFF.md cards from continued/inspired/required upstream roots. NEVER when deanchor=True."""
+        if entry.get('deanchor') or (entry.get('task') or {}).get('deanchor'):
+            return [], ''
+        candidates = []
+        seen_paths = set()
+
+        def _add_root(label, root_path):
+            if not root_path:
+                return
+            p = Path(root_path) / 'HANDOFF.md'
+            if not p.is_file():
+                return
+            try:
+                res = p.resolve()
+            except OSError:
+                return
+            if res in seen_paths:
+                return
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                return
+            text = raw[:2048].decode('utf-8', errors='replace').strip()
+            if not text:
+                return
+            seen_paths.add(res)
+            candidates.append({'label': label, 'path': str(p), 'content': text})
+
+        if entry.get('workspace_copy') and entry.get('source'):
+            _add_root('continued_workspace', entry['source'])
+        by_id = {r.get('id'): r for r in self._all_candidate_records() if r.get('id')}
+        for cid in (entry.get('inspiration_ids') or []):
+            rec = by_id.get(cid)
+            if not rec:
+                continue
+            t_entry = self.state.get('tasks', {}).get(rec['task_id'])
+            if t_entry and t_entry.get('workspace'):
+                _add_root(f'inspiration:{cid}', t_entry['workspace'])
+            cand = (rec.get('return') or {}).get('candidate')
+            if isinstance(cand, dict) and cand.get('path'):
+                _add_root(f'inspiration:{cid}', Path(cand['path']).parent)
+        for dep in (entry.get('resolved_dependencies') or []):
+            if isinstance(dep, dict) and dep.get('mount_root'):
+                _add_root(f"dependency:{dep.get('candidate_id', '-')}", dep['mount_root'])
+        cards = candidates[:3]
+        if not cards:
+            return [], ''
+        parts = []
+        for c in cards:
+            parts.append(f"### {c['label']} (`{c['path']}`)\n\n{c['content']}")
+        return cards, '\n\n'.join(parts)
 
     def _research_archive_summary(self):
         """Read live/research/INDEX.json plus any running async research jobs."""
@@ -2816,6 +2966,8 @@ class Controller:
                 r_dir = self._research_store_dir()
                 r_dir.mkdir(parents=True, exist_ok=True)
                 spec['readonly'].append(str(r_dir))
+                orient_p = self._ensure_orientation_skeleton()
+                spec['readonly'].append(str(orient_p.parent))
             mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id')}
             for record in self.state['candidates']:
                 cand = (record.get('return') or {}).get('candidate')
@@ -2938,6 +3090,16 @@ class Controller:
                 _, r_md = self._research_archive_summary()
                 if r_md:
                     context['research_archive_md'] = r_md
+                orient_p = self._ensure_orientation_skeleton()
+                context['orientation_path'] = str(orient_p)
+                try:
+                    context['orientation_md'] = orient_p.read_text(encoding='utf-8')
+                except OSError:
+                    pass
+                cards, cards_md = self._collect_handoff_cards(entry)
+                if cards:
+                    context['handoff_cards'] = [{'label': c['label'], 'path': c['path']} for c in cards]
+                    context['handoff_cards_md'] = cards_md
             board_file = self._board_path()
             if board_file.is_file():
                 context['shared_board_path'] = str(board_file)
@@ -3733,6 +3895,8 @@ class Controller:
             self.state['candidates'].append(candidate_record)
             entry['plan_followup_candidate_id']=candidate_id
         self.plugins.dispatch_hook('on_finish_return', self, tid, entry, result)
+        if result.get('env_facts'):
+            self._append_orientation_env_facts(tid, result.get('env_facts'))
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
         entry.update(status=result['status'], returned_epoch=time.time(), **{'return': result})
         recovery_enabled = self.plugins.has('transport_recovery')

@@ -246,6 +246,7 @@ def base_output_schema(role):
                 },
             ]
         },
+        'env_facts': {'anyOf': [{'type': 'null'}, array]},
     }
     return {'type': 'object', 'properties': properties, 'required': list(properties.keys()), 'additionalProperties': False}
 
