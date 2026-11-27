@@ -1672,6 +1672,26 @@ class Controller:
             'orient_calls_med': round(orient_med, 1) if orient_med is not None else None,
         }
 
+    def _gpu_idle_stats(self):
+        """Compute live GPU idle fraction for GPU-enabled runs from budget wall seconds."""
+        if not self.config['budget'].get('gpu_seconds', 0):
+            return None
+        started = float(self.config.get('started_epoch') or time.time())
+        now = min(time.time(), self.research_deadline())
+        elapsed = max(1.0, now - started)
+        gpu_wall = float((self.budget.data.get('gpu_job_wall_seconds') or 0.0) if hasattr(self, 'budget') else 0.0)
+        binding = (self.config.get('mcp') or {}).get('binding') if isinstance(self.config.get('mcp'), dict) else {}
+        gpu_slots = max(1, int(self.config.get('gpu_count') or (binding.get('gpu_count') if isinstance(binding, dict) else 0) or 1))
+        util = min(1.0, max(0.0, gpu_wall / (elapsed * gpu_slots)))
+        idle_frac = round(1.0 - util, 4)
+        return {
+            'gpu_wall_seconds': round(gpu_wall, 1),
+            'elapsed_seconds': round(elapsed, 1),
+            'gpu_slots': gpu_slots,
+            'gpu_idle_fraction': idle_frac,
+            'gpu_idle_pct': round(idle_frac * 100.0, 1),
+        }
+
     def refresh_shared_board(self):
         live = self.root / 'live'
         board_dir = live / 'board'
@@ -1789,11 +1809,13 @@ class Controller:
             gran_note += f" | wall_med={gran['wall_med_min']:.1f}m"
         if gran['orient_calls_med'] is not None:
             gran_note += f" | orient_calls_med={gran['orient_calls_med']:.1f}"
+        gpu_idle = self._gpu_idle_stats()
+        gpu_note = f" | gpu_idle={gpu_idle['gpu_idle_pct']:.0f}%" if gpu_idle is not None else ''
         health_line = (
             f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'} | "
             f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
             f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
-            f"stepping_stones={stones_note}{diag_note}{timing_note}{gran_note}{gate_note}"
+            f"stepping_stones={stones_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}"
         )
         header = [
             '# Shared Progress Board (BOARD.md)',
@@ -3641,6 +3663,7 @@ class Controller:
             health = self._exploration_health(scores=scores_map, ranking=ranking)
             timing = self._mid_timing_facts()
             gran = self._task_granularity_stats()
+            gpu_idle = self._gpu_idle_stats()
             context['exploration_health'] = {
                 **{
                     k: health[k] for k in (
@@ -3651,6 +3674,7 @@ class Controller:
                 },
                 **timing,
                 'task_granularity': gran,
+                **({'gpu_idle_fraction': gpu_idle['gpu_idle_fraction'], 'gpu_idle_pct': gpu_idle['gpu_idle_pct']} if gpu_idle is not None else {}),
             }
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)

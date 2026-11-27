@@ -509,5 +509,197 @@ class TestWP5BoardGranularityAndUSysGuardrails(unittest.TestCase):
             self.assertIn('## 1b. Token Efficiency & Online Capability Guardrails', md)
 
 
+class TestWave3QualityWrapUpRefutedAndGpuTelemetry(unittest.TestCase):
+    def test_refuted_status_is_scientific_and_excluded_from_usys_f04_infra_failures(self):
+        from rsi_agent.director_outcomes import outcome_tags
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            ctrl = Controller(tmp / 'run', _make_comp_config(tmp))
+            # Verify schema accepts 'refuted' and stays OpenAI-strict
+            ex_schema = director_native.output_schema('executor')
+            _assert_openai_strict(ex_schema)
+            self.assertIn('refuted', ex_schema['properties']['status']['enum'])
+
+            # Refuted return gets SCIENCE / SCI_HYPOTHESIS_REFUTED / usable_for_u=True
+            tags = outcome_tags({'status': 'refuted', 'conclusion': 'All 1219 deltas distinct'})
+            self.assertEqual(tags['outcome_group'], 'SCIENCE')
+            self.assertEqual(tags['reason_code'], 'SCI_HYPOTHESIS_REFUTED')
+            self.assertTrue(tags['usable_for_u'])
+
+            ctrl.dispatch({
+                'id': 't1', 'question': 'q', 'hypothesis': 'h',
+                'startpoint': str(tmp / 'run/inputs/startpoint'),
+                'metrics': {'primary': 'accuracy', 'direction': 'max'},
+                'rules': ['r'], 'budget': {'seconds': 60}, 'return_conditions': [], 'boundaries': [],
+            })
+            ctrl.start_pending()
+            ctrl.processes['t1'].wait(timeout=5)
+            ctrl.finish_return('t1', ctrl.state['tasks']['t1'], {
+                'schema_version': 1, 'task_id': 't1', 'status': 'refuted',
+                'conclusion': 'All 1219 deltas distinct under mod-N scheme',
+                'reason': 'Disproved by exhaustive enumeration',
+                'evidence_level': 'local',
+                'evaluation': {'config': {'metric': 'accuracy', 'mode': 'max', 'notes': ''}, 'results': {'dev_score': None, 'summary': 'refuted'}},
+                'negative_findings': ['Mod-N delta collision impossible'], 'artifacts': [], 'raw_records': [], 'candidate': None,
+            })
+            board_txt = (tmp / 'run/live/board/BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('[REFUTED]', board_txt)
+
+            # u_sys.inspect_single_run separates refuted_tasks and F-04 MUST NOT fire on refuted-only runs!
+            rs = u_sys.inspect_single_run(tmp)
+            self.assertEqual(rs['refuted_count'], 1)
+            self.assertEqual(rs['failed_or_blocked_tasks'], [])
+            findings = u_sys.synthesize_findings([rs])
+            self.assertFalse(any(f['id'] == 'F-04-STDERR-OR-TASK-FAILURES' for f in findings))
+
+    def test_per_task_wrap_up_window_and_partial_workspace_files_on_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cfg = _make_comp_config(tmp)
+            cfg['task_wrap_up_seconds'] = 180
+            ctrl = Controller(tmp / 'run', cfg)
+            ctrl.dispatch({
+                'id': 't1', 'question': 'long train', 'hypothesis': 'h',
+                'startpoint': str(tmp / 'run/inputs/startpoint'),
+                'metrics': {'primary': 'accuracy', 'direction': 'max'},
+                'rules': ['r'], 'budget': {'seconds': 900}, 'return_conditions': [], 'boundaries': [],
+            })
+            ctrl.start_pending()
+            ctrl.processes['t1'].wait(timeout=5)
+            entry = ctrl.state['tasks']['t1']
+            # Research cutoff reserved ~180s before full_deadline_epoch
+            self.assertIn('research_cutoff_epoch', entry)
+            self.assertAlmostEqual(entry['full_deadline_epoch'] - entry['research_cutoff_epoch'], 180.0, delta=1.0)
+
+            # Trigger _enter_task_wrap_up -> transitions cleanly into pending delivery_only wrap-up turn
+            ctrl._enter_task_wrap_up('t1', entry, ctrl.processes.get('t1'))
+            self.assertEqual(entry['status'], 'pending')
+            self.assertTrue(entry['delivery_only'])
+            self.assertTrue(entry['wrap_up_triggered'])
+            self.assertEqual(entry['deadline_epoch'], entry['full_deadline_epoch'])
+            ctrl.start_pending()
+            ctrl.processes['t1'].wait(timeout=5)
+            wrap_spec = read_json(tmp / 'run/native/t1/round-2/SPEC.json')
+            self.assertIn('任务进入收尾窗（只收尾）', wrap_spec['prompt'])
+            self.assertIn('HANDOFF.md', wrap_spec['prompt'])
+
+            # If a task still terminates as budget_exhausted with no candidate, partial_files are exposed in feedback & BOARD
+            ws = Path(entry['workspace'])
+            (ws / 'checkpoint_epoch12.pt').write_bytes(b'weights')
+            (ws / 'train_neural.py').write_text('print("neural")\n')
+            ctrl.finish_return('t1', entry, {
+                'schema_version': 1, 'task_id': 't1', 'status': 'budget_exhausted',
+                'conclusion': 'Timed out during epoch 13', 'reason': 'allocation_deadline',
+                'evidence_level': 'local',
+                'evaluation': {'config': {'metric': 'accuracy', 'mode': 'max', 'notes': ''}, 'results': {'dev_score': None, 'summary': ''}},
+                'negative_findings': [], 'artifacts': [], 'raw_records': [], 'candidate': None,
+            })
+            fb = ctrl.task_feedback('t1', entry)
+            self.assertTrue(fb['execution']['partial_workspace_available'])
+            self.assertIn('checkpoint_epoch12.pt', fb['execution']['partial_files'])
+            self.assertIn('train_neural.py', fb['execution']['partial_files'])
+            board_txt = (tmp / 'run/live/board/BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('[PARTIAL:', board_txt)
+
+    def test_prediction_disagreement_se_mcnemar_and_guarded_lb_tie_break(self):
+        from rsi_agent.plugins.hard_gates import compute_candidate_uncertainty_and_diff
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            # 1. Zero-truth CSVs (like Wave-3 eeg-single): differing on 3 / 100 rows -> diff_rate = 0.03
+            best_csv = tmp / 'best.csv'
+            cand_csv = tmp / 'cand.csv'
+            best_rows = ['ID,TARGET'] + [f'{i},{"move" if i % 2 == 0 else "rest"}' for i in range(100)]
+            cand_rows = ['ID,TARGET'] + [
+                f'{i},{"rest" if i in (0, 2, 4) else ("move" if i % 2 == 0 else "rest")}' for i in range(100)
+            ]
+            best_csv.write_text('\n'.join(best_rows) + '\n', encoding='utf-8')
+            cand_csv.write_text('\n'.join(cand_rows) + '\n', encoding='utf-8')
+            u = compute_candidate_uncertainty_and_diff(cand_csv, best_csv, dev_score=0.85, best_dev_score=0.848)
+            self.assertEqual(u['status'], 'OK')
+            self.assertEqual(u['n_samples'], 100)
+            self.assertEqual(u['diff_vs_best_count'], 3)
+            self.assertAlmostEqual(u['diff_vs_best_rate'], 0.03, places=4)
+            self.assertAlmostEqual(u['binomial_approx_se'], (0.85 * 0.15 / 100) ** 0.5, places=4)
+            self.assertNotIn('paired_test', u)
+
+            # 2. CSVs WITH y_true -> exact McNemar paired test fires (b=20, c=0 -> significant p < 0.001)
+            best_t = tmp / 'best_truth.csv'
+            cand_t = tmp / 'cand_truth.csv'
+            b_t_rows = ['ID,y_true,TARGET']
+            c_t_rows = ['ID,y_true,TARGET']
+            for i in range(100):
+                y = 'move' if i % 2 == 0 else 'rest'
+                bp = ('rest' if y == 'move' else 'move') if i < 20 else y
+                cp = y
+                b_t_rows.append(f'{i},{y},{bp}')
+                c_t_rows.append(f'{i},{y},{cp}')
+            best_t.write_text('\n'.join(b_t_rows) + '\n', encoding='utf-8')
+            cand_t.write_text('\n'.join(c_t_rows) + '\n', encoding='utf-8')
+            u_mc = compute_candidate_uncertainty_and_diff(cand_t, best_t, dev_score=1.0, best_dev_score=0.80)
+            self.assertIn('paired_test', u_mc)
+            self.assertEqual(u_mc['paired_test']['method'], 'mcnemar')
+            self.assertEqual(u_mc['paired_test']['b_cand_wins'], 20)
+            self.assertEqual(u_mc['paired_test']['c_best_wins'], 0)
+            self.assertTrue(u_mc['paired_test']['significant'])
+
+            # 3. Guarded LB tie-break:
+            #    (a) When protocol_validity != 'predictive' (inverted CV/LB), lb_tie_epsilon MUST NOT override higher LB!
+            #    (b) When protocol_validity == 'predictive' AND lb_tie_epsilon=0.01, higher dev within band wins!
+            def _make_tie_ctrl(sub_dir, points, *, eps):
+                cfg = _make_comp_config(sub_dir)
+                cfg['selection'] = {'metric': 'accuracy', 'mode': 'max', 'lb_tie_epsilon': eps}
+                ctrl = Controller(sub_dir / 'run', cfg)
+                ledger = {}
+                for idx, (tid, dev_s, lb_s) in enumerate(points, 1):
+                    ws = sub_dir / f'run/tasks/{tid}/workspace'
+                    ws.mkdir(parents=True, exist_ok=True)
+                    p = ws / f'{tid}.csv'
+                    p.write_text(f'ID,TARGET\n0,move\n1,rest\n# {tid}\n', encoding='utf-8')
+                    sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                    ret = {
+                        'status': 'completed', 'task_id': tid, 'conclusion': tid,
+                        'candidate': {'path': str(p), 'delivery_path': str(p)},
+                        'delivery_validation': {'valid': True, 'reason': 'ok'},
+                        'evaluation': {'config': {'metric': 'accuracy', 'mode': 'max'}, 'results': {'accuracy': dev_s, 'valid': True}},
+                    }
+                    ctrl.state['tasks'][tid] = {'task': {'id': tid, 'line_id': tid, 'hypothesis': 'h', 'budget': {'seconds': 60}}, 'status': 'completed', 'workspace': str(ws), 'return': ret}
+                    ctrl.state['candidates'].append({'id': f'{tid}:1', 'task_id': tid, 'return': ret})
+                    ledger[f'{tid}::{tid}:1'] = {
+                        'key': f'{tid}::{tid}:1', 'task_id': tid, 'candidate_record_id': f'{tid}:1',
+                        'phase': 'scored', 'public_score': lb_s, 'submission_csv': str(p), 'bundle_fingerprint': sha,
+                    }
+                write_json(sub_dir / 'run/control/MID_LEDGER.json', {'items': ledger})
+                return ctrl
+
+            # Inverted CV/LB (non_predictive): c1 has LB=0.84/dev=0.80, c2 has LB=0.83/dev=0.90, c3 has LB=0.75/dev=0.95 -> c1 (LB 0.84) MUST stay #1!
+            c_nonpred = _make_tie_ctrl(tmp / 'nonpred', [('c1', 0.80, 0.84), ('c2', 0.90, 0.83), ('c3', 0.95, 0.75)], eps=0.015)
+            r_np = c_nonpred.rank_candidates()
+            self.assertEqual(r_np['lb_tie_break']['protocol_validity'], 'non_predictive')
+            self.assertFalse(r_np['lb_tie_break']['applied'])
+            self.assertEqual(r_np['eligible'][0]['task_id'], 'c1')
+
+            # Predictive CV/LB (concordant): c1 LB=0.70/dev=0.70, c2 LB=0.78/dev=0.78, c3 LB=0.84/dev=0.82, c4 LB=0.835/dev=0.89 -> within eps=0.01, c4 beats c3!
+            c_pred = _make_tie_ctrl(tmp / 'pred', [('c1', 0.70, 0.70), ('c2', 0.78, 0.78), ('c3', 0.82, 0.84), ('c4', 0.89, 0.835)], eps=0.01)
+            r_p = c_pred.rank_candidates()
+            self.assertEqual(r_p['lb_tie_break']['protocol_validity'], 'predictive')
+            self.assertTrue(r_p['lb_tie_break']['applied'])
+            self.assertEqual(r_p['eligible'][0]['task_id'], 'c4')
+
+    def test_board_reports_gpu_idle_fraction_for_gpu_runs(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cfg = _make_comp_config(tmp)
+            cfg['budget']['gpu_seconds'] = 3600
+            cfg['gpu_count'] = 2
+            cfg['mcp']['tool_capabilities'].extend(['gpu_run', 'gpu_control'])
+            cfg['mcp']['binding'].update(gpu_seconds_budget=3600, gpu_mib=16000, gpu_count=2)
+            ctrl = Controller(tmp / 'run', cfg)
+            ctrl.config['started_epoch'] = time.time() - 1000.0
+            ctrl.budget.data['gpu_job_wall_seconds'] = 500.0  # 500 / (1000 * 2) = 25% util -> 75% idle
+            ctrl.refresh_shared_board()
+            board_txt = (tmp / 'run/live/board/BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('gpu_idle=75%', board_txt)
+
+
 if __name__ == '__main__':
     unittest.main()
