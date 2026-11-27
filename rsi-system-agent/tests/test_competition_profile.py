@@ -419,6 +419,89 @@ class DirectorCompetitionProfileTests(unittest.TestCase):
             self.assertIn("t_fail", btxt)
             self.assertIn("OOM on batch 64", btxt)
 
+    def test_start_evaluation_skips_seeded_t0_baseline_without_receipt(self):
+        """Regression for Wave-4 crash: seeded t0-baseline has delivery_validation.valid=True
+        without 'candidate'/'receipt'; start_evaluation() must skip it instead of raising KeyError."""
+        import director
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, sp_dir = self._make_base_config(root)
+            (sp_dir / "submission.csv").write_text("id,y\n1,0.5\n", encoding="utf-8")
+            cfg["mid_submissions"] = {
+                "enabled": True,
+                "competition": "demo-comp",
+                "t0_public_score": 0.50,
+            }
+            cfg["evaluation"] = {
+                "metric": "dev_score",
+                "mode": "max",
+                "command": ["python3", "score_dev.py"],
+            }
+            cfg["delivery_validation"] = {
+                "metric": "delivery_valid",
+                "mode": "max",
+                "command": ["python3", "delivery_validate.py"],
+            }
+            cfg["native"] = {"host_source": str(root / "fake-host")}
+            run_dir = root / "run"
+            with mock.patch.object(director.subprocess, "run"):
+                ctrl = director.Controller(run_dir, cfg)
+            self.addCleanup(ctrl.budget.close)
+
+            # Confirm t0-baseline was seeded with delivery_validation.valid=True and no receipt/candidate
+            t0_recs = [c for c in ctrl.state["candidates"] if c.get("id") == "t0-baseline"]
+            self.assertEqual(len(t0_recs), 1)
+            t0_dv = t0_recs[0]["return"]["delivery_validation"]
+            self.assertTrue(t0_dv.get("valid"))
+            self.assertNotIn("candidate", t0_dv)
+            self.assertNotIn("receipt", t0_dv)
+
+            # Also add one genuine Host-validated candidate to ensure real receipts are still forwarded
+            ctrl.state["candidates"].append({
+                "id": "prev:1",
+                "task_id": "prev",
+                "return": {
+                    "status": "completed",
+                    "candidate": {"path": "/tmp/prev_dev.csv", "delivery_path": "/tmp/prev_sub.csv"},
+                    "delivery_validation": {
+                        "valid": True,
+                        "candidate": "/tmp/prev_sub.csv",
+                        "receipt": "/tmp/prev_delivery_receipt.json",
+                    },
+                    "evaluation": {"config": {}, "results": {"dev_score": 0.7}},
+                },
+            })
+
+            ws = root / "ws"
+            ws.mkdir()
+            cand = ws / "submission.csv"
+            cand.write_text("id,y\n1,0.9\n", encoding="utf-8")
+            entry = {
+                "workspace": str(ws),
+                "native_invocations": 1,
+                "deadline_epoch": cfg["budget"]["deadline_epoch"],
+            }
+            result = {
+                "status": "completed",
+                "candidate": {"path": str(cand), "delivery_path": str(cand)},
+            }
+
+            class DummyProc:
+                pid = 424242
+
+            with mock.patch.object(director.subprocess, "Popen", return_value=DummyProc()), \
+                 mock.patch.object(director, "process_identity", return_value="dummy-id"):
+                ctrl.start_evaluation("t1", entry, result)
+
+            req_path = run_dir / "evaluations" / "t1-1" / "REQUEST.json"
+            self.assertTrue(req_path.is_file())
+            req = json.loads(req_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                req["delivery_validation"]["known_results"],
+                [{"candidate": "/tmp/prev_sub.csv", "receipt": "/tmp/prev_delivery_receipt.json"}],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

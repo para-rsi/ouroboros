@@ -4373,9 +4373,9 @@ class Controller:
             delivery_settings=copy.deepcopy(self.config['delivery_validation'])
             delivery_settings.setdefault('known_results',[])
             for record in self.state['candidates']:
-                prior=record['return'].get('delivery_validation',{})
-                if prior.get('valid'):
-                    delivery_settings['known_results'].append({'candidate':prior['candidate'],'receipt':prior['receipt']})
+                prior = record['return'].get('delivery_validation') or {}
+                if prior.get('valid') and prior.get('candidate') and prior.get('receipt'):
+                    delivery_settings['known_results'].append({'candidate': prior['candidate'], 'receipt': prior['receipt']})
             request.update(delivery_candidate=result['candidate'].get('delivery_path'),
                            delivery_validation=delivery_settings,
                            delivery_input_error=result.get('delivery_input_error'))
