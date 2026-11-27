@@ -31,7 +31,7 @@ class AntiSpinMiddleware(LoopMiddleware):
             state['spin_blocks'] = state.get('spin_blocks', 0) + 1
             hint = 'Repeated identical tool call blocked by AntiSpinMiddleware.'
             if 'gpu_control' in tool_name:
-                hint += ' Pass wait_seconds (e.g. 180) on gpu_control(action=status) instead of tight-polling.'
+                hint += ' Pass wait_seconds (e.g. 300..900) on gpu_control(action=status) instead of tight-polling.'
             else:
                 hint += ' Change arguments, inspect prior output, or proceed to the next research step.'
             return False, {'is_error': True, 'error': 'anti_spin_blocked', 'message': hint, 'repeats': repeats + 1}
@@ -43,6 +43,6 @@ class AntiSpinMiddleware(LoopMiddleware):
                 if isinstance(result, dict):
                     result = {
                         **result,
-                        '_middleware_hint': 'For long-running GPU jobs, pass wait_seconds=180..240 instead of tight-polling.',
+                        '_middleware_hint': 'For long-running GPU jobs, pass wait_seconds=300..900 instead of tight-polling.',
                     }
         return result

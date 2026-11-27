@@ -54,7 +54,13 @@ def _registry(workspace=None):
 
 
 def request(workspace,tool,args):
- workspace=Path(workspace).resolve();end=min(deadline(workspace),time.time()+300)
+ workspace=Path(workspace).resolve()
+ req_window=300.0
+ if tool=='gpu_control' and isinstance(args,dict) and 'wait_seconds' in args:
+  raw_w=args.get('wait_seconds')
+  if isinstance(raw_w,(int,float)) and not isinstance(raw_w,bool) and raw_w>0:
+   req_window=max(300.0,min(float(raw_w),900.0)+60.0)
+ end=min(deadline(workspace),time.time()+req_window)
  available(workspace,tool)
  reg=_registry(workspace)
  if reg is not None:
@@ -94,7 +100,7 @@ def request(workspace,tool,args):
   raw_wait=args.get('wait_seconds')
   if not isinstance(raw_wait,(int,float)) or isinstance(raw_wait,bool) or raw_wait<0:
    raise ValueError('wait_seconds must be a non-negative number')
-  wait_sec=min(float(raw_wait),240.0)
+  wait_sec=min(float(raw_wait),900.0)
   args={k:v for k,v in args.items() if k!='wait_seconds'}
  rid=args.get('id')
  if not isinstance(rid,str) or not rid:raise ValueError('Use a stable request id and reuse it when polling/recovering')
@@ -134,7 +140,7 @@ TOOLS=[
  {'name':'public_sources','description':'Request an on-demand public-source snapshot, not a preselected answer.','inputSchema':schema({'id':S},['id'])},
  {'name':'public_asset','description':'Request/poll a public Kaggle dataset (optional files/file_name for targeted single-file download instead of whole archive)/model/kernel_output (alias kernel) asset, HF model (kind=hf, ref=owner/model[@revision], optional allow_patterns/ignore_patterns globs), HF dataset (kind=hf_dataset, ref=owner/dataset[@revision], optional allow_patterns/ignore_patterns), public GitHub repo (kind=github), task-local Python package overlay (kind=python, optional python_version, include_deps=true, exclude_packages), or isolated task-local uv virtualenv (kind=python_venv, ref/packages as PyPI requirements, optional inherit_runtime_site=true/false, exclude_packages — returns workspace_relative_python with zero external symlinks). Reuse id only for identical work.','inputSchema':schema({'id':S,'kind':S,'ref':S,'mode':S,'version':S,'python_version':S,'include_deps':{'type':'boolean'},'exclude_packages':A,'packages':A,'inherit_runtime_site':{'type':'boolean'},'allow_patterns':A,'ignore_patterns':A,'files':A,'file_name':S},['id','kind','ref'])},
  {'name':'gpu_run','description':'Request/poll an owned job. host selects the registered machine/environment; threads and memory_gib allocate from the shared GPU-job group. Reuse id.','inputSchema':schema({'id':S,'command':A,'mib':I,'seconds':I,'host':S,'threads':I,'memory_gib':I,'push_paths':A,'outputs':A},['id','command'])},
- {'name':'gpu_control','description':'Inspect logs/status or stop an owned registered job. For action=status on long-running jobs, pass wait_seconds (up to 240) to wait quietly inside the tool until the job finishes or the window elapses instead of tight-polling every 30s.','inputSchema':schema({'id':S,'job_id':S,'action':{'type':'string','enum':['status','logs','stop']},'paths':A,'wait_seconds':I},['id','job_id','action'])},
+ {'name':'gpu_control','description':'Inspect logs/status or stop an owned registered job. For action=status on long-running jobs, pass wait_seconds (up to 900) to wait quietly inside the tool until the job finishes or the window elapses instead of tight-polling.','inputSchema':schema({'id':S,'job_id':S,'action':{'type':'string','enum':['status','logs','stop']},'paths':A,'wait_seconds':I},['id','job_id','action'])},
  {'name':'3lc_run','description':'Run/poll a bounded official 3LC plugin operation (import, train, predict) via the Host service. Reuse id only for identical arguments.','inputSchema':schema({'id':S,'operation':{'type':'string','enum':['import','train','predict']},'data_id':S,'edits_file':S,'train_id':S,'mib':I,'seconds':I,'conf':{'type':'number'},'parameters':{'type':'object'}},['id','operation'])},
  {'name':'3lc_control','description':'Inspect logs/status or stop an owned 3LC job.','inputSchema':schema({'id':S,'request_id':S,'operation':{'type':'string','enum':['status','stop']}},['id','request_id','operation'])},
  {'name':'resources','description':'Inspect live assigned resources, search registered model/data assets (short case-insensitive substring query), prepare read-only execution paths, inspect references, or request a larger budget. Omit id for normal calls; reuse an id only to recover the exact same request, never for a different action or query. execution_access describes direct reuse or host staging: an asset on another local host is not automatically unusable. No training or allocation is implied.','inputSchema':schema({'id':{'type':'string','description':'Optional request identity. Omit for a new request; reuse only with identical arguments.'},'action':{'type':'string','enum':['status','list','search','prepare','references','request_budget']},'query':S,'asset_id':S,'host':S,'reason':S,'resources':{'type':'object'}},['action'])},
