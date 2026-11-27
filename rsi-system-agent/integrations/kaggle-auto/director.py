@@ -572,6 +572,7 @@ class Controller:
     def __init__(self, root, config=None, resume=False, budget_parent=None):
         self.root = Path(root).resolve()
         self.processes = {}
+        self.async_research_processes = {}
         self.stop_requested = False
         self.gateway_port = None
         self.last_live_publish = 0
@@ -2041,14 +2042,330 @@ class Controller:
             slim_items.append(row)
         return slim_items, 0
 
-    def _render_competition_prompt(self, role_text, context):
-        """Render competition prompts as readable Markdown sections plus a slim trailing JSON block."""
-        slim = dict(context)
-        goal_md = slim.pop('goal_md', None)
-        board_tail = slim.pop('shared_board_tail', None)
-        entries = slim.get('frozen_method_entries')
+    def _collect_prior_findings_docs(self):
+        """Deterministically gather PRIOR_FINDINGS*.md full texts (never truncated) for cacheable prefix."""
+        roots = [self.root / 'inputs/m_path', self.root / 'inputs/startpoint']
+        for item in self.config.get('native', {}).get('readonly_paths', []) or []:
+            raw = (item.get('source') or item.get('path')) if isinstance(item, dict) else item
+            if raw:
+                roots.append(Path(raw))
+        found = []
+        seen = set()
+        for src in roots:
+            try:
+                if src.is_file() and src.name.upper().startswith('PRIOR_FINDINGS') and src.suffix.lower() == '.md':
+                    res = src.resolve()
+                    if res not in seen:
+                        seen.add(res)
+                        found.append(src)
+                elif src.is_dir():
+                    for p in sorted(src.glob('*.md'), key=lambda x: x.name):
+                        if p.is_file() and p.name.upper().startswith('PRIOR_FINDINGS'):
+                            res = p.resolve()
+                            if res not in seen:
+                                seen.add(res)
+                                found.append(p)
+            except OSError:
+                continue
+        found.sort(key=lambda p: (p.name, str(p)))
+        docs = []
+        for p in found:
+            try:
+                text = p.read_text(encoding='utf-8')
+            except OSError:
+                continue
+            if text.strip():
+                docs.append({'name': p.name, 'path': str(p), 'content': text})
+        return docs
+
+    def _research_store_dir(self):
+        return self.root / 'live' / 'research'
+
+    def _research_archive_summary(self):
+        """Read live/research/INDEX.json plus any running async research jobs."""
+        store = self._research_store_dir()
+        idx_path = store / 'INDEX.json'
+        items = []
+        if idx_path.is_file():
+            try:
+                data = read_json(idx_path)
+                if isinstance(data, dict) and isinstance(data.get('items'), list):
+                    items = [it for it in data['items'] if isinstance(it, dict)]
+            except (OSError, ValueError):
+                items = []
+        running = [
+            j for j in (self.state.get('async_research_jobs') or {}).values()
+            if isinstance(j, dict) and j.get('status') == 'running'
+        ]
+        if not items and not running:
+            return [], ''
+        lines = [f'档案目录：`{store}`（只读共享，已去重持久化；需要详情可按路径读取全文）。']
+        for it in items[-20:]:
+            rid = it.get('id') or '-'
+            q = str(it.get('question') or '').replace('\n', ' ')[:120]
+            rp = it.get('report_path') or (str(store / it['report_file']) if it.get('report_file') else '-')
+            lines.append(f'- **[{rid}]** {q} → `{rp}`')
+            for sl in (it.get('summary_lines') or [])[:3]:
+                lines.append(f'  - {str(sl).replace(chr(10), " ")[:180]}')
+        for j in running:
+            lines.append(f"- **[RUNNING {j.get('id')}]** {str(j.get('question') or '')[:120]}")
+        return items, '\n'.join(lines)
+
+    def _director_notes_markdown(self):
+        """Render recent DIRECTOR_NOTES plus all open hypotheses without losing append-only IDs."""
+        notes = self.state.get('director_notes') or []
+        if not notes:
+            return ''
+        recent = notes[-12:]
+        recent_ids = {n.get('id') for n in recent}
+        open_hyps = [n for n in notes if n.get('kind') == 'hypothesis' and n.get('id') not in recent_ids]
+        selected = open_hyps + recent
+        lines = [f'完整只增日志：`{self.root / "live/DIRECTOR_NOTES.md"}`（共 {len(notes)} 条）。']
+        for n in selected:
+            refs = ', '.join(str(r) for r in (n.get('refs') or [])[:6])
+            ref_tail = f' | refs: {refs}' if refs else ''
+            lines.append(f"- [{n.get('id')}] ({n.get('kind')} | rev={n.get('revision')}) {n.get('text')}{ref_tail}")
+        return '\n'.join(lines)
+
+    def _record_director_notes_delta(self, decision):
+        """Validate and append Director notes_delta entries to live/DIRECTOR_NOTES.md (append-only)."""
+        delta = decision.get('notes_delta')
+        if delta is None:
+            return
+        if not isinstance(delta, list):
+            raise ValueError('notes_delta must be a list of note objects or null')
+        allowed_kinds = {'searched', 'finding', 'hypothesis', 'regime_dead_end'}
+        validated = []
+        for item in delta:
+            if not isinstance(item, dict):
+                raise ValueError('Each notes_delta item must be an object with kind, text, refs')
+            kind = item.get('kind')
+            text = item.get('text')
+            refs = item.get('refs') if item.get('refs') is not None else []
+            if kind not in allowed_kinds:
+                raise ValueError(f'Invalid notes_delta.kind: {kind!r}')
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError('notes_delta.text must be a non-empty string')
+            if not isinstance(refs, list) or any(not isinstance(r, str) for r in refs):
+                raise ValueError('notes_delta.refs must be a list of strings')
+            validated.append({
+                'kind': kind,
+                'text': re.sub(r'\s+', ' ', text.strip())[:300],
+                'refs': [r.strip()[:120] for r in refs if r.strip()][:8],
+            })
+        if not validated:
+            return
+        notes = self.state.setdefault('director_notes', [])
+        live_dir = self.root / 'live'
+        live_dir.mkdir(parents=True, exist_ok=True)
+        notes_path = live_dir / 'DIRECTOR_NOTES.md'
+        if not notes_path.exists():
+            notes_path.write_text('# Director Notes (Append-Only)\n\n', encoding='utf-8')
+        append_lines = []
+        for row in validated:
+            nid = f'N{len(notes) + 1}'
+            rec = {
+                'id': nid,
+                'decision_id': decision['id'],
+                'revision': self.state['revision'],
+                'kind': row['kind'],
+                'text': row['text'],
+                'refs': row['refs'],
+                'epoch': time.time(),
+            }
+            notes.append(rec)
+            ref_tail = f" | refs: {', '.join(row['refs'])}" if row['refs'] else ''
+            append_lines.append(
+                f"- [{nid}] ({row['kind']} | rev={rec['revision']} | {decision['id']}) {row['text']}{ref_tail}\n"
+            )
+        with notes_path.open('a', encoding='utf-8') as stream:
+            stream.writelines(append_lines)
+
+    def _validate_research_requests(self, decision):
+        reqs = decision.get('research_requests')
+        if reqs is None:
+            return []
+        if not isinstance(reqs, list):
+            raise ValueError('research_requests must be a list of objects or null')
+        if reqs and self.state['phase'] == 'closeout':
+            raise ValueError('Closeout forbids new research_requests')
+        cleaned = []
+        for item in reqs:
+            if not isinstance(item, dict):
+                raise ValueError('Each research_requests item must be an object')
+            q = item.get('question')
+            if not isinstance(q, str) or not q.strip():
+                raise ValueError('research_requests.question must be a non-empty string')
+            domains = item.get('domains') if item.get('domains') is not None else []
+            if not isinstance(domains, list) or any(not isinstance(d, str) for d in domains):
+                raise ValueError('research_requests.domains must be a list of strings')
+            yf = item.get('year_from')
+            if yf is not None and (type(yf) is not int or yf < 1990 or yf > 2100):
+                raise ValueError('research_requests.year_from must be an integer year or null')
+            cleaned.append({
+                'question': q.strip(),
+                'domains': [d.strip() for d in domains if d.strip()],
+                'year_from': yf,
+            })
+        return cleaned
+
+    def _start_async_research_process(self, job):
+        store = self._research_store_dir()
+        store.mkdir(parents=True, exist_ok=True)
+        out_path = Path(job['output_path'])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable, '-B', '-m', 'rsi_agent.host_tools.deep_research',
+            '--question', job['question'],
+            '--store', str(store),
+            '--output', str(out_path),
+            '--domains-json', json.dumps(job.get('domains') or [], ensure_ascii=False),
+            '--timeout', str(max(15.0, min(180.0, job['deadline_epoch'] - time.time()))),
+        ]
+        if job.get('year_from') is not None:
+            cmd += ['--year-from', str(job['year_from'])]
+        log_path = out_path.with_suffix('.log')
+        with log_path.open('a', encoding='utf-8') as log:
+            return subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
+
+    def _queue_async_research(self, requests_list, decision_id):
+        if not requests_list:
+            return
+        from rsi_agent.host_tools.deep_research import research_dedup_key
+        store = self._research_store_dir()
+        store.mkdir(parents=True, exist_ok=True)
+        existing_keys = set()
+        idx_path = store / 'INDEX.json'
+        if idx_path.is_file():
+            try:
+                for it in (read_json(idx_path).get('items') or []):
+                    if isinstance(it, dict) and it.get('normalized_key'):
+                        existing_keys.add(it['normalized_key'])
+            except (OSError, ValueError):
+                pass
+        jobs = self.state.setdefault('async_research_jobs', {})
+        for j in jobs.values():
+            if isinstance(j, dict) and j.get('status') in ('running', 'completed') and j.get('normalized_key'):
+                existing_keys.add(j['normalized_key'])
+        max_concurrent = int(self.config.get('max_async_research_jobs', 3) or 3)
+        active_cnt = sum(1 for j in jobs.values() if isinstance(j, dict) and j.get('status') == 'running')
+        for req in requests_list:
+            key = research_dedup_key(req['question'], domains=req['domains'], year_from=req['year_from'])
+            if key in existing_keys:
+                self.event('research.deduped', {'decision_id': decision_id, 'question': req['question'][:160], 'normalized_key': key})
+                continue
+            if active_cnt >= max_concurrent:
+                self.event('research.deferred_cap', {'decision_id': decision_id, 'question': req['question'][:160], 'active': active_cnt})
+                break
+            jid = f'ar-{len(jobs) + 1}-{uuid.uuid4().hex[:6]}'
+            out_path = self.root / 'control/async-research' / f'{jid}.json'
+            dl = min(self.research_deadline(), time.time() + 180.0)
+            job = {
+                'id': jid,
+                'decision_id': decision_id,
+                'question': req['question'],
+                'domains': req['domains'],
+                'year_from': req['year_from'],
+                'normalized_key': key,
+                'output_path': str(out_path),
+                'status': 'running',
+                'started_epoch': time.time(),
+                'deadline_epoch': dl,
+            }
+            proc = self._start_async_research_process(job)
+            job['pid'] = getattr(proc, 'pid', None)
+            jobs[jid] = job
+            self.async_research_processes[jid] = proc
+            existing_keys.add(key)
+            active_cnt += 1
+            self.event('research.started', {'job_id': jid, 'decision_id': decision_id, 'question': req['question'][:160]})
+
+    def poll_async_research(self):
+        jobs = self.state.get('async_research_jobs')
+        if not jobs:
+            return
+        changed = False
+        wake_director = False
+        now = time.time()
+        for jid, job in list(jobs.items()):
+            if not isinstance(job, dict) or job.get('status') != 'running':
+                continue
+            proc = self.async_research_processes.get(jid)
+            out_path = Path(job['output_path'])
+            expired = now >= float(job.get('deadline_epoch') or 0)
+            done = (proc is not None and proc.poll() is not None) or (proc is None and out_path.is_file())
+            if not done and not expired:
+                continue
+            if expired and proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.async_research_processes.pop(jid, None)
+            result = {}
+            if out_path.is_file():
+                try:
+                    result = read_json(out_path)
+                except (OSError, ValueError):
+                    result = {}
+            ok = isinstance(result, dict) and result.get('status') == 'ok'
+            job['status'] = 'completed' if ok else ('timeout' if expired else 'failed')
+            job['ended_epoch'] = time.time()
+            if ok:
+                job['research_id'] = result.get('research_id')
+                job['report_path'] = result.get('store_report_path') or result.get('report_path')
+                wake_director = True
+            else:
+                job['error'] = str(result.get('error') or result.get('error_type') or ('timeout' if expired else 'process_failed'))[:240]
+            self.event('research.completed', {
+                'job_id': jid,
+                'status': job['status'],
+                'question': job.get('question', '')[:160],
+                'report_path': job.get('report_path'),
+            })
+            changed = True
+        if changed:
+            if wake_director and self.state.get('phase') == 'research':
+                self.state['revision'] += 1
+            self.save()
+
+    def _render_competition_static_prefix(self, role_text, context):
+        """Build the byte-identical cacheable static prefix (role + full GOAL + P + M + PRIOR_FINDINGS)."""
+        goal_md = context.get('goal_md')
+        entries = context.get('frozen_method_entries')
         p_entry = entries.get('P') if isinstance(entries, dict) else None
         m_entry = entries.get('M') if isinstance(entries, dict) else None
+        prior_docs = context.get('prior_findings_docs') or []
+        sections = [role_text.strip()]
+        if goal_md and str(goal_md).strip():
+            sections.append('## 本场目标 (GOAL)\n\n' + str(goal_md).strip())
+        if isinstance(p_entry, dict) and str(p_entry.get('content') or '').strip():
+            p_ver = p_entry.get('version') or 'P'
+            sections.append(f'## 研究方法 (P: {p_ver})\n\n' + self._strip_frontmatter(p_entry['content']).strip())
+        if isinstance(m_entry, dict) and str(m_entry.get('content') or '').strip():
+            m_ver = m_entry.get('version') or 'M'
+            sections.append(f'## 跨赛经验索引 (M: {m_ver})\n\n' + self._strip_frontmatter(m_entry['content']).strip())
+        for doc in prior_docs:
+            if isinstance(doc, dict) and str(doc.get('content') or '').strip():
+                sections.append(f"## 历史发现 ({doc.get('name', 'PRIOR_FINDINGS.md')})\n\n" + str(doc['content']).strip())
+        return '\n\n'.join(sections)
+
+    def _render_competition_prompt(self, role_text, context):
+        """Render competition prompts as a strictly cacheable static prefix plus dynamic Markdown + slim JSON suffix."""
+        static_prefix = self._render_competition_static_prefix(role_text, context)
+        slim = dict(context)
+        slim.pop('goal_md', None)
+        slim.pop('prior_findings_docs', None)
+        research_md = slim.pop('research_archive_md', None)
+        notes_md = slim.pop('director_notes_md', None)
+        orientation_md = slim.pop('orientation_md', None)
+        handoff_md = slim.pop('handoff_cards_md', None)
+        board_tail = slim.pop('shared_board_tail', None)
+        entries = slim.get('frozen_method_entries')
         if isinstance(entries, dict):
             slim['frozen_method_entries'] = {
                 k: {mk: mv for mk, mv in v.items() if mk != 'content'}
@@ -2072,19 +2389,19 @@ class Controller:
             dec_items = list(slim['previous_decisions'].items())
             slim['previous_decisions'] = dict(dec_items[-6:])
             slim['previous_decisions_omitted_count'] = len(dec_items) - 6
-        sections = [role_text.strip()]
-        if goal_md and str(goal_md).strip():
-            sections.append('## 本场目标 (GOAL)\n\n' + str(goal_md).strip())
-        if isinstance(p_entry, dict) and str(p_entry.get('content') or '').strip():
-            p_ver = p_entry.get('version') or 'P'
-            sections.append(f'## 研究方法 (P: {p_ver})\n\n' + self._strip_frontmatter(p_entry['content']).strip())
-        if isinstance(m_entry, dict) and str(m_entry.get('content') or '').strip():
-            m_ver = m_entry.get('version') or 'M'
-            sections.append(f'## 跨赛经验索引 (M: {m_ver})\n\n' + self._strip_frontmatter(m_entry['content']).strip())
+        dynamic_sections = []
+        if orientation_md and str(orientation_md).strip():
+            dynamic_sections.append('## 环境与任务速查 (ORIENTATION.md)\n\n' + str(orientation_md).strip())
+        if handoff_md and str(handoff_md).strip():
+            dynamic_sections.append('## 上游交接卡片 (HANDOFF.md)\n\n' + str(handoff_md).strip())
+        if research_md and str(research_md).strip():
+            dynamic_sections.append('## 研究档案索引 (live/research)\n\n' + str(research_md).strip())
+        if notes_md and str(notes_md).strip():
+            dynamic_sections.append('## Director 外部记忆 (DIRECTOR_NOTES.md)\n\n' + str(notes_md).strip())
         if board_tail and str(board_tail).strip():
-            sections.append('## 共享进展板摘要 (BOARD.md)\n\n' + str(board_tail).strip())
-        sections.append('## 运行态上下文 (JSON)\n\n```json\n' + json.dumps(slim, ensure_ascii=False) + '\n```')
-        return '\n\n'.join(sections) + '\n'
+            dynamic_sections.append('## 共享进展板摘要 (BOARD.md)\n\n' + str(board_tail).strip())
+        dynamic_sections.append('## 运行态上下文 (JSON)\n\n```json\n' + json.dumps(slim, ensure_ascii=False) + '\n```')
+        return static_prefix + '\n\n' + '\n\n'.join(dynamic_sections) + '\n'
 
     def _mid_plugin(self):
         return self.plugins.get('mid_publisher')
@@ -2420,6 +2737,12 @@ class Controller:
 
     def role_mcp_config(self, owner, role, entry):
         config=copy.deepcopy(self.config)
+        mcp_cfg = config.get('mcp')
+        if isinstance(mcp_cfg, dict) and mcp_cfg.get('tool_capabilities'):
+            binding = mcp_cfg.setdefault('binding', {})
+            if isinstance(binding, dict):
+                binding.setdefault('research_store_dir', str(self._research_store_dir()))
+                binding.setdefault('paper_search_cache_dir', str(self.root / 'control/paper-search-cache'))
         total=config['budget'].get('gpu_seconds',0)
         if total:
             if role=='director':limit=0
@@ -2489,6 +2812,10 @@ class Controller:
         else:
             if (self.config['condition'] == 'D' or self._is_competition()) and (self.root / 'live/board').is_dir():
                 spec['readonly'].append(str(self.root / 'live/board'))
+            if self.config['condition'] == 'D' or self._is_competition():
+                r_dir = self._research_store_dir()
+                r_dir.mkdir(parents=True, exist_ok=True)
+                spec['readonly'].append(str(r_dir))
             mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id')}
             for record in self.state['candidates']:
                 cand = (record.get('return') or {}).get('candidate')
@@ -2603,7 +2930,14 @@ class Controller:
             self.plugins.dispatch_hook('on_build_executor_context', self, tid, entry, work, context)
             goal_file = self.root / 'inputs/GOAL.md'
             if goal_file.is_file():
-                context['goal_md'] = goal_file.read_text(encoding='utf-8')[:4096]
+                context['goal_md'] = goal_file.read_text(encoding='utf-8')
+            if self.config['condition'] == 'D' or self._is_competition():
+                r_dir = self._research_store_dir()
+                r_dir.mkdir(parents=True, exist_ok=True)
+                context['research_archive_dir'] = str(r_dir)
+                _, r_md = self._research_archive_summary()
+                if r_md:
+                    context['research_archive_md'] = r_md
             board_file = self._board_path()
             if board_file.is_file():
                 context['shared_board_path'] = str(board_file)
@@ -2837,7 +3171,22 @@ class Controller:
         self.plugins.dispatch_hook('on_build_director_context', self, context)
         goal_file = self.root / 'inputs/GOAL.md'
         if goal_file.is_file():
-            context['goal_md'] = goal_file.read_text(encoding='utf-8')[:4096]
+            context['goal_md'] = goal_file.read_text(encoding='utf-8')
+        if self._is_competition():
+            prior_docs = self._collect_prior_findings_docs()
+            if prior_docs:
+                context['prior_findings_docs'] = prior_docs
+        r_dir = self._research_store_dir()
+        r_dir.mkdir(parents=True, exist_ok=True)
+        context['research_archive_dir'] = str(r_dir)
+        _, research_md = self._research_archive_summary()
+        if research_md:
+            context['research_archive_md'] = research_md
+        context['director_notes_path'] = str(self.root / 'live/DIRECTOR_NOTES.md')
+        notes_md = self._director_notes_markdown()
+        if notes_md:
+            context['director_notes_md'] = notes_md
+            context['director_notes_count'] = len(self.state.get('director_notes') or [])
         board_file = self._board_path()
         if board_file.is_file():
             context['shared_board_path'] = str(board_file)
@@ -3720,9 +4069,11 @@ class Controller:
         if (self._is_competition() and self.config['condition'] == 'D'
                 and self.state['phase'] == 'research' and action == 'dispatch'):
             research_explore_dispatch = self._validate_dual_island_dispatch(decision)
+        validated_research_reqs = self._validate_research_requests(decision)
         self.plugins.dispatch_hook('on_validate_decision', self, decision)
         admission_revision = self.state['revision']
         admission_budget = self.budget_context()
+        self._record_director_notes_delta(decision)
         if action == 'dispatch':
             for task in decision['tasks']:
                 self.dispatch(task)
@@ -3762,6 +4113,8 @@ class Controller:
         elif action != 'wait':
             raise ValueError('Unknown Director action')
         self.plugins.dispatch_hook('on_apply_decision', self, decision)
+        if validated_research_reqs:
+            self._queue_async_research(validated_research_reqs, decision['id'])
         self.state['decisions'][decision['id']] = decision
         self.save()
         self.event('decision', {'decision': decision, 'admission_revision': admission_revision,
@@ -4222,7 +4575,11 @@ class Controller:
                                     self.event('selection.promoted_from_saved', {'reason': str(error), 'task_id': self.state['selection']['task_id']})
                                 else:
                                     self.finish('failed', str(error))
-                    active = any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
+                    active = (
+                        any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
+                        or any(isinstance(j, dict) and j.get('status') == 'running'
+                               for j in (self.state.get('async_research_jobs') or {}).values())
+                    )
                     director = self.state.get('director')
                     if self.state['status'] == 'running' and (not director or director['status'] not in ('running', 'pending')):
                         waiting_for_closeout = (
@@ -4247,6 +4604,7 @@ class Controller:
                 if self.state['status'] == 'running' and (self.state['phase']=='research' or self.config['condition'] in ('S','I')):
                     self.start_pending()
                 if self.state['status'] == 'running':
+                    self.poll_async_research()
                     self.plugins.dispatch_hook('on_tick', self)
                 self.publish_live()
                 time.sleep(.05)
@@ -4270,6 +4628,13 @@ class Controller:
                 director.pop('transport_retry_at', None)
                 director.update(status='stopped', reason=self.state.get('reason') or 'Controller closed the run',
                                 ended_epoch=time.time())
+            for jid, proc in list(self.async_research_processes.items()):
+                if proc is not None and proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                self.async_research_processes.pop(jid, None)
             for entry in [*self.state['tasks'].values(), self.state.get('director')]:
                 if entry and entry.get('status') == 'running':
                     stop_owned(entry, self.processes.get(entry.get('owner')))

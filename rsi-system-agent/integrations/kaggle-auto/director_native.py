@@ -128,6 +128,42 @@ def base_output_schema(role):
                 },
             ]
         }
+        notes_delta = {
+            'anyOf': [
+                {'type': 'null'},
+                {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'kind': {'type': 'string', 'enum': ['searched', 'finding', 'hypothesis', 'regime_dead_end']},
+                            'text': string,
+                            'refs': array,
+                        },
+                        'required': ['kind', 'text', 'refs'],
+                        'additionalProperties': False,
+                    },
+                },
+            ]
+        }
+        research_requests = {
+            'anyOf': [
+                {'type': 'null'},
+                {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'question': string,
+                            'domains': array,
+                            'year_from': nullable_int,
+                        },
+                        'required': ['question', 'domains', 'year_from'],
+                        'additionalProperties': False,
+                    },
+                },
+            ]
+        }
         properties = {
             'id': string,
             'action': {'type': 'string', 'enum': ['dispatch', 'stop', 'wait', 'checkpoint', 'finish']},
@@ -139,6 +175,8 @@ def base_output_schema(role):
             'candidate': candidate,
             'directions': {'type': 'array', 'items': direction},
             'idle_rationale': nullable_string,
+            'notes_delta': notes_delta,
+            'research_requests': research_requests,
         }
         return {'type': 'object', 'properties': properties, 'required': list(properties.keys()), 'additionalProperties': False}
     properties = {
