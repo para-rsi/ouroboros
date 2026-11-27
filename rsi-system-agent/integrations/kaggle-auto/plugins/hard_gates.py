@@ -18,6 +18,7 @@ import io
 import math
 from pathlib import Path
 import random
+import re
 import zipfile
 
 from rsi_agent.plugins.plugin_api import ControllerPlugin
@@ -292,6 +293,14 @@ def compute_oof_test_parity(
 
 
 _TRUTH_COL_NAMES = frozenset({'y_true', 'label', 'target_true', 'true', 'ground_truth', 'actual'})
+_PROPORTION_METRIC_RE = re.compile(
+    r'(?:^|[_-])(?:acc|accuracy|balanced_accuracy|error_rate|err_rate|hit_rate|top1|top_1|pass_rate|exact_match|em)(?:$|[_-])',
+    re.I,
+)
+
+
+def _is_proportion_metric(metric_name: str | None) -> bool:
+    return bool(metric_name and _PROPORTION_METRIC_RE.search(str(metric_name).strip()))
 
 
 def _read_oof_table(path: Path) -> dict | None:
@@ -395,8 +404,9 @@ def compute_candidate_uncertainty_and_diff(
     dev_score: float | None = None,
     best_dev_score: float | None = None,
     metric_mode: str = 'max',
+    metric_name: str | None = None,
 ) -> dict:
-    """Compute zero-truth prediction disagreement + sample-size SE, and exact paired test when y_true is present."""
+    """Compute zero-truth prediction disagreement + proportion-only i.i.d. SE lower bound (+ paired test when y_true present)."""
     if not cand_oof_path:
         return {'status': 'SKIPPED', 'reason': 'missing_path'}
     p_cand = Path(cand_oof_path)
@@ -408,7 +418,12 @@ def compute_candidate_uncertainty_and_diff(
 
     n_samples = t_cand['n']
     approx_se = None
-    if isinstance(dev_score, (int, float)) and 0.0 < float(dev_score) < 1.0 and n_samples > 0:
+    if (
+        _is_proportion_metric(metric_name)
+        and isinstance(dev_score, (int, float))
+        and 0.0 < float(dev_score) < 1.0
+        and n_samples > 0
+    ):
         approx_se = round(math.sqrt(float(dev_score) * (1.0 - float(dev_score)) / n_samples), 5)
 
     out: dict = {
@@ -416,6 +431,8 @@ def compute_candidate_uncertainty_and_diff(
         'n_samples': n_samples,
         'binomial_approx_se': approx_se,
     }
+    if approx_se is not None:
+        out['se_note'] = 'iid_binomial_lower_bound'
     if not best_oof_path or Path(best_oof_path).resolve() == p_cand.resolve():
         out['is_reference_best'] = True
         return out
@@ -487,8 +504,10 @@ def compute_candidate_uncertainty_and_diff(
             delta = (b_cnt - c_cnt) / aligned_n
             se_paired = math.sqrt(max(0.0, (b_cnt + c_cnt) - ((b_cnt - c_cnt) ** 2) / aligned_n)) / aligned_n
             pval = _mcnemar_exact_two_sided(b_cnt, c_cnt)
+            mc_method = 'mcnemar_exact' if (b_cnt + c_cnt) <= 500 else 'mcnemar_normal_approx'
             out['paired_test'] = {
-                'method': 'mcnemar',
+                'method': mc_method,
+                'ci95_method': 'wald_paired',
                 'b_cand_wins': b_cnt,
                 'c_best_wins': c_cnt,
                 'delta': round(delta, 5),
@@ -726,22 +745,26 @@ class HardGatesPlugin(ControllerPlugin):
                 seen_ids.add(cid)
                 selected.append(item)
         result: dict[str, dict] = {}
+        metric_name = ranking.get('metric')
         for row, p in selected:
             cid = row.get('id') or row.get('task_id') or ''
             try:
                 st = p.stat()
-                ck = (cid, best_id, (str(p.resolve()), st.st_mtime_ns, st.st_size), best_sig, round(float(row['dev_score']), 6), round(best_dev, 6))
+                ck = (cid, best_id, (str(p.resolve()), st.st_mtime_ns, st.st_size), best_sig, round(float(row['dev_score']), 6), round(best_dev, 6), metric_name)
             except OSError:
                 continue
             if ck not in cache:
                 cache[ck] = compute_candidate_uncertainty_and_diff(
-                    p, best_path, dev_score=float(row['dev_score']), best_dev_score=best_dev, metric_mode=mode,
+                    p, best_path, dev_score=float(row['dev_score']), best_dev_score=best_dev,
+                    metric_mode=mode, metric_name=metric_name,
                 )
             u = cache[ck]
             if u.get('status') == 'OK':
                 compact = {'n': u['n_samples'], 'ref_best': best_id}
                 if u.get('binomial_approx_se') is not None:
                     compact['approx_se'] = u['binomial_approx_se']
+                    if u.get('se_note'):
+                        compact['se_note'] = u['se_note']
                 if u.get('diff_vs_best_count') is not None:
                     compact['diff_vs_best'] = f"{u['diff_vs_best_count']}/{u['aligned_n']} ({u['diff_vs_best_rate']:.1%})"
                     compact['diff_count'] = u['diff_vs_best_count']

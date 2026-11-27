@@ -614,13 +614,26 @@ class TestWave3QualityWrapUpRefutedAndGpuTelemetry(unittest.TestCase):
             ]
             best_csv.write_text('\n'.join(best_rows) + '\n', encoding='utf-8')
             cand_csv.write_text('\n'.join(cand_rows) + '\n', encoding='utf-8')
-            u = compute_candidate_uncertainty_and_diff(cand_csv, best_csv, dev_score=0.85, best_dev_score=0.848)
+            u = compute_candidate_uncertainty_and_diff(
+                cand_csv, best_csv, dev_score=0.85, best_dev_score=0.848, metric_name='accuracy',
+            )
             self.assertEqual(u['status'], 'OK')
             self.assertEqual(u['n_samples'], 100)
             self.assertEqual(u['diff_vs_best_count'], 3)
             self.assertAlmostEqual(u['diff_vs_best_rate'], 0.03, places=4)
             self.assertAlmostEqual(u['binomial_approx_se'], (0.85 * 0.15 / 100) ** 0.5, places=4)
+            self.assertEqual(u['se_note'], 'iid_binomial_lower_bound')
             self.assertNotIn('paired_test', u)
+
+            # Non-proportion metrics (AUC, CRPS, ClimX continuous score, generic score) MUST NOT compute binomial SE!
+            for bad_metric in ('roc_auc', 'pr_auc', 'crps', 'f1', 'rmse', 'climx_score', 'dev_score', None):
+                u_np = compute_candidate_uncertainty_and_diff(
+                    cand_csv, best_csv, dev_score=0.07, best_dev_score=0.08, metric_name=bad_metric,
+                )
+                self.assertIsNone(u_np['binomial_approx_se'], f'Should not compute binomial SE for {bad_metric!r}')
+                self.assertNotIn('se_note', u_np)
+                # Disagreement rate STILL works for all CSV metrics!
+                self.assertEqual(u_np['diff_vs_best_count'], 3)
 
             # 2. CSVs WITH y_true -> exact McNemar paired test fires (b=20, c=0 -> significant p < 0.001)
             best_t = tmp / 'best_truth.csv'
@@ -635,9 +648,12 @@ class TestWave3QualityWrapUpRefutedAndGpuTelemetry(unittest.TestCase):
                 c_t_rows.append(f'{i},{y},{cp}')
             best_t.write_text('\n'.join(b_t_rows) + '\n', encoding='utf-8')
             cand_t.write_text('\n'.join(c_t_rows) + '\n', encoding='utf-8')
-            u_mc = compute_candidate_uncertainty_and_diff(cand_t, best_t, dev_score=1.0, best_dev_score=0.80)
+            u_mc = compute_candidate_uncertainty_and_diff(
+                cand_t, best_t, dev_score=1.0, best_dev_score=0.80, metric_name='accuracy',
+            )
             self.assertIn('paired_test', u_mc)
-            self.assertEqual(u_mc['paired_test']['method'], 'mcnemar')
+            self.assertEqual(u_mc['paired_test']['method'], 'mcnemar_exact')
+            self.assertEqual(u_mc['paired_test']['ci95_method'], 'wald_paired')
             self.assertEqual(u_mc['paired_test']['b_cand_wins'], 20)
             self.assertEqual(u_mc['paired_test']['c_best_wins'], 0)
             self.assertTrue(u_mc['paired_test']['significant'])
