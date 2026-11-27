@@ -123,6 +123,175 @@ def _safe_load_json(path: Path) -> Any:
         return None
 
 
+_RUN_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:python3?|pytest|uv\s+run|torchrun|accelerate|bash\s+\S+\.sh|sh\s+\S+\.sh)"
+    r"|(?:\btee\b|<<\s*['\"]?[A-Za-z_]|>>?\s*\S+\.(?:py|sh|json|csv|md))",
+    re.I,
+)
+_STATE_READ_RE = re.compile(r"(?:live/)?STATE\.json\b")
+_STATIC_REREAD_RE = re.compile(r"(?:\bGOAL\.md\b|\bSKILL\.md\b|PRIOR_FINDINGS[A-Za-z0-9_.-]*\.md\b)")
+
+
+def _inspect_native_efficiency(run_dir: Path) -> dict[str, Any]:
+    """Extract §6 online capability guardrails & token-efficiency telemetry from native events.jsonl."""
+    native_dir = run_dir / "native"
+    director_turns = 0
+    director_state_reads = 0
+    director_static_rereads = 0
+    paper_keys: Counter[str] = Counter()
+    deep_keys: Counter[str] = Counter()
+    orient_counts: list[int] = []
+    total_input_tokens = 0
+    total_cached_tokens = 0
+
+    def _norm_ps_key(args: dict[str, Any]) -> str:
+        q = re.sub(r"\s+", " ", str(args.get("query") or "").strip().lower())
+        cite = re.sub(r"\s+", " ", str(args.get("citations_of") or "").strip().lower())
+        sort = str(args.get("sort") or "relevance").strip().lower()
+        yf = args.get("year_from")
+        return json.dumps({"q": q, "c": cite, "s": sort, "y": yf}, sort_keys=True, ensure_ascii=False)
+
+    def _norm_dr_key(args: dict[str, Any]) -> str:
+        return re.sub(r"\s+", " ", str(args.get("question") or "").strip().lower())
+
+    def _scan_events_file(ev_file: Path, is_director: bool) -> None:
+        nonlocal director_turns, director_state_reads, director_static_rereads
+        nonlocal total_input_tokens, total_cached_tokens
+        if is_director:
+            director_turns += 1
+        orient = 0
+        orient_done = False
+        saw_exec_call = False
+        try:
+            lines = ev_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+        for raw in lines:
+            if not raw.strip():
+                continue
+            try:
+                ev = json.loads(raw)
+            except Exception:
+                continue
+            et = ev.get("type")
+            if et == "turn.completed" and isinstance(ev.get("usage"), dict):
+                u = ev["usage"]
+                inp = int(u.get("input_tokens") or 0)
+                cached = int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
+                if inp > 0:
+                    total_input_tokens += inp
+                    total_cached_tokens += min(inp, max(0, cached))
+            elif et == "result" and isinstance(ev.get("usage"), dict):
+                u = ev["usage"]
+                inp = int(u.get("input_tokens") or 0)
+                cached = int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
+                if inp > 0:
+                    total_input_tokens += inp
+                    total_cached_tokens += min(inp, max(0, cached))
+            elif et == "item.completed" and isinstance(ev.get("item"), dict):
+                it = ev["item"]
+                itype = it.get("type")
+                if itype == "command_execution":
+                    cmd = str(it.get("command") or "")
+                    if is_director:
+                        if _STATE_READ_RE.search(cmd):
+                            director_state_reads += 1
+                        if _STATIC_REREAD_RE.search(cmd):
+                            director_static_rereads += 1
+                    else:
+                        saw_exec_call = True
+                        if not orient_done:
+                            if _RUN_CMD_RE.search(cmd):
+                                orient_done = True
+                            else:
+                                orient += 1
+                elif itype == "file_change":
+                    if not is_director and not orient_done:
+                        orient_done = True
+                elif itype == "mcp_tool_call":
+                    tname = str(it.get("tool") or "")
+                    args = it.get("arguments") if isinstance(it.get("arguments"), dict) else {}
+                    if tname == "paper_search":
+                        paper_keys[_norm_ps_key(args)] += 1
+                    elif tname == "deep_research":
+                        dk = _norm_dr_key(args)
+                        if dk:
+                            deep_keys[dk] += 1
+                    if not is_director:
+                        saw_exec_call = True
+                        if not orient_done:
+                            if tname in ("gpu_run", "stage_mid", "3lc_run"):
+                                orient_done = True
+                            else:
+                                orient += 1
+            elif et == "assistant" and isinstance(ev.get("message"), dict):
+                for block in (ev["message"].get("content") or []):
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    bname = str(block.get("name") or "")
+                    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    if bname.endswith("paper_search"):
+                        paper_keys[_norm_ps_key(inp)] += 1
+                    elif bname.endswith("deep_research"):
+                        dk = _norm_dr_key(inp)
+                        if dk:
+                            deep_keys[dk] += 1
+                    if is_director:
+                        blob = str(inp.get("command") or inp.get("path") or "")
+                        if _STATE_READ_RE.search(blob):
+                            director_state_reads += 1
+                        if _STATIC_REREAD_RE.search(blob):
+                            director_static_rereads += 1
+                    else:
+                        saw_exec_call = True
+                        if not orient_done:
+                            if bname in ("write_file", "edit_file", "submit_final_output") or bname.endswith(("gpu_run", "stage_mid", "3lc_run")):
+                                orient_done = True
+                            elif bname in ("bash", "run_command", "shell") and _RUN_CMD_RE.search(str(inp.get("command") or "")):
+                                orient_done = True
+                            else:
+                                orient += 1
+        if not is_director and saw_exec_call:
+            orient_counts.append(orient)
+
+    if native_dir.is_dir():
+        for entry in sorted(native_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            is_dir = entry.name.startswith("director-")
+            top_ev = entry / "events.jsonl"
+            if top_ev.is_file():
+                _scan_events_file(top_ev, is_dir)
+            for sub in sorted(entry.glob("round-*/events.jsonl")):
+                if sub.is_file():
+                    _scan_events_file(sub, is_dir)
+
+    orient_med = 0.0
+    if orient_counts:
+        s = sorted(orient_counts)
+        m = len(s) // 2
+        orient_med = round(float(s[m]) if len(s) % 2 else (s[m - 1] + s[m]) / 2.0, 1)
+
+    total_ps = sum(paper_keys.values())
+    repeated_ps = sum(c - 1 for c in paper_keys.values() if c > 1)
+    total_dr = sum(deep_keys.values())
+    repeated_dr = sum(c - 1 for c in deep_keys.values() if c > 1)
+    return {
+        "director_turns": director_turns,
+        "director_state_reads_total": director_state_reads,
+        "director_state_reads_per_turn": round(director_state_reads / director_turns, 3) if director_turns else 0.0,
+        "director_static_rereads_per_turn": round(director_static_rereads / director_turns, 3) if director_turns else 0.0,
+        "total_paper_search_count": total_ps,
+        "repeated_paper_search_count": repeated_ps,
+        "total_deep_research_count": total_dr,
+        "repeated_deep_research_count": repeated_dr,
+        "orientation_calls_median": orient_med,
+        "orientation_sampled_turns": len(orient_counts),
+        "cache_read_ratio": round(total_cached_tokens / total_input_tokens, 4) if total_input_tokens else None,
+        "total_input_tokens": total_input_tokens,
+    }
+
+
 def inspect_single_run(run_root: Path) -> dict[str, Any]:
     run_root = Path(run_root).resolve()
     run_dir = run_root / "run"
@@ -165,6 +334,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     output_length_count = 0
     allocation_deadline_count = 0
     deanchor_count = 0
+    decision_rejected_count = 0
     first_dispatch_ep: dict[str, float] = {}
     last_return_ep: dict[str, float] = {}
     returns_per_task: Counter[str] = Counter()
@@ -190,6 +360,8 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 sp = str(t.get("startpoint") or "")
                 if "/inputs/zoo/" in sp or sp.startswith("inputs/zoo/"):
                     zoo_dispatches.append({"task_id": tid, "startpoint": sp})
+            elif et == "decision.rejected":
+                decision_rejected_count += 1
             elif et == "return":
                 total_returns += 1
                 ret_obj = ev.get("return") if isinstance(ev.get("return"), dict) else {}
@@ -204,19 +376,28 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 if "allocation_deadline" in blob_ev:
                     allocation_deadline_count += 1
 
-    # Count byte-identical [NO-OP] candidates from STATE.json
+    # Count byte-identical [NO-OP] and valid candidates from STATE.json
     cands = state.get("candidates") if isinstance(state.get("candidates"), list) else []
     seen_shas: dict[str, str] = {}
     noop_count = 0
+    valid_candidate_count = 0
     for rec in cands:
         if not isinstance(rec, dict):
             continue
+        ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
+        dv = ret_c.get("delivery_validation")
+        if isinstance(dv, dict):
+            if dv.get("valid") is True:
+                valid_candidate_count += 1
+        elif ret_c.get("status") == "completed":
+            valid_candidate_count += 1
         sha = rec.get("candidate_sha256")
         if sha:
             if sha in seen_shas:
                 noop_count += 1
             else:
                 seen_shas[sha] = str(rec.get("id") or "")
+    eff_stats = _inspect_native_efficiency(run_dir)
 
     # Depth & wall-clock medians
     depth_vals = sorted(returns_per_task.values())
@@ -347,8 +528,12 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "noop_count": noop_count,
         "noop_rate": round(noop_count / len(cands), 4) if cands else 0.0,
         "candidate_count": len(cands),
+        "valid_candidate_count": valid_candidate_count,
+        "valid_candidate_rate": round(valid_candidate_count / total_dispatches, 4) if total_dispatches else (round(valid_candidate_count / len(cands), 4) if cands else 0.0),
+        "decision_rejected_count": decision_rejected_count,
         "returns_per_task_median": returns_per_task_median,
         "task_wall_median_min": task_wall_median_min,
+        **eff_stats,
         "worker_model": worker_model,
         "director_model": director_model,
         "frontier_model": frt_model,
@@ -639,6 +824,21 @@ def render_diagnosis_md(payload: dict[str, Any]) -> str:
         lines.append(
             f"| `{r['run_name']}` | `{r['status']}` | `{w_str}` | {tr_str} | "
             f"{dw_str} | {nd_str} | {gpu_str} | {r['stderr_bytes']} B | {len(r['runtime_gap_hits'])} |"
+        )
+    lines.extend([
+        "",
+        "## 1b. Token Efficiency & Online Capability Guardrails",
+        "| Run | Cache Hit | Dir STATE Reads/Turn | Dir Static Re-reads/Turn | Orient Calls Med | Repeat paper_search | Repeat deep_research | Dec Rejected | Valid Cand Rate |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for r in payload["runs"]:
+        cr = f"{r['cache_read_ratio']:.1%}" if r.get("cache_read_ratio") is not None else "-"
+        lines.append(
+            f"| `{r['run_name']}` | {cr} | {r.get('director_state_reads_per_turn', 0.0):.2f} | "
+            f"{r.get('director_static_rereads_per_turn', 0.0):.2f} | {r.get('orientation_calls_median', 0.0):.1f} | "
+            f"{r.get('repeated_paper_search_count', 0)}/{r.get('total_paper_search_count', 0)} | "
+            f"{r.get('repeated_deep_research_count', 0)}/{r.get('total_deep_research_count', 0)} | "
+            f"{r.get('decision_rejected_count', 0)} | {r.get('valid_candidate_rate', 0.0):.1%} |"
         )
 
     lines.extend(["", "## 2. Prioritized System Findings (Failure-Driven)", ""])

@@ -573,6 +573,7 @@ class Controller:
         self.root = Path(root).resolve()
         self.processes = {}
         self.async_research_processes = {}
+        self._orient_calls_cache = {}
         self.stop_requested = False
         self.gateway_port = None
         self.last_live_publish = 0
@@ -1438,6 +1439,113 @@ class Controller:
             'mid_idle_since_unlock_min': mid_idle_since_unlock_min,
         }
 
+    @staticmethod
+    def _count_pre_run_orientation_calls(events_path):
+        """Count tool calls before the first write/train/run action in a native events.jsonl."""
+        p = Path(events_path)
+        if not p.is_file():
+            return None
+        run_cmd_re = re.compile(
+            r'(?:^|[;&|]\s*)(?:python3?|pytest|uv\s+run|torchrun|accelerate|bash\s+\S+\.sh|sh\s+\S+\.sh)'
+            r'|(?:\btee\b|<<\s*[\'"]?[A-Za-z_]|>>?\s*\S+\.(?:py|sh|json|csv|md))',
+            re.I,
+        )
+        orient = 0
+        saw_any = False
+        try:
+            text = p.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            et = ev.get('type')
+            if et == 'item.completed' and isinstance(ev.get('item'), dict):
+                it = ev['item']
+                itype = it.get('type')
+                if itype == 'file_change':
+                    return orient if saw_any else 0
+                if itype == 'mcp_tool_call':
+                    saw_any = True
+                    tname = str(it.get('tool') or '')
+                    if tname in ('gpu_run', 'stage_mid', '3lc_run'):
+                        return orient
+                    orient += 1
+                elif itype == 'command_execution':
+                    saw_any = True
+                    cmd = str(it.get('command') or '')
+                    if run_cmd_re.search(cmd):
+                        return orient
+                    orient += 1
+            elif et == 'assistant' and isinstance(ev.get('message'), dict):
+                for block in (ev['message'].get('content') or []):
+                    if not isinstance(block, dict) or block.get('type') != 'tool_use':
+                        continue
+                    saw_any = True
+                    name = str(block.get('name') or '')
+                    inp = block.get('input') if isinstance(block.get('input'), dict) else {}
+                    if name in ('write_file', 'edit_file', 'submit_final_output') or name.endswith(('gpu_run', 'stage_mid', '3lc_run')):
+                        return orient
+                    if name in ('bash', 'run_command', 'shell') and run_cmd_re.search(str(inp.get('command') or '')):
+                        return orient
+                    orient += 1
+        return orient if saw_any else None
+
+    def _task_granularity_stats(self):
+        """Lightweight task-granularity summary for BOARD.md (new_tasks, wall_med_min, orient_calls_med)."""
+        tasks = self.state.get('tasks') or {}
+        new_tasks = len(tasks)
+        wall_mins = []
+        orient_vals = []
+        cache = getattr(self, '_orient_calls_cache', None)
+        if cache is None:
+            cache = {}
+            self._orient_calls_cache = cache
+        for tid, entry in tasks.items():
+            if not isinstance(entry, dict):
+                continue
+            ret_ep = entry.get('returned_epoch')
+            start_ep = entry.get('first_started_epoch')
+            if start_ep is None and entry.get('deadline_epoch') and (entry.get('task') or {}).get('budget', {}).get('seconds'):
+                start_ep = float(entry['deadline_epoch']) - float(entry['task']['budget']['seconds'])
+            if isinstance(ret_ep, (int, float)) and isinstance(start_ep, (int, float)) and ret_ep >= start_ep:
+                wall_mins.append((float(ret_ep) - float(start_ep)) / 60.0)
+            ev_dir = entry.get('evidence')
+            if ev_dir and entry.get('status') in TERMINAL:
+                ev_path = Path(ev_dir) / 'events.jsonl'
+                if ev_path.is_file():
+                    try:
+                        st = ev_path.stat()
+                        ck = (str(ev_path), st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        ck = None
+                    if ck is not None:
+                        if ck not in cache:
+                            cache[ck] = self._count_pre_run_orientation_calls(ev_path)
+                        val = cache[ck]
+                        if val is not None:
+                            orient_vals.append(val)
+
+        def _med(vals):
+            if not vals:
+                return None
+            s = sorted(vals)
+            m = len(s) // 2
+            return float(s[m]) if len(s) % 2 else (s[m - 1] + s[m]) / 2.0
+
+        wall_med = _med(wall_mins)
+        orient_med = _med(orient_vals)
+        return {
+            'new_tasks': new_tasks,
+            'returned_tasks': len(wall_mins),
+            'wall_med_min': round(wall_med, 1) if wall_med is not None else None,
+            'orient_calls_med': round(orient_med, 1) if orient_med is not None else None,
+        }
+
     def refresh_shared_board(self):
         live = self.root / 'live'
         board_dir = live / 'board'
@@ -1532,11 +1640,17 @@ class Controller:
             timing_note = f" | time_to_closeout_min={timing['time_to_closeout_min']:.1f}"
             if timing['mid_idle_since_unlock_min'] is not None:
                 timing_note += f" | mid_idle_since_unlock_min={timing['mid_idle_since_unlock_min']:.1f}"
+        gran = self._task_granularity_stats()
+        gran_note = f" | new_tasks={gran['new_tasks']}"
+        if gran['wall_med_min'] is not None:
+            gran_note += f" | wall_med={gran['wall_med_min']:.1f}m"
+        if gran['orient_calls_med'] is not None:
+            gran_note += f" | orient_calls_med={gran['orient_calls_med']:.1f}"
         health_line = (
             f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'} | "
             f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
             f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
-            f"stepping_stones={stones_note}{diag_note}{timing_note}{gate_note}"
+            f"stepping_stones={stones_note}{diag_note}{timing_note}{gran_note}{gate_note}"
         )
         header = [
             '# Shared Progress Board (BOARD.md)',
@@ -3004,6 +3118,7 @@ class Controller:
                      owner=owner, output=str(output), evidence=str(evidence), backend=self.config['backend'],
                      host_source=self.config.get('native', {}).get('host_source'),
                      host_python=_host_python(self.config))
+        entry.setdefault('first_started_epoch', time.time())
         self.processes[owner] = process
         self.save()
 
@@ -3287,6 +3402,7 @@ class Controller:
                 context['best_public_score'] = self.state['best_public_score']
             health = self._exploration_health(scores=scores_map, ranking=ranking)
             timing = self._mid_timing_facts()
+            gran = self._task_granularity_stats()
             context['exploration_health'] = {
                 **{
                     k: health[k] for k in (
@@ -3296,6 +3412,7 @@ class Controller:
                     )
                 },
                 **timing,
+                'task_granularity': gran,
             }
         context['research_capacity']=self.state.get('research_capacity',{})
         context['idle_control_turn_seconds']=self.config.get('director_idle_turn_seconds',180)
