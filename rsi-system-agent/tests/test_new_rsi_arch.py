@@ -942,5 +942,115 @@ class TestP04TraceableUtoPLoopAndTelemetry(unittest.TestCase):
             self.assertTrue({'F-07-OUTPUT-LENGTH-TRUNCATION', 'F-08-EXPLORATION-PENDULUM-OR-NOOP-BURN', 'F-09-WORKER-TIER-OR-COMPUTE-MISMATCH'} <= fids)
 
 
+class TestDirectorContextSlimming(unittest.TestCase):
+    def test_competition_prompt_slims_bloated_feedback_and_candidate_pool_while_preserving_actionable_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _sim_cfg(root, t0_public_score=0.84)
+            ctrl = Controller(root / 'run', cfg)
+            # Build a bloated late-run context resembling Wave-3 director-25 (20 tasks + 20 candidates + 15 decisions)
+            feedback = {}
+            pool = []
+            for i in range(1, 21):
+                tid = f't{i}-exp'
+                is_active = (i == 20)
+                st = 'running' if is_active else 'completed'
+                feedback[tid] = {
+                    'status': st,
+                    'task': {'id': tid, 'line_id': f'line-{i % 4}', 'question': 'Q' * 300, 'hypothesis': 'H' * 300,
+                             'startpoint': str(root / 'startpoint'), 'budget': {'seconds': 600}, 'executor_tier': 'standard'},
+                    'execution': {'workspace': str(root / f'ws/{tid}'), 'native_invocations': 1, 'elapsed_seconds': 300},
+                    'return': None if is_active else {
+                        'status': 'completed', 'conclusion': f'Conclusion {i} ' + ('X' * 800),
+                        'reason': f'Reason {i} ' + ('R' * 350), 'next_plan': 'P' * 500,
+                        'summary_scope': 'Prompt projection only; full return remains in live state.',
+                        'candidate': {'path': f'/tmp/c/{tid}/dev.csv', 'delivery_path': f'/tmp/c/{tid}/deliv.zip', 'original_path': f'/tmp/ws/{tid}/dev.csv'},
+                        'evaluation': {'config': {'metric': 'score', 'mode': 'max', 'receipt': '/tmp/r.json'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True, 'slice_a': 0.8}},
+                        'delivery_validation': {'valid': True, 'reason': 'ok'},
+                    },
+                    'previous_return': {'status': 'completed', 'conclusion': 'Z' * 600},
+                }
+                pool.append({
+                    'id': f'{tid}:1', 'task_id': tid, 'status': 'completed',
+                    'public_score': 0.85 if i == 7 else None,
+                    'delivery_identity': {'scored_file': 'sub.csv', 'file_match': True, 'scored_file_available': True} if i == 7 else {'default_delivery_file': 'deliv.zip', 'file_match': None},
+                    'conclusion': f'Cand {i} ' + ('C' * 650), 'reason': 'R' * 380, 'next_plan': 'N' * 400,
+                    'summary_scope': 'Prompt projection only; full return remains in live state.',
+                    'host_evaluation': f'/tmp/eval/{tid}/RECEIPT.json',
+                    'candidate': {'path': f'/tmp/c/{tid}/dev.csv', 'delivery_path': f'/tmp/c/{tid}/deliv.zip', 'original_path': f'/tmp/ws/{tid}/dev.csv'},
+                    'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True}},
+                    'delivery_validation': {'valid': True, 'reason': 'ok'},
+                    'workspace': str(root / f'ws/{tid}'), 'family': f'fam-{i % 3}',
+                    'parent_id': 't1-exp:1' if i > 1 else None, 'children_count': 3 if i == 1 else 0,
+                    'deanchored': (i % 2 == 0), 'archive_roles': ['overall_best'] if i == 19 else None,
+                })
+            pool.append({
+                'id': 't0-baseline', 'task_id': 't0-baseline', 'status': 'completed', 'public_score': 0.84,
+                'candidate': {'path': str(root / 'startpoint/submission.csv'), 'delivery_path': str(root / 'startpoint/submission.csv')},
+                'delivery_validation': {'valid': True}, 'evaluation': {'config': {}, 'results': {}},
+                'delivery_identity': {'default_delivery_file': 'submission.csv', 'file_match': None, 'scored_file_available': True},
+            })
+            prev_decs = {f'd{i}': {'id': f'd{i}', 'action': 'dispatch', 'based_on_revision': i, 'reason': 'D' * 300, 'task_ids': [f't{i}-exp']} for i in range(15)}
+            ctx = {
+                'revision': 25, 'phase': 'research', 'goal_md': '# Goal\nBeat SOTA.',
+                'shared_board_tail': '| candidate | score |\n| t7-exp:1 | 0.85 |',
+                'feedback': feedback, 'candidate_pool': pool, 'previous_decisions': prev_decs,
+                'feedback_detail_location': {'file': str(root / 'run/live/STATE.json')},
+            }
+            raw_bytes = len(json.dumps(ctx, ensure_ascii=False))
+            rendered = ctrl._render_competition_prompt('# Director Role', ctx)
+            json_part = rendered.split('```json\n', 1)[1].rsplit('\n```', 1)[0]
+            slim_ctx = json.loads(json_part)
+
+            # Verify >75% reduction in serialized JSON context!
+            self.assertLess(len(json_part), raw_bytes * 0.25, f'Expected >75% slimming: raw={raw_bytes}, slim={len(json_part)}')
+            # Active task (t20-exp) + latest 3 terminal tasks kept; older 16 omitted cleanly
+            self.assertIn('t20-exp', slim_ctx['feedback'])
+            self.assertEqual(len(slim_ctx['feedback']), 4)
+            self.assertEqual(slim_ctx['feedback_omitted_terminal_count'], 16)
+            # t0-baseline, LB-scored t7-exp:1 (with exact delivery_identity), and frontier t19-exp:1 MUST survive!
+            pool_by_id = {c['id']: c for c in slim_ctx['candidate_pool']}
+            self.assertIn('t0-baseline', pool_by_id)
+            self.assertIn('t7-exp:1', pool_by_id)
+            self.assertEqual(pool_by_id['t7-exp:1']['public_score'], 0.85)
+            self.assertIs(pool_by_id['t7-exp:1']['delivery_identity']['file_match'], True)
+            self.assertIn('t19-exp:1', pool_by_id)
+            self.assertIn('path', pool_by_id['t7-exp:1']['candidate'])
+            self.assertEqual(len(slim_ctx['previous_decisions']), 6)
+            self.assertEqual(slim_ctx['previous_decisions_omitted_count'], 9)
+
+            # In closeout phase, top-12 delivery-valid + all LB-scored + t0-baseline MUST survive cleanly!
+            ctx_close = dict(ctx, phase='closeout')
+            rendered_close = ctrl._render_competition_prompt('# Director Role', ctx_close)
+            slim_close = json.loads(rendered_close.split('```json\n', 1)[1].rsplit('\n```', 1)[0])
+            close_ids = {c['id'] for c in slim_close['candidate_pool']}
+            self.assertIn('t0-baseline', close_ids)
+            self.assertIn('t7-exp:1', close_ids)
+            self.assertIn('t19-exp:1', close_ids)
+            self.assertGreaterEqual(len(slim_close['candidate_pool']), 12)
+
+    @unittest.skipUnless(
+        WAVE3_EEG_CROSS.is_dir() and WAVE3_EEG_SINGLE.is_dir() and WAVE3_QUANTUM.is_dir() and WAVE3_CLIMX.is_dir(),
+        'Wave-3 frozen dirs not present',
+    )
+    def test_wave3_frozen_director_prompts_cut_by_over_75_percent(self):
+        dec = json.JSONDecoder()
+        for src_root in (WAVE3_EEG_CROSS, WAVE3_EEG_SINGLE, WAVE3_QUANTUM, WAVE3_CLIMX):
+            specs = sorted((src_root / 'run/native').glob('director-*/SPEC.json'), key=lambda p: int(p.parent.name.split('-')[1]))
+            orig_prompt = json.loads(specs[-1].read_text(encoding='utf-8'))['prompt']
+            idx = orig_prompt.find('\n{')
+            orig_ctx, _ = dec.raw_decode(orig_prompt, idx + 1)
+            orig_json_bytes = len(json.dumps(orig_ctx, ensure_ascii=False))
+            with tempfile.TemporaryDirectory() as td:
+                ctrl = _clone_frozen_run_metadata(src_root, Path(td))
+                for ph in ('research', 'closeout'):
+                    slim_prompt = ctrl._render_competition_prompt('# Director Role', dict(orig_ctx, phase=ph))
+                    slim_json = slim_prompt.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0]
+                    self.assertLess(
+                        len(slim_json), orig_json_bytes * 0.25,
+                        f'{src_root.name} ({ph}): orig_json={orig_json_bytes}B, slim_json={len(slim_json)}B',
+                    )
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1690,8 +1690,164 @@ class Controller:
                 installed.append(skill_dir.name)
         return installed
 
+    def _slim_competition_feedback(self, feedback):
+        """Keep full active tasks + compact latest 3 terminal tasks; full history stays in live/STATE.json."""
+        if not isinstance(feedback, dict):
+            return feedback, 0
+        active_items = []
+        terminal_items = []
+        for tid, view in feedback.items():
+            if not isinstance(view, dict):
+                continue
+            st = view.get('status')
+            if st in TERMINAL:
+                terminal_items.append((tid, view))
+            else:
+                active_items.append((tid, view))
+        keep_terminal = terminal_items[-3:]
+        omitted = max(0, len(terminal_items) - len(keep_terminal))
+
+        def _compact_view(view, *, is_terminal):
+            out = {'status': view.get('status')}
+            task = view.get('task')
+            if isinstance(task, dict):
+                t_slim = {
+                    k: task[k] for k in ('id', 'line_id', 'executor_tier', 'family', 'deanchor', 'startpoint')
+                    if task.get(k) not in (None, '', [], {})
+                }
+                if not is_terminal and task.get('question'):
+                    t_slim['question'] = str(task['question'])[:200]
+                if not is_terminal and task.get('budget'):
+                    t_slim['budget'] = task['budget']
+                out['task'] = t_slim
+            ex = view.get('execution')
+            if isinstance(ex, dict):
+                ex_slim = {k: ex[k] for k in ('workspace', 'native_invocations', 'elapsed_seconds') if ex.get(k) is not None}
+                if ex_slim:
+                    out['execution'] = ex_slim
+            ret = view.get('return')
+            if isinstance(ret, dict):
+                ev = ret.get('evaluation') or {}
+                res = ev.get('results') if isinstance(ev, dict) else None
+                cand = ret.get('candidate') if isinstance(ret.get('candidate'), dict) else None
+                dv = ret.get('delivery_validation') if isinstance(ret.get('delivery_validation'), dict) else None
+                r_slim = {'status': ret.get('status')}
+                if ret.get('conclusion'):
+                    r_slim['conclusion'] = str(ret['conclusion'])[:240]
+                if ret.get('reason'):
+                    r_slim['reason'] = str(ret['reason'])[:160]
+                if ret.get('native_interruption'):
+                    r_slim['native_interruption'] = ret['native_interruption']
+                if isinstance(res, dict):
+                    metric = (self.config.get('selection') or {}).get('metric') or (self.config.get('evaluation') or {}).get('metric')
+                    compact_res = {}
+                    if metric and metric in res:
+                        compact_res[metric] = res[metric]
+                    if 'valid' in res:
+                        compact_res['valid'] = res['valid']
+                    if not compact_res:
+                        compact_res = {k: v for k, v in list(res.items())[:4] if type(v) in (int, float, bool)}
+                    if compact_res:
+                        r_slim['evaluation_results'] = compact_res
+                if cand:
+                    r_slim['candidate'] = {k: cand[k] for k in ('path', 'delivery_path') if cand.get(k)}
+                if dv and dv.get('valid') is not None:
+                    r_slim['delivery_valid'] = dv['valid']
+                out['return'] = r_slim
+            return out
+
+        slim_fb = {}
+        for tid, view in active_items:
+            slim_fb[tid] = _compact_view(view, is_terminal=False)
+        for tid, view in keep_terminal:
+            slim_fb[tid] = _compact_view(view, is_terminal=True)
+        return slim_fb, omitted
+
+    def _slim_competition_candidate_pool(self, pool, phase='research'):
+        """Project candidate_pool to compact actionable rows (~400B/item vs ~3.1KB), capping old dominated items."""
+        if not isinstance(pool, list):
+            return pool, 0
+        sel = self.config.get('selection') or {}
+        ev_cfg = self.config.get('evaluation') or {}
+        metric = sel.get('metric') or ev_cfg.get('metric') or self.config['task']['metrics'].get('primary', 'dev_score')
+        mode = sel.get('mode') or ev_cfg.get('mode') or self.config['task']['metrics'].get('direction', 'max')
+        sign = 1.0 if mode == 'max' else -1.0
+
+        def _dev_val(item):
+            res = ((item.get('evaluation') or {}).get('results'))
+            if isinstance(res, dict) and res.get('valid') is not False:
+                val = res.get(metric)
+                if type(val) in (int, float) and math.isfinite(val):
+                    return float(val)
+            return None
+
+        indexed = list(enumerate(pool))
+        dev_ranked = [
+            (sign * dv, idx) for idx, it in indexed
+            if isinstance(it, dict) for dv in (_dev_val(it),) if dv is not None
+        ]
+        dev_ranked.sort(key=lambda x: (-x[0], x[1]))
+
+        keep_indices = set()
+        # Always keep t0-baseline, any MID-scored/unretrievable-LB candidate, and overall_best.
+        for idx, it in indexed:
+            if not isinstance(it, dict):
+                continue
+            di = it.get('delivery_identity') if isinstance(it.get('delivery_identity'), dict) else {}
+            roles = it.get('archive_roles') or []
+            if (it.get('id') == 't0-baseline'
+                    or it.get('public_score') is not None
+                    or di.get('unretrievable_public_score') is not None
+                    or 'overall_best' in roles):
+                keep_indices.add(idx)
+
+        if phase == 'closeout':
+            # Closeout: keep top-12 delivery-valid candidates (+ all LB-scored & t0 above) so winner selection never misses a contender.
+            valid_ranked = [
+                idx for _, idx in dev_ranked
+                if ((pool[idx].get('delivery_validation') or {}).get('valid') is not False)
+            ]
+            for idx in valid_ranked[:12]:
+                keep_indices.add(idx)
+            if not keep_indices:
+                keep_indices = set(range(min(len(pool), 12)))
+        else:
+            # Research: keep top-5 by dev_score + latest 3; full family/slice index lives in archive_frontier & BOARD.md.
+            for _, idx in dev_ranked[:5]:
+                keep_indices.add(idx)
+            for idx, _ in indexed[-3:]:
+                keep_indices.add(idx)
+
+        slim_items = []
+        for idx, it in indexed:
+            if idx not in keep_indices or not isinstance(it, dict):
+                continue
+            cand = it.get('candidate') if isinstance(it.get('candidate'), dict) else {}
+            dv = it.get('delivery_validation') if isinstance(it.get('delivery_validation'), dict) else {}
+            cand_slim = {}
+            if cand.get('path'):
+                cand_slim['path'] = cand['path']
+            if cand.get('delivery_path') and cand.get('delivery_path') != cand.get('path'):
+                cand_slim['delivery_path'] = cand['delivery_path']
+            row = {
+                'id': it.get('id'),
+                'task_id': it.get('task_id'),
+                'dev_score': _dev_val(it),
+                'public_score': it.get('public_score'),
+                'delivery_valid': dv.get('valid'),
+                'candidate': cand_slim,
+            }
+            for opt_k in ('workspace', 'family', 'parent_id', 'children_count', 'deanchored', 'delivery_identity'):
+                if it.get(opt_k) not in (None, '', [], {}):
+                    row[opt_k] = it[opt_k]
+            if it.get('conclusion'):
+                row['conclusion'] = str(it['conclusion'])[:120]
+            slim_items.append(row)
+        omitted = max(0, len(pool) - len(slim_items))
+        return slim_items, omitted
+
     def _render_competition_prompt(self, role_text, context):
-        """Render competition prompts as readable Markdown sections plus a pure-data trailing JSON block."""
+        """Render competition prompts as readable Markdown sections plus a slim trailing JSON block."""
         slim = dict(context)
         goal_md = slim.pop('goal_md', None)
         board_tail = slim.pop('shared_board_tail', None)
@@ -1704,6 +1860,22 @@ class Controller:
                 for k, v in entries.items()
                 if isinstance(v, dict)
             }
+        if isinstance(slim.get('feedback'), dict):
+            slim_fb, fb_omitted = self._slim_competition_feedback(slim['feedback'])
+            slim['feedback'] = slim_fb
+            if fb_omitted:
+                slim['feedback_omitted_terminal_count'] = fb_omitted
+        if isinstance(slim.get('candidate_pool'), list):
+            slim_pool, pool_omitted = self._slim_competition_candidate_pool(
+                slim['candidate_pool'], phase=str(slim.get('phase') or 'research'),
+            )
+            slim['candidate_pool'] = slim_pool
+            if pool_omitted:
+                slim['candidate_pool_omitted_count'] = pool_omitted
+        if isinstance(slim.get('previous_decisions'), dict) and len(slim['previous_decisions']) > 6:
+            dec_items = list(slim['previous_decisions'].items())
+            slim['previous_decisions'] = dict(dec_items[-6:])
+            slim['previous_decisions_omitted_count'] = len(dec_items) - 6
         sections = [role_text.strip()]
         if goal_md and str(goal_md).strip():
             sections.append('## 本场目标 (GOAL)\n\n' + str(goal_md).strip())
