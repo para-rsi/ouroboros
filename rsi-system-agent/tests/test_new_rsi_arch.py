@@ -1114,7 +1114,8 @@ class TestDirectorContextSlimming(unittest.TestCase):
             for i in range(1, 21):
                 tid = f't{i}-exp'
                 is_active = (i == 20)
-                st = 'running' if is_active else 'completed'
+                is_failed = (i == 2)
+                st = 'running' if is_active else ('failed' if is_failed else 'completed')
                 # Simulate t5 returning LAST (after t19) via returned_epoch so recency sort is tested!
                 ctrl.state['tasks'][tid] = {
                     'status': st,
@@ -1126,12 +1127,13 @@ class TestDirectorContextSlimming(unittest.TestCase):
                              'startpoint': str(root / 'startpoint'), 'budget': {'seconds': 600}, 'executor_tier': 'standard'},
                     'execution': {'workspace': str(root / f'ws/{tid}'), 'native_invocations': 1, 'elapsed_seconds': 300},
                     'return': None if is_active else {
-                        'status': 'completed', 'conclusion': f'Conclusion {i} ' + ('X' * 800),
-                        'reason': f'Reason {i} ' + ('R' * 350), 'next_plan': 'P' * 500,
+                        'status': st, 'conclusion': f'Conclusion {i} ' + ('X' * 800),
+                        'reason': ('Refuted hypothesis due to rank collapse' if is_failed else f'Reason {i} ' + ('R' * 350)),
+                        'next_plan': f'Next plan {i}: try multi-seed distillation' + ('P' * 400),
                         'summary_scope': 'Prompt projection only; full return remains in live state.',
-                        'candidate': {'path': f'/tmp/c/{tid}/dev.csv', 'delivery_path': f'/tmp/c/{tid}/deliv.zip', 'original_path': f'/tmp/ws/{tid}/dev.csv'},
-                        'evaluation': {'config': {'metric': 'score', 'mode': 'max', 'receipt': '/tmp/r.json'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True, 'slice_a': 0.8}},
-                        'delivery_validation': {'valid': True, 'reason': 'ok'},
+                        'candidate': None if is_failed else {'path': f'/tmp/c/{tid}/dev.csv', 'delivery_path': f'/tmp/c/{tid}/deliv.zip', 'original_path': f'/tmp/ws/{tid}/dev.csv'},
+                        'evaluation': {'config': {'metric': 'score', 'mode': 'max', 'receipt': '/tmp/r.json'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True, 'split_head': 0.81, 'split_confirm': 0.83}},
+                        'delivery_validation': {'valid': not is_failed, 'reason': 'ok'},
                     },
                     'previous_return': {'status': 'completed', 'conclusion': 'Z' * 600},
                 }
@@ -1139,11 +1141,12 @@ class TestDirectorContextSlimming(unittest.TestCase):
                     'id': f'{tid}:1', 'task_id': tid, 'status': 'completed',
                     'public_score': 0.85 if i == 7 else None,
                     'delivery_identity': {'scored_file': 'sub.csv', 'file_match': True, 'scored_file_available': True} if i == 7 else {'default_delivery_file': 'deliv.zip', 'file_match': None},
-                    'conclusion': f'Cand {i} ' + ('C' * 650), 'reason': 'R' * 380, 'next_plan': 'N' * 400,
+                    'conclusion': f'Cand {i} ' + ('C' * 650), 'reason': 'R' * 380,
+                    'next_plan': f'Followup plan for cand {i}: prune channels',
                     'summary_scope': 'Prompt projection only; full return remains in live state.',
                     'host_evaluation': f'/tmp/eval/{tid}/RECEIPT.json',
                     'candidate': {'path': f'/tmp/c/{tid}/dev.csv', 'delivery_path': f'/tmp/c/{tid}/deliv.zip', 'original_path': f'/tmp/ws/{tid}/dev.csv'},
-                    'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True}},
+                    'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True, 'split_head': 0.81, 'split_confirm': 0.83}},
                     'delivery_validation': {'valid': True, 'reason': 'ok'},
                     'workspace': str(root / f'ws/{tid}'), 'family': f'fam-{i % 3}',
                     'inheritable_files': ['dev_oof.csv', 'teacher_logits.npz', 'model.pt'] if i == 7 else [],
@@ -1168,34 +1171,41 @@ class TestDirectorContextSlimming(unittest.TestCase):
             json_part = rendered.split('```json\n', 1)[1].rsplit('\n```', 1)[0]
             slim_ctx = json.loads(json_part)
 
-            # Verify >75% reduction in serialized JSON context!
+            # Verify >75% reduction in serialized JSON context with ZERO dropped task/candidate IDs (WP0)!
             self.assertLess(len(json_part), raw_bytes * 0.25, f'Expected >75% slimming: raw={raw_bytes}, slim={len(json_part)}')
-            # Active task (t20-exp) + latest 3 RETURNED terminal tasks (including out-of-order t5-exp!) kept
-            self.assertIn('t20-exp', slim_ctx['feedback'])
-            self.assertIn('t5-exp', slim_ctx['feedback'])
-            self.assertEqual(len(slim_ctx['feedback']), 4)
-            self.assertEqual(slim_ctx['feedback_omitted_terminal_count'], 16)
-            # t0-baseline, LB-scored t7-exp:1 (with delivery_identity AND inheritable_files!), and frontier t19-exp:1 MUST survive!
+            # ALL 20 task IDs stay visible; active t20 + latest 3 returned (incl. out-of-order t5) get full compact view; older failed t2 keeps failure reason!
+            self.assertEqual(len(slim_ctx['feedback']), 20)
+            self.assertIn('return', slim_ctx['feedback']['t5-exp'])
+            self.assertIn('Refuted hypothesis', slim_ctx['feedback']['t2-exp'].get('summary', ''))
+            self.assertNotIn('feedback_omitted_terminal_count', slim_ctx)
+            # ALL 21 candidates stay visible (every non-top-5 stepping stone has a 1-line index + eval_slices!)
+            self.assertEqual(len(slim_ctx['candidate_pool']), 21)
+            self.assertNotIn('candidate_pool_omitted_count', slim_ctx)
             pool_by_id = {c['id']: c for c in slim_ctx['candidate_pool']}
             self.assertIn('t0-baseline', pool_by_id)
             self.assertIn('t7-exp:1', pool_by_id)
             self.assertEqual(pool_by_id['t7-exp:1']['public_score'], 0.85)
             self.assertIs(pool_by_id['t7-exp:1']['delivery_identity']['file_match'], True)
             self.assertEqual(pool_by_id['t7-exp:1']['inheritable_files'], ['dev_oof.csv', 'teacher_logits.npz', 'model.pt'])
+            self.assertIn('Followup plan for cand 7', pool_by_id['t7-exp:1'].get('next_plan', ''))
+            self.assertEqual(pool_by_id['t7-exp:1']['eval_slices']['split_head'], 0.81)
+            # Non-featured candidate t3-exp:1 stays visible as a compact 1-line index (with family/dev_score/deanchored)
+            self.assertIn('t3-exp:1', pool_by_id)
+            self.assertEqual(pool_by_id['t3-exp:1']['family'], 'fam-0')
             self.assertIn('t19-exp:1', pool_by_id)
             self.assertIn('path', pool_by_id['t7-exp:1']['candidate'])
             self.assertEqual(len(slim_ctx['previous_decisions']), 6)
             self.assertEqual(slim_ctx['previous_decisions_omitted_count'], 9)
 
-            # In closeout phase, top-12 delivery-valid + all LB-scored + t0-baseline MUST survive cleanly!
+            # In closeout phase, ALL 21 candidates still visible with featured contenders rich
             ctx_close = dict(ctx, phase='closeout')
             rendered_close = ctrl._render_competition_prompt('# Director Role', ctx_close)
             slim_close = json.loads(rendered_close.split('```json\n', 1)[1].rsplit('\n```', 1)[0])
-            close_ids = {c['id'] for c in slim_close['candidate_pool']}
-            self.assertIn('t0-baseline', close_ids)
-            self.assertIn('t7-exp:1', close_ids)
-            self.assertIn('t19-exp:1', close_ids)
-            self.assertGreaterEqual(len(slim_close['candidate_pool']), 12)
+            self.assertEqual(len(slim_close['candidate_pool']), 21)
+            close_by_id = {c['id']: c for c in slim_close['candidate_pool']}
+            self.assertIn('t0-baseline', close_by_id)
+            self.assertIn('t7-exp:1', close_by_id)
+            self.assertIn('t19-exp:1', close_by_id)
 
     @unittest.skipUnless(
         WAVE3_EEG_CROSS.is_dir() and WAVE3_EEG_SINGLE.is_dir() and WAVE3_QUANTUM.is_dir() and WAVE3_CLIMX.is_dir(),
@@ -1211,28 +1221,50 @@ class TestDirectorContextSlimming(unittest.TestCase):
             orig_json_bytes = len(json.dumps(orig_ctx, ensure_ascii=False))
             with tempfile.TemporaryDirectory() as td:
                 ctrl = _clone_frozen_run_metadata(src_root, Path(td))
-                for ph, frac in (('research', 0.25), ('closeout', 0.30)):
+                for ph, frac in (('research', 0.30), ('closeout', 0.35)):
                     slim_prompt = ctrl._render_competition_prompt('# Director Role', dict(orig_ctx, phase=ph))
                     slim_json = slim_prompt.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0]
+                    slim_parsed = json.loads(slim_json)
                     self.assertLess(
                         len(slim_json), orig_json_bytes * frac,
                         f'{src_root.name} ({ph}): orig_json={orig_json_bytes}B, slim_json={len(slim_json)}B',
                     )
+                    # WP0 lossless reachability: EVERY task ID and EVERY candidate ID MUST remain present!
+                    self.assertEqual(set(slim_parsed['feedback'].keys()), set(orig_ctx['feedback'].keys()))
+                    self.assertEqual(
+                        {c['id'] for c in slim_parsed['candidate_pool']},
+                        {c['id'] for c in orig_ctx['candidate_pool']},
+                    )
+                    # WP0 failed/blocked task reasons MUST remain visible in feedback!
+                    for tid, orig_v in orig_ctx['feedback'].items():
+                        if orig_v.get('status') in ('failed', 'blocked'):
+                            slim_v = slim_parsed['feedback'][tid]
+                            has_reason = bool(slim_v.get('summary') or (slim_v.get('return') or {}).get('reason'))
+                            self.assertTrue(has_reason, f'{src_root.name}: lost failure reason for {tid}')
+                # WP0 eeg-single-r2 specific check: t3 & t14 evaluation slice fields + t14 next_plan visible!
+                if src_root == WAVE3_EEG_SINGLE:
+                    slim_res = ctrl._render_competition_prompt('# Director Role', dict(orig_ctx, phase='research'))
+                    parsed_res = json.loads(slim_res.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0])
+                    p_by_id = {c['id']: c for c in parsed_res['candidate_pool']}
+                    for cid in ('t3-correlation-transfer:1', 't14-causal-mirepnet-replay:1'):
+                        self.assertIn('split_head_accuracy', p_by_id[cid].get('eval_slices') or {})
+                        self.assertIn('split_confirm_accuracy', p_by_id[cid].get('eval_slices') or {})
+                    self.assertTrue(bool(p_by_id['t14-causal-mirepnet-replay:1'].get('next_plan')))
 
-        # Replay ee-mi-r2 director-18 specifically: just-returned t10 MUST stay in slim feedback, and t7 keeps inheritable_files!
+        # Replay ee-mi-r2 director-18 specifically: just-returned t10 MUST stay in recent compact feedback, and t7 keeps inheritable_files!
         sp18_path = WAVE3_EEG_CROSS / 'run/native/director-18/SPEC.json'
         if sp18_path.is_file():
             orig18 = json.loads(sp18_path.read_text(encoding='utf-8'))['prompt']
             ctx18, _ = dec.raw_decode(orig18, orig18.find('\n{') + 1)
             with tempfile.TemporaryDirectory() as td:
                 ctrl = _clone_frozen_run_metadata(WAVE3_EEG_CROSS, Path(td))
-                # Populate inheritable_files via DeanchorInspirationsPlugin just like live start_director()
                 de_plugin = ctrl.plugins.get('deanchor_inspirations')
                 if de_plugin:
                     de_plugin.on_build_director_context(ctrl, ctx18)
                 slim18_prompt = ctrl._render_competition_prompt('# Director Role', ctx18)
                 slim18 = json.loads(slim18_prompt.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0])
                 self.assertIn('t10-contrastive-transfer', slim18['feedback'])
+                self.assertIn('return', slim18['feedback']['t10-contrastive-transfer'])
                 pool18 = {c['id']: c for c in slim18['candidate_pool']}
                 self.assertIn('t7-physionet-transfer:1', pool18)
                 self.assertGreater(len(pool18['t7-physionet-transfer:1'].get('inheritable_files') or []), 0)

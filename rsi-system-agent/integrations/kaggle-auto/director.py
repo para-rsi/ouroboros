@@ -1776,10 +1776,39 @@ class Controller:
                 installed.append(skill_dir.name)
         return installed
 
+    @staticmethod
+    def _extract_numeric_eval_slices(res, primary_metric=None, *, limit=8):
+        """Extract up to `limit` finite numeric slice metrics from evaluation.results (excluding primary & booleans)."""
+        if not isinstance(res, dict):
+            return {}
+        skip = {primary_metric, 'valid', 'delivery_valid'}
+        slices = {}
+        for k, v in res.items():
+            if k in skip or isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                slices[k] = v
+                if len(slices) >= limit:
+                    break
+        return slices
+
+    @staticmethod
+    def _clean_next_plan(val, *, max_len=300):
+        if val is None:
+            return None
+        s = str(val).strip()
+        if not s or s.lower() in ('none', 'null', 'n/a'):
+            return None
+        return s.replace('\n', ' ')[:max_len]
+
     def _slim_competition_feedback(self, feedback, candidate_pool=None):
-        """Keep full active tasks + compact latest 3 returned terminal tasks; full history stays in live/STATE.json."""
+        """Lossless feedback slimming: full active + compact latest 3 returned + 1-line index for ALL older terminal tasks."""
         if not isinstance(feedback, dict):
             return feedback, 0
+        sel = self.config.get('selection') or {}
+        ev_cfg = self.config.get('evaluation') or {}
+        primary_metric = sel.get('metric') or ev_cfg.get('metric') or self.config['task']['metrics'].get('primary', 'dev_score')
+
         # Build chronological return rank map: live returned_epoch > candidate return position > RETURN.json mtime > dispatch order.
         cand_return_pos = {}
         pool_src = candidate_pool if isinstance(candidate_pool, list) else self.state.get('candidates', [])
@@ -1822,8 +1851,7 @@ class Controller:
             else:
                 active_items.append((tid, view))
         terminal_items.sort(key=_terminal_recency_key)
-        keep_terminal = [(tid, view) for _, tid, view in terminal_items[-3:]]
-        omitted = max(0, len(terminal_items) - len(keep_terminal))
+        recent_tids = {tid for _, tid, _ in terminal_items[-3:]}
 
         def _compact_view(view, *, is_terminal):
             out = {'status': view.get('status')}
@@ -1854,17 +1882,19 @@ class Controller:
                     r_slim['conclusion'] = str(ret['conclusion'])[:240]
                 if ret.get('reason'):
                     r_slim['reason'] = str(ret['reason'])[:160]
+                np_txt = self._clean_next_plan(ret.get('next_plan'), max_len=300)
+                if np_txt:
+                    r_slim['next_plan'] = np_txt
                 if ret.get('native_interruption'):
                     r_slim['native_interruption'] = ret['native_interruption']
                 if isinstance(res, dict):
-                    metric = (self.config.get('selection') or {}).get('metric') or (self.config.get('evaluation') or {}).get('metric')
                     compact_res = {}
-                    if metric and metric in res:
-                        compact_res[metric] = res[metric]
+                    if primary_metric and primary_metric in res:
+                        compact_res[primary_metric] = res[primary_metric]
                     if 'valid' in res:
                         compact_res['valid'] = res['valid']
-                    if not compact_res:
-                        compact_res = {k: v for k, v in list(res.items())[:4] if type(v) in (int, float, bool)}
+                    slices = self._extract_numeric_eval_slices(res, primary_metric, limit=8)
+                    compact_res.update(slices)
                     if compact_res:
                         r_slim['evaluation_results'] = compact_res
                 if cand:
@@ -1874,15 +1904,35 @@ class Controller:
                 out['return'] = r_slim
             return out
 
+        def _one_line_terminal(view):
+            st = view.get('status')
+            row = {'status': st}
+            task = view.get('task') if isinstance(view.get('task'), dict) else {}
+            if task.get('line_id'):
+                row['line_id'] = task['line_id']
+            ret = view.get('return') if isinstance(view.get('return'), dict) else {}
+            res = ((ret.get('evaluation') or {}).get('results'))
+            if isinstance(res, dict) and primary_metric in res and type(res[primary_metric]) in (int, float) and math.isfinite(res[primary_metric]):
+                row['score'] = res[primary_metric]
+            # Preserve failure/block reason verbatim for non-completed tasks so Director never re-dispatches dead ends.
+            raw_note = (ret.get('reason') or ret.get('conclusion')) if st != 'completed' else (ret.get('conclusion') or ret.get('reason'))
+            if raw_note:
+                cap = 160 if st != 'completed' else 100
+                row['summary'] = str(raw_note).replace('\n', ' ')[:cap]
+            return row
+
         slim_fb = {}
         for tid, view in active_items:
             slim_fb[tid] = _compact_view(view, is_terminal=False)
-        for tid, view in keep_terminal:
-            slim_fb[tid] = _compact_view(view, is_terminal=True)
-        return slim_fb, omitted
+        for _, tid, view in terminal_items:
+            if tid in recent_tids:
+                slim_fb[tid] = _compact_view(view, is_terminal=True)
+            else:
+                slim_fb[tid] = _one_line_terminal(view)
+        return slim_fb, 0
 
     def _slim_competition_candidate_pool(self, pool, phase='research'):
-        """Project candidate_pool to compact actionable rows (~400B/item vs ~3.1KB), capping old dominated items."""
+        """Lossless candidate_pool slimming: 1-line index for EVERY candidate + rich slices/next_plan on featured rows."""
         if not isinstance(pool, list):
             return pool, 0
         sel = self.config.get('selection') or {}
@@ -1906,8 +1956,8 @@ class Controller:
         ]
         dev_ranked.sort(key=lambda x: (-x[0], x[1]))
 
-        keep_indices = set()
-        # Always keep t0-baseline, any MID-scored/unretrievable-LB candidate, and overall_best.
+        featured_indices = set()
+        # Always feature t0-baseline, any MID-scored/unretrievable-LB candidate, and overall_best.
         for idx, it in indexed:
             if not isinstance(it, dict):
                 continue
@@ -1917,55 +1967,79 @@ class Controller:
                     or it.get('public_score') is not None
                     or di.get('unretrievable_public_score') is not None
                     or 'overall_best' in roles):
-                keep_indices.add(idx)
+                featured_indices.add(idx)
 
         if phase == 'closeout':
-            # Closeout: keep top-12 delivery-valid candidates (+ all LB-scored & t0 above) so winner selection never misses a contender.
             valid_ranked = [
                 idx for _, idx in dev_ranked
                 if ((pool[idx].get('delivery_validation') or {}).get('valid') is not False)
             ]
             for idx in valid_ranked[:12]:
-                keep_indices.add(idx)
-            if not keep_indices:
-                keep_indices = set(range(min(len(pool), 12)))
+                featured_indices.add(idx)
+            if not featured_indices:
+                featured_indices = set(range(min(len(pool), 12)))
         else:
-            # Research: keep top-5 by dev_score + latest 3; full family/slice index lives in archive_frontier & BOARD.md.
             for _, idx in dev_ranked[:5]:
-                keep_indices.add(idx)
+                featured_indices.add(idx)
             for idx, _ in indexed[-3:]:
-                keep_indices.add(idx)
+                featured_indices.add(idx)
 
         slim_items = []
         for idx, it in indexed:
-            if idx not in keep_indices or not isinstance(it, dict):
+            if not isinstance(it, dict):
                 continue
             cand = it.get('candidate') if isinstance(it.get('candidate'), dict) else {}
             dv = it.get('delivery_validation') if isinstance(it.get('delivery_validation'), dict) else {}
-            cand_slim = {}
-            if cand.get('path'):
-                cand_slim['path'] = cand['path']
-            if cand.get('delivery_path') and cand.get('delivery_path') != cand.get('path'):
-                cand_slim['delivery_path'] = cand['delivery_path']
-            row = {
-                'id': it.get('id'),
-                'task_id': it.get('task_id'),
-                'dev_score': _dev_val(it),
-                'public_score': it.get('public_score'),
-                'delivery_valid': dv.get('valid'),
-                'candidate': cand_slim,
-            }
-            for opt_k in ('workspace', 'family', 'parent_id', 'children_count', 'deanchored', 'delivery_identity'):
-                if it.get(opt_k) not in (None, '', [], {}):
-                    row[opt_k] = it[opt_k]
-            inh = it.get('inheritable_files')
-            if phase != 'closeout' and isinstance(inh, list) and inh:
-                row['inheritable_files'] = inh[:8]
-            if it.get('conclusion'):
-                row['conclusion'] = str(it['conclusion'])[:120]
+            res = ((it.get('evaluation') or {}).get('results'))
+            dev_val = _dev_val(it)
+            eval_slices = self._extract_numeric_eval_slices(res, metric, limit=8)
+
+            if idx in featured_indices:
+                cand_slim = {}
+                if cand.get('path'):
+                    cand_slim['path'] = cand['path']
+                if cand.get('delivery_path') and cand.get('delivery_path') != cand.get('path'):
+                    cand_slim['delivery_path'] = cand['delivery_path']
+                row = {
+                    'id': it.get('id'),
+                    'task_id': it.get('task_id'),
+                    'dev_score': dev_val,
+                    'public_score': it.get('public_score'),
+                    'delivery_valid': dv.get('valid'),
+                    'candidate': cand_slim,
+                }
+                for opt_k in ('workspace', 'family', 'parent_id', 'children_count', 'deanchored', 'delivery_identity'):
+                    if it.get(opt_k) not in (None, '', [], {}):
+                        row[opt_k] = it[opt_k]
+                inh = it.get('inheritable_files')
+                if phase != 'closeout' and isinstance(inh, list) and inh:
+                    row['inheritable_files'] = inh[:8]
+                if eval_slices:
+                    row['eval_slices'] = eval_slices
+                if it.get('conclusion'):
+                    row['conclusion'] = str(it['conclusion']).replace('\n', ' ')[:240]
+                if phase != 'closeout':
+                    np_txt = self._clean_next_plan(it.get('next_plan'), max_len=300)
+                    if np_txt:
+                        row['next_plan'] = np_txt
+            else:
+                # Non-featured candidate: keep a compact 1-line index so EVERY stepping stone remains visible.
+                row = {
+                    'id': it.get('id'),
+                    'task_id': it.get('task_id'),
+                }
+                if it.get('family'):
+                    row['family'] = it['family']
+                if dev_val is not None:
+                    row['dev_score'] = dev_val
+                if it.get('public_score') is not None:
+                    row['public_score'] = it['public_score']
+                if dv.get('valid') is not None:
+                    row['delivery_valid'] = dv['valid']
+                if it.get('deanchored') is not None:
+                    row['deanchored'] = it['deanchored']
             slim_items.append(row)
-        omitted = max(0, len(pool) - len(slim_items))
-        return slim_items, omitted
+        return slim_items, 0
 
     def _render_competition_prompt(self, role_text, context):
         """Render competition prompts as readable Markdown sections plus a slim trailing JSON block."""
