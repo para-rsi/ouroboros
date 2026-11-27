@@ -144,6 +144,10 @@ class TierRoutingPlugin(ControllerPlugin):
             effort = effective['routine_reasoning_effort']
         if effort:
             spec['reasoning_effort'] = effort
+        if effective.get('model_context_window'):
+            spec['model_context_window'] = int(effective['model_context_window'])
+        if effective.get('model_auto_compact_token_limit'):
+            spec['model_auto_compact_token_limit'] = int(effective['model_auto_compact_token_limit'])
         run_cap = int(controller.config['budget']['max_output_tokens'])
         tier_cap = effective.get('max_output_tokens')
         task_cap = (entry.get('task') or {}).get('budget', {}).get('max_output_tokens') if role == 'executor' else None

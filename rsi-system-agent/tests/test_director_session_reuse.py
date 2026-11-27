@@ -134,9 +134,10 @@ class DirectorSessionReuseTests(unittest.TestCase):
             self.assertFalse(ctrl._director_session_reuse_enabled())
 
     def test_enveda_r3_trajectory_proactively_rotates_before_director_20_with_handbook_hint(self):
-        """Replay enveda_r3 director-13..20 token counts (66.9K..109.7K..251.4K):
-        - consolidates handbook at >=80K (director-15 & director-16)
-        - proactively rotates right after director-16 (109,718 >= 100,000), 4 turns before director-20!
+        """Replay enveda_r3 director-13..20 token counts (66.9K..118.8K..251.4K) on its 186,777 window:
+        - 0.60 * 186,777 = 112,066 auto-tightens below the 500K 1M-window default
+        - consolidates handbook at >=80% (89,652 -> d16 after 96,702 & d17 after 109,718)
+        - proactively rotates right after d17 (118,792 >= 112,066), 3 turns before director-20!
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -169,8 +170,8 @@ class DirectorSessionReuseTests(unittest.TestCase):
             ctrl.start = fake_start
 
             # Simulate director-13..17 using real enveda_r3 single-request input_tokens
-            # (66876, 85760, 96702, 109718) with model_context_window=186777.
-            enveda_seq = [66876, 85760, 96702, 109718]
+            # (66876, 85760, 96702, 109718, 118792) with model_context_window=186777 (limit=112066).
+            enveda_seq = [66876, 85760, 96702, 109718, 118792]
             for idx, req_in in enumerate(enveda_seq):
                 ctrl.state['revision'] = idx
                 ctrl.start_director()
@@ -199,53 +200,77 @@ class DirectorSessionReuseTests(unittest.TestCase):
 
             # Turn 0 (d13): fresh
             self.assertFalse(captured[0]['resume'])
-            # Turn 1 (d14, after 66,876 < 80K): resumes, no consolidation hint yet
+            # Turn 1 (d14, after 66,876 < 89,652): resumes, no consolidation hint yet
             self.assertTrue(captured[1]['resume'])
             self.assertEqual(captured[1]['session'], captured[0]['session'])
             self.assertNotIn('handbook_consolidation_hint', captured[1]['prompt'])
             self.assertIn('director_notes_path', captured[1]['prompt'])
-            # Turn 2 (d15, after 85,760 >= 80K): resumes WITH handbook consolidation hint!
+            # Turn 2 (d15, after 85,760 < 89,652): resumes, no consolidation hint yet
             self.assertTrue(captured[2]['resume'])
             self.assertEqual(captured[2]['session'], captured[0]['session'])
-            self.assertIn('handbook_consolidation_hint', captured[2]['prompt'])
-            # Turn 3 (d16, after 96,702 < 100K): still resumes WITH handbook consolidation hint!
+            self.assertNotIn('handbook_consolidation_hint', captured[2]['prompt'])
+            # Turn 3 (d16, after 96,702 >= 89,652): resumes WITH handbook consolidation hint!
             self.assertTrue(captured[3]['resume'])
             self.assertEqual(captured[3]['session'], captured[0]['session'])
             self.assertIn('handbook_consolidation_hint', captured[3]['prompt'])
+            # Turn 4 (d17, after 109,718 < 112,066): still resumes WITH handbook consolidation hint!
+            self.assertTrue(captured[4]['resume'])
+            self.assertEqual(captured[4]['session'], captured[0]['session'])
+            self.assertIn('handbook_consolidation_hint', captured[4]['prompt'])
 
-            # Turn 4 (d17, after 109,718 >= 100K): MUST proactively rotate to fresh session with full handbook!
-            ctrl.state['revision'] = 4
+            # Turn 5 (d18, after 118,792 >= 112,066): MUST proactively rotate to fresh session with full handbook!
+            ctrl.state['revision'] = 5
             ctrl.start_director()
-            self.assertFalse(captured[4]['resume'])
-            self.assertNotEqual(captured[4]['session'], captured[0]['session'])
-            self.assertNotIn('"delta_update": true', captured[4]['prompt'])
-            self.assertIn('DIRECTOR_NOTES.md', captured[4]['prompt'])
-            self.assertIn('Keep rank-1 donor blend as floor', captured[4]['prompt'])
-            self.assertIn('Avoid narrow static subpool without fallback', captured[4]['prompt'])
+            self.assertFalse(captured[5]['resume'])
+            self.assertNotEqual(captured[5]['session'], captured[0]['session'])
+            self.assertNotIn('"delta_update": true', captured[5]['prompt'])
+            self.assertIn('DIRECTOR_NOTES.md', captured[5]['prompt'])
+            self.assertIn('Keep rank-1 donor blend as floor', captured[5]['prompt'])
+            self.assertIn('Avoid narrow static subpool without fallback', captured[5]['prompt'])
 
             events = [json.loads(l) for l in (root / 'run/events.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()]
             rot_events = [e for e in events if e.get('type') == 'director.session_rotated']
             self.assertEqual(len(rot_events), 1)
             self.assertEqual(rot_events[0]['reason'], 'input_tokens_threshold')
-            self.assertEqual(rot_events[0]['last_input_tokens'], 109718)
-            self.assertEqual(rot_events[0]['token_limit'], 100000)
+            self.assertEqual(rot_events[0]['last_input_tokens'], 118792)
+            self.assertEqual(rot_events[0]['token_limit'], 112066)
 
-    def test_smaller_context_window_tightens_rotation_limit(self):
+    def test_1m_window_and_smaller_window_rotation_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = _make_competition_config(root, reuse=True)
             ctrl = Controller(root / 'run', cfg)
             self.addCleanup(ctrl.budget.close)
-            # 128K * 0.60 = 76,800 < 100,000 -> tightens automatically.
+            # 128K * 0.60 = 76,800 < 500,000 -> tightens automatically.
             self.assertEqual(ctrl._director_session_token_limit(128_000), 76_800)
-            # 872K * 0.60 = 523,200 > 100,000 -> capped at user's 100K default.
-            self.assertEqual(ctrl._director_session_token_limit(872_000), 100_000)
-            reason, limit = ctrl._director_rotation_reason({
+            # 186,777 * 0.60 = 112,066 -> tightens automatically.
+            self.assertEqual(ctrl._director_session_token_limit(186_777), 112_066)
+            # 1M mode effective window 828,400 (872K * 0.95) * 0.60 = 497,040 (~500K)
+            self.assertEqual(ctrl._director_session_token_limit(828_400), 497_040)
+            # 1,000,000 * 0.60 = 600,000 -> capped at 500,000 default.
+            self.assertEqual(ctrl._director_session_token_limit(1_000_000), 500_000)
+
+            # On 1M window, a 25-turn 6h run at 280K stays in ONE continuous session (no premature rotation).
+            reason_stay, limit_1m = ctrl._director_rotation_reason({
+                'turns': 25, 'last_input_tokens': 280_000, 'max_input_tokens': 280_000,
+                'model_context_window': 828_400, 'compaction_count': 0, 'compacted_in_turn': False,
+            }, max_reuse_turns=64)
+            self.assertIsNone(reason_stay)
+            self.assertEqual(limit_1m, 497_040)
+
+            # Once 1M session crosses 497,040 (~500K), rotates proactively well before 750K compaction.
+            reason_rot, _ = ctrl._director_rotation_reason({
+                'turns': 35, 'last_input_tokens': 502_000, 'max_input_tokens': 502_000,
+                'model_context_window': 828_400, 'compaction_count': 0, 'compacted_in_turn': False,
+            }, max_reuse_turns=64)
+            self.assertEqual(reason_rot, 'input_tokens_threshold')
+
+            reason_sm, limit_sm = ctrl._director_rotation_reason({
                 'turns': 2, 'last_input_tokens': 77_000, 'max_input_tokens': 77_000,
                 'model_context_window': 128_000, 'compaction_count': 0, 'compacted_in_turn': False,
-            }, max_reuse_turns=12)
-            self.assertEqual(reason, 'input_tokens_threshold')
-            self.assertEqual(limit, 76_800)
+            }, max_reuse_turns=64)
+            self.assertEqual(reason_sm, 'input_tokens_threshold')
+            self.assertEqual(limit_sm, 76_800)
 
     def test_single_compaction_rotates_immediately_on_next_decision(self):
         with tempfile.TemporaryDirectory() as tmp:

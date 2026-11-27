@@ -42,8 +42,9 @@ HERE = Path(__file__).resolve().parent
 ROLE_VERSION = 'director-executor-v17'
 TERMINAL = {'completed', 'refuted', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 LARGE_WORKSPACE_FILE_BYTES = 64 * 1024 * 1024
-DEFAULT_DIRECTOR_SESSION_MAX_INPUT_TOKENS = 100_000
+DEFAULT_DIRECTOR_SESSION_MAX_INPUT_TOKENS = 500_000
 DEFAULT_DIRECTOR_SESSION_MAX_WINDOW_FRACTION = 0.60
+DEFAULT_DIRECTOR_SESSION_MAX_TURNS = 64
 DEFAULT_DIRECTOR_COMPACTION_LOOP_LIMIT = 2
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -3809,7 +3810,7 @@ class Controller:
         self.state['director_invocations'] += 1
         owner = 'director-' + str(number)
         reuse_enabled = self._director_session_reuse_enabled()
-        max_reuse_turns = int(self.config.get('director_session_max_turns', 12))
+        max_reuse_turns = int(self.config.get('director_session_max_turns', DEFAULT_DIRECTOR_SESSION_MAX_TURNS))
         archive_dir = self.root / 'director' / owner
         archive_dir.mkdir(parents=True, exist_ok=True)
         if reuse_enabled:

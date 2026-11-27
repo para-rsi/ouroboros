@@ -100,6 +100,10 @@ class HarnessPlugin:
             opts['auth_mode'] = spec['auth_mode']
         if spec.get('reasoning_effort'):
             opts['reasoning_effort'] = spec['reasoning_effort']
+        if spec.get('model_context_window'):
+            opts['model_context_window'] = int(spec['model_context_window'])
+        if spec.get('model_auto_compact_token_limit'):
+            opts['model_auto_compact_token_limit'] = int(spec['model_auto_compact_token_limit'])
         return opts
 
     def adapt_request(self, spec, request):
