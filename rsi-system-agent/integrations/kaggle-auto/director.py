@@ -1702,6 +1702,8 @@ class Controller:
                 prefix = '[REFUTED] '
             elif ret.get('outcome_group') == 'INFRA_CTRL':
                 prefix = '[INFRA_FAILED] '
+            elif st_lbl in ('budget_exhausted', 'stopped') and t_entry.get('partial_files'):
+                prefix = f"[PARTIAL:{len(t_entry['partial_files'])} files] "
             else:
                 prefix = ''
             summary = (prefix + raw_sum)[:100]
@@ -1893,6 +1895,85 @@ class Controller:
         if hasattr(self, 'budget'):
             self.publish_live(force=True)
 
+    @staticmethod
+    def _scan_partial_workspace_files(workspace_path, limit=8):
+        """Bounded scan of reusable artifacts left behind in a partial/timed-out workspace."""
+        if not workspace_path:
+            return []
+        root = Path(workspace_path)
+        if not root.is_dir():
+            return []
+        skip_dirs = {'.agent-home', 'control', 'artifacts', '__pycache__', '.git', '.agents', 'logs', 'mid-staging'}
+        skip_files = {
+            'TASK.json', 'RETURN.json', 'SAVE.json', 'CANDIDATE_CHECKPOINT.json',
+            'GPU_REQUEST.json', 'GPU_RESPONSE.json', 'GPU_CONTROL_REQUEST.json',
+            'GPU_CONTROL_RESPONSE.json', 'MID_FEEDBACK.json', 'checks.json',
+        }
+        keep_exts = {'.py', '.pkl', '.npz', '.npy', '.pt', '.pth', '.ckpt', '.csv', '.parquet', '.json', '.joblib', '.onnx', '.md'}
+        found = []
+        root_depth = len(root.parts)
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                cur = Path(dirpath)
+                depth = len(cur.parts) - root_depth
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith('.'))
+                if depth >= 3:
+                    dirnames[:] = []
+                for fname in sorted(filenames):
+                    if fname in skip_files or fname.startswith('.'):
+                        continue
+                    if Path(fname).suffix.lower() not in keep_exts:
+                        continue
+                    found.append(str((cur / fname).relative_to(root)))
+                    if len(found) >= limit:
+                        return found
+        except OSError:
+            pass
+        return found
+
+    def _task_wrap_up_reserve_seconds(self, budget_seconds):
+        raw = self.config.get('task_wrap_up_seconds')
+        if raw is not None:
+            reserve = max(0.0, float(raw))
+        elif self._is_competition() and budget_seconds >= 600:
+            reserve = min(300.0, max(120.0, round(float(budget_seconds) * 0.12)))
+        else:
+            reserve = 0.0
+        if reserve <= 0.0 or budget_seconds <= 0:
+            return 0.0
+        return min(reserve, float(budget_seconds) * 0.45)
+
+    def _enter_task_wrap_up(self, tid, entry, process):
+        """Transition a running task into a short file-only delivery_only wrap-up turn before hard deadline."""
+        stop_owned(entry, process)
+        if self.config['budget'].get('gpu_seconds', 0):
+            self.close_gpu_jobs(f"GPU_WRAPUP-{tid}-{entry.get('native_invocations', 0)}.json", workspaces=[entry['workspace']])
+        actual = native_session(entry['evidence']) if entry.get('evidence') else None
+        if actual:
+            entry.update(session=actual, resume=True)
+        output = Path(entry.get('output', Path(entry['workspace']) / 'RETURN.json'))
+        if output.exists() and entry.get('evidence'):
+            archive = Path(entry['evidence']) / 'RETURN.research-end.json'
+            if not archive.exists():
+                shutil.copyfile(output, archive)
+            output.unlink()
+        entry.pop('transport_retry_at', None)
+        entry.pop('transport_retry_delay', None)
+        full_dl = entry.get('full_deadline_epoch') or entry['deadline_epoch']
+        entry.update(
+            status='pending',
+            delivery_only=True,
+            resume_pending=True,
+            wrap_up_triggered=True,
+            deadline_epoch=full_dl,
+        )
+        self.event('task.wrap_up_started', {
+            'task_id': tid,
+            'remaining_seconds': round(max(0.0, full_dl - time.time()), 1),
+            'native_invocations': entry.get('native_invocations', 0),
+        })
+        self.save()
+
     def task_feedback(self, tid, entry):
         active = entry['status'] in ('pending', 'running', 'evaluating')
         previous = entry.get('return')
@@ -1901,14 +1982,18 @@ class Controller:
         process = self.processes.get(entry.get('owner', tid))
         alive = bool(entry['status'] == 'running' and identity and pid and process_identity(pid) == identity and
                      (process is None or process.poll() is None))
+        exec_info = {'source': 'SYSTEM_PROBE', 'native_invocation': entry.get('native_invocations', 0),
+            'host_process_alive': alive if entry['status'] == 'running' else None,
+            'workspace': entry['workspace'], 'workspace_exists_on_host': Path(entry['workspace']).is_dir(),
+            'workspace_access': 'not_mounted_while_active' if active else 'readonly_on_next_director_turn',
+            'recovery_in_progress': bool(active and previous and previous.get('native_interruption'))}
+        if not active and entry.get('partial_files'):
+            exec_info['partial_workspace_available'] = True
+            exec_info['partial_files'] = list(entry['partial_files'][:8])
         return {'task': entry['task'], 'status': entry['status'],
             'return': None if active else previous,
             'previous_return': previous if active else None,
-            'execution': {'source': 'SYSTEM_PROBE', 'native_invocation': entry.get('native_invocations', 0),
-                'host_process_alive': alive if entry['status'] == 'running' else None,
-                'workspace': entry['workspace'], 'workspace_exists_on_host': Path(entry['workspace']).is_dir(),
-                'workspace_access': 'not_mounted_while_active' if active else 'readonly_on_next_director_turn',
-                'recovery_in_progress': bool(active and previous and previous.get('native_interruption'))}}
+            'execution': exec_info}
 
     def publish_live(self, force=False):
         if not force and time.time() - self.last_live_publish < 2.0:
@@ -2083,7 +2168,7 @@ class Controller:
                 out['task'] = t_slim
             ex = view.get('execution')
             if isinstance(ex, dict):
-                ex_slim = {k: ex[k] for k in ('workspace', 'native_invocations', 'elapsed_seconds') if ex.get(k) is not None}
+                ex_slim = {k: ex[k] for k in ('workspace', 'native_invocations', 'elapsed_seconds', 'partial_workspace_available', 'partial_files') if ex.get(k) not in (None, [])}
                 if ex_slim:
                     out['execution'] = ex_slim
             ret = view.get('return')
@@ -2138,6 +2223,9 @@ class Controller:
             if raw_note:
                 cap = 160 if st != 'completed' else 100
                 row['summary'] = str(raw_note).replace('\n', ' ')[:cap]
+            ex = view.get('execution') if isinstance(view.get('execution'), dict) else {}
+            if ex.get('partial_files'):
+                row['partial_files'] = list(ex['partial_files'][:6])
             return row
 
         slim_fb = {}
@@ -3282,6 +3370,11 @@ class Controller:
                                                   time.time() + entry['task']['budget']['seconds']))
             if self.config['condition'] == 'D' and self.config.get('closeout', {}).get('seconds', 0):
                 entry['deadline_epoch'] = min(entry['deadline_epoch'], self.config['budget']['deadline_epoch'] - self.config['closeout']['seconds'])
+            if not entry.get('delivery_only') and 'research_cutoff_epoch' not in entry:
+                wrap_reserve = self._task_wrap_up_reserve_seconds(entry['task']['budget']['seconds'])
+                if wrap_reserve > 0 and (entry['deadline_epoch'] - time.time()) > wrap_reserve + 15.0:
+                    entry['full_deadline_epoch'] = entry['deadline_epoch']
+                    entry['research_cutoff_epoch'] = entry['deadline_epoch'] - wrap_reserve
             inputs_view = read_json(self.root / 'inputs/manifest.json')
             context = {'task': entry['task'], 'global_task': self.config['task'],
                        'inputs': inputs_view, 'execution_startpoint': str(work),
@@ -3295,7 +3388,7 @@ class Controller:
                        }.get(entry.get('return', {}).get('native_interruption')),
                        'research_stop_policy': self.config.get('research_stop_policy', 'agent-decides'),
                        'delivery_only': entry.get('delivery_only',False),
-                       'delivery_instruction': ('只收尾：先核对现有文件、候选与后台作业回执，明确返回已有最好有效候选及未完成事项。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
+                       'delivery_instruction': ('任务进入收尾窗（只收尾）：先核对现有文件、候选与后台作业回执，将当前最好有效产物用 save_candidate 入档，写出简明 HANDOFF.md（<=2KB，说明已有文件与下一步）并提交精简 RETURN.json。不要开展新实验、训练或额外资源作业。本回合只使用文件工具。' if entry.get('delivery_only') else None),
                        'deadline_epoch': entry['deadline_epoch'], 'condition': self.config['condition']}
             self.plugins.dispatch_hook('on_build_executor_context', self, tid, entry, work, context)
             goal_file = self.root / 'inputs/GOAL.md'
@@ -4163,6 +4256,10 @@ class Controller:
                 previous.setdefault('followups',[]).append(observed)
                 self.event('candidate.followup',observed)
         if entry['status'] in TERMINAL:
+            if entry['status'] in ('budget_exhausted', 'stopped') and not result.get('candidate'):
+                p_files = self._scan_partial_workspace_files(entry.get('workspace'), limit=8)
+                if p_files:
+                    entry['partial_files'] = p_files
             cleanup=self.close_gpu_jobs('GPU_LINE-'+tid+'-'+str(entry.get('native_invocations',0))+'.json',
                                         workspaces=[entry['workspace']])
             if cleanup is not None:
@@ -4870,8 +4967,23 @@ class Controller:
                         continue
                     process = self.processes.get(entry['owner'])
                     done = process and process.poll() is not None
-                    expired = time.time() >= entry['deadline_epoch']
+                    now_ep = time.time()
+                    expired = now_ep >= entry['deadline_epoch']
                     exhausted = entry['owner'] in self.budget.denied_owners
+                    wrap_up_due = (
+                        not done
+                        and not expired
+                        and not exhausted
+                        and not entry.get('delivery_only')
+                        and not entry.get('stop_requested')
+                        and self.state['phase'] == 'research'
+                        and entry.get('research_cutoff_epoch') is not None
+                        and now_ep >= float(entry['research_cutoff_epoch'])
+                        and now_ep < float(entry['deadline_epoch']) - 5.0
+                    )
+                    if wrap_up_due:
+                        self._enter_task_wrap_up(tid, entry, process)
+                        continue
                     if done or expired or (exhausted and self.budget.denied_reasons.get(entry['owner']) != 'closeout_reserved'):
                         if expired or exhausted:
                             stop_owned(entry, process)
