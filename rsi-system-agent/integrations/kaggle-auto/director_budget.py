@@ -454,6 +454,7 @@ class ModelBudget:
                       'finished': False, 'usage': {}}
             model=model or self.config['model'].get('name','')
             max_output_tokens=max_output_tokens or self.config['budget'].get('max_output_tokens')
+            record['effective_max_output_tokens'] = max_output_tokens
             if meter_api:
                 try:self.check_api_admission(model,max_output_tokens,owner,input_tokens_bound)
                 except APIFundsPending:
@@ -527,9 +528,18 @@ class ModelBudget:
                         raise ValueError('Model differs from frozen configuration')
                     field = 'max_output_tokens' if path == '/v1/responses' else 'max_tokens'
                     price=budget.api_price(request['model'])
-                    cap=min(budget.config['budget']['max_output_tokens'],price['max_output_tokens']) if price else budget.config['budget']['max_output_tokens']
-                    request[field] = min(int(request.get(field) or budget.config['budget']['max_output_tokens']),
-                                         cap)
+                    caps = [budget.config['budget']['max_output_tokens']]
+                    if price:
+                        caps.append(price['max_output_tokens'])
+                    if not is_director:
+                        tier_cap = active_model_cfg.get('max_output_tokens') if isinstance(active_model_cfg, dict) else None
+                        if type(tier_cap) is int and tier_cap > 0:
+                            caps.append(tier_cap)
+                        owner_cap = (budget.owner_limits.get(owner) or {}).get('max_output_tokens')
+                        if type(owner_cap) is int and owner_cap > 0:
+                            caps.append(owner_cap)
+                    cap = min(caps)
+                    request[field] = min(int(request.get(field) or cap), cap)
                     if request[field] <= 0:
                         raise ValueError('Output limit must be positive')
                     body = json.dumps(request, ensure_ascii=False).encode()
@@ -569,6 +579,7 @@ class ModelBudget:
                 record = {**record, 'usage': {}}
                 record['admission_wait_seconds']=time.monotonic()-waiting
                 record['protocol'] = 'responses' if path == '/v1/responses' else 'anthropic-messages'
+                record['effective_max_output_tokens'] = request[field]
                 prefix = budget.root / 'model' / str(record['index'])
                 prefix.parent.mkdir(exist_ok=True)
                 prefix.with_suffix('.request.json').write_bytes(body)

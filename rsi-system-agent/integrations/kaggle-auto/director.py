@@ -76,6 +76,32 @@ _EXCLUDED_BUNDLE_NAMES = frozenset({
 })
 
 
+def _bundle_dir_stat_sig(bundle_dir):
+    """Fast metadata-only tree signature (zero file reads) detecting in-place edits inside a bundle dir."""
+    try:
+        root = Path(bundle_dir).resolve()
+        if not root.is_dir():
+            return None
+        digest = hashlib.sha256()
+        for p in sorted(root.rglob('*')):
+            rel_parts = p.relative_to(root).parts
+            if any(part in _EXCLUDED_BUNDLE_NAMES for part in rel_parts):
+                continue
+            if p.is_symlink():
+                try:
+                    if not p.resolve(strict=False).is_relative_to(root):
+                        continue
+                except OSError:
+                    continue
+            if not p.is_file():
+                continue
+            st = p.stat()
+            digest.update(f'{p.relative_to(root).as_posix()}\0{st.st_size}\0{st.st_mtime_ns}\0'.encode('utf-8'))
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def _bundle_dir_sha256(bundle_dir):
     """Match Host rsi_ml.mid_publisher._compute_bundle_fingerprint byte-for-byte."""
     try:
@@ -106,8 +132,60 @@ def _bundle_dir_sha256(bundle_dir):
         return None
 
 
+def _bundle_zip_sha256(zip_path):
+    """Compute Host-identical bundle directory fingerprint from a frozen Type C .zip without unpacking."""
+    try:
+        target = Path(zip_path)
+        if not target.is_file() or target.suffix.lower() != '.zip':
+            return None
+        with zipfile.ZipFile(target, 'r') as zf:
+            members = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                # Skip symlinks stored inside zip archives (Unix mode S_IFLNK = 0o120000).
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
+                raw_parts = tuple(part for part in info.filename.replace('\\', '/').split('/') if part and part != '.')
+                if not raw_parts or '..' in raw_parts:
+                    continue
+                members.append((raw_parts, info))
+            if not members:
+                return None
+            all_paths = {parts for parts, _ in members}
+            has_root_km = ('kernel-metadata.json',) in all_paths or ('notebook', 'kernel-metadata.json') in all_paths
+            strip_prefix = False
+            if not has_root_km:
+                tops = {parts[0] for parts, _ in members}
+                if len(tops) == 1 and all(len(parts) >= 2 for parts, _ in members):
+                    top = next(iter(tops))
+                    if (top, 'kernel-metadata.json') in all_paths or (top, 'notebook', 'kernel-metadata.json') in all_paths:
+                        strip_prefix = True
+            filtered = []
+            for parts, info in members:
+                rel_parts = parts[1:] if strip_prefix else parts
+                if not rel_parts or any(part in _EXCLUDED_BUNDLE_NAMES for part in rel_parts):
+                    continue
+                filtered.append((rel_parts, info))
+            if not filtered:
+                return None
+            # Sort by path parts tuple to match Path.rglob('*') ordering identically.
+            filtered.sort(key=lambda item: item[0])
+            digest = hashlib.sha256()
+            for rel_parts, info in filtered:
+                digest.update('/'.join(rel_parts).encode('utf-8'))
+                digest.update(b'\0')
+                with zf.open(info, 'r') as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                        digest.update(chunk)
+                digest.update(b'\0')
+            return digest.hexdigest()
+    except (OSError, zipfile.BadZipFile):
+        return None
+
+
 def _delivery_artifact_info(path, submission_filename=None, *, is_kernels_only=False):
-    """Resolve the default deliverable filename and full SHA-256 for a file, Type C bundle dir, or delivery.zip."""
+    """Resolve the default deliverable filename and full SHA-256 for a file, Type C bundle dir/zip, or delivery.zip."""
     if not path:
         return {'file': None, 'sha256': None}
     target = Path(path)
@@ -126,6 +204,10 @@ def _delivery_artifact_info(path, submission_filename=None, *, is_kernels_only=F
                 return {'file': name, 'sha256': _file_sha256_full(sub)}
         return {'file': target.name, 'sha256': None}
     if target.suffix.lower() == '.zip':
+        if is_kernels_only:
+            z_sha = _bundle_zip_sha256(target)
+            if z_sha:
+                return {'file': target.name, 'sha256': z_sha}
         try:
             with zipfile.ZipFile(target, 'r') as zf:
                 names = [n for n in zf.namelist() if not n.endswith('/')]
@@ -653,17 +735,20 @@ class Controller:
             return {'file': None, 'sha256': None}
         res_str = str(p.resolve())
         is_k = bool(is_kernels_only)
-        # Reuse persisted delivery_identity on candidate record when stat signature matches.
+        # For directories, include a metadata-only tree signature so in-place file edits invalidate cached SHA.
+        tree_sig = _bundle_dir_stat_sig(p) if p.is_dir() else None
+        # Reuse persisted delivery_identity on candidate record when stat/tree signature matches.
         if isinstance(rec, dict):
             saved_id = rec.get('delivery_identity')
             if (isinstance(saved_id, dict)
                     and saved_id.get('path') == res_str
                     and saved_id.get('size') == st.st_size
                     and saved_id.get('mtime_ns') == st.st_mtime_ns
+                    and saved_id.get('tree_sig') == tree_sig
                     and saved_id.get('submission_filename') == submission_filename
                     and bool(saved_id.get('is_kernels_only')) == is_k):
                 return {'file': saved_id.get('file'), 'sha256': saved_id.get('sha256')}
-        key = ('deliv', res_str, st.st_size, st.st_mtime_ns, submission_filename, is_k)
+        key = ('deliv', res_str, st.st_size, st.st_mtime_ns, tree_sig, submission_filename, is_k)
         cache = self._artifact_cache()
         if key not in cache:
             info = _delivery_artifact_info(p, submission_filename, is_kernels_only=is_k)
@@ -673,6 +758,7 @@ class Controller:
                     'path': res_str,
                     'size': st.st_size,
                     'mtime_ns': st.st_mtime_ns,
+                    'tree_sig': tree_sig,
                     'submission_filename': submission_filename,
                     'is_kernels_only': is_k,
                     'file': info['file'],
@@ -1690,21 +1776,53 @@ class Controller:
                 installed.append(skill_dir.name)
         return installed
 
-    def _slim_competition_feedback(self, feedback):
-        """Keep full active tasks + compact latest 3 terminal tasks; full history stays in live/STATE.json."""
+    def _slim_competition_feedback(self, feedback, candidate_pool=None):
+        """Keep full active tasks + compact latest 3 returned terminal tasks; full history stays in live/STATE.json."""
         if not isinstance(feedback, dict):
             return feedback, 0
+        # Build chronological return rank map: live returned_epoch > candidate return position > RETURN.json mtime > dispatch order.
+        cand_return_pos = {}
+        pool_src = candidate_pool if isinstance(candidate_pool, list) else self.state.get('candidates', [])
+        for pos, row in enumerate(pool_src):
+            if isinstance(row, dict) and row.get('task_id'):
+                cand_return_pos[row['task_id']] = pos
+        tasks_state = self.state.get('tasks', {})
+
+        def _terminal_recency_key(item):
+            orig_idx, tid, view = item
+            t_entry = tasks_state.get(tid) if isinstance(tasks_state, dict) else None
+            ret_ep = None
+            if isinstance(t_entry, dict) and type(t_entry.get('returned_epoch')) in (int, float):
+                ret_ep = float(t_entry['returned_epoch'])
+            cand_pos = cand_return_pos.get(tid, -1)
+            ret_mtime = 0.0
+            if ret_ep is None and cand_pos < 0:
+                ret_file = self.root / 'tasks' / str(tid) / 'RETURN.json'
+                try:
+                    if ret_file.is_file():
+                        ret_mtime = float(ret_file.stat().st_mtime)
+                except OSError:
+                    pass
+            return (
+                1 if ret_ep is not None else 0,
+                ret_ep if ret_ep is not None else 0.0,
+                cand_pos,
+                ret_mtime,
+                orig_idx,
+            )
+
         active_items = []
         terminal_items = []
-        for tid, view in feedback.items():
+        for idx, (tid, view) in enumerate(feedback.items()):
             if not isinstance(view, dict):
                 continue
             st = view.get('status')
             if st in TERMINAL:
-                terminal_items.append((tid, view))
+                terminal_items.append((idx, tid, view))
             else:
                 active_items.append((tid, view))
-        keep_terminal = terminal_items[-3:]
+        terminal_items.sort(key=_terminal_recency_key)
+        keep_terminal = [(tid, view) for _, tid, view in terminal_items[-3:]]
         omitted = max(0, len(terminal_items) - len(keep_terminal))
 
         def _compact_view(view, *, is_terminal):
@@ -1840,6 +1958,9 @@ class Controller:
             for opt_k in ('workspace', 'family', 'parent_id', 'children_count', 'deanchored', 'delivery_identity'):
                 if it.get(opt_k) not in (None, '', [], {}):
                     row[opt_k] = it[opt_k]
+            inh = it.get('inheritable_files')
+            if phase != 'closeout' and isinstance(inh, list) and inh:
+                row['inheritable_files'] = inh[:8]
             if it.get('conclusion'):
                 row['conclusion'] = str(it['conclusion'])[:120]
             slim_items.append(row)
@@ -1860,14 +1981,15 @@ class Controller:
                 for k, v in entries.items()
                 if isinstance(v, dict)
             }
+        raw_pool = slim.get('candidate_pool')
         if isinstance(slim.get('feedback'), dict):
-            slim_fb, fb_omitted = self._slim_competition_feedback(slim['feedback'])
+            slim_fb, fb_omitted = self._slim_competition_feedback(slim['feedback'], candidate_pool=raw_pool)
             slim['feedback'] = slim_fb
             if fb_omitted:
                 slim['feedback_omitted_terminal_count'] = fb_omitted
-        if isinstance(slim.get('candidate_pool'), list):
+        if isinstance(raw_pool, list):
             slim_pool, pool_omitted = self._slim_competition_candidate_pool(
-                slim['candidate_pool'], phase=str(slim.get('phase') or 'research'),
+                raw_pool, phase=str(slim.get('phase') or 'research'),
             )
             slim['candidate_pool'] = slim_pool
             if pool_omitted:
@@ -3189,7 +3311,7 @@ class Controller:
             entry['plan_followup_candidate_id']=candidate_id
         self.plugins.dispatch_hook('on_finish_return', self, tid, entry, result)
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
-        entry.update(status=result['status'], **{'return': result})
+        entry.update(status=result['status'], returned_epoch=time.time(), **{'return': result})
         recovery_enabled = self.plugins.has('transport_recovery')
         requeue = ((result['status'] == 'completed' or result.get('host_evaluation_error') or (recovery_enabled and result.get('native_interruption'))) and continuation and
                 self.state['status'] == 'running' and not entry.get('stop_requested') and
@@ -3276,20 +3398,29 @@ class Controller:
             return default_deliv, None, None
         lb = self._resolve_candidate_lb(tid, rec_id, result, source=source)
         has_lb_claim = (lb.get('public_score') is not None) or (lb.get('unretrievable_public_score') is not None)
-        if has_lb_claim and lb.get('file_match') is False:
+        scored_sha = (lb.get('scored_sha256') or '').lower()
+        is_ledger_lb = lb.get('source') in ('ledger_exact', 'ledger_file_mismatch', 'ledger_unretrievable', 'ledger_t0')
+        file_match = lb.get('file_match')
+        # Re-verify mutable Type C directory bytes directly at final-lock time to prevent same-tick in-place mutation.
+        if (has_lb_claim and is_ledger_lb and scored_sha and file_match is not False
+                and self._is_kernels_only_competition() and default_deliv and Path(default_deliv).is_dir()):
+            live_sha = (_bundle_dir_sha256(default_deliv) or '').lower()
+            if live_sha != scored_sha:
+                file_match = False
+                lb = dict(lb, file_match=False, scored_delivery_path=None, scored_file_available=False)
+        if has_lb_claim and file_match is False:
             scored_p = lb.get('scored_delivery_path')
-            scored_sha = (lb.get('scored_sha256') or '').lower()
             if scored_p:
                 sp = Path(scored_p)
                 if sp.is_file():
-                    actual_sha = (self._cached_file_sha256(scored_p) or '').lower()
+                    if self._is_kernels_only_competition() and sp.suffix.lower() == '.zip':
+                        actual_sha = (_bundle_zip_sha256(scored_p) or '').lower()
+                    else:
+                        actual_sha = (self._cached_file_sha256(scored_p) or '').lower()
                     if not scored_sha or actual_sha == scored_sha:
                         return scored_p, None, lb
                 elif sp.is_dir() and self._is_kernels_only_competition():
-                    b_info = self._cached_delivery_artifact_info(
-                        scored_p, self._submission_filename(), is_kernels_only=True,
-                    )
-                    actual_sha = (b_info.get('sha256') or '').lower()
+                    actual_sha = (_bundle_dir_sha256(scored_p) or '').lower()
                     if not scored_sha or actual_sha == scored_sha:
                         return scored_p, None, lb
             zip_member = lb.get('scored_zip_member')

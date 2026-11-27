@@ -13,8 +13,10 @@ overriding Director's autonomy or auto-stopping/rejecting research lines:
 from __future__ import annotations
 
 import csv
+import io
 import math
 from pathlib import Path
+import zipfile
 
 from rsi_agent.plugins.plugin_api import ControllerPlugin
 
@@ -35,73 +37,124 @@ def _try_float(val: str) -> float | None:
         return None
 
 
-def _read_csv_prediction_series(path: Path) -> tuple[str, list[float] | None, list[str], int] | None:
-    """Extract primary prediction column from a CSV using stdlib only.
+def _parse_csv_stream(text_stream) -> tuple[str, list[float] | None, list[str], int] | None:
+    reader = csv.reader(text_stream)
+    header = next(reader, None)
+    if not header:
+        return None
+    cols = [c.strip() for c in header]
+    # Pick prediction column: prefer explicit pred/prob/score/target, else last non-ID/non-meta col.
+    pred_idx = None
+    preferred = ('pred', 'prediction', 'prob', 'proba', 'p_move', 'score', 'logit', 'target', 'y_pred')
+    for idx, name in enumerate(cols):
+        low = name.lower()
+        if any(low == p or low.startswith(p + '_') or low.endswith('_' + p) for p in preferred):
+            pred_idx = idx
+            break
+    if pred_idx is None:
+        for idx in range(len(cols) - 1, -1, -1):
+            low = cols[idx].lower()
+            if low not in _ID_COL_NAMES and low not in _META_COL_NAMES:
+                pred_idx = idx
+                break
+    if pred_idx is None:
+        pred_idx = len(cols) - 1
+    raw_vals: list[str] = []
+    nums: list[float] = []
+    nonfinite = 0
+    all_numeric = True
+    for row in reader:
+        if not row or pred_idx >= len(row):
+            continue
+        v = row[pred_idx].strip()
+        raw_vals.append(v)
+        if not v or v.lower() in ('nan', 'inf', '-inf', '+inf', 'none', 'null'):
+            nonfinite += 1
+            continue
+        fv = _try_float(v)
+        if fv is None:
+            all_numeric = False
+        else:
+            nums.append(fv)
+    if not raw_vals:
+        return None
+    return cols[pred_idx], (nums if all_numeric and nums else None), raw_vals, nonfinite
 
-    Returns (col_name, numeric_values_or_None, raw_strings, nonfinite_count), or None
-    if unreadable / empty.
-    """
+
+def _read_csv_prediction_series(path: Path) -> tuple[str, list[float] | None, list[str], int] | None:
+    """Extract primary prediction column from a CSV using stdlib only."""
     if not path.is_file() or path.suffix.lower() != '.csv':
         return None
     try:
         if path.stat().st_size == 0 or path.stat().st_size > _MAX_PARITY_CSV_BYTES:
             return None
         with path.open('r', encoding='utf-8', errors='replace', newline='') as fh:
-            reader = csv.reader(fh)
-            header = next(reader, None)
-            if not header:
-                return None
-            cols = [c.strip() for c in header]
-            # Pick prediction column: prefer explicit pred/prob/score/target, else last non-ID/non-meta col.
-            pred_idx = None
-            preferred = ('pred', 'prediction', 'prob', 'proba', 'p_move', 'score', 'logit', 'target', 'y_pred')
-            for idx, name in enumerate(cols):
-                low = name.lower()
-                if any(low == p or low.startswith(p + '_') or low.endswith('_' + p) for p in preferred):
-                    pred_idx = idx
-                    break
-            if pred_idx is None:
-                for idx in range(len(cols) - 1, -1, -1):
-                    low = cols[idx].lower()
-                    if low not in _ID_COL_NAMES and low not in _META_COL_NAMES:
-                        pred_idx = idx
-                        break
-            if pred_idx is None:
-                pred_idx = len(cols) - 1
-            raw_vals: list[str] = []
-            nums: list[float] = []
-            nonfinite = 0
-            all_numeric = True
-            for row in reader:
-                if not row or pred_idx >= len(row):
-                    continue
-                v = row[pred_idx].strip()
-                raw_vals.append(v)
-                if not v or v.lower() in ('nan', 'inf', '-inf', '+inf', 'none', 'null'):
-                    nonfinite += 1
-                    continue
-                fv = _try_float(v)
-                if fv is None:
-                    all_numeric = False
-                else:
-                    nums.append(fv)
-            if not raw_vals:
-                return None
-            return cols[pred_idx], (nums if all_numeric and nums else None), raw_vals, nonfinite
+            return _parse_csv_stream(fh)
     except OSError:
         return None
 
 
-def compute_oof_test_parity(oof_path: str | Path | None, delivery_path: str | Path | None) -> dict:
-    """Deterministic stdlib OOF vs Test distribution parity check."""
+def _read_csv_prediction_series_from_zip(
+    zip_path: Path, submission_filename: str | None = None
+) -> tuple[str, list[float] | None, list[str], int] | None:
+    """Extract prediction column from the submission CSV member inside a delivery.zip."""
+    if not zip_path.is_file() or zip_path.suffix.lower() != '.zip':
+        return None
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir() and i.filename.lower().endswith('.csv')]
+            if not infos:
+                return None
+            probe_names = [submission_filename] if submission_filename else ['submission.csv']
+            chosen = None
+            for want in probe_names:
+                if not want or not str(want).lower().endswith('.csv'):
+                    continue
+                for info in infos:
+                    if info.filename == want or info.filename.rsplit('/', 1)[-1] == want:
+                        chosen = info
+                        break
+                if chosen is not None:
+                    break
+            if chosen is None and len(infos) == 1:
+                chosen = infos[0]
+            if chosen is None or chosen.file_size == 0 or chosen.file_size > _MAX_PARITY_CSV_BYTES:
+                return None
+            with zf.open(chosen, 'r') as raw_stream:
+                with io.TextIOWrapper(raw_stream, encoding='utf-8', errors='replace', newline='') as fh:
+                    return _parse_csv_stream(fh)
+    except (OSError, zipfile.BadZipFile):
+        return None
+
+
+def compute_oof_test_parity(
+    oof_path: str | Path | None,
+    delivery_path: str | Path | None,
+    *,
+    submission_filename: str | None = None,
+) -> dict:
+    """Deterministic stdlib OOF vs Test distribution parity check (supports CSV and CSV-in-ZIP deliveries)."""
     if not oof_path or not delivery_path:
         return {'status': 'SKIPPED', 'reason': 'missing_path'}
     p_oof = Path(oof_path)
     p_sub = Path(delivery_path)
-    if p_oof.suffix.lower() != '.csv' or p_sub.suffix.lower() != '.csv':
+    if p_oof.suffix.lower() != '.csv':
+        return {'status': 'SKIPPED', 'reason': 'non_csv_oof'}
+    sub_suf = p_sub.suffix.lower()
+    if sub_suf == '.csv':
+        s_sub = _read_csv_prediction_series(p_sub)
+    elif sub_suf == '.zip':
+        s_sub = _read_csv_prediction_series_from_zip(p_sub, submission_filename=submission_filename)
+        if s_sub is None:
+            return {'status': 'SKIPPED', 'reason': 'non_csv_delivery'}
+    elif p_sub.is_dir():
+        probe = submission_filename if (submission_filename and submission_filename.lower().endswith('.csv')) else 'submission.csv'
+        s_sub = _read_csv_prediction_series(p_sub / probe)
+        if s_sub is None:
+            return {'status': 'SKIPPED', 'reason': 'non_csv_delivery'}
+    else:
         return {'status': 'SKIPPED', 'reason': 'non_csv_delivery'}
     s_oof = _read_csv_prediction_series(p_oof)
-    s_sub = _read_csv_prediction_series(p_sub)
     if s_oof is None or s_sub is None:
         return {'status': 'SKIPPED', 'reason': 'unreadable_or_oversize_csv'}
 
@@ -345,7 +398,8 @@ class HardGatesPlugin(ControllerPlugin):
 
     def on_record_candidate(self, controller, tid, entry, result, candidate_record):
         cand = result.get('candidate') or {}
-        parity = compute_oof_test_parity(cand.get('path'), cand.get('delivery_path'))
+        sub_name = controller._submission_filename() if hasattr(controller, '_submission_filename') else None
+        parity = compute_oof_test_parity(cand.get('path'), cand.get('delivery_path'), submission_filename=sub_name)
         candidate_record['parity'] = parity
         if parity.get('status') in ('WARN', 'FAIL'):
             controller.event('diagnostics.parity_alert', {

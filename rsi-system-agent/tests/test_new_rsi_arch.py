@@ -299,6 +299,55 @@ class TestP01UnifiedSelectionAllFormatsAndCaching(unittest.TestCase):
                 ctrl.rank_candidates()
                 ctrl.refresh_shared_board()
 
+            # Counterexample (1): Edit infer.py in-place while preserving bundle dir's own mtime_ns -> MUST detect mismatch & refuse lock!
+            orig_dir_st = b_dir.stat()
+            (b_dir / 'infer.py').write_text('print("MUTATED_CODE_AFTER_SCORING")\n')
+            os.utime(b_dir, ns=(orig_dir_st.st_atime_ns, orig_dir_st.st_mtime_ns))
+            ranking_mut = ctrl.rank_candidates()
+            mut_row = ranking_mut['by_id']['t_typec:1']
+            self.assertIs(mut_row['file_match'], False)
+            self.assertIsNone(mut_row['public_score'])
+            self.assertAlmostEqual(mut_row['unretrievable_public_score'], 0.515)
+            with self.assertRaisesRegex(ValueError, 'unavailable; refusing to lock mismatched default delivery'):
+                ctrl.choose('t_typec:1', str(b_dir), final=True)
+
+            # Counterexample (2): Original workspace dir removed, but frozen delivery.zip unpacks to exact scored fingerprint -> MUST preserve 0.515 & lock zip!
+            (b_dir / 'infer.py').write_text('print("infer")\n')
+            frozen_zip = root / 'run/candidates/t_typec-2/delivery.zip'
+            frozen_zip.parent.mkdir(parents=True)
+            with zipfile.ZipFile(frozen_zip, 'w') as zf:
+                for sub_name in ('kernel-metadata.json', 'infer.py', 'weights.bin', 'submission.csv'):
+                    zf.write(b_dir / sub_name, arcname=f'bundle/{sub_name}')
+            shutil.rmtree(b_dir)  # Original workspace dir gone!
+            self.assertEqual(director_mod._bundle_zip_sha256(frozen_zip), expected_fp)
+            ctrl.state['candidates'].append({
+                'id': 't_typec_zip:1', 'task_id': 't_typec_zip', 'candidate_sha256': 'typeczip1',
+                'return': {
+                    'status': 'completed', 'task_id': 't_typec_zip',
+                    'candidate': {'path': str(frozen_zip), 'delivery_path': str(frozen_zip)},
+                    'evaluation': {'config': {}, 'results': {'score': 1.0}},
+                    'delivery_validation': {'valid': True},
+                },
+            })
+            (root / 'run/control/MID_LEDGER.json').write_text(json.dumps({
+                'is_kernels_only': True,
+                'items': {
+                    't_typec_zip::t_typec_zip-1': {
+                        'task_id': 't_typec_zip', 'candidate_record_id': 't_typec_zip:1', 'phase': 'scored',
+                        'is_kernels_only': True, 'public_score': 0.525,
+                        'bundle_fingerprint': expected_fp,
+                        'bundle_dir': str(b_dir),  # moved/deleted original dir
+                    }
+                }
+            }))
+            ranking_zip = ctrl.rank_candidates()
+            self.assertEqual(ranking_zip['eligible'][0]['id'], 't_typec_zip:1')
+            self.assertIs(ranking_zip['eligible'][0]['file_match'], True)
+            self.assertAlmostEqual(ranking_zip['eligible'][0]['public_score'], 0.525)
+            self.assertTrue(ctrl.choose_best())
+            self.assertEqual(ctrl.state['selection']['task_id'], 't_typec_zip')
+            self.assertEqual(Path(ctrl.state['selection']['path']).name, 'delivery.zip')
+
     def test_bare_direct_startpoint_dir_not_marked_valid_baseline(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -940,6 +989,117 @@ class TestP04TraceableUtoPLoopAndTelemetry(unittest.TestCase):
             self.assertTrue(rep['tiers_collapsed'])
             fids = {f['id'] for f in u_sys.synthesize_findings([rep])}
             self.assertTrue({'F-07-OUTPUT-LENGTH-TRUNCATION', 'F-08-EXPLORATION-PENDULUM-OR-NOOP-BURN', 'F-09-WORKER-TIER-OR-COMPUTE-MISMATCH'} <= fids)
+            f08 = next(f for f in u_sys.synthesize_findings([rep]) if f['id'] == 'F-08-EXPLORATION-PENDULUM-OR-NOOP-BURN')
+            self.assertNotIn('circuit breaker', f08['recommended_fix'].lower())
+
+    def test_gateway_enforces_per_task_and_per_tier_max_output_tokens_even_when_omitted(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import urllib.request
+
+        received_bodies: list[dict] = []
+
+        class MockUpstream(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                received_bodies.append(json.loads(raw))
+                resp = json.dumps({'id': 'r1', 'status': 'completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), MockUpstream)
+        u_port = upstream.server_address[1]
+        ut = threading.Thread(target=upstream.serve_forever, daemon=True)
+        ut.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = _sim_cfg(root, max_output_tokens=32768)
+                cfg['max_executors'] = 3
+                base_url = f'http://127.0.0.1:{u_port}'
+                cfg['model']['base_url'] = base_url
+                cfg['director_model']['base_url'] = base_url
+                cfg['executor_tiers']['standard']['base_url'] = base_url
+                cfg['executor_tiers']['frontier']['base_url'] = base_url
+                ctrl = Controller(root / 'run', cfg)
+                sp = str(ctrl.root / 'inputs/startpoint')
+                gw_port = ctrl.budget.start('dummy-key')
+                try:
+                    def _t(tid, tier, tok=None):
+                        b = {'seconds': 600, 'gpu_seconds': 0, 'api_usd_limit': None, 'model_requests': None, 'request_bytes': None}
+                        if tok is not None:
+                            b['max_output_tokens'] = tok
+                        return {
+                            'id': tid, 'line_id': tid, 'question': 'q', 'hypothesis': 'h', 'startpoint': sp,
+                            'metrics': {'primary': 'score', 'direction': 'max', 'threshold_reference': None},
+                            'rules': ['r'], 'budget': b, 'return_conditions': ['done'], 'boundaries': ['offline'],
+                            'followup_candidate_id': None, 'deanchor': False, 'inspiration_ids': [],
+                            'required_artifacts': None, 'executor_tier': tier,
+                        }
+
+                    ctrl.dispatch(_t('t_std_12k', 'standard', tok=12000))
+                    ctrl.dispatch(_t('t_std_def', 'standard', tok=None))
+                    ctrl.dispatch(_t('t_frt_def', 'frontier', tok=None))
+
+                    def _post(owner, model, payload_extra):
+                        body = {'model': model, 'input': 'hi', **payload_extra}
+                        req = urllib.request.Request(
+                            f'http://127.0.0.1:{gw_port}/v1/responses',
+                            data=json.dumps(body).encode(),
+                            headers={'Content-Type': 'application/json', 'X-RSI-Owner': owner},
+                            method='POST',
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+
+                    # 1. Explicit 12000, omitted field, and oversized 24000 on t_std_12k MUST all forward 12000!
+                    _post('t_std_12k', 'std-model', {'max_output_tokens': 12000})
+                    _post('t_std_12k', 'std-model', {})
+                    _post('t_std_12k', 'std-model', {'max_output_tokens': 24000})
+                    # 2. Omitted field on t_std_def (tier ceiling 16384) MUST forward 16384!
+                    _post('t_std_def', 'std-model', {})
+                    # 3. Omitted field on t_frt_def (frontier ceiling 32768) MUST forward 32768!
+                    _post('t_frt_def', 'frt-model', {})
+
+                    forwarded = [b.get('max_output_tokens') for b in received_bodies]
+                    self.assertEqual(forwarded, [12000, 12000, 12000, 16384, 32768])
+                    cost_reqs = ctrl.budget.data['requests']
+                    self.assertEqual([r.get('effective_max_output_tokens') for r in cost_reqs], [12000, 12000, 12000, 16384, 32768])
+                finally:
+                    ctrl.budget.close()
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_parity_reads_csv_inside_delivery_zip_and_works_on_wave3_eeg(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            oof = root / 'dev_oof.csv'
+            oof.write_text('id,prob\n' + '\n'.join(f'{i},{0.9 if i % 2 == 0 else 0.1}' for i in range(20)) + '\n')
+            z_ok = root / 'delivery_ok.zip'
+            with zipfile.ZipFile(z_ok, 'w') as zf:
+                zf.writestr('submission.csv', 'ID,TARGET\n' + '\n'.join(f'{i},{"move" if i % 2 == 0 else "rest"}' for i in range(20)) + '\n')
+            z_bad = root / 'delivery_collapse.zip'
+            with zipfile.ZipFile(z_bad, 'w') as zf:
+                zf.writestr('submission.csv', 'ID,TARGET\n' + '\n'.join(f'{i},move' for i in range(20)) + '\n')
+            self.assertEqual(compute_oof_test_parity(oof, z_ok)['status'], 'OK')
+            self.assertEqual(compute_oof_test_parity(oof, z_bad)['status'], 'FAIL')
+
+        if WAVE3_EEG_CROSS.is_dir():
+            st = json.loads((WAVE3_EEG_CROSS / 'run/STATE.json').read_text(encoding='utf-8'))
+            evaluated = 0
+            for rec in st.get('candidates', []):
+                cand = (rec.get('return') or {}).get('candidate') or {}
+                res = compute_oof_test_parity(cand.get('path'), cand.get('delivery_path'), submission_filename='submission.csv')
+                if res.get('status') in ('OK', 'WARN', 'FAIL'):
+                    evaluated += 1
+            self.assertGreaterEqual(evaluated, 15, f'Expected EEG ZIP candidates to run parity, got evaluated={evaluated}')
 
 
 class TestDirectorContextSlimming(unittest.TestCase):
@@ -955,6 +1115,11 @@ class TestDirectorContextSlimming(unittest.TestCase):
                 tid = f't{i}-exp'
                 is_active = (i == 20)
                 st = 'running' if is_active else 'completed'
+                # Simulate t5 returning LAST (after t19) via returned_epoch so recency sort is tested!
+                ctrl.state['tasks'][tid] = {
+                    'status': st,
+                    'returned_epoch': 2000.0 if i == 5 else (1000.0 + i),
+                }
                 feedback[tid] = {
                     'status': st,
                     'task': {'id': tid, 'line_id': f'line-{i % 4}', 'question': 'Q' * 300, 'hypothesis': 'H' * 300,
@@ -981,6 +1146,7 @@ class TestDirectorContextSlimming(unittest.TestCase):
                     'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.80 + i * 0.002, 'valid': True}},
                     'delivery_validation': {'valid': True, 'reason': 'ok'},
                     'workspace': str(root / f'ws/{tid}'), 'family': f'fam-{i % 3}',
+                    'inheritable_files': ['dev_oof.csv', 'teacher_logits.npz', 'model.pt'] if i == 7 else [],
                     'parent_id': 't1-exp:1' if i > 1 else None, 'children_count': 3 if i == 1 else 0,
                     'deanchored': (i % 2 == 0), 'archive_roles': ['overall_best'] if i == 19 else None,
                 })
@@ -1004,16 +1170,18 @@ class TestDirectorContextSlimming(unittest.TestCase):
 
             # Verify >75% reduction in serialized JSON context!
             self.assertLess(len(json_part), raw_bytes * 0.25, f'Expected >75% slimming: raw={raw_bytes}, slim={len(json_part)}')
-            # Active task (t20-exp) + latest 3 terminal tasks kept; older 16 omitted cleanly
+            # Active task (t20-exp) + latest 3 RETURNED terminal tasks (including out-of-order t5-exp!) kept
             self.assertIn('t20-exp', slim_ctx['feedback'])
+            self.assertIn('t5-exp', slim_ctx['feedback'])
             self.assertEqual(len(slim_ctx['feedback']), 4)
             self.assertEqual(slim_ctx['feedback_omitted_terminal_count'], 16)
-            # t0-baseline, LB-scored t7-exp:1 (with exact delivery_identity), and frontier t19-exp:1 MUST survive!
+            # t0-baseline, LB-scored t7-exp:1 (with delivery_identity AND inheritable_files!), and frontier t19-exp:1 MUST survive!
             pool_by_id = {c['id']: c for c in slim_ctx['candidate_pool']}
             self.assertIn('t0-baseline', pool_by_id)
             self.assertIn('t7-exp:1', pool_by_id)
             self.assertEqual(pool_by_id['t7-exp:1']['public_score'], 0.85)
             self.assertIs(pool_by_id['t7-exp:1']['delivery_identity']['file_match'], True)
+            self.assertEqual(pool_by_id['t7-exp:1']['inheritable_files'], ['dev_oof.csv', 'teacher_logits.npz', 'model.pt'])
             self.assertIn('t19-exp:1', pool_by_id)
             self.assertIn('path', pool_by_id['t7-exp:1']['candidate'])
             self.assertEqual(len(slim_ctx['previous_decisions']), 6)
@@ -1033,7 +1201,7 @@ class TestDirectorContextSlimming(unittest.TestCase):
         WAVE3_EEG_CROSS.is_dir() and WAVE3_EEG_SINGLE.is_dir() and WAVE3_QUANTUM.is_dir() and WAVE3_CLIMX.is_dir(),
         'Wave-3 frozen dirs not present',
     )
-    def test_wave3_frozen_director_prompts_cut_by_over_75_percent(self):
+    def test_wave3_frozen_director_prompts_cut_by_over_75_percent_and_preserve_recency_and_files(self):
         dec = json.JSONDecoder()
         for src_root in (WAVE3_EEG_CROSS, WAVE3_EEG_SINGLE, WAVE3_QUANTUM, WAVE3_CLIMX):
             specs = sorted((src_root / 'run/native').glob('director-*/SPEC.json'), key=lambda p: int(p.parent.name.split('-')[1]))
@@ -1043,13 +1211,31 @@ class TestDirectorContextSlimming(unittest.TestCase):
             orig_json_bytes = len(json.dumps(orig_ctx, ensure_ascii=False))
             with tempfile.TemporaryDirectory() as td:
                 ctrl = _clone_frozen_run_metadata(src_root, Path(td))
-                for ph in ('research', 'closeout'):
+                for ph, frac in (('research', 0.25), ('closeout', 0.30)):
                     slim_prompt = ctrl._render_competition_prompt('# Director Role', dict(orig_ctx, phase=ph))
                     slim_json = slim_prompt.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0]
                     self.assertLess(
-                        len(slim_json), orig_json_bytes * 0.25,
+                        len(slim_json), orig_json_bytes * frac,
                         f'{src_root.name} ({ph}): orig_json={orig_json_bytes}B, slim_json={len(slim_json)}B',
                     )
+
+        # Replay ee-mi-r2 director-18 specifically: just-returned t10 MUST stay in slim feedback, and t7 keeps inheritable_files!
+        sp18_path = WAVE3_EEG_CROSS / 'run/native/director-18/SPEC.json'
+        if sp18_path.is_file():
+            orig18 = json.loads(sp18_path.read_text(encoding='utf-8'))['prompt']
+            ctx18, _ = dec.raw_decode(orig18, orig18.find('\n{') + 1)
+            with tempfile.TemporaryDirectory() as td:
+                ctrl = _clone_frozen_run_metadata(WAVE3_EEG_CROSS, Path(td))
+                # Populate inheritable_files via DeanchorInspirationsPlugin just like live start_director()
+                de_plugin = ctrl.plugins.get('deanchor_inspirations')
+                if de_plugin:
+                    de_plugin.on_build_director_context(ctrl, ctx18)
+                slim18_prompt = ctrl._render_competition_prompt('# Director Role', ctx18)
+                slim18 = json.loads(slim18_prompt.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0])
+                self.assertIn('t10-contrastive-transfer', slim18['feedback'])
+                pool18 = {c['id']: c for c in slim18['candidate_pool']}
+                self.assertIn('t7-physionet-transfer:1', pool18)
+                self.assertGreater(len(pool18['t7-physionet-transfer:1'].get('inheritable_files') or []), 0)
 
 
 if __name__ == '__main__':

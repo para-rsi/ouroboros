@@ -579,7 +579,7 @@ def synthesize_findings(run_summaries: list[dict[str, Any]]) -> list[dict[str, A
                 "integrations/kaggle-auto/plugins/hard_gates.py",
                 "integrations/kaggle-auto/director.py",
             ],
-            "recommended_fix": "Enable HardGatesPlugin consecutive [NO-OP] circuit breaker (limit=2) and keep frontier workers deepening viable stepping stones.",
+            "recommended_fix": "Surface diagnostics noop_streaks and anchor_no_gain_streak telemetry to Director (without hard auto-stop) and route frontier workers to deepen viable stepping stones.",
         })
 
     # 9. Worker tier collapse (standard==frontier Flash) or CPU/GPU compute mismatch
