@@ -7,12 +7,16 @@ Combines:
 Runs strictly on the host via `rsi_agent.host_tools.service`, never inside sandboxes.
 """
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 
 ARXIV_API = 'https://export.arxiv.org/api/query'
@@ -435,8 +439,52 @@ def format_papers_markdown(papers, max_abstract=360):
     return '\n'.join(lines)
 
 
+def _paper_search_cache_key(q, cite_ref, req_sources, sort, year_from, count):
+    norm_q = re.sub(r'\s+', ' ', (q or '').strip().lower())
+    norm_cite = re.sub(r'\s+', ' ', (cite_ref or '').strip().lower())
+    norm_srcs = sorted({str(s).strip().lower() for s in (req_sources or ()) if str(s).strip()})
+    payload = json.dumps({
+        'q': norm_q,
+        'citations_of': norm_cite,
+        'sources': norm_srcs,
+        'sort': sort,
+        'year_from': int(year_from) if year_from is not None else None,
+        'count': int(count),
+    }, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _read_paper_cache(cache_dir, key):
+    if not cache_dir:
+        return None
+    path = Path(cache_dir) / f'{key}.json'
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get('status') == 'ok':
+        return {**data, 'cached': True}
+    return None
+
+
+def _write_paper_cache(cache_dir, key, record):
+    if not cache_dir or not isinstance(record, dict) or record.get('status') != 'ok':
+        return
+    try:
+        folder = Path(cache_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f'{key}.json'
+        tmp = folder / f'.{key}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp'
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
 def paper_search(query='', sources=None, sort='relevance', year_from=None,
-                 citations_of=None, count=10, timeout=30.0):
+                 citations_of=None, count=10, timeout=30.0, cache_dir=None):
     """Unified scholarly search + 1-hop forward citation lookup."""
     q = (query or '').strip()
     cite_ref = (citations_of or '').strip()
@@ -445,6 +493,11 @@ def paper_search(query='', sources=None, sort='relevance', year_from=None,
     count = max(1, min(25, int(count or 10)))
     req_sources = list(sources or ('arxiv', 'openalex'))
     sort = sort if sort in ('relevance', 'date', 'citations') else 'relevance'
+    cache_key = _paper_search_cache_key(q, cite_ref, req_sources, sort, year_from, count) if cache_dir else None
+    if cache_key:
+        cached = _read_paper_cache(cache_dir, cache_key)
+        if cached is not None:
+            return cached
     per_source_timeout = max(4.0, min(25.0, float(timeout) * 0.85))
 
     tasks = []
@@ -495,7 +548,7 @@ def paper_search(query='', sources=None, sort='relevance', year_from=None,
     header = ''
     if anchor:
         header = f"Anchor: {anchor.get('title')} ({anchor.get('published')}, cites={anchor.get('cited_by_count')}, {anchor.get('url')})\n\n"
-    return {
+    result = {
         'status': 'ok',
         'count': len(papers),
         'anchor': anchor,
@@ -503,3 +556,6 @@ def paper_search(query='', sources=None, sort='relevance', year_from=None,
         'text': header + format_papers_markdown(papers),
         'warnings': warnings,
     }
+    if cache_key and not warnings:
+        _write_paper_cache(cache_dir, cache_key, result)
+    return result

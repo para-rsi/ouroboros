@@ -21,6 +21,16 @@ from rsi_agent.tools import PUBLIC_TOOLS
 CAPABILITIES = PUBLIC_TOOLS
 
 
+def _optional_binding(workspace):
+    if not workspace:
+        return {}
+    try:
+        data = load(Path(workspace) / 'control/BASELINE_SUPPORT.json')
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def execute(tool, arguments, workspace, end):
     if tool == 'web_search':
         from rsi_agent.host_tools.search import search, facts_block
@@ -40,6 +50,10 @@ def execute(tool, arguments, workspace, end):
     if tool == 'paper_search':
         from rsi_agent.host_tools.academic import paper_search
         timeout = max(2.0, min(60.0, end - time.time()))
+        binding = _optional_binding(workspace)
+        cache_dir = binding.get('paper_search_cache_dir') or (
+            str(Path(workspace) / 'artifacts/mcp-search/paper-cache') if workspace else None
+        )
         return paper_search(
             query=arguments.get('query', ''),
             sources=arguments.get('sources'),
@@ -48,10 +62,12 @@ def execute(tool, arguments, workspace, end):
             citations_of=arguments.get('citations_of'),
             count=arguments.get('count') or 10,
             timeout=timeout,
+            cache_dir=cache_dir,
         )
     if tool == 'deep_research':
         from rsi_agent.host_tools.deep_research import deep_research
         timeout = max(10.0, min(180.0, end - time.time()))
+        binding = _optional_binding(workspace)
         return deep_research(
             question=arguments['question'],
             seed_papers=arguments.get('seed_papers'),
@@ -61,6 +77,7 @@ def execute(tool, arguments, workspace, end):
             fetch_top=arguments.get('fetch_top') if arguments.get('fetch_top') is not None else 2,
             workspace=workspace,
             timeout=timeout,
+            research_store_dir=binding.get('research_store_dir'),
         )
     if tool != 'kaggle_read':
         raise ValueError('Unsupported public research tool')

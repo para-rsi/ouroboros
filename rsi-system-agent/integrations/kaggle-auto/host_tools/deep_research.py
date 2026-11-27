@@ -8,7 +8,9 @@ Pipeline (all executed on the host to keep sandboxed agent context small and cle
    persisted under `<workspace>/artifacts/research/` when a workspace is bound.
 """
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
+import fcntl
+import hashlib
 import json
 import math
 import os
@@ -278,15 +280,7 @@ def _synthesize(question, domains, papers, web_results, fetched_pages, timeout=4
     ).strip()
 
 
-def _save_report(workspace, question, plan, summary, papers, web_results, warnings):
-    if not workspace:
-        return None
-    ws = Path(workspace)
-    out_dir = ws / 'artifacts' / 'research'
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    fname = f'deep-research-{stamp}-{uuid.uuid4().hex[:6]}.md'
-    path = out_dir / fname
+def _format_report_markdown(stamp, question, plan, summary, papers, web_results, warnings):
     parts = [
         f'# Deep Research Report ({stamp})\n',
         f'- **Question**: {question}',
@@ -304,19 +298,187 @@ def _save_report(workspace, question, plan, summary, papers, web_results, warnin
         parts.append('\n\n## Raw Web Results\n')
         for idx, r in enumerate(web_results[:10], 1):
             parts.append(f"{idx}. [{r.get('date') or '-'}] **{r.get('title', '')}** — {r.get('url', '')}")
-    path.write_text('\n'.join(parts) + '\n', encoding='utf-8')
+    return '\n'.join(parts) + '\n'
+
+
+def _save_report(workspace, question, plan, summary, papers, web_results, warnings):
+    if not workspace:
+        return None
+    ws = Path(workspace)
+    out_dir = ws / 'artifacts' / 'research'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    fname = f'deep-research-{stamp}-{uuid.uuid4().hex[:6]}.md'
+    path = out_dir / fname
+    path.write_text(_format_report_markdown(stamp, question, plan, summary, papers, web_results, warnings), encoding='utf-8')
     try:
         return str(path.relative_to(ws))
     except ValueError:
         return str(path)
 
 
+def research_dedup_key(question, domains=None, year_from=None, seed_papers=None):
+    """Canonical normalized key for cross-turn / cross-role deep_research deduplication."""
+    norm_q = re.sub(r'\s+', ' ', (question or '').strip().lower())
+    norm_doms = sorted({re.sub(r'\s+', ' ', str(d).strip().lower()) for d in (domains or []) if str(d).strip()})
+    norm_seeds = sorted({re.sub(r'\s+', ' ', str(s).strip().lower()) for s in (seed_papers or []) if str(s).strip()})
+    payload = json.dumps({
+        'q': norm_q,
+        'domains': norm_doms,
+        'year_from': int(year_from) if year_from is not None else None,
+        'seed_papers': norm_seeds,
+    }, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _extract_summary_lines(summary, limit=3, max_line_chars=160):
+    lines = []
+    for raw in str(summary or '').splitlines():
+        s = raw.strip()
+        if not s or s.startswith('#') or s == '---':
+            continue
+        clean = re.sub(r'^[-*•\d.)\s]+', '', s).strip()
+        if not clean:
+            continue
+        lines.append(clean[:max_line_chars])
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp')
+    tmp.write_text(text, encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _load_research_index(store_dir):
+    idx_path = Path(store_dir) / 'INDEX.json'
+    if not idx_path.is_file():
+        return {'version': 1, 'items': []}
+    try:
+        data = json.loads(idx_path.read_text(encoding='utf-8'))
+        if isinstance(data, dict) and isinstance(data.get('items'), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {'version': 1, 'items': []}
+
+
+def _find_cached_research(store_dir, dedup_key):
+    if not store_dir:
+        return None
+    store = Path(store_dir)
+    idx = _load_research_index(store)
+    for item in reversed(idx.get('items') or []):
+        if not isinstance(item, dict) or item.get('normalized_key') != dedup_key:
+            continue
+        report_p = Path(item.get('report_path') or '')
+        if not report_p.is_file() and item.get('report_file'):
+            report_p = store / item['report_file']
+        if not report_p.is_file():
+            continue
+        meta_p = store / f"{item.get('id', '')}.meta.json"
+        meta = {}
+        if meta_p.is_file():
+            try:
+                loaded = json.loads(meta_p.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                meta = {}
+        summary = meta.get('summary')
+        if not summary:
+            try:
+                summary = report_p.read_text(encoding='utf-8', errors='replace')[:4000]
+            except OSError:
+                continue
+        return {
+            'status': 'ok',
+            'summary': summary,
+            'report_path': str(report_p),
+            'store_report_path': str(report_p),
+            'research_id': item.get('id'),
+            'queries_used': meta.get('queries_used') or {},
+            'papers': meta.get('papers') or [],
+            'web_results': meta.get('web_results') or [],
+            'warnings': [],
+            'deduped': True,
+            'completed_at': item.get('created_utc'),
+        }
+    return None
+
+
+def _persist_research_store(store_dir, dedup_key, question, domains, year_from, seed_papers,
+                            plan, summary, papers, web_results, warnings, compact_papers, compact_web):
+    if not store_dir:
+        return None, None
+    store = Path(store_dir)
+    store.mkdir(parents=True, exist_ok=True)
+    lock_path = store / '.index.lock'
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    entry_id = f'dr-{stamp}-{uuid.uuid4().hex[:6]}'
+    fname = f'{entry_id}.md'
+    report_path = store / fname
+    meta_path = store / f'{entry_id}.meta.json'
+    created_utc = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    md_text = _format_report_markdown(stamp, question, plan, summary, papers, web_results, warnings)
+    meta_payload = {
+        'id': entry_id,
+        'question': question,
+        'normalized_key': dedup_key,
+        'summary': summary,
+        'queries_used': plan,
+        'papers': compact_papers,
+        'web_results': compact_web,
+        'created_utc': created_utc,
+    }
+    with lock_path.open('a+', encoding='utf-8') as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            idx = _load_research_index(store)
+            for existing in idx.get('items') or []:
+                if isinstance(existing, dict) and existing.get('normalized_key') == dedup_key:
+                    ep = Path(existing.get('report_path') or '')
+                    if ep.is_file():
+                        return existing.get('id'), str(ep)
+            _atomic_write_text(report_path, md_text)
+            _atomic_write_text(meta_path, json.dumps(meta_payload, ensure_ascii=False))
+            idx.setdefault('items', []).append({
+                'id': entry_id,
+                'question': question,
+                'normalized_key': dedup_key,
+                'domains': list(domains or []),
+                'year_from': int(year_from) if year_from is not None else None,
+                'seed_papers': list(seed_papers or []),
+                'summary_lines': _extract_summary_lines(summary),
+                'report_file': fname,
+                'report_path': str(report_path),
+                'created_utc': created_utc,
+                'created_epoch': time.time(),
+                'paper_count': len(compact_papers),
+                'web_count': len(compact_web),
+            })
+            _atomic_write_text(store / 'INDEX.json', json.dumps(idx, ensure_ascii=False, indent=2))
+            return entry_id, str(report_path)
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
 def deep_research(question, seed_papers=None, domains=None, year_from=None,
-                  max_papers=12, fetch_top=2, workspace=None, timeout=150.0):
+                  max_papers=12, fetch_top=2, workspace=None, timeout=150.0,
+                  research_store_dir=None):
     """Run the 4-step host-side deep research loop and return a compact cited brief."""
     q = (question or '').strip()
     if not q:
         raise ValueError('question is required for deep_research')
+    dedup_key = research_dedup_key(q, domains=domains, year_from=year_from, seed_papers=seed_papers)
+    if research_store_dir:
+        cached = _find_cached_research(research_store_dir, dedup_key)
+        if cached is not None:
+            return cached
     deadline = time.time() + max(15.0, float(timeout))
     max_papers = max(3, min(20, int(max_papers or 12)))
     fetch_top = max(0, min(3, int(fetch_top if fetch_top is not None else 2)))
@@ -468,12 +630,59 @@ def deep_research(question, seed_papers=None, domains=None, year_from=None,
         {'title': r.get('title'), 'url': r.get('url'), 'date': r.get('date')}
         for r in web_results[:8]
     ]
-    return {
+    research_id = None
+    store_report_path = None
+    if research_store_dir:
+        try:
+            research_id, store_report_path = _persist_research_store(
+                research_store_dir, dedup_key, q, domains, year_from, seed_papers,
+                plan, summary, papers, web_results, warnings, compact_papers, compact_web,
+            )
+        except Exception as exc:
+            warnings.append(f'save_research_store:{type(exc).__name__}')
+    out = {
         'status': 'ok',
         'summary': summary,
-        'report_path': report_path,
+        'report_path': report_path or store_report_path,
         'queries_used': plan,
         'papers': compact_papers,
         'web_results': compact_web,
         'warnings': warnings,
     }
+    if research_id:
+        out['research_id'] = research_id
+        out['store_report_path'] = store_report_path
+        out['deduped'] = False
+    return out
+
+
+def _cli_main():
+    import argparse
+    p = argparse.ArgumentParser(description='Run bounded host-side deep_research into a persistent store.')
+    p.add_argument('--question', required=True)
+    p.add_argument('--store', required=True, type=Path)
+    p.add_argument('--output', required=True, type=Path)
+    p.add_argument('--domains-json', default='[]')
+    p.add_argument('--seed-papers-json', default='[]')
+    p.add_argument('--year-from', type=int, default=None)
+    p.add_argument('--timeout', type=float, default=150.0)
+    a = p.parse_args()
+    try:
+        domains = json.loads(a.domains_json) if a.domains_json else []
+        seeds = json.loads(a.seed_papers_json) if a.seed_papers_json else []
+        res = deep_research(
+            question=a.question,
+            domains=domains if isinstance(domains, list) else [],
+            seed_papers=seeds if isinstance(seeds, list) else [],
+            year_from=a.year_from,
+            timeout=a.timeout,
+            research_store_dir=a.store,
+        )
+    except Exception as exc:
+        res = {'status': 'error', 'error_type': type(exc).__name__, 'error': str(exc)[:300]}
+    _atomic_write_text(a.output, json.dumps(res, ensure_ascii=False))
+    return 0 if res.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(_cli_main())
