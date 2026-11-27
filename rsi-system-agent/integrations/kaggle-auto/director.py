@@ -1283,6 +1283,7 @@ class Controller:
             for r in scored if not r['delivery_valid']
         ]
         unscored = [r['task_id'] for r in scored if r['public_score'] is None and r['dev_score'] is None]
+        lb_tie_break = {'enabled': False, 'applied': False, 'epsilon': 0.0, 'protocol_validity': None, 'band_ids': []}
         if self.config.get('evaluation') or self.config.get('selection') or self.config['condition'] == 'I':
             eligible = [r for r in scored if r['delivery_valid'] and (r['public_score'] is not None or r['dev_score'] is not None)]
             if self._is_competition():
@@ -1294,6 +1295,39 @@ class Controller:
                     r['idx'],
                     r['task_id'],
                 ))
+                # Guarded LB noise-band tie-break: ONLY when explicitly configured (lb_tie_epsilon > 0)
+                # AND file-exact CV/LB protocol_validity is proven 'predictive' (never overrides unaligned CV!).
+                lb_tie_eps = float((self.config.get('selection') or {}).get('lb_tie_epsilon', 0.0) or 0.0)
+                if lb_tie_eps > 0.0 and eligible and eligible[0]['public_score'] is not None:
+                    from rsi_agent.plugins.hard_gates import compute_protocol_validity
+                    pts = [
+                        (r['id'], float(r['dev_score']), float(r['public_score']))
+                        for r in scored
+                        if r['file_match'] is not False and r['dev_score'] is not None and r['public_score'] is not None
+                    ]
+                    pv = compute_protocol_validity(pts, mode=mode)
+                    lb_tie_break.update(enabled=True, epsilon=lb_tie_eps, protocol_validity=pv['status'])
+                    if pv['status'] == 'predictive':
+                        top_lb = float(eligible[0]['public_score'])
+                        sign = 1.0 if mode == 'max' else -1.0
+                        in_band = [
+                            r for r in eligible
+                            if r['public_score'] is not None
+                            and r['file_match'] is not False
+                            and r['dev_score'] is not None
+                            and (sign * (top_lb - float(r['public_score']))) <= lb_tie_eps + 1e-12
+                        ]
+                        if len(in_band) >= 2:
+                            band_ids = {r['id'] for r in in_band}
+                            in_band.sort(key=lambda r: (
+                                -r['dev_score'] if mode == 'max' else r['dev_score'],
+                                -r['public_score'] if mode == 'max' else r['public_score'],
+                                0 if r['id'] == 't0-baseline' else 1,
+                                r['idx'],
+                            ))
+                            rest = [r for r in eligible if r['id'] not in band_ids]
+                            eligible = in_band + rest
+                            lb_tie_break.update(applied=True, band_ids=[r['id'] for r in in_band])
             else:
                 eligible.sort(key=lambda r: (
                     (-r['dev_score'] if mode == 'max' else r['dev_score']),
@@ -1309,6 +1343,7 @@ class Controller:
             'by_id': by_id,
             'incomplete': incomplete,
             'unscored': unscored,
+            'lb_tie_break': lb_tie_break,
         }
 
     def _board_path(self):
@@ -1660,6 +1695,9 @@ class Controller:
             t0_desc, str(self.root / 'inputs/startpoint'),
         )
         entries = []
+        diag_plugin = self.plugins.get('diagnostics') or self.plugins.get('hard_gates')
+        dg = diag_plugin.summary(self, ranking=ranking) if (diag_plugin is not None and hasattr(diag_plugin, 'summary')) else None
+        unc_map = (dg.get('candidate_uncertainty') or {}) if isinstance(dg, dict) else {}
         cand_tids = set()
         for idx, rec in enumerate(self.state.get('candidates', [])):
             tid = rec.get('task_id', '')
@@ -1683,6 +1721,12 @@ class Controller:
             parity_st = (rec.get('parity') or {}).get('status')
             if parity_st in ('FAIL', 'WARN'):
                 summary = f"[PARITY_{parity_st}] {summary}"[:100]
+            unc = unc_map.get(rec_id)
+            if isinstance(unc, dict):
+                if unc.get('diff_vs_best'):
+                    summary = f"[diff={unc['diff_vs_best']}] {summary}"[:100]
+                elif unc.get('approx_se') is not None:
+                    summary = f"[±{unc['approx_se']:.3f}, n={unc['n']}] {summary}"[:100]
             entries.append((idx, pub_val, dev_val, (
                 str(rec_id), str(line), str(ret.get('status') or '-'),
                 f'{dev_val:.6f}' if dev_val is not None else '-',
@@ -1728,9 +1772,7 @@ class Controller:
         stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
         gate_note = ' | **DUAL-ISLAND GATE ACTIVE** (need >=1 explore slot: deanchor=true / stepping-stone / fresh deep_research)' if health['dual_island_gate_active'] else ''
         diag_note = ''
-        diag_plugin = self.plugins.get('diagnostics') or self.plugins.get('hard_gates')
-        if diag_plugin is not None and hasattr(diag_plugin, 'summary'):
-            dg = diag_plugin.summary(self, ranking=ranking)
+        if isinstance(dg, dict):
             pv = dg['protocol_validity']
             pv_str = f"{pv['status']}({pv['concordant_pairs']}/{pv['total_pairs']})" if pv['total_pairs'] else pv['status']
             ex_cnt = len(dg['noop_exhausted_tasks'])
@@ -4481,6 +4523,7 @@ class Controller:
             self.state['selection_audit'] = {
                 'metric': ranking['metric'],
                 'eligible': [row['task_id'] for row in eligible],
+                'lb_tie_break': ranking.get('lb_tie_break'),
                 'eligible_ids': [row['id'] for row in eligible],
                 'dual_ruler_public_scores': {row['task_id']: row['public_score'] for row in eligible if row['public_score'] is not None},
                 'ranked_deliverables': [

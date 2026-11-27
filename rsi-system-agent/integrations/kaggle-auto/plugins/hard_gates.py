@@ -17,6 +17,7 @@ import hashlib
 import io
 import math
 from pathlib import Path
+import random
 import zipfile
 
 from rsi_agent.plugins.plugin_api import ControllerPlugin
@@ -290,6 +291,236 @@ def compute_oof_test_parity(
     }
 
 
+_TRUTH_COL_NAMES = frozenset({'y_true', 'label', 'target_true', 'true', 'ground_truth', 'actual'})
+
+
+def _read_oof_table(path: Path) -> dict | None:
+    """Read CSV prediction column (+ optional ID and ground-truth columns) with stdlib only."""
+    if not path.is_file() or path.suffix.lower() != '.csv':
+        return None
+    try:
+        st = path.stat()
+        if st.st_size == 0 or st.st_size > _MAX_PARITY_CSV_BYTES:
+            return None
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    reader = csv.reader(io.StringIO(raw_bytes.decode('utf-8', errors='replace'), newline=''))
+    header = next(reader, None)
+    if not header:
+        return None
+    cols = [c.strip() for c in header]
+    lows = [c.lower() for c in cols]
+
+    id_idx = next((i for i, c in enumerate(lows) if c in _ID_COL_NAMES), None)
+    truth_idx = next((i for i, c in enumerate(lows) if c in _TRUTH_COL_NAMES), None)
+
+    pred_idx = None
+    preferred = ('pred', 'prediction', 'prob', 'proba', 'p_move', 'score', 'logit', 'target', 'y_pred')
+    for idx, low in enumerate(lows):
+        if idx == truth_idx or idx == id_idx:
+            continue
+        if any(low == p or low.startswith(p + '_') or low.endswith('_' + p) for p in preferred):
+            pred_idx = idx
+            break
+    if pred_idx is None:
+        for idx in range(len(lows) - 1, -1, -1):
+            if idx != truth_idx and idx != id_idx and lows[idx] not in _META_COL_NAMES:
+                pred_idx = idx
+                break
+    if pred_idx is None:
+        return None
+
+    ids: list[str] = []
+    preds_raw: list[str] = []
+    preds_num: list[float] = []
+    truths_raw: list[str] = []
+    truths_num: list[float] = []
+    pred_all_num = True
+    truth_all_num = True
+    for row_i, row in enumerate(reader):
+        if not row or pred_idx >= len(row):
+            continue
+        pv = row[pred_idx].strip()
+        if not pv:
+            continue
+        ids.append(row[id_idx].strip() if (id_idx is not None and id_idx < len(row)) else str(row_i))
+        preds_raw.append(pv)
+        fp = _try_float(pv)
+        if fp is None:
+            pred_all_num = False
+        else:
+            preds_num.append(fp)
+        if truth_idx is not None and truth_idx < len(row):
+            tv = row[truth_idx].strip()
+            truths_raw.append(tv)
+            ft = _try_float(tv)
+            if ft is None:
+                truth_all_num = False
+            else:
+                truths_num.append(ft)
+    if not preds_raw:
+        return None
+    has_truth = truth_idx is not None and len(truths_raw) == len(preds_raw)
+    return {
+        'n': len(preds_raw),
+        'pred_col': cols[pred_idx],
+        'truth_col': cols[truth_idx] if has_truth else None,
+        'ids': ids,
+        'preds_raw': preds_raw,
+        'preds_num': preds_num if (pred_all_num and len(preds_num) == len(preds_raw)) else None,
+        'truths_raw': truths_raw if has_truth else None,
+        'truths_num': truths_num if (has_truth and truth_all_num and len(truths_num) == len(preds_raw)) else None,
+        'sha256': sha,
+    }
+
+
+def _mcnemar_exact_two_sided(b: int, c: int) -> float:
+    n = b + c
+    if n <= 0:
+        return 1.0
+    if n <= 500:
+        k_min = min(b, c)
+        tail = sum(math.comb(n, k) for k in range(0, k_min + 1)) / (2 ** n)
+        return min(1.0, 2.0 * tail)
+    z = max(0.0, abs(b - c) - 1.0) / math.sqrt(n)
+    return min(1.0, math.erfc(z / math.sqrt(2.0)))
+
+
+def compute_candidate_uncertainty_and_diff(
+    cand_oof_path: str | Path | None,
+    best_oof_path: str | Path | None = None,
+    *,
+    dev_score: float | None = None,
+    best_dev_score: float | None = None,
+    metric_mode: str = 'max',
+) -> dict:
+    """Compute zero-truth prediction disagreement + sample-size SE, and exact paired test when y_true is present."""
+    if not cand_oof_path:
+        return {'status': 'SKIPPED', 'reason': 'missing_path'}
+    p_cand = Path(cand_oof_path)
+    if p_cand.suffix.lower() != '.csv':
+        return {'status': 'SKIPPED', 'reason': 'non_csv_oof'}
+    t_cand = _read_oof_table(p_cand)
+    if t_cand is None:
+        return {'status': 'SKIPPED', 'reason': 'unreadable_or_oversize_csv'}
+
+    n_samples = t_cand['n']
+    approx_se = None
+    if isinstance(dev_score, (int, float)) and 0.0 < float(dev_score) < 1.0 and n_samples > 0:
+        approx_se = round(math.sqrt(float(dev_score) * (1.0 - float(dev_score)) / n_samples), 5)
+
+    out: dict = {
+        'status': 'OK',
+        'n_samples': n_samples,
+        'binomial_approx_se': approx_se,
+    }
+    if not best_oof_path or Path(best_oof_path).resolve() == p_cand.resolve():
+        out['is_reference_best'] = True
+        return out
+
+    p_best = Path(best_oof_path)
+    if p_best.suffix.lower() != '.csv':
+        return out
+    t_best = _read_oof_table(p_best)
+    if t_best is None:
+        return out
+
+    # Align rows by ID if unique IDs match, else by row index when lengths match.
+    pairs: list[tuple[int, int]] = []
+    if len(set(t_cand['ids'])) == t_cand['n'] and len(set(t_best['ids'])) == t_best['n']:
+        best_idx_map = {k: i for i, k in enumerate(t_best['ids'])}
+        pairs = [(i, best_idx_map[k]) for i, k in enumerate(t_cand['ids']) if k in best_idx_map]
+    elif t_cand['n'] == t_best['n']:
+        pairs = [(i, i) for i in range(t_cand['n'])]
+    if len(pairs) < 10:
+        return out
+
+    aligned_n = len(pairs)
+    diff_count = 0
+    abs_diffs: list[float] = []
+    both_num = t_cand['preds_num'] is not None and t_best['preds_num'] is not None
+    if both_num:
+        c_num = t_cand['preds_num']
+        b_num = t_best['preds_num']
+        for ci, bi in pairs:
+            d = abs(c_num[ci] - b_num[bi])
+            abs_diffs.append(d)
+            if d > 1e-6:
+                diff_count += 1
+    else:
+        c_raw = t_cand['preds_raw']
+        b_raw = t_best['preds_raw']
+        for ci, bi in pairs:
+            if c_raw[ci].lower() != b_raw[bi].lower():
+                diff_count += 1
+
+    diff_rate = round(diff_count / aligned_n, 5)
+    out.update({
+        'aligned_n': aligned_n,
+        'diff_vs_best_count': diff_count,
+        'diff_vs_best_rate': diff_rate,
+    })
+    if abs_diffs:
+        out['pred_mad_vs_best'] = round(sum(abs_diffs) / aligned_n, 5)
+    if isinstance(dev_score, (int, float)) and isinstance(best_dev_score, (int, float)):
+        out['delta_dev'] = round(float(dev_score) - float(best_dev_score), 6)
+
+    # Exact paired test ONLY when ground-truth column is explicitly present in both OOF CSVs.
+    if t_cand['truths_raw'] is not None and t_best['truths_raw'] is not None:
+        c_truth = t_cand['truths_raw']
+        is_discrete = (not both_num) or (
+            set(t_cand['preds_num']) <= {0.0, 1.0} and set(t_best['preds_num']) <= {0.0, 1.0}
+        )
+        if is_discrete:
+            b_cnt = 0  # cand right, best wrong
+            c_cnt = 0  # best right, cand wrong
+            for ci, bi in pairs:
+                y_str = c_truth[ci].lower()
+                c_ok = t_cand['preds_raw'][ci].lower() == y_str
+                b_ok = t_best['preds_raw'][bi].lower() == y_str
+                if c_ok and not b_ok:
+                    b_cnt += 1
+                elif b_ok and not c_ok:
+                    c_cnt += 1
+            delta = (b_cnt - c_cnt) / aligned_n
+            se_paired = math.sqrt(max(0.0, (b_cnt + c_cnt) - ((b_cnt - c_cnt) ** 2) / aligned_n)) / aligned_n
+            pval = _mcnemar_exact_two_sided(b_cnt, c_cnt)
+            out['paired_test'] = {
+                'method': 'mcnemar',
+                'b_cand_wins': b_cnt,
+                'c_best_wins': c_cnt,
+                'delta': round(delta, 5),
+                'ci95': [round(delta - 1.96 * se_paired, 5), round(delta + 1.96 * se_paired, 5)],
+                'p_value': round(pval, 5),
+                'significant': bool(pval < 0.05),
+            }
+        elif t_cand['truths_num'] is not None:
+            # Paired bootstrap on per-sample negative MAE gain (higher = candidate better)
+            sign = 1.0 if metric_mode == 'max' else -1.0
+            c_tnum = t_cand['truths_num']
+            c_pnum = t_cand['preds_num']
+            b_pnum = t_best['preds_num']
+            # Improvement in error: best_err - cand_err (>0 means candidate has smaller error)
+            diffs = [abs(b_pnum[bi] - c_tnum[ci]) - abs(c_pnum[ci] - c_tnum[ci]) for ci, bi in pairs]
+            mean_d = sum(diffs) / aligned_n
+            rng = random.Random(42)
+            boots = []
+            for _ in range(200):
+                s = sum(diffs[rng.randrange(aligned_n)] for _ in range(aligned_n)) / aligned_n
+                boots.append(s)
+            boots.sort()
+            lo, hi = boots[5], boots[194]
+            out['paired_test'] = {
+                'method': 'paired_bootstrap_mae_gain',
+                'delta': round(mean_d * (1.0 if sign > 0 else 1.0), 5),
+                'ci95': [round(lo, 5), round(hi, 5)],
+                'significant': bool(lo > 0.0 or hi < 0.0),
+            }
+    return out
+
+
 def compute_protocol_validity(points: list[tuple[str, float, float]], mode: str = 'max', *, min_pairs: int = 3) -> dict:
     """Assess whether local_dev ordering agrees with real external public_score.
 
@@ -453,6 +684,75 @@ class HardGatesPlugin(ControllerPlugin):
                 rec['parity'] = {'status': 'SKIPPED', 'reason': 'default_not_audited'}
             rec['parity']['scored_file_parity'] = sec
 
+    def _candidate_uncertainty_map(self, controller, ranking) -> dict[str, dict]:
+        """Cached zero-truth disagreement + SE (+ paired test when y_true present) for CSV candidates."""
+        if not isinstance(ranking, dict) or not isinstance(ranking.get('scored'), list):
+            return {}
+        mode = ranking.get('mode') or 'max'
+        sign = 1.0 if mode == 'max' else -1.0
+        csv_rows = []
+        for row in ranking['scored']:
+            cand = ((row.get('return') or {}).get('candidate') or {})
+            oof_p = cand.get('path')
+            if not oof_p or not str(oof_p).lower().endswith('.csv'):
+                continue
+            if row.get('dev_score') is None:
+                continue
+            p = Path(oof_p)
+            if not p.is_file():
+                continue
+            csv_rows.append((row, p))
+        if not csv_rows:
+            return {}
+        best_row, best_path = max(csv_rows, key=lambda item: sign * float(item[0]['dev_score']))
+        best_id = best_row.get('id') or best_row.get('task_id') or ''
+        best_dev = float(best_row['dev_score'])
+        try:
+            bst = best_path.stat()
+            best_sig = (str(best_path.resolve()), bst.st_mtime_ns, bst.st_size)
+        except OSError:
+            return {}
+        cache = getattr(self, '_uncertainty_cache', None)
+        if cache is None:
+            cache = {}
+            self._uncertainty_cache = cache
+        # Focus on top-8 by dev_score + latest 4 candidates so work stays bounded on huge runs.
+        by_dev = sorted(csv_rows, key=lambda item: sign * float(item[0]['dev_score']), reverse=True)
+        selected = []
+        seen_ids = set()
+        for item in by_dev[:8] + csv_rows[-4:]:
+            cid = item[0].get('id') or item[0].get('task_id') or ''
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                selected.append(item)
+        result: dict[str, dict] = {}
+        for row, p in selected:
+            cid = row.get('id') or row.get('task_id') or ''
+            try:
+                st = p.stat()
+                ck = (cid, best_id, (str(p.resolve()), st.st_mtime_ns, st.st_size), best_sig, round(float(row['dev_score']), 6), round(best_dev, 6))
+            except OSError:
+                continue
+            if ck not in cache:
+                cache[ck] = compute_candidate_uncertainty_and_diff(
+                    p, best_path, dev_score=float(row['dev_score']), best_dev_score=best_dev, metric_mode=mode,
+                )
+            u = cache[ck]
+            if u.get('status') == 'OK':
+                compact = {'n': u['n_samples'], 'ref_best': best_id}
+                if u.get('binomial_approx_se') is not None:
+                    compact['approx_se'] = u['binomial_approx_se']
+                if u.get('diff_vs_best_count') is not None:
+                    compact['diff_vs_best'] = f"{u['diff_vs_best_count']}/{u['aligned_n']} ({u['diff_vs_best_rate']:.1%})"
+                    compact['diff_count'] = u['diff_vs_best_count']
+                    compact['diff_rate'] = u['diff_vs_best_rate']
+                if u.get('delta_dev') is not None:
+                    compact['delta_dev'] = u['delta_dev']
+                if u.get('paired_test'):
+                    compact['paired_test'] = u['paired_test']
+                result[cid] = compact
+        return result
+
     def summary(self, controller, ranking=None) -> dict:
         if ranking is None and hasattr(controller, 'rank_candidates'):
             ranking = controller.rank_candidates()
@@ -460,6 +760,7 @@ class HardGatesPlugin(ControllerPlugin):
         streaks = self._task_consecutive_noops(controller)
         flagged = self.exhausted_tasks(controller)
         pv = self.protocol_validity(controller, ranking=ranking)
+        uncertainty = self._candidate_uncertainty_map(controller, ranking)
         parity_alerts = []
         for rec in controller.state.get('candidates', []):
             p = rec.get('parity')
@@ -483,13 +784,16 @@ class HardGatesPlugin(ControllerPlugin):
                     'audited_zip_member': sec.get('audited_zip_member'),
                     'issues': sec.get('issues', []),
                 })
-        return {
+        out = {
             'mode': 'diagnostic_only',
             'protocol_validity': pv,
             'noop_streaks': streaks,
             'noop_exhausted_tasks': flagged,
             'parity_alerts': parity_alerts[-10:],
         }
+        if uncertainty:
+            out['candidate_uncertainty'] = uncertainty
+        return out
 
     def prompt_guidance(self, role, controller):
         if role == 'director':
