@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "update_id": "u1-early-mid-timing-20261127",
+  "created_at": "2026-11-27T13:17:00+08:00",
+  "update_target": "P",
+  "u_method_ref": "skills/rsi-agent/references/learning.md",
+  "in_round_freeze_preserved": true,
+  "parent": {
+    "p_path": "skills/rsi-agent-competition",
+    "entrypoint": "SKILL.md",
+    "git_commit": "96f9373",
+    "sha256": "2b94f27cdccd7235e640261d697a52fc6971985909df74b66e366c18b2a4840f"
+  },
+  "candidate": {
+    "p_path": "skills/rsi-agent-competition-u1",
+    "entrypoint": "SKILL.md",
+    "sha256": "eb9d11c9ad89a935ba98efbb205db3af5d8c23296fdf7a54e10bbec5689a8e84"
+  },
+  "replaced_clause": "- **本地快筛 + 真实公榜终裁**：用无泄漏本地 `dev/OOF` 或官方离线验证器快筛；以真实 Kaggle `mid_submit` 返回的 `public_score` 为刷新地板与终选最高裁判，留 `>=1` 次给 final。",
+  "new_clause": "- **本地快筛 + 早用 MID 换取后续研究时间**：用无泄漏本地 `dev/OOF` 或官方离线验证器快筛，以真实 Kaggle `mid_submit` 返回的 `public_score` 为刷新地板与终选最高裁判（留 `>=1` 次给 final）。当候选本地总分上涨、最接近测试的切片持平且已有 `remaining_mid >= 1`，只要回分后剩余研究时间仍足以改变后续路线安排，即应尽早用 1 次 MID 校准而非拖到收官前才提交。",
+  "wave3_evidence": {
+    "source_run": "/mnt/disk3/zengzhitao/rsi-competition-20261126/wave2-20261126/eeg-single-r2",
+    "events_file": "/mnt/disk3/zengzhitao/rsi-competition-20261126/wave2-20261126/eeg-single-r2/run/events.jsonl",
+    "records": [
+      {
+        "line": 87,
+        "timestamp_cst": "2026-11-27 08:00:07 CST",
+        "event": "mid.quota_resolved",
+        "summary": "Live Kaggle quota refreshed to daily_limit=5, remaining_today=5, reserve_final=1, max_mid=3."
+      },
+      {
+        "line": 92,
+        "timestamp_cst": "2026-11-27 08:06:58 CST",
+        "event": "decision d18-physionet-csp-prior",
+        "summary": "mid_submit=None; Director explicitly deferred t3 because head +4 and 18/680 test flips while confirm remained 72/85."
+      },
+      {
+        "line": 98,
+        "timestamp_cst": "2026-11-27 08:19:02 CST",
+        "event": "decision d19-mirepnet-online-adaptation",
+        "summary": "mid_submit=None; Director again deferred t14 (head +7, confirm 72/85) with all 3 MID slots unused."
+      },
+      {
+        "line": 119,
+        "timestamp_cst": "2026-11-27 08:58:04 CST",
+        "event": "decision d24-calibrate-t3-test-joint-residuals",
+        "summary": "First MID finally submitted ~58 minutes after quota unlock, leaving minimal research time."
+      },
+      {
+        "line": 120,
+        "timestamp_cst": "2026-11-27 08:59:33 CST",
+        "event": "mid.feedback",
+        "summary": "First MID feedback (t3 public_score=0.83 vs 0.84 floor) returned only 5m08s before closeout finish (L130, 09:04:41 CST), with 0 subsequent dispatches."
+      }
+    ]
+  },
+  "diagnosis_and_prediction": {
+    "observed_problem": "Director held all 3 unlocked MID slots for ~58 minutes waiting for simultaneous gain on both head and confirm slices, so real LB feedback arrived 5m08s before closeout and could not redirect research.",
+    "alternative_explanations": [
+      "The candidate family might still fail to beat 0.84 even with earlier LB feedback.",
+      "Kaggle LB queue latency can vary across competitions."
+    ],
+    "expected_decision_change": "When remaining_mid >= 1 and a candidate improves overall local dev while holding the test-proximal slice flat with enough remaining research time, Director spends 1 early MID slot so real LB feedback informs subsequent dispatches."
+  },
+  "next_round_binding": {
+    "launcher": "/mnt/disk1/zengzhitao/rsi-lab/scripts/launch_competition_rsi.py",
+    "cli_flag": "--p-path /mnt/disk1/zengzhitao/rsi-lab/rsi-arch-v2-20261127/agent/skills/rsi-agent-competition-u1",
+    "audit_command": "python3 integrations/kaggle-auto/u_sys.py audit-update --run <wave4_run_dir> --update-record skills/rsi-agent-competition-u1/UPDATE_RECORD.json"
+  },
+  "adoption_and_rollback": {
+    "verification_dimensions": [
+      "rule_adopted: frozen run/inputs/p_path/SKILL.md SHA-256 matches candidate.sha256",
+      "decision_changed: first mid_submit occurs early enough after quota unlock that post_feedback_dispatches >= 1",
+      "score_benefited: final verified Public LB holds or improves relative to parent T0 floor without exhausting final reserve"
+    ],
+    "rollback_condition": "Restore --p-path to skills/rsi-agent-competition (parent SHA 2b94f27c...) if early MID consumes quota without actionable direction changes or degrades final verified Public LB."
+  }
+}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,8 @@ RUNTIME_GAP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("hf_download_stuck_or_empty", re.compile(r"(HF asset request stuck|stuck with 0 files|public_asset.*timed out)", re.I)),
     ("symlink_rejected", re.compile(r"(symlink.*reject|reject.*symlink|external symlink)", re.I)),
     ("cuda_oom", re.compile(r"(CUDA out of memory|OutOfMemoryError)", re.I)),
+    ("compute_budget_mismatch", re.compile(r"(GPU[- ]?hours|exceeds? (?:the )?(?:pure )?CPU budget|out of CPU budget|CPU[- ]only.{0,40}(?:too slow|infeasible))", re.I)),
+    ("output_length_truncated", re.compile(r"(Native output_length interrupted|max_output_tokens)", re.I)),
 ]
 
 
@@ -153,11 +156,18 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     gpu_used = float(cost.get("gpu_job_wall_seconds") or cost.get("gpu_seconds") or 0.0)
     gpu_reserved = float(cost.get("gpu_job_reserved_seconds") or 0.0)
 
-    # Model Zoo mount & hot-resume adoption
+    # Model Zoo mount, hot-resume adoption, AND Wave-3 process telemetry (truncations, depth, wall, NO-OP, deanchor)
     zoo_idx = _safe_load_json(run_dir / "inputs" / "zoo" / "INDEX.json")
     zoo_family_count = len((zoo_idx or {}).get("families") or {}) if isinstance(zoo_idx, dict) else 0
     zoo_dispatches: list[dict[str, str]] = []
     total_dispatches = 0
+    total_returns = 0
+    output_length_count = 0
+    allocation_deadline_count = 0
+    deanchor_count = 0
+    first_dispatch_ep: dict[str, float] = {}
+    last_return_ep: dict[str, float] = {}
+    returns_per_task: Counter[str] = Counter()
     ev_path = run_dir / "events.jsonl"
     if ev_path.exists():
         for line in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -167,16 +177,83 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 ev = json.loads(line)
             except Exception:
                 continue
-            if ev.get("type") == "dispatch":
+            et = ev.get("type")
+            ep = ev.get("epoch")
+            if et == "dispatch":
                 total_dispatches += 1
                 t = ev.get("task") or {}
+                tid = str(t.get("id") or "")
+                if tid and isinstance(ep, (int, float)) and tid not in first_dispatch_ep:
+                    first_dispatch_ep[tid] = float(ep)
+                if t.get("deanchor"):
+                    deanchor_count += 1
                 sp = str(t.get("startpoint") or "")
                 if "/inputs/zoo/" in sp or sp.startswith("inputs/zoo/"):
-                    zoo_dispatches.append({"task_id": str(t.get("id") or ""), "startpoint": sp})
+                    zoo_dispatches.append({"task_id": tid, "startpoint": sp})
+            elif et == "return":
+                total_returns += 1
+                ret_obj = ev.get("return") if isinstance(ev.get("return"), dict) else {}
+                tid = str(ev.get("task_id") or ret_obj.get("task_id") or "")
+                if tid:
+                    returns_per_task[tid] += 1
+                    if isinstance(ep, (int, float)):
+                        last_return_ep[tid] = float(ep)
+                blob_ev = f"{ret_obj.get('native_interruption') or ''} {ret_obj.get('reason') or ''} {ret_obj.get('status') or ''}"
+                if "output_length" in blob_ev or "max_output_tokens" in blob_ev:
+                    output_length_count += 1
+                if "allocation_deadline" in blob_ev:
+                    allocation_deadline_count += 1
 
-    # Workspaces: ERROR_ANATOMY.md, RETURN.json runtime gaps, public_asset receipts
-    ws_root = run_root / "gpu-runtime" / "workspaces"
-    workspaces = sorted([p for p in ws_root.iterdir() if p.is_dir()]) if ws_root.exists() else []
+    # Count byte-identical [NO-OP] candidates from STATE.json
+    cands = state.get("candidates") if isinstance(state.get("candidates"), list) else []
+    seen_shas: dict[str, str] = {}
+    noop_count = 0
+    for rec in cands:
+        if not isinstance(rec, dict):
+            continue
+        sha = rec.get("candidate_sha256")
+        if sha:
+            if sha in seen_shas:
+                noop_count += 1
+            else:
+                seen_shas[sha] = str(rec.get("id") or "")
+
+    # Depth & wall-clock medians
+    depth_vals = sorted(returns_per_task.values())
+    if depth_vals:
+        mid = len(depth_vals) // 2
+        returns_per_task_median = float(depth_vals[mid]) if len(depth_vals) % 2 else (depth_vals[mid - 1] + depth_vals[mid]) / 2.0
+    else:
+        returns_per_task_median = 0.0
+    wall_mins = sorted(
+        (last_return_ep[k] - first_dispatch_ep[k]) / 60.0
+        for k in last_return_ep
+        if k in first_dispatch_ep and last_return_ep[k] >= first_dispatch_ep[k]
+    )
+    if wall_mins:
+        mid_w = len(wall_mins) // 2
+        task_wall_median_min = round(float(wall_mins[mid_w]) if len(wall_mins) % 2 else (wall_mins[mid_w - 1] + wall_mins[mid_w]) / 2.0, 1)
+    else:
+        task_wall_median_min = 0.0
+
+    # Config inspection: worker/frontier models & max_output_tokens
+    if not cfg:
+        for alt in (run_root / "config.json", run_root / "run-meta" / "config.json"):
+            c = _safe_load_json(alt)
+            if isinstance(c, dict):
+                cfg = c
+                break
+    worker_model = str((cfg.get("model") or {}).get("name") or "") if isinstance(cfg.get("model"), dict) else ""
+    director_model = str((cfg.get("director_model") or {}).get("name") or "") if isinstance(cfg.get("director_model"), dict) else ""
+    tiers_cfg = cfg.get("executor_tiers") if isinstance(cfg.get("executor_tiers"), dict) else {}
+    std_model = str((tiers_cfg.get("standard") or {}).get("name") or worker_model) if isinstance(tiers_cfg.get("standard"), dict) else worker_model
+    frt_model = str((tiers_cfg.get("frontier") or {}).get("name") or worker_model) if isinstance(tiers_cfg.get("frontier"), dict) else worker_model
+    tiers_collapsed = bool(tiers_cfg and std_model and frt_model and std_model == frt_model)
+    max_output_tokens = (cfg.get("budget") or {}).get("max_output_tokens") if isinstance(cfg.get("budget"), dict) else None
+
+    # Workspaces: check both gpu-runtime/workspaces and top-level workspaces (CPU-only runs!)
+    ws_roots = [p for p in (run_root / "gpu-runtime" / "workspaces", run_root / "workspaces") if p.is_dir()]
+    workspaces = sorted([p for wr in ws_roots for p in wr.iterdir() if p.is_dir()])
     error_anatomy_count = sum(1 for ws in workspaces if (ws / "ERROR_ANATOMY.md").exists())
     p_skill = run_dir / "inputs" / "p_path" / "SKILL.md"
     p_expects_error_anatomy = p_skill.exists() and "ERROR_ANATOMY.md" in p_skill.read_text(encoding="utf-8", errors="replace")
@@ -261,6 +338,22 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "task_status_counts": dict(task_status_counts),
         "failed_or_blocked_tasks": failed_or_blocked_tasks,
         "total_dispatches": total_dispatches,
+        "total_returns": total_returns,
+        "output_length_count": output_length_count,
+        "output_length_rate": round(output_length_count / total_returns, 4) if total_returns else 0.0,
+        "allocation_deadline_count": allocation_deadline_count,
+        "deanchor_count": deanchor_count,
+        "deanchor_rate": round(deanchor_count / total_dispatches, 4) if total_dispatches else 0.0,
+        "noop_count": noop_count,
+        "noop_rate": round(noop_count / len(cands), 4) if cands else 0.0,
+        "candidate_count": len(cands),
+        "returns_per_task_median": returns_per_task_median,
+        "task_wall_median_min": task_wall_median_min,
+        "worker_model": worker_model,
+        "director_model": director_model,
+        "frontier_model": frt_model,
+        "tiers_collapsed": tiers_collapsed,
+        "max_output_tokens": max_output_tokens,
         "zoo_family_count": zoo_family_count,
         "zoo_hot_resumes": zoo_dispatches,
         "workspace_count": len(workspaces),
@@ -427,6 +520,98 @@ def synthesize_findings(run_summaries: list[dict[str, Any]]) -> list[dict[str, A
             "recommended_fix": "Tighten the pre-modeling ERROR_ANATOMY.md gate in `P`.",
         })
 
+    # 7. Output-length truncation storm (e.g. max_output_tokens=8192 choking reasoning_effort=max)
+    trunc_runs = [
+        {
+            "run": rs["run_name"],
+            "output_length_count": rs.get("output_length_count", 0),
+            "total_returns": rs.get("total_returns", 0),
+            "rate": rs.get("output_length_rate", 0.0),
+            "max_output_tokens": rs.get("max_output_tokens"),
+            "worker_model": rs.get("worker_model"),
+        }
+        for rs in run_summaries
+        if rs.get("output_length_count", 0) >= 5 or (rs.get("total_returns", 0) >= 6 and rs.get("output_length_rate", 0.0) >= 0.15)
+    ]
+    if trunc_runs:
+        findings.append({
+            "id": "F-07-OUTPUT-LENGTH-TRUNCATION",
+            "severity": "high",
+            "category": "output_length_truncation",
+            "layer": "H_agent+Config",
+            "runs_affected": [x["run"] for x in trunc_runs],
+            "summary": f"High native output_length truncation across {len(trunc_runs)} run(s); reasoning/code turns are clipped before RETURN.json.",
+            "evidence": trunc_runs,
+            "suggested_targets": [
+                "integrations/kaggle-auto/harnesses/thin_loop_runtime.py",
+                "integrations/kaggle-auto/u_sys.py",
+            ],
+            "recommended_fix": "Raise budget.max_output_tokens (e.g. 32768 within gateway ceiling) and never log truncated runs as algorithmic dead ends.",
+        })
+
+    # 8. Exploration extremes: shallow 1-turn churn OR high [NO-OP] loop burn
+    exp_extremes = []
+    for rs in run_summaries:
+        reasons = []
+        if rs.get("total_dispatches", 0) >= 8 and rs.get("deanchor_rate", 0.0) >= 0.85 and 0 < rs.get("task_wall_median_min", 0.0) < 25.0:
+            reasons.append(f"shallow_churn(deanchor={rs['deanchor_rate']:.0%}, wall_med={rs['task_wall_median_min']}m)")
+        if rs.get("noop_count", 0) >= 5 or (rs.get("candidate_count", 0) >= 8 and rs.get("noop_rate", 0.0) >= 0.25):
+            reasons.append(f"noop_burn(noop={rs['noop_count']}/{rs.get('candidate_count', 0)}, rate={rs.get('noop_rate', 0.0):.0%})")
+        if reasons:
+            exp_extremes.append({
+                "run": rs["run_name"],
+                "reasons": reasons,
+                "deanchor_rate": rs.get("deanchor_rate", 0.0),
+                "returns_per_task_median": rs.get("returns_per_task_median", 0.0),
+                "task_wall_median_min": rs.get("task_wall_median_min", 0.0),
+                "noop_count": rs.get("noop_count", 0),
+            })
+    if exp_extremes:
+        findings.append({
+            "id": "F-08-EXPLORATION-PENDULUM-OR-NOOP-BURN",
+            "severity": "medium",
+            "category": "exploration_pathology",
+            "layer": "H_agent",
+            "runs_affected": [x["run"] for x in exp_extremes],
+            "summary": f"Detected exploration pendulum (shallow 1-turn churn or repeated [NO-OP] burn) in {len(exp_extremes)} run(s).",
+            "evidence": exp_extremes,
+            "suggested_targets": [
+                "integrations/kaggle-auto/plugins/hard_gates.py",
+                "integrations/kaggle-auto/director.py",
+            ],
+            "recommended_fix": "Enable HardGatesPlugin consecutive [NO-OP] circuit breaker (limit=2) and keep frontier workers deepening viable stepping stones.",
+        })
+
+    # 9. Worker tier collapse (standard==frontier Flash) or CPU/GPU compute mismatch
+    mismatch_runs = []
+    for rs in run_summaries:
+        cm_hits = [h for h in rs.get("runtime_gap_hits", []) if h["tag"] == "compute_budget_mismatch"]
+        flash_collapsed = bool(rs.get("tiers_collapsed") and "flash" in (rs.get("frontier_model") or "").lower())
+        if cm_hits or flash_collapsed:
+            mismatch_runs.append({
+                "run": rs["run_name"],
+                "worker_model": rs.get("worker_model"),
+                "frontier_model": rs.get("frontier_model"),
+                "tiers_collapsed": rs.get("tiers_collapsed"),
+                "gpu_budget_s": rs.get("gpu_budget_seconds"),
+                "compute_mismatch_hits": cm_hits[:3],
+            })
+    if mismatch_runs:
+        findings.append({
+            "id": "F-09-WORKER-TIER-OR-COMPUTE-MISMATCH",
+            "severity": "high" if any(x["compute_mismatch_hits"] for x in mismatch_runs) else "medium",
+            "category": "model_or_compute_mismatch",
+            "layer": "Config+Routing",
+            "runs_affected": [x["run"] for x in mismatch_runs],
+            "summary": f"Detected collapsed Flash-only frontier tier or CPU/GPU compute mismatch in {len(mismatch_runs)} run(s).",
+            "evidence": mismatch_runs,
+            "suggested_targets": [
+                "integrations/kaggle-auto/plugins/tier_routing.py",
+                "integrations/kaggle-auto/u_sys.py",
+            ],
+            "recommended_fix": "Assign a frontier reasoning model to executor_tiers.frontier (keep Flash for standard screening only) and unlock GPU pool for compute-bound search tasks.",
+        })
+
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["id"]))
     return findings
@@ -440,16 +625,20 @@ def render_diagnosis_md(payload: dict[str, Any]) -> str:
         f"- Actionable findings: `{len(payload['findings'])}`",
         "",
         "## 1. Per-Run System Telemetry Summary",
-        "| Run | Status | Reqs | Stderr | GPU Used / Budget | Zoo Hot-Resumes | `ERROR_ANATOMY` | Asset Issues | Runtime Gaps |",
-        "| :--- | :--- | ---: | ---: | :--- | :--- | :--- | ---: | ---: |",
+        "| Run | Status | Worker / MaxTok | OutLen Trunc | Depth / WallMed | NO-OP / Deanchor | GPU Used / Budget | Stderr | Gaps |",
+        "| :--- | :--- | :--- | ---: | :--- | :--- | :--- | ---: | ---: |",
     ]
     for r in payload["runs"]:
         gpu_str = f"{r['gpu_used_seconds']}s / {int(r['gpu_budget_seconds'])}s" if r["gpu_budget_seconds"] else "CPU-only"
-        zoo_str = f"{len(r['zoo_hot_resumes'])}/{r['total_dispatches']} (zoo={r['zoo_family_count']})"
-        ea_str = f"{r['error_anatomy_count']}/{r['workspace_count']}"
+        w_str = f"{r.get('worker_model') or '-'} / {r.get('max_output_tokens') or '-'}"
+        if r.get("tiers_collapsed"):
+            w_str += " (tier=collapsed)"
+        tr_str = f"{r.get('output_length_count', 0)}/{r.get('total_returns', 0)} ({r.get('output_length_rate', 0.0):.0%})"
+        dw_str = f"med={r.get('returns_per_task_median', 0.0):.1f} / {r.get('task_wall_median_min', 0.0):.1f}m"
+        nd_str = f"noop={r.get('noop_count', 0)} / deanc={r.get('deanchor_count', 0)}/{r.get('total_dispatches', 0)}"
         lines.append(
-            f"| `{r['run_name']}` | `{r['status']}` | {r['model_requests']} | {r['stderr_bytes']} B | "
-            f"{gpu_str} | {zoo_str} | {ea_str} | {len(r['asset_issues'])} | {len(r['runtime_gap_hits'])} |"
+            f"| `{r['run_name']}` | `{r['status']}` | `{w_str}` | {tr_str} | "
+            f"{dw_str} | {nd_str} | {gpu_str} | {r['stderr_bytes']} B | {len(r['runtime_gap_hits'])} |"
         )
 
     lines.extend(["", "## 2. Prioritized System Findings (Failure-Driven)", ""])
@@ -896,6 +1085,228 @@ def promote_worktree(
 
 
 # ---------------------------------------------------------------------------
+# Step 5: Traceable U -> P -> Next-Round Decision Adoption Auditor
+# ---------------------------------------------------------------------------
+def _sha256_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def audit_p_adoption(run_root: Path, update_record_path: Path) -> dict[str, Any]:
+    """Deterministically verify U -> P -> Next-Round Decision traceability:
+    1. rule_adopted: Did the run freeze and load the candidate P (SHA-256 match)?
+    2. decision_changed: Did Director change decision timing / post-feedback dispatches?
+    3. score_benefited: Did verified Public LB improve or hold relative to T0 floor?
+    """
+    run_root = Path(run_root).resolve()
+    run_dir = run_root if (run_root / "STATE.json").is_file() or (run_root / "CONFIG.json").is_file() else (run_root / "run")
+    record = _safe_load_json(Path(update_record_path))
+    if not isinstance(record, dict):
+        raise ValueError(f"Malformed UPDATE_RECORD.json: {update_record_path}")
+
+    cand_meta = record.get("candidate") or {}
+    parent_meta = record.get("parent") or {}
+    entrypoint = str(cand_meta.get("entrypoint") or "SKILL.md")
+    frozen_p = run_dir / "inputs" / "p_path" / entrypoint
+    loaded_sha = _sha256_file(frozen_p)
+    cand_sha = str(cand_meta.get("sha256") or "")
+    parent_sha = str(parent_meta.get("sha256") or "")
+
+    if loaded_sha is None:
+        matched_version = "missing"
+    elif cand_sha and loaded_sha == cand_sha:
+        matched_version = "candidate"
+    elif parent_sha and loaded_sha == parent_sha:
+        matched_version = "parent"
+    else:
+        matched_version = "other"
+
+    new_clause = str(record.get("new_clause") or "").strip()
+    loaded_text = frozen_p.read_text(encoding="utf-8", errors="replace") if frozen_p.is_file() else ""
+    new_clause_present = bool(new_clause and new_clause in loaded_text)
+
+    cfg = _safe_load_json(run_dir / "CONFIG.json") or _safe_load_json(run_root / "run-meta" / "CONFIG.json") or {}
+    state = _safe_load_json(run_dir / "STATE.json") or {}
+    ledger = _safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}
+
+    inputs_cfg = cfg.get("inputs") or {}
+    rule_adopted = {
+        "matched_version": matched_version,
+        "adopted_candidate": matched_version == "candidate",
+        "loaded_sha256": loaded_sha,
+        "expected_candidate_sha256": cand_sha,
+        "expected_parent_sha256": parent_sha,
+        "frozen_p_file": str(frozen_p),
+        "config_p_path": inputs_cfg.get("p_path"),
+        "config_p_version": inputs_cfg.get("p_version"),
+        "new_clause_present": new_clause_present,
+    }
+
+    # Parse events.jsonl for MID timing and post-feedback decision impact
+    events_path = run_dir / "events.jsonl"
+    events: list[dict[str, Any]] = []
+    if events_path.is_file():
+        for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    events.append(obj)
+            except json.JSONDecodeError:
+                continue
+
+    run_start_epoch = cfg.get("started_epoch") or (events[0].get("epoch") if events else None)
+    quota_unlock_epoch = None
+    first_mid_submit_epoch = None
+    first_mid_submit_decision_id = None
+    mid_submit_count = 0
+    first_mid_feedback_epoch = None
+    first_mid_public_score = None
+    finish_epoch = None
+    deferred_after_unlock = 0
+
+    for ev in events:
+        etype = ev.get("type")
+        ep = ev.get("epoch")
+        if etype == "mid.quota_resolved" and int(ev.get("max_mid") or 0) >= 1 and quota_unlock_epoch is None:
+            quota_unlock_epoch = ep
+        elif etype == "decision":
+            dec = ev.get("decision") or {}
+            if dec.get("mid_submit") is not None:
+                mid_submit_count += 1
+                if first_mid_submit_epoch is None:
+                    first_mid_submit_epoch = ep
+                    first_mid_submit_decision_id = dec.get("id")
+            if dec.get("action") == "finish":
+                finish_epoch = ep
+        elif etype == "mid.feedback":
+            for upd in (ev.get("updates") or []):
+                if upd.get("phase") == "scored" and upd.get("public_score") is not None:
+                    if first_mid_feedback_epoch is None:
+                        first_mid_feedback_epoch = ep
+                        first_mid_public_score = float(upd["public_score"])
+
+    if quota_unlock_epoch is None:
+        q_info = ledger.get("quota") or {}
+        if int(q_info.get("max_mid") or 0) >= 1:
+            quota_unlock_epoch = q_info.get("checked_epoch") or run_start_epoch
+        elif first_mid_submit_epoch is not None:
+            quota_unlock_epoch = run_start_epoch
+    if finish_epoch is None and events:
+        finish_epoch = events[-1].get("epoch")
+
+    for ev in events:
+        if ev.get("type") != "decision":
+            continue
+        ep = ev.get("epoch")
+        dec = ev.get("decision") or {}
+        if quota_unlock_epoch is not None and ep is not None and ep >= quota_unlock_epoch:
+            if first_mid_submit_epoch is None or ep < first_mid_submit_epoch:
+                if dec.get("mid_submit") is None and dec.get("action") != "finish":
+                    deferred_after_unlock += 1
+
+    post_feedback_dispatches = 0
+    decisions_citing_mid_after_feedback = 0
+    if first_mid_feedback_epoch is not None:
+        for ev in events:
+            ep = ev.get("epoch")
+            if ep is None or ep <= first_mid_feedback_epoch:
+                continue
+            if ev.get("type") == "dispatch":
+                post_feedback_dispatches += 1
+            elif ev.get("type") == "decision":
+                dec = ev.get("decision") or {}
+                refs_txt = " ".join(str(x) for x in (dec.get("evidence_refs") or []))
+                reason_txt = str(dec.get("reason") or "")
+                hay = (refs_txt + " " + reason_txt).lower()
+                if any(tok in hay for tok in ("mid_feedback", "mid_submissions", "mid_ledger", "mid ", "公榜", "public_score")):
+                    decisions_citing_mid_after_feedback += 1
+
+    delay_s = (
+        round(float(first_mid_submit_epoch) - float(quota_unlock_epoch), 1)
+        if first_mid_submit_epoch is not None and quota_unlock_epoch is not None
+        else None
+    )
+    actionable_s = (
+        round(float(finish_epoch) - float(first_mid_feedback_epoch), 1)
+        if finish_epoch is not None and first_mid_feedback_epoch is not None
+        else None
+    )
+
+    decision_changed = {
+        "quota_unlock_epoch": quota_unlock_epoch,
+        "first_mid_submit_epoch": first_mid_submit_epoch,
+        "first_mid_submit_decision_id": first_mid_submit_decision_id,
+        "mid_submit_count": mid_submit_count,
+        "deferred_decisions_after_unlock": deferred_after_unlock,
+        "delay_unlock_to_first_mid_seconds": delay_s,
+        "first_mid_feedback_epoch": first_mid_feedback_epoch,
+        "first_mid_public_score": first_mid_public_score,
+        "finish_epoch": finish_epoch,
+        "actionable_window_after_first_feedback_seconds": actionable_s,
+        "dispatches_after_first_feedback": post_feedback_dispatches,
+        "decisions_citing_mid_after_feedback": decisions_citing_mid_after_feedback,
+        "causal_attribution_note": (
+            "Temporal ordering alone does not prove causation; inspect post-feedback decision reasons/evidence_refs "
+            "and real next-round LB receipts to verify causal cross-round benefit."
+        ),
+    }
+
+    # Layer 3: Score outcome vs T0 floor
+    mode = ((cfg.get("selection") or {}).get("mode")
+            or (cfg.get("evaluation") or {}).get("mode")
+            or (cfg.get("task") or {}).get("metrics", {}).get("direction", "max"))
+    sign = 1.0 if mode == "max" else -1.0
+    t0_score = (cfg.get("mid_submissions") or {}).get("t0_public_score")
+    mid_scores: list[float] = []
+    for item in (ledger.get("items") or {}).values():
+        if isinstance(item, dict) and item.get("phase") == "scored" and item.get("public_score") is not None:
+            sc = float(item["public_score"])
+            if item.get("task_id") == "t0-baseline":
+                t0_score = sc
+            else:
+                mid_scores.append(sc)
+    if not mid_scores:
+        for k, v in (state.get("mid_public_scores") or {}).items():
+            if isinstance(v, (int, float)) and not str(k).startswith("t0-baseline"):
+                mid_scores.append(float(v))
+    best_mid = max(mid_scores, key=lambda x: sign * x) if mid_scores else None
+    delta_vs_t0 = round(sign * (best_mid - float(t0_score)), 6) if (best_mid is not None and t0_score is not None) else None
+    sel = state.get("selection") or {}
+
+    score_benefited = {
+        "reference_scope": "uncontrolled_single_run_reference",
+        "mode": mode,
+        "t0_public_score": float(t0_score) if t0_score is not None else None,
+        "best_mid_public_score": best_mid,
+        "delta_best_mid_vs_t0": delta_vs_t0,
+        "beat_t0_on_mid": bool(delta_vs_t0 is not None and delta_vs_t0 > 0),
+        "final_selection_task_id": sel.get("task_id"),
+        "final_selection_path": sel.get("path"),
+        "note": (
+            "Uncontrolled single-run reference only (shared daily Kaggle quota precludes clean "
+            "concurrent A/B); evaluate rule adoption via rule_adopted and decision_changed."
+        ),
+    }
+
+    return {
+        "schema_version": 1,
+        "audit_scope": "mechanism_verification_only",
+        "update_id": record.get("update_id"),
+        "update_target": record.get("update_target"),
+        "run_dir": str(run_dir),
+        "rule_adopted": rule_adopted,
+        "decision_changed": decision_changed,
+        "score_benefited": score_benefited,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
@@ -928,6 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
     p_prom.add_argument("--based-on", default="v4-zoo-venv-20261124")
     p_prom.add_argument("--scope", required=True)
     p_prom.add_argument("--apply", action="store_true")
+
+    p_aud = sub.add_parser("audit-update", help="Verify U -> P -> next-round decision traceability against a run")
+    p_aud.add_argument("--run", required=True, help="Target run root or run/ directory")
+    p_aud.add_argument("--update-record", required=True, help="Path to candidate UPDATE_RECORD.json")
 
     args = parser.parse_args(argv)
     if args.cmd == "diagnose":
@@ -981,6 +1396,11 @@ def main(argv: list[str] | None = None) -> int:
             based_on=args.based_on,
             apply=args.apply,
         )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "audit-update":
+        res = audit_p_adoption(Path(args.run), Path(args.update_record))
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
