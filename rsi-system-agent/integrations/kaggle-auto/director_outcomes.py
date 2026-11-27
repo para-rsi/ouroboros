@@ -24,6 +24,8 @@ def outcome_tags(result, *, controller_reason=None, delivery_required=False):
             # Eligible for trace inspection, not an automatically validated rule.
             return tags('SCIENCE','SCI_REPORTED_RESULT',True,'RESEARCHER_RETURN')
         return tags('RESEARCH','INSUFFICIENT_RECORDED_EVIDENCE',source='RESEARCHER_RETURN')
+    if result.get('status') == 'refuted':
+        return tags('SCIENCE', 'SCI_HYPOTHESIS_REFUTED', True, 'RESEARCHER_RETURN')
     if result.get('native_interruption') == 'output_length':
         return tags('INFRA_CTRL','CTRL_OUTPUT_TRUNCATED')
     if result.get('budget_denial'):

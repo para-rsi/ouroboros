@@ -310,15 +310,26 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     else:
         task_pairs = [(t.get("id") or t.get("task_id"), t) for t in raw_tasks if isinstance(t, dict)]
     task_status_counts = Counter(str(t.get("status") or "unknown") for _, t in task_pairs)
-    failed_or_blocked_tasks = [
-        {
-            "task_id": tid or t.get("id") or t.get("task_id"),
-            "status": t.get("status"),
-            "reason": str(t.get("reason") or t.get("error") or "")[:200],
-        }
-        for tid, t in task_pairs
-        if str(t.get("status") or "") in ("failed", "blocked", "error")
-    ]
+    refuted_tasks = []
+    failed_or_blocked_tasks = []
+    for tid, t in task_pairs:
+        st_val = str(t.get("status") or "")
+        ret_t = t.get("return") if isinstance(t.get("return"), dict) else {}
+        og = str(ret_t.get("outcome_group") or "")
+        rc = str(ret_t.get("reason_code") or "")
+        if st_val == "refuted" or (og == "SCIENCE" and rc == "SCI_HYPOTHESIS_REFUTED"):
+            refuted_tasks.append({
+                "task_id": tid or t.get("id") or t.get("task_id"),
+                "status": "refuted",
+                "reason": str(ret_t.get("conclusion") or ret_t.get("reason") or t.get("reason") or "")[:200],
+            })
+        elif st_val in ("failed", "blocked", "error"):
+            failed_or_blocked_tasks.append({
+                "task_id": tid or t.get("id") or t.get("task_id"),
+                "status": st_val,
+                "outcome_group": og or None,
+                "reason": str(ret_t.get("reason") or t.get("reason") or t.get("error") or "")[:200],
+            })
 
     # GPU utilization
     gpu_budget = (cfg.get("budget") or {}).get("gpu_seconds") or 0
@@ -517,6 +528,8 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "gpu_used_seconds": round(gpu_used, 1),
         "gpu_reserved_seconds": round(gpu_reserved, 1),
         "task_status_counts": dict(task_status_counts),
+        "refuted_tasks": refuted_tasks,
+        "refuted_count": len(refuted_tasks),
         "failed_or_blocked_tasks": failed_or_blocked_tasks,
         "total_dispatches": total_dispatches,
         "total_returns": total_returns,

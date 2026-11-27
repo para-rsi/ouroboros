@@ -9,5 +9,5 @@
 4. **验证、交接与合规交付**：本地干净验证并查异常（NaN/常数坍缩）；交付前核对 `delivery_path` 与默认提交文件一致（Type C 含合法 `kernel-metadata.json` 与 `enable_internet=false`）。产出候选时在本工作区写精简 `HANDOFF.md`（<=2KB，含关键文件、运行验证命令与下一步）；新发现的数据/环境事实填入可选 `env_facts`。
 5. **诚实入档与续跑**：
    - 有效新算法族 V1 暂低于旧冠军也须如实 `save_candidate` 登记自身预测与 `family`，勿拷回旧预测作 NO-OP。
-   - 因算力、时长、显存或 `output_length` 未跑完时在 `RETURN.json` 标明受限原因，勿误判为路线证伪。
+   - 有实测证伪假设填 `status=refuted`（写前提）；崩溃/环境故障填 `failed`；算力/时长/显存或 `output_length` 受限须标明，勿误判证伪。
    - 有效递进用 `action=checkpoint` 原地深挖；距 `deadline_epoch` 剩约 10 分钟前务必落盘写精简 `RETURN.json`。

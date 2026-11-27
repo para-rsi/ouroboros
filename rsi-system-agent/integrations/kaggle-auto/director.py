@@ -40,7 +40,7 @@ from rsi_agent.plugins.transport_recovery import (
 
 HERE = Path(__file__).resolve().parent
 ROLE_VERSION = 'director-executor-v17'
-TERMINAL = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
+TERMINAL = {'completed', 'refuted', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
 LARGE_WORKSPACE_FILE_BYTES = 64 * 1024 * 1024
 TASK_FIELDS = {'id', 'question', 'hypothesis', 'startpoint', 'metrics', 'rules',
                'budget', 'return_conditions', 'boundaries'}
@@ -1689,16 +1689,24 @@ class Controller:
                 f'{pub_val:.6f}' if pub_val is not None else '-',
                 summary or '-', str(ws),
             )))
-        # Include terminal failed/blocked/stopped tasks with no candidate so peers see dead ends.
+        # Include terminal refuted/failed/blocked/stopped/budget_exhausted tasks with no candidate so peers see dead ends and partial work.
         offset = len(entries)
         for tid, t_entry in self.state.get('tasks', {}).items():
             if tid in cand_tids or t_entry.get('status') not in TERMINAL:
                 continue
             ret = t_entry.get('return') or {}
             line = (t_entry.get('task') or {}).get('line_id', tid)
-            summary = str(ret.get('reason') or ret.get('conclusion') or t_entry.get('status') or '').replace('\n', ' ').replace('|', '/')[:100]
+            st_lbl = str(t_entry.get('status') or '-')
+            raw_sum = str(ret.get('reason') or ret.get('conclusion') or st_lbl).replace('\n', ' ').replace('|', '/')
+            if st_lbl == 'refuted':
+                prefix = '[REFUTED] '
+            elif ret.get('outcome_group') == 'INFRA_CTRL':
+                prefix = '[INFRA_FAILED] '
+            else:
+                prefix = ''
+            summary = (prefix + raw_sum)[:100]
             entries.append((offset, None, None, (
-                str(tid), str(line), str(t_entry.get('status') or '-'), '-', '-',
+                str(tid), str(line), st_lbl, '-', '-',
                 summary or '-', str(t_entry.get('workspace', '-')),
             )))
             offset += 1
@@ -2094,6 +2102,8 @@ class Controller:
                     r_slim['next_plan'] = np_txt
                 if ret.get('native_interruption'):
                     r_slim['native_interruption'] = ret['native_interruption']
+                if ret.get('outcome_group') and ret.get('status') != 'completed':
+                    r_slim['outcome_group'] = ret['outcome_group']
                 if isinstance(res, dict):
                     compact_res = {}
                     if primary_metric and primary_metric in res:
@@ -2118,6 +2128,8 @@ class Controller:
             if task.get('line_id'):
                 row['line_id'] = task['line_id']
             ret = view.get('return') if isinstance(view.get('return'), dict) else {}
+            if st != 'completed' and ret.get('outcome_group'):
+                row['outcome_group'] = ret['outcome_group']
             res = ((ret.get('evaluation') or {}).get('results'))
             if isinstance(res, dict) and primary_metric in res and type(res[primary_metric]) in (int, float) and math.isfinite(res[primary_metric]):
                 row['score'] = res[primary_metric]

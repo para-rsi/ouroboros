@@ -183,7 +183,7 @@ def base_output_schema(role):
         'schema_version': {'type': 'integer', 'enum': [1]},
         'task_id': string,
         'action': {'type': 'string', 'enum': ['checkpoint', 'finish']},
-        'status': {'type': 'string', 'enum': ['completed', 'failed', 'blocked', 'budget_exhausted']},
+        'status': {'type': 'string', 'enum': ['completed', 'refuted', 'failed', 'blocked', 'budget_exhausted']},
         'conclusion': string,
         'reason': string,
         'evidence_level': string,
