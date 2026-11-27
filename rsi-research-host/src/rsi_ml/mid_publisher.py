@@ -20,6 +20,7 @@ import subprocess
 import time
 
 from rsi_ml.io import load, save
+from rsi_ml import kaggle_pool
 
 NON_QUOTA_PHASES = {'rejected_quota', 'deduped_existing', 'dedup_wait'}
 TERMINAL_PHASES = {'scored', 'failed', 'rejected_quota', 'deduped_existing'}
@@ -112,11 +113,15 @@ def compute_mid_budget(
     is_kernels_only=True,
     submissions_disabled=False,
     mid_cap=None,
+    allow_zero_reserve=False,
 ):
     """Compute allowed mid submissions from daily quota while preserving final."""
     daily = max(0, int(daily_limit or 0))
     used = max(0, int(used_today or 0))
-    reserve = max(1, int(reserve_final or 1))
+    if allow_zero_reserve:
+        reserve = max(0, int(0 if reserve_final is None else reserve_final))
+    else:
+        reserve = max(1, int(reserve_final or 1))
     remaining_today = max(0, daily - used)
     available_for_mid = max(0, remaining_today - reserve)
     if submissions_disabled:
@@ -219,7 +224,7 @@ def _field(obj, *names, default=None):
     return default
 
 
-def resolve_mid_quota(competition, *, api=None, settings=None, utc_today=None):
+def resolve_mid_quota(competition, *, api=None, settings=None, utc_today=None, api_factory=None):
     """Resolve dynamic or explicit MID quota from competition rules and daily usage."""
     cfg = dict(settings or {})
     if not cfg.get('enabled'):
@@ -245,6 +250,91 @@ def resolve_mid_quota(competition, *, api=None, settings=None, utc_today=None):
         return {'status': 'ready', 'competition': competition, 'max_mid': fixed,
                 'reserve_final': reserve, 'is_kernels_only': bool(cfg.get('is_kernels_only', True)),
                 'source': 'fixed_max_mid', 'checked_epoch': time.time()}
+    pool_path = kaggle_pool.resolve_pool_path(cfg) if api is None else None
+    if pool_path is not None:
+        try:
+            pool = kaggle_pool.KaggleAccountPool(pool_path, api_factory=api_factory, utc_today=utc_today)
+            probed = pool.probe_all(
+                competition,
+                retry_net=_retry_net,
+                find_competition=_find_competition,
+                field_getter=_field,
+                count_today=count_utc_today_submissions,
+                utc_today=utc_today,
+            )
+            eligible = [r for r in probed if r.get('eligible')]
+            ranked = pool.rank_candidates(probed)
+            selected = ranked[0] if ranked else None
+            is_k = bool(
+                any(r.get('is_kernels_only') for r in eligible)
+                if eligible else cfg.get('is_kernels_only', False)
+            )
+            sub_disabled = bool(eligible) and all(r.get('submissions_disabled') for r in eligible)
+            total_daily = sum(int(r.get('daily_limit', 0) or 0) for r in eligible)
+            total_used = sum(int(r.get('used_today', 0) or 0) for r in eligible)
+            total_remaining = sum(int(r.get('remaining_today', 0) or 0) for r in eligible)
+            total_avail = sum(int(r.get('effective_available', 0) or 0) for r in eligible)
+            max_mid = min(total_avail, max(0, int(mid_cap))) if mid_cap is not None else total_avail
+            safe_pool = [
+                {
+                    'name': r['name'],
+                    'owner': r.get('owner') or '',
+                    'eligible': bool(r.get('eligible')),
+                    'daily_limit': int(r.get('daily_limit', 0) or 0),
+                    'used_today': int(r.get('used_today', 0) or 0),
+                    'remaining_today': int(r.get('remaining_today', 0) or 0),
+                    'available_for_mid': int(r.get('available_for_mid', 0) or 0),
+                    'effective_available': int(r.get('effective_available', 0) or 0),
+                    'reserve_final': int(r.get('reserve_final', 0) or 0),
+                    'reason': r.get('reason'),
+                }
+                for r in probed
+            ]
+            if not eligible:
+                return {
+                    'status': 'quota_unavailable',
+                    'competition': competition,
+                    'source': 'live_kaggle_account_pool',
+                    'pool_mode': True,
+                    'selected_account': None,
+                    'selected_owner': None,
+                    'daily_limit': 0,
+                    'used_today': 0,
+                    'remaining_today': 0,
+                    'reserve_final': pool.default_reserve_final,
+                    'available_for_mid': 0,
+                    'max_mid': 0,
+                    'is_kernels_only': is_k,
+                    'submissions_disabled': sub_disabled,
+                    'reason': 'no_eligible_pool_accounts',
+                    'pool_accounts': safe_pool,
+                    'checked_epoch': time.time(),
+                }
+            return {
+                'status': 'ready',
+                'competition': competition,
+                'source': 'live_kaggle_account_pool',
+                'pool_mode': True,
+                'selected_account': selected['name'] if selected else None,
+                'selected_owner': selected['owner'] if selected else None,
+                'daily_limit': total_daily,
+                'used_today': total_used,
+                'remaining_today': total_remaining,
+                'reserve_final': selected['reserve_final'] if selected else pool.default_reserve_final,
+                'available_for_mid': total_avail,
+                'max_mid': max_mid,
+                'is_kernels_only': is_k,
+                'submissions_disabled': sub_disabled,
+                'reason': 'pool_quota_available' if max_mid > 0 else 'pool_quota_exhausted',
+                'pool_accounts': safe_pool,
+                'checked_epoch': time.time(),
+            }
+        except Exception as error:
+            return {'status': 'quota_unavailable', 'competition': competition, 'max_mid': 0,
+                    'reserve_final': reserve, 'is_kernels_only': bool(cfg.get('is_kernels_only', False)),
+                    'source': 'live_kaggle_account_pool_error', 'pool_mode': True,
+                    'error_type': type(error).__name__, 'error': str(error)[:240],
+                    'checked_epoch': time.time()}
     try:
         if api is None:
             from rsi_ml.baseline_sources import host_kaggle_api
@@ -298,13 +388,19 @@ def _ledger_lock(run_dir):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _load_ledger(run_dir, settings, quota=None):
+def _load_ledger(run_dir, settings, quota=None, *, api_factory=None):
     path = Path(run_dir) / 'control' / 'MID_LEDGER.json'
     if path.is_file():
-        return load(path)
+        existing = load(path)
+        if isinstance(quota, dict) and quota.get('pool_mode'):
+            prev_q = existing.get('quota') if isinstance(existing.get('quota'), dict) else {}
+            if float(quota.get('checked_epoch') or 0) > float(prev_q.get('checked_epoch') or 0):
+                existing['quota'] = dict(quota)
+                existing['max_mid'] = max(int(existing.get('max_mid', 0) or 0), int(quota.get('max_mid', 0) or 0))
+        return existing
     resolved = dict(quota or {})
     if not resolved:
-        resolved = resolve_mid_quota((settings or {}).get('competition', ''), settings=settings)
+        resolved = resolve_mid_quota((settings or {}).get('competition', ''), settings=settings, api_factory=api_factory)
     return {
         'schema_version': 1,
         'competition': (settings or {}).get('competition'),
@@ -368,9 +464,9 @@ def _discover_workspace_requests(run_dir, workspaces):
     return found
 
 
-def sync_requests(run_dir, workspaces, settings, *, quota=None):
+def sync_requests(run_dir, workspaces, settings, *, quota=None, api_factory=None):
     """Ingest workspace and Director MID requests into the run-wide ledger."""
-    ledger = _load_ledger(run_dir, settings, quota=quota)
+    ledger = _load_ledger(run_dir, settings, quota=quota, api_factory=api_factory)
     items = ledger.setdefault('items', {})
     max_mid = int(ledger.get('max_mid', 0) or 0)
     precheck_failures = sum(1 for v in items.values() if v.get('phase') == 'failed' and not v.get('quota_consumed'))
@@ -743,7 +839,9 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     return (upload if has_payload else None), kernel, (dataset_ref if has_payload else None), kernel_ref
 
 
-def _owner_for_api(api, settings):
+def _owner_for_api(api, settings, item=None):
+    if isinstance(item, dict) and item.get('kaggle_owner'):
+        return item['kaggle_owner']
     if (settings or {}).get('kaggle_owner'):
         return settings['kaggle_owner']
     cfg_user = getattr(api, 'get_config_value', lambda *_: None)(getattr(api, 'CONFIG_NAME_USER', 'username'))
@@ -752,18 +850,90 @@ def _owner_for_api(api, settings):
     raise ValueError('kaggle_owner could not be determined from settings or Kaggle credentials')
 
 
-def _live_remaining_before_submit(api, competition, reserve_final):
+def _live_remaining_before_submit(api, competition, reserve_final, *, allow_zero_reserve=False, utc_today=None):
     try:
         comp = _retry_net(lambda: _find_competition(api, competition))
         daily = int(_field(comp, 'max_daily_submissions', 'maxDailySubmissions', default=0) or 0)
         subs_resp = _retry_net(lambda: api.competition_submissions(competition, page_size=50))
         subs = getattr(subs_resp, 'submissions', subs_resp) or []
-        used = count_utc_today_submissions(subs)
+        used = count_utc_today_submissions(subs, utc_today=utc_today)
         # Keep reserve_final slots untouched after this submission succeeds.
-        return max(0, daily - used) > max(1, int(reserve_final or 1))
+        min_reserve = 0 if allow_zero_reserve else 1
+        needed = max(min_reserve, int(0 if reserve_final is None else reserve_final))
+        return max(0, daily - used) > needed
     except Exception:
         # Let explicit API response fail cleanly if quota lookup fails transiently at submit time.
         return True
+
+
+def _bind_pool_account(item, chosen):
+    item['account_name'] = chosen['name']
+    if chosen.get('owner'):
+        item['kaggle_owner'] = chosen['owner']
+    item['account_reserve_final'] = int(chosen.get('reserve_final', 0) or 0)
+
+
+def _claim_key_for(run_dir, item):
+    return f"{Path(run_dir).resolve()}::{item['key']}"
+
+
+def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=False, ineligible=False, reason='', utc_today=None):
+    if pool is None:
+        return False
+    old_acc = item.get('account_name')
+    claim_key = _claim_key_for(run_dir, item)
+    if old_acc:
+        pool.mark_account_status(
+            comp, old_acc, exhausted=exhausted, ineligible=ineligible,
+            reason=reason, claim_key=claim_key, utc_today=utc_today,
+        )
+        tried = list(item.get('tried_accounts') or [])
+        if old_acc not in tried:
+            tried.append(old_acc)
+        item['tried_accounts'] = tried
+    max_failovers = (
+        max(1, int((settings or {}).get('max_type_c_account_failovers', 2) or 2))
+        if item.get('is_kernels_only')
+        else max(1, len(pool.accounts))
+    )
+    if int(item.get('account_failovers', 0) or 0) >= max_failovers:
+        return False
+    chosen, _ = pool.claim_account(
+        comp,
+        claim_key,
+        retry_net=_retry_net,
+        find_competition=_find_competition,
+        field_getter=_field,
+        count_today=count_utc_today_submissions,
+        exclude_accounts=item.get('tried_accounts') or (),
+        utc_today=utc_today,
+    )
+    if chosen is None:
+        return False
+    _bind_pool_account(item, chosen)
+    item['account_failovers'] = int(item.get('account_failovers', 0) or 0) + 1
+    item.setdefault('failover_history', []).append({
+        'from': old_acc,
+        'to': chosen['name'],
+        'reason': str(reason)[:160],
+        'epoch': time.time(),
+    })
+    for stale_key in ('submit_attempted', 'submit_message', 'submission_ref', 'submit_net_retries'):
+        item.pop(stale_key, None)
+    if item.get('is_kernels_only'):
+        for k_key in ('dataset', 'dataset_created', 'kernel', 'kernel_dir', 'kernel_version', 'upload_dir'):
+            item.pop(k_key, None)
+        bundle_dir = Path(str(item.get('bundle_dir') or ''))
+        if bundle_dir.is_dir():
+            k_src = _find_kernel_dir(bundle_dir)
+            orig_meta = load(k_src / 'kernel-metadata.json')
+            code_name = orig_meta.get('code_file')
+            item['phase'] = 'dataset_push' if (code_name and _has_custom_payload(bundle_dir, k_src, code_name)) else 'kernel_push'
+        else:
+            item['phase'] = 'dataset_push'
+    else:
+        item['phase'] = 'submit_pending'
+    return True
 
 
 def _mid_submit_message(item, settings):
@@ -796,15 +966,60 @@ def _reconcile_submission_ref(api, competition, msg):
     return None
 
 
-def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None, deadline_epoch=None):
+def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None, deadline_epoch=None, pool=None, utc_today=None):
     phase = item['phase']
     if phase in TERMINAL_PHASES:
         return item
     comp = ledger.get('competition') or (settings or {}).get('competition')
     reserve = int((ledger.get('quota') or {}).get('reserve_final', (settings or {}).get('reserve_final', 1)) or 1)
+    claim_key = _claim_key_for(run_dir, item) if pool is not None else None
+    active_phases = {'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'}
+
+    def _resolve_item_api():
+        if api is not None:
+            return api
+        if pool is None:
+            return None
+        if not item.get('account_name'):
+            chosen, _ = pool.claim_account(
+                comp,
+                claim_key,
+                retry_net=_retry_net,
+                find_competition=_find_competition,
+                field_getter=_field,
+                count_today=count_utc_today_submissions,
+                exclude_accounts=item.get('tried_accounts') or (),
+                utc_today=utc_today,
+            )
+            if chosen is None:
+                raise RuntimeError('All pool accounts exhausted or ineligible for this competition')
+            _bind_pool_account(item, chosen)
+        return _retry_net(lambda: pool.get_api(item['account_name']))
+
     try:
         if phase == 'queued':
-            item['phase'] = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
+            next_phase = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
+            if next_phase in active_phases and pool is not None and api is None:
+                chosen, _ = pool.claim_account(
+                    comp,
+                    claim_key,
+                    retry_net=_retry_net,
+                    find_competition=_find_competition,
+                    field_getter=_field,
+                    count_today=count_utc_today_submissions,
+                    exclude_accounts=item.get('tried_accounts') or (),
+                    preferred_account=item.get('account_name'),
+                    utc_today=utc_today,
+                )
+                if chosen is None:
+                    item['phase'] = 'rejected_quota'
+                    item['quota_consumed'] = False
+                    item['error'] = 'All pool accounts exhausted or ineligible for this competition'
+                else:
+                    _bind_pool_account(item, chosen)
+                    item['phase'] = next_phase
+            else:
+                item['phase'] = next_phase
         elif phase == 'dedup_wait':
             orig = (ledger.get('items') or {}).get(item.get('deduped_from'))
             if not orig or orig.get('phase') in ('failed', 'rejected_quota'):
@@ -816,7 +1031,8 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 item['quota_consumed'] = False
                 item['phase'] = 'deduped_existing'
         elif phase == 'dataset_push':
-            owner = _owner_for_api(api, settings)
+            cur_api = _resolve_item_api()
+            owner = _owner_for_api(cur_api, settings, item=item)
             upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
             item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir),
                         upload_dir=str(upload) if upload is not None else None)
@@ -825,17 +1041,17 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 item['updated_epoch'] = time.time()
                 return item
             if item.get('dataset_created'):
-                resp = api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
-                                                  convert_to_csv=False, dir_mode='zip')
+                resp = cur_api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
+                                                      convert_to_csv=False, dir_mode='zip')
             else:
                 try:
-                    resp = api.dataset_create_new(str(upload), public=False, quiet=True,
-                                                  convert_to_csv=False, dir_mode='zip')
+                    resp = cur_api.dataset_create_new(str(upload), public=False, quiet=True,
+                                                      convert_to_csv=False, dir_mode='zip')
                     item['dataset_created'] = True
                 except Exception as exc:
                     if '409' in str(exc) or 'already exists' in str(exc).lower():
-                        resp = api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
-                                                          convert_to_csv=False, dir_mode='zip')
+                        resp = cur_api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
+                                                              convert_to_csv=False, dir_mode='zip')
                         item['dataset_created'] = True
                     else:
                         raise
@@ -844,19 +1060,21 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 raise RuntimeError(f'Dataset push error: {err}')
             item['phase'] = 'dataset_wait'
         elif phase == 'dataset_wait':
-            st = str(_retry_net(lambda: api.dataset_status(item['dataset']))).strip().lower()
+            cur_api = _resolve_item_api()
+            st = str(_retry_net(lambda: cur_api.dataset_status(item['dataset']))).strip().lower()
             if 'ready' in st:
                 item['phase'] = 'kernel_push'
             elif 'error' in st or 'fail' in st:
                 raise RuntimeError(f'Dataset indexing failed: {st}')
         elif phase == 'kernel_push':
+            cur_api = _resolve_item_api()
             if not item.get('kernel_dir') or not Path(str(item['kernel_dir'])).is_dir():
-                owner = _owner_for_api(api, settings)
+                owner = _owner_for_api(cur_api, settings, item=item)
                 upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
                 item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir),
                             upload_dir=str(upload) if upload is not None else None)
             timeout = str((settings or {}).get('kernel_timeout_seconds', 3600))
-            resp = api.kernels_push(item['kernel_dir'], timeout=timeout)
+            resp = cur_api.kernels_push(item['kernel_dir'], timeout=timeout)
             err = _field(resp, 'error')
             ver = int(_field(resp, 'version_number', 'versionNumber', default=0) or 0)
             if err or ver <= 0:
@@ -864,15 +1082,16 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             item['kernel_version'] = ver
             item['phase'] = 'kernel_wait'
         elif phase == 'kernel_wait':
-            resp = _retry_net(lambda: api.kernels_status(item['kernel']))
+            cur_api = _resolve_item_api()
+            resp = _retry_net(lambda: cur_api.kernels_status(item['kernel']))
             raw_status = str(_field(resp, 'status', default='')).upper()
             if 'COMPLETE' in raw_status:
                 sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
                 out_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key'], 40) / 'kernel-output'
                 out_dir.mkdir(parents=True, exist_ok=True)
-                _retry_net(lambda: api.kernels_output(item['kernel'], str(out_dir),
-                                                      file_pattern=rf'^{re.escape(sub_name)}$',
-                                                      force=True, quiet=True, page_size=50))
+                _retry_net(lambda: cur_api.kernels_output(item['kernel'], str(out_dir),
+                                                          file_pattern=rf'^{re.escape(sub_name)}$',
+                                                          force=True, quiet=True, page_size=50))
                 sub_out = out_dir / sub_name
                 if not sub_out.is_file() or sub_out.stat().st_size == 0:
                     raise RuntimeError(f'Kaggle kernel completed without {sub_name} output')
@@ -881,77 +1100,110 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 msg = _field(resp, 'failure_message', 'failureMessage', default=raw_status)
                 raise RuntimeError(f'Kaggle kernel failed: {msg}')
         elif phase == 'submit_pending':
-            msg = _mid_submit_message(item, settings)
-            if item.get('submit_attempted'):
-                try:
-                    reconciled = _reconcile_submission_ref(api, comp, msg)
-                except Exception as recon_exc:
-                    if _is_transient_net_error(recon_exc):
-                        item['quota_consumed'] = False
-                        item['last_transient_error'] = str(recon_exc)[:240]
+            max_attempts = (len(pool.accounts) + 1) if (pool is not None and not item.get('is_kernels_only')) else 1
+            for _attempt in range(max_attempts):
+                cur_api = _resolve_item_api()
+                msg = _mid_submit_message(item, settings)
+                if item.get('submit_attempted'):
+                    try:
+                        reconciled = _reconcile_submission_ref(cur_api, comp, msg)
+                    except Exception as recon_exc:
+                        if _is_transient_net_error(recon_exc):
+                            item['quota_consumed'] = False
+                            item['last_transient_error'] = str(recon_exc)[:240]
+                            item['updated_epoch'] = time.time()
+                            return item
+                        raise
+                    if reconciled:
+                        item['submission_ref'] = reconciled
+                        item['quota_consumed'] = True
+                        item['phase'] = 'score_wait'
+                        if pool is not None:
+                            pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
                         item['updated_epoch'] = time.time()
                         return item
-                    raise
-                if reconciled:
-                    item['submission_ref'] = reconciled
-                    item['quota_consumed'] = True
-                    item['phase'] = 'score_wait'
-                    item['updated_epoch'] = time.time()
-                    return item
-            if not _live_remaining_before_submit(api, comp, reserve):
-                raise RuntimeError('Daily quota exhausted when reserving final submission slot')
-            item['submit_attempted'] = True
-            try:
-                if item.get('is_kernels_only'):
-                    sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
-                    resp = api.competition_submit_code(
-                        file_name=sub_name, message=msg, competition=comp,
-                        kernel=item['kernel'], kernel_version=int(item['kernel_version']), quiet=True,
-                    )
-                else:
-                    resp = api.competition_submit(
-                        file_name=str(item['submission_csv']), message=msg, competition=comp, quiet=True,
-                    )
-                ref = _field(resp, 'ref')
-                if not ref:
-                    ref = _reconcile_submission_ref(api, comp, msg)
-                if not ref:
-                    raise RuntimeError('Kaggle submission returned no submission ref')
-                item['submission_ref'] = str(ref)
-                item['quota_consumed'] = True
-                item['phase'] = 'score_wait'
-            except Exception as submit_exc:
-                if not _is_transient_net_error(submit_exc):
-                    raise
-                delays = _net_retry_delays()
-                if delays and delays[0] > 0:
-                    time.sleep(delays[0])
+                has_acc_reserve = item.get('account_reserve_final') is not None
+                item_reserve = int(item['account_reserve_final']) if has_acc_reserve else reserve
+                if not _live_remaining_before_submit(cur_api, comp, item_reserve, allow_zero_reserve=has_acc_reserve, utc_today=utc_today):
+                    if pool is not None and _failover_item_account(
+                        item, settings, run_dir, pool, comp,
+                        exhausted=True, reason='live_quota_exhausted', utc_today=utc_today,
+                    ):
+                        if item.get('is_kernels_only'):
+                            item['updated_epoch'] = time.time()
+                            return item
+                        continue
+                    raise RuntimeError('Daily quota exhausted when reserving final submission slot')
+                item['submit_attempted'] = True
                 try:
-                    reconciled = _reconcile_submission_ref(api, comp, msg)
-                except Exception:
-                    item['quota_consumed'] = False
-                    item['last_transient_error'] = str(submit_exc)[:240]
-                    item['phase'] = 'submit_pending'
-                    item['updated_epoch'] = time.time()
-                    return item
-                if reconciled:
-                    item['submission_ref'] = reconciled
+                    if item.get('is_kernels_only'):
+                        sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
+                        resp = cur_api.competition_submit_code(
+                            file_name=sub_name, message=msg, competition=comp,
+                            kernel=item['kernel'], kernel_version=int(item['kernel_version']), quiet=True,
+                        )
+                    else:
+                        resp = cur_api.competition_submit(
+                            file_name=str(item['submission_csv']), message=msg, competition=comp, quiet=True,
+                        )
+                    ref = _field(resp, 'ref')
+                    if not ref:
+                        ref = _reconcile_submission_ref(cur_api, comp, msg)
+                    if not ref:
+                        raise RuntimeError('Kaggle submission returned no submission ref')
+                    item['submission_ref'] = str(ref)
                     item['quota_consumed'] = True
                     item['phase'] = 'score_wait'
-                else:
-                    retries = int(item.get('submit_net_retries', 0) or 0) + 1
-                    item['submit_net_retries'] = retries
-                    item['quota_consumed'] = False
-                    item['last_transient_error'] = str(submit_exc)[:240]
-                    max_retries = max(1, int((settings or {}).get('max_submit_net_retries', 3) or 3))
-                    if retries <= max_retries:
-                        item['phase'] = 'submit_pending'
-                    else:
-                        raise RuntimeError(
-                            f'Transient network error after {retries} submit attempts (quota preserved): {submit_exc}'
-                        ) from submit_exc
+                    if pool is not None:
+                        pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
+                    break
+                except Exception as submit_exc:
+                    if _is_transient_net_error(submit_exc):
+                        delays = _net_retry_delays()
+                        if delays and delays[0] > 0:
+                            time.sleep(delays[0])
+                        try:
+                            reconciled = _reconcile_submission_ref(cur_api, comp, msg)
+                        except Exception:
+                            item['quota_consumed'] = False
+                            item['last_transient_error'] = str(submit_exc)[:240]
+                            item['phase'] = 'submit_pending'
+                            item['updated_epoch'] = time.time()
+                            return item
+                        if reconciled:
+                            item['submission_ref'] = reconciled
+                            item['quota_consumed'] = True
+                            item['phase'] = 'score_wait'
+                            if pool is not None:
+                                pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
+                        else:
+                            retries = int(item.get('submit_net_retries', 0) or 0) + 1
+                            item['submit_net_retries'] = retries
+                            item['quota_consumed'] = False
+                            item['last_transient_error'] = str(submit_exc)[:240]
+                            max_retries = max(1, int((settings or {}).get('max_submit_net_retries', 3) or 3))
+                            if retries <= max_retries:
+                                item['phase'] = 'submit_pending'
+                            else:
+                                raise RuntimeError(
+                                    f'Transient network error after {retries} submit attempts (quota preserved): {submit_exc}'
+                                ) from submit_exc
+                        break
+                    is_q = kaggle_pool.is_quota_error(submit_exc)
+                    is_e = kaggle_pool.is_eligibility_error(submit_exc)
+                    if pool is not None and (is_q or is_e):
+                        if _failover_item_account(
+                            item, settings, run_dir, pool, comp,
+                            exhausted=is_q, ineligible=is_e, reason=str(submit_exc)[:160], utc_today=utc_today,
+                        ):
+                            if item.get('is_kernels_only'):
+                                item['updated_epoch'] = time.time()
+                                return item
+                            continue
+                    raise
         elif phase == 'score_wait':
-            subs_resp = _retry_net(lambda: api.competition_submissions(comp, page_size=50))
+            cur_api = _resolve_item_api()
+            subs_resp = _retry_net(lambda: cur_api.competition_submissions(comp, page_size=50))
             subs = getattr(subs_resp, 'submissions', subs_resp) or []
             target = next((s for s in subs if str(_field(s, 'ref', default='')) == str(item['submission_ref'])), None)
             if target is not None:
@@ -974,9 +1226,26 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
     except Exception as error:
         if phase in ('dataset_wait', 'kernel_wait', 'score_wait') and _is_transient_net_error(error):
             item['last_transient_error'] = str(error)[:240]
+        elif (
+            pool is not None
+            and phase in ('dataset_push', 'kernel_push')
+            and (kaggle_pool.is_quota_error(error) or kaggle_pool.is_eligibility_error(error))
+            and _failover_item_account(
+                item, settings, run_dir, pool, comp,
+                exhausted=kaggle_pool.is_quota_error(error),
+                ineligible=kaggle_pool.is_eligibility_error(error),
+                reason=str(error)[:160],
+                utc_today=utc_today,
+            )
+        ):
+            pass
         else:
             item['phase'] = 'failed'
             item['error'] = str(error)[:400]
+            if pool is not None:
+                pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
+    if pool is not None and item.get('phase') in TERMINAL_PHASES:
+        pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
     item['updated_epoch'] = time.time()
     return item
 
@@ -988,6 +1257,7 @@ def sanitize_feedback(ledger, task_id=None):
         items = [x for x in items if x.get('task_id') == task_id]
     safe_fields = ('task_id', 'candidate', 'candidate_record_id', 'phase', 'is_kernels_only', 'dataset', 'kernel',
                    'kernel_version', 'submission_ref', 'public_score', 'submission_status',
+                   'account_name', 'account_failovers',
                    'deduped_from', 'error', 'quota_consumed', 'updated_epoch')
     used = _quota_consumed_count(ledger)
     max_mid = int(ledger.get('max_mid', 0) or 0)
@@ -1035,15 +1305,22 @@ def step_once(
     quota=None,
     delivery_validator=None,
     deadline_epoch=None,
+    api_factory=None,
+    utc_today=None,
 ):
     """Synchronize staged MID requests and advance all active items once."""
     run_path = Path(run_dir)
     with _ledger_lock(run_path):
-        ledger = sync_requests(run_path, workspaces, settings, quota=quota)
+        ledger = sync_requests(run_path, workspaces, settings, quota=quota, api_factory=api_factory)
         items = ledger.get('items') or {}
         active_phases = {'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'}
+        pool = None
+        if api is None:
+            pool_path = kaggle_pool.resolve_pool_path(settings)
+            if pool_path is not None:
+                pool = kaggle_pool.KaggleAccountPool(pool_path, api_factory=api_factory, utc_today=utc_today)
         needs_api = any(item.get('phase') in active_phases for item in items.values())
-        if needs_api and api is None:
+        if needs_api and api is None and pool is None:
             from rsi_ml.baseline_sources import host_kaggle_api
             api = _retry_net(host_kaggle_api)
         # First advance already active in-flight items and dedup_wait items.
@@ -1052,7 +1329,8 @@ def step_once(
                 break
             if item.get('phase') in active_phases or item.get('phase') == 'dedup_wait':
                 _advance_item(item, settings, run_path, ledger, api,
-                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
+                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch,
+                              pool=pool, utc_today=utc_today)
         # Enforce max_in_flight (default 1 for Type C / kernels-only; configurable).
         default_in_flight = 1 if ledger.get('is_kernels_only') else max(1, int(ledger.get('max_mid', 1) or 1))
         max_in_flight = max(1, int((settings or {}).get('max_in_flight', default_in_flight) or 1))
@@ -1064,14 +1342,16 @@ def step_once(
                 if in_flight >= max_in_flight:
                     continue
                 _advance_item(item, settings, run_path, ledger, api,
-                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
+                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch,
+                              pool=pool, utc_today=utc_today)
                 if item.get('phase') in active_phases:
                     in_flight += 1
         # Re-check dedup_wait after any active item finished in this step.
         for item in items.values():
             if item.get('phase') == 'dedup_wait':
                 _advance_item(item, settings, run_path, ledger, api,
-                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch)
+                              delivery_validator=delivery_validator, deadline_epoch=deadline_epoch,
+                              pool=pool, utc_today=utc_today)
         ledger['updated_epoch'] = time.time()
         save(run_path / 'control' / 'MID_LEDGER.json', ledger)
         return write_feedback(run_path, ledger, workspaces=workspaces)
