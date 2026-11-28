@@ -2314,8 +2314,8 @@ def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> 
         if rs["delivery_contract_errors"]:
             yellows.append(f"delivery_err={len(rs['delivery_contract_errors'])}")
         if rs["mid_stalled_items"]:
-            q_blocked = [x for x in rs["mid_stalled_items"] if x.get("phase") in ("queued", "pending")]
-            sw_stalled = [x for x in rs["mid_stalled_items"] if x.get("phase") not in ("queued", "pending")]
+            q_blocked = [x for x in rs["mid_stalled_items"] if x.get("phase") in ("queued", "pending", "dedup_wait")]
+            sw_stalled = [x for x in rs["mid_stalled_items"] if x.get("phase") not in ("queued", "pending", "dedup_wait")]
             if q_blocked:
                 yellows.append(f"mid_queue_blocked={len(q_blocked)}")
             if sw_stalled:

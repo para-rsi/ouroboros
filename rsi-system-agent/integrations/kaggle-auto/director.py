@@ -755,7 +755,7 @@ class Controller:
             if (self.state.get('status') == 'stopped'
                     and time.time() < float((self.config.get('budget') or {}).get('deadline_epoch', 0) or 0)):
                 prev_sel = self.state.pop('selection', None)
-                if isinstance(prev_sel, dict) and prev_sel.get('task_id') and prev_sel.get('source') and not self.state.get('saved_selection'):
+                if isinstance(prev_sel, dict) and prev_sel.get('task_id') and prev_sel.get('source'):
                     fallback_saved = {
                         'task_id': prev_sel['task_id'],
                         'candidate_id': prev_sel.get('candidate_id') or prev_sel['task_id'],

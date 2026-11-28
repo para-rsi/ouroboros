@@ -92,6 +92,13 @@ class UV2PrevRoundDirectorFixesTests(unittest.TestCase):
         cand_file = c.root / 'inputs/startpoint/solution.py'
         cand_file.parent.mkdir(parents=True, exist_ok=True)
         cand_file.write_text('print(1)\n', encoding='utf-8')
+        # Seed an older saved_selection so we verify --resume promotes the fresher stopped selection over it!
+        c.state['saved_selection'] = {
+            'task_id': 't-older', 'candidate_id': 't-older:1',
+            'path': str(cand_file), 'source': str(cand_file),
+            'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.7}},
+            'saved_epoch': time.time() - 60,
+        }
         c.state['selection'] = {
             'task_id': 't0', 'candidate_id': 't0:1',
             'path': str(cand_file), 'source': str(cand_file),

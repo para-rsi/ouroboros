@@ -397,7 +397,7 @@ def verify_worktree(
                     f"__path__ = [{str(worktree / rel_target)!r}]\n",
                     encoding="utf-8",
                 )
-            py_env["PYTHONPATH"] = f"{shim}:{worktree}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
+            py_env["PYTHONPATH"] = f"{shim}:{worktree}:{worktree / 'integrations' / 'kaggle-auto'}:{worktree / 'tests'}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
         else:
             py_env["PYTHONPATH"] = f"{worktree}:{worktree / 'src'}:{worktree / 'control' / 'kaggle19-baseline-20261024'}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
         has_pytest = subprocess.run(
