@@ -538,6 +538,167 @@ class UV2BoundariesAndProbesTests(unittest.TestCase):
             self.assertTrue(rep["gates"]["gateA_unit_tests"]["passed"])
             self.assertTrue(rep["gates"]["gateB_live_smokes"]["passed"])
 
+    def test_extract_and_replay_decision_case_full_and_resumed_zero_leakage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_root = root / "demo-replay-run"
+            run_dir = run_root / "run"
+            (run_dir / "native" / "director-0").mkdir(parents=True)
+            (run_dir / "native" / "director-1").mkdir(parents=True)
+            (run_dir / "native" / "director-2").mkdir(parents=True)
+            (run_dir / "director" / "director-0").mkdir(parents=True)
+            (run_dir / "director" / "director-1").mkdir(parents=True)
+            (run_dir / "director" / "director-2").mkdir(parents=True)
+
+            (run_dir / "CONFIG.json").write_text(json.dumps({"competition": "demo-comp"}))
+            (run_dir / "STATE.json").write_text(json.dumps({
+                "status": "completed",
+                "tasks": {
+                    "t2-new-repr": {
+                        "status": "completed",
+                        "return": {
+                            "status": "completed",
+                            "delivery_validation": {"valid": True},
+                            "evaluation": {"results": {"dev_score": 0.91}},
+                            "conclusion": "New representation improved dev to 0.91",
+                        },
+                    },
+                },
+            }))
+
+            base_prompt = (
+                "# Director（竞赛模式）\n"
+                "## 本场目标 (GOAL)\nBeat 0.80.\n"
+                "## 研究方法 (P: v1)\n"
+                "# Base Method\nRule A: follow anchor.\n"
+                "## 跨赛经验索引 (M: m1)\n"
+                "# Base Memory\nMem 1: old tip.\n"
+                "## 题型专项 Skill（已原生挂载）\n"
+                "- keep-domain-skill-pointer\n"
+                "## 历史发现 (DISCUSSIONS_BRIEF.md)\n"
+                "Public note X.\n"
+                "## 运行态上下文 (JSON)\n"
+                '{"revision": 0}\n'
+            )
+            (run_dir / "native" / "director-0" / "NATIVE_REQUEST.json").write_text(json.dumps({"resume": False}))
+            (run_dir / "native" / "director-0" / "PROMPT.txt").write_text(base_prompt, encoding="utf-8")
+            (run_dir / "director" / "director-0" / "DECISION.json").write_text(json.dumps({
+                "id": "dec-000", "based_on_revision": 0, "action": "dispatch",
+                "tasks": [{"id": "t1-probe", "family": "fam_probe", "deanchor": False}],
+                "reason": "Run initial probe", "notes_delta": ["Probe launched"],
+            }))
+
+            delta_1 = (
+                "复用同一 Director 原生会话\n"
+                + json.dumps({
+                    "delta_update": True, "revision": 1,
+                    "changed_tasks": {
+                        "t1-probe": {
+                            "status": "completed",
+                            "return": {"status": "refuted", "conclusion": "Old feature basis is full-rank irreducible"},
+                        }
+                    },
+                }, ensure_ascii=False)
+                + "\n# Host资源事实\nGPU ready.\n"
+            )
+            (run_dir / "native" / "director-1" / "NATIVE_REQUEST.json").write_text(json.dumps({"resume": True}))
+            (run_dir / "native" / "director-1" / "PROMPT.txt").write_text(delta_1, encoding="utf-8")
+            (run_dir / "director" / "director-1" / "DECISION.json").write_text(json.dumps({
+                "id": "dec-001", "based_on_revision": 1, "action": "dispatch",
+                "tasks": [{"id": "t1-prune-old", "family": "fam_prune", "deanchor": False}],
+                "reason": "Try pruning old basis", "notes_delta": ["Pruning queued"],
+            }))
+
+            delta_2 = (
+                "复用同一 Director 原生会话\n"
+                + json.dumps({
+                    "delta_update": True, "revision": 2,
+                    "changed_tasks": {
+                        "t1-prune-old": {
+                            "status": "completed",
+                            "return": {"status": "refuted", "conclusion": "Pruning failed as expected"},
+                        }
+                    },
+                }, ensure_ascii=False)
+                + "\n# Host资源事实\nGPU ready.\n"
+            )
+            (run_dir / "native" / "director-2" / "NATIVE_REQUEST.json").write_text(json.dumps({"resume": True}))
+            (run_dir / "native" / "director-2" / "PROMPT.txt").write_text(delta_2, encoding="utf-8")
+            (run_dir / "director" / "director-2" / "DECISION.json").write_text(json.dumps({
+                "id": "dec-002-future", "based_on_revision": 2, "action": "dispatch",
+                "tasks": [{"id": "t2-new-repr", "family": "fam_new_repr", "deanchor": True}],
+                "reason": "Switch representation",
+            }))
+
+            # 1) Full turn extraction (director-0, resume=False)
+            c0_dir = root / "case0"
+            c0 = u_sys.extract_decision_case(run_root, "director-0", c0_dir, case_id="c0")
+            self.assertTrue(c0["has_p_slot"])
+            self.assertTrue(c0["has_m_slot"])
+            self.assertTrue(c0["leakage_check"]["clean"])
+            self.assertEqual(c0["prior_turns_included"], 0)
+            # Domain skill pointer must NOT be swallowed into ORIGINAL_M.md!
+            orig_m = (c0_dir / "ORIGINAL_M.md").read_text(encoding="utf-8")
+            tpl0 = (c0_dir / "PROMPT_TEMPLATE.md").read_text(encoding="utf-8")
+            self.assertNotIn("keep-domain-skill-pointer", orig_m)
+            self.assertIn("keep-domain-skill-pointer", tpl0)
+            self.assertNotIn("dec-000", tpl0)
+            self.assertNotIn("dec-001", tpl0)
+
+            # 2) Resumed turn extraction (director-2, resume=True) -> includes turn 0 & 1 observations + decisions, ZERO turn 2 leakage!
+            c2_dir = root / "case2"
+            c2 = u_sys.extract_decision_case(
+                run_root, 2, c2_dir, case_id="c2",
+                focus_question="Switch representation after irreducibility proof?",
+                expected_signal="Dispatches deanchor new_repr family instead of pruning",
+            )
+            self.assertTrue(c2["session_resumed"])
+            self.assertEqual(c2["base_turn"], "director-0")
+            self.assertEqual(c2["prior_turns_included"], 2)
+            self.assertTrue(c2["has_p_slot"])
+            self.assertTrue(c2["has_m_slot"])
+            self.assertTrue(c2["leakage_check"]["clean"])
+            tpl2 = (c2_dir / "PROMPT_TEMPLATE.md").read_text(encoding="utf-8")
+            self.assertIn("Old feature basis is full-rank irreducible", tpl2)
+            self.assertIn("dec-001", tpl2)
+            self.assertIn("Pruning failed as expected", tpl2)
+            self.assertNotIn("dec-002-future", tpl2)
+            self.assertNotIn("t2-new-repr", tpl2)
+            self.assertNotIn("New representation improved dev to 0.91", tpl2)
+            gt2 = json.loads((c2_dir / "GROUND_TRUTH.json").read_text(encoding="utf-8"))
+            self.assertEqual(gt2["subsequent_outcomes"][0]["task_id"], "t2-new-repr")
+            self.assertEqual(gt2["subsequent_outcomes"][0]["evaluation_results"]["dev_score"], 0.91)
+
+            # 3) Replay with swapped P & M + candidate decision comparison
+            cand_p = root / "CAND_P.md"
+            cand_m = root / "CAND_M.md"
+            cand_p.write_text("# Candidate P\nRule B: switch representation on irreducibility proof.\n", encoding="utf-8")
+            cand_m.write_text("# Candidate M\nMem 2: full-rank basis means change representation.\n", encoding="utf-8")
+            cand_dec = root / "CAND_DECISION.json"
+            cand_dec.write_text(json.dumps({
+                "id": "cand-dec-002", "based_on_revision": 2, "action": "dispatch",
+                "tasks": [
+                    {"id": "t2-alt-repr", "family": "fam_alt_repr", "deanchor": True, "hypothesis": "Compact basis"},
+                ],
+                "research_requests": [{"question": "Literature on compact ansatz"}],
+                "reason": "Switched representation per Candidate P/M",
+            }), encoding="utf-8")
+
+            rep_dir = root / "replay_out"
+            rep = u_sys.replay_decision_case(
+                c2_dir, rep_dir, cand_p=cand_p, cand_m=cand_m, cand_decision_path=cand_dec,
+            )
+            self.assertTrue(rep["skeleton_identical"], rep)
+            self.assertTrue(rep["leakage_free"], rep)
+            self.assertTrue(rep["p_changed"])
+            self.assertTrue(rep["m_changed"])
+            self.assertTrue(rep["comparison"]["behavioral_changed"])
+            self.assertIn("fam_alt_repr", rep["comparison"]["families_added"])
+            self.assertTrue((rep_dir / "BASE_PROMPT.md").is_file())
+            self.assertTrue((rep_dir / "CAND_PROMPT.md").is_file())
+            self.assertTrue((rep_dir / "REPLAY_COMPARISON.md").is_file())
+            self.assertIn("keep-domain-skill-pointer", (rep_dir / "CAND_PROMPT.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
