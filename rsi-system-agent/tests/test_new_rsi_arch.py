@@ -37,11 +37,18 @@ WAVE3_EEG_SINGLE = WAVE3_ROOT / 'eeg-single-r2'
 WAVE3_EEG_CROSS = WAVE3_ROOT / 'ee-mi-r2'
 WAVE3_QUANTUM = WAVE3_ROOT / 'quantum-r4'
 WAVE3_CLIMX = WAVE3_ROOT / 'climx-r3'
-LAUNCHER_PATH = Path('/mnt/disk1/zengzhitao/rsi-lab/scripts/launch_competition_rsi.py')
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_LAUNCHER_CANDIDATES = (
+    REPO_ROOT.parent / 'scripts/launch_competition_rsi.py',
+    REPO_ROOT.parent.parent / 'scripts/launch_competition_rsi.py',
+    Path('/mnt/disk1/zengzhitao/rsi-lab/scripts/launch_competition_rsi.py'),
+)
+LAUNCHER_PATH = next((p for p in _LAUNCHER_CANDIDATES if p.is_file()), _LAUNCHER_CANDIDATES[0])
 
 
 def _load_launcher_module():
+    if not LAUNCHER_PATH.is_file():
+        raise unittest.SkipTest(f'Workspace launcher not present at {LAUNCHER_PATH}')
     spec = importlib.util.spec_from_file_location('launch_competition_rsi', str(LAUNCHER_PATH))
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader

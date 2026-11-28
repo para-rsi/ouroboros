@@ -442,22 +442,32 @@ def verify_worktree(
         if extra:
             diff_stat = (diff_stat + "\n" + extra).strip()
 
-    all_passed = bool(gate0["passed"] and gate1["passed"] and gate_a["passed"] and gate_b["passed"])
+    gate_clean = {"passed": len(dirty_lines) == 0, "dirty_files": dirty_lines[:20]}
+    repo_role = _detect_repo_role(worktree, default="host" if scope == "host_ops_l2" else "agent")
+    all_passed = bool(
+        gate0["passed"]
+        and gate1["passed"]
+        and gate_clean["passed"]
+        and gate_a["passed"]
+        and gate_b["passed"]
+    )
     report = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "gate_script": str(gate_script),
         "scope": scope,
+        "repo_role": repo_role,
         "review_level": gate0["review_level"],
         "worktree": str(worktree),
         "branch": branch,
         "base_ref": base_ref,
         "head_commit": head_commit,
-        "clean_git_tree": len(dirty_lines) == 0,
+        "clean_git_tree": gate_clean["passed"],
         "changed_files": changed,
         "all_gates_passed": all_passed,
         "gates": {
             "gate0_tcb_boundary": gate0,
             "gate1_zero_symlinks": gate1,
+            "gate2_clean_tree": gate_clean,
             "gateA_unit_tests": gate_a,
             "gateB_live_smokes": gate_b,
         },
@@ -481,6 +491,7 @@ def verify_worktree(
         "| :--- | :--- | :--- |",
         f"| **Gate 0: Immutable TCB Boundary (`{scope}`)** | `{'PASS' if gate0['passed'] else 'FAIL'}` | checked={gate0['checked_count']}, violations={len(gate0['violations'])} |",
         f"| **Gate 1: Zero Symlinks** | `{'PASS' if gate1['passed'] else 'FAIL'}` | symlinks={len(syms)} |",
+        f"| **Gate 2: Clean Git Tree** | `{'PASS' if gate_clean['passed'] else 'FAIL'}` | dirty={len(dirty_lines)} |",
         f"| **Gate A: Full Unit Tests** | `{'PASS' if gate_a['passed'] else 'FAIL'}` | passed={gate_a['passed_count']}, failed={gate_a['failed_count']} ({gate_a['duration_s']}s) |",
         f"| **Gate B: Real Live Smokes** | `{'PASS' if gate_b['passed'] else 'FAIL'}` | {gate_b.get('checks', gate_b.get('stderr', '')[:120])} ({gate_b['duration_s']}s) |",
         "",
@@ -514,6 +525,15 @@ def verify_worktree(
     return report
 
 
+def _detect_repo_role(worktree: Path, *, default: str = "agent") -> str:
+    """Determine whether `worktree` is the Host repository (`rsi-host`) or the Agent repository."""
+    if (worktree / "rsi-host").is_file() or (worktree / "src" / "rsi_ml").is_dir():
+        return "host"
+    if (worktree / "integrations" / "kaggle-auto").is_dir():
+        return "agent"
+    return default
+
+
 def promote_worktree(
     worktree: Path,
     report_path: Path,
@@ -530,6 +550,12 @@ def promote_worktree(
     report = _safe_load_json(report_path)
     if not isinstance(report, dict) or not report.get("all_gates_passed"):
         raise RuntimeError(f"Promotion refused: verification report did not pass all gates ({report_path})")
+
+    if report.get("clean_git_tree") is not True:
+        raise RuntimeError(
+            f"Promotion refused: verification report was generated on a dirty git tree ({report_path}); "
+            "commit changes and re-run tcb_gate.py verify on the clean commit"
+        )
 
     if report.get("scope") == "host_ops_l2" and apply and not confirm_l2_review:
         raise RuntimeError(
@@ -565,12 +591,13 @@ def promote_worktree(
     if not isinstance(base_entry, dict):
         raise RuntimeError(f"based_on release '{based_on}' not found in {registry_path}")
 
-    is_host_l2 = report.get("scope") == "host_ops_l2"
+    repo_role = _detect_repo_role(worktree, default=str(report.get("repo_role") or ("host" if report.get("scope") == "host_ops_l2" else "agent")))
+    is_host_repo = repo_role == "host"
     new_entry = {
-        "authorization": f"Human-approved U_sys ({report.get('scope') or 'agent_l1'}) promotion verified by {report_path}",
+        "authorization": f"Human-approved U_sys ({report.get('scope') or 'agent_l1'}, repo={repo_role}) promotion verified by {report_path}",
         "registered_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "based_on": based_on,
-        "agent": dict(base_entry["agent"]) if is_host_l2 else {
+        "agent": dict(base_entry["agent"]) if is_host_repo else {
             "repository": base_entry["agent"]["repository"],
             "local_path": str(worktree),
             "branch": branch,
@@ -582,7 +609,7 @@ def promote_worktree(
             "local_path": str(worktree),
             "branch": branch,
             "commit": head,
-        } if is_host_l2 else dict(base_entry["host"]),
+        } if is_host_repo else dict(base_entry["host"]),
         "scope": scope,
     }
 

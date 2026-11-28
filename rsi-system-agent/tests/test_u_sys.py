@@ -132,7 +132,7 @@ class USysStage1Tests(unittest.TestCase):
                 u_sys.promote_worktree(repo, bad_rep, "v5-test", reg, "test", "v4-zoo-venv-20261124", apply=True)
 
             ok_rep = td / "ok.json"
-            ok_rep.write_text(json.dumps({"all_gates_passed": True, "head_commit": head}), encoding="utf-8")
+            ok_rep.write_text(json.dumps({"all_gates_passed": True, "clean_git_tree": True, "head_commit": head}), encoding="utf-8")
             dry = u_sys.promote_worktree(repo, ok_rep, "v5-test", reg, "test scope", "v4-zoo-venv-20261124", apply=False)
             self.assertFalse(dry["applied"])
             self.assertNotIn("v5-test", json.loads(reg.read_text())["registered_pairs"])

@@ -545,8 +545,16 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                     res_obj = gd.get("result") if isinstance(gd.get("result"), dict) else {}
                     det_obj = res_obj.get("detail") if isinstance(res_obj.get("detail"), dict) else {}
                     lqs = det_obj.get("last_queue_state") if isinstance(det_obj.get("last_queue_state"), dict) else {}
-                    err_blob = json.dumps(res_obj, ensure_ascii=False)[:320]
-                    q_status = str(lqs.get("status") or det_obj.get("status") or res_obj.get("error_type") or res_obj.get("error") or "")
+                    top_err = str(gd.get("error_type") or gd.get("error") or gd.get("reason") or "")
+                    err_blob = f"{top_err} {json.dumps(res_obj, ensure_ascii=False)[:320]}".strip()
+                    q_status = str(
+                        top_err
+                        or lqs.get("status")
+                        or det_obj.get("status")
+                        or res_obj.get("error_type")
+                        or res_obj.get("error")
+                        or ""
+                    )
                     if _GPU_SCHED_ERR_RE.search(err_blob) or _GPU_SCHED_ERR_RE.search(q_status):
                         if ev_ep is not None and (last_gpu_err_epoch is None or ev_ep > last_gpu_err_epoch):
                             last_gpu_err_epoch = ev_ep
@@ -695,7 +703,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         and valid_delivery_candidates > 0
     )
 
-    # F-16 probe: delivery contract mismatch (UnicodeDecodeError / zip-vs-csv / repeated invalid deliveries)
+    # F-16 probe: delivery contract mismatch (UnicodeDecodeError / zip-vs-csv / repeated invalid deliveries & REJECTION.json)
     delivery_contract_errors: list[dict[str, Any]] = []
     delivery_invalid_count = 0
     if evals_dir.is_dir():
@@ -703,7 +711,10 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
             if not ed.is_dir():
                 continue
             drec = _safe_load_json(ed / "delivery" / "RECEIPT.json")
-            if isinstance(drec, dict) and drec.get("valid") is False:
+            drej = _safe_load_json(ed / "delivery" / "REJECTION.json")
+            if (isinstance(drec, dict) and drec.get("valid") is False) or (
+                isinstance(drej, dict) and drej.get("valid") is not True
+            ):
                 delivery_invalid_count += 1
             slog = ed / "delivery" / "scorer.log"
             if slog.is_file():
@@ -741,9 +752,19 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
             else:
                 seen_brief_names[bn] = str(bf.resolve())
 
-    # F-19 probe + CV/LB summary from MID_LEDGER.json & STATE.json
+    # F-19 probe + CV/LB summary from MID_LEDGER.json, MID_QUOTA.json & STATE.json
     mid_ledger = _safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}
-    mid_quota = mid_ledger.get("quota") if isinstance(mid_ledger.get("quota"), dict) else {}
+    mid_quota_file = _safe_load_json(run_dir / "control" / "MID_QUOTA.json") or {}
+    state_mid_quota = state.get("mid_quota") if isinstance(state.get("mid_quota"), dict) else {}
+    mid_quota = (
+        mid_ledger.get("quota")
+        if isinstance(mid_ledger.get("quota"), dict) and mid_ledger.get("quota")
+        else (
+            mid_quota_file
+            if isinstance(mid_quota_file, dict) and mid_quota_file
+            else state_mid_quota
+        )
+    )
     mid_items = mid_ledger.get("items") if isinstance(mid_ledger.get("items"), dict) else {}
     mid_enabled = bool((cfg.get("mid_submissions") or {}).get("enabled"))
     mid_quota_status = str(mid_quota.get("status") or ("disabled" if not mid_enabled else "unknown"))
@@ -2016,8 +2037,14 @@ def _candidate_dev_map(run_dir: Path, state: dict[str, Any]) -> dict[str, float]
 
 
 def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
-    """Build cross-run CV <-> Real Kaggle MID LB calibration pairs & detect direction reversals."""
+    """Build cross-run CV <-> Real Kaggle MID LB calibration pairs & detect direction reversals.
+
+    Only complete (local_dev, real_lb) observations update the paired comparison state
+    (preventing phantom reversals when an intermediate MID record lacks a local dev score).
+    LB-only scored records are tracked separately in `lb_only_records`.
+    """
     pairs: list[dict[str, Any]] = []
+    lb_only_records: list[dict[str, Any]] = []
     reversals: list[dict[str, Any]] = []
     for rr in run_roots:
         run_root = Path(rr).resolve()
@@ -2040,8 +2067,8 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             if isinstance(it, dict) and it.get("phase") == "scored" and isinstance(it.get("public_score"), (int, float))
         ]
         scored_items.sort(key=lambda x: float(x.get("created_epoch") or 0.0))
-        prev_dev: float | None = None
-        prev_lb: float | None = None
+        prev_pair_dev: float | None = None
+        prev_pair_lb: float | None = None
         for it in scored_items:
             cid_rec = str(it.get("candidate_record_id") or "")
             cand_name = str(it.get("candidate") or "")
@@ -2055,10 +2082,20 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             if tid == "t0-baseline" and t0_lb is None:
                 t0_lb = real_lb
             delta_t0_lb = round(sign * (real_lb - float(t0_lb)), 6) if isinstance(t0_lb, (int, float)) else None
-            delta_dev_prev = round(sign * (local_dev - prev_dev), 6) if (local_dev is not None and prev_dev is not None) else None
-            delta_lb_prev = round(sign * (real_lb - prev_lb), 6) if prev_lb is not None else None
+            has_complete_pair = local_dev is not None
+            delta_dev_prev = (
+                round(sign * (local_dev - prev_pair_dev), 6)
+                if (has_complete_pair and prev_pair_dev is not None)
+                else None
+            )
+            delta_lb_prev = (
+                round(sign * (real_lb - prev_pair_lb), 6)
+                if (has_complete_pair and prev_pair_lb is not None)
+                else None
+            )
             rev = bool(
-                delta_dev_prev is not None
+                has_complete_pair
+                and delta_dev_prev is not None
                 and delta_lb_prev is not None
                 and abs(delta_dev_prev) > 1e-9
                 and abs(delta_lb_prev) > 1e-9
@@ -2082,17 +2119,21 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
                 "submission_ref": it.get("submission_ref"),
                 "artifact_path": it.get("submission_csv") or it.get("bundle_dir") or it.get("workspace"),
             }
-            pairs.append(entry)
-            if rev:
-                reversals.append(entry)
-            if local_dev is not None:
-                prev_dev = local_dev
-            prev_lb = real_lb
+            if has_complete_pair:
+                pairs.append(entry)
+                if rev:
+                    reversals.append(entry)
+                prev_pair_dev = local_dev
+                prev_pair_lb = real_lb
+            else:
+                lb_only_records.append(entry)
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "total_scored_pairs": len(pairs),
+        "lb_only_count": len(lb_only_records),
         "reversal_count": len(reversals),
         "pairs": pairs,
+        "lb_only_records": lb_only_records,
         "reversals": reversals,
     }
 
@@ -2101,18 +2142,19 @@ def render_cv_lb_calibration_md(cal: dict[str, Any]) -> str:
     lines = [
         "# Cross-Competition Local CV <-> Real Kaggle LB Calibration",
         f"- Generated (UTC): `{cal['generated_utc']}`",
-        f"- Scored MID pairs: `{cal['total_scored_pairs']}` | Direction reversals: `{cal['reversal_count']}`",
+        f"- Complete CV↔LB pairs: `{cal['total_scored_pairs']}` | LB-only records: `{cal.get('lb_only_count', 0)}` | Direction reversals: `{cal['reversal_count']}`",
         "",
         "| Run | Competition | Mode | Candidate | Local Dev | Real LB | Delta vs T0 LB | Reversal? | Account / Ref |",
         "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :---: | :--- |",
     ]
-    if not cal["pairs"]:
+    all_rows = list(cal.get("pairs") or []) + list(cal.get("lb_only_records") or [])
+    if not all_rows:
         lines.append("| _(none)_ | - | - | - | - | - | - | - | - |")
-    for p in cal["pairs"]:
+    for p in all_rows:
         dev_s = f"{p['local_dev']:.6f}" if isinstance(p["local_dev"], (int, float)) else "-"
         lb_s = f"{p['real_lb']:.6f}"
         dt0 = f"{p['delta_lb_vs_t0']:+.6f}" if isinstance(p["delta_lb_vs_t0"], (int, float)) else "-"
-        rev_s = "YES" if p["direction_reversal"] else "no"
+        rev_s = "YES" if p["direction_reversal"] else ("n/a" if p["local_dev"] is None else "no")
         acc_s = f"{p.get('account_name') or '-'} ({p.get('submission_ref') or '-'})"
         lines.append(
             f"| `{p['run_name']}` | `{p['competition']}` | `{p['mode']}` | `{p['candidate_id']}` | "
@@ -2124,7 +2166,7 @@ def render_cv_lb_calibration_md(cal: dict[str, Any]) -> str:
 def extract_account_sync_todo(cal: dict[str, Any], primary_owner: str = "zhitaoz") -> dict[str, Any]:
     """Identify pool-account scored submissions that beat T0 (or are run-best) and need primary sync review."""
     by_run: dict[str, list[dict[str, Any]]] = {}
-    for p in cal.get("pairs") or []:
+    for p in list(cal.get("pairs") or []) + list(cal.get("lb_only_records") or []):
         by_run.setdefault(p["run_name"], []).append(p)
     todos: list[dict[str, Any]] = []
     for rname, plist in sorted(by_run.items()):

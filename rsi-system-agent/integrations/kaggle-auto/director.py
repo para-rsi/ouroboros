@@ -754,15 +754,32 @@ class Controller:
             self.check_implementation()
             if (self.state.get('status') == 'stopped'
                     and time.time() < float((self.config.get('budget') or {}).get('deadline_epoch', 0) or 0)):
+                prev_sel = self.state.pop('selection', None)
+                if isinstance(prev_sel, dict) and prev_sel.get('task_id') and prev_sel.get('source') and not self.state.get('saved_selection'):
+                    fallback_saved = {
+                        'task_id': prev_sel['task_id'],
+                        'candidate_id': prev_sel.get('candidate_id') or prev_sel['task_id'],
+                        'path': prev_sel.get('path') or prev_sel['source'],
+                        'source': prev_sel['source'],
+                        'evaluation': prev_sel.get('evaluation') or {},
+                        'saved_epoch': prev_sel.get('locked_epoch') or time.time(),
+                    }
+                    if prev_sel.get('delivery_source'):
+                        fallback_saved['delivery_source'] = prev_sel['delivery_source']
+                    if prev_sel.get('delivery_validation'):
+                        fallback_saved['delivery_validation'] = prev_sel['delivery_validation']
+                    self.state['saved_selection'] = fallback_saved
                 self.state['status'] = 'running'
-                self.state.pop('selection', None)
+                self.state.pop('reason', None)
+                self.state.pop('ended_epoch', None)
+                self.state['revision'] = int(self.state.get('revision', 0)) + 1
                 cost_p = self.root / 'COST.json'
                 if cost_p.is_file():
                     cost_d = read_json(cost_p)
                     if isinstance(cost_d, dict) and 'closed_epoch' in cost_d:
                         cost_d.pop('closed_epoch', None)
                         write_json(cost_p, cost_d)
-                self.event('resume.reopened_stopped', {'epoch': time.time()})
+                self.event('resume.reopened_stopped', {'epoch': time.time(), 'preserved_selection': bool(prev_sel)})
                 self.save()
             if self.state.get('status') == 'running' and (self.root / 'STOP').exists():
                 (self.root / 'STOP').unlink()
@@ -4877,6 +4894,15 @@ class Controller:
                 f"({lb.get('scored_file') or 'unknown'} sha256={scored_sha[:12] or 'unknown'}) "
                 f"is unavailable; refusing to lock mismatched default delivery ({lb.get('default_delivery_file')})"
             )
+        if (not self._is_kernels_only_competition()
+                and default_deliv and Path(default_deliv).is_file()
+                and Path(default_deliv).suffix.lower() == '.zip'
+                and scored_sha):
+            outer_sha = (self._cached_file_sha256(default_deliv) or '').lower()
+            if outer_sha != scored_sha:
+                matched_member = self._cached_zip_find_member_by_sha256(default_deliv, scored_sha)
+                if matched_member:
+                    return default_deliv, matched_member, lb
         return default_deliv, None, lb
 
     def choose(self, tid, path, final=True, *, finish_status='completed', finish_reason=None):

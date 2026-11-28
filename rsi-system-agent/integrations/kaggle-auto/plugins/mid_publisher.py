@@ -294,13 +294,14 @@ class MidPublisherPlugin(ControllerPlugin):
             bundle_val = str(resolved_bundle)
 
         # On Type C kernels-only competitions, if Director passes both a valid bundle_dir
-        # and a non-archive source file (e.g. submission_policy.py) in submission_csv,
-        # keep the source file as development_candidate and do not pass it as submission_csv
-        # (otherwise Host delivery_validate.py receives a .py file instead of the bundle).
+        # and a dev/source script (e.g. submission_policy.py) in submission_csv,
+        # clear submission_csv so Host delivery_validate.py receives the bundle, and only
+        # use the script as development_candidate fallback if no candidate OOF pairing exists;
+        # NEVER strip explicit submission files (.csv/.parquet/.tsv/.json/.zip).
+        stripped_dev_script = ''
         if is_kernels_only and bundle_val and isinstance(sub_csv, str) and sub_csv:
-            if Path(sub_csv).suffix.lower() not in ('.zip', '.tar', '.gz'):
-                if not spec.get('development_candidate') and _pick_owned_file(sub_csv):
-                    spec = {**spec, 'development_candidate': sub_csv}
+            if Path(sub_csv).suffix.lower() in ('.py', '.ipynb', '.sh'):
+                stripped_dev_script = _pick_owned_file(sub_csv) or ''
                 sub_csv = ''
 
         if not sub_csv and not (is_kernels_only and bundle_val):
@@ -386,6 +387,8 @@ class MidPublisherPlugin(ControllerPlugin):
                     dev_cand_val = picked_dev
             if matched_rec_id and dev_cand_val:
                 break
+        if not dev_cand_val and stripped_dev_script:
+            dev_cand_val = stripped_dev_script
         req_path = controller.root / 'control' / 'mid-director-requests' / (cand + '.json')
         payload = {
             'task_id': tid, 'workspace': str(ws), 'candidate': cand,

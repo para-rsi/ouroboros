@@ -66,37 +66,131 @@ class UV2BoundariesAndProbesTests(unittest.TestCase):
         self.assertFalse(l1_rej["passed"])
         self.assertEqual(len(l1_rej["violations"]), 2)
 
-    def test_l2_promote_requires_explicit_human_review_confirmation(self):
+    def test_l2_promote_updates_actual_repo_role_and_refuses_dirty_report(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            repo = p / "host_wt"
-            repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init", "-b", "usys/host-fix"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t.local"], check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
-            (repo / "x.txt").write_text("ok\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "x.txt"], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
-            head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            # 1) Host repo (has rsi-host) -> updates .host
+            host_repo = p / "host_wt"
+            host_repo.mkdir()
+            subprocess.run(["git", "-C", str(host_repo), "init", "-b", "usys/host-fix"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(host_repo), "config", "user.email", "t@t.local"], check=True)
+            subprocess.run(["git", "-C", str(host_repo), "config", "user.name", "T"], check=True)
+            (host_repo / "rsi-host").write_text("#!/bin/sh\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(host_repo), "add", "rsi-host"], check=True)
+            subprocess.run(["git", "-C", str(host_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            host_head = subprocess.check_output(["git", "-C", str(host_repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # 2) Agent repo under L2 (e.g. mid_publisher.py fix) -> MUST update .agent, NOT .host!
+            agent_repo = p / "agent_wt"
+            (agent_repo / "integrations" / "kaggle-auto" / "plugins").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(agent_repo), "init", "-b", "usys/mid-fix"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(agent_repo), "config", "user.email", "t@t.local"], check=True)
+            subprocess.run(["git", "-C", str(agent_repo), "config", "user.name", "T"], check=True)
+            (agent_repo / "integrations" / "kaggle-auto" / "plugins" / "mid_publisher.py").write_text("# fix\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(agent_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(agent_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            agent_head = subprocess.check_output(["git", "-C", str(agent_repo), "rev-parse", "HEAD"], text=True).strip()
 
             reg = p / "PAIRED_REPOS.json"
             reg.write_text(json.dumps({
                 "registered_pairs": {
                     "base": {
-                        "agent": {"repository": "https://example.invalid/agent.git", "commit": "aaa"},
-                        "host": {"repository": "https://example.invalid/host.git", "commit": "bbb"},
+                        "agent": {"repository": "https://example.invalid/agent.git", "local_path": "/orig/agent", "commit": "aaa"},
+                        "host": {"repository": "https://example.invalid/host.git", "local_path": "/orig/host", "commit": "bbb"},
                     }
                 }
             }), encoding="utf-8")
-            rep = p / "VERIFICATION_REPORT.json"
-            rep.write_text(json.dumps({"all_gates_passed": True, "scope": "host_ops_l2", "head_commit": head}), encoding="utf-8")
 
+            # Dirty verification report must be rejected even if all_gates_passed was tampered to True
+            dirty_rep = p / "dirty.json"
+            dirty_rep.write_text(json.dumps({"all_gates_passed": True, "clean_git_tree": False, "scope": "agent_l1", "head_commit": agent_head}), encoding="utf-8")
             with self.assertRaises(RuntimeError):
-                tcb_gate.promote_worktree(repo, rep, "rel-l2", reg, "gpu_sched fix", "base", apply=True, confirm_l2_review=False)
+                tcb_gate.promote_worktree(agent_repo, dirty_rep, "rel-dirty", reg, "bad", "base", apply=True)
 
-            res = tcb_gate.promote_worktree(repo, rep, "rel-l2", reg, "gpu_sched fix", "base", apply=True, confirm_l2_review=True)
-            self.assertTrue(res["applied"])
-            self.assertEqual(json.loads(reg.read_text())["registered_pairs"]["rel-l2"]["host"]["commit"], head)
+            # Host L2 requires confirm_l2_review=True and updates .host only
+            host_rep = p / "host_rep.json"
+            host_rep.write_text(json.dumps({"all_gates_passed": True, "clean_git_tree": True, "scope": "host_ops_l2", "head_commit": host_head}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                tcb_gate.promote_worktree(host_repo, host_rep, "rel-l2-host", reg, "gpu_sched fix", "base", apply=True, confirm_l2_review=False)
+            res_h = tcb_gate.promote_worktree(host_repo, host_rep, "rel-l2-host", reg, "gpu_sched fix", "base", apply=True, confirm_l2_review=True)
+            self.assertTrue(res_h["applied"])
+            entry_h = json.loads(reg.read_text())["registered_pairs"]["rel-l2-host"]
+            self.assertEqual(entry_h["host"]["commit"], host_head)
+            self.assertEqual(entry_h["agent"]["commit"], "aaa")
+
+            # Agent L2 (mid_publisher.py) updates .agent only and leaves .host intact!
+            agent_rep = p / "agent_rep.json"
+            agent_rep.write_text(json.dumps({"all_gates_passed": True, "clean_git_tree": True, "scope": "host_ops_l2", "head_commit": agent_head}), encoding="utf-8")
+            res_a = tcb_gate.promote_worktree(agent_repo, agent_rep, "rel-l2-agent", reg, "mid fix", "base", apply=True, confirm_l2_review=True)
+            self.assertTrue(res_a["applied"])
+            entry_a = json.loads(reg.read_text())["registered_pairs"]["rel-l2-agent"]
+            self.assertEqual(entry_a["agent"]["commit"], agent_head)
+            self.assertEqual(entry_a["agent"]["local_path"], str(agent_repo.resolve()))
+            self.assertEqual(entry_a["host"]["commit"], "bbb")
+            self.assertEqual(entry_a["host"]["local_path"], "/orig/host")
+
+    def test_cv_lb_missing_dev_no_phantom_reversal_and_real_host_receipts_f15_f16_f19(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+            # 1) CV/LB calibration: (0.70, 0.70), (None, 0.90), (0.80, 0.80) -> 2 complete pairs, 1 lb_only, 0 reversals!
+            r1 = root / "cal-run"
+            (r1 / "run" / "control").mkdir(parents=True)
+            (r1 / "run" / "evaluations" / "t1-1").mkdir(parents=True)
+            (r1 / "run" / "evaluations" / "t3-1").mkdir(parents=True)
+            (r1 / "run" / "CONFIG.json").write_text(json.dumps({"competition": "c1", "evaluation": {"mode": "max"}}))
+            (r1 / "run" / "STATE.json").write_text(json.dumps({"status": "running", "tasks": {}, "candidates": []}))
+            (r1 / "run" / "evaluations" / "t1-1" / "RECEIPT.json").write_text(json.dumps({"valid": True, "value": 0.70}))
+            (r1 / "run" / "evaluations" / "t3-1" / "RECEIPT.json").write_text(json.dumps({"valid": True, "value": 0.80}))
+            (r1 / "run" / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                "competition": "c1",
+                "items": {
+                    "t1::t1-1": {"task_id": "t1", "candidate": "t1-1", "phase": "scored", "public_score": 0.70, "created_epoch": now - 300},
+                    "t2::t2-1": {"task_id": "t2", "candidate": "t2-1", "phase": "scored", "public_score": 0.90, "created_epoch": now - 200},
+                    "t3::t3-1": {"task_id": "t3", "candidate": "t3-1", "phase": "scored", "public_score": 0.80, "created_epoch": now - 100},
+                },
+            }))
+            cal = u_sys.extract_cv_lb_calibration([r1])
+            self.assertEqual(cal["total_scored_pairs"], 2)
+            self.assertEqual(cal["lb_only_count"], 1)
+            self.assertEqual(cal["reversal_count"], 0)
+
+            # 2) Real Host receipt shapes for F-15 (top-level error_type=FileExistsError),
+            #    F-16 (delivery/REJECTION.json x2), and F-19 (MID_QUOTA.json without MID_LEDGER.json)
+            r2 = root / "real-shapes-run"
+            ws = r2 / "run" / "gpu-workspaces" / "ws1"
+            (ws / "control" / "support-receipts" / "gpu").mkdir(parents=True)
+            (r2 / "run" / "evaluations" / "e1" / "delivery").mkdir(parents=True)
+            (r2 / "run" / "evaluations" / "e2" / "delivery").mkdir(parents=True)
+            (r2 / "run" / "control").mkdir(parents=True)
+            (r2 / "run" / "CONFIG.json").write_text(json.dumps({
+                "competition": "santa-demo",
+                "mid_submissions": {"enabled": True},
+            }))
+            (r2 / "run" / "STATE.json").write_text(json.dumps({"status": "running", "tasks": {}, "candidates": []}))
+            (r2 / "run" / "COST.json").write_text(json.dumps({"model_requests": 5}))
+            (ws / "control" / "support-receipts" / "gpu" / "probe-env.json").write_text(json.dumps({
+                "id": "probe-env", "status": "failed", "error_type": "FileExistsError",
+                "started_epoch": now - 50, "ended_epoch": now - 49,
+            }))
+            (r2 / "run" / "evaluations" / "e1" / "delivery" / "REJECTION.json").write_text(json.dumps({
+                "valid": False, "reason_code": "DELIVERY_INCOMPLETE",
+            }))
+            (r2 / "run" / "evaluations" / "e2" / "delivery" / "REJECTION.json").write_text(json.dumps({
+                "valid": False, "reason_code": "DELIVERY_INCOMPLETE",
+            }))
+            (r2 / "run" / "control" / "MID_QUOTA.json").write_text(json.dumps({
+                "status": "quota_unavailable", "reason": "no_eligible_pool_accounts",
+            }))
+            summary = u_sys.inspect_single_run(r2)
+            self.assertEqual(len(summary["gpu_sched_failures"]), 1)
+            self.assertEqual(summary["gpu_sched_failures"][0]["reason"], "FileExistsError")
+            self.assertEqual(summary["delivery_invalid_count"], 2)
+            self.assertEqual(summary["mid_quota_status"], "quota_unavailable")
+            fids = {f["id"] for f in u_sys.synthesize_findings([summary])}
+            self.assertIn("F-15-GPU-SCHED-OR-REMOTE-SILENT-FAIL", fids)
+            self.assertIn("F-16-DELIVERY-CONTRACT-MISMATCH", fids)
+            self.assertIn("F-19-MID-QUOTA-OR-SCORE-STALL", fids)
 
     def test_probes_f15_through_f19_calibration_sync_audit_watch_and_wave_pack(self):
         with tempfile.TemporaryDirectory() as td:

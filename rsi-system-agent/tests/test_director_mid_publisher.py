@@ -287,6 +287,47 @@ class DirectorMidPublisherTests(unittest.TestCase):
         self.assertEqual(req['submission_csv'], '')
         self.assertEqual(req['development_candidate'], str(policy_py.resolve()))
 
+    def test_type_c_bundle_dir_preserves_explicit_submission_csv_and_dev_oof(self):
+        f, c = self._mid_fixture(daily_limit=5, is_kernels_only=True)
+        ws = c.root / 'tasks/t2-csv-typec/workspace'
+        bundle_dir = ws / 'delivery/kaggle_bundle'
+        bundle_dir.mkdir(parents=True)
+        (bundle_dir / 'kernel-metadata.json').write_text('{"id": "u/k"}\n')
+        oof_csv = ws / 'dev_oof.csv'
+        oof_csv.write_text('id,pred\n1,0.5\n')
+        sub_csv = ws / 'submission.csv'
+        sub_csv.write_text('id,y\n1,0.5\n')
+        c.state['tasks']['t2-csv-typec'] = {
+            'task': {'id': 't2-csv-typec', 'budget': {'seconds': 100}},
+            'status': 'completed',
+            'workspace': str(ws),
+            'return': {
+                'status': 'completed',
+                'evaluation': {'config': {'metric': 'score', 'mode': 'max'}, 'results': {'score': 0.8}},
+                'candidate': {'path': str(oof_csv), 'delivery_path': str(sub_csv)},
+                'delivery_validation': {'valid': True, 'candidate': str(sub_csv)},
+            },
+        }
+        c.state['candidates'].append({
+            'id': 't2-csv-typec:1', 'task_id': 't2-csv-typec',
+            'return': c.state['tasks']['t2-csv-typec']['return'],
+        })
+        c.apply_decision({
+            'id': 'd-typec-csv', 'action': 'wait', 'based_on_revision': c.state['revision'],
+            'reason': 'Keep explicit submission.csv and dev_oof.csv pairing on custom Type C validator',
+            'evidence_refs': [],
+            'mid_submit': {
+                'task_id': 't2-csv-typec',
+                'candidate': 't2-csv-typec:1',
+                'submission_csv': str(sub_csv),
+                'bundle_dir': str(bundle_dir),
+            },
+        })
+        req = read_json(c.root / 'control/mid-director-requests/t2-csv-typec-1.json')
+        self.assertEqual(req['bundle_dir'], str(bundle_dir.resolve()))
+        self.assertEqual(req['submission_csv'], str(sub_csv.resolve()))
+        self.assertEqual(req['development_candidate'], str(oof_csv.resolve()))
+
 
 if __name__ == '__main__':
     unittest.main()
