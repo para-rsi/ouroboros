@@ -767,6 +767,11 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     )
     mid_items = mid_ledger.get("items") if isinstance(mid_ledger.get("items"), dict) else {}
     mid_enabled = bool((cfg.get("mid_submissions") or {}).get("enabled"))
+    mid_is_kernels_only = bool(
+        mid_quota.get("is_kernels_only")
+        or mid_ledger.get("is_kernels_only")
+        or (cfg.get("mid_submissions") or {}).get("is_kernels_only")
+    )
     mid_quota_status = str(mid_quota.get("status") or ("disabled" if not mid_enabled else "unknown"))
     mid_quota_reason = str(mid_quota.get("reason") or "")
     now_ep = time.time()
@@ -774,6 +779,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     mid_pending_count = 0
     mid_failed_count = 0
     mid_stalled_items: list[dict[str, Any]] = []
+    mid_slow_infer_items: list[dict[str, Any]] = []
     mid_failed_items: list[dict[str, Any]] = []
     mode = str(
         (cfg.get("selection") or {}).get("mode")
@@ -803,13 +809,25 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         elif ph in ("score_wait", "submitted", "queued", "pending"):
             mid_pending_count += 1
             cr = item.get("created_epoch")
-            if isinstance(cr, (int, float)) and (now_ep - float(cr)) > 2700.0:
-                mid_stalled_items.append({
-                    "key": k_item,
-                    "phase": ph,
-                    "wait_min": round((now_ep - float(cr)) / 60.0, 1),
-                    "ref": item.get("submission_ref"),
-                })
+            if isinstance(cr, (int, float)):
+                age_s = now_ep - float(cr)
+                wait_m = round(age_s / 60.0, 1)
+                item_ko = bool(item.get("is_kernels_only") or mid_is_kernels_only)
+                rec = {"key": k_item, "phase": ph, "wait_min": wait_m, "ref": item.get("submission_ref")}
+                if ph in ("queued", "pending"):
+                    # Waiting >45m before even being submitted indicates genuine queue blockage.
+                    if age_s > 2700.0:
+                        mid_stalled_items.append(rec)
+                elif item_ko:
+                    # Type C Kernels-Only Kaggle inference regularly takes 2-6h; only >6h is a true stall.
+                    if age_s > 21600.0:
+                        mid_stalled_items.append(rec)
+                    elif age_s > 2700.0:
+                        mid_slow_infer_items.append(rec)
+                else:
+                    # Heavy non-Type C evaluators (e.g. Quantum ~38m, 3LC ~44m) finish under 55m.
+                    if age_s > 3300.0:
+                        mid_stalled_items.append(rec)
         elif ph in ("failed", "rejected", "error") or (isinstance(item.get("delivery_check"), dict) and item["delivery_check"].get("valid") is False):
             mid_failed_count += 1
             mid_failed_items.append({"key": k_item, "phase": ph, "reason": str(item.get("error") or item.get("submission_status") or "")[:160]})
@@ -904,12 +922,14 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "orientation_bytes": orientation_bytes,
         "duplicate_briefs": duplicate_briefs,
         "mid_enabled": mid_enabled,
+        "mid_is_kernels_only": mid_is_kernels_only,
         "mid_quota_status": mid_quota_status,
         "mid_quota_reason": mid_quota_reason,
         "mid_scored_count": mid_scored_count,
         "mid_pending_count": mid_pending_count,
         "mid_failed_count": mid_failed_count,
         "mid_stalled_items": mid_stalled_items,
+        "mid_slow_infer_items": mid_slow_infer_items,
         "mid_failed_items": mid_failed_items,
         "t0_public_score": float(t0_public_score) if isinstance(t0_public_score, (int, float)) else None,
         "best_mid_public_score": best_mid_public_score,
@@ -2226,9 +2246,12 @@ def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> 
     rows: list[dict[str, Any]] = []
     red_count = 0
     yellow_count = 0
+    now_w = time.time()
     for rs in summaries:
         reds: list[str] = []
         yellows: list[str] = []
+        infos: list[str] = []
+        is_completed = rs["status"] == "completed"
         if rs["stderr_bytes"] > 0:
             reds.append(f"stderr={rs['stderr_bytes']}B")
         if rs["status"] in ("failed", "error"):
@@ -2238,12 +2261,20 @@ def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> 
             n_sd = len(rs["gpu_remote_silent_deaths"])
             lbl = "+".join(x for x in (f"sched={n_sf}" if n_sf else "", f"0ms_dead={n_sd}" if n_sd else "") if x)
             if rs.get("gpu_errors_recovered"):
-                yellows.append(f"recovered_gpu({lbl})")
+                infos.append(f"recovered_gpu({lbl})")
             else:
-                reds.append(f"active_gpu_err({lbl})")
+                last_err_ep = rs.get("last_gpu_err_epoch")
+                err_stale = isinstance(last_err_ep, (int, float)) and (now_w - float(last_err_ep)) > 2700.0
+                if (is_completed or (err_stale and rs.get("valid_candidate_count", 0) >= 2)):
+                    yellows.append(f"stale_gpu_err({lbl})")
+                else:
+                    reds.append(f"active_gpu_err({lbl})")
         if rs["gpu_zero_used_elapsed_min"] is not None:
             if rs["gpu_zero_used_elapsed_min"] >= 45.0:
-                reds.append(f"0s_gpu_after_{rs['gpu_zero_used_elapsed_min']}m")
+                if rs.get("valid_candidate_count", 0) >= 1:
+                    yellows.append(f"0s_gpu_cpu_only_{rs['gpu_zero_used_elapsed_min']}m")
+                else:
+                    reds.append(f"0s_gpu_after_{rs['gpu_zero_used_elapsed_min']}m")
             else:
                 yellows.append(f"0s_gpu_warmup_{rs['gpu_zero_used_elapsed_min']}m")
         if rs["gpu_workspace_mismatch"]:
@@ -2251,14 +2282,22 @@ def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> 
         if rs["delivery_contract_errors"]:
             yellows.append(f"delivery_err={len(rs['delivery_contract_errors'])}")
         if rs["mid_stalled_items"]:
-            yellows.append(f"mid_stall={len(rs['mid_stalled_items'])}")
+            q_blocked = [x for x in rs["mid_stalled_items"] if x.get("phase") in ("queued", "pending")]
+            sw_stalled = [x for x in rs["mid_stalled_items"] if x.get("phase") not in ("queued", "pending")]
+            if q_blocked:
+                yellows.append(f"mid_queue_blocked={len(q_blocked)}")
+            if sw_stalled:
+                yellows.append(f"mid_stall={len(sw_stalled)}")
+        if rs.get("mid_slow_infer_items"):
+            max_w = max(float(x.get("wait_min") or 0) for x in rs["mid_slow_infer_items"])
+            infos.append(f"slow_infer={len(rs['mid_slow_infer_items'])}({int(round(max_w))}m)")
         if rs["mid_failed_items"]:
             yellows.append(f"mid_fail={len(rs['mid_failed_items'])}")
         if rs["mid_enabled"] and rs["mid_quota_status"] in ("quota_unavailable", "error"):
             yellows.append(f"mid_quota={rs['mid_quota_reason'] or rs['mid_quota_status']}")
         if rs["cost_closed_epoch_set"] and rs["status"] == "running":
             reds.append("cost_closed_epoch_set")
-        if rs["orientation_bytes"] > 3072:
+        if rs["orientation_bytes"] > 6144:
             yellows.append(f"orient={rs['orientation_bytes']}B")
         health = "RED" if reds else ("YELLOW" if yellows else "GREEN")
         if health == "RED":
@@ -2282,6 +2321,7 @@ def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> 
             "best_mid_lb": rs["best_mid_public_score"],
             "reds": reds,
             "yellows": yellows,
+            "infos": infos,
         })
     if sched_issues:
         red_count += len(sched_issues)
@@ -2310,7 +2350,12 @@ def render_watch_md(w: dict[str, Any]) -> str:
         gpu_s = f"{int(r['gpu_used_s'])}s/{int(r['gpu_budget_s'])}s ({r['gpu_jobs']})" if r["gpu_budget_s"] else "CPU"
         lb_s = f"{r['best_mid_lb']:.6f}" if isinstance(r["best_mid_lb"], (int, float)) else "-"
         mid_s = f"{r['mid_scored']}/{r['mid_pending']}/{lb_s}"
-        alerts = ", ".join(r["reds"] + r["yellows"]) or "ok"
+        alerts_parts = list(r["reds"] + r["yellows"])
+        if r.get("infos"):
+            info_s = "info: " + ", ".join(r["infos"])
+            alerts = (", ".join(alerts_parts) + f" [{info_s}]") if alerts_parts else f"ok [{info_s}]"
+        else:
+            alerts = ", ".join(alerts_parts) or "ok"
         lines.append(
             f"| **{r['health']}** | `{r['run_name']}` | `{r['status']}` | {el} | "
             f"{r['dispatches']}/{r['valid_cands']} | {bd} | {gpu_s} | {mid_s} | {alerts} |"

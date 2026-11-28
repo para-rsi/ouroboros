@@ -334,6 +334,78 @@ class UV2BoundariesAndProbesTests(unittest.TestCase):
             self.assertEqual(aud["research_roi"]["prior_findings_cited_decisions"], 1)
             self.assertEqual(aud["research_roi"]["candidates_improving_dev"], 1)
 
+    def test_watchdog_type_c_slow_infer_and_noise_calibration(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+
+            # 1) Type C run with 4.5h score_wait (normal slow Kaggle notebook inference) + 4KB orient + recovered GPU -> GREEN with info!
+            r_tc = root / "ntl-slow-ok"
+            ws = r_tc / "run" / "gpu-workspaces" / "ws1"
+            (ws / "control" / "support-receipts" / "gpu").mkdir(parents=True)
+            (r_tc / "run" / "control").mkdir(parents=True)
+            (r_tc / "run" / "live").mkdir(parents=True)
+            (r_tc / "run" / "CONFIG.json").write_text(json.dumps({
+                "competition": "name-that-llm",
+                "started_epoch": now - 18000,
+                "budget": {"gpu_seconds": 43200},
+                "mid_submissions": {"enabled": True, "is_kernels_only": True},
+            }))
+            (r_tc / "run" / "COST.json").write_text(json.dumps({"model_requests": 10, "gpu_job_wall_seconds": 1200.0}))
+            (r_tc / "run" / "STATE.json").write_text(json.dumps({"status": "running", "tasks": {"t1": {"status": "completed"}}, "candidates": []}))
+            (r_tc / "run" / "live" / "ORIENTATION.md").write_text("x" * 4096)
+            (ws / "control" / "support-receipts" / "gpu" / "j1-fail.json").write_text(json.dumps({
+                "status": "failed", "error_type": "FileExistsError", "started_epoch": now - 7200, "ended_epoch": now - 7190,
+            }))
+            (ws / "control" / "support-receipts" / "gpu" / "j2-ok.json").write_text(json.dumps({
+                "status": "completed", "started_epoch": now - 1000, "ended_epoch": now - 100,
+            }))
+            (r_tc / "run" / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                "competition": "name-that-llm", "is_kernels_only": True,
+                "quota": {"status": "ready", "is_kernels_only": True},
+                "items": {
+                    "t0::t0": {"task_id": "t0", "candidate": "t0", "phase": "score_wait", "is_kernels_only": True, "created_epoch": now - 16200, "submission_ref": "59043668"},
+                },
+            }))
+            w1 = u_sys.watch_runs([r_tc])
+            row1 = w1["rows"][0]
+            self.assertEqual(row1["health"], "GREEN", row1)
+            self.assertTrue(any("slow_infer=1" in x for x in row1["infos"]), row1)
+            self.assertTrue(any("recovered_gpu" in x for x in row1["infos"]), row1)
+
+            # 2) Same Type C run, but a candidate stuck in `queued` for 90m -> YELLOW (mid_queue_blocked=1)
+            (r_tc / "run" / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                "competition": "name-that-llm", "is_kernels_only": True,
+                "quota": {"status": "ready", "is_kernels_only": True},
+                "items": {
+                    "t0::t0": {"task_id": "t0", "candidate": "t0", "phase": "score_wait", "is_kernels_only": True, "created_epoch": now - 16200, "submission_ref": "59043668"},
+                    "t2::t2": {"task_id": "t2", "candidate": "t2", "phase": "queued", "is_kernels_only": True, "created_epoch": now - 5400},
+                },
+            }))
+            w2 = u_sys.watch_runs([r_tc])
+            self.assertEqual(w2["rows"][0]["health"], "YELLOW", w2["rows"][0])
+            self.assertIn("mid_queue_blocked=1", w2["rows"][0]["yellows"])
+
+            # 3) CPU-only advancing run (0s GPU after 120m with 2 valid candidates) -> YELLOW, NOT RED; 0 valid cands -> RED!
+            r_cpu = root / "enveda-cpu-ok"
+            (r_cpu / "run").mkdir(parents=True)
+            (r_cpu / "run" / "CONFIG.json").write_text(json.dumps({
+                "competition": "enveda", "started_epoch": now - 7200, "budget": {"gpu_seconds": 43200},
+            }))
+            (r_cpu / "run" / "COST.json").write_text(json.dumps({"model_requests": 8, "gpu_job_wall_seconds": 0.0}))
+            (r_cpu / "run" / "STATE.json").write_text(json.dumps({
+                "status": "running", "tasks": {"t1": {"status": "completed"}},
+                "candidates": [{"id": "t1:1", "task_id": "t1", "return": {"status": "completed", "delivery_validation": {"valid": True}}}],
+            }))
+            w3 = u_sys.watch_runs([r_cpu])
+            self.assertEqual(w3["rows"][0]["health"], "YELLOW", w3["rows"][0])
+            self.assertTrue(any(x.startswith("0s_gpu_cpu_only_") for x in w3["rows"][0]["yellows"]))
+
+            (r_cpu / "run" / "STATE.json").write_text(json.dumps({"status": "running", "tasks": {}, "candidates": []}))
+            w4 = u_sys.watch_runs([r_cpu])
+            self.assertEqual(w4["rows"][0]["health"], "RED", w4["rows"][0])
+            self.assertTrue(any(x.startswith("0s_gpu_after_") for x in w4["rows"][0]["reds"]))
+
 
 if __name__ == "__main__":
     unittest.main()
