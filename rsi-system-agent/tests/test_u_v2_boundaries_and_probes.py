@@ -406,6 +406,138 @@ class UV2BoundariesAndProbesTests(unittest.TestCase):
             self.assertEqual(w4["rows"][0]["health"], "RED", w4["rows"][0])
             self.assertTrue(any(x.startswith("0s_gpu_after_") for x in w4["rows"][0]["reds"]))
 
+            # 4) Preset-T0-only run (0 Executor tasks dispatched, only startpoint T0 candidate) -> MUST stay RED!
+            (r_cpu / "run" / "STATE.json").write_text(json.dumps({
+                "status": "running", "tasks": {},
+                "candidates": [{
+                    "id": "t0-baseline", "task_id": "t0-baseline", "source": "startpoint",
+                    "return": {"status": "completed", "delivery_validation": {"valid": True}},
+                }],
+            }))
+            w5 = u_sys.watch_runs([r_cpu])
+            self.assertEqual(w5["rows"][0]["health"], "RED", w5["rows"][0])
+            self.assertTrue(any(x.startswith("0s_gpu_after_") for x in w5["rows"][0]["reds"]))
+
+    def test_f19_covers_kernel_wait_and_phase_timing_and_cv_lb_strict_version(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+
+            # 1) kernel_wait lasting 8h -> pending=1, stalled (480m), YELLOW!
+            r_kw = root / "ntl-kw-stall"
+            (r_kw / "run" / "control").mkdir(parents=True)
+            (r_kw / "run" / "CONFIG.json").write_text(json.dumps({
+                "competition": "name-that-llm",
+                "started_epoch": now - 30000,
+                "mid_submissions": {"enabled": True, "is_kernels_only": True},
+            }))
+            (r_kw / "run" / "COST.json").write_text(json.dumps({"model_requests": 5}))
+            (r_kw / "run" / "STATE.json").write_text(json.dumps({"status": "running", "tasks": {}, "candidates": []}))
+            (r_kw / "run" / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                "competition": "name-that-llm", "is_kernels_only": True,
+                "quota": {"status": "ready", "is_kernels_only": True},
+                "items": {
+                    "t1::t1-1": {
+                        "task_id": "t1", "candidate": "t1-1", "phase": "kernel_wait", "is_kernels_only": True,
+                        "created_epoch": now - 28800, "phase_entered_epoch": now - 28800,
+                    },
+                },
+            }))
+            w_kw = u_sys.watch_runs([r_kw])
+            self.assertEqual(w_kw["rows"][0]["mid_pending"], 1)
+            self.assertEqual(w_kw["rows"][0]["health"], "YELLOW", w_kw["rows"][0])
+            self.assertIn("mid_stall=1", w_kw["rows"][0]["yellows"])
+
+            # 2) Same item just transitioned into score_wait (phase_entered_epoch=now-30, created_epoch=now-28800)
+            #    MUST time from phase_entered_epoch (0.5m), NOT immediately report 480m stall!
+            (r_kw / "run" / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                "competition": "name-that-llm", "is_kernels_only": True,
+                "quota": {"status": "ready", "is_kernels_only": True},
+                "items": {
+                    "t1::t1-1": {
+                        "task_id": "t1", "candidate": "t1-1", "phase": "score_wait", "is_kernels_only": True,
+                        "created_epoch": now - 28800, "phase_entered_epoch": now - 30, "submission_ref": "99",
+                    },
+                },
+            }))
+            w_sw = u_sys.watch_runs([r_kw])
+            self.assertEqual(w_sw["rows"][0]["mid_pending"], 1)
+            self.assertEqual(w_sw["rows"][0]["health"], "GREEN", w_sw["rows"][0])
+
+            # 3) CV/LB calibration: t:2 has LB 0.82 but no local dev -> MUST NOT borrow t:1's dev 0.71!
+            r_cv = root / "cv-ver-run"
+            (r_cv / "run" / "control").mkdir(parents=True)
+            (r_cv / "run" / "CONFIG.json").write_text(json.dumps({"competition": "c1", "evaluation": {"mode": "max"}}))
+            (r_cv / "run" / "STATE.json").write_text(json.dumps({
+                "status": "running", "tasks": {"t": {"status": "completed"}},
+                "candidates": [{
+                    "id": "t:1", "task_id": "t",
+                    "return": {"status": "completed", "evaluation": {"results": {"dev_score": 0.71}}},
+                }],
+            }))
+            (r_cv / "run" / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                "competition": "c1",
+                "items": {
+                    "t::t-2": {
+                        "task_id": "t", "candidate": "t-2", "candidate_record_id": "t:2",
+                        "phase": "scored", "public_score": 0.82, "created_epoch": now - 100,
+                    },
+                },
+            }))
+            cal = u_sys.extract_cv_lb_calibration([r_cv])
+            self.assertEqual(cal["total_scored_pairs"], 0, cal)
+            self.assertEqual(cal["lb_only_count"], 1, cal)
+            self.assertIsNone(cal["lb_only_records"][0]["local_dev"])
+
+    def test_l2_verify_on_agent_worktree_imports_candidate_worktree_not_main(self):
+        import sys as _sys
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = root / "agent_cand_wt"
+            (wt / "integrations" / "kaggle-auto" / "plugins").mkdir(parents=True)
+            (wt / "integrations" / "kaggle-auto" / "host_tools").mkdir(parents=True)
+            (wt / "tests").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(wt), "init", "-b", "usys/agent-l2"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(wt), "config", "user.email", "t@t.local"], check=True)
+            subprocess.run(["git", "-C", str(wt), "config", "user.name", "T"], check=True)
+            # Base commit
+            (wt / "integrations" / "kaggle-auto" / "plugins" / "__init__.py").write_text("")
+            (wt / "integrations" / "kaggle-auto" / "plugins" / "mid_publisher.py").write_text("WT_SENTINEL = 'base'\n")
+            (wt / "integrations" / "kaggle-auto" / "u_sys.py").write_text("OK = True\n")
+            (wt / "integrations" / "kaggle-auto" / "model_zoo.py").write_text("OK = True\n")
+            (wt / "integrations" / "kaggle-auto" / "comp_repo.py").write_text(
+                "import pathlib\n"
+                "def commit_verified_family(repo_dir, **kw):\n"
+                "    (pathlib.Path(repo_dir) / '.git').mkdir(parents=True, exist_ok=True)\n"
+                "    return {'status': 'committed'}\n"
+            )
+            (wt / "integrations" / "kaggle-auto" / "host_tools" / "__init__.py").write_text("")
+            (wt / "integrations" / "kaggle-auto" / "host_tools" / "assets.py").write_text(
+                "def _parse_python_requirement(spec): return (spec.split('==')[0], spec)\n"
+            )
+            (wt / "tests" / "test_wt_import.py").write_text(
+                "import pathlib, unittest\n"
+                "from rsi_agent.plugins import mid_publisher\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_imports_candidate_wt(self):\n"
+                "        self.assertEqual(mid_publisher.WT_SENTINEL, 'candidate_l2_fix')\n"
+                f"        self.assertTrue(pathlib.Path(mid_publisher.__file__).resolve().is_relative_to(pathlib.Path({str(wt.resolve())!r})))\n"
+            )
+            subprocess.run(["git", "-C", str(wt), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+
+            # L2 Agent commit modifying plugins/mid_publisher.py
+            (wt / "integrations" / "kaggle-auto" / "plugins" / "mid_publisher.py").write_text("WT_SENTINEL = 'candidate_l2_fix'\n")
+            subprocess.run(["git", "-C", str(wt), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-m", "l2 mid fix"], check=True, capture_output=True)
+
+            rep = tcb_gate.verify_worktree(wt, base_sha, Path(_sys.executable), root / "out", scope="host_ops_l2")
+            self.assertTrue(rep["all_gates_passed"], rep)
+            self.assertEqual(rep["repo_role"], "agent")
+            self.assertTrue(rep["gates"]["gateA_unit_tests"]["passed"])
+            self.assertTrue(rep["gates"]["gateB_live_smokes"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

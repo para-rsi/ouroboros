@@ -99,6 +99,7 @@ class UV2PrevRoundDirectorFixesTests(unittest.TestCase):
             'locked_epoch': time.time() - 5,
         }
         c.save()
+        (c.root / 'RESULT.json').write_text(json.dumps({'status': 'stopped', 'reason': 'User stop requested'}), encoding='utf-8')
         (c.root / 'STOP').write_text('stop\n', encoding='utf-8')
         cost_p = c.root / 'COST.json'
         cost_d = json.loads(cost_p.read_text(encoding='utf-8')) if cost_p.is_file() else {'model_requests': 1}
@@ -107,6 +108,7 @@ class UV2PrevRoundDirectorFixesTests(unittest.TestCase):
 
         c2 = director.Controller(c.root, resume=True)
         self.assertEqual(c2.state['status'], 'running')
+        self.assertFalse((c2.root / 'RESULT.json').exists())
         self.assertNotIn('selection', c2.state)
         self.assertNotIn('reason', c2.state)
         self.assertNotIn('ended_epoch', c2.state)

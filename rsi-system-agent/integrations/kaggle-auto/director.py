@@ -773,6 +773,9 @@ class Controller:
                 self.state.pop('reason', None)
                 self.state.pop('ended_epoch', None)
                 self.state['revision'] = int(self.state.get('revision', 0)) + 1
+                res_p = self.root / 'RESULT.json'
+                if res_p.is_file():
+                    res_p.unlink()
                 cost_p = self.root / 'COST.json'
                 if cost_p.is_file():
                     cost_d = read_json(cost_p)

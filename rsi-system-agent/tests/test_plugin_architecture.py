@@ -662,6 +662,8 @@ class ThinLoopRuntimeTests(unittest.TestCase):
                         'task_ids': [],
                         'candidate': None,
                         'idle_rationale': None,
+                        'notes_delta': [],
+                        'research_requests': [],
                     }
                     return 200, {
                         'model': 'mock-thin-model', 'status': 'completed',
@@ -693,6 +695,8 @@ class ThinLoopRuntimeTests(unittest.TestCase):
                     'task_ids': [],
                     'candidate': {'task_id': 't1', 'path': cand_path},
                     'idle_rationale': None,
+                    'notes_delta': [],
+                    'research_requests': [],
                 }
                 return 200, {
                     'model': 'mock-thin-model', 'status': 'completed',
@@ -719,6 +723,7 @@ class ThinLoopRuntimeTests(unittest.TestCase):
                 'negative_findings': [], 'artifacts': ['cand.txt'], 'raw_records': [],
                 'route_reviews': [], 'next_plan': None, 'plan_outcome': None,
                 'candidate': {'path': 'cand.txt', 'delivery_path': None},
+                'env_facts': None,
                 'shared_artifacts': [], 'family': 'thin-fam',
             }
             return 200, {

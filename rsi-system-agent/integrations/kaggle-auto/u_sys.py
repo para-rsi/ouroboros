@@ -348,19 +348,27 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
 
     # Count byte-identical [NO-OP] and valid candidates from STATE.json
     cands = state.get("candidates") if isinstance(state.get("candidates"), list) else []
+    tasks_map = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
     seen_shas: dict[str, str] = {}
     noop_count = 0
     valid_candidate_count = 0
+    executor_valid_candidate_count = 0
     for rec in cands:
         if not isinstance(rec, dict):
             continue
         ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
         dv = ret_c.get("delivery_validation")
-        if isinstance(dv, dict):
-            if dv.get("valid") is True:
-                valid_candidate_count += 1
-        elif ret_c.get("status") == "completed":
+        is_valid_cand = (dv.get("valid") is True) if isinstance(dv, dict) else (ret_c.get("status") == "completed")
+        if is_valid_cand:
             valid_candidate_count += 1
+            rtid = str(rec.get("task_id") or "")
+            if (
+                rec.get("source") != "startpoint"
+                and rtid
+                and rtid not in ("t0-baseline", "startpoint")
+                and rtid in tasks_map
+            ):
+                executor_valid_candidate_count += 1
         sha = rec.get("candidate_sha256")
         if sha:
             if sha in seen_shas:
@@ -806,20 +814,31 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 t0_public_score = sc
             else:
                 mid_scores_vals.append(sc)
-        elif ph in ("score_wait", "submitted", "queued", "pending"):
+        elif ph in (
+            "score_wait", "submitted", "queued", "pending", "dedup_wait",
+            "dataset_push", "dataset_wait", "kernel_push", "kernel_wait", "submit_pending",
+        ):
             mid_pending_count += 1
-            cr = item.get("created_epoch")
-            if isinstance(cr, (int, float)):
-                age_s = now_ep - float(cr)
+            entered = (
+                item.get("phase_entered_epoch")
+                or (item.get("phase_timestamps") or {}).get(ph)
+                or item.get("created_epoch")
+            )
+            if isinstance(entered, (int, float)):
+                age_s = max(0.0, now_ep - float(entered))
                 wait_m = round(age_s / 60.0, 1)
                 item_ko = bool(item.get("is_kernels_only") or mid_is_kernels_only)
                 rec = {"key": k_item, "phase": ph, "wait_min": wait_m, "ref": item.get("submission_ref")}
-                if ph in ("queued", "pending"):
-                    # Waiting >45m before even being submitted indicates genuine queue blockage.
+                if ph in ("queued", "pending", "dedup_wait"):
+                    # Waiting >45m before submission indicates genuine queue blockage.
+                    if age_s > 2700.0:
+                        mid_stalled_items.append(rec)
+                elif ph in ("dataset_push", "dataset_wait", "kernel_push", "submit_pending"):
+                    # Upload/indexing/submit steps should not hang >45m.
                     if age_s > 2700.0:
                         mid_stalled_items.append(rec)
                 elif item_ko:
-                    # Type C Kernels-Only Kaggle inference regularly takes 2-6h; only >6h is a true stall.
+                    # Type C Kernels-Only kernel_wait/score_wait takes 1-6h; only >6h is a true stall.
                     if age_s > 21600.0:
                         mid_stalled_items.append(rec)
                     elif age_s > 2700.0:
@@ -953,6 +972,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "noop_rate": round(noop_count / len(cands), 4) if cands else 0.0,
         "candidate_count": len(cands),
         "valid_candidate_count": valid_candidate_count,
+        "executor_valid_candidate_count": executor_valid_candidate_count,
         "valid_candidate_rate": round(valid_candidate_count / total_dispatches, 4) if total_dispatches else (round(valid_candidate_count / len(cands), 4) if cands else 0.0),
         "decision_rejected_count": decision_rejected_count,
         "returns_per_task_median": returns_per_task_median,
@@ -2093,10 +2113,22 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             cid_rec = str(it.get("candidate_record_id") or "")
             cand_name = str(it.get("candidate") or "")
             tid = str(it.get("task_id") or "")
-            local_dev = dev_map.get(cid_rec)
-            if local_dev is None:
-                local_dev = dev_map.get(cand_name)
-            if local_dev is None:
+            has_explicit_version = bool(
+                (cid_rec and ":" in cid_rec)
+                or (cand_name and ":" in cand_name)
+                or (cand_name and tid and cand_name != tid)
+            )
+            local_dev = None
+            for key_cand in (
+                cid_rec,
+                cid_rec.replace(":", "-") if cid_rec else "",
+                cand_name,
+                cand_name.replace(":", "-") if cand_name else "",
+            ):
+                if key_cand and key_cand in dev_map:
+                    local_dev = dev_map[key_cand]
+                    break
+            if local_dev is None and not has_explicit_version and tid:
                 local_dev = dev_map.get(tid)
             real_lb = float(it["public_score"])
             if tid == "t0-baseline" and t0_lb is None:
@@ -2265,13 +2297,13 @@ def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> 
             else:
                 last_err_ep = rs.get("last_gpu_err_epoch")
                 err_stale = isinstance(last_err_ep, (int, float)) and (now_w - float(last_err_ep)) > 2700.0
-                if (is_completed or (err_stale and rs.get("valid_candidate_count", 0) >= 2)):
+                if (is_completed or (err_stale and rs.get("executor_valid_candidate_count", 0) >= 2)):
                     yellows.append(f"stale_gpu_err({lbl})")
                 else:
                     reds.append(f"active_gpu_err({lbl})")
         if rs["gpu_zero_used_elapsed_min"] is not None:
             if rs["gpu_zero_used_elapsed_min"] >= 45.0:
-                if rs.get("valid_candidate_count", 0) >= 1:
+                if rs.get("executor_valid_candidate_count", 0) >= 1:
                     yellows.append(f"0s_gpu_cpu_only_{rs['gpu_zero_used_elapsed_min']}m")
                 else:
                     reds.append(f"0s_gpu_after_{rs['gpu_zero_used_elapsed_min']}m")

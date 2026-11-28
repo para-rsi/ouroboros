@@ -190,9 +190,10 @@ def _git_changed_files(worktree: Path, base_ref: str) -> list[str]:
     })
 
 
-def _scan_symlinks(worktree: Path, *, scope: str = "agent_l1") -> list[str]:
+def _scan_symlinks(worktree: Path, *, scope: str = "agent_l1", repo_role: str | None = None) -> list[str]:
     found: list[str] = []
-    subdirs = ("skills", "integrations", "memory") if scope == "agent_l1" else ("control", "src", "tests")
+    role = repo_role or _detect_repo_role(worktree, default="host" if scope == "host_ops_l2" else "agent")
+    subdirs = ("skills", "integrations", "memory") if role == "agent" else ("control", "src", "tests")
     for sub in subdirs:
         root = worktree / sub
         if not root.exists():
@@ -209,6 +210,7 @@ def _run_live_smokes(
     live_network: bool = False,
     *,
     scope: str = "agent_l1",
+    repo_role: str | None = None,
 ) -> dict[str, Any]:
     """Run real, non-mocked probes against the candidate worktree code.
 
@@ -216,6 +218,7 @@ def _run_live_smokes(
     while runtime functional smokes execute against the candidate worktree.
     """
     t0 = time.time()
+    role = repo_role or _detect_repo_role(worktree, default="host" if scope == "host_ops_l2" else "agent")
     trusted_neg = check_tcb_boundary([
         "score_dev.py",
         "integrations/kaggle-auto/host_tools/policy.py",
@@ -224,13 +227,13 @@ def _run_live_smokes(
     if trusted_neg["passed"] or len(trusted_neg["violations"]) != 3:
         return {"passed": False, "duration_s": round(time.time() - t0, 2), "stderr": f"trusted TCB guard anomaly: {trusted_neg}"}
 
-    if scope == "host_ops_l2":
-        # Syntax-compile all changed/present python scripts under control/ and tests/
+    if role == "host":
+        # Syntax-compile all present python scripts under control/, src/, and tests/
         probe_l2 = r"""
 import json, pathlib, py_compile, sys
 wt = pathlib.Path(sys.argv[1])
 compiled = 0
-for sub in ("control", "tests"):
+for sub in ("control", "src", "tests"):
     root = wt / sub
     if not root.exists():
         continue
@@ -364,20 +367,23 @@ def verify_worktree(
         if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
     ]
 
+    repo_role = _detect_repo_role(worktree, default="host" if scope == "host_ops_l2" else "agent")
+
     # Gate 0: Immutable TCB boundary (evaluated by THIS trusted tcb_gate.py, never candidate code)
     changed = _git_changed_files(worktree, base_ref)
     gate0 = check_tcb_boundary(changed, scope=scope)
 
     # Gate 1: Zero symlinks
-    syms = _scan_symlinks(worktree, scope=scope)
+    syms = _scan_symlinks(worktree, scope=scope, repo_role=repo_role)
     gate1 = {"passed": len(syms) == 0, "symlinks": syms}
 
-    # Gate A: Full unit test suite against worktree code
+    # Gate A: Full unit test suite against worktree code (keyed on actual repo_role, NOT scope,
+    # so L2 patches on the Agent repo always import & test the candidate worktree rather than main!)
     t0 = time.time()
     py_env = os.environ.copy()
     with tempfile.TemporaryDirectory() as shim_dir:
         shim = Path(shim_dir)
-        if scope == "agent_l1":
+        if repo_role == "agent":
             pkg = shim / "rsi_agent"
             pkg.mkdir()
             (pkg / "__init__.py").write_text(
@@ -393,7 +399,7 @@ def verify_worktree(
                 )
             py_env["PYTHONPATH"] = f"{shim}:{worktree}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
         else:
-            py_env["PYTHONPATH"] = f"{worktree}:{worktree / 'src'}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
+            py_env["PYTHONPATH"] = f"{worktree}:{worktree / 'src'}:{worktree / 'control' / 'kaggle19-baseline-20261024'}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
         has_pytest = subprocess.run(
             [str(venv_python), "-c", "import pytest"], capture_output=True, env=py_env
         ).returncode == 0
@@ -428,8 +434,8 @@ def verify_worktree(
         "tail": tail_a,
     }
 
-    # Gate B: Real non-mocked smoke probes
-    gate_b = _run_live_smokes(worktree, venv_python, live_network=live_network, scope=scope)
+    # Gate B: Real non-mocked smoke probes (keyed on repo_role so Agent L2 runs Agent smokes on candidate worktree)
+    gate_b = _run_live_smokes(worktree, venv_python, live_network=live_network, scope=scope, repo_role=repo_role)
 
     diff_stat = subprocess.check_output(
         ["git", "-C", str(worktree), "diff", "--stat", base_ref], text=True
@@ -443,7 +449,6 @@ def verify_worktree(
             diff_stat = (diff_stat + "\n" + extra).strip()
 
     gate_clean = {"passed": len(dirty_lines) == 0, "dirty_files": dirty_lines[:20]}
-    repo_role = _detect_repo_role(worktree, default="host" if scope == "host_ops_l2" else "agent")
     all_passed = bool(
         gate0["passed"]
         and gate1["passed"]
