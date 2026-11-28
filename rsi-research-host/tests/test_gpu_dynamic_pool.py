@@ -39,6 +39,7 @@ class DynamicGpuPoolTests(unittest.TestCase):
             'RSI_GPU_SCAN_HOSTS': 'gpu52,gpu03,gpu16',
             'RSI_GPU_POOL_POLICY': str(self.policy_path),
             'GPU_SCHED_STATE': str(self.root / 'shared-ledger.json'),
+            'RSI_GPU_EVIDENCE_ROOT': str(self.root / 'evidence'),
         })
 
     def write_policy(self, data):
@@ -329,6 +330,54 @@ class DynamicGpuPoolTests(unittest.TestCase):
         self.policy_path.write_text('not-json')
         bad_rep = pf.check(cfg_path, work, native=False)
         self.assertIn('gpu_pool_policy', bad_rep['blockers'])
+
+    def test_local_gpu16_route_resume_returns_terminal_result_and_never_reuses_released_lease(self):
+        self.write_policy({'schema_version': 1, 'hosts': {'gpu16': {'enabled': True, 'indices': [0]}}})
+        work = self.root / 'ws-resume-local'
+        (work / 'control').mkdir(parents=True)
+        (work / 'data').mkdir()
+        (work / 'artifacts/deps').mkdir(parents=True)
+        env_prefix = self.root / 'host-env-r'
+        (env_prefix / 'bin').mkdir(parents=True)
+        (env_prefix / 'bin/python').write_text('#!/bin/sh\n')
+        fake_rt = SimpleNamespace(PYTHON=env_prefix, ENV=env_prefix, EXTRA_ENV=env_prefix, UV=env_prefix, HERE=self.root)
+        fake_card = [{'host': 'gpu16', 'index': 0, 'uuid': 'GPU-16-0', 'free_mib': 78000, 'used_mib': 4, 'processes': [], 'utilization_percent': 0}]
+        deadline = time.time() + 120
+        launch_calls = []
+
+        def fake_popen(*args, **kwargs):
+            launch_calls.append(args)
+            return SimpleNamespace(pid=43210, poll=lambda: 0, wait=lambda timeout=None: 0)
+
+        with patch.object(self.pool, '_runtime', return_value=fake_rt), \
+             patch.object(self.pool, '_nvidia', side_effect=lambda h: fake_card if h == 'gpu16' else []), \
+             patch.object(self.pool.subprocess, 'Popen', side_effect=fake_popen):
+            # 1) First route() runs _local once, releases lease, writes terminal RESULT.json
+            r1 = self.pool.route('j-resume-1', 4096, ['python3', 'train.py'], deadline_epoch=deadline, workspace=work, host='gpu16')
+            self.assertTrue(r1.get('terminal'))
+            self.assertEqual(r1['local']['rc'], 0)
+            self.assertEqual(len(launch_calls), 1)
+            self.assertFalse(self.pool.binding('j-resume-1')['active'])
+
+            # 2) Re-entering route() with identical request MUST return terminal RESULT.json without relaunching
+            r2 = self.pool.route('j-resume-1', 4096, ['python3', 'train.py'], deadline_epoch=deadline, workspace=work, host='gpu16')
+            self.assertEqual(len(launch_calls), 1)
+            self.assertTrue(r2.get('terminal'))
+
+            # 3) Even if RESULT.json were missing while lease is already released (active=False),
+            #    route() MUST NOT reuse the released lease — it must call wait_alloc() for a fresh active lease.
+            (self.pool.EVIDENCE_ROOT / 'j-resume-1' / 'RESULT.json').unlink()
+            seen_allocs = []
+
+            def fake_wait_alloc(*a, **kw):
+                seen_allocs.append(kw)
+                return {'status': 'deadline_exceeded'}
+
+            with patch.object(self.pool, 'wait_alloc', side_effect=fake_wait_alloc):
+                r3 = self.pool.route('j-resume-1', 4096, ['python3', 'train.py'], deadline_epoch=deadline, workspace=work, host='gpu16')
+            self.assertEqual(len(seen_allocs), 1)
+            self.assertEqual(len(launch_calls), 1)
+            self.assertEqual(r3.get('error'), 'allocation')
 
 
 if __name__ == '__main__':

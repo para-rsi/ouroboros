@@ -642,6 +642,7 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
     result = dict(local=dict(rc=rc, peak_mib_sampled=peak, stop_reason=reason,
                              stdout_path=str(evidence / 'stdout.log'),
                              stderr_path=str(evidence / 'stderr.log')),
+                  terminal=True,
                   allocation=allocation, release=rel, **log_summary)
     (evidence / 'RESULT.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
@@ -866,10 +867,17 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
         declared=evidence/'REQUEST.json'
         if not resumable or not declared.is_file() or json.loads(declared.read_text())!=request:
             raise ValueError('Evidence already exists for different or non-resumable work')
+        local_result=evidence/'RESULT.json'
+        if local_result.is_file():
+            local_payload=json.loads(local_result.read_text())
+            if isinstance(local_payload, dict) and (local_payload.get('terminal') or 'local' in local_payload):
+                return local_payload
         result=evidence/'POOL_RESULT.json'
         if result.is_file() and json.loads(result.read_text()).get('terminal'):
             return json.loads(result.read_text())
-        recovered=binding(job_id)
+        cand_binding=binding(job_id)
+        if isinstance(cand_binding, dict) and cand_binding.get('status') == 'reserved' and cand_binding.get('active') is True:
+            recovered=cand_binding
     if resumable:
         evidence.mkdir(parents=True,exist_ok=True)
         (evidence/'REQUEST.json').write_text(json.dumps(request,indent=2)+'\n')
