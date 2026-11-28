@@ -873,11 +873,26 @@ def _bind_pool_account(item, chosen):
     item['account_reserve_final'] = int(chosen.get('reserve_final', 0) or 0)
 
 
+_ACTIVE_PHASES = frozenset({'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'})
+
+
+def _busy_type_c_accounts(ledger, *, exclude_key=None):
+    return {
+        str(other.get('account_name'))
+        for k_other, other in (ledger.get('items') or {}).items()
+        if k_other != exclude_key
+        and isinstance(other, dict)
+        and other.get('is_kernels_only')
+        and other.get('phase') in _ACTIVE_PHASES
+        and other.get('account_name')
+    }
+
+
 def _claim_key_for(run_dir, item):
     return f"{Path(run_dir).resolve()}::{item['key']}"
 
 
-def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=False, ineligible=False, reason='', utc_today=None):
+def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=False, ineligible=False, reason='', utc_today=None, busy_accounts=()):
     if pool is None:
         return False
     old_acc = item.get('account_name')
@@ -905,7 +920,7 @@ def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=Fal
         find_competition=_find_competition,
         field_getter=_field,
         count_today=count_utc_today_submissions,
-        exclude_accounts=item.get('tried_accounts') or (),
+        exclude_accounts=set(item.get('tried_accounts') or ()) | set(busy_accounts or ()),
         utc_today=utc_today,
     )
     if chosen is None:
@@ -973,7 +988,8 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
     comp = ledger.get('competition') or (settings or {}).get('competition')
     reserve = int((ledger.get('quota') or {}).get('reserve_final', (settings or {}).get('reserve_final', 1)) or 1)
     claim_key = _claim_key_for(run_dir, item) if pool is not None else None
-    active_phases = {'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'}
+    active_phases = _ACTIVE_PHASES
+    busy_type_c = _busy_type_c_accounts(ledger, exclude_key=item.get('key')) if item.get('is_kernels_only') else set()
 
     def _resolve_item_api():
         if api is not None:
@@ -988,7 +1004,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 find_competition=_find_competition,
                 field_getter=_field,
                 count_today=count_utc_today_submissions,
-                exclude_accounts=item.get('tried_accounts') or (),
+                exclude_accounts=set(item.get('tried_accounts') or ()) | busy_type_c,
                 utc_today=utc_today,
             )
             if chosen is None:
@@ -1000,21 +1016,29 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
         if phase == 'queued':
             next_phase = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
             if next_phase in active_phases and pool is not None and api is None:
-                chosen, _ = pool.claim_account(
+                chosen, probed = pool.claim_account(
                     comp,
                     claim_key,
                     retry_net=_retry_net,
                     find_competition=_find_competition,
                     field_getter=_field,
                     count_today=count_utc_today_submissions,
-                    exclude_accounts=item.get('tried_accounts') or (),
+                    exclude_accounts=set(item.get('tried_accounts') or ()) | busy_type_c,
                     preferred_account=item.get('account_name'),
                     utc_today=utc_today,
                 )
                 if chosen is None:
-                    item['phase'] = 'rejected_quota'
-                    item['quota_consumed'] = False
-                    item['error'] = 'All pool accounts exhausted or ineligible for this competition'
+                    if busy_type_c and any(
+                        r.get('name') in busy_type_c
+                        and r.get('eligible')
+                        and int(r.get('effective_available', 0) or 0) > 0
+                        for r in (probed or ())
+                    ):
+                        item['phase'] = 'queued'
+                    else:
+                        item['phase'] = 'rejected_quota'
+                        item['quota_consumed'] = False
+                        item['error'] = 'All pool accounts exhausted or ineligible for this competition'
                 else:
                     _bind_pool_account(item, chosen)
                     item['phase'] = next_phase
@@ -1128,6 +1152,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     if pool is not None and _failover_item_account(
                         item, settings, run_dir, pool, comp,
                         exhausted=True, reason='live_quota_exhausted', utc_today=utc_today,
+                        busy_accounts=busy_type_c,
                     ):
                         if item.get('is_kernels_only'):
                             item['updated_epoch'] = time.time()
@@ -1195,6 +1220,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         if _failover_item_account(
                             item, settings, run_dir, pool, comp,
                             exhausted=is_q, ineligible=is_e, reason=str(submit_exc)[:160], utc_today=utc_today,
+                            busy_accounts=busy_type_c,
                         ):
                             if item.get('is_kernels_only'):
                                 item['updated_epoch'] = time.time()
@@ -1236,6 +1262,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 ineligible=kaggle_pool.is_eligibility_error(error),
                 reason=str(error)[:160],
                 utc_today=utc_today,
+                busy_accounts=busy_type_c,
             )
         ):
             pass
@@ -1331,8 +1358,24 @@ def step_once(
                 _advance_item(item, settings, run_path, ledger, api,
                               delivery_validator=delivery_validator, deadline_epoch=deadline_epoch,
                               pool=pool, utc_today=utc_today)
-        # Enforce max_in_flight (default 1 for Type C / kernels-only; configurable).
-        default_in_flight = 1 if ledger.get('is_kernels_only') else max(1, int(ledger.get('max_mid', 1) or 1))
+        # Enforce max_in_flight: on Type C (kernels-only) with a multi-account pool,
+        # allow up to one concurrent submission per eligible pool account so a slow
+        # 4-6h inference notebook on one account never starves candidates queued for
+        # other accounts; single-account Type C runs keep default_in_flight=1.
+        if ledger.get('is_kernels_only'):
+            if pool is not None and api is None:
+                pool_accounts = (ledger.get('quota') or {}).get('pool_accounts') or []
+                eligible_pool = sum(
+                    1 for a in pool_accounts
+                    if isinstance(a, dict) and a.get('eligible') and int(a.get('available_for_mid', 0) or 0) > 0
+                )
+                if eligible_pool == 0:
+                    eligible_pool = len(getattr(pool, 'accounts', ()) or ())
+                default_in_flight = max(1, min(int(ledger.get('max_mid', 1) or 1), eligible_pool))
+            else:
+                default_in_flight = 1
+        else:
+            default_in_flight = max(1, int(ledger.get('max_mid', 1) or 1))
         max_in_flight = max(1, int((settings or {}).get('max_in_flight', default_in_flight) or 1))
         in_flight = sum(1 for v in items.values() if v.get('phase') in active_phases)
         for item in items.values():

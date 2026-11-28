@@ -454,6 +454,89 @@ class KaggleAccountPoolTests(unittest.TestCase):
                 else:
                     os.environ['RSI_KAGGLE_ACCOUNT_POOL'] = prev
 
+    def test_type_c_pool_runs_distinct_accounts_in_parallel_without_same_account_collision(self):
+        class PendingFirstApi(FakePoolKaggleApi):
+            def __init__(self, *args, hold_pending=False, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.hold_pending = hold_pending
+
+            def competition_submit_code(self, file_name, message, competition, kernel, kernel_version, quiet=True):
+                res = super().competition_submit_code(file_name, message, competition, kernel, kernel_version, quiet=quiet)
+                if self.hold_pending:
+                    self.subs[-1].status = 'SubmissionStatus.PENDING'
+                    self.subs[-1].public_score = None
+                return res
+
+        def _stage_tc_bundle(run_dir: Path, tid: str, cand: str, tag: str) -> str:
+            ws = run_dir / 'tasks' / tid
+            bundle = ws / 'bundle'
+            bundle.mkdir(parents=True, exist_ok=True)
+            (bundle / 'infer.py').write_text(f"print('{tag}')\n")
+            (bundle / 'kernel-metadata.json').write_text(json.dumps({
+                'code_file': 'infer.py', 'language': 'python', 'kernel_type': 'script',
+                'enable_gpu': True, 'enable_internet': False,
+            }))
+            (ws / 'MID.json').write_text(json.dumps({
+                'candidate': cand, 'bundle_dir': 'bundle', 'submission_csv': '',
+                'replay_argv': [], 'replay_gpu_mib': 0, 'development_evidence': [], 'source_references': [],
+            }))
+            return str(ws)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool_path = _write_pool(root, [
+                {'name': 'acct1', 'owner': 'owner1', 'priority': 1, 'reserve_final': 0},
+                {'name': 'acct2', 'owner': 'owner2', 'priority': 2, 'reserve_final': 0},
+            ])
+            # acct1 stays PENDING indefinitely (simulating a 5-hour Kaggle Type C notebook);
+            # acct2 scores normally.
+            apis = {
+                'acct1': PendingFirstApi('owner1', daily_limit=5, is_kernels=True, hold_pending=True, public_score='0.72'),
+                'acct2': PendingFirstApi('owner2', daily_limit=5, is_kernels=True, hold_pending=False, public_score='0.78'),
+            }
+            factory = lambda acc: apis[acc['name']]
+            run_dir = root / 'run'
+            ws0 = _stage_tc_bundle(run_dir, 't0', 'c0', 'v0')
+            ws2 = _stage_tc_bundle(run_dir, 't2', 'c2', 'v2')
+            ws8 = _stage_tc_bundle(run_dir, 't8', 'c8', 'v8')
+            workspaces = {'t0': ws0, 't2': ws2, 't8': ws8}
+            settings = {
+                'enabled': True, 'competition': 'name-that-llm', 'is_kernels_only': True,
+                'max_mid': 3, 'prefix': 'zzt-ntl', 'account_pool_file': str(pool_path),
+            }
+
+            # Advance enough ticks for t0 to sit in score_wait on acct1 AND t2 to score on acct2,
+            # while t8 waits cleanly in queued and then claims acct2 once t2 finishes!
+            fb1 = mid_publisher.step_once(run_dir, settings, workspaces, api_factory=factory)
+            by_cand_1 = {x['candidate']: x for x in fb1['items']}
+            self.assertEqual(by_cand_1['c0']['account_name'], 'acct1')
+            self.assertEqual(by_cand_1['c2']['account_name'], 'acct2')
+            self.assertEqual(by_cand_1['c8']['phase'], 'queued')
+
+            # Even if max_in_flight is forced to 3 (> 2 accounts), c8 must stay queued (not rejected_quota)
+            # while both acct1 and acct2 are busy with active Type C items!
+            settings_3 = {**settings, 'max_in_flight': 3}
+            fb2 = mid_publisher.step_once(run_dir, settings_3, workspaces, api_factory=factory)
+            by_cand_2 = {x['candidate']: x for x in fb2['items']}
+            self.assertEqual(by_cand_2['c8']['phase'], 'queued')
+
+            # Finish pipeline: c0 remains score_wait on acct1, while BOTH c2 and c8 score on acct2!
+            fb = fb2
+            for _ in range(14):
+                fb = mid_publisher.step_once(run_dir, settings, workspaces, api_factory=factory)
+            by_cand = {x['candidate']: x for x in fb['items']}
+            self.assertEqual(by_cand['c0']['phase'], 'score_wait')
+            self.assertEqual(by_cand['c0']['account_name'], 'acct1')
+            self.assertEqual(by_cand['c2']['phase'], 'scored')
+            self.assertEqual(by_cand['c2']['account_name'], 'acct2')
+            self.assertEqual(by_cand['c2']['public_score'], 0.78)
+            self.assertEqual(by_cand['c8']['phase'], 'scored')
+            self.assertEqual(by_cand['c8']['account_name'], 'acct2')
+            self.assertEqual(by_cand['c8']['public_score'], 0.78)
+            # acct1 only ever received 1 kernel submission (never collided while in score_wait).
+            self.assertEqual(len(apis['acct1'].pushed_kernels), 1)
+            self.assertEqual(len(apis['acct2'].pushed_kernels), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
