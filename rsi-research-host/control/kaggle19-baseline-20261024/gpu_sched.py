@@ -507,93 +507,93 @@ def _publish_workspace_logs(workspace, job, stdout_text, stderr_text):
             'stderr_tail': clean_err[-4000:]}
 
 def _local(job, allocation, command, workspace, evidence, deadline, data_view):
-    runtime = _runtime()
-    evidence.mkdir(parents=True, exist_ok=False)
-    rootfs = evidence / 'rootfs'
-    rootfs.mkdir()
-    shell = evidence / 'bash'
-    shell.write_text('#!/usr/bin/python3\nimport os,sys\na=[x for x in sys.argv[1:] if x not in ["-l","--login"]]\na=["-c" if x=="-lc" else x for x in a]\nos.execv("/opt/rsi/real-bash",["bash","--noprofile","--norc",*a])\n')
-    shell.chmod(0o700)
-    (workspace / 'artifacts/tmp').mkdir(parents=True, exist_ok=True)
-    readonly = [str(p) for p in (runtime.PYTHON, runtime.ENV, runtime.EXTRA_ENV, runtime.UV) if Path(p).exists()]
-    for executable in [Path(sys.executable), runtime.ENV / 'bin/python', runtime.EXTRA_ENV / 'bin/python']:
-        if executable.is_symlink():
-            link = executable.readlink()
-            link = link if link.is_absolute() else executable.parent / link
-            prefix = link.parent.parent.absolute()
-            if prefix.exists() and str(prefix) not in readonly:
-                readonly.append(str(prefix))
-    resource_binding = workspace / 'control/RESOURCE_BINDING.json'
-    if resource_binding.is_file():
-        reg_path = Path(json.loads(resource_binding.read_text()).get('registry_path', ''))
-        if reg_path.is_file():
-            reg = json.loads(reg_path.read_text())
-            local_names = {'gpu16', 'local', reg.get('local_host', 'local'), None}
-            for env_item in reg.get('execution_environments', []):
-                if env_item.get('host') not in local_names:
-                    continue
-                py = Path(env_item.get('python', ''))
-                if py.exists() and py.parent.name == 'bin':
-                    for cand in [py.parent.parent, *( [ (py.readlink() if py.readlink().is_absolute() else py.parent / py.readlink()).parent.parent ] if py.is_symlink() else [] )]:
-                        if cand.exists() and str(cand.absolute()) not in readonly:
-                            readonly.append(str(cand.absolute()))
-                for overlay in env_item.get('pythonpath', []):
-                    if Path(overlay).exists() and str(Path(overlay).resolve()) not in readonly:
-                        readonly.append(str(Path(overlay).resolve()))
-    local_dep = allocation.get('local_deployment') or REMOTE_POOLS.get('gpu16') or {}
-    local_base = local_dep.get('local_base') or local_dep.get('base')
-    if local_base:
-        mounts_file = Path(local_base) / 'mounts.json'
-        if mounts_file.is_file():
-            for entry in json.loads(mounts_file.read_text()):
-                if isinstance(entry, dict):
-                    src = Path(entry['source'])
-                    if entry.get('optional') and not src.exists():
-                        continue
-                    norm = {'source': entry['source'], 'target': entry.get('target', entry['source'])}
-                    if src.exists() and norm not in readonly:
-                        readonly.append(norm)
-                else:
-                    if Path(entry).exists() and entry not in readonly:
-                        readonly.append(entry)
-    resource_mounts = workspace/'control/RESOURCE_MOUNTS.json'
-    if resource_mounts.is_file():
-        readonly += json.loads(resource_mounts.read_text())
-    for name in ('control', '.agents', 'artifacts/deps', 'artifacts/extra-deps'):
-        if (workspace / name).exists(): readonly.append(str((workspace / name).resolve()))
-    data_target = (workspace / 'data').resolve()
-    data = _data_path(workspace, data_view)
-    if data.exists():
-        readonly.append({'source': str(data), 'target': str(data_target)})
-    contract = json.loads((workspace / 'control/JOB.json').read_text()) if (workspace / 'control/JOB.json').is_file() else {}
-    threads = int(allocation.get('threads') or contract.get('threads', 4))
-    memory_gib = allocation.get('memory_gib') or contract.get('memory_gib')
-    cpu_slot = allocation['cpu_slot'] if 'cpu_slot' in allocation else contract.get('cpu_slot')
-    python_bin = local_dep.get('python_bin') or contract.get('python_bin') or str(runtime.ENV / 'bin')
-    config = dict(rootfs=str(rootfs), workspace=str(workspace), config='/tmp/empty-codex',
-                  python_bin=str(python_bin), threads=threads, cpu_slot=cpu_slot, seed=20261026,
-                  gpu=str(allocation['index']), readonly=readonly, writable=[str(workspace)],
-                  socket=None, bash=str(shell), command=command, prompt='')
-    if memory_gib:
-        config['tool_memory_gib'] = int(memory_gib)
-    path = evidence / 'namespace.json'
-    path.write_text(json.dumps(config, indent=2) + '\n')
-    launch = ['setpriv', '--pdeathsig', 'KILL', 'unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--fork',
-              '--kill-child', str(runtime.ENV / 'bin/python'), str(runtime.HERE / 'ds41_namespace.py'), str(path)]
     proc = None
     rc = 1
     peak = 0
     reason = None
     timer = None
-    def expire():
-        nonlocal reason
-        if proc is not None and proc.poll() is None:
-            reason = 'deadline'
-            # The payload is PID 1 in a PID namespace and can ignore default SIGTERM.
-            # A hard task deadline must stop the entire owned namespace immediately.
-            try: os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError: pass
     try:
+        runtime = _runtime()
+        evidence.mkdir(parents=True, exist_ok=True)
+        rootfs = evidence / 'rootfs'
+        rootfs.mkdir(exist_ok=True)
+        shell = evidence / 'bash'
+        shell.write_text('#!/usr/bin/python3\nimport os,sys\na=[x for x in sys.argv[1:] if x not in ["-l","--login"]]\na=["-c" if x=="-lc" else x for x in a]\nos.execv("/opt/rsi/real-bash",["bash","--noprofile","--norc",*a])\n')
+        shell.chmod(0o700)
+        (workspace / 'artifacts/tmp').mkdir(parents=True, exist_ok=True)
+        readonly = [str(p) for p in (runtime.PYTHON, runtime.ENV, runtime.EXTRA_ENV, runtime.UV) if Path(p).exists()]
+        for executable in [Path(sys.executable), runtime.ENV / 'bin/python', runtime.EXTRA_ENV / 'bin/python']:
+            if executable.is_symlink():
+                link = executable.readlink()
+                link = link if link.is_absolute() else executable.parent / link
+                prefix = link.parent.parent.absolute()
+                if prefix.exists() and str(prefix) not in readonly:
+                    readonly.append(str(prefix))
+        resource_binding = workspace / 'control/RESOURCE_BINDING.json'
+        if resource_binding.is_file():
+            reg_path = Path(json.loads(resource_binding.read_text()).get('registry_path', ''))
+            if reg_path.is_file():
+                reg = json.loads(reg_path.read_text())
+                local_names = {'gpu16', 'local', reg.get('local_host', 'local'), None}
+                for env_item in reg.get('execution_environments', []):
+                    if env_item.get('host') not in local_names:
+                        continue
+                    py = Path(env_item.get('python', ''))
+                    if py.exists() and py.parent.name == 'bin':
+                        for cand in [py.parent.parent, *( [ (py.readlink() if py.readlink().is_absolute() else py.parent / py.readlink()).parent.parent ] if py.is_symlink() else [] )]:
+                            if cand.exists() and str(cand.absolute()) not in readonly:
+                                readonly.append(str(cand.absolute()))
+                    for overlay in env_item.get('pythonpath', []):
+                        if Path(overlay).exists() and str(Path(overlay).resolve()) not in readonly:
+                            readonly.append(str(Path(overlay).resolve()))
+        local_dep = allocation.get('local_deployment') or REMOTE_POOLS.get('gpu16') or {}
+        local_base = local_dep.get('local_base') or local_dep.get('base')
+        if local_base:
+            mounts_file = Path(local_base) / 'mounts.json'
+            if mounts_file.is_file():
+                for entry in json.loads(mounts_file.read_text()):
+                    if isinstance(entry, dict):
+                        src = Path(entry['source'])
+                        if entry.get('optional') and not src.exists():
+                            continue
+                        norm = {'source': entry['source'], 'target': entry.get('target', entry['source'])}
+                        if src.exists() and norm not in readonly:
+                            readonly.append(norm)
+                    else:
+                        if Path(entry).exists() and entry not in readonly:
+                            readonly.append(entry)
+        resource_mounts = workspace/'control/RESOURCE_MOUNTS.json'
+        if resource_mounts.is_file():
+            readonly += json.loads(resource_mounts.read_text())
+        for name in ('control', '.agents', 'artifacts/deps', 'artifacts/extra-deps'):
+            if (workspace / name).exists(): readonly.append(str((workspace / name).resolve()))
+        data_target = (workspace / 'data').resolve()
+        data = _data_path(workspace, data_view)
+        if data.exists():
+            readonly.append({'source': str(data), 'target': str(data_target)})
+        contract = json.loads((workspace / 'control/JOB.json').read_text()) if (workspace / 'control/JOB.json').is_file() else {}
+        threads = int(allocation.get('threads') or contract.get('threads', 4))
+        memory_gib = allocation.get('memory_gib') or contract.get('memory_gib')
+        cpu_slot = allocation['cpu_slot'] if 'cpu_slot' in allocation else contract.get('cpu_slot')
+        python_bin = local_dep.get('python_bin') or contract.get('python_bin') or str(runtime.ENV / 'bin')
+        config = dict(rootfs=str(rootfs), workspace=str(workspace), config='/tmp/empty-codex',
+                      python_bin=str(python_bin), threads=threads, cpu_slot=cpu_slot, seed=20261026,
+                      gpu=str(allocation['index']), readonly=readonly, writable=[str(workspace)],
+                      socket=None, bash=str(shell), command=command, prompt='')
+        if memory_gib:
+            config['tool_memory_gib'] = int(memory_gib)
+        path = evidence / 'namespace.json'
+        path.write_text(json.dumps(config, indent=2) + '\n')
+        launch = ['setpriv', '--pdeathsig', 'KILL', 'unshare', '--user', '--map-root-user', '--mount', '--net', '--pid', '--fork',
+                  '--kill-child', str(runtime.ENV / 'bin/python'), str(runtime.HERE / 'ds41_namespace.py'), str(path)]
+        def expire():
+            nonlocal reason
+            if proc is not None and proc.poll() is None:
+                reason = 'deadline'
+                # The payload is PID 1 in a PID namespace and can ignore default SIGTERM.
+                # A hard task deadline must stop the entire owned namespace immediately.
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
         with (evidence / 'stdout.log').open('w') as out, (evidence / 'stderr.log').open('w') as err:
             proc = subprocess.Popen(launch, stdout=out, stderr=err, start_new_session=True)
             _mark_started(job, local_pid=proc.pid, pgid=proc.pid, evidence=str(evidence))
