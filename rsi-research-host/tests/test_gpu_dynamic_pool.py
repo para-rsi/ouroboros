@@ -364,20 +364,17 @@ class DynamicGpuPoolTests(unittest.TestCase):
             self.assertEqual(len(launch_calls), 1)
             self.assertTrue(r2.get('terminal'))
 
-            # 3) Even if RESULT.json were missing while lease is already released (active=False),
-            #    route() MUST NOT reuse the released lease — it must call wait_alloc() for a fresh active lease.
+            # 3) Even if RESULT.json were missing while local GPU16 lease is already released (active=False),
+            #    route() MUST NOT reuse the released lease OR crash in wait_alloc() with "Job ID already used";
+            #    it must write and return a terminal already_released local RESULT.json without relaunching.
             (self.pool.EVIDENCE_ROOT / 'j-resume-1' / 'RESULT.json').unlink()
-            seen_allocs = []
-
-            def fake_wait_alloc(*a, **kw):
-                seen_allocs.append(kw)
-                return {'status': 'deadline_exceeded'}
-
-            with patch.object(self.pool, 'wait_alloc', side_effect=fake_wait_alloc):
+            with patch.object(self.pool, 'wait_alloc', side_effect=AssertionError('must not re-allocate released GPU16 job')):
                 r3 = self.pool.route('j-resume-1', 4096, ['python3', 'train.py'], deadline_epoch=deadline, workspace=work, host='gpu16')
-            self.assertEqual(len(seen_allocs), 1)
             self.assertEqual(len(launch_calls), 1)
-            self.assertEqual(r3.get('error'), 'allocation')
+            self.assertTrue(r3.get('terminal'))
+            self.assertEqual(r3['release']['status'], 'already_released')
+            self.assertEqual(r3['local']['rc'], 0)
+            self.assertTrue((self.pool.EVIDENCE_ROOT / 'j-resume-1' / 'RESULT.json').is_file())
 
     def test_remote_reaped_finished_job_is_collected_read_only_on_route_resume(self):
         self.write_policy({'schema_version': 1, 'hosts': {'gpu52': {'enabled': True, 'indices': [0]}}})

@@ -898,6 +898,28 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
                 # Remote job was already confirmed finished and released before POOL_RESULT.json
                 # was written; recover in read-only collection mode to fetch logs and outputs.
                 recovered=dict(cand_binding, _collect_only=True)
+            else:
+                # Local GPU16 job already ended and released its lease before RESULT.json was written;
+                # never re-run on the released lease or collide in allocate() with "Job ID already used".
+                ended_info = cand_binding.get('ended') if isinstance(cand_binding.get('ended'), dict) else {}
+                out_text = (evidence / 'stdout.log').read_text(errors='replace')[-65536:] if (evidence / 'stdout.log').is_file() else ''
+                err_text = (evidence / 'stderr.log').read_text(errors='replace')[-65536:] if (evidence / 'stderr.log').is_file() else ''
+                log_summary = _publish_workspace_logs(ws, job_id, out_text, err_text)
+                local_terminal = dict(
+                    local=dict(
+                        rc=int(ended_info.get('rc', 1)),
+                        peak_mib_sampled=0,
+                        stop_reason=ended_info.get('reason') or 'already_released',
+                        stdout_path=str(evidence / 'stdout.log'),
+                        stderr_path=str(evidence / 'stderr.log'),
+                    ),
+                    terminal=True,
+                    allocation=cand_binding,
+                    release={'status': 'already_released', 'ended': ended_info},
+                    **log_summary,
+                )
+                (evidence / 'RESULT.json').write_text(json.dumps(local_terminal, indent=2) + '\n')
+                return local_terminal
     if resumable:
         evidence.mkdir(parents=True,exist_ok=True)
         (evidence/'REQUEST.json').write_text(json.dumps(request,indent=2)+'\n')

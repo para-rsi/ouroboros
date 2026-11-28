@@ -235,14 +235,27 @@ class KaggleAccountPool:
                         k: ts for k, ts in claims.items()
                         if isinstance(ts, (int, float)) and (now - float(ts)) < self.claim_ttl_seconds
                     }
-                tc_inflight = entry.get('type_c_inflight')
-                if isinstance(tc_inflight, dict):
-                    tc_ttl = max(float(self.claim_ttl_seconds), 28800.0)
-                    entry['type_c_inflight'] = {
-                        k: ts for k, ts in tc_inflight.items()
-                        if isinstance(ts, (int, float)) and (now - float(ts)) < tc_ttl
-                    }
-        return {'schema_version': 1, 'days': {today_str: cur_day}, 'updated_epoch': now}
+        # Persist Type C in-flight occupancy at top level so cross-midnight (00:00 UTC = 08:00 CST)
+        # slow notebooks are never dropped on UTC day rollover; prune solely by 8h TTL.
+        tc_ttl = max(float(self.claim_ttl_seconds), 28800.0)
+        raw_tc = raw.get('type_c_inflight') if isinstance(raw, dict) and isinstance(raw.get('type_c_inflight'), dict) else {}
+        clean_tc = {}
+        for comp_name, acc_map in raw_tc.items():
+            if not isinstance(acc_map, dict):
+                continue
+            comp_out = {}
+            for acc_name, c_map in acc_map.items():
+                if not isinstance(c_map, dict):
+                    continue
+                kept = {
+                    k: ts for k, ts in c_map.items()
+                    if isinstance(ts, (int, float)) and (now - float(ts)) < tc_ttl
+                }
+                if kept:
+                    comp_out[acc_name] = kept
+            if comp_out:
+                clean_tc[comp_name] = comp_out
+        return {'schema_version': 1, 'days': {today_str: cur_day}, 'type_c_inflight': clean_tc, 'updated_epoch': now}
 
     def _save_state_unlocked(self, state):
         state['updated_epoch'] = time.time()
@@ -254,7 +267,15 @@ class KaggleAccountPool:
             state.setdefault('days', {})
             .setdefault(today_str, {})
             .setdefault(competition, {})
-            .setdefault(account_name, {'exhausted': False, 'ineligible': False, 'claims': {}, 'type_c_inflight': {}})
+            .setdefault(account_name, {'exhausted': False, 'ineligible': False, 'claims': {}})
+        )
+
+    @staticmethod
+    def _tc_map(state, competition, account_name):
+        return (
+            state.setdefault('type_c_inflight', {})
+            .setdefault(competition, {})
+            .setdefault(account_name, {})
         )
 
     def _account_allowed_for_competition(self, acc, competition):
@@ -425,7 +446,7 @@ class KaggleAccountPool:
                 entry = self._entry(state, day, competition, r['name'])
                 claims = dict(entry.get('claims') or {})
                 other_claims = sum(1 for k in claims if k != claim_key)
-                tc_map = dict(entry.get('type_c_inflight') or {})
+                tc_map = dict((state.get('type_c_inflight') or {}).get(competition, {}).get(r['name']) or {})
                 other_tc = any(k != claim_key for k in tc_map)
                 if other_tc:
                     tc_busy_names.add(r['name'])
@@ -457,7 +478,7 @@ class KaggleAccountPool:
             now = time.time()
             entry.setdefault('claims', {})[claim_key] = now
             if type_c_exclusive:
-                entry.setdefault('type_c_inflight', {})[claim_key] = now
+                self._tc_map(state, competition, chosen['name'])[claim_key] = now
             self._save_state_unlocked(state)
             return chosen, adjusted
 
@@ -472,9 +493,11 @@ class KaggleAccountPool:
             if claim_key in (entry.get('claims') or {}):
                 entry['claims'].pop(claim_key, None)
                 changed = True
-            if release_type_c and claim_key in (entry.get('type_c_inflight') or {}):
-                entry['type_c_inflight'].pop(claim_key, None)
-                changed = True
+            if release_type_c:
+                tc_map = (state.get('type_c_inflight') or {}).get(competition, {}).get(account_name)
+                if isinstance(tc_map, dict) and claim_key in tc_map:
+                    tc_map.pop(claim_key, None)
+                    changed = True
             if changed:
                 self._save_state_unlocked(state)
 
@@ -495,6 +518,8 @@ class KaggleAccountPool:
                     entry['ineligible_reason'] = str(reason)[:160]
             if claim_key and claim_key in (entry.get('claims') or {}):
                 entry['claims'].pop(claim_key, None)
-            if claim_key and claim_key in (entry.get('type_c_inflight') or {}):
-                entry['type_c_inflight'].pop(claim_key, None)
+            if claim_key:
+                tc_map = (state.get('type_c_inflight') or {}).get(competition, {}).get(account_name)
+                if isinstance(tc_map, dict) and claim_key in tc_map:
+                    tc_map.pop(claim_key, None)
             self._save_state_unlocked(state)

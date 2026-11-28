@@ -730,7 +730,7 @@ def _find_kernel_dir(bundle_dir):
 
 def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     comp = (settings or {}).get('competition') or ''
-    prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 18)
+    prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 16)
     tag = _unique_slug(item['key'], 22)
     staging = Path(run_dir) / 'mid-staging' / _unique_slug(item['key'], 48)
     upload = staging / 'upload'
@@ -1413,10 +1413,12 @@ def step_once(
             from rsi_ml.baseline_sources import host_kaggle_api
             api = _retry_net(host_kaggle_api)
         # First advance already active in-flight items and dedup_wait items.
+        advanced_keys = set()
         for item in items.values():
             if deadline_epoch and time.time() >= deadline_epoch:
                 break
             if item.get('phase') in active_phases or item.get('phase') == 'dedup_wait':
+                advanced_keys.add(item.get('key'))
                 _advance_item(item, settings, run_path, ledger, api,
                               delivery_validator=delivery_validator, deadline_epoch=deadline_epoch,
                               pool=pool, utc_today=utc_today)
@@ -1444,6 +1446,8 @@ def step_once(
             if deadline_epoch and time.time() >= deadline_epoch:
                 break
             if item.get('phase') == 'queued':
+                if item.get('key') in advanced_keys:
+                    continue
                 if in_flight >= max_in_flight:
                     continue
                 _advance_item(item, settings, run_path, ledger, api,

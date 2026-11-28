@@ -673,10 +673,14 @@ class KaggleAccountPoolTests(unittest.TestCase):
                 fb_a = mid_publisher.step_once(run_a, settings_a, {'ta1': ws_a1, 'ta2': ws_a2}, api_factory=factory)
             self.assertEqual({x['phase'] for x in fb_a['items']}, {'score_wait'})
 
-            # Run B polls 3 times while acct1 & acct2 are occupied by Run A:
+            # Run B polls 3 times while acct1 & acct2 are occupied by Run A (including across UTC midnight!):
             # MUST stay queued (NOT push to acct1/acct2, NOT rejected_quota) AND run replay ONLY ONCE!
-            for _ in range(3):
-                fb_b = mid_publisher.step_once(run_b, settings_b, {'tb1': ws_b1}, api_factory=factory)
+            next_utc_day = date(2026, 11, 29)
+            for idx in range(3):
+                fb_b = mid_publisher.step_once(
+                    run_b, settings_b, {'tb1': ws_b1}, api_factory=factory,
+                    utc_today=next_utc_day if idx == 2 else None,
+                )
             self.assertEqual(fb_b['items'][0]['phase'], 'queued')
             self.assertEqual(len(apis['acct1'].pushed_kernels), 1)
             self.assertEqual(len(apis['acct2'].pushed_kernels), 1)
