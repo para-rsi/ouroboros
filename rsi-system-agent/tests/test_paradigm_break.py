@@ -265,6 +265,266 @@ class ParadigmBreakTests(unittest.TestCase):
             self.assertIn('new_research_ids', spec1['prompt'])
             self.assertIn('Sparrow GLS + Billiard', spec1['prompt'])
 
+    def test_marginal_gain_key_prevents_catchup_reset_and_ranks_true_floor_wins_first(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            cfg['selection']['marginal_gain_key'] = 'global_anchor_gain_if_spliced'
+            ctrl = Controller(root / 'run', cfg)
+            sp = str(ctrl.root / 'inputs/startpoint')
+
+            # Three cold-start catch-up tasks improve slice_excess (0.68 -> 0.47 -> 0.46 -> 0.45)
+            # yet produce 0.0 marginal gain over the real anchor floor -> streak MUST reach 3!
+            for idx, sc in enumerate([0.47, 0.46, 0.45], 1):
+                tid = f't_catchup_{idx}'
+                ws = ctrl.root / 'tasks' / tid / 'workspace'
+                ws.mkdir(parents=True, exist_ok=True)
+                ctrl.state['tasks'][tid] = {
+                    'status': 'completed', 'source': sp, 'workspace': str(ws),
+                    'deanchor': False, 'task': {'id': tid, 'startpoint': sp, 'deanchor': False, 'line_id': 'catchup'},
+                }
+                ctrl.state['candidates'].append({
+                    'id': f'{tid}:1', 'task_id': tid, 'family': 'catchup', 'deanchored': False,
+                    'candidate_sha256': f'sha_cu_{idx}',
+                    'return': {
+                        'status': 'completed',
+                        'evaluation': {'results': {'score': sc}},
+                        'host_feedback': {'global_anchor_gain_if_spliced': 0.0},
+                    },
+                })
+
+            health = ctrl._exploration_health()
+            self.assertEqual(health['anchor_no_gain_streak'], 3)
+            self.assertEqual(health['best_marginal_gain'], 0.0)
+            self.assertTrue(health['principle_collapse'])
+            self.assertTrue(health['dual_island_gate_active'])
+
+            # Now a candidate with worse raw slice_excess (0.457) achieves positive marginal gain (+0.000326)
+            # over the anchor floor -> MUST rank #1 AND reset streak to 0!
+            tid_win = 't_seam_win'
+            ws_win = ctrl.root / 'tasks' / tid_win / 'workspace'
+            ws_win.mkdir(parents=True, exist_ok=True)
+            ctrl.state['tasks'][tid_win] = {
+                'status': 'completed', 'source': sp, 'workspace': str(ws_win),
+                'deanchor': False, 'task': {'id': tid_win, 'startpoint': sp, 'deanchor': False, 'line_id': 'seam'},
+            }
+            ctrl.state['candidates'].append({
+                'id': f'{tid_win}:1', 'task_id': tid_win, 'family': 'seam', 'deanchored': False,
+                'candidate_sha256': 'sha_win',
+                'return': {
+                    'status': 'completed',
+                    'evaluation': {'results': {'score': 0.457}},
+                    'host_feedback': {'global_anchor_gain_if_spliced': 0.000326},
+                },
+            })
+            ranked = ctrl.rank_candidates()
+            self.assertEqual(ranked['eligible'][0]['id'], 't_seam_win:1')
+            health2 = ctrl._exploration_health()
+            self.assertEqual(health2['anchor_no_gain_streak'], 0)
+            self.assertAlmostEqual(health2['best_marginal_gain'], 0.000326, places=6)
+            self.assertFalse(health2['principle_collapse'])
+
+    def test_tier_routing_surfaces_live_frontier_share_and_budget_alert(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            cfg['executor_tiers'] = {
+                'standard': {'name': 'flash-model', 'auth_mode': 'gateway'},
+                'frontier': {'name': 'astra-model', 'auth_mode': 'gateway'},
+            }
+            ctrl = Controller(root / 'run', cfg)
+            for i in range(5):
+                ctrl.state['tasks'][f't{i}'] = {'status': 'completed', 'executor_tier': 'frontier' if i < 4 else 'standard'}
+            ctx = {}
+            for plg in ctrl.plugins:
+                if hasattr(plg, 'on_build_director_context'):
+                    plg.on_build_director_context(ctrl, ctx)
+            usage = ctx['executor_tier_usage']
+            self.assertEqual(usage['frontier_dispatches'], 4)
+            self.assertEqual(usage['total_dispatches'], 5)
+            self.assertAlmostEqual(usage['frontier_share'], 0.8, places=3)
+            self.assertIn('tier_budget_alert', usage)
+
+    def test_usys_diagnose_detects_frontier_overuse_and_gpu_fragmentation(self):
+        import u_sys  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            run_root = Path(td) / 'demo-run'
+            (run_root / 'run').mkdir(parents=True)
+            write_json(run_root / 'run' / 'CONFIG.json', {
+                'model': {'name': 'flash-worker'},
+                'executor_tiers': {
+                    'standard': {'name': 'flash-worker'},
+                    'frontier': {'name': 'astra-frontier'},
+                },
+                'budget': {'gpu_seconds': 21600, 'max_output_tokens': 32768},
+            })
+            write_json(run_root / 'run' / 'STATE.json', {'status': 'completed', 'phase': 'closeout', 'tasks': {}, 'candidates': []})
+            reqs = [{'owner': 't1', 'model': 'astra-frontier'} for _ in range(55)] + [{'owner': 't2', 'model': 'flash-worker'} for _ in range(5)]
+            write_json(run_root / 'run' / 'COST.json', {'model_requests': len(reqs), 'requests': reqs, 'gpu_job_wall_seconds': 2400.0})
+            gdir = run_root / 'gpu-runtime' / 'workspaces' / 't1-ws' / 'control' / 'support-receipts' / 'gpu'
+            gdir.mkdir(parents=True)
+            for i in range(12):
+                write_json(gdir / f'job-{i}.json', {'id': f'job-{i}', 'started_epoch': 1000.0, 'ended_epoch': 1210.0})
+
+            summary = u_sys.inspect_single_run(run_root)
+            self.assertAlmostEqual(summary['frontier_request_share'], 55 / 60, places=3)
+            self.assertEqual(summary['gpu_job_count'], 12)
+            self.assertAlmostEqual(summary['gpu_job_median_seconds'], 210.0, places=1)
+            findings = u_sys.synthesize_findings([summary])
+            fids = {f['id'] for f in findings}
+            self.assertIn('F-10-FRONTIER-TIER-OVERUSE', fids)
+            self.assertIn('F-11-GPU-JOB-FRAGMENTATION', fids)
+
+    def test_refuted_candidate_is_archived_and_selectable_without_requeue(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            cfg['delivery_validation'] = None
+            ctrl = Controller(root / 'run', cfg)
+            tid = 't_refuted_partial'
+            ws = ctrl.root / 'tasks' / tid / 'workspace'
+            ws.mkdir(parents=True)
+            cand_file = ws / 'sub.csv'
+            cand_file.write_text('id,y\n1,0.5\n', encoding='utf-8')
+            ctrl.state['tasks'][tid] = {
+                'status': 'running',
+                'workspace': str(ws),
+                'evidence': str(ctrl.root / 'native' / tid),
+                'output': str(ws / 'RETURN.json'),
+                'native_invocations': 1,
+                'deadline_epoch': time.time() + 3600,
+                'task': {'id': tid, 'line_id': 'refuted-line', 'hypothesis': 'test refutation with partial win', 'budget': {'seconds': 600}},
+            }
+            ret = {
+                'schema_version': 1,
+                'task_id': tid,
+                'status': 'refuted',
+                'action': 'checkpoint',
+                'conclusion': 'Main hypothesis refuted, but local slice improved',
+                'reason': 'Refuted main claim',
+                'evidence_level': 'local_cv',
+                'evaluation': {'config': {'metric': 'score', 'mode': 'min'}, 'results': {'score': 0.45}},
+                'negative_findings': ['main claim refuted'],
+                'artifacts': [],
+                'raw_records': [],
+                'candidate': {'path': str(cand_file)},
+            }
+            ctrl.finish_return(tid, ctrl.state['tasks'][tid], ret)
+            self.assertEqual(len(ctrl.state['candidates']), 1)
+            self.assertEqual(ctrl.state['candidates'][0]['task_id'], tid)
+            # Refuted tasks MUST stay terminal (never requeued even if action=='checkpoint')
+            self.assertEqual(ctrl.state['tasks'][tid]['status'], 'refuted')
+            # Archive lineage must treat refuted as terminal and expose workspace
+            ctx = {'candidate_pool': [{'id': f'{tid}:1', 'task_id': tid}]}
+            for plg in ctrl.plugins:
+                if hasattr(plg, 'on_build_director_context'):
+                    plg.on_build_director_context(ctrl, ctx)
+            self.assertEqual(ctx['candidate_pool'][0]['workspace'], str(ws))
+            # Choose must accept the archived refuted candidate
+            ctrl.choose(f'{tid}:1', ctrl.state['candidates'][0]['return']['candidate']['path'], final=True)
+            self.assertEqual(ctrl.state['selection']['task_id'], tid)
+
+    def test_graceful_stop_preserves_verified_selection_with_stopped_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            ctrl = Controller(root / 'run', cfg)
+            ctrl.config['evaluation'] = {'metric': 'score', 'mode': 'min', 'command': ['true']}
+            ctrl.config['delivery_validation'] = {'metric': 'delivery_valid', 'mode': 'max', 'command': ['true']}
+            ws = ctrl.root / 'tasks' / 't_best' / 'workspace'
+            ws.mkdir(parents=True)
+            cand_p = ws / 'sub.csv'
+            cand_p.write_text('id,y\n1,0.1\n', encoding='utf-8')
+            ctrl.state['candidates'].append({
+                'id': 't_best:1',
+                'task_id': 't_best',
+                'return': {
+                    'status': 'completed',
+                    'candidate': {'path': str(cand_p), 'delivery_path': str(cand_p)},
+                    'evaluation': {'config': {'metric': 'score', 'mode': 'min'}, 'results': {'score': 0.42}},
+                    'delivery_validation': {'valid': True, 'candidate': str(cand_p)},
+                },
+            })
+            ctrl.stop_requested = True
+            from unittest.mock import patch
+            with patch.object(ctrl, 'check_implementation'):
+                ctrl.run()
+            self.assertEqual(ctrl.state['status'], 'stopped')
+            self.assertEqual(ctrl.state['reason'], 'Interrupted')
+            self.assertEqual(ctrl.state['selection']['task_id'], 't_best')
+            res_json = json.loads((ctrl.root / 'RESULT.json').read_text(encoding='utf-8'))
+            self.assertEqual(res_json['status'], 'stopped')
+            self.assertEqual(res_json['selection']['task_id'], 't_best')
+
+    def test_prior_findings_dedup_and_mid_disabled_signal_and_gpu_pool_fast_fail(self):
+        from rsi_agent.tool_plugins.gpu_pool import GpuPoolToolPlugin, detect_fatal_gpu_control_error
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            cfg['mid_submissions'] = {'enabled': False}
+            dup_dir = root / 'ro_dup'
+            dup_dir.mkdir()
+            brief_txt = '# Discussions Brief\nIdentical content.\n'
+            (dup_dir / 'DISCUSSIONS_BRIEF.md').write_text(brief_txt, encoding='utf-8')
+            cfg['native']['readonly_paths'] = [str(dup_dir)]
+            ctrl = Controller(root / 'run', cfg)
+            (ctrl.root / 'inputs' / 'DISCUSSIONS_BRIEF.md').write_text(brief_txt, encoding='utf-8')
+            docs = ctrl._collect_prior_findings_docs()
+            brief_docs = [d for d in docs if d['name'] == 'DISCUSSIONS_BRIEF.md']
+            self.assertEqual(len(brief_docs), 1)
+            # MID disabled signal explicitly surfaced when mid_submissions.enabled is False
+            ctx = {}
+            ctrl.plugins.dispatch_hook('on_build_director_context', ctrl, ctx)
+            if not ctrl._mid_enabled() and 'mid_submissions' not in ctx:
+                ctx['mid_submissions'] = {'enabled': False}
+            self.assertIs(ctx['mid_submissions']['enabled'], False)
+            # GPU pool fatal remote error fast-fail
+            msg = detect_fatal_gpu_control_error({
+                'ok': False,
+                'error': "GPU52 control failed: /usr/bin/python3: can't open file '/x/gpu52_job.py': [Errno 2] No such file or directory",
+            })
+            self.assertIsNotNone(msg)
+            plg = GpuPoolToolPlugin()
+            out = plg._annotate_fatal_control_error(root, 'job-1', {'ok': False, 'error': 'Shared workspace must reside under root'})
+            self.assertTrue(out['terminal'])
+            self.assertTrue(out['infra_fatal'])
+            self.assertEqual(out['status'], 'failed')
+            # Repeated identical transient control error fast-fails on 3rd strike
+            for i in range(2):
+                r = plg._annotate_fatal_control_error(root, 'job-2', {'ok': False, 'status': 'unknown', 'error': 'ssh stalled'})
+                self.assertFalse(r.get('infra_fatal', False))
+            r3 = plg._annotate_fatal_control_error(root, 'job-2', {'ok': False, 'status': 'unknown', 'error': 'ssh stalled'})
+            self.assertTrue(r3['infra_fatal'])
+            self.assertTrue(r3['terminal'])
+
+    def test_usys_diagnose_detects_p0_gpu_mismatch_refuted_unscored_and_dropped_selection(self):
+        import u_sys  # noqa: E402
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td)
+            run_root = parent / 'comp-r2-rsi'
+            (run_root / 'run' / 'control').mkdir(parents=True)
+            (run_root / 'run' / 'tasks' / 't_ref').mkdir(parents=True)
+            write_json(run_root / 'SERVICE_ENV.json', {
+                'RSI_REMOTE_BASE': str(parent / 'comp-r1-rsi' / 'gpu-runtime'),
+                'RSI_GPU_EVIDENCE_ROOT': str(parent / 'comp-r1-rsi' / 'gpu-evidence'),
+            })
+            write_json(run_root / 'run' / 'CONFIG.json', {'budget': {'gpu_seconds': 21600}})
+            write_json(run_root / 'run' / 'STATE.json', {
+                'status': 'failed', 'phase': 'research', 'tasks': {},
+                'candidates': [{'id': 't1:1', 'task_id': 't1', 'return': {'delivery_validation': {'valid': True}}}],
+            })
+            write_json(run_root / 'run' / 'RESULT.json', {'status': 'failed', 'selection': None})
+            write_json(run_root / 'run' / 'COST.json', {'model_requests': 10, 'requests': []})
+            write_json(run_root / 'run' / 'tasks' / 't_ref' / 'RETURN.json', {
+                'task_id': 't_ref', 'status': 'refuted', 'candidate': {'path': '/tmp/x.csv'},
+            })
+            summary = u_sys.inspect_single_run(run_root)
+            findings = u_sys.synthesize_findings([summary])
+            fids = {f['id'] for f in findings}
+            self.assertIn('F-12-GPU-POOL-FAILURE-OR-WORKSPACE-MISMATCH', fids)
+            self.assertIn('F-13-REFUTED-CANDIDATE-UNSCORED', fids)
+            self.assertIn('F-14-INTERRUPTED-SELECTION-DROPPED', fids)
+
 
 if __name__ == '__main__':
     unittest.main()

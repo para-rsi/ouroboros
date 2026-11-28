@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "update_id": "u2-marginal-gain-and-tier-gpu-discipline-20261128",
+  "created_at": "2026-11-28T13:22:00+08:00",
+  "update_target": "P",
+  "u_method_ref": "skills/rsi-agent/references/learning.md",
+  "in_round_freeze_preserved": true,
+  "parent": {
+    "p_path": "skills/rsi-agent-competition-u1",
+    "entrypoint": "SKILL.md",
+    "git_commit": "8514ba2",
+    "sha256": "eb9d11c9ad89a935ba98efbb205db3af5d8c23296fdf7a54e10bbec5689a8e84"
+  },
+  "candidate": {
+    "p_path": "skills/rsi-agent-competition-u2",
+    "entrypoint": "SKILL.md",
+    "sha256": "126ffd8667c1e3a3f523a1340333e4f81e51f422d841c5bb2e4b64cbd4e82f67"
+  },
+  "added_clauses": [
+    "残差定靶与边际组合增益（Marginal Ensemble / Floor Gain）：探索新范式或启用 deanchor=true 破壁岛时，按拼回或 OOF 融合进当前底盘后的边际净增益评判，不将落后切片上的追平补课计为突破。",
+    "预置引擎首战与证伪边界：资产库预置高性能求解器/基线时先在高缺口切片跑通最小端到端基准，严禁将环境报错或未调参浅试记为算法证伪；假设证伪（status=refuted）若产出局部更优解仍须登记候选。",
+    "非阻塞合并、显式离线 MID 态、GPU 短探针与分层节流：互补机械合并优先并入下一轮探索首步不为 <0.1% 微增益单占整槽；关闭 MID 时直以官方离线尺子为准不空等；远端 GPU 首次作业先短探针核验再跑 600-1800s 长作业；独立 standard/frontier 档位下 routine 合并/复验/扫参默认走 standard（flash）。"
+  ],
+  "blind_u_audit_ref": "/mnt/disk3/zengzhitao/rsi-competition-20261126/paradigm-break-20261128/blind-u-agent-20261128/BLIND_U_PROPOSAL.md",
+  "live_evidence": {
+    "runs": [
+      "/mnt/disk3/zengzhitao/rsi-competition-20261126/wave4b-20261127/squares-r4b-rsi",
+      "/mnt/disk3/zengzhitao/rsi-competition-20261126/paradigm-break-20261128/squares-slice20-rsi",
+      "/mnt/disk3/zengzhitao/rsi-competition-20261126/paradigm-break-20261128/squares-slice20-r2-rsi"
+    ],
+    "real_kaggle_lb": {
+      "competition": "squares-in-squares",
+      "submission_ref": "59034479",
+      "account": "yutong (lilac1996)",
+      "public_score": 22.0884524287,
+      "local_exact_score": 22.0884524287,
+      "live_rank": "109 / 2559 (Top 4.26%, Silver)",
+      "vs_wave4b_hotstart_best": -0.0005090148,
+      "vs_opensource_sota": -0.0010508832,
+      "receipt": "/mnt/disk3/zengzhitao/rsi-competition-20261126/paradigm-break-20261128/full-board-splice/KAGGLE_SUBMISSION_RECEIPT.json"
+    },
+    "observed_bottlenecks": [
+      "Cold-start R2 spent ~90% of compute catching up on 18 lagging puzzles (0.456 -> 0.453) with 0 marginal floor gain because slice_excess rewarded catch-up equally with anchor breaks.",
+      "Frontier tier overuse: 95.5% (R1, 512/547) and 95.8% (R2, 1204/1257) of executor API requests routed to gpt-6.2-astra despite distinct deepseek-v4.1-flash standard tier.",
+      "GPU fragmentation: R2 executed 50+ GPU52 H100 jobs (15,045s total) with median ~4.5 min per job, limiting deep non-convex escape on large n."
+    ]
+  },
+  "next_round_binding": {
+    "launcher": "/mnt/disk1/zengzhitao/rsi-lab/scripts/launch_competition_rsi.py",
+    "cli_flag": "--p-path /mnt/disk1/zengzhitao/rsi-lab/rsi-paradigm-break-20261128/agent/skills/rsi-agent-competition-u2",
+    "audit_command": "python3 integrations/kaggle-auto/u_sys.py audit-update --run <next_run_dir> --update-record skills/rsi-agent-competition-u2/UPDATE_RECORD.json"
+  },
+  "adoption_and_rollback": {
+    "verification_dimensions": [
+      "rule_adopted: frozen run/inputs/p_path/SKILL.md SHA-256 matches candidate.sha256",
+      "frontier_share_reduced: executor frontier request share drops below 80% on mixed exploration+certification runs",
+      "marginal_gain_efficiency: deanchor/off-anchor tasks evaluate marginal floor/OOF ensemble gain and increase verified net gains per GPU-hour"
+    ],
+    "rollback_condition": "Restore --p-path to skills/rsi-agent-competition-u1 if routing routine tasks to standard degrades delivery pass rate or marginal-gain gating suppresses viable early prototypes."
+  }
+}

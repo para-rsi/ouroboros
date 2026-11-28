@@ -516,6 +516,111 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                                     "reason": f"broad_wildcard_downloaded_{len(ckpts)}_weights_{total_mb:.1f}MB",
                                 })
 
+    # Real executor tier request share from COST.json (catches frontier overuse hidden behind standard default!)
+    exec_reqs_total = 0
+    exec_reqs_frontier = 0
+    for req_ev in (cost.get("requests") or []):
+        if not isinstance(req_ev, dict):
+            continue
+        owner = str(req_ev.get("owner") or "")
+        if not owner or owner.startswith("director"):
+            continue
+        mname = str(req_ev.get("model") or "")
+        if not mname or mname == "unknown":
+            continue
+        exec_reqs_total += 1
+        if frt_model and mname == frt_model:
+            exec_reqs_frontier += 1
+    frontier_request_share = round(exec_reqs_frontier / exec_reqs_total, 4) if exec_reqs_total else None
+
+    # GPU job duration telemetry + Base64 smuggling / pool failure / workspace mismatch detection
+    gpu_job_durations: list[float] = []
+    gpu_base64_smuggle_count = 0
+    gpu_receipt_total = 0
+    b64_re = re.compile(r"(?:\bbase64\b|\bzlib\b|H4sIA)", re.I)
+    for ws in workspaces:
+        gdir = ws / "control" / "support-receipts" / "gpu"
+        if gdir.is_dir():
+            for gf in sorted(gdir.glob("*.json")):
+                gd = _safe_load_json(gf)
+                if not isinstance(gd, dict):
+                    continue
+                gpu_receipt_total += 1
+                req_cmd = (gd.get("request") or {}).get("command") if isinstance(gd.get("request"), dict) else None
+                cmd_str = " ".join(str(x) for x in req_cmd) if isinstance(req_cmd, list) else str(req_cmd or "")
+                if cmd_str and b64_re.search(cmd_str):
+                    gpu_base64_smuggle_count += 1
+                st_ep = gd.get("started_epoch")
+                en_ep = gd.get("ended_epoch")
+                if isinstance(st_ep, (int, float)) and isinstance(en_ep, (int, float)) and en_ep >= st_ep:
+                    gpu_job_durations.append(float(en_ep - st_ep))
+    gpu_job_count = len(gpu_job_durations)
+    if gpu_job_durations:
+        sd = sorted(gpu_job_durations)
+        mg = len(sd) // 2
+        gpu_job_median_seconds = round(float(sd[mg]) if len(sd) % 2 else (sd[mg - 1] + sd[mg]) / 2.0, 1)
+    else:
+        gpu_job_median_seconds = None
+
+    # Deep GPU pool integrity telemetry (GPU_BUDGET.json, SERVICE_ENV.json, PREFLIGHT.json)
+    gpu_budget_ledger = _safe_load_json(run_dir / "control" / "GPU_BUDGET.json") or {}
+    gb_jobs = list((gpu_budget_ledger.get("jobs") or {}).values()) if isinstance(gpu_budget_ledger.get("jobs"), dict) else []
+    gpu_pool_jobs_total = len(gb_jobs)
+    gpu_pool_jobs_ok = sum(1 for j in gb_jobs if isinstance(j, dict) and j.get("status") == "completed" and (j.get("exit_code") in (0, None)))
+    gpu_pool_success_rate = round(gpu_pool_jobs_ok / gpu_pool_jobs_total, 4) if gpu_pool_jobs_total else None
+    gpu_hung_jobs = 0
+    for j in gb_jobs:
+        if not isinstance(j, dict):
+            continue
+        obs = j.get("observed_wall_seconds")
+        alloc = j.get("allocated_seconds") or j.get("requested_seconds") or 0
+        if isinstance(obs, (int, float)) and obs > max(600.0, 2.0 * float(alloc or 0)):
+            gpu_hung_jobs += 1
+    svc_env = _safe_load_json(run_root / "SERVICE_ENV.json") or {}
+    gpu_workspace_mismatch: list[str] = []
+    if isinstance(svc_env, dict):
+        for env_k in ("RSI_REMOTE_BASE", "RSI_REMOTE_LOCAL_BASE", "RSI_GPU_EVIDENCE_ROOT"):
+            raw_v = str(svc_env.get(env_k) or "").strip()
+            if not raw_v:
+                continue
+            vp = Path(raw_v)
+            if vp.name in ("gpu-runtime", "gpu-evidence") and vp.parent.name != run_root.name and vp.parent.parent == run_root.parent:
+                gpu_workspace_mismatch.append(f"{env_k}={raw_v} (points to {vp.parent.name}, expected {run_root.name})")
+    preflight_doc = _safe_load_json(run_dir / "inputs" / "PREFLIGHT.json") or _safe_load_json(run_root / "run-meta" / "PREFLIGHT.json") or {}
+    gpu_preflight_untested = False
+    if gpu_budget and isinstance(preflight_doc, dict):
+        for chk in (preflight_doc.get("checks") or []):
+            if isinstance(chk, dict) and str(chk.get("name") or "").startswith("gpu_runtime_sync") and chk.get("status") == "untested":
+                gpu_preflight_untested = True
+
+    # P0-1 probe: refuted tasks that registered a candidate yet received 0 Host evaluations
+    evals_dir = run_dir / "evaluations"
+    refuted_unscored_candidates: list[str] = []
+    tasks_dir = run_dir / "tasks"
+    if tasks_dir.is_dir():
+        for ret_p in sorted(tasks_dir.glob("*/RETURN.json")):
+            rd = _safe_load_json(ret_p)
+            if not isinstance(rd, dict) or rd.get("status") != "refuted" or not rd.get("candidate"):
+                continue
+            rtid = str(rd.get("task_id") or ret_p.parent.name)
+            has_eval = evals_dir.is_dir() and any(evals_dir.glob(f"{rtid}-*/RECEIPT.json"))
+            if not has_eval:
+                refuted_unscored_candidates.append(rtid)
+
+    # P0-2 probe: interrupted/failed run dropped selection despite >=1 delivery-valid candidate
+    result_doc = _safe_load_json(run_dir / "RESULT.json") or {}
+    valid_delivery_candidates = sum(
+        1 for c in cands
+        if isinstance(c, dict)
+        and isinstance((c.get("return") or {}).get("delivery_validation"), dict)
+        and (c["return"]["delivery_validation"].get("valid") is True)
+    )
+    interrupted_selection_dropped = bool(
+        result_doc
+        and result_doc.get("selection") is None
+        and valid_delivery_candidates > 0
+    )
+
     return {
         "run_name": run_root.name,
         "run_root": str(run_root),
@@ -527,6 +632,22 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "gpu_budget_seconds": float(gpu_budget),
         "gpu_used_seconds": round(gpu_used, 1),
         "gpu_reserved_seconds": round(gpu_reserved, 1),
+        "gpu_job_count": gpu_job_count,
+        "gpu_job_median_seconds": gpu_job_median_seconds,
+        "gpu_pool_jobs_total": gpu_pool_jobs_total,
+        "gpu_pool_jobs_ok": gpu_pool_jobs_ok,
+        "gpu_pool_success_rate": gpu_pool_success_rate,
+        "gpu_hung_jobs": gpu_hung_jobs,
+        "gpu_workspace_mismatch": gpu_workspace_mismatch,
+        "gpu_preflight_untested": gpu_preflight_untested,
+        "gpu_base64_smuggle_count": gpu_base64_smuggle_count,
+        "gpu_receipt_total": gpu_receipt_total,
+        "refuted_unscored_candidates": refuted_unscored_candidates,
+        "interrupted_selection_dropped": interrupted_selection_dropped,
+        "valid_delivery_candidates": valid_delivery_candidates,
+        "executor_request_count": exec_reqs_total,
+        "frontier_request_count": exec_reqs_frontier,
+        "frontier_request_share": frontier_request_share,
         "task_status_counts": dict(task_status_counts),
         "refuted_tasks": refuted_tasks,
         "refuted_count": len(refuted_tasks),
@@ -810,6 +931,161 @@ def synthesize_findings(run_summaries: list[dict[str, Any]]) -> list[dict[str, A
             "recommended_fix": "Assign a frontier reasoning model to executor_tiers.frontier (keep Flash for standard screening only) and unlock GPU pool for compute-bound search tasks.",
         })
 
+    # 10. Frontier executor tier overuse when a distinct cheaper standard tier exists
+    frt_overuse = [
+        {
+            "run": rs["run_name"],
+            "frontier_model": rs.get("frontier_model"),
+            "worker_model": rs.get("worker_model"),
+            "frontier_request_count": rs.get("frontier_request_count", 0),
+            "executor_request_count": rs.get("executor_request_count", 0),
+            "frontier_request_share": rs.get("frontier_request_share"),
+        }
+        for rs in run_summaries
+        if (
+            not rs.get("tiers_collapsed")
+            and rs.get("frontier_model")
+            and rs.get("worker_model")
+            and rs.get("frontier_model") != rs.get("worker_model")
+            and rs.get("executor_request_count", 0) >= 50
+            and (rs.get("frontier_request_share") or 0.0) >= 0.85
+        )
+    ]
+    if frt_overuse:
+        findings.append({
+            "id": "F-10-FRONTIER-TIER-OVERUSE",
+            "severity": "medium",
+            "category": "tier_routing_skew",
+            "layer": "H_agent+P",
+            "runs_affected": [x["run"] for x in frt_overuse],
+            "summary": f"Executor requests routed >=85% to frontier tier despite a distinct standard tier in {len(frt_overuse)} run(s).",
+            "evidence": frt_overuse,
+            "suggested_targets": [
+                "integrations/kaggle-auto/plugins/tier_routing.py",
+                "skills/rsi-agent-competition-u2/SKILL.md",
+            ],
+            "recommended_fix": "Surface live executor_tier_usage in Director context and route routine merge/certification/screening tasks to standard tier.",
+        })
+
+    # 11. GPU job fragmentation (many short 2-5 min jobs under a large GPU budget)
+    gpu_frag = [
+        {
+            "run": rs["run_name"],
+            "gpu_job_count": rs.get("gpu_job_count", 0),
+            "gpu_job_median_seconds": rs.get("gpu_job_median_seconds"),
+            "gpu_used_seconds": rs.get("gpu_used_seconds", 0.0),
+            "gpu_budget_seconds": rs.get("gpu_budget_seconds", 0.0),
+        }
+        for rs in run_summaries
+        if (
+            rs.get("gpu_budget_seconds", 0.0) >= 7200.0
+            and rs.get("gpu_job_count", 0) >= 10
+            and rs.get("gpu_job_median_seconds") is not None
+            and rs["gpu_job_median_seconds"] < 360.0
+        )
+    ]
+    if gpu_frag:
+        findings.append({
+            "id": "F-11-GPU-JOB-FRAGMENTATION",
+            "severity": "medium",
+            "category": "gpu_job_fragmentation",
+            "layer": "P+Runtime",
+            "runs_affected": [x["run"] for x in gpu_frag],
+            "summary": f"GPU compute was fragmented into >=10 short jobs (median <360s) across {len(gpu_frag)} run(s).",
+            "evidence": gpu_frag,
+            "suggested_targets": [
+                "skills/rsi-agent-competition-u2/SKILL.md",
+                "integrations/kaggle-auto/u_sys.py",
+            ],
+            "recommended_fix": "Reuse precompiled solvers and schedule longer single-target GPU runs (600-1800s) instead of repeated 2-5m probes.",
+        })
+
+    # 12. GPU pool failure, cross-round workspace mismatch, hung jobs, or Base64 smuggling
+    gpu_pool_bad = []
+    for rs in run_summaries:
+        reasons = []
+        if rs.get("gpu_workspace_mismatch"):
+            reasons.append("workspace_mismatch")
+        if rs.get("gpu_preflight_untested"):
+            reasons.append("preflight_untested")
+        if rs.get("gpu_hung_jobs", 0) > 0:
+            reasons.append(f"hung_jobs={rs['gpu_hung_jobs']}")
+        if rs.get("gpu_pool_jobs_total", 0) >= 3 and (rs.get("gpu_pool_success_rate") if rs.get("gpu_pool_success_rate") is not None else 1.0) < 0.7:
+            reasons.append(f"low_success={rs['gpu_pool_jobs_ok']}/{rs['gpu_pool_jobs_total']}")
+        rcpt_tot = rs.get("gpu_receipt_total", 0)
+        b64_cnt = rs.get("gpu_base64_smuggle_count", 0)
+        if b64_cnt >= 5 and rcpt_tot > 0 and (b64_cnt / rcpt_tot) >= 0.2:
+            reasons.append(f"base64_smuggle={b64_cnt}/{rcpt_tot}")
+        if reasons:
+            gpu_pool_bad.append({
+                "run": rs["run_name"],
+                "reasons": reasons,
+                "gpu_workspace_mismatch": rs.get("gpu_workspace_mismatch", []),
+                "gpu_pool_success_rate": rs.get("gpu_pool_success_rate"),
+                "gpu_hung_jobs": rs.get("gpu_hung_jobs", 0),
+                "gpu_base64_smuggle_count": b64_cnt,
+            })
+    if gpu_pool_bad:
+        findings.append({
+            "id": "F-12-GPU-POOL-FAILURE-OR-WORKSPACE-MISMATCH",
+            "severity": "high",
+            "category": "gpu_pool_infra_failure",
+            "layer": "H_agent+Runtime",
+            "runs_affected": [x["run"] for x in gpu_pool_bad],
+            "summary": f"Detected severe remote GPU pool infra failure, cross-round workspace mismatch, or Base64 smuggling across {len(gpu_pool_bad)} run(s).",
+            "evidence": gpu_pool_bad,
+            "suggested_targets": [
+                "integrations/kaggle-auto/tool_plugins/gpu_pool.py",
+                "integrations/kaggle-auto/director.py",
+                "integrations/kaggle-auto/u_sys.py",
+            ],
+            "recommended_fix": "Isolate per-run RSI_REMOTE_BASE/RSI_GPU_EVIDENCE_ROOT at launch, fail-fast on cross-round workspace mismatch, and terminate deterministic remote control errors immediately.",
+        })
+
+    # 13. Refuted tasks that registered candidates yet received 0 Host evaluations
+    refuted_unscored = [
+        {"run": rs["run_name"], "tasks": rs.get("refuted_unscored_candidates", [])}
+        for rs in run_summaries
+        if rs.get("refuted_unscored_candidates")
+    ]
+    if refuted_unscored:
+        findings.append({
+            "id": "F-13-REFUTED-CANDIDATE-UNSCORED",
+            "severity": "high",
+            "category": "refuted_candidate_dropped",
+            "layer": "H_agent",
+            "runs_affected": [x["run"] for x in refuted_unscored],
+            "summary": f"Honest status='refuted' tasks with registered candidates skipped Host evaluation in {len(refuted_unscored)} run(s).",
+            "evidence": refuted_unscored,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director.py",
+                "integrations/kaggle-auto/plugins/archive_lineage.py",
+            ],
+            "recommended_fix": "Allow status in ('completed', 'refuted') with candidate to enter Host evaluation and candidate archiving while keeping requeue restricted to completed.",
+        })
+
+    # 14. Graceful stop / interruption dropped selection despite valid delivery candidates
+    dropped_sel = [
+        {"run": rs["run_name"], "status": rs.get("status"), "valid_delivery_candidates": rs.get("valid_delivery_candidates", 0)}
+        for rs in run_summaries
+        if rs.get("interrupted_selection_dropped")
+    ]
+    if dropped_sel:
+        findings.append({
+            "id": "F-14-INTERRUPTED-SELECTION-DROPPED",
+            "severity": "high",
+            "category": "interrupted_selection_dropped",
+            "layer": "H_agent",
+            "runs_affected": [x["run"] for x in dropped_sel],
+            "summary": f"RESULT.json recorded selection=null despite verified delivery-valid candidates in {len(dropped_sel)} run(s).",
+            "evidence": dropped_sel,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director.py",
+                "tests/test_paradigm_break.py",
+            ],
+            "recommended_fix": "On graceful stop/SIGTERM, promote the best verified candidate into RESULT.json and run/selected/ while preserving status='stopped'.",
+        })
+
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["id"]))
     return findings
@@ -828,9 +1104,13 @@ def render_diagnosis_md(payload: dict[str, Any]) -> str:
     ]
     for r in payload["runs"]:
         gpu_str = f"{r['gpu_used_seconds']}s / {int(r['gpu_budget_seconds'])}s" if r["gpu_budget_seconds"] else "CPU-only"
+        if r.get("gpu_job_count"):
+            gpu_str += f" ({r['gpu_job_count']} jobs, med={r['gpu_job_median_seconds']}s)"
         w_str = f"{r.get('worker_model') or '-'} / {r.get('max_output_tokens') or '-'}"
         if r.get("tiers_collapsed"):
             w_str += " (tier=collapsed)"
+        elif r.get("frontier_request_share") is not None:
+            w_str += f" (frt={r['frontier_request_share']:.0%})"
         tr_str = f"{r.get('output_length_count', 0)}/{r.get('total_returns', 0)} ({r.get('output_length_rate', 0.0):.0%})"
         dw_str = f"med={r.get('returns_per_task_median', 0.0):.1f} / {r.get('task_wall_median_min', 0.0):.1f}m"
         nd_str = f"noop={r.get('noop_count', 0)} / deanc={r.get('deanchor_count', 0)}/{r.get('total_dispatches', 0)}"

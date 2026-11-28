@@ -1,5 +1,6 @@
-"""GPU pool & resource discovery MCP tool plugin (includes gpu_control wait_seconds)."""
+"""GPU pool & resource discovery MCP tool plugin (includes gpu_control wait_seconds & fatal fast-fail)."""
 from pathlib import Path
+import re
 import time
 import uuid
 
@@ -7,9 +8,39 @@ from rsi_agent.tool_plugins.base import (
     A, I, S, ToolPlugin, file_queue_request, read_json_or_empty, schema,
 )
 
+FATAL_GPU_CONTROL_PATTERNS = (
+    re.compile(r"can't open file .*(?:gpu52_job|namespace)\.py.*No such file or directory", re.I),
+    re.compile(r"Shared workspace must reside under", re.I),
+    re.compile(r"/opt/rsi/python(?:/bin/python)?:.*Not a directory", re.I),
+)
+
+
+def detect_fatal_gpu_control_error(response):
+    """Return matched fatal infra error reason if remote GPU control failed deterministically."""
+    if not isinstance(response, dict):
+        return None
+    parts = [
+        response.get('error'),
+        response.get('reason'),
+        response.get('stderr'),
+    ]
+    res = response.get('result')
+    if isinstance(res, dict):
+        parts.extend([res.get('error'), res.get('reason'), res.get('stderr'), res.get('message')])
+    blob = ' | '.join(str(p) for p in parts if p)
+    if not blob:
+        return None
+    for pat in FATAL_GPU_CONTROL_PATTERNS:
+        if pat.search(blob):
+            return blob[:240]
+    return None
+
 
 class GpuPoolToolPlugin(ToolPlugin):
     name = 'gpu_pool'
+
+    def __init__(self):
+        self._control_error_streaks = {}
 
     def tool_schemas(self):
         return [
@@ -61,10 +92,44 @@ class GpuPoolToolPlugin(ToolPlugin):
                     and gpu_resp.get('status') not in ('running', 'pending')):
                 args = {k: v for k, v in args.items() if k != 'wait_seconds'}
                 wait_sec = 0.0
-        return file_queue_request(
+        resp = file_queue_request(
             workspace, kind, rid, args, deadline,
             terminal=(tool == 'resources' or (tool == 'gpu_control' and wait_sec > 0)),
         )
+        if tool == 'gpu_control' and isinstance(resp, dict):
+            resp = self._annotate_fatal_control_error(workspace, args.get('job_id') or rid, resp)
+        return resp
+
+    def _annotate_fatal_control_error(self, workspace, job_key, resp):
+        key = (str(workspace), str(job_key))
+        fatal_msg = detect_fatal_gpu_control_error(resp)
+        if fatal_msg:
+            self._control_error_streaks.pop(key, None)
+            return {
+                **resp,
+                'status': 'failed',
+                'terminal': True,
+                'infra_fatal': True,
+                'infra_fatal_reason': fatal_msg,
+            }
+        res = resp.get('result') if isinstance(resp.get('result'), dict) else {}
+        is_ctrl_err = (resp.get('ok') is False or res.get('ok') is False) and resp.get('status') not in ('completed', 'failed', 'stopped')
+        if is_ctrl_err:
+            err_sig = str(resp.get('error') or res.get('error') or resp.get('reason') or 'unknown')[:160]
+            prev_sig, prev_cnt = self._control_error_streaks.get(key, ('', 0))
+            cnt = prev_cnt + 1 if err_sig == prev_sig else 1
+            self._control_error_streaks[key] = (err_sig, cnt)
+            if cnt >= 3:
+                return {
+                    **resp,
+                    'status': 'failed',
+                    'terminal': True,
+                    'infra_fatal': True,
+                    'infra_fatal_reason': f'Repeated identical GPU control error ({cnt}x): {err_sig}',
+                }
+        else:
+            self._control_error_streaks.pop(key, None)
+        return resp
 
     def host_services(self, workspace, settings, binding, host_source, active_caps):
         services = []

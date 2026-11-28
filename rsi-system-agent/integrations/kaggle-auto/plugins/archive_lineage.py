@@ -64,7 +64,7 @@ class ArchiveLineagePlugin(ControllerPlugin):
     def on_build_director_context(self, controller, context):
         counts = self.children_counts(controller.state)
         by_id = {r.get('id'): r for r in controller.state.get('candidates', []) if r.get('id')}
-        terminal = {'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
+        terminal = {'completed', 'refuted', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
         sel = controller.config.get('selection') or {}
         ev_cfg = controller.config.get('evaluation') or {}
         metric = sel.get('metric') or ev_cfg.get('metric')

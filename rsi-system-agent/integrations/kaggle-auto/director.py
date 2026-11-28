@@ -782,6 +782,35 @@ class Controller:
                         visible += [loc['path'] for a in resources.get('assets',[]) for loc in a.get('locations',[])]
                     if any(p.is_relative_to(Path(v).resolve()) for p in private for v in visible):
                         raise ValueError('Private final holdout must not be exposed through inputs, readonly paths or resource inventory')
+                if self.config['budget'].get('gpu_seconds', 0) > 0:
+                    env_file = self.config.get('mcp', {}).get('host_environment_file')
+                    if env_file and Path(env_file).is_file():
+                        host_env = read_json(env_file)
+                        if isinstance(host_env, dict):
+                            shared_ws = str(host_env.get('RSI_GPU_SHARED_WORKSPACE', '')).lower() in ('1', 'true', 'yes', 'on')
+                            rbase = host_env.get('RSI_REMOTE_BASE')
+                            lbase = host_env.get('RSI_REMOTE_LOCAL_BASE')
+                            explicit_ws = self.config.get('native', {}).get('workspace_root')
+                            if shared_ws and rbase and explicit_ws:
+                                if not Path(explicit_ws).resolve().is_relative_to(Path(rbase).resolve()):
+                                    raise ValueError(
+                                        f"GPU shared workspace mismatch: workspace_root ({explicit_ws}) "
+                                        f"must reside under RSI_REMOTE_BASE ({rbase})"
+                                    )
+                            if shared_ws and rbase and lbase and Path(rbase).resolve() != Path(lbase).resolve():
+                                raise ValueError(
+                                    f"GPU shared workspace mismatch: RSI_REMOTE_BASE ({rbase}) != RSI_REMOTE_LOCAL_BASE ({lbase})"
+                                )
+                            if shared_ws and rbase and self.config.get('profile') == 'competition':
+                                rbase_p = Path(rbase).resolve()
+                                run_parent = self.root.parent.resolve()
+                                if (rbase_p.name == 'gpu-runtime'
+                                        and rbase_p.parent.parent == run_parent.parent
+                                        and rbase_p.parent != run_parent):
+                                    raise ValueError(
+                                        f"Cross-round GPU workspace leak: RSI_REMOTE_BASE ({rbase_p}) points to sibling run "
+                                        f"{rbase_p.parent.name!r}, expected {run_parent.name!r}"
+                                    )
             self.state = {'schema_version': 1, 'status': 'running', 'tasks': {}, 'decisions': {},
                           'director': None, 'revision': 0, 'last_director_revision': -1,
                           'director_invocations': 0, 'director_history': {}, 'phase': 'research'}
@@ -1410,6 +1439,20 @@ class Controller:
             'source': None,
         }
 
+    def _marginal_gain(self, result, key):
+        if not key or not isinstance(result, dict):
+            return None
+        for src in (
+            result.get('host_feedback'),
+            (result.get('evaluation') or {}).get('results'),
+            result,
+        ):
+            if isinstance(src, dict):
+                val = src.get(key)
+                if type(val) in (int, float) and math.isfinite(val):
+                    return float(val)
+        return None
+
     def rank_candidates(self, scores=None, ledger_receipts=None):
         """Unified read-safe ranking across baseline + candidates with cached file-exact LB binding."""
         scores = self._mid_public_score_map() if (scores is None and self._is_competition()) else (scores or {})
@@ -1421,7 +1464,7 @@ class Controller:
             raw_rows = [
                 (idx, tid, e['return'], tid, None)
                 for idx, (tid, e) in enumerate(self.state.get('tasks', {}).items())
-                if (e.get('return') or {}).get('status') == 'completed' and (e.get('return') or {}).get('candidate')
+                if (e.get('return') or {}).get('status') in ('completed', 'refuted') and (e.get('return') or {}).get('candidate')
             ]
         rule = self.config.get('selection') or {
             'metric': (self.config.get('evaluation') or {}).get('metric', self.config['task']['metrics'].get('primary', 'dev_score')),
@@ -1429,6 +1472,7 @@ class Controller:
         }
         metric = rule['metric']
         mode = rule['mode']
+        mg_key = rule.get('marginal_gain_key') if isinstance(rule, dict) else None
         need_delivery = bool(self.config.get('delivery_validation'))
         scored = []
         by_id = {}
@@ -1439,6 +1483,7 @@ class Controller:
                 raw_dev = ev_res.get(metric)
                 if type(raw_dev) in (int, float) and math.isfinite(raw_dev) and ev_res.get('valid') is not False:
                     dev_val = float(raw_dev)
+            mg_val = self._marginal_gain(result, mg_key) if mg_key else None
             if self._is_competition():
                 lb = self._resolve_candidate_lb(
                     tid, rec_id, result,
@@ -1463,6 +1508,7 @@ class Controller:
                 'record': rec,
                 'source': (rec or {}).get('source'),
                 'dev_score': dev_val,
+                'marginal_gain': mg_val,
                 'public_score': lb['public_score'],
                 'unretrievable_public_score': lb.get('unretrievable_public_score'),
                 'scored_file': lb['scored_file'],
@@ -1491,6 +1537,7 @@ class Controller:
                 eligible.sort(key=lambda r: (
                     0 if r['public_score'] is not None else 1,
                     ((-r['public_score'] if mode == 'max' else r['public_score']) if r['public_score'] is not None else float('inf')),
+                    (-(r['marginal_gain'] if r['marginal_gain'] is not None else 0.0) if mg_key else 0.0),
                     ((-r['dev_score'] if mode == 'max' else r['dev_score']) if r['dev_score'] is not None else float('inf')),
                     0 if r['id'] == 't0-baseline' else 1,
                     r['idx'],
@@ -1646,13 +1693,19 @@ class Controller:
                 min_closure_ratio = float(raw_r)
                 break
 
+        mg_key = (self.config.get('selection') or {}).get('marginal_gain_key')
         running_dev = None
         running_pub = None
+        running_mg = 0.0
         for rec in candidates:
             if rec.get('source') == 'host_qualified_startpoint':
                 dv, _ = self._primary_score(rec.get('return') or {})
                 if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
                     running_dev = dv
+                if mg_key:
+                    mg0 = self._marginal_gain(rec.get('return') or {}, mg_key)
+                    if mg0 is not None and mg0 > running_mg:
+                        running_mg = mg0
         streak = 0
         micro_gain_count = 0
         last_gap_closure = None
@@ -1674,19 +1727,25 @@ class Controller:
             prev_pub = running_pub
             improved = False
             meaningful_improved = False
-            for _, dv, pv, _, _ in cand_by_task.get(tid, []):
+            for _, dv, pv, _, rec_obj in cand_by_task.get(tid, []):
+                mg_val = self._marginal_gain(rec_obj.get('return') or {}, mg_key) if mg_key else None
+                if mg_key and mg_val is not None and mg_val > running_mg + 1e-9:
+                    running_mg = mg_val
+                    improved = True
+                    meaningful_improved = True
                 if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
                     gain = sign * (dv - prev_dev) if prev_dev is not None else None
                     rem_gap = sign * (target_sota - prev_dev) if (target_sota is not None and prev_dev is not None) else None
                     running_dev = dv
                     improved = True
-                    if rem_gap is not None and rem_gap > 1e-6 and gain is not None:
-                        closure = gain / rem_gap
-                        last_gap_closure = closure
-                        if closure >= min_closure_ratio:
+                    if not mg_key:
+                        if rem_gap is not None and rem_gap > 1e-6 and gain is not None:
+                            closure = gain / rem_gap
+                            last_gap_closure = closure
+                            if closure >= min_closure_ratio:
+                                meaningful_improved = True
+                        else:
                             meaningful_improved = True
-                    else:
-                        meaningful_improved = True
                 if pv is not None and (running_pub is None or sign * (pv - running_pub) > 1e-9):
                     gain = sign * (pv - prev_pub) if prev_pub is not None else None
                     rem_gap = sign * (target_sota - prev_pub) if (target_sota is not None and prev_pub is not None) else None
@@ -1713,10 +1772,8 @@ class Controller:
             else None
         )
         principle_collapse = bool(
-            target_sota is not None
-            and remaining_gap is not None
-            and remaining_gap > 1e-6
-            and streak >= 3
+            (target_sota is not None and remaining_gap is not None and remaining_gap > 1e-6 and streak >= 3)
+            or (mg_key is not None and streak >= 3)
         )
         stepping_stones = sorted(stepping_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:5]
         return {
@@ -1724,6 +1781,8 @@ class Controller:
             'best_workspace': best_ws,
             'anchor_no_gain_streak': streak,
             'micro_gain_count': micro_gain_count,
+            'marginal_gain_key': mg_key,
+            'best_marginal_gain': round(running_mg, 8) if mg_key else None,
             'target_sota': target_sota,
             'remaining_gap': round(remaining_gap, 8) if remaining_gap is not None else None,
             'last_gap_closure_pct': round(last_gap_closure * 100.0, 3) if last_gap_closure is not None else None,
@@ -2066,12 +2125,14 @@ class Controller:
         recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
         stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
         sota_note = ''
+        if health.get('best_marginal_gain') is not None:
+            sota_note += f" | marginal_gain={health['best_marginal_gain']:.6f}"
         if health.get('remaining_gap') is not None:
-            sota_note = f" | gap_to_sota={health['remaining_gap']:.5f}"
+            sota_note += f" | gap_to_sota={health['remaining_gap']:.5f}"
             if health.get('last_gap_closure_pct') is not None:
                 sota_note += f"(last_closure={health['last_gap_closure_pct']:.2f}%)"
-            if health.get('principle_collapse'):
-                sota_note += ' | **PRINCIPLE_COLLAPSE**'
+        if health.get('principle_collapse'):
+            sota_note += ' | **PRINCIPLE_COLLAPSE**'
         gate_note = ' | **DUAL-ISLAND GATE ACTIVE** (need >=1 explore slot: deanchor=true / stepping-stone / fresh deep_research)' if health['dual_island_gate_active'] else ''
         diag_note = ''
         if isinstance(dg, dict):
@@ -2743,12 +2804,17 @@ class Controller:
                 continue
         found.sort(key=lambda p: (p.name, str(p)))
         docs = []
+        seen_content = set()
         for p in found:
             try:
                 text = p.read_text(encoding='utf-8')
             except OSError:
                 continue
             if text.strip():
+                sig = (p.name, hashlib.sha256(text.encode('utf-8')).hexdigest())
+                if sig in seen_content:
+                    continue
+                seen_content.add(sig)
                 docs.append({'name': p.name, 'path': str(p), 'content': text})
         return docs
 
@@ -4028,6 +4094,12 @@ class Controller:
             except (OSError, ValueError, TypeError):
                 pass
         self.plugins.dispatch_hook('on_build_director_context', self, context)
+        if not self._mid_enabled() and 'mid_submissions' not in context:
+            context['mid_submissions'] = {
+                'enabled': False,
+                'mode': 'offline_only',
+                'note': 'MID submissions are disabled for this run; judge strictly by official local evaluation receipts and do not wait for MID quota.',
+            }
         goal_file = self.root / 'inputs/GOAL.md'
         if goal_file.is_file():
             context['goal_md'] = goal_file.read_text(encoding='utf-8')
@@ -4450,7 +4522,7 @@ class Controller:
                 result['reason'] = 'Claude reached the configured invocation turn limit; raw output is preserved'
         if checkpoint_mtime_ns is not None:
             entry['_seen_checkpoint_mtime_ns'] = checkpoint_mtime_ns
-        if result['status'] == 'completed' and result.get('candidate') and self.config.get('evaluation'):
+        if result['status'] in ('completed', 'refuted') and result.get('candidate') and self.config.get('evaluation'):
             self.start_evaluation(tid, entry, result)
             return
         self.finish_return(tid, entry, result)
@@ -4621,7 +4693,7 @@ class Controller:
                            'execution_access':a.get('execution_access',{})} for a in facts['assets']]}
         continuation = (result.get('action') == 'checkpoint' or result.get('host_evaluation_error') or result.get('native_interruption') or
             (self.config['condition'] in ('S','I') and self.config.get('research_stop_policy') == 'fixed-deadline'))
-        if result.get('status') == 'completed' and result.get('candidate'):
+        if result.get('status') in ('completed', 'refuted') and result.get('candidate'):
             if self.config.get('delivery_validation') and result['candidate'].get('delivery_path'):
                 result['candidate']=freeze_candidate(result['candidate'],self.root/'candidates'/
                     (tid+'-'+str(entry.get('native_invocations',0))),run_root=self.root)
@@ -4708,7 +4780,7 @@ class Controller:
             if record['task_id']==tid and record.get('id')==tid+':'+str(entry.get('native_invocations',0)):
                 record['return'].update(tags)
         improved = False
-        if result.get('status') == 'completed' and result.get('candidate'):
+        if result.get('status') in ('completed', 'refuted') and result.get('candidate'):
             improved = self._update_best_tracker(result)
         self.refresh_shared_board()
         write_json(self.root/'tasks'/tid/'RETURN.json',result)
@@ -4776,7 +4848,7 @@ class Controller:
             )
         return default_deliv, None, lb
 
-    def choose(self, tid, path, final=True):
+    def choose(self, tid, path, final=True, *, finish_status='completed', finish_reason=None):
         resolved_path = str(Path(path).resolve())
         saved = self.state.get('saved_selection')
         if isinstance(saved, dict) and saved.get('path') and resolved_path == str(Path(saved['path']).resolve()):
@@ -4805,12 +4877,12 @@ class Controller:
             result = entry.get('return', {})
             matched_rec_id = tid
         candidate = result.get('candidate')
-        if result.get('status') != 'completed' or not candidate or resolved_path != str(Path(candidate['path']).resolve()):
+        if result.get('status') not in ('completed', 'refuted') or not candidate or resolved_path != str(Path(candidate['path']).resolve()):
             available = [f"{r['task_id']} ({r['return']['candidate']['path']})"
                          for r in all_records
-                         if r.get('return', {}).get('status') == 'completed' and (r['return'].get('candidate') or {}).get('path')]
+                         if r.get('return', {}).get('status') in ('completed', 'refuted') and (r['return'].get('candidate') or {}).get('path')]
             hint = '; available candidates: ' + ', '.join(available[:8]) if available else ''
-            raise ValueError('Final selection must identify a completed, returned candidate' + hint)
+            raise ValueError('Final selection must identify a completed or refuted returned candidate' + hint)
         delivery = result.get('delivery_validation', {})
         if self.config.get('delivery_validation') and delivery.get('valid') is not True:
             raise ValueError('Candidate has a development score but no qualified delivery: ' + delivery.get('reason', 'incomplete delivery'))
@@ -4838,7 +4910,7 @@ class Controller:
         if self.state.get('selection'):
             if self.state['selection']['task_id'] != tid or self.state['selection']['source'] != str(path):
                 raise ValueError('Final candidate is already locked')
-            self.finish('completed')
+            self.finish(finish_status, finish_reason)
             return
         # Freeze selected bytes before any final evaluator may read them.
         if zip_member_override and Path(selected_path).is_file() and Path(selected_path).suffix.lower() == '.zip':
@@ -4888,16 +4960,23 @@ class Controller:
         if isinstance(lb_info, dict) and lb_info.get('scored_sha256'):
             self.state['selection']['scored_file'] = lb_info.get('scored_file')
             self.state['selection']['scored_sha256'] = lb_info.get('scored_sha256')
-        self.finish('completed')
+        self.finish(finish_status, finish_reason)
 
-    def promote_saved_selection(self):
-        if (self.state.get('selection') or self.stop_requested or
-                (self.root / 'STOP').exists() or self.state['status'] != 'running'):
+    def promote_saved_selection(self, *, allow_stopped=False, finish_status='completed', finish_reason=None):
+        if self.state.get('selection') or self.state['status'] != 'running':
+            return False
+        if not allow_stopped and (self.stop_requested or (self.root / 'STOP').exists()):
             return False
         saved = self.state.get('saved_selection')
         if saved:
             try:
-                self.choose(saved.get('candidate_id') or saved['task_id'], saved['source'], final=True)
+                self.choose(
+                    saved.get('candidate_id') or saved['task_id'],
+                    saved['source'],
+                    final=True,
+                    finish_status=finish_status,
+                    finish_reason=finish_reason,
+                )
                 return True
             except (OSError, ValueError, KeyError, TypeError):
                 if self.state.get('selection'):
@@ -4906,10 +4985,10 @@ class Controller:
         # Keep its explicit choice first, then reuse the existing Host-qualified
         # queue (including T0); never let an unqualified score become delivery.
         if self.config.get('evaluation') and self.config.get('delivery_validation'):
-            return self.choose_best()
+            return self.choose_best(finish_status=finish_status, finish_reason=finish_reason)
         return False
 
-    def choose_best(self):
+    def choose_best(self, *, finish_status='completed', finish_reason=None):
         ranking = self.rank_candidates()
         eligible = ranking['eligible']
         if self.config.get('evaluation') or self.config.get('selection') or self.config['condition'] == 'I':
@@ -4949,7 +5028,7 @@ class Controller:
             result = row['return']
             audit['attempted'].append(tid)
             try:
-                self.choose(rec_id or tid, result['candidate']['path'])
+                self.choose(rec_id or tid, result['candidate']['path'], finish_status=finish_status, finish_reason=finish_reason)
                 return True
             except (OSError, ValueError) as error:
                 # Final/private evaluation is never a reason to try another
@@ -5383,11 +5462,16 @@ class Controller:
             while self.state['status'] == 'running':
                 if self.stop_requested or (self.root / 'STOP').exists() or time.time() >= self.config['budget']['deadline_epoch']:
                     expired = time.time() >= self.config['budget']['deadline_epoch']
-                    if expired and not self.stop_requested and not (self.root / 'STOP').exists() and self.promote_saved_selection():
+                    stop_flag = self.stop_requested or (self.root / 'STOP').exists()
+                    if not stop_flag and expired and self.promote_saved_selection():
                         self.event('selection.promoted_from_saved', {'reason': 'original_deadline', 'task_id': self.state['selection']['task_id']})
                         break
+                    stop_reason = 'Interrupted' if self.stop_requested else 'User stop requested'
+                    if stop_flag and self.promote_saved_selection(allow_stopped=True, finish_status='stopped', finish_reason=stop_reason):
+                        self.event('selection.promoted_from_saved', {'reason': stop_reason, 'task_id': self.state['selection']['task_id'], 'status': 'stopped'})
+                        break
                     self.finish('budget_exhausted' if expired else 'failed',
-                                'Original deadline reached' if expired else 'Interrupted' if self.stop_requested else 'User stop requested')
+                                'Original deadline reached' if expired else stop_reason)
                     break
                 for tid, entry in self.state['tasks'].items():
                     if entry['status'] == 'evaluating':

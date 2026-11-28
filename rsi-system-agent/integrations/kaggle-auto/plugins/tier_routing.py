@@ -78,8 +78,9 @@ class TierRoutingPlugin(ControllerPlugin):
     def prompt_guidance(self, role, controller):
         if role == 'director':
             return (
-                '模型分层与输出上限路由（executor_tier / budget.max_output_tokens）：当上下文声明executor_tiers时，'
-                '派发任务可按需指定executor_tier与任务级budget.max_output_tokens（不超过全局上限），按任务复杂度与预算自主分配。'
+                '模型分层与输出上限路由（executor_tier / budget.max_output_tokens）：当上下文声明不同模型的executor_tiers时，'
+                '合并、复验、回放与常规扫参默认派给standard档，把frontier档精准留给新范式设计、架构突破与根因诊断；'
+                '任务级budget.max_output_tokens不得超过全局与档位上限。'
             )
         return None
 
@@ -186,3 +187,30 @@ class TierRoutingPlugin(ControllerPlugin):
                 }
                 for k, v in tiers.items()
             }
+            by_tier = {}
+            for entry in (controller.state.get('tasks') or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                t_name = entry.get('executor_tier') or (entry.get('task') or {}).get('executor_tier') or 'default'
+                by_tier[t_name] = by_tier.get(t_name, 0) + 1
+            total_disp = sum(by_tier.values())
+            frontier_disp = by_tier.get('frontier', 0)
+            frontier_share = round(frontier_disp / total_disp, 3) if total_disp else 0.0
+            distinct_std = (
+                'standard' in tiers and 'frontier' in tiers
+                and tiers['standard'].get('name') != tiers['frontier'].get('name')
+            )
+            usage_info = {
+                'by_tier': by_tier,
+                'total_dispatches': total_disp,
+                'frontier_dispatches': frontier_disp,
+                'frontier_share': frontier_share,
+            }
+            policy = controller.config.get('executor_tier_policy') or {}
+            max_share = float(policy.get('max_frontier_share', 0.80))
+            if distinct_std and total_disp >= 4 and frontier_share >= max_share:
+                usage_info['tier_budget_alert'] = (
+                    f'frontier_share={frontier_share:.0%} ({frontier_disp}/{total_disp}) >= {max_share:.0%}; '
+                    'route routine merge/replay/screening tasks to standard tier.'
+                )
+            context['executor_tier_usage'] = usage_info
