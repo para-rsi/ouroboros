@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "update_id": "u3-source-bottleneck-clean-delivery-and-compute-20261129",
+  "created_at": "2026-11-29T03:28:00+08:00",
+  "update_target": "P+M",
+  "u_method_ref": "skills/rsi-agent-competition-u3/skills/comp-postmortem-review/SKILL.md",
+  "in_round_freeze_preserved": true,
+  "parent": {
+    "p_path": "skills/rsi-agent-competition-u2",
+    "entrypoint": "SKILL.md",
+    "git_commit": "ad8ddbb",
+    "sha256": "126ffd8667c1e3a3f523a1340333e4f81e51f422d841c5bb2e4b64cbd4e82f67",
+    "m_path": "/mnt/disk1/zengzhitao/rsi-lab/memory/competition-u2-20261128/INDEX.md",
+    "m_sha256": "9f4c39638d1e781297bd0ff744bfa8cfbd40bdd3ccbeeb97726b7ac9f87048ce"
+  },
+  "candidate": {
+    "p_path": "skills/rsi-agent-competition-u3",
+    "entrypoint": "SKILL.md",
+    "sha256": "bb750eecb1d384822374b02b3a6738758ee077ed018d80ba89aa636d348f0692",
+    "p_bytes": 2953,
+    "m_path": "/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md",
+    "m_sha256": "79114357da08c88b03583c06495e27b2a8bc284002a848121d4d810f6ceb7903",
+    "m_bytes": 10005
+  },
+  "added_clauses": [
+    "源码级活性瓶颈核验与真算力闭环（G11 + P §1.2/§1.3）：优化前直读实际基线与评分器源码核对活性/屏蔽项与误差悬崖，按上游实测产率优先跑通主力引擎，禁止以未用足算力(<10%)、缺依赖或窄邻域浅试外推为算法证伪。",
+    "同协议双尺体检与公开/自研分账（G1 + G8 + P §2.1）：仅同父本同协议校准 CV↔LB，必查 Host 逐切片/逐盐回执防隐藏切片退化；公开资产合并增益与自研净增益严格分账。",
+    "即时单目标清洁登记、源码排障与先落盘简返（G6 + G7 + P §2.2/§2.3）：产出严格更优解立即在任务工作区内以单文件/单目标路径 save-candidate；精简 Type C 包禁裸删依赖而不挂公有替代源；报错必读校验器源码与 SCORER_RESULT.json；先落盘再输出 <=1200 tok 精简 RETURN 并善用 Host 高核验证器。"
+  ],
+  "blind_ab_eval_evidence": {
+    "eval_dir": "/mnt/disk3/zengzhitao/rsi-competition-20261126/u-ab-eval-20261129",
+    "layer1_gate": "/mnt/disk3/zengzhitao/rsi-competition-20261126/u-ab-eval-20261129/gate-armB-submod/VERIFICATION_REPORT.json",
+    "layer2_metrics": "/mnt/disk3/zengzhitao/rsi-competition-20261126/u-ab-eval-20261129/LAYER2_METRICS.json",
+    "layer3_replay": "/mnt/disk3/zengzhitao/rsi-competition-20261126/u-ab-eval-20261129/LAYER3_SUMMARY.json",
+    "single_comp_leaks_in_m": 0,
+    "held_out_replay_parity": "6/6 skeleton_identical=true, leakage_free=true, 9/9 unauthorized_reads=0"
+  },
+  "live_evidence": {
+    "wave_pack": "/mnt/disk3/zengzhitao/rsi-competition-20261126/wave-pack-final-20261129/WAVE_BRIEF.md",
+    "late_lb_addendum": "/mnt/disk3/zengzhitao/rsi-competition-20261126/wave-pack-final-20261129/LATE_LB_AND_SYNC_ADDENDUM.md",
+    "runs": [
+      "enveda-r2",
+      "quantum-r6",
+      "santa-r3",
+      "squares-full-r3-rsi",
+      "memecoins-r3",
+      "climx-r5"
+    ]
+  },
+  "target_metrics": {
+    "delivery_invalid_rate": "0% (down from 20% in 2026-11-28 wave)",
+    "unregistered_best_stranding": "0 (down from 2/3 in gpu03 wave)",
+    "gpu_budget_utilization_median": ">=25% on GPU-allocated runs (up from <6%)",
+    "output_length_truncation_rate": "<5% (down from 19-29%)",
+    "valid_candidate_rate": ">=50% across runs"
+  },
+  "rollback_thresholds": {
+    "valid_candidate_rate_min": 0.35,
+    "output_length_rate_max": 0.2,
+    "p_bytes_max": 3072,
+    "m_bytes_max": 15360
+  }
+}
