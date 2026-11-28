@@ -293,6 +293,16 @@ class MidPublisherPlugin(ControllerPlugin):
                 raise ValueError('mid_submit bundle_dir must exist inside the task workspace')
             bundle_val = str(resolved_bundle)
 
+        # On Type C kernels-only competitions, if Director passes both a valid bundle_dir
+        # and a non-archive source file (e.g. submission_policy.py) in submission_csv,
+        # keep the source file as development_candidate and do not pass it as submission_csv
+        # (otherwise Host delivery_validate.py receives a .py file instead of the bundle).
+        if is_kernels_only and bundle_val and isinstance(sub_csv, str) and sub_csv:
+            if Path(sub_csv).suffix.lower() not in ('.zip', '.tar', '.gz'):
+                if not spec.get('development_candidate') and _pick_owned_file(sub_csv):
+                    spec = {**spec, 'development_candidate': sub_csv}
+                sub_csv = ''
+
         if not sub_csv and not (is_kernels_only and bundle_val):
             ret = entry.get('return') or {}
             dv = ret.get('delivery_validation') or {}

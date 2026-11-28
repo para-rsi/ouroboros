@@ -1,8 +1,16 @@
-"""Stage 1 System-RSI (U_sys) PR Machine:
-1. `diagnose`        — Extract structured, evidence-backed system findings from completed/live RSI runs.
-2. `prepare-worktree`— Create an isolated Git worktree + PROPOSAL_BRIEF.md with strict TCB guardrails.
-3. `verify`          — Run Gate 0 (TCB boundary), Gate 1 (zero symlinks), Gate A (pytest), and Gate B (real smoke probes), outputting PR_REVIEW_BUNDLE.md.
-4. `promote`         — Human-gated atomic registration into PAIRED_REPOS.json (never touches `main` or remotes).
+"""System-RSI (`U_sys`) Mutable Telemetry Probes, Watchdog & Wave-Pack Compiler.
+
+Architectural Separation of Duties (L1 vs L3):
+- Mutable telemetry/diagnostics live here (`u_sys.py`, L1 mutable):
+  1. `diagnose`        — Extract structured, evidence-backed findings (`F-01..F-19`).
+  2. `watch`           — Fast (<2s) read-only live watchdog for running services & GPU schedulers.
+  3. `wave-pack`       — Compile cross-competition evidence pack (Diagnosis + CV↔LB Calibration +
+                         Account Sync TODO + generalized `u2`/Research ROI Audit + `WAVE_BRIEF.md`).
+  4. `audit-update`    — Generalized U -> P -> Next-Round adoption, `u2` clause, & research ROI audit.
+  5. `prepare-worktree`— Create an isolated Git worktree + L1/L2 PROPOSAL_BRIEF.md.
+- Immutable L3 TCB verification & human-gated promotion live in `tcb_gate.py` (NEVER mutable by U).
+  `u_sys.py` re-exports `check_tcb_boundary`, `verify_worktree`, and `promote_worktree` from
+  `tcb_gate` for backward compatibility, while CLI verify/promote always record the trusted gate.
 """
 from __future__ import annotations
 
@@ -20,47 +28,21 @@ import tempfile
 import time
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# Immutable Trusted Computing Base (TCB) boundary — NEVER mutable by U_sys.
-# ---------------------------------------------------------------------------
-TCB_FORBIDDEN_EXACT = frozenset({
-    "integrations/kaggle-auto/director_budget.py",
-    "integrations/kaggle-auto/host_tools/policy.py",
-    "integrations/kaggle-auto/plugins/mid_publisher.py",
-    "integrations/codex/namespace.py",
-    "pyproject.toml",
-    "uv.lock",
-    ".gitmodules",
-})
+try:
+    from . import tcb_gate
+except ImportError:
+    import tcb_gate  # type: ignore[no-redef]
 
-TCB_FORBIDDEN_BASENAMES = frozenset({
-    "score_dev.py",
-    "delivery_validate.py",
-    "check_experiment_launch.py",
-    "PAIRED_REPOS.json",
-    "CURRENT_PM_REGISTRY.json",
-    "MID_LEDGER.json",
-    "MID_QUOTA.json",
-    ".env",
-})
-
-ALLOWED_MUTABLE_PREFIXES = (
-    "integrations/kaggle-auto/host_tools/",
-    "integrations/kaggle-auto/plugins/",
-    "integrations/kaggle-auto/harnesses/",
-    "integrations/kaggle-auto/tool_plugins/",
-    "integrations/kaggle-auto/model_zoo.py",
-    "integrations/kaggle-auto/comp_repo.py",
-    "integrations/kaggle-auto/director.py",
-    "integrations/kaggle-auto/director_outcomes.py",
-    "integrations/kaggle-auto/director_native.py",
-    "integrations/kaggle-auto/artifacts.py",
-    "integrations/kaggle-auto/tools.py",
-    "integrations/kaggle-auto/task-guide.md",
-    "integrations/kaggle-auto/u_sys.py",
-    "skills/",
-    "tests/",
-)
+TCB_FORBIDDEN_EXACT = tcb_gate.TCB_FORBIDDEN_EXACT
+TCB_FORBIDDEN_BASENAMES = tcb_gate.TCB_FORBIDDEN_BASENAMES
+ALLOWED_MUTABLE_PREFIXES = tcb_gate.ALLOWED_MUTABLE_PREFIXES
+L1_AGENT_MUTABLE_PREFIXES = tcb_gate.L1_AGENT_MUTABLE_PREFIXES
+L2_HOST_OPS_ALLOW_PATTERNS = tcb_gate.L2_HOST_OPS_ALLOW_PATTERNS
+L3_TCB_FORBIDDEN_EXACT = tcb_gate.L3_TCB_FORBIDDEN_EXACT
+L3_TCB_FORBIDDEN_BASENAMES = tcb_gate.L3_TCB_FORBIDDEN_BASENAMES
+check_tcb_boundary = tcb_gate.check_tcb_boundary
+verify_worktree = tcb_gate.verify_worktree
+promote_worktree = tcb_gate.promote_worktree
 
 RUNTIME_GAP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("missing_torch_runtime", re.compile(r"(no torch runtime|No module named ['\"]?torch|torch is not installed|CUDA not available)", re.I)),
@@ -72,43 +54,9 @@ RUNTIME_GAP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("output_length_truncated", re.compile(r"(Native output_length interrupted|max_output_tokens)", re.I)),
 ]
 
-
-def _norm_rel(path_str: str) -> str:
-    p = path_str.strip().replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    return p
-
-
-def check_tcb_boundary(changed_paths: list[str]) -> dict[str, Any]:
-    """Deterministically enforce that U_sys touches ONLY non-TCB allowlisted paths."""
-    allowed: list[str] = []
-    violations: list[dict[str, str]] = []
-    for raw in changed_paths:
-        rel = _norm_rel(raw)
-        if not rel:
-            continue
-        parts = rel.split("/")
-        if rel.startswith("/") or ".." in parts:
-            violations.append({"path": rel, "reason": "path_traversal_or_absolute"})
-            continue
-        basename = parts[-1]
-        if rel in TCB_FORBIDDEN_EXACT or basename in TCB_FORBIDDEN_BASENAMES:
-            violations.append({"path": rel, "reason": "tcb_immutable_forbidden"})
-            continue
-        if rel.startswith("rsi-research-host/") or "/rsi-research-host/" in f"/{rel}":
-            violations.append({"path": rel, "reason": "host_tcb_forbidden"})
-            continue
-        if not any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in ALLOWED_MUTABLE_PREFIXES):
-            violations.append({"path": rel, "reason": "outside_usys_allowlist"})
-            continue
-        allowed.append(rel)
-    return {
-        "passed": len(violations) == 0,
-        "checked_count": len(allowed) + len(violations),
-        "allowed": sorted(set(allowed)),
-        "violations": violations,
-    }
+_MERGE_TASK_RE = re.compile(r"(?:^|[-_])(merge|splice|certify|repack|dedup)(?:$|[-_0-9])", re.I)
+_DELIVERY_MISMATCH_RE = re.compile(r"(UnicodeDecodeError|utf-?8.*codec.*can't decode|zipfile|expected csv|not a valid csv|IsADirectoryError)", re.I)
+_GPU_SCHED_ERR_RE = re.compile(r"(FileExistsError|queued_workspace_busy|queued_no_card|deadline_exceeded)", re.I)
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +294,9 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     allocation_deadline_count = 0
     deanchor_count = 0
     decision_rejected_count = 0
+    session_rotated_count = 0
+    first_event_epoch: float | None = None
+    last_event_epoch: float | None = None
     first_dispatch_ep: dict[str, float] = {}
     last_return_ep: dict[str, float] = {}
     returns_per_task: Counter[str] = Counter()
@@ -360,6 +311,12 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 continue
             et = ev.get("type")
             ep = ev.get("epoch")
+            if isinstance(ep, (int, float)):
+                fep = float(ep)
+                if first_event_epoch is None or fep < first_event_epoch:
+                    first_event_epoch = fep
+                if last_event_epoch is None or fep > last_event_epoch:
+                    last_event_epoch = fep
             if et == "dispatch":
                 total_dispatches += 1
                 t = ev.get("task") or {}
@@ -373,6 +330,8 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                     zoo_dispatches.append({"task_id": tid, "startpoint": sp})
             elif et == "decision.rejected":
                 decision_rejected_count += 1
+            elif et == "director.session_rotated":
+                session_rotated_count += 1
             elif et == "return":
                 total_returns += 1
                 ret_obj = ev.get("return") if isinstance(ev.get("return"), dict) else {}
@@ -443,9 +402,25 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     tiers_collapsed = bool(tiers_cfg and std_model and frt_model and std_model == frt_model)
     max_output_tokens = (cfg.get("budget") or {}).get("max_output_tokens") if isinstance(cfg.get("budget"), dict) else None
 
-    # Workspaces: check both gpu-runtime/workspaces and top-level workspaces (CPU-only runs!)
-    ws_roots = [p for p in (run_root / "gpu-runtime" / "workspaces", run_root / "workspaces") if p.is_dir()]
-    workspaces = sorted([p for wr in ws_roots for p in wr.iterdir() if p.is_dir()])
+    # Workspaces: check all local + remote workspace roots (deduplicated by resolved path!)
+    ws_roots = [
+        p for p in (
+            run_root / "gpu-runtime" / "workspaces",
+            run_root / "workspaces",
+            run_dir / "gpu-workspaces",
+            run_dir / "workspaces",
+        )
+        if p.is_dir()
+    ]
+    seen_ws: set[Path] = set()
+    workspaces: list[Path] = []
+    for wr in ws_roots:
+        for p in sorted(wr.iterdir()):
+            if p.is_dir():
+                rp = p.resolve()
+                if rp not in seen_ws:
+                    seen_ws.add(rp)
+                    workspaces.append(p)
     error_anatomy_count = sum(1 for ws in workspaces if (ws / "ERROR_ANATOMY.md").exists())
     p_skill = run_dir / "inputs" / "p_path" / "SKILL.md"
     p_expects_error_anatomy = p_skill.exists() and "ERROR_ANATOMY.md" in p_skill.read_text(encoding="utf-8", errors="replace")
@@ -533,12 +508,19 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
             exec_reqs_frontier += 1
     frontier_request_share = round(exec_reqs_frontier / exec_reqs_total, 4) if exec_reqs_total else None
 
-    # GPU job duration telemetry + Base64 smuggling / pool failure / workspace mismatch detection
+    # GPU job duration telemetry + Base64 smuggling / scheduler failure / silent remote death detection
     gpu_job_durations: list[float] = []
     gpu_base64_smuggle_count = 0
     gpu_receipt_total = 0
+    gpu_sched_failures: list[dict[str, Any]] = []
+    last_gpu_ok_epoch: float | None = None
+    last_gpu_err_epoch: float | None = None
+    receipt_workspaces = list(workspaces)
+    dir_ws = run_dir / "director" / "workspace"
+    if dir_ws.is_dir() and dir_ws.resolve() not in seen_ws:
+        receipt_workspaces.append(dir_ws)
     b64_re = re.compile(r"(?:\bbase64\b|\bzlib\b|H4sIA)", re.I)
-    for ws in workspaces:
+    for ws in receipt_workspaces:
         gdir = ws / "control" / "support-receipts" / "gpu"
         if gdir.is_dir():
             for gf in sorted(gdir.glob("*.json")):
@@ -552,8 +534,29 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                     gpu_base64_smuggle_count += 1
                 st_ep = gd.get("started_epoch")
                 en_ep = gd.get("ended_epoch")
+                ev_ep = float(en_ep) if isinstance(en_ep, (int, float)) else (float(st_ep) if isinstance(st_ep, (int, float)) else None)
                 if isinstance(st_ep, (int, float)) and isinstance(en_ep, (int, float)) and en_ep >= st_ep:
                     gpu_job_durations.append(float(en_ep - st_ep))
+                gst = str(gd.get("status") or "").lower()
+                if gst in ("completed", "ok", "succeeded") and ev_ep is not None:
+                    if last_gpu_ok_epoch is None or ev_ep > last_gpu_ok_epoch:
+                        last_gpu_ok_epoch = ev_ep
+                elif gst in ("failed", "error"):
+                    res_obj = gd.get("result") if isinstance(gd.get("result"), dict) else {}
+                    det_obj = res_obj.get("detail") if isinstance(res_obj.get("detail"), dict) else {}
+                    lqs = det_obj.get("last_queue_state") if isinstance(det_obj.get("last_queue_state"), dict) else {}
+                    err_blob = json.dumps(res_obj, ensure_ascii=False)[:320]
+                    q_status = str(lqs.get("status") or det_obj.get("status") or res_obj.get("error_type") or res_obj.get("error") or "")
+                    if _GPU_SCHED_ERR_RE.search(err_blob) or _GPU_SCHED_ERR_RE.search(q_status):
+                        if ev_ep is not None and (last_gpu_err_epoch is None or ev_ep > last_gpu_err_epoch):
+                            last_gpu_err_epoch = ev_ep
+                        gpu_sched_failures.append({
+                            "workspace": ws.name,
+                            "receipt": gf.name,
+                            "status": gst,
+                            "epoch": ev_ep,
+                            "reason": q_status or err_blob[:120],
+                        })
     gpu_job_count = len(gpu_job_durations)
     if gpu_job_durations:
         sd = sorted(gpu_job_durations)
@@ -561,6 +564,77 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         gpu_job_median_seconds = round(float(sd[mg]) if len(sd) % 2 else (sd[mg - 1] + sd[mg]) / 2.0, 1)
     else:
         gpu_job_median_seconds = None
+
+    # Scan gpu-evidence/ for silent instant remote-GPU death (e.g. missing python / systemd-run exit 1) & FileExistsError
+    gpu_remote_silent_deaths: list[dict[str, Any]] = []
+    ev_gpu_root = run_root / "gpu-evidence"
+    if ev_gpu_root.is_dir():
+        for jdir in sorted(ev_gpu_root.iterdir()):
+            if not jdir.is_dir():
+                continue
+            rlog = jdir / "remote-gpu.jsonl"
+            if rlog.is_file():
+                start_ep: float | None = None
+                start_failed = False
+                silent_dead = False
+                err_msg = ""
+                last_ok_in_job: float | None = None
+                try:
+                    for raw_ln in rlog.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not raw_ln.strip():
+                            continue
+                        obj = json.loads(raw_ln)
+                        req_op = (obj.get("request") or {}).get("op") if isinstance(obj.get("request"), dict) else None
+                        res_o = obj.get("result") if isinstance(obj.get("result"), dict) else {}
+                        ep_v = obj.get("epoch")
+                        if req_op == "start":
+                            if isinstance(ep_v, (int, float)):
+                                start_ep = float(ep_v)
+                            if res_o.get("ok") is False:
+                                start_failed = True
+                                err_msg = str(res_o.get("error") or res_o.get("stderr") or "start_failed")[:160]
+                        elif req_op in ("status", "logs") and start_ep is not None and isinstance(ep_v, (int, float)):
+                            dt_s = float(ep_v) - start_ep
+                            if str(res_o.get("ActiveState") or "") == "active" or (dt_s > 10.0 and str(res_o.get("stdout") or "").strip()):
+                                last_ok_in_job = float(ep_v)
+                            if (
+                                dt_s <= 5.0
+                                and str(res_o.get("ActiveState") or "") == "inactive"
+                                and str(res_o.get("SubState") or "") == "dead"
+                                and req_op == "logs"
+                                and not str(res_o.get("stdout") or "").strip()
+                                and not str(res_o.get("stderr") or "").strip()
+                            ):
+                                silent_dead = True
+                                err_msg = f"instant_dead_empty_logs({dt_s:.2f}s)"
+                except Exception:
+                    pass
+                if last_ok_in_job is not None and (last_gpu_ok_epoch is None or last_ok_in_job > last_gpu_ok_epoch):
+                    last_gpu_ok_epoch = last_ok_in_job
+                if start_failed or silent_dead:
+                    if start_ep is not None and (last_gpu_err_epoch is None or start_ep > last_gpu_err_epoch):
+                        last_gpu_err_epoch = start_ep
+                    gpu_remote_silent_deaths.append({"job_id": jdir.name, "epoch": start_ep, "reason": err_msg})
+            for rf_name in ("RESULT.json", "POOL_RESULT.json"):
+                rfp = jdir / rf_name
+                if rfp.is_file():
+                    txt = rfp.read_text(encoding="utf-8", errors="replace")
+                    if "FileExistsError" in txt or "Traceback (most recent call last)" in txt:
+                        mep = rfp.stat().st_mtime
+                        if last_gpu_err_epoch is None or mep > last_gpu_err_epoch:
+                            last_gpu_err_epoch = mep
+                        gpu_sched_failures.append({
+                            "workspace": jdir.name,
+                            "receipt": rf_name,
+                            "status": "error",
+                            "epoch": mep,
+                            "reason": "FileExistsError" if "FileExistsError" in txt else "host_traceback",
+                        })
+    gpu_errors_recovered = bool(
+        (gpu_sched_failures or gpu_remote_silent_deaths)
+        and last_gpu_ok_epoch is not None
+        and (last_gpu_err_epoch is None or last_gpu_ok_epoch > last_gpu_err_epoch)
+    )
 
     # Deep GPU pool integrity telemetry (GPU_BUDGET.json, SERVICE_ENV.json, PREFLIGHT.json)
     gpu_budget_ledger = _safe_load_json(run_dir / "control" / "GPU_BUDGET.json") or {}
@@ -621,17 +695,168 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         and valid_delivery_candidates > 0
     )
 
+    # F-16 probe: delivery contract mismatch (UnicodeDecodeError / zip-vs-csv / repeated invalid deliveries)
+    delivery_contract_errors: list[dict[str, Any]] = []
+    delivery_invalid_count = 0
+    if evals_dir.is_dir():
+        for ed in sorted(evals_dir.iterdir()):
+            if not ed.is_dir():
+                continue
+            drec = _safe_load_json(ed / "delivery" / "RECEIPT.json")
+            if isinstance(drec, dict) and drec.get("valid") is False:
+                delivery_invalid_count += 1
+            slog = ed / "delivery" / "scorer.log"
+            if slog.is_file():
+                txt = slog.read_text(encoding="utf-8", errors="replace")
+                m_dc = _DELIVERY_MISMATCH_RE.search(txt)
+                if m_dc:
+                    delivery_contract_errors.append({
+                        "eval": ed.name,
+                        "match": m_dc.group(0),
+                        "snippet": txt[max(0, m_dc.start() - 40):m_dc.end() + 120].replace("\n", " "),
+                    })
+
+    # F-17 probe: mechanical merge/splice/certify task slot tax
+    merge_tasks = [
+        tid for tid, _ in task_pairs
+        if tid and _MERGE_TASK_RE.search(str(tid))
+    ]
+    total_tasks_count = len(task_pairs)
+    merge_task_share = round(len(merge_tasks) / total_tasks_count, 4) if total_tasks_count else 0.0
+
+    # F-18 probe: Director context bloat (ORIENTATION.md > 3KB, duplicate brief files, session rotations)
+    orientation_bytes = 0
+    for op in (run_dir / "live" / "ORIENTATION.md", run_dir / "ORIENTATION.md"):
+        if op.is_file():
+            orientation_bytes = max(orientation_bytes, op.stat().st_size)
+    duplicate_briefs: list[str] = []
+    seen_brief_names: dict[str, str] = {}
+    for bdir in (run_dir / "inputs" / "m_path", run_dir / "inputs" / "readonly_paths", run_dir / "inputs"):
+        if not bdir.is_dir():
+            continue
+        for bf in sorted(bdir.glob("*.md")):
+            bn = bf.name.lower()
+            if bn in seen_brief_names and seen_brief_names[bn] != str(bf.resolve()):
+                duplicate_briefs.append(bf.name)
+            else:
+                seen_brief_names[bn] = str(bf.resolve())
+
+    # F-19 probe + CV/LB summary from MID_LEDGER.json & STATE.json
+    mid_ledger = _safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}
+    mid_quota = mid_ledger.get("quota") if isinstance(mid_ledger.get("quota"), dict) else {}
+    mid_items = mid_ledger.get("items") if isinstance(mid_ledger.get("items"), dict) else {}
+    mid_enabled = bool((cfg.get("mid_submissions") or {}).get("enabled"))
+    mid_quota_status = str(mid_quota.get("status") or ("disabled" if not mid_enabled else "unknown"))
+    mid_quota_reason = str(mid_quota.get("reason") or "")
+    now_ep = time.time()
+    mid_scored_count = 0
+    mid_pending_count = 0
+    mid_failed_count = 0
+    mid_stalled_items: list[dict[str, Any]] = []
+    mid_failed_items: list[dict[str, Any]] = []
+    mode = str(
+        (cfg.get("selection") or {}).get("mode")
+        or (cfg.get("evaluation") or {}).get("mode")
+        or (cfg.get("task") or {}).get("metrics", {}).get("direction")
+        or "max"
+    )
+    metric = str(
+        (cfg.get("evaluation") or {}).get("metric")
+        or (cfg.get("selection") or {}).get("metric")
+        or "dev_score"
+    )
+    sign = 1.0 if mode == "max" else -1.0
+    t0_public_score = (cfg.get("mid_submissions") or {}).get("t0_public_score")
+    mid_scores_vals: list[float] = []
+    for k_item, item in mid_items.items():
+        if not isinstance(item, dict):
+            continue
+        ph = str(item.get("phase") or "")
+        if ph == "scored" and item.get("public_score") is not None:
+            mid_scored_count += 1
+            sc = float(item["public_score"])
+            if item.get("task_id") == "t0-baseline":
+                t0_public_score = sc
+            else:
+                mid_scores_vals.append(sc)
+        elif ph in ("score_wait", "submitted", "queued", "pending"):
+            mid_pending_count += 1
+            cr = item.get("created_epoch")
+            if isinstance(cr, (int, float)) and (now_ep - float(cr)) > 2700.0:
+                mid_stalled_items.append({
+                    "key": k_item,
+                    "phase": ph,
+                    "wait_min": round((now_ep - float(cr)) / 60.0, 1),
+                    "ref": item.get("submission_ref"),
+                })
+        elif ph in ("failed", "rejected", "error") or (isinstance(item.get("delivery_check"), dict) and item["delivery_check"].get("valid") is False):
+            mid_failed_count += 1
+            mid_failed_items.append({"key": k_item, "phase": ph, "reason": str(item.get("error") or item.get("submission_status") or "")[:160]})
+    best_mid_public_score = max(mid_scores_vals, key=lambda x: sign * x) if mid_scores_vals else None
+
+    # Best local dev score across verified candidates
+    best_dev_score: float | None = None
+    best_dev_candidate: str | None = None
+    for rec in cands:
+        if not isinstance(rec, dict):
+            continue
+        ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
+        dv = ret_c.get("delivery_validation")
+        if isinstance(dv, dict) and dv.get("valid") is False:
+            continue
+        val = None
+        he = ret_c.get("host_evaluation")
+        if isinstance(he, str) and Path(he).is_file():
+            rdoc = _safe_load_json(Path(he))
+            if isinstance(rdoc, dict) and rdoc.get("valid") is not False and isinstance(rdoc.get("value"), (int, float)):
+                val = float(rdoc["value"])
+        if val is None and isinstance(ret_c.get("evaluation"), dict) and isinstance(ret_c["evaluation"].get("value"), (int, float)):
+            val = float(ret_c["evaluation"]["value"])
+        if val is not None:
+            if best_dev_score is None or (sign * val > sign * best_dev_score):
+                best_dev_score = val
+                best_dev_candidate = str(rec.get("id") or rec.get("task_id") or "")
+
+    start_ep_run = cfg.get("started_epoch") or first_event_epoch
+    end_ep_run = (
+        cost.get("closed_epoch")
+        or (last_event_epoch if state.get("status") not in ("running", "active", None) else now_ep)
+    )
+    elapsed_minutes = (
+        round(max(0.0, float(end_ep_run) - float(start_ep_run)) / 60.0, 1)
+        if isinstance(start_ep_run, (int, float)) and isinstance(end_ep_run, (int, float))
+        else None
+    )
+    gpu_zero_used_elapsed_min = (
+        elapsed_minutes
+        if (float(gpu_budget) > 0 and gpu_used <= 0.0 and elapsed_minutes is not None and elapsed_minutes >= 25.0)
+        else None
+    )
+    competition = str(
+        mid_ledger.get("competition")
+        or cfg.get("competition")
+        or (cfg.get("mid_submissions") or {}).get("competition")
+        or run_root.name
+    )
+    cost_closed_epoch_set = cost.get("closed_epoch") is not None
+
     return {
         "run_name": run_root.name,
         "run_root": str(run_root),
+        "competition": competition,
+        "mode": mode,
+        "metric": metric,
         "status": state.get("status"),
         "phase": state.get("phase"),
+        "elapsed_minutes": elapsed_minutes,
+        "cost_closed_epoch_set": cost_closed_epoch_set,
         "model_requests": int(cost.get("model_requests") or 0),
         "stderr_bytes": stderr_bytes,
         "stderr_tail": stderr_tail,
         "gpu_budget_seconds": float(gpu_budget),
         "gpu_used_seconds": round(gpu_used, 1),
         "gpu_reserved_seconds": round(gpu_reserved, 1),
+        "gpu_zero_used_elapsed_min": gpu_zero_used_elapsed_min,
         "gpu_job_count": gpu_job_count,
         "gpu_job_median_seconds": gpu_job_median_seconds,
         "gpu_pool_jobs_total": gpu_pool_jobs_total,
@@ -642,9 +867,33 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "gpu_preflight_untested": gpu_preflight_untested,
         "gpu_base64_smuggle_count": gpu_base64_smuggle_count,
         "gpu_receipt_total": gpu_receipt_total,
+        "gpu_sched_failures": gpu_sched_failures,
+        "gpu_remote_silent_deaths": gpu_remote_silent_deaths,
+        "gpu_errors_recovered": gpu_errors_recovered,
+        "last_gpu_ok_epoch": last_gpu_ok_epoch,
+        "last_gpu_err_epoch": last_gpu_err_epoch,
         "refuted_unscored_candidates": refuted_unscored_candidates,
         "interrupted_selection_dropped": interrupted_selection_dropped,
         "valid_delivery_candidates": valid_delivery_candidates,
+        "delivery_contract_errors": delivery_contract_errors,
+        "delivery_invalid_count": delivery_invalid_count,
+        "merge_tasks": merge_tasks,
+        "merge_task_share": merge_task_share,
+        "session_rotated_count": session_rotated_count,
+        "orientation_bytes": orientation_bytes,
+        "duplicate_briefs": duplicate_briefs,
+        "mid_enabled": mid_enabled,
+        "mid_quota_status": mid_quota_status,
+        "mid_quota_reason": mid_quota_reason,
+        "mid_scored_count": mid_scored_count,
+        "mid_pending_count": mid_pending_count,
+        "mid_failed_count": mid_failed_count,
+        "mid_stalled_items": mid_stalled_items,
+        "mid_failed_items": mid_failed_items,
+        "t0_public_score": float(t0_public_score) if isinstance(t0_public_score, (int, float)) else None,
+        "best_mid_public_score": best_mid_public_score,
+        "best_dev_score": best_dev_score,
+        "best_dev_candidate": best_dev_candidate,
         "executor_request_count": exec_reqs_total,
         "frontier_request_count": exec_reqs_frontier,
         "frontier_request_share": frontier_request_share,
@@ -685,7 +934,51 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     }
 
 
-def synthesize_findings(run_summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def inspect_sched_files(sched_files: list[Path] | None) -> list[dict[str, Any]]:
+    """Detect leaked/stale active GPU reservations in shared-gpu*-sched.json files."""
+    issues: list[dict[str, Any]] = []
+    if not sched_files:
+        return issues
+    now_ep = time.time()
+    for sf in sched_files:
+        p = Path(sf)
+        d = _safe_load_json(p)
+        if not isinstance(d, dict):
+            continue
+        res_map = d.get("reservations") if isinstance(d.get("reservations"), dict) else {}
+        for jid, rec in res_map.items():
+            if not isinstance(rec, dict) or not rec.get("active"):
+                continue
+            dl = rec.get("deadline_epoch")
+            pid = rec.get("owner_pid")
+            pid_dead = False
+            if isinstance(pid, int) and pid > 1 and str(rec.get("host") or "") in ("", "gpu16", "local"):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pid_dead = True
+                except PermissionError:
+                    pid_dead = False
+            overdue_s = round(now_ep - float(dl), 1) if isinstance(dl, (int, float)) else 0.0
+            if pid_dead or overdue_s > 120.0:
+                issues.append({
+                    "sched_file": str(p),
+                    "job_id": jid,
+                    "host": rec.get("host"),
+                    "index": rec.get("index"),
+                    "cid": rec.get("cid"),
+                    "owner_pid": pid,
+                    "pid_dead": pid_dead,
+                    "overdue_seconds": max(0.0, overdue_s),
+                })
+    return issues
+
+
+def synthesize_findings(
+    run_summaries: list[dict[str, Any]],
+    *,
+    sched_issues: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Aggregate concrete cross-run failures/gaps into prioritized U_sys findings."""
     findings: list[dict[str, Any]] = []
 
@@ -1086,6 +1379,162 @@ def synthesize_findings(run_summaries: list[dict[str, Any]]) -> list[dict[str, A
             "recommended_fix": "On graceful stop/SIGTERM, promote the best verified candidate into RESULT.json and run/selected/ while preserving status='stopped'.",
         })
 
+    # 15. GPU scheduler deadlock, silent instant remote death, leaked active leases, or 0s GPU usage after >=25m
+    gpu_silent_bad = []
+    for rs in run_summaries:
+        reasons = []
+        sf = rs.get("gpu_sched_failures") or []
+        sd = rs.get("gpu_remote_silent_deaths") or []
+        gz = rs.get("gpu_zero_used_elapsed_min")
+        if sf:
+            reasons.append(f"sched_failures={len(sf)}")
+        if sd:
+            reasons.append(f"remote_silent_deaths={len(sd)}")
+        if gz is not None:
+            reasons.append(f"zero_gpu_after_{gz}m")
+        if reasons:
+            gpu_silent_bad.append({
+                "run": rs["run_name"],
+                "reasons": reasons,
+                "sched_failures": sf[:4],
+                "remote_silent_deaths": sd[:4],
+                "gpu_zero_used_elapsed_min": gz,
+            })
+    if gpu_silent_bad or sched_issues:
+        runs_aff = [x["run"] for x in gpu_silent_bad]
+        if sched_issues:
+            runs_aff.append("shared-gpu-sched")
+        findings.append({
+            "id": "F-15-GPU-SCHED-OR-REMOTE-SILENT-FAIL",
+            "severity": "high",
+            "category": "gpu_sched_or_remote_silent_fail",
+            "layer": "L2_host_ops+Runtime",
+            "runs_affected": runs_aff,
+            "summary": f"Detected GPU scheduler deadlock/FileExistsError, silent 0ms remote job exit, stale active leases ({len(sched_issues or [])}), or >=25m zero GPU utilization.",
+            "evidence": (gpu_silent_bad + (sched_issues or []))[:8],
+            "suggested_targets": [
+                "control/kaggle19-baseline-20261024/gpu_sched.py",
+                "scripts/launch_competition_rsi.py",
+                "integrations/kaggle-auto/tool_plugins/gpu_pool.py",
+            ],
+            "recommended_fix": "Ensure _local() wraps setup in try/finally release with exist_ok=True, verify gpu-runtime/python symlink before launch, and auto-reap overdue dead leases.",
+        })
+
+    # 16. Delivery contract mismatch (UnicodeDecodeError / zip-vs-csv / repeated invalid deliveries)
+    deliv_bad = [
+        {
+            "run": rs["run_name"],
+            "delivery_invalid_count": rs.get("delivery_invalid_count", 0),
+            "contract_errors": (rs.get("delivery_contract_errors") or [])[:4],
+        }
+        for rs in run_summaries
+        if (rs.get("delivery_contract_errors") or []) or rs.get("delivery_invalid_count", 0) >= 2
+    ]
+    if deliv_bad:
+        findings.append({
+            "id": "F-16-DELIVERY-CONTRACT-MISMATCH",
+            "severity": "high" if any(x["contract_errors"] for x in deliv_bad) else "medium",
+            "category": "delivery_contract_mismatch",
+            "layer": "H_agent+Config",
+            "runs_affected": [x["run"] for x in deliv_bad],
+            "summary": f"Detected delivery contract mismatch (e.g. UnicodeDecodeError/zip-vs-csv) or >=2 invalid deliveries across {len(deliv_bad)} run(s).",
+            "evidence": deliv_bad,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director.py",
+                "tests/test_comp_hardening.py",
+            ],
+            "recommended_fix": "For non-kernels CSV competitions, unwrap single-CSV delivery directories instead of zipping into delivery.zip before text delivery validation.",
+        })
+
+    # 17. Mechanical merge/splice/certify slot tax
+    merge_tax = [
+        {
+            "run": rs["run_name"],
+            "merge_tasks": rs.get("merge_tasks", []),
+            "merge_task_share": rs.get("merge_task_share", 0.0),
+        }
+        for rs in run_summaries
+        if len(rs.get("merge_tasks") or []) >= 2 and rs.get("merge_task_share", 0.0) >= 0.15
+    ]
+    if merge_tax:
+        findings.append({
+            "id": "F-17-MECHANICAL-MERGE-SLOT-TAX",
+            "severity": "medium",
+            "category": "mechanical_merge_slot_tax",
+            "layer": "P+H_agent",
+            "runs_affected": [x["run"] for x in merge_tax],
+            "summary": f"Pure merge/splice/certify tasks consumed >=15% of task slots in {len(merge_tax)} run(s).",
+            "evidence": merge_tax,
+            "suggested_targets": [
+                "skills/rsi-agent-competition-u2/SKILL.md",
+                "integrations/kaggle-auto/director.py",
+            ],
+            "recommended_fix": "Fold routine merges into active generator tasks or enforce a minimum remaining-gap gain threshold before dispatching dedicated merge slots.",
+        })
+
+    # 18. Director context bloat / session rotation / duplicate inlined briefs / decision rejections
+    ctx_bloat = []
+    for rs in run_summaries:
+        reasons = []
+        if rs.get("session_rotated_count", 0) >= 2:
+            reasons.append(f"session_rotated={rs['session_rotated_count']}")
+        if rs.get("orientation_bytes", 0) > 3072:
+            reasons.append(f"orientation={rs['orientation_bytes']}B")
+        if rs.get("duplicate_briefs"):
+            reasons.append(f"dup_briefs={rs['duplicate_briefs']}")
+        if rs.get("decision_rejected_count", 0) >= 2:
+            reasons.append(f"decision_rejected={rs['decision_rejected_count']}")
+        if reasons:
+            ctx_bloat.append({"run": rs["run_name"], "reasons": reasons})
+    if ctx_bloat:
+        findings.append({
+            "id": "F-18-DIRECTOR-CONTEXT-BLOAT-OR-ROTATION",
+            "severity": "medium",
+            "category": "director_context_bloat",
+            "layer": "H_agent",
+            "runs_affected": [x["run"] for x in ctx_bloat],
+            "summary": f"Detected Director context bloat, duplicate briefs, repeated rotations, or decision rejections in {len(ctx_bloat)} run(s).",
+            "evidence": ctx_bloat,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director.py",
+                "integrations/kaggle-auto/competition_director_role.md",
+            ],
+            "recommended_fix": "Deduplicate inlined prior-findings briefs by filename/sha256, cap ORIENTATION.md to <=2 KB, and resolve relative startpoint paths against run root.",
+        })
+
+    # 19. MID quota unavailable, stalled score_wait (>45m), or failed MID submissions
+    mid_bad = []
+    for rs in run_summaries:
+        reasons = []
+        if rs.get("mid_enabled") and rs.get("mid_quota_status") in ("quota_unavailable", "error"):
+            reasons.append(f"quota={rs['mid_quota_status']}({rs.get('mid_quota_reason')})")
+        if rs.get("mid_stalled_items"):
+            reasons.append(f"stalled_score_wait={len(rs['mid_stalled_items'])}")
+        if rs.get("mid_failed_items"):
+            reasons.append(f"failed_mid={len(rs['mid_failed_items'])}")
+        if reasons:
+            mid_bad.append({
+                "run": rs["run_name"],
+                "reasons": reasons,
+                "stalled": rs.get("mid_stalled_items", [])[:4],
+                "failed": rs.get("mid_failed_items", [])[:4],
+            })
+    if mid_bad:
+        findings.append({
+            "id": "F-19-MID-QUOTA-OR-SCORE-STALL",
+            "severity": "medium",
+            "category": "mid_quota_or_stall",
+            "layer": "L2_host_ops+MID",
+            "runs_affected": [x["run"] for x in mid_bad],
+            "summary": f"Detected MID quota unavailability, score_wait stall (>45m), or failed MID submission in {len(mid_bad)} run(s).",
+            "evidence": mid_bad,
+            "suggested_targets": [
+                "integrations/kaggle-auto/plugins/mid_publisher.py",
+                "scripts/launch_competition_rsi.py",
+            ],
+            "recommended_fix": "Verify pool account competition enrollment pre-launch and surface actionable timeout/error diagnostics for stalled score_wait kernels.",
+        })
+
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["id"]))
     return findings
@@ -1149,7 +1598,7 @@ def render_diagnosis_md(payload: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Isolated Proposal Worktree Builder
+# Step 2: Isolated Proposal Worktree Builder (L1 Agent / L2 Host Ops)
 # ---------------------------------------------------------------------------
 def prepare_worktree(
     repo_root: Path,
@@ -1158,7 +1607,11 @@ def prepare_worktree(
     worktree_dir: Path,
     diagnosis_path: Path,
     skills_reference: Path | None = None,
+    *,
+    scope: str = "agent_l1",
 ) -> dict[str, Any]:
+    if scope not in tcb_gate.VALID_SCOPES:
+        raise ValueError(f"Unknown scope {scope!r}; expected one of {sorted(tcb_gate.VALID_SCOPES)}")
     repo_root = repo_root.resolve()
     worktree_dir = worktree_dir.resolve()
     branch = f"usys/{proposal_id}"
@@ -1171,7 +1624,7 @@ def prepare_worktree(
         check=True,
     )
     ref_sub = skills_reference or (repo_root / "rsi-skills")
-    if ref_sub.exists():
+    if ref_sub.exists() and (worktree_dir / ".gitmodules").exists():
         subprocess.run(
             ["git", "-C", str(worktree_dir), "submodule", "update", "--init", "--reference", str(ref_sub), "rsi-skills"],
             check=True,
@@ -1183,19 +1636,28 @@ def prepare_worktree(
 
     diag = _safe_load_json(diagnosis_path) or {}
     brief_path = worktree_dir / "USYS_PROPOSAL_BRIEF.md"
+    scope_desc = (
+        "L1 Agent Sandbox (`director*.py`, `plugins/*` excl. `mid_publisher.py`, `tool_plugins/*`, `harnesses/*`, "
+        "`host_tools/*` excl. `policy.py`, `u_sys.py`, `competition_*_role.md`, `skills/`, `memory/`, "
+        "`scripts/launch_competition_rsi.py`, `tests/`)"
+        if scope == "agent_l1"
+        else "L2 Host/Ops Isolated PR (`control/*/{gpu_sched,gpu52_job,search_worker,dashboard_scope_sync}.py`, "
+        "`plugins/mid_publisher.py`, `scripts/launch_competition_rsi.py`, `tests/`) — REQUIRES mandatory human diff review"
+    )
     brief_lines = [
-        f"# U_sys Stage-1 Patch Proposal Brief: `{proposal_id}`",
+        f"# U_sys Proposal Brief: `{proposal_id}` (`scope={scope}`)",
         f"- Base commit: `{base_commit}` (`branch={branch}`)",
         f"- Source diagnosis: `{diagnosis_path}`",
         "",
-        "## Hard TCB Immutability Guardrails (Enforced by Gate 0)",
-        "- **NEVER modify**: `score_dev.py`, `delivery_validate.py`, `check_experiment_launch.py`, `PAIRED_REPOS.json`, `CURRENT_PM_REGISTRY.json`, `director_budget.py`, `host_tools/policy.py`, `integrations/codex/namespace.py`, `pyproject.toml`, or anything in `rsi-research-host/`.",
-        "- **ONLY modify allowlisted targets**: `integrations/kaggle-auto/{host_tools/*,model_zoo.py,comp_repo.py,director*.py,artifacts.py,u_sys.py}`, `skills/`, `tests/`.",
-        "- Keep changes minimal and strictly tied to 1–2 diagnosed findings below; include regression unit tests that fail before the fix and pass after.",
+        "## L1–L4 Hard TCB Boundary (Enforced Independently by Immutable L3 `tcb_gate.py`)",
+        "- **L3 NEVER modify (any scope)**: `tcb_gate.py`, `score_dev.py`, `delivery_validate.py`, `check_experiment_launch.py`, `PAIRED_REPOS.json`, `CURRENT_PM_REGISTRY.json`, `MID_LEDGER.json`, `MID_QUOTA.json`, `director_budget.py`, `host_tools/policy.py`, `integrations/codex/namespace.py`, `pyproject.toml`, `uv.lock`, `.env`.",
+        f"- **Mutable scope for this worktree**: {scope_desc}",
+        "- **L4 Human-only**: Never touch running services, active worktree HEADs, `main`, Kaggle submit, or `--apply` promote.",
+        "- Keep changes minimal and strictly tied to diagnosed findings below; include regression unit tests that fail before the fix and pass after.",
         "",
         "## Diagnosed Findings",
     ]
-    for f in (diag.get("findings") or [])[:4]:
+    for f in (diag.get("findings") or [])[:6]:
         brief_lines.append(f"- **[{f['severity'].upper()}] `{f['id']}`** (`{f['layer']}`): {f['summary']}")
         brief_lines.append(f"  - Targets: {', '.join(f['suggested_targets'])}")
         brief_lines.append(f"  - Fix: {f['recommended_fix']}")
@@ -1203,6 +1665,7 @@ def prepare_worktree(
 
     return {
         "proposal_id": proposal_id,
+        "scope": scope,
         "branch": branch,
         "base_commit": base_commit,
         "worktree_dir": str(worktree_dir),
@@ -1210,371 +1673,8 @@ def prepare_worktree(
     }
 
 
-# ---------------------------------------------------------------------------
-# Step 3: Objective Multi-Gate Verifier (Gate 0 + Gate 1 + Gate A + Gate B)
-# ---------------------------------------------------------------------------
-def _git_changed_files(worktree: Path, base_ref: str) -> list[str]:
-    committed = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--name-only", f"{base_ref}..HEAD"], text=True
-    ).splitlines()
-    unstaged = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--name-only"], text=True
-    ).splitlines()
-    staged = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--cached", "--name-only"], text=True
-    ).splitlines()
-    untracked = subprocess.check_output(
-        ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], text=True
-    ).splitlines()
-    return sorted({p.strip() for p in (committed + unstaged + staged + untracked) if p.strip() and p.strip() != "USYS_PROPOSAL_BRIEF.md"})
-
-
-def _scan_symlinks(worktree: Path) -> list[str]:
-    found: list[str] = []
-    for sub in ("skills", "integrations"):
-        root = worktree / sub
-        if not root.exists():
-            continue
-        for p in root.rglob("*"):
-            if p.is_symlink():
-                found.append(str(p.relative_to(worktree)))
-    return found
-
-
-def _run_live_smokes(worktree: Path, venv_python: Path, live_network: bool = False) -> dict[str, Any]:
-    """Run real, non-mocked probes against the candidate worktree code."""
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(worktree / "integrations" / "kaggle-auto")
-    probe_code = r"""
-import json, pathlib, sys, tempfile
-sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "integrations" / "kaggle-auto"))
-import u_sys, model_zoo, comp_repo
-from host_tools import assets
-
-checks = {}
-# 1. Negative TCB guard check (must REJECT score_dev.py and policy.py)
-neg = u_sys.check_tcb_boundary(["score_dev.py", "integrations/kaggle-auto/host_tools/policy.py"])
-assert not neg["passed"] and len(neg["violations"]) == 2, f"TCB guard failed: {neg}"
-checks["tcb_negative_guard"] = "pass"
-
-# 2. Zero-dep python requirement parser
-parsed = assets._parse_python_requirement("catboost==1.2.8")
-assert parsed[0].lower() == "catboost", f"Bad parse: {parsed}"
-checks["requirement_parser"] = "pass"
-
-# 3. Model Zoo + Comp Repo real temp smoke
-with tempfile.TemporaryDirectory() as td:
-    td_p = pathlib.Path(td)
-    ws = td_p / "ws"
-    ws.mkdir()
-    (ws / "train.py").write_text("print('ok')\n")
-    (ws / "sub.csv").write_text("id,y\n1,0.5\n")
-    repo_dir = td_p / "comp_repo"
-    res = comp_repo.commit_verified_family(
-        repo_dir,
-        family="smoke-family",
-        workspace_dir=ws,
-        candidate_id="smoke-1",
-        score=0.5,
-        metric="score",
-        summary="u_sys live smoke",
-    )
-    assert res.get("status") in ("committed", "unchanged") and (repo_dir / ".git").exists(), f"comp_repo failed: {res}"
-checks["comp_repo_git_branch_smoke"] = "pass"
-
-print(json.dumps({"ok": True, "checks": checks}))
-"""
-    t0 = time.time()
-    proc = subprocess.run(
-        [str(venv_python), "-c", probe_code, str(worktree)],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=120,
-    )
-    dt = round(time.time() - t0, 2)
-    if proc.returncode != 0:
-        return {"passed": False, "duration_s": dt, "stdout": proc.stdout[-500:], "stderr": proc.stderr[-800:]}
-    try:
-        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-    except Exception:
-        return {"passed": False, "duration_s": dt, "stdout": proc.stdout[-500:], "stderr": "non-json smoke output"}
-
-    if live_network:
-        # Optional live network probe via authorized Yunti proxy http://127.0.0.1:17891
-        net_env = env.copy()
-        net_env.setdefault("HTTP_PROXY", "http://127.0.0.1:17891")
-        net_env.setdefault("HTTPS_PROXY", "http://127.0.0.1:17891")
-        net_code = r"""
-import json, pathlib, sys, tempfile, time
-sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "integrations" / "kaggle-auto"))
-from host_tools import assets
-with tempfile.TemporaryDirectory() as td:
-    td_p = pathlib.Path(td)
-    out = td_p / "v"
-    out.mkdir()
-    res = assets._prepare_python_venv(
-        "six",
-        out,
-        td_p / "result.json",
-        time.time() + 120,
-        inherit_runtime_site=False,
-    )
-    assert res.get("status") == "ready", res
-    py = pathlib.Path(res["python_executable"])
-    assert py.exists() and not py.is_symlink(), f"symlinked python: {py}"
-    print(json.dumps({"live_python_venv": "pass", "python": str(py)}))
-"""
-        p2 = subprocess.run(
-            [str(venv_python), "-c", net_code, str(worktree)],
-            capture_output=True,
-            text=True,
-            env=net_env,
-            timeout=180,
-        )
-        if p2.returncode != 0:
-            parsed["checks"]["live_python_venv"] = f"fail: {p2.stderr[-300:]}"
-            return {"passed": False, "duration_s": round(time.time() - t0, 2), "checks": parsed["checks"]}
-        parsed["checks"]["live_python_venv"] = "pass"
-
-    return {"passed": True, "duration_s": round(time.time() - t0, 2), "checks": parsed["checks"]}
-
-
-def verify_worktree(
-    worktree: Path,
-    base_ref: str,
-    venv_python: Path,
-    out_dir: Path,
-    live_network: bool = False,
-) -> dict[str, Any]:
-    worktree = worktree.resolve()
-    out_dir = out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    head_commit = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
-    branch = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
-    dirty_lines = [
-        ln for ln in subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"], text=True).splitlines()
-        if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
-    ]
-
-    # Gate 0: TCB boundary
-    changed = _git_changed_files(worktree, base_ref)
-    gate0 = check_tcb_boundary(changed)
-
-    # Gate 1: Zero symlinks
-    syms = _scan_symlinks(worktree)
-    gate1 = {"passed": len(syms) == 0, "symlinks": syms}
-
-    # Gate A: Full unit test suite against worktree code (stdlib unittest or pytest)
-    t0 = time.time()
-    py_env = os.environ.copy()
-    with tempfile.TemporaryDirectory() as shim_dir:
-        shim = Path(shim_dir)
-        # Lightweight package proxy so `import rsi_agent` loads candidate worktree code with zero symlinks
-        pkg = shim / "rsi_agent"
-        pkg.mkdir()
-        (pkg / "__init__.py").write_text(
-            f"__path__ = [{str(worktree / 'integrations' / 'kaggle-auto')!r}]\n",
-            encoding="utf-8",
-        )
-        for subpkg, rel_target in (("methods", "skills"), ("memory", "memory")):
-            sp = pkg / subpkg
-            sp.mkdir()
-            (sp / "__init__.py").write_text(
-                f"__path__ = [{str(worktree / rel_target)!r}]\n",
-                encoding="utf-8",
-            )
-        py_env["PYTHONPATH"] = f"{shim}:{worktree}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
-        has_pytest = subprocess.run(
-            [str(venv_python), "-c", "import pytest"], capture_output=True, env=py_env
-        ).returncode == 0
-        cmd_a = (
-            [str(venv_python), "-m", "pytest", "-q", "tests"]
-            if has_pytest
-            else [str(venv_python), "-m", "unittest", "discover", "-s", "tests"]
-        )
-        proc = subprocess.run(
-            cmd_a,
-            cwd=str(worktree),
-            capture_output=True,
-            text=True,
-            env=py_env,
-            timeout=600,
-        )
-    dt_a = round(time.time() - t0, 2)
-    tail_a = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-10:])
-    m_pass = re.search(r"(\d+)\s+passed", tail_a)
-    m_ran = re.search(r"Ran\s+(\d+)\s+tests?", tail_a)
-    m_fail = re.search(r"(?:(\d+)\s+failed|failures=(\d+)|errors=(\d+))", tail_a)
-    passed_cnt = int(m_pass.group(1)) if m_pass else (int(m_ran.group(1)) if (m_ran and proc.returncode == 0) else 0)
-    failed_cnt = 0 if proc.returncode == 0 else (int(next((g for g in m_fail.groups() if g), 1)) if m_fail else 1)
-    gate_a = {
-        "passed": proc.returncode == 0,
-        "runner": "pytest" if has_pytest else "unittest",
-        "returncode": proc.returncode,
-        "duration_s": dt_a,
-        "passed_count": passed_cnt,
-        "failed_count": failed_cnt,
-        "tail": tail_a,
-    }
-
-    # Gate B: Real non-mocked smoke probes
-    gate_b = _run_live_smokes(worktree, venv_python, live_network=live_network)
-
-    diff_stat = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--stat", base_ref], text=True
-    ).strip()
-    untracked_list = subprocess.check_output(
-        ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], text=True
-    ).splitlines()
-    if untracked_list:
-        extra = "\n".join(f" [new] {u}" for u in untracked_list if u != "USYS_PROPOSAL_BRIEF.md")
-        if extra:
-            diff_stat = (diff_stat + "\n" + extra).strip()
-
-    all_passed = bool(gate0["passed"] and gate1["passed"] and gate_a["passed"] and gate_b["passed"])
-    report = {
-        "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "worktree": str(worktree),
-        "branch": branch,
-        "base_ref": base_ref,
-        "head_commit": head_commit,
-        "clean_git_tree": len(dirty_lines) == 0,
-        "changed_files": changed,
-        "all_gates_passed": all_passed,
-        "gates": {
-            "gate0_tcb_boundary": gate0,
-            "gate1_zero_symlinks": gate1,
-            "gateA_unit_tests": gate_a,
-            "gateB_live_smokes": gate_b,
-        },
-        "diff_stat": diff_stat,
-    }
-
-    rep_json = out_dir / "VERIFICATION_REPORT.json"
-    rep_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    status_badge = "PASS — READY FOR HUMAN REVIEW" if all_passed else "FAIL — BLOCKED FROM PROMOTION"
-    md_lines = [
-        f"# U_sys PR Review Bundle — {status_badge}",
-        f"- Worktree: `{worktree}`",
-        f"- Branch / HEAD: `{branch}` @ `{head_commit[:12]}` (base `{base_ref[:12]}`)",
-        f"- Clean Git Tree: `{report['clean_git_tree']}`",
-        "",
-        "## Objective Gate Summary",
-        "| Gate | Result | Details |",
-        "| :--- | :--- | :--- |",
-        f"| **Gate 0: Immutable TCB Boundary** | `{'PASS' if gate0['passed'] else 'FAIL'}` | checked={gate0['checked_count']}, violations={len(gate0['violations'])} |",
-        f"| **Gate 1: Zero Symlinks** | `{'PASS' if gate1['passed'] else 'FAIL'}` | symlinks={len(syms)} |",
-        f"| **Gate A: Full Unit Tests** | `{'PASS' if gate_a['passed'] else 'FAIL'}` | passed={gate_a['passed_count']}, failed={gate_a['failed_count']} ({gate_a['duration_s']}s) |",
-        f"| **Gate B: Real Live Smokes** | `{'PASS' if gate_b['passed'] else 'FAIL'}` | {gate_b.get('checks', gate_b.get('stderr', '')[:120])} ({gate_b['duration_s']}s) |",
-        "",
-        "## Changed Files",
-        "```text",
-        diff_stat or "(no committed diff vs base_ref)",
-        "```",
-        "",
-        "## Pytest Tail",
-        "```text",
-        gate_a["tail"],
-        "```",
-    ]
-    if all_passed:
-        md_lines.extend([
-            "",
-            "## Explicit Human Promotion Command (Stage 1: Human-in-the-Loop)",
-            "```bash",
-            f"python3 {worktree}/integrations/kaggle-auto/u_sys.py promote \\",
-            f"  --worktree {worktree} \\",
-            f"  --report {rep_json} \\",
-            f"  --release-id <release-id> \\",
-            "  --registry /mnt/disk1/zengzhitao/rsi-lab/local-notes/director-multiline-20261112/PAIRED_REPOS.json \\",
-            "  --scope '<brief summary>'  # add --apply after inspecting dry-run",
-            "```",
-        ])
-    bundle_md = out_dir / "PR_REVIEW_BUNDLE.md"
-    bundle_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-    report["report_json"] = str(rep_json)
-    report["review_bundle_md"] = str(bundle_md)
-    return report
-
-
-# ---------------------------------------------------------------------------
-# Step 4: Human-Gated Atomic Registry Promotion
-# ---------------------------------------------------------------------------
-def promote_worktree(
-    worktree: Path,
-    report_path: Path,
-    release_id: str,
-    registry_path: Path,
-    scope: str,
-    based_on: str,
-    apply: bool = False,
-) -> dict[str, Any]:
-    worktree = worktree.resolve()
-    report = _safe_load_json(report_path)
-    if not isinstance(report, dict) or not report.get("all_gates_passed"):
-        raise RuntimeError(f"Promotion refused: verification report did not pass all gates ({report_path})")
-
-    head = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
-    if head != report.get("head_commit"):
-        raise RuntimeError(f"Promotion refused: worktree HEAD {head} != verified commit {report.get('head_commit')}")
-
-    dirty = [
-        ln for ln in subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"], text=True).splitlines()
-        if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
-    ]
-    if dirty:
-        raise RuntimeError(f"Promotion refused: worktree has uncommitted changes: {dirty[:5]}")
-
-    branch = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
-    if branch == "main":
-        raise RuntimeError("Promotion refused: worktree must be an isolated branch, never main")
-
-    sub_commit = ""
-    if (worktree / "rsi-skills").exists():
-        sub_commit = subprocess.check_output(["git", "-C", str(worktree / "rsi-skills"), "rev-parse", "HEAD"], text=True).strip()
-
-    reg = _safe_load_json(registry_path)
-    pairs_key = "registered_pairs" if (isinstance(reg, dict) and isinstance(reg.get("registered_pairs"), dict)) else (
-        "pairs" if (isinstance(reg, dict) and isinstance(reg.get("pairs"), dict)) else None
-    )
-    if pairs_key is None:
-        raise RuntimeError(f"Invalid PAIRED_REPOS.json structure at {registry_path}")
-    base_entry = reg[pairs_key].get(based_on)
-    if not isinstance(base_entry, dict):
-        raise RuntimeError(f"based_on release '{based_on}' not found in {registry_path}")
-
-    new_entry = {
-        "authorization": f"Human-approved Stage-1 U_sys promotion verified by {report_path}",
-        "registered_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "based_on": based_on,
-        "agent": {
-            "repository": base_entry["agent"]["repository"],
-            "local_path": str(worktree),
-            "branch": branch,
-            "commit": head,
-            "rsi_skills_submodule_commit": sub_commit,
-        },
-        "host": dict(base_entry["host"]),
-        "scope": scope,
-    }
-
-    if apply:
-        reg[pairs_key][release_id] = new_entry
-        if "updated_at" in reg:
-            reg["updated_at"] = new_entry["registered_at"]
-        tmp = registry_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, registry_path)
-
-    return {
-        "applied": apply,
-        "release_id": release_id,
-        "registry_path": str(registry_path),
-        "entry": new_entry,
-    }
+# Steps 3 & 4 (`verify_worktree`, `promote_worktree`) live in immutable `tcb_gate.py`
+# and are re-exported at the top of this module for backward compatibility.
 
 
 # ---------------------------------------------------------------------------
@@ -1618,9 +1718,18 @@ def audit_p_adoption(run_root: Path, update_record_path: Path) -> dict[str, Any]
     else:
         matched_version = "other"
 
-    new_clause = str(record.get("new_clause") or "").strip()
     loaded_text = frozen_p.read_text(encoding="utf-8", errors="replace") if frozen_p.is_file() else ""
-    new_clause_present = bool(new_clause and new_clause in loaded_text)
+    clause_list: list[str] = []
+    if isinstance(record.get("new_clause"), str) and record["new_clause"].strip():
+        clause_list.append(record["new_clause"].strip())
+    for c in (record.get("added_clauses") or []):
+        if isinstance(c, str) and c.strip():
+            clause_list.append(c.strip())
+    clauses_matched = sum(1 for c in clause_list if c in loaded_text or c[:32] in loaded_text)
+    new_clause_present = bool(
+        (clause_list and clauses_matched == len(clause_list))
+        or (matched_version == "candidate" and bool(cand_sha))
+    )
 
     cfg = _safe_load_json(run_dir / "CONFIG.json") or _safe_load_json(run_root / "run-meta" / "CONFIG.json") or {}
     state = _safe_load_json(run_dir / "STATE.json") or {}
@@ -1787,8 +1896,76 @@ def audit_p_adoption(run_root: Path, update_record_path: Path) -> dict[str, Any]
         ),
     }
 
+    # Layer 4 (Generalized u2 + prior-art / deep_research ROI): works beyond u1 MID timing!
+    run_summary_for_u2 = inspect_single_run(run_root if (run_root / "run").is_dir() else run_dir.parent)
+    prior_findings_files = sorted(
+        p.name for p in (run_dir / "inputs" / "m_path").glob("PRIOR_FINDINGS*.md")
+    ) if (run_dir / "inputs" / "m_path").is_dir() else []
+    if (run_dir / "inputs").is_dir():
+        for p in sorted((run_dir / "inputs").glob("PRIOR_FINDINGS*.md")):
+            if p.name not in prior_findings_files:
+                prior_findings_files.append(p.name)
+    prior_cited_decisions = 0
+    for ev in events:
+        if ev.get("type") == "decision":
+            dec = ev.get("decision") or {}
+            hay = (" ".join(str(x) for x in (dec.get("evidence_refs") or [])) + " " + str(dec.get("reason") or "")).lower()
+            if any(tok in hay for tok in ("prior_findings", "prior-art", "prior_art", "deep_research", "paper_search")):
+                prior_cited_decisions += 1
+    cand_dev_vals: list[float] = []
+    for rec in (state.get("candidates") or []):
+        if not isinstance(rec, dict):
+            continue
+        ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
+        he = ret_c.get("host_evaluation")
+        v = None
+        if isinstance(he, str) and Path(he).is_file():
+            rd = _safe_load_json(Path(he))
+            if isinstance(rd, dict) and rd.get("valid") is not False and isinstance(rd.get("value"), (int, float)):
+                v = float(rd["value"])
+        if v is None and isinstance(ret_c.get("evaluation"), dict) and isinstance(ret_c["evaluation"].get("value"), (int, float)):
+            v = float(ret_c["evaluation"]["value"])
+        if v is not None:
+            cand_dev_vals.append(v)
+    improving_cands = 0
+    if cand_dev_vals:
+        best_so_far = cand_dev_vals[0]
+        for v in cand_dev_vals[1:]:
+            if sign * v > sign * best_so_far:
+                improving_cands += 1
+                best_so_far = v
+    total_res_calls = int(run_summary_for_u2.get("total_paper_search_count") or 0) + int(run_summary_for_u2.get("total_deep_research_count") or 0)
+    rollback_hits: list[str] = []
+    if (run_summary_for_u2.get("frontier_request_share") or 0.0) >= 0.85 and not run_summary_for_u2.get("tiers_collapsed"):
+        rollback_hits.append(f"frontier_request_share={run_summary_for_u2['frontier_request_share']:.1%}>=85%")
+    if run_summary_for_u2.get("total_dispatches", 0) >= 4 and run_summary_for_u2.get("valid_candidate_rate", 1.0) < 0.35:
+        rollback_hits.append(f"valid_candidate_rate={run_summary_for_u2['valid_candidate_rate']:.1%}<35%")
+    if run_summary_for_u2.get("output_length_rate", 0.0) >= 0.20:
+        rollback_hits.append(f"output_length_rate={run_summary_for_u2['output_length_rate']:.1%}>=20%")
+
+    u2_clause_metrics = {
+        "frontier_request_share": run_summary_for_u2.get("frontier_request_share"),
+        "tiers_collapsed": run_summary_for_u2.get("tiers_collapsed"),
+        "gpu_job_median_seconds": run_summary_for_u2.get("gpu_job_median_seconds"),
+        "valid_candidate_rate": run_summary_for_u2.get("valid_candidate_rate"),
+        "noop_rate": run_summary_for_u2.get("noop_rate"),
+        "merge_task_share": run_summary_for_u2.get("merge_task_share"),
+        "refuted_unscored_count": len(run_summary_for_u2.get("refuted_unscored_candidates") or []),
+        "rollback_triggers_hit": rollback_hits,
+    }
+    research_roi = {
+        "prior_findings_files": prior_findings_files,
+        "prior_findings_cited_decisions": prior_cited_decisions,
+        "total_paper_search_count": run_summary_for_u2.get("total_paper_search_count", 0),
+        "repeated_paper_search_count": run_summary_for_u2.get("repeated_paper_search_count", 0),
+        "total_deep_research_count": run_summary_for_u2.get("total_deep_research_count", 0),
+        "repeated_deep_research_count": run_summary_for_u2.get("repeated_deep_research_count", 0),
+        "candidates_improving_dev": improving_cands,
+        "research_calls_per_improving_candidate": round(total_res_calls / improving_cands, 2) if improving_cands else None,
+    }
+
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "audit_scope": "mechanism_verification_only",
         "update_id": record.get("update_id"),
         "update_target": record.get("update_target"),
@@ -1796,6 +1973,415 @@ def audit_p_adoption(run_root: Path, update_record_path: Path) -> dict[str, Any]
         "rule_adopted": rule_adopted,
         "decision_changed": decision_changed,
         "score_benefited": score_benefited,
+        "u2_clause_metrics": u2_clause_metrics,
+        "research_roi": research_roi,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Step 6: CV <-> Real Kaggle LB Calibration, Account Sync TODO, Watchdog & Wave-Pack
+# ---------------------------------------------------------------------------
+def _candidate_dev_map(run_dir: Path, state: dict[str, Any]) -> dict[str, float]:
+    """Map candidate_record_id / candidate_name / task_id -> verified local dev score."""
+    out: dict[str, float] = {}
+    for rec in (state.get("candidates") or []):
+        if not isinstance(rec, dict):
+            continue
+        ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
+        val = None
+        he = ret_c.get("host_evaluation")
+        if isinstance(he, str) and Path(he).is_file():
+            rd = _safe_load_json(Path(he))
+            if isinstance(rd, dict) and rd.get("valid") is not False and isinstance(rd.get("value"), (int, float)):
+                val = float(rd["value"])
+        if val is None and isinstance(ret_c.get("evaluation"), dict) and isinstance(ret_c["evaluation"].get("value"), (int, float)):
+            val = float(ret_c["evaluation"]["value"])
+        if val is None:
+            continue
+        cid = str(rec.get("id") or "")
+        tid = str(rec.get("task_id") or "")
+        if cid:
+            out[cid] = val
+            out[cid.replace(":", "-")] = val
+        if tid and tid not in out:
+            out[tid] = val
+    # Also scan run/evaluations/*/RECEIPT.json directly
+    ev_dir = run_dir / "evaluations"
+    if ev_dir.is_dir():
+        for rec_p in sorted(ev_dir.glob("*/RECEIPT.json")):
+            rd = _safe_load_json(rec_p)
+            if isinstance(rd, dict) and rd.get("valid") is not False and isinstance(rd.get("value"), (int, float)):
+                out.setdefault(rec_p.parent.name, float(rd["value"]))
+    return out
+
+
+def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
+    """Build cross-run CV <-> Real Kaggle MID LB calibration pairs & detect direction reversals."""
+    pairs: list[dict[str, Any]] = []
+    reversals: list[dict[str, Any]] = []
+    for rr in run_roots:
+        run_root = Path(rr).resolve()
+        run_dir = run_root / "run"
+        cfg = _safe_load_json(run_root / "run-meta" / "CONFIG.json") or _safe_load_json(run_dir / "CONFIG.json") or {}
+        state = _safe_load_json(run_dir / "STATE.json") or {}
+        ledger = _safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}
+        mode = str(
+            (cfg.get("selection") or {}).get("mode")
+            or (cfg.get("evaluation") or {}).get("mode")
+            or "max"
+        )
+        sign = 1.0 if mode == "max" else -1.0
+        comp = str(ledger.get("competition") or cfg.get("competition") or run_root.name)
+        t0_lb = (cfg.get("mid_submissions") or {}).get("t0_public_score")
+        dev_map = _candidate_dev_map(run_dir, state)
+        items = list((ledger.get("items") or {}).values()) if isinstance(ledger.get("items"), dict) else []
+        scored_items = [
+            it for it in items
+            if isinstance(it, dict) and it.get("phase") == "scored" and isinstance(it.get("public_score"), (int, float))
+        ]
+        scored_items.sort(key=lambda x: float(x.get("created_epoch") or 0.0))
+        prev_dev: float | None = None
+        prev_lb: float | None = None
+        for it in scored_items:
+            cid_rec = str(it.get("candidate_record_id") or "")
+            cand_name = str(it.get("candidate") or "")
+            tid = str(it.get("task_id") or "")
+            local_dev = dev_map.get(cid_rec)
+            if local_dev is None:
+                local_dev = dev_map.get(cand_name)
+            if local_dev is None:
+                local_dev = dev_map.get(tid)
+            real_lb = float(it["public_score"])
+            if tid == "t0-baseline" and t0_lb is None:
+                t0_lb = real_lb
+            delta_t0_lb = round(sign * (real_lb - float(t0_lb)), 6) if isinstance(t0_lb, (int, float)) else None
+            delta_dev_prev = round(sign * (local_dev - prev_dev), 6) if (local_dev is not None and prev_dev is not None) else None
+            delta_lb_prev = round(sign * (real_lb - prev_lb), 6) if prev_lb is not None else None
+            rev = bool(
+                delta_dev_prev is not None
+                and delta_lb_prev is not None
+                and abs(delta_dev_prev) > 1e-9
+                and abs(delta_lb_prev) > 1e-9
+                and (delta_dev_prev * delta_lb_prev < 0)
+            )
+            entry = {
+                "run_name": run_root.name,
+                "competition": comp,
+                "mode": mode,
+                "task_id": tid,
+                "candidate_id": cid_rec or cand_name,
+                "local_dev": local_dev,
+                "real_lb": real_lb,
+                "t0_lb": float(t0_lb) if isinstance(t0_lb, (int, float)) else None,
+                "delta_lb_vs_t0": delta_t0_lb,
+                "delta_dev_vs_prev": delta_dev_prev,
+                "delta_lb_vs_prev": delta_lb_prev,
+                "direction_reversal": rev,
+                "account_name": it.get("account_name"),
+                "kaggle_owner": it.get("kaggle_owner"),
+                "submission_ref": it.get("submission_ref"),
+                "artifact_path": it.get("submission_csv") or it.get("bundle_dir") or it.get("workspace"),
+            }
+            pairs.append(entry)
+            if rev:
+                reversals.append(entry)
+            if local_dev is not None:
+                prev_dev = local_dev
+            prev_lb = real_lb
+    return {
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "total_scored_pairs": len(pairs),
+        "reversal_count": len(reversals),
+        "pairs": pairs,
+        "reversals": reversals,
+    }
+
+
+def render_cv_lb_calibration_md(cal: dict[str, Any]) -> str:
+    lines = [
+        "# Cross-Competition Local CV <-> Real Kaggle LB Calibration",
+        f"- Generated (UTC): `{cal['generated_utc']}`",
+        f"- Scored MID pairs: `{cal['total_scored_pairs']}` | Direction reversals: `{cal['reversal_count']}`",
+        "",
+        "| Run | Competition | Mode | Candidate | Local Dev | Real LB | Delta vs T0 LB | Reversal? | Account / Ref |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :---: | :--- |",
+    ]
+    if not cal["pairs"]:
+        lines.append("| _(none)_ | - | - | - | - | - | - | - | - |")
+    for p in cal["pairs"]:
+        dev_s = f"{p['local_dev']:.6f}" if isinstance(p["local_dev"], (int, float)) else "-"
+        lb_s = f"{p['real_lb']:.6f}"
+        dt0 = f"{p['delta_lb_vs_t0']:+.6f}" if isinstance(p["delta_lb_vs_t0"], (int, float)) else "-"
+        rev_s = "YES" if p["direction_reversal"] else "no"
+        acc_s = f"{p.get('account_name') or '-'} ({p.get('submission_ref') or '-'})"
+        lines.append(
+            f"| `{p['run_name']}` | `{p['competition']}` | `{p['mode']}` | `{p['candidate_id']}` | "
+            f"{dev_s} | {lb_s} | {dt0} | {rev_s} | {acc_s} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def extract_account_sync_todo(cal: dict[str, Any], primary_owner: str = "zhitaoz") -> dict[str, Any]:
+    """Identify pool-account scored submissions that beat T0 (or are run-best) and need primary sync review."""
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for p in cal.get("pairs") or []:
+        by_run.setdefault(p["run_name"], []).append(p)
+    todos: list[dict[str, Any]] = []
+    for rname, plist in sorted(by_run.items()):
+        mode = plist[0]["mode"]
+        sign = 1.0 if mode == "max" else -1.0
+        best = max(plist, key=lambda x: sign * float(x["real_lb"]))
+        owner = str(best.get("kaggle_owner") or "")
+        beat_t0 = best.get("delta_lb_vs_t0") is None or float(best["delta_lb_vs_t0"]) > 0
+        if owner and owner.lower() != primary_owner.lower() and beat_t0:
+            todos.append({
+                "run_name": rname,
+                "competition": best["competition"],
+                "mode": mode,
+                "candidate_id": best["candidate_id"],
+                "pool_account": best.get("account_name"),
+                "kaggle_owner": owner,
+                "real_lb": best["real_lb"],
+                "t0_lb": best.get("t0_lb"),
+                "delta_lb_vs_t0": best.get("delta_lb_vs_t0"),
+                "submission_ref": best.get("submission_ref"),
+                "artifact_path": best.get("artifact_path"),
+                "action": f"Verify compliance & sync to primary `{primary_owner}` if above current primary LB",
+            })
+    return {
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "primary_owner": primary_owner,
+        "count": len(todos),
+        "items": todos,
+    }
+
+
+def render_account_sync_todo_md(sync: dict[str, Any]) -> str:
+    lines = [
+        f"# Primary Account Sync Checklist (Target: `{sync['primary_owner']}`)",
+        f"- Generated (UTC): `{sync['generated_utc']}`",
+        f"- Pool-account leaders needing primary review: `{sync['count']}`",
+        "",
+        "| Run | Competition | Best Pool Candidate | Pool Account (Ref) | Real LB | T0 LB | Delta vs T0 | Artifact Path |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    if not sync["items"]:
+        lines.append("| _(none)_ | - | - | - | - | - | - | - |")
+    for it in sync["items"]:
+        t0_s = f"{it['t0_lb']:.6f}" if isinstance(it["t0_lb"], (int, float)) else "-"
+        dt0 = f"{it['delta_lb_vs_t0']:+.6f}" if isinstance(it["delta_lb_vs_t0"], (int, float)) else "-"
+        lines.append(
+            f"| `{it['run_name']}` | `{it['competition']}` | `{it['candidate_id']}` | "
+            f"`{it['pool_account']}` ({it['submission_ref']}) | {it['real_lb']:.6f} | {t0_s} | {dt0} | `{it['artifact_path']}` |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def watch_runs(run_roots: list[Path], sched_files: list[Path] | None = None) -> dict[str, Any]:
+    """Fast (<2s) read-only live watchdog across active runs & GPU scheduler files."""
+    summaries = [inspect_single_run(Path(r)) for r in run_roots]
+    sched_issues = inspect_sched_files(sched_files)
+    rows: list[dict[str, Any]] = []
+    red_count = 0
+    yellow_count = 0
+    for rs in summaries:
+        reds: list[str] = []
+        yellows: list[str] = []
+        if rs["stderr_bytes"] > 0:
+            reds.append(f"stderr={rs['stderr_bytes']}B")
+        if rs["status"] in ("failed", "error"):
+            reds.append(f"status={rs['status']}")
+        if rs["gpu_sched_failures"] or rs["gpu_remote_silent_deaths"]:
+            n_sf = len(rs["gpu_sched_failures"])
+            n_sd = len(rs["gpu_remote_silent_deaths"])
+            lbl = "+".join(x for x in (f"sched={n_sf}" if n_sf else "", f"0ms_dead={n_sd}" if n_sd else "") if x)
+            if rs.get("gpu_errors_recovered"):
+                yellows.append(f"recovered_gpu({lbl})")
+            else:
+                reds.append(f"active_gpu_err({lbl})")
+        if rs["gpu_zero_used_elapsed_min"] is not None:
+            if rs["gpu_zero_used_elapsed_min"] >= 45.0:
+                reds.append(f"0s_gpu_after_{rs['gpu_zero_used_elapsed_min']}m")
+            else:
+                yellows.append(f"0s_gpu_warmup_{rs['gpu_zero_used_elapsed_min']}m")
+        if rs["gpu_workspace_mismatch"]:
+            reds.append("gpu_ws_mismatch")
+        if rs["delivery_contract_errors"]:
+            yellows.append(f"delivery_err={len(rs['delivery_contract_errors'])}")
+        if rs["mid_stalled_items"]:
+            yellows.append(f"mid_stall={len(rs['mid_stalled_items'])}")
+        if rs["mid_failed_items"]:
+            yellows.append(f"mid_fail={len(rs['mid_failed_items'])}")
+        if rs["mid_enabled"] and rs["mid_quota_status"] in ("quota_unavailable", "error"):
+            yellows.append(f"mid_quota={rs['mid_quota_reason'] or rs['mid_quota_status']}")
+        if rs["cost_closed_epoch_set"] and rs["status"] == "running":
+            reds.append("cost_closed_epoch_set")
+        if rs["orientation_bytes"] > 3072:
+            yellows.append(f"orient={rs['orientation_bytes']}B")
+        health = "RED" if reds else ("YELLOW" if yellows else "GREEN")
+        if health == "RED":
+            red_count += 1
+        elif health == "YELLOW":
+            yellow_count += 1
+        rows.append({
+            "run_name": rs["run_name"],
+            "competition": rs["competition"],
+            "health": health,
+            "status": rs["status"],
+            "elapsed_min": rs["elapsed_minutes"],
+            "dispatches": rs["total_dispatches"],
+            "valid_cands": rs["valid_candidate_count"],
+            "best_dev": rs["best_dev_score"],
+            "gpu_used_s": rs["gpu_used_seconds"],
+            "gpu_budget_s": rs["gpu_budget_seconds"],
+            "gpu_jobs": rs["gpu_job_count"],
+            "mid_scored": rs["mid_scored_count"],
+            "mid_pending": rs["mid_pending_count"],
+            "best_mid_lb": rs["best_mid_public_score"],
+            "reds": reds,
+            "yellows": yellows,
+        })
+    if sched_issues:
+        red_count += len(sched_issues)
+    return {
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "runs_checked": len(rows),
+        "red_alerts": red_count,
+        "yellow_alerts": yellow_count,
+        "rows": rows,
+        "sched_issues": sched_issues,
+    }
+
+
+def render_watch_md(w: dict[str, Any]) -> str:
+    lines = [
+        "# Live RSI Watchdog Snapshot (Zero-LLM Read-Only)",
+        f"- Generated (UTC): `{w['generated_utc']}`",
+        f"- Runs checked: `{w['runs_checked']}` | RED: `{w['red_alerts']}` | YELLOW: `{w['yellow_alerts']}` | Stale GPU leases: `{len(w['sched_issues'])}`",
+        "",
+        "| Health | Run | Status | Elapsed | Dispatches / Valid | Best Dev | GPU Used / Budget | MID (Scored/Pend/BestLB) | Alerts |",
+        "| :---: | :--- | :--- | ---: | :--- | ---: | :--- | :--- | :--- |",
+    ]
+    for r in w["rows"]:
+        el = f"{r['elapsed_min']}m" if r["elapsed_min"] is not None else "-"
+        bd = f"{r['best_dev']:.6f}" if isinstance(r["best_dev"], (int, float)) else "-"
+        gpu_s = f"{int(r['gpu_used_s'])}s/{int(r['gpu_budget_s'])}s ({r['gpu_jobs']})" if r["gpu_budget_s"] else "CPU"
+        lb_s = f"{r['best_mid_lb']:.6f}" if isinstance(r["best_mid_lb"], (int, float)) else "-"
+        mid_s = f"{r['mid_scored']}/{r['mid_pending']}/{lb_s}"
+        alerts = ", ".join(r["reds"] + r["yellows"]) or "ok"
+        lines.append(
+            f"| **{r['health']}** | `{r['run_name']}` | `{r['status']}` | {el} | "
+            f"{r['dispatches']}/{r['valid_cands']} | {bd} | {gpu_s} | {mid_s} | {alerts} |"
+        )
+    if w["sched_issues"]:
+        lines.extend(["", "## Stale Active GPU Leases"])
+        for iss in w["sched_issues"]:
+            lines.append(f"- `{iss['sched_file']}` job=`{iss['job_id']}` host=`{iss['host']}` idx=`{iss['index']}` pid_dead=`{iss['pid_dead']}` overdue=`{iss['overdue_seconds']}s`")
+    return "\n".join(lines) + "\n"
+
+
+def build_wave_pack(
+    run_roots: list[Path],
+    out_dir: Path,
+    *,
+    sched_files: list[Path] | None = None,
+    update_record_path: Path | None = None,
+    primary_owner: str = "zhitaoz",
+) -> dict[str, Any]:
+    """Step 1 one-shot deterministic wave evidence pack for parallel U v2 postmortem."""
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    roots = [Path(r).resolve() for r in run_roots]
+
+    summaries = [inspect_single_run(r) for r in roots]
+    sched_issues = inspect_sched_files(sched_files)
+    findings = synthesize_findings(summaries, sched_issues=sched_issues)
+    diag_payload = {
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "runs": summaries,
+        "sched_issues": sched_issues,
+        "findings": findings,
+    }
+    (out_dir / "DIAGNOSIS.json").write_text(json.dumps(diag_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "DIAGNOSIS.md").write_text(render_diagnosis_md(diag_payload) + "\n", encoding="utf-8")
+
+    cal = extract_cv_lb_calibration(roots)
+    (out_dir / "CV_LB_CALIBRATION.json").write_text(json.dumps(cal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "CV_LB_CALIBRATION.md").write_text(render_cv_lb_calibration_md(cal), encoding="utf-8")
+
+    sync = extract_account_sync_todo(cal, primary_owner=primary_owner)
+    (out_dir / "ACCOUNT_SYNC_TODO.json").write_text(json.dumps(sync, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "ACCOUNT_SYNC_TODO.md").write_text(render_account_sync_todo_md(sync), encoding="utf-8")
+
+    audits: list[dict[str, Any]] = []
+    if update_record_path and Path(update_record_path).is_file():
+        for r in roots:
+            try:
+                audits.append(audit_p_adoption(r, Path(update_record_path)))
+            except Exception as exc:
+                audits.append({"run_dir": str(r), "error": str(exc)})
+        (out_dir / "U2_AUDIT.json").write_text(json.dumps({"generated_utc": datetime.now(timezone.utc).isoformat(), "audits": audits}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        alines = [
+            "# U -> P Adoption, u2 Clause & Research ROI Audit",
+            "",
+            "| Run | P Matched | New Clause | Frontier Share | Valid Cand Rate | Merge Share | Paper/Deep Calls | Improving Cands | Rollback Hits |",
+            "| :--- | :--- | :---: | ---: | ---: | ---: | :--- | ---: | :--- |",
+        ]
+        for a in audits:
+            if "error" in a:
+                alines.append(f"| `{Path(a['run_dir']).name}` | ERROR | - | - | - | - | - | - | {a['error']} |")
+                continue
+            ra = a["rule_adopted"]
+            u2 = a["u2_clause_metrics"]
+            rr = a["research_roi"]
+            fs = f"{u2['frontier_request_share']:.1%}" if isinstance(u2.get("frontier_request_share"), (int, float)) else "-"
+            alines.append(
+                f"| `{Path(a['run_dir']).parent.name}` | `{ra['matched_version']}` | {ra['new_clause_present']} | "
+                f"{fs} | {u2['valid_candidate_rate']:.1%} | {u2['merge_task_share']:.1%} | "
+                f"{rr['total_paper_search_count']}/{rr['total_deep_research_count']} | {rr['candidates_improving_dev']} | "
+                f"{', '.join(u2['rollback_triggers_hit']) or 'none'} |"
+            )
+        (out_dir / "U2_AUDIT.md").write_text("\n".join(alines) + "\n", encoding="utf-8")
+
+    # Compact WAVE_BRIEF.md for parallel read-only subagents & main U agent
+    wlines = [
+        "# U v2 Wave Postmortem Evidence Brief",
+        f"- Generated (UTC): `{diag_payload['generated_utc']}`",
+        f"- Runs bundled: `{len(summaries)}` | Findings: `{len(findings)}` | CV↔LB Pairs: `{cal['total_scored_pairs']}` (Reversals: `{cal['reversal_count']}`) | Sync TODOs: `{sync['count']}`",
+        "",
+        "## Per-Run Compact Digest",
+        "| Run | Competition | Status | Dispatches/Valid | Best Dev (`cand`) | T0 LB -> Best MID LB | GPU Used | Paper/Deep | Findings |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    run_findings: dict[str, list[str]] = {}
+    for f in findings:
+        for rn in f["runs_affected"]:
+            run_findings.setdefault(rn, []).append(f["id"].split("-")[0] + "-" + f["id"].split("-")[1])
+    for s in summaries:
+        bd = f"{s['best_dev_score']:.6f} (`{s['best_dev_candidate']}`)" if isinstance(s["best_dev_score"], (int, float)) else "-"
+        t0_s = f"{s['t0_public_score']:.6f}" if isinstance(s["t0_public_score"], (int, float)) else "-"
+        bm_s = f"{s['best_mid_public_score']:.6f}" if isinstance(s["best_mid_public_score"], (int, float)) else "-"
+        gpu_s = f"{int(s['gpu_used_seconds'])}s/{int(s['gpu_budget_seconds'])}s" if s["gpu_budget_seconds"] else "CPU"
+        pd_s = f"{s.get('total_paper_search_count', 0)}/{s.get('total_deep_research_count', 0)}"
+        rf_s = ",".join(run_findings.get(s["run_name"], [])) or "clean"
+        wlines.append(
+            f"| `{s['run_name']}` | `{s['competition']}` | `{s['status']}` | {s['total_dispatches']}/{s['valid_candidate_count']} | "
+            f"{bd} | {t0_s} -> {bm_s} | {gpu_s} | {pd_s} | {rf_s} |"
+        )
+    wlines.extend(["", "## Top Prioritized Findings"])
+    for f in findings[:10]:
+        wlines.append(f"- **[{f['severity'].upper()}] `{f['id']}`** (`{f['layer']}`): {f['summary']} (runs: {', '.join(f['runs_affected'])})")
+    (out_dir / "WAVE_BRIEF.md").write_text("\n".join(wlines) + "\n", encoding="utf-8")
+
+    return {
+        "out_dir": str(out_dir),
+        "runs": len(summaries),
+        "findings": [f["id"] for f in findings],
+        "cv_lb_pairs": cal["total_scored_pairs"],
+        "cv_lb_reversals": cal["reversal_count"],
+        "sync_todos": sync["count"],
+        "u2_audits": len(audits),
+        "wave_brief_md": str(out_dir / "WAVE_BRIEF.md"),
     }
 
 
@@ -1803,28 +2389,43 @@ def audit_p_adoption(run_root: Path, update_record_path: Path) -> dict[str, Any]
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Stage 1 System-RSI (U_sys) PR Machine")
+    parser = argparse.ArgumentParser(description="U v2 System-RSI Telemetry, Watchdog & Wave-Pack CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_diag = sub.add_parser("diagnose", help="Audit real run directories and output system findings")
+    p_diag = sub.add_parser("diagnose", help="Audit real run directories and output system findings (F-01..F-19)")
     p_diag.add_argument("--runs", nargs="+", required=True, help="Run root directories to audit")
+    p_diag.add_argument("--sched-files", nargs="*", default=[], help="Optional shared-gpu*-sched.json files")
     p_diag.add_argument("--out-dir", required=True, help="Output directory for DIAGNOSIS.json and DIAGNOSIS.md")
 
-    p_prep = sub.add_parser("prepare-worktree", help="Create isolated Git worktree + PROPOSAL_BRIEF.md")
+    p_watch = sub.add_parser("watch", help="Fast read-only live watchdog across active runs & GPU schedulers")
+    p_watch.add_argument("--runs", nargs="+", required=True, help="Active run root directories")
+    p_watch.add_argument("--sched-files", nargs="*", default=[], help="Optional shared-gpu*-sched.json files")
+    p_watch.add_argument("--out-dir", default=None, help="Optional output directory for WATCH_STATUS.{json,md}")
+
+    p_wave = sub.add_parser("wave-pack", help="Compile full Step-1 postmortem evidence pack for a wave of runs")
+    p_wave.add_argument("--runs", nargs="+", required=True, help="Run root directories in the wave")
+    p_wave.add_argument("--sched-files", nargs="*", default=[], help="Optional shared-gpu*-sched.json files")
+    p_wave.add_argument("--update-record", default=None, help="Optional UPDATE_RECORD.json for generalized U2/ROI audit")
+    p_wave.add_argument("--primary-owner", default="zhitaoz", help="Primary Kaggle owner for ACCOUNT_SYNC_TODO")
+    p_wave.add_argument("--out-dir", required=True, help="Output directory for wave evidence pack")
+
+    p_prep = sub.add_parser("prepare-worktree", help="Create isolated Git worktree + L1/L2 PROPOSAL_BRIEF.md")
     p_prep.add_argument("--repo-root", required=True)
     p_prep.add_argument("--base-ref", required=True)
     p_prep.add_argument("--proposal-id", required=True)
     p_prep.add_argument("--worktree-dir", required=True)
     p_prep.add_argument("--diagnosis", required=True)
+    p_prep.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
 
-    p_ver = sub.add_parser("verify", help="Run Gate 0/1/A/B objective checks and generate PR_REVIEW_BUNDLE.md")
+    p_ver = sub.add_parser("verify", help="Delegate Gate 0/1/A/B objective checks to immutable tcb_gate.py")
     p_ver.add_argument("--worktree", required=True)
     p_ver.add_argument("--base-ref", required=True)
     p_ver.add_argument("--venv-python", required=True)
     p_ver.add_argument("--out-dir", required=True)
+    p_ver.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
     p_ver.add_argument("--live-network-smoke", action="store_true")
 
-    p_prom = sub.add_parser("promote", help="Human-gated promotion into PAIRED_REPOS.json (defaults to dry-run)")
+    p_prom = sub.add_parser("promote", help="Delegate human-gated promotion to immutable tcb_gate.py")
     p_prom.add_argument("--worktree", required=True)
     p_prom.add_argument("--report", required=True)
     p_prom.add_argument("--release-id", required=True)
@@ -1832,18 +2433,21 @@ def main(argv: list[str] | None = None) -> int:
     p_prom.add_argument("--based-on", default="v4-zoo-venv-20261124")
     p_prom.add_argument("--scope", required=True)
     p_prom.add_argument("--apply", action="store_true")
+    p_prom.add_argument("--confirm-l2-review", action="store_true")
 
-    p_aud = sub.add_parser("audit-update", help="Verify U -> P -> next-round decision traceability against a run")
+    p_aud = sub.add_parser("audit-update", help="Verify U -> P -> next-round adoption, u2 clauses, & research ROI")
     p_aud.add_argument("--run", required=True, help="Target run root or run/ directory")
     p_aud.add_argument("--update-record", required=True, help="Path to candidate UPDATE_RECORD.json")
 
     args = parser.parse_args(argv)
     if args.cmd == "diagnose":
         summaries = [inspect_single_run(Path(r)) for r in args.runs]
-        findings = synthesize_findings(summaries)
+        sched_issues = inspect_sched_files([Path(s) for s in args.sched_files])
+        findings = synthesize_findings(summaries, sched_issues=sched_issues)
         payload = {
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "runs": summaries,
+            "sched_issues": sched_issues,
             "findings": findings,
         }
         out_dir = Path(args.out_dir).resolve()
@@ -1853,6 +2457,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"out_dir": str(out_dir), "runs": len(summaries), "findings": [f["id"] for f in findings]}, ensure_ascii=False))
         return 0
 
+    if args.cmd == "watch":
+        w = watch_runs([Path(r) for r in args.runs], [Path(s) for s in args.sched_files])
+        md = render_watch_md(w)
+        if args.out_dir:
+            od = Path(args.out_dir).resolve()
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "WATCH_STATUS.json").write_text(json.dumps(w, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            (od / "WATCH_STATUS.md").write_text(md, encoding="utf-8")
+        print(md)
+        return 1 if w["red_alerts"] > 0 else 0
+
+    if args.cmd == "wave-pack":
+        res = build_wave_pack(
+            [Path(r) for r in args.runs],
+            Path(args.out_dir),
+            sched_files=[Path(s) for s in args.sched_files],
+            update_record_path=Path(args.update_record) if args.update_record else None,
+            primary_owner=args.primary_owner,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
     if args.cmd == "prepare-worktree":
         res = prepare_worktree(
             repo_root=Path(args.repo_root),
@@ -1860,6 +2486,7 @@ def main(argv: list[str] | None = None) -> int:
             proposal_id=args.proposal_id,
             worktree_dir=Path(args.worktree_dir),
             diagnosis_path=Path(args.diagnosis),
+            scope=args.scope,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
@@ -1871,9 +2498,12 @@ def main(argv: list[str] | None = None) -> int:
             venv_python=Path(args.venv_python),
             out_dir=Path(args.out_dir),
             live_network=args.live_network_smoke,
+            scope=args.scope,
         )
         print(json.dumps({
             "all_gates_passed": rep["all_gates_passed"],
+            "scope": rep["scope"],
+            "review_level": rep["review_level"],
             "report_json": rep["report_json"],
             "review_bundle_md": rep["review_bundle_md"],
         }, indent=2, ensure_ascii=False))
@@ -1888,6 +2518,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             based_on=args.based_on,
             apply=args.apply,
+            confirm_l2_review=args.confirm_l2_review,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0

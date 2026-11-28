@@ -752,6 +752,18 @@ class Controller:
             self.plugins = PluginManager.from_config(self.config)
             self.state = read_json(self.root / 'STATE.json')
             self.check_implementation()
+            if (self.state.get('status') == 'stopped'
+                    and time.time() < float((self.config.get('budget') or {}).get('deadline_epoch', 0) or 0)):
+                self.state['status'] = 'running'
+                self.state.pop('selection', None)
+                cost_p = self.root / 'COST.json'
+                if cost_p.is_file():
+                    cost_d = read_json(cost_p)
+                    if isinstance(cost_d, dict) and 'closed_epoch' in cost_d:
+                        cost_d.pop('closed_epoch', None)
+                        write_json(cost_p, cost_d)
+                self.event('resume.reopened_stopped', {'epoch': time.time()})
+                self.save()
             if self.state.get('status') == 'running' and (self.root / 'STOP').exists():
                 (self.root / 'STOP').unlink()
                 self.event('resume.cleared_stop', {'epoch': time.time()})
@@ -2066,6 +2078,10 @@ class Controller:
             ws = (self.state.get('tasks', {}).get(tid) or {}).get('workspace', '-')
             line = (self.state.get('tasks', {}).get(tid) or {}).get('task', {}).get('line_id', rec.get('family', '-'))
             summary = str(ret.get('conclusion') or ret.get('reason') or '').replace('\n', ' ').replace('|', '/')[:100]
+            if (summary.startswith('Candidate files registered; Host scoring and delivery qualification pending')
+                    and dev_val is not None):
+                dv_ok = (ret.get('delivery_validation') or {}).get('valid') is not False
+                summary = f"Host-verified dev={dev_val:.6f} (delivery={'valid' if dv_ok else 'invalid'})"
             if ranked_row.get('lb_source') == 'ledger_unretrievable' and ranked_row.get('unretrievable_public_score') is not None:
                 summary = f"[LB_UNAVAILABLE={ranked_row['unretrievable_public_score']:.6g}] {summary}"[:100]
             elif ranked_row.get('file_match') is False and ranked_row.get('scored_file'):
@@ -2880,12 +2896,12 @@ class Controller:
         return orient_p
 
     def _append_orientation_env_facts(self, tid, env_facts):
-        """Deduplicate and append verified Executor env_facts to ORIENTATION.md (capped at ~4 KB)."""
+        """Deduplicate and append verified Executor env_facts to ORIENTATION.md (capped at 2 KB)."""
         if not isinstance(env_facts, list) or not env_facts:
             return
         orient_p = self._ensure_orientation_skeleton()
         mirror_p = self.root / 'live' / 'ORIENTATION.md'
-        max_bytes = 4096
+        max_bytes = 2048
         try:
             current_text = orient_p.read_text(encoding='utf-8')
         except OSError:
@@ -2897,7 +2913,7 @@ class Controller:
         for raw in env_facts:
             if not isinstance(raw, str):
                 continue
-            clean = re.sub(r'\s+', ' ', raw.strip())[:240]
+            clean = re.sub(r'\s+', ' ', raw.strip())[:160]
             if not clean:
                 continue
             norm = clean.lower()
@@ -3490,7 +3506,8 @@ class Controller:
                 for key in (str(c_dir), str(orig_dir) if orig_dir else None, str(ws) if ws else None):
                     if key and key not in (str(common), str(Path(self.config['task']['startpoint']).resolve())):
                         candidate_by_source[key] = record['id']
-        source = str(Path(task['startpoint']).resolve())
+        sp_raw = Path(task['startpoint'])
+        source = str((sp_raw if sp_raw.is_absolute() else (self.root / sp_raw)).resolve())
         if source not in allowed:
             raise ValueError('Startpoint is not a common input or an explicitly returned candidate directory')
         resolved_source = allowed[source]
@@ -4553,7 +4570,21 @@ class Controller:
                 prior = record['return'].get('delivery_validation') or {}
                 if prior.get('valid') and prior.get('candidate') and prior.get('receipt'):
                     delivery_settings['known_results'].append({'candidate': prior['candidate'], 'receipt': prior['receipt']})
-            request.update(delivery_candidate=result['candidate'].get('delivery_path'),
+            deliv_cand = result['candidate'].get('delivery_path')
+            if (isinstance(deliv_cand, str) and deliv_cand
+                    and self._is_competition() and not self._is_kernels_only_competition()):
+                dp = Path(deliv_cand)
+                if dp.is_dir() and not (dp / 'kernel-metadata.json').is_file():
+                    expected_sub = str((self.config.get('mid_submissions') or {}).get('submission_filename') or 'submission.csv')
+                    if (dp / expected_sub).is_file():
+                        deliv_cand = str((dp / expected_sub).resolve())
+                    elif (dp / 'submission.csv').is_file():
+                        deliv_cand = str((dp / 'submission.csv').resolve())
+                    else:
+                        csvs = sorted(p for p in dp.iterdir() if p.is_file() and p.suffix.lower() == '.csv')
+                        if len(csvs) == 1:
+                            deliv_cand = str(csvs[0].resolve())
+            request.update(delivery_candidate=deliv_cand,
                            delivery_validation=delivery_settings,
                            delivery_input_error=result.get('delivery_input_error'))
             if self._allow_readonly_symlinks():
