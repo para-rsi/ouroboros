@@ -537,6 +537,197 @@ class KaggleAccountPoolTests(unittest.TestCase):
             self.assertEqual(len(apis['acct1'].pushed_kernels), 1)
             self.assertEqual(len(apis['acct2'].pushed_kernels), 2)
 
+    def test_type_c_long_key_checkpoints_do_not_collide_in_staging_or_kernel_push(self):
+        class CaptureKernelApi(FakePoolKaggleApi):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.pushed_sources = []
+
+            def kernels_push(self, folder, timeout='3600'):
+                meta = json.loads((Path(folder) / 'kernel-metadata.json').read_text())
+                code = (Path(folder) / meta['code_file']).read_text()
+                self.pushed_sources.append((meta['id'], code))
+                return super().kernels_push(folder, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool_path = _write_pool(root, [
+                {'name': 'acct1', 'owner': 'owner1', 'priority': 1, 'reserve_final': 0},
+                {'name': 'acct2', 'owner': 'owner2', 'priority': 2, 'reserve_final': 0},
+            ])
+            apis = {
+                'acct1': CaptureKernelApi('owner1', daily_limit=5, is_kernels=True, public_score='0.71'),
+                'acct2': CaptureKernelApi('owner2', daily_limit=5, is_kernels=True, public_score='0.79'),
+            }
+            factory = lambda acc: apis[acc['name']]
+            run_dir = root / 'run'
+            tid = 't8-maskfirst-cap-variant'
+            ws = run_dir / 'tasks' / tid
+            req_dir = run_dir / 'control' / 'mid-director-requests'
+            req_dir.mkdir(parents=True)
+            for idx in (1, 2):
+                bdir = ws / f'bundle_{idx}'
+                bdir.mkdir(parents=True)
+                (bdir / 'infer.py').write_text(f"print('CAND_VERSION_{idx}')\n")
+                (bdir / 'kernel-metadata.json').write_text(json.dumps({
+                    'code_file': 'infer.py', 'language': 'python', 'kernel_type': 'script',
+                    'enable_gpu': True, 'enable_internet': False,
+                }))
+                sub = ws / f'sub_{idx}.csv'
+                sub.write_text(f'id,y\n1,0.{idx}\n')
+                (req_dir / f'{tid}-{idx}.json').write_text(json.dumps({
+                    'task_id': tid, 'workspace': str(ws), 'candidate': f'{tid}-{idx}',
+                    'bundle_dir': str(bdir), 'submission_csv': str(sub),
+                    'replay_argv': [], 'replay_gpu_mib': 0, 'development_evidence': [], 'source_references': [],
+                }))
+            val_script = root / 'ok_val.py'
+            val_script.write_text(
+                "import json, sys; from pathlib import Path\n"
+                "Path(sys.argv[4]).write_text(json.dumps({'valid': True, 'delivery_valid': 1.0}))\n"
+            )
+            import sys as _sys
+            settings = {
+                'enabled': True, 'competition': 'name-that-llm', 'is_kernels_only': True,
+                'max_mid': 2, 'prefix': 'zzt-ntl', 'account_pool_file': str(pool_path),
+                'delivery_validation': {
+                    'metric': 'delivery_valid', 'mode': 'max',
+                    'command': [_sys.executable, str(val_script), '{candidate}', '{workspace}', '{development_candidate}', '{output}'],
+                },
+            }
+            fb = None
+            for _ in range(10):
+                fb = mid_publisher.step_once(run_dir, settings, {tid: str(ws)}, api_factory=factory)
+            by_cand = {x['candidate']: x for x in fb['items']}
+            self.assertEqual(by_cand[f'{tid}-1']['phase'], 'scored')
+            self.assertEqual(by_cand[f'{tid}-2']['phase'], 'scored')
+            self.assertEqual(len(apis['acct1'].pushed_sources), 1)
+            self.assertEqual(len(apis['acct2'].pushed_sources), 1)
+            # Candidate 1 on acct1 MUST push CAND_VERSION_1; Candidate 2 on acct2 MUST push CAND_VERSION_2!
+            self.assertIn('CAND_VERSION_1', apis['acct1'].pushed_sources[0][1])
+            self.assertTrue(apis['acct1'].pushed_sources[0][0].startswith('owner1/'))
+            self.assertIn('CAND_VERSION_2', apis['acct2'].pushed_sources[0][1])
+            self.assertTrue(apis['acct2'].pushed_sources[0][0].startswith('owner2/'))
+            ledger = json.loads((run_dir / 'control/MID_LEDGER.json').read_text())
+            it1 = ledger['items'][f'{tid}::{tid}-1']
+            it2 = ledger['items'][f'{tid}::{tid}-2']
+            self.assertNotEqual(it1['kernel_dir'], it2['kernel_dir'])
+            self.assertNotEqual(it1['delivery_check']['receipt'], it2['delivery_check']['receipt'])
+
+    def test_type_c_cross_run_pool_occupancy_deferred_failover_and_single_replay(self):
+        import sys as _sys
+
+        class TogglePendingApi(FakePoolKaggleApi):
+            def __init__(self, *args, hold_pending=False, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.hold_pending = hold_pending
+
+            def competition_submit_code(self, file_name, message, competition, kernel, kernel_version, quiet=True):
+                res = super().competition_submit_code(file_name, message, competition, kernel, kernel_version, quiet=quiet)
+                if self.hold_pending:
+                    self.subs[-1].status = 'SubmissionStatus.PENDING'
+                    self.subs[-1].public_score = None
+                return res
+
+        def _stage(run_dir: Path, tid: str, cand: str, tag: str, replay_argv=()):
+            ws = run_dir / 'tasks' / tid
+            b = ws / 'bundle'
+            b.mkdir(parents=True, exist_ok=True)
+            (b / 'infer.py').write_text(f"print('{tag}')\n")
+            (b / 'kernel-metadata.json').write_text(json.dumps({
+                'code_file': 'infer.py', 'language': 'python', 'kernel_type': 'script',
+                'enable_gpu': True, 'enable_internet': False,
+            }))
+            (ws / 'MID.json').write_text(json.dumps({
+                'candidate': cand, 'bundle_dir': 'bundle', 'submission_csv': '',
+                'replay_argv': list(replay_argv), 'replay_gpu_mib': 0,
+                'development_evidence': [], 'source_references': [],
+            }))
+            return str(ws)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool_path = _write_pool(root, [
+                {'name': 'acct1', 'owner': 'owner1', 'priority': 1, 'reserve_final': 0},
+                {'name': 'acct2', 'owner': 'owner2', 'priority': 2, 'reserve_final': 0},
+            ])
+            # Part A: Cross-run Type C occupancy + zero duplicate replay while queued
+            apis = {
+                'acct1': TogglePendingApi('owner1', daily_limit=5, is_kernels=True, hold_pending=True, public_score='0.71'),
+                'acct2': TogglePendingApi('owner2', daily_limit=5, is_kernels=True, hold_pending=True, public_score='0.72'),
+            }
+            factory = lambda acc: apis[acc['name']]
+            run_a = root / 'run_a'
+            run_b = root / 'run_b'
+            ws_a1 = _stage(run_a, 'ta1', 'ca1', 'a1')
+            ws_a2 = _stage(run_a, 'ta2', 'ca2', 'a2')
+            replay_log = root / 'replay_hits.txt'
+            ws_b1 = _stage(
+                run_b, 'tb1', 'cb1', 'b1',
+                replay_argv=[_sys.executable, '-c', f"open({str(replay_log)!r}, 'a').write('hit\\n')"],
+            )
+            settings_a = {'enabled': True, 'competition': 'name-that-llm', 'is_kernels_only': True, 'max_mid': 2, 'prefix': 'ra', 'account_pool_file': str(pool_path)}
+            settings_b = {'enabled': True, 'competition': 'name-that-llm', 'is_kernels_only': True, 'max_mid': 2, 'max_in_flight': 4, 'prefix': 'rb', 'account_pool_file': str(pool_path)}
+
+            # Run A pushes BOTH acct1 & acct2 into score_wait (PENDING)
+            for _ in range(6):
+                fb_a = mid_publisher.step_once(run_a, settings_a, {'ta1': ws_a1, 'ta2': ws_a2}, api_factory=factory)
+            self.assertEqual({x['phase'] for x in fb_a['items']}, {'score_wait'})
+
+            # Run B polls 3 times while acct1 & acct2 are occupied by Run A:
+            # MUST stay queued (NOT push to acct1/acct2, NOT rejected_quota) AND run replay ONLY ONCE!
+            for _ in range(3):
+                fb_b = mid_publisher.step_once(run_b, settings_b, {'tb1': ws_b1}, api_factory=factory)
+            self.assertEqual(fb_b['items'][0]['phase'], 'queued')
+            self.assertEqual(len(apis['acct1'].pushed_kernels), 1)
+            self.assertEqual(len(apis['acct2'].pushed_kernels), 1)
+            self.assertEqual(len(replay_log.read_text().splitlines()), 1)
+
+            # Part B: Release acct1 & test transiently-busy failover on run_c!
+            # acct1 completes in run_a -> run_b claims acct1 and scores!
+            apis['acct1'].subs[-1].status = 'SubmissionStatus.COMPLETE'
+            apis['acct1'].subs[-1].public_score = '0.71'
+            apis['acct1'].hold_pending = False
+            mid_publisher.step_once(run_a, settings_a, {'ta1': ws_a1, 'ta2': ws_a2}, api_factory=factory)
+            for _ in range(6):
+                fb_b = mid_publisher.step_once(run_b, settings_b, {'tb1': ws_b1}, api_factory=factory)
+            self.assertEqual(fb_b['items'][0]['phase'], 'scored')
+            self.assertEqual(fb_b['items'][0]['account_name'], 'acct1')
+            # Still only 1 replay execution ever!
+            self.assertEqual(len(replay_log.read_text().splitlines()), 1)
+
+            # Part C: Failover when the only alternative account is transiently busy -> defers to queued, later succeeds!
+            # Use a fresh pool with equal used_today=0 so acct1 deterministically gets cc1 and acct2 gets cc2.
+            pool_path_c = _write_pool(root / 'pool_c', [
+                {'name': 'acct1', 'owner': 'owner1', 'priority': 1, 'reserve_final': 0},
+                {'name': 'acct2', 'owner': 'owner2', 'priority': 2, 'reserve_final': 0},
+            ])
+            apis_c = {
+                'acct1': TogglePendingApi('owner1', daily_limit=5, is_kernels=True, hold_pending=True, public_score='0.80'),
+                'acct2': TogglePendingApi('owner2', daily_limit=5, is_kernels=True, submit_error=RuntimeError('429 daily submission limit reached')),
+            }
+            factory_c = lambda acc: apis_c[acc['name']]
+            run_c = root / 'run_c'
+            ws_c1 = _stage(run_c, 'tc1', 'cc1', 'c1')
+            ws_c2 = _stage(run_c, 'tc2', 'cc2', 'c2')
+            settings_c = {'enabled': True, 'competition': 'name-that-llm', 'is_kernels_only': True, 'max_mid': 2, 'prefix': 'rc', 'account_pool_file': str(pool_path_c)}
+            for _ in range(6):
+                fb_c = mid_publisher.step_once(run_c, settings_c, {'tc1': ws_c1, 'tc2': ws_c2}, api_factory=factory_c)
+            by_c = {x['candidate']: x for x in fb_c['items']}
+            self.assertEqual(by_c['cc1']['phase'], 'score_wait', by_c)
+            # cc2 hit 429 on acct2 while acct1 was transiently busy -> deferred to queued, NOT failed!
+            self.assertEqual(by_c['cc2']['phase'], 'queued', by_c['cc2'])
+
+            # Now cc1 finishes on acct1 -> cc2 automatically claims acct1 and scores!
+            apis_c['acct1'].subs[-1].status = 'SubmissionStatus.COMPLETE'
+            apis_c['acct1'].subs[-1].public_score = '0.80'
+            apis_c['acct1'].hold_pending = False
+            for _ in range(8):
+                fb_c = mid_publisher.step_once(run_c, settings_c, {'tc1': ws_c1, 'tc2': ws_c2}, api_factory=factory_c)
+            by_c = {x['candidate']: x for x in fb_c['items']}
+            self.assertEqual(by_c['cc1']['phase'], 'scored')
+            self.assertEqual(by_c['cc2']['phase'], 'scored')
+            self.assertEqual(by_c['cc2']['account_name'], 'acct1')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -60,6 +60,16 @@ def _slugify(value, max_len=36):
     return (cleaned[:max_len].strip('-') or 'item')
 
 
+def _unique_slug(value, max_len=40):
+    """Build a bounded collision-free slug preserving full candidate identity via SHA-256 suffix."""
+    text = str(value or '')
+    cleaned = KAGGLE_SLUG_RE.sub('-', text.lower()).strip('-')
+    digest = hashlib.sha256(text.encode('utf-8')).hexdigest()[:8]
+    head_len = max(1, max_len - len(digest) - 1)
+    head = (cleaned[:head_len].strip('-') or 'item')
+    return f'{head}-{digest}'
+
+
 def _is_transient_net_error(exc):
     queue = [exc]
     seen = set()
@@ -490,12 +500,14 @@ def sync_requests(run_dir, workspaces, settings, *, quota=None, api_factory=None
             'is_kernels_only': bool(ledger.get('is_kernels_only')),
             'quota_consumed': False,
             'created_epoch': now,
+            'phase_entered_epoch': now,
             'updated_epoch': now,
         }
         if _quota_consumed_count(ledger) >= max_mid or precheck_failures >= max_attempts:
             entry.update(phase='rejected_quota', error='Run-wide MID slot limit reached')
         else:
             entry['phase'] = 'queued'
+        entry['phase_timestamps'] = {entry['phase']: now}
         items[key] = entry
     ledger['updated_epoch'] = time.time()
     save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
@@ -611,7 +623,7 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
         dv_cfg = delivery_validator(dv_target, req, item)
     if isinstance(dv_cfg, dict) and dv_cfg.get('command'):
         from rsi_ml.candidate_evaluation import evaluate
-        ev_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key']) / 'delivery-check'
+        ev_dir = Path(run_dir) / 'mid-staging' / _unique_slug(item['key'], 48) / 'delivery-check'
         raw_dev = req.get('development_candidate')
         if not raw_dev:
             for cand_ev in (req.get('development_evidence') or []):
@@ -719,8 +731,8 @@ def _find_kernel_dir(bundle_dir):
 def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     comp = (settings or {}).get('competition') or ''
     prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 18)
-    tag = _slugify(item['key'], 22)
-    staging = Path(run_dir) / 'mid-staging' / _slugify(item['key'], 40)
+    tag = _unique_slug(item['key'], 22)
+    staging = Path(run_dir) / 'mid-staging' / _unique_slug(item['key'], 48)
     upload = staging / 'upload'
     kernel = staging / 'kernel'
     if upload.exists():
@@ -913,7 +925,7 @@ def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=Fal
     )
     if int(item.get('account_failovers', 0) or 0) >= max_failovers:
         return False
-    chosen, _ = pool.claim_account(
+    chosen, probed = pool.claim_account(
         comp,
         claim_key,
         retry_net=_retry_net,
@@ -922,8 +934,36 @@ def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=Fal
         count_today=count_utc_today_submissions,
         exclude_accounts=set(item.get('tried_accounts') or ()) | set(busy_accounts or ()),
         utc_today=utc_today,
+        type_c_exclusive=bool(item.get('is_kernels_only')),
     )
     if chosen is None:
+        tried_set = set(item.get('tried_accounts') or ())
+        busy_set = set(busy_accounts or ())
+        has_busy_alt = any(
+            r.get('name') not in tried_set
+            and r.get('eligible')
+            and int(r.get('effective_available', 0) or 0) > 0
+            and (r.get('type_c_busy') or r.get('name') in busy_set)
+            for r in (probed or ())
+        )
+        if has_busy_alt:
+            for stale_key in (
+                'account_name', 'account_owner', 'account_reserve_final',
+                'submit_attempted', 'submit_message', 'submission_ref', 'submit_net_retries',
+            ):
+                item.pop(stale_key, None)
+            if item.get('is_kernels_only'):
+                for k_key in ('dataset', 'dataset_created', 'kernel', 'kernel_dir', 'kernel_version', 'upload_dir'):
+                    item.pop(k_key, None)
+            item['account_failovers'] = int(item.get('account_failovers', 0) or 0) + 1
+            item.setdefault('failover_history', []).append({
+                'from': old_acc,
+                'to': None,
+                'reason': ('deferred_all_busy:' + str(reason))[:160],
+                'epoch': time.time(),
+            })
+            item['phase'] = 'queued'
+            return 'deferred'
         return False
     _bind_pool_account(item, chosen)
     item['account_failovers'] = int(item.get('account_failovers', 0) or 0) + 1
@@ -982,14 +1022,25 @@ def _reconcile_submission_ref(api, competition, msg):
 
 
 def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None, deadline_epoch=None, pool=None, utc_today=None):
-    phase = item['phase']
-    if phase in TERMINAL_PHASES:
+    prev_phase = item['phase']
+    if prev_phase in TERMINAL_PHASES:
         return item
+    phase = prev_phase
     comp = ledger.get('competition') or (settings or {}).get('competition')
     reserve = int((ledger.get('quota') or {}).get('reserve_final', (settings or {}).get('reserve_final', 1)) or 1)
     claim_key = _claim_key_for(run_dir, item) if pool is not None else None
     active_phases = _ACTIVE_PHASES
     busy_type_c = _busy_type_c_accounts(ledger, exclude_key=item.get('key')) if item.get('is_kernels_only') else set()
+
+    def _stamp_phase(it):
+        now_ts = time.time()
+        it['updated_epoch'] = now_ts
+        if it.get('phase') != prev_phase:
+            it['phase_entered_epoch'] = now_ts
+            it.setdefault('phase_timestamps', {})[it['phase']] = now_ts
+        elif 'phase_entered_epoch' not in it:
+            it['phase_entered_epoch'] = it.get('created_epoch') or now_ts
+        return it
 
     def _resolve_item_api():
         if api is not None:
@@ -1006,6 +1057,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 count_today=count_utc_today_submissions,
                 exclude_accounts=set(item.get('tried_accounts') or ()) | busy_type_c,
                 utc_today=utc_today,
+                type_c_exclusive=bool(item.get('is_kernels_only')),
             )
             if chosen is None:
                 raise RuntimeError('All pool accounts exhausted or ineligible for this competition')
@@ -1014,8 +1066,15 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
 
     try:
         if phase == 'queued':
-            next_phase = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
+            cached_next = item.get('local_check_next_phase')
+            if isinstance(cached_next, str) and cached_next in active_phases:
+                next_phase = cached_next
+            else:
+                next_phase = _run_local_check(item, settings, run_dir, ledger, delivery_validator, deadline_epoch)
+                if next_phase in active_phases:
+                    item['local_check_next_phase'] = next_phase
             if next_phase in active_phases and pool is not None and api is None:
+                tried_set = set(item.get('tried_accounts') or ())
                 chosen, probed = pool.claim_account(
                     comp,
                     claim_key,
@@ -1023,17 +1082,20 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     find_competition=_find_competition,
                     field_getter=_field,
                     count_today=count_utc_today_submissions,
-                    exclude_accounts=set(item.get('tried_accounts') or ()) | busy_type_c,
+                    exclude_accounts=tried_set | busy_type_c,
                     preferred_account=item.get('account_name'),
                     utc_today=utc_today,
+                    type_c_exclusive=bool(item.get('is_kernels_only')),
                 )
                 if chosen is None:
-                    if busy_type_c and any(
-                        r.get('name') in busy_type_c
+                    has_busy_alt = any(
+                        r.get('name') not in tried_set
                         and r.get('eligible')
                         and int(r.get('effective_available', 0) or 0) > 0
+                        and (r.get('type_c_busy') or r.get('name') in busy_type_c)
                         for r in (probed or ())
-                    ):
+                    )
+                    if has_busy_alt:
                         item['phase'] = 'queued'
                     else:
                         item['phase'] = 'rejected_quota'
@@ -1062,8 +1124,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         upload_dir=str(upload) if upload is not None else None)
             if upload is None or dataset_ref is None:
                 item['phase'] = 'kernel_push'
-                item['updated_epoch'] = time.time()
-                return item
+                return _stamp_phase(item)
             if item.get('dataset_created'):
                 resp = cur_api.dataset_create_version(str(upload), f"mid {item['candidate']}", quiet=True,
                                                       convert_to_csv=False, dir_mode='zip')
@@ -1111,7 +1172,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             raw_status = str(_field(resp, 'status', default='')).upper()
             if 'COMPLETE' in raw_status:
                 sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
-                out_dir = Path(run_dir) / 'mid-staging' / _slugify(item['key'], 40) / 'kernel-output'
+                out_dir = Path(run_dir) / 'mid-staging' / _unique_slug(item['key'], 48) / 'kernel-output'
                 out_dir.mkdir(parents=True, exist_ok=True)
                 _retry_net(lambda: cur_api.kernels_output(item['kernel'], str(out_dir),
                                                           file_pattern=rf'^{re.escape(sub_name)}$',
@@ -1144,19 +1205,21 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         item['phase'] = 'score_wait'
                         if pool is not None:
                             pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
-                        item['updated_epoch'] = time.time()
-                        return item
+                        return _stamp_phase(item)
                 has_acc_reserve = item.get('account_reserve_final') is not None
                 item_reserve = int(item['account_reserve_final']) if has_acc_reserve else reserve
                 if not _live_remaining_before_submit(cur_api, comp, item_reserve, allow_zero_reserve=has_acc_reserve, utc_today=utc_today):
-                    if pool is not None and _failover_item_account(
-                        item, settings, run_dir, pool, comp,
-                        exhausted=True, reason='live_quota_exhausted', utc_today=utc_today,
-                        busy_accounts=busy_type_c,
-                    ):
-                        if item.get('is_kernels_only'):
-                            item['updated_epoch'] = time.time()
-                            return item
+                    fo_res = (
+                        _failover_item_account(
+                            item, settings, run_dir, pool, comp,
+                            exhausted=True, reason='live_quota_exhausted', utc_today=utc_today,
+                            busy_accounts=busy_type_c,
+                        )
+                        if pool is not None else False
+                    )
+                    if fo_res:
+                        if fo_res == 'deferred' or item.get('is_kernels_only'):
+                            return _stamp_phase(item)
                         continue
                     raise RuntimeError('Daily quota exhausted when reserving final submission slot')
                 item['submit_attempted'] = True
@@ -1217,14 +1280,14 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     is_q = kaggle_pool.is_quota_error(submit_exc)
                     is_e = kaggle_pool.is_eligibility_error(submit_exc)
                     if pool is not None and (is_q or is_e):
-                        if _failover_item_account(
+                        fo_res = _failover_item_account(
                             item, settings, run_dir, pool, comp,
                             exhausted=is_q, ineligible=is_e, reason=str(submit_exc)[:160], utc_today=utc_today,
                             busy_accounts=busy_type_c,
-                        ):
-                            if item.get('is_kernels_only'):
-                                item['updated_epoch'] = time.time()
-                                return item
+                        )
+                        if fo_res:
+                            if fo_res == 'deferred' or item.get('is_kernels_only'):
+                                return _stamp_phase(item)
                             continue
                     raise
         elif phase == 'score_wait':
@@ -1270,11 +1333,10 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             item['phase'] = 'failed'
             item['error'] = str(error)[:400]
             if pool is not None:
-                pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
+                pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today, release_type_c=True)
     if pool is not None and item.get('phase') in TERMINAL_PHASES:
-        pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
-    item['updated_epoch'] = time.time()
-    return item
+        pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today, release_type_c=True)
+    return _stamp_phase(item)
 
 
 def sanitize_feedback(ledger, task_id=None):

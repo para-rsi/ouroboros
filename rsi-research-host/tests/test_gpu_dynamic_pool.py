@@ -379,6 +379,59 @@ class DynamicGpuPoolTests(unittest.TestCase):
             self.assertEqual(len(launch_calls), 1)
             self.assertEqual(r3.get('error'), 'allocation')
 
+    def test_remote_reaped_finished_job_is_collected_read_only_on_route_resume(self):
+        self.write_policy({'schema_version': 1, 'hosts': {'gpu52': {'enabled': True, 'indices': [0]}}})
+        work = self.root / 'rt/workspaces/ws-resume-remote'
+        (work / 'control').mkdir(parents=True)
+        (work / 'data').mkdir()
+        (self.root / 'rt/data').mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + 120
+        job_id = 'j-rem-reaped'
+        # Simulate prior reservation that remote watchdog reaped (active=False, rc=0) before POOL_RESULT.json wrote
+        with patch.object(self.pool, '_nvidia', side_effect=lambda h: self.fake_cards('gpu52') if h == 'gpu52' else []):
+            alloc = self.pool.allocate(job_id, 4096, deadline, host='gpu52', cid=work.name)
+        self.assertEqual(alloc['status'], 'reserved')
+        self.pool.release(job_id, ended={'kind': 'gpu52', 'rc': 0, 'reason': 'remote_finished_after_controller_exit'})
+        self.assertFalse(self.pool.binding(job_id)['active'])
+
+        # Pre-seed matching REQUEST.json without POOL_RESULT.json
+        ev = self.pool.EVIDENCE_ROOT / job_id
+        ev.mkdir(parents=True, exist_ok=True)
+        req = dict(
+            job_id=job_id, mib=4096, command=['python3', 'train.py'], workspace=str(work.resolve()),
+            data_view=None, deadline_epoch=deadline, host='gpu52', push_paths=[],
+            outputs=['out.txt'], avoid_shared=False, prefer_whole=True,
+        )
+        (ev / 'REQUEST.json').write_text(json.dumps(req, indent=2) + '\n')
+
+        ops = []
+
+        class FakeRemoteGPU:
+            def __init__(self, settings, workspace, evidence):
+                self.settings = settings
+
+            def handle(self, payload):
+                ops.append(payload['op'])
+                if payload['op'] == 'status':
+                    return {'ok': True, 'ActiveState': 'inactive', 'ExecMainStatus': '0'}
+                if payload['op'] == 'logs':
+                    return {'ok': True, 'stdout': 'remote-done-log\n', 'stderr': ''}
+                if payload['op'] == 'pull':
+                    return {'ok': True, 'pulled': list(payload.get('paths') or [])}
+                raise AssertionError(f"Unexpected mutating op during read-only collection: {payload}")
+
+        with patch('rsi_ml.remote_gpu.RemoteGPU', FakeRemoteGPU), \
+             patch.object(self.pool, 'wait_alloc', side_effect=AssertionError('must not re-allocate reaped remote job')):
+            res = self.pool.route(
+                job_id, 4096, ['python3', 'train.py'], deadline_epoch=deadline,
+                workspace=work, host='gpu52', outputs=['out.txt'],
+            )
+        self.assertTrue(res['terminal'])
+        self.assertTrue(res['turn']['completed'])
+        self.assertEqual(ops, ['status', 'logs', 'pull'])
+        self.assertEqual((ev / 'stdout.log').read_text(), 'remote-done-log\n')
+        self.assertTrue((ev / 'POOL_RESULT.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

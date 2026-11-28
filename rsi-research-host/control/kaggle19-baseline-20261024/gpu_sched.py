@@ -764,12 +764,20 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         return result
     setup_started = time.time()
     bridge = RemoteGPU(settings, workspace, evidence)
-    # A controller may die after remote admission. Inspect its deterministic job
-    # identity before issuing start, including when the start reply was lost.
-    _mark_started(job, unit='rsi-g52-'+workspace.name+'-'+job+'.service',
-                  cid=workspace.name, owner_pid=os.getpid(), evidence=str(evidence))
+    collect_only = bool(allocation.get('_collect_only') or allocation.get('active') is False)
+    if not collect_only:
+        # A controller may die after remote admission. Inspect its deterministic job
+        # identity before issuing start, including when the start reply was lost.
+        _mark_started(job, unit='rsi-g52-'+workspace.name+'-'+job+'.service',
+                      cid=workspace.name, owner_pid=os.getpid(), evidence=str(evidence))
     receipt = bridge.handle({'op':'status','name':job})
     if not receipt.get('ok') and receipt.get('error','').startswith('Unknown job;'):
+        if collect_only:
+            ended_info = allocation.get('ended') if isinstance(allocation.get('ended'), dict) else {}
+            result={'allocation':allocation,'turn':{'completed':False},'terminal':True,'remote':receipt,
+                    'release':{'status':'already_released','ended':ended_info}}
+            (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
+            return result
         if time.time() >= deadline:
             result={'turn':{'completed':False},'terminal':True,
                     'release':release(job,{'kind':allocation['host'],'rc':124,'not_started':True})}
@@ -806,9 +814,10 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         if not receipt.get('ok'):
             receipt = bridge.handle({'op':'status','name':job})
     if not receipt.get('ok'):
-        _mark_started(job, retained_unknown=True)
+        if not collect_only:
+            _mark_started(job, retained_unknown=True)
         result={'turn':{'completed':False},'status':'unknown','remote':receipt,
-                'terminal':False,'release':{'status':'retained_unknown'}}
+                'terminal':False,'release':{'status':'already_released' if collect_only else 'retained_unknown'}}
     else:
         status = receipt
         while status.get('ActiveState') in ('active','activating') and time.time() < deadline:
@@ -818,9 +827,10 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         if status.get('ActiveState') in ('active','activating'):
             status = bridge.handle({'op':'stop','name':job})
         if not status.get('ok') or status.get('ActiveState') not in ('inactive','failed'):
-            _mark_started(job, retained_unknown=True)
+            if not collect_only:
+                _mark_started(job, retained_unknown=True)
             result={'allocation':allocation,'turn':{'completed':False},'status':'unknown',
-                    'terminal':False,'remote':status,'release':{'status':'retained_unknown'}}
+                    'terminal':False,'remote':status,'release':{'status':'already_released' if collect_only else 'retained_unknown'}}
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
             return result
         logs = bridge.handle({'op':'logs','name':job})
@@ -831,8 +841,13 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
         log_summary = _publish_workspace_logs(workspace, job, out_text, err_text)
         rc = int(status.get('ExecMainStatus',1))
         transferred=bridge.handle({'op':'pull','paths':settings['outputs']}) if settings.get('outputs') else {'ok':True}
+        rel_info = (
+            {'status': 'already_released', 'ended': allocation.get('ended')}
+            if collect_only
+            else release(job,{'kind':allocation['host'],'rc':rc})
+        )
         result = {'allocation':allocation,'turn':{'completed':rc==0 and transferred.get('ok',False)},'remote':status,
-                  'outputs':transferred,'terminal':True,'release':release(job,{'kind':allocation['host'],'rc':rc}),
+                  'outputs':transferred,'terminal':True,'release':rel_info,
                   **log_summary}
     (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
     return result
@@ -876,8 +891,13 @@ def route(job_id, mib, command, deadline_epoch=None, *, workdir=None, workspace=
         if result.is_file() and json.loads(result.read_text()).get('terminal'):
             return json.loads(result.read_text())
         cand_binding=binding(job_id)
-        if isinstance(cand_binding, dict) and cand_binding.get('status') == 'reserved' and cand_binding.get('active') is True:
-            recovered=cand_binding
+        if isinstance(cand_binding, dict) and cand_binding.get('status') == 'reserved':
+            if cand_binding.get('active') is True:
+                recovered=cand_binding
+            elif cand_binding.get('host') != 'gpu16':
+                # Remote job was already confirmed finished and released before POOL_RESULT.json
+                # was written; recover in read-only collection mode to fetch logs and outputs.
+                recovered=dict(cand_binding, _collect_only=True)
     if resumable:
         evidence.mkdir(parents=True,exist_ok=True)
         (evidence/'REQUEST.json').write_text(json.dumps(request,indent=2)+'\n')
