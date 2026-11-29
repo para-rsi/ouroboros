@@ -469,6 +469,130 @@ class MidPublisherTests(unittest.TestCase):
             fb3 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
             self.assertEqual(fb3['items'][0]['phase'], 'scored')
 
+    def test_pool_probe_transient_network_error_stays_queued_instead_of_rejected_quota(self):
+        with tempfile.TemporaryDirectory() as d:
+            run_dir = Path(d) / 'run'
+            ws = run_dir / 'tasks' / 't1' / 'workspace'
+            ws.mkdir(parents=True)
+            sub_csv = ws / 'submission.csv'
+            sub_csv.write_text('id,y\n1,0.5\n')
+            req_dir = run_dir / 'control' / 'mid-director-requests'
+            req_dir.mkdir(parents=True)
+            (req_dir / 't1-1.json').write_text(json.dumps({
+                'task_id': 't1', 'workspace': str(ws), 'candidate': 't1-1',
+                'submission_csv': str(sub_csv), 'bundle_dir': '',
+                'replay_argv': [], 'replay_gpu_mib': 0, 'development_evidence': [], 'source_references': [],
+            }))
+            api = FakeKaggleApi(daily_limit=5, is_kernels=False)
+            pool_file = Path(d) / 'pool.json'
+            pool_file.write_text(json.dumps({
+                'accounts': [{'name': 'acc1', 'owner': 'owner1', 'reserve_final': 0}]
+            }))
+            fail_flag = {'on': True}
+
+            def flaky_factory(acc):
+                if fail_flag['on']:
+                    raise ConnectionResetError(104, 'Connection reset by peer')
+                return api
+
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 2,
+                     'reserve_final': 1, 'is_kernels_only': False, 'pool_mode': True}
+            settings = {'enabled': True, 'competition': 'csv-comp', 'prefix': 'proberetry',
+                        'account_pool_file': str(pool_file)}
+            # Tick 1: transient proxy blip spanning all _retry_net attempts -> MUST stay queued, NOT rejected_quota!
+            fb1 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, quota=quota, api_factory=flaky_factory)
+            self.assertEqual(fb1['items'][0]['phase'], 'queued')
+            # Tick 2: network recovers -> claims account and advances to submit_pending!
+            fail_flag['on'] = False
+            fb2 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, quota=quota, api_factory=flaky_factory)
+            self.assertEqual(fb2['items'][0]['phase'], 'submit_pending')
+            self.assertEqual(fb2['items'][0]['account_name'], 'acc1')
+
+    def test_dataset_wait_transient_403_propagation_retries_then_succeeds(self):
+        with tempfile.TemporaryDirectory() as d:
+            run_dir = Path(d) / 'run'
+            ws = run_dir / 'tasks' / 't1' / 'workspace'
+            bundle = ws / 'bundle'
+            bundle.mkdir(parents=True)
+            (bundle / 'run.py').write_text('print("ok")\n')
+            (bundle / 'weights.bin').write_bytes(b'abc123')
+            (bundle / 'kernel-metadata.json').write_text(json.dumps({
+                'id': 'owner/test-k', 'title': 'test-k', 'code_file': 'run.py',
+                'language': 'python', 'kernel_type': 'script', 'is_private': True,
+                'enable_gpu': False, 'enable_internet': False,
+                'competition_sources': ['typec-comp'], 'dataset_sources': [], 'kernel_sources': [],
+            }))
+            req_dir = run_dir / 'control' / 'mid-director-requests'
+            req_dir.mkdir(parents=True)
+            (req_dir / 't1-1.json').write_text(json.dumps({
+                'task_id': 't1', 'workspace': str(ws), 'candidate': 't1-1',
+                'submission_csv': '', 'bundle_dir': str(bundle),
+                'replay_argv': [], 'replay_gpu_mib': 0, 'development_evidence': [], 'source_references': [],
+            }))
+
+            class Prop403Api(FakeKaggleApi):
+                def __init__(self):
+                    super().__init__(daily_limit=5, is_kernels=True)
+                    self.ds_checks = 0
+
+                def dataset_status(self, dataset):
+                    self.ds_checks += 1
+                    if self.ds_checks <= 2:
+                        raise RuntimeError(
+                            "403 Client Error: Forbidden for url: https://api.kaggle.com/v1/datasets.DatasetApiService/GetDatasetStatus | "
+                            'body={"error":{"code":403,"message":"Permission \'datasets.get\' was denied","status":"PERMISSION_DENIED"}}'
+                        )
+                    return 'ready'
+
+            api = Prop403Api()
+            quota = {'status': 'ready', 'competition': 'typec-comp', 'max_mid': 2,
+                     'reserve_final': 1, 'is_kernels_only': True}
+            settings = {'enabled': True, 'competition': 'typec-comp', 'prefix': 'envedatest',
+                        'is_kernels_only': True, 'owner': 'owner'}
+            # Tick 1: local check -> dataset_push
+            fb1 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb1['items'][0]['phase'], 'dataset_push')
+            # Tick 2: dataset_push -> dataset_wait
+            fb2 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb2['items'][0]['phase'], 'dataset_wait')
+            # Tick 3 & 4: transient 403 datasets.get -> stays in dataset_wait (NOT failed!)
+            fb3 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb3['items'][0]['phase'], 'dataset_wait')
+            fb4 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb4['items'][0]['phase'], 'dataset_wait')
+            # Tick 5: ACL propagated -> returns 'ready' -> advances to kernel_push!
+            fb5 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb5['items'][0]['phase'], 'kernel_push')
+
+    def test_submit_pending_pre_submit_connection_reset_retries_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            run_dir = Path(d) / 'run'
+            ws = run_dir / 'tasks' / 't1' / 'workspace'
+            ws.mkdir(parents=True)
+            sub_csv = ws / 'submission.csv'
+            sub_csv.write_text('id,y\n1,0.5\n')
+            req_dir = run_dir / 'control' / 'mid-director-requests'
+            req_dir.mkdir(parents=True)
+            (req_dir / 't1-1.json').write_text(json.dumps({
+                'task_id': 't1', 'workspace': str(ws), 'candidate': 't1-1',
+                'submission_csv': str(sub_csv), 'bundle_dir': '',
+                'replay_argv': [], 'replay_gpu_mib': 0, 'development_evidence': [], 'source_references': [],
+            }))
+            api = FakeKaggleApi(daily_limit=5, is_kernels=False)
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 2,
+                     'reserve_final': 1, 'is_kernels_only': False}
+            settings = {'enabled': True, 'competition': 'csv-comp', 'prefix': 'netreset'}
+            fb1 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb1['items'][0]['phase'], 'submit_pending')
+            # Simulate ConnectionResetError during pre-submit quota check (before competition_submit is called)
+            with patch.object(mid_publisher, '_live_remaining_before_submit',
+                              side_effect=ConnectionResetError(104, 'Connection reset by peer')):
+                fb2 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb2['items'][0]['phase'], 'submit_pending')
+            # Next tick succeeds cleanly
+            fb3 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb3['items'][0]['phase'], 'score_wait')
+
 
 if __name__ == '__main__':
     unittest.main()

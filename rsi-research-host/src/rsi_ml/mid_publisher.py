@@ -1048,7 +1048,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
         if pool is None:
             return None
         if not item.get('account_name'):
-            chosen, _ = pool.claim_account(
+            chosen, probed = pool.claim_account(
                 comp,
                 claim_key,
                 retry_net=_retry_net,
@@ -1060,6 +1060,12 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 type_c_exclusive=bool(item.get('is_kernels_only')),
             )
             if chosen is None:
+                tried_set = set(item.get('tried_accounts') or ())
+                if any(
+                    r.get('name') not in tried_set and str(r.get('reason') or '').startswith('probe_error:')
+                    for r in (probed or ())
+                ):
+                    raise ConnectionError('Transient Kaggle pool probe error; retrying on next tick')
                 raise RuntimeError('All pool accounts exhausted or ineligible for this competition')
             _bind_pool_account(item, chosen)
         return _retry_net(lambda: pool.get_api(item['account_name']))
@@ -1095,13 +1101,30 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         and (r.get('type_c_busy') or r.get('name') in busy_type_c)
                         for r in (probed or ())
                     )
+                    probe_errs = [
+                        str(r.get('reason') or '')
+                        for r in (probed or ())
+                        if r.get('name') not in tried_set and str(r.get('reason') or '').startswith('probe_error:')
+                    ]
                     if has_busy_alt:
                         item['phase'] = 'queued'
+                    elif probe_errs:
+                        retries = int(item.get('pool_probe_retries', 0) or 0) + 1
+                        max_probe = max(1, int((settings or {}).get('max_pool_probe_retries', 6) or 6))
+                        item['pool_probe_retries'] = retries
+                        item['last_transient_error'] = f'pool probe transient error ({probe_errs[0]})'
+                        if retries <= max_probe:
+                            item['phase'] = 'queued'
+                        else:
+                            item['phase'] = 'failed'
+                            item['quota_consumed'] = False
+                            item['error'] = f'Kaggle pool probe failed after {retries} attempts: {probe_errs[0]}'
                     else:
                         item['phase'] = 'rejected_quota'
                         item['quota_consumed'] = False
                         item['error'] = 'All pool accounts exhausted or ineligible for this competition'
                 else:
+                    item.pop('pool_probe_retries', None)
                     _bind_pool_account(item, chosen)
                     item['phase'] = next_phase
             else:
@@ -1146,7 +1169,24 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             item['phase'] = 'dataset_wait'
         elif phase == 'dataset_wait':
             cur_api = _resolve_item_api()
-            st = str(_retry_net(lambda: cur_api.dataset_status(item['dataset']))).strip().lower()
+            try:
+                st = str(_retry_net(lambda: cur_api.dataset_status(item['dataset']))).strip().lower()
+            except Exception as ds_exc:
+                err_txt = kaggle_pool.format_api_error(ds_exc, max_len=240).lower()
+                is_prop_race = (
+                    ('403' in err_txt and ('datasets.get' in err_txt or 'permission_denied' in err_txt or 'forbidden' in err_txt))
+                    or ('404' in err_txt and 'not found' in err_txt)
+                )
+                if is_prop_race:
+                    prop_retries = int(item.get('dataset_wait_prop_retries', 0) or 0) + 1
+                    max_prop = max(1, int((settings or {}).get('max_dataset_propagation_retries', 8) or 8))
+                    if prop_retries <= max_prop:
+                        item['dataset_wait_prop_retries'] = prop_retries
+                        item['last_transient_error'] = kaggle_pool.format_api_error(ds_exc, max_len=240)
+                        item['updated_epoch'] = time.time()
+                        return _stamp_phase(item)
+                raise
+            item.pop('dataset_wait_prop_retries', None)
             if 'ready' in st:
                 item['phase'] = 'kernel_push'
             elif 'error' in st or 'fail' in st:
@@ -1313,8 +1353,23 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     item['submission_status'] = st
                     raise RuntimeError(f'Kaggle scoring error: {err_desc or st}')
     except Exception as error:
-        if phase in ('dataset_wait', 'kernel_wait', 'score_wait') and _is_transient_net_error(error):
-            item['last_transient_error'] = str(error)[:240]
+        if (
+            phase in ('dataset_wait', 'kernel_wait', 'score_wait')
+            or (phase == 'submit_pending' and not item.get('submit_attempted'))
+        ) and _is_transient_net_error(error):
+            if phase == 'submit_pending':
+                retries = int(item.get('submit_net_retries', 0) or 0) + 1
+                item['submit_net_retries'] = retries
+                max_retries = max(1, int((settings or {}).get('max_submit_net_retries', 3) or 3))
+                if retries > max_retries:
+                    item['phase'] = 'failed'
+                    item['error'] = kaggle_pool.format_api_error(error, max_len=400)
+                    if pool is not None:
+                        pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today, release_type_c=True)
+                else:
+                    item['last_transient_error'] = str(error)[:240]
+            else:
+                item['last_transient_error'] = str(error)[:240]
         elif (
             pool is not None
             and phase in ('dataset_push', 'kernel_push')
