@@ -198,6 +198,94 @@ class DeepResearchPluginTests(unittest.TestCase):
             self.assertIn('2611.31158v1', res['summary'])
             self.assertTrue((ws / res['report_path']).is_file())
 
+    def test_domains_split_web_noise_filter_paywall_skip_and_ranking_balance(self):
+        site_hosts, topics = deep_research._split_domains(['github.com', 'https://www.kaggle.com/code', 'square packing', 'arxiv.org'])
+        self.assertEqual(site_hosts, ['github.com', 'kaggle.com', 'arxiv.org'])
+        self.assertEqual(topics, ['square packing'])
+        terms = deep_research._query_terms('tilted band', ['github.com', 'kaggle.com'], {'arxiv_queries': ['unit square packing']}, context_hint='squares-in-squares')
+        self.assertNotIn('github', terms)
+        self.assertNotIn('kaggle', terms)
+        self.assertIn('square', terms)
+
+        raw_web = [
+            {'title': 'Patent', 'url': 'https://patentimages.storage.googleapis.com/x/US5966335.pdf'},
+            {'title': 'Spam AR', 'url': 'https://www.aiketra.com/ar/tools/kaggle.html'},
+            {'title': 'Proxy', 'url': 'https://pubs-acs-org-443.webvpna.lzu.edu.cn/doi/1'},
+            {'title': 'Hyper DE', 'url': 'https://hyper.ai/de/papers/emnlp__2025__1265'},
+            {'title': 'Hyper AR', 'url': 'https://hyper.ai/ar/papers/emnlp__2025__1265'},
+            {'title': 'IEEE Paywall', 'url': 'https://ieeexplore.ieee.org/document/11771123'},
+            {'title': 'PDF Paper', 'url': 'https://example.org/paper.pdf'},
+            {'title': 'GH Repo', 'url': 'https://github.com/coleygroup/ms-pred'},
+        ]
+        cleaned = deep_research._clean_and_rank_web(raw_web, site_hosts=['github.com'])
+        urls = [r['url'] for r in cleaned]
+        self.assertEqual(urls[0], 'https://github.com/coleygroup/ms-pred')
+        self.assertFalse(any('patentimages' in u or 'aiketra' in u or 'webvpna' in u for u in urls))
+        self.assertEqual(sum('hyper.ai' in u for u in urls), 1)
+        fetchable = deep_research._select_fetch_candidates(cleaned, fetch_top=2)
+        self.assertEqual([r['url'] for r in fetchable], ['https://github.com/coleygroup/ms-pred', 'https://hyper.ai/de/papers/emnlp__2025__1265'])
+
+        # Classic cited paper with code beats 0-citation 2026 preprint with equal relevance
+        p_new_zero = {'title': 'Unit square packing note', 'abstract': 'unit square packing', 'year': 2026, 'cited_by_count': 0, 'sources': ['arxiv'], 'published': '2026-11-25'}
+        p_classic_code = {'title': 'Unit square packing solver', 'abstract': 'unit square packing code is available at github.com/x/y', 'year': 2024, 'cited_by_count': 80, 'sources': ['openalex', 'arxiv'], 'published': '2024-06-01'}
+        ranked = deep_research._rank_papers([p_new_zero, p_classic_code], 2026, terms={'unit', 'square', 'packing'}, max_papers=2)
+        self.assertEqual(ranked[0]['title'], 'Unit square packing solver')
+
+    def test_summary_lines_extracts_tldr_and_sections_and_strips_raw_appendix(self):
+        md = (
+            "> **TL;DR**: 命中 `coleygroup/ms-pred` ICEBERG 2.1，但 MassSpecGym 权重仅覆盖正离子。\n\n"
+            "## 1. 关键前沿突破与文献清单\n"
+            "- `coleygroup/ms-pred` 提供 ICEBERG 2.1。\n\n"
+            "## 2. 可迁移的核心算法思路与假设\n"
+            "- 用 `msg_all` 从头重训并显式输入碰撞能。\n\n"
+            "## 3. 优先验证与精读建议\n"
+            "1. 在干净 4 折上实测 spectra/s 吞吐。\n"
+        )
+        lines = deep_research._extract_summary_lines(md, limit=3)
+        self.assertEqual(len(lines), 3)
+        self.assertIn('TL;DR', lines[0])
+        self.assertIn('msg_all', lines[1])
+        self.assertIn('spectra/s', lines[2])
+        full_report = "# Deep Research Report\n\n- **Question**: test\n\n---\n" + md + "\n---\n## Raw Retrieved Papers\n" + ("X" * 10000)
+        body = deep_research.extract_synthesis_body(full_report, max_chars=2600)
+        self.assertIn('msg_all', body)
+        self.assertNotIn('Raw Retrieved Papers', body)
+        self.assertLess(len(body), 1000)
+
+    def test_context_hint_and_site_query_propagated_via_service_binding(self):
+        captured = {}
+        def fake_chat(messages, **kwargs):
+            if 'planner' in messages[0]['content']:
+                captured['planner_user'] = json.loads(messages[1]['content'])
+                return json.dumps({
+                    'arxiv_queries': ['unit square packing', 'tilted band packing'],
+                    'web_queries': ['unit square packing github 2026'],
+                    'anchor_papers': [],
+                })
+            return '> **TL;DR**: Found square packing repo.\n\n## 1. Top\n- a\n## 2. Ideas\n- b\n## 3. Next\n- c'
+
+        seen_web_q = []
+        seen_ax_sorts = []
+        seen_oa_sorts = []
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / 'control').mkdir()
+            (ws / 'control' / 'BASELINE_SUPPORT.json').write_text(json.dumps({
+                'research_context_hint': 'competition=squares-in-squares | Pack n unit squares in a square',
+            }))
+            with patch.object(deep_research, '_chat_completion', side_effect=fake_chat), \
+                 patch.object(academic, 'search_arxiv', side_effect=lambda q, **kw: seen_ax_sorts.append(kw.get('sort')) or []), \
+                 patch.object(academic, 'search_openalex', side_effect=lambda q, **kw: seen_oa_sorts.append(kw.get('sort')) or []), \
+                 patch.object(search, 'search', side_effect=lambda q, **kw: seen_web_q.append(q) or [{'title': 'jlevy/squares', 'url': 'https://github.com/jlevy/squares', 'summary': 'packing'}]), \
+                 patch.object(search, 'fetch', return_value=('jlevy/squares', 'unit square packing')):
+                res = service.execute('deep_research', {'question': '有限长度倾斜带端部构造', 'domains': ['github.com'], 'fetch_top': 1}, ws, time.time() + 120)
+            self.assertEqual(res['status'], 'ok')
+            self.assertIn('squares-in-squares', captured['planner_user']['context_hint'])
+            self.assertEqual(captured['planner_user']['preferred_sites'], ['github.com'])
+            self.assertTrue(any('site:github.com' in q for q in seen_web_q))
+            self.assertIn('relevance', seen_ax_sorts)
+            self.assertIn('citations', seen_oa_sorts)
+
 
 if __name__ == '__main__':
     unittest.main()

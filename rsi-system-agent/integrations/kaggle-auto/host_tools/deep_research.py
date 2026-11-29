@@ -90,16 +90,136 @@ def _chat_completion(messages, max_tokens=1400, temperature=0.1, timeout=45.0, r
     raise TimeoutError('LLM completion deadline exhausted')
 
 
-def _fallback_plan(question, domains, seed_papers):
+_HOSTNAME_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}$', re.I)
+_NOISE_WEB_HOSTS = (
+    'patentimages.storage.googleapis.com',
+    'aiketra.com',
+    'baike.io',
+    'techbloat.com',
+    'patodiainfo.com',
+)
+_PAYWALL_FETCH_HOSTS = (
+    'ieeexplore.ieee.org',
+    'sciencedirect.com',
+    'dl.acm.org',
+    'dlnext.acm.org',
+    'onlinelibrary.wiley.com',
+    'pubs.acs.org',
+    'link.springer.com',
+    'academic.oup.com',
+)
+_LOCALE_SEG_RE = re.compile(r'^/(?:en|zh|de|ar|fr|es|ja|ko|ru|pt|th|vi|id|it|nl|pl|tr)(/|$)', re.I)
+
+
+def _split_domains(domains):
+    """Separate website hostnames (e.g. github.com) from scientific topic labels."""
+    site_hosts, topic_domains = [], []
+    for raw in (domains or []):
+        s = str(raw or '').strip()
+        if not s:
+            continue
+        low = s.lower().removeprefix('https://').removeprefix('http://').split('/', 1)[0].removeprefix('www.')
+        if _HOSTNAME_RE.match(low):
+            if low not in site_hosts:
+                site_hosts.append(low)
+        elif s not in topic_domains:
+            topic_domains.append(s)
+    return site_hosts, topic_domains
+
+
+def _clean_and_rank_web(raw_web, site_hosts=None):
+    """Deduplicate, drop noisy proxy/SEO/patent hits, collapse multi-locale mirrors, and prefer requested hosts."""
+    site_hosts = [h.lower() for h in (site_hosts or []) if h]
+    seen_url = set()
+    by_canonical = {}
+    order = []
+    for r in (raw_web or []):
+        url = (r.get('url') or '').strip()
+        if not url or url in seen_url:
+            continue
+        seen_url.add(url)
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or '').lower().removeprefix('www.')
+        if not host:
+            continue
+        if any(host == bad or host.endswith('.' + bad) for bad in _NOISE_WEB_HOSTS):
+            continue
+        if 'webvpn' in host or 'ezproxy' in host:
+            continue
+        norm_path = _LOCALE_SEG_RE.sub('/', parsed.path or '/')
+        canon = (host, norm_path.rstrip('/'))
+        is_english_or_root = not bool(_LOCALE_SEG_RE.match(parsed.path or '')) or (parsed.path or '').lower().startswith('/en/')
+        if canon in by_canonical:
+            prev_idx, prev_en = by_canonical[canon]
+            if is_english_or_root and not prev_en:
+                order[prev_idx] = r
+                by_canonical[canon] = (prev_idx, True)
+            continue
+        by_canonical[canon] = (len(order), is_english_or_root)
+        order.append(r)
+
+    def _web_priority(item):
+        idx, r = item
+        url = (r.get('url') or '').lower()
+        host = (urllib.parse.urlparse(url).hostname or '').removeprefix('www.')
+        score = 0
+        if any(host == h or host.endswith('.' + h) for h in site_hosts):
+            score += 3
+        if any(host == h or host.endswith('.' + h) for h in ('github.com', 'kaggle.com', 'openreview.net', 'huggingface.co', 'preprints.org')):
+            score += 2
+        if url.endswith('.pdf') or '.pdf#' in url:
+            score -= 1
+        return (-score, idx)
+
+    return [r for _, r in sorted(enumerate(order), key=_web_priority)]
+
+
+def _select_fetch_candidates(web_results, fetch_top):
+    """Pick top fetchable HTML pages, skipping arXiv (enriched via Atom), raw PDFs, and known 403 paywalls."""
+    out = []
+    for r in (web_results or []):
+        url = (r.get('url') or '').strip()
+        low = url.lower()
+        host = (urllib.parse.urlparse(low).hostname or '').removeprefix('www.')
+        if not host or 'arxiv.org' in host:
+            continue
+        if low.split('?', 1)[0].split('#', 1)[0].endswith('.pdf'):
+            continue
+        if any(host == pw or host.endswith('.' + pw) for pw in _PAYWALL_FETCH_HOSTS):
+            continue
+        out.append(r)
+        if len(out) >= fetch_top:
+            break
+    return out
+
+
+def extract_synthesis_body(report_text, max_chars=3200):
+    """Extract only the compact synthesized brief from a persisted dr-*.md report (stripping raw appendix)."""
+    text = str(report_text or '')
+    head = text.split('\n---\n## Raw Retrieved Papers', 1)[0]
+    parts = head.split('\n---\n', 1)
+    body = parts[1].strip() if len(parts) > 1 else head.strip()
+    if len(body) <= max_chars:
+        return body
+    cut = body[:max_chars]
+    last_nl = cut.rfind('\n')
+    if last_nl > max_chars // 2:
+        cut = cut[:last_nl]
+    return cut.rstrip() + '\n...(truncated)'
+
+
+def _fallback_plan(question, domains, seed_papers, context_hint=''):
     q = (question or '').strip()
-    ascii_tokens = [t for t in re.findall(r'[A-Za-z0-9][A-Za-z0-9._+-]*', q) if len(t) >= 2]
+    _, topic_domains = _split_domains(domains)
+    seed_text = f"{context_hint} {q}".strip() if context_hint else q
+    ascii_tokens = [t for t in re.findall(r'[A-Za-z0-9][A-Za-z0-9._+-]*', seed_text) if len(t) >= 2]
     ax_q = ' '.join(ascii_tokens[:4]) if ascii_tokens else q[:60]
     arxiv_queries = [ax_q] if ax_q else []
-    for dom in (domains or [])[:2]:
+    for dom in topic_domains[:2]:
         d = str(dom).strip()
         if d and d not in arxiv_queries:
             arxiv_queries.append(d)
-    web_queries = [q[:80]]
+    web_queries = [f"{context_hint[:60]} {q[:60]}".strip() if context_hint else q[:80]]
     if ascii_tokens:
         web_queries.append(' '.join(ascii_tokens[:6]) + f' arXiv {datetime.now().year}')
     anchors = [str(s).strip() for s in (seed_papers or []) if str(s).strip()][:3]
@@ -110,29 +230,37 @@ def _fallback_plan(question, domains, seed_papers):
     }
 
 
-def _decompose_question(question, domains, seed_papers, year_from, timeout=20.0):
+def _decompose_question(question, domains, seed_papers, year_from, timeout=20.0, context_hint=''):
     now_year = datetime.now().year
     yf = int(year_from) if year_from else max(2024, now_year - 1)
+    site_hosts, topic_domains = _split_domains(domains)
     sys_prompt = (
         'You are a scientific literature search planner. Decompose a research bottleneck into '
         'short, high-recall queries across arXiv, OpenAlex citation graphs, and web search. '
         'Return ONLY valid JSON with keys: "arxiv_queries" (4 strings), '
         '"web_queries" (3 strings), and "anchor_papers" (0-2 strings).\n'
         'Rules:\n'
-        '1. Every arxiv_query MUST be strictly 2-3 concrete English technical terms (NEVER long sentences, '
-        'NEVER pad with generic words like "optimization", "count", "method", "framework", "analysis").\n'
+        '0. DOMAIN ANCHORING: If "context_hint" is provided, anchor EVERY query strictly to that competition/problem '
+        'domain and canonical English terminology. NEVER translate ambiguous Chinese terms or acronyms into an unrelated '
+        'subfield (e.g., tilted strip for square packing != Lee codes; DQI != surface-code syndrome extraction; '
+        'model source attribution != gradient token interpretability; never query generic "Kaggle" without the task name).\n'
+        '1. Every arxiv_query MUST be strictly 2-4 concrete English technical terms anchored to the core task entity '
+        '(NEVER long sentences, NEVER pad with generic words like "optimization", "count", "method", "framework", "analysis", '
+        'and NEVER put website hostnames like "github.com" into arxiv_queries).\n'
         '2. Include at least ONE arxiv_query pairing the primary cost/metric with a major neighbor or '
-        'flagship benchmark problem while dropping narrow sub-module acronyms (to catch cross-task breakthroughs).\n'
+        'flagship benchmark problem while keeping the true domain anchor.\n'
         '3. Include at least ONE arxiv_query focused tightly on the core algorithmic primitive.\n'
-        '4. Every web_query MUST be 4-7 words. Include at least 1 English query with recent year '
-        f'({now_year}), 1 English neighbor-benchmark query with {now_year}, and 1 Chinese technical query '
+        '4. Every web_query MUST be 4-7 words. Include at least 1 English query targeting reproducible code/implementations '
+        f'(GitHub/paper) with recent year ({now_year}), 1 English neighbor-benchmark query with {now_year}, and 1 Chinese technical query '
         'when the prompt is in Chinese or fast-moving breakthroughs appear in Chinese research news/blogs.\n'
         '5. anchor_papers: 1-2 REAL, well-known seminal paper titles (exact real titles or arXiv IDs, '
         'NEVER invented generic phrases) whose recent citing papers likely contain SOTA improvements.'
     )
     user_payload = {
         'question': question,
-        'domains': list(domains or []),
+        'context_hint': (context_hint or '').strip()[:260],
+        'topic_domains': topic_domains,
+        'preferred_sites': site_hosts,
         'seed_papers': list(seed_papers or []),
         'target_year_from': yf,
         'current_year': now_year,
@@ -146,29 +274,31 @@ def _decompose_question(question, domains, seed_papers, year_from, timeout=20.0)
     )
     m = re.search(r'\{[\s\S]*\}', raw)
     plan = json.loads(m.group(0) if m else raw)
-    ax = [str(x).strip() for x in (plan.get('arxiv_queries') or []) if str(x).strip()][:4]
+    ax = [str(x).strip() for x in (plan.get('arxiv_queries') or []) if str(x).strip() and not _HOSTNAME_RE.match(str(x).strip().lower())][:4]
     wq = [str(x).strip() for x in (plan.get('web_queries') or []) if str(x).strip()][:3]
     anchors = []
     for item in list(seed_papers or []) + list(plan.get('anchor_papers') or []):
         s = str(item).strip()
         if s and s not in anchors:
             anchors.append(s)
+    fb = _fallback_plan(question, domains, seed_papers, context_hint=context_hint)
     return {
-        'arxiv_queries': ax or _fallback_plan(question, domains, seed_papers)['arxiv_queries'],
-        'web_queries': wq or _fallback_plan(question, domains, seed_papers)['web_queries'],
+        'arxiv_queries': ax or fb['arxiv_queries'],
+        'web_queries': wq or fb['web_queries'],
         'anchor_papers': anchors[:3],
     }
 
 
-def _query_terms(question, domains, plan):
+def _query_terms(question, domains, plan, context_hint=''):
+    _, topic_domains = _split_domains(domains)
     blob = ' '.join(
-        [question or '']
-        + list(domains or [])
+        [question or '', context_hint or '']
+        + topic_domains
         + list(plan.get('arxiv_queries') or [])
         + list(plan.get('web_queries') or [])
     )
     raw = re.findall(r'[A-Za-z0-9][A-Za-z0-9-]{1,}', blob.lower())
-    drop = academic._STOPWORDS | academic._SOFT_FILLER | {'arxiv', '2024', '2025', '2026', '2027', 'gate', 'gates', 'circuit', 'circuits'}
+    drop = academic._STOPWORDS | academic._SOFT_FILLER | {'arxiv', '2024', '2025', '2026', '2027', 'gate', 'gates', 'circuit', 'circuits', 'github', 'kaggle', 'openreview'}
     return {t for t in raw if t not in drop and len(t) >= 3}
 
 
@@ -177,17 +307,18 @@ def _rank_papers(papers, now_year, terms=None, max_papers=12):
 
     def score(p):
         yr = p.get('year') or 0
-        recency = 2.6 if yr >= now_year else (1.3 if yr >= now_year - 1 else 0.0)
+        recency = 0.9 if yr >= now_year else (0.5 if yr >= now_year - 1 else 0.0)
         hits = float(p.get('hit_count') or 1)
         srcs = set(p.get('sources') or [])
-        direct_bonus = 1.6 if ('arxiv' in srcs or 'web_arxiv' in srcs) else 0.0
-        web_bonus = 1.2 if 'web_arxiv' in srcs else 0.0
-        cites = math.log1p(max(0, int(p.get('cited_by_count') or 0))) * 0.35
-        text = ((p.get('title') or '') + ' ' + (p.get('abstract') or '')[:600]).lower()
+        direct_bonus = 1.4 if ('arxiv' in srcs or 'web_arxiv' in srcs) else 0.0
+        web_bonus = 1.3 if 'web_arxiv' in srcs else 0.0
+        cites = math.log1p(max(0, int(p.get('cited_by_count') or 0))) * 0.60
+        text = ((p.get('title') or '') + ' ' + (p.get('abstract') or '')[:700]).lower()
         title_l = (p.get('title') or '').lower()
-        overlap = sum(1.2 if t in title_l else 0.5 for t in terms if t in text)
-        rel = min(5.5, overlap)
-        return (rel + direct_bonus + web_bonus + recency + hits * 1.1 + cites, p.get('published') or '')
+        overlap = sum(1.3 if t in title_l else 0.55 for t in terms if t in text)
+        rel = min(6.0, overlap)
+        code_bonus = 0.8 if any(tok in text for tok in ('github.com', 'huggingface.co', 'code is available', 'open-source', 'open source', 'implementation')) else 0.0
+        return (rel + direct_bonus + web_bonus + recency + hits * 1.1 + cites + code_bonus, p.get('published') or '')
 
     ranked = sorted(papers, key=score, reverse=True)
     if len(ranked) <= max_papers:
@@ -226,7 +357,7 @@ def _fallback_synthesis(question, papers, web_results):
     return '\n'.join(lines)
 
 
-def _synthesize(question, domains, papers, web_results, fetched_pages, timeout=45.0):
+def _synthesize(question, domains, papers, web_results, fetched_pages, timeout=45.0, context_hint=''):
     now_year = datetime.now().year
     evidence_papers = []
     for p in papers[:14]:
@@ -256,10 +387,12 @@ def _synthesize(question, domains, papers, web_results, fetched_pages, timeout=4
         'NEVER fabricate arXiv IDs, titles, authors, numbers, or citations. If experimental conditions '
         'or implementation details are absent from the evidence, explicitly mark them as unverified.\n'
         'Output a concise, high-density Markdown brief (<= 3500 characters) in the same language as the '
-        'question (default Chinese if Chinese characters appear, else English) with exactly 3 sections:\n'
+        'question (default Chinese if Chinese characters appear, else English), starting with a 1-line '
+        '`> **TL;DR**: ...` (<= 220 chars, complete sentence naming the strongest grounded paper/code or explicit gap) '
+        'followed by exactly 3 sections:\n'
         '## 1. 关键前沿突破与文献清单 (Top Breakthroughs & Sources)\n'
-        '- Prioritize the newest and highest-leverage findings (especially '
-        f'{now_year - 1}–{now_year}), including exact arXiv ID / URL, date, headline improvement, and core mechanism.\n'
+        '- Prioritize the highest-leverage grounded findings (balance recent '
+        f'{now_year - 1}–{now_year} breakthroughs with high-impact reproducible baselines/code), including exact arXiv ID / URL, date, headline improvement, and core mechanism.\n'
         '## 2. 可迁移的核心算法思路与假设 (Actionable Techniques & Hypotheses)\n'
         '- Concrete algorithmic mechanisms transferable to the stated bottleneck, applicability conditions, and risks/unknowns.\n'
         '## 3. 优先验证与精读建议 (Next Reads & Experiments)\n'
@@ -267,6 +400,7 @@ def _synthesize(question, domains, papers, web_results, fetched_pages, timeout=4
     )
     payload = {
         'question': question,
+        'context_hint': (context_hint or '').strip()[:260],
         'domains': list(domains or []),
         'papers': evidence_papers,
         'web_results': evidence_web,
@@ -317,33 +451,75 @@ def _save_report(workspace, question, plan, summary, papers, web_results, warnin
         return str(path)
 
 
-def research_dedup_key(question, domains=None, year_from=None, seed_papers=None):
+def research_dedup_key(question, domains=None, year_from=None, seed_papers=None, context_hint=None):
     """Canonical normalized key for cross-turn / cross-role deep_research deduplication."""
     norm_q = re.sub(r'\s+', ' ', (question or '').strip().lower())
     norm_doms = sorted({re.sub(r'\s+', ' ', str(d).strip().lower()) for d in (domains or []) if str(d).strip()})
     norm_seeds = sorted({re.sub(r'\s+', ' ', str(s).strip().lower()) for s in (seed_papers or []) if str(s).strip()})
-    payload = json.dumps({
+    payload = {
         'q': norm_q,
         'domains': norm_doms,
         'year_from': int(year_from) if year_from is not None else None,
         'seed_papers': norm_seeds,
-    }, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+    }
+    norm_ctx = re.sub(r'\s+', ' ', (context_hint or '').strip().lower())
+    if norm_ctx:
+        payload['ctx'] = norm_ctx[:260]
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
-def _extract_summary_lines(summary, limit=3, max_line_chars=160):
-    lines = []
-    for raw in str(summary or '').splitlines():
-        s = raw.strip()
-        if not s or s.startswith('#') or s == '---':
+def _clip_sentence(text, max_chars=240):
+    s = re.sub(r'\s+', ' ', str(text or '').strip())
+    if len(s) <= max_chars:
+        return s
+    cut = s[:max_chars]
+    for sep in ('。', '; ', '；', '. ', '，', ', '):
+        pos = cut.rfind(sep)
+        if pos >= max_chars // 2:
+            return cut[:pos + len(sep)].strip()
+    return cut.rstrip() + '…'
+
+
+def _extract_summary_lines(summary, limit=3, max_line_chars=240):
+    """Extract readable, complete takeaways across TL;DR / Section 1 / Section 2 / Section 3."""
+    raw_lines = [ln.strip() for ln in str(summary or '').splitlines()]
+    tldr = None
+    sec_first = {}
+    cur_sec = 0
+    fallback = []
+    for s in raw_lines:
+        if not s or s == '---':
             continue
-        clean = re.sub(r'^[-*•\d.)\s]+', '', s).strip()
+        if s.startswith('#'):
+            m = re.search(r'\b([123])\.', s)
+            if m:
+                cur_sec = int(m.group(1))
+            continue
+        clean = re.sub(r'^(?:>\s*)*(?:[-*•]\s+|\d+[.)]\s+)?', '', s).strip()
         if not clean:
             continue
-        lines.append(clean[:max_line_chars])
-        if len(lines) >= limit:
+        if tldr is None and re.match(r'^(?:\*\*)?tl;?dr(?:\*\*)?\s*[:：]', clean, re.I):
+            tldr = _clip_sentence(clean, max_line_chars)
+            continue
+        if cur_sec in (1, 2, 3) and cur_sec not in sec_first:
+            sec_first[cur_sec] = _clip_sentence(clean, max_line_chars)
+        fallback.append(_clip_sentence(clean, max_line_chars))
+    picked = []
+    if tldr:
+        picked.append(tldr)
+    for sec_idx in ((2, 3, 1) if tldr else (1, 2, 3)):
+        item = sec_first.get(sec_idx)
+        if item and item not in picked:
+            picked.append(item)
+        if len(picked) >= limit:
             break
-    return lines
+    for item in fallback:
+        if len(picked) >= limit:
+            break
+        if item not in picked:
+            picked.append(item)
+    return picked[:limit]
 
 
 def _atomic_write_text(path, text):
@@ -469,12 +645,13 @@ def _persist_research_store(store_dir, dedup_key, question, domains, year_from, 
 
 def deep_research(question, seed_papers=None, domains=None, year_from=None,
                   max_papers=12, fetch_top=2, workspace=None, timeout=150.0,
-                  research_store_dir=None):
+                  research_store_dir=None, context_hint=None):
     """Run the 4-step host-side deep research loop and return a compact cited brief."""
     q = (question or '').strip()
     if not q:
         raise ValueError('question is required for deep_research')
-    dedup_key = research_dedup_key(q, domains=domains, year_from=year_from, seed_papers=seed_papers)
+    ctx_hint = re.sub(r'\s+', ' ', str(context_hint or '').strip())[:260]
+    dedup_key = research_dedup_key(q, domains=domains, year_from=year_from, seed_papers=seed_papers, context_hint=ctx_hint)
     if research_store_dir:
         cached = _find_cached_research(research_store_dir, dedup_key)
         if cached is not None:
@@ -483,31 +660,55 @@ def deep_research(question, seed_papers=None, domains=None, year_from=None,
     max_papers = max(3, min(20, int(max_papers or 12)))
     fetch_top = max(0, min(3, int(fetch_top if fetch_top is not None else 2)))
     now_year = datetime.now().year
+    site_hosts, _ = _split_domains(domains)
     warnings = []
 
     # Step 1: Query decomposition
     try:
-        plan = _decompose_question(q, domains, seed_papers, year_from, timeout=min(22.0, max(6.0, deadline - time.time())))
+        plan = _decompose_question(
+            q, domains, seed_papers, year_from,
+            timeout=min(22.0, max(6.0, deadline - time.time())),
+            context_hint=ctx_hint,
+        )
     except Exception as exc:
         warnings.append(f'decompose_fallback:{type(exc).__name__}')
-        plan = _fallback_plan(q, domains, seed_papers)
+        plan = _fallback_plan(q, domains, seed_papers, context_hint=ctx_hint)
 
-    # Step 2: Multi-source parallel fan-out (arXiv + OpenAlex + citation snowballing + web search)
+    # If caller specified non-arXiv hostnames (e.g. github.com, kaggle.com), add 1 targeted site: web query.
+    site_web_queries = list(plan.get('web_queries') or [])
+    non_arxiv_hosts = [h for h in site_hosts if 'arxiv.org' not in h]
+    if non_arxiv_hosts and plan.get('arxiv_queries'):
+        primary_site = next((h for h in non_arxiv_hosts if h in ('github.com', 'kaggle.com', 'openreview.net', 'huggingface.co')), non_arxiv_hosts[0])
+        if not any(f'site:{primary_site}' in wq.lower() for wq in site_web_queries):
+            core_terms = plan['arxiv_queries'][0]
+            site_web_queries.append(f'site:{primary_site} {core_terms}')
+            plan = {**plan, 'web_queries': site_web_queries}
+
+    # Step 2: Multi-source parallel fan-out (balanced relevance + citations + recency + web search)
     fanout_budget = max(8.0, min(45.0, (deadline - time.time()) * 0.45))
     raw_papers = []
     raw_web = []
     futures = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         for idx, aq in enumerate(plan['arxiv_queries']):
-            futures.append(('arxiv_date:' + aq, 'paper', pool.submit(
-                academic.search_arxiv, aq, max_results=6, sort='date', year_from=year_from, timeout=fanout_budget
-            )))
             if idx < 2:
                 futures.append(('arxiv_rel:' + aq, 'paper', pool.submit(
-                    academic.search_arxiv, aq, max_results=5, sort='relevance', year_from=year_from, timeout=fanout_budget
+                    academic.search_arxiv, aq, max_results=6, sort='relevance', year_from=year_from, timeout=fanout_budget
                 )))
-                futures.append(('openalex:' + aq, 'paper', pool.submit(
-                    academic.search_openalex, aq, max_results=6, sort='date', year_from=year_from, timeout=fanout_budget
+            if idx >= 1 or len(plan['arxiv_queries']) == 1:
+                futures.append(('arxiv_date:' + aq, 'paper', pool.submit(
+                    academic.search_arxiv, aq, max_results=5, sort='date', year_from=year_from, timeout=fanout_budget
+                )))
+            if idx == 0:
+                futures.append(('openalex_cites:' + aq, 'paper', pool.submit(
+                    academic.search_openalex, aq, max_results=6, sort='citations', year_from=year_from, timeout=fanout_budget
+                )))
+                futures.append(('openalex_date:' + aq, 'paper', pool.submit(
+                    academic.search_openalex, aq, max_results=5, sort='date', year_from=year_from, timeout=fanout_budget
+                )))
+            elif idx == 1:
+                futures.append(('openalex_rel:' + aq, 'paper', pool.submit(
+                    academic.search_openalex, aq, max_results=6, sort='relevance', year_from=year_from, timeout=fanout_budget
                 )))
         for anchor in plan['anchor_papers']:
             futures.append(('cite:' + anchor, 'cite', pool.submit(
@@ -532,27 +733,19 @@ def deep_research(question, seed_papers=None, domains=None, year_from=None,
             except Exception as exc:
                 warnings.append(f'{label}:{type(exc).__name__}')
 
-    # Deduplicate web hits and enrich any newly spotted arXiv IDs via arXiv Atom id_list
-    web_seen = set()
-    web_results = []
+    # Deduplicate, filter spam/proxy/multi-locale web hits, and mine newly spotted arXiv IDs
+    web_results = _clean_and_rank_web(raw_web, site_hosts=site_hosts)
     discovered_arxiv_ids = []
-    for r in raw_web:
+    for r in web_results:
         url = (r.get('url') or '').strip()
-        if not url or url in web_seen:
-            continue
-        web_seen.add(url)
-        web_results.append(r)
         for aid in academic.extract_arxiv_ids(url + ' ' + str(r.get('title') or '') + ' ' + str(r.get('summary') or '')):
             if aid not in discovered_arxiv_ids:
                 discovered_arxiv_ids.append(aid)
 
-    # Step 3: Lightweight targeted fetch of top non-arXiv web hits (also mines arXiv IDs linked from blogs/news)
+    # Step 3: Lightweight targeted fetch of top fetchable non-arXiv HTML pages (skip PDFs & known 403 paywalls)
     fetched_pages = []
     if fetch_top > 0 and web_results and (deadline - time.time()) > 20.0:
-        fetch_candidates = [
-            r for r in web_results
-            if 'arxiv.org' not in (r.get('url') or '').lower()
-        ][:fetch_top]
+        fetch_candidates = _select_fetch_candidates(web_results, fetch_top)
         fetch_timeout = min(20.0, max(5.0, (deadline - time.time()) * 0.22))
         if fetch_candidates:
             with ThreadPoolExecutor(max_workers=len(fetch_candidates)) as pool:
@@ -584,7 +777,7 @@ def deep_research(question, seed_papers=None, domains=None, year_from=None,
         except Exception as exc:
             warnings.append(f'web_arxiv_enrich:{type(exc).__name__}')
 
-    terms = _query_terms(q, domains, plan)
+    terms = _query_terms(q, domains, plan, context_hint=ctx_hint)
     papers = _rank_papers(papers, now_year, terms=terms, max_papers=max_papers)
 
     if not papers and not web_results:
@@ -601,7 +794,7 @@ def deep_research(question, seed_papers=None, domains=None, year_from=None,
     # Step 4: Isolated host-side synthesis
     synth_timeout = max(10.0, min(50.0, deadline - time.time() - 2.0))
     try:
-        summary = _synthesize(q, domains, papers, web_results, fetched_pages, timeout=synth_timeout)
+        summary = _synthesize(q, domains, papers, web_results, fetched_pages, timeout=synth_timeout, context_hint=ctx_hint)
         if not summary:
             raise ValueError('Empty synthesis response')
     except Exception as exc:
@@ -665,6 +858,7 @@ def _cli_main():
     p.add_argument('--domains-json', default='[]')
     p.add_argument('--seed-papers-json', default='[]')
     p.add_argument('--year-from', type=int, default=None)
+    p.add_argument('--context-hint', default='')
     p.add_argument('--timeout', type=float, default=150.0)
     a = p.parse_args()
     try:
@@ -677,6 +871,7 @@ def _cli_main():
             year_from=a.year_from,
             timeout=a.timeout,
             research_store_dir=a.store,
+            context_hint=a.context_hint or None,
         )
     except Exception as exc:
         res = {'status': 'error', 'error_type': type(exc).__name__, 'error': str(exc)[:300]}

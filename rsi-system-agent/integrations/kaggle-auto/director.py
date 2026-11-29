@@ -3142,6 +3142,55 @@ class Controller:
             parts.append(f"### {c['label']} (`{c['path']}`)\n\n{c['content']}")
         return cards, '\n\n'.join(parts)
 
+    def _research_context_hint(self):
+        """Derive a concise competition/problem domain anchor for deep_research query disambiguation."""
+        parts = []
+        mid = self.config.get('mid_submissions')
+        comp = str((mid.get('competition') if isinstance(mid, dict) else '') or '').strip()
+        if comp:
+            parts.append(f'competition={comp}')
+        task_name = str((self.config.get('task') or {}).get('name') or '').strip()
+        if task_name and task_name.lower() != comp.lower():
+            parts.append(task_name)
+        goal_file = self.root / 'inputs/GOAL.md'
+        if goal_file.is_file():
+            try:
+                for raw in goal_file.read_text(encoding='utf-8', errors='replace').splitlines():
+                    line = re.sub(r'^[#>\-\*\s]+', '', raw).strip()
+                    if line:
+                        parts.append(line)
+                        if len(' | '.join(parts)) >= 180:
+                            break
+            except OSError:
+                pass
+        return re.sub(r'\s+', ' ', ' | '.join(parts)).strip()[:240]
+
+    def _collect_linked_research_briefs(self, entry, max_reports=2, max_chars_each=2600):
+        """Return compact synthesized bodies (without raw appendix) for dr-* reports linked to this task."""
+        refs = [str(r).strip() for r in (entry.get('research_refs') or []) if str(r).strip()]
+        if not refs:
+            return ''
+        store = self._research_store_dir()
+        if not store.is_dir():
+            return ''
+        from rsi_agent.host_tools.deep_research import extract_synthesis_body
+        blocks = []
+        seen = set()
+        for rid in refs:
+            if rid in seen or len(blocks) >= max_reports:
+                continue
+            seen.add(rid)
+            p = store / f'{rid}.md'
+            if not p.is_file():
+                continue
+            try:
+                body = extract_synthesis_body(p.read_text(encoding='utf-8', errors='replace'), max_chars=max_chars_each)
+            except OSError:
+                continue
+            if body:
+                blocks.append(f'### [{rid}] (`{p}`)\n\n{body}')
+        return '\n\n---\n\n'.join(blocks)
+
     def _research_archive_summary(self):
         """Read live/research/INDEX.json plus any running async research jobs."""
         store = self._research_store_dir()
@@ -3167,7 +3216,7 @@ class Controller:
             rp = it.get('report_path') or (str(store / it['report_file']) if it.get('report_file') else '-')
             lines.append(f'- **[{rid}]** {q} → `{rp}`')
             for sl in (it.get('summary_lines') or [])[:3]:
-                lines.append(f'  - {str(sl).replace(chr(10), " ")[:180]}')
+                lines.append(f'  - {str(sl).replace(chr(10), " ")[:260]}')
         for j in running:
             lines.append(f"- **[RUNNING {j.get('id')}]** {str(j.get('question') or '')[:120]}")
         return items, '\n'.join(lines)
@@ -3260,12 +3309,16 @@ class Controller:
             domains = item.get('domains') if item.get('domains') is not None else []
             if not isinstance(domains, list) or any(not isinstance(d, str) for d in domains):
                 raise ValueError('research_requests.domains must be a list of strings')
+            seeds = item.get('seed_papers') if item.get('seed_papers') is not None else []
+            if not isinstance(seeds, list) or any(not isinstance(s, str) for s in seeds):
+                raise ValueError('research_requests.seed_papers must be a list of strings')
             yf = item.get('year_from')
             if yf is not None and (type(yf) is not int or yf < 1990 or yf > 2100):
                 raise ValueError('research_requests.year_from must be an integer year or null')
             cleaned.append({
                 'question': q.strip(),
                 'domains': [d.strip() for d in domains if d.strip()],
+                'seed_papers': [s.strip() for s in seeds if s.strip()],
                 'year_from': yf,
             })
         return cleaned
@@ -3281,8 +3334,11 @@ class Controller:
             '--store', str(store),
             '--output', str(out_path),
             '--domains-json', json.dumps(job.get('domains') or [], ensure_ascii=False),
+            '--seed-papers-json', json.dumps(job.get('seed_papers') or [], ensure_ascii=False),
             '--timeout', str(max(15.0, min(180.0, job['deadline_epoch'] - time.time()))),
         ]
+        if job.get('context_hint'):
+            cmd += ['--context-hint', str(job['context_hint'])]
         if job.get('year_from') is not None:
             cmd += ['--year-from', str(job['year_from'])]
         log_path = out_path.with_suffix('.log')
@@ -3295,6 +3351,7 @@ class Controller:
         from rsi_agent.host_tools.deep_research import research_dedup_key
         store = self._research_store_dir()
         store.mkdir(parents=True, exist_ok=True)
+        ctx_hint = self._research_context_hint()
         existing_keys = set()
         idx_path = store / 'INDEX.json'
         if idx_path.is_file():
@@ -3311,7 +3368,13 @@ class Controller:
         max_concurrent = int(self.config.get('max_async_research_jobs', 3) or 3)
         active_cnt = sum(1 for j in jobs.values() if isinstance(j, dict) and j.get('status') == 'running')
         for req in requests_list:
-            key = research_dedup_key(req['question'], domains=req['domains'], year_from=req['year_from'])
+            key = research_dedup_key(
+                req['question'],
+                domains=req['domains'],
+                year_from=req['year_from'],
+                seed_papers=req.get('seed_papers'),
+                context_hint=ctx_hint,
+            )
             if key in existing_keys:
                 self.event('research.deduped', {'decision_id': decision_id, 'question': req['question'][:160], 'normalized_key': key})
                 continue
@@ -3326,7 +3389,9 @@ class Controller:
                 'decision_id': decision_id,
                 'question': req['question'],
                 'domains': req['domains'],
+                'seed_papers': req.get('seed_papers') or [],
                 'year_from': req['year_from'],
+                'context_hint': ctx_hint,
                 'normalized_key': key,
                 'output_path': str(out_path),
                 'status': 'running',
@@ -3422,6 +3487,7 @@ class Controller:
         slim.pop('goal_md', None)
         slim.pop('prior_findings_docs', None)
         research_md = slim.pop('research_archive_md', None)
+        linked_research_md = slim.pop('linked_research_briefs_md', None)
         notes_md = slim.pop('director_notes_md', None)
         orientation_md = slim.pop('orientation_md', None)
         handoff_md = slim.pop('handoff_cards_md', None)
@@ -3457,6 +3523,8 @@ class Controller:
             dynamic_sections.append('## 上游交接卡片 (HANDOFF.md)\n\n' + str(handoff_md).strip())
         if research_md and str(research_md).strip():
             dynamic_sections.append('## 研究档案索引 (live/research)\n\n' + str(research_md).strip())
+        if linked_research_md and str(linked_research_md).strip():
+            dynamic_sections.append('## 关联深度调研正文 (Linked Deep Research)\n\n' + str(linked_research_md).strip())
         if notes_md and str(notes_md).strip():
             dynamic_sections.append('## Director 外部记忆 (DIRECTOR_NOTES.md)\n\n' + str(notes_md).strip())
         if board_tail and str(board_tail).strip():
@@ -3805,6 +3873,9 @@ class Controller:
             if isinstance(binding, dict):
                 binding.setdefault('research_store_dir', str(self._research_store_dir()))
                 binding.setdefault('paper_search_cache_dir', str(self.root / 'control/paper-search-cache'))
+                ctx_hint = self._research_context_hint()
+                if ctx_hint:
+                    binding.setdefault('research_context_hint', ctx_hint)
         total=config['budget'].get('gpu_seconds',0)
         if total:
             if role=='director':limit=0
@@ -4012,6 +4083,9 @@ class Controller:
                 _, r_md = self._research_archive_summary()
                 if r_md:
                     context['research_archive_md'] = r_md
+                linked_r_md = self._collect_linked_research_briefs(entry)
+                if linked_r_md:
+                    context['linked_research_briefs_md'] = linked_r_md
                 orient_p = self._ensure_orientation_skeleton()
                 context['orientation_path'] = str(orient_p)
                 try:
@@ -5329,10 +5403,19 @@ class Controller:
         admission_budget = self.budget_context()
         self._record_director_notes_delta(decision)
         if action == 'dispatch':
+            dec_dr_ids = re.findall(r'\bdr-\d{8}-\d{6}-[a-f0-9]+\b', ' '.join(str(x) for x in (decision.get('evidence_refs') or [])))
             for task in decision['tasks']:
                 self.dispatch(task)
-                if research_explore_dispatch and task['id'] in self.state['tasks']:
-                    self.state['tasks'][task['id']]['research_explore'] = True
+                if task['id'] in self.state['tasks']:
+                    if research_explore_dispatch:
+                        self.state['tasks'][task['id']]['research_explore'] = True
+                    task_dr_ids = re.findall(
+                        r'\bdr-\d{8}-\d{6}-[a-f0-9]+\b',
+                        f"{task.get('question', '')} {task.get('hypothesis', '')}",
+                    )
+                    linked_ids = list(dict.fromkeys([*task_dr_ids, *dec_dr_ids]))
+                    if linked_ids:
+                        self.state['tasks'][task['id']]['research_refs'] = linked_ids[:3]
         elif action == 'stop':
             for tid in decision['task_ids']:
                 entry = self.state['tasks'][tid]

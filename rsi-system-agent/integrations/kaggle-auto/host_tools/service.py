@@ -78,6 +78,7 @@ def execute(tool, arguments, workspace, end):
             workspace=workspace,
             timeout=timeout,
             research_store_dir=binding.get('research_store_dir'),
+            context_hint=arguments.get('context_hint') or binding.get('research_context_hint'),
         )
     if tool != 'kaggle_read':
         raise ValueError('Unsupported public research tool')
