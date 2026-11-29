@@ -58,6 +58,31 @@ def ranked_candidates(pages, direction):
     return sorted(found.values(), key=lambda x: ((-1 if direction == 'higher' else 1) * x['public_score'], -x['votes'], x['ref']))
 
 
+def unscored_vote_candidates(pages, *, exclude_refs=(), limit=10):
+    """Collect high-vote notebooks lacking a public score badge (e.g. rule-2.4 no-CSV SOTA)."""
+    excluded = set(exclude_refs or ())
+    found = {}
+    for page in pages:
+        for row in page.get('kernels', []) + page.get('pinnedKernels', []):
+            url = row.get('scriptUrl', '')
+            match = re.fullmatch(r'/code/([\w-]+/[\w-]+)', url)
+            if not match or match[1] in excluded:
+                continue
+            score = row.get('bestPublicScore')
+            if not isinstance(score, bool) and isinstance(score, (int, float)) and math.isfinite(score):
+                continue
+            votes = int(row.get('totalVotes', 0) or 0)
+            prev = found.get(url)
+            if prev is None or votes > prev['votes']:
+                found[url] = dict(ref=match[1], code_url=BASE + url, title=row.get('title', match[1]),
+                                  public_score=None, score_field=None, votes=votes,
+                                  current_version_id=row.get('scriptVersionId'), best_score_version_id=None,
+                                  current_version_number=None, code_version='current',
+                                  score_version_binding='unverified', public_score_role='unscored_high_votes')
+    ranked = sorted(found.values(), key=lambda x: (-x['votes'], x['ref']))
+    return ranked[:max(0, int(limit))]
+
+
 def _open_with_retry(opener, request, timeout, delays=(0.8, 2.0)):
     for attempt in range(len(delays) + 1):
         try:
@@ -88,7 +113,7 @@ class PublicCodeClient:
         raw = _open_with_retry(self.opener, request, self.timeout)
         return json.loads(raw)
 
-    def discover(self, slug, direction=None, max_pages=2):
+    def discover(self, slug, direction=None, max_pages=2, *, include_unscored_votes=True, vote_limit=10):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]+', slug):
             raise ValueError('Use the competition slug')
         _open_with_retry(
@@ -119,12 +144,37 @@ class PublicCodeClient:
             seen.update(urls)
             if len(page.get('kernels', [])) < 50:
                 stop = 'end_of_results'; break
+        vote_pages = []
+        if include_unscored_votes:
+            try:
+                vote_req = {'kernelFilterCriteria': {'search': '', 'listRequest': {
+                    'competitionId': metadata['id'], 'page': 1, 'pageSize': 50,
+                    'sortBy': 'VOTE_COUNT',
+                    'group': 'EVERYONE', 'excludeResultsFilesOutputs': False,
+                    'wantOutputFiles': False, 'excludeNonAccessedDatasources': True}},
+                    'detailFilterCriteria': {'deletedAccessBehavior': 'RETURN_NOTHING',
+                        'unauthorizedAccessBehavior': 'RETURN_NOTHING', 'wantOutputFiles': False},
+                    'readMask': 'pinnedKernels'}
+                vpage = self.query('kernels.KernelsService/ListKernels', vote_req, slug)
+                if any(key in vpage for key in ('kernels', 'pinnedKernels', 'totalCount')):
+                    vote_pages.append(vpage)
+            except Exception:
+                pass
+        all_pages = pages + vote_pages
+        scored = ranked_candidates(all_pages, direction)
+        unscored = unscored_vote_candidates(
+            all_pages,
+            exclude_refs={c['ref'] for c in scored},
+            limit=vote_limit,
+        ) if include_unscored_votes else []
         return {'competition': slug, 'direction': direction,
                 'direction_source': 'verified task' if declared else 'evaluationAlgorithm.isMax',
                 'metric': (metadata.get('evaluationAlgorithm') or {}).get('name'),
-                'fetched_at': now(), 'pages_fetched': len(pages), 'stop_reason': stop,
+                'fetched_at': now(), 'pages_fetched': len(pages), 'vote_pages_fetched': len(vote_pages),
+                'stop_reason': stop,
                 'source_url': f'{BASE}/competitions/{slug}/code?sortBy=score' + ('Descending' if direction == 'higher' else 'Ascending'),
-                'candidates': ranked_candidates(pages, direction)}
+                'candidates': scored,
+                'unscored_candidates': unscored}
 
 
 def host_kaggle_api():
@@ -241,7 +291,7 @@ def _web_code_list(slug, direction='higher', limit=50):
     }
 
 
-def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=None, versions=None):
+def prepare_sources(slug, output, *, direction=None, limit=3, include_unscored=2, client=None, api=None, versions=None):
     output = Path(output)
     versions = {str(k): str(v) for k, v in (versions or {}).items()}
     # A new packet preserves old source/version evidence and failed pulls.
@@ -277,7 +327,13 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
             })
             raise
     result['packet'] = str(packet.resolve())
-    result['candidates'] = result['candidates'][:limit]
+    selected = list(result['candidates'][:limit])
+    seen_refs = {c['ref'] for c in selected}
+    for u in (result.get('unscored_candidates') or [])[:max(0, int(include_unscored or 0))]:
+        if u.get('ref') and u['ref'] not in seen_refs:
+            selected.append(u)
+            seen_refs.add(u['ref'])
+    result['candidates'] = selected
     result['code_execution'] = 'not_performed'
     result['score_version_binding'] = 'not_verified'
     result['version_policy'] = (
@@ -298,13 +354,15 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
         requested = versions.get(candidate['ref'])
         kernel = f"{candidate['ref']}/{requested}" if requested else candidate['ref']
         binding = 'explicit_version' if requested else 'unverified_current_version'
+        role = candidate.get('public_score_role') or ('unscored_high_votes' if candidate.get('public_score') is None else 'badge_only')
+        score_src = 'unscored high-vote notebook' if role == 'unscored_high_votes' else 'bestPublicScore badge'
         if auth_error:
             candidate.update(source_status='failed', source_error=auth_error,
                              code_version=requested or 'current', pulled_kernel=kernel,
                              code_version_binding=binding, score_version_binding='not_verified',
-                             public_score_role='badge_only',
+                             public_score_role=role,
                              score_evidence={'value': candidate.get('public_score'),
-                                             'source': 'bestPublicScore badge',
+                                             'source': score_src,
                                              'version_binding': 'not_verified',
                                              'execution': 'not_run'})
             continue
@@ -318,9 +376,9 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
                              source_files=[str(p.relative_to(packet)) for p in sources],
                              code_version=requested or 'current', pulled_kernel=kernel,
                              code_version_binding=binding, score_version_binding='not_verified',
-                             public_score_role='badge_only',
+                             public_score_role=role,
                              score_evidence={'value': candidate.get('public_score'),
-                                             'source': 'bestPublicScore badge',
+                                             'source': score_src,
                                              'version_binding': 'not_verified',
                                              'execution': 'not_run'},
                              **manifest)
@@ -332,9 +390,9 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
                              code_version_binding=('explicit_version_unavailable' if requested
                                                    else 'unverified_current_version'),
                              score_version_binding='not_verified',
-                             public_score_role='badge_only',
+                             public_score_role=role,
                              score_evidence={'value': candidate.get('public_score'),
-                                             'source': 'bestPublicScore badge',
+                                             'source': score_src,
                                              'version_binding': 'not_verified',
                                              'execution': 'not_run'})
         # Save every completed read/pull; an interrupted next pull is not a success.
@@ -352,7 +410,9 @@ def prepare_sources(slug, output, *, direction=None, limit=3, client=None, api=N
              'is NOT assumed to have produced that score.', '']
     for c in result['candidates']:
         role = c.get('public_score_role', 'badge_only')
-        if c.get('code_version') != 'current':
+        if role == 'unscored_high_votes':
+            label = f"unscored high-vote notebook (votes={c.get('votes', 0)}; inspect source/discussion for claimed LB)"
+        elif c.get('code_version') != 'current':
             label = f"public {c['public_score']} (score badge; explicit code version {c.get('code_version')}; score binding unverified)"
         else:
             label = f"public {c['public_score']} (score badge; current code; version binding unverified)"

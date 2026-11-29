@@ -71,7 +71,7 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 try:
-                    remote = opener.open(urllib.request.Request(url, data=body, headers=forwarded), timeout=130)
+                    remote = opener.open(urllib.request.Request(url, data=body, headers=forwarded), timeout=255)
                 except urllib.error.HTTPError as error:
                     remote = error
                 self.wfile.write(('HTTP/1.1 ' + str(remote.status) + ' Response\r\nContent-Type: ' +

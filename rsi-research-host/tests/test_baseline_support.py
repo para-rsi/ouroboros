@@ -2,7 +2,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rsi_ml.baseline_sources import metric_direction, ranked_candidates, prepare_sources
+from rsi_ml.baseline_sources import (
+    PublicCodeClient,
+    metric_direction,
+    ranked_candidates,
+    unscored_vote_candidates,
+    prepare_sources,
+)
 from rsi_ml.baseline_status import submission_view, summarize
 
 
@@ -93,6 +99,46 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(result['status'], 'source_access_blocked')
             self.assertEqual(result['candidates'][0]['source_status'], 'failed')
             self.assertEqual(old.read_text(), 'keep')
+
+    def test_unscored_high_vote_candidates_discovered_and_preserved(self):
+        rows = [
+            dict(scriptUrl='/code/a/scored', bestPublicScore=1.018, totalVotes=10),
+            dict(scriptUrl='/code/arsen123/s27-mit', bestPublicScore=None, totalVotes=85, title='S27 MIT 1.00359'),
+            dict(scriptUrl='/code/b/low-vote', totalVotes=2),
+        ]
+        payload = {'kernels': rows, 'pinnedKernels': [], 'totalCount': 3}
+        scored = ranked_candidates([payload], 'lower')
+        unscored = unscored_vote_candidates([payload], exclude_refs={c['ref'] for c in scored}, limit=5)
+        self.assertEqual([c['ref'] for c in scored], ['a/scored'])
+        self.assertEqual([c['ref'] for c in unscored], ['arsen123/s27-mit', 'b/low-vote'])
+        self.assertEqual(unscored[0]['public_score_role'], 'unscored_high_votes')
+        self.assertIsNone(unscored[0]['public_score'])
+
+        class FakeClient:
+            def discover(self, *args, **kwargs):
+                return {
+                    'competition': 'obscura',
+                    'direction': 'lower',
+                    'fetched_at': 'now',
+                    'candidates': scored,
+                    'unscored_candidates': unscored,
+                }
+
+        class FakeApi:
+            def __init__(self):
+                self.calls = []
+
+            def kernels_pull(self, kernel, path, metadata=False, quiet=True):
+                self.calls.append(kernel)
+                Path(path, 'train.py').write_text('print(1)\n')
+
+        api = FakeApi()
+        with tempfile.TemporaryDirectory() as d:
+            result = prepare_sources('obscura', Path(d), direction='lower', limit=1, include_unscored=1, client=FakeClient(), api=api)
+            self.assertEqual(api.calls, ['a/scored', 'arsen123/s27-mit'])
+            self.assertEqual(result['candidates'][1]['public_score_role'], 'unscored_high_votes')
+            index = next(Path(d).glob('*/INDEX.md')).read_text()
+            self.assertIn('unscored high-vote notebook', index)
 
 
 class StatusTests(unittest.TestCase):

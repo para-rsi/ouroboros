@@ -886,6 +886,35 @@ def _bind_pool_account(item, chosen):
 
 
 _ACTIVE_PHASES = frozenset({'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'})
+_DEFAULT_MAX_KERNEL_SOURCE_BYTES = 950_000
+_DEFAULT_MAX_SCORE_WAIT_SECONDS = 5400
+
+
+def _check_kernel_source_size(kernel_dir, settings):
+    """Fail fast before Kaggle SaveKernel when script/notebook body exceeds 1MB cap."""
+    limit = int((settings or {}).get('max_kernel_source_bytes', _DEFAULT_MAX_KERNEL_SOURCE_BYTES) or 0)
+    if limit <= 0 or not kernel_dir:
+        return
+    kdir = Path(str(kernel_dir))
+    meta_path = kdir / 'kernel-metadata.json'
+    if not meta_path.is_file():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    except Exception:
+        return
+    code_file = str(meta.get('code_file') or '').strip()
+    if not code_file:
+        return
+    code_path = kdir / code_file
+    if not code_path.is_file():
+        return
+    size = code_path.stat().st_size
+    if size > limit:
+        raise RuntimeError(
+            f'Kernel source {code_file} is {size} bytes (> {limit} bytes Kaggle 1MB SaveKernel limit); '
+            'move large weights/helpers/data into companion dataset payload'
+        )
 
 
 def _busy_type_c_accounts(ledger, *, exclude_key=None):
@@ -1198,6 +1227,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
                 item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir),
                             upload_dir=str(upload) if upload is not None else None)
+            _check_kernel_source_size(item.get('kernel_dir'), settings)
             timeout = str((settings or {}).get('kernel_timeout_seconds', 3600))
             resp = cur_api.kernels_push(item['kernel_dir'], timeout=timeout)
             err = _field(resp, 'error')
@@ -1242,6 +1272,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     if reconciled:
                         item['submission_ref'] = reconciled
                         item['quota_consumed'] = True
+                        item['score_wait_started_epoch'] = time.time()
                         item['phase'] = 'score_wait'
                         if pool is not None:
                             pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
@@ -1281,6 +1312,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         raise RuntimeError('Kaggle submission returned no submission ref')
                     item['submission_ref'] = str(ref)
                     item['quota_consumed'] = True
+                    item['score_wait_started_epoch'] = time.time()
                     item['phase'] = 'score_wait'
                     if pool is not None:
                         pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
@@ -1301,6 +1333,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         if reconciled:
                             item['submission_ref'] = reconciled
                             item['quota_consumed'] = True
+                            item['score_wait_started_epoch'] = time.time()
                             item['phase'] = 'score_wait'
                             if pool is not None:
                                 pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today)
@@ -1331,6 +1364,8 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                             continue
                     raise
         elif phase == 'score_wait':
+            started_wait = float(item.get('score_wait_started_epoch') or item.get('phase_updated_epoch') or item.get('updated_epoch') or time.time())
+            item['score_wait_started_epoch'] = started_wait
             cur_api = _resolve_item_api()
             subs_resp = _retry_net(lambda: cur_api.competition_submissions(comp, page_size=50))
             subs = getattr(subs_resp, 'submissions', subs_resp) or []
@@ -1352,6 +1387,16 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 elif 'ERROR' in st.upper() or err_desc:
                     item['submission_status'] = st
                     raise RuntimeError(f'Kaggle scoring error: {err_desc or st}')
+            if item.get('phase') == 'score_wait':
+                max_wait = float((settings or {}).get('max_score_wait_seconds', _DEFAULT_MAX_SCORE_WAIT_SECONDS) or 0)
+                if max_wait > 0 and (time.time() - started_wait) > max_wait:
+                    item['phase'] = 'stalled_timeout'
+                    item['error'] = (
+                        f'score_wait exceeded {int(max_wait)}s without completion '
+                        f'(submission_ref={item.get("submission_ref")})'
+                    )
+                    if pool is not None:
+                        pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today, release_type_c=True)
     except Exception as error:
         retryable_push = (
             phase == 'dataset_push'
@@ -1431,7 +1476,8 @@ def write_feedback(run_dir, ledger, workspaces=None):
     save(run_path / 'live' / 'MID_FEEDBACK.json', live_payload)
     ws_map = dict(workspaces or {})
     for item in (ledger.get('items') or {}).values():
-        ws_map.setdefault(item['task_id'], item['workspace'])
+        if item.get('workspace'):
+            ws_map.setdefault(item['task_id'], item['workspace'])
     inputs_root = (run_path / 'inputs').resolve()
     for tid, ws in ws_map.items():
         if tid == 't0-baseline':

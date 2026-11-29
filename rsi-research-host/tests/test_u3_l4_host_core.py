@@ -148,6 +148,70 @@ class U3L4HostCoreTests(unittest.TestCase):
             self.assertEqual(fb3['items'][0]['phase'], 'failed')
             self.assertIn('Connection reset by peer', fb3['items'][0]['error'])
 
+    def test_mid_publisher_blocks_oversized_kernel_source_before_push(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir, ws, quota, settings = self._make_type_c_request(Path(td))
+            settings['max_kernel_source_bytes'] = 512
+            # Make kernel script exceed limit
+            (ws / 'bundle' / 'run.py').write_text('x = "' + ('a' * 1024) + '"\n')
+
+            class CountingApi(FakeKaggleApi):
+                def __init__(self):
+                    super().__init__(daily_limit=5, is_kernels=True)
+                    self.push_calls = 0
+
+                def kernels_push(self, folder, **kwargs):
+                    self.push_calls += 1
+                    return super().kernels_push(folder, **kwargs)
+
+            api = CountingApi()
+            mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)  # -> dataset_push
+            mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)  # -> dataset_wait
+            mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)  # -> kernel_push
+            fb = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb['items'][0]['phase'], 'failed')
+            self.assertIn('SaveKernel limit', fb['items'][0]['error'])
+            self.assertEqual(api.push_calls, 0)
+
+    def test_mid_publisher_times_out_stalled_score_wait_preserving_ref(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / 'run'
+            (run_dir / 'control').mkdir(parents=True)
+            settings = {
+                'enabled': True,
+                'competition': 'quantum-demo',
+                'max_score_wait_seconds': 60,
+                'reserve_final': 0,
+            }
+            quota = {'status': 'ready', 'remaining_today': 5, 'max_mid': 5, 'daily_limit': 5, 'used_today': 0}
+            ledger = {
+                'schema_version': 1,
+                'items': {
+                    't1::t1-1': {
+                        'key': 't1::t1-1',
+                        'task_id': 't1',
+                        'workspace': str(td),
+                        'candidate': 't1:1',
+                        'phase': 'score_wait',
+                        'submission_ref': '59099718',
+                        'quota_consumed': True,
+                        'score_wait_started_epoch': 1000.0,
+                        'is_kernels_only': False,
+                    }
+                },
+            }
+            (run_dir / 'control' / 'MID_LEDGER.json').write_text(json.dumps(ledger))
+
+            class PendingScoreApi(FakeKaggleApi):
+                def competition_submissions(self, comp, page_size=50):
+                    return [type('Sub', (), {'ref': '59099718', 'status': 'PENDING', 'public_score': None, 'error_description': ''})()]
+
+            fb = mid_publisher.step_once(run_dir, settings, {}, api=PendingScoreApi(daily_limit=5), quota=quota)
+            item = fb['items'][0]
+            self.assertEqual(item['phase'], 'stalled_timeout')
+            self.assertEqual(item['submission_ref'], '59099718')
+            self.assertIn('score_wait exceeded', item['error'])
+
 
 if __name__ == '__main__':
     unittest.main()
