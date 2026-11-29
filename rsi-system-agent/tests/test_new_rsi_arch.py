@@ -1485,5 +1485,82 @@ class TestDirectorContextSlimming(unittest.TestCase):
                 self.assertGreater(len(pool18['t7-physionet-transfer:1'].get('inheritable_files') or []), 0)
 
 
+class TestPublicSotaScoutAndBoardSeparation(unittest.TestCase):
+    def test_public_kernel_brief_catches_unscored_source_only_sota_and_flags_warning(self):
+        launcher = _load_launcher_module()
+        payload = {
+            'fetched_at': '2026-11-29T14:40:00Z',
+            'leaderboard_top': [
+                {'team': 'top1', 'score': 0.92847},
+                {'team': 'top10', 'score': 0.98405},
+            ],
+            'kernels': [
+                {
+                    'ref': 'mnkaggler/satellite-based-atmospheric-signal-prediction-v1',
+                    'title': 'Satellite-Based Atmospheric Signal Prediction|v1',
+                    'last_run': '2026-11-23T18:32:52',
+                    'votes': 0,
+                    'tags': ['score#1'],
+                    'kernel_sources': [],
+                    'excerpt': 'keep the H102 model that scored 1.01633 on test',
+                },
+                {
+                    'ref': 'arsen123/obscura-spectral-physics-validated-ensemble',
+                    'title': 'OBSCURA Spectral Physics Validated Ensemble',
+                    'last_run': '2026-11-24T10:18:29',
+                    'votes': 3,
+                    'tags': ['votes#3'],
+                    'kernel_sources': ['arsen123/obscura-fire-models-reproducible-source'],
+                    'excerpt': (
+                        'The verified prior model has **1.00406 public MCRMSE**. '
+                        'The fire-only refinement achieved **1.00359 public MCRMSE** (submission 58823411).'
+                    ),
+                },
+            ],
+        }
+        brief, meta = launcher.render_public_kernels_brief('obscura', 'min', payload, t0_public_score=1.03733)
+        self.assertEqual(meta['best_public_score'], 1.00359)
+        self.assertEqual(meta['best_public_ref'], 'arsen123/obscura-spectral-physics-validated-ensemble')
+        self.assertTrue(meta['public_ahead_of_t0'])
+        self.assertIn('PUBLIC_SOTA_AHEAD', brief)
+        self.assertIn('arsen123/obscura-fire-models-reproducible-source', brief)
+        self.assertLessEqual(len(brief.encode('utf-8')), launcher.PUBLIC_KERNELS_BRIEF_MAX_BYTES + 256)
+
+        warnings = launcher.detect_config_warnings({
+            'selection': {'mode': 'min'},
+            'mid_submissions': {
+                't0_public_score': 1.03733,
+                'public_sota_score': 1.00359,
+                'public_sota_ref': 'arsen123/obscura-spectral-physics-validated-ensemble',
+            },
+        })
+        self.assertTrue(any('PUBLIC_SOTA_AHEAD' in w for w in warnings), warnings)
+
+    def test_board_separates_our_best_vs_public_sota_and_p3_caps_hold(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _sim_cfg(root, mode='min', t0_public_score=1.03733)
+            cfg['mid_submissions']['public_sota_score'] = 1.00359
+            cfg['mid_submissions']['public_sota_ref'] = 'arsen123/obscura-spectral-physics-validated-ensemble'
+            ctrl = Controller(root / 'run', cfg)
+            ctrl.refresh_shared_board()
+            board = (root / 'run' / 'live' / 'BOARD.md').read_text(encoding='utf-8')
+            self.assertNotIn('Live open-source SOTA startpoint', board)
+            self.assertIn('Current T0 startpoint', board)
+            self.assertIn('our_best_lb=1.03733', board)
+            self.assertIn(
+                'public_sota_lb=1.00359(arsen123/obscura-spectral-physics-validated-ensemble) **PUBLIC_SOTA_AHEAD**',
+                board,
+            )
+
+        u3_skill = REPO_ROOT / 'skills/rsi-agent-competition-u3/SKILL.md'
+        dir_role = REPO_ROOT / 'integrations/kaggle-auto/competition_director_role.md'
+        self.assertLess(u3_skill.stat().st_size, 3072)
+        self.assertLess(dir_role.stat().st_size, 2048)
+        u3_text = u3_skill.read_text(encoding='utf-8')
+        self.assertIn('Turn 0', u3_text)
+        self.assertIn('禁仅凭本地 OOF 拒单', u3_text)
+
+
 if __name__ == '__main__':
     unittest.main()

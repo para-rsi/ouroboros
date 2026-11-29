@@ -1230,7 +1230,7 @@ class Controller:
             'return': {
                 'status': 'completed',
                 'task_id': 't0-baseline',
-                'conclusion': f'Live open-source SOTA startpoint ({resolved["delivery_file"]}, verified LB={t0_lb:.6g})',
+                'conclusion': f'Current T0 startpoint ({resolved["delivery_file"]}, verified LB={t0_lb:.6g})',
                 'candidate': {
                     'path': str(dev_file),
                     'delivery_path': str(deliv),
@@ -2071,10 +2071,10 @@ class Controller:
                 or (self.config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
         t0_lb, _, _, _ = self._t0_public_score(scores=scores, ledger_receipts=receipts)
         t0_ranked = ranking['by_id'].get('t0-baseline')
-        t0_desc = 'Live open-source SOTA startpoint'
+        t0_desc = 'Current T0 startpoint'
         if t0_ranked and t0_ranked.get('default_delivery_file'):
             sha_tag = f"#{t0_ranked['default_delivery_sha256'][:10]}" if t0_ranked.get('default_delivery_sha256') else ''
-            t0_desc = f"Live SOTA startpoint ({t0_ranked['default_delivery_file']}{sha_tag})"
+            t0_desc = f"Current T0 startpoint ({t0_ranked['default_delivery_file']}{sha_tag})"
         t0_row = (
             't0-baseline', 'baseline', 'ready', '-',
             f'{float(t0_lb):.6f}' if type(t0_lb) in (int, float) and math.isfinite(t0_lb) else 'pending',
@@ -2160,6 +2160,23 @@ class Controller:
         pinned_rows = [e[3] for e in scored_entries[:5]]
         recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
         stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
+        our_lb_vals = [float(t0_lb)] if (type(t0_lb) in (int, float) and math.isfinite(t0_lb)) else []
+        for e in entries:
+            if type(e[1]) in (int, float) and math.isfinite(e[1]):
+                our_lb_vals.append(float(e[1]))
+        our_best_lb = (min(our_lb_vals) if mode == 'min' else max(our_lb_vals)) if our_lb_vals else None
+        mid_cfg = self.config.get('mid_submissions') or {}
+        pub_sota = mid_cfg.get('public_sota_score')
+        pub_ref = str(mid_cfg.get('public_sota_ref') or '').strip()
+        lb_compare_note = ''
+        if type(pub_sota) in (int, float) and math.isfinite(pub_sota):
+            our_txt = f"{our_best_lb:.5f}" if our_best_lb is not None else 'pending'
+            ref_txt = f"({pub_ref})" if pub_ref else ''
+            pub_ahead = our_best_lb is not None and ((float(pub_sota) < our_best_lb) if mode == 'min' else (float(pub_sota) > our_best_lb))
+            ahead_tag = ' **PUBLIC_SOTA_AHEAD**' if pub_ahead else ''
+            lb_compare_note = f" | our_best_lb={our_txt} | public_sota_lb={float(pub_sota):.5f}{ref_txt}{ahead_tag}"
+        elif our_best_lb is not None:
+            lb_compare_note = f" | our_best_lb={our_best_lb:.5f}"
         sota_note = ''
         if health.get('best_marginal_gain') is not None:
             sota_note += f" | marginal_gain={health['best_marginal_gain']:.6f}"
@@ -2196,7 +2213,7 @@ class Controller:
             else:
                 gpu_note = f" | gpu_used={gpu_stats['gpu_wall_seconds']:.0f}s/{gpu_stats['gpu_budget_seconds']}s (on-demand)"
         health_line = (
-            f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'} | "
+            f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'}{lb_compare_note} | "
             f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
             f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
             f"stepping_stones={stones_note}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}"
