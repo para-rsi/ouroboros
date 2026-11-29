@@ -959,7 +959,7 @@ def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=Fal
             item.setdefault('failover_history', []).append({
                 'from': old_acc,
                 'to': None,
-                'reason': ('deferred_all_busy:' + str(reason))[:160],
+                'reason': ('deferred_all_busy:' + str(reason))[:240],
                 'epoch': time.time(),
             })
             item['phase'] = 'queued'
@@ -970,7 +970,7 @@ def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=Fal
     item.setdefault('failover_history', []).append({
         'from': old_acc,
         'to': chosen['name'],
-        'reason': str(reason)[:160],
+        'reason': str(reason)[:240],
         'epoch': time.time(),
     })
     for stale_key in ('submit_attempted', 'submit_message', 'submission_ref', 'submit_net_retries'):
@@ -1282,7 +1282,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     if pool is not None and (is_q or is_e):
                         fo_res = _failover_item_account(
                             item, settings, run_dir, pool, comp,
-                            exhausted=is_q, ineligible=is_e, reason=str(submit_exc)[:160], utc_today=utc_today,
+                            exhausted=is_q, ineligible=is_e, reason=kaggle_pool.format_api_error(submit_exc, max_len=240), utc_today=utc_today,
                             busy_accounts=busy_type_c,
                         )
                         if fo_res:
@@ -1323,7 +1323,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 item, settings, run_dir, pool, comp,
                 exhausted=kaggle_pool.is_quota_error(error),
                 ineligible=kaggle_pool.is_eligibility_error(error),
-                reason=str(error)[:160],
+                reason=kaggle_pool.format_api_error(error, max_len=240),
                 utc_today=utc_today,
                 busy_accounts=busy_type_c,
             )
@@ -1331,7 +1331,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             pass
         else:
             item['phase'] = 'failed'
-            item['error'] = str(error)[:400]
+            item['error'] = kaggle_pool.format_api_error(error, max_len=400)
             if pool is not None:
                 pool.release_claim(comp, item.get('account_name'), claim_key, utc_today=utc_today, release_type_c=True)
     if pool is not None and item.get('phase') in TERMINAL_PHASES:

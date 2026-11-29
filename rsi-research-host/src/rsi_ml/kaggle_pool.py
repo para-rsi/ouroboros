@@ -31,8 +31,15 @@ _ELIGIBILITY_ERROR_TOKENS = (
     'rulesacceptancerequired',
     'must accept',
     'accept this competition',
+    'accept the rules',
+    'competition rules',
+    'phone verification',
+    'verify your phone',
     'identity verification',
     'identity_verification',
+    'must join',
+    'not joined',
+    'join the competition',
     'new entrant',
     'not entered',
     '403',
@@ -66,6 +73,33 @@ def is_pool_configured(settings=None):
     return resolve_pool_path(settings) is not None
 
 
+def _extract_http_body(exc, max_len=240):
+    """Extract a short, safe HTTP error body snippet from requests/kagglesdk exceptions."""
+    resp = getattr(exc, 'response', None)
+    raw = None
+    if resp is not None:
+        raw = getattr(resp, 'text', None)
+        if not raw:
+            content = getattr(resp, 'content', None)
+            if isinstance(content, (bytes, bytearray)):
+                raw = content.decode('utf-8', errors='replace')
+    if not raw:
+        raw = getattr(exc, 'body', None)
+    if not raw:
+        return ''
+    cleaned = ' '.join(str(raw).split())
+    return cleaned[:max_len]
+
+
+def format_api_error(exc, max_len=400):
+    """Render exception message plus any HTTP error body (e.g., Kaggle 400 CreateSubmission reason)."""
+    base = str(exc) or type(exc).__name__
+    body = _extract_http_body(exc, max_len=240)
+    if body and body.lower() not in base.lower():
+        return f'{base} | body={body}'[:max_len]
+    return base[:max_len]
+
+
 def _error_text(exc):
     parts = []
     cur = exc
@@ -73,6 +107,9 @@ def _error_text(exc):
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         parts.append(f'{type(cur).__name__}: {cur}')
+        body = _extract_http_body(cur, max_len=400)
+        if body:
+            parts.append(body)
         cur = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
     return ' | '.join(parts).lower()
 

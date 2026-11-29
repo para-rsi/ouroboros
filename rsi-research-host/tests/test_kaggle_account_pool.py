@@ -732,6 +732,73 @@ class KaggleAccountPoolTests(unittest.TestCase):
             self.assertEqual(by_c['cc2']['phase'], 'scored')
             self.assertEqual(by_c['cc2']['account_name'], 'acct1')
 
+    def test_http_400_response_body_triggers_eligibility_failover_and_diagnostics(self):
+        class FakeHttp400Error(RuntimeError):
+            def __init__(self, msg, body):
+                super().__init__(msg)
+                self.response = SimpleNamespace(status_code=400, text=body)
+
+        elig_exc = FakeHttp400Error(
+            '400 Client Error: Bad Request for url: https://api.kaggle.com/v1/competitions.CompetitionApiService/CreateSubmission',
+            '{"code": 400, "message": "You must accept the competition rules before submitting."}',
+        )
+        self.assertTrue(kaggle_pool.is_eligibility_error(elig_exc))
+        self.assertIn('accept the competition rules', kaggle_pool.format_api_error(elig_exc))
+
+        bad_file_exc = FakeHttp400Error(
+            '400 Client Error: Bad Request for url: https://api.kaggle.com/v1/competitions.CompetitionApiService/CreateSubmission',
+            '{"code": 400, "message": "Invalid submission archive member"}',
+        )
+        self.assertFalse(kaggle_pool.is_eligibility_error(bad_file_exc))
+        self.assertIn('Invalid submission archive member', kaggle_pool.format_api_error(bad_file_exc))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_path = _write_pool(root, [
+                {'name': 'acct1', 'owner': 'owner1', 'priority': 1, 'reserve_final': 0},
+                {'name': 'acct2', 'owner': 'owner2', 'priority': 2, 'reserve_final': 0},
+            ])
+            apis = {
+                'acct1': FakePoolKaggleApi('owner1', daily_limit=5, submit_error=elig_exc),
+                'acct2': FakePoolKaggleApi('owner2', daily_limit=5, public_score='33.31562'),
+            }
+            factory = lambda acc: apis[acc['name']]
+
+            # Case 1: HTTP 400 with rules-acceptance body automatically fails over to acct2 and scores
+            run_dir = root / 'run_elig'
+            ws = root / 'ws1'
+            ws.mkdir(parents=True)
+            sub = ws / 'submission.zip'
+            sub.write_bytes(b'PK\x05\x06' + b'\x00' * 18)
+            (ws / 'MID.json').write_text(json.dumps({'candidate': 'cand1', 'submission_csv': str(sub)}))
+            settings = {
+                'enabled': True, 'competition': 'google-verifiable-quantum-circuit-compilation',
+                'is_kernels_only': False, 'max_mid': 2, 'prefix': 'q7',
+                'account_pool_file': str(pool_path),
+            }
+            for _ in range(5):
+                fb = mid_publisher.step_once(run_dir, settings, {'t1': ws}, api_factory=factory)
+            item = fb['items'][0]
+            self.assertEqual(item['phase'], 'scored', item)
+            self.assertEqual(item['account_name'], 'acct2')
+            self.assertEqual(item['public_score'], 33.31562)
+            self.assertEqual(item['account_failovers'], 1)
+            ledger_doc = json.loads((run_dir / 'control' / 'MID_LEDGER.json').read_text())
+            fh = ledger_doc['items']['t1::cand1']['failover_history']
+            self.assertEqual(len(fh), 1)
+            self.assertIn('accept the competition rules', fh[0]['reason'])
+
+            # Case 2: Non-eligibility HTTP 400 preserves full response body in item['error']
+            apis2 = {'acct1': FakePoolKaggleApi('owner1', daily_limit=5, submit_error=bad_file_exc)}
+            pool_path2 = _write_pool(root / 'p2', [{'name': 'acct1', 'owner': 'owner1', 'priority': 1, 'reserve_final': 0}])
+            run_dir2 = root / 'run_bad'
+            settings2 = {**settings, 'account_pool_file': str(pool_path2)}
+            for _ in range(4):
+                fb2 = mid_publisher.step_once(run_dir2, settings2, {'t1': ws}, api_factory=lambda acc: apis2[acc['name']])
+            item2 = fb2['items'][0]
+            self.assertEqual(item2['phase'], 'failed')
+            self.assertIn('Invalid submission archive member', item2['error'])
+
 
 if __name__ == '__main__':
     unittest.main()
