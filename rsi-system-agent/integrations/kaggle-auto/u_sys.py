@@ -251,6 +251,39 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     stderr_bytes = stderr_p.stat().st_size if stderr_p.exists() else 0
     stderr_tail = stderr_p.read_text(encoding="utf-8", errors="replace")[-600:] if stderr_bytes > 0 else ""
 
+    # Scan run/native/director-*/{EXIT.json,RESULT.json} for Director-turn native failures
+    director_native_failures: list[dict[str, Any]] = []
+    native_root_dir = run_dir / "native"
+    if native_root_dir.is_dir():
+        def _dir_turn_key(p: Path) -> tuple[int, str]:
+            m = re.fullmatch(r"director-(\d+)", p.name)
+            return (int(m.group(1)) if m else 0, p.name)
+        for ddir in sorted((p for p in native_root_dir.iterdir() if p.is_dir() and p.name.startswith("director-")), key=_dir_turn_key):
+            edoc = _safe_load_json(ddir / "EXIT.json") or _safe_load_json(ddir / "RESULT.json") or {}
+            if not isinstance(edoc, dict):
+                continue
+            ec = edoc.get("exit_code")
+            fail_tag = edoc.get("failure")
+            if (isinstance(ec, int) and ec != 0) or fail_tag:
+                nerr = edoc.get("native_error")
+                if isinstance(nerr, dict):
+                    nerr_msg = str(nerr.get("message") or json.dumps(nerr, ensure_ascii=False))[:240]
+                else:
+                    nerr_msg = str(nerr or "")[:240]
+                derr_p = ddir / "stderr.log"
+                derr_tail = ""
+                if derr_p.is_file() and derr_p.stat().st_size > 0:
+                    derr_lines = [ln.strip() for ln in derr_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    if derr_lines:
+                        derr_tail = derr_lines[-1][-220:]
+                director_native_failures.append({
+                    "turn": ddir.name,
+                    "exit_code": ec,
+                    "failure": str(fail_tag or ""),
+                    "native_error": nerr_msg,
+                    "stderr_tail": derr_tail,
+                })
+
     # Tasks summary
     raw_tasks = state.get("tasks") or {}
     if isinstance(raw_tasks, dict):
@@ -639,12 +672,27 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                         mep = rfp.stat().st_mtime
                         if last_gpu_err_epoch is None or mep > last_gpu_err_epoch:
                             last_gpu_err_epoch = mep
+                        rdoc = _safe_load_json(rfp) if txt.lstrip().startswith("{") else None
+                        detail_src = ""
+                        if isinstance(rdoc, dict):
+                            detail_src = str(rdoc.get("stderr_tail") or rdoc.get("error") or rdoc.get("stderr") or "")
+                        if not detail_src:
+                            detail_src = txt
+                        err_lines = [ln.strip() for ln in detail_src.splitlines() if ln.strip()]
+                        detail_line = err_lines[-1][-260:] if err_lines else ""
+                        if "mount', '--bind'" in detail_src or "mount', '--rbind'" in detail_src:
+                            reason_tag = "mount_bind_failed"
+                        elif "FileExistsError" in detail_src:
+                            reason_tag = "FileExistsError"
+                        else:
+                            reason_tag = "host_traceback"
                         gpu_sched_failures.append({
                             "workspace": jdir.name,
                             "receipt": rf_name,
                             "status": "error",
                             "epoch": mep,
-                            "reason": "FileExistsError" if "FileExistsError" in txt else "host_traceback",
+                            "reason": reason_tag,
+                            "detail": detail_line,
                         })
     gpu_errors_recovered = bool(
         (gpu_sched_failures or gpu_remote_silent_deaths)
@@ -657,7 +705,13 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     gb_jobs = list((gpu_budget_ledger.get("jobs") or {}).values()) if isinstance(gpu_budget_ledger.get("jobs"), dict) else []
     gpu_pool_jobs_total = len(gb_jobs)
     gpu_pool_jobs_ok = sum(1 for j in gb_jobs if isinstance(j, dict) and j.get("status") == "completed" and (j.get("exit_code") in (0, None)))
-    gpu_pool_success_rate = round(gpu_pool_jobs_ok / gpu_pool_jobs_total, 4) if gpu_pool_jobs_total else None
+    gpu_pool_jobs_stopped = sum(1 for j in gb_jobs if isinstance(j, dict) and j.get("status") == "stopped")
+    gpu_pool_jobs_failed = sum(
+        1 for j in gb_jobs
+        if isinstance(j, dict) and (j.get("status") in ("failed", "error") or (j.get("status") == "completed" and j.get("exit_code") not in (0, None)))
+    )
+    gpu_pool_jobs_evaluated = gpu_pool_jobs_ok + gpu_pool_jobs_failed
+    gpu_pool_success_rate = round(gpu_pool_jobs_ok / gpu_pool_jobs_evaluated, 4) if gpu_pool_jobs_evaluated else None
     gpu_hung_jobs = 0
     for j in gb_jobs:
         if not isinstance(j, dict):
@@ -803,6 +857,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     sign = 1.0 if mode == "max" else -1.0
     t0_public_score = (cfg.get("mid_submissions") or {}).get("t0_public_score")
     mid_scores_vals: list[float] = []
+    scored_mid_candidates: set[str] = set()
     for k_item, item in mid_items.items():
         if not isinstance(item, dict):
             continue
@@ -810,6 +865,10 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         if ph == "scored" and item.get("public_score") is not None:
             mid_scored_count += 1
             sc = float(item["public_score"])
+            for mk in (item.get("candidate_record_id"), item.get("candidate"), k_item):
+                if isinstance(mk, str) and mk.strip():
+                    scored_mid_candidates.add(mk.strip())
+                    scored_mid_candidates.add(mk.strip().replace("-", ":"))
             if item.get("task_id") == "t0-baseline":
                 t0_public_score = sc
             else:
@@ -852,9 +911,12 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
             mid_failed_items.append({"key": k_item, "phase": ph, "reason": str(item.get("error") or item.get("submission_status") or "")[:160]})
     best_mid_public_score = max(mid_scores_vals, key=lambda x: sign * x) if mid_scores_vals else None
 
-    # Best local dev score across verified candidates
+    # Best local dev score across verified candidates (plus t0 dev baseline & artifact path for stranded-winner checks)
     best_dev_score: float | None = None
     best_dev_candidate: str | None = None
+    best_dev_artifact_path: str | None = None
+    t0_dev_score: float | None = None
+    non_t0_dev_scores: list[float] = []
     for rec in cands:
         if not isinstance(rec, dict):
             continue
@@ -870,10 +932,34 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 val = float(rdoc["value"])
         if val is None and isinstance(ret_c.get("evaluation"), dict) and isinstance(ret_c["evaluation"].get("value"), (int, float)):
             val = float(ret_c["evaluation"]["value"])
+        cid_str = str(rec.get("id") or rec.get("task_id") or "")
         if val is not None:
+            if cid_str == "t0-baseline" or rec.get("task_id") == "t0-baseline":
+                t0_dev_score = val
+            else:
+                non_t0_dev_scores.append(val)
             if best_dev_score is None or (sign * val > sign * best_dev_score):
                 best_dev_score = val
-                best_dev_candidate = str(rec.get("id") or rec.get("task_id") or "")
+                best_dev_candidate = cid_str
+                cand_obj = ret_c.get("candidate") if isinstance(ret_c.get("candidate"), dict) else {}
+                best_dev_artifact_path = str(
+                    cand_obj.get("delivery_path")
+                    or (dv.get("candidate") if isinstance(dv, dict) else None)
+                    or cand_obj.get("path")
+                    or ""
+                ) or None
+    if t0_dev_score is None:
+        thresh_ref = ((cfg.get("task") or {}).get("metrics") or {}).get("threshold_reference")
+        if isinstance(thresh_ref, (int, float)):
+            t0_dev_score = float(thresh_ref)
+    if best_dev_candidate and not best_dev_artifact_path:
+        c_slug = best_dev_candidate.replace(":", "-")
+        cand_dir = run_dir / "candidates" / c_slug
+        if cand_dir.is_dir():
+            for fname in ("submission.zip", "submission.csv", "delivery-submission.zip", "delivery-submission.csv"):
+                if (cand_dir / fname).is_file():
+                    best_dev_artifact_path = str(cand_dir / fname)
+                    break
 
     start_ep_run = cfg.get("started_epoch") or first_event_epoch
     end_ep_run = (
@@ -911,6 +997,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "model_requests": int(cost.get("model_requests") or 0),
         "stderr_bytes": stderr_bytes,
         "stderr_tail": stderr_tail,
+        "director_native_failures": director_native_failures,
         "gpu_budget_seconds": float(gpu_budget),
         "gpu_used_seconds": round(gpu_used, 1),
         "gpu_reserved_seconds": round(gpu_reserved, 1),
@@ -919,6 +1006,9 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "gpu_job_median_seconds": gpu_job_median_seconds,
         "gpu_pool_jobs_total": gpu_pool_jobs_total,
         "gpu_pool_jobs_ok": gpu_pool_jobs_ok,
+        "gpu_pool_jobs_stopped": gpu_pool_jobs_stopped,
+        "gpu_pool_jobs_failed": gpu_pool_jobs_failed,
+        "gpu_pool_jobs_evaluated": gpu_pool_jobs_evaluated,
         "gpu_pool_success_rate": gpu_pool_success_rate,
         "gpu_hung_jobs": gpu_hung_jobs,
         "gpu_workspace_mismatch": gpu_workspace_mismatch,
@@ -951,9 +1041,15 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "mid_slow_infer_items": mid_slow_infer_items,
         "mid_failed_items": mid_failed_items,
         "t0_public_score": float(t0_public_score) if isinstance(t0_public_score, (int, float)) else None,
+        "t0_dev_score": t0_dev_score,
         "best_mid_public_score": best_mid_public_score,
+        "scored_mid_candidates": sorted(scored_mid_candidates),
         "best_dev_score": best_dev_score,
         "best_dev_candidate": best_dev_candidate,
+        "best_dev_artifact_path": best_dev_artifact_path,
+        "non_t0_dev_score_count": len(non_t0_dev_scores),
+        "non_t0_dev_score_min": min(non_t0_dev_scores) if non_t0_dev_scores else None,
+        "non_t0_dev_score_max": max(non_t0_dev_scores) if non_t0_dev_scores else None,
         "executor_request_count": exec_reqs_total,
         "frontier_request_count": exec_reqs_frontier,
         "frontier_request_share": frontier_request_share,
@@ -1127,32 +1223,41 @@ def synthesize_findings(
             ),
         })
 
-    # 4. Non-zero stderr or failed/blocked tasks
+    # 4. Non-zero stderr, failed/blocked tasks, or Director native turn failures
     task_fail_runs = [
         {
             "run": rs["run_name"],
             "stderr_bytes": rs["stderr_bytes"],
             "stderr_tail": rs["stderr_tail"][:250],
+            "director_native_failures": (rs.get("director_native_failures") or [])[-3:],
             "failed_or_blocked_tasks": rs["failed_or_blocked_tasks"],
         }
         for rs in run_summaries
-        if rs["stderr_bytes"] > 0 or rs["failed_or_blocked_tasks"]
+        if rs["stderr_bytes"] > 0 or rs["failed_or_blocked_tasks"] or rs.get("director_native_failures")
     ]
     if task_fail_runs:
+        has_dir_fail = any(bool(x.get("director_native_failures")) for x in task_fail_runs)
         findings.append({
             "id": "F-04-STDERR-OR-TASK-FAILURES",
-            "severity": "high" if any(x["stderr_bytes"] > 0 for x in task_fail_runs) else "medium",
+            "severity": "high" if (has_dir_fail or any(x["stderr_bytes"] > 0 for x in task_fail_runs)) else "medium",
             "category": "stderr_or_task_failure",
             "layer": "H_agent",
             "runs_affected": [x["run"] for x in task_fail_runs],
-            "summary": f"Found stderr output or failed/blocked tasks across {len(task_fail_runs)} run(s).",
+            "summary": (
+                f"Found Director native turn failures, stderr output, or failed/blocked tasks across {len(task_fail_runs)} run(s)."
+                if has_dir_fail
+                else f"Found stderr output or failed/blocked tasks across {len(task_fail_runs)} run(s)."
+            ),
             "evidence": task_fail_runs,
             "suggested_targets": [
+                "integrations/kaggle-auto/harnesses/base.py",
                 "integrations/kaggle-auto/director.py",
                 "integrations/kaggle-auto/director_native.py",
                 "tests/",
             ],
-            "recommended_fix": "Inspect task failure reasons & native exit codes; add targeted recovery or clearer pre-check.",
+            "recommended_fix": (
+                "Inspect director_native_failures & task failure reasons; classify transient provider/proxy errors as provider_transport for backoff retry and preserve best verified selection on abnormal exit."
+            ),
         })
 
     # 5. Model Zoo mounted (>=2 families) yet 0 hot-resumes
@@ -1364,8 +1469,11 @@ def synthesize_findings(
             reasons.append("preflight_untested")
         if rs.get("gpu_hung_jobs", 0) > 0:
             reasons.append(f"hung_jobs={rs['gpu_hung_jobs']}")
-        if rs.get("gpu_pool_jobs_total", 0) >= 3 and (rs.get("gpu_pool_success_rate") if rs.get("gpu_pool_success_rate") is not None else 1.0) < 0.7:
-            reasons.append(f"low_success={rs['gpu_pool_jobs_ok']}/{rs['gpu_pool_jobs_total']}")
+        gpu_eval_n = rs.get("gpu_pool_jobs_evaluated", rs.get("gpu_pool_jobs_total", 0))
+        if gpu_eval_n >= 3 and (rs.get("gpu_pool_success_rate") if rs.get("gpu_pool_success_rate") is not None else 1.0) < 0.7:
+            stopped_n = rs.get("gpu_pool_jobs_stopped", 0)
+            stopped_note = f" (excl. {stopped_n} stopped)" if stopped_n else ""
+            reasons.append(f"low_success={rs['gpu_pool_jobs_ok']}/{gpu_eval_n}{stopped_note}")
         rcpt_tot = rs.get("gpu_receipt_total", 0)
         b64_cnt = rs.get("gpu_base64_smuggle_count", 0)
         if b64_cnt >= 5 and rcpt_tot > 0 and (b64_cnt / rcpt_tot) >= 0.2:
@@ -1653,7 +1761,7 @@ def render_diagnosis_md(payload: dict[str, Any]) -> str:
         lines.append(f"- **Summary**: {f['summary']}")
         lines.append(f"- **Suggested mutable targets (TCB-checked)**: {', '.join(f'`{x}`' for x in f['suggested_targets'])}")
         lines.append(f"- **Recommended fix**: {f['recommended_fix']}")
-        lines.append(f"- **Evidence snippet**: `{json.dumps(f['evidence'][:3], ensure_ascii=False)[:420]}`")
+        lines.append(f"- **Evidence snippet**: `{json.dumps(f['evidence'][:3], ensure_ascii=False)[:760]}`")
         lines.append("")
     return "\n".join(lines)
 
@@ -2215,8 +2323,12 @@ def render_cv_lb_calibration_md(cal: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def extract_account_sync_todo(cal: dict[str, Any], primary_owner: str = "zhitaoz") -> dict[str, Any]:
-    """Identify pool-account scored submissions that beat T0 (or are run-best) and need primary sync review."""
+def extract_account_sync_todo(
+    cal: dict[str, Any],
+    primary_owner: str = "zhitaoz",
+    run_summaries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Identify pool-account scored leaders and stranded unsubmitted local winners needing review."""
     by_run: dict[str, list[dict[str, Any]]] = {}
     for p in list(cal.get("pairs") or []) + list(cal.get("lb_only_records") or []):
         by_run.setdefault(p["run_name"], []).append(p)
@@ -2242,11 +2354,56 @@ def extract_account_sync_todo(cal: dict[str, Any], primary_owner: str = "zhitaoz
                 "artifact_path": best.get("artifact_path"),
                 "action": f"Verify compliance & sync to primary `{primary_owner}` if above current primary LB",
             })
+
+    stranded: list[dict[str, Any]] = []
+    for rs in sorted(run_summaries or [], key=lambda x: str(x.get("run_name") or "")):
+        cand_id = str(rs.get("best_dev_candidate") or "").strip()
+        best_dev = rs.get("best_dev_score")
+        if not cand_id or cand_id == "t0-baseline" or not isinstance(best_dev, (int, float)):
+            continue
+        scored_set = set(rs.get("scored_mid_candidates") or [])
+        cand_variants = {cand_id, cand_id.replace(":", "-"), cand_id.replace("-", ":")}
+        if scored_set & cand_variants:
+            continue
+        mode = str(rs.get("mode") or "max")
+        sign = 1.0 if mode == "max" else -1.0
+        t0_dev = rs.get("t0_dev_score")
+        if isinstance(t0_dev, (int, float)):
+            beat_local = sign * (float(best_dev) - float(t0_dev)) > 1e-12
+            delta_dev = sign * (float(best_dev) - float(t0_dev))
+        else:
+            # No local T0 dev receipt (e.g. non-calibrated multi-salt dev): flag when multiple verified candidates exist and best_dev beats the floor.
+            lo = rs.get("non_t0_dev_score_min")
+            hi = rs.get("non_t0_dev_score_max")
+            beat_local = (
+                int(rs.get("non_t0_dev_score_count") or 0) >= 2
+                and isinstance(lo, (int, float))
+                and isinstance(hi, (int, float))
+                and (float(hi) - float(lo)) > 1e-12
+            )
+            delta_dev = (float(hi) - float(lo)) if beat_local else None
+        if beat_local:
+            stranded.append({
+                "run_name": rs["run_name"],
+                "competition": rs["competition"],
+                "mode": mode,
+                "status": rs.get("status"),
+                "candidate_id": cand_id,
+                "best_dev_score": float(best_dev),
+                "t0_dev_score": float(t0_dev) if isinstance(t0_dev, (int, float)) else None,
+                "delta_dev": float(delta_dev) if isinstance(delta_dev, (int, float)) else None,
+                "t0_lb": rs.get("t0_public_score"),
+                "artifact_path": rs.get("best_dev_artifact_path"),
+                "action": f"Unsubmitted verified local winner; inspect provenance & submit to `{primary_owner}` or pool for live LB",
+            })
+
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "primary_owner": primary_owner,
         "count": len(todos),
         "items": todos,
+        "stranded_count": len(stranded),
+        "stranded_local_winners": stranded,
     }
 
 
@@ -2255,6 +2412,7 @@ def render_account_sync_todo_md(sync: dict[str, Any]) -> str:
         f"# Primary Account Sync Checklist (Target: `{sync['primary_owner']}`)",
         f"- Generated (UTC): `{sync['generated_utc']}`",
         f"- Pool-account leaders needing primary review: `{sync['count']}`",
+        f"- Stranded unsubmitted local winners needing verification: `{sync.get('stranded_count', 0)}`",
         "",
         "| Run | Competition | Best Pool Candidate | Pool Account (Ref) | Real LB | T0 LB | Delta vs T0 | Artifact Path |",
         "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
@@ -2268,6 +2426,21 @@ def render_account_sync_todo_md(sync: dict[str, Any]) -> str:
             f"| `{it['run_name']}` | `{it['competition']}` | `{it['candidate_id']}` | "
             f"`{it['pool_account']}` ({it['submission_ref']}) | {it['real_lb']:.6f} | {t0_s} | {dt0} | `{it['artifact_path']}` |"
         )
+    stranded = sync.get("stranded_local_winners") or []
+    if stranded:
+        lines.extend([
+            "",
+            "## Stranded Unsubmitted Local Winners (Verify & Submit)",
+            "| Run | Competition | Status | Best Local Candidate | Best Dev | T0 Dev | T0 LB | Artifact Path |",
+            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
+        ])
+        for st in stranded:
+            t0d = f"{st['t0_dev_score']:.6f}" if isinstance(st.get("t0_dev_score"), (int, float)) else "-"
+            t0l = f"{st['t0_lb']:.6f}" if isinstance(st.get("t0_lb"), (int, float)) else "-"
+            lines.append(
+                f"| `{st['run_name']}` | `{st['competition']}` | `{st['status']}` | `{st['candidate_id']}` | "
+                f"{st['best_dev_score']:.6f} | {t0d} | {t0l} | `{st.get('artifact_path') or '-'}` |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -2428,7 +2601,7 @@ def build_wave_pack(
     (out_dir / "CV_LB_CALIBRATION.json").write_text(json.dumps(cal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (out_dir / "CV_LB_CALIBRATION.md").write_text(render_cv_lb_calibration_md(cal), encoding="utf-8")
 
-    sync = extract_account_sync_todo(cal, primary_owner=primary_owner)
+    sync = extract_account_sync_todo(cal, primary_owner=primary_owner, run_summaries=summaries)
     (out_dir / "ACCOUNT_SYNC_TODO.json").write_text(json.dumps(sync, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (out_dir / "ACCOUNT_SYNC_TODO.md").write_text(render_account_sync_todo_md(sync), encoding="utf-8")
 
@@ -2466,7 +2639,7 @@ def build_wave_pack(
     wlines = [
         "# U v2 Wave Postmortem Evidence Brief",
         f"- Generated (UTC): `{diag_payload['generated_utc']}`",
-        f"- Runs bundled: `{len(summaries)}` | Findings: `{len(findings)}` | CV↔LB Pairs: `{cal['total_scored_pairs']}` (Reversals: `{cal['reversal_count']}`) | Sync TODOs: `{sync['count']}`",
+        f"- Runs bundled: `{len(summaries)}` | Findings: `{len(findings)}` | CV↔LB Pairs: `{cal['total_scored_pairs']}` (Reversals: `{cal['reversal_count']}`) | Sync TODOs: `{sync['count']}` | Stranded Local Winners: `{sync.get('stranded_count', 0)}`",
         "",
         "## Per-Run Compact Digest",
         "| Run | Competition | Status | Dispatches/Valid | Best Dev (`cand`) | T0 LB -> Best MID LB | GPU Used | Paper/Deep | Findings |",

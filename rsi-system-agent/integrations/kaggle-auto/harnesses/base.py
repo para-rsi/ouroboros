@@ -41,6 +41,12 @@ def classify_transient_error(error):
             'unexpected status 502 bad gateway' in msg_low
             or 'unexpected status 503' in msg_low
             or 'unexpected status 504' in msg_low
+            or 'workspace routing discovery failed' in msg_low
+            or 'transport channel closed' in msg_low
+            or 'falling back from websockets' in msg_low
+            or 'error sending request' in msg_low
+            or 'connection closed before' in msg_low
+            or 'dns error' in msg_low
             or ('429 too many requests' in msg_low and not any(
                 w in msg_low for w in ('insufficient_quota', 'usage limit', '额度不足', 'quota exceeded', 'billing')))):
         return 'provider_transport'

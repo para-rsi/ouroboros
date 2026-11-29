@@ -4319,15 +4319,47 @@ class Controller:
         self.start(owner, 'director', work, prompt, output, entry, fixture)
 
     def queue_director_transport(self, entry):
-        session = native_session(entry['evidence'])
-        if (not session or self.budget.exhausted() or entry['owner'] in self.budget.denied_owners
+        if (self.budget.exhausted() or entry['owner'] in self.budget.denied_owners
                 or time.time() >= entry['deadline_epoch']):
             return False
-        entry.update(status='pending', session=session, resume=True)
+        evidence = Path(entry['evidence'])
+        exit_path = evidence / 'EXIT.json'
+        exit_doc = read_json(exit_path) if exit_path.exists() else {}
+        session = native_session(evidence)
+        nerr = exit_doc.get('native_error')
+        nerr_msg = str(nerr.get('message') if isinstance(nerr, dict) else (nerr or '')).lower()
+        unrouted_fresh = (
+            not session
+            or (
+                not entry.get('resume')
+                and not exit_doc.get('usage')
+                and not exit_doc.get('response_models')
+                and 'workspace routing discovery failed' in nerr_msg
+            )
+        )
+        if unrouted_fresh:
+            entry.update(
+                status='pending',
+                session=str(uuid.uuid4()),
+                resume=False,
+                transport_fresh_retry=True,
+            )
+        else:
+            entry.update(
+                status='pending',
+                session=session,
+                resume=True,
+                transport_fresh_retry=False,
+            )
         defer_transport_retry(entry)
         self.save()
-        self.event('director.transport_retry', {'owner': entry['owner'], 'evidence': entry['evidence'],
-                   'retry_at': entry['transport_retry_at'], 'deadline_epoch': entry['deadline_epoch']})
+        self.event('director.transport_retry', {
+            'owner': entry['owner'],
+            'evidence': entry['evidence'],
+            'fresh_retry': bool(unrouted_fresh),
+            'retry_at': entry['transport_retry_at'],
+            'deadline_epoch': entry['deadline_epoch'],
+        })
         return True
 
     def resume_director(self, entry, interruption):
@@ -4336,10 +4368,11 @@ class Controller:
             'provider_transport': '核对原会话的决定、产物及当前反馈后继续，沿用原截止与预算。',
             'structured_output_missing': '上次回传为空。核对已有决定，写入当前 revision 的完整 DECISION.json，再用简短 JSON 回传。沿用原截止和预算。',
         }.get(interruption, '核对已有决定和产物后继续，长输出拆段保存。原输出上限、截止和总预算不变。')
+        fresh_retry = bool(entry.pop('transport_fresh_retry', False))
         entry.pop('transport_retry_at', None)
         if interruption != 'provider_transport':
             entry.pop('transport_retry_delay', None)
-        if interruption == 'subscription_quota':
+        if interruption == 'subscription_quota' or (interruption == 'provider_transport' and fresh_retry):
             prompt = old['prompt']
         else:
             prompt = json.dumps({'native_interruption': interruption, 'continuation_instruction': instruction,
@@ -5632,7 +5665,11 @@ class Controller:
                             if self.state['phase'] == 'closeout' and self.promote_saved_selection():
                                 self.event('selection.promoted_from_saved', {'reason': 'compaction_loop_exhausted', 'task_id': self.state['selection']['task_id']})
                                 break
-                            self.finish('failed', f"Director compaction loop persisted after fresh-session retry ({(loop_hit or {}).get('new_compacts')} compactions)")
+                            fail_reason = f"Director compaction loop persisted after fresh-session retry ({(loop_hit or {}).get('new_compacts')} compactions)"
+                            if self.promote_saved_selection(allow_stopped=True, finish_status='failed', finish_reason=fail_reason):
+                                self.event('selection.promoted_from_saved', {'reason': 'compaction_loop_exhausted', 'task_id': self.state['selection']['task_id'], 'status': 'failed'})
+                                break
+                            self.finish('failed', fail_reason)
                             break
                         elif not done and self.director_review_due(director):
                             self.review_idle_director(director)
@@ -5741,6 +5778,8 @@ class Controller:
                                 self.state['director_session'] = None
                                 if self.state['phase'] == 'closeout' and self.promote_saved_selection():
                                     self.event('selection.promoted_from_saved', {'reason': str(error), 'task_id': self.state['selection']['task_id']})
+                                elif self.promote_saved_selection(allow_stopped=True, finish_status='failed', finish_reason=str(error)):
+                                    self.event('selection.promoted_from_saved', {'reason': str(error), 'task_id': self.state['selection']['task_id'], 'status': 'failed'})
                                 else:
                                     self.finish('failed', str(error))
                     active = (
