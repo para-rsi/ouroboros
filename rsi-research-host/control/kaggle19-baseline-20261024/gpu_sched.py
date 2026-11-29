@@ -807,8 +807,12 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
                 bridge.settings['deadline_epoch'] = deadline
         receipt = bridge.handle({'op':'start','name':job,'command':argv})
         if receipt.get('not_started'):
-            result={'turn':{'completed':False},'terminal':True,'remote':receipt,
-                    'release':release(job,{'kind':allocation['host'],'rc':124,'not_started':True})}
+            err_msg = str(receipt.get('error') or 'Remote job failed to start')
+            ns_rc = 124 if 'deadline' in err_msg.lower() else 1
+            (evidence/'stderr.log').write_text(err_msg + '\n', encoding='utf-8')
+            result={'turn':{'completed':False,'returncode':ns_rc},'terminal':True,'remote':receipt,
+                    'stderr_tail':err_msg[-400:],
+                    'release':release(job,{'kind':allocation['host'],'rc':ns_rc,'not_started':True})}
             (evidence/'POOL_RESULT.json').write_text(json.dumps(result,indent=2))
             return result
         if not receipt.get('ok'):
@@ -820,12 +824,39 @@ def _shared_remote(job, allocation, argv, workspace, evidence, deadline, setting
                 'terminal':False,'release':{'status':'already_released' if collect_only else 'retained_unknown'}}
     else:
         status = receipt
-        while status.get('ActiveState') in ('active','activating') and time.time() < deadline:
-            time.sleep(min(3, max(0, deadline-time.time())))
-            status = bridge.handle({'op':'status','name':job})
-            if not status.get('ok'):break
+        transient_status_errs = 0
+        while True:
+            st_val = status.get('ActiveState')
+            now = time.time()
+            if st_val in ('active','activating'):
+                if now >= deadline:
+                    break
+                time.sleep(min(3, max(0, deadline - now)))
+            elif st_val == 'deactivating':
+                if now >= deadline + 15.0:
+                    break
+                time.sleep(min(1.5, max(0.1, deadline + 15.0 - now)))
+            else:
+                break
+            polled = bridge.handle({'op':'status','name':job})
+            if not polled.get('ok'):
+                err_low = str(polled.get('error') or '').lower()
+                is_transient = any(tok in err_low for tok in ('timed out', 'timeout', 'ssh', 'connection', 'reset', 'eof'))
+                transient_status_errs += 1
+                if is_transient and transient_status_errs <= 3 and time.time() < deadline + 15.0:
+                    time.sleep(min(2.0, max(0.1, deadline + 15.0 - time.time())))
+                    continue
+                status = polled
+                break
+            transient_status_errs = 0
+            status = polled
         if status.get('ActiveState') in ('active','activating'):
             status = bridge.handle({'op':'stop','name':job})
+        if status.get('ok') and status.get('ActiveState') == 'deactivating':
+            grace_until = time.time() + 15.0
+            while status.get('ok') and status.get('ActiveState') == 'deactivating' and time.time() < grace_until:
+                time.sleep(min(1.5, max(0.1, grace_until - time.time())))
+                status = bridge.handle({'op':'status','name':job})
         if not status.get('ok') or status.get('ActiveState') not in ('inactive','failed'):
             if not collect_only:
                 _mark_started(job, retained_unknown=True)
