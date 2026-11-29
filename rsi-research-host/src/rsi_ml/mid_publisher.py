@@ -1353,14 +1353,21 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     item['submission_status'] = st
                     raise RuntimeError(f'Kaggle scoring error: {err_desc or st}')
     except Exception as error:
+        retryable_push = (
+            phase == 'dataset_push'
+            or (phase == 'kernel_push' and not item.get('kernel_version'))
+        )
         if (
             phase in ('dataset_wait', 'kernel_wait', 'score_wait')
+            or retryable_push
             or (phase == 'submit_pending' and not item.get('submit_attempted'))
         ) and _is_transient_net_error(error):
-            if phase == 'submit_pending':
-                retries = int(item.get('submit_net_retries', 0) or 0) + 1
-                item['submit_net_retries'] = retries
-                max_retries = max(1, int((settings or {}).get('max_submit_net_retries', 3) or 3))
+            if phase == 'submit_pending' or retryable_push:
+                retry_key = 'submit_net_retries' if phase == 'submit_pending' else 'push_net_retries'
+                max_key = 'max_submit_net_retries' if phase == 'submit_pending' else 'max_push_net_retries'
+                retries = int(item.get(retry_key, 0) or 0) + 1
+                item[retry_key] = retries
+                max_retries = max(1, int((settings or {}).get(max_key, 3) or 3))
                 if retries > max_retries:
                     item['phase'] = 'failed'
                     item['error'] = kaggle_pool.format_api_error(error, max_len=400)

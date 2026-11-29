@@ -244,11 +244,19 @@ def handle(v):
   j['writable'].append({'source':str(work),'target':'/kaggle/working'})
  save(path,j)
  slice_name=owner_slice(owner)
- subprocess.run(manager('systemd-run')+['--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
+ try:
+  subprocess.run(manager('systemd-run')+['--quiet','--slice='+slice_name,'--unit='+unit(cid,name),'--property=MemoryMax='+str(memory_gib)+'G','--property=CPUQuota='+str(threads*100)+'%','--property=RuntimeMaxSec='+str(remaining),'--property=TimeoutStopSec=10','--property=KillMode=control-group',str(BASE/'python/bin/python3.12'),str(BASE/'gpu52_job.py'),'launch',str(path)],check=True,capture_output=True,text=True)
+ except subprocess.CalledProcessError as err:
+  path.unlink(missing_ok=True)
+  detail=(err.stderr or err.stdout or str(err)).strip()[-400:]
+  return {'ok':False,'not_started':True,'error':f'systemd-run failed (rc={err.returncode}): {detail}'}
  subprocess.run(manager('systemctl')+['set-property','--runtime',slice_name,'CPUQuota='+str(threads*100)+'%','MemoryMax='+str(memory_gib)+'G'],check=True,capture_output=True)
  return {'ok':True,'name':name,'unit':unit(cid,name),'workspace':str(w),'deadline_epoch':v['deadline_epoch'],**status(cid,name)}
 
 if __name__=='__main__':
  if len(sys.argv)>1 and sys.argv[1]=='launch':raise SystemExit(launch(sys.argv[2]))
  try:print(json.dumps(handle(json.load(sys.stdin))))
+ except subprocess.CalledProcessError as e:
+  detail=(e.stderr or e.stdout or str(e)).strip()[-400:]
+  print(json.dumps({'ok':False,'error':f'{e}: {detail}'}))
  except Exception as e:print(json.dumps({'ok':False,'error':str(e)}))
