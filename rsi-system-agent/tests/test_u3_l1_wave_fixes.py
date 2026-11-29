@@ -159,6 +159,35 @@ class U3L1AgentRegressionTests(unittest.TestCase):
             self.assertEqual(rec['director_native_failures'], [])
             self.assertEqual(rec['gpu_sched_failures'], [])
 
+    def test_hf_list_files_returns_sorted_paths_and_sizes(self):
+        payload = json.dumps([
+            {'type': 'directory', 'path': 'sub'},
+            {'type': 'file', 'path': 'config.json', 'size': 512},
+            {'type': 'file', 'path': 'model.safetensors', 'lfs': {'size': 4_000_000_000}},
+        ]).encode('utf-8')
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return payload
+
+        class FakeOpener:
+            def open(self, req, timeout=25):
+                return FakeResp()
+
+        with patch('urllib.request.build_opener', return_value=FakeOpener()), \
+             patch.object(assets, '_hf_routes', return_value=[('https://hf-mirror.com', None)]):
+            res = assets._hf_list_files('org/demo-model@main', repo_type='model')
+        self.assertEqual(res['status'], 'ready')
+        self.assertTrue(res['list_only'])
+        self.assertEqual(res['file_count'], 2)
+        self.assertEqual(res['total_bytes'], 4_000_000_512)
+        self.assertEqual(res['files'][0]['path'], 'model.safetensors')
+        self.assertEqual(res['files'][1]['path'], 'config.json')
+
 
 if __name__ == '__main__':
     unittest.main()

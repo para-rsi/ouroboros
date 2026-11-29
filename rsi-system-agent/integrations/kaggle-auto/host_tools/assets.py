@@ -134,6 +134,69 @@ def _hf_sha(repo, revision='main', repo_type='model'):
     return None
 
 
+def _hf_list_files(ref, repo_type='model', max_entries=200):
+    """List files and sizes in a HF model/dataset repo without downloading weights."""
+    from urllib.parse import quote
+    from urllib.request import Request, build_opener, ProxyHandler
+    repo, _, revision = ref.partition('@')
+    revision = revision or 'main'
+    if not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', repo):
+        raise ValueError('HF ref must be owner/repo[@revision]')
+    api_kind = 'datasets' if repo_type == 'dataset' else 'models'
+    kind_label = 'hf_dataset' if repo_type == 'dataset' else 'hf'
+    headers = {'User-Agent': 'rsi-assets'}
+    token = _hf_token()
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    last_err = ''
+    for endpoint, proxy in _hf_routes():
+        try:
+            opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy} if proxy else {}))
+            url = f"{endpoint}/api/{api_kind}/{repo}/tree/{quote(revision, safe='')}?recursive=1"
+            with opener.open(Request(url, headers=headers), timeout=25) as response:
+                raw = json.load(response)
+            if not isinstance(raw, list):
+                continue
+            entries = []
+            total_bytes = 0
+            for item in raw:
+                if not isinstance(item, dict) or item.get('type') == 'directory':
+                    continue
+                path = item.get('path')
+                if not path:
+                    continue
+                size = int(item.get('size') or (item.get('lfs') or {}).get('size') or 0)
+                total_bytes += size
+                entries.append({'path': path, 'size': size})
+            entries.sort(key=lambda e: (-e['size'], e['path']))
+            return {
+                'status': 'ready',
+                'kind': kind_label,
+                'repo_type': repo_type,
+                'list_only': True,
+                'ref': ref,
+                'repo': repo,
+                'revision': revision,
+                'endpoint': endpoint,
+                'file_count': len(entries),
+                'total_bytes': total_bytes,
+                'truncated': len(entries) > max_entries,
+                'files': entries[:max_entries],
+                'checked_epoch': time.time(),
+            }
+        except Exception as exc:
+            last_err = str(exc)[:200]
+            continue
+    return {
+        'status': 'failed',
+        'kind': kind_label,
+        'list_only': True,
+        'ref': ref,
+        'error': f'HF list_files failed: {last_err or "all endpoints unreachable"}',
+        'checked_epoch': time.time(),
+    }
+
+
 def _find_uv():
     """Resolve uv binary even when systemd/minimal SERVICE_ENV PATH omits conda/local bin."""
     env_uv = os.environ.get('RSI_UV_BIN')
@@ -314,6 +377,13 @@ def process_assets(workspace):
             return receipt
         if kind not in ('dataset','model','kernel_output','hf','hf_dataset','github') or not re.fullmatch(r'[A-Za-z0-9_.\-/@]+',ref) or '..' in ref.split('/') or ref.count('@')>1:
             raise ValueError('Use a Kaggle dataset/model/kernel_output reference, owner/repo[@revision] for hf/hf_dataset, or owner/repo[@revision] for github')
+        if kind in ('hf', 'hf_dataset') and bool(request.get('list_files')):
+            result = _hf_list_files(ref, repo_type='dataset' if kind == 'hf_dataset' else 'model')
+            receipt.update(status=result['status'], result=result)
+            receipt['ended_epoch'] = time.time()
+            save(record, receipt)
+            save(response, receipt)
+            return receipt
         slug_name = ('hf-dataset__' + ref.replace('/', '__')) if kind == 'hf_dataset' else ref.replace('/', '__')
         base=workspace/'artifacts/public-assets'/slug_name
         _, download_ref, resolved, mode, latest_check, requested = _resolve_asset(

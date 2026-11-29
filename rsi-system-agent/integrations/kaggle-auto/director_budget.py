@@ -11,10 +11,36 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from rsi_agent.bridge import read_json, write_json
 
 _DEFAULT_WRITE_JSON = write_json
+_DIRECT_UPSTREAM_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
+_DIRECT_UPSTREAM_SUFFIXES = ('.phanthy.com', 'phanthy.com')
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _should_bypass_proxy(url):
+    host = (urlsplit(str(url or '')).hostname or '').lower().rstrip('.')
+    if not host:
+        return False
+    if host in _DIRECT_UPSTREAM_HOSTS:
+        return True
+    if host == 'phanthy.com' or host.endswith('.phanthy.com'):
+        return True
+    extra = os.environ.get('RSI_MODEL_DIRECT_HOSTS', '')
+    for token in extra.split(','):
+        entry = token.strip().lower().lstrip('.').rstrip('.')
+        if entry and (host == entry or host.endswith('.' + entry)):
+            return True
+    return False
+
+
+def _open_upstream(req, *, timeout):
+    if _should_bypass_proxy(req.full_url):
+        return _DIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 _KEEP_USAGE_KEYS = (
     'input_tokens', 'output_tokens', 'total_tokens',
@@ -602,13 +628,13 @@ class ModelBudget:
 
                 url = active_base.rstrip('/') + path
                 headers = make_headers(active_key)
-                req_timeout = max(1, min(120, budget.config['budget']['deadline_epoch'] - time.time()))
+                req_timeout = max(1, min(240, budget.config['budget']['deadline_epoch'] - time.time()))
                 timer = sock = None
                 try:
                     remote = None
                     failover_status = None
                     try:
-                        remote = urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=req_timeout)
+                        remote = _open_upstream(urllib.request.Request(url, data=body, headers=headers), timeout=req_timeout)
                     except urllib.error.HTTPError as error:
                         if (not use_fallback and fallback_base and fallback_key
                                 and error.code in (401, 402, 403, 429, 502, 503, 504)):
@@ -641,7 +667,7 @@ class ModelBudget:
                         fb_url = fallback_base.rstrip('/') + path
                         fb_headers = make_headers(fallback_key)
                         try:
-                            remote = urllib.request.urlopen(urllib.request.Request(fb_url, data=body, headers=fb_headers), timeout=req_timeout)
+                            remote = _open_upstream(urllib.request.Request(fb_url, data=body, headers=fb_headers), timeout=req_timeout)
                         except urllib.error.HTTPError as error:
                             remote = error
                     record['http_status'] = remote.status
@@ -682,6 +708,7 @@ class ModelBudget:
                                 record['downstream_closed'] = True
                 except Exception as error:
                     record['error_type'] = type(error).__name__
+                    record['error_detail'] = str(error)[:240]
                 finally:
                     if timer:
                         timer.cancel()

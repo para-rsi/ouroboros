@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 from rsi_agent.director import validate
-from rsi_agent.director_budget import ModelBudget
+from rsi_agent.director_budget import ModelBudget, _should_bypass_proxy
 from rsi_agent.director_native import output_schema
 
 
@@ -247,6 +247,39 @@ class DirectorModelRoutingAndFailoverTests(unittest.TestCase):
         finally:
             p_srv.shutdown()
             p_srv.server_close()
+
+    def test_should_bypass_proxy_for_localhost_and_phanthy(self):
+        self.assertTrue(_should_bypass_proxy('http://127.0.0.1:8789/v1/responses'))
+        self.assertTrue(_should_bypass_proxy('http://localhost:8789/v1/messages'))
+        self.assertTrue(_should_bypass_proxy('https://cloud.phanthy.com/phanrouter/v1/responses'))
+        self.assertTrue(_should_bypass_proxy('https://code.phanthy.com/v1/responses'))
+        self.assertFalse(_should_bypass_proxy('https://api.openai.com/v1/responses'))
+        with patch.dict(os.environ, {'RSI_MODEL_DIRECT_HOSTS': 'oneapi.internal,custom.lan'}):
+            self.assertTrue(_should_bypass_proxy('https://sub.custom.lan/v1/responses'))
+            self.assertFalse(_should_bypass_proxy('https://api.kaggle.com/v1'))
+
+    def test_upstream_error_records_error_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Bind and immediately close a port so connecting raises URLError deterministically.
+            cfg = _base_config('http://127.0.0.1:1')
+            budget = ModelBudget(Path(tmp), cfg)
+            port = budget.start('pri-key')
+            try:
+                try:
+                    _post_gateway(port, 't1', {'model': 'exec-model', 'max_output_tokens': 64})
+                except Exception:
+                    pass
+                # Wait briefly for meta.json atomic write
+                meta_path = Path(tmp) / 'model' / '1.meta.json'
+                for _ in range(30):
+                    if meta_path.is_file():
+                        break
+                    time.sleep(0.05)
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                self.assertEqual(meta.get('error_type'), 'URLError')
+                self.assertTrue(meta.get('error_detail'))
+            finally:
+                budget.close()
 
 
 if __name__ == '__main__':
