@@ -4,7 +4,7 @@ from pathlib import Path
 
 from rsi_agent.plugins.plugin_api import ControllerPlugin
 
-_TERMINAL = frozenset({'completed', 'failed', 'blocked', 'budget_exhausted', 'stopped'})
+_TERMINAL = frozenset({'completed', 'refuted', 'failed', 'blocked', 'budget_exhausted', 'stopped'})
 _INHERITABLE_EXTS = frozenset({
     '.py', '.pkl', '.npz', '.npy', '.pt', '.pth', '.ckpt',
     '.csv', '.parquet', '.json', '.joblib', '.onnx',

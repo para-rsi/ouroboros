@@ -134,12 +134,36 @@ def _hf_sha(repo, revision='main', repo_type='model'):
     return None
 
 
+def _find_uv():
+    """Resolve uv binary even when systemd/minimal SERVICE_ENV PATH omits conda/local bin."""
+    env_uv = os.environ.get('RSI_UV_BIN')
+    if env_uv and Path(env_uv).is_file() and os.access(env_uv, os.X_OK):
+        return env_uv
+    found = shutil.which('uv')
+    if found:
+        return found
+    home = Path.home()
+    candidates = [
+        Path(sys.executable).resolve().parent / 'uv',
+        home / '.local' / 'bin' / 'uv',
+        home / '.cargo' / 'bin' / 'uv',
+        home / 'miniconda3' / 'bin' / 'uv',
+        home / 'mambaforge' / 'bin' / 'uv',
+        home / 'anaconda3' / 'bin' / 'uv',
+        Path('/usr/local/bin/uv'),
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
 def _github_sha(repo, revision='HEAD'):
-    """Resolve a public GitHub revision to an immutable commit SHA."""
+    """Resolve a public GitHub revision to an immutable commit SHA (REST API + git ls-remote fallback)."""
     from urllib.parse import quote
     from urllib.request import ProxyHandler, Request, build_opener
+    proxy = os.environ.get('RSI_PUBLIC_PROXY') or os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
     try:
-        proxy = os.environ.get('RSI_PUBLIC_PROXY')
         opener = build_opener(ProxyHandler({'http': proxy, 'https': proxy}) if proxy else ProxyHandler())
         url = f"https://api.github.com/repos/{repo}/commits/{quote(revision, safe='')}"
         headers = {'User-Agent': 'rsi-assets', 'Accept': 'application/vnd.github+json'}
@@ -148,30 +172,57 @@ def _github_sha(repo, revision='HEAD'):
             headers['Authorization'] = 'Bearer ' + token
         with _retry_transient(lambda: opener.open(Request(url, headers=headers), timeout=25), attempts=3, backoff=1.0) as response:
             sha = json.load(response).get('sha')
-            return sha if isinstance(sha, str) and re.fullmatch(r'[0-9a-fA-F]{40,64}', sha) else None
+            if isinstance(sha, str) and re.fullmatch(r'[0-9a-fA-F]{40,64}', sha):
+                return sha
     except Exception:
-        return None
+        pass
+    # Fallback to git ls-remote (no 60 req/hr unauthenticated GitHub REST rate limit)
+    try:
+        git_bin = shutil.which('git')
+        if not git_bin:
+            return None
+        env = dict(os.environ)
+        env['GIT_TERMINAL_PROMPT'] = '0'
+        if proxy:
+            env.setdefault('HTTPS_PROXY', proxy)
+            env.setdefault('https_proxy', proxy)
+        done = subprocess.run(
+            [git_bin, 'ls-remote', f'https://github.com/{repo}.git', revision],
+            capture_output=True, text=True, timeout=25, env=env,
+        )
+        if done.returncode == 0:
+            for line in (done.stdout or '').splitlines():
+                parts = line.split()
+                if parts and re.fullmatch(r'[0-9a-fA-F]{40,64}', parts[0]):
+                    return parts[0]
+    except Exception:
+        pass
+    return None
 
 
 def _latest_kaggle_version(kind, ref):
     from rsi_agent.host_tools.sources import current_kernel_version, host_kaggle_api
     api = host_kaggle_api()
     if kind == 'kernel_output':
-        version = current_kernel_version(api, ref)
+        version = _retry_transient(lambda: current_kernel_version(api, ref), attempts=3, backoff=1.5)
     elif kind == 'dataset':
         from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetRequest
-        request = ApiGetDatasetRequest()
-        request.owner_slug, request.dataset_slug = ref.split('/')
-        with api.build_kaggle_client() as client:
-            version = client.datasets.dataset_api_client.get_dataset(request).current_version_number
+        def _fetch_ds():
+            request = ApiGetDatasetRequest()
+            request.owner_slug, request.dataset_slug = ref.split('/')
+            with api.build_kaggle_client() as client:
+                return client.datasets.dataset_api_client.get_dataset(request).current_version_number
+        version = _retry_transient(_fetch_ds, attempts=3, backoff=1.5)
     else:
         from kagglesdk.models.types.model_api_service import ApiGetModelInstanceRequest, ModelFramework
         owner, model, framework, instance = ref.split('/')
-        request = ApiGetModelInstanceRequest()
-        request.owner_slug, request.model_slug, request.instance_slug = owner, model, instance
-        request.framework = api.lookup_enum(ModelFramework, ModelFramework.MODEL_FRAMEWORK_API, framework)
-        with api.build_kaggle_client() as client:
-            version = client.models.model_api_client.get_model_instance(request).version_number
+        def _fetch_model():
+            request = ApiGetModelInstanceRequest()
+            request.owner_slug, request.model_slug, request.instance_slug = owner, model, instance
+            request.framework = api.lookup_enum(ModelFramework, ModelFramework.MODEL_FRAMEWORK_API, framework)
+            with api.build_kaggle_client() as client:
+                return client.models.model_api_client.get_model_instance(request).version_number
+        version = _retry_transient(_fetch_model, attempts=3, backoff=1.5)
     if not version: raise ValueError('Current Kaggle asset version is unavailable')
     return str(version)
 
@@ -504,7 +555,7 @@ def _prepare_python(ref,output,result_path,deadline,version=None,*,workspace=Non
                 subprocess.run(['cp', '-a', '--reflink=auto', str(shared_entry / 'files') + '/.', str(target)], check=True)
                 shared_cache_hit = True
         if not shared_cache_hit:
-            uv=shutil.which('uv')
+            uv=_find_uv()
             if not uv:raise RuntimeError('uv is required by this Host deployment')
             if time.time()>=deadline:raise TimeoutError('Original asset preparation deadline exhausted')
             python_args=['--python-version',str(py_ver)] if py_ver else ['--python',target_python]
@@ -629,7 +680,7 @@ def _prepare_python_venv(
             save(result_path, previous)
             return previous
 
-        uv = shutil.which('uv')
+        uv = _find_uv()
         if not uv:
             raise RuntimeError('uv is required by this Host deployment')
         if time.time() >= deadline:
@@ -1008,7 +1059,10 @@ def _download_kernel_output(ref, output, result_path):
                 if page_token:
                     req.page_token = page_token
                 req.page_size = 50
-                resp = client.kernels.kernels_api_client.list_kernel_session_output(req)
+                resp = _retry_transient(
+                    lambda: client.kernels.kernels_api_client.list_kernel_session_output(req),
+                    attempts=3, backoff=1.5,
+                )
                 items.extend(resp.files or [])
                 if log_text is None and getattr(resp, 'log', None):
                     log_text = resp.log
@@ -1029,9 +1083,11 @@ def _download_kernel_output(ref, output, result_path):
             if not target.is_relative_to(root_resolved) or target == root_resolved:
                 raise ValueError('Unsafe kernel output path')
             target.parent.mkdir(parents=True, exist_ok=True)
-            with opener.open(Request(url, headers={'User-Agent': 'rsi-assets'}), timeout=300) as dl, \
-                    target.open('wb') as out_f:
-                shutil.copyfileobj(dl, out_f)
+            def _dl_one(_url=url, _target=target):
+                with opener.open(Request(_url, headers={'User-Agent': 'rsi-assets'}), timeout=300) as dl, \
+                        _target.open('wb') as out_f:
+                    shutil.copyfileobj(dl, out_f)
+            _retry_transient(_dl_one, attempts=3, backoff=1.5)
         if log_text:
             (raw / (slug + '.log')).write_text(log_text, encoding='utf-8')
         files = [p for p in data.rglob('*') if p.is_file()]

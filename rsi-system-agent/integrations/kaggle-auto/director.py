@@ -908,7 +908,8 @@ class Controller:
 
     def _collect_director_session_telemetry(self, director, actual_sess):
         """Collect single-request context tokens & compaction count from Codex rollout (or gateway ledger)."""
-        rollout_path = _find_codex_rollout_file(director.get('workspace'), actual_sess)
+        workspace_dir = director.get('workspace') or (self.root / 'director' / 'workspace')
+        rollout_path = _find_codex_rollout_file(workspace_dir, actual_sess)
         tele = _inspect_codex_rollout(rollout_path)
         if tele['last_input_tokens'] is None:
             owner = director.get('owner')
@@ -945,7 +946,8 @@ class Controller:
         if limit < 1:
             return None
         sess = _live_codex_session_id(director.get('evidence'), director.get('session'))
-        rollout_path = _find_codex_rollout_file(director.get('workspace'), sess)
+        workspace_dir = director.get('workspace') or (self.root / 'director' / 'workspace')
+        rollout_path = _find_codex_rollout_file(workspace_dir, sess)
         if rollout_path is None:
             return None
         info = _inspect_codex_rollout(rollout_path)

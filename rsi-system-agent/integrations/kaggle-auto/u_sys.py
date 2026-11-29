@@ -196,9 +196,10 @@ def _inspect_native_efficiency(run_dir: Path) -> dict[str, Any]:
                     else:
                         saw_exec_call = True
                         if not orient_done:
-                            if bname in ("write_file", "edit_file", "submit_final_output") or bname.endswith(("gpu_run", "stage_mid", "3lc_run")):
+                            bname_l = bname.lower()
+                            if bname_l in ("write_file", "edit_file", "write", "edit", "notebookedit", "submit_final_output", "structuredoutput") or bname_l.endswith(("gpu_run", "stage_mid", "3lc_run")):
                                 orient_done = True
-                            elif bname in ("bash", "run_command", "shell") and _RUN_CMD_RE.search(str(inp.get("command") or "")):
+                            elif bname_l in ("bash", "run_command", "shell") and _RUN_CMD_RE.search(str(inp.get("command") or "")):
                                 orient_done = True
                             else:
                                 orient += 1
@@ -262,7 +263,13 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
             m = re.fullmatch(r"director-(\d+)", p.name)
             return (int(m.group(1)) if m else 0, p.name)
         for ddir in sorted((p for p in native_root_dir.iterdir() if p.is_dir() and p.name.startswith("director-")), key=_dir_turn_key):
-            edoc = _safe_load_json(ddir / "EXIT.json") or _safe_load_json(ddir / "RESULT.json") or {}
+            # Prefer latest round-*/EXIT.json when a turn retried and recovered cleanly
+            round_dirs = sorted(
+                (p for p in ddir.iterdir() if p.is_dir() and re.fullmatch(r"round-(\d+)", p.name)),
+                key=lambda p: int(p.name.split("-")[1]),
+            )
+            eff_dir = round_dirs[-1] if round_dirs and ((round_dirs[-1] / "EXIT.json").is_file() or (round_dirs[-1] / "RESULT.json").is_file()) else ddir
+            edoc = _safe_load_json(eff_dir / "EXIT.json") or _safe_load_json(eff_dir / "RESULT.json") or _safe_load_json(ddir / "EXIT.json") or _safe_load_json(ddir / "RESULT.json") or {}
             if not isinstance(edoc, dict):
                 continue
             ec = edoc.get("exit_code")
@@ -672,15 +679,23 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 if rfp.is_file():
                     txt = rfp.read_text(encoding="utf-8", errors="replace")
                     if "FileExistsError" in txt or "Traceback (most recent call last)" in txt:
-                        mep = rfp.stat().st_mtime
-                        if last_gpu_err_epoch is None or mep > last_gpu_err_epoch:
-                            last_gpu_err_epoch = mep
                         rdoc = _safe_load_json(rfp) if txt.lstrip().startswith("{") else None
                         detail_src = ""
                         if isinstance(rdoc, dict):
                             detail_src = str(rdoc.get("stderr_tail") or rdoc.get("error") or rdoc.get("stderr") or "")
                         if not detail_src:
                             detail_src = txt
+                        is_host_tb = (
+                            "FileExistsError" in detail_src
+                            or "mount', '--bind'" in detail_src
+                            or "mount', '--rbind'" in detail_src
+                            or any(tok in detail_src for tok in ("namespace.py", "ds41_namespace.py", "gpu52_job.py", "gpu_sched.py", "NotADirectoryError"))
+                        )
+                        if not is_host_tb:
+                            continue
+                        mep = rfp.stat().st_mtime
+                        if last_gpu_err_epoch is None or mep > last_gpu_err_epoch:
+                            last_gpu_err_epoch = mep
                         err_lines = [ln.strip() for ln in detail_src.splitlines() if ln.strip()]
                         detail_line = err_lines[-1][-260:] if err_lines else ""
                         if "mount', '--bind'" in detail_src or "mount', '--rbind'" in detail_src:
