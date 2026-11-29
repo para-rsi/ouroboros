@@ -304,15 +304,19 @@ class CompetitionHardeningTests(unittest.TestCase):
             self.assertTrue(health['dual_island_gate_active'])
             board_txt = (ctrl.root / 'live/BOARD.md').read_text(encoding='utf-8')
             self.assertIn('[NO-OP=t1:1]', board_txt)
-            self.assertIn('DUAL-ISLAND GATE ACTIVE', board_txt)
+            self.assertIn('PLATEAU_ADVISORY', board_txt)
 
-            # 3. Attempting another all-anchored dispatch MUST be rejected by Dual-Island gate
-            with self.assertRaisesRegex(ValueError, 'Dual-Island anti-anchoring gate'):
-                ctrl.apply_decision({
-                    'id': 'd5-bad', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                    'reason': 'more tweaks', 'evidence_refs': [], 'mid_submit': None,
-                    'tasks': [_mk_task('t5-bad', best_ws, deanchor=False)],
-                })
+            # 3. Plateau advisory is non-blocking: anchored dispatch is allowed without raising ValueError,
+            #    while continuing to track anchor_no_gain_streak (does NOT mark research_explore).
+            ctrl.apply_decision({
+                'id': 'd5-anchored', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                'reason': 'targeted subproblem tweak', 'evidence_refs': [], 'mid_submit': None,
+                'tasks': [_mk_task('t5-anchored', best_ws, deanchor=False)],
+            })
+            self.assertFalse(ctrl.state['tasks']['t5-anchored'].get('research_explore'))
+            _complete('t5-anchored', 0.831, b'SLIGHT_TWEAK_T5', family='fake-fam-t5')
+            self.assertEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 4)
+            self.assertTrue(ctrl._exploration_health()['dual_island_gate_active'])
 
             # 4. Dispatching a deanchor=True explore task (even alongside an anchored task) MUST succeed
             ctrl.apply_decision({
@@ -380,13 +384,15 @@ class CompetitionHardeningTests(unittest.TestCase):
                     'tasks': [_mk_task(tid, best_ws)],
                 })
                 _complete(tid, 0.82, f'TWEAK_{tid}'.encode())
-            # Re-citing the exact same old deep-research report MUST NOT bypass the gate again!
-            with self.assertRaisesRegex(ValueError, 'Dual-Island anti-anchoring gate'):
-                ctrl.apply_decision({
-                    'id': 'd16-stale-dr', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                    'reason': 'reuse old report', 'evidence_refs': [str(dr_report)], 'mid_submit': None,
-                    'tasks': [_mk_task('t16', best_ws)],
-                })
+            # Re-citing the exact same old deep-research report MUST NOT mark research_explore again!
+            ctrl.apply_decision({
+                'id': 'd16-stale-dr', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
+                'reason': 'reuse old report', 'evidence_refs': [str(dr_report)], 'mid_submit': None,
+                'tasks': [_mk_task('t16', best_ws)],
+            })
+            self.assertFalse(ctrl.state['tasks']['t16'].get('research_explore'))
+            _complete('t16', 0.82, b'STALE_DR_ATTEMPT')
+            self.assertGreaterEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 4)
 
 
 if __name__ == '__main__':

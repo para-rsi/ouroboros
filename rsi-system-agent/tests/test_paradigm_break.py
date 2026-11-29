@@ -175,17 +175,20 @@ class ParadigmBreakTests(unittest.TestCase):
             self.assertTrue(health['dual_island_gate_active'])
             self.assertAlmostEqual(health['remaining_gap'], 22.08947 - 22.03995, places=5)
 
-            # Dual-island gate MUST reject a 4th anchored dispatch!
-            with self.assertRaisesRegex(ValueError, 'PRINCIPLE_COLLAPSE'):
-                ctrl._validate_dual_island_dispatch({
-                    'action': 'dispatch',
-                    'tasks': [{'id': 't4', 'startpoint': sp, 'deanchor': False}],
-                })
-            # Allowing a deanchor=True task passes the gate
-            ctrl._validate_dual_island_dispatch({
+            # Non-blocking plateau advisory: surfaces PRINCIPLE_COLLAPSE & PLATEAU_ADVISORY on BOARD.md
+            # without hard-rejecting anchored dispatches.
+            ctrl.refresh_shared_board()
+            board_txt = (ctrl.root / 'live' / 'BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('PRINCIPLE_COLLAPSE', board_txt)
+            self.assertIn('PLATEAU_ADVISORY', board_txt)
+            self.assertFalse(ctrl._validate_dual_island_dispatch({
+                'action': 'dispatch',
+                'tasks': [{'id': 't4', 'startpoint': sp, 'deanchor': False}],
+            }))
+            self.assertFalse(ctrl._validate_dual_island_dispatch({
                 'action': 'dispatch',
                 'tasks': [{'id': 't4', 'startpoint': sp, 'deanchor': True}],
-            })
+            }))
 
             # Now simulate a genuine breakthrough (>1% gap closure, e.g. -0.002 -> ~4% closure): streak MUST reset to 0!
             tid_big = 't_big'
@@ -524,6 +527,113 @@ class ParadigmBreakTests(unittest.TestCase):
             self.assertIn('F-12-GPU-POOL-FAILURE-OR-WORKSPACE-MISMATCH', fids)
             self.assertIn('F-13-REFUTED-CANDIDATE-UNSCORED', fids)
             self.assertIn('F-14-INTERRUPTED-SELECTION-DROPPED', fids)
+
+    def test_family_elites_and_csv_diversity_vs_best(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            cfg['selection']['mode'] = 'max'
+            cfg['task']['metrics']['direction'] = 'max'
+            ctrl = Controller(root / 'run', cfg)
+            sp = str((ctrl.root / 'inputs/startpoint').resolve())
+
+            def _add_csv_cand(tid, fam, score, rows, sha):
+                ws = ctrl.root / 'tasks' / tid / 'workspace'
+                ws.mkdir(parents=True, exist_ok=True)
+                sub = ws / 'sub.csv'
+                sub.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+                ctrl.state['tasks'][tid] = {
+                    'status': 'completed', 'source': sp, 'workspace': str(ws),
+                    'deanchor': False, 'task': {'id': tid, 'startpoint': sp, 'line_id': fam},
+                }
+                ctrl.state['candidates'].append({
+                    'id': f'{tid}:1', 'task_id': tid, 'family': fam,
+                    'candidate_sha256': sha,
+                    'return': {
+                        'status': 'completed',
+                        'candidate': {'path': str(sub)},
+                        'evaluation': {'results': {'score': score}},
+                    },
+                })
+
+            _add_csv_cand('t_lgb', 'lgbm', 0.90, [
+                'id,y', '0,0.10', '1,0.40', '2,0.80', '3,0.95', '4,0.20',
+            ], 'sha_lgb')
+            # Anchored clone family with nearly identical predictions -> [REDUNDANT]
+            _add_csv_cand('t_xgb_dup', 'xgb-clone', 0.895, [
+                'id,y', '0,0.101', '1,0.401', '2,0.801', '3,0.951', '4,0.201',
+            ], 'sha_dup')
+            # Orthogonal donor family with low correlation vs best
+            _add_csv_cand('t_dino', 'dinov2', 0.87, [
+                'id,y', '0,0.90', '1,0.35', '2,0.50', '3,0.45', '4,0.85',
+            ], 'sha_dino')
+
+            health = ctrl._exploration_health()
+            fe_by_fam = {e['family']: e for e in health['family_elites']}
+            self.assertEqual(set(fe_by_fam), {'lgbm', 'xgb-clone', 'dinov2'})
+            self.assertEqual(fe_by_fam['lgbm']['diversity'], 'BEST')
+            self.assertIn('[REDUNDANT]', fe_by_fam['xgb-clone']['diversity'])
+            self.assertIn('corr=', fe_by_fam['dinov2']['diversity'])
+            self.assertNotIn('[REDUNDANT]', fe_by_fam['dinov2']['diversity'])
+
+            ctrl.refresh_shared_board()
+            board_txt = (ctrl.root / 'live' / 'BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('## Per-Family / Complementary Elites', board_txt)
+            self.assertIn('dinov2', board_txt)
+            self.assertIn('[REDUNDANT]', board_txt)
+
+            # Categorical CSV fallback uses row diff %
+            p1 = root / 'cat1.csv'
+            p2 = root / 'cat2.csv'
+            p1.write_text('id,label\n1,cat\n2,dog\n3,bird\n4,fish\n', encoding='utf-8')
+            p2.write_text('id,label\n1,cat\n2,wolf\n3,bird\n4,shark\n', encoding='utf-8')
+            div = ctrl._candidate_diversity_vs_best(
+                {'return': {'candidate': {'path': str(p1)}}},
+                {'return': {'candidate': {'path': str(p2)}}},
+            )
+            self.assertEqual(div, 'diff=50.0%')
+
+    def test_ensemble_window_triggers_and_clears_on_crossover(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root)
+            now = time.time()
+            # Keep default fixed-deadline reserves (closeout=60s, delivery=60s -> research_deadline = deadline - 120s).
+            # 50% remaining: started 500s ago, research_deadline 500s from now (total research wall = 1000s).
+            cfg['budget']['deadline_epoch'] = now + 620
+            ctrl = Controller(root / 'run', cfg)
+            ctrl.config['started_epoch'] = now - 500
+            sp = str((ctrl.root / 'inputs/startpoint').resolve())
+            for tid, fam, sc in [('t1', 'fam-a', 0.85), ('t2', 'fam-b', 0.84)]:
+                ws = ctrl.root / 'tasks' / tid / 'workspace'
+                ws.mkdir(parents=True, exist_ok=True)
+                ctrl.state['tasks'][tid] = {
+                    'status': 'completed', 'source': sp, 'workspace': str(ws),
+                    'task': {'id': tid, 'startpoint': sp, 'line_id': fam},
+                }
+                ctrl.state['candidates'].append({
+                    'id': f'{tid}:1', 'task_id': tid, 'family': fam,
+                    'candidate_sha256': f'sha_{tid}',
+                    'return': {'status': 'completed', 'evaluation': {'results': {'score': sc}}},
+                })
+
+            self.assertFalse(ctrl._exploration_health()['ensemble_window'])
+
+            # Move into final <=20% window (started 850s ago, research_deadline 150s from now -> 15% left)
+            ctrl.config['started_epoch'] = now - 850
+            ctrl.config['budget']['deadline_epoch'] = now + 270
+            h_win = ctrl._exploration_health()
+            self.assertTrue(h_win['ensemble_window'])
+            ctrl.refresh_shared_board()
+            board_txt = (ctrl.root / 'live' / 'BOARD.md').read_text(encoding='utf-8')
+            self.assertIn('**ENSEMBLE_WINDOW**', board_txt)
+
+            # Once a multi-inspiration crossover task is dispatched, ensemble_window clears!
+            ctrl.state['tasks']['t_blend'] = {
+                'status': 'running', 'source': sp, 'workspace': str(ctrl.root / 'tasks/t_blend/workspace'),
+                'task': {'id': 't_blend', 'startpoint': sp, 'inspiration_ids': ['t1:1', 't2:1']},
+            }
+            self.assertFalse(ctrl._exploration_health()['ensemble_window'])
 
 
 if __name__ == '__main__':

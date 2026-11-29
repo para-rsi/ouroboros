@@ -5,6 +5,7 @@ isolated workspaces, one deadline/ledger, returns, and explicit final selection.
 """
 import argparse
 import copy
+import csv
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -916,7 +917,13 @@ class Controller:
                     if not isinstance(req, dict) or req.get('owner') != owner:
                         continue
                     usage = req.get('usage') if isinstance(req.get('usage'), dict) else {}
-                    inp = usage.get('input_tokens')
+                    raw_in = usage.get('input_tokens')
+                    if isinstance(raw_in, int):
+                        cache_r = usage.get('cache_read_input_tokens')
+                        cache_c = usage.get('cache_creation_input_tokens')
+                        inp = raw_in + (cache_r if isinstance(cache_r, int) else 0) + (cache_c if isinstance(cache_c, int) else 0)
+                    else:
+                        inp = None
                     if isinstance(inp, int) and inp > 0:
                         tele['last_input_tokens'] = inp
                         if tele['max_input_tokens'] is None or inp > tele['max_input_tokens']:
@@ -1629,6 +1636,93 @@ class Controller:
     def _board_path(self):
         return self.root / 'live' / 'board' / 'BOARD.md'
 
+    @staticmethod
+    def _candidate_csv_path(rec):
+        if not isinstance(rec, dict):
+            return None
+        cand = (rec.get('return') or {}).get('candidate') or {}
+        for key in ('path', 'delivery_path'):
+            raw = cand.get(key)
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.suffix.lower() == '.csv' and p.is_file():
+                return p
+        return None
+
+    def _candidate_diversity_vs_best(self, best_rec, cand_rec):
+        """Cheap cached prediction-diversity signal vs current best CSV (corr or row diff)."""
+        p_best = self._candidate_csv_path(best_rec)
+        p_cand = self._candidate_csv_path(cand_rec)
+        if p_best is None or p_cand is None:
+            return '-'
+        try:
+            st_b, st_c = p_best.stat(), p_cand.stat()
+        except OSError:
+            return '-'
+        if st_b.st_size > 25 * 1024 * 1024 or st_c.st_size > 25 * 1024 * 1024:
+            return '-'
+        cache = getattr(self, '_diversity_cache', None)
+        if cache is None:
+            cache = {}
+            self._diversity_cache = cache
+        ck = (str(p_best), st_b.st_mtime_ns, st_b.st_size, str(p_cand), st_c.st_mtime_ns, st_c.st_size)
+        if ck in cache:
+            return cache[ck]
+        res = '-'
+        try:
+            with p_best.open('r', encoding='utf-8', errors='replace', newline='') as fb, \
+                 p_cand.open('r', encoding='utf-8', errors='replace', newline='') as fc:
+                rb, rc = csv.reader(fb), csv.reader(fc)
+                hb = next(rb, None)
+                hc = next(rc, None)
+                if hb is not None and hc is not None:
+                    xs, ys = [], []
+                    total_rows = 0
+                    diff_rows = 0
+                    max_rows = 5000
+                    for row_b, row_c in zip(rb, rc):
+                        if total_rows >= max_rows:
+                            break
+                        total_rows += 1
+                        if row_b != row_c:
+                            diff_rows += 1
+                        start_col = 1 if len(row_b) >= 2 and len(row_c) >= 2 else 0
+                        for vb, vc in zip(row_b[start_col:], row_c[start_col:]):
+                            try:
+                                fbv, fcv = float(vb), float(vc)
+                                if math.isfinite(fbv) and math.isfinite(fcv):
+                                    xs.append(fbv)
+                                    ys.append(fcv)
+                            except ValueError:
+                                pass
+                    if total_rows < max_rows and (next(rb, None) is not None or next(rc, None) is not None):
+                        res = '-'
+                    elif total_rows >= 2:
+                        n = len(xs)
+                        if n >= 3:
+                            mx = sum(xs) / n
+                            my = sum(ys) / n
+                            num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+                            dx = sum((x - mx) ** 2 for x in xs)
+                            dy = sum((y - my) ** 2 for y in ys)
+                            denom = math.sqrt(dx * dy)
+                            if denom > 1e-18:
+                                r = max(-1.0, min(1.0, num / denom))
+                                res = f'corr={r:.3f} [REDUNDANT]' if r > 0.995 else f'corr={r:.3f}'
+                            elif diff_rows == 0:
+                                res = 'corr=1.000 [REDUNDANT]'
+                            else:
+                                frac = diff_rows / total_rows
+                                res = f'diff={frac * 100:.1f}% [REDUNDANT]' if frac < 0.005 else f'diff={frac * 100:.1f}%'
+                        else:
+                            frac = diff_rows / total_rows
+                            res = f'diff={frac * 100:.1f}% [REDUNDANT]' if frac < 0.005 else f'diff={frac * 100:.1f}%'
+        except (OSError, csv.Error, ValueError):
+            res = '-'
+        cache[ck] = res
+        return res
+
     def _exploration_health(self, scores=None, ranking=None):
         scores = self._mid_public_score_map() if scores is None else scores
         mode = ((self.config.get('selection') or {}).get('mode')
@@ -1684,9 +1778,12 @@ class Controller:
 
         stepping_by_fam = {}
         stepping_ws = set()
+        if best_rec_obj is None and best_id is not None:
+            best_rec_obj = next((r for r in candidates if (r.get('id') or r.get('task_id')) == best_id), None)
+        family_elites_by_fam = {}
         for rec in candidates:
             rec_id = rec.get('id') or rec.get('task_id') or ''
-            if rec_id == best_id or rec_id in noop_of or rec.get('source') == 'host_qualified_startpoint':
+            if rec_id in noop_of or rec.get('source') == 'host_qualified_startpoint':
                 continue
             tid = rec.get('task_id', '')
             t_entry = tasks.get(tid)
@@ -1696,15 +1793,28 @@ class Controller:
             if not ws_path.is_dir():
                 continue
             ws = str(ws_path)
-            if ws in anchored_ws or ws == common_sp:
-                continue
             dev_val, _ = self._primary_score(rec.get('return') or {})
             if dev_val is None:
                 continue
             sha = rec.get('candidate_sha256')
+            fam = rec.get('family') or (t_entry.get('task') or {}).get('line_id') or tid
+            cand_path = str(((rec.get('return') or {}).get('candidate') or {}).get('path') or ws)
+            prev_fe = family_elites_by_fam.get(fam)
+            if prev_fe is None or sign * (dev_val - prev_fe['local_dev']) > 1e-12:
+                family_elites_by_fam[fam] = {
+                    'id': rec_id,
+                    'family': fam,
+                    'local_dev': dev_val,
+                    'artifact': cand_path,
+                    'workspace': ws,
+                    'diversity': 'BEST' if rec_id == best_id else self._candidate_diversity_vs_best(best_rec_obj, rec),
+                }
+            if rec_id == best_id:
+                continue
+            if ws in anchored_ws or ws == common_sp:
+                continue
             if best_sha and sha and sha == best_sha:
                 continue
-            fam = rec.get('family') or (t_entry.get('task') or {}).get('line_id') or tid
             if not best_sha and best_family and fam == best_family:
                 continue
             stepping_ws.add(ws)
@@ -1808,6 +1918,26 @@ class Controller:
             or (mg_key is not None and streak >= 3)
         )
         stepping_stones = sorted(stepping_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:5]
+        family_elites = sorted(family_elites_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:6]
+        # Ensemble window: last <=20% of research wall clock when >=2 distinct families exist
+        # and no multi-inspiration crossover/ensemble task has been dispatched yet.
+        ensemble_window = False
+        if self._is_competition() and len(family_elites) >= 2:
+            started = float(self.config.get('started_epoch') or 0)
+            research_dl = self.research_deadline()
+            total_wall = (
+                max(0.0, research_dl - started)
+                if started > 0
+                else float((self.config.get('budget') or {}).get('time_limit_seconds') or 0)
+            )
+            rem_wall = max(0.0, research_dl - time.time())
+            has_crossover = any(
+                len((e.get('task') or {}).get('inspiration_ids') or []) >= 2
+                and e.get('status') in ('pending', 'running', 'evaluating', 'completed')
+                for e in tasks.values()
+            )
+            if total_wall > 0 and 0 < rem_wall <= 0.20 * total_wall and not has_crossover:
+                ensemble_window = True
         return {
             'best_candidate': best_id,
             'best_workspace': best_ws,
@@ -1826,6 +1956,8 @@ class Controller:
             'active_explore_slot': active_explore,
             'stepping_stones': stepping_stones,
             'stepping_stone_workspaces': sorted(stepping_ws),
+            'family_elites': family_elites,
+            'ensemble_window': ensemble_window,
             'dual_island_gate_active': streak >= 3 and not active_explore,
         }
 
@@ -1847,46 +1979,11 @@ class Controller:
         return False
 
     def _validate_dual_island_dispatch(self, decision):
+        """Non-blocking plateau advisory check: records research_explore without forcing blind deanchor."""
         health = self._exploration_health()
         if not health['dual_island_gate_active']:
             return False
-        stepping_ws = set(health['stepping_stone_workspaces'])
-        for task in (decision.get('tasks') or []):
-            if bool(task.get('deanchor')):
-                return False
-            sp = task.get('startpoint')
-            if isinstance(sp, str) and sp:
-                try:
-                    resolved = str(Path(sp).resolve())
-                    if resolved in stepping_ws or any(
-                        resolved == str(Path(r['return']['candidate']['path']).resolve().parent)
-                        and str(Path(self.state['tasks'][r['task_id']]['workspace']).resolve()) in stepping_ws
-                        for r in self.state.get('candidates', [])
-                        if r.get('task_id') in self.state.get('tasks', {})
-                        and isinstance((r.get('return') or {}).get('candidate'), dict)
-                        and r['return']['candidate'].get('path')
-                    ):
-                        return False
-                except OSError:
-                    pass
-        if self._has_fresh_deep_research_ref(decision):
-            return True
-        stones_hint = ', '.join(
-            f"{s['family']}({s['workspace']})" for s in health['stepping_stones'][:3]
-        ) or 'none yet'
-        collapse_hint = (
-            f" [PRINCIPLE_COLLAPSE: remaining_gap_to_sota={health['remaining_gap']:.5f}, "
-            f"micro_gains={health['micro_gain_count']}, last_closure={health['last_gap_closure_pct']}%]"
-            if health.get('principle_collapse')
-            else ''
-        )
-        raise ValueError(
-            f"Dual-Island anti-anchoring gate: {health['anchor_no_gain_streak']} consecutive anchored tasks "
-            f"made no meaningful gain over best={health['best_candidate'] or 't0-baseline'} "
-            f"(no_op={health['noop_count']}){collapse_hint}. "
-            f"At least one dispatched task must explore off-anchor: set deanchor=true (true cold-start island), "
-            f"start from a non-best stepping-stone workspace [{stones_hint}], or cite a new deep_research report in evidence_refs."
-        )
+        return self._has_fresh_deep_research_ref(decision)
 
     def _mid_timing_facts(self):
         now = time.time()
@@ -2186,7 +2283,14 @@ class Controller:
                 sota_note += f"(last_closure={health['last_gap_closure_pct']:.2f}%)"
         if health.get('principle_collapse'):
             sota_note += ' | **PRINCIPLE_COLLAPSE**'
-        gate_note = ' | **DUAL-ISLAND GATE ACTIVE** (need >=1 explore slot: deanchor=true / stepping-stone / fresh deep_research)' if health['dual_island_gate_active'] else ''
+        gate_note = (
+            ' | **PLATEAU_ADVISORY** (streak>=3; prefer orthogonal donor+blend gain, Top-K weak subproblem+merge, or crossover over full blind rewrite)'
+            if health['dual_island_gate_active'] else ''
+        )
+        ens_note = (
+            f" | **ENSEMBLE_WINDOW** (<=20% budget left, {len(health['family_elites'])} diverse families ready — dispatch 1 standard-tier blend/union task)"
+            if health.get('ensemble_window') else ''
+        )
         diag_note = ''
         if isinstance(dg, dict):
             pv = dg['protocol_validity']
@@ -2216,7 +2320,7 @@ class Controller:
             f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'}{lb_compare_note} | "
             f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
             f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
-            f"stepping_stones={stones_note}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}"
+            f"stepping_stones={stones_note}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}{ens_note}"
         )
         header = [
             '# Shared Progress Board (BOARD.md)',
@@ -2227,7 +2331,20 @@ class Controller:
             '|---|---|---|---:|---:|---|---|',
         ]
         all_rows = [t0_row] + pinned_rows + recent_rows
-        content = '\n'.join(header + [f'| {" | ".join(r)} |' for r in all_rows]) + '\n'
+        body_lines = header + [f'| {" | ".join(r)} |' for r in all_rows]
+        f_elites = health.get('family_elites') or []
+        if len(f_elites) >= 2:
+            body_lines += [
+                '',
+                '## Per-Family / Complementary Elites',
+                '| family | candidate | local_dev | diversity_vs_best | artifact |',
+                '|---|---|---:|---|---|',
+            ]
+            for fe in f_elites:
+                body_lines.append(
+                    f"| {fe['family']} | {fe['id']} | {fe['local_dev']:.6f} | {fe['diversity']} | {fe['artifact']} |"
+                )
+        content = '\n'.join(body_lines) + '\n'
         (board_dir / 'BOARD.md').write_text(content, encoding='utf-8')
         (live / 'BOARD.md').write_text(content, encoding='utf-8')
 
@@ -4107,7 +4224,7 @@ class Controller:
                         'target_sota', 'remaining_gap', 'last_gap_closure_pct',
                         'principle_collapse', 'noop_count',
                         'deanchor_count', 'total_dispatches', 'active_explore_slot',
-                        'dual_island_gate_active', 'stepping_stones',
+                        'dual_island_gate_active', 'stepping_stones', 'family_elites', 'ensemble_window',
                     )
                 },
                 **timing,
@@ -4425,7 +4542,10 @@ class Controller:
             except (OSError,ValueError,KeyError,TypeError) as error:
                 self.event('director.idle_decision_rejected',{'owner':owner,'reason':str(error)})
         session=native_session(evidence)
-        if session:entry.update(session=session,resume=True)
+        if session:
+            entry.update(session=session,resume=True)
+        else:
+            entry.update(session=str(uuid.uuid4()),resume=False)
         entry['idle_since_epoch']=time.time()
         prompt=('' if session else old['prompt']+'\n')+json.dumps({'control_turn_review':
             '执行槽空闲。先提交可执行DECISION，或给出有依据的等待理由；需要较长调查时可派Executor。'
@@ -4838,6 +4958,9 @@ class Controller:
             elif actual_session:
                 entry['session'] = actual_session
                 entry['resume'] = True
+            elif self.config['backend'] == 'native' and not entry.get('resume'):
+                entry['session'] = str(uuid.uuid4())
+                entry['resume'] = False
             output = Path(entry['output'])
             if output.exists():
                 archive = Path(entry['evidence']) / 'RETURN.raw.json'

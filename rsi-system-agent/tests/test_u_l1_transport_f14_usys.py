@@ -246,6 +246,146 @@ class UL1TransportF14UsysTests(unittest.TestCase):
             src,
         )
 
+    def test_usys_track_d_eval_calibration_gate_verdicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _mk_run(name, mode, t0_lb, t0_dev, cands, ledger_items, has_disc=False):
+                rr = root / name
+                rd = rr / "run"
+                (rd / "control").mkdir(parents=True)
+                (rd / "evaluations").mkdir(parents=True)
+                if has_disc:
+                    (rd / "inputs").mkdir(parents=True)
+                    (rd / "inputs" / "DISCUSSIONS_BRIEF.md").write_text("# disc\n", encoding="utf-8")
+                (rd / "CONFIG.json").write_text(json.dumps({
+                    "competition": f"comp-{name}",
+                    "evaluation": {"mode": mode, "command": ["python3", f"/tmp/{name}/score_dev.py"]},
+                    "mid_submissions": {"enabled": True, "t0_public_score": t0_lb},
+                }), encoding="utf-8")
+                cand_list = []
+                if t0_dev is not None:
+                    ev0 = rd / "evaluations" / "t0-baseline"
+                    ev0.mkdir(parents=True)
+                    (ev0 / "RECEIPT.json").write_text(json.dumps({"valid": True, "value": t0_dev}), encoding="utf-8")
+                    cand_list.append({
+                        "id": "t0-baseline",
+                        "task_id": "t0-baseline",
+                        "return": {"host_evaluation": str(ev0 / "RECEIPT.json")},
+                    })
+                for cid, val in cands:
+                    ev = rd / "evaluations" / cid.replace(":", "-")
+                    ev.mkdir(parents=True)
+                    (ev / "RECEIPT.json").write_text(json.dumps({"valid": True, "value": val}), encoding="utf-8")
+                    cand_list.append({
+                        "id": cid,
+                        "task_id": cid.split(":")[0],
+                        "return": {"host_evaluation": str(ev / "RECEIPT.json")},
+                    })
+                (rd / "STATE.json").write_text(json.dumps({"candidates": cand_list}), encoding="utf-8")
+                (rd / "control" / "MID_LEDGER.json").write_text(json.dumps({
+                    "competition": f"comp-{name}",
+                    "items": ledger_items,
+                }), encoding="utf-8")
+                return rr
+
+            # 1. Exact Type A scorer where candidate is worse than T0 on both dev and LB -> KEEP
+            r_exact = _mk_run(
+                "exact-type-a", "max", 33.31562, 33.31562,
+                [("t1:1", 33.26479)],
+                {"i1": {"phase": "scored", "candidate_record_id": "t1:1", "task_id": "t1", "public_score": 33.26479, "created_epoch": 1.0}},
+            )
+            # 2. Drift + LB regression vs T0 (ee-mi pattern, no t0_dev) -> UPGRADE_EVAL
+            r_drift = _mk_run(
+                "eemi-drift", "max", 0.85, None,
+                [("t1:2", 0.86351)],
+                {"i1": {"phase": "scored", "candidate_record_id": "t1:2", "task_id": "t1", "public_score": 0.83, "created_epoch": 1.0}},
+                has_disc=True,
+            )
+            # 3. Beat T0 local dev while regressing T0 LB (t0_dev present) -> UPGRADE_EVAL
+            r_t0_rev = _mk_run(
+                "t0-rev", "min", 1.037, 0.823,
+                [("t1:1", 0.810)],
+                {"i1": {"phase": "scored", "candidate_record_id": "t1:1", "task_id": "t1", "public_score": 1.050, "created_epoch": 1.0}},
+            )
+            # 4. No scored pairs yet (obscura shift pattern) -> CALIBRATE_FIRST with T0 shift reported
+            r_cal = _mk_run(
+                "obscura-shift", "min", 1.0373, 0.8234,
+                [("t1:1", 0.8202)],
+                {},
+                has_disc=True,
+            )
+
+            cal = u_sys.extract_cv_lb_calibration([r_exact, r_drift, r_t0_rev, r_cal])
+            by_run = {g["run_name"]: g for g in cal["per_run_eval_gate"]}
+            self.assertEqual(by_run["exact-type-a"]["verdict"], "KEEP")
+            self.assertEqual(by_run["eemi-drift"]["verdict"], "UPGRADE_EVAL")
+            self.assertIn("drift", by_run["eemi-drift"]["reason"])
+            self.assertIn("regressed", by_run["eemi-drift"]["reason"])
+            self.assertEqual(by_run["t0-rev"]["verdict"], "UPGRADE_EVAL")
+            self.assertIn("beat T0", by_run["t0-rev"]["reason"])
+            self.assertEqual(by_run["obscura-shift"]["verdict"], "CALIBRATE_FIRST")
+            self.assertIn("shift=", by_run["obscura-shift"]["reason"])
+            self.assertTrue(by_run["obscura-shift"]["has_discussions_brief"])
+
+            md = u_sys.render_cv_lb_calibration_md(cal)
+            self.assertIn("Track D — Per-Run Eval Calibration Gate", md)
+            self.assertIn("**UPGRADE_EVAL**", md)
+            self.assertIn("**CALIBRATE_FIRST**", md)
+            self.assertIn("**KEEP**", md)
+
+    def test_usys_cache_read_ratio_anthropic_vs_openai_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Anthropic Messages schema: input_tokens excludes cache_read & cache_creation
+            rr_anth = root / "fable-run"
+            ev_anth = rr_anth / "run" / "native" / "director-1" / "events.jsonl"
+            ev_anth.parent.mkdir(parents=True)
+            ev_anth.write_text(
+                json.dumps({
+                    "type": "result",
+                    "usage": {
+                        "input_tokens": 8,
+                        "cache_creation_input_tokens": 16500,
+                        "cache_read_input_tokens": 287776,
+                        "output_tokens": 2105,
+                    },
+                }) + "\n" + json.dumps({
+                    "type": "result",
+                    "usage": {
+                        "input_tokens": 0,
+                        "cache_creation_input_tokens": 1000,
+                        "cache_read_input_tokens": 9000,
+                        "output_tokens": 500,
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            m_anth = u_sys._inspect_native_efficiency(rr_anth / "run")
+            # Total input = (8 + 16500 + 287776) + (0 + 1000 + 9000) = 314284; cached = 296776 -> 0.9443
+            self.assertEqual(m_anth["total_input_tokens"], 314284)
+            self.assertAlmostEqual(m_anth["cache_read_ratio"], round(296776 / 314284, 4), places=4)
+
+            # 2. OpenAI Responses schema: input_tokens already includes cached_input_tokens
+            rr_oai = root / "astra-run"
+            ev_oai = rr_oai / "run" / "native" / "director-0" / "events.jsonl"
+            ev_oai.parent.mkdir(parents=True)
+            ev_oai.write_text(
+                json.dumps({
+                    "type": "turn.completed",
+                    "usage": {
+                        "input_tokens": 410458,
+                        "cached_input_tokens": 369664,
+                        "output_tokens": 5234,
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            m_oai = u_sys._inspect_native_efficiency(rr_oai / "run")
+            self.assertEqual(m_oai["total_input_tokens"], 410458)
+            self.assertAlmostEqual(m_oai["cache_read_ratio"], round(369664 / 410458, 4), places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

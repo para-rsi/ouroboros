@@ -122,20 +122,23 @@ def _inspect_native_efficiency(run_dir: Path) -> dict[str, Any]:
             except Exception:
                 continue
             et = ev.get("type")
-            if et == "turn.completed" and isinstance(ev.get("usage"), dict):
+            if et in ("turn.completed", "result") and isinstance(ev.get("usage"), dict):
                 u = ev["usage"]
-                inp = int(u.get("input_tokens") or 0)
-                cached = int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
-                if inp > 0:
-                    total_input_tokens += inp
-                    total_cached_tokens += min(inp, max(0, cached))
-            elif et == "result" and isinstance(ev.get("usage"), dict):
-                u = ev["usage"]
-                inp = int(u.get("input_tokens") or 0)
-                cached = int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
-                if inp > 0:
-                    total_input_tokens += inp
-                    total_cached_tokens += min(inp, max(0, cached))
+                inp = max(0, int(u.get("input_tokens") or 0))
+                if "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
+                    # Anthropic Messages schema: input_tokens excludes cache_read and cache_creation.
+                    cached = max(0, int(u.get("cache_read_input_tokens") or 0))
+                    created = max(0, int(u.get("cache_creation_input_tokens") or 0))
+                    turn_in = inp + cached + created
+                    if turn_in > 0:
+                        total_input_tokens += turn_in
+                        total_cached_tokens += cached
+                else:
+                    # OpenAI Responses schema: input_tokens already includes cached_input_tokens.
+                    cached = max(0, int(u.get("cached_input_tokens") or 0))
+                    if inp > 0:
+                        total_input_tokens += inp
+                        total_cached_tokens += min(inp, cached)
             elif et == "item.completed" and isinstance(ev.get("item"), dict):
                 it = ev["item"]
                 itype = it.get("type")
@@ -2194,6 +2197,7 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
     pairs: list[dict[str, Any]] = []
     lb_only_records: list[dict[str, Any]] = []
     reversals: list[dict[str, Any]] = []
+    per_run_eval_gate: list[dict[str, Any]] = []
     for rr in run_roots:
         run_root = Path(rr).resolve()
         run_dir = run_root / "run"
@@ -2208,6 +2212,9 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
         sign = 1.0 if mode == "max" else -1.0
         comp = str(ledger.get("competition") or cfg.get("competition") or run_root.name)
         t0_lb = (cfg.get("mid_submissions") or {}).get("t0_public_score")
+        eval_cmd = (cfg.get("evaluation") or {}).get("command") or []
+        scorer_path = next((str(x) for x in eval_cmd if isinstance(x, str) and x.endswith(".py")), None)
+        has_disc = (run_dir / "inputs" / "DISCUSSIONS_BRIEF.md").is_file()
         dev_map = _candidate_dev_map(run_dir, state)
         items = list((ledger.get("items") or {}).values()) if isinstance(ledger.get("items"), dict) else []
         scored_items = [
@@ -2217,6 +2224,8 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
         scored_items.sort(key=lambda x: float(x.get("created_epoch") or 0.0))
         prev_pair_dev: float | None = None
         prev_pair_lb: float | None = None
+        run_pairs: list[dict[str, Any]] = []
+        run_reversals = 0
         for it in scored_items:
             cid_rec = str(it.get("candidate_record_id") or "")
             cand_name = str(it.get("candidate") or "")
@@ -2281,12 +2290,83 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             }
             if has_complete_pair:
                 pairs.append(entry)
+                run_pairs.append(entry)
                 if rev:
                     reversals.append(entry)
+                    run_reversals += 1
                 prev_pair_dev = local_dev
                 prev_pair_lb = real_lb
             else:
                 lb_only_records.append(entry)
+        # Per-run default Eval Calibration Gate verdict (Track D)
+        t0_dev = dev_map.get("t0-baseline")
+        if t0_dev is None:
+            for rec in (state.get("candidates") or []):
+                if isinstance(rec, dict):
+                    cid0 = str(rec.get("id") or "")
+                    tid0 = str(rec.get("task_id") or "")
+                    if cid0.startswith("baseline") or tid0.startswith("baseline") or tid0 == "t0-baseline":
+                        t0_dev = dev_map.get(cid0) or dev_map.get(tid0)
+                        if t0_dev is not None:
+                            break
+        max_abs_gap = max((abs(float(p["local_dev"]) - float(p["real_lb"])) for p in run_pairs), default=None)
+        max_rel_gap = max(
+            (abs(float(p["local_dev"]) - float(p["real_lb"])) / max(abs(float(p["real_lb"])), 1e-9) for p in run_pairs),
+            default=None,
+        )
+        t0_dev_gain_lb_drop = (
+            isinstance(t0_dev, (int, float))
+            and any(
+                sign * (float(p["local_dev"]) - float(t0_dev)) > 1e-6
+                and isinstance(p.get("delta_lb_vs_t0"), (int, float))
+                and float(p["delta_lb_vs_t0"]) < -1e-6
+                for p in run_pairs
+            )
+        )
+        if run_reversals > 0 or t0_dev_gain_lb_drop:
+            verdict = "UPGRADE_EVAL"
+            verdict_reason = (
+                f"{run_reversals} direction reversal(s)"
+                if run_reversals > 0
+                else f"local dev beat T0 ({t0_dev:.6g}) while real LB regressed vs T0 LB"
+            )
+        elif not run_pairs:
+            verdict = "CALIBRATE_FIRST"
+            if isinstance(t0_dev, (int, float)) and isinstance(t0_lb, (int, float)):
+                t0_gap = abs(float(t0_dev) - float(t0_lb))
+                t0_rel = t0_gap / max(abs(float(t0_lb)), 1e-9)
+                verdict_reason = (
+                    f"no scored CV<->LB pairs in run (T0 dev={t0_dev:.4f} vs T0 LB={t0_lb:.4f}, "
+                    f"shift={t0_rel:.1%}); audit DISCUSSIONS_BRIEF & calibrate"
+                )
+            else:
+                verdict_reason = "no scored CV<->LB pairs in this run; audit against DISCUSSIONS_BRIEF & obtain MID LB"
+        elif max_rel_gap is not None and max_rel_gap > 0.02 and (max_abs_gap or 0.0) > 0.01:
+            verdict = "UPGRADE_EVAL"
+            lb_reg_note = (
+                "; best MID LB regressed vs T0"
+                if any(isinstance(p.get("delta_lb_vs_t0"), (int, float)) and float(p["delta_lb_vs_t0"]) < -1e-6 for p in run_pairs)
+                else ""
+            )
+            verdict_reason = f"large CV<->LB drift (abs={max_abs_gap:.4f}, rel={max_rel_gap:.1%}{lb_reg_note})"
+        else:
+            verdict = "KEEP"
+            verdict_reason = f"{len(run_pairs)} aligned CV<->LB pair(s), max_abs_gap={max_abs_gap:.6f}"
+        per_run_eval_gate.append({
+            "run_name": run_root.name,
+            "competition": comp,
+            "mode": mode,
+            "scorer_path": scorer_path,
+            "has_discussions_brief": has_disc,
+            "t0_dev": float(t0_dev) if isinstance(t0_dev, (int, float)) else None,
+            "t0_lb": float(t0_lb) if isinstance(t0_lb, (int, float)) else None,
+            "scored_pairs": len(run_pairs),
+            "reversals": run_reversals,
+            "max_abs_gap": round(max_abs_gap, 6) if max_abs_gap is not None else None,
+            "max_rel_gap": round(max_rel_gap, 4) if max_rel_gap is not None else None,
+            "verdict": verdict,
+            "reason": verdict_reason,
+        })
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "total_scored_pairs": len(pairs),
@@ -2295,6 +2375,7 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
         "pairs": pairs,
         "lb_only_records": lb_only_records,
         "reversals": reversals,
+        "per_run_eval_gate": per_run_eval_gate,
     }
 
 
@@ -2303,6 +2384,25 @@ def render_cv_lb_calibration_md(cal: dict[str, Any]) -> str:
         "# Cross-Competition Local CV <-> Real Kaggle LB Calibration",
         f"- Generated (UTC): `{cal['generated_utc']}`",
         f"- Complete CV↔LB pairs: `{cal['total_scored_pairs']}` | LB-only records: `{cal.get('lb_only_count', 0)}` | Direction reversals: `{cal['reversal_count']}`",
+        "",
+        "## Track D — Per-Run Eval Calibration Gate (Default U Audit)",
+        "",
+        "| Run | Competition | Verdict | Pairs | Reversals | Max Gap (abs / rel) | Discussions? | Reason |",
+        "| :--- | :--- | :---: | ---: | ---: | :---: | :---: | :--- |",
+    ]
+    for g in cal.get("per_run_eval_gate") or []:
+        gap_s = (
+            f"{g['max_abs_gap']:.4f} / {g['max_rel_gap']:.1%}"
+            if isinstance(g.get("max_abs_gap"), (int, float)) and isinstance(g.get("max_rel_gap"), (int, float))
+            else "-"
+        )
+        lines.append(
+            f"| `{g['run_name']}` | `{g['competition']}` | **{g['verdict']}** | {g['scored_pairs']} | "
+            f"{g['reversals']} | {gap_s} | {'yes' if g.get('has_discussions_brief') else 'no'} | {g['reason']} |"
+        )
+    lines += [
+        "",
+        "## Observed CV <-> Real Kaggle LB Pairs",
         "",
         "| Run | Competition | Mode | Candidate | Local Dev | Real LB | Delta vs T0 LB | Reversal? | Account / Ref |",
         "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :---: | :--- |",

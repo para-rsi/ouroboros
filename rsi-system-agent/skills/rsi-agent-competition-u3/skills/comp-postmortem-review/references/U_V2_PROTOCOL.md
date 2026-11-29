@@ -1,7 +1,7 @@
 # U v2 复盘与科学自进化操作协议（Protocol & Templates）
 
 本协议将业界四项实证原则落地到我们的多赛题 RSI 复盘流程：
-1. **DGM / SICA / METR 职责分离**：写手（`U` Agent）在 L1/L2 隔离分支内享有高自主动手权；裁判与门禁（`tcb_gate.py`、`score_dev.py`、`delivery_validate.py`）永远外置在不可变 L3 冻结主干。
+1. **DGM / SICA / METR 职责分离**：写手（`U` Agent）在 L1/L2 隔离分支内享有高自主动手权；当轮及历史裁判与门禁（`tcb_gate.py`、当前/历史 `score_dev.py`、`delivery_validate.py`）永远外置在不可变 L3 冻结主干（严禁原地修改）；面向**下一轮**的本地评分尺度升级以独立新路径提案（`score_dev_vNext.py` + `EVAL_UPGRADE_SPEC.md`）走 L2/L4 人工审阅晋升。
 2. **AlphaEvolve / ShinkaEvolve / GEPA 多生态位（QD）档案**：跨轮交接不只传递标量第 1 名，而是保留 2–3 个机理正交、误差互补的踏脚石种子，并用新颖性拒绝避免重复刷同质微调。
 3. **竞争解释与可证伪实验**。进入下一轮的重点假说需有可观测预测、替代解释和最小完整实验。探针时长按实际加载、编译、训练与验证成本估算，廉价前提检查后再安排有判别力的完整实验。
 4. **ACE 增量 Playbook + ExpeL 单层反思上限**：记忆按 `ADD / REFINE / DEPRECATE` 卡片增量维护，严禁整篇重写导致 Context Collapse；反思深度封顶 1 层，并记录带适用边界的负结果。
@@ -50,7 +50,7 @@ python3 /mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/integrations/kaggle-auto/
   3. **复查研究线的命运**。核查每条重要负结论所绑定的版本、表示、搜索邻域、数据和预算。检查有价值的中间产物是否得到后续实验，及最后的收益来自哪项已实施改动。对未完成、混杂和证据不足的结果保留不确定性；数学上界写明证明范围。
 - **只读输出与双层限长**。完整诊断卡写到本次复盘目录（保留精确文件、行号、候选身份与全部证据链接），原 run 严禁修改；进入下一轮 Director / `GOAL.md` 上下文的交接摘要每赛压至 **`≤2 KB`**，避免长诊断卡撑爆上下文。
 
-### Step 3：主 `U` Agent 科学综合、红蓝证伪与三轨落盘
+### Step 3：主 `U` Agent 科学综合、红蓝证伪与四轨落盘
 主 `U` Agent 消费 Step 1 证据包 + Step 2 全部单赛解剖卡，在 L1（及按需 L2）隔离 worktree 内完成：
 
 1. **形成能改变下一步的瓶颈判断**。
@@ -69,6 +69,12 @@ python3 /mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/integrations/kaggle-auto/
    - 仅当同一机理/问题重塑规律在 **≥2 个不同模态赛题**（且尽量有跨模态 Holdout 支撑）复现时才准入；
    - 对 `memory/competition/INDEX.md` 执行 ACE 增量操作（`ADD` / `REFINE` / `DEPRECATE` 卡片），附带 `condition`、`evidence_runs`、`retire_if`，总长 `< 15 KB`；
    - 若修改 `P`（`< 3 KB`），必须连同 `UPDATE_RECORD.json`（含 `target_metrics` 与回滚阈值）与 Reject List 一并落盘。
+5. **轨 D（每轮默认必做 · 本地评分尺度校准 `Eval Calibration Gate`）**：
+   - 针对本波次全部非精确 Type A（即 Type B/C）赛题，逐赛对照 `CV_LB_CALIBRATION.md`、最新 `DISCUSSIONS_BRIEF.md`（主办方对测试集分布/切分/泄漏/指标细节的澄清）以及历史实榜回执，必须输出显式裁决之一：
+     - **`KEEP`**：本地 CV 与真 LB 方向一致且误差/偏移可控，保留当前 `score_dev.py`；
+     - **`CALIBRATE_FIRST`**：本轮尚无有效真 LB 对照点，下一轮须优先完成早期 MID 校准或针对讨论区线索先查切分泄漏；
+     - **`UPGRADE_EVAL`**：实测出现 CV↔LB 方向反转、本地涨而真 LB 跌/持平、明显域偏移（跨受试者/跨站点/跨时间/跨分布）或指标实现失配。
+   - 凡判为 **`UPGRADE_EVAL`** 的赛题，严禁原地覆盖当前/历史 `score_dev.py`，必须在独立新路径产出 **`score_dev_vNext.py` + `EVAL_UPGRADE_SPEC.md`**（写清改动依据、数据/切分对齐方式、泄漏防护），并用本轮已出真实公榜分的候选完成**新旧双尺离线排序对比**与正/负冒烟验证；经 L4 人工审阅后，下一轮先用新尺子重评 `T0` 建立同尺新基线再启用（新旧尺子分数严禁直接相减）。
 
 ### Step 4：外部不可变 L3 门禁与历史决策点盲测回放
 工程实现变更执行下面的 `tcb_gate.py verify`。仅修改 U 文本时，检查结构和引用，并按新版协议复盘真实案例。若产出轨 C 的 `P` / `M` 增量更新，必须额外用 `u_sys.py replay-decision-case` 在冻结历史转折点基准（无文件系统访问的纯 Prompt 盲测）上做同上下文 A/B 回放，核验 `skeleton_identical=true`、`leakage_free=true` 以及在未见转折点上的行为改善。

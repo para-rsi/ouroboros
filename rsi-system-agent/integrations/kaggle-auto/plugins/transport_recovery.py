@@ -1,4 +1,5 @@
 """Transient transport failure recovery & backoff plugin."""
+import json
 from pathlib import Path
 import time
 
@@ -7,12 +8,45 @@ from rsi_agent.plugins.plugin_api import ControllerPlugin
 
 
 def native_session(evidence):
+    evidence_dir = Path(evidence)
     for filename, key in [('EXIT.json', 'session_id'), ('NATIVE_SESSION.json', 'actual_session')]:
-        path = Path(evidence) / filename
+        path = evidence_dir / filename
         if path.exists():
             value = read_json(path).get(key)
             if value:
                 return value
+    spec_path = evidence_dir / 'SPEC.json'
+    if spec_path.is_file():
+        try:
+            spec = read_json(spec_path)
+        except (OSError, ValueError):
+            spec = {}
+        workspace = spec.get('workspace')
+        if workspace:
+            candidate_ids = []
+            events_path = evidence_dir / 'events.jsonl'
+            if events_path.is_file():
+                try:
+                    for line in events_path.read_text(encoding='utf-8', errors='ignore').splitlines():
+                        if '"session_id"' not in line:
+                            continue
+                        try:
+                            sid = json.loads(line).get('session_id')
+                        except ValueError:
+                            continue
+                        if isinstance(sid, str) and sid:
+                            candidate_ids.append(sid)
+                            break
+                except OSError:
+                    pass
+            spec_sid = spec.get('session')
+            if isinstance(spec_sid, str) and spec_sid and spec_sid not in candidate_ids:
+                candidate_ids.append(spec_sid)
+            agent_home = Path(workspace) / '.agent-home'
+            if agent_home.is_dir():
+                for sid in candidate_ids:
+                    if any(agent_home.rglob(f'{sid}.jsonl')):
+                        return sid
     return None
 
 

@@ -533,6 +533,60 @@ class DirectorSessionReuseTests(unittest.TestCase):
                 '01a2150f-62da-78d3-8bff-a398ab547f86',
             )
 
+    def test_claude_idle_review_resumes_persisted_session_or_rotates_uuid(self):
+        from rsi_agent.plugins.transport_recovery import native_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _make_competition_config(root, reuse=True)
+            ctrl = Controller(root / 'run', cfg)
+            self.addCleanup(ctrl.budget.close)
+
+            ws = root / 'run/director/workspace'
+            proj = ws / '.agent-home/projects/proj-test'
+            proj.mkdir(parents=True, exist_ok=True)
+            started = []
+            ctrl.start = lambda owner, role, workspace, prompt, output, entry, fixture=None: started.append(dict(entry))
+
+            # Case 1: Round 1 killed mid-flight (no EXIT.json), Claude .jsonl already persisted -> MUST resume=True
+            ev1 = root / 'run/native/director-0'
+            ev1.mkdir(parents=True, exist_ok=True)
+            sid1 = '11111111-2222-3333-4444-555555555555'
+            write_json(ev1 / 'SPEC.json', {'workspace': str(ws), 'session': sid1, 'prompt': 'P0'})
+            (ev1 / 'events.jsonl').write_text(json.dumps({'type': 'system', 'session_id': sid1}) + '\n', encoding='utf-8')
+            (proj / f'{sid1}.jsonl').write_text('{}\n', encoding='utf-8')
+            self.assertEqual(native_session(ev1), sid1)
+
+            entry1 = {'owner': 'director-0', 'evidence': str(ev1), 'output': str(root / 'out1.json'), 'session': sid1, 'resume': False}
+            ctrl.review_idle_director(entry1)
+            self.assertEqual(started[-1]['session'], sid1)
+            self.assertTrue(started[-1]['resume'])
+
+            # Case 2: Round 1 killed before Claude persisted any .jsonl -> MUST rotate to a fresh UUID with resume=False
+            ev2 = root / 'run/native/director-1'
+            ev2.mkdir(parents=True, exist_ok=True)
+            sid2 = '66666666-7777-8888-9999-aaaaaaaaaaaa'
+            write_json(ev2 / 'SPEC.json', {'workspace': str(ws), 'session': sid2, 'prompt': 'P0'})
+            self.assertIsNone(native_session(ev2))
+
+            entry2 = {'owner': 'director-1', 'evidence': str(ev2), 'output': str(root / 'out2.json'), 'session': sid2, 'resume': False}
+            ctrl.review_idle_director(entry2)
+            self.assertNotEqual(started[-1]['session'], sid2)
+            self.assertFalse(started[-1]['resume'])
+
+            # Case 3: Anthropic prompt-cache tokens counted toward director context telemetry
+            ctrl.budget.data['requests'].append({
+                'owner': 'director-0',
+                'usage': {
+                    'input_tokens': 2,
+                    'cache_read_input_tokens': 51867,
+                    'cache_creation_input_tokens': 2567,
+                },
+            })
+            tele = ctrl._collect_director_session_telemetry({'owner': 'director-0', 'workspace': str(ws)}, sid1)
+            self.assertEqual(tele['last_input_tokens'], 54436)
+            self.assertEqual(tele['max_input_tokens'], 54436)
+
 
 if __name__ == '__main__':
     unittest.main()
