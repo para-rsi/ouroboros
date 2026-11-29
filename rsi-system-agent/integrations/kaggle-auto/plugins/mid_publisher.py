@@ -130,15 +130,27 @@ class MidPublisherPlugin(ControllerPlugin):
             env_file = controller.config.get('mcp', {}).get('host_environment_file')
             if env_file and Path(env_file).is_file():
                 argv.extend(['--environment-file', str(env_file)])
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-            if proc.returncode == 0 and output_path.is_file():
-                quota = read_json(output_path)
-                quota.setdefault('checked_epoch', time.time())
-            else:
-                quota = {'status': 'quota_unavailable', 'max_mid': 0, 'competition': settings.get('competition'),
-                         'source': 'live_kaggle_api_error', 'checked_epoch': time.time(),
-                         'error': (proc.stderr or proc.stdout)[-240:]}
+            try:
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                quota = {
+                    'status': 'quota_unavailable',
+                    'max_mid': 0,
+                    'competition': settings.get('competition'),
+                    'source': 'live_kaggle_api_error',
+                    'checked_epoch': time.time(),
+                    'error': f'mid-quota failed: {exc}'[:240],
+                }
                 write_json(output_path, quota)
+            else:
+                if proc.returncode == 0 and output_path.is_file():
+                    quota = read_json(output_path)
+                    quota.setdefault('checked_epoch', time.time())
+                else:
+                    quota = {'status': 'quota_unavailable', 'max_mid': 0, 'competition': settings.get('competition'),
+                             'source': 'live_kaggle_api_error', 'checked_epoch': time.time(),
+                             'error': (proc.stderr or proc.stdout)[-240:]}
+                    write_json(output_path, quota)
         else:
             mode = settings.get('mode', 'dynamic')
             if mode == 'fixed':
