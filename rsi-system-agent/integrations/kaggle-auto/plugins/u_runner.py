@@ -200,6 +200,7 @@ def discover_competition_runs(
     search_roots: list[Path] | tuple[Path, ...] | None = None,
     exclude_runs: list[Path] | None = None,
     max_depth: int = 3,
+    completed_only: bool = True,
 ) -> list[Path]:
     """Fast bounded scan finding all earlier historical runs belonging to `competition`."""
     comp_norm = str(competition or "").strip().lower()
@@ -233,6 +234,8 @@ def discover_competition_runs(
             rr = cur.resolve()
             rd = _resolve_run_dir(rr)
             if rr not in excluded and rd not in excluded_run_dirs:
+                if completed_only and not _is_run_terminal(rr)[0]:
+                    return
                 inf = _infer_run_competition(rr)
                 if _matches(inf, rr):
                     found[rr] = _run_started_epoch(rr)
@@ -818,7 +821,13 @@ def _invoke_native_u_turn(
     uv_py_root = Path.home() / ".local/share/uv/python"
     if uv_py_root.is_dir():
         extra_py_ro.append(str(uv_py_root))
-    readonly_all = list(dict.fromkeys([*readonly_paths, *extra_py_ro]))
+    readonly_all = []
+    for raw_ro in dict.fromkeys([*readonly_paths, *extra_py_ro]):
+        ro_p = Path(raw_ro).resolve()
+        # Never mount an ancestor of `workspace` read-only (would overlay workspace RO inside namespace)
+        if workspace == ro_p or workspace.is_relative_to(ro_p):
+            continue
+        readonly_all.append(str(ro_p))
 
     cli: dict[str, Any] = {
         "model": model_cfg["name"],
@@ -1048,7 +1057,7 @@ def run_u_cycle(
             exclude_runs=run_roots,
         )
         if earlier_runs:
-            earlier_index = build_earlier_trajectories_index(earlier_runs, out_dir)
+            earlier_index = build_earlier_trajectories_index(earlier_runs, out_dir / "earlier-index")
 
     grounding = extract_grounding_facts(
         [*earlier_runs, *run_roots],

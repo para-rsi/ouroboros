@@ -387,8 +387,10 @@ class NativeURunnerTests(unittest.TestCase):
             # Wave-pack DIAGNOSIS must only contain the 1 current-round run (never ancient runs)
             diag = json.loads((out_dir / "wave-pack" / "DIAGNOSIS.json").read_text(encoding="utf-8"))
             self.assertEqual(len(diag["runs"]), 1)
-            # Earlier trajectories index must preserve both earlier runs chronologically
-            eidx = json.loads((out_dir / "EARLIER_TRAJECTORIES_INDEX.json").read_text(encoding="utf-8"))
+            # Earlier trajectories index must live in a subdir (never out_dir parent of tree_ws) and preserve chronology
+            eidx_path = Path(rec["earlier_trajectories_index"]["json_path"])
+            self.assertEqual(eidx_path.parent, out_dir / "earlier-index")
+            eidx = json.loads(eidx_path.read_text(encoding="utf-8"))
             self.assertEqual(eidx["count"], 2)
             self.assertEqual([Path(r["run_root"]).name for r in eidx["runs"]], ["ob_r1", "ob_r2"])
 
