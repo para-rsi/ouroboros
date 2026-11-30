@@ -364,9 +364,16 @@ class KaggleAccountPoolTests(unittest.TestCase):
 
     def test_launcher_sets_mid_prefix_and_preflight_applies_host_env_file(self):
         import importlib.util
-        launcher_path = Path('/mnt/disk1/zengzhitao/rsi-lab/scripts/launch_competition_rsi.py')
+        host_source = Path(__file__).resolve().parents[1]
+        lab = Path('/mnt/disk1/zengzhitao/rsi-lab')
+        launcher_path = host_source.parent / 'scripts/launch_competition_rsi.py'
+        if not launcher_path.is_file():
+            launcher_path = lab / 'scripts/launch_competition_rsi.py'
         if not launcher_path.is_file():
             self.skipTest('launch_competition_rsi.py not present')
+        agent_source = host_source.parent / 'agent'
+        if not (agent_source / 'pyproject.toml').is_file():
+            agent_source = lab / 'rsi-system-agent'
         spec = importlib.util.spec_from_file_location('launch_competition_rsi_mod', launcher_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -429,8 +436,11 @@ class KaggleAccountPoolTests(unittest.TestCase):
                 host_python=Path('/usr/bin/python3'),
                 agent_python=Path('/usr/bin/python3'),
                 offline_dry_run=False,
+                no_auto_prior_art=True,
+                no_prior_art_skill=True,
+                no_public_kernels_scout=True,
             )
-            cfg = mod.build_config(args, Path('/mnt/disk1/zengzhitao/rsi-lab/rsi-kaggle-pool-20261127/host'), Path('/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent'), root / 'run')
+            cfg = mod.build_config(args, host_source, agent_source, root / 'run')
             self.assertEqual(cfg['mid_submissions']['prefix'], 'zzt-climx-r1')
             self.assertEqual(cfg['mcp']['host_environment_file'], str(env_file.resolve()))
 
@@ -443,7 +453,7 @@ class KaggleAccountPoolTests(unittest.TestCase):
             try:
                 from unittest.mock import patch
                 with patch.object(mid_publisher, 'resolve_mid_quota', side_effect=fake_resolve):
-                    checks = mod._preflight_four_point(args, Path('/mnt/disk1/zengzhitao/rsi-lab/rsi-kaggle-pool-20261127/host'))
+                    checks = mod._preflight_four_point(args, host_source)
                 self.assertEqual(seen_env['pool'], '/tmp/fake-pool.json')
                 self.assertEqual(checks['kaggle_quota']['max_mid'], 3)
                 # Env var must be restored after preflight completes.
