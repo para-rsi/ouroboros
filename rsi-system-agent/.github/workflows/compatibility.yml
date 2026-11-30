@@ -4,9 +4,6 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      agent_ref:
-        description: Candidate agent ref
-        default: main
       workflow_ref:
         description: Candidate workflow ref
         default: main
@@ -20,16 +17,38 @@ jobs:
     name: Integration (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      SOURCE_REPOSITORY: ${{ github.repository }}
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     strategy:
       fail-fast: false
       matrix:
         mode: [pinned, candidate]
     steps:
-      - name: Require cross-repository read access
+      - name: Checkout exact Agent commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: rsi-system-agent
+          persist-credentials: false
+      - name: Verify Agent commit and read pinned skills revision
+        id: agent
+        working-directory: rsi-system-agent
+        run: |
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$SOURCE_SHA" || { echo 'Agent checkout differs from the PR or push SHA'; exit 1; }
+          echo "Agent source: $SOURCE_REPOSITORY@$actual"
+          skills_revision=$(git rev-parse HEAD:rsi-skills)
+          echo "skills_revision=$skills_revision" >> "$GITHUB_OUTPUT"
+      - name: Require read access to private dependencies
         env:
           READ_TOKEN: ${{ secrets.RSI_REPO_READ_TOKEN }}
-        run: test -n "$READ_TOKEN" || { echo 'Configure RSI_REPO_READ_TOKEN with Contents read access to all four repositories'; exit 1; }
-      - name: Checkout shared compatibility implementation
+        run: |
+          test -n "$READ_TOKEN" || {
+            echo 'Configure RSI_REPO_READ_TOKEN with Contents: read for para-rsi/kaggle-auto, para-rsi/rsi-system-workflow, and para-rsi/rsi-skills'
+            exit 1
+          }
+      - name: Checkout pinned compatibility tests
         uses: actions/checkout@v4
         with:
           repository: para-rsi/kaggle-auto
@@ -37,15 +56,95 @@ jobs:
           path: kaggle-auto
           token: ${{ secrets.RSI_REPO_READ_TOKEN }}
           persist-credentials: false
-      - uses: ./kaggle-auto/.github/actions/compatibility
+      - name: Checkout Workflow at the matrix ref
+        uses: actions/checkout@v4
         with:
-          mode: ${{ matrix.mode }}
-          source-repository: ${{ github.repository }}
-          source-sha: ${{ github.event.pull_request.head.sha || github.sha }}
-          read-token: ${{ secrets.RSI_REPO_READ_TOKEN }}
-          agent-ref: ${{ inputs.agent_ref || 'main' }}
-          workflow-ref: ${{ inputs.workflow_ref || 'main' }}
-          skills-ref: ${{ inputs.skills_ref || 'main' }}
+          repository: para-rsi/rsi-system-workflow
+          ref: ${{ matrix.mode == 'pinned' && 'edbbc5e8873e10adedc5b6ecd5761dc2a33f26d6' || inputs.workflow_ref || 'main' }}
+          path: rsi-system-workflow
+          submodules: recursive
+          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
+          persist-credentials: false
+      - name: Checkout Agent skill library at the matrix ref
+        uses: actions/checkout@v4
+        with:
+          repository: para-rsi/rsi-skills
+          ref: ${{ matrix.mode == 'pinned' && steps.agent.outputs.skills_revision || inputs.skills_ref || 'main' }}
+          path: rsi-system-agent/rsi-skills
+          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
+          persist-credentials: false
+      - name: Read candidate skill revision
+        if: matrix.mode == 'candidate'
+        id: skills
+        working-directory: rsi-system-agent/rsi-skills
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Use the same candidate skills in Workflow
+        if: matrix.mode == 'candidate'
+        uses: actions/checkout@v4
+        with:
+          repository: para-rsi/rsi-skills
+          ref: ${{ steps.skills.outputs.revision }}
+          path: rsi-system-workflow/rsi-skills
+          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
+          persist-credentials: false
+      - name: Verify and record the tested versions
+        working-directory: kaggle-auto
+        env:
+          MODE: ${{ matrix.mode }}
+          AGENT_SKILLS_PIN: ${{ steps.agent.outputs.skills_revision }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          def revision(path, target="HEAD"):
+              return subprocess.check_output(
+                  ["git", "-C", path, "rev-parse", target], text=True
+              ).strip()
+
+          paths = (".", "../rsi-system-agent", "../rsi-system-workflow",
+                   "../rsi-system-agent/rsi-skills", "../rsi-system-workflow/rsi-skills")
+          actual = {path: revision(path) for path in paths}
+          expected = os.environ["SOURCE_SHA"]
+          mode = os.environ["MODE"]
+          assert actual["../rsi-system-agent"] == expected, "Agent checkout differs from the PR or push SHA"
+          if mode == "pinned":
+              assert actual["../rsi-system-agent/rsi-skills"] == os.environ["AGENT_SKILLS_PIN"], "Agent skills differ from the pinned gitlink"
+              assert actual["../rsi-system-workflow/rsi-skills"] == revision("../rsi-system-workflow", "HEAD:rsi-skills"), "Workflow skills differ from the pinned gitlink"
+          else:
+              assert actual["../rsi-system-agent/rsi-skills"] == actual["../rsi-system-workflow/rsi-skills"], "Candidate skills differ between checkouts"
+          report = {"source_repository": os.environ["SOURCE_REPOSITORY"],
+                    "source_sha": expected, "mode": mode, "commits": actual}
+          version_report = json.dumps(report, indent=2)
+          Path("compatibility-versions.json").write_text(version_report + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("```json\n" + version_report + "\n```\n")
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned dependencies
+        working-directory: kaggle-auto
+        run: |
+          bash .github/network.sh python -m pip install uv
+          bash .github/network.sh uv sync --locked
+          bash .github/network.sh uv sync --project ../rsi-system-agent --locked
+          bash .github/network.sh uv sync --project ../rsi-system-workflow --locked
+      - name: Run the shared offline compatibility tests
+        working-directory: kaggle-auto
+        env:
+          RSI_AGENT_PYTHON: ${{ github.workspace }}/rsi-system-agent/.venv/bin/python
+          RSI_WORKFLOW_PYTHON: ${{ github.workspace }}/rsi-system-workflow/.venv/bin/python
+        run: uv run --offline python -B -I -m pytest -p no:cacheprovider tests/ -q
+      - name: Preserve tested version combination
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-versions-${{ matrix.mode }}
+          path: kaggle-auto/compatibility-versions.json
+          if-no-files-found: warn
   required:
     name: RSI compatibility
     if: always()
