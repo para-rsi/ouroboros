@@ -49,11 +49,12 @@ jobs:
             echo 'Configure RSI_REPO_READ_TOKEN with Contents: read for para-rsi/kaggle-auto, para-rsi/rsi-system-workflow, and para-rsi/rsi-skills'
             exit 1
           }
-      - name: Checkout pinned compatibility tests
+      - name: Checkout the compatibility controller and tests
         uses: actions/checkout@v4
         with:
           repository: para-rsi/kaggle-auto
-          ref: 238f2ef770b957a80f29995b39e8c4102df77a99
+          # The candidate Workflow requires the verified-baseline runtime handoff from Kaggle-auto #31.
+          ref: ${{ matrix.mode == 'pinned' && '238f2ef770b957a80f29995b39e8c4102df77a99' || 'e3d5ccc25fea13220300655311b68af861f4c6b7' }}
           path: kaggle-auto
           token: ${{ secrets.RSI_REPO_READ_TOKEN }}
           persist-credentials: false
