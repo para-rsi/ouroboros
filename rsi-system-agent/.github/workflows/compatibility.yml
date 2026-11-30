@@ -134,10 +134,10 @@ jobs:
       - name: Install pinned dependencies
         working-directory: kaggle-auto
         run: |
-          bash .github/network.sh python -m pip install uv
-          bash .github/network.sh uv sync --locked
-          bash .github/network.sh uv sync --project ../rsi-system-agent --locked
-          bash .github/network.sh uv sync --project ../rsi-system-workflow --locked
+          python -m pip install uv
+          uv sync --locked
+          uv sync --project ../rsi-system-agent --locked
+          uv sync --project ../rsi-system-workflow --locked
       - name: Update the retired Skill name in the Agent fixture
         working-directory: kaggle-auto
         run: |
