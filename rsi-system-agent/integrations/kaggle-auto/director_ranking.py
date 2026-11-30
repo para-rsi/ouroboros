@@ -343,7 +343,8 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
             sub_csv = matched.get('submission_csv') or None
             bundle_dir = matched.get('bundle_dir') or None
             scored_file = matched.get('scored_file') or r_default_file
-            file_match = (fp.lower() == r_default_sha.lower()) if (fp and r_default_sha) else None
+            # A fingerprinted receipt needs a verified delivery, even when the archive is gone.
+            file_match = fp.lower() == (r_default_sha or '').lower() if fp else None
             scored_delivery_path = None
             scored_zip_member = None
             if file_match is False:

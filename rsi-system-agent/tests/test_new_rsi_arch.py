@@ -47,10 +47,10 @@ _LAUNCHER_CANDIDATES = (
 LAUNCHER_PATH = next((p for p in _LAUNCHER_CANDIDATES if p.is_file()), _LAUNCHER_CANDIDATES[0])
 
 
-def _load_launcher_module():
-    if not LAUNCHER_PATH.is_file():
-        raise unittest.SkipTest(f'Workspace launcher not present at {LAUNCHER_PATH}')
-    spec = importlib.util.spec_from_file_location('launch_competition_rsi', str(LAUNCHER_PATH))
+def _load_launcher_module(path=LAUNCHER_PATH):
+    if not path.is_file():
+        raise unittest.SkipTest(f'Workspace launcher not present at {path}')
+    spec = importlib.util.spec_from_file_location('launch_competition_rsi', str(path))
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
@@ -158,6 +158,71 @@ def _clone_frozen_run_metadata(src_run_root: Path, dst_tmp: Path) -> Controller:
 
 
 class TestP01UnifiedSelectionAllFormatsAndCaching(unittest.TestCase):
+    def test_missing_delivery_archive_recovers_fingerprinted_mid_artifact(self):
+        for kernels_only in (False, True):
+            with self.subTest(kernels_only=kernels_only), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = _sim_cfg(root, t0_public_score=0.84)
+                cfg['mid_submissions']['is_kernels_only'] = kernels_only
+                ctrl = Controller(root / 'run', cfg)
+                try:
+                    ctrl.config['delivery_validation'] = {
+                        'metric': 'delivery_valid', 'mode': 'max', 'command': ['true'],
+                    }
+                    archive = ctrl.root / 'candidates/t1-1'
+                    archive.mkdir(parents=True)
+                    dev_file = archive / 'dev.csv'
+                    dev_file.write_text('id,p\n0,0.95\n')
+                    workspace = ctrl.root / 'tasks/t1/workspace'
+                    workspace.mkdir(parents=True)
+                    if kernels_only:
+                        scored = workspace / 'bundle'
+                        scored.mkdir()
+                        (scored / 'kernel-metadata.json').write_text(json.dumps({
+                            'id': 'fixture/scored', 'code_file': 'infer.py', 'enable_internet': False,
+                        }))
+                        (scored / 'infer.py').write_text('print("scored")\n')
+                        fingerprint = director_artifacts._bundle_dir_sha256(scored)
+                        path_field = 'bundle_dir'
+                    else:
+                        scored = workspace / 'submission.csv'
+                        scored.write_text('ID,TARGET\n0,move\n1,rest\n')
+                        fingerprint = director_artifacts._file_sha256_full(scored)
+                        path_field = 'submission_csv'
+                    ctrl.state['candidates'].append({
+                        'id': 't1:1', 'task_id': 't1',
+                        'return': {
+                            'status': 'completed', 'task_id': 't1',
+                            'candidate': {'path': str(dev_file), 'delivery_path': str(archive / 'delivery.zip')},
+                            'evaluation': {'results': {'score': 0.95}},
+                            'delivery_validation': {'valid': True},
+                        },
+                    })
+                    ledger = ctrl.root / 'control/MID_LEDGER.json'
+                    ledger.parent.mkdir(exist_ok=True)
+                    receipt = {
+                        'task_id': 't1', 'candidate_record_id': 't1:1', 'phase': 'scored',
+                        'is_kernels_only': kernels_only, 'public_score': 0.93,
+                        'bundle_fingerprint': fingerprint, path_field: str(scored),
+                    }
+                    ledger.write_text(json.dumps({'items': {'t1::t1-1': receipt}}))
+
+                    row = ctrl.rank_candidates()['by_id']['t1:1']
+                    self.assertEqual(row['public_score'], 0.93)
+                    self.assertTrue(row['scored_file_available'])
+                    self.assertEqual(row['scored_delivery_path'], str(scored))
+
+                    self.assertTrue(ctrl.choose_best())
+                    selection = ctrl.state['selection']
+                    self.assertEqual(selection['task_id'], 't1')
+                    fingerprint_fn = (
+                        director_artifacts._bundle_zip_sha256 if kernels_only
+                        else director_artifacts._file_sha256_full
+                    )
+                    self.assertEqual(fingerprint_fn(selection['path']), fingerprint)
+                finally:
+                    ctrl.budget.close()
+
     def test_unretrievable_scored_file_rejected_across_all_three_selection_paths(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
