@@ -51,7 +51,7 @@ class CompetitionLauncherTests(unittest.TestCase):
         argv = [
             '--competition', 'fixture-competition', '--run-dir', str(run_dir),
             '--baseline-dir', str(self.baseline), '--goal-md', str(self.goal),
-            '--agent-source', str(REPO_ROOT), '--gpu-mib', '0', '--blank-m',
+            '--gpu-mib', '0', '--blank-m',
             '--no-prior-art-skill', '--no-auto-prior-art', '--no-public-kernels-scout',
             *options,
         ]
@@ -71,7 +71,9 @@ class CompetitionLauncherTests(unittest.TestCase):
             redirect_stderr(StringIO()),
         ):
             self.assertEqual(self.launcher.main(argv), 0)
-        return json.loads(output.getvalue())
+        summary = json.loads(output.getvalue())
+        self.assertEqual(Path(summary['worktree_shim']).resolve(), REPO_ROOT / 'integrations/kaggle-auto')
+        return summary
 
     def test_post_round_mode_from_spec_yields_only_to_explicit_cli(self):
         tree = self.root / 'TREE.md'
@@ -137,9 +139,11 @@ class CompetitionLauncherTests(unittest.TestCase):
         for label in ('first', 'second'):
             with self.subTest(label=label):
                 checkout = self.root / label
-                checkout.mkdir()
+                scripts = checkout / 'scripts'
+                scripts.mkdir(parents=True)
                 for name in ('launch_competition_rsi.py', 'competition_preflight.py', 'competition_public_sources.py'):
-                    shutil.copyfile(LAUNCHER_PATH.with_name(name), checkout / name)
-                launcher = _load_launcher_module(checkout / LAUNCHER_PATH.name)
+                    shutil.copyfile(LAUNCHER_PATH.with_name(name), scripts / name)
+                launcher = _load_launcher_module(scripts / LAUNCHER_PATH.name)
+                self.assertEqual(launcher.DEFAULT_AGENT_SOURCE, checkout)
                 for module in (launcher.competition_preflight, launcher.competition_public_sources):
-                    self.assertEqual(Path(module.__file__).resolve().parent, checkout)
+                    self.assertEqual(Path(module.__file__).resolve().parent, scripts)

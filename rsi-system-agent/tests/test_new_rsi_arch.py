@@ -39,17 +39,10 @@ WAVE3_EEG_CROSS = WAVE3_ROOT / 'ee-mi-r2'
 WAVE3_QUANTUM = WAVE3_ROOT / 'quantum-r4'
 WAVE3_CLIMX = WAVE3_ROOT / 'climx-r3'
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_LAUNCHER_CANDIDATES = (
-    REPO_ROOT.parent / 'scripts/launch_competition_rsi.py',
-    REPO_ROOT.parent.parent / 'scripts/launch_competition_rsi.py',
-    Path('/mnt/disk1/zengzhitao/rsi-lab/scripts/launch_competition_rsi.py'),
-)
-LAUNCHER_PATH = next((p for p in _LAUNCHER_CANDIDATES if p.is_file()), _LAUNCHER_CANDIDATES[0])
+LAUNCHER_PATH = REPO_ROOT / 'scripts/launch_competition_rsi.py'
 
 
-def _load_launcher_module(path=LAUNCHER_PATH):
-    if not path.is_file():
-        raise unittest.SkipTest(f'Workspace launcher not present at {path}')
+def _load_launcher_module(path: Path = LAUNCHER_PATH):
     spec = importlib.util.spec_from_file_location('launch_competition_rsi', str(path))
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -778,7 +771,8 @@ class TestP03ConfigFulfillmentAndPureDiagnostics(unittest.TestCase):
                 max_output_tokens=32768, fallback_model='gpt-6.2-astra',
                 authorization_ref=root / 'AUTH.json', codex_bin=root / 'codex', codex_auth=root / 'auth.json',
                 host_source=root / 'host', agent_source=REPO_ROOT, host_python=Path('/usr/bin/python3'),
-                agent_python=Path('/usr/bin/python3'),
+                agent_python=Path('/usr/bin/python3'), no_public_kernels_scout=True,
+                no_auto_prior_art=True, no_prior_art_skill=True,
             )
             cfg = launcher.build_config(args, root / 'host', REPO_ROOT, root / 'run_out')
             self.assertEqual(cfg['budget']['max_output_tokens'], 32768)

@@ -6,6 +6,7 @@
 
 - [当前架构与代码地图](docs/design.md)：谁负责什么、实际怎样调用、哪些能力需要外部部署。
 - [Director 与独立研究实例](docs/director.md)：可选 S/I/D 任务入口、隔离、总预算与明确的未验收边界。
+- [比赛启动器](scripts/launch_competition_rsi.py) 用于配置 competition profile、执行预检和生成运行脚本，默认绑定入口所在的 Agent checkout。
 - [P/M/U 方法与论文来源](docs/method.md)：研究方法、经验与更新，以及各部分的采用范围。
 - [部署启动器与研究树整理源码](deployment/README.md)：版本固定的本地部署与独立整理实现。
 - [CC 主线接入](integrations/kaggle-auto/README.md)：安装、任务、M、工具连接、恢复和候选。
