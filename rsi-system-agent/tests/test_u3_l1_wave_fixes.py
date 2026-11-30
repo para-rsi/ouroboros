@@ -25,6 +25,7 @@ for p in (str(AGENT_ROOT), str(KAGGLE_AUTO)):
 import director as director_mod
 import u_sys
 from host_tools import assets
+from rsi_agent.host_tools import assets_huggingface
 from plugins import deanchor_inspirations
 
 
@@ -179,7 +180,7 @@ class U3L1AgentRegressionTests(unittest.TestCase):
                 return FakeResp()
 
         with patch('urllib.request.build_opener', return_value=FakeOpener()), \
-             patch.object(assets, '_hf_routes', return_value=[('https://hf-mirror.com', None)]):
+             patch.object(assets_huggingface, '_hf_routes', return_value=[('https://hf-mirror.com', None)]):
             res = assets._hf_list_files('org/demo-model@main', repo_type='model')
         self.assertEqual(res['status'], 'ready')
         self.assertTrue(res['list_only'])

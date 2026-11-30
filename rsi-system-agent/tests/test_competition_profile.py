@@ -491,7 +491,7 @@ class DirectorCompetitionProfileTests(unittest.TestCase):
                 pid = 424242
 
             with mock.patch.object(director.subprocess, "Popen", return_value=DummyProc()), \
-                 mock.patch.object(director, "process_identity", return_value="dummy-id"):
+                 mock.patch('rsi_agent.director_evaluation.process_identity', return_value="dummy-id"):
                 ctrl.start_evaluation("t1", entry, result)
 
             req_path = run_dir / "evaluations" / "t1-1" / "REQUEST.json"

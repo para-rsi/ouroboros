@@ -91,6 +91,16 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.base/'bad.json').exists())
 
+    def test_split_cli_modules_load_from_installed_wheel(self):
+        for module in ('rsi_agent.director', 'rsi_agent.u_sys'):
+            with self.subTest(module=module):
+                result = subprocess.run(
+                    [str(self.python), '-I', '-m', module, '--help'],
+                    cwd=self.base, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('usage:', result.stdout)
+
     def test_pi_wheel_runs_without_checkout_config(self):
         work = self.base / 'pi-work'; work.mkdir()
         fake = self.base / 'fake-pi.py'; fake.write_text(PI_FIXTURE)

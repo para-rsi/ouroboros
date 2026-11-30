@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from rsi_agent.host_tools import assets
+from rsi_agent.host_tools import assets_cache, assets_github, assets_huggingface
 
 
 class PublicAssetTests(unittest.TestCase):
@@ -42,7 +43,7 @@ class PublicAssetTests(unittest.TestCase):
             root=Path(directory);cache=root/'cache';cache.mkdir();(cache/'weights.pt').write_bytes(b'public')
             index=root/'index.json';index.write_text(json.dumps({'model:owner/model/PyTorch/variant/1':{'files_directory':str(cache),'source_url':'https://www.kaggle.com/models/owner/model'}}))
             result=root/'result.json'
-            with patch.object(assets,'CACHE_INDEX',index,create=True),patch('rsi_agent.host_tools.sources.host_kaggle_api',side_effect=AssertionError('do not download prepared public assets again')):
+            with patch.object(assets_cache,'CACHE_INDEX',index,create=True),patch('rsi_agent.host_tools.sources.host_kaggle_api',side_effect=AssertionError('do not download prepared public assets again')):
                 assets.download('model','owner/model/PyTorch/variant/1',root/'out',result)
             self.assertEqual(json.loads(result.read_text())['status'],'ready')
 
@@ -110,7 +111,7 @@ class PublicAssetTests(unittest.TestCase):
                  patch('rsi_agent.host_tools.sources.current_kernel_version', return_value=14), \
                  patch('urllib.request.build_opener', return_value=FakeOpener()), \
                  patch.object(assets.subprocess, 'run', side_effect=child), \
-                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                 patch.object(assets_cache, 'CACHE_INDEX', root / 'empty-index'):
                 receipt = assets.process_assets(ws)
             self.assertEqual(receipt['status'], 'ready')
             res = receipt['result']
@@ -137,9 +138,9 @@ class PublicAssetTests(unittest.TestCase):
             class FakeOpener:
                 def open(self, req, timeout=300):
                     return io.BytesIO(archive_bytes)
-            with patch.object(assets, '_github_sha', return_value=sha), \
+            with patch.object(assets_github, '_github_sha', return_value=sha), \
                  patch('urllib.request.build_opener', return_value=FakeOpener()), \
-                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                 patch.object(assets_cache, 'CACHE_INDEX', root / 'empty-index'):
                 assets.download('github', 'jlevy/squares', out, result)
             res = json.loads(result.read_text())
             self.assertEqual(res['status'], 'ready')
@@ -201,10 +202,10 @@ class PublicAssetTests(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
                 (d / 'data.parquet').write_bytes(b'PAR1')
                 return SimpleNamespace(returncode=0, stdout='ok', stderr='')
-            with patch.object(assets, '_hf_sha', return_value=sha), \
-                 patch.object(assets, '_hf_routes', return_value=[('https://hf-mirror.com', None), ('https://huggingface.co', 'http://127.0.0.1:17891')]), \
+            with patch.object(assets_huggingface, '_hf_sha', return_value=sha), \
+                 patch.object(assets_huggingface, '_hf_routes', return_value=[('https://hf-mirror.com', None), ('https://huggingface.co', 'http://127.0.0.1:17891')]), \
                  patch.object(assets.subprocess, 'run', side_effect=fake_run), \
-                 patch.object(assets, 'CACHE_INDEX', root / 'empty-index'):
+                 patch.object(assets_cache, 'CACHE_INDEX', root / 'empty-index'):
                 assets.download('hf_dataset', 'org/demo-ds', out, result)
             res = json.loads(result.read_text())
             self.assertEqual(res['status'], 'ready')

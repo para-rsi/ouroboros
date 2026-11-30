@@ -1,0 +1,705 @@
+"""Rank candidates and resolve the actual deliveries behind public scores."""
+
+import math
+from pathlib import Path
+
+from rsi_agent.bridge import read_json
+from rsi_agent.director_artifacts import _bundle_dir_sha256, _bundle_zip_sha256
+
+
+def _mid_public_score_map(controller):
+    scores = dict(controller.state.get('mid_public_scores') or {})
+    fb_path = controller.root / 'live' / 'MID_FEEDBACK.json'
+    if fb_path.is_file():
+        try:
+            for row in (read_json(fb_path).get('items') or []):
+                if row.get('public_score') is not None:
+                    val = float(row['public_score'])
+                    key = f"{row.get('task_id')}::{row.get('candidate')}"
+                    scores[key] = val
+                    if row.get('candidate_record_id'):
+                        scores[f"rec::{row['candidate_record_id']}"] = val
+        except (OSError, ValueError, TypeError):
+            pass
+    return scores
+
+
+def _candidate_public_score(controller, tid, rec_id=None, scores=None):
+    score_map = controller._mid_public_score_map() if scores is None else scores
+    if not score_map:
+        return None
+    exact_keys = []
+    if rec_id:
+        exact_keys.extend([f'rec::{rec_id}', f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"])
+    for k in exact_keys:
+        val = score_map.get(k)
+        if type(val) in (int, float) and math.isfinite(val):
+            return float(val)
+    same_task_records = [r for r in controller.state.get('candidates', []) if r.get('task_id') == tid]
+    if len(same_task_records) <= 1:
+        direct = score_map.get(f'{tid}::{tid}')
+        if type(direct) in (int, float) and math.isfinite(direct):
+            return float(direct)
+        matching = [
+            float(v) for k, v in score_map.items()
+            if k.startswith(f'{tid}::') and type(v) in (int, float) and math.isfinite(v)
+        ]
+        if len(matching) == 1:
+            return matching[0]
+    return None
+
+
+def _submission_filename(controller):
+    explicit = (controller.config.get('mid_submissions') or {}).get('submission_filename')
+    if explicit:
+        return str(explicit)
+    for rec in controller.state.get('candidates', []):
+        dv_res = ((rec.get('return') or {}).get('delivery_validation') or {}).get('results')
+        if isinstance(dv_res, dict) and isinstance(dv_res.get('upload_member'), str) and dv_res['upload_member']:
+            return dv_res['upload_member']
+    return None
+
+
+def _is_kernels_only_competition(controller):
+    return bool((controller.config.get('mid_submissions') or {}).get('is_kernels_only'))
+
+
+def _resolve_startpoint_baseline_paths(controller):
+    """Resolve exact baseline (dev_file, delivery_path, delivery_file_name) matching competition contract."""
+    sp = controller.root / 'inputs/startpoint'
+    if not sp.exists():
+        return None
+    mid_cfg = controller.config.get('mid_submissions') or {}
+    is_kernels = bool(mid_cfg.get('is_kernels_only'))
+    if is_kernels:
+        if not (sp / 'kernel-metadata.json').is_file():
+            return None
+        return {'dev_file': sp, 'delivery_path': sp, 'delivery_file': sp.name, 'kind': 'type_c_bundle'}
+
+    # Direct-submission contract: locate concrete submission artifact (never silently accept bare directory).
+    sub_name = controller._submission_filename()
+    probe_order = []
+    if sub_name:
+        probe_order.append(sub_name)
+    for cand_name in ('submission.csv', 'submission.parquet', 'submission.zip', 'delivery.zip'):
+        if cand_name not in probe_order:
+            probe_order.append(cand_name)
+
+    deliv = None
+    for name in probe_order:
+        candidate_p = sp / name
+        if candidate_p.is_file() and candidate_p.stat().st_size > 0:
+            deliv = candidate_p
+            break
+    if deliv is None:
+        return None
+
+    dev_file = deliv
+    for dev_name in ('dev_oof.csv', 'dev_oof.npz', 'dev_oof.parquet'):
+        dp = sp / dev_name
+        if dp.is_file() and dp.stat().st_size > 0:
+            dev_file = dp
+            break
+    return {'dev_file': dev_file, 'delivery_path': deliv, 'delivery_file': deliv.name, 'kind': 'direct_file'}
+
+
+def _mid_ledger_receipts(controller):
+    ledger_path = controller.root / 'control' / 'MID_LEDGER.json'
+    if not ledger_path.is_file():
+        return []
+    try:
+        st = ledger_path.stat()
+        cache = controller._artifact_cache()
+        key = ('mid_ledger', str(ledger_path.resolve()), st.st_size, st.st_mtime_ns)
+        if key in cache:
+            return cache[key]
+        raw = read_json(ledger_path)
+    except (OSError, ValueError, TypeError):
+        return []
+    items = raw.get('items') if isinstance(raw, dict) else None
+    if not isinstance(items, dict):
+        return []
+    receipts = []
+    for key_name, item in items.items():
+        if not isinstance(item, dict) or item.get('phase') != 'scored':
+            continue
+        val = item.get('public_score')
+        if type(val) not in (int, float) or not math.isfinite(val):
+            continue
+        sub_csv = str(item.get('submission_csv') or '').strip()
+        bundle_dir = str(item.get('bundle_dir') or '').strip()
+        item_is_kernels = bool(item.get('is_kernels_only', raw.get('is_kernels_only', False)))
+        receipts.append({
+            'key': str(item.get('key') or key_name),
+            'task_id': str(item.get('task_id') or ''),
+            'candidate': str(item.get('candidate') or ''),
+            'candidate_record_id': str(item.get('candidate_record_id') or ''),
+            'public_score': float(val),
+            'is_kernels_only': item_is_kernels,
+            'bundle_fingerprint': str(item.get('bundle_fingerprint') or '').strip(),
+            'submission_csv': sub_csv,
+            'bundle_dir': bundle_dir,
+            'scored_file': (
+                (Path(bundle_dir).name if bundle_dir else (Path(sub_csv).name if sub_csv else None))
+                if item_is_kernels
+                else (Path(sub_csv).name if sub_csv else (Path(bundle_dir).name if bundle_dir else None))
+            ),
+        })
+    cache[key] = receipts
+    return receipts
+
+
+def _t0_public_score(controller, scores=None, ledger_receipts=None):
+    receipts = controller._mid_ledger_receipts() if ledger_receipts is None else ledger_receipts
+    t0_receipts = [
+        r for r in receipts
+        if r.get('task_id') == 't0-baseline' or r.get('key') == 't0-baseline::t0-baseline'
+    ]
+    if t0_receipts:
+        mode = ((controller.config.get('selection') or {}).get('mode')
+                or (controller.config.get('evaluation') or {}).get('mode')
+                or controller.config['task']['metrics'].get('direction', 'max'))
+        sign = 1.0 if mode == 'max' else -1.0
+        best_t0 = max(
+            t0_receipts,
+            key=lambda r: (
+                sign * float(r['public_score']),
+                str(r.get('bundle_fingerprint') or ''),
+                str(r.get('scored_file') or ''),
+            ),
+        )
+        return best_t0['public_score'], best_t0.get('bundle_fingerprint') or None, best_t0.get('scored_file'), 'ledger_t0'
+    score_map = controller._mid_public_score_map() if scores is None else scores
+    val = score_map.get('t0-baseline::t0-baseline')
+    if type(val) in (int, float) and math.isfinite(val):
+        return float(val), None, None, 'state_t0'
+    cfg_val = (controller.config.get('mid_submissions') or {}).get('t0_public_score')
+    if type(cfg_val) in (int, float) and math.isfinite(cfg_val):
+        return float(cfg_val), None, None, 'config_t0'
+    return None, None, None, None
+
+
+def _competition_t0_record(controller, scores=None, ledger_receipts=None):
+    if not controller._is_competition():
+        return None
+    t0_lb, _, _, t0_src = controller._t0_public_score(scores=scores, ledger_receipts=ledger_receipts)
+    if t0_lb is None:
+        return None
+    for r in controller.state.get('candidates', []):
+        if r.get('id') == 't0-baseline' or r.get('task_id') == 't0-baseline' or r.get('source') == 'host_qualified_startpoint':
+            return None
+    resolved = controller._resolve_startpoint_baseline_paths()
+    if resolved is None:
+        return None
+    deliv = resolved['delivery_path']
+    dev_file = resolved['dev_file']
+    return {
+        'id': 't0-baseline',
+        'task_id': 't0-baseline',
+        'source': 'host_qualified_startpoint',
+        'family': 'baseline',
+        'deanchored': False,
+        'inspiration_ids': [],
+        'followups': [],
+        'next_plan': None,
+        'plan_status': 'not_applicable',
+        'code_parent_candidate_id': None,
+        'candidate_sha256': None,
+        'return': {
+            'status': 'completed',
+            'task_id': 't0-baseline',
+            'conclusion': f'Current T0 startpoint ({resolved["delivery_file"]}, verified LB={t0_lb:.6g})',
+            'candidate': {
+                'path': str(dev_file),
+                'delivery_path': str(deliv),
+                'original_path': str(dev_file),
+            },
+            'delivery_validation': {
+                'valid': True,
+                'reason': f'Verified startpoint baseline ({t0_src}, {resolved["kind"]}:{resolved["delivery_file"]})',
+            },
+            'evaluation': {'config': {}, 'results': {}},
+        },
+    }
+
+
+def _all_candidate_records(controller, scores=None, ledger_receipts=None):
+    rows = list(controller.state.get('candidates', []))
+    t0_rec = controller._competition_t0_record(scores=scores, ledger_receipts=ledger_receipts)
+    if t0_rec is not None:
+        rows.append(t0_rec)
+    return rows
+
+
+def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=None, scores=None, ledger_receipts=None, hash_unscored=False):
+    sub_name = controller._submission_filename()
+    is_kernels_cfg = controller._is_kernels_only_competition()
+    cand = (result or {}).get('candidate') or {}
+    deliv_path = cand.get('delivery_path') or cand.get('path')
+    default_file = Path(deliv_path).name if deliv_path else None
+    default_sha = None
+    if isinstance(rec, dict) and isinstance(rec.get('delivery_identity'), dict):
+        saved_id = rec['delivery_identity']
+        if bool(saved_id.get('is_kernels_only')) == is_kernels_cfg:
+            if saved_id.get('file'):
+                default_file = saved_id['file']
+            default_sha = saved_id.get('sha256')
+
+    if tid == 't0-baseline' or rec_id == 't0-baseline' or source == 'host_qualified_startpoint':
+        t0_lb, t0_fp, t0_file, t0_src = controller._t0_public_score(scores=scores, ledger_receipts=ledger_receipts)
+        if t0_lb is not None:
+            # Only hash baseline deliverable when small direct file (<= 16 MiB) or when verifying a ledger fingerprint.
+            need_t0_hash = bool(t0_fp) or hash_unscored
+            if not need_t0_hash and deliv_path and not is_kernels_cfg:
+                try:
+                    p_d = Path(deliv_path)
+                    if p_d.is_file() and p_d.stat().st_size <= 16 * 1024 * 1024:
+                        need_t0_hash = True
+                except OSError:
+                    pass
+            if need_t0_hash and deliv_path:
+                deliv_info = controller._cached_delivery_artifact_info(
+                    deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
+                )
+                default_file = deliv_info['file'] or default_file
+                default_sha = deliv_info['sha256']
+            scored_sha = t0_fp or default_sha
+            # Only assert file_match when comparing against an actual ledger fingerprint.
+            file_match = (t0_fp.lower() == default_sha.lower()) if (t0_fp and default_sha) else None
+            deliv_exists = bool(deliv_path and Path(deliv_path).exists())
+            if file_match is False:
+                return {
+                    'public_score': None,
+                    'unretrievable_public_score': t0_lb,
+                    'scored_file': t0_file or default_file,
+                    'scored_sha256': scored_sha,
+                    'scored_delivery_path': None,
+                    'scored_zip_member': None,
+                    'scored_file_available': False,
+                    'default_delivery_file': default_file,
+                    'default_delivery_sha256': default_sha,
+                    'file_match': False,
+                    'source': 'ledger_unretrievable',
+                }
+            return {
+                'public_score': t0_lb,
+                'unretrievable_public_score': None,
+                'scored_file': t0_file or default_file,
+                'scored_sha256': scored_sha,
+                'scored_delivery_path': deliv_path if deliv_exists else None,
+                'scored_zip_member': None,
+                'scored_file_available': deliv_exists,
+                'default_delivery_file': default_file,
+                'default_delivery_sha256': default_sha,
+                'file_match': file_match,
+                'source': t0_src,
+            }
+
+    receipts = controller._mid_ledger_receipts() if ledger_receipts is None else ledger_receipts
+    matched_receipts = []
+    if receipts:
+        exact_keys = set()
+        if rec_id:
+            exact_keys.update({f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"})
+        seen_idx = set()
+        # Collect ALL matching receipts across exact candidate_record_id, exact key, and single-record task fallback.
+        for idx_r, r in enumerate(receipts):
+            if rec_id and r.get('candidate_record_id') == rec_id:
+                seen_idx.add(idx_r)
+                matched_receipts.append(r)
+        if exact_keys:
+            for idx_r, r in enumerate(receipts):
+                if idx_r not in seen_idx and r.get('key') in exact_keys:
+                    seen_idx.add(idx_r)
+                    matched_receipts.append(r)
+        same_task_records = [r for r in controller.state.get('candidates', []) if r.get('task_id') == tid]
+        if len(same_task_records) <= 1:
+            for idx_r, r in enumerate(receipts):
+                if idx_r in seen_idx or r.get('task_id') != tid:
+                    continue
+                r_cid = r.get('candidate_record_id')
+                if r_cid and rec_id and r_cid != rec_id:
+                    continue
+                seen_idx.add(idx_r)
+                matched_receipts.append(r)
+
+    if matched_receipts:
+        mode = ((controller.config.get('selection') or {}).get('mode')
+                or (controller.config.get('evaluation') or {}).get('mode')
+                or controller.config['task']['metrics'].get('direction', 'max'))
+        sign = 1.0 if mode == 'max' else -1.0
+        evaluated = []
+        for matched in matched_receipts:
+            receipt_is_kernels = bool(matched.get('is_kernels_only')) or is_kernels_cfg
+            r_default_file = default_file
+            r_default_sha = default_sha
+            if deliv_path:
+                deliv_info = controller._cached_delivery_artifact_info(
+                    deliv_path, sub_name, rec=rec, is_kernels_only=receipt_is_kernels,
+                )
+                r_default_file = deliv_info['file'] or r_default_file
+                r_default_sha = deliv_info['sha256']
+            fp = matched.get('bundle_fingerprint') or None
+            sub_csv = matched.get('submission_csv') or None
+            bundle_dir = matched.get('bundle_dir') or None
+            scored_file = matched.get('scored_file') or r_default_file
+            file_match = (fp.lower() == r_default_sha.lower()) if (fp and r_default_sha) else None
+            scored_delivery_path = None
+            scored_zip_member = None
+            if file_match is False:
+                if receipt_is_kernels:
+                    if bundle_dir and Path(bundle_dir).is_dir():
+                        b_info = controller._cached_delivery_artifact_info(
+                            bundle_dir, sub_name, is_kernels_only=True,
+                        )
+                        b_sha = b_info.get('sha256')
+                        if not fp or (b_sha and b_sha.lower() == fp.lower()):
+                            scored_delivery_path = bundle_dir
+                else:
+                    if sub_csv and Path(sub_csv).is_file():
+                        csv_sha = controller._cached_file_sha256(sub_csv)
+                        if not fp or (csv_sha and csv_sha.lower() == fp.lower()):
+                            scored_delivery_path = sub_csv
+                    if deliv_path and fp:
+                        scored_zip_member = controller._cached_zip_find_member_by_sha256(deliv_path, fp)
+                scored_file_available = bool(scored_delivery_path or scored_zip_member)
+                if not scored_file_available:
+                    evaluated.append({
+                        'public_score': None,
+                        'unretrievable_public_score': matched['public_score'],
+                        'scored_file': scored_file,
+                        'scored_sha256': fp or r_default_sha,
+                        'scored_delivery_path': None,
+                        'scored_zip_member': None,
+                        'scored_file_available': False,
+                        'default_delivery_file': r_default_file,
+                        'default_delivery_sha256': r_default_sha,
+                        'file_match': False,
+                        'source': 'ledger_unretrievable',
+                    })
+                    continue
+            else:
+                scored_delivery_path = deliv_path if (deliv_path and Path(deliv_path).exists()) else None
+                scored_file_available = bool(scored_delivery_path)
+            evaluated.append({
+                'public_score': matched['public_score'],
+                'unretrievable_public_score': None,
+                'scored_file': scored_file,
+                'scored_sha256': fp or r_default_sha,
+                'scored_delivery_path': scored_delivery_path,
+                'scored_zip_member': scored_zip_member,
+                'scored_file_available': scored_file_available,
+                'default_delivery_file': r_default_file,
+                'default_delivery_sha256': r_default_sha,
+                'file_match': file_match,
+                'source': 'ledger_file_mismatch' if file_match is False else 'ledger_exact',
+            })
+
+        retrievable = [ev for ev in evaluated if ev['public_score'] is not None and ev['scored_file_available'] is not False]
+        if retrievable:
+            return max(
+                retrievable,
+                key=lambda ev: (
+                    sign * float(ev['public_score']),
+                    1 if ev['file_match'] is True else 0,
+                    str(ev.get('scored_sha256') or ''),
+                    str(ev.get('scored_file') or ''),
+                ),
+            )
+        return max(
+            evaluated,
+            key=lambda ev: (
+                sign * float(ev['unretrievable_public_score']) if ev.get('unretrievable_public_score') is not None else -math.inf,
+                str(ev.get('scored_sha256') or ''),
+                str(ev.get('scored_file') or ''),
+            ),
+        )
+
+    pub_val = controller._candidate_public_score(tid, rec_id, scores=scores)
+    if pub_val is not None:
+        return {
+            'public_score': pub_val,
+            'unretrievable_public_score': None,
+            'scored_file': default_file,
+            'scored_sha256': default_sha,
+            'scored_delivery_path': deliv_path,
+            'scored_zip_member': None,
+            'scored_file_available': bool(deliv_path and Path(deliv_path).exists()),
+            'default_delivery_file': default_file,
+            'default_delivery_sha256': default_sha,
+            'file_match': None,
+            'source': 'state_score_map',
+        }
+    # Unscored candidate: do NOT read/hash multi-GB delivery archives on heartbeats or board refreshes!
+    if hash_unscored and deliv_path:
+        deliv_info = controller._cached_delivery_artifact_info(
+            deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
+        )
+        default_file = deliv_info['file'] or default_file
+        default_sha = deliv_info['sha256']
+    return {
+        'public_score': None,
+        'unretrievable_public_score': None,
+        'scored_file': None,
+        'scored_sha256': None,
+        'scored_delivery_path': None,
+        'scored_zip_member': None,
+        'scored_file_available': None,
+        'default_delivery_file': default_file,
+        'default_delivery_sha256': default_sha,
+        'file_match': None,
+        'source': None,
+    }
+
+
+def _marginal_gain(controller, result, key):
+    if not key or not isinstance(result, dict):
+        return None
+    for src in (
+        result.get('host_feedback'),
+        (result.get('evaluation') or {}).get('results'),
+        result,
+    ):
+        if isinstance(src, dict):
+            val = src.get(key)
+            if type(val) in (int, float) and math.isfinite(val):
+                return float(val)
+    return None
+
+
+def rank_candidates(controller, scores=None, ledger_receipts=None):
+    """Unified read-safe ranking across baseline + candidates with cached file-exact LB binding."""
+    scores = controller._mid_public_score_map() if (scores is None and controller._is_competition()) else (scores or {})
+    receipts = controller._mid_ledger_receipts() if (ledger_receipts is None and controller._is_competition()) else (ledger_receipts or [])
+    cand_rows = controller._all_candidate_records(scores=scores, ledger_receipts=receipts)
+    if cand_rows:
+        raw_rows = [(idx, row['task_id'], row['return'], row.get('id') or row['task_id'], row) for idx, row in enumerate(cand_rows)]
+    else:
+        raw_rows = [
+            (idx, tid, e['return'], tid, None)
+            for idx, (tid, e) in enumerate(controller.state.get('tasks', {}).items())
+            if (e.get('return') or {}).get('status') in ('completed', 'refuted') and (e.get('return') or {}).get('candidate')
+        ]
+    rule = controller.config.get('selection') or {
+        'metric': (controller.config.get('evaluation') or {}).get('metric', controller.config['task']['metrics'].get('primary', 'dev_score')),
+        'mode': (controller.config.get('evaluation') or {}).get('mode', controller.config['task']['metrics'].get('direction', 'max')),
+    }
+    metric = rule['metric']
+    mode = rule['mode']
+    mg_key = rule.get('marginal_gain_key') if isinstance(rule, dict) else None
+    need_delivery = bool(controller.config.get('delivery_validation'))
+    scored = []
+    by_id = {}
+    for idx, tid, result, rec_id, rec in raw_rows:
+        ev_res = (result.get('evaluation') or {}).get('results')
+        dev_val = None
+        if isinstance(ev_res, dict):
+            raw_dev = ev_res.get(metric)
+            if type(raw_dev) in (int, float) and math.isfinite(raw_dev) and ev_res.get('valid') is not False:
+                dev_val = float(raw_dev)
+        mg_val = controller._marginal_gain(result, mg_key) if mg_key else None
+        if controller._is_competition():
+            lb = controller._resolve_candidate_lb(
+                tid, rec_id, result,
+                source=(rec or {}).get('source'),
+                rec=rec,
+                scores=scores, ledger_receipts=receipts,
+            )
+        else:
+            lb = {
+                'public_score': None, 'unretrievable_public_score': None,
+                'scored_file': None, 'scored_sha256': None,
+                'scored_delivery_path': None, 'scored_zip_member': None,
+                'scored_file_available': None,
+                'default_delivery_file': None, 'default_delivery_sha256': None,
+                'file_match': None, 'source': None,
+            }
+        row_item = {
+            'idx': idx,
+            'id': rec_id,
+            'task_id': tid,
+            'return': result,
+            'record': rec,
+            'source': (rec or {}).get('source'),
+            'dev_score': dev_val,
+            'marginal_gain': mg_val,
+            'public_score': lb['public_score'],
+            'unretrievable_public_score': lb.get('unretrievable_public_score'),
+            'scored_file': lb['scored_file'],
+            'scored_sha256': lb['scored_sha256'],
+            'scored_delivery_path': lb['scored_delivery_path'],
+            'scored_zip_member': lb['scored_zip_member'],
+            'scored_file_available': lb.get('scored_file_available'),
+            'default_delivery_file': lb['default_delivery_file'],
+            'default_delivery_sha256': lb['default_delivery_sha256'],
+            'file_match': lb['file_match'],
+            'lb_source': lb['source'],
+            'delivery_valid': (not need_delivery) or ((result.get('delivery_validation') or {}).get('valid') is True),
+        }
+        scored.append(row_item)
+        by_id[rec_id] = row_item
+
+    incomplete = [
+        {'task_id': r['task_id'], 'id': r['id'], 'reason': (r['return'].get('delivery_validation') or {}).get('reason', 'incomplete delivery')}
+        for r in scored if not r['delivery_valid']
+    ]
+    unscored = [r['task_id'] for r in scored if r['public_score'] is None and r['dev_score'] is None]
+    lb_tie_break = {'enabled': False, 'applied': False, 'epsilon': 0.0, 'protocol_validity': None, 'band_ids': []}
+    if controller.config.get('evaluation') or controller.config.get('selection') or controller.config['condition'] == 'I':
+        eligible = [r for r in scored if r['delivery_valid'] and (r['public_score'] is not None or r['dev_score'] is not None)]
+        if controller._is_competition():
+            eligible.sort(key=lambda r: (
+                0 if r['public_score'] is not None else 1,
+                ((-r['public_score'] if mode == 'max' else r['public_score']) if r['public_score'] is not None else float('inf')),
+                (-(r['marginal_gain'] if r['marginal_gain'] is not None else 0.0) if mg_key else 0.0),
+                ((-r['dev_score'] if mode == 'max' else r['dev_score']) if r['dev_score'] is not None else float('inf')),
+                0 if r['id'] == 't0-baseline' else 1,
+                r['idx'],
+                r['task_id'],
+            ))
+            # Guarded LB noise-band tie-break: ONLY when explicitly configured (lb_tie_epsilon > 0)
+            # AND file-exact CV/LB protocol_validity is proven 'predictive' (never overrides unaligned CV!).
+            lb_tie_eps = float((controller.config.get('selection') or {}).get('lb_tie_epsilon', 0.0) or 0.0)
+            if lb_tie_eps > 0.0 and eligible and eligible[0]['public_score'] is not None:
+                from rsi_agent.plugins.hard_gates import compute_protocol_validity
+                pts = [
+                    (r['id'], float(r['dev_score']), float(r['public_score']))
+                    for r in scored
+                    if r['file_match'] is not False and r['dev_score'] is not None and r['public_score'] is not None
+                ]
+                pv = compute_protocol_validity(pts, mode=mode)
+                lb_tie_break.update(enabled=True, epsilon=lb_tie_eps, protocol_validity=pv['status'])
+                if pv['status'] == 'predictive':
+                    top_lb = float(eligible[0]['public_score'])
+                    sign = 1.0 if mode == 'max' else -1.0
+                    in_band = [
+                        r for r in eligible
+                        if r['public_score'] is not None
+                        and r['file_match'] is not False
+                        and r['dev_score'] is not None
+                        and (sign * (top_lb - float(r['public_score']))) <= lb_tie_eps + 1e-12
+                    ]
+                    if len(in_band) >= 2:
+                        band_ids = {r['id'] for r in in_band}
+                        in_band.sort(key=lambda r: (
+                            -r['dev_score'] if mode == 'max' else r['dev_score'],
+                            -r['public_score'] if mode == 'max' else r['public_score'],
+                            0 if r['id'] == 't0-baseline' else 1,
+                            r['idx'],
+                        ))
+                        rest = [r for r in eligible if r['id'] not in band_ids]
+                        eligible = in_band + rest
+                        lb_tie_break.update(applied=True, band_ids=[r['id'] for r in in_band])
+        else:
+            eligible.sort(key=lambda r: (
+                (-r['dev_score'] if mode == 'max' else r['dev_score']),
+                r['task_id'],
+            ))
+    else:
+        eligible = [r for r in scored if r['delivery_valid']]
+    return {
+        'metric': metric,
+        'mode': mode,
+        'eligible': eligible,
+        'scored': scored,
+        'by_id': by_id,
+        'incomplete': incomplete,
+        'unscored': unscored,
+        'lb_tie_break': lb_tie_break,
+    }
+
+
+def _resolve_final_delivery_for_selection(controller, tid, rec_id, source, result, candidate, path):
+    """Unified file-exact delivery resolution shared by explicit finish, promote_saved_selection, and choose_best."""
+    default_deliv = (
+        (candidate.get('delivery_path') or path)
+        if (controller.config.get('delivery_validation') or controller._is_competition())
+        else path
+    )
+    if not controller._is_competition():
+        return default_deliv, None, None
+    lb = controller._resolve_candidate_lb(tid, rec_id, result, source=source)
+    has_lb_claim = (lb.get('public_score') is not None) or (lb.get('unretrievable_public_score') is not None)
+    scored_sha = (lb.get('scored_sha256') or '').lower()
+    is_ledger_lb = lb.get('source') in ('ledger_exact', 'ledger_file_mismatch', 'ledger_unretrievable', 'ledger_t0')
+    file_match = lb.get('file_match')
+    # Re-verify mutable Type C directory bytes directly at final-lock time to prevent same-tick in-place mutation.
+    if (has_lb_claim and is_ledger_lb and scored_sha and file_match is not False
+            and controller._is_kernels_only_competition() and default_deliv and Path(default_deliv).is_dir()):
+        live_sha = (_bundle_dir_sha256(default_deliv) or '').lower()
+        if live_sha != scored_sha:
+            file_match = False
+            lb = dict(lb, file_match=False, scored_delivery_path=None, scored_file_available=False)
+    if has_lb_claim and file_match is False:
+        scored_p = lb.get('scored_delivery_path')
+        if scored_p:
+            sp = Path(scored_p)
+            if sp.is_file():
+                if controller._is_kernels_only_competition() and sp.suffix.lower() == '.zip':
+                    actual_sha = (_bundle_zip_sha256(scored_p) or '').lower()
+                else:
+                    actual_sha = (controller._cached_file_sha256(scored_p) or '').lower()
+                if not scored_sha or actual_sha == scored_sha:
+                    return scored_p, None, lb
+            elif sp.is_dir() and controller._is_kernels_only_competition():
+                actual_sha = (_bundle_dir_sha256(scored_p) or '').lower()
+                if not scored_sha or actual_sha == scored_sha:
+                    return scored_p, None, lb
+        zip_member = lb.get('scored_zip_member')
+        if zip_member and default_deliv and Path(default_deliv).is_file() and Path(default_deliv).suffix.lower() == '.zip':
+            return default_deliv, zip_member, lb
+        raise ValueError(
+            f"Verified scored delivery file for {rec_id or tid} "
+            f"({lb.get('scored_file') or 'unknown'} sha256={scored_sha[:12] or 'unknown'}) "
+            f"is unavailable; refusing to lock mismatched default delivery ({lb.get('default_delivery_file')})"
+        )
+    if (not controller._is_kernels_only_competition()
+            and default_deliv and Path(default_deliv).is_file()
+            and Path(default_deliv).suffix.lower() == '.zip'
+            and scored_sha):
+        outer_sha = (controller._cached_file_sha256(default_deliv) or '').lower()
+        if outer_sha != scored_sha:
+            matched_member = controller._cached_zip_find_member_by_sha256(default_deliv, scored_sha)
+            if matched_member:
+                return default_deliv, matched_member, lb
+    return default_deliv, None, lb
+
+
+def primary_score(config, result):
+    ev = (result or {}).get('evaluation') or {}
+    res = ev.get('results') or {}
+    cfg = ev.get('config') or {}
+    metric = cfg.get('metric') or (config.get('evaluation') or {}).get('metric') or (config.get('selection') or {}).get('metric')
+    mode = cfg.get('mode') or (config.get('evaluation') or {}).get('mode') or (config.get('selection') or {}).get('mode') or config['task']['metrics'].get('direction', 'max')
+    val = res.get(metric) if (metric and isinstance(res, dict)) else None
+    if res.get('valid') is False or type(val) not in (int, float) or not math.isfinite(val):
+        return None, mode
+    return float(val), mode
+
+
+def selection_audit(ranking):
+    eligible = ranking['eligible']
+    return {
+        'metric': ranking['metric'],
+        'eligible': [row['task_id'] for row in eligible],
+        'lb_tie_break': ranking.get('lb_tie_break'),
+        'eligible_ids': [row['id'] for row in eligible],
+        'dual_ruler_public_scores': {row['task_id']: row['public_score'] for row in eligible if row['public_score'] is not None},
+        'ranked_deliverables': [
+            {
+                'id': row['id'],
+                'task_id': row['task_id'],
+                'public_score': row['public_score'],
+                'dev_score': row['dev_score'],
+                'scored_file': row['scored_file'],
+                'scored_sha256': row['scored_sha256'][:16] if row['scored_sha256'] else None,
+                'default_delivery_file': row['default_delivery_file'],
+                'default_delivery_sha256': row['default_delivery_sha256'][:16] if row['default_delivery_sha256'] else None,
+                'file_match': row['file_match'],
+                'lb_source': row['lb_source'],
+            }
+            for row in eligible[:10]
+        ],
+        'incomplete_deliveries': ranking['incomplete'],
+        'unscored': ranking['unscored'],
+    }

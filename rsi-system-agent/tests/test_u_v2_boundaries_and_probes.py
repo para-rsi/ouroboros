@@ -26,6 +26,8 @@ class UV2BoundariesAndProbesTests(unittest.TestCase):
             "integrations/kaggle-auto/competition_director_role.md",
             "integrations/kaggle-auto/competition_executor_role.md",
             "integrations/kaggle-auto/u_sys.py",
+            "integrations/kaggle-auto/u_sys_telemetry.py",
+            "integrations/kaggle-auto/director_ranking.py",
             "memory/competition/INDEX.md",
             "scripts/launch_competition_rsi.py",
             "skills/rsi-agent-competition-u2/skills/comp-postmortem-review/SKILL.md",
@@ -41,12 +43,13 @@ class UV2BoundariesAndProbesTests(unittest.TestCase):
                 "score_dev.py",
                 "delivery_validate.py",
                 "integrations/kaggle-auto/director_budget.py",
+                "integrations/kaggle-auto/director_unregistered.py",
                 "integrations/kaggle-auto/host_tools/policy.py",
                 "integrations/codex/namespace.py",
                 ".env",
             ], scope=sc)
             self.assertFalse(bad["passed"], f"scope={sc} should reject all L3 paths")
-            self.assertEqual(len(bad["violations"]), 7)
+            self.assertEqual(len(bad["violations"]), 8)
 
         # L2 host_ops_l2 allows non-judge Host schedulers & mid_publisher with mandatory human diff review
         l2_ok = tcb_gate.check_tcb_boundary([

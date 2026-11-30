@@ -312,6 +312,39 @@ class TestWP1StablePrefixNotesAndResearch(unittest.TestCase):
 
 
 class TestWP2OrientationHandoffWP3AndWP4(unittest.TestCase):
+    def test_async_research_resume_consumes_receipt_and_persists_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            ctrl = Controller(tmp / 'run', _make_comp_config(tmp))
+            receipt = ctrl.root / 'completed-research.json'
+            write_json(receipt, {'status': 'ok', 'research_id': 'report-1'})
+            ctrl.state['async_research_jobs'] = {
+                'completed': {
+                    'status': 'running', 'output_path': str(receipt),
+                    'deadline_epoch': time.time() + 30,
+                },
+                'expired': {
+                    'status': 'running', 'output_path': str(ctrl.root / 'missing-research.json'),
+                    'deadline_epoch': time.time() - 1,
+                },
+            }
+            ctrl.save()
+            resumed = Controller(ctrl.root, resume=True)
+            try:
+                revision = resumed.state['revision']
+                resumed.poll_async_research()
+                state = read_json(ctrl.root / 'STATE.json')
+                jobs = state['async_research_jobs']
+                self.assertEqual(jobs['completed']['research_id'], 'report-1')
+                self.assertEqual(jobs['completed']['status'], 'completed')
+                self.assertEqual(jobs['expired']['status'], 'timeout')
+                self.assertEqual(state['revision'], revision + 1)
+                resumed.poll_async_research()
+                self.assertEqual(resumed.state['revision'], revision + 1)
+            finally:
+                resumed.budget.close()
+                ctrl.budget.close()
+
     def test_wp2a_orientation_skeleton_env_facts_cap_and_readonly_mount(self):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)

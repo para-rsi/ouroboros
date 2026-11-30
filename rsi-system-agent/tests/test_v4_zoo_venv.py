@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from rsi_agent.host_tools import assets
+from rsi_agent.host_tools import assets_cache, assets_huggingface
 from rsi_agent import model_zoo, comp_repo, director as director_mod
 
 
@@ -112,10 +113,10 @@ class V4ZooVenvTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout='ok', stderr='')
 
             with patch.dict(os.environ, {'RSI_HF_SHARED_CACHE': str(shared)}, clear=False), \
-                 patch.object(assets, '_hf_sha', return_value=sha), \
-                 patch.object(assets, '_hf_routes', return_value=[('https://hf-mirror.com', None)]), \
+                 patch.object(assets_huggingface, '_hf_sha', return_value=sha), \
+                 patch.object(assets_huggingface, '_hf_routes', return_value=[('https://hf-mirror.com', None)]), \
                  patch.object(assets.subprocess, 'run', side_effect=fake_run), \
-                 patch.object(assets, 'CACHE_INDEX', root / 'empty-idx'):
+                 patch.object(assets_cache, 'CACHE_INDEX', root / 'empty-idx'):
                 # First call populates shared cache with --include / --exclude
                 r1_path = root / 'r1.json'
                 assets._download_hf('org/big-repo', root / 'out1', r1_path, repo_type='dataset',
@@ -335,8 +336,8 @@ class V4ZooVenvTests(unittest.TestCase):
                 (ld / 'weights.ckpt').write_text('ok', encoding='utf-8')
                 return SimpleNamespace(returncode=0, stdout='ok', stderr='')
             sha = 'b' * 40
-            with patch.object(assets, '_hf_sha', return_value=sha), \
-                 patch.object(assets, '_hf_routes', return_value=[('https://huggingface.co', 'http://127.0.0.1:17891')]), \
+            with patch.object(assets_huggingface, '_hf_sha', return_value=sha), \
+                 patch.object(assets_huggingface, '_hf_routes', return_value=[('https://huggingface.co', 'http://127.0.0.1:17891')]), \
                  patch.object(assets.time, 'sleep', return_value=None), \
                  patch.object(assets.subprocess, 'run', side_effect=fake_hf_run):
                 assets._download_hf('owner/repo', out, res_p, allow_patterns=['*weights*.ckpt'])

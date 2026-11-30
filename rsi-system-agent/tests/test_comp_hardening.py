@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rsi_agent.host_tools import assets
+from rsi_agent.host_tools import assets_cache
 
 
 class FakeKaggleSingleFileAPI:
@@ -46,7 +47,7 @@ class CompetitionHardeningTests(unittest.TestCase):
             fake_api = FakeKaggleSingleFileAPI(fail_once=True)
 
             env_patch = {'RSI_KAGGLE_FILES': json.dumps(['fpnet_fold0.pt', 'sub/aligned_public_priors.py'])}
-            with patch.object(assets, 'CACHE_INDEX', cache_idx), \
+            with patch.object(assets_cache, 'CACHE_INDEX', cache_idx), \
                  patch.dict(os.environ, env_patch, clear=False), \
                  patch('rsi_agent.host_tools.sources.host_kaggle_api', return_value=fake_api), \
                  patch('rsi_agent.host_tools.assets.time.sleep', return_value=None):
@@ -66,7 +67,7 @@ class CompetitionHardeningTests(unittest.TestCase):
             # Second download to a different workspace must hit CACHE_INDEX with zero API calls
             out2 = tmp_path / 'run2'
             res2 = tmp_path / 'res2.json'
-            with patch.object(assets, 'CACHE_INDEX', cache_idx), \
+            with patch.object(assets_cache, 'CACHE_INDEX', cache_idx), \
                  patch.dict(os.environ, env_patch, clear=False), \
                  patch('rsi_agent.host_tools.sources.host_kaggle_api', side_effect=AssertionError('Must reuse cache')):
                 assets.download('dataset', 'dmitriigluzdov/casmi26-fold-safe-fpnet/5', out2, res2)

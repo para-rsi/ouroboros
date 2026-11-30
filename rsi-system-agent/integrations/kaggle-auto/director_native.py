@@ -1,14 +1,21 @@
-"""Thin role/schema/CLI adapter to the decoupled Research Host executable."""
+"""Role, schema, and process adapter to the Research Host executable."""
+
+import copy
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+import uuid
 
-from rsi_agent.bridge import write_json
+from rsi_agent.bridge import process_identity, read_json, write_json
+from rsi_agent.director_outcomes import TERMINAL
 from rsi_agent.harnesses.base import TOOLS_BY_ROLE, load_harness
+from rsi_agent.mcp_binding import prepare as prepare_mcp
 from rsi_agent.plugins.plugin_api import PluginManager
+from rsi_agent.plugins.transport_recovery import native_session
 
 TOOLS = dict(TOOLS_BY_ROLE)
 
@@ -314,3 +321,260 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     raise SystemExit(run(json.loads(Path(sys.argv[1]).read_text())))
+
+
+def _host_python(config):
+    return (config.get('native', {}).get('host_python')
+            or config.get('mcp', {}).get('resource_service_python')
+            or config.get('native', {}).get('python')
+            or sys.executable)
+
+
+def stop_owned(entry, process=None):
+    pid = entry.get('pid')
+    known_child = process is not None and process.pid == pid
+    if not pid or (not known_child and process_identity(pid) != entry.get('process_identity')):
+        return
+    if entry.get('backend') == 'native' and terminate_host_tree(
+        entry.get('host_source'), pid, host_python=entry.get('host_python')
+    ):
+        if process:
+            process.wait(timeout=3)
+        return
+    # Each native helper is the leader of a new session, never a shared shell group.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return
+        if sig == signal.SIGTERM:
+            time.sleep(.1)
+
+
+def _raw_model_cfg(controller, role, entry):
+    plugin = controller.plugins.get('tier_routing')
+    if plugin is not None and hasattr(plugin, 'resolve_raw_model_cfg'):
+        return plugin.resolve_raw_model_cfg(controller, role, entry)
+    if role == 'director':
+        return controller.config.get('director_model') or controller.config['model']
+    return controller.config['model']
+
+
+def _effective_model_cfg(controller, model_cfg):
+    if (isinstance(model_cfg, dict) and model_cfg.get('auth_mode') == 'chatgpt'
+            and time.time() < controller.state.get('chatgpt_cooldown_until', 0)):
+        fb = model_cfg.get('fallback_model')
+        if isinstance(fb, dict) and fb.get('name'):
+            return {**fb, 'auth_mode': fb.get('auth_mode') or 'gateway'}
+    return model_cfg
+
+
+def _resolve_model_cfg(controller, role, entry):
+    plugin = controller.plugins.get('tier_routing')
+    if plugin is not None:
+        return plugin.resolve_model_cfg(controller, role, entry)
+    return controller._effective_model_cfg(_raw_model_cfg(controller, role, entry))
+
+
+def _record_subscription_usage(controller, owner, evidence_dir):
+    ev = Path(evidence_dir)
+    exit_path = ev / 'EXIT.json'
+    if not exit_path.is_file():
+        return
+    try:
+        receipt = read_json(exit_path)
+    except (OSError, ValueError):
+        return
+    if receipt.get('auth_mode') != 'chatgpt' or not isinstance(receipt.get('usage'), dict):
+        return
+    recorded = controller.state.setdefault('subscription_usage_recorded', [])
+    key = str(ev)
+    if key in recorded:
+        return
+    raw_usage = receipt['usage']
+    usage_to_record = raw_usage
+    sess_id = receipt.get('session_id') or native_session(ev)
+    sess_watermark = None
+    if isinstance(sess_id, str) and sess_id:
+        prev_by_sess = controller.state.setdefault('subscription_session_usage', {})
+        prev = prev_by_sess.get(sess_id)
+        usage_keys = (
+            'input_tokens', 'output_tokens',
+            'cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens',
+        )
+        if (isinstance(prev, dict)
+                and type(raw_usage.get('input_tokens')) is int
+                and type(raw_usage.get('output_tokens')) is int
+                and type(prev.get('input_tokens')) is int
+                and type(prev.get('output_tokens')) is int
+                and raw_usage['input_tokens'] >= prev['input_tokens']
+                and raw_usage['output_tokens'] >= prev['output_tokens']):
+            delta = {
+                'input_tokens': raw_usage['input_tokens'] - prev['input_tokens'],
+                'output_tokens': raw_usage['output_tokens'] - prev['output_tokens'],
+            }
+            for opt_key in ('cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens'):
+                if type(raw_usage.get(opt_key)) is int:
+                    prev_v = prev.get(opt_key) if type(prev.get(opt_key)) is int else 0
+                    delta[opt_key] = max(0, raw_usage[opt_key] - prev_v)
+            usage_to_record = delta
+        sess_watermark = {k: raw_usage[k] for k in usage_keys if type(raw_usage.get(k)) is int}
+    model_name = controller.config['model']['name']
+    spec_path = ev / 'SPEC.json'
+    if spec_path.is_file():
+        try:
+            model_name = read_json(spec_path).get('model') or model_name
+        except (OSError, ValueError):
+            pass
+    ended = time.time()
+    started = max(0.0, ended - float(receipt.get('seconds') or 0.0))
+    if controller.budget.record_external_usage(owner, model_name, usage_to_record,
+                                         upstream='codex_subscription',
+                                         started_epoch=started, ended_epoch=ended):
+        recorded.append(key)
+        if isinstance(sess_id, str) and sess_id and sess_watermark:
+            controller.state.setdefault('subscription_session_usage', {})[sess_id] = sess_watermark
+
+
+def _handle_subscription_quota(controller, role, entry):
+    raw_cfg = _raw_model_cfg(controller, role, entry)
+    cooldown = int(raw_cfg.get('cooldown_seconds', 1800)) if isinstance(raw_cfg, dict) else 1800
+    until = time.time() + max(60, cooldown)
+    controller.state['chatgpt_cooldown_until'] = max(controller.state.get('chatgpt_cooldown_until', 0), until)
+    fb = raw_cfg.get('fallback_model') if isinstance(raw_cfg, dict) else None
+    has_fallback = bool(isinstance(fb, dict) and fb.get('name'))
+    controller.event('chatgpt.subscription_cooldown', {
+        'role': role, 'owner': entry.get('owner'), 'cooldown_seconds': cooldown,
+        'until_epoch': controller.state['chatgpt_cooldown_until'],
+        'fallback_model': fb.get('name') if has_fallback else None,
+    })
+    controller.save()
+    return has_fallback
+
+
+def role_mcp_config(controller, owner, role, entry):
+    config=copy.deepcopy(controller.config)
+    mcp_cfg = config.get('mcp')
+    if isinstance(mcp_cfg, dict) and mcp_cfg.get('tool_capabilities'):
+        binding = mcp_cfg.setdefault('binding', {})
+        if isinstance(binding, dict):
+            binding.setdefault('research_store_dir', str(controller._research_store_dir()))
+            binding.setdefault('paper_search_cache_dir', str(controller.root / 'control/paper-search-cache'))
+            ctx_hint = controller._research_context_hint()
+            if ctx_hint:
+                binding.setdefault('research_context_hint', ctx_hint)
+    total=config['budget'].get('gpu_seconds',0)
+    if total:
+        if role=='director':limit=0
+        elif config['condition']=='I':limit=total//config['max_executors']
+        else:limit=entry['task']['budget'].get('gpu_seconds',total if config['condition']=='S' else 0)
+        config['mcp']['binding'].update(gpu_budget_path=str(controller.root/'control/GPU_BUDGET.json'),
+            gpu_budget_owner='director' if role=='director' else owner,gpu_owner_seconds_budget=limit)
+        if config['condition']=='I':
+            binding=config['mcp']['binding']
+            for group_key,owner_key in [('gpu_job_threads_budget','gpu_owner_threads_budget'),('gpu_job_memory_gib_budget','gpu_owner_memory_gib_budget')]:
+                if group_key in binding:binding[owner_key]=binding[group_key]//config['max_executors']
+    return config
+
+
+def start(controller, owner, role, workspace, prompt, output, entry, fixture=None):
+    invocation = entry.get('native_invocations', 0) + 1
+    entry['native_invocations'] = invocation
+    evidence = controller.root / 'native' / owner
+    if invocation > 1:
+        evidence = evidence / ('round-' + str(invocation))
+    evidence.mkdir(parents=True, exist_ok=True)
+    task_native = copy.deepcopy(controller.config.get('native', {}))
+    base_readonly = [str(controller.root / 'inputs')]
+    model_cfg = controller._resolve_model_cfg(role, entry)
+    auth_mode = model_cfg.get('auth_mode') or controller.config.get('native', {}).get('codex_auth_mode') or 'gateway'
+    spec = {'backend': controller.config['backend'], 'owner': owner, 'role': role,
+            'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
+            'session': entry['session'],
+            'model': model_cfg['name'],
+            'auth_mode': auth_mode,
+            'protocol': model_cfg.get('protocol') or controller.config.get('model', {}).get('protocol', 'responses'),
+            'plugins': controller.config.get('plugins'),
+            'resume': entry.get('resume', False),
+            'cpu_slot': entry.get('cpu_slot', 0),
+            'native': task_native, 'prompt': prompt,
+            'gateway_port': controller.gateway_port, 'max_output_tokens': controller.config['budget']['max_output_tokens'],
+            'deadline_epoch': entry['deadline_epoch'], 'readonly': base_readonly,
+            'fixture': fixture}
+    if model_cfg.get('reasoning_effort'):
+        spec['reasoning_effort'] = model_cfg['reasoning_effort']
+    if controller.config['backend'] == 'native' and not entry.get('delivery_only'):
+        spec['expected_host_commit'] = read_json(controller.root / 'VERSIONS.json')['host_commit']
+        connection = prepare_mcp(workspace, controller.role_mcp_config(owner,role,entry), entry['deadline_epoch'], controller.config['native']['host_source'])
+        entry['deadline_epoch'] = connection.pop('effective_deadline_epoch', entry['deadline_epoch'])
+        spec['deadline_epoch'] = entry['deadline_epoch']
+        spec.update(connection)
+    if role == 'executor' and controller.config['backend'] == 'native':
+        host = Path(controller.config['native']['host_source'])
+        # Expose helper paths reported by the Host snapshot, never hardcoded internal directories.
+        snapshot = controller.root / 'implementation/HOST_IMPLEMENTATION.json'
+        if snapshot.is_file():
+            spec['readonly'] += [
+                p for p in read_json(snapshot).get('readonly_helper_paths', []) if Path(p).exists()
+            ]
+        elif (host / 'rsi-host').exists():
+            spec['readonly'].append(str(host / 'rsi-host'))
+    if role == 'director' or controller.config['condition'] == 'D':
+        spec['readonly'] += [e['workspace'] for e in controller.state['tasks'].values()
+                             if e['status'] in TERMINAL and Path(e['workspace']).exists()]
+    if role == 'director':
+        spec['readonly'].append(str(controller.root / 'live'))
+        spec['readonly'] += [e['evidence'] for e in controller.state['tasks'].values()
+                             if e['status'] in TERMINAL and e.get('evidence') and Path(e['evidence']).exists()]
+        if (controller.root / 'evaluations').exists():
+            spec['readonly'].append(str(controller.root / 'evaluations'))
+        if (controller.root / 'candidates').exists():
+            spec['readonly'].append(str(controller.root / 'candidates'))
+    else:
+        if (controller.config['condition'] == 'D' or controller._is_competition()) and (controller.root / 'live/board').is_dir():
+            spec['readonly'].append(str(controller.root / 'live/board'))
+        if controller.config['condition'] == 'D' or controller._is_competition():
+            r_dir = controller._research_store_dir()
+            r_dir.mkdir(parents=True, exist_ok=True)
+            spec['readonly'].append(str(r_dir))
+            orient_p = controller._ensure_orientation_skeleton()
+            spec['readonly'].append(str(orient_p.parent))
+        mounted_ids = {entry.get('inherited_candidate_id'), entry.get('plan_followup_candidate_id')}
+        for record in controller.state['candidates']:
+            cand = (record.get('return') or {}).get('candidate')
+            if not isinstance(cand, dict) or not cand.get('path'):
+                continue
+            if record['task_id'] == owner or (controller.config['condition'] == 'D' and record.get('id') in mounted_ids):
+                parent = Path(cand['path']).parent
+                if parent.exists() and not parent.is_relative_to(Path(workspace)):
+                    spec['readonly'].append(str(parent))
+        spec['readonly'] = list(dict.fromkeys(spec['readonly']))
+    controller.plugins.dispatch_hook('on_start_turn', controller, owner, role, workspace, entry, spec)
+    active_auth = spec.get('auth_mode') or 'gateway'
+    if entry.get('resume') and entry.get('last_auth_mode') and entry['last_auth_mode'] != active_auth:
+        spec['resume'] = False
+        spec['session'] = str(uuid.uuid4())
+        entry['session'] = spec['session']
+        entry['resume'] = False
+    entry['last_auth_mode'] = active_auth
+    if active_auth == 'gateway':
+        eff = controller._resolve_model_cfg(role, entry)
+        if isinstance(eff, dict) and eff.get('name'):
+            controller.budget.owner_models[owner] = eff
+    if controller._is_competition():
+        controller._install_native_skills(workspace)
+    spec['readonly'] = list(dict.fromkeys(spec['readonly']))
+    write_json(evidence / 'SPEC.json', spec)
+    controller.budget.owner_phases[owner] = entry.get('phase', 'research')
+    controller.budget.owner_deadlines[owner]=entry['deadline_epoch']
+    controller.budget.owner_workspaces[owner]=str(workspace)
+    command = [sys.executable, '-m', 'rsi_agent.director_native', str(evidence / 'SPEC.json')]
+    with (evidence / 'helper.log').open('a') as log:
+        process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
+    entry.update(pid=process.pid, process_identity=process_identity(process.pid), status='running',
+                 owner=owner, output=str(output), evidence=str(evidence), backend=controller.config['backend'],
+                 host_source=controller.config.get('native', {}).get('host_source'),
+                 host_python=_host_python(controller.config))
+    entry.setdefault('first_started_epoch', time.time())
+    controller.processes[owner] = process
+    controller.save()

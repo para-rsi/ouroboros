@@ -244,7 +244,7 @@ class DirectorRegressionTests(unittest.TestCase):
                'evidence':str(evidence),'output':str(work/'DECISION.json'),
                'deadline_epoch':c.config['budget']['deadline_epoch']}
         before=c.budget.data['model_requests'];deadline=c.config['budget']['deadline_epoch']
-        with patch('rsi_agent.director.stop_owned'),patch.object(c,'start') as start:
+        with patch('rsi_agent.director_turns.stop_owned'),patch.object(c,'start') as start:
             c.review_idle_director(entry)
         self.assertEqual(entry['session'],'same-native-session');self.assertTrue(entry['resume'])
         self.assertEqual(start.call_args.args[0],'director-control')
@@ -260,7 +260,7 @@ class DirectorRegressionTests(unittest.TestCase):
                   'reason':'Wait for a specific external condition','evidence_refs':[]}
         write_json(work/'DECISION.json',decision)
         entry={'owner':'director-control','status':'running','evidence':str(evidence),'output':str(work/'DECISION.json')}
-        with patch('rsi_agent.director.stop_owned'),patch.object(c,'start') as start:
+        with patch('rsi_agent.director_turns.stop_owned'),patch.object(c,'start') as start:
             c.review_idle_director(entry)
         start.assert_not_called();self.assertIn('ready',c.state['decisions'])
 

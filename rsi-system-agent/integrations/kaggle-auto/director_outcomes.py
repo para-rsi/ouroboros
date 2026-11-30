@@ -1,6 +1,9 @@
 """Terminal evidence tags, separate from researcher claims and future U updates."""
 
 
+TERMINAL = {'completed', 'refuted', 'failed', 'blocked', 'budget_exhausted', 'stopped'}
+
+
 def outcome_tags(result, *, controller_reason=None, delivery_required=False):
     def tags(group, code, usable=False, source='SYSTEM_PROBE'):
         return {'outcome_group':group, 'reason_code':code,
@@ -46,3 +49,10 @@ def outcome_tags(result, *, controller_reason=None, delivery_required=False):
     if result.get('status') == 'budget_exhausted':
         return tags('LIMIT','REPORTED_LIMIT',source='RESEARCHER_RETURN')
     return tags('UNKNOWN','UNRESOLVED_FAILURE',source='RESEARCHER_RETURN')
+
+
+def failure(task_id, reason, status='failed'):
+    return {'schema_version': 1, 'task_id': task_id, 'status': status,
+            'conclusion': '', 'reason': reason, 'evidence_level': 'execution_failure',
+            'evaluation': {'config': None, 'results': None}, 'negative_findings': [],
+            'artifacts': [], 'raw_records': [], 'candidate': None}

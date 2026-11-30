@@ -193,6 +193,16 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Implementation changed'):controller.check_implementation()
         controller.budget.close()
 
+    def test_director_artifact_module_is_part_of_the_frozen_implementation(self):
+        controller = self.controller()
+        self.addCleanup(controller.budget.close)
+        frozen = self.root / 'implementation/director_artifacts.py'
+        self.assertTrue(frozen.is_file())
+        controller.check_implementation()
+        frozen.write_text('# altered frozen module\n')
+        with self.assertRaisesRegex(ValueError, 'Implementation changed'):
+            Controller(self.root, resume=True)
+
     def test_remote_workspace_identity_handles_real_D_run_and_supported_task_names(self):
         self.root=self.base/'math-D-20261114'
         self.config['native']={'workspace_root':str(self.base/'gpu-workspaces')}

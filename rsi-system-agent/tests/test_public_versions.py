@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from rsi_agent.host_tools import assets, sources, code, web
+from rsi_agent.host_tools import assets_cache, assets_huggingface, assets_kaggle
 
 def put(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -25,7 +26,7 @@ class AssetVersionsTests(unittest.TestCase):
         cache=self.root/'public-cache';cache.mkdir();(cache/'weights').write_text('original')
         index=self.root/'cache-index.json';sha='c'*40
         put(index,{'hf:owner/model@'+sha:{'files_directory':str(cache),'version':sha}})
-        with patch.object(assets,'CACHE_INDEX',index),patch.object(assets,'HF_CLI','must-not-run-hf'):
+        with patch.object(assets_cache,'CACHE_INDEX',index),patch.object(assets_huggingface,'HF_CLI','must-not-run-hf'):
             assets.download('hf','owner/model@'+sha,self.root/'out',self.root/'result.json')
         r=json.loads((self.root/'result.json').read_text());self.assertEqual(r['status'],'ready');self.assertTrue(r['prepared_cache_used'])
         target=Path(r['files_directory'])/'weights';target.write_text('own changes')
@@ -54,7 +55,7 @@ class AssetVersionsTests(unittest.TestCase):
             return SimpleNamespace(returncode=0)
         with patch.object(assets.subprocess, 'run', side_effect=child), \
              patch.object(sources, 'host_kaggle_api', return_value=API()), \
-             patch.object(assets, 'CACHE_INDEX', self.root / 'empty-index'):
+             patch.object(assets_cache, 'CACHE_INDEX', self.root / 'empty-index'):
             r = assets.process_assets(self.ws)['result']
         self.assertEqual(calls, ['owner/data/3'])
         self.assertEqual(r['resolved_version'], '3')
@@ -77,7 +78,7 @@ class AssetVersionsTests(unittest.TestCase):
                 (p / 'weights').write_text('new')
             return SimpleNamespace(returncode=0)
         self.request(kind='hf', ref='owner/model', mode='latest')
-        with patch.object(assets, '_hf_sha', return_value='a' * 40), \
+        with patch.object(assets_huggingface, '_hf_sha', return_value='a' * 40), \
              patch.object(assets.subprocess, 'run', side_effect=child):
             result = assets.process_assets(self.ws)['result']
         self.assertEqual(result['resolved_version'], 'a' * 40)
@@ -90,7 +91,7 @@ class AssetVersionsTests(unittest.TestCase):
         base = self.ws / 'artifacts/public-assets/owner__model'
         put(base / 'LATEST.json', {'last_usable_snapshot': 'old-good', 'last_usable_at': 12})
         self.request(kind='hf', ref='owner/model', mode='latest')
-        with patch.object(assets, '_hf_sha', return_value=None), \
+        with patch.object(assets_huggingface, '_hf_sha', return_value=None), \
              patch.object(assets.subprocess, 'run', side_effect=AssertionError('do not download an unknown version')):
             result = assets.process_assets(self.ws)
         self.assertEqual(result['status'], 'failed')
@@ -122,10 +123,10 @@ class AssetVersionsTests(unittest.TestCase):
             assets.download(*command[3:])
             return SimpleNamespace(returncode=0)
         results = []
-        with patch.object(assets, '_latest_kaggle_version', side_effect=['1', '2', '2']), \
+        with patch.object(assets_kaggle, '_latest_kaggle_version', side_effect=['1', '2', '2']), \
              patch.object(assets.subprocess, 'run', side_effect=child), \
              patch.object(sources, 'host_kaggle_api', return_value=API()), \
-             patch.object(assets, 'CACHE_INDEX', self.root / 'empty-index'):
+             patch.object(assets_cache, 'CACHE_INDEX', self.root / 'empty-index'):
             for _ in range(3):
                 self.request(kind='dataset', ref='owner/data', mode='latest')
                 results.append(assets.process_assets(self.ws)['result'])
@@ -150,7 +151,7 @@ class AssetVersionsTests(unittest.TestCase):
         put(base / 'SOURCE.json', {'status': 'ready', 'retrieved_epoch': 12})
         original = (base / 'SOURCE.json').read_bytes()
         self.request(kind='hf', ref='owner/model', mode='latest')
-        with patch.object(assets, '_hf_sha', return_value=None):
+        with patch.object(assets_huggingface, '_hf_sha', return_value=None):
             r = assets.process_assets(self.ws)
         self.assertEqual(r['status'], 'failed')
         latest = json.loads((base / 'LATEST.json').read_text())

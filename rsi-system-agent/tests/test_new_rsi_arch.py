@@ -24,6 +24,7 @@ from unittest.mock import patch
 import zipfile
 
 from rsi_agent import director as director_mod
+from rsi_agent import director_artifacts
 from rsi_agent import u_sys
 from rsi_agent.director import Controller, validate
 from rsi_agent.director_native import output_schema
@@ -229,7 +230,8 @@ class TestP01UnifiedSelectionAllFormatsAndCaching(unittest.TestCase):
             self.assertEqual(ctrl.state['selection']['task_id'], 't0-baseline')
 
     def test_type_c_bundle_fingerprint_matches_host_with_submission_csv_and_caches(self):
-        host_mid_path = Path('/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src/rsi_ml/mid_publisher.py')
+        host_source = Path(os.environ.get('RSI_TEST_HOST_SOURCE', '/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host'))
+        host_mid_path = host_source / 'src/rsi_ml/mid_publisher.py'
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _sim_cfg(root, t0_public_score=0.50)
@@ -302,7 +304,7 @@ class TestP01UnifiedSelectionAllFormatsAndCaching(unittest.TestCase):
             self.assertNotIn('[LB_FILE=', board_txt)
 
             # Subsequent ranking & board refreshes MUST perform ZERO bundle re-hashing!
-            with patch.object(director_mod, '_bundle_dir_sha256', side_effect=AssertionError('Must not re-hash Type C bundle')):
+            with patch.object(director_artifacts, '_bundle_dir_sha256', side_effect=AssertionError('Must not re-hash Type C bundle')):
                 ctrl.rank_candidates()
                 ctrl.refresh_shared_board()
 
@@ -465,8 +467,8 @@ class TestP01UnifiedSelectionAllFormatsAndCaching(unittest.TestCase):
             self.assertEqual(ctrl.state['selection']['task_id'], 't7-physionet-transfer')
 
             # 3. Repeated rank/board refresh makes ZERO extra hash calls after cache warm
-            with patch.object(director_mod, '_delivery_artifact_info', side_effect=AssertionError('Must not re-hash cached artifacts')), \
-                 patch.object(director_mod, '_file_sha256_full', side_effect=AssertionError('Must not re-hash cached files')):
+            with patch.object(director_artifacts, '_delivery_artifact_info', side_effect=AssertionError('Must not re-hash cached artifacts')), \
+                 patch.object(director_artifacts, '_file_sha256_full', side_effect=AssertionError('Must not re-hash cached files')):
                 ctrl.rank_candidates()
                 ctrl.refresh_shared_board()
 
@@ -504,8 +506,8 @@ class TestP01UnifiedSelectionAllFormatsAndCaching(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ctrl = _clone_frozen_run_metadata(WAVE3_CLIMX, Path(td))
             # Count every hash/artifact read across rank_candidates + refresh_shared_board + hard_gates.summary!
-            with patch.object(director_mod, '_delivery_artifact_info', wraps=director_mod._delivery_artifact_info) as spy_deliv, \
-                 patch.object(director_mod, '_file_sha256_full', wraps=director_mod._file_sha256_full) as spy_sha:
+            with patch.object(director_artifacts, '_delivery_artifact_info', wraps=director_artifacts._delivery_artifact_info) as spy_deliv, \
+                 patch.object(director_artifacts, '_file_sha256_full', wraps=director_artifacts._file_sha256_full) as spy_sha:
                 ranking = ctrl.rank_candidates()
                 ctrl.refresh_shared_board()
                 ctrl.refresh_shared_board()
@@ -1596,7 +1598,7 @@ class TestPublicSotaScoutAndBoardSeparation(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, stdout='{"missing":[],"conflicts":[],"py_target":"/opt/rsi/python"}\n', stderr='')
                 return subprocess.CompletedProcess(cmd, 0, stdout='[]\n', stderr='')
 
-            with patch.object(launcher.subprocess, 'run', side_effect=_fake_run):
+            with patch.object(subprocess, 'run', side_effect=_fake_run):
                 res = launcher._ensure_gpu_runtime_and_probe(
                     run_root, str(pol_path), [], tmpl,
                     offline_dry_run=False, probe_imports=['torch'],
@@ -1608,7 +1610,7 @@ class TestPublicSotaScoutAndBoardSeparation(unittest.TestCase):
             self.assertEqual(captured_timeouts, [30, 45])
             self.assertIn('probe_latency_ms', res['hosts']['gpu03'])
 
-            with patch.object(launcher.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['ssh'], 30)):
+            with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired(['ssh'], 30)):
                 with self.assertRaisesRegex(RuntimeError, 'timed out'):
                     launcher._ensure_gpu_runtime_and_probe(
                         run_root, str(pol_path), [], tmpl, offline_dry_run=False,

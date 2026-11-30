@@ -77,7 +77,7 @@ class UV2PrevRoundDirectorFixesTests(unittest.TestCase):
         }
         fake_proc = mock.MagicMock(pid=99999)
         with mock.patch.object(director.subprocess, 'Popen', return_value=fake_proc), \
-             mock.patch.object(director, 'process_identity', return_value='fake'):
+             mock.patch('rsi_agent.director_evaluation.process_identity', return_value='fake'):
             c.start_evaluation('t1', entry, result)
         req = json.loads((Path(entry['evaluation']['folder']) / 'REQUEST.json').read_text(encoding='utf-8'))
         self.assertEqual(req['delivery_candidate'], str(sub_csv.resolve()))

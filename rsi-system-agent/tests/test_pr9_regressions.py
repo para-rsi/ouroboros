@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from rsi_agent import tools
 from rsi_agent.host_tools import assets, service, sources
+from rsi_agent.host_tools import assets_cache
 
 
 class ToolRepairTests(unittest.TestCase):
@@ -69,7 +70,7 @@ class ToolRepairTests(unittest.TestCase):
         tools.write(index, {'model:owner/model/PyTorch/main/1': {
             'files_directory': str(cache), 'source_url': 'https://www.kaggle.com/models/owner/model'}})
         result = self.root/'result.json'
-        with patch.object(assets, 'CACHE_INDEX', index), \
+        with patch.object(assets_cache, 'CACHE_INDEX', index), \
              patch('shutil.disk_usage', return_value=SimpleNamespace(free=5*1024**3)), \
              patch.object(sources, 'host_kaggle_api', side_effect=AssertionError('use prepared cache')):
             assets.download('model', 'owner/model/PyTorch/main/1', self.root/'out', result)
