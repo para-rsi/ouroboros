@@ -3338,6 +3338,52 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--base-decision", default=None, help="Optional base DECISION.json (defaults to GROUND_TRUTH original_decision)")
     p_rep.add_argument("--cand-decision", default=None, help="Optional candidate DECISION.json to compare against base")
 
+    p_run = sub.add_parser(
+        "run-u",
+        help="Self-hosted native U runner: auto-update competition tree + produce human-review PR packet for generic changes",
+    )
+    p_run.add_argument("--runs", nargs="+", required=True, help="Completed run directories in this round/wave")
+    p_run.add_argument("--out-dir", required=True, help="Output directory for wave-pack, COST.json, tree receipt, and PR bundle")
+    p_run.add_argument("--tree-path", default=None, help="Competition-specific trajectory tree file (e.g. OBSCURA_TREE.md) to auto-update")
+    p_run.add_argument("--mode", choices=("full", "tree-only", "pr-only"), default="full")
+    p_run.add_argument("--repo-root", default=None, help="Git repository root for isolated PR worktree (default: current agent repo)")
+    p_run.add_argument("--base-ref", default="HEAD", help="Git base ref for isolated PR worktree")
+    p_run.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
+    p_run.add_argument("--global-m", default="/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md", help="Read-only live Global M path")
+    p_run.add_argument("--sched-files", nargs="*", default=[], help="Optional global GPU scheduler JSON files")
+    p_run.add_argument("--extra-evidence", nargs="*", default=[], help="Optional extra receipt/summary files for tree grounding")
+    p_run.add_argument("--executor", choices=("codex", "claude"), default="codex")
+    p_run.add_argument("--model", default=None, help="Override native U model name")
+    p_run.add_argument("--host-source", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
+    p_run.add_argument("--host-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/.venv/bin/python")
+    p_run.add_argument("--venv-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
+    p_run.add_argument("--proposal-id", default=None, help="Optional stable PR/proposal tag")
+    p_run.add_argument("--tree-max-bytes", type=int, default=8192)
+    p_run.add_argument("--timeout-seconds", type=int, default=1200)
+    p_run.add_argument("--dry-run-tree", action="store_true", help="Compile & validate tree without overwriting --tree-path")
+
+    p_hook = sub.add_parser(
+        "post-round-hook",
+        help="Idempotent multi-arm closeout trigger: waits for all sibling arms to finish, then runs run-u once",
+    )
+    p_hook.add_argument("--round-runs", nargs="+", required=True, help="All arm run directories belonging to the same round")
+    p_hook.add_argument("--out-dir", required=True)
+    p_hook.add_argument("--tree-path", default=None)
+    p_hook.add_argument("--mode", choices=("full", "tree-only", "pr-only"), default="full")
+    p_hook.add_argument("--repo-root", default=None)
+    p_hook.add_argument("--base-ref", default="HEAD")
+    p_hook.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
+    p_hook.add_argument("--global-m", default="/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md")
+    p_hook.add_argument("--sched-files", nargs="*", default=[])
+    p_hook.add_argument("--executor", choices=("codex", "claude"), default="codex")
+    p_hook.add_argument("--model", default=None)
+    p_hook.add_argument("--host-source", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
+    p_hook.add_argument("--host-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/.venv/bin/python")
+    p_hook.add_argument("--venv-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
+    p_hook.add_argument("--proposal-id", default=None)
+    p_hook.add_argument("--tree-max-bytes", type=int, default=8192)
+    p_hook.add_argument("--timeout-seconds", type=int, default=1200)
+
     args = parser.parse_args(argv)
     if args.cmd == "diagnose":
         summaries = [inspect_single_run(Path(r)) for r in args.runs]
@@ -3449,6 +3495,58 @@ def main(argv: list[str] | None = None) -> int:
             cand_m=Path(args.cand_m) if args.cand_m else None,
             base_decision_path=Path(args.base_decision) if args.base_decision else None,
             cand_decision_path=Path(args.cand_decision) if args.cand_decision else None,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "run-u":
+        from plugins.u_runner import run_u_cycle  # noqa: E402
+
+        res = run_u_cycle(
+            run_roots=[Path(r) for r in args.runs],
+            out_dir=Path(args.out_dir),
+            tree_path=Path(args.tree_path) if args.tree_path else None,
+            mode=args.mode,
+            repo_root=Path(args.repo_root) if args.repo_root else None,
+            base_ref=args.base_ref,
+            scope=args.scope,
+            global_m_path=Path(args.global_m) if args.global_m else None,
+            sched_files=[Path(s) for s in args.sched_files],
+            extra_evidence_paths=[Path(e) for e in args.extra_evidence],
+            executor=args.executor,
+            model_name=args.model,
+            host_source=Path(args.host_source),
+            host_python=Path(args.host_python),
+            venv_python=Path(args.venv_python),
+            proposal_id=args.proposal_id,
+            tree_max_bytes=args.tree_max_bytes,
+            timeout_seconds=args.timeout_seconds,
+            dry_run_no_apply_tree=bool(args.dry_run_tree),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "post-round-hook":
+        from plugins.u_runner import post_round_hook  # noqa: E402
+
+        res = post_round_hook(
+            round_runs=[Path(r) for r in args.round_runs],
+            out_dir=Path(args.out_dir),
+            tree_path=Path(args.tree_path) if args.tree_path else None,
+            mode=args.mode,
+            repo_root=Path(args.repo_root) if args.repo_root else None,
+            base_ref=args.base_ref,
+            scope=args.scope,
+            global_m_path=Path(args.global_m) if args.global_m else None,
+            sched_files=[Path(s) for s in args.sched_files],
+            executor=args.executor,
+            model_name=args.model,
+            host_source=Path(args.host_source),
+            host_python=Path(args.host_python),
+            venv_python=Path(args.venv_python),
+            proposal_id=args.proposal_id,
+            tree_max_bytes=args.tree_max_bytes,
+            timeout_seconds=args.timeout_seconds,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
