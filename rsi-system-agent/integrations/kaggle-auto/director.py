@@ -4502,6 +4502,8 @@ class Controller:
             baseline_compacts = 0
 
         entry = {
+            'owner': owner,
+            'status': 'starting',
             'session': session_id,
             'resume': resume_flag,
             'baseline_compacts': baseline_compacts,
@@ -4928,6 +4930,12 @@ class Controller:
     def _should_defer_director_wake(self, tid, entry, result, requeue, improved):
         if self.config['condition'] != 'D' or self.state['phase'] != 'research':
             return False
+        if (requeue and not improved and int(entry.get('consecutive_noop_streak') or 0) >= 1
+                and result.get('status') == 'completed' and result.get('action') == 'checkpoint'
+                and not result.get('host_evaluation_error') and not result.get('native_interruption')):
+            director = self.state.get('director')
+            if director and director.get('status') in ('running', 'pending'):
+                return True
         coalesce_s = float(self.config.get(
             'director_checkpoint_coalesce_seconds',
             1500 if self.config['backend'] == 'native' else 0,
@@ -5017,7 +5025,30 @@ class Controller:
         write_json(self.root / 'tasks' / tid / 'RETURN.json', result)
         entry.update(status=result['status'], returned_epoch=time.time(), **{'return': result})
         recovery_enabled = self.plugins.has('transport_recovery')
+        noop_limit = int(self.config.get('max_noop_checkpoint_requeues', 2) or 0)
+        noop_streak = int(entry.get('consecutive_noop_streak') or 0)
+        if not self.plugins.has('diagnostics') and result.get('candidate'):
+            shas = [r.get('candidate_sha256') for r in self.state.get('candidates', []) if r.get('task_id') == tid]
+            cur_sha = shas[-1] if shas else None
+            noop_streak = 0
+            if cur_sha:
+                for prev_sha in reversed(shas[:-1]):
+                    if prev_sha == cur_sha:
+                        noop_streak += 1
+                    else:
+                        break
+            entry['consecutive_noop_streak'] = noop_streak
+        noop_capped = (
+            noop_limit > 0 and result.get('action') == 'checkpoint' and result.get('status') == 'completed'
+            and not result.get('host_evaluation_error') and not result.get('native_interruption')
+            and noop_streak >= noop_limit
+        )
+        delivery_done = (
+            bool(entry.get('delivery_only')) and result.get('status') in ('completed', 'refuted')
+            and not result.get('host_evaluation_error') and not result.get('native_interruption')
+        )
         requeue = ((result['status'] == 'completed' or result.get('host_evaluation_error') or (recovery_enabled and result.get('native_interruption'))) and continuation and
+                not noop_capped and not delivery_done and
                 self.state['status'] == 'running' and not entry.get('stop_requested') and
                 (self.state['phase'] == 'research' or (entry.get('delivery_only') and recovery_enabled and result.get('native_interruption'))) and time.time() < entry['deadline_epoch'] and
                 tid not in self.budget.denied_owners and not self.budget.exhausted())
@@ -5046,6 +5077,8 @@ class Controller:
             entry.update(status='pending', resume_pending=True)
         else:
             entry.pop('resume_pending', None)
+        if noop_capped:
+            self.event('task.noop_requeue_stopped', {'task_id': tid, 'consecutive_noop': noop_streak, 'limit': noop_limit})
         retry_only = transport_retry_only(result, bool(requeue))
         if not retry_only:
             entry.pop('transport_retry_delay', None)
@@ -5603,7 +5636,13 @@ class Controller:
                 has_exit = Path(entry['output']).exists() or bool(entry.get('evidence') and (Path(entry['evidence']) / 'EXIT.json').exists())
                 self.collect_return(tid, entry, None if has_exit else 'Interrupted; explicit redispatch needs a new task id')
         director = self.state.get('director')
-        if director and director['status'] == 'running':
+        if director and director.get('status') == 'starting':
+            director['status'] = 'interrupted'
+            director['reason'] = 'Controller recovery: director interrupted before process launch'
+            self.state['director_session'] = None
+            self.state['last_director_revision'] = -1
+            self.save()
+        elif director and director.get('status') == 'running':
             if process_identity(director.get('pid', -1)) == director.get('process_identity') and director.get('process_identity'):
                 raise ValueError('Original Director process is still alive')
             exit_path = Path(director['evidence']) / 'EXIT.json' if director.get('evidence') else None
@@ -5632,7 +5671,7 @@ class Controller:
 
     def interrupt_director(self, reason):
         entry = self.state.get('director')
-        if not entry or entry['status'] not in ('running', 'pending'):
+        if not entry or entry.get('status') not in ('running', 'pending'):
             return
         if entry['status'] == 'running':
             process = self.processes.get(entry['owner'])
@@ -5835,7 +5874,9 @@ class Controller:
                         if time.time()<self.config['budget']['deadline_epoch']:
                             self.independent_closeout()
                 if self.config['condition'] == 'D':
-                    if self.state['phase'] == 'research' and self.state.get('deferred_director_wake'):
+                    director_now = self.state.get('director')
+                    director_active = bool(director_now and director_now.get('status') in ('running', 'pending'))
+                    if self.state['phase'] == 'research' and self.state.get('deferred_director_wake') and not director_active:
                         coalesce_s = float(self.config.get(
                             'director_checkpoint_coalesce_seconds',
                             1500 if self.config['backend'] == 'native' else 0,
@@ -5851,7 +5892,7 @@ class Controller:
                     if (self.budget.closeout_active() or (self.config.get('research_stop_policy') == 'fixed-deadline' and time.time() >= self.research_deadline())) and self.state['phase'] != 'closeout':
                         self.enter_closeout()
                     director = self.state.get('director')
-                    if director and director['status'] in ('running', 'pending'):
+                    if director and director.get('status') in ('running', 'pending'):
                         waiting_retry = director['status'] == 'pending'
                         process = self.processes.get(director['owner'])
                         done = not waiting_retry and process and process.poll() is not None
@@ -6013,7 +6054,7 @@ class Controller:
                                for j in (self.state.get('async_research_jobs') or {}).values())
                     )
                     director = self.state.get('director')
-                    if self.state['status'] == 'running' and (not director or director['status'] not in ('running', 'pending')):
+                    if self.state['status'] == 'running' and (not director or director.get('status') not in ('running', 'pending')):
                         waiting_for_closeout = (
                             self.state['phase'] == 'research' and
                             self.config.get('research_stop_policy') == 'fixed-deadline' and
@@ -6056,7 +6097,7 @@ class Controller:
                     self.finish_return(tid, entry, failure(tid, self.state.get('reason') or 'Controller closed the run',
                                                          'budget_exhausted' if expired else 'stopped'))
             director = self.state.get('director')
-            if director and director['status'] == 'pending':
+            if director and director.get('status') == 'pending':
                 director.pop('transport_retry_at', None)
                 director.update(status='stopped', reason=self.state.get('reason') or 'Controller closed the run',
                                 ended_epoch=time.time())

@@ -786,6 +786,111 @@ class DirectorRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Put data/model symlinks'):
                 snapshot(src, root / 'child_escape', workspace_copy=True)
 
+    def test_noop_checkpoint_streak_stops_requeue_and_avoids_superseding_running_director(self):
+        f, c = self.fixture()
+        c.config['max_executors'] = 2
+        e, w = self.entry(f, c, 't1')
+        pred = w / 'pred.csv'
+        pred.write_text('id,y\n1,0.5\n')
+
+        def _ckpt(inv):
+            e['native_invocations'] = inv
+            res = f.result('t1')
+            res.update(
+                action='checkpoint',
+                status='completed',
+                candidate={'path': str(pred)},
+                evaluation={'config': {}, 'results': {'dev': 0.80}},
+            )
+            return res
+
+        # inv=1: initial checkpoint -> requeues normally and bumps revision
+        rev0 = c.state['revision']
+        c.state['director'] = {
+            'owner': 'director-0', 'status': 'running', 'feedback_revision': rev0,
+            'phase': 'research', 'deadline_epoch': time.time() + 300,
+        }
+        c.finish_return('t1', e, _ckpt(1))
+        self.assertEqual(e['status'], 'pending')
+        self.assertEqual(e.get('consecutive_noop_streak'), 0)
+        self.assertEqual(c.state['revision'], rev0 + 1)
+
+        # inv=2: duplicate NO-OP checkpoint while Director is running -> defers wake instead of superseding
+        rev1 = c.state['revision']
+        c.state['director'] = {
+            'owner': 'director-1', 'status': 'running', 'feedback_revision': rev1,
+            'phase': 'research', 'deadline_epoch': time.time() + 300,
+        }
+        c.finish_return('t1', e, _ckpt(2))
+        self.assertEqual(e['status'], 'pending')
+        self.assertEqual(e.get('consecutive_noop_streak'), 1)
+        self.assertEqual(c.state['revision'], rev1)
+        self.assertTrue(c.state.get('deferred_director_wake'))
+
+        # inv=3: hits default max_noop_checkpoint_requeues=2 -> stops requeue cleanly without stop_requested
+        c.finish_return('t1', e, _ckpt(3))
+        self.assertEqual(e['status'], 'completed')
+        self.assertFalse(e.get('resume_pending'))
+        self.assertFalse(e.get('stop_requested'))
+        self.assertEqual(c.state['revision'], rev1 + 1)
+        ev_names = [json.loads(line)['type'] for line in (f.root / 'events.jsonl').read_text().splitlines() if line.strip()]
+        self.assertIn('task.noop_requeue_stopped', ev_names)
+
+    def test_delivery_only_wrap_up_checkpoint_terminates_without_requeue(self):
+        f, c = self.fixture()
+        e, w = self.entry(f, c, 't_wrap')
+        pred = w / 'pred.csv'
+        pred.write_text('id,y\n1,0.5\n')
+        e['delivery_only'] = True
+        c.state['phase'] = 'research'
+        res = f.result('t_wrap')
+        res.update(action='checkpoint', status='completed', candidate={'path': str(pred)})
+        c.finish_return('t_wrap', e, res)
+        self.assertEqual(e['status'], 'completed')
+        self.assertFalse(e.get('resume_pending'))
+
+        # Transport interruption during delivery_only must still requeue for recovery
+        e2, w2 = self.entry(f, c, 't_wrap_retry')
+        e2['delivery_only'] = True
+        write_json(Path(e2['evidence']) / 'EXIT.json', {'exit_code': 1, 'session_id': 'sess-wrap'})
+        res2 = failure('t_wrap_retry', 'transport drop', 'failed')
+        res2['native_interruption'] = 'provider_transport'
+        c.finish_return('t_wrap_retry', e2, res2)
+        self.assertEqual(e2['status'], 'pending')
+        self.assertTrue(e2.get('resume_pending'))
+
+    def test_start_director_pre_launch_failure_runs_finally_cleanup_without_keyerror(self):
+        f, c = self.fixture()
+        c.state['revision'] = 1
+        c.state['last_director_revision'] = -1
+        with patch.object(c, 'start', side_effect=ValueError('Existing task MCP binding differs; do not extend or replace it')), \
+             patch.object(c, 'close_gpu_jobs', return_value=None) as mock_gpu, \
+             patch.object(c.budget, 'close') as mock_close:
+            c.run()
+        self.assertEqual(c.state['status'], 'failed')
+        self.assertEqual(c.state['director'].get('status'), 'starting')
+        self.assertEqual(c.state['director'].get('owner'), 'director-0')
+        mock_gpu.assert_called_once_with('GPU_SHUTDOWN.json')
+        mock_close.assert_called_once()
+
+        # Persisted STATE.json with starting or status-less director must recover cleanly on resume
+        state_path = f.root / 'STATE.json'
+        st = read_json(state_path)
+        st['status'] = 'running'
+        st['director'] = {'owner': 'director-0', 'status': 'starting'}
+        write_json(state_path, st)
+        c2 = Controller(f.root, resume=True)
+        self.addCleanup(c2.budget.close)
+        c2.recover()
+        self.assertEqual(c2.state['director']['status'], 'interrupted')
+        self.assertEqual(c2.state['last_director_revision'], -1)
+
+        st['director'] = {'owner': 'director-0'}
+        write_json(state_path, st)
+        c3 = Controller(f.root, resume=True)
+        self.addCleanup(c3.budget.close)
+        c3.recover()
+
 
 if __name__ == '__main__':
     unittest.main()

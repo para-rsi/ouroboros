@@ -105,7 +105,7 @@ class MidPublisherPlugin(ControllerPlugin):
         if isinstance(existing, dict):
             retryable = (
                 existing.get('status') == 'quota_unavailable'
-                and existing.get('source') in ('live_kaggle_api_error', None)
+                and existing.get('source') in ('live_kaggle_api_error', 'live_kaggle_account_pool_error', None)
             )
             rolled_over = int(existing.get('max_mid', 0) or 0) < 1 and self._utc_day_rolled_over(existing)
             if not retryable and not rolled_over:
@@ -455,7 +455,7 @@ class MidPublisherPlugin(ControllerPlugin):
             quota_state = controller.state.get('mid_quota') or {}
             retryable_err = (
                 quota_state.get('status') == 'quota_unavailable'
-                and quota_state.get('source') in ('live_kaggle_api_error', None)
+                and quota_state.get('source') in ('live_kaggle_api_error', 'live_kaggle_account_pool_error', None)
             )
             rolled_over = self._utc_day_rolled_over(quota_state)
             if (retryable_err or rolled_over) and time.time() < controller.config['budget']['deadline_epoch']:

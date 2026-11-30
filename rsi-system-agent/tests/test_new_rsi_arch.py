@@ -1561,6 +1561,88 @@ class TestPublicSotaScoutAndBoardSeparation(unittest.TestCase):
         self.assertIn('Turn 0', u3_text)
         self.assertIn('禁仅凭本地 OOF 拒单', u3_text)
 
+    def test_launcher_remote_gpu_probe_inline_python_syntax_and_timeout_and_mid_cap(self):
+        import ast
+        import shlex
+        from unittest.mock import patch
+
+        launcher = _load_launcher_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmpl = root / 'tmpl'
+            (tmpl / 'python/bin').mkdir(parents=True)
+            (tmpl / 'python/bin/python3.12').write_text('#!/bin/sh\n')
+            (tmpl / 'gpu52_job.py').write_text('pass\n')
+            (tmpl / 'namespace.py').write_text('pass\n')
+            (tmpl / 'mounts.json').write_text('[{"source": "/mnt/disk1", "target": "/mnt/disk1"}]\n')
+            run_root = root / 'run_probe'
+            run_root.mkdir()
+            pol_path = root / 'GPU_POOL_POLICY.json'
+            pol_path.write_text(json.dumps({
+                'hosts': {'gpu03': {'host': 'user@172.28.4.3', 'base': str(run_root / 'gpu-runtime'), 'indices': None}}
+            }))
+
+            captured_scripts = []
+            captured_timeouts = []
+
+            def _fake_run(cmd, **kwargs):
+                captured_timeouts.append(kwargs.get('timeout'))
+                remote_cmd = cmd[-1]
+                tokens = shlex.split(remote_cmd)
+                c_idx = tokens.index('-c')
+                script = tokens[c_idx + 1]
+                captured_scripts.append(script)
+                if len(captured_scripts) == 1:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"missing":[],"conflicts":[],"py_target":"/opt/rsi/python"}\n', stderr='')
+                return subprocess.CompletedProcess(cmd, 0, stdout='[]\n', stderr='')
+
+            with patch.object(launcher.subprocess, 'run', side_effect=_fake_run):
+                res = launcher._ensure_gpu_runtime_and_probe(
+                    run_root, str(pol_path), [], tmpl,
+                    offline_dry_run=False, probe_imports=['torch'],
+                )
+
+            self.assertEqual(len(captured_scripts), 2)
+            for sc in captured_scripts:
+                ast.parse(sc)
+            self.assertEqual(captured_timeouts, [30, 45])
+            self.assertIn('probe_latency_ms', res['hosts']['gpu03'])
+
+            with patch.object(launcher.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['ssh'], 30)):
+                with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                    launcher._ensure_gpu_runtime_and_probe(
+                        run_root, str(pol_path), [], tmpl, offline_dry_run=False,
+                    )
+
+            # Verify --mid-cap wiring in build_config and validation
+            base = root / 'baseline'
+            base.mkdir()
+            (base / 'solve.py').write_text('print(1)\n')
+            goal = root / 'GOAL.md'
+            goal.write_text('# Goal\nBeat SOTA\n')
+            args = argparse.Namespace(
+                competition='obscura-demo', run_dir=root / 'run_cap', baseline_dir=base, goal_md=goal,
+                metric='oof', mode='min', submission_filename='submission.csv', forbid_pattern=[],
+                require_sota_sources=False, readonly_path=[], forbidden_symlink_root=[], rule=[],
+                score_command=None, gpu_pool_policy='', gpu_mib=0, host_env_file='', resource_registry='',
+                p_path=str(REPO_ROOT / 'skills/rsi-agent-competition-u3'), m_path='', blank_m=True,
+                t0_public_score=0.95, hours=6.0, max_executors=2, reserve_final=1, mid_cap=8, mid_prefix='',
+                model_name='gpt-6.2-astra', worker_model='deepseek-v4.1-flash-1017',
+                standard_worker_model='', standard_worker_auth='', standard_reasoning_effort='',
+                standard_max_output_tokens=None, frontier_worker_model='', frontier_worker_auth='',
+                frontier_reasoning_effort='', frontier_max_output_tokens=None, frontier_fallback_model='',
+                max_output_tokens=None, fallback_model='gpt-6.2-astra',
+                authorization_ref=root / 'AUTH.json', codex_bin=root / 'codex', codex_auth=root / 'auth.json',
+                host_source=root / 'host', agent_source=REPO_ROOT, host_python=Path('/usr/bin/python3'),
+                agent_python=Path('/usr/bin/python3'), no_auto_prior_art=True, no_public_kernels_scout=True,
+                no_prior_art_skill=True,
+            )
+            cfg = launcher.build_config(args, root / 'host', REPO_ROOT, root / 'run_cap')
+            self.assertEqual(cfg['mid_submissions']['mid_cap'], 8)
+            args.mid_cap = -1
+            with self.assertRaises(ValueError):
+                launcher.build_config(args, root / 'host', REPO_ROOT, root / 'run_cap_bad')
+
 
 if __name__ == '__main__':
     unittest.main()
