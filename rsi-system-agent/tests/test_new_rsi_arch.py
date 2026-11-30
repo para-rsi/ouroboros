@@ -1643,6 +1643,20 @@ class TestPublicSotaScoutAndBoardSeparation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.build_config(args, root / 'host', REPO_ROOT, root / 'run_cap_bad')
 
+            # Verify --competition-tree wiring and conflict guard
+            args.mid_cap = 6
+            tree_p = root / 'OBSCURA_TREE.md'
+            tree_p.write_text('# OBSCURA Tree\n', encoding='utf-8')
+            args.competition_tree = str(tree_p)
+            args.residual_diagnosis = ''
+            cfg_t = launcher.build_config(args, root / 'host', REPO_ROOT, root / 'run_tree')
+            self.assertEqual(cfg_t['inputs']['residual_diagnosis'], str(tree_p.resolve()))
+            other_diag = root / 'OTHER.md'
+            other_diag.write_text('# Other\n', encoding='utf-8')
+            args.residual_diagnosis = str(other_diag)
+            with self.assertRaises(ValueError):
+                launcher.build_config(args, root / 'host', REPO_ROOT, root / 'run_tree_conflict')
+
 
 if __name__ == '__main__':
     unittest.main()

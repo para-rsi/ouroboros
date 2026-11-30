@@ -3352,6 +3352,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--global-m", default="/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md", help="Read-only live Global M path")
     p_run.add_argument("--sched-files", nargs="*", default=[], help="Optional global GPU scheduler JSON files")
     p_run.add_argument("--extra-evidence", nargs="*", default=[], help="Optional extra receipt/summary files for tree grounding")
+    p_run.add_argument("--competition", default=None, help="Optional explicit competition slug for earlier-trajectory discovery")
+    p_run.add_argument("--history-root", action="append", default=None, help="Search root(s) for earlier historical runs of the same competition (default /mnt/disk3/zengzhitao)")
+    p_run.add_argument("--no-earlier-runs", action="store_true", help="Disable automatic discovery of earlier historical runs for Track B tree")
     p_run.add_argument("--executor", choices=("codex", "claude"), default="codex")
     p_run.add_argument("--model", default=None, help="Override native U model name")
     p_run.add_argument("--host-source", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
@@ -3375,6 +3378,9 @@ def main(argv: list[str] | None = None) -> int:
     p_hook.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
     p_hook.add_argument("--global-m", default="/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md")
     p_hook.add_argument("--sched-files", nargs="*", default=[])
+    p_hook.add_argument("--competition", default=None)
+    p_hook.add_argument("--history-root", action="append", default=None)
+    p_hook.add_argument("--no-earlier-runs", action="store_true")
     p_hook.add_argument("--executor", choices=("codex", "claude"), default="codex")
     p_hook.add_argument("--model", default=None)
     p_hook.add_argument("--host-source", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
@@ -3513,6 +3519,9 @@ def main(argv: list[str] | None = None) -> int:
             global_m_path=Path(args.global_m) if args.global_m else None,
             sched_files=[Path(s) for s in args.sched_files],
             extra_evidence_paths=[Path(e) for e in args.extra_evidence],
+            include_earlier_runs=not bool(args.no_earlier_runs),
+            history_roots=[Path(h) for h in args.history_root] if args.history_root else None,
+            competition=args.competition,
             executor=args.executor,
             model_name=args.model,
             host_source=Path(args.host_source),
@@ -3539,6 +3548,9 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             global_m_path=Path(args.global_m) if args.global_m else None,
             sched_files=[Path(s) for s in args.sched_files],
+            include_earlier_runs=not bool(args.no_earlier_runs),
+            history_roots=[Path(h) for h in args.history_root] if args.history_root else None,
+            competition=args.competition,
             executor=args.executor,
             model_name=args.model,
             host_source=Path(args.host_source),

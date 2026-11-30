@@ -51,6 +51,29 @@ DEFAULT_HOST_SOURCE = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
 DEFAULT_HOST_PYTHON = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/.venv/bin/python")
 DEFAULT_AGENT_PYTHON = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
 DEFAULT_GLOBAL_M_PATH = Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md")
+DEFAULT_HISTORY_SCAN_ROOTS = (Path("/mnt/disk3/zengzhitao"),)
+
+_COMPETITION_ALIAS_TOKENS: dict[str, tuple[str, ...]] = {
+    "obscura": ("obscura", "ob_r", "ob_v3"),
+    "enveda-casmi26-molecule-id-mass-spectra": ("enveda", "casmi26"),
+    "google-verifiable-quantum-circuit-compilation": ("quantum", "rsi-qc-"),
+    "santa-2026": ("santa-2026", "santa_2026", "santa135k", "santa-r"),
+    "climx-main-track": ("climx",),
+    "squares-in-squares": ("squares",),
+    "gemma-4-developer-agent": ("gemma4", "gemma-4"),
+    "name-that-llm": ("name-that-llm", "name_that_llm", "ntl-r"),
+    "neurips-2026-smart-buildings": ("smart-buildings", "smart_buildings"),
+    "low-cost-motor-imagery-decoding-for-rehab": ("eeg-single",),
+    "low-cost-motor-imagery-decoding-for-rehab-cross-subject": ("ee-mi", "eeg_r", "eeg_v3"),
+    "memecoins-pump-or-dump": ("memecoins",),
+    "soil-grain-size-from-photos": ("soil-r", "soil_v"),
+}
+_SKIP_SCAN_DIR_NAMES = frozenset({
+    "data", "hf", "gpu-runtime", "workspaces", "candidates", "evaluations",
+    "evidence", "native", "probe", "prior-art", "staged-p", "zoo-out", "repo",
+    "__pycache__", ".git", ".venv", "venv", "node_modules", "rsi-shared-hf-cache",
+    "rsi-u31-live-20261130", "rsi-u3-live-20261130", "rsi-gpu-pool", "cache", "out",
+})
 
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "stopped", "budget_exhausted", "failed"})
 _SANDBOX_SCRATCH_NAMES = frozenset({
@@ -136,6 +159,268 @@ def _default_model_cfg(executor: str, model_name: str | None = None) -> dict[str
         "base_url": "https://cloud.phanthy.com/phanrouter",
         "protocol": "anthropic-messages",
         "max_output_tokens": 32768,
+    }
+
+
+def _infer_run_competition(run_root: Path) -> str:
+    run_dir = _resolve_run_dir(run_root)
+    cfg = _safe_read_json(run_dir / "CONFIG.json") or _safe_read_json(run_root / "LAUNCH_CONFIG.json") or {}
+    for cand in (
+        (cfg.get("mid_submissions") or {}).get("competition"),
+        (cfg.get("mcp", {}).get("binding") or {}).get("competition"),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip().lower()
+    # Fallback for legacy pre-competition-profile runs
+    haystack = f"{run_root.name} {run_root.parent.name} {(cfg.get('task') or {}).get('question', '')}".lower()
+    for canonical, aliases in _COMPETITION_ALIAS_TOKENS.items():
+        if canonical in haystack or any(tok in haystack for tok in aliases):
+            return canonical
+    return ""
+
+
+def _run_started_epoch(run_root: Path) -> float:
+    run_dir = _resolve_run_dir(run_root)
+    cfg = _safe_read_json(run_dir / "CONFIG.json") or {}
+    val = cfg.get("started_epoch")
+    if isinstance(val, (int, float)) and val > 0:
+        return float(val)
+    for p in (run_dir / "STATE.json", run_dir / "CONFIG.json"):
+        if p.is_file():
+            try:
+                return float(p.stat().st_mtime)
+            except OSError:
+                pass
+    return 0.0
+
+
+def discover_competition_runs(
+    competition: str,
+    *,
+    search_roots: list[Path] | tuple[Path, ...] | None = None,
+    exclude_runs: list[Path] | None = None,
+    max_depth: int = 3,
+) -> list[Path]:
+    """Fast bounded scan finding all earlier historical runs belonging to `competition`."""
+    comp_norm = str(competition or "").strip().lower()
+    if not comp_norm:
+        return []
+    excluded = {Path(r).resolve() for r in (exclude_runs or [])}
+    excluded_run_dirs = {_resolve_run_dir(r) for r in excluded}
+    roots = [Path(r).resolve() for r in (search_roots if search_roots is not None else DEFAULT_HISTORY_SCAN_ROOTS)]
+    aliases = _COMPETITION_ALIAS_TOKENS.get(comp_norm, (comp_norm,))
+
+    found: dict[Path, float] = {}
+
+    def _matches(inferred: str, run_root: Path) -> bool:
+        if not inferred:
+            return False
+        if inferred == comp_norm:
+            return True
+        if inferred in aliases or comp_norm in _COMPETITION_ALIAS_TOKENS.get(inferred, ()):
+            return True
+        return False
+
+    def _walk(cur: Path, depth: int, restrict_top_prefix: bool) -> None:
+        if depth > max_depth or not cur.is_dir():
+            return
+        # Check if `cur` itself is a run root (has `run/STATE.json` or direct `STATE.json` + `CONFIG.json`)
+        has_sub_run = (cur / "run" / "STATE.json").is_file() and (
+            (cur / "run" / "CONFIG.json").is_file() or (cur / "LAUNCH_CONFIG.json").is_file()
+        )
+        has_direct_run = (cur / "STATE.json").is_file() and (cur / "CONFIG.json").is_file()
+        if has_sub_run or has_direct_run:
+            rr = cur.resolve()
+            rd = _resolve_run_dir(rr)
+            if rr not in excluded and rd not in excluded_run_dirs:
+                inf = _infer_run_competition(rr)
+                if _matches(inf, rr):
+                    found[rr] = _run_started_epoch(rr)
+            return
+        try:
+            entries = sorted(cur.iterdir())
+        except OSError:
+            return
+        for child in entries:
+            if not child.is_dir() or child.is_symlink():
+                continue
+            name = child.name
+            if name in _SKIP_SCAN_DIR_NAMES or name.startswith("."):
+                continue
+            # At broad parent roots like `/mnt/disk3/zengzhitao`, only descend into `rsi-*` run containers
+            if restrict_top_prefix and depth == 0 and not name.startswith("rsi-"):
+                continue
+            _walk(child, depth + 1, restrict_top_prefix)
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        restrict = root.name == "zengzhitao"
+        _walk(root, 0, restrict)
+
+    return [p for p, _ts in sorted(found.items(), key=lambda kv: (kv[1], str(kv[0])))]
+
+
+def build_earlier_trajectories_index(
+    earlier_runs: list[Path],
+    out_dir: Path,
+    *,
+    max_md_bytes: int = 18000,
+) -> dict[str, Any]:
+    """Deterministically index all earlier runs of the same competition for Track B Tree Compiler."""
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+
+    for rr in earlier_runs:
+        rd = _resolve_run_dir(rr)
+        cfg = _safe_read_json(rd / "CONFIG.json") or _safe_read_json(rr / "LAUNCH_CONFIG.json") or {}
+        st = _safe_read_json(rd / "STATE.json") or {}
+        res = _safe_read_json(rd / "RESULT.json") or {}
+        sel = cfg.get("selection") or {}
+        metric = str(sel.get("metric") or (cfg.get("evaluation") or {}).get("metric") or "score")
+        mode = str(sel.get("mode") or (cfg.get("evaluation") or {}).get("mode") or "max")
+        t0_lb = (cfg.get("mid_submissions") or {}).get("t0_public_score")
+        started_ep = _run_started_epoch(rr)
+        started_str = datetime.fromtimestamp(started_ep, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if started_ep else "unknown"
+
+        # Extract MID LB receipts
+        mid_rows: list[dict[str, Any]] = []
+        ledger = _safe_read_json(rd / "control" / "MID_LEDGER.json") or {}
+        for k, row in (ledger.get("items") or {}).items():
+            if not isinstance(row, dict):
+                continue
+            if row.get("public_score") is not None or row.get("submission_ref"):
+                mid_rows.append({
+                    "key": k,
+                    "phase": row.get("phase"),
+                    "ref": str(row.get("submission_ref") or ""),
+                    "public_score": row.get("public_score"),
+                    "dev_score": row.get("dev_score"),
+                })
+
+        # Extract top completed candidates & refuted/failed tasks
+        scored_cands: list[tuple[float, dict[str, Any]]] = []
+        for rec in (st.get("candidates") or []):
+            if not isinstance(rec, dict):
+                continue
+            ret = rec.get("return")
+            if not isinstance(ret, dict):
+                continue
+            he_raw = ret.get("host_evaluation")
+            if isinstance(he_raw, str) and Path(he_raw).is_file():
+                he_raw = _safe_read_json(Path(he_raw))
+            ev_raw = ret.get("evaluation")
+            he = (
+                (he_raw.get("results") if isinstance(he_raw, dict) else None)
+                or (ev_raw.get("results") if isinstance(ev_raw, dict) else None)
+                or {}
+            )
+            if not isinstance(he, dict):
+                he = {}
+            val = he.get(metric)
+            if val is None:
+                for alt in ("oof_mcrmse", "dev_score", "score"):
+                    if isinstance(he.get(alt), (int, float)):
+                        val = he[alt]
+                        break
+            if isinstance(val, (int, float)):
+                scored_cands.append((
+                    float(val),
+                    {
+                        "id": rec.get("id"),
+                        "score": round(float(val), 6),
+                        "sha": str(rec.get("candidate_sha256") or "")[:16],
+                        "conclusion": str(ret.get("conclusion") or "")[:140],
+                    },
+                ))
+        scored_cands.sort(key=lambda item: item[0], reverse=(mode == "max"))
+        top_cands = [item[1] for item in scored_cands[:3]]
+
+        refuted_lines: list[dict[str, str]] = []
+        for tid, tent in (st.get("tasks") or {}).items():
+            if not isinstance(tent, dict):
+                continue
+            tst = str(tent.get("status") or "")
+            if tst in ("refuted", "failed", "blocked"):
+                tret = tent.get("return") or {}
+                refuted_lines.append({
+                    "task_id": str(tid),
+                    "status": tst,
+                    "reason": str(tret.get("conclusion") or tret.get("reason") or "")[:140],
+                })
+
+        records.append({
+            "run_root": str(rr),
+            "started_utc": started_str,
+            "status": str(res.get("status") or st.get("status") or "unknown"),
+            "metric": metric,
+            "mode": mode,
+            "t0_public_score": t0_lb,
+            "mid_receipts": mid_rows,
+            "top_candidates": top_cands,
+            "refuted_tasks": refuted_lines[:5],
+            "num_tasks": len(st.get("tasks") or {}),
+            "num_candidates": len(st.get("candidates") or []),
+        })
+
+    json_path = out_dir / "EARLIER_TRAJECTORIES_INDEX.json"
+    json_path.write_text(json.dumps({"count": len(records), "runs": records}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    header_lines = [
+        f"# Earlier Trajectories Index ({len(records)} historical runs, chronological)",
+        "",
+        "Use this deterministic index to preserve earlier-round lineage, LB receipts, and refuted leaves in `COMPETITION_TREE.md`.",
+        "",
+    ]
+    blocks: list[list[str]] = []
+    for r in records:
+        head = (
+            f"## `{Path(r['run_root']).parent.name}/{Path(r['run_root']).name}` "
+            f"({r['started_utc']}, status={r['status']}, T0_LB={r['t0_public_score']}, "
+            f"tasks={r['num_tasks']}, cands={r['num_candidates']})"
+        )
+        block = [head]
+        if r["mid_receipts"]:
+            mids = "; ".join(
+                f"{m['key']} LB={m['public_score']} (ref={m['ref']}, dev={m['dev_score']})"
+                for m in r["mid_receipts"][:6]
+            )
+            block.append(f"- **MID LB**: {mids}")
+        if r["top_candidates"]:
+            tops = "; ".join(f"{c['id']}={c['score']} (sha={c['sha']})" for c in r["top_candidates"])
+            block.append(f"- **Top local ({r['metric']}/{r['mode']})**: {tops}")
+        if r["refuted_tasks"]:
+            refs = "; ".join(f"{t['task_id']}({t['status']}): {t['reason']}" for t in r["refuted_tasks"][:3])
+            block.append(f"- **Refuted/Failed**: {refs}")
+        blocks.append(block + [""])
+
+    # Keep the newest earlier runs in full detail first, then render chronologically
+    kept_rev: list[list[str]] = []
+    used_bytes = len(("\n".join(header_lines) + "\n").encode("utf-8")) + 160
+    skipped_older = 0
+    for block in reversed(blocks):
+        b_bytes = len(("\n".join(block) + "\n").encode("utf-8"))
+        if used_bytes + b_bytes > max_md_bytes:
+            skipped_older += 1
+            continue
+        kept_rev.append(block)
+        used_bytes += b_bytes
+
+    md_lines = list(header_lines)
+    if skipped_older:
+        md_lines.append(f"- *({skipped_older} oldest earlier run(s) omitted from Markdown cap; full list in `{json_path}`)*")
+        md_lines.append("")
+    for block in reversed(kept_rev):
+        md_lines.extend(block)
+
+    md_path = out_dir / "EARLIER_TRAJECTORIES_INDEX.md"
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return {
+        "count": len(records),
+        "json_path": str(json_path),
+        "md_path": str(md_path),
+        "runs": [r["run_root"] for r in records],
     }
 
 
@@ -412,6 +697,7 @@ def _build_tree_prompt(
     run_roots: list[Path],
     prior_tree_path: Path | None,
     tree_max_bytes: int,
+    earlier_index_md: Path | None = None,
     repair_feedback: list[str] | None = None,
 ) -> str:
     lines = [
@@ -422,8 +708,9 @@ def _build_tree_prompt(
         "",
         "## Inputs (Read-Only)",
         f"- Step-1 deterministic wave pack: `{wave_pack_dir}` (`WAVE_BRIEF.md`, `DIAGNOSIS.json`, `CV_LB_CALIBRATION.json`, `ACCOUNT_SYNC_TODO.json`)",
-        f"- Run directories to inspect: {', '.join(f'`{r}`' for r in run_roots)}",
-        f"- Prior tree (incrementally extend & preserve verified lineage): `{prior_tree_path}`" if (prior_tree_path and prior_tree_path.is_file()) else "- Prior tree: none (initialize cleanly from this round's runs)",
+        f"- Current-round run directories to inspect: {', '.join(f'`{r}`' for r in run_roots)}",
+        f"- Earlier-rounds deterministic index of the SAME competition (include verified earlier-round milestones & closed leaves!): `{earlier_index_md}`" if (earlier_index_md and earlier_index_md.is_file()) else "- Earlier-rounds index: none discovered",
+        f"- Prior tree (incrementally extend & preserve verified lineage): `{prior_tree_path}`" if (prior_tree_path and prior_tree_path.is_file()) else "- Prior tree: none (initialize cleanly across earlier + current runs)",
         "",
         "## Required Sections & Invariants",
         "1. **Verified Parent->Child DAG**: Exact direct-parent deltas (OOF, shifted slice, stress, real Public LB & 8-digit Kaggle ref). NEVER fabricate any ref, score, or SHA256; copy only values verified from `STATE.json`, `MID_LEDGER.json`, `evaluations/`, or prior tree.",
@@ -707,6 +994,9 @@ def run_u_cycle(
     global_m_path: Path | None = DEFAULT_GLOBAL_M_PATH,
     sched_files: list[Path] | None = None,
     extra_evidence_paths: list[Path] | None = None,
+    include_earlier_runs: bool = True,
+    history_roots: list[Path] | None = None,
+    competition: str | None = None,
     executor: str = "codex",
     model_name: str | None = None,
     host_source: Path = DEFAULT_HOST_SOURCE,
@@ -719,9 +1009,9 @@ def run_u_cycle(
     turn_runner: Callable[..., tuple[int, dict[str, Any] | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute the native self-hosted U cycle:
-    - Step 1: Deterministic `u_sys.build_wave_pack`
+    - Step 1: Deterministic `u_sys.build_wave_pack` (current round) + optional earlier-round trajectory index (same competition)
     - Track B (`mode in ('tree-only', 'full')` and `tree_path`): native Tree Compiler -> mechanical gate -> auto-update `<slug>_TREE.md`
-    - Track A/C (`mode in ('pr-only', 'full')`): native Generic PR Auditor in isolated worktree -> `NO_PR_NEEDED.json` or verified `PR_REVIEW.md`
+    - Track A/C (`mode in ('pr-only', 'full')`): native Generic PR Auditor (current round only!) in isolated worktree -> `NO_PR_NEEDED.json` or verified `PR_REVIEW.md`
     """
     import u_sys  # noqa: E402
 
@@ -735,18 +1025,38 @@ def run_u_cycle(
     tag = proposal_id or f"u-auto-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
     wave_dir = out_dir / "wave-pack"
 
-    # Step 1: Deterministic Wave-Pack
+    # Step 1: Deterministic Wave-Pack (strictly current round so Generic PR Auditor never flags fixed ancient bugs)
     wave_res = u_sys.build_wave_pack(
         run_roots,
         wave_dir,
         sched_files=[Path(s) for s in (sched_files or [])],
     )
+
+    # Step 1b: Discover earlier historical trajectories of the SAME competition for Track B Tree completeness
+    comp_name = (competition or "").strip().lower()
+    if not comp_name:
+        for rr in run_roots:
+            comp_name = _infer_run_competition(rr)
+            if comp_name:
+                break
+    earlier_runs: list[Path] = []
+    earlier_index: dict[str, Any] | None = None
+    if include_earlier_runs and mode in ("tree-only", "full") and tree_path is not None and comp_name:
+        earlier_runs = discover_competition_runs(
+            comp_name,
+            search_roots=history_roots,
+            exclude_runs=run_roots,
+        )
+        if earlier_runs:
+            earlier_index = build_earlier_trajectories_index(earlier_runs, out_dir)
+
     grounding = extract_grounding_facts(
-        run_roots,
+        [*earlier_runs, *run_roots],
         prior_tree_path=tree_path,
         extra_evidence_paths=[
             wave_dir / "CV_LB_CALIBRATION.json",
             wave_dir / "DIAGNOSIS.json",
+            *([Path(earlier_index["json_path"])] if earlier_index else []),
             *(extra_evidence_paths or []),
         ],
     )
@@ -835,6 +1145,9 @@ def run_u_cycle(
         "executor": executor,
         "model": model_cfg["name"],
         "run_roots": [str(r) for r in run_roots],
+        "competition": comp_name or None,
+        "earlier_runs_discovered": [str(r) for r in earlier_runs],
+        "earlier_trajectories_index": earlier_index,
         "wave_pack_dir": str(wave_dir),
         "wave_findings": wave_res.get("findings") or [],
         "track_b_tree": None,
@@ -850,7 +1163,10 @@ def run_u_cycle(
             tree_path = Path(tree_path).resolve()
             tree_ws = out_dir / "tree_ws"
             tree_ws.mkdir(parents=True, exist_ok=True)
-            ro_tree = [str(wave_dir), *[str(r) for r in run_roots]]
+            # Mount current runs + wave pack + earlier index + up to 10 most recent earlier runs RO
+            ro_tree = [str(wave_dir), *[str(r) for r in run_roots], *[str(r) for r in earlier_runs[-10:]]]
+            if earlier_index:
+                ro_tree.append(str(Path(earlier_index["md_path"]).parent))
             if tree_path.is_file():
                 ro_tree.append(str(tree_path.parent))
 
@@ -867,6 +1183,7 @@ def run_u_cycle(
                     run_roots=run_roots,
                     prior_tree_path=tree_path if tree_path.is_file() else None,
                     tree_max_bytes=tree_max_bytes,
+                    earlier_index_md=Path(earlier_index["md_path"]) if earlier_index else None,
                     repair_feedback=repair_errors,
                 )
                 rc, ret = _run_turn(

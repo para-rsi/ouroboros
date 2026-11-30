@@ -192,6 +192,7 @@ class NativeURunnerTests(unittest.TestCase):
                 repo_root=repo,
                 base_ref=base_head,
                 global_m_path=None,
+                include_earlier_runs=False,
                 proposal_id="test-clean-round",
                 turn_runner=_sim_runner,
             )
@@ -321,6 +322,75 @@ class NativeURunnerTests(unittest.TestCase):
                 r3 = u_runner.post_round_hook(round_runs=[arm_a, arm_b], out_dir=out_dir)
                 self.assertEqual(r3["status"], "already_completed")
                 self.assertEqual(len(calls), 1)
+
+    def test_earlier_trajectory_discovery_and_indexing_feeds_tree_without_polluting_wave_pack(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hist_root = root / "hist"
+            r1 = _make_fake_run(hist_root / "rsi-wave1" / "ob_r1", completed=True, ref="59100001")
+            r2 = _make_fake_run(hist_root / "rsi-wave2" / "ob_r2", completed=True, ref="59100002")
+            other = _make_fake_run(hist_root / "rsi-wave2" / "other_comp", completed=True, ref="59888888")
+            # Override other_comp competition slug to verify strict filtering
+            (other / "run" / "CONFIG.json").write_text(
+                json.dumps({"mid_submissions": {"competition": "santa-2026"}, "selection": {"metric": "score", "mode": "min"}}),
+                encoding="utf-8",
+            )
+            # Ensure chronological timestamps r1 < r2
+            (r1 / "run" / "CONFIG.json").write_text(
+                json.dumps({"started_epoch": 1700000100, "mid_submissions": {"competition": "obscura", "t0_public_score": 1.00358}, "selection": {"metric": "oof_mcrmse", "mode": "min"}}),
+                encoding="utf-8",
+            )
+            (r2 / "run" / "CONFIG.json").write_text(
+                json.dumps({"started_epoch": 1700000200, "mid_submissions": {"competition": "obscura", "t0_public_score": 0.96751}, "selection": {"metric": "oof_mcrmse", "mode": "min"}}),
+                encoding="utf-8",
+            )
+            cur = _make_fake_run(root / "cur" / "ob_r3", completed=True, ref="59100003")
+
+            discovered = u_runner.discover_competition_runs("obscura", search_roots=[hist_root], exclude_runs=[cur])
+            self.assertEqual([p.name for p in discovered], ["ob_r1", "ob_r2"])
+
+            tree_path = root / "docs" / "OBSCURA_TREE.md"
+            out_dir = root / "u_out"
+            seen_prompts = {}
+
+            def _sim_runner(*, owner, workspace, evidence, prompt, schema, output_path, readonly_paths, tools_str):
+                seen_prompts[owner] = prompt
+                # Cite an EARLIER-round ref (59100001) + CURRENT-round ref (59100003) — must validate!
+                (workspace / "COMPETITION_TREE.md").write_text(
+                    "# OBSCURA Trajectory Tree\n"
+                    "## Parent->Child DAG\n|r1|T0|59100001|\n|r3|r1|59100003|\n"
+                    "## Scoped Refuted Leaves\n- none\n"
+                    "## Champion Residual Map\n- r3\n"
+                    "## Unexplored Frontiers\n- next\n",
+                    encoding="utf-8",
+                )
+                ret = {
+                    "status": "updated", "tree_file": "COMPETITION_TREE.md", "summary": "ok",
+                    "new_nodes_added": ["r1", "r3"], "refuted_leaves_updated": [], "frontiers_updated": [],
+                }
+                output_path.write_text(json.dumps(ret), encoding="utf-8")
+                return 0, ret
+
+            rec = u_runner.run_u_cycle(
+                run_roots=[cur],
+                out_dir=out_dir,
+                tree_path=tree_path,
+                mode="tree-only",
+                history_roots=[hist_root],
+                include_earlier_runs=True,
+                proposal_id="test-earlier",
+                turn_runner=_sim_runner,
+            )
+            self.assertEqual(len(rec["earlier_runs_discovered"]), 2)
+            self.assertTrue(rec["track_b_tree"]["applied"])
+            self.assertIn("EARLIER_TRAJECTORIES_INDEX.md", seen_prompts["u-tree-1"])
+            # Wave-pack DIAGNOSIS must only contain the 1 current-round run (never ancient runs)
+            diag = json.loads((out_dir / "wave-pack" / "DIAGNOSIS.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(diag["runs"]), 1)
+            # Earlier trajectories index must preserve both earlier runs chronologically
+            eidx = json.loads((out_dir / "EARLIER_TRAJECTORIES_INDEX.json").read_text(encoding="utf-8"))
+            self.assertEqual(eidx["count"], 2)
+            self.assertEqual([Path(r["run_root"]).name for r in eidx["runs"]], ["ob_r1", "ob_r2"])
 
 
 if __name__ == "__main__":
