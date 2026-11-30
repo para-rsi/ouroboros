@@ -759,15 +759,34 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(controller.budget.reserve('final-director', 1))
         self.assertEqual(controller.budget.data['model_requests'], 20)
 
+    def _run_at_research_cutoff(self, controller, last_research_owner):
+        actual_time = time.time
+        real_start = controller.start
+        cutoff = None
+
+        def start_and_advance(owner, *args, **kwargs):
+            nonlocal cutoff
+            real_start(owner, *args, **kwargs)
+            if owner == last_research_owner:
+                cutoff = controller.research_deadline()
+
+        def now():
+            # The real clock still bounds a stalled fixture.
+            return max(actual_time(), cutoff or 0)
+
+        with patch('rsi_agent.director.time.time', side_effect=now), \
+             patch.object(controller, 'start', side_effect=start_and_advance):
+            controller.run()
+        self.assertIsNotNone(cutoff, f'{last_research_owner} never started')
+
     def test_time_reserve_stops_research_and_director_explicitly_finishes(self):
-        self.config['budget']['deadline_epoch'] = time.time() + 2.5
         self.config['closeout'] = {'seconds': 1, 'model_requests': 3}
         self.config['simulation'] = {'tasks': {'a': {'output': self.result('a'), 'delay_seconds': .05}}, 'decisions': {
             '0': {'output': {'id': 'start', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a')]}},
             '1': {'delay_seconds': 5, 'output': {'id': 'too-late', 'based_on_revision': 1, 'action': 'dispatch', 'reason': 'obsolete quota', 'evidence_refs': [], 'tasks': [self.task('bad')]}},
             '2': {'output': {'id': 'final', 'based_on_revision': 2, 'action': 'finish', 'reason': 'Use reserved closing budget', 'evidence_refs': ['tasks/a/RETURN.json'], 'candidate': {'task_id': 'a', 'path': str(self.root / 'tasks/a/workspace/solver.py')}}}}}
         controller = self.controller()
-        controller.run()
+        self._run_at_research_cutoff(controller, 'director-1')
         self.assertEqual(controller.state['status'], 'completed')
         self.assertEqual(controller.state['phase'], 'closeout')
         self.assertNotIn('bad', controller.state['tasks'])
@@ -794,13 +813,12 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(controller.state['tasks'])
 
     def test_closeout_stops_active_research_and_records_explicit_director_failure(self):
-        self.config['budget']['deadline_epoch'] = time.time() + 2.5
         self.config['closeout'] = {'seconds': 1, 'model_requests': 3}
-        self.config['simulation'] = {'tasks': {'a': {'omit_output': True, 'delay_seconds': 10}}, 'decisions': {
-            '0': {'output': {'id': 'start', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a')]}},
+        self.config['simulation'] = {'tasks': {'a': {'omit_output': True, 'delay_seconds': 30}}, 'decisions': {
+            '0': {'output': {'id': 'start', 'based_on_revision': 0, 'action': 'dispatch', 'reason': 'fixture', 'evidence_refs': [], 'tasks': [self.task('a', seconds=30)]}},
             '2': {'output': {'id': 'explicit-failure', 'based_on_revision': 2, 'action': 'finish', 'reason': 'No evaluated candidate before closeout', 'evidence_refs': ['tasks/a/RETURN.json'], 'candidate': None}}}}
         controller = self.controller()
-        controller.run()
+        self._run_at_research_cutoff(controller, 'a')
         self.assertEqual(controller.state['status'], 'failed')
         self.assertEqual(controller.state['tasks']['a']['status'], 'budget_exhausted')
         self.assertIn('explicit-failure', controller.state['decisions'])

@@ -8,8 +8,8 @@ on:
         description: Candidate workflow ref
         default: main
       skills_ref:
-        description: Candidate skills ref
-        default: main
+        description: Optional shared skills ref for candidate mode
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -20,6 +20,7 @@ jobs:
     env:
       SOURCE_REPOSITORY: ${{ github.repository }}
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SHARED_SKILLS_REF: ${{ matrix.mode == 'candidate' && inputs.skills_ref || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -69,17 +70,17 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: para-rsi/rsi-skills
-          ref: ${{ matrix.mode == 'pinned' && steps.agent.outputs.skills_revision || inputs.skills_ref || 'main' }}
+          ref: ${{ env.SHARED_SKILLS_REF || steps.agent.outputs.skills_revision }}
           path: rsi-system-agent/rsi-skills
           token: ${{ secrets.RSI_REPO_READ_TOKEN }}
           persist-credentials: false
-      - name: Read candidate skill revision
-        if: matrix.mode == 'candidate'
+      - name: Read shared skill revision
+        if: env.SHARED_SKILLS_REF != ''
         id: skills
         working-directory: rsi-system-agent/rsi-skills
         run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Use the same candidate skills in Workflow
-        if: matrix.mode == 'candidate'
+      - name: Use the explicit shared skill revision in Workflow
+        if: env.SHARED_SKILLS_REF != ''
         uses: actions/checkout@v4
         with:
           repository: para-rsi/rsi-skills
@@ -92,6 +93,7 @@ jobs:
         env:
           MODE: ${{ matrix.mode }}
           AGENT_SKILLS_PIN: ${{ steps.agent.outputs.skills_revision }}
+          SHARED_SKILLS_REVISION: ${{ steps.skills.outputs.revision }}
         run: |
           python3 - <<'PY'
           import json
@@ -109,14 +111,17 @@ jobs:
           actual = {path: revision(path) for path in paths}
           expected = os.environ["SOURCE_SHA"]
           mode = os.environ["MODE"]
+          shared = os.environ["SHARED_SKILLS_REVISION"]
           assert actual["../rsi-system-agent"] == expected, "Agent checkout differs from the PR or push SHA"
-          if mode == "pinned":
+          if shared:
+              assert actual["../rsi-system-agent/rsi-skills"] == shared, "Agent skills differ from the shared revision"
+              assert actual["../rsi-system-workflow/rsi-skills"] == shared, "Workflow skills differ from the shared revision"
+          else:
               assert actual["../rsi-system-agent/rsi-skills"] == os.environ["AGENT_SKILLS_PIN"], "Agent skills differ from the pinned gitlink"
               assert actual["../rsi-system-workflow/rsi-skills"] == revision("../rsi-system-workflow", "HEAD:rsi-skills"), "Workflow skills differ from the pinned gitlink"
-          else:
-              assert actual["../rsi-system-agent/rsi-skills"] == actual["../rsi-system-workflow/rsi-skills"], "Candidate skills differ between checkouts"
           report = {"source_repository": os.environ["SOURCE_REPOSITORY"],
-                    "source_sha": expected, "mode": mode, "commits": actual}
+                    "source_sha": expected, "mode": mode, "commits": actual,
+                    "shared_skills_revision": shared or None}
           version_report = json.dumps(report, indent=2)
           Path("compatibility-versions.json").write_text(version_report + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -132,6 +137,20 @@ jobs:
           bash .github/network.sh uv sync --locked
           bash .github/network.sh uv sync --project ../rsi-system-agent --locked
           bash .github/network.sh uv sync --project ../rsi-system-workflow --locked
+      - name: Update the retired Skill name in the Agent fixture
+        working-directory: kaggle-auto
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          fixture = Path("tests/test_frameworks.py")
+          source = fixture.read_text()
+          old = "'read','rsi-using-skills','--events'"
+          current = "'read','rsi-kaggle-ops','--events'"
+          if source.count(old) != 1:
+              raise SystemExit("Unexpected Agent fixture in the pinned Kaggle-auto checkout")
+          fixture.write_text(source.replace(old, current))
+          PY
       - name: Run the shared offline compatibility tests
         working-directory: kaggle-auto
         env:
