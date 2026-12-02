@@ -53,26 +53,11 @@ DEFAULT_AGENT_PYTHON = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.ven
 DEFAULT_GLOBAL_M_PATH = Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md")
 DEFAULT_HISTORY_SCAN_ROOTS = (Path("/mnt/disk3/zengzhitao"),)
 
-_COMPETITION_ALIAS_TOKENS: dict[str, tuple[str, ...]] = {
-    "obscura": ("obscura", "ob_r", "ob_v3"),
-    "enveda-casmi26-molecule-id-mass-spectra": ("enveda", "casmi26"),
-    "google-verifiable-quantum-circuit-compilation": ("quantum", "rsi-qc-"),
-    "santa-2026": ("santa-2026", "santa_2026", "santa135k", "santa-r"),
-    "climx-main-track": ("climx",),
-    "squares-in-squares": ("squares",),
-    "gemma-4-developer-agent": ("gemma4", "gemma-4"),
-    "name-that-llm": ("name-that-llm", "name_that_llm", "ntl-r"),
-    "neurips-2026-smart-buildings": ("smart-buildings", "smart_buildings"),
-    "low-cost-motor-imagery-decoding-for-rehab": ("eeg-single",),
-    "low-cost-motor-imagery-decoding-for-rehab-cross-subject": ("ee-mi", "eeg_r", "eeg_v3"),
-    "memecoins-pump-or-dump": ("memecoins",),
-    "soil-grain-size-from-photos": ("soil-r", "soil_v"),
-}
 _SKIP_SCAN_DIR_NAMES = frozenset({
     "data", "hf", "gpu-runtime", "workspaces", "candidates", "evaluations",
     "evidence", "native", "probe", "prior-art", "staged-p", "zoo-out", "repo",
     "__pycache__", ".git", ".venv", "venv", "node_modules", "rsi-shared-hf-cache",
-    "rsi-u31-live-20261130", "rsi-u3-live-20261130", "rsi-gpu-pool", "cache", "out",
+    "rsi-gpu-pool", "cache", "out",
 })
 
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "stopped", "budget_exhausted", "failed"})
@@ -174,20 +159,28 @@ def _default_model_cfg(
     }
 
 
+def _normalize_competition_slug(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
+
+
 def _infer_run_competition(run_root: Path) -> str:
     run_dir = _resolve_run_dir(run_root)
     cfg = _safe_read_json(run_dir / "CONFIG.json") or _safe_read_json(run_root / "LAUNCH_CONFIG.json") or {}
+    launch_cfg = _safe_read_json(run_root / "LAUNCH_CONFIG.json") or {}
+    ledger = _safe_read_json(run_dir / "control" / "MID_LEDGER.json") or {}
     for cand in (
         (cfg.get("mid_submissions") or {}).get("competition"),
         (cfg.get("mcp", {}).get("binding") or {}).get("competition"),
+        cfg.get("competition"),
+        (cfg.get("task") or {}).get("competition"),
+        (launch_cfg.get("mid_submissions") or {}).get("competition"),
+        launch_cfg.get("competition"),
+        ledger.get("competition"),
     ):
         if isinstance(cand, str) and cand.strip():
             return cand.strip().lower()
-    # Fallback for legacy pre-competition-profile runs
-    haystack = f"{run_root.name} {run_root.parent.name} {(cfg.get('task') or {}).get('question', '')}".lower()
-    for canonical, aliases in _COMPETITION_ALIAS_TOKENS.items():
-        if canonical in haystack or any(tok in haystack for tok in aliases):
-            return canonical
     return ""
 
 
@@ -216,23 +209,22 @@ def discover_competition_runs(
 ) -> list[Path]:
     """Fast bounded scan finding all earlier historical runs belonging to `competition`."""
     comp_norm = str(competition or "").strip().lower()
+    comp_slug = _normalize_competition_slug(comp_norm)
     if not comp_norm:
         return []
     excluded = {Path(r).resolve() for r in (exclude_runs or [])}
     excluded_run_dirs = {_resolve_run_dir(r) for r in excluded}
     roots = [Path(r).resolve() for r in (search_roots if search_roots is not None else DEFAULT_HISTORY_SCAN_ROOTS)]
-    aliases = _COMPETITION_ALIAS_TOKENS.get(comp_norm, (comp_norm,))
 
     found: dict[Path, float] = {}
 
-    def _matches(inferred: str, run_root: Path) -> bool:
+    def _matches(inferred: str) -> bool:
         if not inferred:
             return False
         if inferred == comp_norm:
             return True
-        if inferred in aliases or comp_norm in _COMPETITION_ALIAS_TOKENS.get(inferred, ()):
-            return True
-        return False
+        inf_slug = _normalize_competition_slug(inferred)
+        return bool(comp_slug and inf_slug and inf_slug == comp_slug)
 
     def _walk(cur: Path, depth: int, restrict_top_prefix: bool) -> None:
         if depth > max_depth or not cur.is_dir():
@@ -249,7 +241,7 @@ def discover_competition_runs(
                 if completed_only and not _is_run_terminal(rr)[0]:
                     return
                 inf = _infer_run_competition(rr)
-                if _matches(inf, rr):
+                if _matches(inf):
                     found[rr] = _run_started_epoch(rr)
             return
         try:
@@ -793,33 +785,148 @@ _RUN_ROOT_RO_EVIDENCE_NAMES = frozenset({
     "director.stderr.log",
 })
 
+_PRIVATE_RO_SUBSTRINGS = (
+    "private-truth",
+    "private_truth",
+    "host-private",
+    "host_private",
+    "private-holdout",
+    "private_holdout",
+    "secret",
+)
+_PRIVATE_RO_EXACT_NAMES = frozenset({"private", "secrets", "credentials"})
 
-def _expand_non_ancestor_ro_paths(raw_ro: str | Path, workspace: Path) -> list[str]:
-    """Return read-only mount path(s) for `raw_ro` without ever mounting an ancestor of `workspace` RO.
 
-    When `raw_ro` is a strict ancestor of `workspace` (e.g. `run_root` containing `out_dir/tree_ws`),
-    expand it into its safe non-ancestor read-only evidence children (`run/`, `prior-art/`, `*-docs/`, etc.)
-    so native U turns can still read the current round's raw receipts without overlaying `workspace` RO.
+def _is_private_path_component(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    if low in _PRIVATE_RO_EXACT_NAMES:
+        return True
+    return any(tok in low for tok in _PRIVATE_RO_SUBSTRINGS)
+
+
+def _is_private_path(p: Path) -> bool:
+    return any(_is_private_path_component(part) for part in p.parts)
+
+
+def _collect_forbidden_ro_roots(root: Path) -> list[Path]:
+    """Collect declared `forbidden_symlink_roots` and private-truth children under a run root."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(raw: str | Path) -> None:
+        try:
+            rp = Path(raw).resolve()
+        except OSError:
+            return
+        if rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+
+    if root.is_dir():
+        for cfg_p in (root / "LAUNCH_CONFIG.json", root / "run" / "CONFIG.json", root / "CONFIG.json"):
+            doc = _safe_read_json(cfg_p)
+            if not isinstance(doc, dict):
+                continue
+            for container in (doc, doc.get("task"), doc.get("native"), doc.get("sandbox")):
+                if not isinstance(container, dict):
+                    continue
+                roots_val = container.get("forbidden_symlink_roots")
+                if isinstance(roots_val, list):
+                    for item in roots_val:
+                        if isinstance(item, str) and item.strip():
+                            _add(item.strip())
+        try:
+            for child in sorted(root.iterdir()):
+                if _is_private_path_component(child.name):
+                    _add(child)
+        except OSError:
+            pass
+    return out
+
+
+def _is_run_container_dir(p: Path) -> bool:
+    """Return True if `p` is a run container root (which may hold private truth or scratch siblings)."""
+    if not p.is_dir():
+        return False
+    if (p / "LAUNCH_CONFIG.json").is_file():
+        return True
+    if (p / "run").is_dir() and (
+        (p / "run" / "STATE.json").is_file()
+        or (p / "run" / "CONFIG.json").is_file()
+        or (p / "run" / "RESULT.json").is_file()
+        or (p / "run" / "events.jsonl").is_file()
+    ):
+        return True
+    try:
+        for child in p.iterdir():
+            if _is_private_path_component(child.name):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _conflicts_with_forbidden(cand: Path, forbidden: list[Path]) -> bool:
+    if _is_private_path(cand):
+        return True
+    for fb in forbidden:
+        if cand == fb or cand.is_relative_to(fb) or fb.is_relative_to(cand):
+            return True
+    return False
+
+
+def _expand_non_ancestor_ro_paths(
+    raw_ro: str | Path,
+    workspace: Path,
+    *,
+    forbidden_roots: list[Path] | None = None,
+) -> list[str]:
+    """Return safe read-only mount path(s) for `raw_ro` without exposing private truth or workspace ancestors.
+
+    Always expands run containers (current, historical, or cross-wave) into allowlisted safe evidence
+    children (`run/`, `prior-art/`, `run-meta/`, `gpu-evidence/`, `*-docs/`, `LAUNCH_CONFIG.json`, etc.)
+    while strictly excluding `host-private-truth`, `*private*`, `*secret*`, `post-round-u`, any declared
+    `forbidden_symlink_roots`, and any ancestor of `workspace` or of a forbidden root.
     """
     ro_p = Path(raw_ro).resolve()
     ws_p = Path(workspace).resolve()
-    if ws_p == ro_p:
+    if ws_p == ro_p or not ro_p.exists():
         return []
-    if not ws_p.is_relative_to(ro_p):
+    forbidden = list(forbidden_roots or [])
+    for fb in _collect_forbidden_ro_roots(ro_p):
+        if fb not in forbidden:
+            forbidden.append(fb)
+    if _is_private_path(ro_p) or any(ro_p == fb or ro_p.is_relative_to(fb) for fb in forbidden):
+        return []
+
+    contains_forbidden = any(fb.is_relative_to(ro_p) for fb in forbidden)
+    must_expand = ws_p.is_relative_to(ro_p) or _is_run_container_dir(ro_p) or contains_forbidden
+    if not must_expand:
         return [str(ro_p)]
     expanded: list[str] = []
     if not ro_p.is_dir():
         return expanded
-    for child in sorted(ro_p.iterdir()):
+    try:
+        children = sorted(ro_p.iterdir())
+    except OSError:
+        return expanded
+    for child in children:
+        cname = child.name
+        if _is_private_path_component(cname):
+            continue
+        if not (cname in _RUN_ROOT_RO_EVIDENCE_NAMES or cname.endswith("-docs")):
+            continue
         try:
             child_res = child.resolve()
         except OSError:
             continue
         if ws_p == child_res or ws_p.is_relative_to(child_res):
             continue
-        cname = child.name
-        if cname in _RUN_ROOT_RO_EVIDENCE_NAMES or cname.endswith("-docs"):
-            expanded.append(str(child_res))
+        if _conflicts_with_forbidden(child_res, forbidden):
+            continue
+        expanded.append(str(child_res))
     return expanded
 
 
@@ -878,10 +985,15 @@ def _invoke_native_u_turn(
     uv_py_root = Path.home() / ".local/share/uv/python"
     if uv_py_root.is_dir():
         extra_py_ro.append(str(uv_py_root))
+    forbidden_all: list[Path] = []
+    for raw_ro in readonly_paths:
+        for fb in _collect_forbidden_ro_roots(Path(raw_ro).resolve()):
+            if fb not in forbidden_all:
+                forbidden_all.append(fb)
     readonly_all: list[str] = []
     seen_ro: set[str] = set()
     for raw_ro in [*readonly_paths, *extra_py_ro]:
-        for expanded_ro in _expand_non_ancestor_ro_paths(raw_ro, workspace):
+        for expanded_ro in _expand_non_ancestor_ro_paths(raw_ro, workspace, forbidden_roots=forbidden_all):
             if expanded_ro not in seen_ro:
                 seen_ro.add(expanded_ro)
                 readonly_all.append(expanded_ro)
@@ -1232,6 +1344,12 @@ def run_u_cycle(
         "started_utc": datetime.now(timezone.utc).isoformat(),
     }
 
+    all_forbidden_ro: list[Path] = []
+    for rr in [*run_roots, *earlier_runs]:
+        for fb in _collect_forbidden_ro_roots(rr):
+            if fb not in all_forbidden_ro:
+                all_forbidden_ro.append(fb)
+
     try:
         # ------------------------------------------------------------------
         # Track B: Auto-Update Competition Trajectory Tree (`<slug>_TREE.md`)
@@ -1240,17 +1358,16 @@ def run_u_cycle(
             tree_path = Path(tree_path).resolve()
             tree_ws = out_dir / "tree_ws"
             tree_ws.mkdir(parents=True, exist_ok=True)
-            # Mount current runs (expanded into non-ancestor RO evidence subpaths when out_dir sits under run_root)
-            # + wave pack + earlier index + up to 10 most recent earlier runs RO
+            # Always expand run containers into allowlisted safe evidence subpaths (never expose private truth)
             ro_tree: list[str] = [str(wave_dir)]
             for r in run_roots:
-                ro_tree.extend(_expand_non_ancestor_ro_paths(r, tree_ws))
+                ro_tree.extend(_expand_non_ancestor_ro_paths(r, tree_ws, forbidden_roots=all_forbidden_ro))
             for r in earlier_runs[-10:]:
-                ro_tree.extend(_expand_non_ancestor_ro_paths(r, tree_ws))
+                ro_tree.extend(_expand_non_ancestor_ro_paths(r, tree_ws, forbidden_roots=all_forbidden_ro))
             if earlier_index:
-                ro_tree.append(str(Path(earlier_index["md_path"]).parent))
+                ro_tree.extend(_expand_non_ancestor_ro_paths(Path(earlier_index["md_path"]).parent, tree_ws, forbidden_roots=all_forbidden_ro))
             if tree_path.is_file():
-                ro_tree.append(str(tree_path.parent))
+                ro_tree.extend(_expand_non_ancestor_ro_paths(tree_path.parent, tree_ws, forbidden_roots=all_forbidden_ro))
             ro_tree = list(dict.fromkeys(ro_tree))
 
             validation: dict[str, Any] = {"passed": False, "errors": ["not_run"]}
@@ -1327,9 +1444,9 @@ def run_u_cycle(
             )
             ro_gen: list[str] = [str(wave_dir)]
             for r in run_roots:
-                ro_gen.extend(_expand_non_ancestor_ro_paths(r, wt_dir))
+                ro_gen.extend(_expand_non_ancestor_ro_paths(r, wt_dir, forbidden_roots=all_forbidden_ro))
             if global_m_path and Path(global_m_path).is_file():
-                ro_gen.append(str(Path(global_m_path).resolve().parent))
+                ro_gen.extend(_expand_non_ancestor_ro_paths(Path(global_m_path).resolve().parent, wt_dir, forbidden_roots=all_forbidden_ro))
             ro_gen = list(dict.fromkeys(ro_gen))
 
             comp_terms = sorted(set(grounding.get("competitions", []) + grounding.get("target_columns", [])))
@@ -1426,7 +1543,7 @@ def run_u_cycle(
                         global_m_cand = pr_review_dir / "PROPOSED_GLOBAL_M_INDEX.md"
                         global_m_cand.write_text(proposed_m_text, encoding="utf-8")
                         cand_m_text = proposed_m_text
-                        # Global M allows parenthetical competition name tags like `(Obscura R9)` in evidence_runs,
+                        # Global M allows parenthetical run tags like `(comp-slug R9)` in evidence_runs,
                         # so strictly forbid competition-specific target column names.
                         global_m_check = validate_global_pm_update(
                             cand_m_text,

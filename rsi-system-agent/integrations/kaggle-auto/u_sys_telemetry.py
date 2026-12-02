@@ -268,6 +268,14 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         if isinstance(start_ep_run, (int, float)) and isinstance(end_ep_run, (int, float))
         else None
     )
+    deadline_ep_cfg = (cfg.get("budget") or {}).get("deadline_epoch")
+    budget_wall_minutes = (
+        round(max(0.0, float(deadline_ep_cfg) - float(start_ep_run)) / 60.0, 1)
+        if isinstance(deadline_ep_cfg, (int, float))
+        and isinstance(start_ep_run, (int, float))
+        and float(deadline_ep_cfg) > float(start_ep_run)
+        else None
+    )
     gpu_zero_used_elapsed_min = (
         elapsed_minutes
         if (float(gpu_budget) > 0 and gpu_used <= 0.0 and elapsed_minutes is not None and elapsed_minutes >= 25.0)
@@ -290,6 +298,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "status": state.get("status"),
         "phase": state.get("phase"),
         "elapsed_minutes": elapsed_minutes,
+        "budget_wall_minutes": budget_wall_minutes,
         "cost_closed_epoch_set": cost_closed_epoch_set,
         "model_requests": int(cost.get("model_requests") or 0),
         "stderr_bytes": stderr_bytes,
@@ -604,12 +613,18 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float, *, start_ep
         )
     )
     mid_items = mid_ledger.get("items") if isinstance(mid_ledger.get("items"), dict) else {}
-    mid_enabled = bool((cfg.get("mid_submissions") or {}).get("enabled"))
+    mid_cfg = cfg.get("mid_submissions") if isinstance(cfg.get("mid_submissions"), dict) else {}
+    mid_enabled = bool(mid_cfg.get("enabled"))
     mid_is_kernels_only = bool(
         mid_quota.get("is_kernels_only")
         or mid_ledger.get("is_kernels_only")
-        or (cfg.get("mid_submissions") or {}).get("is_kernels_only")
+        or mid_cfg.get("is_kernels_only")
     )
+    queue_stall_s = float(mid_cfg.get("queue_stall_seconds") or 2700.0)
+    kernels_stall_s = float(mid_cfg.get("kernels_stall_seconds") or 21600.0)
+    kernels_slow_s = float(mid_cfg.get("kernels_slow_infer_seconds") or 2700.0)
+    direct_stall_s = float(mid_cfg.get("direct_score_stall_seconds") or 3300.0)
+    late_window_frac = float(mid_cfg.get("late_window_fraction") or 0.50)
     mid_quota_status = str(mid_quota.get("status") or ("disabled" if not mid_enabled else "unknown"))
     mid_quota_reason = str(mid_quota.get("reason") or "")
     now_ep = time.time()
@@ -677,22 +692,20 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float, *, start_ep
                 item_ko = bool(item.get("is_kernels_only") or mid_is_kernels_only)
                 rec = {"key": k_item, "phase": ph, "wait_min": wait_m, "ref": item.get("submission_ref")}
                 if ph in ("queued", "pending", "dedup_wait"):
-                    # Waiting >45m before submission indicates genuine queue blockage.
-                    if age_s > 2700.0:
+                    if age_s > queue_stall_s:
                         mid_stalled_items.append(rec)
                 elif ph in ("dataset_push", "dataset_wait", "kernel_push", "submit_pending"):
-                    # Upload/indexing/submit steps should not hang >45m.
-                    if age_s > 2700.0:
+                    if age_s > queue_stall_s:
                         mid_stalled_items.append(rec)
                 elif item_ko:
-                    # Type C Kernels-Only kernel_wait/score_wait takes 1-6h; only >6h is a true stall.
-                    if age_s > 21600.0:
+                    # Kernels-only remote execution runs longer than direct-file scoring.
+                    if age_s > kernels_stall_s:
                         mid_stalled_items.append(rec)
-                    elif age_s > 2700.0:
+                    elif age_s > kernels_slow_s:
                         mid_slow_infer_items.append(rec)
                 else:
-                    # Heavy non-Type C evaluators (e.g. Quantum ~38m, 3LC ~44m) finish under 55m.
-                    if age_s > 3300.0:
+                    # Non-kernels direct-file scoring evaluators use a configurable stall threshold.
+                    if age_s > direct_stall_s:
                         mid_stalled_items.append(rec)
         elif ph in ("failed", "rejected", "error") or (isinstance(item.get("delivery_check"), dict) and item["delivery_check"].get("valid") is False):
             mid_failed_count += 1
@@ -713,6 +726,8 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float, *, start_ep
         "mid_quota_status": mid_quota_status,
         "mid_quota_reason": mid_quota_reason,
         "mid_scored_count": mid_scored_count,
+        "non_t0_mid_scored_count": len(mid_scores_vals),
+        "mid_late_window_fraction": late_window_frac,
         "mid_pending_count": mid_pending_count,
         "mid_pending_items": mid_pending_items,
         "mid_failed_count": mid_failed_count,
@@ -784,6 +799,10 @@ def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float, *, s
         thresh_ref = ((cfg.get("task") or {}).get("metrics") or {}).get("threshold_reference")
         if isinstance(thresh_ref, (int, float)):
             t0_dev_score = float(thresh_ref)
+    if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+        rp_ref = startpoint_lineage.get("runnable_code_parent")
+        if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
+            t0_dev_score = float(rp_ref["dev_score"])
     if t0_dev_score is None and isinstance(startpoint_lineage, dict):
         hist = startpoint_lineage.get("historical_anchor")
         if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
@@ -862,7 +881,7 @@ def _inspect_selection_quality(
     for k_item, item in mid_items.items():
         if isinstance(item, dict) and item.get("phase") == "scored" and isinstance(item.get("public_score"), (int, float)):
             sc = float(item["public_score"])
-            for mk in (item.get("candidate_record_id"), item.get("candidate"), item.get("task_id"), k_item):
+            for mk in (item.get("candidate_record_id"), item.get("candidate"), k_item):
                 if isinstance(mk, str) and mk.strip():
                     scored_by_key[mk.strip()] = sc
 

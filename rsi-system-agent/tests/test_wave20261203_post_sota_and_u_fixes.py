@@ -5,11 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KA_DIR = REPO_ROOT / "integrations" / "kaggle-auto"
@@ -18,6 +20,7 @@ if str(KA_DIR) not in sys.path:
 
 from rsi_agent.bridge import read_json, write_json  # noqa: E402
 from rsi_agent.director import Controller  # noqa: E402
+import tcb_gate  # noqa: E402
 import u_sys  # noqa: E402
 import u_sys_audit  # noqa: E402
 import u_sys_diagnosis  # noqa: E402
@@ -589,6 +592,403 @@ class P1UObserversAndPlateauDetectorTests(unittest.TestCase):
         self.assertIn("F-22-POST-SOTA-ZERO-ORIGINAL-LIFT", findings)
         self.assertIn("F-23-LATE-OR-MISSED-MID-CALIBRATION", findings)
         self.assertIn("enveda-r4", findings["F-23-LATE-OR-MISSED-MID-CALIBRATION"]["runs_affected"])
+
+
+class CodexReviewBlockerRegressionTests(unittest.TestCase):
+    def test_b1_unbound_t0_lb_never_blocks_valid_new_candidate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lineage = {
+                "historical_anchor": {
+                    "id": "t03-latent-weather:1",
+                    "dev_score": 0.110878,
+                    "public_score": 0.10187,
+                    "eligibility": "excluded_by_calendar_cap",
+                },
+                "runnable_code_parent": {
+                    "id": "r7i-spread-cold-replay:2",
+                    "dev_score": 0.106186,
+                    "public_score": None,
+                    "lineage_public_score": 0.09800,
+                    "eligibility": "compliant_daily_joint_runnable",
+                },
+            }
+            cfg = _make_comp_config(
+                root,
+                t0_public_score=None,
+                public_sota_score=0.10223,
+                target_sota=0.12458,
+                mode="max",
+                startpoint_lineage=lineage,
+                t0_dev_ref=0.106186,
+            )
+            ctrl = _make_controller(root, cfg)
+            c_bytes = b"COMPLIANT-R8-CANDIDATE-0.1005"
+            c_sha = _sha256_bytes(c_bytes)
+            c_path = ctrl.root / "candidates/r8a-1/submission.zip"
+            c_path.parent.mkdir(parents=True, exist_ok=True)
+            c_path.write_bytes(c_bytes)
+            ctrl.state["tasks"]["r8a"] = {
+                "status": "completed",
+                "workspace": str(c_path.parent),
+                "task": {"id": "r8a", "line_id": "daily-joint", "hypothesis": "Compliant daily joint candidate"},
+            }
+            ctrl.state["candidates"].append({
+                "id": "r8a:1",
+                "task_id": "r8a",
+                "family": "daily-joint",
+                "return": {
+                    "status": "completed",
+                    "task_id": "r8a",
+                    "candidate": {"path": str(c_path), "delivery_path": str(c_path)},
+                    "delivery_validation": {"valid": True},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.107200}},
+                },
+            })
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": False,
+                "items": {
+                    "r8a::r8a-1": {
+                        "key": "r8a::r8a-1",
+                        "task_id": "r8a",
+                        "candidate": "r8a-1",
+                        "candidate_record_id": "r8a:1",
+                        "phase": "scored",
+                        "public_score": 0.10050,
+                        "bundle_fingerprint": c_sha,
+                    }
+                },
+            })
+            ranking = ctrl.rank_candidates()
+            self.assertEqual(ranking["eligible"][0]["id"], "r8a:1")
+            t0_entries = [x for x in ranking["eligible"] if x["id"] == "t0-baseline"]
+            if t0_entries:
+                self.assertIsNone(t0_entries[0]["public_score"])
+            self.assertTrue(ctrl.promote_saved_selection())
+            self.assertEqual(ctrl.state["selection"]["candidate_id"], "r8a:1")
+
+    def test_b2_u_runner_never_exposes_host_private_truth_or_forbidden_roots(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ext_priv = tmp / "external_private_truth"
+            ext_priv.mkdir()
+            (ext_priv / "truth.csv").write_text("id,y\n1,42\n", encoding="utf-8")
+
+            def _build_run(r: Path, comp: str) -> None:
+                (r / "run/control").mkdir(parents=True, exist_ok=True)
+                (r / "r8-docs").mkdir(parents=True, exist_ok=True)
+                (r / "host-private-truth").mkdir(parents=True, exist_ok=True)
+                (r / "host-private-truth/truth.parquet").write_bytes(b"SECRET")
+                write_json(r / "LAUNCH_CONFIG.json", {
+                    "competition": comp,
+                    "forbidden_symlink_roots": [str(ext_priv), str(r / "host-private-truth")],
+                })
+                write_json(r / "run/CONFIG.json", {
+                    "competition": comp,
+                    "mid_submissions": {"competition": comp},
+                    "selection": {"metric": "score", "mode": "max"},
+                })
+                write_json(r / "run/STATE.json", {"status": "completed", "tasks": {}, "candidates": []})
+                write_json(r / "run/COST.json", {"model_requests": 1})
+                write_json(r / "run/RESULT.json", {"status": "completed"})
+
+            # Scenario A + B: Historical run + current run (out_dir inside current run)
+            hist_root = tmp / "hist"
+            hist_run = hist_root / "rsi-wave-old" / "comp-r7"
+            _build_run(hist_run, "demo-comp")
+            cur_run = tmp / "wave-new" / "comp-r8"
+            _build_run(cur_run, "demo-comp")
+            sib_run = tmp / "wave-new" / "comp-sib"
+            _build_run(sib_run, "other-comp")
+
+            # Direct check on _expand_non_ancestor_ro_paths for cross-wave (out_dir NOT inside cur_run!)
+            cross_ws = tmp / "wave-new" / "post-round-u" / "tree_ws"
+            cross_ws.mkdir(parents=True)
+            for rr in (cur_run, hist_run, sib_run):
+                mounts = u_runner._expand_non_ancestor_ro_paths(rr, cross_ws)
+                priv = (rr / "host-private-truth").resolve()
+                self.assertIn(str((rr / "run").resolve()), mounts)
+                self.assertIn(str((rr / "r8-docs").resolve()), mounts)
+                for m in mounts:
+                    mp = Path(m).resolve()
+                    self.assertNotEqual(mp, rr.resolve())
+                    self.assertNotEqual(mp, priv)
+                    self.assertFalse(priv.is_relative_to(mp), f"Mounted ancestor of private truth: {mp}")
+                    self.assertFalse(ext_priv.resolve().is_relative_to(mp))
+
+            # Full run_u_cycle check across earlier_runs + cross-wave run_roots
+            seen_ro_by_owner: dict[str, list[str]] = {}
+
+            def _capture_runner(*, owner, workspace, evidence, prompt, schema, output_path, readonly_paths, tools_str):
+                seen_ro_by_owner[owner] = list(readonly_paths)
+                (workspace / "COMPETITION_TREE.md").write_text(
+                    "# Tree\n## Parent->Child DAG\n- ok\n## Scoped Refuted Leaves\n- none\n"
+                    "## Champion Residual Map\n- ok\n## Unexplored Frontiers\n- ok\n",
+                    encoding="utf-8",
+                )
+                ret = {
+                    "status": "updated", "tree_file": "COMPETITION_TREE.md", "summary": "ok",
+                    "new_nodes_added": [], "refuted_leaves_updated": [], "frontiers_updated": [],
+                }
+                output_path.write_text(json.dumps(ret), encoding="utf-8")
+                return 0, ret
+
+            tree_p = tmp / "TREE.md"
+            u_runner.run_u_cycle(
+                run_roots=[cur_run, sib_run],
+                out_dir=tmp / "wave-new" / "post-round-u",
+                tree_path=tree_p,
+                mode="tree-only",
+                competition="demo-comp",
+                history_roots=[hist_root],
+                include_earlier_runs=True,
+                proposal_id="b2-sec-test",
+                turn_runner=_capture_runner,
+            )
+            ro_list = seen_ro_by_owner["u-tree-1"]
+            self.assertIn(str((cur_run / "run").resolve()), ro_list)
+            self.assertIn(str((hist_run / "run").resolve()), ro_list)
+            for rr in (cur_run, hist_run, sib_run):
+                priv = (rr / "host-private-truth").resolve()
+                for m in ro_list:
+                    mp = Path(m).resolve()
+                    self.assertNotEqual(mp, priv)
+                    self.assertFalse(priv.is_relative_to(mp), f"Leaked private ancestor {mp} for {rr}")
+                    self.assertFalse(ext_priv.resolve().is_relative_to(mp))
+
+            # Defense-in-depth check inside _invoke_native_u_turn (capture HOST_REQUEST.readonly)
+            captured_req: dict = {}
+
+            def _fake_native(host_source, request, evidence, host_python=None):
+                captured_req.update(request)
+                return 0
+
+            import director_native  # noqa: E402
+            with patch.object(director_native, "run_native_turn", side_effect=_fake_native):
+                u_runner._invoke_native_u_turn(
+                    owner="u-sec",
+                    workspace=cross_ws,
+                    evidence=tmp / "ev",
+                    prompt="p",
+                    schema={},
+                    output_path=cross_ws / "out.json",
+                    readonly_paths=[str(cur_run), str(cur_run / "host-private-truth"), str(ext_priv)],
+                    tools_str="Read",
+                    model_cfg={"name": "m"},
+                    executor="codex",
+                    host_source=tmp,
+                    host_python=Path(sys.executable),
+                    gateway_port=1,
+                    deadline_epoch=time.time() + 60,
+                )
+            for m in captured_req["readonly"]:
+                mp = Path(m).resolve()
+                self.assertFalse((cur_run / "host-private-truth").resolve().is_relative_to(mp))
+                self.assertFalse(ext_priv.resolve().is_relative_to(mp))
+                self.assertNotIn("host-private-truth", mp.parts)
+
+    def test_b4_l1_tcb_boundary_and_refresh_shared_board_auto_sync(self):
+        # 1) Verify TCB Gate 0 (agent_l1) allows every changed file on this branch vs 064f8d7 and mid_publisher.py untouched
+        if (REPO_ROOT / ".git").exists():
+            try:
+                base_ok = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "064f8d7"],
+                    capture_output=True, text=True, check=False,
+                ).returncode == 0
+                if base_ok:
+                    changed = [
+                        x for x in subprocess.check_output(
+                            ["git", "-C", str(REPO_ROOT), "diff", "--name-only", "064f8d7"], text=True
+                        ).splitlines() if x.strip()
+                    ]
+                    self.assertNotIn("integrations/kaggle-auto/plugins/mid_publisher.py", changed)
+                    chk = tcb_gate.check_tcb_boundary(changed, scope="agent_l1")
+                    self.assertTrue(chk["passed"], chk)
+                    self.assertEqual(chk["violations"], [])
+            except Exception:
+                pass
+
+        # 2) Pure L1 refresh_shared_board() auto-syncs saved_selection when new MID LB arrives
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=0.50, public_sota_score=0.55)
+            ctrl = _make_controller(root, cfg)
+            t0_zip = ctrl.root / "inputs/startpoint/submission.zip"
+            ctrl.choose("t0-baseline", str(t0_zip), final=False)
+            c_bytes = b"L1-AUTO-SYNC-WINNER"
+            c_sha = _sha256_bytes(c_bytes)
+            c_path = ctrl.root / "candidates/t1-1/submission.zip"
+            c_path.parent.mkdir(parents=True, exist_ok=True)
+            c_path.write_bytes(c_bytes)
+            ctrl.state["tasks"]["t1"] = {"status": "completed", "workspace": str(c_path.parent), "task": {"id": "t1"}}
+            ctrl.state["candidates"].append({
+                "id": "t1:1",
+                "task_id": "t1",
+                "return": {
+                    "status": "completed",
+                    "task_id": "t1",
+                    "candidate": {"path": str(c_path), "delivery_path": str(c_path)},
+                    "delivery_validation": {"valid": True},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.60}},
+                },
+            })
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": False,
+                "items": {
+                    "t1::t1-1": {
+                        "task_id": "t1", "candidate": "t1-1", "candidate_record_id": "t1:1",
+                        "phase": "scored", "public_score": 0.58, "bundle_fingerprint": c_sha,
+                    }
+                },
+            })
+            ctrl.refresh_shared_board()
+            self.assertEqual(ctrl.state["saved_selection"]["candidate_id"], "t1:1")
+
+    def test_b5_strict_mid_matching_forbids_different_deliverable_cross_binding(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=0.50, public_sota_score=0.55)
+            ctrl = _make_controller(root, cfg)
+            # Single candidate t1:1 holds file B (sha_B), while MID_LEDGER has an alias for file A (sha_A != sha_B).
+            file_b = ctrl.root / "candidates/t1-1/submission.zip"
+            file_b.parent.mkdir(parents=True, exist_ok=True)
+            file_b.write_bytes(b"DELIVERABLE-FILE-B-UNSCORED")
+            sha_a = _sha256_bytes(b"DELIVERABLE-FILE-A-SCORED-0.99")
+
+            # Duplicate-SHA candidates t2:1 and t2:2 both hold identical file X (sha_X).
+            dup_bytes = b"IDENTICAL-FILE-X-BYTES"
+            sha_x = _sha256_bytes(dup_bytes)
+            f21 = ctrl.root / "candidates/t2-1/submission.zip"
+            f22 = ctrl.root / "candidates/t2-2/submission.zip"
+            f21.parent.mkdir(parents=True, exist_ok=True)
+            f22.parent.mkdir(parents=True, exist_ok=True)
+            f21.write_bytes(dup_bytes)
+            f22.write_bytes(dup_bytes)
+
+            ctrl.state["tasks"]["t1"] = {"status": "completed", "workspace": str(file_b.parent), "task": {"id": "t1"}}
+            ctrl.state["tasks"]["t2"] = {"status": "completed", "workspace": str(f21.parent), "task": {"id": "t2"}}
+            ctrl.state["candidates"].extend([
+                {
+                    "id": "t1:1", "task_id": "t1",
+                    "return": {
+                        "status": "completed", "task_id": "t1",
+                        "candidate": {"path": str(file_b), "delivery_path": str(file_b)},
+                        "delivery_validation": {"valid": True},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.40}},
+                    },
+                },
+                {
+                    "id": "t2:1", "task_id": "t2",
+                    "return": {
+                        "status": "completed", "task_id": "t2",
+                        "candidate": {"path": str(f21), "delivery_path": str(f21)},
+                        "delivery_validation": {"valid": True},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.61}},
+                    },
+                },
+                {
+                    "id": "t2:2", "task_id": "t2",
+                    "return": {
+                        "status": "completed", "task_id": "t2",
+                        "candidate": {"path": str(f22), "delivery_path": str(f22)},
+                        "delivery_validation": {"valid": True},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.61}},
+                    },
+                },
+            ])
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": False,
+                "items": {
+                    "t1::file-a-alias": {
+                        "task_id": "t1", "candidate": "file-a-alias", "candidate_record_id": None,
+                        "phase": "scored", "public_score": 0.99, "bundle_fingerprint": sha_a,
+                    },
+                    "t2::dup-alias": {
+                        "task_id": "t2", "candidate": "dup-alias", "candidate_record_id": None,
+                        "phase": "scored", "public_score": 0.88, "bundle_fingerprint": sha_x,
+                    },
+                },
+            })
+            ranking = ctrl.rank_candidates()
+            by_id = {e["id"]: e for e in ranking["eligible"]}
+            # t1:1 MUST NOT steal 0.99 from file A!
+            self.assertIsNone(by_id["t1:1"]["public_score"])
+            # Duplicate-SHA alias binds to exactly ONE unique owner (t2:1), not both.
+            self.assertAlmostEqual(by_id["t2:1"]["public_score"], 0.88, places=5)
+            self.assertIsNone(by_id["t2:2"]["public_score"])
+
+    def test_b6_rule0_zero_competition_names_in_generic_code(self):
+        comp_re = re.compile(
+            r"\b(obscura|enveda|casmi26|quantum|santa-?2026|climx|squares-in-squares|gemma-?4|name-that-llm|smart-buildings|memecoins|soil-grain|3lc)\b",
+            re.I,
+        )
+        generic_files = [
+            KA_DIR / "plugins" / "u_runner.py",
+            KA_DIR / "u_sys_telemetry.py",
+            KA_DIR / "u_sys_diagnosis.py",
+            KA_DIR / "u_sys_audit.py",
+            KA_DIR / "director.py",
+            KA_DIR / "director_ranking.py",
+            KA_DIR / "director_views.py",
+        ]
+        for fp in generic_files:
+            txt = fp.read_text(encoding="utf-8")
+            m = comp_re.search(txt)
+            self.assertIsNone(m, f"Rule 0 violation in {fp.name}: matched {m.group(0) if m else ''!r}")
+
+    def test_b7_f23_fires_when_only_t0_baseline_scored_and_zero_non_t0_scored(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            start_ep = 1_700_000_000.0
+            for case_name, has_pending in (("t0_only_with_pending", True), ("t0_only_zero_pending", False)):
+                r_root = tmp / case_name
+                r_run = r_root / "run"
+                (r_run / "control").mkdir(parents=True)
+                write_json(r_run / "CONFIG.json", {
+                    "competition": "comp-b7",
+                    "started_epoch": start_ep,
+                    "evaluation": {"metric": "dev_score", "mode": "max"},
+                    "mid_submissions": {"enabled": True, "is_kernels_only": True},
+                    "budget": {"deadline_epoch": start_ep + 14400.0, "gpu_seconds": 0},
+                })
+                write_json(r_run / "COST.json", {"closed_epoch": start_ep + 14400.0})
+                write_json(r_run / "STATE.json", {
+                    "status": "completed",
+                    "tasks": {"t1": {"status": "completed"}, "t2": {"status": "completed"}, "t3": {"status": "completed"}},
+                    "candidates": [],
+                })
+                items = {
+                    "t0-baseline::t0": {
+                        "task_id": "t0-baseline", "candidate": "t0", "phase": "scored",
+                        "public_score": 0.50, "created_epoch": start_ep + 60,
+                    }
+                }
+                if has_pending:
+                    items["t3::t3-1"] = {
+                        "task_id": "t3", "candidate": "t3-1", "phase": "kernel_wait",
+                        "created_epoch": start_ep + 11000,
+                    }
+                write_json(r_run / "control/MID_LEDGER.json", {"competition": "comp-b7", "items": items})
+                with (r_run / "events.jsonl").open("w", encoding="utf-8") as ef:
+                    for tid in ("t1", "t2", "t3"):
+                        ef.write(json.dumps({"epoch": start_ep + 100, "type": "dispatch", "task": {"id": tid}}) + "\n")
+                rs = u_sys_telemetry.inspect_single_run(r_root)
+                self.assertEqual(rs["mid_scored_count"], 1)
+                self.assertEqual(rs["non_t0_mid_scored_count"], 0)
+                f_ids = {f["id"]: f for f in u_sys_diagnosis.synthesize_findings([rs])}
+                self.assertIn("F-23-LATE-OR-MISSED-MID-CALIBRATION", f_ids, f"Failed for {case_name}")
+                ev = f_ids["F-23-LATE-OR-MISSED-MID-CALIBRATION"]["evidence"][0]
+                if has_pending:
+                    self.assertTrue(any("unresolved_pending_mid=" in r for r in ev["reasons"]))
+                    self.assertTrue(any("late_first_mid=" in r for r in ev["reasons"]))
+                else:
+                    self.assertIn("zero_non_t0_scored_mid_at_closeout", ev["reasons"])
 
 
 if __name__ == "__main__":

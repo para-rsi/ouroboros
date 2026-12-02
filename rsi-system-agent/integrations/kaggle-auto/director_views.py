@@ -241,6 +241,8 @@ def _exploration_health(controller, scores=None, ranking=None):
     thresh_ref = ((controller.config.get('task') or {}).get('metrics') or {}).get('threshold_reference')
     if type(thresh_ref) in (int, float) and math.isfinite(thresh_ref):
         t0_dev_val = float(thresh_ref)
+    elif runnable_parent_dev is not None:
+        t0_dev_val = runnable_parent_dev
     elif hist_anchor and type(hist_anchor.get('dev_score')) in (int, float) and math.isfinite(hist_anchor['dev_score']):
         t0_dev_val = float(hist_anchor['dev_score'])
 

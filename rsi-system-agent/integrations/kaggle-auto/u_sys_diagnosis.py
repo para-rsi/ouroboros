@@ -744,7 +744,7 @@ def _research_outcome_findings(run_summaries):
             "recommended_fix": "Treat as a competition-level research plateau (decoupled from NO_PR_NEEDED): record structural ceilings in the competition TREE and pivot to representation/formulation changes on verified strong parents.",
         })
 
-    # F-23: Late or missed MID calibration at closeout
+    # F-23: Late or missed non-T0 MID calibration at closeout
     late_mids = []
     for rs in run_summaries:
         if not rs.get("mid_enabled"):
@@ -753,25 +753,48 @@ def _research_outcome_findings(run_summaries):
         pending_items = rs.get("mid_pending_items") or []
         pending_cnt = int(rs.get("mid_pending_count") or 0)
         scored_cnt = int(rs.get("mid_scored_count") or 0)
+        non_t0_scored_cnt = int(
+            rs["non_t0_mid_scored_count"]
+            if rs.get("non_t0_mid_scored_count") is not None
+            else scored_cnt
+        )
         first_frac = rs.get("first_mid_elapsed_fraction")
         first_min = rs.get("first_mid_elapsed_min")
         elapsed_m = rs.get("elapsed_minutes")
+        budget_m = rs.get("budget_wall_minutes")
+        late_frac = float(rs.get("mid_late_window_fraction") or 0.50)
+        is_terminal = str(rs.get("status") or "") in ("completed", "stopped", "budget_exhausted", "failed")
+        elapsed_frac = (
+            (float(elapsed_m) / float(budget_m))
+            if isinstance(elapsed_m, (int, float)) and isinstance(budget_m, (int, float)) and float(budget_m) > 0
+            else None
+        )
+        window_matured = bool(
+            is_terminal
+            or (elapsed_frac is not None and elapsed_frac >= 0.25)
+            or (
+                elapsed_frac is None
+                and isinstance(elapsed_m, (int, float))
+                and float(elapsed_m) > 0
+                and int(rs.get("total_dispatches") or 0) >= 3
+            )
+        )
         if pending_cnt > 0:
             reasons.append(f"unresolved_pending_mid={pending_cnt}")
         if (
             isinstance(first_frac, (int, float))
-            and float(first_frac) >= 0.50
-            and isinstance(elapsed_m, (int, float))
-            and float(elapsed_m) >= 60.0
-            and scored_cnt == 0
+            and float(first_frac) >= late_frac
+            and window_matured
+            and non_t0_scored_cnt == 0
         ):
             reasons.append(f"late_first_mid={first_min}m ({first_frac:.0%}_of_window)")
-        elif scored_cnt == 0 and int(rs.get("total_dispatches") or 0) >= 3 and isinstance(elapsed_m, (int, float)) and float(elapsed_m) >= 60.0:
-            reasons.append("zero_scored_mid_at_closeout")
+        elif non_t0_scored_cnt == 0 and int(rs.get("total_dispatches") or 0) >= 3 and window_matured:
+            reasons.append("zero_non_t0_scored_mid_at_closeout")
         if reasons:
             late_mids.append({
                 "run": rs["run_name"],
                 "mid_scored_count": scored_cnt,
+                "non_t0_mid_scored_count": non_t0_scored_cnt,
                 "mid_pending_count": pending_cnt,
                 "first_mid_elapsed_min": first_min,
                 "first_mid_elapsed_fraction": first_frac,

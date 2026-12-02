@@ -260,6 +260,9 @@ class Controller:
         scores = self._mid_public_score_map()
         receipts = self._mid_ledger_receipts() if self._is_competition() else []
         ranking = self.rank_candidates(scores=scores, ledger_receipts=receipts)
+        # Keep saved_selection synchronized on every board refresh (including MID feedback arrivals)
+        # without requiring any L2 edits to plugins/mid_publisher.py.
+        self.sync_best_saved_selection(ranking=ranking)
         health = self._exploration_health(scores=scores, ranking=ranking)
         t0_lb, _, _, _ = self._t0_public_score(scores=scores, ledger_receipts=receipts)
         plugin = self.plugins.get('diagnostics') or self.plugins.get('hard_gates')
@@ -506,13 +509,14 @@ class Controller:
                 return True
         return False
 
-    def sync_best_saved_selection(self):
+    def sync_best_saved_selection(self, ranking=None):
         """Quietly refresh `saved_selection` to the top ranked eligible candidate without bumping revision."""
         if self.state.get('selection') or self.state.get('status') != 'running':
             return False
         if not (self.config.get('evaluation') or self.config.get('selection') or self._is_competition()):
             return False
-        ranking = self.rank_candidates()
+        if ranking is None:
+            ranking = self.rank_candidates()
         eligible = ranking['eligible']
         if not eligible:
             return False

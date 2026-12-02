@@ -35,17 +35,12 @@ def _candidate_public_score(controller, tid, rec_id=None, scores=None):
         val = score_map.get(k)
         if type(val) in (int, float) and math.isfinite(val):
             return float(val)
-    same_task_records = [r for r in controller.state.get('candidates', []) if r.get('task_id') == tid]
-    if len(same_task_records) <= 1:
+    # Only allow exact `tid::tid` fallback when rec_id itself equals tid (unversioned legacy record).
+    # Never match arbitrary unversioned aliases `tid::<other>` that may refer to a different artifact!
+    if (not rec_id) or rec_id == tid:
         direct = score_map.get(f'{tid}::{tid}')
         if type(direct) in (int, float) and math.isfinite(direct):
             return float(direct)
-        matching = [
-            float(v) for k, v in score_map.items()
-            if k.startswith(f'{tid}::') and type(v) in (int, float) and math.isfinite(v)
-        ]
-        if len(matching) == 1:
-            return matching[0]
     return None
 
 
@@ -231,6 +226,69 @@ def _all_candidate_records(controller, scores=None, ledger_receipts=None):
     return rows
 
 
+def _candidate_delivery_shas(controller, rec, deliv_path, sub_name, is_kernels_cfg):
+    """Return lowercase SHA256 set for a candidate's actual deliverable artifact."""
+    shas = set()
+    if isinstance(rec, dict) and isinstance(rec.get('delivery_identity'), dict):
+        saved_id = rec['delivery_identity']
+        if bool(saved_id.get('is_kernels_only')) == is_kernels_cfg and saved_id.get('sha256'):
+            shas.add(str(saved_id['sha256']).lower())
+    if deliv_path and not shas:
+        deliv_info = controller._cached_delivery_artifact_info(
+            deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
+        )
+        if deliv_info.get('sha256'):
+            shas.add(str(deliv_info['sha256']).lower())
+    if deliv_path and not is_kernels_cfg and Path(deliv_path).is_file():
+        outer_sha = controller._cached_file_sha256(deliv_path)
+        if outer_sha:
+            shas.add(str(outer_sha).lower())
+    return shas
+
+
+def _unique_fingerprint_owners(controller, receipts, sub_name, is_kernels_cfg):
+    """Map each unmatched non-T0 `bundle_fingerprint` -> unique owning candidate record id.
+
+    Prefers a candidate from the same `task_id`, then delivery-valid candidates, then earliest record.
+    Guarantees a fingerprinted MID receipt never binds simultaneously to two different records.
+    """
+    unmatched_fps = {}
+    for r in receipts:
+        fp = str(r.get('bundle_fingerprint') or '').strip().lower()
+        if not fp or r.get('task_id') == 't0-baseline' or r.get('candidate_record_id'):
+            continue
+        unmatched_fps.setdefault(fp, str(r.get('task_id') or ''))
+    if not unmatched_fps:
+        return {}
+    owners = {}
+    candidates = controller.state.get('candidates', [])
+    for fp, receipt_tid in unmatched_fps.items():
+        matching = []
+        for idx_c, c_rec in enumerate(candidates):
+            if not isinstance(c_rec, dict):
+                continue
+            c_tid = str(c_rec.get('task_id') or '')
+            c_id = str(c_rec.get('id') or c_tid)
+            if c_id == 't0-baseline' or c_tid == 't0-baseline' or c_rec.get('source') == 'host_qualified_startpoint':
+                continue
+            ret_c = c_rec.get('return') or {}
+            cand_c = ret_c.get('candidate') or {}
+            dpath = cand_c.get('delivery_path') or cand_c.get('path')
+            c_shas = _candidate_delivery_shas(controller, c_rec, dpath, sub_name, is_kernels_cfg)
+            if fp in c_shas:
+                dv_ok = ((ret_c.get('delivery_validation') or {}).get('valid') is True)
+                matching.append((
+                    0 if (receipt_tid and c_tid == receipt_tid) else 1,
+                    0 if dv_ok else 1,
+                    idx_c,
+                    c_id,
+                ))
+        if matching:
+            matching.sort()
+            owners[fp] = matching[0][3]
+    return owners
+
+
 def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=None, scores=None, ledger_receipts=None, hash_unscored=False):
     sub_name = controller._submission_filename()
     is_kernels_cfg = controller._is_kernels_only_competition()
@@ -302,20 +360,15 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
         if rec_id:
             exact_keys.update({f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"})
         seen_idx = set()
-        # Collect ALL matching receipts across exact candidate_record_id, exact key, and single-record task fallback.
+        # (a) Exact candidate_record_id match, or exact versioned key match (when candidate_record_id is absent/matching).
+        # Never bind via loose unversioned single-record task_id aliases that could belong to a different deliverable!
         for idx_r, r in enumerate(receipts):
             if rec_id and r.get('candidate_record_id') == rec_id:
                 seen_idx.add(idx_r)
                 matched_receipts.append(r)
         if exact_keys:
             for idx_r, r in enumerate(receipts):
-                if idx_r not in seen_idx and r.get('key') in exact_keys:
-                    seen_idx.add(idx_r)
-                    matched_receipts.append(r)
-        same_task_records = [r for r in controller.state.get('candidates', []) if r.get('task_id') == tid]
-        if len(same_task_records) <= 1:
-            for idx_r, r in enumerate(receipts):
-                if idx_r in seen_idx or r.get('task_id') != tid:
+                if idx_r in seen_idx or r.get('key') not in exact_keys:
                     continue
                 r_cid = r.get('candidate_record_id')
                 if r_cid and rec_id and r_cid != rec_id:
@@ -323,19 +376,20 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
                 seen_idx.add(idx_r)
                 matched_receipts.append(r)
 
-        # Fallback: match unbound/aliased MID receipts by exact content SHA256 (`bundle_fingerprint`).
+        # (b) Exact SHA256 `bundle_fingerprint` match, uniquely bound to a single owning candidate record.
         fp_candidates = [
             (idx_r, r) for idx_r, r in enumerate(receipts)
             if idx_r not in seen_idx
             and r.get('bundle_fingerprint')
             and r.get('task_id') != 't0-baseline'
-            and not (r.get('candidate_record_id') and rec_id and r.get('candidate_record_id') != rec_id)
+            and not r.get('candidate_record_id')
         ]
+        fp_owners = {}
+        if fp_candidates:
+            fp_owners = _unique_fingerprint_owners(controller, receipts, sub_name, is_kernels_cfg)
         if fp_candidates and (default_sha or deliv_path):
-            cand_shas = set()
-            if default_sha:
-                cand_shas.add(str(default_sha).lower())
-            if deliv_path and not cand_shas:
+            cand_shas = _candidate_delivery_shas(controller, rec, deliv_path, sub_name, is_kernels_cfg)
+            if deliv_path and not default_sha and cand_shas:
                 deliv_info = controller._cached_delivery_artifact_info(
                     deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
                 )
@@ -343,14 +397,52 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
                     default_file = deliv_info['file']
                 if deliv_info.get('sha256'):
                     default_sha = deliv_info['sha256']
-                    cand_shas.add(str(default_sha).lower())
-            if deliv_path and not is_kernels_cfg and Path(deliv_path).is_file():
-                outer_sha = controller._cached_file_sha256(deliv_path)
-                if outer_sha:
-                    cand_shas.add(str(outer_sha).lower())
             if cand_shas:
+                eff_rec_id = str(rec_id or tid)
                 for idx_r, r in fp_candidates:
-                    if str(r.get('bundle_fingerprint') or '').lower() in cand_shas:
+                    fp_l = str(r.get('bundle_fingerprint') or '').strip().lower()
+                    if fp_l in cand_shas and fp_owners.get(fp_l, eff_rec_id) == eff_rec_id:
+                        seen_idx.add(idx_r)
+                        matched_receipts.append(r)
+
+        # (c) Same-task multi-variant receipts queued from this task's own workspace:
+        # Allowed ONLY when this task has a single candidate record AND the receipt carries a concrete
+        # on-disk artifact inside the task's workspace whose SHA256 strictly matches `bundle_fingerprint`
+        # (so closeout locks that exact scored variant file rather than cross-binding onto `default_sub`).
+        same_task_records = [c for c in controller.state.get('candidates', []) if c.get('task_id') == tid]
+        task_ws_raw = ((controller.state.get('tasks') or {}).get(tid) or {}).get('workspace')
+        task_ws_path = Path(task_ws_raw).resolve() if isinstance(task_ws_raw, str) and task_ws_raw else None
+        if len(same_task_records) == 1 and task_ws_path is not None and fp_candidates:
+            for idx_r, r in fp_candidates:
+                if idx_r in seen_idx or r.get('task_id') != tid:
+                    continue
+                fp_l = str(r.get('bundle_fingerprint') or '').strip().lower()
+                if not fp_l or fp_l in fp_owners:
+                    continue
+                r_is_ko = bool(r.get('is_kernels_only')) or is_kernels_cfg
+                art_raw = r.get('bundle_dir') if r_is_ko else r.get('submission_csv')
+                if not isinstance(art_raw, str) or not art_raw:
+                    continue
+                try:
+                    art_p = Path(art_raw).resolve()
+                except OSError:
+                    continue
+                if not art_p.is_relative_to(task_ws_path):
+                    continue
+                if r_is_ko:
+                    if not art_p.is_dir():
+                        continue
+                    b_sha = (controller._cached_delivery_artifact_info(
+                        str(art_p), sub_name, is_kernels_only=True,
+                    ) or {}).get('sha256')
+                    if b_sha and str(b_sha).lower() == fp_l:
+                        seen_idx.add(idx_r)
+                        matched_receipts.append(r)
+                else:
+                    if not art_p.is_file():
+                        continue
+                    f_sha = controller._cached_file_sha256(str(art_p))
+                    if f_sha and str(f_sha).lower() == fp_l:
                         seen_idx.add(idx_r)
                         matched_receipts.append(r)
 
@@ -447,7 +539,13 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
             ),
         )
 
-    pub_val = controller._candidate_public_score(tid, rec_id, scores=scores)
+    # Never fall back to state_score_map when MID_LEDGER already has fingerprinted receipts for this task
+    # that did not match this candidate's exact ID or delivery SHA256.
+    has_unmatched_task_fp_receipt = any(
+        r.get('task_id') == tid and r.get('bundle_fingerprint')
+        for r in (receipts or [])
+    )
+    pub_val = None if has_unmatched_task_fp_receipt else controller._candidate_public_score(tid, rec_id, scores=scores)
     if pub_val is not None:
         return {
             'public_score': pub_val,
