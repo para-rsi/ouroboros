@@ -1140,6 +1140,204 @@ class CodexReviewBlockerRegressionTests(unittest.TestCase):
                     f_term["F-23-LATE-OR-MISSED-MID-CALIBRATION"]["evidence"][0]["reasons"],
                 )
 
+    def test_fix1_unbound_version_alias_different_sha_never_binds_off_to_on(self):
+        from rsi_agent.director_artifacts import _bundle_dir_sha256
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.515)
+            cfg["mid_submissions"]["is_kernels_only"] = True
+            ctrl = _make_controller(root, cfg)
+            ws = ctrl.root / "tasks/r4-t11/workspace"
+            b_on = ws / "bundle_on"
+            b_off = ws / "bundle_off"
+            for b, flag in ((b_on, "1"), (b_off, "0")):
+                b.mkdir(parents=True)
+                (b / "kernel-metadata.json").write_text(json.dumps({"id": "u/k", "enable_internet": False}), encoding="utf-8")
+                (b / "infer.py").write_text(f"FFR4={flag}\n", encoding="utf-8")
+            sha_on = _bundle_dir_sha256(b_on)
+            sha_off = _bundle_dir_sha256(b_off)
+            self.assertNotEqual(sha_on, sha_off)
+
+            ctrl.state["tasks"]["r4-t11"] = {
+                "status": "completed",
+                "workspace": str(ws),
+                "task": {"id": "r4-t11", "line_id": "ff", "hypothesis": "ON variant"},
+            }
+            ctrl.state["candidates"].append({
+                "id": "r4-t11:1",
+                "task_id": "r4-t11",
+                "delivery_identity": {"is_kernels_only": True, "file": "bundle_on", "sha256": sha_on},
+                "return": {
+                    "status": "completed",
+                    "task_id": "r4-t11",
+                    "candidate": {"path": str(b_on), "delivery_path": str(b_on)},
+                    "delivery_validation": {"valid": True, "candidate": str(b_on)},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.66}},
+                },
+            })
+            # Case A: Unbound version-style alias `r4-t11::r4-t11-1` (no candidate_record_id) carrying OFF's SHA256
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": True,
+                "items": {
+                    "r4-t11::r4-t11-1": {
+                        "key": "r4-t11::r4-t11-1",
+                        "task_id": "r4-t11",
+                        "candidate": "r4-t11-1",
+                        "candidate_record_id": None,
+                        "is_kernels_only": True,
+                        "phase": "scored",
+                        "public_score": 0.509,
+                        "bundle_dir": str(b_off),
+                        "bundle_fingerprint": sha_off,
+                    }
+                },
+            })
+            ranking = ctrl.rank_candidates()
+            by_id = {e["id"]: e for e in ranking["eligible"]}
+            self.assertIsNone(by_id["r4-t11:1"]["public_score"])
+            self.assertNotIn("r4-t11::r4-t11-1", by_id)
+            self.assertTrue(ctrl.choose_best())
+            # Must lock ON (b_on), NEVER OFF (b_off)!
+            self.assertIsNone(ctrl.state["selection"].get("scored_sha256"))
+            self.assertEqual(Path(ctrl.state["selection"]["delivery_source"]).resolve(), b_on.resolve())
+
+            # Case B: Unbound version-style alias with missing/empty bundle_fingerprint MUST NOT bind either
+            ctrl.state["selection"] = None
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": True,
+                "items": {
+                    "r4-t11::r4-t11-1": {
+                        "key": "r4-t11::r4-t11-1",
+                        "task_id": "r4-t11",
+                        "candidate": "r4-t11-1",
+                        "candidate_record_id": None,
+                        "is_kernels_only": True,
+                        "phase": "scored",
+                        "public_score": 0.509,
+                        "bundle_dir": str(b_off),
+                        "bundle_fingerprint": "",
+                    }
+                },
+            })
+            ranking_b = ctrl.rank_candidates()
+            self.assertIsNone({e["id"]: e for e in ranking_b["eligible"]}["r4-t11:1"]["public_score"])
+
+    def test_fix2_climx_mid_submit_schema_and_real_delivery_validate_e2e(self):
+        from rsi_agent.director_native import output_schema
+
+        # 1) Verify Director output_schema accepts development_candidate in mid_submit (OpenAI strict)
+        schema = output_schema("director")
+        ms_branches = [
+            b for b in schema["properties"]["mid_submit"]["anyOf"]
+            if isinstance(b, dict) and b.get("type") == "object"
+        ]
+        self.assertEqual(len(ms_branches), 1)
+        self.assertIn("development_candidate", ms_branches[0]["properties"])
+        self.assertIn("development_candidate", ms_branches[0]["required"])
+        self.assertFalse(ms_branches[0]["additionalProperties"])
+
+        # 2) Verify both explicit development_candidate and null auto-pairing on t0-baseline via apply_decision
+        for mode_label, explicit_dev in (("explicit", "dev_oof.npz"), ("auto_pair", None)):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.10223)
+                cfg["mid_submissions"].update(
+                    enabled=True, is_kernels_only=False, mode="fixed", daily_limit=4, reserve_final=1,
+                    submission_filename="delivery.zip", auto_calibrate_t0=False,
+                )
+                (root / "startpoint/delivery.zip").write_bytes(b"FAKE-DELIVERY-ZIP")
+                (root / "startpoint/dev_oof.npz").write_bytes(b"FAKE-DEV-OOF-NPZ")
+                ctrl = _make_controller(root, cfg)
+                rev = ctrl.state["revision"]
+                ctrl.apply_decision({
+                    "id": f"cal-{mode_label}",
+                    "action": "wait",
+                    "reason": "Calibrate t0-baseline delivery.zip + dev_oof.npz",
+                    "idle_rationale": "Submitting initial paired baseline calibration",
+                    "evidence_refs": [],
+                    "based_on_revision": rev,
+                    "mid_submit": {
+                        "task_id": "t0-baseline",
+                        "candidate": "t0-baseline",
+                        "submission_csv": "delivery.zip",
+                        "bundle_dir": None,
+                        "development_candidate": explicit_dev,
+                    },
+                })
+                req_p = ctrl.root / "control/mid-director-requests/t0-baseline.json"
+                self.assertTrue(req_p.is_file(), f"Missing staged MID request for {mode_label}")
+                req = read_json(req_p)
+                self.assertEqual(Path(req["submission_csv"]).resolve(), (ctrl.root / "inputs/startpoint/delivery.zip").resolve())
+                self.assertEqual(Path(req["development_candidate"]).resolve(), (ctrl.root / "inputs/startpoint/dev_oof.npz").resolve())
+
+                # Reject outside-whitelist development_candidate
+                outside_f = root / "outside_evil.npz"
+                outside_f.write_bytes(b"OUTSIDE")
+                with self.assertRaises(ValueError):
+                    ctrl.queue_director_mid({
+                        "task_id": "t0-baseline",
+                        "candidate": "bad-dev",
+                        "submission_csv": "delivery.zip",
+                        "bundle_dir": None,
+                        "development_candidate": str(outside_f),
+                    })
+
+        # 3) Real ClimX R8 startpoint + real delivery_validate.py end-to-end verification (when mounted)
+        climx_sp = Path("/mnt/disk3/zengzhitao/rsi-competition-20261126/wave-20261203/climx-r8/r8-startpoint")
+        climx_py = Path("/mnt/disk1/zengzhitao/rsi-lab/claude-kaggle-mabe-20261014/workspaces/mabe-ds41/.venv/bin/python3")
+        deliv_script = Path("/mnt/disk3/zengzhitao/rsi-v3-sprint-20261123/climx/common/task-tools/delivery_validate.py")
+        if not (climx_sp.is_dir() and climx_py.is_file() and deliv_script.is_file()):
+            return
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.10223)
+            cfg["mid_submissions"].update(
+                enabled=True, is_kernels_only=False, mode="fixed", daily_limit=4, reserve_final=1,
+                submission_filename="delivery.zip", auto_calibrate_t0=False,
+            )
+            cfg["allow_readonly_symlinks"] = True
+            ctrl = _make_controller(root, cfg)
+            # Point inputs/startpoint directly to real climx-r8/r8-startpoint (0-copy, real delivery.zip & dev_oof.npz)
+            import shutil as _shutil
+            _shutil.rmtree(ctrl.root / "inputs/startpoint")
+            (ctrl.root / "inputs/startpoint").symlink_to(climx_sp)
+            ctrl.apply_decision({
+                "id": "climx-r8-t0-cal",
+                "action": "wait",
+                "reason": "Explicit paired delivery.zip + dev_oof.npz MID calibration",
+                "idle_rationale": "Calibrating active r7i:2 startpoint",
+                "evidence_refs": [],
+                "based_on_revision": ctrl.state["revision"],
+                "mid_submit": {
+                    "task_id": "t0-baseline",
+                    "candidate": "t0-baseline",
+                    "submission_csv": "delivery.zip",
+                    "bundle_dir": None,
+                    "development_candidate": "dev_oof.npz",
+                },
+            })
+            req = read_json(ctrl.root / "control/mid-director-requests/t0-baseline.json")
+            out_json = root / "climx_deliv_out.json"
+            proc = subprocess.run(
+                [
+                    str(climx_py), str(deliv_script),
+                    "--candidate", req["submission_csv"],
+                    "--development-candidate", req["development_candidate"],
+                    "--output", str(out_json),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"delivery_validate.py failed: {proc.stderr}")
+            vdoc = read_json(out_json)
+            self.assertTrue(vdoc.get("valid"))
+            self.assertEqual(vdoc.get("delivery_valid"), 1)
+            self.assertTrue(vdoc.get("development_bound"))
+            self.assertEqual(vdoc.get("rows"), 4755456)
+
 
 if __name__ == "__main__":
     unittest.main()

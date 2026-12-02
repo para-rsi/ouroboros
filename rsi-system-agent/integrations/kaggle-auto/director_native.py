@@ -263,6 +263,15 @@ def output_schema(role, plugins=None):
     schema = base_output_schema(role)
     manager = plugins if isinstance(plugins, PluginManager) else PluginManager.from_config({'plugins': plugins})
     manager.dispatch_hook('extend_schema', role, schema)
+    if role == 'director':
+        ms = schema.get('properties', {}).get('mid_submit')
+        if isinstance(ms, dict):
+            for branch in ms.get('anyOf', []):
+                if isinstance(branch, dict) and branch.get('type') == 'object' and isinstance(branch.get('properties'), dict):
+                    branch['properties'].setdefault('development_candidate', {'type': ['string', 'null']})
+                    req = branch.setdefault('required', [])
+                    if 'development_candidate' not in req:
+                        req.append('development_candidate')
     return schema
 
 

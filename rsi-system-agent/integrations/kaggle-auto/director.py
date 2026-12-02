@@ -375,11 +375,51 @@ class Controller:
         plugin = self._mid_plugin()
         return plugin.ensure_quota(self) if plugin is not None else {'status': 'disabled', 'max_mid': 0}
 
+    def _enrich_mid_submit_spec(self, spec):
+        """Validate optional `development_candidate` and auto-pair startpoint OOF for `t0-baseline`."""
+        if not isinstance(spec, dict):
+            return spec
+        enriched = dict(spec)
+        tid = enriched.get('task_id')
+        sp_dir = (self.root / 'inputs' / 'startpoint').resolve()
+        allowed_roots = [
+            (self.root / 'candidates').resolve(),
+            (self.root / 'evaluations').resolve(),
+        ]
+        if sp_dir.is_dir():
+            allowed_roots.append(sp_dir)
+        base_ws = sp_dir if (tid == 't0-baseline' and sp_dir.is_dir()) else None
+        if isinstance(tid, str) and tid in self.state.get('tasks', {}):
+            ws_raw = self.state['tasks'][tid].get('workspace')
+            if isinstance(ws_raw, str) and ws_raw:
+                base_ws = Path(ws_raw).resolve()
+                allowed_roots.insert(0, base_ws)
+        raw_dev = enriched.get('development_candidate')
+        if isinstance(raw_dev, str) and raw_dev.strip():
+            cand_p = Path(raw_dev.strip())
+            if not cand_p.is_absolute() and base_ws is not None:
+                cand_p = (base_ws / cand_p).resolve()
+            else:
+                cand_p = cand_p.resolve()
+            if not cand_p.is_file() or not any(cand_p.is_relative_to(r) for r in allowed_roots):
+                raise ValueError('mid_submit development_candidate must exist inside the task workspace or startpoint')
+            enriched['development_candidate'] = str(cand_p)
+        elif tid == 't0-baseline' and sp_dir.is_dir():
+            sp_paths = self._resolve_startpoint_baseline_paths()
+            if isinstance(sp_paths, dict) and sp_paths.get('kind') == 'direct_file':
+                deliv_p = Path(sp_paths['delivery_path']).resolve()
+                dev_p = Path(sp_paths['dev_file']).resolve()
+                if not enriched.get('submission_csv') and deliv_p.is_file():
+                    enriched['submission_csv'] = str(deliv_p)
+                if dev_p.is_file() and dev_p != deliv_p:
+                    enriched['development_candidate'] = str(dev_p)
+        return enriched
+
     def queue_director_mid(self, spec):
         plugin = self._mid_plugin()
         if plugin is None:
             raise ValueError('mid_publisher plugin is disabled')
-        return plugin.queue_director_mid(self, spec)
+        return plugin.queue_director_mid(self, self._enrich_mid_submit_spec(spec))
 
     def poll_mid_publisher(self):
         plugin = self._mid_plugin()
@@ -716,6 +756,9 @@ class Controller:
                 and self.state['phase'] == 'research' and action == 'dispatch'):
             research_explore_dispatch = self._validate_dual_island_dispatch(decision)
         validated_research_reqs = self._validate_research_requests(decision)
+        if decision.get('mid_submit') is not None:
+            decision = dict(decision)
+            decision['mid_submit'] = self._enrich_mid_submit_spec(decision['mid_submit'])
         self.plugins.dispatch_hook('on_validate_decision', self, decision)
         admission_revision = self.state['revision']
         admission_budget = self.budget_context()
