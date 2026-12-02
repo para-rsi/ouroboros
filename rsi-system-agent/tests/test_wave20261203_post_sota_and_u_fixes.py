@@ -1569,6 +1569,88 @@ class CodexReviewBlockerRegressionTests(unittest.TestCase):
             self.assertNotIn("0.509", board_b)
             self.assertNotIn("0.04100", board_b)
 
+    def test_fix6_non_literal_baseline_host_rejected_t0_never_falls_back_in_board_or_health(self):
+        """Non-literal baseline ID (`baseline-host`, `source='host_qualified_startpoint'`):
+        when ranking rejects a mismatched-SHA T0 ledger score (0.54), neither `_exploration_health`
+        nor `render_shared_board` may fall back to raw T0 LB (0.54) or compute a bogus gap (0.022);
+        when the same registration path matches SHA256, verified T0 LB (0.54) MUST display cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.550, target_sota=0.562)
+            ctrl = _make_controller(root, cfg)
+
+            sp_zip = ctrl.root / "inputs/startpoint/submission.zip"
+            sha_real = _sha256_bytes(sp_zip.read_bytes())
+            sha_other = _sha256_bytes(b"DIFFERENT-T0-ARTIFACT-BYTES")
+            self.assertNotEqual(sha_real, sha_other)
+
+            # Register non-literal `baseline-host` via supported `source='host_qualified_startpoint'`
+            ctrl.state["candidates"].append({
+                "id": "baseline-host",
+                "task_id": "baseline-host",
+                "source": "host_qualified_startpoint",
+                "family": "baseline",
+                "return": {
+                    "status": "completed",
+                    "task_id": "baseline-host",
+                    "candidate": {"path": str(sp_zip), "delivery_path": str(sp_zip)},
+                    "delivery_validation": {"valid": True},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.50}},
+                },
+            })
+
+            # Case A: Mismatched-SHA T0 receipt (0.54) -> ranking rejects it -> health & BOARD must NOT report 0.54 or gap 0.022
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1, "competition": "test-comp", "is_kernels_only": False,
+                "items": {
+                    "t0-baseline::t0-baseline": {
+                        "key": "t0-baseline::t0-baseline", "task_id": "t0-baseline", "candidate": "t0-baseline",
+                        "phase": "scored", "public_score": 0.54, "bundle_fingerprint": sha_other,
+                    },
+                },
+            })
+            ranking_a = ctrl.rank_candidates()
+            self.assertIsNone(ranking_a["by_id"]["baseline-host"]["public_score"])
+            self.assertNotIn("t0-baseline", ranking_a["by_id"])
+
+            health_a = ctrl._exploration_health(ranking=ranking_a)
+            self.assertIsNone(health_a["t0_lb"])
+            self.assertIsNone(health_a["our_best_lb"])
+            self.assertIsNone(health_a["lb_remaining_gap"])
+            self.assertIsNone(health_a["lb_gap_to_public_sota"])
+
+            ctrl.refresh_shared_board()
+            board_a = (ctrl.root / "live/BOARD.md").read_text(encoding="utf-8")
+            self.assertIn("our_best_lb=pending", board_a)
+            self.assertNotIn("our_best_lb=0.54000", board_a)
+            self.assertNotIn("lb_gap_to_target=0.02200", board_a)
+            self.assertNotIn("| t0-baseline | baseline | ready | 0.500000 | 0.540000 |", board_a)
+
+            # Case B: Matching-SHA T0 receipt (0.54) -> ranking accepts it -> health & BOARD MUST display 0.54 & gap 0.022
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1, "competition": "test-comp", "is_kernels_only": False,
+                "items": {
+                    "t0-baseline::t0-baseline": {
+                        "key": "t0-baseline::t0-baseline", "task_id": "t0-baseline", "candidate": "t0-baseline",
+                        "phase": "scored", "public_score": 0.54, "bundle_fingerprint": sha_real,
+                    },
+                },
+            })
+            ranking_b = ctrl.rank_candidates()
+            self.assertAlmostEqual(ranking_b["by_id"]["baseline-host"]["public_score"], 0.54, places=6)
+
+            health_b = ctrl._exploration_health(ranking=ranking_b)
+            self.assertAlmostEqual(health_b["t0_lb"], 0.54, places=6)
+            self.assertAlmostEqual(health_b["our_best_lb"], 0.54, places=6)
+            self.assertAlmostEqual(health_b["lb_remaining_gap"], 0.022, places=6)
+            self.assertAlmostEqual(health_b["lb_gap_to_public_sota"], 0.010, places=6)
+
+            ctrl.refresh_shared_board()
+            board_b = (ctrl.root / "live/BOARD.md").read_text(encoding="utf-8")
+            self.assertIn("our_best_lb=0.54000", board_b)
+            self.assertIn("lb_gap_to_target=0.02200", board_b)
+            self.assertIn("| t0-baseline | baseline | ready | 0.500000 | 0.540000 |", board_b)
+
     def test_fix2_climx_mid_submit_schema_and_real_delivery_validate_e2e(self):
         from rsi_agent.director_native import output_schema
 

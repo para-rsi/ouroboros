@@ -105,6 +105,32 @@ def _candidate_diversity_vs_best(controller, best_rec, cand_rec):
     return res
 
 
+def _find_verified_t0_ranked(ranking):
+    """Locate the T0 startpoint row inside verified `ranking` (literal ID or host_qualified_startpoint)."""
+    if not isinstance(ranking, dict):
+        return None
+    by_id = ranking.get('by_id')
+    if isinstance(by_id, dict):
+        direct = by_id.get('t0-baseline')
+        if isinstance(direct, dict):
+            return direct
+    rows = ranking.get('scored') if isinstance(ranking.get('scored'), list) else (
+        list(by_id.values()) if isinstance(by_id, dict) else []
+    )
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rec = row.get('record') if isinstance(row.get('record'), dict) else {}
+        if (
+            row.get('id') == 't0-baseline'
+            or row.get('task_id') == 't0-baseline'
+            or row.get('source') == 'host_qualified_startpoint'
+            or rec.get('source') == 'host_qualified_startpoint'
+        ):
+            return row
+    return None
+
+
 def _exploration_health(controller, scores=None, ranking=None):
     scores = controller._mid_public_score_map() if scores is None else scores
     mode = ((controller.config.get('selection') or {}).get('mode')
@@ -231,13 +257,8 @@ def _exploration_health(controller, scores=None, ranking=None):
     pub_sota_val = float(pub_sota) if (type(pub_sota) in (int, float) and math.isfinite(pub_sota)) else None
     t0_pub_val = None
     if controller._is_competition():
-        t0_ranked = ranked_by_id.get('t0-baseline') if isinstance(ranked_by_id, dict) else None
-        if isinstance(t0_ranked, dict):
-            t0_lb_raw = t0_ranked.get('public_score')
-        elif hasattr(controller, '_t0_public_score'):
-            t0_lb_raw, _, _, _ = controller._t0_public_score(scores=scores)
-        else:
-            t0_lb_raw = None
+        t0_ranked = _find_verified_t0_ranked(ranking)
+        t0_lb_raw = t0_ranked.get('public_score') if isinstance(t0_ranked, dict) else None
         if type(t0_lb_raw) in (int, float) and math.isfinite(t0_lb_raw):
             t0_pub_val = float(t0_lb_raw)
     # Dual-ruler LB scale is active whenever MID submissions, T0 LB, or Public SOTA LB are declared.
@@ -619,7 +640,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
     noop_of = health['noop_of']
     mode = ((config.get('selection') or {}).get('mode')
             or (config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
-    t0_ranked = ranking['by_id'].get('t0-baseline')
+    t0_ranked = _find_verified_t0_ranked(ranking)
     t0_desc = 'Current T0 startpoint'
     if t0_ranked and t0_ranked.get('default_delivery_file'):
         sha_tag = f"#{t0_ranked['default_delivery_sha256'][:10]}" if t0_ranked.get('default_delivery_sha256') else ''
@@ -629,7 +650,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
         if type(health.get('t0_dev')) in (int, float) and math.isfinite(health['t0_dev'])
         else '-'
     )
-    eff_t0_lb = t0_ranked.get('public_score') if isinstance(t0_ranked, dict) else t0_lb
+    eff_t0_lb = t0_ranked.get('public_score') if isinstance(t0_ranked, dict) else None
     t0_row = (
         't0-baseline', 'baseline', 'ready', t0_dev_cell,
         f'{float(eff_t0_lb):.6f}' if type(eff_t0_lb) in (int, float) and math.isfinite(eff_t0_lb) else 'pending',
