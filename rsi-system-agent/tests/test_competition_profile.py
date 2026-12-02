@@ -299,7 +299,7 @@ class DirectorCompetitionProfileTests(unittest.TestCase):
                     },
                 },
             ]
-            ctrl.state["mid_public_scores"] = {"t2::t2-1": 0.530}
+            ctrl.state["mid_public_scores"] = {"t2::t2-1": 0.530, "rec::t2:1": 0.530}
             ctrl.refresh_shared_board()
             board_text = (run_dir / "live" / "BOARD.md").read_text(encoding="utf-8")
             self.assertIn("0.530", board_text)

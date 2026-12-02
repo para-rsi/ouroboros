@@ -1389,6 +1389,186 @@ class CodexReviewBlockerRegressionTests(unittest.TestCase):
             self.assertIsNone(by_id_c["r4-t11:1"]["public_score"])
             self.assertIsNone(by_id_c["r4-t12:1"]["public_score"])
 
+    def test_fix4_state_bare_alias_never_binds_without_mid_files_while_explicit_rec_id_resolves(self):
+        """Even when both MID_LEDGER.json and MID_FEEDBACK.json are completely absent,
+        official ranking MUST NOT bind bare STATE.mid_public_scores aliases (`tid::alias`);
+        only explicit `rec::<id>` bindings may resolve."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.515, target_sota=0.550)
+            ctrl = _make_controller(root, cfg)
+            self.assertFalse((ctrl.root / "control/MID_LEDGER.json").exists())
+            self.assertFalse((ctrl.root / "live/MID_FEEDBACK.json").exists())
+
+            f_on = ctrl.root / "candidates/r4-t11-1/submission.zip"
+            f_off = ctrl.root / "candidates/r4-t12-1/submission.zip"
+            f_on.parent.mkdir(parents=True, exist_ok=True)
+            f_off.parent.mkdir(parents=True, exist_ok=True)
+            f_on.write_bytes(b"ON-BUNDLE-BYTES")
+            f_off.write_bytes(b"OFF-BUNDLE-BYTES")
+
+            ctrl.state["tasks"]["r4-t11"] = {
+                "status": "completed", "workspace": str(f_on.parent),
+                "task": {"id": "r4-t11", "line_id": "ff-on", "hypothesis": "ON variant"},
+            }
+            ctrl.state["tasks"]["r4-t12"] = {
+                "status": "completed", "workspace": str(f_off.parent),
+                "task": {"id": "r4-t12", "line_id": "ff-off", "hypothesis": "OFF variant"},
+            }
+            ctrl.state["candidates"].extend([
+                {
+                    "id": "r4-t11:1",
+                    "task_id": "r4-t11",
+                    "return": {
+                        "status": "completed", "task_id": "r4-t11",
+                        "candidate": {"path": str(f_on), "delivery_path": str(f_on)},
+                        "delivery_validation": {"valid": True},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.66}},
+                    },
+                },
+                {
+                    "id": "r4-t12:1",
+                    "task_id": "r4-t12",
+                    "return": {
+                        "status": "completed", "task_id": "r4-t12",
+                        "candidate": {"path": str(f_off), "delivery_path": str(f_off)},
+                        "delivery_validation": {"valid": True},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.61}},
+                    },
+                },
+            ])
+            # Only bare alias for r4-t11:1, explicit rec:: binding for r4-t12:1; zero MID files on disk
+            ctrl.state["mid_public_scores"] = {
+                "r4-t11::r4-t11-1": 0.509,
+                "r4-t12::r4-t12-1": 0.495,
+                "rec::r4-t12:1": 0.495,
+            }
+            ranking = ctrl.rank_candidates()
+            by_id = {e["id"]: e for e in ranking["eligible"]}
+            self.assertIsNone(by_id["r4-t11:1"]["public_score"])
+            self.assertAlmostEqual(by_id["r4-t12:1"]["public_score"], 0.495, places=6)
+            self.assertEqual(ranking["eligible"][0]["id"], "r4-t12:1")
+            self.assertTrue(ctrl.choose_best())
+            self.assertEqual(ctrl.state["selection"]["candidate_id"], "r4-t12:1")
+
+    def test_fix5_board_and_health_exclude_rejected_bare_alias_from_our_best_lb_and_gaps(self):
+        """When official ranking rejects a different-SHA ON bare alias, BOARD.md and
+        _exploration_health() MUST NOT include that rejected alias in our_best_lb,
+        lb_remaining_gap (lb_gap_to_target), or lb_gap_to_public_sota."""
+        from rsi_agent.director_artifacts import _bundle_dir_sha256
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.515, target_sota=0.550)
+            cfg["mid_submissions"]["is_kernels_only"] = True
+            ctrl = _make_controller(root, cfg)
+
+            ws_on = ctrl.root / "tasks/r4-t11/workspace"
+            ws_ver = ctrl.root / "tasks/r4-t10/workspace"
+            b_on = ws_on / "bundle_on"
+            b_off = ws_on / "bundle_off"
+            b_ver = ws_ver / "bundle_ver"
+            for b, flag in ((b_on, "ON"), (b_off, "OFF"), (b_ver, "VER")):
+                b.mkdir(parents=True)
+                (b / "kernel-metadata.json").write_text(json.dumps({"id": "u/k", "enable_internet": False}), encoding="utf-8")
+                (b / "infer.py").write_text(f"MODE='{flag}'\n", encoding="utf-8")
+            sha_on = _bundle_dir_sha256(b_on)
+            sha_off = _bundle_dir_sha256(b_off)
+            sha_ver = _bundle_dir_sha256(b_ver)
+
+            ctrl.state["tasks"]["r4-t11"] = {
+                "status": "completed", "workspace": str(ws_on),
+                "task": {"id": "r4-t11", "line_id": "ff-on", "hypothesis": "ON variant"},
+            }
+            ctrl.state["candidates"].append({
+                "id": "r4-t11:1",
+                "task_id": "r4-t11",
+                "delivery_identity": {"is_kernels_only": True, "file": "bundle_on", "sha256": sha_on},
+                "return": {
+                    "status": "completed", "task_id": "r4-t11",
+                    "candidate": {"path": str(b_on), "delivery_path": str(b_on)},
+                    "delivery_validation": {"valid": True, "candidate": str(b_on)},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.66}},
+                },
+            })
+
+            # Case A: Only r4-t11:1 (ON) with rejected different-SHA receipt (0.509) + MID_FEEDBACK + STATE alias
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1, "competition": "test-comp", "is_kernels_only": True,
+                "items": {
+                    "r4-t11::r4-t11-1": {
+                        "key": "r4-t11::r4-t11-1", "task_id": "r4-t11", "candidate": "r4-t11-1",
+                        "candidate_record_id": None, "is_kernels_only": True,
+                        "phase": "deduped_existing", "public_score": 0.509,
+                        "bundle_dir": str(b_off), "bundle_fingerprint": sha_off,
+                    },
+                },
+            })
+            write_json(ctrl.root / "live/MID_FEEDBACK.json", {
+                "schema_version": 1, "competition": "test-comp",
+                "items": [{
+                    "task_id": "r4-t11", "candidate": "r4-t11-1",
+                    "phase": "deduped_existing", "public_score": 0.509,
+                }],
+            })
+            ctrl.state["mid_public_scores"] = {"r4-t11::r4-t11-1": 0.509}
+
+            health_a = ctrl._exploration_health()
+            self.assertIsNone(health_a["our_best_lb"])
+            self.assertIsNone(health_a["lb_remaining_gap"])
+            self.assertIsNone(health_a["lb_gap_to_public_sota"])
+            ctrl.refresh_shared_board()
+            board_a = (ctrl.root / "live/BOARD.md").read_text(encoding="utf-8")
+            self.assertIn("our_best_lb=pending", board_a)
+            self.assertNotIn("0.509", board_a)
+            self.assertNotIn("lb_gap_to_target=", board_a)
+
+            # Case B: Add a verified candidate r4-t10:1 with verified LB 0.480; rejected 0.509 alias must stay ignored
+            ctrl.state["tasks"]["r4-t10"] = {
+                "status": "completed", "workspace": str(ws_ver),
+                "task": {"id": "r4-t10", "line_id": "ff-ver", "hypothesis": "Verified variant"},
+            }
+            ctrl.state["candidates"].append({
+                "id": "r4-t10:1",
+                "task_id": "r4-t10",
+                "delivery_identity": {"is_kernels_only": True, "file": "bundle_ver", "sha256": sha_ver},
+                "return": {
+                    "status": "completed", "task_id": "r4-t10",
+                    "candidate": {"path": str(b_ver), "delivery_path": str(b_ver)},
+                    "delivery_validation": {"valid": True, "candidate": str(b_ver)},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.60}},
+                },
+            })
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1, "competition": "test-comp", "is_kernels_only": True,
+                "items": {
+                    "r4-t11::r4-t11-1": {
+                        "key": "r4-t11::r4-t11-1", "task_id": "r4-t11", "candidate": "r4-t11-1",
+                        "candidate_record_id": None, "is_kernels_only": True,
+                        "phase": "deduped_existing", "public_score": 0.509,
+                        "bundle_dir": str(b_off), "bundle_fingerprint": sha_off,
+                    },
+                    "r4-t10::r4-t10-1": {
+                        "key": "r4-t10::r4-t10-1", "task_id": "r4-t10", "candidate": "r4-t10-1",
+                        "candidate_record_id": "r4-t10:1", "is_kernels_only": True,
+                        "phase": "scored", "public_score": 0.480,
+                        "bundle_dir": str(b_ver), "bundle_fingerprint": sha_ver,
+                    },
+                },
+            })
+            ctrl.state["mid_public_scores"]["r4-t10::r4-t10-1"] = 0.480
+            ctrl.state["mid_public_scores"]["rec::r4-t10:1"] = 0.480
+
+            health_b = ctrl._exploration_health()
+            self.assertAlmostEqual(health_b["our_best_lb"], 0.480, places=6)
+            self.assertAlmostEqual(health_b["lb_remaining_gap"], 0.070, places=6)
+            self.assertAlmostEqual(health_b["lb_gap_to_public_sota"], 0.035, places=6)
+            ctrl.refresh_shared_board()
+            board_b = (ctrl.root / "live/BOARD.md").read_text(encoding="utf-8")
+            self.assertIn("our_best_lb=0.48000", board_b)
+            self.assertIn("lb_gap_to_target=0.07000", board_b)
+            self.assertNotIn("0.509", board_b)
+            self.assertNotIn("0.04100", board_b)
+
     def test_fix2_climx_mid_submit_schema_and_real_delivery_validate_e2e(self):
         from rsi_agent.director_native import output_schema
 

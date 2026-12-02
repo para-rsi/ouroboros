@@ -115,6 +115,10 @@ def _exploration_health(controller, scores=None, ranking=None):
     tasks = controller.state.get('tasks', {})
     candidates = controller.state.get('candidates', [])
 
+    if ranking is None:
+        ranking = controller.rank_candidates(scores=scores)
+    ranked_by_id = ranking.get('by_id') if isinstance(ranking, dict) else {}
+
     seen_shas = {}
     noop_of = {}
     cand_by_task = {}
@@ -123,7 +127,13 @@ def _exploration_health(controller, scores=None, ranking=None):
         tid = rec.get('task_id', '')
         ret = rec.get('return') or {}
         dev_val, _ = controller._primary_score(ret)
-        pub_val = controller._candidate_public_score(tid, rec_id, scores=scores) if controller._is_competition() else None
+        ranked_row = ranked_by_id.get(rec_id) if isinstance(ranked_by_id, dict) else None
+        raw_pub = ranked_row.get('public_score') if isinstance(ranked_row, dict) else None
+        pub_val = (
+            float(raw_pub)
+            if (controller._is_competition() and type(raw_pub) in (int, float) and math.isfinite(raw_pub))
+            else None
+        )
         sha = rec.get('candidate_sha256')
         if not sha and rec.get('source') != 'host_qualified_startpoint':
             cpath = (ret.get('candidate') or {}).get('path')
@@ -136,8 +146,6 @@ def _exploration_health(controller, scores=None, ranking=None):
                 seen_shas[sha] = rec_id
         cand_by_task.setdefault(tid, []).append((rec_id, dev_val, pub_val, sha, rec))
 
-    if ranking is None:
-        ranking = controller.rank_candidates(scores=scores)
     top = ranking['eligible'][0] if ranking['eligible'] else None
     best_id = top['id'] if top else None
     best_tid = top['task_id'] if top else None
@@ -222,8 +230,14 @@ def _exploration_health(controller, scores=None, ranking=None):
     pub_sota = mid_cfg.get('public_sota_score')
     pub_sota_val = float(pub_sota) if (type(pub_sota) in (int, float) and math.isfinite(pub_sota)) else None
     t0_pub_val = None
-    if controller._is_competition() and hasattr(controller, '_t0_public_score'):
-        t0_lb_raw, _, _, _ = controller._t0_public_score(scores=scores)
+    if controller._is_competition():
+        t0_ranked = ranked_by_id.get('t0-baseline') if isinstance(ranked_by_id, dict) else None
+        if isinstance(t0_ranked, dict):
+            t0_lb_raw = t0_ranked.get('public_score')
+        elif hasattr(controller, '_t0_public_score'):
+            t0_lb_raw, _, _, _ = controller._t0_public_score(scores=scores)
+        else:
+            t0_lb_raw = None
         if type(t0_lb_raw) in (int, float) and math.isfinite(t0_lb_raw):
             t0_pub_val = float(t0_lb_raw)
     # Dual-ruler LB scale is active whenever MID submissions, T0 LB, or Public SOTA LB are declared.
@@ -327,6 +341,15 @@ def _exploration_health(controller, scores=None, ranking=None):
             streak += 1
             if improved and not meaningful_improved:
                 micro_gain_count += 1
+
+    # Reconcile running_pub with verified ranking eligible rows (never raw score-map aliases).
+    if controller._is_competition() and isinstance(ranking, dict):
+        for row in (ranking.get('eligible') or []):
+            rv = row.get('public_score') if isinstance(row, dict) else None
+            if type(rv) in (int, float) and math.isfinite(rv):
+                rv_f = float(rv)
+                if running_pub is None or sign * (rv_f - running_pub) > 1e-9:
+                    running_pub = rv_f
 
     # Strictly isolate LB vs Dev scales: when LB scale is active, NEVER compute gap_to_sota from local dev!
     lb_remaining_gap = (
@@ -606,9 +629,10 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
         if type(health.get('t0_dev')) in (int, float) and math.isfinite(health['t0_dev'])
         else '-'
     )
+    eff_t0_lb = t0_ranked.get('public_score') if isinstance(t0_ranked, dict) else t0_lb
     t0_row = (
         't0-baseline', 'baseline', 'ready', t0_dev_cell,
-        f'{float(t0_lb):.6f}' if type(t0_lb) in (int, float) and math.isfinite(t0_lb) else 'pending',
+        f'{float(eff_t0_lb):.6f}' if type(eff_t0_lb) in (int, float) and math.isfinite(eff_t0_lb) else 'pending',
         t0_desc, str(startpoint),
     )
     entries = []
@@ -689,10 +713,11 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
     pinned_rows = [e[3] for e in scored_entries[:5]]
     recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
     stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
-    our_lb_vals = [float(t0_lb)] if (type(t0_lb) in (int, float) and math.isfinite(t0_lb)) else []
-    for e in entries:
-        if type(e[1]) in (int, float) and math.isfinite(e[1]):
-            our_lb_vals.append(float(e[1]))
+    our_lb_vals = [float(eff_t0_lb)] if (type(eff_t0_lb) in (int, float) and math.isfinite(eff_t0_lb)) else []
+    for row in (ranking.get('eligible') or []):
+        rv = row.get('public_score') if isinstance(row, dict) else None
+        if type(rv) in (int, float) and math.isfinite(rv):
+            our_lb_vals.append(float(rv))
     our_best_lb = (min(our_lb_vals) if mode == 'min' else max(our_lb_vals)) if our_lb_vals else None
     mid_cfg = config.get('mid_submissions') or {}
     pub_sota = mid_cfg.get('public_sota_score')

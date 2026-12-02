@@ -635,26 +635,21 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
             ),
         )
 
-    # Never fall back to state_score_map when MID_LEDGER already has receipts for this task
-    # that did not match this candidate's exact ID or delivery SHA256.
+    # Never fall back to unbound `tid::alias` score-map keys in official ranking, even when
+    # MID_LEDGER / MID_FEEDBACK files are absent. Without a verified ledger receipt (explicit
+    # `candidate_record_id` or matching delivery SHA256), only an explicit `rec::<id>` binding
+    # may supply a score-map value, and never when MID_LEDGER already has unmatched receipts
+    # for this task.
     has_unmatched_task_receipt = any(
         r.get('task_id') == tid
         for r in (receipts or [])
     )
-    has_mid_artifact = bool(receipts) or (
-        (controller.root / 'control' / 'MID_LEDGER.json').is_file()
-        or (controller.root / 'live' / 'MID_FEEDBACK.json').is_file()
-    )
     if has_unmatched_task_receipt:
         pub_val = None
-    elif has_mid_artifact:
-        # Never assign a public score via unbound MID_FEEDBACK / score-map aliases when
-        # no explicit `candidate_record_id` (`rec::<id>`) or verified SHA256 ledger match exists.
+    else:
         score_map = controller._mid_public_score_map() if scores is None else scores
         raw_rec_val = score_map.get(f'rec::{rec_id}') if (rec_id and score_map) else None
         pub_val = float(raw_rec_val) if (type(raw_rec_val) in (int, float) and math.isfinite(raw_rec_val)) else None
-    else:
-        pub_val = controller._candidate_public_score(tid, rec_id, scores=scores)
     if pub_val is not None:
         return {
             'public_score': pub_val,
