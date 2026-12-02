@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -29,6 +30,43 @@ _MERGE_TASK_RE = re.compile(r"(?:^|[-_])(merge|splice|certify|repack|dedup)(?:$|
 
 
 _DELIVERY_MISMATCH_RE = re.compile(r"(UnicodeDecodeError|utf-?8.*codec.*can't decode|zipfile|expected csv|not a valid csv|IsADirectoryError)", re.I)
+
+
+def _safe_file_sha256(path: str | Path | None) -> str | None:
+    if not path:
+        return None
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _load_startpoint_lineage(run_dir: Path, cfg: dict[str, Any]) -> dict[str, Any] | None:
+    lineage: dict[str, Any] = {}
+    for fp in (
+        run_dir / "inputs" / "manifest.json",
+        run_dir / "inputs" / "startpoint" / "STARTPOINT_MANIFEST.json",
+        run_dir / "inputs" / "STARTPOINT.json",
+    ):
+        doc = _safe_load_json(fp)
+        if isinstance(doc, dict):
+            src = doc.get("startpoint_lineage") if isinstance(doc.get("startpoint_lineage"), dict) else doc
+            for k in ("historical_anchor", "runnable_code_parent", "replay_gap", "eligibility_note"):
+                if k in src and src[k] is not None and k not in lineage:
+                    lineage[k] = src[k]
+    for cfg_src in (cfg.get("startpoint_lineage"), (cfg.get("task") or {}).get("startpoint_lineage")):
+        if isinstance(cfg_src, dict):
+            for k in ("historical_anchor", "runnable_code_parent", "replay_gap", "eligibility_note"):
+                if k in cfg_src and cfg_src[k] is not None:
+                    lineage[k] = cfg_src[k]
+    return lineage or None
 
 
 def inspect_single_run(run_root: Path) -> dict[str, Any]:
@@ -80,34 +118,43 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     first_event_epoch, last_event_epoch, events = _inspect_events(run_dir)
 
     # Count byte-identical [NO-OP] and valid candidates from STATE.json
+    # Exclude t0-baseline/startpoint and deduplicate by task_id for valid_candidate_rate (never >100%).
     cands = state.get("candidates") if isinstance(state.get("candidates"), list) else []
     tasks_map = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
     seen_shas: dict[str, str] = {}
     noop_count = 0
     valid_candidate_count = 0
     executor_valid_candidate_count = 0
+    valid_task_ids: set[str] = set()
+    non_t0_candidate_task_ids: set[str] = set()
     for rec in cands:
         if not isinstance(rec, dict):
             continue
+        rtid = str(rec.get("task_id") or "")
+        rcid = str(rec.get("id") or "")
+        is_baseline = (
+            rec.get("source") in ("startpoint", "host_qualified_startpoint")
+            or rtid in ("t0-baseline", "startpoint")
+            or rcid == "t0-baseline"
+        )
+        if not is_baseline and rtid:
+            non_t0_candidate_task_ids.add(rtid)
         ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
         dv = ret_c.get("delivery_validation")
         is_valid_cand = (dv.get("valid") is True) if isinstance(dv, dict) else (ret_c.get("status") == "completed")
         if is_valid_cand:
             valid_candidate_count += 1
-            rtid = str(rec.get("task_id") or "")
-            if (
-                rec.get("source") != "startpoint"
-                and rtid
-                and rtid not in ("t0-baseline", "startpoint")
-                and rtid in tasks_map
-            ):
-                executor_valid_candidate_count += 1
+            if not is_baseline and rtid:
+                valid_task_ids.add(rtid)
+                if rtid in tasks_map:
+                    executor_valid_candidate_count += 1
         sha = rec.get("candidate_sha256")
         if sha:
             if sha in seen_shas:
                 noop_count += 1
             else:
                 seen_shas[sha] = str(rec.get("id") or "")
+    valid_task_count = len(valid_task_ids)
     eff_stats = _inspect_native_efficiency(run_dir)
     total_dispatches = events["total_dispatches"]
 
@@ -205,15 +252,17 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         or "dev_score"
     )
     sign = 1.0 if mode == "max" else -1.0
-    mid_competition, now_ep, mid = _inspect_mid(run_dir, state, cfg, sign)
-
-    dev = _inspect_dev_scores(run_dir, cfg, cands, sign)
-
+    now_ep = time.time()
     start_ep_run = cfg.get("started_epoch") or first_event_epoch
     end_ep_run = (
         cost.get("closed_epoch")
         or (last_event_epoch if state.get("status") not in ("running", "active", None) else now_ep)
     )
+    mid_competition, now_ep, mid = _inspect_mid(run_dir, state, cfg, sign, start_ep_run=start_ep_run, end_ep_run=end_ep_run)
+    sp_lineage = _load_startpoint_lineage(run_dir, cfg)
+    dev = _inspect_dev_scores(run_dir, cfg, cands, sign, startpoint_lineage=sp_lineage)
+    selection_audit_info = _inspect_selection_quality(run_dir, state, cfg, cands, mid, dev, sign)
+
     elapsed_minutes = (
         round(max(0.0, float(end_ep_run) - float(start_ep_run)) / 60.0, 1)
         if isinstance(start_ep_run, (int, float)) and isinstance(end_ep_run, (int, float))
@@ -259,6 +308,8 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "duplicate_briefs": duplicate_briefs,
         **mid,
         **dev,
+        **selection_audit_info,
+        "startpoint_lineage": sp_lineage,
         "executor_request_count": exec_reqs_total,
         "frontier_request_count": exec_reqs_frontier,
         "frontier_request_share": frontier_request_share,
@@ -277,8 +328,13 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         "noop_rate": round(noop_count / len(cands), 4) if cands else 0.0,
         "candidate_count": len(cands),
         "valid_candidate_count": valid_candidate_count,
+        "valid_task_count": valid_task_count,
         "executor_valid_candidate_count": executor_valid_candidate_count,
-        "valid_candidate_rate": round(valid_candidate_count / total_dispatches, 4) if total_dispatches else (round(valid_candidate_count / len(cands), 4) if cands else 0.0),
+        "valid_candidate_rate": (
+            round(min(1.0, valid_task_count / total_dispatches), 4)
+            if total_dispatches
+            else (round(min(1.0, valid_task_count / len(non_t0_candidate_task_ids)), 4) if non_t0_candidate_task_ids else 0.0)
+        ),
         "decision_rejected_count": events["decision_rejected_count"],
         "returns_per_task_median": events["returns_per_task_median"],
         "task_wall_median_min": events["task_wall_median_min"],
@@ -533,7 +589,7 @@ def _inspect_delivery(run_dir: Path, cands: list) -> dict[str, Any]:
     }
 
 
-def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float):
+def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float, *, start_ep_run: float | None = None, end_ep_run: float | None = None):
     # F-19 probe + CV/LB summary from MID_LEDGER.json, MID_QUOTA.json & STATE.json
     mid_ledger = _safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}
     mid_quota_file = _safe_load_json(run_dir / "control" / "MID_QUOTA.json") or {}
@@ -562,14 +618,23 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float):
     mid_failed_count = 0
     mid_stalled_items: list[dict[str, Any]] = []
     mid_slow_infer_items: list[dict[str, Any]] = []
+    mid_pending_items: list[dict[str, Any]] = []
     mid_failed_items: list[dict[str, Any]] = []
     t0_public_score = (cfg.get("mid_submissions") or {}).get("t0_public_score")
+    public_sota_score = (cfg.get("mid_submissions") or {}).get("public_sota_score")
     mid_scores_vals: list[float] = []
     scored_mid_candidates: set[str] = set()
+    scored_mid_fingerprints: set[str] = set()
+    scored_mid_by_fp: dict[str, float] = {}
+    first_non_t0_mid_epoch: float | None = None
     for k_item, item in mid_items.items():
         if not isinstance(item, dict):
             continue
         ph = str(item.get("phase") or "")
+        created_ep = item.get("created_epoch")
+        if item.get("task_id") != "t0-baseline" and isinstance(created_ep, (int, float)):
+            if first_non_t0_mid_epoch is None or float(created_ep) < first_non_t0_mid_epoch:
+                first_non_t0_mid_epoch = float(created_ep)
         if ph == "scored" and item.get("public_score") is not None:
             mid_scored_count += 1
             sc = float(item["public_score"])
@@ -577,6 +642,13 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float):
                 if isinstance(mk, str) and mk.strip():
                     scored_mid_candidates.add(mk.strip())
                     scored_mid_candidates.add(mk.strip().replace("-", ":"))
+            fp = str(item.get("bundle_fingerprint") or "").strip().lower()
+            if fp:
+                scored_mid_fingerprints.add(fp)
+                scored_mid_fingerprints.add(fp[:16])
+                prev_fp_sc = scored_mid_by_fp.get(fp)
+                if prev_fp_sc is None or sign * sc > sign * prev_fp_sc:
+                    scored_mid_by_fp[fp] = sc
             if item.get("task_id") == "t0-baseline":
                 t0_public_score = sc
             else:
@@ -591,6 +663,14 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float):
                 or (item.get("phase_timestamps") or {}).get(ph)
                 or item.get("created_epoch")
             )
+            ref_ep = float(end_ep_run) if isinstance(end_ep_run, (int, float)) else now_ep
+            wait_m_close = round(max(0.0, ref_ep - float(entered)) / 60.0, 1) if isinstance(entered, (int, float)) else None
+            mid_pending_items.append({
+                "key": k_item,
+                "phase": ph,
+                "wait_min_at_close": wait_m_close,
+                "ref": item.get("submission_ref"),
+            })
             if isinstance(entered, (int, float)):
                 age_s = max(0.0, now_ep - float(entered))
                 wait_m = round(age_s / 60.0, 1)
@@ -618,6 +698,15 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float):
             mid_failed_count += 1
             mid_failed_items.append({"key": k_item, "phase": ph, "reason": str(item.get("error") or item.get("submission_status") or "")[:160]})
     best_mid_public_score = max(mid_scores_vals, key=lambda x: sign * x) if mid_scores_vals else None
+    first_mid_elapsed_min = None
+    first_mid_elapsed_fraction = None
+    if isinstance(first_non_t0_mid_epoch, (int, float)) and isinstance(start_ep_run, (int, float)):
+        first_mid_elapsed_min = round(max(0.0, first_non_t0_mid_epoch - float(start_ep_run)) / 60.0, 1)
+        if isinstance(end_ep_run, (int, float)) and float(end_ep_run) > float(start_ep_run):
+            first_mid_elapsed_fraction = round(
+                max(0.0, first_non_t0_mid_epoch - float(start_ep_run)) / (float(end_ep_run) - float(start_ep_run)),
+                4,
+            )
     return mid_ledger.get("competition"), now_ep, {
         "mid_enabled": mid_enabled,
         "mid_is_kernels_only": mid_is_kernels_only,
@@ -625,21 +714,28 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float):
         "mid_quota_reason": mid_quota_reason,
         "mid_scored_count": mid_scored_count,
         "mid_pending_count": mid_pending_count,
+        "mid_pending_items": mid_pending_items,
         "mid_failed_count": mid_failed_count,
         "mid_stalled_items": mid_stalled_items,
         "mid_slow_infer_items": mid_slow_infer_items,
         "mid_failed_items": mid_failed_items,
         "t0_public_score": float(t0_public_score) if isinstance(t0_public_score, (int, float)) else None,
+        "public_sota_score": float(public_sota_score) if isinstance(public_sota_score, (int, float)) else None,
         "best_mid_public_score": best_mid_public_score,
         "scored_mid_candidates": sorted(scored_mid_candidates),
+        "scored_mid_fingerprints": sorted(scored_mid_fingerprints),
+        "scored_mid_by_fp": scored_mid_by_fp,
+        "first_mid_elapsed_min": first_mid_elapsed_min,
+        "first_mid_elapsed_fraction": first_mid_elapsed_fraction,
     }
 
 
-def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float) -> dict[str, Any]:
+def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float, *, startpoint_lineage: dict[str, Any] | None = None) -> dict[str, Any]:
     # Best local dev score across verified candidates (plus t0 dev baseline & artifact path for stranded-winner checks)
     best_dev_score: float | None = None
     best_dev_candidate: str | None = None
     best_dev_artifact_path: str | None = None
+    best_dev_candidate_sha256: str | None = None
     t0_dev_score: float | None = None
     non_t0_dev_scores: list[float] = []
     for rec in cands:
@@ -657,9 +753,15 @@ def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float) -> d
                 val = float(rdoc["value"])
         if val is None and isinstance(ret_c.get("evaluation"), dict) and isinstance(ret_c["evaluation"].get("value"), (int, float)):
             val = float(ret_c["evaluation"]["value"])
+        if val is None and isinstance((ret_c.get("evaluation") or {}).get("results"), dict):
+            metric_k = (cfg.get("evaluation") or {}).get("metric") or (cfg.get("selection") or {}).get("metric")
+            if metric_k:
+                rv = ret_c["evaluation"]["results"].get(metric_k)
+                if isinstance(rv, (int, float)) and ret_c["evaluation"]["results"].get("valid") is not False:
+                    val = float(rv)
         cid_str = str(rec.get("id") or rec.get("task_id") or "")
         if val is not None:
-            if cid_str == "t0-baseline" or rec.get("task_id") == "t0-baseline":
+            if cid_str == "t0-baseline" or rec.get("task_id") == "t0-baseline" or rec.get("source") == "host_qualified_startpoint":
                 t0_dev_score = val
             else:
                 non_t0_dev_scores.append(val)
@@ -673,10 +775,19 @@ def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float) -> d
                     or cand_obj.get("path")
                     or ""
                 ) or None
+                best_dev_candidate_sha256 = (
+                    (rec.get("delivery_identity") or {}).get("sha256")
+                    if isinstance(rec.get("delivery_identity"), dict)
+                    else None
+                ) or rec.get("candidate_sha256")
     if t0_dev_score is None:
         thresh_ref = ((cfg.get("task") or {}).get("metrics") or {}).get("threshold_reference")
         if isinstance(thresh_ref, (int, float)):
             t0_dev_score = float(thresh_ref)
+    if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+        hist = startpoint_lineage.get("historical_anchor")
+        if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
+            t0_dev_score = float(hist["dev_score"])
     if best_dev_candidate and not best_dev_artifact_path:
         c_slug = best_dev_candidate.replace(":", "-")
         cand_dir = run_dir / "candidates" / c_slug
@@ -685,12 +796,145 @@ def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float) -> d
                 if (cand_dir / fname).is_file():
                     best_dev_artifact_path = str(cand_dir / fname)
                     break
+    best_dev_artifact_sha256 = _safe_file_sha256(best_dev_artifact_path) or (
+        str(best_dev_candidate_sha256).lower() if best_dev_candidate_sha256 else None
+    )
+    runnable_parent_dev = None
+    if isinstance(startpoint_lineage, dict):
+        rp = startpoint_lineage.get("runnable_code_parent")
+        if isinstance(rp, dict) and isinstance(rp.get("dev_score"), (int, float)):
+            runnable_parent_dev = float(rp["dev_score"])
+    best_non_t0_dev = max(non_t0_dev_scores, key=lambda x: sign * x) if non_t0_dev_scores else None
     return {
         "t0_dev_score": t0_dev_score,
+        "runnable_parent_dev_score": runnable_parent_dev,
         "best_dev_score": best_dev_score,
+        "best_non_t0_dev_score": best_non_t0_dev,
         "best_dev_candidate": best_dev_candidate,
         "best_dev_artifact_path": best_dev_artifact_path,
+        "best_dev_artifact_sha256": best_dev_artifact_sha256,
         "non_t0_dev_score_count": len(non_t0_dev_scores),
         "non_t0_dev_score_min": min(non_t0_dev_scores) if non_t0_dev_scores else None,
         "non_t0_dev_score_max": max(non_t0_dev_scores) if non_t0_dev_scores else None,
+    }
+
+
+def _inspect_selection_quality(
+    run_dir: Path,
+    state: dict[str, Any],
+    cfg: dict[str, Any],
+    cands: list[Any],
+    mid: dict[str, Any],
+    dev: dict[str, Any],
+    sign: float,
+) -> dict[str, Any]:
+    """Compare RESULT.selection against all delivery-valid scored candidates to detect selection regressions."""
+    result_doc = _safe_load_json(run_dir / "RESULT.json") or {}
+    sel = result_doc.get("selection") if isinstance(result_doc.get("selection"), dict) else state.get("selection")
+    sel_cid = None
+    sel_tid = None
+    sel_pub = None
+    sel_dev = None
+    if isinstance(sel, dict):
+        sel_tid = str(sel.get("task_id") or "") or None
+        sel_cid = str(sel.get("candidate_id") or sel_tid or "") or None
+        if sel_tid == "t0-baseline" or sel_cid == "t0-baseline":
+            sel_pub = mid.get("t0_public_score")
+            sel_dev = dev.get("t0_dev_score")
+        else:
+            ev_res = ((sel.get("evaluation") or {}).get("results") or {}) if isinstance(sel.get("evaluation"), dict) else {}
+            metric_k = (cfg.get("evaluation") or {}).get("metric") or (cfg.get("selection") or {}).get("metric")
+            if metric_k and isinstance(ev_res.get(metric_k), (int, float)):
+                sel_dev = float(ev_res[metric_k])
+            sel_sha = str(sel.get("scored_sha256") or "").lower()
+            if not sel_sha:
+                sel_sha = _safe_file_sha256(sel.get("delivery_source") or sel.get("path")) or ""
+            if sel_sha and sel_sha in (mid.get("scored_mid_by_fp") or {}):
+                sel_pub = float(mid["scored_mid_by_fp"][sel_sha])
+
+    # Check if any delivery-valid candidate strictly beats the selected candidate on verified LB (or same-protocol dev).
+    best_valid_lb = mid.get("t0_public_score")
+    best_valid_lb_cand = "t0-baseline" if best_valid_lb is not None else None
+    scored_by_fp = mid.get("scored_mid_by_fp") or {}
+    mid_ledger = _safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}
+    mid_items = (mid_ledger.get("items") or {}) if isinstance(mid_ledger.get("items"), dict) else {}
+    scored_by_key: dict[str, float] = {}
+    for k_item, item in mid_items.items():
+        if isinstance(item, dict) and item.get("phase") == "scored" and isinstance(item.get("public_score"), (int, float)):
+            sc = float(item["public_score"])
+            for mk in (item.get("candidate_record_id"), item.get("candidate"), item.get("task_id"), k_item):
+                if isinstance(mk, str) and mk.strip():
+                    scored_by_key[mk.strip()] = sc
+
+    for rec in cands:
+        if not isinstance(rec, dict):
+            continue
+        ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
+        dv = ret_c.get("delivery_validation")
+        if isinstance(dv, dict) and dv.get("valid") is not True:
+            continue
+        cid = str(rec.get("id") or rec.get("task_id") or "")
+        tid = str(rec.get("task_id") or "")
+        cand_obj = ret_c.get("candidate") if isinstance(ret_c.get("candidate"), dict) else {}
+        cand_sha = (
+            (rec.get("delivery_identity") or {}).get("sha256")
+            if isinstance(rec.get("delivery_identity"), dict)
+            else None
+        ) or _safe_file_sha256(cand_obj.get("delivery_path") or cand_obj.get("path"))
+        pub_v = None
+        if cand_sha and cand_sha.lower() in scored_by_fp:
+            pub_v = float(scored_by_fp[cand_sha.lower()])
+        elif cid in scored_by_key:
+            pub_v = float(scored_by_key[cid])
+        elif cid.replace(":", "-") in scored_by_key:
+            pub_v = float(scored_by_key[cid.replace(":", "-")])
+        if pub_v is not None:
+            if best_valid_lb is None or sign * (pub_v - float(best_valid_lb)) > 1e-12:
+                best_valid_lb = pub_v
+                best_valid_lb_cand = cid or tid
+
+    selection_regression = None
+    if sel_cid and best_valid_lb is not None and sel_pub is not None:
+        if sign * (float(best_valid_lb) - float(sel_pub)) > 1e-9:
+            selection_regression = {
+                "dimension": "public_lb",
+                "selected_candidate": sel_cid,
+                "selected_score": float(sel_pub),
+                "better_candidate": best_valid_lb_cand,
+                "better_score": float(best_valid_lb),
+                "loss": round(sign * (float(best_valid_lb) - float(sel_pub)), 6),
+            }
+    elif sel_cid and best_valid_lb is not None and sel_pub is None:
+        selection_regression = {
+            "dimension": "public_lb",
+            "selected_candidate": sel_cid,
+            "selected_score": None,
+            "better_candidate": best_valid_lb_cand,
+            "better_score": float(best_valid_lb),
+            "loss": None,
+        }
+    elif (
+        sel_cid
+        and sel_pub is None
+        and best_valid_lb is None
+        and sel_dev is not None
+        and isinstance(dev.get("best_dev_score"), (int, float))
+        and sign * (float(dev["best_dev_score"]) - float(sel_dev)) > 1e-9
+    ):
+        selection_regression = {
+            "dimension": "local_dev",
+            "selected_candidate": sel_cid,
+            "selected_score": float(sel_dev),
+            "better_candidate": dev.get("best_dev_candidate"),
+            "better_score": float(dev["best_dev_score"]),
+            "loss": round(sign * (float(dev["best_dev_score"]) - float(sel_dev)), 6),
+        }
+
+    return {
+        "selected_candidate_id": sel_cid,
+        "selected_public_score": sel_pub,
+        "selected_dev_score": sel_dev,
+        "best_valid_public_score": best_valid_lb,
+        "best_valid_public_candidate": best_valid_lb_cand,
+        "selection_regression": selection_regression,
     }

@@ -477,12 +477,148 @@ class Controller:
             self.state['selection']['scored_sha256'] = lb_info.get('scored_sha256')
         self.finish(finish_status, finish_reason)
 
+    def _saved_selection_matches_row(self, saved, row):
+        if not isinstance(saved, dict) or not isinstance(row, dict):
+            return False
+        saved_cid = saved.get('candidate_id')
+        row_cid = row.get('id')
+        if saved_cid and row_cid and saved_cid == row_cid:
+            return True
+        saved_tid = saved.get('task_id')
+        if saved_tid and saved_tid == row.get('task_id'):
+            cand = (row.get('return') or {}).get('candidate') or {}
+            cand_paths = set()
+            for p in (cand.get('path'), cand.get('delivery_path'), cand.get('original_path')):
+                if p:
+                    try:
+                        cand_paths.add(str(Path(p).resolve()))
+                    except OSError:
+                        cand_paths.add(str(p))
+            for sp in (saved.get('source'), saved.get('path'), saved.get('delivery_source')):
+                if sp:
+                    try:
+                        if str(Path(sp).resolve()) in cand_paths:
+                            return True
+                    except OSError:
+                        if str(sp) in cand_paths:
+                            return True
+            if not saved_cid:
+                return True
+        return False
+
+    def sync_best_saved_selection(self):
+        """Quietly refresh `saved_selection` to the top ranked eligible candidate without bumping revision."""
+        if self.state.get('selection') or self.state.get('status') != 'running':
+            return False
+        if not (self.config.get('evaluation') or self.config.get('selection') or self._is_competition()):
+            return False
+        ranking = self.rank_candidates()
+        eligible = ranking['eligible']
+        if not eligible:
+            return False
+        top = eligible[0]
+        saved = self.state.get('saved_selection')
+        saved_row = next((r for r in eligible if self._saved_selection_matches_row(saved, r)), None) if saved else None
+        mg_key = (self.config.get('selection') or {}).get('marginal_gain_key')
+        if saved and saved_row is not None and not director_ranking.candidate_outranks(
+            top, saved_row,
+            mode=ranking['mode'],
+            is_competition=self._is_competition(),
+            mg_key=mg_key,
+            lb_tie_break=ranking.get('lb_tie_break'),
+        ):
+            return False
+        result = top['return']
+        cand = (result or {}).get('candidate') or {}
+        src_path = cand.get('path')
+        if not src_path or not Path(src_path).exists():
+            return False
+        tid = top['task_id']
+        rec_id = top['id'] or tid
+        if saved and saved.get('candidate_id') == rec_id and saved.get('source') == str(src_path):
+            return False
+        try:
+            target = self.root / 'checkpoints' / f"auto-{self.state['revision']}" / Path(src_path).name
+            if Path(src_path).is_dir():
+                if target.exists():
+                    shutil.rmtree(target)
+                snapshot(src_path, target, allow_readonly_symlinks=self._allow_readonly_symlinks(),
+                         forbidden_symlink_roots=self._forbidden_symlink_roots())
+            else:
+                freeze_file(src_path, target, run_root=self.root)
+        except (OSError, ValueError):
+            return False
+        new_saved = {
+            'task_id': tid,
+            'candidate_id': rec_id,
+            'path': str(target),
+            'source': str(src_path),
+            'evaluation': result.get('evaluation') or {},
+            'saved_epoch': time.time(),
+            'auto_synced': True,
+            'public_score': top.get('public_score'),
+            'dev_score': top.get('dev_score'),
+        }
+        if self.config.get('delivery_validation'):
+            new_saved.update(
+                delivery_source=cand.get('delivery_path'),
+                delivery_validation=result.get('delivery_validation') or {},
+            )
+        self.state['saved_selection'] = new_saved
+        self.save()
+        self.event('selection.saved_synced', {
+            'task_id': tid,
+            'candidate_id': rec_id,
+            'public_score': top.get('public_score'),
+            'dev_score': top.get('dev_score'),
+        })
+        return True
+
     def promote_saved_selection(self, *, allow_stopped=False, finish_status='completed', finish_reason=None):
         if self.state.get('selection') or self.state['status'] != 'running':
             return False
         if not allow_stopped and (self.stop_requested or (self.root / 'STOP').exists()):
             return False
         saved = self.state.get('saved_selection')
+        use_ranking = bool(self.config.get('evaluation') or self.config.get('selection') or self._is_competition())
+        if use_ranking:
+            ranking = self.rank_candidates()
+            eligible = ranking['eligible']
+            saved_row = next((r for r in eligible if self._saved_selection_matches_row(saved, r)), None) if saved else None
+            mg_key = (self.config.get('selection') or {}).get('marginal_gain_key')
+            # If the current eligible pool contains a candidate strictly outranking saved_selection,
+            # rank & promote via unified choose_best() instead of blindly restoring a stale checkpoint.
+            if eligible:
+                top = eligible[0]
+                outranked = (saved_row is None) or director_ranking.candidate_outranks(
+                    top, saved_row,
+                    mode=ranking['mode'],
+                    is_competition=self._is_competition(),
+                    mg_key=mg_key,
+                    lb_tie_break=ranking.get('lb_tie_break'),
+                )
+                if outranked:
+                    if self.choose_best(finish_status=finish_status, finish_reason=finish_reason):
+                        return True
+                    # Fall through to saved_selection only if every eligible top candidate failed pre-lock.
+            if saved:
+                if eligible:
+                    self.state['selection_audit'] = director_ranking.selection_audit(ranking)
+                try:
+                    self.choose(
+                        saved.get('candidate_id') or saved['task_id'],
+                        saved['source'],
+                        final=True,
+                        finish_status=finish_status,
+                        finish_reason=finish_reason,
+                    )
+                    return True
+                except (OSError, ValueError, KeyError, TypeError):
+                    if self.state.get('selection'):
+                        raise
+            if self.config.get('evaluation') and self.config.get('delivery_validation'):
+                return self.choose_best(finish_status=finish_status, finish_reason=finish_reason)
+            return False
         if saved:
             try:
                 self.choose(
@@ -496,11 +632,6 @@ class Controller:
             except (OSError, ValueError, KeyError, TypeError):
                 if self.state.get('selection'):
                     raise
-        # Closeout can arrive before the Director checkpoints a selection.
-        # Keep its explicit choice first, then reuse the existing Host-qualified
-        # queue (including T0); never let an unqualified score become delivery.
-        if self.config.get('evaluation') and self.config.get('delivery_validation'):
-            return self.choose_best(finish_status=finish_status, finish_reason=finish_reason)
         return False
 
     def choose_best(self, *, finish_status='completed', finish_reason=None):
@@ -630,7 +761,9 @@ class Controller:
                         self.state['phase']=='research' and time.time()<self.research_deadline()):
                     raise ValueError('The fixed research window remains open; preserve a candidate or explain idle capacity rather than ending without one')
                 self.finish('failed', 'Director finished without a valid candidate')
-        elif action != 'wait':
+        elif action == 'wait':
+            self.sync_best_saved_selection()
+        else:
             raise ValueError('Unknown Director action')
         self.plugins.dispatch_hook('on_apply_decision', self, decision)
         if validated_research_reqs:

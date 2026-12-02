@@ -140,6 +140,51 @@ def validate(config):
     return config
 
 
+def resolve_startpoint_lineage(config, inputs_dir=None):
+    """Extract optional dual-startpoint lineage (`historical_anchor` vs `runnable_code_parent`)."""
+    lineage = {}
+    candidate_files = []
+    if inputs_dir is not None:
+        base = Path(inputs_dir)
+        candidate_files.extend([
+            base / 'startpoint' / 'STARTPOINT_MANIFEST.json',
+            base / 'STARTPOINT.json',
+        ])
+    elif isinstance(config, dict):
+        sp = (config.get('task') or {}).get('startpoint')
+        if sp:
+            candidate_files.append(Path(sp) / 'STARTPOINT_MANIFEST.json')
+        if config.get('startpoint_manifest'):
+            candidate_files.append(Path(config['startpoint_manifest']))
+    for fp in candidate_files:
+        try:
+            if fp.is_file():
+                doc = read_json(fp)
+                if isinstance(doc, dict):
+                    src = doc.get('startpoint_lineage') if isinstance(doc.get('startpoint_lineage'), dict) else doc
+                    for k in ('historical_anchor', 'runnable_code_parent', 'replay_gap', 'eligibility_note'):
+                        if k in src and src[k] is not None and k not in lineage:
+                            lineage[k] = copy.deepcopy(src[k])
+        except (OSError, ValueError, TypeError):
+            pass
+    if isinstance(config, dict):
+        for cfg_src in (config.get('startpoint_lineage'), (config.get('task') or {}).get('startpoint_lineage')):
+            if isinstance(cfg_src, dict):
+                for k in ('historical_anchor', 'runnable_code_parent', 'replay_gap', 'eligibility_note'):
+                    if k in cfg_src and cfg_src[k] is not None:
+                        lineage[k] = copy.deepcopy(cfg_src[k])
+    if not lineage:
+        return None
+    if lineage.get('replay_gap') is None:
+        hist = lineage.get('historical_anchor') if isinstance(lineage.get('historical_anchor'), dict) else {}
+        runp = lineage.get('runnable_code_parent') if isinstance(lineage.get('runnable_code_parent'), dict) else {}
+        h_dev = hist.get('dev_score')
+        r_dev = runp.get('dev_score')
+        if type(h_dev) in (int, float) and math.isfinite(h_dev) and type(r_dev) in (int, float) and math.isfinite(r_dev):
+            lineage['replay_gap'] = round(float(r_dev) - float(h_dev), 8)
+    return lineage
+
+
 def bind_startpoint(config):
     config = copy.deepcopy(config)
     if config.get('startpoint_manifest'):
@@ -245,6 +290,9 @@ def prepare_inputs(controller):
         manifest_doc['zoo_path'] = str(inputs / 'zoo')
         if (inputs / 'zoo/INDEX.md').is_file():
             manifest_doc['zoo_entrypoint'] = str(inputs / 'zoo/INDEX.md')
+    sp_lineage = resolve_startpoint_lineage(controller.config, inputs)
+    if sp_lineage:
+        manifest_doc['startpoint_lineage'] = sp_lineage
     write_json(inputs / 'manifest.json', manifest_doc)
     prepared_path = inputs/'STARTPOINT.json'
     if prepared_path.exists():

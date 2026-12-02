@@ -344,7 +344,7 @@ def build_wave_pack(
         pd_s = f"{s.get('total_paper_search_count', 0)}/{s.get('total_deep_research_count', 0)}"
         rf_s = ",".join(run_findings.get(s["run_name"], [])) or "clean"
         wlines.append(
-            f"| `{s['run_name']}` | `{s['competition']}` | `{s['status']}` | {s['total_dispatches']}/{s['valid_candidate_count']} | "
+            f"| `{s['run_name']}` | `{s['competition']}` | `{s['status']}` | {s['total_dispatches']}/{s.get('valid_task_count', s['valid_candidate_count'])} | "
             f"{bd} | {t0_s} -> {bm_s} | {gpu_s} | {pd_s} | {rf_s} |"
         )
     wlines.extend(["", "## Top Prioritized Findings"])
@@ -452,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--no-earlier-runs", action="store_true", help="Disable automatic discovery of earlier historical runs for Track B tree")
     p_run.add_argument("--executor", choices=("codex", "claude"), default="codex")
     p_run.add_argument("--model", default=None, help="Override native U model name")
+    p_run.add_argument("--auth-mode", choices=("gateway", "chatgpt"), default=None, help="Override U auth mode")
     p_run.add_argument("--host-source", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
     p_run.add_argument("--host-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/.venv/bin/python")
     p_run.add_argument("--venv-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
@@ -478,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     p_hook.add_argument("--no-earlier-runs", action="store_true")
     p_hook.add_argument("--executor", choices=("codex", "claude"), default="codex")
     p_hook.add_argument("--model", default=None)
+    p_hook.add_argument("--auth-mode", choices=("gateway", "chatgpt"), default=None)
     p_hook.add_argument("--host-source", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
     p_hook.add_argument("--host-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/.venv/bin/python")
     p_hook.add_argument("--venv-python", default="/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
@@ -623,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
             competition=args.competition,
             executor=args.executor,
             model_name=args.model,
+            auth_mode=args.auth_mode,
             host_source=Path(args.host_source),
             host_python=Path(args.host_python),
             venv_python=Path(args.venv_python),
@@ -650,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
             competition=args.competition,
             executor=args.executor,
             model_name=args.model,
+            auth_mode=args.auth_mode,
             host_source=Path(args.host_source),
             host_python=Path(args.host_python),
             venv_python=Path(args.venv_python),

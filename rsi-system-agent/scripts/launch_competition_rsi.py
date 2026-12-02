@@ -104,6 +104,40 @@ def detect_config_warnings(cfg: dict) -> list[str]:
     return warnings
 
 
+def _abspath_preserve_venv(path: Path | str) -> str:
+    """Return an absolute path without dereferencing `.venv/bin/python` symlinks."""
+    return os.path.abspath(str(path))
+
+
+def render_systemd_unit(
+    *,
+    description: str,
+    run_root: Path,
+    runner_script: Path,
+    post_u_script: Path | None = None,
+    timeout_stop_sec: int = 1800,
+) -> str:
+    """Render a systemd user service unit with sufficient TimeoutStopSec for ExecStopPost U hooks."""
+    lines = [
+        "[Unit]",
+        f"Description={description}",
+        "After=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"WorkingDirectory={run_root}",
+        f"ExecStart={runner_script}",
+        "Restart=no",
+        f"TimeoutStopSec={int(timeout_stop_sec)}",
+        f"StandardOutput=append:{run_root / 'director.stdout.log'}",
+        f"StandardError=append:{run_root / 'director.stderr.log'}",
+    ]
+    if post_u_script is not None:
+        lines.append(f"ExecStopPost=-{post_u_script}")
+    lines.extend(["", "[Install]", "WantedBy=default.target", ""])
+    return "\n".join(lines)
+
+
 def build_config(args, host_source: Path, agent_source: Path, run_root: Path) -> dict:
     use_blank_m = bool(getattr(args, "blank_m", False))
     if args.m_path:
@@ -203,26 +237,32 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
         tier_max_output_tokens: int | None,
         fallback_model_name: str = "",
     ) -> dict:
+        eff_fb = str(fallback_model_name or args.fallback_model or "").strip()
+        if eff_fb.lower() in ("none", "off", "false"):
+            eff_fb = ""
         tcfg: dict = {
             "name": model_name,
             "auth_mode": auth_mode,
             "reasoning_effort": reasoning_effort,
-            "base_url": "http://127.0.0.1:8789",
-            "fallback_base_url": "https://cloud.phanthy.com/phanrouter",
             "protocol": "responses",
         }
+        if auth_mode != "chatgpt":
+            tcfg["base_url"] = "http://127.0.0.1:8789"
+            tcfg["fallback_base_url"] = "https://cloud.phanthy.com/phanrouter"
+        elif eff_fb:
+            tcfg["base_url"] = "http://127.0.0.1:8789"
+            tcfg["fallback_base_url"] = "https://cloud.phanthy.com/phanrouter"
+            tcfg["fallback_model"] = {
+                "name": eff_fb,
+                "auth_mode": "gateway",
+                "reasoning_effort": reasoning_effort,
+            }
+            tcfg["cooldown_seconds"] = 1800
         if tier_max_output_tokens is not None:
             t_cap = int(tier_max_output_tokens)
             if t_cap <= 0 or t_cap > max_output_tokens:
                 raise ValueError(f"Tier max_output_tokens ({t_cap}) must be in (0, {max_output_tokens}]")
             tcfg["max_output_tokens"] = t_cap
-        if auth_mode == "chatgpt":
-            tcfg["fallback_model"] = {
-                "name": fallback_model_name or args.fallback_model,
-                "auth_mode": "gateway",
-                "reasoning_effort": reasoning_effort,
-            }
-            tcfg["cooldown_seconds"] = 1800
         return tcfg
 
     std_model = args.standard_worker_model or args.worker_model
@@ -242,17 +282,22 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
     worker_model_cfg = dict(standard_tier_cfg)
     director_auth = str(getattr(args, "director_auth", "chatgpt") or "chatgpt")
     director_effort = str(getattr(args, "director_reasoning_effort", "high") or "high")
+    director_fb = str(args.fallback_model or "").strip()
+    if director_fb.lower() in ("none", "off", "false"):
+        director_fb = ""
     director_model_cfg: dict = {
         "name": args.model_name,
         "auth_mode": director_auth,
         "reasoning_effort": director_effort,
-        "base_url": "http://127.0.0.1:8789" if director_auth == "chatgpt" else "https://cloud.phanthy.com/phanrouter",
         "protocol": "responses",
     }
-    if director_auth == "chatgpt":
+    if director_auth != "chatgpt":
+        director_model_cfg["base_url"] = "https://cloud.phanthy.com/phanrouter"
+    elif director_fb:
+        director_model_cfg["base_url"] = "http://127.0.0.1:8789"
         director_model_cfg["fallback_base_url"] = "https://cloud.phanthy.com/phanrouter"
         director_model_cfg["fallback_model"] = {
-            "name": args.fallback_model,
+            "name": director_fb,
             "auth_mode": "gateway",
             "reasoning_effort": director_effort,
         }
@@ -342,7 +387,16 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             "question": f"Beat live open-source SOTA on real Kaggle Public LB for {args.competition}.",
             "hypothesis": "Preserve SOTA floor while autonomously balancing conservative gains and high-upside breakthroughs.",
             "startpoint": str(Path(args.baseline_dir).resolve()),
-            "metrics": {"primary": eval_metric, "direction": eval_mode},
+            "metrics": {
+                "primary": eval_metric,
+                "direction": eval_mode,
+                **({"threshold_reference": float(args.t0_dev_score)} if getattr(args, "t0_dev_score", None) is not None else {}),
+            },
+            **(
+                {"startpoint_lineage": json.loads(Path(args.startpoint_lineage_json).read_text(encoding="utf-8"))}
+                if getattr(args, "startpoint_lineage_json", "") and Path(args.startpoint_lineage_json).is_file()
+                else {}
+            ),
             "rules": list(args.rule or ["Follow official competition rules and offline Type C contract."]),
         },
         "budget": {
@@ -377,8 +431,8 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             "codex": str(Path(args.codex_bin).resolve()),
             "codex_auth_file": str(Path(args.codex_auth).resolve()),
             "host_source": str(host_source.resolve()),
-            "host_python": str(Path(args.host_python).resolve()),
-            "python": str(Path(args.host_python).resolve()),
+            "host_python": _abspath_preserve_venv(args.host_python),
+            "python": _abspath_preserve_venv(args.host_python),
             "readonly_paths": readonly_entries,
         },
         "mcp": {
@@ -387,7 +441,7 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             "binding": mcp_binding,
             "research_service_python": "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent-eeg-route-20261111/.venv/bin/python",
             "research_service_pythonpath": str((run_root / ".pythonpath-shim").resolve()),
-            "resource_service_python": str(Path(args.agent_python).resolve()),
+            "resource_service_python": _abspath_preserve_venv(args.agent_python),
         },
         "u_enabled": False,
     }
@@ -419,9 +473,14 @@ def _initialize_competition_tree(args, run_root: Path, tree_path: Path) -> str |
         "--mode", "tree-only",
         "--executor", args.post_round_u_executor,
         "--host-source", str(args.host_source.resolve()),
-        "--host-python", str(args.host_python.resolve()),
-        "--venv-python", str(args.agent_python.resolve()),
+        "--host-python", _abspath_preserve_venv(args.host_python),
+        "--venv-python", _abspath_preserve_venv(args.agent_python),
     ]
+    eff_u_auth = str(getattr(args, "post_round_u_auth_mode", "") or "").strip()
+    if not eff_u_auth and args.post_round_u_executor == "codex" and getattr(args, "director_auth", "chatgpt") == "chatgpt":
+        eff_u_auth = "chatgpt"
+    if eff_u_auth:
+        init_cmd.extend(["--auth-mode", eff_u_auth])
     if args.post_round_u_model:
         init_cmd.extend(["--model", str(args.post_round_u_model)])
     subprocess.run(init_cmd, env=init_env, check=True)
@@ -447,6 +506,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--post-round-u-siblings", nargs="*", default=[], help="Sibling arm run directories in the same round for idempotent multi-arm closeout trigger")
     ap.add_argument("--post-round-u-executor", choices=("codex", "claude"), default="codex", help="Native executor for post-round U runner")
     ap.add_argument("--post-round-u-model", default="", help="Optional model override for post-round U runner")
+    ap.add_argument("--post-round-u-auth-mode", choices=("", "chatgpt", "gateway"), default="", help="Optional auth mode for post-round U runner (defaults to chatgpt when director-auth=chatgpt and executor=codex)")
+    ap.add_argument("--post-round-u-proposal-id", default="", help="Optional stable proposal ID for post-round U runner")
+    ap.add_argument("--systemd-unit-path", default="", help="Optional path to render a systemd user unit (with TimeoutStopSec=1800 and ExecStopPost)")
+    ap.add_argument("--t0-dev-score", type=float, default=None, help="Optional verified local dev score for T0 (stored as task.metrics.threshold_reference)")
+    ap.add_argument("--startpoint-lineage-json", default="", help="Optional JSON file describing historical_anchor vs runnable_code_parent")
     ap.add_argument("--deanchor-startpoint", default="", help="Optional cold-start startpoint directory for deanchor=true tasks")
     ap.add_argument("--marginal-gain-key", default="", help="Optional evaluation result key measuring positive marginal gain over anchor/ensemble floor")
     ap.add_argument("--target-sota", type=float, default=None, help="Optional reference SOTA score (e.g. LB #1) for principle-collapse gap closure tracking")
@@ -669,19 +733,29 @@ def main(argv: list[str] | None = None) -> int:
             sib_abs = str(Path(sib).resolve())
             if sib_abs not in all_round_runs:
                 all_round_runs.append(sib_abs)
+        u_exec = str(getattr(args, "post_round_u_executor", "codex") or "codex")
+        u_auth = str(getattr(args, "post_round_u_auth_mode", "") or "").strip()
+        if not u_auth and u_exec == "codex" and getattr(args, "director_auth", "chatgpt") == "chatgpt":
+            u_auth = "chatgpt"
+        agent_py_abs = _abspath_preserve_venv(args.agent_python)
+        host_py_abs = _abspath_preserve_venv(args.host_python)
         u_cli = [
-            shlex.quote(str(args.agent_python)), "-B",
+            shlex.quote(agent_py_abs), "-B",
             shlex.quote(str(args.agent_source.resolve() / "integrations/kaggle-auto/u_sys.py")),
             "post-round-hook",
             "--round-runs", *[shlex.quote(r) for r in all_round_runs],
             "--out-dir", shlex.quote(str(u_out_dir)),
             "--mode", shlex.quote(eff_u_mode),
             "--competition", shlex.quote(args.competition),
-            "--executor", shlex.quote(str(getattr(args, "post_round_u_executor", "codex") or "codex")),
+            "--executor", shlex.quote(u_exec),
             "--host-source", shlex.quote(str(args.host_source.resolve())),
-            "--host-python", shlex.quote(str(args.host_python.resolve())),
-            "--venv-python", shlex.quote(str(args.agent_python.resolve())),
+            "--host-python", shlex.quote(host_py_abs),
+            "--venv-python", shlex.quote(agent_py_abs),
         ]
+        if u_auth:
+            u_cli.extend(["--auth-mode", shlex.quote(u_auth)])
+        if getattr(args, "post_round_u_proposal_id", ""):
+            u_cli.extend(["--proposal-id", shlex.quote(str(args.post_round_u_proposal_id))])
         if comp_tree_str:
             u_cli.extend(["--tree-path", shlex.quote(str(Path(comp_tree_str).resolve()))])
         if getattr(args, "post_round_u_model", ""):
@@ -704,12 +778,32 @@ def main(argv: list[str] | None = None) -> int:
         os.chmod(post_u_sh, 0o755)
         post_u_meta = {
             "mode": eff_u_mode,
+            "auth_mode": u_auth or None,
+            "venv_python": agent_py_abs,
             "tree_path": str(Path(comp_tree_str).resolve()) if comp_tree_str else None,
             "round_runs": all_round_runs,
             "out_dir": str(u_out_dir),
             "hook_script": str(post_u_sh),
+            "systemd_timeout_stop_sec": 1800,
             "systemd_exec_stop_post": f"ExecStopPost=-{post_u_sh}",
         }
+
+    systemd_unit_raw = str(getattr(args, "systemd_unit_path", "") or "").strip()
+    if systemd_unit_raw:
+        unit_p = Path(systemd_unit_raw).expanduser()
+        unit_p.parent.mkdir(parents=True, exist_ok=True)
+        unit_p.write_text(
+            render_systemd_unit(
+                description=f"RSI Competition Run ({args.competition} / {run_root.name})",
+                run_root=run_root,
+                runner_script=runner,
+                post_u_script=Path(post_u_meta["hook_script"]) if post_u_meta else None,
+                timeout_stop_sec=1800,
+            ),
+            encoding="utf-8",
+        )
+        if post_u_meta is not None:
+            post_u_meta["systemd_unit_path"] = str(unit_p)
 
     ro_list = cfg.get("native", {}).get("readonly_paths") or []
     ro_sources = {

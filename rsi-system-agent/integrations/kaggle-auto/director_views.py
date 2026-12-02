@@ -8,6 +8,7 @@ import re
 import time
 
 from rsi_agent.bridge import read_json
+from rsi_agent.director_inputs import resolve_startpoint_lineage
 from rsi_agent.director_outcomes import TERMINAL
 from rsi_agent.director_ranking import primary_score
 
@@ -217,18 +218,50 @@ def _exploration_health(controller, scores=None, ranking=None):
             break
 
     mg_key = (controller.config.get('selection') or {}).get('marginal_gain_key')
+    mid_cfg = controller.config.get('mid_submissions') or {}
+    pub_sota = mid_cfg.get('public_sota_score')
+    pub_sota_val = float(pub_sota) if (type(pub_sota) in (int, float) and math.isfinite(pub_sota)) else None
+    t0_pub_val = None
+    if controller._is_competition() and hasattr(controller, '_t0_public_score'):
+        t0_lb_raw, _, _, _ = controller._t0_public_score(scores=scores)
+        if type(t0_lb_raw) in (int, float) and math.isfinite(t0_lb_raw):
+            t0_pub_val = float(t0_lb_raw)
+    # Dual-ruler LB scale is active whenever MID submissions, T0 LB, or Public SOTA LB are declared.
+    # On dual-ruler competitions, `target_sota` is on the LB scale and MUST NEVER subtract local `dev`.
+    lb_scale_active = bool(mid_cfg.get('enabled')) or (t0_pub_val is not None) or (pub_sota_val is not None)
+
+    sp_lineage = resolve_startpoint_lineage(controller.config, controller.root / 'inputs')
+    hist_anchor = (sp_lineage or {}).get('historical_anchor') if isinstance((sp_lineage or {}).get('historical_anchor'), dict) else None
+    runnable_parent = (sp_lineage or {}).get('runnable_code_parent') if isinstance((sp_lineage or {}).get('runnable_code_parent'), dict) else None
+
+    t0_dev_val = None
+    runnable_parent_dev = None
+    if runnable_parent and type(runnable_parent.get('dev_score')) in (int, float) and math.isfinite(runnable_parent['dev_score']):
+        runnable_parent_dev = float(runnable_parent['dev_score'])
+    thresh_ref = ((controller.config.get('task') or {}).get('metrics') or {}).get('threshold_reference')
+    if type(thresh_ref) in (int, float) and math.isfinite(thresh_ref):
+        t0_dev_val = float(thresh_ref)
+    elif hist_anchor and type(hist_anchor.get('dev_score')) in (int, float) and math.isfinite(hist_anchor['dev_score']):
+        t0_dev_val = float(hist_anchor['dev_score'])
+
     running_dev = None
-    running_pub = None
+    running_pub = t0_pub_val
     running_mg = 0.0
     for rec in candidates:
         if rec.get('source') == 'host_qualified_startpoint':
             dv, _ = controller._primary_score(rec.get('return') or {})
             if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
                 running_dev = dv
+                if t0_dev_val is None:
+                    t0_dev_val = dv
             if mg_key:
                 mg0 = controller._marginal_gain(rec.get('return') or {}, mg_key)
                 if mg0 is not None and mg0 > running_mg:
                     running_mg = mg0
+    if running_dev is None and runnable_parent_dev is not None:
+        running_dev = runnable_parent_dev
+    elif running_dev is None and t0_dev_val is not None:
+        running_dev = t0_dev_val
     streak = 0
     micro_gain_count = 0
     last_gap_closure = None
@@ -258,7 +291,12 @@ def _exploration_health(controller, scores=None, ranking=None):
                 meaningful_improved = True
             if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
                 gain = sign * (dv - prev_dev) if prev_dev is not None else None
-                rem_gap = sign * (target_sota - prev_dev) if (target_sota is not None and prev_dev is not None) else None
+                # Only use `target_sota` against local `dev` when the task is NOT on a separate LB scale.
+                rem_gap = (
+                    sign * (target_sota - prev_dev)
+                    if (not lb_scale_active and target_sota is not None and prev_dev is not None)
+                    else None
+                )
                 running_dev = dv
                 improved = True
                 if not mg_key:
@@ -288,12 +326,33 @@ def _exploration_health(controller, scores=None, ranking=None):
             if improved and not meaningful_improved:
                 micro_gain_count += 1
 
-    current_best = running_pub if running_pub is not None else running_dev
-    remaining_gap = (
-        sign * (target_sota - current_best)
-        if (target_sota is not None and current_best is not None)
+    # Strictly isolate LB vs Dev scales: when LB scale is active, NEVER compute gap_to_sota from local dev!
+    lb_remaining_gap = (
+        sign * (target_sota - running_pub)
+        if (target_sota is not None and running_pub is not None)
         else None
     )
+    lb_gap_to_public_sota = (
+        sign * (pub_sota_val - running_pub)
+        if (pub_sota_val is not None and running_pub is not None)
+        else None
+    )
+    dev_remaining_gap = (
+        sign * (target_sota - running_dev)
+        if (not lb_scale_active and target_sota is not None and running_dev is not None)
+        else None
+    )
+    dev_delta_vs_t0 = (
+        sign * (running_dev - t0_dev_val)
+        if (running_dev is not None and t0_dev_val is not None)
+        else None
+    )
+    dev_delta_vs_runnable_parent = (
+        sign * (running_dev - runnable_parent_dev)
+        if (running_dev is not None and runnable_parent_dev is not None)
+        else None
+    )
+    remaining_gap = lb_remaining_gap if lb_scale_active else dev_remaining_gap
     principle_collapse = bool(
         (target_sota is not None and remaining_gap is not None and remaining_gap > 1e-6 and streak >= 3)
         or (mg_key is not None and streak >= 3)
@@ -327,7 +386,19 @@ def _exploration_health(controller, scores=None, ranking=None):
         'marginal_gain_key': mg_key,
         'best_marginal_gain': round(running_mg, 8) if mg_key else None,
         'target_sota': target_sota,
+        'lb_scale_active': lb_scale_active,
         'remaining_gap': round(remaining_gap, 8) if remaining_gap is not None else None,
+        'lb_remaining_gap': round(lb_remaining_gap, 8) if lb_remaining_gap is not None else None,
+        'lb_gap_to_public_sota': round(lb_gap_to_public_sota, 8) if lb_gap_to_public_sota is not None else None,
+        'best_dev': round(running_dev, 8) if running_dev is not None else None,
+        't0_dev': round(t0_dev_val, 8) if t0_dev_val is not None else None,
+        'runnable_parent_dev': round(runnable_parent_dev, 8) if runnable_parent_dev is not None else None,
+        'dev_delta_vs_t0': round(dev_delta_vs_t0, 8) if dev_delta_vs_t0 is not None else None,
+        'dev_delta_vs_runnable_parent': round(dev_delta_vs_runnable_parent, 8) if dev_delta_vs_runnable_parent is not None else None,
+        'our_best_lb': round(running_pub, 8) if running_pub is not None else None,
+        't0_lb': round(t0_pub_val, 8) if t0_pub_val is not None else None,
+        'public_sota_lb': round(pub_sota_val, 8) if pub_sota_val is not None else None,
+        'startpoint_lineage': sp_lineage,
         'last_gap_closure_pct': round(last_gap_closure * 100.0, 3) if last_gap_closure is not None else None,
         'principle_collapse': principle_collapse,
         'noop_count': len(noop_of),
@@ -528,8 +599,13 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
     if t0_ranked and t0_ranked.get('default_delivery_file'):
         sha_tag = f"#{t0_ranked['default_delivery_sha256'][:10]}" if t0_ranked.get('default_delivery_sha256') else ''
         t0_desc = f"Current T0 startpoint ({t0_ranked['default_delivery_file']}{sha_tag})"
+    t0_dev_cell = (
+        f"{float(health['t0_dev']):.6f}"
+        if type(health.get('t0_dev')) in (int, float) and math.isfinite(health['t0_dev'])
+        else '-'
+    )
     t0_row = (
-        't0-baseline', 'baseline', 'ready', '-',
+        't0-baseline', 'baseline', 'ready', t0_dev_cell,
         f'{float(t0_lb):.6f}' if type(t0_lb) in (int, float) and math.isfinite(t0_lb) else 'pending',
         t0_desc, str(startpoint),
     )
@@ -625,16 +701,30 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
         ref_txt = f"({pub_ref})" if pub_ref else ''
         pub_ahead = our_best_lb is not None and ((float(pub_sota) < our_best_lb) if mode == 'min' else (float(pub_sota) > our_best_lb))
         ahead_tag = ' **PUBLIC_SOTA_AHEAD**' if pub_ahead else ''
-        lb_compare_note = f" | our_best_lb={our_txt} | public_sota_lb={float(pub_sota):.5f}{ref_txt}{ahead_tag}"
+        lb_compare_note = f" | LB: our_best_lb={our_txt}, public_sota_lb={float(pub_sota):.5f}{ref_txt}{ahead_tag}"
     elif our_best_lb is not None:
-        lb_compare_note = f" | our_best_lb={our_best_lb:.5f}"
+        lb_compare_note = f" | LB: our_best_lb={our_best_lb:.5f}"
+    if health.get('lb_scale_active') and health.get('lb_remaining_gap') is not None:
+        lb_compare_note += f", lb_gap_to_target={health['lb_remaining_gap']:.5f}"
+    elif not health.get('lb_scale_active') and health.get('remaining_gap') is not None:
+        lb_compare_note += f" | gap_to_sota={health['remaining_gap']:.5f}"
+    dev_parts = []
+    if type(health.get('best_dev')) in (int, float) and math.isfinite(health['best_dev']):
+        dev_parts.append(f"best_dev={health['best_dev']:.6f}")
+    if type(health.get('t0_dev')) in (int, float) and math.isfinite(health['t0_dev']):
+        dev_parts.append(f"t0_dev={health['t0_dev']:.6f}")
+    if type(health.get('runnable_parent_dev')) in (int, float) and math.isfinite(health['runnable_parent_dev']):
+        dev_parts.append(f"runnable_parent_dev={health['runnable_parent_dev']:.6f}")
+    if type(health.get('dev_delta_vs_runnable_parent')) in (int, float) and math.isfinite(health['dev_delta_vs_runnable_parent']):
+        dev_parts.append(f"delta_vs_parent={health['dev_delta_vs_runnable_parent']:+.6f}")
+    elif type(health.get('dev_delta_vs_t0')) in (int, float) and math.isfinite(health['dev_delta_vs_t0']):
+        dev_parts.append(f"delta_vs_t0={health['dev_delta_vs_t0']:+.6f}")
+    dev_compare_note = f" | DEV: {', '.join(dev_parts)}" if dev_parts else ''
     sota_note = ''
     if health.get('best_marginal_gain') is not None:
         sota_note += f" | marginal_gain={health['best_marginal_gain']:.6f}"
-    if health.get('remaining_gap') is not None:
-        sota_note += f" | gap_to_sota={health['remaining_gap']:.5f}"
-        if health.get('last_gap_closure_pct') is not None:
-            sota_note += f"(last_closure={health['last_gap_closure_pct']:.2f}%)"
+    if health.get('last_gap_closure_pct') is not None:
+        sota_note += f" | last_closure={health['last_gap_closure_pct']:.2f}%"
     if health.get('principle_collapse'):
         sota_note += ' | **PRINCIPLE_COLLAPSE**'
     gate_note = (
@@ -668,16 +758,43 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
         else:
             gpu_note = f" | gpu_used={gpu_stats['gpu_wall_seconds']:.0f}s/{gpu_stats['gpu_budget_seconds']}s (on-demand)"
     health_line = (
-        f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'}{lb_compare_note} | "
+        f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'}{lb_compare_note}{dev_compare_note} | "
         f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
         f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
         f"stepping_stones={stones_note}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}{ens_note}"
     )
+    sp_lineage = health.get('startpoint_lineage') or resolve_startpoint_lineage(config, Path(startpoint).parent if startpoint else None)
+    lineage_lines = []
+    if isinstance(sp_lineage, dict):
+        hist = sp_lineage.get('historical_anchor') if isinstance(sp_lineage.get('historical_anchor'), dict) else None
+        runp = sp_lineage.get('runnable_code_parent') if isinstance(sp_lineage.get('runnable_code_parent'), dict) else None
+        if hist or runp:
+            parts = []
+            if runp:
+                r_dev = f"{runp['dev_score']:.6f}" if type(runp.get('dev_score')) in (int, float) else '-'
+                r_lb = f"{runp['public_score']:.5f}" if type(runp.get('public_score')) in (int, float) else (
+                    f"lineage={runp['lineage_public_score']:.5f}" if type(runp.get('lineage_public_score')) in (int, float) else 'pending'
+                )
+                parts.append(
+                    f"runnable_code_parent=`{runp.get('id', '-')}`(dev={r_dev}, LB={r_lb}, elig={runp.get('eligibility', 'runnable')})"
+                )
+            if hist:
+                h_dev = f"{hist['dev_score']:.6f}" if type(hist.get('dev_score')) in (int, float) else '-'
+                h_lb = f"{hist['public_score']:.5f}" if type(hist.get('public_score')) in (int, float) else '-'
+                parts.append(
+                    f"historical_anchor=`{hist.get('id', '-')}`(dev={h_dev}, LB={h_lb}, elig={hist.get('eligibility', 'historical')})"
+                )
+            if type(sp_lineage.get('replay_gap')) in (int, float) and math.isfinite(sp_lineage['replay_gap']):
+                parts.append(f"replay_gap={sp_lineage['replay_gap']:+.6f}")
+            if sp_lineage.get('eligibility_note'):
+                parts.append(f"note={str(sp_lineage['eligibility_note']).replace(chr(10), ' ')[:140]}")
+            lineage_lines = [f"> **Startpoint Lineage**: {' | '.join(parts)}", '']
     header = [
         '# Shared Progress Board (BOARD.md)',
         '',
         health_line,
         '',
+        *lineage_lines,
         '| candidate | line | status | local_dev | real_LB | summary | workspace |',
         '|---|---|---|---:|---:|---|---|',
     ]

@@ -318,7 +318,10 @@ def start_director(controller):
             **{
                 k: health[k] for k in (
                     'best_candidate', 'anchor_no_gain_streak', 'micro_gain_count',
-                    'target_sota', 'remaining_gap', 'last_gap_closure_pct',
+                    'target_sota', 'lb_scale_active', 'remaining_gap', 'lb_remaining_gap',
+                    'lb_gap_to_public_sota', 'best_dev', 't0_dev', 'runnable_parent_dev',
+                    'dev_delta_vs_t0', 'dev_delta_vs_runnable_parent', 'our_best_lb',
+                    't0_lb', 'public_sota_lb', 'startpoint_lineage', 'last_gap_closure_pct',
                     'principle_collapse', 'noop_count',
                     'deanchor_count', 'total_dispatches', 'active_explore_slot',
                     'dual_island_gate_active', 'stepping_stones', 'family_elites', 'ensemble_window',

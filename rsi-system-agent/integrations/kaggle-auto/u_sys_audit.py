@@ -313,6 +313,65 @@ def audit_p_adoption(run_root: Path, update_record_path: Path) -> dict[str, Any]
     }
 
 
+def _candidate_sha_dev_map(run_dir: Path, state: dict[str, Any]) -> dict[str, tuple[float, str]]:
+    """Map candidate delivery SHA256 (full lowercase and 16-char prefix) -> (dev_score, candidate_id)."""
+    import hashlib
+
+    def _sha256_file(path_s: str | None) -> str | None:
+        if not path_s:
+            return None
+        try:
+            p = Path(path_s)
+            if not p.is_file():
+                return None
+            h = hashlib.sha256()
+            with p.open("rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return h.hexdigest().lower()
+        except OSError:
+            return None
+
+    out: dict[str, tuple[float, str]] = {}
+    for rec in (state.get("candidates") or []):
+        if not isinstance(rec, dict):
+            continue
+        ret_c = rec.get("return") if isinstance(rec.get("return"), dict) else {}
+        val = None
+        he = ret_c.get("host_evaluation")
+        if isinstance(he, str) and Path(he).is_file():
+            rd = _safe_load_json(Path(he))
+            if isinstance(rd, dict) and rd.get("valid") is not False and isinstance(rd.get("value"), (int, float)):
+                val = float(rd["value"])
+        if val is None and isinstance(ret_c.get("evaluation"), dict) and isinstance(ret_c["evaluation"].get("value"), (int, float)):
+            val = float(ret_c["evaluation"]["value"])
+        if val is None:
+            continue
+        cid = str(rec.get("id") or rec.get("task_id") or "")
+        shas: set[str] = set()
+        if isinstance(rec.get("delivery_identity"), dict) and rec["delivery_identity"].get("sha256"):
+            shas.add(str(rec["delivery_identity"]["sha256"]).strip().lower())
+        cand_obj = ret_c.get("candidate") if isinstance(ret_c.get("candidate"), dict) else {}
+        for pkey in ("delivery_path", "path"):
+            s = _sha256_file(cand_obj.get(pkey))
+            if s:
+                shas.add(s)
+        dv = ret_c.get("delivery_validation")
+        if isinstance(dv, dict) and dv.get("candidate"):
+            s = _sha256_file(str(dv.get("candidate")))
+            if s:
+                shas.add(s)
+        if rec.get("candidate_sha256"):
+            shas.add(str(rec["candidate_sha256"]).strip().lower())
+        for s in shas:
+            if not s:
+                continue
+            out.setdefault(s, (val, cid))
+            if len(s) >= 16:
+                out.setdefault(s[:16], (val, cid))
+    return out
+
+
 def _candidate_dev_map(run_dir: Path, state: dict[str, Any]) -> dict[str, float]:
     """Map candidate_record_id / candidate_name / task_id -> verified local dev score."""
     out: dict[str, float] = {}
@@ -376,6 +435,7 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
         scorer_path = next((str(x) for x in eval_cmd if isinstance(x, str) and x.endswith(".py")), None)
         has_disc = (run_dir / "inputs" / "DISCUSSIONS_BRIEF.md").is_file()
         dev_map = _candidate_dev_map(run_dir, state)
+        sha_dev_map = _candidate_sha_dev_map(run_dir, state)
         items = list((ledger.get("items") or {}).values()) if isinstance(ledger.get("items"), dict) else []
         scored_items = [
             it for it in items
@@ -390,12 +450,14 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             cid_rec = str(it.get("candidate_record_id") or "")
             cand_name = str(it.get("candidate") or "")
             tid = str(it.get("task_id") or "")
+            fp_hex = str(it.get("bundle_fingerprint") or "").strip().lower()
             has_explicit_version = bool(
                 (cid_rec and ":" in cid_rec)
                 or (cand_name and ":" in cand_name)
                 or (cand_name and tid and cand_name != tid)
             )
             local_dev = None
+            matched_cid_via_sha = ""
             for key_cand in (
                 cid_rec,
                 cid_rec.replace(":", "-") if cid_rec else "",
@@ -407,6 +469,11 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
                     break
             if local_dev is None and not has_explicit_version and tid:
                 local_dev = dev_map.get(tid)
+            # Fallback: bind aliased/unbound MID receipt to registered candidate via exact SHA256 fingerprint
+            if local_dev is None and fp_hex:
+                sha_hit = sha_dev_map.get(fp_hex) or (sha_dev_map.get(fp_hex[:16]) if len(fp_hex) >= 16 else None)
+                if sha_hit is not None:
+                    local_dev, matched_cid_via_sha = sha_hit
             real_lb = float(it["public_score"])
             if tid == "t0-baseline" and t0_lb is None:
                 t0_lb = real_lb
@@ -435,7 +502,8 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
                 "competition": comp,
                 "mode": mode,
                 "task_id": tid,
-                "candidate_id": cid_rec or cand_name,
+                "candidate_id": cid_rec or matched_cid_via_sha or cand_name,
+                "bundle_fingerprint": fp_hex or None,
                 "local_dev": local_dev,
                 "real_lb": real_lb,
                 "t0_lb": float(t0_lb) if isinstance(t0_lb, (int, float)) else None,
@@ -625,14 +693,26 @@ def extract_account_sync_todo(
         cand_variants = {cand_id, cand_id.replace(":", "-"), cand_id.replace("-", ":")}
         if scored_set & cand_variants:
             continue
+        # SHA256 dedup: if this exact artifact fingerprint was already submitted & scored (under any alias), it is NOT stranded.
+        scored_fps = {str(x).lower() for x in (rs.get("scored_mid_fingerprints") or []) if x}
+        best_sha = str(rs.get("best_dev_artifact_sha256") or "").strip().lower()
+        if best_sha and (best_sha in scored_fps or (len(best_sha) >= 16 and best_sha[:16] in scored_fps)):
+            continue
         mode = str(rs.get("mode") or "max")
         sign = 1.0 if mode == "max" else -1.0
         t0_dev = rs.get("t0_dev_score")
+        t0_lb = rs.get("t0_public_score")
+        best_mid_lb = rs.get("best_mid_public_score")
         if isinstance(t0_dev, (int, float)):
             beat_local = sign * (float(best_dev) - float(t0_dev)) > 1e-12
             delta_dev = sign * (float(best_dev) - float(t0_dev))
+        elif isinstance(t0_lb, (int, float)) and isinstance(best_mid_lb, (int, float)) and sign * (float(best_mid_lb) - float(t0_lb)) <= 1e-12:
+            # Live MID LB already demonstrated this run's lineage is below/equal to historical T0 LB;
+            # never fabricate a stranded winner from local dev spread when t0_dev is missing.
+            beat_local = False
+            delta_dev = None
         else:
-            # No local T0 dev receipt (e.g. non-calibrated multi-salt dev): flag when multiple verified candidates exist and best_dev beats the floor.
+            # No local T0 dev receipt and no contradicting MID LB: flag only when multiple verified candidates exist and best_dev beats the floor.
             lo = rs.get("non_t0_dev_score_min")
             hi = rs.get("non_t0_dev_score_max")
             beat_local = (

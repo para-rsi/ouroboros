@@ -476,6 +476,8 @@ def finish_return(controller, tid, entry, result):
     improved = False
     if result.get('status') in ('completed', 'refuted') and result.get('candidate'):
         improved = _update_best_tracker(controller, result)
+        if hasattr(controller, 'sync_best_saved_selection'):
+            controller.sync_best_saved_selection()
     controller.refresh_shared_board()
     write_json(controller.root/'tasks'/tid/'RETURN.json',result)
     deferred = False

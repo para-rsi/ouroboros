@@ -323,6 +323,37 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
                 seen_idx.add(idx_r)
                 matched_receipts.append(r)
 
+        # Fallback: match unbound/aliased MID receipts by exact content SHA256 (`bundle_fingerprint`).
+        fp_candidates = [
+            (idx_r, r) for idx_r, r in enumerate(receipts)
+            if idx_r not in seen_idx
+            and r.get('bundle_fingerprint')
+            and r.get('task_id') != 't0-baseline'
+            and not (r.get('candidate_record_id') and rec_id and r.get('candidate_record_id') != rec_id)
+        ]
+        if fp_candidates and (default_sha or deliv_path):
+            cand_shas = set()
+            if default_sha:
+                cand_shas.add(str(default_sha).lower())
+            if deliv_path and not cand_shas:
+                deliv_info = controller._cached_delivery_artifact_info(
+                    deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
+                )
+                if deliv_info.get('file'):
+                    default_file = deliv_info['file']
+                if deliv_info.get('sha256'):
+                    default_sha = deliv_info['sha256']
+                    cand_shas.add(str(default_sha).lower())
+            if deliv_path and not is_kernels_cfg and Path(deliv_path).is_file():
+                outer_sha = controller._cached_file_sha256(deliv_path)
+                if outer_sha:
+                    cand_shas.add(str(outer_sha).lower())
+            if cand_shas:
+                for idx_r, r in fp_candidates:
+                    if str(r.get('bundle_fingerprint') or '').lower() in cand_shas:
+                        seen_idx.add(idx_r)
+                        matched_receipts.append(r)
+
     if matched_receipts:
         mode = ((controller.config.get('selection') or {}).get('mode')
                 or (controller.config.get('evaluation') or {}).get('mode')
@@ -664,6 +695,48 @@ def _resolve_final_delivery_for_selection(controller, tid, rec_id, source, resul
             if matched_member:
                 return default_deliv, matched_member, lb
     return default_deliv, None, lb
+
+
+def candidate_outranks(challenger, incumbent, *, mode='max', is_competition=False, mg_key=None, lb_tie_break=None):
+    """Return True iff `challenger` strictly outranks `incumbent` under the unified ranking rule."""
+    if challenger is None:
+        return False
+    if incumbent is None:
+        return True
+    if challenger.get('id') == incumbent.get('id') and challenger.get('task_id') == incumbent.get('task_id'):
+        return False
+    sign = 1.0 if mode == 'max' else -1.0
+    if is_competition:
+        c_pub = challenger.get('public_score')
+        i_pub = incumbent.get('public_score')
+        if c_pub is not None and i_pub is None:
+            return True
+        if c_pub is None and i_pub is not None:
+            return False
+        if c_pub is not None and i_pub is not None:
+            tb = lb_tie_break if isinstance(lb_tie_break, dict) else {}
+            if tb.get('applied') and challenger.get('id') in (tb.get('band_ids') or []) and incumbent.get('id') in (tb.get('band_ids') or []):
+                band = tb.get('band_ids') or []
+                return band.index(challenger.get('id')) < band.index(incumbent.get('id'))
+            diff_pub = sign * (float(c_pub) - float(i_pub))
+            if abs(diff_pub) > 1e-12:
+                return diff_pub > 0
+    if mg_key:
+        c_mg = challenger.get('marginal_gain')
+        i_mg = incumbent.get('marginal_gain')
+        if c_mg is not None and i_mg is not None and abs(float(c_mg) - float(i_mg)) > 1e-12:
+            return float(c_mg) > float(i_mg)
+    c_dev = challenger.get('dev_score')
+    i_dev = incumbent.get('dev_score')
+    if c_dev is not None and i_dev is None:
+        return True
+    if c_dev is None and i_dev is not None:
+        return False
+    if c_dev is not None and i_dev is not None:
+        diff_dev = sign * (float(c_dev) - float(i_dev))
+        if abs(diff_dev) > 1e-12:
+            return diff_dev > 0
+    return False
 
 
 def primary_score(config, result):

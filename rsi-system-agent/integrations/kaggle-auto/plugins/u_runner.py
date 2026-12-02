@@ -143,7 +143,19 @@ def _resolve_gateway_api_keys(executor: str) -> tuple[str, str]:
     return primary, fallback
 
 
-def _default_model_cfg(executor: str, model_name: str | None = None) -> dict[str, Any]:
+def _default_model_cfg(
+    executor: str,
+    model_name: str | None = None,
+    auth_mode: str | None = None,
+) -> dict[str, Any]:
+    if executor == "codex" and auth_mode == "chatgpt":
+        return {
+            "name": model_name or "gpt-6.2-astra",
+            "auth_mode": "chatgpt",
+            "reasoning_effort": "high",
+            "protocol": "responses",
+            "max_output_tokens": 32768,
+        }
     if executor == "codex":
         return {
             "name": model_name or "gpt-6.2-astra",
@@ -770,6 +782,47 @@ def _build_generic_auditor_prompt(
 # ---------------------------------------------------------------------------
 # Native Turn Dispatcher (Host Sandbox + ModelBudget Gateway)
 # ---------------------------------------------------------------------------
+_RUN_ROOT_RO_EVIDENCE_NAMES = frozenset({
+    "run",
+    "prior-art",
+    "run-meta",
+    "gpu-evidence",
+    "docs",
+    "LAUNCH_CONFIG.json",
+    "LAUNCH_PLAN.json",
+    "director.stderr.log",
+})
+
+
+def _expand_non_ancestor_ro_paths(raw_ro: str | Path, workspace: Path) -> list[str]:
+    """Return read-only mount path(s) for `raw_ro` without ever mounting an ancestor of `workspace` RO.
+
+    When `raw_ro` is a strict ancestor of `workspace` (e.g. `run_root` containing `out_dir/tree_ws`),
+    expand it into its safe non-ancestor read-only evidence children (`run/`, `prior-art/`, `*-docs/`, etc.)
+    so native U turns can still read the current round's raw receipts without overlaying `workspace` RO.
+    """
+    ro_p = Path(raw_ro).resolve()
+    ws_p = Path(workspace).resolve()
+    if ws_p == ro_p:
+        return []
+    if not ws_p.is_relative_to(ro_p):
+        return [str(ro_p)]
+    expanded: list[str] = []
+    if not ro_p.is_dir():
+        return expanded
+    for child in sorted(ro_p.iterdir()):
+        try:
+            child_res = child.resolve()
+        except OSError:
+            continue
+        if ws_p == child_res or ws_p.is_relative_to(child_res):
+            continue
+        cname = child.name
+        if cname in _RUN_ROOT_RO_EVIDENCE_NAMES or cname.endswith("-docs"):
+            expanded.append(str(child_res))
+    return expanded
+
+
 def _invoke_native_u_turn(
     *,
     owner: str,
@@ -809,6 +862,10 @@ def _invoke_native_u_turn(
     }
     if executor == "codex":
         native_cfg["codex"] = str(DEFAULT_CODEX_BIN)
+        if model_cfg.get("auth_mode") == "chatgpt":
+            codex_auth = Path.home() / ".codex/auth.json"
+            if codex_auth.is_file():
+                native_cfg["codex_auth_file"] = str(codex_auth)
     else:
         native_cfg["claude"] = str(DEFAULT_CLAUDE_BIN)
 
@@ -821,13 +878,13 @@ def _invoke_native_u_turn(
     uv_py_root = Path.home() / ".local/share/uv/python"
     if uv_py_root.is_dir():
         extra_py_ro.append(str(uv_py_root))
-    readonly_all = []
-    for raw_ro in dict.fromkeys([*readonly_paths, *extra_py_ro]):
-        ro_p = Path(raw_ro).resolve()
-        # Never mount an ancestor of `workspace` read-only (would overlay workspace RO inside namespace)
-        if workspace == ro_p or workspace.is_relative_to(ro_p):
-            continue
-        readonly_all.append(str(ro_p))
+    readonly_all: list[str] = []
+    seen_ro: set[str] = set()
+    for raw_ro in [*readonly_paths, *extra_py_ro]:
+        for expanded_ro in _expand_non_ancestor_ro_paths(raw_ro, workspace):
+            if expanded_ro not in seen_ro:
+                seen_ro.add(expanded_ro)
+                readonly_all.append(expanded_ro)
 
     cli: dict[str, Any] = {
         "model": model_cfg["name"],
@@ -919,12 +976,18 @@ def _render_pr_review_md(
     global_m_live_path: Path | None,
     tcb_gate_script: Path,
 ) -> str:
-    all_ok = bool(verify_report and verify_report.get("all_gates_passed"))
+    has_material = bool(head_commit) or bool(global_m_candidate_path and global_m_candidate_path.is_file())
+    all_ok = has_material
+    if head_commit and not (verify_report and verify_report.get("all_gates_passed")):
+        all_ok = False
     if global_p_check and not global_p_check.get("passed"):
         all_ok = False
     if global_m_check and not global_m_check.get("passed"):
         all_ok = False
-    verdict = "READY_FOR_HUMAN_REVIEW" if all_ok else "GATES_FAILED_DO_NOT_MERGE"
+    if not has_material:
+        verdict = "NO_MATERIAL_PROPOSAL"
+    else:
+        verdict = "READY_FOR_HUMAN_REVIEW" if all_ok else "GATES_FAILED_DO_NOT_MERGE"
 
     lines = [
         f"# U Generic PR Review Packet — `{proposal_id}`",
@@ -949,8 +1012,10 @@ def _render_pr_review_md(
             f"- **Report JSON**: `{verify_report.get('report_json')}`",
             f"- **Gate Review Bundle**: `{verify_report.get('review_bundle_md')}`",
         ])
-    else:
+    elif global_m_candidate_path and global_m_candidate_path.is_file():
         lines.append("- **`tcb_gate.py verify`**: skipped (no tracked repo files modified; global M proposal only)")
+    else:
+        lines.append("- **`tcb_gate.py verify`**: skipped (no tracked repo files modified and no global M proposal produced)")
     if global_p_check:
         lines.append(f"- **Global P (`SKILL.md`) Check**: `passed={global_p_check['passed']}`, `{global_p_check['bytes']}/{global_p_check['max_bytes']} B`, errors={global_p_check['errors']}")
     if global_m_check:
@@ -1008,6 +1073,7 @@ def run_u_cycle(
     competition: str | None = None,
     executor: str = "codex",
     model_name: str | None = None,
+    auth_mode: str | None = None,
     host_source: Path = DEFAULT_HOST_SOURCE,
     host_python: Path = DEFAULT_HOST_PYTHON,
     venv_python: Path = DEFAULT_AGENT_PYTHON,
@@ -1074,7 +1140,7 @@ def run_u_cycle(
     )
 
     # Start local ModelBudget gateway for real native runs (records COST.json inside out_dir)
-    model_cfg = _default_model_cfg(executor, model_name=model_name)
+    model_cfg = _default_model_cfg(executor, model_name=model_name, auth_mode=auth_mode)
     budget = None
     gateway_port = 0
     started = time.time()
@@ -1083,7 +1149,9 @@ def run_u_cycle(
         from director_budget import ModelBudget  # noqa: E402
 
         primary_key, fallback_key = _resolve_gateway_api_keys(executor)
-        if not primary_key:
+        if auth_mode == "chatgpt":
+            primary_key = primary_key or "chatgpt-subscription"
+        elif not primary_key:
             raise RuntimeError(f"Missing gateway API key for native U executor={executor}")
         if fallback_key:
             os.environ.setdefault("KAGGLE_AUTO_FALLBACK_API_KEY", fallback_key)
@@ -1172,12 +1240,18 @@ def run_u_cycle(
             tree_path = Path(tree_path).resolve()
             tree_ws = out_dir / "tree_ws"
             tree_ws.mkdir(parents=True, exist_ok=True)
-            # Mount current runs + wave pack + earlier index + up to 10 most recent earlier runs RO
-            ro_tree = [str(wave_dir), *[str(r) for r in run_roots], *[str(r) for r in earlier_runs[-10:]]]
+            # Mount current runs (expanded into non-ancestor RO evidence subpaths when out_dir sits under run_root)
+            # + wave pack + earlier index + up to 10 most recent earlier runs RO
+            ro_tree: list[str] = [str(wave_dir)]
+            for r in run_roots:
+                ro_tree.extend(_expand_non_ancestor_ro_paths(r, tree_ws))
+            for r in earlier_runs[-10:]:
+                ro_tree.extend(_expand_non_ancestor_ro_paths(r, tree_ws))
             if earlier_index:
                 ro_tree.append(str(Path(earlier_index["md_path"]).parent))
             if tree_path.is_file():
                 ro_tree.append(str(tree_path.parent))
+            ro_tree = list(dict.fromkeys(ro_tree))
 
             validation: dict[str, Any] = {"passed": False, "errors": ["not_run"]}
             tree_return: dict[str, Any] | None = None
@@ -1251,9 +1325,12 @@ def run_u_cycle(
                 diagnosis_path=diag_json,
                 scope=scope,
             )
-            ro_gen = [str(wave_dir), *[str(r) for r in run_roots]]
+            ro_gen: list[str] = [str(wave_dir)]
+            for r in run_roots:
+                ro_gen.extend(_expand_non_ancestor_ro_paths(r, wt_dir))
             if global_m_path and Path(global_m_path).is_file():
                 ro_gen.append(str(Path(global_m_path).resolve().parent))
+            ro_gen = list(dict.fromkeys(ro_gen))
 
             comp_terms = sorted(set(grounding.get("competitions", []) + grounding.get("target_columns", [])))
             gen_prompt = _build_generic_auditor_prompt(
@@ -1298,6 +1375,8 @@ def run_u_cycle(
                 _remove_unused_worktree(repo_root, wt_dir, prep["branch"])
                 no_pr = {
                     "pr_created": False,
+                    "all_gates_passed": False,
+                    "proposal_status": "no_pr_needed",
                     "proposal_id": tag,
                     "reason": ret_g.get("rationale") or ret_g.get("summary") or "No generic bug or cross-competition law warranted a PR",
                     "wave_findings": wave_res.get("findings") or [],
@@ -1308,135 +1387,167 @@ def run_u_cycle(
                 no_pr_path.write_text(json.dumps(no_pr, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                 receipt["track_ac_pr"] = {"pr_created": False, "no_pr_path": str(no_pr_path), **no_pr}
             else:
-                pr_review_dir.mkdir(parents=True, exist_ok=True)
-                global_m_cand: Path | None = None
-                global_m_diff: Path | None = None
-                global_m_check: dict[str, Any] | None = None
-                if has_proposed_m:
-                    global_m_cand = pr_review_dir / "PROPOSED_GLOBAL_M_INDEX.md"
-                    shutil.copy2(proposed_m_src, global_m_cand)
-                    cand_m_text = global_m_cand.read_text(encoding="utf-8")
-                    # Global M allows parenthetical competition name tags like `(Obscura R9)` in evidence_runs,
-                    # so strictly forbid competition-specific target column names.
-                    global_m_check = validate_global_pm_update(
-                        cand_m_text,
-                        kind="M",
-                        max_bytes=DEFAULT_GLOBAL_M_MAX_BYTES,
-                        forbidden_terms=grounding.get("target_columns") or [],
-                    )
-                    prior_m_text = Path(global_m_path).read_text(encoding="utf-8") if (global_m_path and Path(global_m_path).is_file()) else ""
-                    global_m_diff = pr_review_dir / "global_m.patch"
-                    global_m_diff.write_text(
-                        "".join(difflib.unified_diff(
-                            prior_m_text.splitlines(keepends=True),
-                            cand_m_text.splitlines(keepends=True),
-                            fromfile="a/memory/competition/INDEX.md",
-                            tofile="b/memory/competition/INDEX.md",
-                            n=2,
-                        )),
-                        encoding="utf-8",
-                    )
-
+                proposed_m_text = proposed_m_src.read_text(encoding="utf-8") if has_proposed_m else None
                 _clean_sandbox_scratch(wt_dir)
                 dirty_after_clean = _git_dirty_entries(wt_dir)
-
-                global_p_check: dict[str, Any] | None = None
-                p_rel = "skills/rsi-agent-competition-u3/SKILL.md"
-                if p_rel in dirty_after_clean and (wt_dir / p_rel).is_file():
-                    global_p_check = validate_global_pm_update(
-                        (wt_dir / p_rel).read_text(encoding="utf-8"),
-                        kind="P",
-                        max_bytes=DEFAULT_GLOBAL_P_MAX_BYTES,
-                        forbidden_terms=comp_terms,
-                    )
-
-                head_commit: str | None = None
-                verify_report: dict[str, Any] | None = None
-                patch_path: Path | None = None
-                diff_stat = ""
-                effective_scope = scope
-                if ret_g.get("scope") in tcb_gate.VALID_SCOPES:
-                    effective_scope = str(ret_g["scope"])
-
-                if dirty_after_clean:
-                    subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], check=True)
-                    title = (ret_g.get("title") or f"u-pr({tag}): generic improvement").splitlines()[0][:120]
-                    subprocess.run(
-                        [
-                            "git", "-C", str(wt_dir),
-                            "-c", "user.name=rsi-u-agent",
-                            "-c", "user.email=rsi-u-agent@local",
-                            "commit", "-m", title,
-                        ],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                    head_commit = subprocess.check_output(["git", "-C", str(wt_dir), "rev-parse", "HEAD"], text=True).strip()
-                    diff_stat = subprocess.check_output(
-                        ["git", "-C", str(wt_dir), "diff", "--stat", f"{prep['base_commit']}..{head_commit}"],
-                        text=True,
-                    )
-                    patch_txt = subprocess.check_output(
-                        ["git", "-C", str(wt_dir), "diff", f"{prep['base_commit']}..{head_commit}"],
-                        text=True,
-                    )
-                    patch_path = pr_review_dir / "code.patch"
-                    patch_path.write_text(patch_txt, encoding="utf-8")
-
-                    # Delegate objective verification strictly to frozen L3 tcb_gate.py
-                    verify_report = tcb_gate.verify_worktree(
-                        worktree=wt_dir,
-                        base_ref=prep["base_commit"],
-                        venv_python=Path(venv_python),
-                        out_dir=pr_review_dir / "tcb_verify",
-                        scope=effective_scope,
-                    )
-                else:
-                    # Only Global M proposed; remove unused repo worktree cleanly
+                if (not dirty_after_clean) and (proposed_m_text is None):
+                    # Guard against empty proposals (e.g. pr_needed=true with no tracked code diff and no Global M file).
                     _remove_unused_worktree(repo_root, wt_dir, prep["branch"])
+                    empty_reason = (
+                        "Auditor signaled pr_needed=true but produced neither tracked repository changes "
+                        "nor a PROPOSED_GLOBAL_M_INDEX.md file."
+                    )
+                    no_mat = {
+                        "pr_created": False,
+                        "all_gates_passed": False,
+                        "proposal_status": "no_material_proposal",
+                        "proposal_id": tag,
+                        "branch": prep["branch"],
+                        "base_commit": prep["base_commit"],
+                        "head_commit": None,
+                        "worktree_dir": None,
+                        "scope": str(ret_g.get("scope") or scope),
+                        "patch_path": None,
+                        "global_m_candidate_path": None,
+                        "reason": empty_reason,
+                        "wave_findings": wave_res.get("findings") or [],
+                        "agent_return": ret_g,
+                        "generated_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                    no_mat_path = out_dir / "NO_MATERIAL_PROPOSAL.json"
+                    no_mat_path.write_text(json.dumps(no_mat, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    receipt["track_ac_pr"] = {"no_material_proposal_path": str(no_mat_path), **no_mat}
+                else:
+                    pr_review_dir.mkdir(parents=True, exist_ok=True)
+                    global_m_cand: Path | None = None
+                    global_m_diff: Path | None = None
+                    global_m_check: dict[str, Any] | None = None
+                    if proposed_m_text is not None:
+                        global_m_cand = pr_review_dir / "PROPOSED_GLOBAL_M_INDEX.md"
+                        global_m_cand.write_text(proposed_m_text, encoding="utf-8")
+                        cand_m_text = proposed_m_text
+                        # Global M allows parenthetical competition name tags like `(Obscura R9)` in evidence_runs,
+                        # so strictly forbid competition-specific target column names.
+                        global_m_check = validate_global_pm_update(
+                            cand_m_text,
+                            kind="M",
+                            max_bytes=DEFAULT_GLOBAL_M_MAX_BYTES,
+                            forbidden_terms=grounding.get("target_columns") or [],
+                        )
+                        prior_m_text = Path(global_m_path).read_text(encoding="utf-8") if (global_m_path and Path(global_m_path).is_file()) else ""
+                        global_m_diff = pr_review_dir / "global_m.patch"
+                        global_m_diff.write_text(
+                            "".join(difflib.unified_diff(
+                                prior_m_text.splitlines(keepends=True),
+                                cand_m_text.splitlines(keepends=True),
+                                fromfile="a/memory/competition/INDEX.md",
+                                tofile="b/memory/competition/INDEX.md",
+                                n=2,
+                            )),
+                            encoding="utf-8",
+                        )
 
-                pr_md = _render_pr_review_md(
-                    proposal_id=tag,
-                    branch=prep["branch"],
-                    base_commit=prep["base_commit"],
-                    head_commit=head_commit,
-                    worktree_dir=wt_dir,
-                    scope=effective_scope,
-                    auditor_return=ret_g,
-                    verify_report=verify_report,
-                    patch_path=patch_path,
-                    diff_stat=diff_stat,
-                    global_p_check=global_p_check,
-                    global_m_check=global_m_check,
-                    global_m_candidate_path=global_m_cand,
-                    global_m_diff_path=global_m_diff,
-                    global_m_live_path=Path(global_m_path) if global_m_path else None,
-                    tcb_gate_script=Path(tcb_gate.__file__).resolve(),
-                )
-                pr_md_path = pr_review_dir / "PR_REVIEW.md"
-                pr_md_path.write_text(pr_md, encoding="utf-8")
-                receipt["track_ac_pr"] = {
-                    "pr_created": True,
-                    "proposal_id": tag,
-                    "branch": prep["branch"],
-                    "base_commit": prep["base_commit"],
-                    "head_commit": head_commit,
-                    "worktree_dir": str(wt_dir) if head_commit else None,
-                    "scope": effective_scope,
-                    "pr_review_md": str(pr_md_path),
-                    "patch_path": str(patch_path) if patch_path else None,
-                    "all_gates_passed": bool(
-                        (verify_report is None or verify_report.get("all_gates_passed"))
+                    global_p_check: dict[str, Any] | None = None
+                    p_rel = "skills/rsi-agent-competition-u3/SKILL.md"
+                    if p_rel in dirty_after_clean and (wt_dir / p_rel).is_file():
+                        global_p_check = validate_global_pm_update(
+                            (wt_dir / p_rel).read_text(encoding="utf-8"),
+                            kind="P",
+                            max_bytes=DEFAULT_GLOBAL_P_MAX_BYTES,
+                            forbidden_terms=comp_terms,
+                        )
+
+                    head_commit: str | None = None
+                    verify_report: dict[str, Any] | None = None
+                    patch_path: Path | None = None
+                    diff_stat = ""
+                    effective_scope = scope
+                    if ret_g.get("scope") in tcb_gate.VALID_SCOPES:
+                        effective_scope = str(ret_g["scope"])
+
+                    if dirty_after_clean:
+                        subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], check=True)
+                        title = (ret_g.get("title") or f"u-pr({tag}): generic improvement").splitlines()[0][:120]
+                        subprocess.run(
+                            [
+                                "git", "-C", str(wt_dir),
+                                "-c", "user.name=rsi-u-agent",
+                                "-c", "user.email=rsi-u-agent@local",
+                                "commit", "-m", title,
+                            ],
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        head_commit = subprocess.check_output(["git", "-C", str(wt_dir), "rev-parse", "HEAD"], text=True).strip()
+                        diff_stat = subprocess.check_output(
+                            ["git", "-C", str(wt_dir), "diff", "--stat", f"{prep['base_commit']}..{head_commit}"],
+                            text=True,
+                        )
+                        patch_txt = subprocess.check_output(
+                            ["git", "-C", str(wt_dir), "diff", f"{prep['base_commit']}..{head_commit}"],
+                            text=True,
+                        )
+                        patch_path = pr_review_dir / "code.patch"
+                        patch_path.write_text(patch_txt, encoding="utf-8")
+
+                        # Delegate objective verification strictly to frozen L3 tcb_gate.py
+                        verify_report = tcb_gate.verify_worktree(
+                            worktree=wt_dir,
+                            base_ref=prep["base_commit"],
+                            venv_python=Path(venv_python),
+                            out_dir=pr_review_dir / "tcb_verify",
+                            scope=effective_scope,
+                        )
+                    else:
+                        # Only Global M proposed; remove unused repo worktree cleanly
+                        _remove_unused_worktree(repo_root, wt_dir, prep["branch"])
+
+                    pr_md = _render_pr_review_md(
+                        proposal_id=tag,
+                        branch=prep["branch"],
+                        base_commit=prep["base_commit"],
+                        head_commit=head_commit,
+                        worktree_dir=wt_dir,
+                        scope=effective_scope,
+                        auditor_return=ret_g,
+                        verify_report=verify_report,
+                        patch_path=patch_path,
+                        diff_stat=diff_stat,
+                        global_p_check=global_p_check,
+                        global_m_check=global_m_check,
+                        global_m_candidate_path=global_m_cand,
+                        global_m_diff_path=global_m_diff,
+                        global_m_live_path=Path(global_m_path) if global_m_path else None,
+                        tcb_gate_script=Path(tcb_gate.__file__).resolve(),
+                    )
+                    pr_md_path = pr_review_dir / "PR_REVIEW.md"
+                    pr_md_path.write_text(pr_md, encoding="utf-8")
+                    has_material_artifact = bool(head_commit) or bool(global_m_cand and global_m_cand.is_file())
+                    gates_ok = bool(
+                        has_material_artifact
+                        and (verify_report is None or verify_report.get("all_gates_passed"))
                         and (global_p_check is None or global_p_check.get("passed"))
                         and (global_m_check is None or global_m_check.get("passed"))
-                    ),
-                    "verify_report_json": verify_report.get("report_json") if verify_report else None,
-                    "global_p_check": global_p_check,
-                    "global_m_check": global_m_check,
-                    "global_m_candidate_path": str(global_m_cand) if global_m_cand else None,
-                    "agent_return": ret_g,
-                }
+                    )
+                    receipt["track_ac_pr"] = {
+                        "pr_created": has_material_artifact,
+                        "proposal_status": "verified_pr_ready" if gates_ok else "gates_failed",
+                        "proposal_id": tag,
+                        "branch": prep["branch"],
+                        "base_commit": prep["base_commit"],
+                        "head_commit": head_commit,
+                        "worktree_dir": str(wt_dir) if head_commit else None,
+                        "scope": effective_scope,
+                        "pr_review_md": str(pr_md_path),
+                        "patch_path": str(patch_path) if patch_path else None,
+                        "all_gates_passed": gates_ok,
+                        "verify_report_json": verify_report.get("report_json") if verify_report else None,
+                        "global_p_check": global_p_check,
+                        "global_m_check": global_m_check,
+                        "global_m_candidate_path": str(global_m_cand) if global_m_cand else None,
+                        "agent_return": ret_g,
+                    }
     finally:
         if budget is not None:
             budget.close()

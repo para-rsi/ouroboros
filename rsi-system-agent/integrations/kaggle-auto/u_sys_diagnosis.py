@@ -17,6 +17,7 @@ def synthesize_findings(
         *_gpu_findings(run_summaries, sched_issues),
         *_delivery_findings(run_summaries),
         *_director_findings(run_summaries),
+        *_research_outcome_findings(run_summaries),
     ]
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (sev_rank.get(f["severity"], 9), f["id"]))
@@ -614,6 +615,185 @@ def _director_findings(run_summaries):
             ],
             "recommended_fix": "Deduplicate inlined prior-findings briefs by filename/sha256, cap ORIENTATION.md to <=2 KB, and resolve relative startpoint paths against run root.",
         })
+    return findings
+
+
+def _research_outcome_findings(run_summaries):
+    """Deterministic research-outcome and plateau detectors (F-20..F-23).
+
+    Decouples research-plateau diagnostics from engineering PR decisions (`NO_PR_NEEDED`).
+    """
+    findings = []
+
+    # F-20: Selection regression — RESULT.selection is worse than a delivery-valid higher-scoring candidate
+    sel_reg = [
+        {"run": rs["run_name"], **rs["selection_regression"]}
+        for rs in run_summaries
+        if isinstance(rs.get("selection_regression"), dict)
+    ]
+    if sel_reg:
+        findings.append({
+            "id": "F-20-SELECTION-REGRESSION",
+            "severity": "high",
+            "category": "selection_regression",
+            "layer": "H_agent",
+            "runs_affected": [x["run"] for x in sel_reg],
+            "summary": f"RESULT.selection regressed behind a higher-scoring delivery-valid candidate in {len(sel_reg)} run(s).",
+            "evidence": sel_reg,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director.py",
+                "integrations/kaggle-auto/director_ranking.py",
+            ],
+            "recommended_fix": "Compare saved_selection against the full delivery-valid ranked candidate pool at closeout and auto-sync saved_selection when a higher verified candidate appears.",
+        })
+
+    # F-21: Startpoint replay gap — runnable parent / all new candidates stay below declared t0_dev, or t0_dev missing
+    replay_gaps = []
+    for rs in run_summaries:
+        mode = str(rs.get("mode") or "max")
+        sign = 1.0 if mode == "max" else -1.0
+        t0_dev = rs.get("t0_dev_score")
+        t0_lb = rs.get("t0_public_score")
+        best_new_dev = rs.get("best_non_t0_dev_score")
+        rp_dev = rs.get("runnable_parent_dev_score")
+        if isinstance(t0_dev, (int, float)):
+            gap_reasons = []
+            if isinstance(rp_dev, (int, float)) and sign * (float(rp_dev) - float(t0_dev)) < -1e-9:
+                gap_reasons.append(f"runnable_parent_dev({rp_dev:.6f}) < t0_dev({t0_dev:.6f})")
+            if isinstance(best_new_dev, (int, float)) and sign * (float(best_new_dev) - float(t0_dev)) < -1e-9:
+                gap_reasons.append(f"best_new_dev({best_new_dev:.6f}) < t0_dev({t0_dev:.6f})")
+            if gap_reasons:
+                replay_gaps.append({
+                    "run": rs["run_name"],
+                    "t0_dev": float(t0_dev),
+                    "runnable_parent_dev": float(rp_dev) if isinstance(rp_dev, (int, float)) else None,
+                    "best_new_dev": float(best_new_dev) if isinstance(best_new_dev, (int, float)) else None,
+                    "gap_vs_t0_dev": round(sign * (float(best_new_dev) - float(t0_dev)), 6) if isinstance(best_new_dev, (int, float)) else None,
+                    "reasons": gap_reasons,
+                })
+        elif isinstance(t0_lb, (int, float)) and int(rs.get("non_t0_dev_score_count") or 0) >= 1:
+            replay_gaps.append({
+                "run": rs["run_name"],
+                "t0_dev": None,
+                "t0_lb": float(t0_lb),
+                "best_new_dev": float(best_new_dev) if isinstance(best_new_dev, (int, float)) else None,
+                "reasons": ["missing_t0_dev_reference"],
+            })
+    if replay_gaps:
+        findings.append({
+            "id": "F-21-STARTPOINT-REPLAY-GAP",
+            "severity": "high" if any(x.get("t0_dev") is not None for x in replay_gaps) else "medium",
+            "category": "startpoint_replay_gap",
+            "layer": "E_eval+T_startpoint",
+            "runs_affected": [x["run"] for x in replay_gaps],
+            "summary": f"Detected startpoint replay gap or missing same-protocol T0 dev reference in {len(replay_gaps)} run(s).",
+            "evidence": replay_gaps,
+            "suggested_targets": [
+                "integrations/kaggle-auto/director_inputs.py",
+                "integrations/kaggle-auto/director_views.py",
+            ],
+            "recommended_fix": "Register both historical_anchor and runnable_code_parent with same-protocol dev receipts in STARTPOINT_MANIFEST / CONFIG before launching deep research.",
+        })
+
+    # F-22: Post-SOTA zero original lift (research plateau decoupled from engineering PRs)
+    plateaus = []
+    for rs in run_summaries:
+        mode = str(rs.get("mode") or "max")
+        sign = 1.0 if mode == "max" else -1.0
+        t0_lb = rs.get("t0_public_score")
+        pub_sota = rs.get("public_sota_score")
+        sota_vals = [float(v) for v in (t0_lb, pub_sota) if isinstance(v, (int, float))]
+        if not sota_vals:
+            continue
+        sota_floor = max(sota_vals, key=lambda x: sign * x)
+        best_mid = rs.get("best_mid_public_score")
+        orig_lift = round(sign * (float(best_mid) - sota_floor), 6) if isinstance(best_mid, (int, float)) else None
+        dispatches = int(rs.get("total_dispatches") or 0)
+        depth_med = float(rs.get("returns_per_task_median") or 0.0)
+        refuted_cnt = int(rs.get("refuted_count") or 0)
+        is_terminal = str(rs.get("status") or "") in ("completed", "stopped", "budget_exhausted", "failed")
+        no_original_lb_lift = orig_lift is None or orig_lift <= 1e-12
+        shallow_or_refuted = (depth_med <= 1.0) or (dispatches > 0 and refuted_cnt >= max(1, dispatches // 2))
+        if (is_terminal or dispatches >= 3) and dispatches >= 2 and no_original_lb_lift and shallow_or_refuted:
+            plateaus.append({
+                "run": rs["run_name"],
+                "sota_floor_lb": sota_floor,
+                "t0_public_score": t0_lb,
+                "public_sota_score": pub_sota,
+                "best_mid_public_score": best_mid,
+                "original_net_lb_lift": orig_lift,
+                "returns_per_task_median": depth_med,
+                "dispatches": dispatches,
+                "refuted_count": refuted_cnt,
+                "research_plateau": True,
+            })
+    if plateaus:
+        findings.append({
+            "id": "F-22-POST-SOTA-ZERO-ORIGINAL-LIFT",
+            "severity": "medium",
+            "category": "research_plateau",
+            "layer": "Research_Strategy+T",
+            "research_plateau": True,
+            "runs_affected": [x["run"] for x in plateaus],
+            "summary": f"Zero verified original LB lift above max(t0_lb, public_sota_lb) with shallow iteration depth (<=1.0) or high refutation rate in {len(plateaus)} run(s).",
+            "evidence": plateaus,
+            "suggested_targets": [
+                "skills/rsi-agent-competition-u3/SKILL.md",
+                "memory/competition/INDEX.md",
+            ],
+            "recommended_fix": "Treat as a competition-level research plateau (decoupled from NO_PR_NEEDED): record structural ceilings in the competition TREE and pivot to representation/formulation changes on verified strong parents.",
+        })
+
+    # F-23: Late or missed MID calibration at closeout
+    late_mids = []
+    for rs in run_summaries:
+        if not rs.get("mid_enabled"):
+            continue
+        reasons = []
+        pending_items = rs.get("mid_pending_items") or []
+        pending_cnt = int(rs.get("mid_pending_count") or 0)
+        scored_cnt = int(rs.get("mid_scored_count") or 0)
+        first_frac = rs.get("first_mid_elapsed_fraction")
+        first_min = rs.get("first_mid_elapsed_min")
+        elapsed_m = rs.get("elapsed_minutes")
+        if pending_cnt > 0:
+            reasons.append(f"unresolved_pending_mid={pending_cnt}")
+        if (
+            isinstance(first_frac, (int, float))
+            and float(first_frac) >= 0.50
+            and isinstance(elapsed_m, (int, float))
+            and float(elapsed_m) >= 60.0
+            and scored_cnt == 0
+        ):
+            reasons.append(f"late_first_mid={first_min}m ({first_frac:.0%}_of_window)")
+        elif scored_cnt == 0 and int(rs.get("total_dispatches") or 0) >= 3 and isinstance(elapsed_m, (int, float)) and float(elapsed_m) >= 60.0:
+            reasons.append("zero_scored_mid_at_closeout")
+        if reasons:
+            late_mids.append({
+                "run": rs["run_name"],
+                "mid_scored_count": scored_cnt,
+                "mid_pending_count": pending_cnt,
+                "first_mid_elapsed_min": first_min,
+                "first_mid_elapsed_fraction": first_frac,
+                "pending_items": pending_items[:4],
+                "reasons": reasons,
+            })
+    if late_mids:
+        findings.append({
+            "id": "F-23-LATE-OR-MISSED-MID-CALIBRATION",
+            "severity": "medium",
+            "category": "late_or_missed_mid_calibration",
+            "layer": "P_schedule+MID",
+            "runs_affected": [x["run"] for x in late_mids],
+            "summary": f"Run closed with unresolved pending MID submissions or missed/late first MID calibration in {len(late_mids)} run(s).",
+            "evidence": late_mids,
+            "suggested_targets": [
+                "integrations/kaggle-auto/plugins/mid_publisher.py",
+                "skills/rsi-agent-competition-u3/SKILL.md",
+            ],
+            "recommended_fix": "Schedule earliest viable paired MID calibration in the first third of the run window (accounting for Type C/heavy evaluator latency) so scores return before closeout.",
+        })
+
     return findings
 
 

@@ -513,6 +513,8 @@ class MidPublisherPlugin(ControllerPlugin):
                 if changed:
                     controller.event('mid.feedback', {'updates': changed})
                     controller.state['revision'] += 1
+                    if hasattr(controller, 'sync_best_saved_selection'):
+                        controller.sync_best_saved_selection()
                     if hasattr(controller, 'refresh_shared_board'):
                         controller.refresh_shared_board()
                     controller.save()
