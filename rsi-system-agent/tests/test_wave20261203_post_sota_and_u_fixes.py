@@ -1226,6 +1226,169 @@ class CodexReviewBlockerRegressionTests(unittest.TestCase):
             ranking_b = ctrl.rank_candidates()
             self.assertIsNone({e["id"]: e for e in ranking_b["eligible"]}["r4-t11:1"]["public_score"])
 
+    def test_fix3_deduped_existing_and_mid_feedback_alias_enforce_sha256_isolation(self):
+        """Adversarial regression: Host content-dedup (`deduped_existing`) + MID_FEEDBACK score-map alias
+        must NEVER assign OFF's public score to a different-SHA ON candidate, while still binding
+        same-SHA `deduped_existing` receipts to the candidate that actually owns that SHA256."""
+        from rsi_agent.director_artifacts import _bundle_dir_sha256
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=None, public_sota_score=0.515)
+            cfg["mid_submissions"]["is_kernels_only"] = True
+            ctrl = _make_controller(root, cfg)
+
+            ws_on = ctrl.root / "tasks/r4-t11/workspace"
+            ws_off = ctrl.root / "tasks/r4-t12/workspace"
+            b_on = ws_on / "bundle_on"
+            b_off = ws_off / "bundle_off"
+            for b, flag in ((b_on, "1"), (b_off, "0")):
+                b.mkdir(parents=True)
+                (b / "kernel-metadata.json").write_text(json.dumps({"id": "u/k", "enable_internet": False}), encoding="utf-8")
+                (b / "infer.py").write_text(f"FFR4={flag}\n", encoding="utf-8")
+            sha_on = _bundle_dir_sha256(b_on)
+            sha_off = _bundle_dir_sha256(b_off)
+            self.assertNotEqual(sha_on, sha_off)
+
+            ctrl.state["tasks"]["r4-t11"] = {
+                "status": "completed",
+                "workspace": str(ws_on),
+                "task": {"id": "r4-t11", "line_id": "ff-on", "hypothesis": "ON variant (different SHA)"},
+            }
+            ctrl.state["tasks"]["r4-t12"] = {
+                "status": "completed",
+                "workspace": str(ws_off),
+                "task": {"id": "r4-t12", "line_id": "ff-off", "hypothesis": "OFF variant (same SHA)"},
+            }
+            ctrl.state["candidates"].extend([
+                {
+                    "id": "r4-t11:1",
+                    "task_id": "r4-t11",
+                    "delivery_identity": {"is_kernels_only": True, "file": "bundle_on", "sha256": sha_on},
+                    "return": {
+                        "status": "completed",
+                        "task_id": "r4-t11",
+                        "candidate": {"path": str(b_on), "delivery_path": str(b_on)},
+                        "delivery_validation": {"valid": True, "candidate": str(b_on)},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.66}},
+                    },
+                },
+                {
+                    "id": "r4-t12:1",
+                    "task_id": "r4-t12",
+                    "delivery_identity": {"is_kernels_only": True, "file": "bundle_off", "sha256": sha_off},
+                    "return": {
+                        "status": "completed",
+                        "task_id": "r4-t12",
+                        "candidate": {"path": str(b_off), "delivery_path": str(b_off)},
+                        "delivery_validation": {"valid": True, "candidate": str(b_off)},
+                        "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.61}},
+                    },
+                },
+            ])
+
+            # Case A: Real Host deduped_existing replay + MID_FEEDBACK score-map alias + state mid_public_scores
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": True,
+                "items": {
+                    "r4-t11::r4-t11-1": {
+                        "key": "r4-t11::r4-t11-1",
+                        "task_id": "r4-t11",
+                        "candidate": "r4-t11-1",
+                        "candidate_record_id": None,
+                        "is_kernels_only": True,
+                        "phase": "deduped_existing",
+                        "deduped_from": "t0-baseline::t0-baseline",
+                        "public_score": 0.509,
+                        "bundle_dir": str(b_off),
+                        "bundle_fingerprint": sha_off,
+                    },
+                    "r4-t12::r4-t12-1": {
+                        "key": "r4-t12::r4-t12-1",
+                        "task_id": "r4-t12",
+                        "candidate": "r4-t12-1",
+                        "candidate_record_id": None,
+                        "is_kernels_only": True,
+                        "phase": "deduped_existing",
+                        "deduped_from": "t0-baseline::t0-baseline",
+                        "public_score": 0.509,
+                        "bundle_dir": str(b_off),
+                        "bundle_fingerprint": sha_off,
+                    },
+                },
+            })
+            write_json(ctrl.root / "live/MID_FEEDBACK.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "items": [
+                    {
+                        "task_id": "r4-t11",
+                        "candidate": "r4-t11-1",
+                        "phase": "deduped_existing",
+                        "deduped_from": "t0-baseline::t0-baseline",
+                        "public_score": 0.509,
+                    },
+                    {
+                        "task_id": "r4-t12",
+                        "candidate": "r4-t12-1",
+                        "phase": "deduped_existing",
+                        "deduped_from": "t0-baseline::t0-baseline",
+                        "public_score": 0.509,
+                    },
+                ],
+            })
+            ctrl.state["mid_public_scores"] = {
+                "r4-t11::r4-t11-1": 0.509,
+                "r4-t12::r4-t12-1": 0.509,
+            }
+
+            ranking = ctrl.rank_candidates()
+            by_id = {e["id"]: e for e in ranking["eligible"]}
+            # Different-SHA ON candidate MUST NOT inherit OFF's 0.509 from deduped_existing or score-map alias!
+            self.assertIsNone(by_id["r4-t11:1"]["public_score"])
+            # Same-SHA OFF candidate MUST cleanly bind 0.509 from deduped_existing with file_match=True!
+            self.assertAlmostEqual(by_id["r4-t12:1"]["public_score"], 0.509, places=6)
+            self.assertTrue(by_id["r4-t12:1"]["file_match"])
+            self.assertEqual(by_id["r4-t12:1"]["lb_source"], "ledger_exact")
+            # Winner MUST be OFF (r4-t12:1), locking b_off, NEVER ON (r4-t11:1)!
+            self.assertEqual(ranking["eligible"][0]["id"], "r4-t12:1")
+            self.assertTrue(ctrl.choose_best())
+            self.assertEqual(ctrl.state["selection"]["candidate_id"], "r4-t12:1")
+            self.assertEqual(Path(ctrl.state["selection"]["delivery_source"]).resolve(), b_off.resolve())
+
+            # Case B: Even without a fingerprinted ledger entry for r4-t11, unbound MID_FEEDBACK
+            # score-map alias MUST NOT assign 0.509 to ON when candidate_record_id is absent.
+            ctrl.state["selection"] = None
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": True,
+                "items": {
+                    "r4-t11::r4-t11-1": {
+                        "key": "r4-t11::r4-t11-1",
+                        "task_id": "r4-t11",
+                        "candidate": "r4-t11-1",
+                        "candidate_record_id": None,
+                        "is_kernels_only": True,
+                        "phase": "deduped_existing",
+                        "public_score": 0.509,
+                        "bundle_fingerprint": "",
+                    },
+                },
+            })
+            ranking_b = ctrl.rank_candidates()
+            by_id_b = {e["id"]: e for e in ranking_b["eligible"]}
+            self.assertIsNone(by_id_b["r4-t11:1"]["public_score"])
+            self.assertIsNone(by_id_b["r4-t12:1"]["public_score"])
+
+            # Case C: Pure MID_FEEDBACK.json (no MID_LEDGER.json at all) with unbound alias MUST NOT bind ON
+            (ctrl.root / "control/MID_LEDGER.json").unlink()
+            ranking_c = ctrl.rank_candidates()
+            by_id_c = {e["id"]: e for e in ranking_c["eligible"]}
+            self.assertIsNone(by_id_c["r4-t11:1"]["public_score"])
+            self.assertIsNone(by_id_c["r4-t12:1"]["public_score"])
+
     def test_fix2_climx_mid_submit_schema_and_real_delivery_validate_e2e(self):
         from rsi_agent.director_native import output_schema
 

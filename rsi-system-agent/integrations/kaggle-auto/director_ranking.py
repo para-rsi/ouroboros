@@ -116,7 +116,11 @@ def _mid_ledger_receipts(controller):
         return []
     receipts = []
     for key_name, item in items.items():
-        if not isinstance(item, dict) or item.get('phase') != 'scored':
+        if not isinstance(item, dict):
+            continue
+        phase = item.get('phase')
+        fp = str(item.get('bundle_fingerprint') or '').strip()
+        if phase != 'scored' and not (phase == 'deduped_existing' and fp):
             continue
         val = item.get('public_score')
         if type(val) not in (int, float) or not math.isfinite(val):
@@ -131,7 +135,7 @@ def _mid_ledger_receipts(controller):
             'candidate_record_id': str(item.get('candidate_record_id') or ''),
             'public_score': float(val),
             'is_kernels_only': item_is_kernels,
-            'bundle_fingerprint': str(item.get('bundle_fingerprint') or '').strip(),
+            'bundle_fingerprint': fp,
             'submission_csv': sub_csv,
             'bundle_dir': bundle_dir,
             'scored_file': (
@@ -637,7 +641,20 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
         r.get('task_id') == tid
         for r in (receipts or [])
     )
-    pub_val = None if has_unmatched_task_receipt else controller._candidate_public_score(tid, rec_id, scores=scores)
+    has_mid_artifact = bool(receipts) or (
+        (controller.root / 'control' / 'MID_LEDGER.json').is_file()
+        or (controller.root / 'live' / 'MID_FEEDBACK.json').is_file()
+    )
+    if has_unmatched_task_receipt:
+        pub_val = None
+    elif has_mid_artifact:
+        # Never assign a public score via unbound MID_FEEDBACK / score-map aliases when
+        # no explicit `candidate_record_id` (`rec::<id>`) or verified SHA256 ledger match exists.
+        score_map = controller._mid_public_score_map() if scores is None else scores
+        raw_rec_val = score_map.get(f'rec::{rec_id}') if (rec_id and score_map) else None
+        pub_val = float(raw_rec_val) if (type(raw_rec_val) in (int, float) and math.isfinite(raw_rec_val)) else None
+    else:
+        pub_val = controller._candidate_public_score(tid, rec_id, scores=scores)
     if pub_val is not None:
         return {
             'public_score': pub_val,
