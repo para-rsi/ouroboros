@@ -148,12 +148,18 @@ def resolve_startpoint_lineage(config, inputs_dir=None):
         base = Path(inputs_dir)
         candidate_files.extend([
             base / 'startpoint' / 'STARTPOINT_MANIFEST.json',
+            base / 'STARTPOINT_MANIFEST.json',
+            base.parent / 'STARTPOINT_MANIFEST.json',
             base / 'STARTPOINT.json',
         ])
     elif isinstance(config, dict):
         sp = (config.get('task') or {}).get('startpoint')
         if sp:
-            candidate_files.append(Path(sp) / 'STARTPOINT_MANIFEST.json')
+            sp_p = Path(sp)
+            candidate_files.extend([
+                sp_p / 'STARTPOINT_MANIFEST.json',
+                sp_p.parent / 'STARTPOINT_MANIFEST.json',
+            ])
         if config.get('startpoint_manifest'):
             candidate_files.append(Path(config['startpoint_manifest']))
     for fp in candidate_files:

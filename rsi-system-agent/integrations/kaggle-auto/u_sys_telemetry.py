@@ -53,6 +53,8 @@ def _load_startpoint_lineage(run_dir: Path, cfg: dict[str, Any]) -> dict[str, An
     for fp in (
         run_dir / "inputs" / "manifest.json",
         run_dir / "inputs" / "startpoint" / "STARTPOINT_MANIFEST.json",
+        run_dir / "inputs" / "STARTPOINT_MANIFEST.json",
+        run_dir.parent / "STARTPOINT_MANIFEST.json",
         run_dir / "inputs" / "STARTPOINT.json",
     ):
         doc = _safe_load_json(fp)

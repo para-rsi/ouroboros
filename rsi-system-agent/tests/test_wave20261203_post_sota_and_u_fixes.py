@@ -990,6 +990,156 @@ class CodexReviewBlockerRegressionTests(unittest.TestCase):
                 else:
                     self.assertIn("zero_non_t0_scored_mid_at_closeout", ev["reasons"])
 
+    def test_r2_external_startpoint_manifest_keeps_bundle_dir_clean(self):
+        from rsi_agent.director_inputs import resolve_startpoint_lineage
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sp = root / "r5-startpoint"
+            sp.mkdir()
+            (sp / "kernel-metadata.json").write_text("{}", encoding="utf-8")
+            write_json(root / "STARTPOINT_MANIFEST.json", {
+                "runnable_code_parent": {"id": "off-clean", "public_score": None},
+                "historical_anchor": {"id": "hist-0509", "public_score": 0.509},
+            })
+            lineage = resolve_startpoint_lineage({"task": {"startpoint": str(sp)}})
+            self.assertEqual(lineage["runnable_code_parent"]["id"], "off-clean")
+            self.assertEqual(lineage["historical_anchor"]["public_score"], 0.509)
+            self.assertFalse((sp / "STARTPOINT_MANIFEST.json").exists())
+
+    def test_r3_same_task_workspace_unbound_different_sha_never_cross_binds(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_config(root, t0_public_score=0.50, public_sota_score=0.55)
+            ctrl = _make_controller(root, cfg)
+            ws = ctrl.root / "tasks/t1/workspace"
+            ws.mkdir(parents=True)
+            cand_b = ws / "cand_b.csv"
+            cand_b.write_text("id,y\n1,0.40\n", encoding="utf-8")
+            other_a = ws / "other_a.csv"
+            other_a.write_text("id,y\n1,0.99\n", encoding="utf-8")
+            sha_a = _sha256_bytes(other_a.read_bytes())
+
+            ctrl.state["tasks"]["t1"] = {
+                "status": "completed",
+                "workspace": str(ws),
+                "task": {"id": "t1", "line_id": "t1", "hypothesis": "h1"},
+            }
+            ctrl.state["candidates"].append({
+                "id": "t1:1",
+                "task_id": "t1",
+                "return": {
+                    "status": "completed",
+                    "task_id": "t1",
+                    "candidate": {"path": str(cand_b), "delivery_path": str(cand_b)},
+                    "delivery_validation": {"valid": True, "candidate": str(cand_b)},
+                    "evaluation": {"config": {"metric": "dev_score", "mode": "max"}, "results": {"dev_score": 0.40}},
+                },
+            })
+            # Existing on-disk file `other_a.csv` inside SAME workspace with unbound alias receipt in MID_LEDGER
+            write_json(ctrl.root / "control/MID_LEDGER.json", {
+                "schema_version": 1,
+                "competition": "test-comp",
+                "is_kernels_only": False,
+                "items": {
+                    "t1::other-a": {
+                        "key": "t1::other-a",
+                        "task_id": "t1",
+                        "candidate": "other-a",
+                        "candidate_record_id": None,
+                        "phase": "scored",
+                        "public_score": 0.99,
+                        "submission_csv": str(other_a),
+                        "bundle_fingerprint": sha_a,
+                    }
+                },
+            })
+            ranking = ctrl.rank_candidates()
+            by_id = {e["id"]: e for e in ranking["eligible"]}
+            # t1:1 MUST NOT receive 0.99 from unbound different-SHA workspace file `other_a.csv`!
+            self.assertIsNone(by_id["t1:1"]["public_score"])
+            self.assertNotIn("t1::other-a", by_id)
+
+    def test_r4_f23_never_fires_while_running_and_fires_at_terminal_2_dispatches_t0_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            start_ep = 1_700_000_000.0
+
+            # 1) Active running job: even with pending MID and 0 non-T0 scores, MUST NOT fire F-23!
+            run_live = tmp / "live-running"
+            (run_live / "run/control").mkdir(parents=True)
+            write_json(run_live / "run/CONFIG.json", {
+                "competition": "comp-r4",
+                "started_epoch": start_ep,
+                "evaluation": {"metric": "dev_score", "mode": "max"},
+                "mid_submissions": {"enabled": True, "is_kernels_only": True},
+                "budget": {"deadline_epoch": start_ep + 21600.0, "gpu_seconds": 0},
+            })
+            write_json(run_live / "run/COST.json", {"model_requests": 10})
+            write_json(run_live / "run/STATE.json", {
+                "status": "running",
+                "tasks": {"t1": {"status": "completed"}, "t2": {"status": "running"}},
+                "candidates": [],
+            })
+            write_json(run_live / "run/control/MID_LEDGER.json", {
+                "competition": "comp-r4",
+                "items": {
+                    "t0-baseline::t0": {
+                        "task_id": "t0-baseline", "candidate": "t0", "phase": "scored",
+                        "public_score": 0.50, "created_epoch": start_ep + 60,
+                    },
+                    "t1::t1-1": {
+                        "task_id": "t1", "candidate": "t1-1", "phase": "kernel_wait",
+                        "created_epoch": start_ep + 12000,
+                    },
+                },
+            })
+            with (run_live / "run/events.jsonl").open("w", encoding="utf-8") as ef:
+                for tid in ("t1", "t2", "t3"):
+                    ef.write(json.dumps({"epoch": start_ep + 100, "type": "dispatch", "task": {"id": tid}}) + "\n")
+            rs_live = u_sys_telemetry.inspect_single_run(run_live)
+            f_live = {f["id"]: f for f in u_sys_diagnosis.synthesize_findings([rs_live])}
+            self.assertNotIn("F-23-LATE-OR-MISSED-MID-CALIBRATION", f_live)
+
+            # 2) 6h terminal runs with ONLY t0-baseline scored and dispatches == 2 MUST fire F-23!
+            for term_status in ("completed", "failed", "stopped", "timeout", "aborted"):
+                r_term = tmp / f"term-{term_status}"
+                (r_term / "run/control").mkdir(parents=True)
+                write_json(r_term / "run/CONFIG.json", {
+                    "competition": "comp-r4",
+                    "started_epoch": start_ep,
+                    "evaluation": {"metric": "dev_score", "mode": "max"},
+                    "mid_submissions": {"enabled": True, "is_kernels_only": True},
+                    "budget": {"deadline_epoch": start_ep + 21600.0, "gpu_seconds": 0},
+                })
+                write_json(r_term / "run/COST.json", {"closed_epoch": start_ep + 21600.0})
+                write_json(r_term / "run/STATE.json", {
+                    "status": term_status,
+                    "tasks": {"t1": {"status": "completed"}, "t2": {"status": "completed"}},
+                    "candidates": [],
+                })
+                write_json(r_term / "run/control/MID_LEDGER.json", {
+                    "competition": "comp-r4",
+                    "items": {
+                        "t0-baseline::t0": {
+                            "task_id": "t0-baseline", "candidate": "t0", "phase": "scored",
+                            "public_score": 0.50, "created_epoch": start_ep + 60,
+                        }
+                    },
+                })
+                with (r_term / "run/events.jsonl").open("w", encoding="utf-8") as ef:
+                    for tid in ("t1", "t2"):
+                        ef.write(json.dumps({"epoch": start_ep + 100, "type": "dispatch", "task": {"id": tid}}) + "\n")
+                rs_term = u_sys_telemetry.inspect_single_run(r_term)
+                self.assertEqual(rs_term["mid_scored_count"], 1)
+                self.assertEqual(rs_term["non_t0_mid_scored_count"], 0)
+                self.assertEqual(rs_term["total_dispatches"], 2)
+                f_term = {f["id"]: f for f in u_sys_diagnosis.synthesize_findings([rs_term])}
+                self.assertIn("F-23-LATE-OR-MISSED-MID-CALIBRATION", f_term, f"Missed F-23 for terminal status={term_status}")
+                self.assertIn(
+                    "zero_non_t0_scored_mid_at_closeout",
+                    f_term["F-23-LATE-OR-MISSED-MID-CALIBRATION"]["evidence"][0]["reasons"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

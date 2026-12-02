@@ -178,7 +178,8 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
     corpus_dir = DEFAULT_PRIZE_CORPUS_DIR if DEFAULT_PRIZE_CORPUS_DIR.is_dir() else None
     prior_art_brief_dir = prepare_prior_art_brief(args, run_root, prior_art_skill_dir, corpus_dir)
     public_kernels_dir, public_kernels_meta = prepare_public_kernels_brief(args, run_root, mode=str(getattr(args, "mode", "max") or "max"))
-    now = time.time()
+    anchor_ep = getattr(args, "anchor_epoch", None)
+    now = float(anchor_ep) if isinstance(anchor_ep, (int, float)) and float(anchor_ep) > 0 else time.time()
     deadline = now + float(args.hours) * 3600.0
     gpu_seconds = int(float(args.hours) * 3600 * max(1, int(args.max_executors))) if int(args.gpu_mib) > 0 else 0
 
@@ -555,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--public-sota-score", type=float, default=None, help="Optional verified public open-source SOTA LB score (kept separate from our --t0-public-score)")
     ap.add_argument("--public-sota-ref", default="", help="Optional Kaggle slug / reference for --public-sota-score")
     ap.add_argument("--hours", type=float, default=6.0)
+    ap.add_argument("--anchor-epoch", type=float, default=None, help="Optional shared UTC epoch anchor so multi-arm waves share identical deadline_epoch")
     ap.add_argument("--max-executors", type=int, default=2)
     ap.add_argument("--reserve-final", type=int, default=1)
     ap.add_argument("--mid-cap", type=int, default=None, help="Optional per-run MID cap (omit to follow live quota/pool policy)")
