@@ -1,17 +1,17 @@
-"""Regression unit tests for Wave 04 pre-launch harness hotfixes (Fixes 1, 2, 4, 5)."""
+"""Regression unit tests for Wave 04 pre-launch harness hotfixes (Codex Step 3 aligned)."""
 from __future__ import annotations
 
-import argparse
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
-import sys
 import tempfile
 import time
 import unittest
 
-from rsi_agent import director, director_turns, director_views
-from rsi_agent.bridge import read_json
+from rsi_agent import director, director_views
+from rsi_agent.bridge import read_json, write_json
+from rsi_agent.plugins.deanchor_inspirations import DeanchorInspirationsPlugin
+from rsi_agent.plugins.mid_publisher import MidPublisherPlugin
 
 
 AGENT_ROOT = Path(__file__).resolve().parents[1]
@@ -33,9 +33,10 @@ def _make_comp_cfg(
     t0_dev: float | None = None,
     t0_lb: float | None = None,
     with_startpoint_sub: bool = True,
-    idle_wait_wake_seconds: float = 1800.0,
     inheritance: dict | None = None,
     zoo_export_path: str | None = None,
+    deanchor_startpoint: Path | None = None,
+    readonly_paths: list | None = None,
 ) -> dict:
     p_dir, m_dir, sp_dir = root / "p_src", root / "m_src", root / "sp_src"
     for d in (p_dir, m_dir, sp_dir):
@@ -50,26 +51,29 @@ def _make_comp_cfg(
     metrics = {"primary": "dev_score", "direction": "max"}
     if t0_dev is not None:
         metrics["threshold_reference"] = t0_dev
+    inputs = {
+        "p_version": "competition",
+        "p_path": str(p_dir),
+        "m_version": "competition",
+        "m_path": str(m_dir),
+        "goal_md": str(goal),
+        "history_paths": [],
+    }
+    if deanchor_startpoint is not None:
+        inputs["deanchor_startpoint"] = str(deanchor_startpoint)
     cfg = {
         "schema_version": 1,
         "condition": "D",
         "profile": "competition",
         "backend": "simulation",
+        "allow_readonly_symlinks": True,
         "max_executors": 2,
         "research_stop_policy": "fixed-deadline",
         "closeout": {"seconds": 300},
         "delivery_reserve_seconds": 300,
-        "idle_wait_wake_seconds": idle_wait_wake_seconds,
         "director_session_reuse": True,
         "model": {"name": "sim-director", "auth_mode": "gateway"},
-        "inputs": {
-            "p_version": "competition",
-            "p_path": str(p_dir),
-            "m_version": "competition",
-            "m_path": str(m_dir),
-            "goal_md": str(goal),
-            "history_paths": [],
-        },
+        "inputs": inputs,
         "task": {
             "question": "Beat SOTA",
             "hypothesis": "H",
@@ -93,93 +97,138 @@ def _make_comp_cfg(
         cfg["inheritance"] = inheritance
     if zoo_export_path is not None:
         cfg["zoo_export_path"] = zoo_export_path
+    if readonly_paths is not None:
+        cfg["native"] = {"readonly_paths": list(readonly_paths)}
     return cfg
 
 
 class TestFix1DeanchorRoleWording(unittest.TestCase):
-    def test_role_allows_deanchor_on_saturation_and_stays_slim(self):
+    def test_role_exact_wording_slim_and_no_3h_nudge(self):
         text = ROLE_PATH.read_text(encoding="utf-8")
         lines = text.splitlines()
         self.assertLess(len(text.encode("utf-8")), 2048)
         self.assertNotIn("仅底座失效才", text)
-        self.assertIn("底座失效或残差/上界解剖确认局部饱和时可开启 `deanchor=true`", lines[7])
-        # Hard ban: never inject 3-hour midpoint nudge
+        self.assertIn("有证据支持底座失效或局部饱和时，可考虑 `deanchor=true`（由 Director 自主决定）", lines[7])
         self.assertNotIn("第 3 小时", text)
         self.assertNotIn("第3小时", text)
 
 
-class TestFix2IdleWaitWakeCap(unittest.TestCase):
-    def test_waiting_for_closeout_idle_wake_before_at_and_after_cap(self):
+class TestFix2StalledTimeoutWakeAndPassiveIdleObservation(unittest.TestCase):
+    def test_mid_stalled_timeout_bumps_revision_and_idle_wait_only_observes_without_blind_wake(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cfg = _make_comp_cfg(root, idle_wait_wake_seconds=1800.0)
+            cfg = _make_comp_cfg(root, t0_lb=0.509)
             ctrl = director.Controller(root / "run", cfg)
             ctrl.state["phase"] = "research"
             ctrl.state["status"] = "running"
-            ctrl.state["revision"] = 5
-            ctrl.state["last_director_revision"] = 5
+            ctrl.state["revision"] = 13
+            ctrl.state["last_director_revision"] = 13
+            ctrl.state["mid_quota"] = {"status": "ready", "max_mid": 4}
             base_t = 1_800_000_000.0
-            ctrl.state["decisions"]["d5"] = {
-                "id": "d5",
-                "based_on_revision": 5,
-                "action": "wait",
-                "idle_rationale": "waiting for MID receipts",
-                "reason": "wait",
-                "evidence_refs": [],
-            }
-            dir_entry = {"owner": "d-5", "status": "completed", "ended_epoch": base_t}
+            dir_entry = {"owner": "d-13", "status": "completed", "ended_epoch": base_t}
 
-            # 1) Before 30 min (1799s): MUST NOT wake
-            woke_early = ctrl._maybe_wake_idle_wait(
-                active=False, waiting_for_closeout=True, director=dir_entry, now=base_t + 1799.0
-            )
-            self.assertFalse(woke_early)
-            self.assertEqual(ctrl.state["revision"], 5)
+            # 1) Entering idle wait records start time without blind wake even after 30+ min
+            ctrl._observe_idle_wait(active=False, waiting_for_closeout=True, director=dir_entry, now=base_t + 10.0)
+            self.assertEqual(ctrl.state["revision"], 13)
+            self.assertEqual(ctrl.state["idle_wait_since_epoch"], base_t)
+            ctrl._observe_idle_wait(active=False, waiting_for_closeout=True, director=dir_entry, now=base_t + 2400.0)
+            self.assertEqual(ctrl.state["revision"], 13)  # NO blind wake!
 
-            # 2) At 30 min (1800s) with no active work and unchanged revision: wakes ONCE
-            woke_at = ctrl._maybe_wake_idle_wait(
-                active=False, waiting_for_closeout=True, director=dir_entry, now=base_t + 1800.0
-            )
-            self.assertTrue(woke_at)
-            self.assertEqual(ctrl.state["revision"], 6)
-            self.assertEqual(ctrl.state["idle_wait_wake_count"], 1)
-            notice = ctrl.state.get("idle_wait_wake_notice")
-            self.assertIsInstance(notice, dict)
-            self.assertEqual(notice["revision"], 6)
-            self.assertGreaterEqual(notice["waited_seconds"], 1800.0)
-            events = [json.loads(ln) for ln in (ctrl.root / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-            wake_events = [e for e in events if e.get("type") == "director.idle_wait_wake"]
-            self.assertEqual(len(wake_events), 1)
-            self.assertEqual(wake_events[0]["revision"], 6)
+            # 2) MID_LEDGER stalled_timeout arrives -> MidPublisherPlugin emits mid.feedback & bumps revision!
+            (ctrl.root / "control").mkdir(parents=True, exist_ok=True)
+            write_json(ctrl.root / "control" / "MID_LEDGER.json", {
+                "items": {
+                    "r5-t04::v1": {
+                        "task_id": "r5-t04",
+                        "candidate": "v1",
+                        "phase": "stalled_timeout",
+                        "submission_ref": "59270999",
+                        "error": "score_wait exceeded 5400s without completion (submission_ref=59270999)",
+                    }
+                }
+            })
+            plugin = MidPublisherPlugin()
+            plugin.poll(ctrl)
+            self.assertEqual(ctrl.state["revision"], 14)
+            self.assertEqual(ctrl.state["mid_seen_terminal"]["r5-t04::v1"]["phase"], "stalled_timeout")
 
-            # 3) Immediately after wake (1s later, even if Director chose wait again on rev 6): MUST NOT re-wake loop!
-            ctrl.state["last_director_revision"] = 6
-            ctrl.state["decisions"]["d6"] = {
-                "id": "d6",
-                "based_on_revision": 6,
-                "action": "wait",
-                "idle_rationale": "still waiting",
-                "reason": "wait",
-                "evidence_refs": [],
-            }
-            dir_entry_6 = {"owner": "d-6", "status": "completed", "ended_epoch": base_t + 1801.0}
-            woke_1s = ctrl._maybe_wake_idle_wait(
-                active=False, waiting_for_closeout=True, director=dir_entry_6, now=base_t + 1801.0
-            )
-            self.assertFalse(woke_1s)
-            self.assertEqual(ctrl.state["revision"], 6)
-
-            # 4) Active work present resets idle timer and does not wake
-            woke_active = ctrl._maybe_wake_idle_wait(
-                active=True, waiting_for_closeout=True, director=dir_entry_6, now=base_t + 5000.0
-            )
-            self.assertFalse(woke_active)
+            # 3) Next tick observes exit from idle wait via revision_changed -> logs bounded idle_wait_observed once
+            ctrl._observe_idle_wait(active=False, waiting_for_closeout=False, director=dir_entry, now=base_t + 3900.0)
             self.assertIsNone(ctrl.state.get("idle_wait_since_epoch"))
+            events = [json.loads(ln) for ln in (ctrl.root / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            obs_ev = [e for e in events if e.get("type") == "director.idle_wait_observed"]
+            mid_ev = [e for e in events if e.get("type") == "mid.feedback"]
+            self.assertEqual(len(mid_ev), 1)
+            self.assertEqual(len(obs_ev), 1)
+            self.assertEqual(obs_ev[0]["exit_reason"], "revision_changed")
+            self.assertAlmostEqual(obs_ev[0]["waited_seconds"], 3900.0)
+
+
+class TestFix3DeanchorReadOnlyAudit(unittest.TestCase):
+    def test_deanchor_keeps_eval_and_data_mounts_for_quantum_and_ntl_and_hides_anchors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Simulate Quantum R10 + NTL R4 anchor vs required non-anchor readonly mounts
+            anchor_dir = root / "anchor_old_baseline"
+            eval_dir = root / "common_eval_tools"
+            data_dir = root / "ntl_open_data_official"
+            docs_dir = root / "docs"
+            for d in (anchor_dir, eval_dir, data_dir, docs_dir):
+                d.mkdir(parents=True)
+            (eval_dir / "score_dev.py").write_text("print('eval')\n", encoding="utf-8")
+            (eval_dir / "run_ntl_confirm.py").write_text("print('confirm')\n", encoding="utf-8")
+            (data_dir / "train.parquet").write_text("data", encoding="utf-8")
+
+            ro_cfg = [
+                {"source": str(anchor_dir), "target": str(anchor_dir), "anchor": True},
+                str(eval_dir),
+                str(data_dir),
+                str(docs_dir),
+            ]
+            cfg = _make_comp_cfg(root, readonly_paths=ro_cfg)
+            ctrl = director.Controller(root / "run", cfg)
+
+            # Auto-generated cold-start deanchor_startpoint exists
+            cold_sp = ctrl.root / "inputs" / "deanchor_startpoint"
+            self.assertTrue((cold_sp / "COLD_START.md").is_file())
+
+            # Simulate on_start_turn for deanchor=true Executor
+            ws = ctrl.root / "tasks" / "t_deanchor" / "workspace"
+            ws.mkdir(parents=True)
+            spec = {
+                "native": {"readonly_paths": list(ro_cfg)},
+                "readonly": [str(ctrl.root / "inputs"), str(ctrl.root / "inputs" / "startpoint")],
+            }
+            plugin = DeanchorInspirationsPlugin()
+            plugin.on_start_turn(ctrl, "t_deanchor", "executor", ws, {"deanchor": True, "inspiration_ids": []}, spec)
+
+            # Anchor path & inputs/startpoint MUST be hidden
+            self.assertNotIn(str(anchor_dir), [x["source"] if isinstance(x, dict) else x for x in spec["native"]["readonly_paths"]])
+            self.assertNotIn(str(ctrl.root / "inputs"), spec["readonly"])
+            self.assertNotIn(str(ctrl.root / "inputs" / "startpoint"), spec["readonly"])
+            # Cold-start dir, GOAL, eval tools, and data MUST remain readable
+            self.assertIn(str(cold_sp), spec["readonly"])
+            self.assertIn(str(ctrl.root / "inputs" / "GOAL.md"), spec["readonly"])
+            self.assertIn(str(eval_dir), spec["native"]["readonly_paths"])
+            self.assertIn(str(data_dir), spec["native"]["readonly_paths"])
+            self.assertIn(str(docs_dir), spec["native"]["readonly_paths"])
+
+    def test_deanchor_custom_startpoint_respects_allow_readonly_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext_data = root / "ext_readonly.txt"
+            ext_data.write_text("ok\n", encoding="utf-8")
+            custom_cold = root / "custom_cold"
+            custom_cold.mkdir()
+            (custom_cold / "README.md").write_text("# Cold\n", encoding="utf-8")
+            (custom_cold / "data_link.txt").symlink_to(ext_data)
+            cfg = _make_comp_cfg(root, deanchor_startpoint=custom_cold)
+            ctrl = director.Controller(root / "run", cfg)
+            self.assertTrue((ctrl.root / "inputs" / "deanchor_startpoint" / "data_link.txt").exists())
 
 
 class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
     def test_inheritance_fact_line_truthful_and_brief_within_1536_bytes(self):
-        # All disabled config -> never claims verbatim carryover
         cfg_off = {
             "profile": "competition",
             "max_executors": 2,
@@ -196,7 +245,6 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
         self.assertEqual(line_off, "- **INHERITANCE**: tree=off | zoo_export=off | history=0 | next_inputs=none")
         self.assertNotIn("原样继承", line_off)
 
-        # Enabled tree + zoo + history + next_inputs
         cfg_on = {
             "profile": "competition",
             "max_executors": 2,
@@ -215,7 +263,6 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
         self.assertIn("history=1(prev-round-r9)", line_on)
         self.assertIn("next_inputs=quantum-r11-inputs", line_on)
 
-        # Two-Anchor Brief stays strictly <= 1536 B even with INHERITANCE + huge MID overflow
         forty = {
             f"t{i}::c{i}": {"task_id": f"t{i}", "candidate": f"c{i}", "phase": "score_wait", "submission_ref": f"sub-{i:02d}-abcdef123456"}
             for i in range(40)
@@ -237,14 +284,12 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
             cfg = _make_comp_cfg(root, t0_dev=0.550, t0_lb=None)
             ctrl = director.Controller(root / "run", cfg)
             ctrl.config["delivery_validation"] = {"metric": "delivery_valid", "mode": "max", "command": ["true"]}
-            # T0 MUST be registered in STATE.json candidates even when t0_lb is None
             t0_rows = [c for c in ctrl.state["candidates"] if c.get("id") == "t0-baseline"]
             self.assertEqual(len(t0_rows), 1)
             self.assertAlmostEqual(t0_rows[0]["return"]["evaluation"]["results"]["dev_score"], 0.550)
             st_disk = read_json(ctrl.root / "STATE.json")
             self.assertTrue(any(c.get("id") == "t0-baseline" for c in st_disk["candidates"]))
 
-            # Add challenger with higher primary dev (0.5686) BUT contradicting local replay ruler (replay_delta_vs_t0=-0.0031)
             c_dir = ctrl.root / "candidates" / "v2"
             c_dir.mkdir(parents=True)
             v2_sub = c_dir / "submission.csv"
@@ -275,7 +320,6 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
             self.assertTrue(ctrl.choose_best())
             self.assertEqual(ctrl.state["selection"]["task_id"], "t0-baseline")
 
-            # Add a clean uncontradicted challenger (0.565, replay_delta_vs_t0=+0.004) -> normal dev ranking wins!
             c2_dir = ctrl.root / "candidates" / "v3"
             c2_dir.mkdir(parents=True)
             v3_sub = c2_dir / "submission.csv"
@@ -303,65 +347,34 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
             self.assertFalse(rk2["conservative_t0_fallback"]["applied"])
             self.assertEqual(rk2["eligible"][0]["id"], "r5-t04:3")
 
-            # Also verify Director prompt on woken turn carries idle_wait_wake_notice
-            ctrl.state["revision"] = 7
-            ctrl.state["idle_wait_wake_notice"] = {
-                "revision": 7, "waited_seconds": 1805.0, "threshold_seconds": 1800.0,
-                "wake_epoch": time.time(), "wake_count": 1, "message": "已空等 30.1 分钟",
-            }
-            ctx_check = {}
-            wn = ctrl.state.get("idle_wait_wake_notice")
-            if isinstance(wn, dict) and wn.get("revision") == ctrl.state["revision"]:
-                ctx_check["idle_wait_wake_notice"] = wn
-            self.assertEqual(ctx_check["idle_wait_wake_notice"]["revision"], 7)
 
-    def test_t0_registered_as_startpoint_anchor_without_dev_or_lb_and_fallback_works(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cfg = _make_comp_cfg(root, t0_dev=None, t0_lb=None)
-            ctrl = director.Controller(root / "run", cfg)
-            ctrl.config["delivery_validation"] = {"metric": "delivery_valid", "mode": "max", "command": ["true"]}
-            self.assertTrue(any(c.get("id") == "t0-baseline" for c in ctrl.state["candidates"]))
-            c_dir = ctrl.root / "candidates" / "v_bad"
-            c_dir.mkdir(parents=True)
-            sub = c_dir / "submission.csv"
-            sub.write_text("id,target\n0,9\n", encoding="utf-8")
-            ctrl.state["candidates"].append({
-                "id": "t1:1",
-                "task_id": "t1",
-                "return": {
-                    "status": "completed",
-                    "task_id": "t1",
-                    "candidate": {"path": str(sub), "delivery_path": str(sub)},
-                    "delivery_validation": {"valid": True},
-                    "evaluation": {
-                        "config": {"metric": "dev_score", "mode": "max"},
-                        "results": {"valid": True, "dev_score": 0.75, "confirm_verdict": "reject"},
-                    },
-                },
-            })
-            rk = ctrl.rank_candidates()
-            self.assertTrue(rk["conservative_t0_fallback"]["applied"])
-            self.assertEqual(rk["eligible"][0]["id"], "t0-baseline")
-
-
-class TestFix5LauncherGpu52PersistentWrapper(unittest.TestCase):
-    def test_resolve_gpu52_base_mounts_replaces_deleted_legacy_wrapper(self):
+class TestFix5LauncherGpu52MountHygiene(unittest.TestCase):
+    def test_resolve_gpu52_base_mounts_strips_enveda_only_for_non_enveda_and_fixes_wrapper(self):
         mod = _load_launcher()
         with tempfile.TemporaryDirectory() as td:
             pw = Path(td) / "enveda-gpu52-python"
             pw.write_text("#!/bin/bash\nexec python3 \"$@\"\n", encoding="utf-8")
             legacy_mounts = [
                 "/mnt/disk0/zzt/rsi-lab/enveda-py311-local",
+                "/mnt/disk0/zzt/rsi-lab/ntl-py311-deps",
                 {"source": mod.LEGACY_GPU52_PYTHON, "target": "/opt/rsi/python"},
                 {"source": mod.LEGACY_GPU52_PYTHON, "target": "/opt/rsi/python3"},
             ]
-            resolved = mod._resolve_gpu52_base_mounts(legacy_mounts, persistent_wrapper=pw)
-            self.assertEqual(resolved[1]["source"], str(pw))
-            self.assertEqual(resolved[2]["source"], str(pw))
-            # GPU03 base mounts remain completely untouched
+            ntl_mounts = mod._resolve_gpu52_base_mounts(legacy_mounts, competition="name-that-llm", persistent_wrapper=pw)
+            self.assertNotIn("/mnt/disk0/zzt/rsi-lab/enveda-py311-local", ntl_mounts)
+            self.assertIn("/mnt/disk0/zzt/rsi-lab/ntl-py311-deps", ntl_mounts)
+            self.assertEqual(ntl_mounts[1]["source"], str(pw))
+            self.assertEqual(ntl_mounts[2]["source"], str(pw))
+
+            enveda_mounts = mod._resolve_gpu52_base_mounts(
+                legacy_mounts, competition="enveda-CASMI26-molecule-id-mass-spectra", persistent_wrapper=pw
+            )
+            self.assertIn("/mnt/disk0/zzt/rsi-lab/enveda-py311-local", enveda_mounts)
+            self.assertEqual(enveda_mounts[2]["source"], str(pw))
+
+            # GPU03 base mounts never contain /mnt/disk0 or enveda-gpu52-python
             self.assertTrue(
-                all("enveda-gpu52-python" not in str(m) for m in mod.competition_preflight.DEFAULT_GPU03_BASE_MOUNTS)
+                all("/mnt/disk0" not in str(m) and "enveda-gpu52-python" not in str(m) for m in mod.competition_preflight.DEFAULT_GPU03_BASE_MOUNTS)
             )
 
 

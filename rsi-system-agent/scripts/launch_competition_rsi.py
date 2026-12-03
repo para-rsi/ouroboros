@@ -52,14 +52,21 @@ KNOWN_GPU_HOSTS = competition_preflight.KNOWN_GPU_HOSTS
 DEFAULT_GPU_RUNTIME_TEMPLATE = competition_preflight.DEFAULT_GPU_RUNTIME_TEMPLATE
 LEGACY_GPU52_PYTHON = "/mnt/disk3/zengzhitao/rsi-v3-sprint-20261123/enveda_r3/common/gpu-runtime/enveda-gpu52-python"
 PERSISTENT_GPU52_PYTHON = Path("/mnt/disk3/zengzhitao/rsi-competition-20261126/shared-runtime/enveda-gpu52-python")
+_ENVEDA_ONLY_GPU52_MOUNT = "/mnt/disk0/zzt/rsi-lab/enveda-py311-local"
 
 
-def _resolve_gpu52_base_mounts(base_mounts, *, persistent_wrapper: Path = PERSISTENT_GPU52_PYTHON):
-    """Replace deleted legacy sprint gpu52 wrapper path with persistent shared-runtime wrapper when present."""
+def _resolve_gpu52_base_mounts(base_mounts, *, competition: str = "", persistent_wrapper: Path = PERSISTENT_GPU52_PYTHON):
+    """Resolve GPU52 default mounts: replace deleted legacy wrapper and omit Enveda-only mount for non-Enveda tasks."""
     pw = Path(persistent_wrapper)
     use_persistent = pw.is_file() and not Path(LEGACY_GPU52_PYTHON).is_file()
+    comp_l = str(competition or "").strip().lower()
+    is_enveda = (not comp_l) or ("enveda" in comp_l) or ("casmi" in comp_l)
     out = []
     for item in base_mounts:
+        if isinstance(item, str) and item == _ENVEDA_ONLY_GPU52_MOUNT and not is_enveda:
+            continue
+        if isinstance(item, dict) and str(item.get("source") or "") == _ENVEDA_ONLY_GPU52_MOUNT and not is_enveda:
+            continue
         if isinstance(item, dict) and str(item.get("source") or "") == LEGACY_GPU52_PYTHON and use_persistent:
             out.append({**item, "source": str(pw)})
         else:
@@ -67,7 +74,8 @@ def _resolve_gpu52_base_mounts(base_mounts, *, persistent_wrapper: Path = PERSIS
     return out
 
 
-DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(competition_preflight.DEFAULT_GPU52_BASE_MOUNTS)
+_RAW_GPU52_BASE_MOUNTS = list(competition_preflight.DEFAULT_GPU52_BASE_MOUNTS)
+DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(_RAW_GPU52_BASE_MOUNTS)
 competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = list(DEFAULT_GPU52_BASE_MOUNTS)
 _ensure_worktree_shim = competition_preflight._ensure_worktree_shim
 build_dynamic_gpu_pool_policy = competition_preflight.build_dynamic_gpu_pool_policy
@@ -664,6 +672,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.gpu_host and not args.gpu_pool_policy:
         args.gpu_pool_policy = str(build_dynamic_gpu_pool_policy(run_root, args.gpu_host, args.exclude_gpu_index))
     checks = _preflight_four_point(args, args.host_source)
+    competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(
+        _RAW_GPU52_BASE_MOUNTS, competition=args.competition
+    )
     checks["gpu_runtime_probe"] = _ensure_gpu_runtime_and_probe(
         run_root,
         args.gpu_pool_policy,

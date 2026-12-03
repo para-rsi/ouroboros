@@ -138,7 +138,12 @@ class DeanchorInspirationsPlugin(ControllerPlugin):
     def on_prepare_inputs(self, controller, inputs_dir):
         from rsi_agent.director import snapshot
         if controller.config['inputs'].get('deanchor_startpoint'):
-            snapshot(controller.config['inputs']['deanchor_startpoint'], inputs_dir / 'deanchor_startpoint')
+            snapshot(
+                controller.config['inputs']['deanchor_startpoint'],
+                inputs_dir / 'deanchor_startpoint',
+                allow_readonly_symlinks=bool(controller._allow_readonly_symlinks()) if hasattr(controller, '_allow_readonly_symlinks') else False,
+                forbidden_symlink_roots=list(controller._forbidden_symlink_roots()) if hasattr(controller, '_forbidden_symlink_roots') else [],
+            )
         elif (
             (hasattr(controller, '_is_competition') and controller._is_competition())
             or controller.config['inputs'].get('cold_start_deanchor')
