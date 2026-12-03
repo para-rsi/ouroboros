@@ -197,6 +197,11 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     if codex_chatgpt and codex_auth_src is not None:
         readonly.append({'source': str(codex_auth_src), 'target': str(auth_target)})
     extra_env = {}
+    _ALLOWED_EXTRA_ENV = ('PYTHONPATH', 'PYTHONDONTWRITEBYTECODE')
+    if isinstance(native.get('extra_env'), dict):
+        for k, v in native['extra_env'].items():
+            if k in _ALLOWED_EXTRA_ENV and v is not None:
+                extra_env[str(k)] = str(v)
     if thin_loop and native.get('thin_loop_pythonpath'):
         extra_env['PYTHONPATH'] = ':'.join(str(p) for p in native['thin_loop_pythonpath'])
     job = {'rootfs': str(rootfs), 'workspace': str(workspace), 'config': str(workspace / '.agent-home') if codex else '/tmp/no-codex',
