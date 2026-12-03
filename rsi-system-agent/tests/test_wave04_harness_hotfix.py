@@ -263,6 +263,22 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
         self.assertIn("history=1(prev-round-r9)", line_on)
         self.assertIn("next_inputs=quantum-r11-inputs", line_on)
 
+        cfg_mounted_no_u = {
+            "profile": "competition",
+            "max_executors": 2,
+            "inputs": {"history_paths": ["/tmp/prev-round-r9"]},
+            "inheritance": {
+                "tree_mode": "off",
+                "tree_path": "/tmp/NTL_TREE.md",
+                "zoo_export_path": None,
+                "history_paths": [],
+                "next_round_inputs": None,
+            },
+        }
+        line_no_u = director_views.render_inheritance_fact_line(cfg_mounted_no_u)
+        self.assertIn("tree=mounted(NTL_TREE.md,no-U)", line_no_u)
+        self.assertIn("history=1(prev-round-r9)", line_no_u)
+
         forty = {
             f"t{i}::c{i}": {"task_id": f"t{i}", "candidate": f"c{i}", "phase": "score_wait", "submission_ref": f"sub-{i:02d}-abcdef123456"}
             for i in range(40)
@@ -317,9 +333,39 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
             self.assertTrue(rk["conservative_t0_fallback"]["applied"])
             self.assertEqual(rk["conservative_t0_fallback"]["contradicted_ids"], ["r5-t04:3"])
             self.assertEqual(rk["eligible"][0]["id"], "t0-baseline")
-            self.assertTrue(ctrl.choose_best())
+            audit = director.director_ranking.selection_audit(rk)
+            self.assertEqual(audit["conservative_t0_fallback"], rk["conservative_t0_fallback"])
+
+            # Verify promote_saved_selection() CANNOT bypass conservative fallback with stale contradicted checkpoint
+            ctrl.state["saved_selection"] = {
+                "task_id": "r5-t04",
+                "candidate_id": "r5-t04:3",
+                "source": str(v2_sub),
+                "path": str(v2_sub),
+                "dev_score": 0.568614,
+            }
+            self.assertTrue(ctrl.promote_saved_selection(allow_stopped=True))
+            self.assertEqual(ctrl.state["selection"]["task_id"], "t0-baseline")
+            self.assertTrue(ctrl.state["selection_audit"]["conservative_t0_fallback"]["applied"])
+
+            # Reset status/selection to verify explicit finish in closeout also CANNOT bypass
+            ctrl.state["status"] = "running"
+            ctrl.state["phase"] = "closeout"
+            ctrl.state.pop("selection", None)
+            ctrl.state["revision"] = 5
+            ctrl.apply_decision({
+                "id": "dec-closeout-fin",
+                "action": "finish",
+                "reason": "attempt contradicted leader",
+                "evidence_refs": ["r5-t04:3"],
+                "based_on_revision": 5,
+                "candidate": {"task_id": "r5-t04:3", "path": str(v2_sub)},
+            })
             self.assertEqual(ctrl.state["selection"]["task_id"], "t0-baseline")
 
+            # Add an uncontradicted runner-up beating T0 -> MUST select runner-up (NOT contradicted leader, NOT T0)
+            ctrl.state["status"] = "running"
+            ctrl.state.pop("selection", None)
             c2_dir = ctrl.root / "candidates" / "v3"
             c2_dir.mkdir(parents=True)
             v3_sub = c2_dir / "submission.csv"
@@ -345,7 +391,133 @@ class TestFix4InheritanceAndT0Fallback(unittest.TestCase):
             })
             rk2 = ctrl.rank_candidates()
             self.assertFalse(rk2["conservative_t0_fallback"]["applied"])
-            self.assertEqual(rk2["eligible"][0]["id"], "r5-t04:3")
+            self.assertEqual(rk2["conservative_t0_fallback"]["contradicted_ids"], ["r5-t04:3"])
+            self.assertEqual(rk2["eligible"][0]["id"], "r5-t05:1")
+            # Stale saved_selection pointing to contradicted r5-t04:3 must promote uncontradicted runner-up r5-t05:1
+            ctrl.state["saved_selection"] = {
+                "task_id": "r5-t04",
+                "candidate_id": "r5-t04:3",
+                "source": str(v2_sub),
+                "path": str(v2_sub),
+                "dev_score": 0.568614,
+            }
+            self.assertTrue(ctrl.promote_saved_selection(allow_stopped=True))
+            self.assertEqual(ctrl.state["selection"]["task_id"], "r5-t05")
+
+    def test_real_ntl_and_quantum_host_evidence_and_no_blanket_warn_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _make_comp_cfg(root, t0_dev=0.6908, t0_lb=None)
+            ctrl = director.Controller(root / "run", cfg)
+            ctrl.config["delivery_validation"] = {"metric": "delivery_valid", "mode": "max", "command": ["true"]}
+
+            # 1) Benign NTL WARN (minor single-seed wobble, positive sparse delta, low bijection gap) MUST NOT trigger fallback
+            c_benign = ctrl.root / "candidates" / "ntl_benign"
+            c_benign.mkdir(parents=True)
+            f_benign = c_benign / "submission.csv"
+            f_benign.write_text("id,target\n0,1\n", encoding="utf-8")
+            ctrl.state["candidates"].append({
+                "id": "ntl-benign:1",
+                "task_id": "ntl-benign",
+                "candidate_sha256": "111",
+                "return": {
+                    "status": "completed",
+                    "task_id": "ntl-benign",
+                    "candidate": {"path": str(f_benign), "delivery_path": str(f_benign)},
+                    "delivery_validation": {"valid": True},
+                    "evaluation": {
+                        "config": {"metric": "dev_score", "mode": "max"},
+                        "results": {
+                            "ok": True,
+                            "dev_score": 0.6980,
+                            "advisory_verdict": "WARN",
+                            "advisory_reasons": ["worst_seed_drop (min_sp=-0.0052, min_mx=+0.0010)"],
+                            "regimes": {"full_minus_sparse_gap": 0.011, "excess_bijection_inflation": 0.004},
+                            "deltas_vs_anchor": {"sparse_k1_4": +0.0072, "mixed_753053": +0.0050, "singleton_k1": +0.0030},
+                        },
+                    },
+                },
+            })
+            rk_benign = ctrl.rank_candidates()
+            self.assertFalse(rk_benign["conservative_t0_fallback"]["applied"])
+            self.assertEqual(rk_benign["eligible"][0]["id"], "ntl-benign:1")
+
+            # 2) Structural bijection inflation + independent confirm ledger regression MUST contradict
+            c_bad = ctrl.root / "candidates" / "ntl_bijection"
+            c_bad.mkdir(parents=True)
+            f_bad = c_bad / "submission.csv"
+            f_bad.write_text("id,target\n0,2\n", encoding="utf-8")
+            ctrl.state["candidates"].append({
+                "id": "ntl-bijection:1",
+                "task_id": "ntl-bijection",
+                "candidate_sha256": "222",
+                "return": {
+                    "status": "completed",
+                    "task_id": "ntl-bijection",
+                    "candidate": {"path": str(f_bad), "delivery_path": str(f_bad)},
+                    "delivery_validation": {"valid": True},
+                    "evaluation": {
+                        "config": {"metric": "dev_score", "mode": "max"},
+                        "results": {
+                            "ok": True,
+                            "dev_score": 0.7150,
+                            "candidate_bundle_sha256": "deadbeef1234",
+                            "advisory_verdict": "WARN",
+                            "advisory_reasons": ["bijection_inflation_collapse (Full-Sparse=+0.0410, excess=+0.0320)"],
+                            "regimes": {"full_minus_sparse_gap": 0.041, "excess_bijection_inflation": 0.032},
+                            "deltas_vs_anchor": {"sparse_k1_4": -0.005, "mixed_753053": -0.004},
+                        },
+                    },
+                },
+            })
+            rk_both = ctrl.rank_candidates()
+            self.assertEqual(rk_both["eligible"][0]["id"], "ntl-benign:1")
+            self.assertIn("ntl-bijection:1", rk_both["conservative_t0_fallback"]["contradicted_ids"])
+
+            # 3) Independent Fold-4 confirm ledger regression contradicts ntl-benign too -> falls back to t0-baseline
+            write_json(ctrl.root / "ntl_r4_confirm_ledger.json", {
+                "schema_version": "1.0",
+                "entries": [
+                    {
+                        "candidate_id": "ntl-benign:1",
+                        "bundle_sha256": "aaa",
+                        "verdict": "WARN",
+                        "deltas_vs_anchor": {"sparse_k1_4": -0.006, "mixed_753053": -0.004},
+                        "full_minus_sparse_gap": 0.015,
+                    }
+                ],
+            })
+            rk_ledger = ctrl.rank_candidates()
+            self.assertTrue(rk_ledger["conservative_t0_fallback"]["applied"])
+            self.assertEqual(rk_ledger["eligible"][0]["id"], "t0-baseline")
+
+            # 4) Quantum replay invalid sample contradicts
+            c_q = ctrl.root / "candidates" / "q_bad"
+            c_q.mkdir(parents=True)
+            f_q = c_q / "submission.csv"
+            f_q.write_text("id,target\n0,3\n", encoding="utf-8")
+            ctrl.state["candidates"] = [ctrl.state["candidates"][0], {
+                "id": "q-bad:1",
+                "task_id": "q-bad",
+                "candidate_sha256": "333",
+                "return": {
+                    "status": "completed",
+                    "task_id": "q-bad",
+                    "candidate": {"path": str(f_q), "delivery_path": str(f_q)},
+                    "delivery_validation": {"valid": True},
+                    "evaluation": {
+                        "config": {"metric": "dev_score", "mode": "max"},
+                        "results": {
+                            "valid": True,
+                            "dev_score": 0.750,
+                            "samples": [{"salt": "11", "valid": False, "dqi": {"status": "FAIL"}}],
+                        },
+                    },
+                },
+            }]
+            rk_q = ctrl.rank_candidates()
+            self.assertTrue(rk_q["conservative_t0_fallback"]["applied"])
+            self.assertEqual(rk_q["eligible"][0]["id"], "t0-baseline")
 
 
 class TestFix5LauncherGpu52MountHygiene(unittest.TestCase):
@@ -376,6 +548,26 @@ class TestFix5LauncherGpu52MountHygiene(unittest.TestCase):
             self.assertTrue(
                 all("/mnt/disk0" not in str(m) and "enveda-gpu52-python" not in str(m) for m in mod.competition_preflight.DEFAULT_GPU03_BASE_MOUNTS)
             )
+
+    def test_launcher_excludes_anchor_readonly_paths_from_shared_gpu_mounts_and_probes_them_separately(self):
+        mod = _load_launcher()
+        src = LAUNCHER_PATH.read_text(encoding="utf-8")
+        # Regression check: shared _ensure_gpu_runtime_and_probe call must pass readonly_path ONLY, never anchor_readonly_path
+        self.assertNotIn("[*args.readonly_path, *args.anchor_readonly_path]", src)
+        self.assertIn("list(dict.fromkeys(args.readonly_path))", src)
+        self.assertIn("_probe_remote_anchor_readonly_paths", src)
+        with tempfile.TemporaryDirectory() as td:
+            pol = Path(td) / "GPU_POOL_POLICY.json"
+            pol.write_text(json.dumps({
+                "schema_version": 1,
+                "hosts": {"gpu52": {"enabled": True, "host": "zengzhitao@172.28.4.52", "indices": None}},
+            }), encoding="utf-8")
+            anchor = Path(td) / "old_anchor"
+            anchor.mkdir()
+            res = mod._probe_remote_anchor_readonly_paths(str(pol), [str(anchor)], offline_dry_run=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["checked"], 1)
+            self.assertEqual(res["hosts"]["gpu52"]["skipped"], "offline_dry_run")
 
 
 if __name__ == "__main__":

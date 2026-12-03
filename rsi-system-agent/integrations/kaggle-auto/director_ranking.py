@@ -1,5 +1,6 @@
 """Rank candidates and resolve the actual deliveries behind public scores."""
 
+import json
 import math
 from pathlib import Path
 
@@ -733,8 +734,73 @@ _CONTRADICT_VERDICTS = frozenset({
     'fail', 'failed', 'hold_t0', 'fallback_t0',
 })
 
+_STRONG_CONTRADICT_REASONS = (
+    'bijection_inflation_collapse',
+    'bijection_overdispersion',
+    'internet_enabled_in_metadata',
+)
 
-def _local_ruler_contradicts_dev(row, *, mode='max', t0_row=None):
+
+def _load_confirm_ledger_index(controller):
+    """Load optional isolated confirm ledger receipts (*confirm_ledger*.json) under controller.root."""
+    by_bundle, by_entry, by_cand = {}, {}, {}
+    root = getattr(controller, 'root', None)
+    if not root:
+        return by_bundle, by_entry, by_cand
+    try:
+        root_p = Path(root)
+        candidates = []
+        if root_p.is_dir():
+            candidates.extend(sorted(root_p.glob('*confirm_ledger*.json')))
+            ctrl_dir = root_p / 'control'
+            if ctrl_dir.is_dir():
+                candidates.extend(sorted(ctrl_dir.glob('*confirm_ledger*.json')))
+    except OSError:
+        return by_bundle, by_entry, by_cand
+    for path in candidates:
+        try:
+            doc = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            continue
+        entries = doc.get('entries') if isinstance(doc, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for ent in entries:
+            if not isinstance(ent, dict):
+                continue
+            bsha = str(ent.get('bundle_sha256') or '').strip().lower()
+            esha = str(ent.get('entry_sha256') or '').strip().lower()
+            cid = str(ent.get('candidate_id') or '').strip()
+            if bsha:
+                by_bundle[bsha] = ent
+            if esha:
+                by_entry[esha] = ent
+            if cid:
+                by_cand[cid] = ent
+    return by_bundle, by_entry, by_cand
+
+
+def _match_confirm_entry(row, ledger_index):
+    by_bundle, by_entry, by_cand = ledger_index
+    if not (by_bundle or by_entry or by_cand):
+        return None
+    ret = row.get('return') if isinstance(row.get('return'), dict) else {}
+    ev_res = ((ret.get('evaluation') or {}).get('results'))
+    ev_res = ev_res if isinstance(ev_res, dict) else {}
+    bsha = str(ev_res.get('candidate_bundle_sha256') or '').strip().lower()
+    if bsha and bsha in by_bundle:
+        return by_bundle[bsha]
+    esha = str(ev_res.get('candidate_entry_sha256') or '').strip().lower()
+    if esha and esha in by_entry:
+        return by_entry[esha]
+    for key in (row.get('id'), row.get('task_id')):
+        ks = str(key or '').strip()
+        if ks and ks in by_cand:
+            return by_cand[ks]
+    return None
+
+
+def _local_ruler_contradicts_dev(row, *, mode='max', t0_row=None, confirm_entry=None):
     """Detect explicit contradiction between primary dev and secondary local confirmation/replay ruler."""
     ret = row.get('return') if isinstance(row.get('return'), dict) else {}
     ev_res = ((ret.get('evaluation') or {}).get('results'))
@@ -757,6 +823,64 @@ def _local_ruler_contradicts_dev(row, *, mode='max', t0_row=None):
             dv = box.get(dk)
             if type(dv) in (int, float) and math.isfinite(dv) and (sign * float(dv)) < -1e-12:
                 return True, f'{dk}={float(dv):.6g}'
+    # Multi-sample replay scorer (`samples` / `valid`) explicit failure evidence
+    if ev_res.get('valid') is False:
+        return True, 'replay_invalid'
+    samples = ev_res.get('samples')
+    if isinstance(samples, list) and samples:
+        for s in samples:
+            if not isinstance(s, dict):
+                continue
+            if s.get('valid') is False:
+                return True, f"replay_sample_invalid(salt={s.get('salt')})"
+            for sub_k, sub_v in s.items():
+                if isinstance(sub_v, dict) and str(sub_v.get('status') or '').upper() in ('FAIL', 'ERROR'):
+                    return True, f"replay_track_failed({sub_k}:{sub_v.get('status')})"
+    # Advisory confirmation scorer (`advisory_reasons` / `regimes` / `deltas_vs_anchor`):
+    # NEVER blanket-reject generic advisory WARN; trigger only on explicit structural/directional contradiction.
+    adv_reasons = ev_res.get('advisory_reasons')
+    if isinstance(adv_reasons, list):
+        for rsn in adv_reasons:
+            rsn_s = str(rsn or '').strip().lower()
+            if any(tok in rsn_s for tok in _STRONG_CONTRADICT_REASONS):
+                return True, f'structural_contradiction({rsn_s[:48]})'
+    regimes = ev_res.get('regimes') if isinstance(ev_res.get('regimes'), dict) else {}
+    ex_infl = regimes.get('excess_bijection_inflation')
+    fms_gap = regimes.get('full_minus_sparse_gap')
+    if type(ex_infl) in (int, float) and math.isfinite(ex_infl) and float(ex_infl) > 0.020:
+        return True, f'excess_bijection_inflation({float(ex_infl):+.4f})'
+    if type(fms_gap) in (int, float) and math.isfinite(fms_gap) and float(fms_gap) > 0.025:
+        return True, f'full_minus_sparse_gap({float(fms_gap):+.4f})'
+    deltas = ev_res.get('deltas_vs_anchor') if isinstance(ev_res.get('deltas_vs_anchor'), dict) else {}
+    d_sp = deltas.get('sparse_k1_4')
+    d_mx = deltas.get('mixed_753053')
+    d_k1 = deltas.get('singleton_k1')
+    if (
+        type(d_sp) in (int, float) and math.isfinite(d_sp) and float(d_sp) < -0.003
+        and (
+            (type(d_mx) in (int, float) and math.isfinite(d_mx) and float(d_mx) < -0.003)
+            or (type(d_k1) in (int, float) and math.isfinite(d_k1) and float(d_k1) < -0.003)
+        )
+    ):
+        return True, f'multi_regime_regression(sparse={float(d_sp):+.4f})'
+    # Independent blind-holdout confirm ledger receipt (matched by bundle/entry sha256 or candidate_id)
+    if isinstance(confirm_entry, dict):
+        c_gap = confirm_entry.get('full_minus_sparse_gap')
+        if type(c_gap) in (int, float) and math.isfinite(c_gap) and float(c_gap) > 0.025:
+            return True, f'confirm_ledger_bijection_inflation({float(c_gap):+.4f})'
+        c_dl = confirm_entry.get('deltas_vs_anchor') if isinstance(confirm_entry.get('deltas_vs_anchor'), dict) else {}
+        c_sp = c_dl.get('sparse_k1_4')
+        c_mx = c_dl.get('mixed_753053')
+        t0_dev = (t0_row or {}).get('dev_score')
+        c_dev = row.get('dev_score')
+        dev_improves = (
+            c_dev is not None and (t0_dev is None or (sign * (float(c_dev) - float(t0_dev))) > 1e-12)
+        )
+        if dev_improves and (
+            (type(c_sp) in (int, float) and math.isfinite(c_sp) and float(c_sp) < -0.003)
+            or (type(c_mx) in (int, float) and math.isfinite(c_mx) and float(c_mx) < -0.003)
+        ):
+            return True, f'confirm_ledger_regression(sparse={c_sp},mixed={c_mx})'
     # Compare candidate secondary confirm/replay score against T0 secondary score when both exist
     t0_ev = (((t0_row or {}).get('return') or {}).get('evaluation') or {}).get('results')
     t0_ev = t0_ev if isinstance(t0_ev, dict) else {}
@@ -869,33 +993,53 @@ def rank_candidates(controller, scores=None, ledger_receipts=None):
                 r['idx'],
                 r['task_id'],
             ))
-            # Conservative fallback to T0 when NO verified Public LB exists AND local confirmation/replay
-            # rulers explicitly contradict the leading Dev challenger(s).
+            # Conservative fallback / contradiction demotion when NO verified Public LB exists AND
+            # local confirmation/replay rulers explicitly contradict challenger(s):
+            # prefer uncontradicted challenger beating T0; fall back to T0 when none exists.
             has_any_lb = any(r['public_score'] is not None for r in eligible)
             t0_row = next(
                 (r for r in scored if (r['id'] == 't0-baseline' or r['task_id'] == 't0-baseline' or r.get('source') == 'host_qualified_startpoint') and r['delivery_valid']),
                 None,
             )
+            for r in scored:
+                r['local_ruler_contradicted'] = False
+                r['local_ruler_contradiction_reason'] = ''
             if not has_any_lb and t0_row is not None and eligible:
+                confirm_idx = _load_confirm_ledger_index(controller)
                 contradicted = []
-                uncontradicted_challengers = []
+                uncontradicted_beats_t0 = []
+                uncontradicted_other = []
+                contradicted_rows = []
                 sign = 1.0 if mode == 'max' else -1.0
                 for r in eligible:
                     if r['id'] == t0_row['id']:
                         continue
-                    is_bad, bad_reason = _local_ruler_contradicts_dev(r, mode=mode, t0_row=t0_row)
+                    c_entry = _match_confirm_entry(r, confirm_idx)
+                    is_bad, bad_reason = _local_ruler_contradicts_dev(r, mode=mode, t0_row=t0_row, confirm_entry=c_entry)
                     if is_bad:
+                        r['local_ruler_contradicted'] = True
+                        r['local_ruler_contradiction_reason'] = bad_reason
                         contradicted.append((r['id'], bad_reason))
+                        contradicted_rows.append(r)
                     else:
                         if t0_row['dev_score'] is None or (r['dev_score'] is not None and sign * (float(r['dev_score']) - float(t0_row['dev_score'])) > 1e-12):
-                            uncontradicted_challengers.append(r)
-                if contradicted and not uncontradicted_challengers and eligible[0]['id'] != t0_row['id']:
-                    eligible = [t0_row] + [r for r in eligible if r['id'] != t0_row['id']]
-                    conservative_t0_fallback = {
-                        'applied': True,
-                        'reason': '; '.join(f'{cid}:{rsn}' for cid, rsn in contradicted[:4]),
-                        'contradicted_ids': [cid for cid, _ in contradicted],
-                    }
+                            uncontradicted_beats_t0.append(r)
+                        else:
+                            uncontradicted_other.append(r)
+                if contradicted:
+                    eligible = [*uncontradicted_beats_t0, t0_row, *uncontradicted_other, *contradicted_rows]
+                    if not uncontradicted_beats_t0:
+                        conservative_t0_fallback = {
+                            'applied': True,
+                            'reason': '; '.join(f'{cid}:{rsn}' for cid, rsn in contradicted[:4]),
+                            'contradicted_ids': [cid for cid, _ in contradicted],
+                        }
+                    else:
+                        conservative_t0_fallback = {
+                            'applied': False,
+                            'reason': None,
+                            'contradicted_ids': [cid for cid, _ in contradicted],
+                        }
             # Guarded LB noise-band tie-break: ONLY when explicitly configured (lb_tie_epsilon > 0)
             # AND file-exact CV/LB protocol_validity is proven 'predictive' (never overrides unaligned CV!).
             lb_tie_eps = float((controller.config.get('selection') or {}).get('lb_tie_epsilon', 0.0) or 0.0)
@@ -1029,6 +1173,13 @@ def candidate_outranks(challenger, incumbent, *, mode='max', is_competition=Fals
             diff_pub = sign * (float(c_pub) - float(i_pub))
             if abs(diff_pub) > 1e-12:
                 return diff_pub > 0
+        if c_pub is None and i_pub is None:
+            c_bad = bool(challenger.get('local_ruler_contradicted'))
+            i_bad = bool(incumbent.get('local_ruler_contradicted'))
+            if i_bad and not c_bad:
+                return True
+            if c_bad and not i_bad:
+                return False
     if mg_key:
         c_mg = challenger.get('marginal_gain')
         i_mg = incumbent.get('marginal_gain')
@@ -1065,6 +1216,7 @@ def selection_audit(ranking):
         'metric': ranking['metric'],
         'eligible': [row['task_id'] for row in eligible],
         'lb_tie_break': ranking.get('lb_tie_break'),
+        'conservative_t0_fallback': ranking.get('conservative_t0_fallback'),
         'eligible_ids': [row['id'] for row in eligible],
         'dual_ruler_public_scores': {row['task_id']: row['public_score'] for row in eligible if row['public_score'] is not None},
         'ranked_deliverables': [

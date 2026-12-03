@@ -815,14 +815,21 @@ def render_inheritance_fact_line(config=None):
     raw_tree_mode = str(inh.get('tree_mode') or '').strip().lower()
     tree_path = str(inh.get('tree_path') or inputs.get('residual_diagnosis') or '').strip()
     if raw_tree_mode in ('off', 'tree-only', 'full'):
-        tree_s = f"{raw_tree_mode}({_utf8_clip(Path(tree_path).name, 28)})" if (raw_tree_mode != 'off' and tree_path) else raw_tree_mode
+        if raw_tree_mode == 'off' and tree_path:
+            tree_s = f"mounted({_utf8_clip(Path(tree_path).name, 20)},no-U)"
+        elif raw_tree_mode != 'off' and tree_path:
+            tree_s = f"{raw_tree_mode}({_utf8_clip(Path(tree_path).name, 28)})"
+        else:
+            tree_s = raw_tree_mode
     elif tree_path:
         tree_s = f"mounted({_utf8_clip(Path(tree_path).name, 28)})"
     else:
         tree_s = 'off'
     zoo_p = str(inh.get('zoo_export_path') or cfg.get('zoo_export_path') or '').strip()
     zoo_s = _utf8_clip(Path(zoo_p).name or zoo_p, 28) if zoo_p else 'off'
-    hist = inh.get('history_paths') if isinstance(inh.get('history_paths'), list) else (inputs.get('history_paths') if isinstance(inputs.get('history_paths'), list) else [])
+    in_hist = inputs.get('history_paths') if isinstance(inputs.get('history_paths'), list) else []
+    inh_hist = inh.get('history_paths') if isinstance(inh.get('history_paths'), list) else []
+    hist = in_hist if in_hist else inh_hist
     hist_clean = [str(p).strip() for p in hist if str(p or '').strip()]
     hist_s = f"{len(hist_clean)}({_utf8_clip(Path(hist_clean[0]).name or hist_clean[0], 20)})" if hist_clean else '0'
     nxt_p = str(inh.get('next_round_inputs') or cfg.get('next_round_inputs') or '').strip()

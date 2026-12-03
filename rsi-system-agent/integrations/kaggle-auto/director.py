@@ -829,7 +829,37 @@ class Controller:
                     self.config.get('research_stop_policy') == 'fixed-deadline' and
                     self.state['phase'] == 'research' and time.time() < self.research_deadline())
                 before=self.state['revision']
-                self.choose(chosen['task_id'], chosen['path'], final=final)
+                override_done = False
+                if final and self._is_competition():
+                    rk_fin = self.rank_candidates()
+                    el_fin = rk_fin.get('eligible') or []
+                    chosen_row = next(
+                        (r for r in el_fin if r['id'] == chosen['task_id'] or r['task_id'] == chosen['task_id']),
+                        None,
+                    )
+                    mg_key_fin = (self.config.get('selection') or {}).get('marginal_gain_key')
+                    if (
+                        chosen_row is not None
+                        and chosen_row.get('local_ruler_contradicted')
+                        and el_fin
+                        and director_ranking.candidate_outranks(
+                            el_fin[0], chosen_row,
+                            mode=rk_fin['mode'],
+                            is_competition=True,
+                            mg_key=mg_key_fin,
+                            lb_tie_break=rk_fin.get('lb_tie_break'),
+                        )
+                    ):
+                        if self.choose_best():
+                            self.event('selection.conservative_override', {
+                                'requested_task_id': chosen['task_id'],
+                                'selected_task_id': el_fin[0]['task_id'],
+                                'selected_id': el_fin[0]['id'],
+                                'reason': chosen_row.get('local_ruler_contradiction_reason'),
+                            })
+                            override_done = True
+                if not override_done:
+                    self.choose(chosen['task_id'], chosen['path'], final=final)
                 if (not final and self.state['revision']==before and
                         not any(e['status'] in ('pending','running','evaluating') for e in self.state['tasks'].values()) and
                         not decision.get('idle_rationale')):

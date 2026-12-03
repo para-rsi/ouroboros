@@ -74,6 +74,62 @@ def _resolve_gpu52_base_mounts(base_mounts, *, competition: str = "", persistent
     return out
 
 
+def _probe_remote_anchor_readonly_paths(
+    gpu_pool_policy: str,
+    anchor_paths: list[str],
+    *,
+    offline_dry_run: bool = False,
+) -> dict:
+    """Verify anchor_readonly_path readability on remote GPU hosts WITHOUT writing them to shared mounts.json."""
+    clean_anchors = [str(Path(p).resolve()) for p in (anchor_paths or []) if str(p or "").strip()]
+    if not clean_anchors or not gpu_pool_policy:
+        return {"ok": True, "checked": 0, "hosts": {}}
+    pol_path = Path(gpu_pool_policy)
+    if not pol_path.is_file():
+        return {"ok": True, "checked": 0, "hosts": {}}
+    pol = json.loads(pol_path.read_text(encoding="utf-8"))
+    hosts = pol.get("hosts") if isinstance(pol.get("hosts"), dict) else {}
+    checked_hosts: dict[str, dict] = {}
+    probe_py = (
+        "import json, os, stat, sys\n"
+        "paths, g03 = json.loads(sys.argv[1]), sys.argv[2] == '1'\n"
+        "missing, denied, bad = [], [], []\n"
+        "for src in paths:\n"
+        "  rp = os.path.normpath('/' + os.path.realpath(src).lstrip('/'))\n"
+        "  if g03 and (rp == '/mnt/disk0' or rp.startswith('/mnt/disk0/')): bad.append(f'{src}->{rp}'); continue\n"
+        "  try: st = os.stat(src)\n"
+        "  except PermissionError: denied.append(src); continue\n"
+        "  except (FileNotFoundError, NotADirectoryError): missing.append(src); continue\n"
+        "  is_d = stat.S_ISDIR(st.st_mode)\n"
+        "  if not os.access(src, (os.R_OK | os.X_OK) if is_d else os.R_OK): denied.append(src)\n"
+        "if bad: sys.exit(f'Cross-host GPU52 anchor mount forbidden: {bad}')\n"
+        "if denied: sys.exit(f'anchor_permission_denied: {denied}')\n"
+        "if missing: sys.exit(f'anchor_missing: {missing}')\n"
+        "print(json.dumps({'ok': True, 'checked': len(paths)}))\n"
+    )
+    for label, hcfg in hosts.items():
+        if not isinstance(hcfg, dict) or not hcfg.get("enabled", True):
+            continue
+        remote_host = str(hcfg.get("host") or "").strip()
+        if not remote_host:
+            continue
+        if offline_dry_run:
+            checked_hosts[label] = {"ok": True, "skipped": "offline_dry_run", "checked": len(clean_anchors)}
+            continue
+        is_g03 = competition_preflight._canon_host(label, remote_host) == "gpu03"
+        cmd = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", remote_host,
+            f"/usr/bin/python3 -c {shlex.quote(probe_py)} {shlex.quote(json.dumps(clean_anchors))} {'1' if is_g03 else '0'}",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Remote GPU anchor preflight failed on {label} ({remote_host}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        checked_hosts[label] = {"ok": True, "host": remote_host, "checked": len(clean_anchors)}
+    return {"ok": True, "checked": len(clean_anchors), "hosts": checked_hosts}
+
+
 _RAW_GPU52_BASE_MOUNTS = list(competition_preflight.DEFAULT_GPU52_BASE_MOUNTS)
 DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(_RAW_GPU52_BASE_MOUNTS)
 competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = list(DEFAULT_GPU52_BASE_MOUNTS)
@@ -678,12 +734,18 @@ def main(argv: list[str] | None = None) -> int:
     checks["gpu_runtime_probe"] = _ensure_gpu_runtime_and_probe(
         run_root,
         args.gpu_pool_policy,
-        list(dict.fromkeys([*args.readonly_path, *args.anchor_readonly_path])),
+        list(dict.fromkeys(args.readonly_path)),
         args.gpu_runtime_template,
         offline_dry_run=bool(args.offline_dry_run),
         host_source=args.host_source,
         probe_imports=list(getattr(args, "probe_imports", []) or []),
     )
+    if args.anchor_readonly_path:
+        checks["gpu_anchor_probe"] = _probe_remote_anchor_readonly_paths(
+            args.gpu_pool_policy,
+            list(dict.fromkeys(args.anchor_readonly_path)),
+            offline_dry_run=bool(args.offline_dry_run),
+        )
     shim_root = _ensure_worktree_shim(run_root, args.agent_source)
     if args.host_env_file:
         isolated_env = sanitize_host_env_for_run(
