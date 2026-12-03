@@ -1,10 +1,11 @@
 """Advisory-only stability & on-demand confirmation engine for Enveda CASMI26.
 
 Locks R5 OFF (59270647, Kaggle Public LB 0.509) on isolated ruler-v2-20261204 as the sole baseline
-anchor, rejects bare cached prediction CSVs, verifies zero-overlap proof + Stage 7 isolated extlib
-overlay + candidate bundle SHA-256 provenance, recomputes official RDKit 2026.03.3 MRR@25 (stereo
-stripped before tautomer canonicalization), and reports paired 10,000-resample Bootstrap 95% CI,
-per-molecule Rank-1/MRR W/L/T, subgroup & 5-fold stability, and atomic flock-guarded confirm ledger.
+anchor, rejects bare cached prediction CSVs and unsupported entry types, verifies zero-overlap
+proof + Stage 7 isolated extlib overlay + full candidate bundle (notebook + MID external assets)
+SHA-256 provenance, recomputes official RDKit 2026.03.3 MRR@25 (stereo stripped before tautomer
+canonicalization) strictly on the trusted host, and enforces atomic flock-guarded confirm ledger
+(hard cap <= 2 distinct candidates/batch) plus per-host/card GPU lease locks.
 
 Runtime environment:
   Pure-CPU official scoring requires RDKit 2026.03.3, NumPy, pandas, and PyArrow (e.g.
@@ -23,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -32,6 +34,9 @@ from typing import Any, Iterator
 DEFAULT_DATA_ROOT = Path("/mnt/disk3/zengzhitao/enveda-clean-push-20261203/local-fullstack-runner/ruler-v2-20261204")
 DEFAULT_OFFICIAL_METRIC_DIR = Path("/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/resources/enveda")
 DEFAULT_SHARED_INPUT_ROOT = Path("/mnt/disk3/zengzhitao/shared-resources/enveda-clean-29")
+DEFAULT_ENVEDA_VENV_DIR = Path("/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/.venv-enveda")
+DEFAULT_MUSIC_SITE_PACKAGES = Path("/mnt/disk1/zengzhitao/music/.venv/lib/python3.12/site-packages")
+DEFAULT_GPU_LOCK_DIR = Path("/mnt/disk3/zengzhitao/rsi-gpu-leases")
 DEFAULT_LEDGER_NAME = "enveda_confirm_ledger.json"
 DEFAULT_LEDGER_PATH = DEFAULT_DATA_ROOT / DEFAULT_LEDGER_NAME
 
@@ -39,6 +44,7 @@ ANCHOR_REF, ANCHOR_NAME, ANCHOR_PUBLIC_LB = "59270647", "R5 OFF", 0.509
 ANCHOR_NOTEBOOK_SHA256 = "86a92b8cd424c064987a6901b847d2c7983ae6e13ea433bcea9baa23586c403e"
 BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED = 10000, 20261204
 GPU_IDLE_MAX_MIB, GPU_IDLE_MAX_UTIL_PCT = 500, 5
+MAX_CONFIRM_PER_BATCH = 2
 FORBIDDEN_CACHE_SUFFIXES = frozenset({".csv", ".parquet", ".npz", ".npy", ".tsv", ".feather", ".json"})
 
 TIER_SPECS: dict[str, dict[str, Any]] = {
@@ -64,12 +70,92 @@ RDKIT_ENV_HINT = (
     " or unified-rsi-ml-mvp-20261015/.venv/bin/python with RDKit 2026.03.3 and CUDA_VISIBLE_DEVICES='')."
 )
 
+# Ground-truth-free isolated container notebook runner (zero ground_truth.parquet access).
+_ISOLATED_CONTAINER_RUNNER_SRC = """#!/usr/bin/env python3
+from __future__ import annotations
+import hashlib, json, os, shutil, sys, time, traceback
+from pathlib import Path
+
+os.environ["KAGGLE_IS_COMPETITION_RERUN"] = "1"
+os.environ["MPLBACKEND"] = "Agg"
+WORK_DIR = Path("/kaggle/working")
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+os.chdir(WORK_DIR)
+
+nb_path = Path(os.environ["EXAM_NOTEBOOK_PATH"])
+arm = os.environ.get("EXAM_ARM_NAME", "candidate")
+tier = os.environ.get("EXAM_TIER", "unknown")
+nb_bytes = nb_path.read_bytes()
+nb_sha = hashlib.sha256(nb_bytes).hexdigest()
+nb = json.loads(nb_bytes.decode("utf-8"))
+c0 = "".join(nb["cells"][0].get("source", [])) if nb.get("cells") else ""
+has_mid_c0 = "_mid_mounts" in c0
+
+def is_plot_only(src: str, idx: int) -> bool:
+    fl = next((l.strip() for l in src.splitlines() if l.strip()), "")
+    if "Figure " in fl or "Figures " in fl or fl.startswith("# What each layer did"):
+        return True
+    return idx in ((5, 7, 9, 40, 41, 43, 45, 47, 49) if has_mid_c0 else (4, 6, 8, 39, 40, 42, 44, 46, 48))
+
+scope = {"__name__": "__main__"}
+timings, fatal = [], False
+t_start = time.time()
+for idx, cell in enumerate(nb.get("cells", [])):
+    if cell.get("cell_type") != "code":
+        continue
+    src = "".join(cell.get("source", []))
+    fl = next((l.strip() for l in src.splitlines() if l.strip()), "")[:90]
+    if "_run_analog_consensus" in src and (WORK_DIR / "submission.csv").is_file():
+        shutil.copy2(WORK_DIR / "submission.csv", WORK_DIR / "submission_before_c53.csv")
+    t0 = time.time()
+    try:
+        exec(compile(src, f"{arm}_cell_{idx:02d}.py", "exec"), scope)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+        timings.append({"cell": idx, "first_line": fl, "seconds": round(time.time() - t0, 2), "status": "error", "error": err})
+        if not is_plot_only(src, idx):
+            fatal = True
+            break
+        continue
+    timings.append({"cell": idx, "first_line": fl, "seconds": round(time.time() - t0, 2), "status": "ok"})
+
+total_s = round(time.time() - t_start, 2)
+sub = WORK_DIR / "submission.csv"
+sub_sha = hashlib.sha256(sub.read_bytes()).hexdigest() if sub.is_file() else ""
+(WORK_DIR / "local_cell_timings.json").write_text(json.dumps({
+    "arm": arm, "tier": tier, "total_seconds": total_s,
+    "notebook": os.environ.get("EXAM_HOST_NOTEBOOK_PATH", str(nb_path)),
+    "notebook_sha256": nb_sha, "n_cells_total": len(nb.get("cells", [])), "cells": timings,
+}, indent=2))
+(WORK_DIR / "local_eval_summary.json").write_text(json.dumps({
+    "arm": arm, "tier": tier,
+    "notebook": os.environ.get("EXAM_HOST_NOTEBOOK_PATH", str(nb_path)),
+    "notebook_sha256": nb_sha, "total_seconds": total_s,
+    "cell_errors": [c for c in timings if c["status"] != "ok"],
+    "submission_csv_sha256": sub_sha,
+    "layer_scores": ([{"file": "/kaggle/working/submission.csv", "sha256": sub_sha}] if sub_sha else []),
+}, indent=2))
+if fatal or not sub_sha:
+    sys.exit(1)
+"""
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
+    return h.hexdigest()
+
+
+def _hash_directory(root: Path) -> str:
+    h = hashlib.sha256()
+    base = Path(root).resolve()
+    files = sorted(p for p in base.rglob("*") if p.is_file())
+    for fp in files:
+        rel = fp.relative_to(base).as_posix()
+        h.update(f"{rel}:{sha256_file(fp)}\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -108,36 +194,129 @@ def _ledger_lock(ledger_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def resolve_candidate_bundle(path: Path) -> dict[str, Any]:
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"Candidate bundle not found: {p}")
+def _validate_max_per_batch(max_per_batch: int) -> int:
+    if not isinstance(max_per_batch, int) or isinstance(max_per_batch, bool) or not (1 <= max_per_batch <= MAX_CONFIRM_PER_BATCH):
+        raise ValueError(f"max_per_batch must be between 1 and {MAX_CONFIRM_PER_BATCH} (hard confirm cap), got {max_per_batch!r}")
+    return max_per_batch
+
+
+def _extract_declared_mid_sources(meta: dict[str, Any], nb_entry: Path, shared_input_root: Path | None) -> list[str]:
+    shared_names = {d.name for d in shared_input_root.iterdir() if d.is_dir()} if (shared_input_root and shared_input_root.is_dir()) else set()
+    declared: list[str] = []
+    for ds in meta.get("dataset_sources") or []:
+        if not isinstance(ds, str) or "/" not in ds:
+            continue
+        slug = ds.rsplit("/", 1)[-1].strip()
+        if slug.endswith("-mid-assets") or (shared_names and slug not in shared_names):
+            declared.append(ds.strip())
+    if not declared:
+        try:
+            nb = json.loads(nb_entry.read_text(encoding="utf-8"))
+            txt = "\n".join("".join(c.get("source", [])) for c in nb.get("cells", [])[:2] if c.get("cell_type") == "code")
+            for m in re.findall(r"([a-z0-9][a-z0-9_-]*-mid-assets)", txt):
+                if m not in declared:
+                    declared.append(m)
+        except Exception:
+            pass
+    return declared
+
+
+def resolve_candidate_bundle(
+    path: Path,
+    *,
+    upload_dir: Path | None = None,
+    mid_slug: str = "",
+    shared_input_root: Path | None = DEFAULT_SHARED_INPUT_ROOT,
+) -> dict[str, Any]:
+    raw_p = Path(path)
+    if not raw_p.exists():
+        raise FileNotFoundError(f"Candidate bundle not found: {raw_p}")
+    p = raw_p.resolve()
+    staging_root: Path | None = None
     if p.is_file():
         suf = p.suffix.lower()
         if suf in FORBIDDEN_CACHE_SUFFIXES:
-            raise ValueError(f"Refusing bare cached prediction/artifact file ({suf}); pass executable bundle or verified run_dir: {p}")
-        if suf not in (".ipynb", ".py"):
-            raise ValueError(f"Unsupported candidate bundle format {suf!r}; expected .ipynb, .py, or dir")
+            raise ValueError(f"Refusing bare cached prediction/artifact file ({suf}); pass executable .ipynb bundle or verified run_dir: {p}")
+        if suf != ".ipynb":
+            raise ValueError(f"Unsupported candidate bundle format {suf!r}; Enveda ruler-v2 executes .ipynb notebooks only (got {p})")
         entry, bdir = p, p.parent
     else:
-        bdir, entry = p, None
+        if (p / "kernel").is_dir() and not (p / "kernel-metadata.json").is_file():
+            staging_root, bdir = p, (p / "kernel").resolve()
+        else:
+            bdir = p
+        entry = None
         mp = bdir / "kernel-metadata.json"
         if mp.is_file():
             cf = json.loads(mp.read_text(encoding="utf-8")).get("code_file", "")
-            if cf and (bdir / cf).is_file():
-                cand = bdir / cf
+            if cf:
+                cand = (bdir / cf).resolve()
+                if not cand.is_file():
+                    raise FileNotFoundError(f"kernel-metadata.json code_file not found: {cand}")
                 if cand.suffix.lower() in FORBIDDEN_CACHE_SUFFIXES:
                     raise ValueError(f"Refusing bare cached prediction/artifact file ({cand.suffix.lower()}): {cand}")
-                if cand.suffix.lower() not in (".ipynb", ".py"):
-                    raise ValueError(f"Unsupported bundle metadata code_file {cand.suffix.lower()!r}: {cand}")
+                if cand.suffix.lower() != ".ipynb":
+                    raise ValueError(f"Unsupported bundle metadata code_file {cand.suffix.lower()!r}; expected .ipynb: {cand}")
                 entry = cand
         if entry is None:
-            cands = sorted(q for q in bdir.iterdir() if q.is_file() and q.suffix.lower() in (".ipynb", ".py"))
+            cands = sorted(q.resolve() for q in bdir.iterdir() if q.is_file() and q.suffix.lower() == ".ipynb")
             if not cands:
-                raise ValueError(f"No executable .ipynb/.py found in bundle directory: {bdir}")
+                raise ValueError(f"No executable .ipynb found in bundle directory (bare .py is unsupported by ruler-v2): {bdir}")
+            if len(cands) > 1:
+                raise ValueError(f"Ambiguous multiple .ipynb files in {bdir} without kernel-metadata.json: {[c.name for c in cands]}")
             entry = cands[0]
+
     mf = bdir / "kernel-metadata.json"
     meta = json.loads(mf.read_text(encoding="utf-8")) if mf.is_file() else {}
+    declared_mid = _extract_declared_mid_sources(meta, entry, shared_input_root)
+
+    # Resolve MID upload directory and dataset-metadata.json identity (P0-3).
+    resolved_upload: Path | None = None
+    if upload_dir is not None:
+        up_p = Path(upload_dir)
+        if not up_p.is_dir():
+            raise FileNotFoundError(f"Explicit upload_dir does not exist or is not a directory: {up_p}")
+        resolved_upload = up_p.resolve()
+    else:
+        for cand_up in [d for d in (staging_root / "upload" if staging_root else None, bdir / "upload", bdir.parent / "upload") if d is not None]:
+            if cand_up.is_dir() and ((cand_up / "dataset-metadata.json").is_file() or declared_mid):
+                resolved_upload = cand_up.resolve()
+                break
+
+    upload_meta_id = ""
+    upload_meta_slug = ""
+    if resolved_upload is not None and (resolved_upload / "dataset-metadata.json").is_file():
+        um = json.loads((resolved_upload / "dataset-metadata.json").read_text(encoding="utf-8"))
+        upload_meta_id = str(um.get("id") or "").strip()
+        upload_meta_slug = upload_meta_id.rsplit("/", 1)[-1].strip() if upload_meta_id else ""
+
+    declared_slugs = [d.rsplit("/", 1)[-1] for d in declared_mid]
+    resolved_mid_slug = mid_slug.strip()
+
+    if declared_mid:
+        if len(declared_slugs) > 1:
+            raise ValueError(f"Multiple private MID asset datasets declared in metadata: {declared_mid}")
+        expected_ref, expected_slug = declared_mid[0], declared_slugs[0]
+        if resolved_upload is None:
+            raise ValueError(f"Candidate requires MID external assets ({expected_ref}), but no upload directory was found or provided")
+        if upload_meta_id:
+            if "/" in expected_ref and upload_meta_id != expected_ref:
+                raise ValueError(f"MID asset identity mismatch: kernel-metadata expects {expected_ref!r}, upload/dataset-metadata has {upload_meta_id!r}")
+            if upload_meta_slug != expected_slug:
+                raise ValueError(f"MID asset slug mismatch: expected {expected_slug!r}, upload/dataset-metadata has {upload_meta_slug!r}")
+        if resolved_mid_slug and resolved_mid_slug != expected_slug:
+            raise ValueError(f"Explicit --mid-slug {resolved_mid_slug!r} mismatches kernel metadata {expected_slug!r}")
+        resolved_mid_slug = expected_slug
+    elif resolved_upload is not None:
+        if upload_meta_slug:
+            if resolved_mid_slug and resolved_mid_slug != upload_meta_slug:
+                raise ValueError(f"Explicit --mid-slug {resolved_mid_slug!r} mismatches upload/dataset-metadata {upload_meta_slug!r}")
+            resolved_mid_slug = upload_meta_slug
+        elif not resolved_mid_slug:
+            raise ValueError(f"upload_dir {resolved_upload} has no dataset-metadata.json; pass explicit --mid-slug")
+    elif resolved_mid_slug:
+        raise ValueError(f"Explicit --mid-slug {resolved_mid_slug!r} provided without an upload directory")
+
     h, entry_sha = hashlib.sha256(), sha256_file(entry)
     h.update(f"entry:{entry.name}:{entry_sha}\n".encode("utf-8"))
     for ex in sorted(
@@ -146,7 +325,15 @@ def resolve_candidate_bundle(path: Path) -> dict[str, Any]:
         and q.name not in ("BASELINES_MANIFEST.json", "run_receipt.json")
     ):
         h.update(f"{ex.name}:{sha256_file(ex)}\n".encode("utf-8"))
-    return {"entry": entry, "bundle_dir": bdir, "entry_sha256": entry_sha, "bundle_sha256": h.hexdigest(), "metadata": meta}
+    assets_sha = ""
+    if resolved_upload is not None:
+        assets_sha = _hash_directory(resolved_upload)
+        h.update(f"mid_slug:{resolved_mid_slug}\nassets:{assets_sha}\n".encode("utf-8"))
+
+    return {
+        "entry": entry, "bundle_dir": bdir, "entry_sha256": entry_sha, "bundle_sha256": h.hexdigest(),
+        "metadata": meta, "upload_dir": resolved_upload, "mid_slug": resolved_mid_slug, "assets_sha256": assets_sha,
+    }
 
 
 def verify_ruler_integrity(
@@ -154,7 +341,7 @@ def verify_ruler_integrity(
 ) -> dict[str, Any]:
     if mode not in TIER_SPECS:
         raise ValueError(f"Unknown mode {mode!r}; expected 'dev' or 'confirm'")
-    root, spec = Path(data_root), TIER_SPECS[mode]
+    root, spec = Path(data_root).resolve(), TIER_SPECS[mode]
 
     proof_path = root / "eval-v2" / "zero_overlap_proof_v2.json"
     if not proof_path.is_file():
@@ -179,8 +366,8 @@ def verify_ruler_integrity(
     for hk, hv in ver.items():
         if hk.endswith("_hits") and int(hv) != 0:
             raise ValueError(f"Stage 7 overlay has non-zero leak hit: {hk}={hv}")
-    if ver.get("gnps_index_aligned") is False:
-        raise ValueError("Stage 7 overlay GNPS index alignment check failed")
+    if ver.get("gnps_index_aligned") is not True:
+        raise ValueError("Stage 7 overlay GNPS index alignment check missing or failed (gnps_index_aligned != true)")
 
     for t_mode in ("confirm", "dev"):
         gtp = root / TIER_SPECS[t_mode]["gt_rel"]
@@ -198,8 +385,8 @@ def verify_ruler_integrity(
                 if isinstance(finfo, dict) and "dst_bytes" in finfo and fp.stat().st_size != int(finfo["dst_bytes"]):
                     raise ValueError(f"Stage 7 overlay size mismatch on {fp}: expected {finfo['dst_bytes']}, got {fp.stat().st_size}")
 
-    gt_path = root / spec["gt_rel"]
-    anc_dir = Path(anchor_run_dir) if anchor_run_dir is not None else (root / spec["anchor_run_rel"])
+    gt_path = (root / spec["gt_rel"]).resolve()
+    anc_dir = (Path(anchor_run_dir) if anchor_run_dir is not None else (root / spec["anchor_run_rel"])).resolve()
     anc_sub = anc_dir / "submission.csv"
     if not anc_dir.is_dir() or not anc_sub.is_file():
         raise FileNotFoundError(f"Missing baseline anchor ({ANCHOR_NAME} {ANCHOR_REF}) submission: {anc_sub}")
@@ -208,10 +395,11 @@ def verify_ruler_integrity(
         raise ValueError(f"Anchor {ANCHOR_NAME} ({ANCHOR_REF}) submission SHA-256 mismatch on {spec['tier']}: {anc_sub_sha}")
 
     return {
-        "tier": spec["tier"], "expected_molecules": spec["n_molecules"],
+        "data_root": root, "tier": spec["tier"], "expected_molecules": spec["n_molecules"],
         "gt_path": gt_path, "gt_sha256": sha256_file(gt_path),
         "proof_path": proof_path, "proof_sha256": sha256_file(proof_path),
         "overlay_verification_path": ov_path, "overlay_verification_sha256": sha256_file(ov_path),
+        "overlay_gnps_rows_after": int((overlay.get("gnps") or {}).get("rows_after") or 0),
         "anchor_run_dir": anc_dir, "anchor_submission_csv": anc_sub, "anchor_submission_sha256": anc_sub_sha,
     }
 
@@ -245,19 +433,97 @@ def _is_nonfatal_plot_error(err: dict[str, Any]) -> bool:
     return ("Figure " in first or "Figures " in first) and ("IPython" in msg or "matplotlib" in msg)
 
 
-def verify_run_dir(run_dir: Path, *, ruler: dict[str, Any], expected_bundle_path: Path | None = None) -> dict[str, Any]:
-    rdir = Path(run_dir)
-    if rdir.is_file():
-        if rdir.suffix.lower() in FORBIDDEN_CACHE_SUFFIXES:
-            raise ValueError(f"Refusing bare cached prediction file ({rdir.suffix.lower()}): {rdir}; pass verified --run-dir or --execute <bundle>")
-        raise ValueError(f"--run-dir must be a directory with execution receipt & submission.csv, got file: {rdir}")
-    if not rdir.is_dir():
-        raise FileNotFoundError(f"Run directory not found: {rdir}")
+def _verify_execution_artifacts(
+    rdir: Path, *, expected_entry_sha256: str, sub_sha: str, diag: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    timings_p, evalsum_p = rdir / "local_cell_timings.json", rdir / "local_eval_summary.json"
+    if not timings_p.is_file() or not evalsum_p.is_file():
+        raise ValueError(f"Missing execution artifacts (local_cell_timings.json / local_eval_summary.json) in {rdir}")
+    timings, evsum = json.loads(timings_p.read_text(encoding="utf-8")), json.loads(evalsum_p.read_text(encoding="utf-8"))
+    if str(timings.get("notebook_sha256") or "") != expected_entry_sha256:
+        raise ValueError(f"local_cell_timings.json notebook_sha256 mismatch: {timings.get('notebook_sha256')} != {expected_entry_sha256}")
+    if str(evsum.get("notebook_sha256") or "") != expected_entry_sha256:
+        raise ValueError(f"local_eval_summary.json notebook_sha256 mismatch: {evsum.get('notebook_sha256')} != {expected_entry_sha256}")
+    cell_errs = list(evsum.get("cell_errors") or []) + [
+        c for c in (timings.get("cells") or []) if isinstance(c, dict) and c.get("status") != "ok"
+    ]
+    fatal_errs = [e for e in cell_errs if not _is_nonfatal_plot_error(e)]
+    if fatal_errs:
+        raise ValueError(f"Run has fatal cell execution errors: {fatal_errs[0]}")
+    c53_status = str((diag.get("c53") or {}).get("status") or "").lower()
+    if c53_status == "failed":
+        raise ValueError(f"Run analog_consensus_audit.json reported status='failed' (likely missing MID assets): {rdir}")
+    layer_shas = {Path(str(ls.get("file", ""))).name: ls.get("sha256") for ls in (evsum.get("layer_scores") or []) if isinstance(ls, dict)}
+    rec_sub_sha = evsum.get("submission_csv_sha256") or layer_shas.get("submission.csv")
+    if rec_sub_sha != sub_sha:
+        raise ValueError(f"submission.csv SHA-256 mismatch vs local_eval_summary.json: summary={rec_sub_sha} != disk={sub_sha}")
+    return timings, evsum
+
+
+def _verify_trusted_launch_log(
+    rdir: Path, *, ruler: dict[str, Any], bundle: dict[str, Any], timings: dict[str, Any], launch_log_path: Path | None = None,
+) -> Path:
+    eval_dir_str = str(ruler["gt_path"].parent.resolve())
+    work_dir_str = str(rdir.resolve())
+    nb_str = str(bundle["entry"].resolve())
+    nb_sha = bundle["entry_sha256"]
+    tot_s = str(timings.get("total_seconds"))
+    expected_gnps_after = int(ruler.get("overlay_gnps_rows_after") or 0)
+    cand_logs = [Path(launch_log_path).resolve()] if launch_log_path is not None else sorted((ruler["data_root"] / "logs").glob("*.log"))
+    for lp in cand_logs:
+        if not lp.is_file():
+            continue
+        txt = lp.read_text(encoding="utf-8", errors="replace")
+        if (
+            f"EvalDir  : {eval_dir_str}" not in txt
+            or f"WorkDir  : {work_dir_str}" not in txt
+            or f"Notebook : {nb_str}" not in txt
+            or f"sha256={nb_sha}" not in txt
+            or f"total_seconds={tot_s}s." not in txt
+        ):
+            continue
+        if bundle.get("upload_dir") and bundle.get("mid_slug"):
+            expected_up = f"Upload   : {bundle['upload_dir']} -> /kaggle/input/{bundle['mid_slug']}"
+            if expected_up not in txt:
+                continue
+        if expected_gnps_after > 0:
+            m_excl = re.search(r"excluded_rows=(\d+)", txt)
+            m_load = re.search(r"\[apex-extlib\] Loaded (\d+) reference spectra from Source A\.", txt)
+            if not m_load:
+                continue
+            loaded_n = int(m_load.group(1))
+            excl_n = int(m_excl.group(1)) if m_excl else 0
+            if loaded_n != (expected_gnps_after - excl_n):
+                continue
+        return lp
+    raise ValueError(
+        f"Missing matching trusted ruler-v2 launch log proving tier/overlay/upload/output provenance for {rdir} "
+        f"(checked {len(cand_logs)} log(s) under {ruler['data_root'] / 'logs'})"
+    )
+
+
+def verify_run_dir(
+    run_dir: Path,
+    *,
+    ruler: dict[str, Any],
+    expected_bundle_path: Path | None = None,
+    shared_input_root: Path | None = DEFAULT_SHARED_INPUT_ROOT,
+    launch_log_path: Path | None = None,
+) -> dict[str, Any]:
+    rdir_raw = Path(run_dir)
+    if rdir_raw.is_file():
+        if rdir_raw.suffix.lower() in FORBIDDEN_CACHE_SUFFIXES:
+            raise ValueError(f"Refusing bare cached prediction file ({rdir_raw.suffix.lower()}): {rdir_raw}; pass verified --run-dir or --execute <bundle>")
+        raise ValueError(f"--run-dir must be a directory with execution receipt & submission.csv, got file: {rdir_raw}")
+    if not rdir_raw.is_dir():
+        raise FileNotFoundError(f"Run directory not found: {rdir_raw}")
+    rdir = rdir_raw.resolve()
     sub_csv = rdir / "submission.csv"
     if not sub_csv.is_file():
         raise FileNotFoundError(f"Missing final submission.csv in run directory: {sub_csv}")
     sub_sha, diag = sha256_file(sub_csv), _extract_diagnostics(rdir)
     receipt_p, timings_p, evalsum_p = rdir / "run_receipt.json", rdir / "local_cell_timings.json", rdir / "local_eval_summary.json"
+    launch_log_used = ""
 
     if receipt_p.is_file():
         rec = json.loads(receipt_p.read_text(encoding="utf-8"))
@@ -272,31 +538,34 @@ def verify_run_dir(run_dir: Path, *, ruler: dict[str, Any], expected_bundle_path
         bpath = Path(str(rec.get("bundle_path") or rec.get("entry_path") or ""))
         if not bpath.exists():
             raise FileNotFoundError(f"Bundle referenced by run_receipt.json does not exist: {bpath}")
-        bundle = resolve_candidate_bundle(bpath)
+        rec_up = Path(rec["upload_dir"]) if rec.get("upload_dir") else None
+        bundle = resolve_candidate_bundle(
+            bpath, upload_dir=rec_up, mid_slug=str(rec.get("mid_slug") or ""), shared_input_root=shared_input_root,
+        )
         if rec.get("bundle_sha256") != bundle["bundle_sha256"]:
             raise ValueError(f"Candidate bundle SHA-256 drift vs run_receipt.json: {rec.get('bundle_sha256')} != {bundle['bundle_sha256']}")
         if rec.get("entry_sha256") and rec.get("entry_sha256") != bundle["entry_sha256"]:
             raise ValueError("Candidate entry_sha256 drift vs run_receipt.json")
+        # P0-2: Receipt branch ALSO enforces runner summary & fatal-cell checks!
+        _verify_execution_artifacts(rdir, expected_entry_sha256=bundle["entry_sha256"], sub_sha=sub_sha, diag=diag)
         provenance_kind = "run_receipt"
     elif timings_p.is_file() and evalsum_p.is_file():
-        timings, evsum = json.loads(timings_p.read_text(encoding="utf-8")), json.loads(evalsum_p.read_text(encoding="utf-8"))
+        timings = json.loads(timings_p.read_text(encoding="utf-8"))
+        evsum = json.loads(evalsum_p.read_text(encoding="utf-8"))
         nb_str = str(timings.get("notebook") or evsum.get("notebook") or "")
         nb_rec_sha = str(timings.get("notebook_sha256") or evsum.get("notebook_sha256") or "")
         if not nb_str or not nb_rec_sha or not Path(nb_str).is_file():
             raise ValueError(f"Missing or incomplete notebook provenance in {timings_p}")
-        bundle = resolve_candidate_bundle(Path(nb_str))
-        if bundle["entry_sha256"] != nb_rec_sha or (evsum.get("notebook_sha256") and evsum["notebook_sha256"] != nb_rec_sha):
+        bundle = resolve_candidate_bundle(Path(nb_str), shared_input_root=shared_input_root)
+        if bundle["entry_sha256"] != nb_rec_sha:
             raise ValueError(f"Notebook SHA-256 mismatch vs run provenance: {nb_rec_sha} vs {bundle['entry_sha256']}")
         if Path(str(evsum.get("ground_truth") or "")).resolve() != ruler["gt_path"].resolve():
             raise ValueError(f"Run ground_truth mismatch: {evsum.get('ground_truth')} != {ruler['gt_path']}")
-        fatal_errs = [e for e in (evsum.get("cell_errors") or []) if not _is_nonfatal_plot_error(e)]
-        if fatal_errs:
-            raise ValueError(f"Run has fatal cell execution errors: {fatal_errs[0]}")
-        layer_shas = {Path(str(ls.get("file", ""))).name: ls.get("sha256") for ls in (evsum.get("layer_scores") or []) if isinstance(ls, dict)}
-        if layer_shas.get("submission.csv") != sub_sha:
-            raise ValueError("submission.csv SHA-256 does not match local_eval_summary.json layer_scores")
+        _verify_execution_artifacts(rdir, expected_entry_sha256=bundle["entry_sha256"], sub_sha=sub_sha, diag=diag)
         if "stage7" not in diag:
             raise ValueError(f"Missing apex_extlib_audit.json in legacy run dir (cannot verify Stage 7 isolation): {rdir}")
+        matched_log = _verify_trusted_launch_log(rdir, ruler=ruler, bundle=bundle, timings=timings, launch_log_path=launch_log_path)
+        launch_log_used = str(matched_log)
         provenance_kind = "ruler_v2_runner_artifacts"
     else:
         raise ValueError(f"Refusing unverified run directory (missing run_receipt.json and runner timings/summary): {rdir}")
@@ -304,64 +573,110 @@ def verify_run_dir(run_dir: Path, *, ruler: dict[str, Any], expected_bundle_path
     if "stage7" in diag and diag["stage7"]["molecules"] > 0 and diag["stage7"]["hit_rate"] > 0.25:
         raise ValueError(f"Stage 7 hit rate {diag['stage7']['hit_rate']:.1%} exceeds isolated overlay ceiling (25%); refusing unisolated run")
     if expected_bundle_path is not None:
-        exp_b = resolve_candidate_bundle(expected_bundle_path)
+        exp_b = resolve_candidate_bundle(expected_bundle_path, shared_input_root=shared_input_root)
         if exp_b["bundle_sha256"] != bundle["bundle_sha256"]:
             raise ValueError(f"Expected bundle SHA-256 {exp_b['bundle_sha256']} != run bundle {bundle['bundle_sha256']}")
 
     return {
         "run_dir": rdir, "submission_csv": sub_csv, "submission_csv_sha256": sub_sha,
         "bundle_path": bundle["entry"], "entry_sha256": bundle["entry_sha256"], "bundle_sha256": bundle["bundle_sha256"],
-        "provenance_kind": provenance_kind, "overlay_verified": True, "diagnostics": diag,
+        "upload_dir": str(bundle["upload_dir"]) if bundle["upload_dir"] else "", "mid_slug": bundle["mid_slug"],
+        "assets_sha256": bundle["assets_sha256"], "provenance_kind": provenance_kind,
+        "launch_log": launch_log_used, "overlay_verified": True, "diagnostics": diag,
     }
 
 
-def build_execute_spec(
-    candidate_path: Path, *, mode: str, output_dir: Path, data_root: Path = DEFAULT_DATA_ROOT,
-    shared_input_root: Path = DEFAULT_SHARED_INPUT_ROOT, gpu_host: str = "gpu52", gpu_idx: int = 0,
-    upload_dir: Path | None = None, mid_slug: str = "", verify_anchor_sha: bool = True,
-) -> dict[str, Any]:
-    """Build isolated ruler-v2 Docker execution command with Stage 7 overlay and GPU idle fuse."""
-    if gpu_host not in ("gpu52", "gpu16") or gpu_idx < 0:
-        raise ValueError(f"Invalid gpu target: host={gpu_host!r}, idx={gpu_idx}")
-    bundle = resolve_candidate_bundle(candidate_path)
-    ruler = verify_ruler_integrity(data_root, mode, verify_anchor_sha=verify_anchor_sha)
-    root, shared, out_dir, tier = Path(data_root), Path(shared_input_root), Path(output_dir), ruler["tier"]
-    eval_dir, overlay_extlib, comp_overlay = ruler["gt_path"].parent, root / "extlib-excluded-overlay", out_dir / "_comp_overlay"
+def _default_unique_output_dir(data_root: Path, tier: str, bundle: dict[str, Any]) -> Path:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return (Path(data_root).resolve() / "runs" / f"{tier}-{bundle['entry'].stem}-{bundle['bundle_sha256'][:10]}-{ts}-{os.getpid()}")
 
+
+def build_execute_spec(
+    candidate_path: Path, *, mode: str, output_dir: Path | None = None, data_root: Path = DEFAULT_DATA_ROOT,
+    shared_input_root: Path = DEFAULT_SHARED_INPUT_ROOT, gpu_host: str = "gpu52", gpu_idx: int | None = None,
+    upload_dir: Path | None = None, mid_slug: str = "", gpu_lock_dir: Path = DEFAULT_GPU_LOCK_DIR,
+    enveda_venv_dir: Path = DEFAULT_ENVEDA_VENV_DIR, music_site_packages: Path = DEFAULT_MUSIC_SITE_PACKAGES,
+    verify_anchor_sha: bool = True,
+) -> dict[str, Any]:
+    """Build isolated ruler-v2 Docker command: zero /mnt/disk3 mount, zero GT in container, per-card flock lease."""
+    if gpu_host not in ("gpu52", "gpu16"):
+        raise ValueError(f"Unsupported gpu_host {gpu_host!r}; expected 'gpu52' or 'gpu16'")
+    if gpu_idx is None or not isinstance(gpu_idx, int) or isinstance(gpu_idx, bool) or gpu_idx < 0:
+        raise ValueError("Explicit non-negative --gpu-idx is required for --execute (never silently grabs GPU 0)")
+    root, shared = Path(data_root).resolve(), Path(shared_input_root).resolve()
+    bundle = resolve_candidate_bundle(candidate_path, upload_dir=upload_dir, mid_slug=mid_slug, shared_input_root=shared)
+    ruler = verify_ruler_integrity(root, mode, verify_anchor_sha=verify_anchor_sha)
+    tier = ruler["tier"]
+    out_dir = Path(output_dir).resolve() if output_dir is not None else _default_unique_output_dir(root, tier, bundle)
+    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+        raise ValueError(f"Refusing invalid or non-directory output_dir: {out_dir}")
+    if out_dir.is_dir() and any(out_dir.iterdir()):
+        raise ValueError(f"Refusing to reuse existing non-empty output directory: {out_dir}")
+
+    eval_dir = ruler["gt_path"].parent.resolve()
+    overlay_extlib = (root / "extlib-excluded-overlay").resolve()
+    base_runner = root.parent.resolve()
+    venv_dir = Path(enveda_venv_dir).resolve()
+    music_sp = Path(music_site_packages).resolve()
+    lock_dir = Path(gpu_lock_dir).resolve()
+    gpu_lock_file = lock_dir / f"{gpu_host}_gpu{gpu_idx}.lock"
+    runner_dir = out_dir.parent / f".{out_dir.name}.runner"
+    container_nb = f"/opt/enveda-candidate/{bundle['entry'].name}"
+    container_runner = "/opt/enveda-runner/exec_candidate.py"
+
+    # P0-1 & P0-4: Strict read-only allowlist mounts — ZERO whole-disk /mnt/disk{1,2,3}, ZERO ground_truth.parquet!
     skip_shared = {"eval-zero-overlap", "enveda-CASMI26-molecule-id-mass-spectra",
                    "casmi-2026-spectral-library-massbankharmonized", "casmi26-extlib-gnps-full"}
     mounts: list[tuple[str, str]] = [
-        (str(comp_overlay), "/kaggle/input/enveda-CASMI26-molecule-id-mass-spectra:ro"),
+        (str(out_dir), "/kaggle/working"),
+        (str(shared / "enveda-CASMI26-molecule-id-mass-spectra" / "train.parquet"), "/kaggle/input/enveda-CASMI26-molecule-id-mass-spectra/train.parquet:ro"),
+        (str(eval_dir / "test.parquet"), "/kaggle/input/enveda-CASMI26-molecule-id-mass-spectra/test.parquet:ro"),
+        (str(eval_dir / "sample_submission.csv"), "/kaggle/input/enveda-CASMI26-molecule-id-mass-spectra/sample_submission.csv:ro"),
         (str(overlay_extlib / "casmi-2026-spectral-library-massbankharmonized"), "/kaggle/input/casmi-2026-spectral-library-massbankharmonized:ro"),
         (str(overlay_extlib / "casmi26-extlib-gnps-full"), "/kaggle/input/casmi26-extlib-gnps-full:ro"),
+        (str(bundle["entry"]), f"{container_nb}:ro"),
+        (str(runner_dir / "exec_candidate.py"), f"{container_runner}:ro"),
+        (str(venv_dir), f"{venv_dir}:ro"),
+        (str(music_sp), f"{music_sp}:ro"),
+        (str(base_runner / "cpython-3.12.13"), "/home/zengzhitao/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu:ro"),
+        (str(base_runner / "cpython-3.12.13"), "/home/zengzhitao/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu:ro"),
+        (str(base_runner / "py312-extra"), "/opt/enveda-runtime/py312-extra:ro"),
+        (str(base_runner / "x11-libs"), "/opt/enveda-runtime/x11-libs:ro"),
     ]
     if shared.is_dir():
-        mounts.extend((str(d), f"/kaggle/input/{d.name}:ro") for d in sorted(shared.iterdir()) if d.is_dir() and d.name not in skip_shared)
-    if upload_dir is not None and mid_slug:
-        mounts.append((str(Path(upload_dir)), f"/kaggle/input/{mid_slug}:ro"))
+        mounts.extend((str(d.resolve()), f"/kaggle/input/{d.name}:ro") for d in sorted(shared.iterdir()) if d.is_dir() and d.name not in skip_shared)
+    if bundle["upload_dir"] is not None and bundle["mid_slug"]:
+        mounts.append((str(bundle["upload_dir"]), f"/kaggle/input/{bundle['mid_slug']}:ro"))
 
     mount_flags = " ".join(f"-v {shlex.quote(src + ':' + dst)}" for src, dst in mounts)
     docker_img = "python:3.11.13-slim-bookworm" if gpu_host == "gpu52" else "python:3.12-slim-bookworm"
-    cname = f"enveda-confirm-{tier}-{bundle['entry_sha256'][:8]}-g{gpu_idx}"
+    cname = f"enveda-confirm-{tier}-{bundle['bundle_sha256'][:8]}-g{gpu_idx}-{os.getpid()}"
+    runner_eof = "ENVEDA_RUNNER_EOF"
     inner_script = "\n".join([
         "set -euo pipefail",
+        f"mkdir -p {shlex.quote(str(lock_dir))} {shlex.quote(str(out_dir))} {shlex.quote(str(runner_dir))}",
+        f"trap 'rm -rf {shlex.quote(str(runner_dir))}' EXIT",
+        f"exec 9>{shlex.quote(str(gpu_lock_file))}",
+        "if ! flock -n 9; then",
+        f"  echo \"ABORT: {gpu_host} #{gpu_idx} GPU lease lock held ({gpu_lock_file})\" >&2; exit 99; fi",
         f"USED_MB=$(nvidia-smi --id={gpu_idx} --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ')",
         f"UTIL_PCT=$(nvidia-smi --id={gpu_idx} --query-gpu=utilization.gpu --format=csv,noheader,nounits | tr -d ' ')",
-        f"if [ \"$USED_MB\" -gt {GPU_IDLE_MAX_MIB} ] || [ \"$UTIL_PCT\" -gt {GPU_IDLE_MAX_UTIL_PCT} ]; then",
-        f"  echo \"ABORT: {gpu_host} #{gpu_idx} occupied (${{USED_MB}} MiB, ${{UTIL_PCT}}% util)\" >&2; exit 99; fi",
-        f"mkdir -p {shlex.quote(str(comp_overlay))} {shlex.quote(str(out_dir))}",
-        f"ln -sf {shlex.quote(str(shared / 'enveda-CASMI26-molecule-id-mass-spectra' / 'train.parquet'))} {shlex.quote(str(comp_overlay / 'train.parquet'))}",
-        f"ln -sf {shlex.quote(str(eval_dir / 'test.parquet'))} {shlex.quote(str(comp_overlay / 'test.parquet'))}",
-        f"ln -sf {shlex.quote(str(eval_dir / 'sample_submission.csv'))} {shlex.quote(str(comp_overlay / 'sample_submission.csv'))}",
+        f"if [ \"$USED_MB\" -ge {GPU_IDLE_MAX_MIB} ] || [ \"$UTIL_PCT\" -gt {GPU_IDLE_MAX_UTIL_PCT} ]; then",
+        f"  echo \"ABORT: {gpu_host} #{gpu_idx} occupied (${{USED_MB}} MiB, ${{UTIL_PCT}}% util) vs (<{GPU_IDLE_MAX_MIB} MiB & <={GPU_IDLE_MAX_UTIL_PCT}%)\" >&2; exit 99; fi",
+        f"cat <<'{runner_eof}' > {shlex.quote(str(runner_dir / 'exec_candidate.py'))}",
+        _ISOLATED_CONTAINER_RUNNER_SRC.rstrip("\n"),
+        runner_eof,
         f"docker run --rm --name {shlex.quote(cname)} --gpus {shlex.quote(f'device={gpu_idx}')} --ipc=host "
-        f"-u $(id -u):$(id -g) -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro "
-        f"-v /mnt/disk1:/mnt/disk1:ro -v /mnt/disk2:/mnt/disk2:ro -v /mnt/disk3:/mnt/disk3:ro "
-        f"-v {shlex.quote(str(out_dir) + ':/kaggle/working')} {mount_flags} "
-        f"-e HOME=/tmp -e KAGGLE_IS_COMPETITION_RERUN=1 -e EVAL_GROUND_TRUTH_PATH={shlex.quote(str(ruler['gt_path']))} "
-        f"-e EXAM_NOTEBOOK_PATH={shlex.quote(str(bundle['entry']))} -e EXAM_ARM_NAME={shlex.quote(tier + '_' + bundle['entry'].stem)} "
-        f"-e PYTHONPATH={shlex.quote(str(root.parent / 'py312-extra'))} -e LD_LIBRARY_PATH={shlex.quote(str(root.parent / 'x11-libs'))} "
-        f"-e PATH=/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/.venv-enveda/bin:/usr/local/bin:/usr/bin:/bin "
-        f"{docker_img} /mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/.venv-enveda/bin/python -u {shlex.quote(str(root / 'run_ruler_v2.py'))}",
+        f"-u $(id -u):$(id -g) -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro {mount_flags} "
+        f"-e HOME=/tmp -e USER=zengzhitao -e LOGNAME=zengzhitao -e TORCHINDUCTOR_CACHE_DIR=/tmp/inductor "
+        f"-e KAGGLE_IS_COMPETITION_RERUN=1 -e OMP_NUM_THREADS=8 -e EXAM_TIER={shlex.quote(tier)} "
+        f"-e EXAM_NOTEBOOK_PATH={shlex.quote(container_nb)} "
+        f"-e EXAM_HOST_NOTEBOOK_PATH={shlex.quote(str(bundle['entry']))} "
+        f"-e EXAM_ARM_NAME={shlex.quote(tier + '_' + bundle['entry'].stem)} "
+        f"-e PYTHONPATH={shlex.quote('/opt/enveda-runtime/py312-extra:' + str(music_sp))} "
+        f"-e LD_LIBRARY_PATH=/opt/enveda-runtime/x11-libs "
+        f"-e PATH={shlex.quote(str(venv_dir / 'bin') + ':/usr/local/bin:/usr/bin:/bin')} "
+        f"{docker_img} {shlex.quote(str(venv_dir / 'bin' / 'python'))} -u {shlex.quote(container_runner)}",
     ])
     cmd = (
         ["ssh", "-o", "ConnectTimeout=10", "zengzhitao@172.28.4.52", f"bash -lc {shlex.quote(inner_script)}"]
@@ -370,37 +685,169 @@ def build_execute_spec(
     return {
         "cmd": cmd, "inner_script": inner_script, "mounts": mounts, "tier": tier, "mode": mode, "output_dir": out_dir,
         "bundle": bundle, "ruler": ruler, "gpu_host": gpu_host, "gpu_idx": gpu_idx,
-        "gpu_idle_guard": {"max_mib": GPU_IDLE_MAX_MIB, "max_util_pct": GPU_IDLE_MAX_UTIL_PCT},
+        "gpu_lease_lock_path": str(gpu_lock_file),
+        "gpu_idle_guard": {"max_mib_exclusive": GPU_IDLE_MAX_MIB, "max_util_pct": GPU_IDLE_MAX_UTIL_PCT},
     }
+
+
+def _read_ledger_unlocked(ledger_path: Path) -> dict[str, Any]:
+    return json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else {"schema_version": "1.0", "anchor_ref": ANCHOR_REF, "entries": []}
+
+
+def _active_batch_shas(entries: list[dict[str, Any]], batch_id: str) -> set[str]:
+    return {
+        e["bundle_sha256"] for e in entries
+        if e.get("batch_id") == batch_id and e.get("status", "confirmed") in ("confirmed", "reserved")
+    }
+
+
+def _check_confirm_quota_unlocked(ledger_path: Path, batch_id: str, bundle_sha256: str, max_per_batch: int) -> None:
+    _validate_max_per_batch(max_per_batch)
+    b_shas = _active_batch_shas(_read_ledger_unlocked(ledger_path).get("entries", []), batch_id)
+    if bundle_sha256 not in b_shas and len(b_shas) >= max_per_batch:
+        raise RuntimeError(f"Holdout confirm quota exceeded for batch '{batch_id}': {len(b_shas)}/{max_per_batch}")
+
+
+def _reserve_confirm_slot_unlocked(
+    ledger_path: Path, batch_id: str, candidate_id: str, bundle_sha256: str, entry_sha256: str, tier: str, output_dir: Path, max_per_batch: int,
+) -> str:
+    _validate_max_per_batch(max_per_batch)
+    ledger = _read_ledger_unlocked(ledger_path)
+    entries: list[dict[str, Any]] = ledger.setdefault("entries", [])
+    b_shas = _active_batch_shas(entries, batch_id)
+    if bundle_sha256 not in b_shas and len(b_shas) >= max_per_batch:
+        raise RuntimeError(f"Holdout confirm quota exceeded for batch '{batch_id}': {len(b_shas)}/{max_per_batch}")
+    res_id = f"res-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{os.getpid()}"
+    entries.append({
+        "reservation_id": res_id, "status": "reserved", "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "batch_id": batch_id, "candidate_id": candidate_id, "bundle_sha256": bundle_sha256,
+        "entry_sha256": entry_sha256, "tier": tier, "output_dir": str(output_dir),
+    })
+    ledger["total_confirmations"] = sum(1 for e in entries if e.get("status", "confirmed") == "confirmed")
+    _atomic_write_json(ledger_path, ledger)
+    return res_id
+
+
+def _release_confirm_reservation_unlocked(ledger_path: Path, res_id: str, reason: str) -> None:
+    ledger = _read_ledger_unlocked(ledger_path)
+    for e in ledger.get("entries", []):
+        if e.get("reservation_id") == res_id and e.get("status") == "reserved":
+            e["status"] = "failed_no_score"
+            e["failure_reason"] = reason[:240]
+            break
+    ledger["total_confirmations"] = sum(1 for e in ledger.get("entries", []) if e.get("status", "confirmed") == "confirmed")
+    _atomic_write_json(ledger_path, ledger)
+
+
+def _record_confirm_ledger_unlocked(
+    ledger_path: Path, batch_id: str, candidate_id: str, bundle_sha256: str, entry_sha256: str,
+    tier: str, judgment: dict[str, Any], *, max_per_batch: int = MAX_CONFIRM_PER_BATCH, warn_total: int = 10,
+    reservation_id: str = "",
+) -> dict[str, Any]:
+    _validate_max_per_batch(max_per_batch)
+    ledger = _read_ledger_unlocked(ledger_path)
+    entries: list[dict[str, Any]] = ledger.setdefault("entries", [])
+    b_shas = _active_batch_shas(entries, batch_id)
+    if bundle_sha256 not in b_shas and len(b_shas) >= max_per_batch:
+        raise RuntimeError(f"Holdout confirm quota exceeded for batch '{batch_id}': {len(b_shas)}/{max_per_batch}")
+    record = {
+        "status": "confirmed", "timestamp_utc": datetime.now(timezone.utc).isoformat(), "batch_id": batch_id,
+        "candidate_id": candidate_id, "bundle_sha256": bundle_sha256, "entry_sha256": entry_sha256, "tier": tier,
+        "verdict": judgment["verdict"], "delta_mrr": judgment["delta_mrr"],
+        "prob_cand_lt_base": judgment["prob_cand_lt_base"], "rank1_wlt": judgment["rank1_wlt"], "mrr_wlt": judgment["mrr_wlt"],
+    }
+    promoted = False
+    for idx, e in enumerate(entries):
+        if e.get("status") != "reserved":
+            continue
+        if (reservation_id and e.get("reservation_id") == reservation_id) or (
+            not reservation_id and e.get("batch_id") == batch_id and e.get("bundle_sha256") == bundle_sha256
+        ):
+            entries[idx] = {**record, "reservation_id": e.get("reservation_id", reservation_id)}
+            promoted = True
+            break
+    if not promoted:
+        entries.append(record)
+    confirmed_cnt = sum(1 for e in entries if e.get("status", "confirmed") == "confirmed")
+    ledger["total_confirmations"] = confirmed_cnt
+    _atomic_write_json(ledger_path, ledger)
+    return {
+        "total_confirmations": confirmed_cnt,
+        "batch_distinct_count": len(_active_batch_shas(entries, batch_id)),
+        "max_per_batch": max_per_batch,
+        "overuse_warning": confirmed_cnt >= warn_total,
+    }
+
+
+def record_confirm_ledger(
+    ledger_path: Path, batch_id: str, candidate_id: str, bundle_sha256: str, entry_sha256: str,
+    tier: str, judgment: dict[str, Any], *, max_per_batch: int = MAX_CONFIRM_PER_BATCH, warn_total: int = 10,
+) -> dict[str, Any]:
+    _validate_max_per_batch(max_per_batch)
+    with _ledger_lock(Path(ledger_path)):
+        return _record_confirm_ledger_unlocked(
+            Path(ledger_path), batch_id, candidate_id, bundle_sha256, entry_sha256,
+            tier, judgment, max_per_batch=max_per_batch, warn_total=warn_total,
+        )
 
 
 def execute_candidate_bundle(
-    candidate_path: Path, *, mode: str, output_dir: Path, data_root: Path = DEFAULT_DATA_ROOT,
-    shared_input_root: Path = DEFAULT_SHARED_INPUT_ROOT, gpu_host: str = "gpu52", gpu_idx: int = 0,
-    upload_dir: Path | None = None, mid_slug: str = "", verify_anchor_sha: bool = True, dry_run: bool = False,
+    candidate_path: Path, *, mode: str, output_dir: Path | None = None, data_root: Path = DEFAULT_DATA_ROOT,
+    shared_input_root: Path = DEFAULT_SHARED_INPUT_ROOT, gpu_host: str = "gpu52", gpu_idx: int | None = None,
+    upload_dir: Path | None = None, mid_slug: str = "", gpu_lock_dir: Path = DEFAULT_GPU_LOCK_DIR,
+    batch_id: str = "default", candidate_id: str = "", ledger_path: Path | None = None,
+    max_per_batch: int = MAX_CONFIRM_PER_BATCH, verify_anchor_sha: bool = True, dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Execute a real candidate bundle under isolated ruler-v2 overlay + GPU idle guard and emit run_receipt.json."""
+    """Execute a real .ipynb candidate under isolated overlay + per-card GPU lease + confirm slot reservation."""
+    _validate_max_per_batch(max_per_batch)
     spec = build_execute_spec(
         candidate_path, mode=mode, output_dir=output_dir, data_root=data_root, shared_input_root=shared_input_root,
-        gpu_host=gpu_host, gpu_idx=gpu_idx, upload_dir=upload_dir, mid_slug=mid_slug, verify_anchor_sha=verify_anchor_sha,
+        gpu_host=gpu_host, gpu_idx=gpu_idx, upload_dir=upload_dir, mid_slug=mid_slug, gpu_lock_dir=gpu_lock_dir,
+        verify_anchor_sha=verify_anchor_sha,
     )
     if dry_run:
-        return {"dry_run": True, "spec": spec, "receipt": None}
-    proc = subprocess.run(spec["cmd"], check=False, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Isolated ruler-v2 execution failed (exit={proc.returncode}): {proc.stderr[-500:]}")
-    sub_csv = spec["output_dir"] / "submission.csv"
-    if not sub_csv.is_file():
-        raise FileNotFoundError(f"Runner exited 0 but did not produce submission.csv: {sub_csv}")
+        return {"dry_run": True, "spec": spec, "receipt": None, "reservation_id": ""}
+
+    resolved_ledger = Path(ledger_path) if ledger_path is not None else (spec["ruler"]["data_root"] / DEFAULT_LEDGER_NAME)
+    cid = candidate_id or spec["bundle"]["entry"].stem
+    res_id = ""
+    if mode == "confirm":
+        with _ledger_lock(resolved_ledger):
+            res_id = _reserve_confirm_slot_unlocked(
+                resolved_ledger, batch_id, cid, spec["bundle"]["bundle_sha256"],
+                spec["bundle"]["entry_sha256"], spec["tier"], spec["output_dir"], max_per_batch,
+            )
+
+    try:
+        proc = subprocess.run(spec["cmd"], check=False, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Isolated ruler-v2 execution failed (exit={proc.returncode}): {proc.stderr[-500:]}")
+        out_dir = spec["output_dir"]
+        sub_csv = out_dir / "submission.csv"
+        if not sub_csv.is_file():
+            raise FileNotFoundError(f"Runner exited 0 but did not produce submission.csv: {sub_csv}")
+        sub_sha = sha256_file(sub_csv)
+        diag = _extract_diagnostics(out_dir)
+        # P0-2: Verify runner summary, notebook SHA, submission SHA, and zero fatal cell errors before writing receipt!
+        _verify_execution_artifacts(out_dir, expected_entry_sha256=spec["bundle"]["entry_sha256"], sub_sha=sub_sha, diag=diag)
+    except Exception as exc:
+        if res_id:
+            with _ledger_lock(resolved_ledger):
+                _release_confirm_reservation_unlocked(resolved_ledger, res_id, str(exc))
+        raise
+
     receipt = {
-        "schema_version": "1.0", "generated_utc": datetime.now(timezone.utc).isoformat(), "tier": spec["tier"], "mode": mode,
+        "schema_version": "1.1", "generated_utc": datetime.now(timezone.utc).isoformat(), "tier": spec["tier"], "mode": mode,
         "bundle_path": str(spec["bundle"]["entry"]), "entry_sha256": spec["bundle"]["entry_sha256"],
-        "bundle_sha256": spec["bundle"]["bundle_sha256"], "overlay_verified": True,
-        "overlay_verification_sha256": spec["ruler"]["overlay_verification_sha256"], "gpu_host": gpu_host, "gpu_idx": gpu_idx,
-        "gpu_idle_guard": spec["gpu_idle_guard"], "submission_csv_sha256": sha256_file(sub_csv), "exec_exit_code": 0,
+        "bundle_sha256": spec["bundle"]["bundle_sha256"],
+        "upload_dir": str(spec["bundle"]["upload_dir"]) if spec["bundle"]["upload_dir"] else "",
+        "mid_slug": spec["bundle"]["mid_slug"], "assets_sha256": spec["bundle"]["assets_sha256"],
+        "overlay_verified": True, "overlay_verification_sha256": spec["ruler"]["overlay_verification_sha256"],
+        "gpu_host": gpu_host, "gpu_idx": gpu_idx, "gpu_lease_lock_path": spec["gpu_lease_lock_path"],
+        "gpu_idle_guard": spec["gpu_idle_guard"], "submission_csv_sha256": sub_sha, "exec_exit_code": 0,
     }
-    _atomic_write_json(spec["output_dir"] / "run_receipt.json", receipt)
-    return {"dry_run": False, "spec": spec, "receipt": receipt}
+    _atomic_write_json(out_dir / "run_receipt.json", receipt)
+    return {"dry_run": False, "spec": spec, "receipt": receipt, "reservation_id": res_id}
 
 
 def _load_scoring_deps(official_metric_dir: Path = DEFAULT_OFFICIAL_METRIC_DIR):
@@ -410,15 +857,20 @@ def _load_scoring_deps(official_metric_dir: Path = DEFAULT_OFFICIAL_METRIC_DIR):
         import pyarrow  # noqa: F401
     except ImportError as exc:
         raise RuntimeError(f"Missing CPU scientific dependencies ({exc}). {RDKIT_ENV_HINT}") from exc
-    om_dir = str(Path(official_metric_dir))
+    om_dir = str(Path(official_metric_dir).resolve())
     if om_dir not in sys.path:
         sys.path.insert(0, om_dir)
     try:
+        import rdkit
         import official_metric as om
         om.install_dependencies()
     except Exception as exc:
         raise RuntimeError(f"Failed to load official_metric / RDKit 2026.03.3 ({exc}). {RDKIT_ENV_HINT}") from exc
-    return np, pd, om
+    expected_rdkit = str(getattr(om, "EXPECTED_RDKIT_VERSION", "2026.03.3"))
+    actual_rdkit = str(getattr(rdkit, "__version__", ""))
+    if actual_rdkit != expected_rdkit:
+        raise RuntimeError(f"RDKit version mismatch: expected {expected_rdkit}, got {actual_rdkit!r}. {RDKIT_ENV_HINT}")
+    return np, pd, om, actual_rdkit
 
 
 def score_submission_official(
@@ -578,54 +1030,12 @@ def judge_advisory(paired: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _read_ledger_unlocked(ledger_path: Path) -> dict[str, Any]:
-    return json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else {"schema_version": "1.0", "anchor_ref": ANCHOR_REF, "entries": []}
-
-
-def _check_confirm_quota_unlocked(ledger_path: Path, batch_id: str, bundle_sha256: str, max_per_batch: int) -> None:
-    b_shas = {e["bundle_sha256"] for e in _read_ledger_unlocked(ledger_path).get("entries", []) if e.get("batch_id") == batch_id}
-    if bundle_sha256 not in b_shas and len(b_shas) >= max_per_batch:
-        raise RuntimeError(f"Holdout confirm quota exceeded for batch '{batch_id}': {len(b_shas)}/{max_per_batch}")
-
-
-def _record_confirm_ledger_unlocked(
-    ledger_path: Path, batch_id: str, candidate_id: str, bundle_sha256: str, entry_sha256: str,
-    tier: str, judgment: dict[str, Any], *, max_per_batch: int = 2, warn_total: int = 10,
-) -> dict[str, Any]:
-    ledger = _read_ledger_unlocked(ledger_path)
-    entries: list[dict[str, Any]] = ledger.setdefault("entries", [])
-    b_shas = {e["bundle_sha256"] for e in entries if e.get("batch_id") == batch_id}
-    if bundle_sha256 not in b_shas and len(b_shas) >= max_per_batch:
-        raise RuntimeError(f"Holdout confirm quota exceeded for batch '{batch_id}': {len(b_shas)}/{max_per_batch}")
-    entries.append({
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(), "batch_id": batch_id, "candidate_id": candidate_id,
-        "bundle_sha256": bundle_sha256, "entry_sha256": entry_sha256, "tier": tier, "verdict": judgment["verdict"],
-        "delta_mrr": judgment["delta_mrr"], "prob_cand_lt_base": judgment["prob_cand_lt_base"],
-        "rank1_wlt": judgment["rank1_wlt"], "mrr_wlt": judgment["mrr_wlt"],
-    })
-    ledger["total_confirmations"] = len(entries)
-    _atomic_write_json(ledger_path, ledger)
-    return {"total_confirmations": len(entries), "batch_distinct_count": len(b_shas | {bundle_sha256}),
-            "max_per_batch": max_per_batch, "overuse_warning": len(entries) >= warn_total}
-
-
-def record_confirm_ledger(
-    ledger_path: Path, batch_id: str, candidate_id: str, bundle_sha256: str, entry_sha256: str,
-    tier: str, judgment: dict[str, Any], *, max_per_batch: int = 2, warn_total: int = 10,
-) -> dict[str, Any]:
-    with _ledger_lock(Path(ledger_path)):
-        return _record_confirm_ledger_unlocked(
-            Path(ledger_path), batch_id, candidate_id, bundle_sha256, entry_sha256,
-            tier, judgment, max_per_batch=max_per_batch, warn_total=warn_total,
-        )
-
-
 def format_plain_report(rep: dict[str, Any]) -> str:
     j, ov, fs = rep["judgment"], rep["paired"]["overall"], rep["paired"]["fold_stability"]
     c, b = ov["cand"], ov["base"]
     lines = [
         f"【Enveda CASMI26 稳定性确认（纯辅助，不自动提交）】结论: {j['verdict']}",
-        f"- 候选: {rep['candidate_id']} | entry_sha={rep['candidate_entry_sha256'][:12]} | 锚点: {ANCHOR_NAME} ({ANCHOR_REF}, LB {ANCHOR_PUBLIC_LB})",
+        f"- 候选: {rep['candidate_id']} | entry_sha={rep['candidate_entry_sha256'][:12]} | bundle_sha={rep['candidate_bundle_sha256'][:12]} | 锚点: {ANCHOR_NAME} ({ANCHOR_REF}, LB {ANCHOR_PUBLIC_LB})",
         f"- 模式: {rep['mode']} ({rep['tier']}, n={ov['n']}) | 证明: zero_overlap=PASS & stage7_overlay=CLEAN",
         f"- Overall MRR@25: {c['mrr_at_25']:.6f} vs {b['mrr_at_25']:.6f} (Δ={ov['delta_mrr']:+.6f}, 95%CI={ov['boot_95ci']}, P(cand<base)={ov['prob_cand_lt_base']:.2%})",
         f"- Hit@1/5/25: {c['hit_at_1']:.4f}/{c['hit_at_5']:.4f}/{c['hit_at_25']:.4f} | Rank-1 W/L/T={ov['rank1_win']}/{ov['rank1_loss']}/{ov['rank1_tie']} | MRR W/L/T={ov['mrr_win']}/{ov['mrr_loss']}/{ov['mrr_tie']}",
@@ -646,18 +1056,24 @@ def run_confirmation(
     run_dir: Path, *, mode: str = "dev", batch_id: str = "default", candidate_id: str = "",
     data_root: Path = DEFAULT_DATA_ROOT, anchor_run_dir: Path | None = None, ledger_path: Path | None = None,
     expected_bundle_path: Path | None = None, official_metric_dir: Path = DEFAULT_OFFICIAL_METRIC_DIR,
-    max_per_batch: int = 2, bootstrap_samples: int = BOOTSTRAP_SAMPLES, verify_anchor_sha: bool = True,
+    shared_input_root: Path | None = DEFAULT_SHARED_INPUT_ROOT, launch_log_path: Path | None = None,
+    max_per_batch: int = MAX_CONFIRM_PER_BATCH, bootstrap_samples: int = BOOTSTRAP_SAMPLES,
+    verify_anchor_sha: bool = True, reservation_id: str = "",
 ) -> dict[str, Any]:
     if mode not in ("dev", "confirm"):
         raise ValueError(f"Unknown mode {mode!r}; expected 'dev' or 'confirm'")
-    data_root_p = Path(data_root)
-    resolved_ledger = Path(ledger_path) if ledger_path is not None else (data_root_p / DEFAULT_LEDGER_NAME)
+    _validate_max_per_batch(max_per_batch)
+    data_root_p = Path(data_root).resolve()
+    resolved_ledger = Path(ledger_path).resolve() if ledger_path is not None else (data_root_p / DEFAULT_LEDGER_NAME)
     ruler = verify_ruler_integrity(data_root_p, mode, anchor_run_dir=anchor_run_dir, verify_anchor_sha=verify_anchor_sha)
-    prov = verify_run_dir(run_dir, ruler=ruler, expected_bundle_path=expected_bundle_path)
+    prov = verify_run_dir(
+        run_dir, ruler=ruler, expected_bundle_path=expected_bundle_path,
+        shared_input_root=shared_input_root, launch_log_path=launch_log_path,
+    )
     cid = candidate_id or Path(run_dir).name
 
     def _score_and_judge() -> tuple[dict[str, Any], dict[str, Any], str]:
-        np_mod, pd_mod, om = _load_scoring_deps(official_metric_dir)
+        np_mod, pd_mod, om, rdkit_ver = _load_scoring_deps(official_metric_dir)
         gt_df = pd_mod.read_parquet(ruler["gt_path"])
         s7 = prov["diagnostics"].get("stage7")
         if s7 and int(s7.get("molecules", 0)) != len(gt_df):
@@ -668,7 +1084,7 @@ def run_confirmation(
             prov["submission_csv"], gt_df, om=om, np_mod=np_mod, pd_mod=pd_mod, ik_cache=ik_cache, hc_cache=hc_cache
         )[0]
         paired = compute_paired_analysis(pm_cand, pm_base, n_boot=bootstrap_samples, seed=BOOTSTRAP_SEED)
-        return paired, judge_advisory(paired), str(getattr(om, "EXPECTED_RDKIT_VERSION", "2026.03.3"))
+        return paired, judge_advisory(paired), rdkit_ver
 
     if mode == "confirm":
         with _ledger_lock(resolved_ledger):
@@ -676,17 +1092,19 @@ def run_confirmation(
             paired, judgment, rdkit_ver = _score_and_judge()
             ledger_info = _record_confirm_ledger_unlocked(
                 resolved_ledger, batch_id, cid, prov["bundle_sha256"], prov["entry_sha256"],
-                ruler["tier"], judgment, max_per_batch=max_per_batch,
+                ruler["tier"], judgment, max_per_batch=max_per_batch, reservation_id=reservation_id,
             )
     else:
         paired, judgment, rdkit_ver = _score_and_judge()
         ledger_info = None
 
     rep = {
-        "schema_version": "1.0", "advisory_only": True, "mode": mode, "tier": ruler["tier"], "rdkit_version": rdkit_ver,
+        "schema_version": "1.1", "advisory_only": True, "mode": mode, "tier": ruler["tier"], "rdkit_version": rdkit_ver,
         "candidate_id": cid, "run_dir": str(prov["run_dir"]), "candidate_bundle_path": str(prov["bundle_path"]),
         "candidate_entry_sha256": prov["entry_sha256"], "candidate_bundle_sha256": prov["bundle_sha256"],
-        "submission_csv_sha256": prov["submission_csv_sha256"], "provenance_kind": prov["provenance_kind"],
+        "candidate_upload_dir": prov["upload_dir"], "candidate_mid_slug": prov["mid_slug"],
+        "candidate_assets_sha256": prov["assets_sha256"], "submission_csv_sha256": prov["submission_csv_sha256"],
+        "provenance_kind": prov["provenance_kind"], "launch_log": prov["launch_log"],
         "overlay_verified": prov["overlay_verified"], "anchor_ref": ANCHOR_REF, "anchor_name": ANCHOR_NAME,
         "anchor_public_lb": ANCHOR_PUBLIC_LB, "anchor_submission_sha256": ruler["anchor_submission_sha256"],
         "ruler_integrity": {k: str(ruler[k]) if isinstance(ruler[k], Path) else ruler[k]
@@ -705,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     src_grp = ap.add_mutually_exclusive_group(required=True)
     src_grp.add_argument("--run-dir", type=Path, help="Completed full-stack ruler-v2 run directory with receipt/timings")
-    src_grp.add_argument("--execute", type=Path, help="Real candidate bundle (.ipynb/.py/dir) to execute under isolated ruler-v2")
+    src_grp.add_argument("--execute", type=Path, help="Real candidate .ipynb bundle/staging dir to execute under isolated ruler-v2")
     ap.add_argument("--mode", choices=("dev", "confirm"), default="dev")
     ap.add_argument("--batch-id", default="default")
     ap.add_argument("--candidate-id", default="")
@@ -713,39 +1131,45 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     ap.add_argument("--anchor-run-dir", type=Path, default=None)
     ap.add_argument("--ledger", type=Path, default=None, help="Confirm ledger JSON path (default: <data-root>/enveda_confirm_ledger.json)")
-    ap.add_argument("--max-per-batch", type=int, default=2)
+    ap.add_argument("--max-per-batch", type=int, default=MAX_CONFIRM_PER_BATCH, help="Hard-capped at <= 2 distinct candidates per batch")
     ap.add_argument("--bootstrap-samples", type=int, default=BOOTSTRAP_SAMPLES)
     ap.add_argument("--gpu-host", choices=("gpu52", "gpu16"), default="gpu52")
-    ap.add_argument("--gpu-idx", type=int, default=0)
-    ap.add_argument("--execute-out-dir", type=Path, default=None)
+    ap.add_argument("--gpu-idx", type=int, default=None, help="Required with --execute: explicit GPU index protected by per-card flock lease")
+    ap.add_argument("--gpu-lock-dir", type=Path, default=DEFAULT_GPU_LOCK_DIR)
+    ap.add_argument("--execute-out-dir", type=Path, default=None, help="Optional unique output directory (must not already be non-empty)")
     ap.add_argument("--upload-dir", type=Path, default=None)
     ap.add_argument("--mid-slug", default="")
     ap.add_argument("--dry-run", action="store_true", help="With --execute, only print constructed isolated runner command without running")
     ap.add_argument("--output-json", type=Path, default=None)
     a = ap.parse_args(argv)
+    _validate_max_per_batch(a.max_per_batch)
     resolved_ledger = a.ledger if a.ledger is not None else (a.data_root / DEFAULT_LEDGER_NAME)
 
+    res_id = ""
     if a.execute is not None:
-        out_dir = a.execute_out_dir or (a.data_root / "runs" / f"{TIER_SPECS[a.mode]['tier']}-{a.execute.stem}")
-        if a.mode == "confirm" and not a.dry_run:
-            pre_bundle = resolve_candidate_bundle(a.execute)
-            with _ledger_lock(resolved_ledger):
-                _check_confirm_quota_unlocked(resolved_ledger, a.batch_id, pre_bundle["bundle_sha256"], a.max_per_batch)
         exec_res = execute_candidate_bundle(
-            a.execute, mode=a.mode, output_dir=out_dir, data_root=a.data_root,
-            gpu_host=a.gpu_host, gpu_idx=a.gpu_idx, upload_dir=a.upload_dir, mid_slug=a.mid_slug, dry_run=a.dry_run,
+            a.execute, mode=a.mode, output_dir=a.execute_out_dir, data_root=a.data_root,
+            gpu_host=a.gpu_host, gpu_idx=a.gpu_idx, upload_dir=a.upload_dir, mid_slug=a.mid_slug,
+            gpu_lock_dir=a.gpu_lock_dir, batch_id=a.batch_id, candidate_id=a.candidate_id,
+            ledger_path=resolved_ledger, max_per_batch=a.max_per_batch, dry_run=a.dry_run,
         )
         if a.dry_run:
-            print(json.dumps({"dry_run": True, "cmd": exec_res["spec"]["cmd"], "mounts": exec_res["spec"]["mounts"]}, indent=2))
+            print(json.dumps({
+                "dry_run": True,
+                "output_dir": str(exec_res["spec"]["output_dir"]),
+                "gpu_lease_lock_path": exec_res["spec"]["gpu_lease_lock_path"],
+                "cmd": exec_res["spec"]["cmd"],
+                "mounts": exec_res["spec"]["mounts"],
+            }, indent=2))
             return 0
-        target_run_dir, exp_bundle = out_dir, a.execute
+        target_run_dir, exp_bundle, res_id = exec_res["spec"]["output_dir"], a.execute, exec_res["reservation_id"]
     else:
         target_run_dir, exp_bundle = a.run_dir, a.bundle
 
     rep = run_confirmation(
         target_run_dir, mode=a.mode, batch_id=a.batch_id, candidate_id=a.candidate_id, data_root=a.data_root,
         anchor_run_dir=a.anchor_run_dir, ledger_path=resolved_ledger, expected_bundle_path=exp_bundle,
-        max_per_batch=a.max_per_batch, bootstrap_samples=a.bootstrap_samples,
+        max_per_batch=a.max_per_batch, bootstrap_samples=a.bootstrap_samples, reservation_id=res_id,
     )
     if a.output_json:
         _atomic_write_json(a.output_json, rep)
