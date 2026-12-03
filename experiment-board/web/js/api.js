@@ -57,6 +57,16 @@ export function getMleBench() {
   return fetchJson("/api/mlebench");
 }
 
+export function getBenchLedger(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.benchmark) qs.set("benchmark", params.benchmark);
+  if (params.purity) qs.set("purity", params.purity);
+  if (params.campaign) qs.set("campaign", params.campaign);
+  if (params.q) qs.set("q", params.q);
+  const tail = qs.toString();
+  return fetchJson(tail ? `/api/bench-ledger?${tail}` : "/api/bench-ledger");
+}
+
 export function getRunResearchReport(runId, filename) {
   return fetchJson(
     `/api/run/research?id=${encodeURIComponent(runId)}&file=${encodeURIComponent(filename)}`

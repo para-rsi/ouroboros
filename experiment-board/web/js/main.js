@@ -1,4 +1,5 @@
 import {
+  getBenchLedger,
   getCompare,
   getCompetitionSummary,
   getEvolution,
@@ -136,9 +137,17 @@ const uiState = {
   openResearchKey: null,
   researchCache: {},
   lastMleBench: null,
+  lastBenchLedger: null,
+  benchSubView: "mlebench",
   mleBatchFilter: "",
   mleTaskFilter: "all",
   openMleTasks: new Set(),
+  ledgerBenchmarkFilter: "",
+  ledgerPurityFilter: "",
+  ledgerCampaignFilter: "",
+  ledgerSearch: "",
+  ledgerRecordsLimit: 100,
+  openLedgerCampaigns: new Set(),
 };
 
 let countdown = REFRESH_INTERVAL_SEC;
@@ -500,8 +509,11 @@ function parseRoute() {
   if (hash.startsWith("#/evolution")) {
     return { view: "evolution", runId: null };
   }
-  if (hash.startsWith("#/mlebench")) {
-    return { view: "mlebench", runId: null };
+  if (hash.startsWith("#/bench/ledger")) {
+    return { view: "mlebench", runId: null, subView: "ledger" };
+  }
+  if (hash.startsWith("#/bench") || hash.startsWith("#/mlebench")) {
+    return { view: "mlebench", runId: null, subView: null };
   }
   return { view: "overview", runId: null };
 }
@@ -970,9 +982,19 @@ function renderEvolutionFromCache() {
 }
 
 function renderMleBenchFromCache() {
-  if (!uiState.lastMleBench) return;
-  renderMleBench(appEl, uiState.lastMleBench, uiState, {
+  if (!uiState.lastMleBench && !uiState.lastBenchLedger) return;
+  const activeEl = document.activeElement;
+  const keepFocusId = activeEl && activeEl.id === "ledger-search" ? activeEl.id : "";
+  const selStart = keepFocusId ? activeEl.selectionStart : null;
+  const selEnd = keepFocusId ? activeEl.selectionEnd : null;
+
+  renderMleBench(appEl, uiState.lastMleBench || {}, uiState, {
     applyHtml,
+    ledgerData: uiState.lastBenchLedger,
+    setBenchSubView: (view) => {
+      uiState.benchSubView = view === "ledger" ? "ledger" : "mlebench";
+      renderMleBenchFromCache();
+    },
     setMleBatchFilter: (bk) => {
       uiState.mleBatchFilter = bk || "";
       renderMleBenchFromCache();
@@ -986,10 +1008,58 @@ function renderMleBenchFromCache() {
       else uiState.openMleTasks.add(slug);
       renderMleBenchFromCache();
     },
+    setLedgerBenchmark: (bm) => {
+      uiState.ledgerBenchmarkFilter = uiState.ledgerBenchmarkFilter === bm ? "" : bm || "";
+      uiState.ledgerRecordsLimit = 100;
+      renderMleBenchFromCache();
+    },
+    setLedgerPurity: (p) => {
+      uiState.ledgerPurityFilter = uiState.ledgerPurityFilter === p ? "" : p || "";
+      uiState.ledgerRecordsLimit = 100;
+      renderMleBenchFromCache();
+    },
+    setLedgerCampaign: (cid) => {
+      uiState.ledgerCampaignFilter = uiState.ledgerCampaignFilter === cid ? "" : cid || "";
+      uiState.ledgerRecordsLimit = 100;
+      renderMleBenchFromCache();
+    },
+    setLedgerSearch: (q) => {
+      uiState.ledgerSearch = q || "";
+      uiState.ledgerRecordsLimit = 100;
+      renderMleBenchFromCache();
+    },
+    resetLedgerFilters: () => {
+      uiState.ledgerBenchmarkFilter = "";
+      uiState.ledgerPurityFilter = "";
+      uiState.ledgerCampaignFilter = "";
+      uiState.ledgerSearch = "";
+      uiState.ledgerRecordsLimit = 100;
+      renderMleBenchFromCache();
+    },
+    toggleLedgerCampaign: (cid) => {
+      if (!cid) return;
+      if (uiState.openLedgerCampaigns.has(cid)) uiState.openLedgerCampaigns.delete(cid);
+      else uiState.openLedgerCampaigns.add(cid);
+      renderMleBenchFromCache();
+    },
+    setLedgerRecordsLimit: (limit) => {
+      uiState.ledgerRecordsLimit = limit;
+      renderMleBenchFromCache();
+    },
     openRun: (rid) => {
       window.location.hash = `#/run/${encodeURIComponent(rid)}`;
     },
   });
+
+  if (keepFocusId) {
+    const input = document.getElementById(keepFocusId);
+    if (input) {
+      input.focus();
+      if (selStart !== null && selEnd !== null) {
+        input.setSelectionRange(selStart, selEnd);
+      }
+    }
+  }
 }
 
 async function refreshNow(userInitiated = false) {
@@ -1067,11 +1137,16 @@ async function refreshNow(userInitiated = false) {
       if (routeChanged) window.scrollTo(0, 0);
     } else if (route.view === "mlebench") {
       stopSummaryPoll();
-      const [mle, ov] = await Promise.all([
+      if (route.subView) {
+        uiState.benchSubView = route.subView;
+      }
+      const [mle, ledger, ov] = await Promise.all([
         getMleBench(),
+        getBenchLedger().catch(() => null),
         uiState.lastOverview ? Promise.resolve(uiState.lastOverview) : getOverview(uiState.window),
       ]);
       uiState.lastMleBench = mle;
+      if (ledger) uiState.lastBenchLedger = ledger;
       if (ov && ov.summary) {
         uiState.lastOverview = ov;
         updateLiveDot(ov.summary);

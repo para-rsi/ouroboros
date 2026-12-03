@@ -280,14 +280,20 @@ def discover_systemd_runs(
     return results
 
 
+_NAMESPACE_CONTAINER_DIRS: Set[str] = {
+    "rsi-research",
+}
+
+
 def discover_disk_runs(roots: Iterable[str], max_depth: int = 3) -> List[str]:
-    """Scan `<root>/rsi-*` directories up to `max_depth` for RSI Director runs."""
+    """Scan `<root>/rsi-*` (and `<root>/rsi-research/<campaign>/...`) up to `max_depth`."""
     discovered: List[str] = []
     seen_real: Set[str] = set()
 
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
+        root_is_namespace = os.path.basename(os.path.normpath(root)) in _NAMESPACE_CONTAINER_DIRS
         try:
             top_entries = sorted(os.scandir(root), key=lambda e: e.name)
         except OSError:
@@ -300,7 +306,29 @@ def discover_disk_runs(roots: Iterable[str], max_depth: int = 3) -> List[str]:
                     continue
             except OSError:
                 continue
-            if entry.name.startswith("rsi-") and entry.name not in EXCLUDE_DIR_NAMES:
+            if entry.name in EXCLUDE_DIR_NAMES or entry.name.startswith("."):
+                continue
+            if entry.name in _NAMESPACE_CONTAINER_DIRS:
+                # Container namespace (e.g. /mnt/disk3/zengzhitao/rsi-research/<campaign>/runs/<run>/run):
+                # enqueue each campaign child at depth 0 so both `<campaign>/<run>` and
+                # `<campaign>/runs/<run>/run` are discovered cleanly within `max_depth`.
+                if _is_candidate_run_dir(entry.path):
+                    queue.append((entry.path, 0))
+                    continue
+                try:
+                    ns_children = sorted(os.scandir(entry.path), key=lambda e: e.name)
+                except OSError:
+                    continue
+                for child in ns_children:
+                    if child.name in EXCLUDE_DIR_NAMES or child.name.startswith("."):
+                        continue
+                    try:
+                        if child.is_dir(follow_symlinks=False):
+                            queue.append((child.path, 0))
+                    except OSError:
+                        continue
+                continue
+            if root_is_namespace or entry.name.startswith("rsi-"):
                 queue.append((entry.path, 0))
 
         while queue:
@@ -350,6 +378,8 @@ def _derive_batch_and_name(run_dir: str, roots: Sequence[str]) -> Tuple[str, str
         if rel == "." or rel.startswith(".."):
             continue
         parts = [p for p in rel.split(os.sep) if p and p != "."]
+        if len(parts) >= 2 and parts[0] in _NAMESPACE_CONTAINER_DIRS:
+            parts = parts[1:]
         if len(parts) == 2:
             return parts[0], parts[1], True
         if len(parts) == 1:

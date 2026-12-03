@@ -1517,6 +1517,8 @@ def compute_summary_signature(discovered: DiscoveredRun) -> Tuple[Any, ...]:
         os.path.join(exp_dir, "gpu-sched.json"),
         os.path.join(exp_dir, "OFFICIAL_GRADE.json"),
         os.path.join(run_dir, "OFFICIAL_GRADE.json"),
+        os.path.join(exp_dir, "OFFICIAL_GRADE_EARLY_STOP.json"),
+        os.path.join(run_dir, "OFFICIAL_GRADE_EARLY_STOP.json"),
         os.path.join(os.path.dirname(exp_dir), f"{os.path.basename(exp_dir)}-meta", "PRIVATE_GRADE.json"),
     ]
     sd = discovered.systemd
@@ -1715,8 +1717,10 @@ def parse_run_summary(
     run_seed = native_cfg.get("seed") if isinstance(native_cfg.get("seed"), int) else (
         bench_meta.get("seed") if isinstance(bench_meta.get("seed"), int) else None
     )
+    batch_low = (discovered.batch or "").lower()
     is_mlebench = bool(
-        "mlebench" in (discovered.batch or "").lower()
+        "mlebench" in batch_low
+        or "mle-bench" in batch_low
         or official_grade is not None
         or (profile == "benchmark" and bench_meta.get("suite") == "mle-bench")
     )
@@ -1729,6 +1733,7 @@ def parse_run_summary(
         "run_id": discovered.run_id,
         "batch": discovered.batch,
         "name": discovered.name,
+        "exp_dir": exp_dir,
         "competition": competition,
         "is_mlebench": is_mlebench,
         "benchmark_scope": benchmark_scope,

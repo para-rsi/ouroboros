@@ -97,6 +97,23 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, store.get_mlebench(), head_only=head_only)
             return
 
+        if path == "/api/bench-ledger":
+            benchmark = (query.get("benchmark") or [""])[0].strip() or None
+            purity = (query.get("purity") or [""])[0].strip() or None
+            campaign = (query.get("campaign") or [""])[0].strip() or None
+            q_val = (query.get("q") or [""])[0].strip() or None
+            self._send_json(
+                HTTPStatus.OK,
+                store.get_bench_ledger(
+                    benchmark=benchmark,
+                    purity=purity,
+                    campaign=campaign,
+                    q=q_val,
+                ),
+                head_only=head_only,
+            )
+            return
+
         if path == "/api/harvest/jobs":
             self._send_json(HTTPStatus.OK, store.get_harvest_jobs(), head_only=head_only)
             return

@@ -30,6 +30,17 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+PRIMARY_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-research/vendor/mle-bench")
+FALLBACK_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-lab/benchmarks/sources/mle-bench")
+DEFAULT_BENCH_LEDGER_PATH = Path("/mnt/disk1/zengzhitao/rsi-research/experiments/ledger.jsonl")
+
+
+def _default_mlebench_source_dir() -> Path:
+    if PRIMARY_MLEBENCH_SOURCE_DIR.is_dir():
+        return PRIMARY_MLEBENCH_SOURCE_DIR
+    return FALLBACK_MLEBENCH_SOURCE_DIR
+
+
 @dataclass(frozen=True)
 class BoardConfig:
     host: str = "0.0.0.0"
@@ -62,10 +73,13 @@ class BoardConfig:
         default_factory=lambda: Path(__file__).resolve().parent.parent / ".cache" / "harvest-staging"
     )
     mlebench_source_dir: Optional[Path] = field(
-        default_factory=lambda: Path("/mnt/disk1/zengzhitao/rsi-lab/benchmarks/sources/mle-bench")
+        default_factory=_default_mlebench_source_dir
     )
     mlebench_data_dir: Optional[Path] = field(
         default_factory=lambda: Path("/mnt/disk2/zengzhitao/data/agent-benchmarks/mle-bench")
+    )
+    bench_ledger_path: Optional[Path] = field(
+        default_factory=lambda: DEFAULT_BENCH_LEDGER_PATH
     )
     kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent-eeg-route-20261111/.venv/bin/python"
     host_src_path: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src"
@@ -116,6 +130,18 @@ class BoardConfig:
                 "/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/control/kaggle19-baseline-20261024/BASELINE_REGISTRY.json"
             )
         )
+        ledger_raw = os.environ.get("RSI_BOARD_BENCH_LEDGER")
+        ledger_path = (
+            Path(ledger_raw.strip())
+            if ledger_raw is not None and ledger_raw.strip()
+            else DEFAULT_BENCH_LEDGER_PATH
+        )
+        mle_src_raw = os.environ.get("RSI_BOARD_MLEBENCH_SOURCE")
+        mle_src_dir = (
+            Path(mle_src_raw.strip())
+            if mle_src_raw is not None and mle_src_raw.strip()
+            else _default_mlebench_source_dir()
+        )
         proxy = (
             os.environ.get("RSI_BOARD_KAGGLE_PROXY")
             or os.environ.get("HTTPS_PROXY")
@@ -134,6 +160,8 @@ class BoardConfig:
             ).rstrip("/"),
             portfolio_dir=pf_dir,
             egguo_registry_path=eg_path,
+            mlebench_source_dir=mle_src_dir,
+            bench_ledger_path=ledger_path,
             kaggle_proxy_url=proxy,
             enable_live_kaggle=_parse_bool(os.environ.get("RSI_BOARD_LIVE_KAGGLE"), True),
             enable_auto_summary=_parse_bool(os.environ.get("RSI_BOARD_AUTO_SUMMARY"), False),

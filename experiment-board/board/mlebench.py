@@ -21,7 +21,20 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-DEFAULT_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-lab/benchmarks/sources/mle-bench")
+from board.bench_ledger import (
+    PURITY_ORDER,
+    build_ledger_match_indexes,
+    extract_disk_run_seed,
+    format_model_label,
+    infer_disk_run_arm,
+    match_disk_run_to_ledger,
+)
+
+PRIMARY_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-research/vendor/mle-bench")
+FALLBACK_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-lab/benchmarks/sources/mle-bench")
+DEFAULT_MLEBENCH_SOURCE_DIR = (
+    PRIMARY_MLEBENCH_SOURCE_DIR if PRIMARY_MLEBENCH_SOURCE_DIR.is_dir() else FALLBACK_MLEBENCH_SOURCE_DIR
+)
 DEFAULT_MLEBENCH_DATA_DIR = Path("/mnt/disk2/zengzhitao/data/agent-benchmarks/mle-bench")
 
 FALLBACK_LITE_SLUGS: Tuple[str, ...] = (
@@ -171,6 +184,8 @@ def load_mlebench_grade_for_run(exp_dir: str, run_dir: str) -> Tuple[Optional[Di
     candidates: List[Tuple[Path, str]] = [
         (exp_path / "OFFICIAL_GRADE.json", "official"),
         (run_path / "OFFICIAL_GRADE.json", "official"),
+        (exp_path / "OFFICIAL_GRADE_EARLY_STOP.json", "early_stop"),
+        (run_path / "OFFICIAL_GRADE_EARLY_STOP.json", "early_stop"),
         (exp_path / "PRIVATE_GRADE.json", "private"),
         (exp_path.parent / f"{exp_path.name}-meta" / "PRIVATE_GRADE.json", "private"),
         (exp_path.parent / f"{exp_path.name}-meta" / "BENCHMARK_ENTRY.json", "private"),
@@ -255,6 +270,8 @@ class MleBenchCatalog:
                 return
             self._loaded = True
             src = self._source_dir
+            if src == PRIMARY_MLEBENCH_SOURCE_DIR and not src.is_dir() and FALLBACK_MLEBENCH_SOURCE_DIR.is_dir():
+                src = FALLBACK_MLEBENCH_SOURCE_DIR
             if src is None or not src.is_dir():
                 for slug in self._lite_slugs:
                     self._tasks_meta[slug] = {
@@ -343,7 +360,7 @@ def is_mlebench_run(run: Dict[str, Any], known_slugs: Set[str]) -> bool:
     if run.get("is_mlebench"):
         return True
     batch = str(run.get("batch") or "").lower()
-    if "mlebench" in batch:
+    if "mlebench" in batch or "mle-bench" in batch:
         return True
     comp = str(run.get("competition") or "").strip().lower()
     return bool(comp and comp in known_slugs)
@@ -375,6 +392,9 @@ def _classify_batch_arm(run: Dict[str, Any]) -> Tuple[str, str, str]:
     frt_m = str(tiers.get("frontier") or "").lower()
     is_dual = bool(std_m and frt_m and std_m != frt_m)
 
+    if "codex-sol-ab" in low:
+        arm = infer_disk_run_arm(run) or (cond or "run")
+        return f"{batch}::{arm}", f"Codex Sol A/B (12-01) · {arm}", arm
     if "lite-ab-20261201" in low:
         return batch, "Obscura R10 · Astra 双档 (12-01)", "Astra 双档"
     if "lite-ds-20261201" in low:
@@ -389,7 +409,10 @@ def _classify_batch_arm(run: Dict[str, Any]) -> Tuple[str, str, str]:
         arm_key = f"{batch}::{tag}"
         return arm_key, f"Lite6 (11-17) · {tag}", tag
 
-    # Generic auto-classification for any future rsi-mlebench-* batches
+    # Generic auto-classification for any future rsi-mlebench-* / rsi-research batches
+    inferred_arm = infer_disk_run_arm(run)
+    if inferred_arm and inferred_arm.upper() not in {"D", "S"}:
+        return f"{batch}::{inferred_arm}", f"{batch} · {inferred_arm}", inferred_arm
     if is_dual:
         arm_short = "双档"
     elif "astra" in d_model:
@@ -399,6 +422,43 @@ def _classify_batch_arm(run: Dict[str, Any]) -> Tuple[str, str, str]:
     else:
         arm_short = cond or "run"
     return batch, f"{batch} ({arm_short})", arm_short
+
+
+def _classify_ledger_batch_arm(rec: Dict[str, Any]) -> Tuple[str, str, str, str]:
+    """Return `(batch_key, batch_label, arm_short, benchmark_scope)` for a ledger MLE-bench row."""
+    cid = str(rec.get("campaign_id") or "mlebench").strip()
+    low = cid.lower()
+    arm = str(rec.get("arm") or "").strip()
+    arm_low = arm.lower()
+    rnd = rec.get("round")
+
+    if "codex-sol-ab" in low:
+        tag = arm or "run"
+        return f"{cid}::{tag}", f"Codex Sol A/B (12-01) · {tag}", tag, "independent"
+
+    if "lite-ab-20261201" in low:
+        return cid, "Obscura R10 · Astra 双档 (12-01)", "Astra 双档", "independent"
+
+    if "lite-ds-20261201" in low:
+        if rnd == 2 or str(rnd) == "2":
+            return f"{cid}::continuation", "DeepSeek V4.1 Flash (12-01) · 续跑", "DS R2 续跑", "continuation"
+        return cid, "DeepSeek V4.1 Flash (12-01)", "DS R1 冷启", "independent"
+
+    if "lite6-20261117" in low:
+        if "archived" in arm_low or arm_low == "archive":
+            return f"{cid}::archive", "Lite6 (11-17) · Archive", "Archive", "continuation"
+        tag = arm or "D"
+        scope = "continuation" if tag == "D+U" else "independent"
+        return f"{cid}::{tag}", f"Lite6 (11-17) · {tag}", tag, scope
+
+    if "skill-ab-mle-20261001" in low:
+        tag = arm or "run"
+        return f"{cid}::{tag}", f"Skill A/B MLE (10-01) · {tag}", tag, "independent"
+
+    scope = "continuation" if (rnd is not None and str(rnd).isdigit() and int(str(rnd)) >= 2) else "independent"
+    if arm:
+        return f"{cid}::{arm}", f"{cid} · {arm}", arm, scope
+    return cid, cid, "run", scope
 
 
 def _extract_round_tag(run: Dict[str, Any]) -> str:
@@ -422,20 +482,28 @@ def _extract_round_tag(run: Dict[str, Any]) -> str:
 
 
 def _scan_held_trials(roots: Iterable[str], known_slugs: Set[str]) -> Dict[str, List[Dict[str, Any]]]:
-    """Scan `rsi-mlebench-*/operator/HOLD_NEXT.json` for queued/held trials not yet started."""
+    """Scan `rsi-mlebench-*/operator/HOLD_NEXT.json` (and under `rsi-research/`) for queued/held trials."""
     held_by_slug: Dict[str, List[Dict[str, Any]]] = {}
     seen_batch_dirs: Set[str] = set()
+    scan_dirs: List[str] = []
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
+        scan_dirs.append(root)
+        rr = os.path.join(root, "rsi-research")
+        if os.path.isdir(rr):
+            scan_dirs.append(rr)
+
+    for base_dir in scan_dirs:
         try:
-            entries = list(os.scandir(root))
+            entries = list(os.scandir(base_dir))
         except OSError:
             continue
         for entry in entries:
             if not entry.is_dir(follow_symlinks=False):
                 continue
-            if "mlebench" not in entry.name.lower():
+            low_name = entry.name.lower()
+            if "mlebench" not in low_name and "mle-bench" not in low_name:
                 continue
             real_b = os.path.realpath(entry.path)
             if real_b in seen_batch_dirs:
@@ -479,15 +547,18 @@ def _scan_held_trials(roots: Iterable[str], known_slugs: Set[str]) -> Dict[str, 
 
 def _read_batch_handoff_snippet(roots: Iterable[str], batch_name: str) -> Optional[str]:
     for root in roots:
-        hp = Path(root) / batch_name / "HANDOFF.md"
-        if hp.is_file():
-            try:
-                lines = [ln.strip() for ln in hp.read_text(encoding="utf-8", errors="replace").splitlines()]
-                paras = [ln for ln in lines if ln and not ln.startswith("#") and not ln.startswith("-")]
-                if paras:
-                    return paras[0][:220]
-            except OSError:
-                pass
+        for hp in (
+            Path(root) / batch_name / "HANDOFF.md",
+            Path(root) / "rsi-research" / batch_name / "HANDOFF.md",
+        ):
+            if hp.is_file():
+                try:
+                    lines = [ln.strip() for ln in hp.read_text(encoding="utf-8", errors="replace").splitlines()]
+                    paras = [ln for ln in lines if ln and not ln.startswith("#") and not ln.startswith("-")]
+                    if paras:
+                        return paras[0][:220]
+                except OSError:
+                    pass
     return None
 
 
@@ -520,40 +591,401 @@ def _pct(num: int, den: int) -> Optional[float]:
     return round((num * 100.0) / den, 1)
 
 
+def _is_ledger_mle_non_trial(rec: Dict[str, Any], known_slugs: Set[str]) -> bool:
+    """Return True for smoke tests / preflight config rejections that are not actual MLE-Bench runs."""
+    st = str(rec.get("controller_status") or "").strip().lower()
+    arm = str(rec.get("arm") or "").strip().lower()
+    task = str(rec.get("task") or "").strip().lower()
+    if st.startswith("preflight_rejected"):
+        return True
+    if "startup-rejected" in arm or "startup-budget-rejected" in arm:
+        return True
+    if task not in known_slugs and ("smoke" in task or arm == "smoke"):
+        return True
+    return False
+
+
+def _date_to_epoch(date_str: Optional[str]) -> float:
+    from datetime import datetime, timezone
+
+    s = str(date_str or "").strip()
+    if not s:
+        return 0.0
+    try:
+        return datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _build_ledger_enriched_run(
+    rec: Dict[str, Any],
+    disk_run: Optional[Dict[str, Any]],
+    catalog: MleBenchCatalog,
+) -> Optional[Dict[str, Any]]:
+    slug = str(rec.get("task") or "").strip()
+    if not slug:
+        return None
+    batch_key, batch_label, arm_short, benchmark_scope = _classify_ledger_batch_arm(rec)
+    cid = str(rec.get("campaign_id") or "mlebench").strip()
+    seed = rec.get("seed") if isinstance(rec.get("seed"), int) else None
+    rnd = rec.get("round")
+    if "lite-ds-20261201" in cid.lower():
+        round_tag = "R2 续跑" if benchmark_scope == "continuation" else "R1 冷启"
+    elif "lite6-20261117" in cid.lower():
+        if arm_short == "Archive":
+            round_tag = "Archive"
+        elif arm_short == "D+U":
+            round_tag = "Phase2"
+        else:
+            round_tag = ""
+    elif rnd is not None:
+        round_tag = f"R{rnd}"
+    else:
+        round_tag = ""
+
+    purity = str(rec.get("causal_purity") or "EXPLORATORY").upper()
+    ctrl_st = str(rec.get("controller_status") or "completed").strip()
+    eff_st = ctrl_st.lower()
+    if eff_st.startswith("failed"):
+        eff_st = "failed"
+    elif eff_st.startswith("completed"):
+        eff_st = "completed"
+    elif eff_st.startswith("stopped"):
+        eff_st = "stopped"
+
+    tmeta = catalog.get_task_meta(slug) or {
+        "slug": slug,
+        "title": slug.replace("-", " ").title(),
+        "split": "other",
+        "thresholds": None,
+    }
+    thresholds = tmeta.get("thresholds")
+    disk_grade = (
+        disk_run.get("official_grade")
+        if (isinstance(disk_run, dict) and isinstance(disk_run.get("official_grade"), dict))
+        else None
+    )
+    if thresholds is None and disk_grade is not None and disk_grade.get("gold_threshold") is not None:
+        thresholds = {
+            "gold_threshold": disk_grade.get("gold_threshold"),
+            "silver_threshold": disk_grade.get("silver_threshold"),
+            "bronze_threshold": disk_grade.get("bronze_threshold"),
+            "median_threshold": disk_grade.get("median_threshold"),
+            "is_lower_better": disk_grade.get("is_lower_better"),
+            "num_teams": None,
+        }
+
+    official_test = _finite_float(rec.get("official_test"))
+    local_dev = _finite_float(rec.get("local_dev"))
+    dev_to_test_gap = _finite_float(rec.get("dev_to_test_gap"))
+    if dev_to_test_gap is None and official_test is not None and local_dev is not None:
+        dev_to_test_gap = round(official_test - local_dev, 6)
+
+    medal_raw = rec.get("medal")
+    valid_raw = rec.get("valid")
+    rank_val = rec.get("rank") if isinstance(rec.get("rank"), int) else None
+    teams_val = rec.get("teams") if isinstance(rec.get("teams"), int) else None
+
+    grade_out: Optional[Dict[str, Any]] = None
+    if official_test is not None or medal_raw is not None:
+        valid_sub = bool(valid_raw) if isinstance(valid_raw, bool) else True
+        m_low = str(medal_raw or "").strip().lower()
+        gold = m_low == "gold"
+        silver = m_low == "silver"
+        bronze = m_low == "bronze"
+        any_medal = gold or silver or bronze
+        is_official_medal_eval = medal_raw is not None
+
+        above_median = False
+        if any_medal:
+            above_median = True
+        elif (
+            disk_grade is not None
+            and isinstance(disk_grade.get("above_median"), bool)
+            and official_test is not None
+            and _finite_float(disk_grade.get("score")) is not None
+            and abs(float(disk_grade["score"]) - official_test) <= 1e-6
+        ):
+            above_median = bool(disk_grade["above_median"])
+        elif (
+            is_official_medal_eval
+            and valid_sub
+            and official_test is not None
+            and thresholds is not None
+            and _finite_float(thresholds.get("median_threshold")) is not None
+        ):
+            med = float(thresholds["median_threshold"])
+            lower = bool(thresholds.get("is_lower_better"))
+            above_median = (official_test <= med) if lower else (official_test >= med)
+
+        if gold:
+            medal_disp = "gold"
+        elif silver:
+            medal_disp = "silver"
+        elif bronze:
+            medal_disp = "bronze"
+        elif above_median:
+            medal_disp = "above_median"
+        elif valid_sub:
+            medal_disp = "valid"
+        else:
+            medal_disp = "none"
+
+        hr: Optional[float] = None
+        if not valid_sub:
+            hr = 0.0
+        elif is_official_medal_eval and official_test is not None:
+            hr = catalog.compute_human_rank_pct(slug, official_test)
+            if hr is None and rank_val is not None and teams_val and teams_val > 0:
+                hr = round(((teams_val - rank_val + 1) * 100.0) / teams_val, 2)
+        elif rank_val is not None and teams_val and teams_val > 0:
+            hr = round(((teams_val - rank_val + 1) * 100.0) / teams_val, 2)
+
+        grade_contaminated = bool(purity == "INFRA_FAIL")
+        is_lower = (
+            bool(thresholds["is_lower_better"])
+            if (thresholds is not None and thresholds.get("is_lower_better") is not None)
+            else (rec.get("direction") == "min" if rec.get("direction") in {"min", "max"} else None)
+        )
+        grade_out = {
+            "source": "ledger" if is_official_medal_eval else "ledger_local",
+            "competition_id": slug,
+            "score": official_test,
+            "gold_threshold": thresholds.get("gold_threshold") if thresholds else None,
+            "silver_threshold": thresholds.get("silver_threshold") if thresholds else None,
+            "bronze_threshold": thresholds.get("bronze_threshold") if thresholds else None,
+            "median_threshold": thresholds.get("median_threshold") if thresholds else None,
+            "gold_medal": gold,
+            "silver_medal": silver,
+            "bronze_medal": bronze,
+            "any_medal": any_medal,
+            "above_median": above_median,
+            "valid_submission": valid_sub,
+            "submission_exists": valid_sub,
+            "is_lower_better": is_lower,
+            "human_rank_pct": hr,
+            "medal": medal_disp,
+            "rank": rank_val,
+            "teams": teams_val,
+            "benchmark_scope": benchmark_scope,
+            "grade_contaminated_by_crash": grade_contaminated,
+            "grade_file": rec.get("source_path"),
+        }
+
+    grade_contaminated_by_crash = bool(grade_out is not None and purity == "INFRA_FAIL")
+    is_interrupted = bool(grade_out is None and (eff_st in ("failed", "crashed", "stopped") or purity == "INFRA_FAIL"))
+
+    gpu_hours = _finite_float(rec.get("gpu_hours"))
+    if gpu_hours is None and disk_run is not None:
+        gpu_hours = round(float(disk_run.get("gpu_charged_seconds") or 0.0) / 3600.0, 2)
+    gpu_hours_val = round(gpu_hours, 2) if gpu_hours is not None else 0.0
+
+    toks = int(rec.get("total_tokens") or 0)
+    if toks == 0 and disk_run is not None:
+        toks = int(disk_run.get("input_tokens") or 0) + int(disk_run.get("output_tokens") or 0)
+
+    wall_hours = _finite_float(rec.get("wall_hours"))
+    elapsed_seconds = (
+        round(wall_hours * 3600.0, 1)
+        if wall_hours is not None
+        else (disk_run.get("elapsed_seconds") if disk_run is not None else None)
+    )
+    date_epoch = _date_to_epoch(rec.get("date"))
+    last_activity_epoch = (
+        disk_run.get("last_activity_epoch")
+        if (disk_run is not None and disk_run.get("last_activity_epoch"))
+        else date_epoch
+    )
+    started_epoch = (
+        disk_run.get("started_epoch")
+        if (disk_run is not None and disk_run.get("started_epoch"))
+        else date_epoch
+    )
+
+    model_label = rec.get("model_label") or format_model_label(rec.get("model"))
+    if not model_label and disk_run is not None:
+        model_label = disk_run.get("director_model")
+
+    name_label = (
+        disk_run.get("name")
+        if (disk_run is not None and disk_run.get("name"))
+        else f"{slug}-{rec.get('arm') or 'run'}{f'-{seed}' if seed is not None else ''}"
+    )
+
+    return {
+        "run_id": disk_run.get("run_id") if disk_run is not None else None,
+        "record_id": rec.get("record_id"),
+        "source": "ledger",
+        "causal_purity": purity,
+        "code_sha": rec.get("code_sha"),
+        "arm": rec.get("arm"),
+        "round": rnd,
+        "date": rec.get("date"),
+        "rank": rank_val,
+        "teams": teams_val,
+        "local_dev": local_dev,
+        "official_test": official_test,
+        "dev_to_test_gap": dev_to_test_gap,
+        "notes": rec.get("notes"),
+        "source_path": rec.get("source_path"),
+        "controller_status": ctrl_st,
+        "name": name_label,
+        "batch": cid,
+        "batch_key": batch_key,
+        "batch_label": batch_label,
+        "arm_short": arm_short,
+        "round_tag": round_tag,
+        "benchmark_scope": benchmark_scope,
+        "grade_contaminated_by_crash": grade_contaminated_by_crash,
+        "is_interrupted": is_interrupted,
+        "seed": seed,
+        "competition": slug,
+        "title": tmeta.get("title") or slug,
+        "effective_status": eff_st,
+        "is_active": False,
+        "director_model": model_label,
+        "executor_tiers": disk_run.get("executor_tiers") if disk_run is not None else None,
+        "p_version": disk_run.get("p_version") if disk_run is not None else None,
+        "m_version": disk_run.get("m_version") if disk_run is not None else None,
+        "condition": disk_run.get("condition") if disk_run is not None else rec.get("arm"),
+        "u_enabled": bool(disk_run.get("u_enabled")) if disk_run is not None else ("+u" in str(rec.get("arm") or "").lower()),
+        "metric_name": rec.get("metric") or (disk_run.get("metric_name") if disk_run is not None else None),
+        "metric_mode": rec.get("direction") or (disk_run.get("metric_mode") if disk_run is not None else None),
+        "baseline_score": disk_run.get("baseline_score") if disk_run is not None else None,
+        "best_local_score": local_dev if local_dev is not None else (disk_run.get("best_local_score") if disk_run is not None else None),
+        "best_deliverable_score": disk_run.get("best_deliverable_score") if disk_run is not None else None,
+        "delta_vs_baseline": disk_run.get("delta_vs_baseline") if disk_run is not None else None,
+        "elapsed_seconds": elapsed_seconds,
+        "remaining_seconds": None,
+        "started_epoch": started_epoch,
+        "deadline_epoch": None,
+        "last_activity_epoch": last_activity_epoch,
+        "gpu_hours": gpu_hours_val,
+        "total_tokens": toks,
+        "gpu_binding": disk_run.get("gpu_binding") if disk_run is not None else None,
+        "task_counts": disk_run.get("task_counts") if disk_run is not None else None,
+        "candidates_count": disk_run.get("candidates_count") if disk_run is not None else None,
+        "anomalies": [],
+        "official_grade": grade_out,
+        "thresholds": thresholds,
+    }
+
+
 def build_mlebench_report(
     all_runs: List[Dict[str, Any]],
     catalog: MleBenchCatalog,
     roots: Iterable[str],
     now: float,
+    ledger_records: Optional[List[Dict[str, Any]]] = None,
+    ledger_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Aggregate official MLE-Bench Lite 22-task coverage, medals, batches, and live runs."""
+    """Aggregate official MLE-Bench Lite 22-task coverage, medals, batches, and live runs.
+
+    When `ledger_records` is provided, `ledger.jsonl` (`benchmark == "MLE-bench"`) is the primary
+    source of truth for finalized/early-stop/failed/held runs, and active or unlogged disk runs
+    are overlaid live without double counting.
+    """
     known_slugs = catalog.all_known_slugs()
     lite_slugs = catalog.lite_slugs()
     prepared_set = catalog.prepared_slugs()
     held_by_slug = _scan_held_trials(roots, known_slugs)
 
-    mle_runs = [r for r in all_runs if is_mlebench_run(r, known_slugs)]
+    mle_disk_runs = [r for r in all_runs if is_mlebench_run(r, known_slugs)]
 
-    batch_buckets: Dict[str, Dict[str, Any]] = {}
-    runs_by_slug: Dict[str, List[Dict[str, Any]]] = {}
-    active_out: List[Dict[str, Any]] = []
+    # Partition MLE-bench ledger records (if any) into trials, held, and excluded non-trials
+    mle_ledger_all = [
+        r
+        for r in (ledger_records or [])
+        if str(r.get("benchmark") or "").strip().lower() == "mle-bench"
+    ]
+    trial_ledger: List[Dict[str, Any]] = []
+    held_ledger: List[Dict[str, Any]] = []
+    excluded_non_trial_count = 0
+    for rec in mle_ledger_all:
+        ctrl_low = str(rec.get("controller_status") or "").strip().lower()
+        if ctrl_low == "held_unlaunched":
+            held_ledger.append(rec)
+        elif _is_ledger_mle_non_trial(rec, known_slugs):
+            excluded_non_trial_count += 1
+        else:
+            trial_ledger.append(rec)
 
-    tot_gpu_s = 0.0
-    tot_tokens = 0
-    tot_graded = 0
-    tot_clean_graded = 0
-    tot_crash_graded = 0
-    tot_interrupted = 0
-    tot_valid = 0
-    tot_above_median = 0
-    tot_any_medal = 0
-    tot_clean_any_medal = 0
-    tot_gold = 0
-    tot_silver = 0
-    tot_bronze = 0
-    tot_hr_vals: List[float] = []
+    # Match disk runs against trial_ledger for linking & deduplication
+    trial_indexes = build_ledger_match_indexes(trial_ledger)
+    matched_disk_by_trial_idx: Dict[int, Dict[str, Any]] = {}
+    suppressed_trial_indices: Set[int] = set()
+    active_keys: Set[Tuple[str, str, Optional[int]]] = set()
+    overlay_disk_runs: List[Dict[str, Any]] = []
 
-    for r in mle_runs:
+    for r in mle_disk_runs:
+        eff_st = str(r.get("effective_status") or "").lower()
+        is_live_running = eff_st in {"running", "closeout"}
+        slug_hint = str(
+            ((r.get("official_grade") or {}).get("competition_id") if isinstance(r.get("official_grade"), dict) else None)
+            or r.get("competition")
+            or ""
+        ).strip()
+        seed_hint = extract_disk_run_seed(r)
+        matched_idx = match_disk_run_to_ledger(r, trial_indexes) if trial_ledger else None
+
+        if is_live_running:
+            overlay_disk_runs.append(r)
+            active_keys.add((str(r.get("batch") or "").strip().lower(), slug_hint.lower(), seed_hint))
+            if matched_idx is not None:
+                suppressed_trial_indices.add(matched_idx)
+        elif matched_idx is not None:
+            matched_disk_by_trial_idx.setdefault(matched_idx, r)
+        else:
+            overlay_disk_runs.append(r)
+
+    # Merge ledger held_unlaunched rows into held_by_slug (dedup against HOLD_NEXT.json & active live runs)
+    seen_held_keys: Set[Tuple[str, str, Optional[int]]] = set()
+    for slug, items in list(held_by_slug.items()):
+        deduped_items: List[Dict[str, Any]] = []
+        for h in items:
+            hk = (str(h.get("batch") or "").strip().lower(), slug.lower(), h.get("seed"))
+            if hk in active_keys or hk in seen_held_keys:
+                continue
+            seen_held_keys.add(hk)
+            deduped_items.append(h)
+        held_by_slug[slug] = deduped_items
+
+    for rec in held_ledger:
+        slug = str(rec.get("task") or "").strip()
+        if not slug:
+            continue
+        cid = str(rec.get("campaign_id") or "").strip()
+        seed = rec.get("seed") if isinstance(rec.get("seed"), int) else None
+        hk = (cid.lower(), slug.lower(), seed)
+        if hk in active_keys or hk in seen_held_keys:
+            continue
+        seen_held_keys.add(hk)
+        held_by_slug.setdefault(slug, []).append(
+            {
+                "batch": cid,
+                "trial": f"{slug}-{seed}" if seed is not None else slug,
+                "competition": slug,
+                "seed": seed,
+                "status": "held",
+                "reason": rec.get("notes") or "已挂起等待恢复 (ledger)",
+                "since": rec.get("date"),
+                "source": "ledger",
+            }
+        )
+
+    enriched_runs: List[Dict[str, Any]] = []
+
+    # 1) Primary source of truth: finalized/early-stop/failed trial records from ledger.jsonl
+    for idx, rec in enumerate(trial_ledger):
+        if idx in suppressed_trial_indices:
+            continue
+        enr = _build_ledger_enriched_run(rec, matched_disk_by_trial_idx.get(idx), catalog)
+        if enr is not None:
+            enriched_runs.append(enr)
+
+    # 2) Live overlay: active runs or newly completed/unlogged disk runs
+    live_overlay_count = 0
+    for r in overlay_disk_runs:
         slug = str(r.get("competition") or "").strip()
         grade = r.get("official_grade") if isinstance(r.get("official_grade"), dict) else None
         if grade and grade.get("competition_id"):
@@ -579,8 +1011,18 @@ def build_mlebench_report(
         eff_st = str(r.get("effective_status") or "").lower()
         is_active = eff_st in _ACTIVE_STATUSES
         is_crashed_terminal = eff_st in ("failed", "crashed", "stopped")
-        grade_contaminated_by_crash = bool(grade is not None and is_crashed_terminal)
+        grade_is_early_stop = bool(grade is not None and str(grade.get("source") or "") == "early_stop")
+        grade_contaminated_by_crash = bool(grade is not None and is_crashed_terminal and not grade_is_early_stop)
         is_interrupted = bool(r.get("interrupted") is not None or (grade is None and is_crashed_terminal))
+
+        if eff_st in {"running", "closeout"}:
+            purity = "LIVE"
+        elif grade_is_early_stop:
+            purity = "EARLY_STOP"
+        elif is_crashed_terminal:
+            purity = "INFRA_FAIL"
+        else:
+            purity = "EXPLORATORY"
 
         grade_out: Optional[Dict[str, Any]] = None
         if grade is not None:
@@ -597,9 +1039,6 @@ def build_mlebench_report(
 
         gpu_s = float(r.get("gpu_charged_seconds") or 0.0)
         toks = int(r.get("input_tokens") or 0) + int(r.get("output_tokens") or 0)
-
-        tot_gpu_s += gpu_s
-        tot_tokens += toks
 
         tmeta = catalog.get_task_meta(slug) or {
             "slug": slug,
@@ -618,48 +1057,110 @@ def build_mlebench_report(
                 "num_teams": None,
             }
 
-        enriched = {
-            "run_id": r.get("run_id"),
-            "name": r.get("name"),
-            "batch": r.get("batch"),
-            "batch_key": batch_key,
-            "batch_label": batch_label,
-            "arm_short": arm_short,
-            "round_tag": round_tag,
-            "benchmark_scope": benchmark_scope,
-            "grade_contaminated_by_crash": grade_contaminated_by_crash,
-            "is_interrupted": is_interrupted,
-            "seed": seed,
-            "competition": slug,
-            "title": tmeta.get("title") or slug,
-            "effective_status": eff_st,
-            "is_active": is_active,
-            "director_model": r.get("director_model"),
-            "executor_tiers": r.get("executor_tiers"),
-            "p_version": r.get("p_version"),
-            "m_version": r.get("m_version"),
-            "condition": r.get("condition"),
-            "u_enabled": bool(r.get("u_enabled")),
-            "metric_name": r.get("metric_name"),
-            "metric_mode": r.get("metric_mode"),
-            "baseline_score": r.get("baseline_score"),
-            "best_local_score": r.get("best_local_score"),
-            "best_deliverable_score": r.get("best_deliverable_score"),
-            "delta_vs_baseline": r.get("delta_vs_baseline"),
-            "elapsed_seconds": r.get("elapsed_seconds"),
-            "remaining_seconds": r.get("remaining_seconds"),
-            "started_epoch": r.get("started_epoch"),
-            "deadline_epoch": r.get("deadline_epoch"),
-            "last_activity_epoch": r.get("last_activity_epoch"),
-            "gpu_hours": round(gpu_s / 3600.0, 2),
-            "total_tokens": toks,
-            "gpu_binding": r.get("gpu_binding"),
-            "task_counts": r.get("task_counts"),
-            "candidates_count": r.get("candidates_count"),
-            "anomalies": r.get("anomalies") or [],
-            "official_grade": grade_out,
-            "thresholds": thresholds,
-        }
+        local_dev = _finite_float(r.get("best_local_score"))
+        official_test = _finite_float(grade_out.get("score")) if grade_out else None
+        dev_to_test_gap = (
+            round(official_test - local_dev, 6)
+            if (official_test is not None and local_dev is not None)
+            else None
+        )
+
+        live_overlay_count += 1
+        enriched_runs.append(
+            {
+                "run_id": r.get("run_id"),
+                "record_id": f"live:{r.get('run_id')}",
+                "source": "live_overlay",
+                "causal_purity": purity,
+                "code_sha": None,
+                "arm": infer_disk_run_arm(r) or arm_short,
+                "round": None,
+                "date": None,
+                "rank": None,
+                "teams": None,
+                "local_dev": local_dev,
+                "official_test": official_test,
+                "dev_to_test_gap": dev_to_test_gap,
+                "notes": None,
+                "source_path": r.get("exp_dir"),
+                "controller_status": eff_st,
+                "name": r.get("name"),
+                "batch": r.get("batch"),
+                "batch_key": batch_key,
+                "batch_label": batch_label,
+                "arm_short": arm_short,
+                "round_tag": round_tag,
+                "benchmark_scope": benchmark_scope,
+                "grade_contaminated_by_crash": grade_contaminated_by_crash,
+                "is_interrupted": is_interrupted,
+                "seed": seed,
+                "competition": slug,
+                "title": tmeta.get("title") or slug,
+                "effective_status": eff_st,
+                "is_active": is_active,
+                "director_model": r.get("director_model"),
+                "executor_tiers": r.get("executor_tiers"),
+                "p_version": r.get("p_version"),
+                "m_version": r.get("m_version"),
+                "condition": r.get("condition"),
+                "u_enabled": bool(r.get("u_enabled")),
+                "metric_name": r.get("metric_name"),
+                "metric_mode": r.get("metric_mode"),
+                "baseline_score": r.get("baseline_score"),
+                "best_local_score": r.get("best_local_score"),
+                "best_deliverable_score": r.get("best_deliverable_score"),
+                "delta_vs_baseline": r.get("delta_vs_baseline"),
+                "elapsed_seconds": r.get("elapsed_seconds"),
+                "remaining_seconds": r.get("remaining_seconds"),
+                "started_epoch": r.get("started_epoch"),
+                "deadline_epoch": r.get("deadline_epoch"),
+                "last_activity_epoch": r.get("last_activity_epoch"),
+                "gpu_hours": round(gpu_s / 3600.0, 2),
+                "total_tokens": toks,
+                "gpu_binding": r.get("gpu_binding"),
+                "task_counts": r.get("task_counts"),
+                "candidates_count": r.get("candidates_count"),
+                "anomalies": r.get("anomalies") or [],
+                "official_grade": grade_out,
+                "thresholds": thresholds,
+            }
+        )
+
+    batch_buckets: Dict[str, Dict[str, Any]] = {}
+    runs_by_slug: Dict[str, List[Dict[str, Any]]] = {}
+    active_out: List[Dict[str, Any]] = []
+
+    tot_gpu_hours = 0.0
+    tot_tokens = 0
+    tot_graded = 0
+    tot_clean_graded = 0
+    tot_crash_graded = 0
+    tot_interrupted = 0
+    tot_valid = 0
+    tot_above_median = 0
+    tot_any_medal = 0
+    tot_clean_any_medal = 0
+    tot_gold = 0
+    tot_silver = 0
+    tot_bronze = 0
+    tot_hr_vals: List[float] = []
+
+    for enriched in enriched_runs:
+        slug = enriched["competition"]
+        batch_key = enriched["batch_key"]
+        batch_label = enriched["batch_label"]
+        arm_short = enriched["arm_short"]
+        benchmark_scope = enriched["benchmark_scope"]
+        is_active = bool(enriched["is_active"])
+        is_interrupted = bool(enriched["is_interrupted"])
+        grade_contaminated_by_crash = bool(enriched["grade_contaminated_by_crash"])
+        grade_out = enriched.get("official_grade")
+        gpu_h = float(enriched.get("gpu_hours") or 0.0)
+        toks = int(enriched.get("total_tokens") or 0)
+
+        tot_gpu_hours += gpu_h
+        tot_tokens += toks
+
         runs_by_slug.setdefault(slug, []).append(enriched)
         if is_active:
             active_out.append(enriched)
@@ -668,10 +1169,12 @@ def build_mlebench_report(
             batch_key,
             {
                 "batch_key": batch_key,
-                "batch": r.get("batch") or batch_key,
+                "batch": enriched.get("batch") or batch_key,
                 "label": batch_label,
                 "arm_short": arm_short,
                 "scopes": set(),
+                "sources": set(),
+                "purity_counts": {},
                 "runs": 0,
                 "active_runs": 0,
                 "held_runs": 0,
@@ -687,7 +1190,7 @@ def build_mlebench_report(
                 "silver_runs": 0,
                 "bronze_runs": 0,
                 "hr_vals": [],
-                "gpu_seconds": 0.0,
+                "gpu_hours": 0.0,
                 "total_tokens": 0,
                 "latest_epoch": 0.0,
                 "models": set(),
@@ -696,20 +1199,23 @@ def build_mlebench_report(
             },
         )
         bb["scopes"].add(benchmark_scope)
+        bb["sources"].add(str(enriched.get("source") or "live_overlay"))
+        p_tag = str(enriched.get("causal_purity") or "EXPLORATORY")
+        bb["purity_counts"][p_tag] = bb["purity_counts"].get(p_tag, 0) + 1
         bb["runs"] += 1
         if is_active:
             bb["active_runs"] += 1
         if is_interrupted:
             tot_interrupted += 1
             bb["interrupted_runs"] += 1
-        bb["gpu_seconds"] += gpu_s
+        bb["gpu_hours"] += gpu_h
         bb["total_tokens"] += toks
         bb["tasks"].add(slug)
-        if r.get("director_model"):
-            bb["models"].add(str(r["director_model"]))
-        if r.get("p_version"):
-            bb["p_versions"].add(str(r["p_version"]))
-        ts = float(r.get("last_activity_epoch") or r.get("started_epoch") or 0.0)
+        if enriched.get("director_model"):
+            bb["models"].add(str(enriched["director_model"]))
+        if enriched.get("p_version"):
+            bb["p_versions"].add(str(enriched["p_version"]))
+        ts = float(enriched.get("last_activity_epoch") or enriched.get("started_epoch") or 0.0)
         if ts > bb["latest_epoch"]:
             bb["latest_epoch"] = ts
 
@@ -756,6 +1262,7 @@ def build_mlebench_report(
             if b_name in batch_buckets:
                 batch_buckets[b_name]["held_runs"] += 1
 
+    purity_order_map = {p: i for i, p in enumerate(PURITY_ORDER)}
     batches_out: List[Dict[str, Any]] = []
     for bb in sorted(
         batch_buckets.values(),
@@ -764,6 +1271,10 @@ def build_mlebench_report(
         g_cnt = bb["graded_runs"]
         clean_g_cnt = bb["clean_graded_runs"]
         scope_val = next(iter(bb["scopes"])) if len(bb["scopes"]) == 1 else "mixed"
+        purities_sorted = sorted(
+            bb["purity_counts"].keys(),
+            key=lambda p: (purity_order_map.get(p, 99), p),
+        )
         batches_out.append(
             {
                 "batch_key": bb["batch_key"],
@@ -771,6 +1282,9 @@ def build_mlebench_report(
                 "label": bb["label"],
                 "arm_short": bb["arm_short"],
                 "benchmark_scope": scope_val,
+                "sources": sorted(bb["sources"]),
+                "purities": purities_sorted,
+                "purity_counts": bb["purity_counts"],
                 "runs": bb["runs"],
                 "tasks_count": len(bb["tasks"]),
                 "active_runs": bb["active_runs"],
@@ -791,7 +1305,7 @@ def build_mlebench_report(
                 "gold_runs": bb["gold_runs"],
                 "silver_runs": bb["silver_runs"],
                 "bronze_runs": bb["bronze_runs"],
-                "gpu_hours": round(bb["gpu_seconds"] / 3600.0, 2),
+                "gpu_hours": round(bb["gpu_hours"], 2),
                 "total_tokens": bb["total_tokens"],
                 "models": sorted(bb["models"])[:3],
                 "p_versions": sorted(bb["p_versions"])[:2],
@@ -976,14 +1490,31 @@ def build_mlebench_report(
 
     active_out.sort(key=lambda r: (r.get("remaining_seconds") if isinstance(r.get("remaining_seconds"), (int, float)) else 1e9, r.get("competition") or ""))
 
+    meta = ledger_meta or {}
+    ledger_summary = {
+        "path": meta.get("path"),
+        "exists": bool(meta.get("exists")),
+        "mtime": meta.get("mtime"),
+        "total_records": int(meta.get("total_records") or len(ledger_records or [])),
+        "total_campaigns": int(meta.get("total_campaigns") or 0),
+        "mlebench_records": int(meta.get("mlebench_records") or len(mle_ledger_all)),
+        "mlebench_trial_runs": len(trial_ledger) - len(suppressed_trial_indices),
+        "mlebench_held_records": len(held_ledger),
+        "mlebench_excluded_records": excluded_non_trial_count,
+        "live_overlay_runs": live_overlay_count,
+        "by_purity": dict(meta.get("by_purity") or {}),
+        "mlebench_by_purity": dict(meta.get("mlebench_by_purity") or {}),
+    }
+
     return {
         "generated_at": now,
+        "ledger_summary": ledger_summary,
         "totals": {
             "lite_total": len(lite_slugs),
             "prepared_lite": prepared_lite,
             "attempted_lite": attempted_lite,
             "graded_lite": graded_lite,
-            "total_runs": len(mle_runs),
+            "total_runs": len(enriched_runs),
             "active_runs": len(active_out),
             "held_runs": total_held,
             "graded_runs": tot_graded,
@@ -1012,7 +1543,7 @@ def build_mlebench_report(
             "task_best_any_medal_pct": _pct(tb_any, graded_lite),
             "task_best_above_median": tb_median,
             "task_best_above_median_pct": _pct(tb_median, graded_lite),
-            "total_gpu_hours": round(tot_gpu_s / 3600.0, 2),
+            "total_gpu_hours": round(tot_gpu_hours, 2),
             "total_tokens": tot_tokens,
         },
         "batches": batches_out,

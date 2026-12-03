@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from board.anomalies import detect_anomalies
+from board.bench_ledger import BenchLedgerStore, build_bench_ledger_report
 from board.benchmarks import BenchmarkStore
 from board.config import BoardConfig
 from board.evolution import build_evolution_report
@@ -193,6 +194,7 @@ class BoardStateStore:
             source_dir=config.mlebench_source_dir,
             data_dir=config.mlebench_data_dir,
         )
+        self._bench_ledger = BenchLedgerStore(ledger_path=config.bench_ledger_path)
 
         self._last_systemd_at: float = 0.0
         self._systemd_units: List[SystemdUnitInfo] = []
@@ -588,11 +590,37 @@ class BoardStateStore:
     def get_mlebench(self) -> Dict[str, Any]:
         now = self._clock()
         all_runs = self._build_all_summaries(now, include_cockpit=True)
+        ledger_records, ledger_meta = self._bench_ledger.load()
         return build_mlebench_report(
             all_runs=all_runs,
             catalog=self._mlebench,
             roots=self.config.roots,
             now=now,
+            ledger_records=ledger_records,
+            ledger_meta=ledger_meta,
+        )
+
+    def get_bench_ledger(
+        self,
+        *,
+        benchmark: Optional[str] = None,
+        purity: Optional[str] = None,
+        campaign: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now = self._clock()
+        all_runs = self._build_all_summaries(now, include_cockpit=False)
+        ledger_records, ledger_meta = self._bench_ledger.load()
+        return build_bench_ledger_report(
+            ledger_records=ledger_records,
+            ledger_meta=ledger_meta,
+            all_runs=all_runs,
+            known_mle_slugs=self._mlebench.all_known_slugs(),
+            now=now,
+            benchmark=benchmark,
+            purity=purity,
+            campaign=campaign,
+            q=q,
         )
 
     def get_compare(self, window: str = "all") -> Dict[str, Any]:
