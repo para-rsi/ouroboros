@@ -315,6 +315,9 @@ def run(spec):
         'resource_registry': spec.get('resource_registry'),
         'resource_references': spec.get('resource_references'),
     }
+    for _k in ('web_search', 'offline', 'network_disabled', 'network'):
+        if _k in spec and spec[_k] is not None:
+            request[_k] = spec[_k]
     request = harness.adapt_request(spec, request)
     return run_native_turn(
         spec['native']['host_source'],
