@@ -146,11 +146,19 @@ def build_codex_cli(request):
         auto_compact = DEFAULT_CODEX_AUTO_COMPACT_LIMIT
     else:
         auto_compact = max(1, int(ctx_window * 0.85))
+    offline = bool(request.get('offline') or native.get('offline') or cli.get('offline')
+                   or native.get('network') in (False, 'none', 'disabled', 'offline'))
+    raw_ws = (cli.get('web_search') or native.get('codex_web_search')
+              or native.get('web_search') or request.get('web_search')
+              or os.environ.get('RSI_CODEX_WEB_SEARCH'))
+    web_search = 'disabled' if (auth_mode != 'chatgpt' or offline) else (str(raw_ws).strip().lower() if raw_ws else 'live')
+    if web_search not in ('disabled', 'live', 'cached'):
+        raise ValueError('Unsupported codex web_search: ' + str(web_search))
     values = {'model': cli['model'],
         'model_provider': 'openai' if auth_mode == 'chatgpt' else 'rsi-task',
         'model_reasoning_effort': reasoning_effort, 'model_context_window': ctx_window,
         'model_auto_compact_token_limit': auto_compact, 'approval_policy': 'never',
-        'sandbox_mode': 'danger-full-access', 'project_doc_max_bytes': 0, 'web_search': 'disabled'}
+        'sandbox_mode': 'danger-full-access', 'project_doc_max_bytes': 0, 'web_search': web_search}
     lines = [k + ' = ' + json.dumps(v) for k, v in values.items()]
     if auth_mode == 'gateway':
         provider = {'name': 'RSI task gateway', 'base_url': 'http://model.rsi/v1',
@@ -182,7 +190,7 @@ def build_codex_cli(request):
     output = home / ('final-' + uuid.uuid4().hex + '.json')
     save(Path(request['evidence']) / 'CODEX_CLI.json', {'final_message': str(output),
         'logical_session': request['session'], 'resume': request.get('resume', False),
-        'auth_mode': auth_mode,
+        'auth_mode': auth_mode, 'web_search': web_search,
         'config': str(home / 'config.toml'), 'schema': str(schema)})
     command = [str(Path(request['native']['codex']).resolve()), 'exec']
     if request.get('resume'):

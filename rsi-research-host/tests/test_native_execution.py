@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from rsi_ml.native_execution import build_cli, decode_native_object, read, run_request, save, source_revision, support_services, terminate_tree
+from rsi_ml.native_execution import build_cli, build_codex_cli, decode_native_object, read, run_request, save, source_revision, support_services, terminate_tree
 from unittest.mock import patch
 
 
@@ -206,6 +206,60 @@ class NativeExecutionTests(unittest.TestCase):
             finally:
                 if owned.poll() is None:terminate_tree(owned.pid);owned.wait(timeout=3)
                 other.terminate();other.wait()
+
+    def test_codex_web_search_policy_chatgpt_live_overrides_and_isolation(self):
+        def make_req(root, auth_mode=None, cli_extra=None, native_extra=None, req_extra=None):
+            work, ev = root / 'work', root / 'ev'
+            work.mkdir(parents=True, exist_ok=True); (work / 'control').mkdir(exist_ok=True); ev.mkdir(parents=True, exist_ok=True)
+            codex_bin = root / 'codex'
+            codex_bin.write_text('#!/bin/sh\nexit 0\n'); codex_bin.chmod(0o755)
+            cli = {'model': 'gpt-6.2-sol', 'json_schema': {'type': 'object'}, **(cli_extra or {})}
+            if auth_mode is not None:
+                cli['auth_mode'] = auth_mode
+            native = {'executor': 'codex', 'codex': str(codex_bin), **(native_extra or {})}
+            return {'workspace': str(work), 'evidence': str(ev), 'session': 'ws-test',
+                    'deadline_epoch': time.time() + 60, 'native': native, 'cli': cli, **(req_extra or {})}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. chatgpt defaults to web_search="live"
+            with patch.dict(os.environ, {'RSI_CODEX_WEB_SEARCH': ''}):
+                req = make_req(base / 't1', auth_mode='chatgpt')
+                build_codex_cli(req)
+                self.assertIn('web_search = "live"', (Path(req['workspace']) / '.agent-home/config.toml').read_text())
+                self.assertEqual(read(Path(req['evidence']) / 'CODEX_CLI.json')['web_search'], 'live')
+
+            # 2. explicit spec web_search="disabled" / "cached" overrides env
+            with patch.dict(os.environ, {'RSI_CODEX_WEB_SEARCH': 'live'}):
+                req = make_req(base / 't2', auth_mode='chatgpt', cli_extra={'web_search': 'disabled'})
+                build_codex_cli(req)
+                self.assertIn('web_search = "disabled"', (Path(req['workspace']) / '.agent-home/config.toml').read_text())
+            with patch.dict(os.environ, {'RSI_CODEX_WEB_SEARCH': 'disabled'}):
+                req = make_req(base / 't3', auth_mode='chatgpt', cli_extra={'web_search': 'cached'})
+                build_codex_cli(req)
+                self.assertIn('web_search = "cached"', (Path(req['workspace']) / '.agent-home/config.toml').read_text())
+
+            # 3. RSI_CODEX_WEB_SEARCH=disabled disables web_search in chatgpt mode
+            with patch.dict(os.environ, {'RSI_CODEX_WEB_SEARCH': 'disabled'}):
+                req = make_req(base / 't4', auth_mode='chatgpt')
+                build_codex_cli(req)
+                self.assertIn('web_search = "disabled"', (Path(req['workspace']) / '.agent-home/config.toml').read_text())
+
+            # 4. offline / network-disabled mode forces disabled even in chatgpt mode
+            with patch.dict(os.environ, {'RSI_CODEX_WEB_SEARCH': 'live'}):
+                req = make_req(base / 't5', auth_mode='chatgpt', native_extra={'network': 'none'})
+                build_codex_cli(req)
+                self.assertIn('web_search = "disabled"', (Path(req['workspace']) / '.agent-home/config.toml').read_text())
+
+            # 5. non-chatgpt (gateway) ALWAYS stays disabled even if env or cli asks for live
+            with patch.dict(os.environ, {'RSI_CODEX_WEB_SEARCH': 'live'}):
+                req = make_req(base / 't6', auth_mode='gateway', cli_extra={'web_search': 'live'})
+                build_codex_cli(req)
+                self.assertIn('web_search = "disabled"', (Path(req['workspace']) / '.agent-home/config.toml').read_text())
+
+            # 6. invalid web_search value rejected
+            with self.assertRaises(ValueError):
+                build_codex_cli(make_req(base / 't7', auth_mode='chatgpt', cli_extra={'web_search': 'bogus'}))
 
 
 if __name__ == '__main__':unittest.main()
