@@ -695,7 +695,7 @@ def test_p0_1_real_http_pipeline_blocks_run_level_mismatch_tree_and_mixed_bundle
     object.__setattr__(cfg, "competition_memory_dir", mem_dir) if hasattr(cfg, "competition_memory_dir") else None
     store = BoardStateStore(cfg, systemd_discoverer=lambda: [], cockpit_fetcher=lambda *_: None)
     # Attach competition_memory_dir via simple wrapper for test isolation on base 464a55a
-    cfg_ns = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__}, competition_memory_dir=mem_dir)
+    cfg_ns = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__ if k != "competition_memory_dir"}, competition_memory_dir=mem_dir)
     store.config = cfg_ns  # type: ignore[assignment]
     srv = create_server(cfg, store=store)
     t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -1012,7 +1012,7 @@ def test_p0_3_p0_4_p0_5_p1_p2_full_regression(tmp_path: Path) -> None:
         cockpit_fetcher=lambda *_: None,
         late_receipts_fetcher=lambda slug, acct: [{"submission_ref": "59274474", "account": acct, "status": "SubmissionStatus.COMPLETE", "public_score": 0.485, "date": "2026-12-03"}],
     )
-    store.config = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
+    store.config = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__ if k != "competition_memory_dir"}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
     store._discovered_by_id["enveda-r5"] = types.SimpleNamespace(run_dir=str(tmp_path / "run"))  # type: ignore[assignment]
     reconcile_lb_refresh("enveda-CASMI26-molecule-id-mass-spectra", "max", {"my_public": 0.509, "recent_submissions": []}, store)
     assert (tmp_path / "run" / "control" / "MID_LEDGER.lock").is_file()
@@ -1139,7 +1139,7 @@ def test_r2_p0_3_pool_from_config_frozen_baseline_error_clear_quota_and_repair(t
     (mem_dir / "enveda-CASMI26-molecule-id-mass-spectra").mkdir(parents=True)
     cfg = BoardConfig(roots=[], portfolio_dir=None, egguo_registry_path=None, benchmark_cache_path=None, standings_history_path=None, summary_cache_path=None, harvest_jobs_path=tmp_path / "jobs.json", harvest_staging_dir=tmp_path / "st", enable_live_kaggle=False)
     store = BoardStateStore(cfg, systemd_discoverer=lambda: [], cockpit_fetcher=lambda *_: None, harvest_manager=HarvestSubmitManager(jobs_path=tmp_path / "jobs.json", staging_root=tmp_path / "st", start_background=False))
-    store.config = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
+    store.config = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__ if k != "competition_memory_dir"}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
     store._discovered_by_id["env-r5"] = types.SimpleNamespace(run_dir=str(run_dir))  # type: ignore[assignment]
 
     reconcile_lb_refresh("enveda-CASMI26-molecule-id-mass-spectra", "max", {"my_public": 0.509, "recent_submissions": []}, store)
@@ -1204,7 +1204,7 @@ def test_r2_p0_3_pool_from_config_frozen_baseline_error_clear_quota_and_repair(t
     (mem_dir / "neurips-2026-smart-buildings").mkdir(parents=True)
     cfg_sb = BoardConfig(roots=[], portfolio_dir=None, egguo_registry_path=None, benchmark_cache_path=None, standings_history_path=None, summary_cache_path=None, harvest_jobs_path=sb_jobs, harvest_staging_dir=tmp_path / "st_sb", enable_live_kaggle=False)
     store_sb = BoardStateStore(cfg_sb, systemd_discoverer=lambda: [], cockpit_fetcher=lambda *_: None, harvest_manager=HarvestSubmitManager(jobs_path=sb_jobs, staging_root=tmp_path / "st_sb", start_background=False))
-    store_sb.config = types.SimpleNamespace(**{k: getattr(cfg_sb, k) for k in cfg_sb.__dataclass_fields__}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
+    store_sb.config = types.SimpleNamespace(**{k: getattr(cfg_sb, k) for k in cfg_sb.__dataclass_fields__ if k != "competition_memory_dir"}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
     reconcile_lb_refresh(
         "neurips-2026-smart-buildings",
         "min",
