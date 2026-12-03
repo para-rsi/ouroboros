@@ -1,7 +1,7 @@
 """Host-side multi-provider Web Search/Fetch client with strict proxy & SSRF guards.
 
-Search failover (RSI_SEARCH_PROVIDERS): tavily -> serper -> deepseek
-Fetch failover  (RSI_FETCH_PROVIDERS):  tavily -> jina -> deepseek
+Search failover (RSI_SEARCH_PROVIDERS): serper -> tavily -> deepseek
+Fetch failover  (RSI_FETCH_PROVIDERS):  jina -> tavily -> deepseek
 Never print, log, or return API keys; never route search/fetch via Codex proxy port 17890.
 """
 import ipaddress, json, os, re, socket, time, urllib.error, urllib.parse, urllib.request
@@ -161,7 +161,7 @@ def web_search(query, max_results=10, *, count=None, need_content=False, ori_que
             payload = {'query': query, 'count': limit, 'need_content': bool(need_content), **({'ori_question': ori_question} if ori_question else {})}
             return ([{**r, 'provider': r.get('provider') or 'deepseek'} for r in (_post('/v1/tools/search', payload, timeout=timeout).get('results') or [])], None)
         return None, _err(prov, etype='UnknownProvider', reason='unknown')
-    prov, items, errors, summary = _run_failover('RSI_SEARCH_PROVIDERS', ('tavily', 'serper', 'deepseek'), _one)
+    prov, items, errors, summary = _run_failover('RSI_SEARCH_PROVIDERS', ('serper', 'tavily', 'deepseek'), _one)
     if prov: return {'status': 'ok', 'provider': prov, 'n_results': len(items), 'results': items, 'errors': errors}
     return {'status': 'error', 'provider': None, 'n_results': 0, 'results': [], 'errors': errors, 'error': summary}
 
@@ -187,7 +187,7 @@ def web_fetch(url, timeout=_TIMEOUT, max_chars=_MAX_FETCH_CHARS):
             title, content = str(data.get('title') or ''), str(data.get('content') or '')
             return ((title, content), None) if content else (None, _err(prov, etype='EmptyContent', reason='empty'))
         return None, _err(prov, etype='UnknownProvider', reason='unknown')
-    prov, pair, errors, summary = _run_failover('RSI_FETCH_PROVIDERS', ('tavily', 'jina', 'deepseek'), _one)
+    prov, pair, errors, summary = _run_failover('RSI_FETCH_PROVIDERS', ('jina', 'tavily', 'deepseek'), _one)
     if prov:
         title, content = pair[0], (pair[1][:max_chars] if max_chars and len(pair[1]) > max_chars else pair[1])
         return {'status': 'ok', 'provider': prov, 'url': clean_url, 'title': title, 'content': content, 'text': content, 'errors': errors}
