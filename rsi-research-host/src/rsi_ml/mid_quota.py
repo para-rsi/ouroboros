@@ -37,7 +37,22 @@ _TRANSIENT_NET_TOKENS = (
 _ACTIVE_PHASES = frozenset({'dataset_push', 'dataset_wait', 'kernel_push', 'kernel_wait', 'submit_pending', 'score_wait'})
 
 
+def _exc_http_status(exc):
+    queue, seen = [exc], set()
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen: continue
+        seen.add(id(cur))
+        resp = getattr(cur, 'response', None)
+        for c in (getattr(cur, 'status', None), getattr(cur, 'status_code', None), getattr(cur, 'code', None), getattr(resp, 'status', None), getattr(resp, 'status_code', None)):
+            if isinstance(c, int) and not isinstance(c, bool): return c
+        queue.extend(nxt for a in ('__cause__', '__context__', 'reason') if isinstance((nxt := getattr(cur, a, None)), BaseException))
+    return None
+
+
 def _is_transient_net_error(exc):
+    if (st := _exc_http_status(exc)) is not None:
+        return st in (502, 503, 504)
     queue = [exc]
     seen = set()
     while queue:
@@ -375,8 +390,8 @@ def _live_remaining_before_submit(api, competition, reserve_final, *, allow_zero
         needed = max(min_reserve, int(0 if reserve_final is None else reserve_final))
         return max(0, daily - used) > needed
     except Exception:
-        # Let explicit API response fail cleanly if quota lookup fails transiently at submit time.
-        return True
+        # Fail-closed: treat unknown quota check failure as transient rather than burning reserve_final.
+        return None
 
 
 def _bind_pool_account(item, chosen):

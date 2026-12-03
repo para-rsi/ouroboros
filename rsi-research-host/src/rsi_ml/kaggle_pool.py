@@ -322,7 +322,7 @@ class KaggleAccountPool:
             return False, 'competition_excluded'
         return True, None
 
-    def probe_all(self, competition, *, retry_net, find_competition, field_getter, count_today, utc_today=None):
+    def probe_all(self, competition, *, retry_net, find_competition, field_getter, count_today, utc_today=None, skip_accounts=None):
         """Probe every enabled pool account for competition quota & idle status."""
         day = utc_day_str(utc_today or self._utc_today)
         with self._state_lock():
@@ -334,6 +334,9 @@ class KaggleAccountPool:
         for acc in self.accounts:
             name = acc['name']
             reserve = int(acc['reserve_final'])
+            if skip_accounts and name in skip_accounts:
+                results.append({'name': name, 'owner': acc.get('owner') or '', 'priority': acc['priority'], 'eligible': False, 'reason': 'rate_limit_backoff', 'reserve_final': reserve, 'daily_limit': 0, 'used_today': 0, 'remaining_today': 0, 'available_for_mid': 0, 'effective_available': 0, 'in_flight_claims': 0})
+                continue
             allowed, deny_reason = self._account_allowed_for_competition(acc, competition)
             if not allowed:
                 results.append({
@@ -462,6 +465,7 @@ class KaggleAccountPool:
         preferred_account=None,
         utc_today=None,
         type_c_exclusive=False,
+        skip_probe_accounts=None,
     ):
         """Atomically select and claim the best idle eligible account with remaining quota."""
         day = utc_day_str(utc_today or self._utc_today)
@@ -472,6 +476,7 @@ class KaggleAccountPool:
             field_getter=field_getter,
             count_today=count_today,
             utc_today=utc_today,
+            skip_accounts=skip_probe_accounts,
         )
         excluded = set(exclude_accounts or ())
         with self._state_lock():

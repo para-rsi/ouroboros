@@ -216,6 +216,8 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
         item['delivery_check'] = {'valid': True, 'receipt': str(ev_dir / 'RECEIPT.json')}
 
     fp = _compute_bundle_fingerprint(bundle_dir) if is_kernels_only else _compute_file_fingerprint(sub_csv)
+    if item.get('staged_fingerprint') and fp != item['staged_fingerprint']:
+        raise ValueError('MID artifact fingerprint changed after staging; use a new candidate key')
     item['bundle_fingerprint'] = fp
     dedup_enabled = bool((settings or {}).get('dedup_by_content', is_kernels_only))
     if dedup_enabled and isinstance(ledger, dict):
@@ -223,8 +225,7 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
             if other_key == item.get('key'):
                 continue
             if other.get('bundle_fingerprint') == fp and other.get('phase') not in ('failed', 'rejected_quota', 'deduped_existing', 'dedup_wait'):
-                if other.get('phase') == 'stalled_timeout' and not other.get('submission_ref'):
-                    continue
+                if other.get('phase') == 'stalled_timeout' and not other.get('submission_ref'): continue
                 item['deduped_from'] = other_key
                 item['quota_consumed'] = False
                 if other.get('phase') == 'scored':
@@ -232,8 +233,7 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
                         item['public_score'] = other['public_score']
                     return 'deduped_existing'
                 if other.get('phase') == 'stalled_timeout':
-                    item['submission_ref'] = other['submission_ref']
-                    item['error'] = other.get('error') or f"Deduped source stalled_timeout (submission_ref={other['submission_ref']})"
+                    item.update(submission_ref=other['submission_ref'], error=other.get('error') or f"Deduped source stalled_timeout (submission_ref={other['submission_ref']})")
                     return 'stalled_timeout'
                 return 'dedup_wait'
 
@@ -265,7 +265,8 @@ def _find_kernel_dir(bundle_dir):
 def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     comp = (settings or {}).get('competition') or ''
     prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 16)
-    tag = _unique_slug(item['key'], 22)
+    run_id = item.setdefault('run_item_id', f"{Path(run_dir).resolve().name}:{int(float(item.get('created_epoch') or time.time()) * 1e6)}:{item['key']}")
+    tag = _unique_slug(run_id, 22)
     staging = Path(run_dir) / 'mid-staging' / _unique_slug(item['key'], 48)
     upload = staging / 'upload'
     kernel = staging / 'kernel'
@@ -382,6 +383,7 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     if orig_meta.get('docker_image'):
         meta['docker_image'] = orig_meta['docker_image']
     save(kernel / 'kernel-metadata.json', meta)
+    item['staged_fingerprint'] = item.get('bundle_fingerprint')
     return (upload if has_payload else None), kernel, (dataset_ref if has_payload else None), kernel_ref
 
 
