@@ -206,7 +206,6 @@ class Controller:
     check_implementation = director_inputs.check_implementation
 
     _research_store_dir = director_research._research_store_dir
-    _validate_dual_island_dispatch = director_research._validate_dual_island_dispatch
     _collect_handoff_cards = director_research._collect_handoff_cards
     _research_context_hint = director_research._research_context_hint
     _collect_linked_research_briefs = director_research._collect_linked_research_briefs
@@ -751,10 +750,6 @@ class Controller:
             evaluating = any(e['status'] == 'evaluating' for e in self.state['tasks'].values())
             if action not in (('finish', 'stop', 'wait') if evaluating else ('finish', 'stop')):
                 raise ValueError('Closeout requires finish or stopping existing work; no new research')
-        research_explore_dispatch = False
-        if (self._is_competition() and self.config['condition'] == 'D'
-                and self.state['phase'] == 'research' and action == 'dispatch'):
-            research_explore_dispatch = self._validate_dual_island_dispatch(decision)
         validated_research_reqs = self._validate_research_requests(decision)
         if decision.get('mid_submit') is not None:
             decision = dict(decision)
@@ -768,8 +763,6 @@ class Controller:
             for task in decision['tasks']:
                 self.dispatch(task)
                 if task['id'] in self.state['tasks']:
-                    if research_explore_dispatch:
-                        self.state['tasks'][task['id']]['research_explore'] = True
                     task_dr_ids = re.findall(
                         r'\bdr-\d{8}-\d{6}-[a-f0-9]+\b',
                         f"{task.get('question', '')} {task.get('hypothesis', '')}",
