@@ -128,11 +128,12 @@ class CompetitionHardeningTests(unittest.TestCase):
                     raise urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer'))
                 return FakeResp()
 
-        with patch.object(search, '_key', return_value='dummy'), \
+        with patch.dict(os.environ, {'RSI_SEARCH_FALLBACK_PROXY': ''}), \
+             patch.object(search, '_key', return_value='dummy'), \
              patch.object(search.urllib.request, 'build_opener', return_value=FakeOpener()), \
              patch.object(search.time, 'sleep', return_value=None):
-            res = search.search('fewer Toffoli gates 2026', count=3)
-        self.assertEqual(res, [{'title': 'ok'}])
+            res = search._post('/v1/tools/search', {'query': 'fewer Toffoli gates 2026', 'count': 3})
+        self.assertEqual(res.get('results'), [{'title': 'ok'}])
         self.assertEqual(calls['n'], 3)
 
         # 401 must NOT retry
@@ -142,11 +143,12 @@ class CompetitionHardeningTests(unittest.TestCase):
                 calls_401['n'] += 1
                 raise urllib.error.HTTPError('https://api.deepseek.com/v1/tools/search', 401, 'Unauthorized', {}, io.BytesIO(b''))
 
-        with patch.object(search, '_key', return_value='bad'), \
+        with patch.dict(os.environ, {'RSI_SEARCH_FALLBACK_PROXY': ''}), \
+             patch.object(search, '_key', return_value='bad'), \
              patch.object(search.urllib.request, 'build_opener', return_value=AuthFailOpener()), \
              patch.object(search.time, 'sleep', return_value=None):
             with self.assertRaises(urllib.error.HTTPError):
-                search.search('test', count=1)
+                search._post('/v1/tools/search', {'query': 'test', 'count': 1})
         self.assertEqual(calls_401['n'], 1)
 
     def test_competition_prompt_renders_markdown_and_mounts_native_skills(self):
