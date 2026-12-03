@@ -430,8 +430,7 @@ class MidPublisherPlugin(ControllerPlugin):
             for path in dir_req.glob('*.json'):
                 payload = read_json(path)
                 key = f"{payload.get('task_id')}::{payload.get('candidate') or path.stem}"
-                prev = items.get(key)
-                if prev is None or (prev.get('phase') in ('rejected_quota', 'failed') and path.stat().st_mtime_ns > (int(prev.get('request_mtime_ns') or 0) or int(float(prev.get('updated_epoch') or 0) * 1e9))):
+                if (prev := items.get(key)) is None or (prev.get('phase') in ('rejected_quota', 'failed') and path.stat().st_mtime_ns > (int(prev.get('request_mtime_ns') or 0) or int(float(prev.get('updated_epoch') or 0) * 1e9))):
                     return True, True
         for tid, entry in controller.state['tasks'].items():
             ws = Path(entry['workspace'])
@@ -483,9 +482,9 @@ class MidPublisherPlugin(ControllerPlugin):
                     return
             else:
                 return
-        if self.mid_process is not None:
-            if self.mid_process.poll() is None:
-                return
+        if self.mid_process is not None and self.mid_process.poll() is None:
+            return
+        if (had_proc := self.mid_process is not None) or (controller.root / 'live' / 'MID_FEEDBACK.json').is_file():
             self.mid_process = None
             fb_path = controller.root / 'live' / 'MID_FEEDBACK.json'
             if fb_path.is_file():
@@ -517,7 +516,8 @@ class MidPublisherPlugin(ControllerPlugin):
                     if hasattr(controller, 'refresh_shared_board'):
                         controller.refresh_shared_board()
                     controller.save()
-            return
+            if had_proc:
+                return
         has_work, has_new = self._has_pending_mid_work(controller)
         if not has_work:
             return

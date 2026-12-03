@@ -328,7 +328,7 @@ class DirectorMidPublisherTests(unittest.TestCase):
         self.assertEqual(req['submission_csv'], str(sub_csv.resolve()))
         self.assertEqual(req['development_candidate'], str(oof_csv.resolve()))
 
-    def test_stalled_timeout_is_terminal_for_pending_check_and_event_projection(self):
+    def test_stalled_timeout_is_terminal_and_real_resume_projects_last_terminal_idempotently(self):
         _, c = self._mid_fixture(daily_limit=5, is_kernels_only=True)
         write_json(c.root / 'control/MID_LEDGER.json', {
             'schema_version': 1,
@@ -337,28 +337,42 @@ class DirectorMidPublisherTests(unittest.TestCase):
                            'submission_ref': '59279944', 'error': 'score_wait exceeded 5400s'},
             },
         })
-        from rsi_agent.plugins.mid_publisher import MidPublisherPlugin
-        plugin = c._mid_plugin() if hasattr(c, '_mid_plugin') else next(p for p in getattr(c, '_plugins', ()) if isinstance(p, MidPublisherPlugin))
-        self.assertEqual(plugin._has_pending_mid_work(c), (False, False))
-
-        class DummyDone:
-            def poll(self):
-                return 0
-
-        rev_before = c.state['revision']
         write_json(c.root / 'live/MID_FEEDBACK.json', {
             'max_mid': 2, 'used_mid': 1, 'remaining_mid': 1,
             'items': [{'task_id': 't1', 'candidate': 'c1', 'phase': 'stalled_timeout',
                        'submission_ref': '59279944', 'error': 'score_wait exceeded 5400s'}],
         })
-        c.mid_process = DummyDone()
-        c.poll_mid_publisher()
-        self.assertEqual(c.state['revision'], rev_before + 1)
-        self.assertEqual(c.state['mid_seen_terminal']['t1::c1']['phase'], 'stalled_timeout')
-        # Second poll with same terminal snapshot must not re-bump revision.
-        c.mid_process = DummyDone()
-        c.poll_mid_publisher()
-        self.assertEqual(c.state['revision'], rev_before + 1)
+        c.save()
+
+        # P1-5: Real Controller(root, resume=True) with NO mid_process handle projects the final terminal item once!
+        rev_before = c.state['revision']
+        resumed1 = Controller(c.root, resume=True)
+        from rsi_agent.plugins.mid_publisher import MidPublisherPlugin
+        plugin1 = resumed1._mid_plugin() if hasattr(resumed1, '_mid_plugin') else next(p for p in getattr(resumed1, '_plugins', ()) if isinstance(p, MidPublisherPlugin))
+        self.assertEqual(plugin1._has_pending_mid_work(resumed1), (False, False))
+        resumed1.poll_mid_publisher()
+        self.assertIsNone(resumed1.mid_process)
+        self.assertEqual(resumed1.state['revision'], rev_before + 1)
+        self.assertEqual(resumed1.state['mid_seen_terminal']['t1::c1']['phase'], 'stalled_timeout')
+
+        # Second resume after STATE saved must be strictly idempotent (0 new events, 0 revision bump).
+        resumed2 = Controller(c.root, resume=True)
+        resumed2.poll_mid_publisher()
+        self.assertIsNone(resumed2.mid_process)
+        self.assertEqual(resumed2.state['revision'], rev_before + 1)
+
+        # P1-6: Conflict request with acknowledged request_mtime_ns causes zero busy-loop!
+        req_p = c.root / 'control/mid-director-requests/c2.json'
+        write_json(req_p, {'task_id': 't1', 'candidate': 'c2', 'bundle_dir': 'b'})
+        write_json(c.root / 'control/MID_LEDGER.json', {
+            'schema_version': 1,
+            'items': {
+                't1::c2': {'task_id': 't1', 'candidate': 'c2', 'phase': 'failed',
+                           'conflict_detected': True, 'request_mtime_ns': req_p.stat().st_mtime_ns},
+            },
+        })
+        plugin2 = resumed2._mid_plugin() if hasattr(resumed2, '_mid_plugin') else next(p for p in getattr(resumed2, '_plugins', ()) if isinstance(p, MidPublisherPlugin))
+        self.assertEqual(plugin2._has_pending_mid_work(resumed2), (False, False))
 
     def test_delivery_validation_requires_explicit_valid_true_fail_closed(self):
         _, c = self._mid_fixture(daily_limit=5, is_kernels_only=False)
