@@ -157,12 +157,22 @@ def _nvidia(host):
         if not target['host'] or (REMOTE_POOLS and host not in REMOTE_POOLS):
             raise RuntimeError('Register this GPU host in RSI_GPU_REMOTE_POOLS')
         command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target['host'], shlex.join(command)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=40, check=True)
-    cards = json.loads(result.stdout)
-    for card in cards:
-        card['host'] = host
-        card['free_mib'] = max(0, card['free_mib'] - SAFETY_MARGIN_MIB)
-    return cards
+    last_err = None
+    for attempt in range(2 if host != 'gpu16' else 1):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=40, check=True)
+            cards = json.loads(result.stdout)
+            for card in cards:
+                card['host'] = host
+                card['free_mib'] = max(0, card['free_mib'] - SAFETY_MARGIN_MIB)
+            return cards
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            last_err = err
+            if attempt == 0 and host != 'gpu16':
+                time.sleep(0.5)
+                continue
+            raise
+    raise last_err
 
 def scan():
     policy = _load_pool_policy()
@@ -348,7 +358,15 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
             waiter_dirty = True
         policy = _load_pool_policy()
         prefer_hosts = list(policy.get('prefer_hosts') or []) if isinstance(policy, dict) and '_error' not in policy else []
-        cards = [c for c in scan() if 'error' not in c
+        scanned = scan()
+        scan_errors = [
+            {'host': c.get('host'), 'error': c.get('error')}
+            for c in scanned
+            if 'error' in c
+            and (not host or c.get('host') in (host, 'pool-policy'))
+            and (allowed_hosts is None or c.get('host') in allowed_hosts or c.get('host') == 'pool-policy')
+        ]
+        cards = [c for c in scanned if 'error' not in c
                  and (not host or c['host'] == host)
                  and (allowed_hosts is None or c['host'] in allowed_hosts)]
         if time.time() >= deadline_epoch:
@@ -359,7 +377,10 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
         if not eligible:
             if waiter_dirty:
                 _save(state)
-            return {'status': 'queued_no_card', 'checked_at': time.time()}
+            resp = {'status': 'queued_no_card', 'checked_at': time.time(), 'cards_seen': len(cards)}
+            if scan_errors:
+                resp['scan_errors'] = scan_errors
+            return resp
         my_order = (queued_epoch if queued_epoch is not None else now, job_id)
         older_waiters = [
             w for jid, w in (state.get('waiters') or {}).items()

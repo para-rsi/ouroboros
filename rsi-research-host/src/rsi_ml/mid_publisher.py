@@ -29,15 +29,19 @@ from rsi_ml.mid_quota import (
     _bind_pool_account,
     _busy_type_c_accounts,
     _claim_key_for,
+    _compute_429_backoff,
     _exc_http_status,
+    _extract_retry_after_seconds,
     _failover_item_account,
     _field,
     _find_competition,
+    _is_rate_limit_error,
     _is_transient_net_error,
     _live_remaining_before_submit,
     _net_retry_delays,
     _owner_for_api,
     _retry_net,
+    _retry_poll_429,
     compute_mid_budget,
     count_utc_today_submissions,
     resolve_mid_quota,
@@ -492,8 +496,13 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     try:
                         reconciled = _reconcile_submission_ref(cur_api, comp, msg)
                     except Exception as recon_exc:
-                        if _exc_http_status(recon_exc) == 429 or _is_transient_net_error(recon_exc):
-                            if _exc_http_status(recon_exc) == 429: item['next_poll_epoch'] = time.time() + 30.0
+                        if _is_rate_limit_error(recon_exc) or _is_transient_net_error(recon_exc):
+                            if _is_rate_limit_error(recon_exc):
+                                rl_n = int(item.get('rate_limit_retries', 0) or 0)
+                                delay = _compute_429_backoff(rl_n, settings=settings, retry_after=_extract_retry_after_seconds(recon_exc))
+                                item['rate_limit_retries'] = rl_n + 1
+                                item['poll_deferred'] = True
+                                item['next_poll_epoch'] = time.time() + delay
                             item.update(last_transient_error=kaggle_pool.format_api_error(recon_exc, max_len=240), updated_epoch=time.time()); return item
                         raise
                     if reconciled:
@@ -604,8 +613,10 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             if time.time() < float(item.get('next_poll_epoch') or 0): return _stamp_phase(item)
             cur_api = _resolve_item_api()
             if deadline_epoch and time.time() >= deadline_epoch: return _stamp_phase(item)
-            subs_resp = _retry_net(lambda: cur_api.competition_submissions(comp, page_size=50))
+            subs_resp = _retry_poll_429(lambda: cur_api.competition_submissions(comp, page_size=50), settings=settings, deadline_epoch=deadline_epoch)
             item.pop('next_poll_epoch', None)
+            item.pop('poll_deferred', None)
+            item.pop('rate_limit_retries', None)
             subs = getattr(subs_resp, 'submissions', subs_resp) or []
             target = next((s for s in subs if str(_field(s, 'ref', default='')) == str(item['submission_ref'])), None)
             if target is not None:
@@ -635,16 +646,26 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             or (phase == 'kernel_push' and not item.get('kernel_version'))
         )
         st_code = _exc_http_status(error)
+        is_429 = _is_rate_limit_error(error)
         if isinstance(error, _PermanentMidError) or (phase == 'score_wait' and st_code in (401, 403, 404)):
             item.update(phase='failed', failed_phase=phase, retryable_push_error=False, error=kaggle_pool.format_api_error(error, max_len=400))
-        elif phase == 'score_wait' and st_code == 429:
-            if not _mark_score_wait_timeout(item, settings): item.update(next_poll_epoch=time.time() + 30.0, last_transient_error=kaggle_pool.format_api_error(error, max_len=240))
+        elif is_429 and (phase in ('score_wait', 'dataset_wait', 'kernel_wait') or bool(item.get('submission_ref'))):
+            # Never mark an already-submitted item (with submission_ref) or active poll as failed on HTTP 429.
+            if phase != 'score_wait' or not _mark_score_wait_timeout(item, settings):
+                rl_n = int(item.get('rate_limit_retries', 0) or 0)
+                delay = _compute_429_backoff(rl_n, settings=settings, retry_after=_extract_retry_after_seconds(error))
+                item.update(
+                    rate_limit_retries=rl_n + 1,
+                    poll_deferred=True,
+                    next_poll_epoch=time.time() + delay,
+                    last_transient_error=kaggle_pool.format_api_error(error, max_len=240),
+                )
         elif (
             phase in ('dataset_wait', 'kernel_wait', 'score_wait')
             or retryable_push
             or (phase == 'submit_pending' and not item.get('submit_attempted'))
             or in_adopt
-        ) and (_is_transient_net_error(error) or (in_adopt and st_code == 429)):
+        ) and (_is_transient_net_error(error) or (in_adopt and is_429)):
             if phase == 'submit_pending' or retryable_push or in_adopt:
                 item['retry_adopt_pending'] = True
                 retry_key = 'submit_net_retries' if phase == 'submit_pending' else 'push_net_retries'
@@ -656,7 +677,12 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                     item.update(phase='failed', failed_phase=phase, retryable_push_error=True, error=kaggle_pool.format_api_error(error, max_len=400))
                 else:
                     item['last_transient_error'] = kaggle_pool.format_api_error(error, max_len=240)
-                    if in_adopt and st_code == 429: item['next_poll_epoch'] = time.time() + 30.0
+                    if in_adopt and is_429:
+                        rl_n = int(item.get('rate_limit_retries', 0) or 0)
+                        delay = _compute_429_backoff(rl_n, settings=settings, retry_after=_extract_retry_after_seconds(error))
+                        item['rate_limit_retries'] = rl_n + 1
+                        item['poll_deferred'] = True
+                        item['next_poll_epoch'] = time.time() + delay
             else:
                 item['last_transient_error'] = str(error)[:240]
         elif (
@@ -688,7 +714,7 @@ def sanitize_feedback(ledger, task_id=None):
         items = [x for x in items if x.get('task_id') == task_id]
     safe_fields = ('task_id', 'candidate', 'candidate_record_id', 'phase', 'is_kernels_only', 'dataset', 'kernel',
                    'kernel_version', 'submission_ref', 'public_score', 'submission_status',
-                   'account_name', 'account_failovers',
+                   'account_name', 'account_failovers', 'poll_deferred', 'rate_limit_retries',
                    'deduped_from', 'error', 'error_description', 'quota_consumed', 'updated_epoch')
     used = _quota_consumed_count(ledger)
     max_mid = int(ledger.get('max_mid', 0) or 0)
