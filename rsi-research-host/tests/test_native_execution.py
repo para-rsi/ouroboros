@@ -307,5 +307,114 @@ class NativeExecutionTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             build_codex_cli(make_req(base / f't7_{idx}', auth_mode='chatgpt', cli_extra={'web_search': bad_val}))
 
+    def test_isolated_u_namespace_readonly_git_writable_control_and_strict_mounts(self):
+        if not all(shutil.which(name) for name in ('unshare', 'mount', 'ip')):
+            self.skipTest('Native namespace tools unavailable')
+        if subprocess.run(['unshare', '--user', '--map-root-user', 'true'], capture_output=True).returncode:
+            self.skipTest('Native user namespaces unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work = base / 'cand_host'
+            (work / 'control' / 'kaggle19-baseline-20261024').mkdir(parents=True)
+            sched_py = work / 'control' / 'kaggle19-baseline-20261024' / 'gpu_sched.py'
+            sched_py.write_text('VALUE = 1\n')
+            subprocess.run(['git', '-C', str(work), 'init', '-b', 'usys/test'], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(work), 'add', '-A'], check=True, capture_output=True)
+            subprocess.run(
+                ['git', '-C', str(work), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'],
+                check=True, capture_output=True,
+            )
+            secret_dir = base / 'unapproved_secret'
+            secret_dir.mkdir()
+            (secret_dir / 'secret.txt').write_text('TOP_SECRET\n')
+            # Plant workspace/data symlink pointing outside approved mounts (P0-4 vector)
+            (work / 'data').symlink_to(secret_dir)
+
+            binary = base / 'bin' / 'claude-probe'
+            binary.parent.mkdir()
+            binary.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, subprocess\n"
+                "from pathlib import Path\n"
+                "res = {}\n"
+                "# 1. .git must be read-only (writing hook/config fails)\n"
+                "try:\n"
+                "    Path('.git/hooks/pwn').write_text('#!/bin/sh\\n')\n"
+                "    res['git_writable'] = True\n"
+                "except OSError:\n"
+                "    res['git_writable'] = False\n"
+                "# 2. git status/diff must still work read-only\n"
+                "st = subprocess.run(['git', 'status', '--porcelain'], capture_output=True, text=True)\n"
+                "res['git_status_rc'] = st.returncode\n"
+                "# 3. Tracked control/gpu_sched.py must be writable when allow_writable_control=True\n"
+                "p_sched = Path('control/kaggle19-baseline-20261024/gpu_sched.py')\n"
+                "p_sched.write_text('VALUE = 2\\n')\n"
+                "res['sched_edited'] = p_sched.read_text() == 'VALUE = 2\\n'\n"
+                "# 4. Runtime control/agent-settings.json must remain read-only\n"
+                "try:\n"
+                "    Path('control/agent-settings.json').write_text('{}')\n"
+                "    res['settings_writable'] = True\n"
+                "except OSError:\n"
+                "    res['settings_writable'] = False\n"
+                "# 5. strict_readonly_mounts must NOT auto-mount workspace/data symlink target\n"
+                "res['secret_visible'] = Path('data/secret.txt').exists()\n"
+                "Path('probe_out.json').write_text(json.dumps(res))\n"
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}))\n"
+            )
+            binary.chmod(0o700)
+            evidence = base / 'ev'
+            request = {
+                'schema_version': 1,
+                'workspace': str(work),
+                'evidence': str(evidence),
+                'session': 'iso-u-probe',
+                'deadline_epoch': time.time() + 20,
+                'prompt': 'probe',
+                'model_gateway': {'port': 9, 'owner': 'iso-u'},
+                'native': {
+                    'claude': str(binary),
+                    'python': sys.executable,
+                    'threads': 1,
+                    'memory_gib': 2,
+                    'readonly_git_metadata': True,
+                    'allow_writable_control': True,
+                    'strict_readonly_mounts': True,
+                },
+                'cli': {'model': 'fixture'},
+            }
+            self.assertEqual(run_request(request), 0)
+            probe = json.loads((work / 'probe_out.json').read_text())
+            self.assertFalse(probe['git_writable'], probe)
+            self.assertEqual(probe['git_status_rc'], 0, probe)
+            self.assertTrue(probe['sched_edited'], probe)
+            self.assertFalse(probe['settings_writable'], probe)
+            self.assertFalse(probe['secret_visible'], probe)
+            self.assertEqual(sched_py.read_text(), 'VALUE = 2\n')
+
+            # Negative check: symlink workspace refused directly in ds41_runtime under strict_readonly_mounts
+            sym_ws = base / 'sym_ws'
+            sym_ws.symlink_to(work)
+            runtime_dir = Path(__file__).resolve().parents[1] / 'control/housing-v3-ds41-20261023'
+            if str(runtime_dir) not in sys.path:
+                sys.path.insert(0, str(runtime_dir))
+            import ds41_runtime
+            with self.assertRaises(ValueError):
+                ds41_runtime.run_turn(
+                    sym_ws, base / 'ev_sym_ws', 'probe', 's1', False, time.time() + 20,
+                    execution={'native': {'strict_readonly_mounts': True}},
+                )
+
+            # Negative check: symlink .git refused under readonly_git_metadata
+            bad_git_ws = base / 'bad_git_ws'
+            bad_git_ws.mkdir()
+            (bad_git_ws / '.git').symlink_to(work / '.git')
+            bad_git_req = {
+                **request,
+                'workspace': str(bad_git_ws),
+                'evidence': str(base / 'ev_bad_git'),
+            }
+            with self.assertRaises(ValueError):
+                run_request(bad_git_req)
+
 
 if __name__ == '__main__':unittest.main()
