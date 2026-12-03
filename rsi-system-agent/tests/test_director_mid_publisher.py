@@ -328,6 +328,62 @@ class DirectorMidPublisherTests(unittest.TestCase):
         self.assertEqual(req['submission_csv'], str(sub_csv.resolve()))
         self.assertEqual(req['development_candidate'], str(oof_csv.resolve()))
 
+    def test_stalled_timeout_is_terminal_for_pending_check_and_event_projection(self):
+        _, c = self._mid_fixture(daily_limit=5, is_kernels_only=True)
+        write_json(c.root / 'control/MID_LEDGER.json', {
+            'schema_version': 1,
+            'items': {
+                't1::c1': {'task_id': 't1', 'candidate': 'c1', 'phase': 'stalled_timeout',
+                           'submission_ref': '59279944', 'error': 'score_wait exceeded 5400s'},
+            },
+        })
+        from rsi_agent.plugins.mid_publisher import MidPublisherPlugin
+        plugin = c._mid_plugin() if hasattr(c, '_mid_plugin') else next(p for p in getattr(c, '_plugins', ()) if isinstance(p, MidPublisherPlugin))
+        self.assertEqual(plugin._has_pending_mid_work(c), (False, False))
+
+        class DummyDone:
+            def poll(self):
+                return 0
+
+        rev_before = c.state['revision']
+        write_json(c.root / 'live/MID_FEEDBACK.json', {
+            'max_mid': 2, 'used_mid': 1, 'remaining_mid': 1,
+            'items': [{'task_id': 't1', 'candidate': 'c1', 'phase': 'stalled_timeout',
+                       'submission_ref': '59279944', 'error': 'score_wait exceeded 5400s'}],
+        })
+        c.mid_process = DummyDone()
+        c.poll_mid_publisher()
+        self.assertEqual(c.state['revision'], rev_before + 1)
+        self.assertEqual(c.state['mid_seen_terminal']['t1::c1']['phase'], 'stalled_timeout')
+        # Second poll with same terminal snapshot must not re-bump revision.
+        c.mid_process = DummyDone()
+        c.poll_mid_publisher()
+        self.assertEqual(c.state['revision'], rev_before + 1)
+
+    def test_delivery_validation_requires_explicit_valid_true_fail_closed(self):
+        _, c = self._mid_fixture(daily_limit=5, is_kernels_only=False)
+        ws = c.root / 'tasks/t-dv/workspace'
+        ws.mkdir(parents=True)
+        sub_path = ws / 'sub.csv'
+        sub_path.write_text('id,y\n1,0.5\n')
+        c.state['tasks']['t-dv'] = {
+            'task': {'id': 't-dv', 'budget': {'seconds': 100}},
+            'status': 'completed',
+            'workspace': str(ws),
+            'return': {
+                'status': 'completed',
+                'artifacts': [],
+                'delivery_validation': {'candidate': str(sub_path)},  # missing valid -> must NOT pass!
+            },
+        }
+        with self.assertRaises(ValueError):
+            c.queue_director_mid({'task_id': 't-dv', 'candidate': 't-dv:1'})
+
+        c.state['tasks']['t-dv']['return']['delivery_validation']['valid'] = True
+        c.queue_director_mid({'task_id': 't-dv', 'candidate': 't-dv:1'})
+        req = read_json(c.root / 'control/mid-director-requests/t-dv-1.json')
+        self.assertEqual(req['submission_csv'], str(sub_path.resolve()))
+
 
 if __name__ == '__main__':
     unittest.main()

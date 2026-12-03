@@ -319,7 +319,7 @@ class MidPublisherPlugin(ControllerPlugin):
         if not sub_csv and not (is_kernels_only and bundle_val):
             ret = entry.get('return') or {}
             dv = ret.get('delivery_validation') or {}
-            if dv.get('valid') is not False:
+            if dv.get('valid') is True:
                 sub_csv = _pick_owned_test_file(dv.get('candidate'))
             if not sub_csv and isinstance(ret.get('candidate'), dict):
                 sub_csv = _pick_owned_test_file(ret['candidate'].get('delivery_path'))
@@ -335,7 +335,7 @@ class MidPublisherPlugin(ControllerPlugin):
                     c_dv = c_ret.get('delivery_validation') or {}
                     c_obj = c_ret.get('candidate') if isinstance(c_ret.get('candidate'), dict) else {}
                     for candidate_raw in (
-                        c_dv.get('candidate') if c_dv.get('valid') is not False else None,
+                        c_dv.get('candidate') if c_dv.get('valid') is True else None,
                         c_obj.get('delivery_path'),
                         c_obj.get('path'),
                     ):
@@ -423,14 +423,15 @@ class MidPublisherPlugin(ControllerPlugin):
         ledger_path = controller.root / 'control' / 'MID_LEDGER.json'
         ledger = read_json(ledger_path) if ledger_path.is_file() else {}
         items = ledger.get('items') or {}
-        if any(row.get('phase') not in ('scored', 'failed', 'rejected_quota', 'deduped_existing') for row in items.values()):
+        if any(row.get('phase') not in ('scored', 'failed', 'rejected_quota', 'deduped_existing', 'stalled_timeout') for row in items.values()):
             return True, False
         dir_req = controller.root / 'control' / 'mid-director-requests'
         if dir_req.is_dir():
             for path in dir_req.glob('*.json'):
                 payload = read_json(path)
                 key = f"{payload.get('task_id')}::{payload.get('candidate') or path.stem}"
-                if key not in items:
+                prev = items.get(key)
+                if prev is None or (prev.get('phase') in ('rejected_quota', 'failed') and path.stat().st_mtime_ns > (int(prev.get('request_mtime_ns') or 0) or int(float(prev.get('updated_epoch') or 0) * 1e9))):
                     return True, True
         for tid, entry in controller.state['tasks'].items():
             ws = Path(entry['workspace'])
@@ -493,7 +494,7 @@ class MidPublisherPlugin(ControllerPlugin):
                 changed = []
                 for row in fb.get('items', []):
                     phase = row.get('phase')
-                    if phase in ('scored', 'failed', 'rejected_quota', 'deduped_existing'):
+                    if phase in ('scored', 'failed', 'rejected_quota', 'deduped_existing', 'stalled_timeout'):
                         key = f"{row.get('task_id')}::{row.get('candidate')}"
                         snap = {'phase': phase, 'public_score': row.get('public_score'), 'error': row.get('error')}
                         if row.get('public_score') is not None:
