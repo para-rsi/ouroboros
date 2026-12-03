@@ -9,10 +9,10 @@ from typing import Any
 
 if __package__:
     from .u_sys_runtime import _safe_load_json
-    from .u_sys_telemetry import inspect_single_run
+    from .u_sys_telemetry import _infer_competition_and_run_name, inspect_single_run
 else:
     from u_sys_runtime import _safe_load_json
-    from u_sys_telemetry import inspect_single_run
+    from u_sys_telemetry import _infer_competition_and_run_name, inspect_single_run
 
 
 def _sha256_file(path: Path) -> str | None:
@@ -429,7 +429,9 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             or "max"
         )
         sign = 1.0 if mode == "max" else -1.0
-        comp = str(ledger.get("competition") or cfg.get("competition") or run_root.name)
+        comp, platform, run_name = _infer_competition_and_run_name(run_root, cfg, ledger.get("competition"))
+        is_darvin = platform == "darvin" or comp.startswith("darvin-")
+        mid_enabled = bool((cfg.get("mid_submissions") or {}).get("enabled"))
         t0_lb = (cfg.get("mid_submissions") or {}).get("t0_public_score")
         eval_cmd = (cfg.get("evaluation") or {}).get("command") or []
         scorer_path = next((str(x) for x in eval_cmd if isinstance(x, str) and x.endswith(".py")), None)
@@ -498,7 +500,7 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
                 and (delta_dev_prev * delta_lb_prev < 0)
             )
             entry = {
-                "run_name": run_root.name,
+                "run_name": run_name,
                 "competition": comp,
                 "mode": mode,
                 "task_id": tid,
@@ -559,16 +561,20 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
                 else f"local dev beat T0 ({t0_dev:.6g}) while real LB regressed vs T0 LB"
             )
         elif not run_pairs:
-            verdict = "CALIBRATE_FIRST"
-            if isinstance(t0_dev, (int, float)) and isinstance(t0_lb, (int, float)):
-                t0_gap = abs(float(t0_dev) - float(t0_lb))
-                t0_rel = t0_gap / max(abs(float(t0_lb)), 1e-9)
-                verdict_reason = (
-                    f"no scored CV<->LB pairs in run (T0 dev={t0_dev:.4f} vs T0 LB={t0_lb:.4f}, "
-                    f"shift={t0_rel:.1%}); audit DISCUSSIONS_BRIEF & calibrate"
-                )
+            if is_darvin and not mid_enabled:
+                verdict = "DARVIN_OFFLINE_EVAL"
+                verdict_reason = "Darvin offline-eval run; audit via local dev scores, repeat-eval stability, and external online feedback receipts"
             else:
-                verdict_reason = "no scored CV<->LB pairs in this run; audit against DISCUSSIONS_BRIEF & obtain MID LB"
+                verdict = "CALIBRATE_FIRST"
+                if isinstance(t0_dev, (int, float)) and isinstance(t0_lb, (int, float)):
+                    t0_gap = abs(float(t0_dev) - float(t0_lb))
+                    t0_rel = t0_gap / max(abs(float(t0_lb)), 1e-9)
+                    verdict_reason = (
+                        f"no scored CV<->LB pairs in run (T0 dev={t0_dev:.4f} vs T0 LB={t0_lb:.4f}, "
+                        f"shift={t0_rel:.1%}); audit DISCUSSIONS_BRIEF & calibrate"
+                    )
+                else:
+                    verdict_reason = "no scored CV<->LB pairs in this run; audit against DISCUSSIONS_BRIEF & obtain MID LB"
         elif max_rel_gap is not None and max_rel_gap > 0.02 and (max_abs_gap or 0.0) > 0.01:
             verdict = "UPGRADE_EVAL"
             lb_reg_note = (
@@ -581,8 +587,9 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             verdict = "KEEP"
             verdict_reason = f"{len(run_pairs)} aligned CV<->LB pair(s), max_abs_gap={max_abs_gap:.6f}"
         per_run_eval_gate.append({
-            "run_name": run_root.name,
+            "run_name": run_name,
             "competition": comp,
+            "platform": platform,
             "mode": mode,
             "scorer_path": scorer_path,
             "has_discussions_brief": has_disc,
@@ -657,11 +664,22 @@ def extract_account_sync_todo(
     run_summaries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Identify pool-account scored leaders and stranded unsubmitted local winners needing review."""
+    darvin_run_names = {
+        str(rs.get("run_name") or "")
+        for rs in (run_summaries or [])
+        if rs.get("platform") == "darvin" or str(rs.get("competition") or "").lower().startswith("darvin-")
+    }
     by_run: dict[str, list[dict[str, Any]]] = {}
     for p in list(cal.get("pairs") or []) + list(cal.get("lb_only_records") or []):
         by_run.setdefault(p["run_name"], []).append(p)
     todos: list[dict[str, Any]] = []
     for rname, plist in sorted(by_run.items()):
+        if rname in darvin_run_names or any(
+            str(p.get("platform") or "").lower() == "darvin"
+            or str(p.get("competition") or "").lower().startswith("darvin-")
+            for p in plist
+        ):
+            continue
         mode = plist[0]["mode"]
         sign = 1.0 if mode == "max" else -1.0
         best = max(plist, key=lambda x: sign * float(x["real_lb"]))
@@ -684,7 +702,13 @@ def extract_account_sync_todo(
             })
 
     stranded: list[dict[str, Any]] = []
+    darvin_only = bool(run_summaries) and all(
+        rs.get("platform") == "darvin" or str(rs.get("competition") or "").lower().startswith("darvin-")
+        for rs in (run_summaries or [])
+    )
     for rs in sorted(run_summaries or [], key=lambda x: str(x.get("run_name") or "")):
+        if rs.get("platform") == "darvin" or str(rs.get("competition") or "").lower().startswith("darvin-"):
+            continue
         cand_id = str(rs.get("best_dev_candidate") or "").strip()
         best_dev = rs.get("best_dev_score")
         if not cand_id or cand_id == "t0-baseline" or not isinstance(best_dev, (int, float)):
@@ -739,7 +763,8 @@ def extract_account_sync_todo(
 
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "primary_owner": primary_owner,
+        "platform": "darvin" if darvin_only else "kaggle",
+        "primary_owner": None if darvin_only else primary_owner,
         "count": len(todos),
         "items": todos,
         "stranded_count": len(stranded),
@@ -748,6 +773,13 @@ def extract_account_sync_todo(
 
 
 def render_account_sync_todo_md(sync: dict[str, Any]) -> str:
+    if sync.get("platform") == "darvin" and not sync.get("items") and not sync.get("stranded_local_winners"):
+        return "\n".join([
+            "# Account Sync Checklist",
+            f"- Generated (UTC): `{sync['generated_utc']}`",
+            "- Platform: `darvin` (Kaggle primary-account sync not applicable).",
+            "",
+        ])
     lines = [
         f"# Primary Account Sync Checklist (Target: `{sync['primary_owner']}`)",
         f"- Generated (UTC): `{sync['generated_utc']}`",

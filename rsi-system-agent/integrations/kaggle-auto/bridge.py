@@ -391,13 +391,18 @@ def stop_tree(process):
         if expanded == descendants:
             break
         descendants = expanded
+    if process.poll() is not None and len(descendants) == 1:
+        process.wait()
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        signaled = False
         for pid in descendants:
             try:
                 os.kill(pid, sig)
+                signaled = True
             except ProcessLookupError:
                 pass
-        if sig == signal.SIGTERM:
+        if sig == signal.SIGTERM and signaled:
             time.sleep(0.3)
     process.wait()
 

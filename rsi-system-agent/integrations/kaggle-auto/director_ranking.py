@@ -105,7 +105,7 @@ def _mid_ledger_receipts(controller):
     try:
         st = ledger_path.stat()
         cache = controller._artifact_cache()
-        key = ('mid_ledger', str(ledger_path.resolve()), st.st_size, st.st_mtime_ns)
+        key = ('mid_ledger', str(ledger_path.resolve()), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         if key in cache:
             return cache[key]
         raw = read_json(ledger_path)

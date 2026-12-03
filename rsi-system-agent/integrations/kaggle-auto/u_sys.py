@@ -79,16 +79,87 @@ def prepare_worktree(
     if worktree_dir.exists():
         raise FileExistsError(f"Worktree directory already exists: {worktree_dir}")
 
+    resolved_base = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        text=True,
+    ).strip()
+
+    # Create a physically isolated non-hardlinked local clone so Track A/C has a self-contained
+    # `.git` inside `worktree_dir` with zero mount/inode/ref sharing with host `repo_root/.git`.
     subprocess.run(
-        ["git", "-C", str(repo_root), "worktree", "add", "-b", branch, str(worktree_dir), base_ref],
+        ["git", "clone", "--no-hardlinks", "--local", "--no-checkout", str(repo_root), str(worktree_dir)],
         check=True,
+        capture_output=True,
+        text=True,
+    )
+    has_commit = subprocess.run(
+        ["git", "-C", str(worktree_dir), "cat-file", "-e", f"{resolved_base}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
+    if not has_commit:
+        subprocess.run(
+            ["git", "-C", str(worktree_dir), "fetch", "--no-tags", str(repo_root), resolved_base],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    subprocess.run(
+        ["git", "-C", str(worktree_dir), "checkout", "-b", branch, resolved_base],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(worktree_dir), "remote", "remove", "origin"],
+        check=False,
+        capture_output=True,
+        text=True,
     )
     ref_sub = skills_reference or (repo_root / "rsi-skills")
-    if ref_sub.exists() and (worktree_dir / ".gitmodules").exists():
-        subprocess.run(
-            ["git", "-C", str(worktree_dir), "submodule", "update", "--init", "--reference", str(ref_sub), "rsi-skills"],
-            check=True,
+    if (ref_sub / ".git").exists() and (worktree_dir / ".gitmodules").exists():
+        sub_sha_proc = subprocess.run(
+            ["git", "-C", str(worktree_dir), "rev-parse", "--verify", "HEAD:rsi-skills"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        sub_sha = sub_sha_proc.stdout.strip() if sub_sha_proc.returncode == 0 else ""
+        sub_dest = worktree_dir / "rsi-skills"
+        if sub_sha:
+            if sub_dest.is_dir() and not any(sub_dest.iterdir()):
+                sub_dest.rmdir()
+            if not sub_dest.exists():
+                subprocess.run(
+                    ["git", "clone", "--no-hardlinks", "--local", "--no-checkout", str(ref_sub), str(sub_dest)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                has_sub = subprocess.run(
+                    ["git", "-C", str(sub_dest), "cat-file", "-e", f"{sub_sha}^{{commit}}"],
+                    capture_output=True,
+                    check=False,
+                ).returncode == 0
+                if not has_sub:
+                    subprocess.run(
+                        ["git", "-C", str(sub_dest), "fetch", "--no-tags", str(ref_sub), sub_sha],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                subprocess.run(
+                    ["git", "-C", str(sub_dest), "checkout", "--detach", sub_sha],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(sub_dest), "remote", "remove", "origin"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
 
     base_commit = subprocess.check_output(
         ["git", "-C", str(worktree_dir), "rev-parse", "HEAD"], text=True
@@ -266,6 +337,7 @@ def build_wave_pack(
     sched_files: list[Path] | None = None,
     update_record_path: Path | None = None,
     primary_owner: str = "zhitaoz",
+    extra_evidence_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Step 1 one-shot deterministic wave evidence pack for parallel U v2 postmortem."""
     out_dir = Path(out_dir).resolve()
@@ -322,34 +394,81 @@ def build_wave_pack(
             )
         (out_dir / "U2_AUDIT.md").write_text("\n".join(alines) + "\n", encoding="utf-8")
 
+    all_darvin = bool(summaries) and all(
+        s.get("platform") == "darvin" or str(s.get("competition") or "").lower().startswith("darvin-")
+        for s in summaries
+    )
+
     # Compact WAVE_BRIEF.md for parallel read-only subagents & main U agent
-    wlines = [
-        "# U v2 Wave Postmortem Evidence Brief",
-        f"- Generated (UTC): `{diag_payload['generated_utc']}`",
-        f"- Runs bundled: `{len(summaries)}` | Findings: `{len(findings)}` | CV↔LB Pairs: `{cal['total_scored_pairs']}` (Reversals: `{cal['reversal_count']}`) | Sync TODOs: `{sync['count']}` | Stranded Local Winners: `{sync.get('stranded_count', 0)}`",
-        "",
-        "## Per-Run Compact Digest",
-        "| Run | Competition | Status | Dispatches/Valid | Best Dev (`cand`) | T0 LB -> Best MID LB | GPU Used | Paper/Deep | Findings |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
     run_findings: dict[str, list[str]] = {}
     for f in findings:
         for rn in f["runs_affected"]:
             run_findings.setdefault(rn, []).append(f["id"].split("-")[0] + "-" + f["id"].split("-")[1])
-    for s in summaries:
-        bd = f"{s['best_dev_score']:.6f} (`{s['best_dev_candidate']}`)" if isinstance(s["best_dev_score"], (int, float)) else "-"
-        t0_s = f"{s['t0_public_score']:.6f}" if isinstance(s["t0_public_score"], (int, float)) else "-"
-        bm_s = f"{s['best_mid_public_score']:.6f}" if isinstance(s["best_mid_public_score"], (int, float)) else "-"
-        gpu_s = f"{int(s['gpu_used_seconds'])}s/{int(s['gpu_budget_seconds'])}s" if s["gpu_budget_seconds"] else "CPU"
-        pd_s = f"{s.get('total_paper_search_count', 0)}/{s.get('total_deep_research_count', 0)}"
-        rf_s = ",".join(run_findings.get(s["run_name"], [])) or "clean"
-        wlines.append(
-            f"| `{s['run_name']}` | `{s['competition']}` | `{s['status']}` | {s['total_dispatches']}/{s.get('valid_task_count', s['valid_candidate_count'])} | "
-            f"{bd} | {t0_s} -> {bm_s} | {gpu_s} | {pd_s} | {rf_s} |"
-        )
+
+    if all_darvin:
+        wlines = [
+            "# U v2 Wave Postmortem Evidence Brief",
+            f"- Generated (UTC): `{diag_payload['generated_utc']}`",
+            f"- Platform: `darvin` | Runs bundled: `{len(summaries)}` | Findings: `{len(findings)}`",
+            "",
+            "## Per-Run Compact Digest",
+            "| Run | Competition | Status | Dispatches/Valid | Best Dev (`cand`) | T0 / Parent Dev | Workspaces | GPU Used | Paper/Deep | Findings |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |",
+        ]
+        for s in summaries:
+            bd = f"{s['best_dev_score']:.6f} (`{s['best_dev_candidate']}`)" if isinstance(s["best_dev_score"], (int, float)) else "-"
+            t0d = f"{s['t0_dev_score']:.4f}" if isinstance(s.get("t0_dev_score"), (int, float)) else "-"
+            prd = f"{s['runnable_parent_dev_score']:.4f}" if isinstance(s.get("runnable_parent_dev_score"), (int, float)) else "-"
+            gpu_s = f"{int(s['gpu_used_seconds'])}s/{int(s['gpu_budget_seconds'])}s" if s["gpu_budget_seconds"] else "CPU"
+            pd_s = f"{s.get('total_paper_search_count', 0)}/{s.get('total_deep_research_count', 0)}"
+            rf_s = ",".join(run_findings.get(s["run_name"], [])) or "clean"
+            wlines.append(
+                f"| `{s['run_name']}` | `{s['competition']}` | `{s['status']}` | {s['total_dispatches']}/{s.get('valid_task_count', s['valid_candidate_count'])} | "
+                f"{bd} | {t0d} / {prd} | {s.get('workspace_count', 0)} | {gpu_s} | {pd_s} | {rf_s} |"
+            )
+    else:
+        wlines = [
+            "# U v2 Wave Postmortem Evidence Brief",
+            f"- Generated (UTC): `{diag_payload['generated_utc']}`",
+            f"- Runs bundled: `{len(summaries)}` | Findings: `{len(findings)}` | CV↔LB Pairs: `{cal['total_scored_pairs']}` (Reversals: `{cal['reversal_count']}`) | Sync TODOs: `{sync['count']}` | Stranded Local Winners: `{sync.get('stranded_count', 0)}`",
+            "",
+            "## Per-Run Compact Digest",
+            "| Run | Competition | Status | Dispatches/Valid | Best Dev (`cand`) | T0 LB -> Best MID LB | GPU Used | Paper/Deep | Findings |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+        for s in summaries:
+            bd = f"{s['best_dev_score']:.6f} (`{s['best_dev_candidate']}`)" if isinstance(s["best_dev_score"], (int, float)) else "-"
+            t0_s = f"{s['t0_public_score']:.6f}" if isinstance(s["t0_public_score"], (int, float)) else "-"
+            bm_s = f"{s['best_mid_public_score']:.6f}" if isinstance(s["best_mid_public_score"], (int, float)) else "-"
+            gpu_s = f"{int(s['gpu_used_seconds'])}s/{int(s['gpu_budget_seconds'])}s" if s["gpu_budget_seconds"] else "CPU"
+            pd_s = f"{s.get('total_paper_search_count', 0)}/{s.get('total_deep_research_count', 0)}"
+            rf_s = ",".join(run_findings.get(s["run_name"], [])) or "clean"
+            wlines.append(
+                f"| `{s['run_name']}` | `{s['competition']}` | `{s['status']}` | {s['total_dispatches']}/{s.get('valid_task_count', s['valid_candidate_count'])} | "
+                f"{bd} | {t0_s} -> {bm_s} | {gpu_s} | {pd_s} | {rf_s} |"
+            )
     wlines.extend(["", "## Top Prioritized Findings"])
     for f in findings[:10]:
         wlines.append(f"- **[{f['severity'].upper()}] `{f['id']}`** (`{f['layer']}`): {f['summary']} (runs: {', '.join(f['runs_affected'])})")
+
+    extra_rows: list[tuple[str, int]] = []
+    for raw_ep in (extra_evidence_paths or []):
+        ep = Path(raw_ep).resolve()
+        if ep.is_file():
+            try:
+                extra_rows.append((str(ep), ep.stat().st_size))
+            except OSError:
+                pass
+        elif ep.is_dir():
+            extra_rows.append((str(ep), 0))
+    if extra_rows:
+        wlines.extend(["", "## Extra Read-Only Evidence"])
+        for ep_str, ep_size in extra_rows:
+            if ep_size > 0:
+                wlines.append(f"- `{ep_str}` ({ep_size} B)")
+            else:
+                wlines.append(f"- `{ep_str}` (dir)")
+
     (out_dir / "WAVE_BRIEF.md").write_text("\n".join(wlines) + "\n", encoding="utf-8")
 
     return {
@@ -383,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     p_wave.add_argument("--sched-files", nargs="*", default=[], help="Optional shared-gpu*-sched.json files")
     p_wave.add_argument("--update-record", default=None, help="Optional UPDATE_RECORD.json for generalized U2/ROI audit")
     p_wave.add_argument("--primary-owner", default="zhitaoz", help="Primary Kaggle owner for ACCOUNT_SYNC_TODO")
+    p_wave.add_argument("--extra-evidence", nargs="*", default=[], help="Optional extra read-only evidence files")
     p_wave.add_argument("--out-dir", required=True, help="Output directory for wave evidence pack")
 
     p_prep = sub.add_parser("prepare-worktree", help="Create isolated Git worktree + L1/L2 PROPOSAL_BRIEF.md")
@@ -440,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--runs", nargs="+", required=True, help="Completed run directories in this round/wave")
     p_run.add_argument("--out-dir", required=True, help="Output directory for wave-pack, COST.json, tree receipt, and PR bundle")
     p_run.add_argument("--tree-path", default=None, help="Competition-specific trajectory tree file (e.g. OBSCURA_TREE.md) to auto-update")
-    p_run.add_argument("--mode", choices=("full", "tree-only", "pr-only"), default="full")
+    p_run.add_argument("--mode", choices=("full", "tree-only", "pr-only", "proposal-only"), default="full")
     p_run.add_argument("--repo-root", default=None, help="Git repository root for isolated PR worktree (default: current agent repo)")
     p_run.add_argument("--base-ref", default="HEAD", help="Git base ref for isolated PR worktree")
     p_run.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
@@ -468,12 +588,13 @@ def main(argv: list[str] | None = None) -> int:
     p_hook.add_argument("--round-runs", nargs="+", required=True, help="All arm run directories belonging to the same round")
     p_hook.add_argument("--out-dir", required=True)
     p_hook.add_argument("--tree-path", default=None)
-    p_hook.add_argument("--mode", choices=("full", "tree-only", "pr-only"), default="full")
+    p_hook.add_argument("--mode", choices=("full", "tree-only", "pr-only", "proposal-only"), default="full")
     p_hook.add_argument("--repo-root", default=None)
     p_hook.add_argument("--base-ref", default="HEAD")
     p_hook.add_argument("--scope", choices=sorted(tcb_gate.VALID_SCOPES), default="agent_l1")
     p_hook.add_argument("--global-m", default="/mnt/disk1/zengzhitao/rsi-lab/memory/competition/INDEX.md")
     p_hook.add_argument("--sched-files", nargs="*", default=[])
+    p_hook.add_argument("--extra-evidence", nargs="*", default=[])
     p_hook.add_argument("--competition", default=None)
     p_hook.add_argument("--history-root", action="append", default=None)
     p_hook.add_argument("--no-earlier-runs", action="store_true")
@@ -523,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
             sched_files=[Path(s) for s in args.sched_files],
             update_record_path=Path(args.update_record) if args.update_record else None,
             primary_owner=args.primary_owner,
+            extra_evidence_paths=[Path(e) for e in args.extra_evidence],
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
@@ -648,6 +770,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             global_m_path=Path(args.global_m) if args.global_m else None,
             sched_files=[Path(s) for s in args.sched_files],
+            extra_evidence_paths=[Path(e) for e in args.extra_evidence],
             include_earlier_runs=not bool(args.no_earlier_runs),
             history_roots=[Path(h) for h in args.history_root] if args.history_root else None,
             competition=args.competition,
