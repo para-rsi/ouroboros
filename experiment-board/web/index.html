@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RSI Experiment Board</title>
+  <link rel="stylesheet" href="/web/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="topbar-left">
+        <a class="brand" href="#/">
+          <span class="brand-text">RSI 战报</span>
+        </a>
+        <nav class="nav-tabs" role="tablist" aria-label="主视图">
+          <a id="tab-overview" class="nav-tab" href="#/">总览</a>
+          <a id="tab-strategy" class="nav-tab" href="#/strategy">战局</a>
+          <a id="tab-quota" class="nav-tab" href="#/quota">提交</a>
+          <a id="tab-compare" class="nav-tab" href="#/compare">对比</a>
+          <a id="tab-evolution" class="nav-tab" href="#/evolution">进化</a>
+          <a id="tab-mlebench" class="nav-tab" href="#/mlebench">MLE-Bench</a>
+          <a id="tab-detail" class="nav-tab hidden" href="#/">详情</a>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-pause" class="util-status" type="button" title="点击暂停或恢复自动刷新">
+          <span id="live-dot" class="live-dot pulsing" aria-hidden="true"></span>
+          <span id="refresh-status" class="mono">30s</span>
+        </button>
+        <button id="btn-refresh" class="util-btn" type="button" title="立即刷新" aria-label="立即刷新">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="skin-bar">
+      <div class="stylectl" id="style-ctl" role="group" aria-label="版式风格">
+        <button type="button" data-style="paper" title="01 报纸头版：米纸衬线与规则线（暗色宿主自动转夜纸）">报纸</button>
+        <button type="button" data-style="term" title="02 交易终端：黑底等宽与青红高亮">终端</button>
+        <button type="button" data-style="riso" title="03 孔版印刷：双色叠印、颗粒与海报重影">孔版</button>
+        <button type="button" data-style="glass" title="04 极光玻璃：深底光斑与磨砂玻璃卡片">玻璃</button>
+        <button type="button" data-style="swiss" title="05 瑞士网格：纯白基准线与瑞士红">瑞士</button>
+        <button type="button" data-style="blueprint" title="06 工程蓝图：深蓝图纸、20px青网格与四角取景框">蓝图</button>
+        <button type="button" data-style="jp" title="07 日式编辑：和纸明朝体、宽字距与朱红战印">日式</button>
+        <button type="button" data-style="data" title="08 数据新闻：NYT/Pudding白底、行内排位底纹条与蓝红双色">数新</button>
+        <button type="button" data-style="hmi" title="09 工业仪表：SCADA石板灰、安全黄与高对比色块">仪表</button>
+        <button type="button" data-style="receipt" title="10 热敏小票：Courier等宽、虚线清单与条码">小票</button>
+      </div>
+      <div class="fsctl" id="fs-ctl" role="group" aria-label="字号档位">
+        <button type="button" data-fs="s" title="小字号">A</button>
+        <button type="button" data-fs="m" title="标准字号">A</button>
+        <button type="button" data-fs="l" title="大字号">A</button>
+        <button type="button" data-fs="xl" title="特大字号">A</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app" class="main-container">
+    <div class="loading-box">正在连接 RSI 实时遥测…</div>
+  </main>
+
+  <script type="module" src="/web/js/main.js"></script>
+  <script src="http://127.0.0.1:18920/widget.js" data-project="rsi-board" defer></script>
+</body>
+</html>

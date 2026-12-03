@@ -1,0 +1,613 @@
+"""In-memory mtime/size-cached store with TTL refresh for discovery and Cockpit GPU."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from board.anomalies import detect_anomalies
+from board.benchmarks import BenchmarkStore
+from board.config import BoardConfig
+from board.evolution import build_evolution_report
+from board.harvest import HarvestSubmitManager
+from board.mlebench import MleBenchCatalog, build_mlebench_report
+from board.summaries import SummaryStore
+from board.discovery import (
+    DiscoveredRun,
+    SystemdUnitInfo,
+    discover_disk_runs,
+    discover_runs,
+    discover_systemd_runs,
+)
+from board.grouping import group_runs_by_competition
+from board.parser import (
+    compute_effective_status,
+    compute_last_activity_epoch,
+    compute_summary_signature,
+    parse_run_detail,
+    parse_run_summary,
+    parse_shared_gpu_waiters,
+    read_json_safe,
+    read_log_tail,
+    read_research_report,
+)
+
+_ACTIVE_STATUSES = {"running", "closeout", "crashed"}
+_WINDOW_SECONDS = {
+    "7d": 7 * 86400,
+    "30d": 30 * 86400,
+    "all": None,
+}
+
+
+def _default_cockpit_fetcher(cockpit_url: str, timeout: float) -> Optional[Dict[str, Any]]:
+    url = f"{cockpit_url.rstrip('/')}/api/simple/machines"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _host_aliases(label: str) -> List[str]:
+    low = (label or "").strip().lower()
+    if low in {"gpu16", "local"}:
+        return ["gpu16", "local"]
+    return [low] if low else []
+
+
+def _parse_cockpit_machines(
+    payload: Optional[Dict[str, Any]],
+) -> Tuple[bool, List[Dict[str, Any]], Dict[Tuple[str, int], Dict[str, Any]]]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("machines"), list):
+        return False, [], {}
+
+    machines_out: List[Dict[str, Any]] = []
+    gpu_lookup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+
+    for m in payload["machines"]:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("machine_id") or "").strip().lower()
+        name = str(m.get("name") or mid or "?").strip()
+        probe = m.get("last_probe") if isinstance(m.get("last_probe"), dict) else {}
+        gpus = probe.get("gpus") if isinstance(probe.get("gpus"), list) else []
+
+        total_used_mb = 0.0
+        total_mem_mb = 0.0
+        busy_count = 0
+        util_sum = 0.0
+        gpu_items: List[Dict[str, Any]] = []
+
+        for pos, g in enumerate(gpus):
+            if not isinstance(g, dict):
+                continue
+            idx = g.get("index")
+            g_idx = int(idx) if isinstance(idx, int) else pos
+            used_mb = float(g.get("memory_used_mb") or 0.0)
+            total_mb = float(g.get("memory_total_mb") or 0.0)
+            util_pct = float(g.get("utilization_pct") or 0.0)
+            procs = g.get("processes") or []
+            is_busy = bool(procs) or used_mb >= 2048.0
+            if is_busy:
+                busy_count += 1
+            total_used_mb += used_mb
+            total_mem_mb += total_mb
+            util_sum += util_pct
+
+            g_entry = {
+                "index": g_idx,
+                "name": g.get("name"),
+                "memory_used_mb": round(used_mb, 1),
+                "memory_total_mb": round(total_mb, 1),
+                "utilization_pct": round(util_pct, 1),
+                "temperature_c": g.get("temperature_c"),
+                "busy": is_busy,
+            }
+            gpu_items.append(g_entry)
+
+            for alias in set(_host_aliases(mid) + _host_aliases(name)):
+                gpu_lookup[(alias, g_idx)] = g_entry
+
+        machines_out.append(
+            {
+                "machine_id": mid,
+                "name": name,
+                "current": bool(m.get("current")),
+                "status": probe.get("status") or "unknown",
+                "checked_at": probe.get("checked_at"),
+                "gpu_total": len(gpu_items),
+                "gpu_busy": busy_count,
+                "memory_used_gb": round(total_used_mb / 1024.0, 1),
+                "memory_total_gb": round(total_mem_mb / 1024.0, 1),
+                "avg_utilization_pct": round(util_sum / len(gpu_items), 1) if gpu_items else 0.0,
+                "gpus": gpu_items,
+            }
+        )
+
+    return True, machines_out, gpu_lookup
+
+
+class BoardStateStore:
+    """Thread-safe cache over discovered RSI runs and optional Cockpit GPU status."""
+
+    def __init__(
+        self,
+        config: BoardConfig,
+        systemd_discoverer: Callable[[], List[SystemdUnitInfo]] = discover_systemd_runs,
+        disk_discoverer: Callable[[List[str]], List[str]] = discover_disk_runs,
+        cockpit_fetcher: Callable[[str, float], Optional[Dict[str, Any]]] = _default_cockpit_fetcher,
+        benchmark_store: Optional[BenchmarkStore] = None,
+        summary_store: Optional[SummaryStore] = None,
+        harvest_manager: Optional[HarvestSubmitManager] = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self._systemd_discoverer = systemd_discoverer
+        self._disk_discoverer = disk_discoverer
+        self._cockpit_fetcher = cockpit_fetcher
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._benchmarks = benchmark_store or BenchmarkStore(
+            portfolio_dir=config.portfolio_dir,
+            egguo_registry_path=config.egguo_registry_path,
+            roots=config.roots,
+            cache_path=config.benchmark_cache_path,
+            history_path=config.standings_history_path,
+            proxy_url=config.kaggle_proxy_url,
+            live_ttl_seconds=config.live_kaggle_ttl_seconds,
+            active_ttl_seconds=config.active_kaggle_ttl_seconds,
+            enable_live_kaggle=config.enable_live_kaggle,
+            clock=clock,
+        )
+        self._summaries = summary_store or SummaryStore(
+            portfolio_dir=config.portfolio_dir,
+            cache_path=config.summary_cache_path,
+            proxy_url=config.kaggle_proxy_url,
+            phanthy_api_url=config.phanthy_api_url,
+            phanthy_api_key_path=config.phanthy_api_key_path,
+            primary_model=config.summary_primary_model,
+            fallback_model=config.summary_fallback_model,
+            enable_auto=config.enable_auto_summary,
+            clock=clock,
+        )
+        self._harvest = harvest_manager or HarvestSubmitManager(
+            jobs_path=config.harvest_jobs_path,
+            staging_root=config.harvest_staging_dir,
+            kaggle_python=config.kaggle_python,
+            host_src_path=config.host_src_path,
+            kaggle_owner=config.kaggle_owner,
+            proxy_url=config.kaggle_proxy_url,
+            on_job_scored=self._benchmarks.invalidate_live_competition,
+            clock=clock,
+            start_background=bool(config.harvest_jobs_path is not None),
+        )
+        self._mlebench = MleBenchCatalog(
+            source_dir=config.mlebench_source_dir,
+            data_dir=config.mlebench_data_dir,
+        )
+
+        self._last_systemd_at: float = 0.0
+        self._systemd_units: List[SystemdUnitInfo] = []
+
+        self._last_disk_at: float = 0.0
+        self._disk_run_dirs: List[str] = []
+
+        self._discovered_by_id: Dict[str, DiscoveredRun] = {}
+        self._sig_cache: Dict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+
+        self._last_cockpit_at: float = 0.0
+        self._cockpit_available: bool = False
+        self._cockpit_machines: List[Dict[str, Any]] = []
+        self._cockpit_gpu_lookup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+
+    def _refresh_discovery_locked(self, now: float) -> List[DiscoveredRun]:
+        changed = False
+        if (now - self._last_systemd_at) >= self.config.systemd_ttl_seconds or self._last_systemd_at == 0.0:
+            self._systemd_units = self._systemd_discoverer()
+            self._last_systemd_at = now
+            changed = True
+
+        if (now - self._last_disk_at) >= self.config.disk_ttl_seconds or self._last_disk_at == 0.0:
+            self._disk_run_dirs = self._disk_discoverer(self.config.roots)
+            self._last_disk_at = now
+            changed = True
+
+        if changed or not self._discovered_by_id:
+            runs = discover_runs(
+                self.config.roots,
+                systemd_units=self._systemd_units,
+                disk_run_dirs=self._disk_run_dirs,
+            )
+            self._discovered_by_id = {r.run_id: r for r in runs}
+            # Prune removed runs from signature cache
+            live_real_dirs = {r.run_dir for r in runs}
+            for real_dir in list(self._sig_cache.keys()):
+                if real_dir not in live_real_dirs:
+                    del self._sig_cache[real_dir]
+
+        return list(self._discovered_by_id.values())
+
+    def _refresh_cockpit_locked(self, now: float) -> None:
+        if (now - self._last_cockpit_at) < self.config.cockpit_ttl_seconds and self._last_cockpit_at > 0.0:
+            return
+        payload = self._cockpit_fetcher(
+            self.config.cockpit_url,
+            self.config.cockpit_timeout_seconds,
+        )
+        ok, machines, lookup = _parse_cockpit_machines(payload)
+        self._cockpit_available = ok
+        self._cockpit_machines = machines
+        self._cockpit_gpu_lookup = lookup
+        self._last_cockpit_at = now
+
+    def _build_all_summaries(self, now: float, include_cockpit: bool = True) -> List[Dict[str, Any]]:
+        with self._lock:
+            discovered_list = self._refresh_discovery_locked(now)
+            if include_cockpit:
+                self._refresh_cockpit_locked(now)
+            gpu_lookup = dict(self._cockpit_gpu_lookup)
+
+            summaries: List[Dict[str, Any]] = []
+            for d in discovered_list:
+                sig = compute_summary_signature(d)
+                cached = self._sig_cache.get(d.run_dir)
+                prev_summary = cached[1] if cached is not None else None
+                if cached is not None and cached[0] == sig:
+                    summary = dict(cached[1])
+                    # Re-check dynamic timestamps & process liveness for active/crashed runs
+                    if summary.get("effective_status") in _ACTIVE_STATUSES or summary.get("raw_status") == "running":
+                        st_data, _ = read_json_safe(os.path.join(d.run_dir, "STATE.json"))
+                        st_dict = st_data if isinstance(st_data, dict) else {}
+                        last_act = compute_last_activity_epoch(d.run_dir, d.exp_dir, st_dict)
+                        if last_act is not None:
+                            summary["last_activity_epoch"] = last_act
+                        eff = compute_effective_status(st_dict, d, summary.get("last_activity_epoch"), now)
+                        summary["effective_status"] = eff
+                        if eff in _ACTIVE_STATUSES:
+                            if summary.get("started_epoch") is not None:
+                                summary["elapsed_seconds"] = max(0.0, now - float(summary["started_epoch"]))
+                            if summary.get("deadline_epoch") is not None:
+                                summary["remaining_seconds"] = float(summary["deadline_epoch"]) - now
+                else:
+                    summary = parse_run_summary(
+                        d,
+                        now=now,
+                        cost_tail_bytes=self.config.cost_tail_bytes,
+                        prev_summary=prev_summary,
+                    )
+                    self._sig_cache[d.run_dir] = (sig, dict(summary))
+
+                # Always evaluate anomalies with current wall clock
+                summary["anomalies"] = detect_anomalies(
+                    summary,
+                    now=now,
+                    stall_threshold_seconds=self.config.stall_threshold_seconds,
+                    deadline_warning_seconds=self.config.deadline_warning_seconds,
+                )
+
+                # Enrich GPU slots with Cockpit telemetry (if available)
+                gpu_binding = dict(summary.get("gpu_binding") or {})
+                slots = []
+                for slot in gpu_binding.get("slots") or []:
+                    s_copy = dict(slot)
+                    host = str(s_copy.get("host") or "").lower()
+                    idx = s_copy.get("index")
+                    if idx is not None:
+                        for alias in _host_aliases(host):
+                            live_gpu = gpu_lookup.get((alias, int(idx)))
+                            if live_gpu is not None:
+                                s_copy["live"] = live_gpu
+                                break
+                    slots.append(s_copy)
+                gpu_binding["slots"] = slots
+                summary["gpu_binding"] = gpu_binding
+                summaries.append(summary)
+
+        return summaries
+
+    @staticmethod
+    def _filter_by_window(
+        runs: List[Dict[str, Any]],
+        window: str,
+        now: float,
+        keep_active_and_critical: bool,
+    ) -> List[Dict[str, Any]]:
+        win_sec = _WINDOW_SECONDS.get(window, _WINDOW_SECONDS["7d"])
+        if win_sec is None:
+            return list(runs)
+        cutoff = now - win_sec
+        out: List[Dict[str, Any]] = []
+        for r in runs:
+            is_active = r.get("effective_status") in _ACTIVE_STATUSES
+            has_live_crit = any(
+                a.get("severity") == "critical" and a.get("code") != "RUN_FAILED"
+                for a in (r.get("anomalies") or [])
+            )
+            if keep_active_and_critical and (is_active or has_live_crit):
+                out.append(r)
+                continue
+            ref_ts = r.get("last_activity_epoch") or r.get("started_epoch") or 0.0
+            if float(ref_ts) >= cutoff:
+                out.append(r)
+        return out
+
+    def get_health(self) -> Dict[str, Any]:
+        now = self._clock()
+        summaries = self._build_all_summaries(now, include_cockpit=True)
+        active_count = sum(1 for r in summaries if r.get("effective_status") in _ACTIVE_STATUSES)
+        return {
+            "ok": True,
+            "generated_at": now,
+            "run_count": len(summaries),
+            "active_count": active_count,
+            "cockpit_gpu_available": self._cockpit_available,
+        }
+
+    def get_overview(self, window: str = "7d") -> Dict[str, Any]:
+        now = self._clock()
+        norm_window = window if window in _WINDOW_SECONDS else "7d"
+        all_runs = self._build_all_summaries(now, include_cockpit=True)
+        visible = self._filter_by_window(all_runs, norm_window, now, keep_active_and_critical=True)
+
+        def _sort_key(r: Dict[str, Any]) -> Tuple[int, int, int, float, str]:
+            is_active = 0 if r.get("effective_status") in _ACTIVE_STATUSES else 1
+            anoms = r.get("anomalies") or []
+            crit = sum(1 for a in anoms if a.get("severity") == "critical")
+            warn = sum(1 for a in anoms if a.get("severity") == "warning")
+            act = float(r.get("last_activity_epoch") or r.get("started_epoch") or 0.0)
+            return (is_active, -crit, -warn, -act, str(r.get("run_id") or ""))
+
+        visible.sort(key=_sort_key)
+
+        # Global alerts sorted critical first, then active runs, then latest activity
+        alerts: List[Dict[str, Any]] = []
+        for r in visible:
+            for a in r.get("anomalies") or []:
+                alerts.append(
+                    {
+                        "run_id": r["run_id"],
+                        "run_name": r["name"],
+                        "batch": r["batch"],
+                        "competition": r["competition"],
+                        "effective_status": r["effective_status"],
+                        "last_activity_epoch": r.get("last_activity_epoch"),
+                        **a,
+                    }
+                )
+        alerts.sort(
+            key=lambda al: (
+                0 if al.get("severity") == "critical" else 1,
+                0 if al.get("effective_status") in _ACTIVE_STATUSES else 1,
+                -(float(al.get("last_activity_epoch") or 0.0)),
+                str(al.get("run_id") or ""),
+            )
+        )
+
+        active_runs = [r for r in all_runs if r.get("effective_status") in _ACTIVE_STATUSES]
+        active_requests = sum(int(r.get("model_requests") or 0) for r in active_runs)
+        active_cost_usd = round(
+            sum(float(r.get("cost_usd") or 0.0) for r in active_runs if r.get("cost_usd") is not None),
+            4,
+        )
+        gpu_alloc_set = set()
+        waiter_by_job: Dict[str, Dict[str, Any]] = {}
+        for r in active_runs:
+            for slot in (r.get("gpu_binding") or {}).get("slots") or []:
+                if slot.get("host") is not None and slot.get("index") is not None:
+                    gpu_alloc_set.add(f"{slot['host']}:{slot['index']}")
+            for w in r.get("gpu_waiters") or []:
+                jid = str(w.get("job_id") or "")
+                if jid and jid not in waiter_by_job:
+                    waiter_by_job[jid] = {
+                        **w,
+                        "run_id": r.get("run_id"),
+                        "run_name": r.get("name"),
+                        "competition": r.get("competition"),
+                    }
+        for sched_p in (self.config.shared_gpu_sched_path, self.config.legacy_gpu_sched_path):
+            if not sched_p:
+                continue
+            for w in parse_shared_gpu_waiters(str(sched_p), now=now):
+                jid = str(w.get("job_id") or "")
+                if jid and jid not in waiter_by_job:
+                    waiter_by_job[jid] = dict(w)
+        gpu_waiters = sorted(
+            waiter_by_job.values(),
+            key=lambda x: (x.get("queued_epoch") or 0.0, str(x.get("job_id") or "")),
+        )
+
+        live_alerts = [
+            a
+            for a in alerts
+            if a.get("effective_status") in _ACTIVE_STATUSES or a.get("code") != "RUN_FAILED"
+        ]
+        benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        standings_history = self._benchmarks.get_standings_history(limit_days=60)
+        all_harvest_jobs = self._harvest.list_jobs(limit=None)
+        harvest_queue = self._benchmarks.build_harvest_queue(
+            benchmarks,
+            all_runs,
+            now,
+            harvest_jobs=all_harvest_jobs,
+        )
+        with self._lock:
+            run_dir_map = {rid: d.run_dir for rid, d in self._discovered_by_id.items()}
+        comp_summaries, summary_status = self._summaries.get_snapshot(standings, all_runs, run_dir_map)
+        return {
+            "generated_at": now,
+            "window": norm_window,
+            "cockpit_gpu_available": self._cockpit_available,
+            "summary": {
+                "active_count": len(active_runs),
+                "critical_count": sum(1 for a in alerts if a.get("severity") == "critical"),
+                "warning_count": sum(1 for a in alerts if a.get("severity") == "warning"),
+                "live_critical_count": sum(1 for a in live_alerts if a.get("severity") == "critical"),
+                "live_warning_count": sum(1 for a in live_alerts if a.get("severity") == "warning"),
+                "historical_failed_count": len(alerts) - len(live_alerts),
+                "total_discovered": len(all_runs),
+                "visible_count": len(visible),
+                "active_requests": active_requests,
+                "active_cost_usd": active_cost_usd,
+                "gpu_allocations": sorted(gpu_alloc_set),
+                "gpu_waiters_count": len(gpu_waiters),
+            },
+            "alerts": alerts,
+            "runs": visible,
+            "gpu_machines": list(self._cockpit_machines),
+            "gpu_waiters": gpu_waiters,
+            "benchmarks": benchmarks,
+            "standings": standings,
+            "standings_history": standings_history,
+            "harvest_queue": harvest_queue,
+            "harvest_submit_enabled": self._harvest.is_enabled(),
+            "harvest_jobs": all_harvest_jobs[:30],
+            "benchmark_sync": sync_status,
+            "summaries": comp_summaries,
+            "summary_status": summary_status,
+        }
+
+    def get_competition_summary(self, competition: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
+        now = self._clock()
+        all_runs = self._build_all_summaries(now, include_cockpit=False)
+        _, standings, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        with self._lock:
+            run_dir_map = {rid: d.run_dir for rid, d in self._discovered_by_id.items()}
+        return self._summaries.request_summary(
+            competition,
+            standings=standings,
+            all_runs=all_runs,
+            run_dir_map=run_dir_map,
+            force=refresh,
+        )
+
+    def get_run_detail(self, run_id: str) -> Optional[Dict[str, Any]]:
+        now = self._clock()
+        summaries = self._build_all_summaries(now, include_cockpit=True)
+        by_id = {r["run_id"]: r for r in summaries}
+        summary = by_id.get(run_id)
+        with self._lock:
+            discovered = self._discovered_by_id.get(run_id)
+        if summary is None or discovered is None:
+            return None
+
+        detail = parse_run_detail(
+            discovered,
+            summary=summary,
+            cost_tail_bytes=self.config.cost_tail_bytes,
+            native_tail_bytes=self.config.native_events_tail_bytes,
+        )
+        benchmarks, _, _ = self._benchmarks.build_benchmarks(summaries, _ACTIVE_STATUSES)
+        comp = str(summary.get("competition") or "")
+        detail["benchmark"] = benchmarks.get(comp)
+        if summary.get("is_mlebench") or self._mlebench.get_task_meta(comp) is not None:
+            tmeta = self._mlebench.get_task_meta(comp)
+            detail["mlebench_meta"] = tmeta
+        detail["generated_at"] = now
+        return detail
+
+    def get_run_logs(
+        self,
+        run_id: str,
+        source: str = "events",
+        tail: int = 120,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        now = self._clock()
+        with self._lock:
+            if not self._discovered_by_id:
+                self._refresh_discovery_locked(now)
+            discovered = self._discovered_by_id.get(run_id)
+        if discovered is None:
+            return None, "run_not_found"
+        return read_log_tail(discovered, source=source, tail=tail)
+
+    def get_run_research_report(
+        self,
+        run_id: str,
+        filename: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        now = self._clock()
+        with self._lock:
+            if not self._discovered_by_id:
+                self._refresh_discovery_locked(now)
+            discovered = self._discovered_by_id.get(run_id)
+        if discovered is None:
+            return None, "run_not_found"
+        return read_research_report(discovered, filename)
+
+    def get_harvest_jobs(self) -> Dict[str, Any]:
+        return {
+            "generated_at": self._clock(),
+            "submit_enabled": self._harvest.is_enabled(),
+            "jobs": self._harvest.list_jobs(),
+        }
+
+    def submit_harvest(
+        self,
+        *,
+        competition: str,
+        run_id: str,
+        candidate_id: Optional[str] = None,
+        retry: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        now = self._clock()
+        all_runs = self._build_all_summaries(now, include_cockpit=False)
+        benchmarks, _, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        harvest_queue = self._benchmarks.build_harvest_queue(
+            benchmarks,
+            all_runs,
+            now,
+            harvest_jobs=self._harvest.list_jobs(limit=None),
+        )
+        return self._harvest.enqueue_from_harvest(
+            competition=competition,
+            run_id=run_id,
+            candidate_id=candidate_id,
+            harvest_queue=harvest_queue,
+            benchmarks=benchmarks,
+            retry=retry,
+        )
+
+    def get_evolution(self, window: str = "all") -> Dict[str, Any]:
+        now = self._clock()
+        norm_window = window if window in _WINDOW_SECONDS else "all"
+        all_runs = self._build_all_summaries(now, include_cockpit=False)
+        filtered = self._filter_by_window(all_runs, norm_window, now, keep_active_and_critical=False)
+        benchmarks, _, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        report = build_evolution_report(filtered, benchmarks, window=norm_window)
+        report["generated_at"] = now
+        return report
+
+    def get_mlebench(self) -> Dict[str, Any]:
+        now = self._clock()
+        all_runs = self._build_all_summaries(now, include_cockpit=True)
+        return build_mlebench_report(
+            all_runs=all_runs,
+            catalog=self._mlebench,
+            roots=self.config.roots,
+            now=now,
+        )
+
+    def get_compare(self, window: str = "all") -> Dict[str, Any]:
+        now = self._clock()
+        norm_window = window if window in _WINDOW_SECONDS else "all"
+        all_runs = self._build_all_summaries(now, include_cockpit=False)
+        filtered = self._filter_by_window(all_runs, norm_window, now, keep_active_and_critical=False)
+        competitions = group_runs_by_competition(filtered)
+        benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        for comp in competitions:
+            comp["benchmark"] = benchmarks.get(str(comp.get("competition") or ""))
+        return {
+            "generated_at": now,
+            "window": norm_window,
+            "competitions": competitions,
+            "standings": standings,
+            "benchmark_sync": sync_status,
+        }
