@@ -1,6 +1,7 @@
 """One task-owned admission ledger for every native model request."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from decimal import Decimal, ROUND_CEILING
+import ipaddress
 import json
 import math
 import os
@@ -27,6 +28,12 @@ def _should_bypass_proxy(url):
         return False
     if host in _DIRECT_UPSTREAM_HOSTS:
         return True
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback:
+            return True
+    except ValueError:
+        pass
     if host == 'phanthy.com' or host.endswith('.phanthy.com'):
         return True
     extra = os.environ.get('RSI_MODEL_DIRECT_HOSTS', '')
@@ -611,11 +618,17 @@ class ModelBudget:
                 prefix.with_suffix('.request.json').write_bytes(body)
                 primary_base = active_model_cfg.get('base_url') or budget.config['model']['base_url']
                 fallback_base = active_model_cfg.get('fallback_base_url') or budget.config['model'].get('fallback_base_url')
+                fallback_upstream_model = active_model_cfg.get('fallback_upstream_model') or budget.config['model'].get('fallback_upstream_model')
                 fallback_key = os.environ.get('KAGGLE_AUTO_FALLBACK_API_KEY')
                 use_fallback = bool(fallback_base and fallback_key and time.time() < budget.primary_exhausted_until.get(primary_base, 0.0))
                 active_base = fallback_base if use_fallback else primary_base
                 active_key = fallback_key if use_fallback else key
                 record['upstream'] = 'fallback' if use_fallback else 'primary'
+
+                def _fallback_body():
+                    if not fallback_upstream_model:
+                        return body
+                    return json.dumps({**request, 'model': fallback_upstream_model}, ensure_ascii=False).encode()
 
                 def make_headers(tok):
                     if path == '/v1/responses':
@@ -628,13 +641,14 @@ class ModelBudget:
 
                 url = active_base.rstrip('/') + path
                 headers = make_headers(active_key)
+                req_body = _fallback_body() if use_fallback else body
                 req_timeout = max(1, min(240, budget.config['budget']['deadline_epoch'] - time.time()))
                 timer = sock = None
                 try:
                     remote = None
                     failover_status = None
                     try:
-                        remote = _open_upstream(urllib.request.Request(url, data=body, headers=headers), timeout=req_timeout)
+                        remote = _open_upstream(urllib.request.Request(url, data=req_body, headers=headers), timeout=req_timeout)
                     except urllib.error.HTTPError as error:
                         if (not use_fallback and fallback_base and fallback_key
                                 and error.code in (401, 402, 403, 429, 502, 503, 504)):
@@ -667,7 +681,7 @@ class ModelBudget:
                         fb_url = fallback_base.rstrip('/') + path
                         fb_headers = make_headers(fallback_key)
                         try:
-                            remote = _open_upstream(urllib.request.Request(fb_url, data=body, headers=fb_headers), timeout=req_timeout)
+                            remote = _open_upstream(urllib.request.Request(fb_url, data=_fallback_body(), headers=fb_headers), timeout=req_timeout)
                         except urllib.error.HTTPError as error:
                             remote = error
                     record['http_status'] = remote.status

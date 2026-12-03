@@ -251,12 +251,70 @@ class DirectorModelRoutingAndFailoverTests(unittest.TestCase):
     def test_should_bypass_proxy_for_localhost_and_phanthy(self):
         self.assertTrue(_should_bypass_proxy('http://127.0.0.1:8789/v1/responses'))
         self.assertTrue(_should_bypass_proxy('http://localhost:8789/v1/messages'))
+        self.assertTrue(_should_bypass_proxy('http://172.28.4.3:4000/v1/responses'))
         self.assertTrue(_should_bypass_proxy('https://cloud.phanthy.com/phanrouter/v1/responses'))
         self.assertTrue(_should_bypass_proxy('https://code.phanthy.com/v1/responses'))
         self.assertFalse(_should_bypass_proxy('https://api.openai.com/v1/responses'))
         with patch.dict(os.environ, {'RSI_MODEL_DIRECT_HOSTS': 'oneapi.internal,custom.lan'}):
             self.assertTrue(_should_bypass_proxy('https://sub.custom.lan/v1/responses'))
             self.assertFalse(_should_bypass_proxy('https://api.kaggle.com/v1'))
+
+    def test_fallback_upstream_model_rewrites_model_on_failover_and_cooldown(self):
+        seen_models = {'primary': [], 'fallback': []}
+
+        class Primary402(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                seen_models['primary'].append(data['model'])
+                self.send_response(402)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error":"insufficient quota balance"}')
+
+        class Fallback200(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                seen_models['fallback'].append(data['model'])
+                body = json.dumps({'type': 'response.completed', 'response': {'model': data['model'], 'usage': {'input_tokens': 12, 'output_tokens': 6}}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+
+        p_srv = ThreadingHTTPServer(('127.0.0.1', 0), Primary402)
+        f_srv = ThreadingHTTPServer(('127.0.0.1', 0), Fallback200)
+        threading.Thread(target=p_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=f_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = _base_config(
+                    f'http://127.0.0.1:{p_srv.server_address[1]}',
+                    fallback_url=f'http://127.0.0.1:{f_srv.server_address[1]}',
+                )
+                cfg['model']['fallback_upstream_model'] = 'phanrouter-deepseek-v4.1-flash-1017'
+                with patch.dict(os.environ, {'KAGGLE_AUTO_FALLBACK_API_KEY': 'fb-secret-token'}):
+                    budget = ModelBudget(Path(tmp), cfg)
+                    port = budget.start('pri-secret-token')
+                    try:
+                        st1, _ = _post_gateway(port, 't1', {'model': 'exec-model', 'max_output_tokens': 64})
+                        st2, _ = _post_gateway(port, 't1', {'model': 'exec-model', 'max_output_tokens': 64})
+                        self.assertEqual(st1, 200)
+                        self.assertEqual(st2, 200)
+                        self.assertEqual(seen_models['primary'], ['exec-model'])
+                        self.assertEqual(seen_models['fallback'], ['phanrouter-deepseek-v4.1-flash-1017', 'phanrouter-deepseek-v4.1-flash-1017'])
+                    finally:
+                        budget.close()
+        finally:
+            p_srv.shutdown()
+            p_srv.server_close()
+            f_srv.shutdown()
+            f_srv.server_close()
 
     def test_upstream_error_records_error_detail(self):
         with tempfile.TemporaryDirectory() as tmp:
