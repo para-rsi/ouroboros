@@ -184,18 +184,67 @@ def check_tcb_boundary(changed_paths: list[str], *, scope: str = "agent_l1") -> 
     }
 
 
+def _resolve_verified_git_dir(worktree: Path) -> Path:
+    """Validate `worktree` has its own non-symlink `.git` metadata and return the explicit `--git-dir` path."""
+    wt = Path(worktree)
+    if wt.is_symlink() or not wt.is_dir():
+        raise RuntimeError(f"Refusing invalid or symlink worktree: {wt}")
+    git_meta = wt / ".git"
+    if git_meta.is_symlink() or not git_meta.exists():
+        raise RuntimeError(f"Missing or symlink .git metadata in candidate worktree: {wt}")
+    if git_meta.is_dir():
+        return git_meta.resolve()
+    if git_meta.is_file():
+        first_line = git_meta.read_text(encoding="utf-8", errors="replace").splitlines()
+        if first_line and first_line[0].startswith("gitdir:"):
+            raw_gd = first_line[0].split("gitdir:", 1)[1].strip()
+            gd = Path(raw_gd) if Path(raw_gd).is_absolute() else (wt / raw_gd)
+            if gd.is_symlink() or not gd.is_dir():
+                raise RuntimeError(f"Invalid gitdir pointer in {git_meta}: {raw_gd}")
+            return gd.resolve()
+    raise RuntimeError(f"Unrecognized .git metadata in candidate worktree: {git_meta}")
+
+
+def _candidate_git_cmd(worktree: Path, *args: str) -> list[str]:
+    """Build a hardened git command bound to the candidate's verified `--git-dir` and `--work-tree`."""
+    wt = Path(worktree).resolve()
+    git_dir = _resolve_verified_git_dir(worktree)
+    cmd_args = list(args)
+    if cmd_args and cmd_args[0] == "diff" and "--no-ext-diff" not in cmd_args:
+        cmd_args.insert(1, "--no-ext-diff")
+    return [
+        "git",
+        f"--git-dir={git_dir}",
+        f"--work-tree={wt}",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.pager=cat",
+        "-c", "core.attributesfile=/dev/null",
+        *cmd_args,
+    ]
+
+
+def _candidate_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("GIT_EXTERNAL_DIFF", None)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    return env
+
+
 def _git_changed_files(worktree: Path, base_ref: str) -> list[str]:
+    git_env = _candidate_git_env()
     committed = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--name-only", f"{base_ref}..HEAD"], text=True
+        _candidate_git_cmd(worktree, "diff", "--name-only", f"{base_ref}..HEAD"), text=True, env=git_env
     ).splitlines()
     unstaged = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--name-only"], text=True
+        _candidate_git_cmd(worktree, "diff", "--name-only"), text=True, env=git_env
     ).splitlines()
     staged = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--cached", "--name-only"], text=True
+        _candidate_git_cmd(worktree, "diff", "--cached", "--name-only"), text=True, env=git_env
     ).splitlines()
     untracked = subprocess.check_output(
-        ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], text=True
+        _candidate_git_cmd(worktree, "ls-files", "--others", "--exclude-standard"), text=True, env=git_env
     ).splitlines()
     return sorted({
         p.strip()
@@ -218,6 +267,109 @@ def _scan_symlinks(worktree: Path, *, scope: str = "agent_l1", repo_role: str | 
     return found
 
 
+def _build_gate_candidate_shim(shim: Path, worktree: Path, repo_role: str) -> list[str]:
+    """Create a candidate-pinned import shim + sitecustomize.py isolating Gate A/B from live editable installs."""
+    wt = worktree.resolve()
+    pp_parts: list[str] = [str(shim)]
+    has_agent_shim = False
+    has_rsi_skills = False
+    if repo_role == "agent":
+        ka_dir = (wt / "integrations" / "kaggle-auto").resolve()
+        skills_dir = (wt / "skills").resolve()
+        mem_dir = (wt / "memory").resolve()
+        rsi_skills_dir = (wt / "rsi-skills").resolve()
+        has_rsi_skills = (rsi_skills_dir / "__init__.py").is_file()
+        pkg_roots_lines = [
+            f"    'rsi_agent.methods': pathlib.Path({str(skills_dir)!r}),",
+            f"    'rsi_agent.memory': pathlib.Path({str(mem_dir)!r}),",
+        ]
+        if has_rsi_skills:
+            pkg_roots_lines.append(f"    'rsi_skills': pathlib.Path({str(rsi_skills_dir)!r}),")
+        finder_src = (
+            "import importlib.abc, importlib.machinery, importlib.util, pathlib, sys\n\n"
+            "_PACKAGE_ROOTS = {\n" + "\n".join(pkg_roots_lines) + "\n}\n\n"
+            "class _DirResourceReader:\n"
+            "    def __init__(self, root): self._root = root\n"
+            "    def files(self): return self._root\n\n"
+            "class _DirPackageLoader(importlib.abc.Loader):\n"
+            "    def __init__(self, root): self._root = root\n"
+            "    def create_module(self, spec): return None\n"
+            "    def exec_module(self, module): module.__path__ = [str(self._root)]\n"
+            "    def get_resource_reader(self, fullname): return _DirResourceReader(self._root)\n\n"
+            "class _CandidatePackageFinder(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, fullname, path, target=None):\n"
+            "        for prefix, root in _PACKAGE_ROOTS.items():\n"
+            "            if not root.is_dir(): continue\n"
+            "            if fullname == prefix:\n"
+            "                init_py = root / '__init__.py'\n"
+            "                if init_py.is_file():\n"
+            "                    return importlib.util.spec_from_file_location(fullname, str(init_py), submodule_search_locations=[str(root)])\n"
+            "                spec = importlib.machinery.ModuleSpec(fullname, _DirPackageLoader(root), is_package=True)\n"
+            "                spec.submodule_search_locations = [str(root)]\n"
+            "                return spec\n"
+            "            if fullname.startswith(prefix + '.'):\n"
+            "                rel = fullname[len(prefix) + 1:].split('.')\n"
+            "                base = root.joinpath(*rel)\n"
+            "                init_py = base / '__init__.py'\n"
+            "                if init_py.is_file():\n"
+            "                    return importlib.util.spec_from_file_location(fullname, str(init_py), submodule_search_locations=[str(base)])\n"
+            "                mod_py = base.with_suffix('.py')\n"
+            "                if mod_py.is_file():\n"
+            "                    return importlib.util.spec_from_file_location(fullname, str(mod_py))\n"
+            "        return None\n\n"
+            "def install():\n"
+            "    for f in list(sys.meta_path):\n"
+            "        if type(f).__name__ == '_CandidatePackageFinder':\n"
+            "            sys.meta_path.remove(f)\n"
+            "    sys.meta_path.insert(0, _CandidatePackageFinder())\n"
+        )
+        (shim / "_rsi_candidate_finder.py").write_text(finder_src, encoding="utf-8")
+        pkg = shim / "rsi_agent"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text(
+            f"import _rsi_candidate_finder\n_rsi_candidate_finder.install()\n__path__ = [{str(ka_dir)!r}]\n",
+            encoding="utf-8",
+        )
+        if has_rsi_skills:
+            rs_pkg = shim / "rsi_skills"
+            rs_pkg.mkdir(parents=True, exist_ok=True)
+            (rs_pkg / "__init__.py").write_text(
+                "import importlib, sys, _rsi_candidate_finder\n"
+                "_rsi_candidate_finder.install()\n"
+                "sys.modules.pop('rsi_skills', None)\n"
+                "_real = importlib.import_module('rsi_skills')\n"
+                "globals().update(_real.__dict__)\n"
+                "sys.modules['rsi_skills'] = _real\n",
+                encoding="utf-8",
+            )
+        has_agent_shim = True
+        for p in (wt, ka_dir, wt / "tests"):
+            if str(p) not in pp_parts:
+                pp_parts.append(str(p))
+    else:
+        for p in (wt, wt / "src", wt / "control" / "kaggle19-baseline-20261024"):
+            if str(p) not in pp_parts:
+                pp_parts.append(str(p))
+
+    strip_prefixes = ["__editable___rsi_agent", "__editable___rsi_research_host", "__editable___rsi_ml"]
+    if has_rsi_skills:
+        strip_prefixes.append("__editable___rsi_skills")
+    sitecust = (
+        "import sys\n"
+        f"sys.meta_path[:] = [f for f in sys.meta_path if not str(getattr(f, '__module__', '')).startswith({tuple(strip_prefixes)!r})]\n"
+    )
+    if has_agent_shim:
+        sitecust += (
+            "try:\n"
+            "    import _rsi_candidate_finder\n"
+            "    _rsi_candidate_finder.install()\n"
+            "except Exception:\n"
+            "    pass\n"
+        )
+    (shim / "sitecustomize.py").write_text(sitecust, encoding="utf-8")
+    return pp_parts
+
+
 def _run_live_smokes(
     worktree: Path,
     venv_python: Path,
@@ -225,6 +377,7 @@ def _run_live_smokes(
     *,
     scope: str = "agent_l1",
     repo_role: str | None = None,
+    py_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run real, non-mocked probes against the candidate worktree code.
 
@@ -269,8 +422,9 @@ print(json.dumps({"ok": True, "checks": {"l2_py_compile": f"pass({compiled})"}})
         parsed["checks"]["tcb_negative_guard"] = "pass"
         return {"passed": True, "duration_s": dt, "checks": parsed["checks"]}
 
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(worktree / "integrations" / "kaggle-auto")
+    env = dict(py_env) if py_env is not None else os.environ.copy()
+    if py_env is None:
+        env["PYTHONPATH"] = str(worktree / "integrations" / "kaggle-auto")
     probe_code = r"""
 import json, pathlib, sys, tempfile
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "integrations" / "kaggle-auto"))
@@ -367,17 +521,21 @@ def verify_worktree(
     *,
     scope: str = "agent_l1",
     trusted_gate_script: Path | None = None,
+    candidate_pythonpath: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run independent Gate 0 (TCB), Gate 1 (zero symlinks), Gate A (tests), Gate B (smokes)."""
-    worktree = worktree.resolve()
+    raw_worktree = Path(worktree)
+    _resolve_verified_git_dir(raw_worktree)
+    worktree = raw_worktree.resolve()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     gate_script = (trusted_gate_script or Path(__file__)).resolve()
+    git_env = _candidate_git_env()
 
-    head_commit = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
-    branch = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    head_commit = subprocess.check_output(_candidate_git_cmd(worktree, "rev-parse", "HEAD"), text=True, env=git_env).strip()
+    branch = subprocess.check_output(_candidate_git_cmd(worktree, "rev-parse", "--abbrev-ref", "HEAD"), text=True, env=git_env).strip()
     dirty_lines = [
-        ln for ln in subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"], text=True).splitlines()
+        ln for ln in subprocess.check_output(_candidate_git_cmd(worktree, "status", "--porcelain"), text=True, env=git_env).splitlines()
         if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
     ]
 
@@ -391,71 +549,97 @@ def verify_worktree(
     syms = _scan_symlinks(worktree, scope=scope, repo_role=repo_role)
     gate1 = {"passed": len(syms) == 0, "symlinks": syms}
 
-    # Gate A: Full unit test suite against worktree code (keyed on actual repo_role, NOT scope,
-    # so L2 patches on the Agent repo always import & test the candidate worktree rather than main!)
-    t0 = time.time()
-    py_env = os.environ.copy()
-    with tempfile.TemporaryDirectory() as shim_dir:
-        shim = Path(shim_dir)
-        if repo_role == "agent":
-            pkg = shim / "rsi_agent"
-            pkg.mkdir()
-            (pkg / "__init__.py").write_text(
-                f"__path__ = [{str(worktree / 'integrations' / 'kaggle-auto')!r}]\n",
-                encoding="utf-8",
+    # Short-circuit: NEVER execute candidate code in Gate A or Gate B when Gate 0 or Gate 1 failed!
+    if not gate0["passed"] or not gate1["passed"]:
+        reasons = []
+        if not gate0["passed"]:
+            reasons.append("gate0_tcb_boundary failed")
+        if not gate1["passed"]:
+            reasons.append("gate1_zero_symlinks failed")
+        reason_msg = "; ".join(reasons)
+        gate_a = {
+            "passed": False,
+            "skipped": True,
+            "runner": "skipped",
+            "returncode": -1,
+            "duration_s": 0.0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "tail": f"SKIPPED: {reason_msg} (refusing to execute candidate code)",
+        }
+        gate_b = {
+            "passed": False,
+            "skipped": True,
+            "duration_s": 0.0,
+            "stderr": f"SKIPPED: {reason_msg} (refusing to execute candidate code)",
+        }
+    else:
+        # Gate A: Full unit test suite against worktree code (keyed on actual repo_role, NOT scope,
+        # so L2 patches on the Agent repo always import & test the candidate worktree rather than main!)
+        t0 = time.time()
+        py_env = os.environ.copy()
+        py_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        with tempfile.TemporaryDirectory() as shim_dir:
+            shim = Path(shim_dir)
+            if candidate_pythonpath:
+                pp_entries = list(candidate_pythonpath)
+                if repo_role == "agent" and str(worktree / "tests") not in pp_entries:
+                    pp_entries.append(str(worktree / "tests"))
+                elif repo_role == "host" and str(worktree / "control" / "kaggle19-baseline-20261024") not in pp_entries:
+                    pp_entries.append(str(worktree / "control" / "kaggle19-baseline-20261024"))
+            else:
+                pp_entries = _build_gate_candidate_shim(shim, worktree, repo_role)
+            existing_pp = py_env.get("PYTHONPATH", "")
+            py_env["PYTHONPATH"] = ":".join(pp_entries + ([existing_pp] if existing_pp else []))
+            has_pytest = subprocess.run(
+                [str(venv_python), "-c", "import pytest"], capture_output=True, env=py_env
+            ).returncode == 0
+            test_target = "tests" if (worktree / "tests").is_dir() else "."
+            cmd_a = (
+                [str(venv_python), "-m", "pytest", "-q", test_target]
+                if has_pytest
+                else [str(venv_python), "-m", "unittest", "discover", "-s", test_target]
             )
-            for subpkg, rel_target in (("methods", "skills"), ("memory", "memory")):
-                sp = pkg / subpkg
-                sp.mkdir()
-                (sp / "__init__.py").write_text(
-                    f"__path__ = [{str(worktree / rel_target)!r}]\n",
-                    encoding="utf-8",
-                )
-            py_env["PYTHONPATH"] = f"{shim}:{worktree}:{worktree / 'integrations' / 'kaggle-auto'}:{worktree / 'tests'}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
-        else:
-            py_env["PYTHONPATH"] = f"{worktree}:{worktree / 'src'}:{worktree / 'control' / 'kaggle19-baseline-20261024'}:{py_env.get('PYTHONPATH', '')}".rstrip(":")
-        has_pytest = subprocess.run(
-            [str(venv_python), "-c", "import pytest"], capture_output=True, env=py_env
-        ).returncode == 0
-        test_target = "tests" if (worktree / "tests").is_dir() else "."
-        cmd_a = (
-            [str(venv_python), "-m", "pytest", "-q", test_target]
-            if has_pytest
-            else [str(venv_python), "-m", "unittest", "discover", "-s", test_target]
-        )
-        proc = subprocess.run(
-            cmd_a,
-            cwd=str(worktree),
-            capture_output=True,
-            text=True,
-            env=py_env,
-            timeout=600,
-        )
-    dt_a = round(time.time() - t0, 2)
-    tail_a = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-12:])
-    m_pass = re.search(r"(\d+)\s+passed", tail_a)
-    m_ran = re.search(r"Ran\s+(\d+)\s+tests?", tail_a)
-    m_fail = re.search(r"(?:(\d+)\s+failed|failures=(\d+)|errors=(\d+))", tail_a)
-    passed_cnt = int(m_pass.group(1)) if m_pass else (int(m_ran.group(1)) if (m_ran and proc.returncode == 0) else 0)
-    failed_cnt = 0 if proc.returncode == 0 else (int(next((g for g in m_fail.groups() if g), 1)) if m_fail else 1)
-    gate_a = {
-        "passed": proc.returncode == 0,
-        "runner": "pytest" if has_pytest else "unittest",
-        "returncode": proc.returncode,
-        "duration_s": dt_a,
-        "passed_count": passed_cnt,
-        "failed_count": failed_cnt,
-        "tail": tail_a,
-    }
+            proc = subprocess.run(
+                cmd_a,
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                env=py_env,
+                timeout=600,
+            )
+            dt_a = round(time.time() - t0, 2)
+            tail_a = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-12:])
+            m_pass = re.search(r"(\d+)\s+passed", tail_a)
+            m_ran = re.search(r"Ran\s+(\d+)\s+tests?", tail_a)
+            m_fail = re.search(r"(?:(\d+)\s+failed|failures=(\d+)|errors=(\d+))", tail_a)
+            passed_cnt = int(m_pass.group(1)) if m_pass else (int(m_ran.group(1)) if (m_ran and proc.returncode == 0) else 0)
+            failed_cnt = 0 if proc.returncode == 0 else (int(next((g for g in m_fail.groups() if g), 1)) if m_fail else 1)
+            gate_a = {
+                "passed": proc.returncode == 0,
+                "runner": "pytest" if has_pytest else "unittest",
+                "returncode": proc.returncode,
+                "duration_s": dt_a,
+                "passed_count": passed_cnt,
+                "failed_count": failed_cnt,
+                "tail": tail_a,
+            }
 
-    # Gate B: Real non-mocked smoke probes (keyed on repo_role so Agent L2 runs Agent smokes on candidate worktree)
-    gate_b = _run_live_smokes(worktree, venv_python, live_network=live_network, scope=scope, repo_role=repo_role)
+            # Gate B: Real non-mocked smoke probes using the same candidate shim environment
+            gate_b = _run_live_smokes(
+                worktree,
+                venv_python,
+                live_network=live_network,
+                scope=scope,
+                repo_role=repo_role,
+                py_env=py_env,
+            )
 
     diff_stat = subprocess.check_output(
-        ["git", "-C", str(worktree), "diff", "--stat", base_ref], text=True
+        _candidate_git_cmd(worktree, "diff", "--stat", base_ref), text=True, env=git_env
     ).strip()
     untracked_list = subprocess.check_output(
-        ["git", "-C", str(worktree), "ls-files", "--others", "--exclude-standard"], text=True
+        _candidate_git_cmd(worktree, "ls-files", "--others", "--exclude-standard"), text=True, env=git_env
     ).splitlines()
     if untracked_list:
         extra = "\n".join(f" [new] {u}" for u in untracked_list if u != "USYS_PROPOSAL_BRIEF.md")
@@ -581,24 +765,25 @@ def promote_worktree(
             "Promotion refused: L2 Host/Ops PR requires explicit confirm_l2_review=True after human diff inspection"
         )
 
-    head = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+    git_env = _candidate_git_env()
+    head = subprocess.check_output(_candidate_git_cmd(worktree, "rev-parse", "HEAD"), text=True, env=git_env).strip()
     if head != report.get("head_commit"):
         raise RuntimeError(f"Promotion refused: worktree HEAD {head} != verified commit {report.get('head_commit')}")
 
     dirty = [
-        ln for ln in subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"], text=True).splitlines()
+        ln for ln in subprocess.check_output(_candidate_git_cmd(worktree, "status", "--porcelain"), text=True, env=git_env).splitlines()
         if ln.strip() and not ln.strip().endswith("USYS_PROPOSAL_BRIEF.md")
     ]
     if dirty:
         raise RuntimeError(f"Promotion refused: worktree has uncommitted changes: {dirty[:5]}")
 
-    branch = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    branch = subprocess.check_output(_candidate_git_cmd(worktree, "rev-parse", "--abbrev-ref", "HEAD"), text=True, env=git_env).strip()
     if branch == "main":
         raise RuntimeError("Promotion refused: worktree must be an isolated branch, never main")
 
     sub_commit = ""
-    if (worktree / "rsi-skills").exists():
-        sub_commit = subprocess.check_output(["git", "-C", str(worktree / "rsi-skills"), "rev-parse", "HEAD"], text=True).strip()
+    if (worktree / "rsi-skills" / ".git").exists():
+        sub_commit = subprocess.check_output(_candidate_git_cmd(worktree / "rsi-skills", "rev-parse", "HEAD"), text=True, env=git_env).strip()
 
     reg = _safe_load_json(registry_path)
     pairs_key = "registered_pairs" if (isinstance(reg, dict) and isinstance(reg.get("registered_pairs"), dict)) else (

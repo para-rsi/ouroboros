@@ -349,6 +349,8 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
         min_gap_ratio = 0.01
 
     comp_tree_raw = str(getattr(args, "competition_tree", "") or "").strip()
+    if comp_tree_raw and Path(comp_tree_raw).expanduser().is_symlink():
+        raise ValueError(f"Refusing symlink --competition-tree: {comp_tree_raw}")
     res_diag_raw = str(getattr(args, "residual_diagnosis", "") or "").strip()
     if comp_tree_raw and res_diag_raw and Path(comp_tree_raw).resolve() != Path(res_diag_raw).resolve():
         raise ValueError(
@@ -454,6 +456,8 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
 
 
 def _initialize_competition_tree(args, run_root: Path, tree_path: Path) -> str | None:
+    if Path(tree_path).is_symlink():
+        raise ValueError(f"Refusing symlink --competition-tree: {tree_path}")
     ka_dir = args.agent_source.resolve() / "integrations" / "kaggle-auto"
     init_env = dict(os.environ)
     init_env["PYTHONPATH"] = f"{ka_dir}:{init_env.get('PYTHONPATH', '')}".rstrip(":")
@@ -614,10 +618,12 @@ def main(argv: list[str] | None = None) -> int:
     if goal_bytes > 2048:
         print(f"WARNING: GOAL.md is {goal_bytes} bytes (>2048 B soft cap)", file=sys.stderr)
 
+    comp_tree_str = str(getattr(args, "competition_tree", "") or "").strip()
+    if comp_tree_str and Path(comp_tree_str).expanduser().is_symlink():
+        raise SystemExit(f"Refusing symlink --competition-tree: {comp_tree_str}")
     run_root = args.run_dir.resolve()
     run_root.mkdir(parents=True, exist_ok=True)
-    comp_tree_str = str(getattr(args, "competition_tree", "") or "").strip()
-    comp_tree_p = Path(comp_tree_str).resolve() if comp_tree_str else None
+    comp_tree_p = Path(comp_tree_str).expanduser().resolve() if comp_tree_str else None
     if comp_tree_p is not None and not comp_tree_p.is_file() and not args.auto_init_tree:
         raise SystemExit(f"Missing --competition-tree file: {comp_tree_p} (pass --auto-init-tree to compile from earlier runs)")
     if args.gpu_host and not args.gpu_pool_policy:

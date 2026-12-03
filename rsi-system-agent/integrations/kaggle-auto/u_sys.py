@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -60,6 +63,26 @@ compare_replay_decisions = u_sys_replay.compare_replay_decisions
 replay_decision_case = u_sys_replay.replay_decision_case
 
 
+def _has_non_editable_installed_package(pkg_name: str, python_exe: Path | None = None) -> bool:
+    """Return True if `pkg_name` is installed as a regular non-editable package under site-packages."""
+    if python_exe is not None and Path(python_exe).is_file():
+        probe = (
+            "import importlib.util, pathlib, sys; "
+            f"sp = importlib.util.find_spec({pkg_name!r}); "
+            "orig = getattr(sp, 'origin', None) if sp else None; "
+            "ok = bool(orig and ('site-packages' in pathlib.Path(orig).parts or 'dist-packages' in pathlib.Path(orig).parts)); "
+            "raise SystemExit(0 if ok else 1)"
+        )
+        proc = subprocess.run([str(python_exe), "-c", probe], capture_output=True, check=False)
+        return proc.returncode == 0
+    sp = importlib.util.find_spec(pkg_name)
+    orig = getattr(sp, "origin", None) if sp else None
+    if not orig:
+        return False
+    parts = Path(orig).parts
+    return "site-packages" in parts or "dist-packages" in parts
+
+
 def prepare_worktree(
     repo_root: Path,
     base_ref: str,
@@ -69,11 +92,15 @@ def prepare_worktree(
     skills_reference: Path | None = None,
     *,
     scope: str = "agent_l1",
+    venv_python: Path | None = None,
 ) -> dict[str, Any]:
     if scope not in tcb_gate.VALID_SCOPES:
         raise ValueError(f"Unknown scope {scope!r}; expected one of {sorted(tcb_gate.VALID_SCOPES)}")
     repo_root = repo_root.resolve()
-    worktree_dir = worktree_dir.resolve()
+    raw_wt = Path(worktree_dir)
+    if raw_wt.is_symlink():
+        raise ValueError(f"Refusing symlink worktree_dir: {raw_wt}")
+    worktree_dir = raw_wt.resolve()
     branch = f"usys/{proposal_id}"
 
     if worktree_dir.exists():
@@ -117,7 +144,7 @@ def prepare_worktree(
         text=True,
     )
     ref_sub = skills_reference or (repo_root / "rsi-skills")
-    if (ref_sub / ".git").exists() and (worktree_dir / ".gitmodules").exists():
+    if (worktree_dir / ".gitmodules").exists():
         sub_sha_proc = subprocess.run(
             ["git", "-C", str(worktree_dir), "rev-parse", "--verify", "HEAD:rsi-skills"],
             capture_output=True,
@@ -125,40 +152,47 @@ def prepare_worktree(
             check=False,
         )
         sub_sha = sub_sha_proc.stdout.strip() if sub_sha_proc.returncode == 0 else ""
-        sub_dest = worktree_dir / "rsi-skills"
         if sub_sha:
-            if sub_dest.is_dir() and not any(sub_dest.iterdir()):
-                sub_dest.rmdir()
-            if not sub_dest.exists():
-                subprocess.run(
-                    ["git", "clone", "--no-hardlinks", "--local", "--no-checkout", str(ref_sub), str(sub_dest)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                has_sub = subprocess.run(
-                    ["git", "-C", str(sub_dest), "cat-file", "-e", f"{sub_sha}^{{commit}}"],
-                    capture_output=True,
-                    check=False,
-                ).returncode == 0
-                if not has_sub:
+            if (ref_sub / ".git").exists():
+                sub_dest = worktree_dir / "rsi-skills"
+                if sub_dest.is_dir() and not any(sub_dest.iterdir()):
+                    sub_dest.rmdir()
+                if not sub_dest.exists():
                     subprocess.run(
-                        ["git", "-C", str(sub_dest), "fetch", "--no-tags", str(ref_sub), sub_sha],
+                        ["git", "clone", "--no-hardlinks", "--local", "--no-checkout", str(ref_sub), str(sub_dest)],
                         check=True,
                         capture_output=True,
                         text=True,
                     )
-                subprocess.run(
-                    ["git", "-C", str(sub_dest), "checkout", "--detach", sub_sha],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                subprocess.run(
-                    ["git", "-C", str(sub_dest), "remote", "remove", "origin"],
-                    check=False,
-                    capture_output=True,
-                    text=True,
+                    has_sub = subprocess.run(
+                        ["git", "-C", str(sub_dest), "cat-file", "-e", f"{sub_sha}^{{commit}}"],
+                        capture_output=True,
+                        check=False,
+                    ).returncode == 0
+                    if not has_sub:
+                        subprocess.run(
+                            ["git", "-C", str(sub_dest), "fetch", "--no-tags", str(ref_sub), sub_sha],
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                    subprocess.run(
+                        ["git", "-C", str(sub_dest), "checkout", "--detach", sub_sha],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(sub_dest), "remote", "remove", "origin"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+            elif not _has_non_editable_installed_package("rsi_skills", python_exe=venv_python):
+                shutil.rmtree(worktree_dir, ignore_errors=True)
+                raise RuntimeError(
+                    f"Locked offline submodule rsi-skills ({sub_sha[:12]}) is not initialized at {ref_sub} "
+                    "and no non-editable installed rsi_skills dependency is available"
                 )
 
     base_commit = subprocess.check_output(
@@ -199,6 +233,7 @@ def prepare_worktree(
         "base_commit": base_commit,
         "worktree_dir": str(worktree_dir),
         "brief_path": str(brief_path),
+        "isolated_clone": True,
     }
 
 
@@ -452,7 +487,22 @@ def build_wave_pack(
         wlines.append(f"- **[{f['severity'].upper()}] `{f['id']}`** (`{f['layer']}`): {f['summary']} (runs: {', '.join(f['runs_affected'])})")
 
     extra_rows: list[tuple[str, int]] = []
-    for raw_ep in (extra_evidence_paths or []):
+    filtered_extra: list[Path] = list(extra_evidence_paths or [])
+    if filtered_extra:
+        if __package__:
+            from .plugins import u_runner as _u_runner
+        else:
+            from plugins import u_runner as _u_runner
+        all_fb = _u_runner._collect_all_forbidden_ro_roots(
+            roots,
+            extra_evidence_paths=filtered_extra,
+        )
+        filtered_extra, _ = _u_runner._collect_safe_extra_evidence_paths(
+            filtered_extra,
+            workspace=None,
+            forbidden_roots=all_fb,
+        )
+    for raw_ep in filtered_extra:
         ep = Path(raw_ep).resolve()
         if ep.is_file():
             try:

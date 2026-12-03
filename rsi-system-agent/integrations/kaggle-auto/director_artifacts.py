@@ -68,6 +68,29 @@ def _bundle_dir_stat_sig(bundle_dir):
         return None
 
 
+def _type_b_dir_selected_stat_sig(target_dir, submission_filename=None):
+    """Fast metadata signature for the actual Type B file selected inside `target_dir` (including read-only CSV symlinks)."""
+    try:
+        root = Path(target_dir).resolve()
+        if not root.is_dir():
+            return None
+        probe_names = (
+            [submission_filename] if submission_filename
+            else ['submission.csv', 'submission.parquet', 'submission.zip']
+        )
+        for name in probe_names:
+            sub = root / name
+            if sub.is_file():
+                st = sub.stat()
+                resolved = str(sub.resolve(strict=False))
+                return hashlib.sha256(
+                    f'type_b\0{name}\0{resolved}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0'.encode('utf-8')
+                ).hexdigest()
+        return 'type_b:none'
+    except OSError:
+        return None
+
+
 def _bundle_dir_sha256(bundle_dir):
     """Match Host rsi_ml.mid_publisher._compute_bundle_fingerprint byte-for-byte."""
     try:
@@ -433,8 +456,12 @@ def _cached_delivery_artifact_info(controller, path, submission_filename=None, *
         return {'file': None, 'sha256': None}
     res_str = str(p.resolve())
     is_k = bool(is_kernels_only)
-    # For directories, include a metadata-only tree signature so in-place file edits invalidate cached SHA.
-    tree_sig = _bundle_dir_stat_sig(p) if p.is_dir() else None
+    # For directories, include a metadata-only signature matching the exact bytes hashed by _delivery_artifact_info:
+    # Type C hashes the bundle tree (excluding external symlinks), while Type B hashes the selected submission file (including symlinks).
+    if p.is_dir():
+        tree_sig = _bundle_dir_stat_sig(p) if is_k else _type_b_dir_selected_stat_sig(p, submission_filename)
+    else:
+        tree_sig = None
     # Reuse persisted delivery_identity on candidate record when full stat/tree signature matches.
     if isinstance(rec, dict):
         saved_id = rec.get('delivery_identity')

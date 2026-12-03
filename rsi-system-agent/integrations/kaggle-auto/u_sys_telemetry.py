@@ -292,7 +292,12 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     tiers_collapsed = bool(tiers_cfg and std_model and frt_model and std_model == frt_model)
     max_output_tokens = (cfg.get("budget") or {}).get("max_output_tokens") if isinstance(cfg.get("budget"), dict) else None
 
-    # Workspaces: check all local + remote + native per-task workspace roots (deduplicated by resolved path!)
+    # Infer platform early so Darvin-only native workspace scan branches do not alter Kaggle F-06 denominator.
+    _early_mid_comp = (_safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}).get("competition")
+    _, _early_platform, _ = _infer_competition_and_run_name(run_root, cfg, _early_mid_comp)
+
+    # Workspaces: check all local + remote workspace roots (deduplicated by resolved path!);
+    # Darvin-only native task workspace scan branches are strictly scoped to platform == "darvin".
     ws_roots = [
         p for p in (
             run_root / "gpu-runtime" / "workspaces",
@@ -311,24 +316,25 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 if rp not in seen_ws:
                     seen_ws.add(rp)
                     workspaces.append(p)
-    tasks_dir = run_dir / "tasks"
-    if tasks_dir.is_dir():
-        for td in sorted(tasks_dir.iterdir()):
-            ws_p = td / "workspace"
-            if ws_p.is_dir():
-                rp = ws_p.resolve()
-                if rp not in seen_ws:
-                    seen_ws.add(rp)
-                    workspaces.append(ws_p)
-    for _, t_obj in task_pairs:
-        ws_raw = t_obj.get("workspace")
-        if isinstance(ws_raw, str) and ws_raw.strip():
-            ws_p = Path(ws_raw.strip())
-            if ws_p.is_dir():
-                rp = ws_p.resolve()
-                if rp not in seen_ws:
-                    seen_ws.add(rp)
-                    workspaces.append(ws_p)
+    if _early_platform == "darvin":
+        tasks_dir = run_dir / "tasks"
+        if tasks_dir.is_dir():
+            for td in sorted(tasks_dir.iterdir()):
+                ws_p = td / "workspace"
+                if ws_p.is_dir():
+                    rp = ws_p.resolve()
+                    if rp not in seen_ws:
+                        seen_ws.add(rp)
+                        workspaces.append(ws_p)
+        for _, t_obj in task_pairs:
+            ws_raw = t_obj.get("workspace")
+            if isinstance(ws_raw, str) and ws_raw.strip():
+                ws_p = Path(ws_raw.strip())
+                if ws_p.is_dir():
+                    rp = ws_p.resolve()
+                    if rp not in seen_ws:
+                        seen_ws.add(rp)
+                        workspaces.append(ws_p)
     assets = _inspect_assets(run_dir, workspaces)
 
     # Real executor tier request share from COST.json (catches frontier overuse hidden behind standard default!)
@@ -409,6 +415,7 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         startpoint_lineage=sp_lineage,
         fallback_t0_dev=darvin_t0_ref,
         fallback_parent_dev=darvin_parent_ref,
+        platform=platform,
     )
     selection_audit_info = _inspect_selection_quality(run_dir, state, cfg, cands, mid, dev, sign)
 
@@ -898,6 +905,7 @@ def _inspect_dev_scores(
     startpoint_lineage: dict[str, Any] | None = None,
     fallback_t0_dev: float | None = None,
     fallback_parent_dev: float | None = None,
+    platform: str = "kaggle",
 ) -> dict[str, Any]:
     # Best local dev score across verified candidates (plus t0 dev baseline & artifact path for stranded-winner checks)
     best_dev_score: float | None = None
@@ -952,16 +960,29 @@ def _inspect_dev_scores(
         thresh_ref = ((cfg.get("task") or {}).get("metrics") or {}).get("threshold_reference")
         if isinstance(thresh_ref, (int, float)):
             t0_dev_score = float(thresh_ref)
-    if t0_dev_score is None and isinstance(startpoint_lineage, dict):
-        hist = startpoint_lineage.get("historical_anchor")
-        if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
-            t0_dev_score = float(hist["dev_score"])
-    if t0_dev_score is None and isinstance(fallback_t0_dev, (int, float)):
-        t0_dev_score = float(fallback_t0_dev)
-    if t0_dev_score is None and isinstance(startpoint_lineage, dict):
-        rp_ref = startpoint_lineage.get("runnable_code_parent")
-        if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
-            t0_dev_score = float(rp_ref["dev_score"])
+    if platform == "darvin":
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            hist = startpoint_lineage.get("historical_anchor")
+            if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
+                t0_dev_score = float(hist["dev_score"])
+        if t0_dev_score is None and isinstance(fallback_t0_dev, (int, float)):
+            t0_dev_score = float(fallback_t0_dev)
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            rp_ref = startpoint_lineage.get("runnable_code_parent")
+            if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
+                t0_dev_score = float(rp_ref["dev_score"])
+    else:
+        # Kaggle preserves original precedence: runnable_code_parent before historical_anchor.
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            rp_ref = startpoint_lineage.get("runnable_code_parent")
+            if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
+                t0_dev_score = float(rp_ref["dev_score"])
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            hist = startpoint_lineage.get("historical_anchor")
+            if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
+                t0_dev_score = float(hist["dev_score"])
+        if t0_dev_score is None and isinstance(fallback_t0_dev, (int, float)):
+            t0_dev_score = float(fallback_t0_dev)
     if best_dev_candidate and not best_dev_artifact_path:
         c_slug = best_dev_candidate.replace(":", "-")
         cand_dir = run_dir / "candidates" / c_slug

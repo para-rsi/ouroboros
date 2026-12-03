@@ -501,7 +501,9 @@ def extract_cv_lb_calibration(run_roots: list[Path]) -> dict[str, Any]:
             )
             entry = {
                 "run_name": run_name,
+                "run_root": str(run_root),
                 "competition": comp,
+                "platform": platform,
                 "mode": mode,
                 "task_id": tid,
                 "candidate_id": cid_rec or matched_cid_via_sha or cand_name,
@@ -664,29 +666,53 @@ def extract_account_sync_todo(
     run_summaries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Identify pool-account scored leaders and stranded unsubmitted local winners needing review."""
-    darvin_run_names = {
+    darvin_run_roots = {
+        str(Path(rs["run_root"]).resolve())
+        for rs in (run_summaries or [])
+        if rs.get("run_root")
+        and (rs.get("platform") == "darvin" or str(rs.get("competition") or "").lower().startswith("darvin-"))
+    }
+    kaggle_run_names = {
+        str(rs.get("run_name") or "")
+        for rs in (run_summaries or [])
+        if rs.get("platform") != "darvin" and not str(rs.get("competition") or "").lower().startswith("darvin-")
+    }
+    darvin_only_run_names = {
         str(rs.get("run_name") or "")
         for rs in (run_summaries or [])
         if rs.get("platform") == "darvin" or str(rs.get("competition") or "").lower().startswith("darvin-")
-    }
+    } - kaggle_run_names
+
     by_run: dict[str, list[dict[str, Any]]] = {}
     for p in list(cal.get("pairs") or []) + list(cal.get("lb_only_records") or []):
-        by_run.setdefault(p["run_name"], []).append(p)
-    todos: list[dict[str, Any]] = []
-    for rname, plist in sorted(by_run.items()):
-        if rname in darvin_run_names or any(
-            str(p.get("platform") or "").lower() == "darvin"
-            or str(p.get("competition") or "").lower().startswith("darvin-")
-            for p in plist
-        ):
+        rec_platform = str(p.get("platform") or "").lower()
+        rec_comp = str(p.get("competition") or "").lower()
+        if rec_platform == "darvin" or rec_comp.startswith("darvin-"):
             continue
+        rec_root_raw = p.get("run_root")
+        if rec_root_raw:
+            try:
+                rec_root_norm = str(Path(rec_root_raw).resolve())
+            except OSError:
+                rec_root_norm = str(rec_root_raw)
+            if rec_root_norm in darvin_run_roots:
+                continue
+            group_key = rec_root_norm
+        else:
+            if not rec_platform and str(p.get("run_name") or "") in darvin_only_run_names:
+                continue
+            group_key = f"{p.get('run_name') or ''}::{p.get('competition') or ''}"
+        by_run.setdefault(group_key, []).append(p)
+    todos: list[dict[str, Any]] = []
+    for _gkey, plist in sorted(by_run.items(), key=lambda kv: (str(kv[1][0].get("run_name") or ""), kv[0])):
+        rname = str(plist[0].get("run_name") or "")
         mode = plist[0]["mode"]
         sign = 1.0 if mode == "max" else -1.0
         best = max(plist, key=lambda x: sign * float(x["real_lb"]))
         owner = str(best.get("kaggle_owner") or "")
         beat_t0 = best.get("delta_lb_vs_t0") is None or float(best["delta_lb_vs_t0"]) > 0
         if owner and owner.lower() != primary_owner.lower() and beat_t0:
-            todos.append({
+            item = {
                 "run_name": rname,
                 "competition": best["competition"],
                 "mode": mode,
@@ -699,7 +725,10 @@ def extract_account_sync_todo(
                 "submission_ref": best.get("submission_ref"),
                 "artifact_path": best.get("artifact_path"),
                 "action": f"Verify compliance & sync to primary `{primary_owner}` if above current primary LB",
-            })
+            }
+            if best.get("run_root"):
+                item["run_root"] = best["run_root"]
+            todos.append(item)
 
     stranded: list[dict[str, Any]] = []
     darvin_only = bool(run_summaries) and all(
