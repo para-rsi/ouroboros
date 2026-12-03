@@ -105,7 +105,7 @@ def _mid_ledger_receipts(controller):
     try:
         st = ledger_path.stat()
         cache = controller._artifact_cache()
-        key = ('mid_ledger', str(ledger_path.resolve()), st.st_size, st.st_mtime_ns)
+        key = ('mid_ledger', str(ledger_path.resolve()), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         if key in cache:
             return cache[key]
         raw = read_json(ledger_path)
@@ -350,7 +350,10 @@ def _all_candidate_records(controller, scores=None, ledger_receipts=None):
 def _candidate_delivery_shas(controller, rec, deliv_path, sub_name, is_kernels_cfg):
     """Return lowercase SHA256 set for a candidate's own registered or Host-validated deliverable."""
     shas = set()
-    if isinstance(rec, dict) and isinstance(rec.get('delivery_identity'), dict):
+    deliv_exists = bool(deliv_path and Path(deliv_path).exists())
+    # Only reuse persisted delivery_identity directly when the deliverable path is no longer on disk;
+    # whenever the path exists on disk, always validate/recompute via _cached_delivery_artifact_info.
+    if not deliv_exists and isinstance(rec, dict) and isinstance(rec.get('delivery_identity'), dict):
         saved_id = rec['delivery_identity']
         if bool(saved_id.get('is_kernels_only')) == is_kernels_cfg and saved_id.get('sha256'):
             shas.add(str(saved_id['sha256']).lower())
@@ -422,9 +425,10 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
     is_kernels_cfg = controller._is_kernels_only_competition()
     cand = (result or {}).get('candidate') or {}
     deliv_path = cand.get('delivery_path') or cand.get('path')
+    deliv_exists_on_disk = bool(deliv_path and Path(deliv_path).exists())
     default_file = Path(deliv_path).name if deliv_path else None
     default_sha = None
-    if isinstance(rec, dict) and isinstance(rec.get('delivery_identity'), dict):
+    if not deliv_exists_on_disk and isinstance(rec, dict) and isinstance(rec.get('delivery_identity'), dict):
         saved_id = rec['delivery_identity']
         if bool(saved_id.get('is_kernels_only')) == is_kernels_cfg:
             if saved_id.get('file'):
@@ -489,16 +493,16 @@ def _resolve_candidate_lb(controller, tid, rec_id, result, *, source=None, rec=N
             exact_keys.update({str(rec_id), f'{tid}::{rec_id}', f"{tid}::{str(rec_id).replace(':', '-')}"})
         seen_idx = set()
         cand_shas = set()
+        if deliv_exists_on_disk:
+            deliv_info = controller._cached_delivery_artifact_info(
+                deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
+            )
+            if deliv_info.get('file'):
+                default_file = deliv_info['file']
+            if deliv_info.get('sha256'):
+                default_sha = deliv_info['sha256']
         if default_sha or deliv_path:
             cand_shas = _candidate_delivery_shas(controller, rec, deliv_path, sub_name, is_kernels_cfg)
-            if deliv_path and not default_sha and cand_shas:
-                deliv_info = controller._cached_delivery_artifact_info(
-                    deliv_path, sub_name, rec=rec, is_kernels_only=is_kernels_cfg,
-                )
-                if deliv_info.get('file'):
-                    default_file = deliv_info['file']
-                if deliv_info.get('sha256'):
-                    default_sha = deliv_info['sha256']
         # (a) Exact explicit `candidate_record_id` match.
         for idx_r, r in enumerate(receipts):
             if rec_id and r.get('candidate_record_id') == rec_id:

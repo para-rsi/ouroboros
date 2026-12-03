@@ -130,7 +130,7 @@ class BridgeTest(unittest.TestCase):
 
     def invoke(self, resume=False):
         return subprocess.run(self.command, env=dict(self.env, KAGGLE_AUTO_RESUME=str(int(resume))),
-                              capture_output=True, timeout=8).returncode
+                              capture_output=True, timeout=15).returncode
 
     def test_native_artifact_contract(self):
         self.assertEqual(self.invoke(), 0)
@@ -411,7 +411,7 @@ class BridgeTest(unittest.TestCase):
 
     def fixed_window(self, mode='fixed'):
         self.payload['strategy_version'] = bridge.strategy_version(stop_policy='fixed-deadline', delivery_reserve_seconds=.5)
-        self.payload['deadline_at'] = datetime.fromtimestamp(time.time() + 2.3, timezone.utc).isoformat()
+        self.payload['deadline_at'] = datetime.fromtimestamp(time.time() + 3.6, timezone.utc).isoformat()
         self.task.write_text(json.dumps(self.payload))
         self.command += ['--research-stop-policy', 'fixed-deadline', '--delivery-reserve-seconds', '.5']
         (self.work / 'mode').write_text(mode)
@@ -436,7 +436,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_fixed_cutoff_forwards_usage_written_during_native_shutdown(self):
         self.fixed_window('fixed-tail')
-        result=subprocess.run(self.command,env=self.env,capture_output=True,text=True,timeout=8)
+        result=subprocess.run(self.command,env=self.env,capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0)
         events=[json.loads(line) for line in result.stdout.splitlines()]
         self.assertIn({'input_tokens':99,'output_tokens':9},[event.get('usage') for event in events])

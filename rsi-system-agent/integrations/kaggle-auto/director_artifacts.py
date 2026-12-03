@@ -60,8 +60,33 @@ def _bundle_dir_stat_sig(bundle_dir):
             if not p.is_file():
                 continue
             st = p.stat()
-            digest.update(f'{p.relative_to(root).as_posix()}\0{st.st_size}\0{st.st_mtime_ns}\0'.encode('utf-8'))
+            digest.update(
+                f'{p.relative_to(root).as_posix()}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0'.encode('utf-8')
+            )
         return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _type_b_dir_selected_stat_sig(target_dir, submission_filename=None):
+    """Fast metadata signature for the actual Type B file selected inside `target_dir` (including read-only CSV symlinks)."""
+    try:
+        root = Path(target_dir).resolve()
+        if not root.is_dir():
+            return None
+        probe_names = (
+            [submission_filename] if submission_filename
+            else ['submission.csv', 'submission.parquet', 'submission.zip']
+        )
+        for name in probe_names:
+            sub = root / name
+            if sub.is_file():
+                st = sub.stat()
+                resolved = str(sub.resolve(strict=False))
+                return hashlib.sha256(
+                    f'type_b\0{name}\0{resolved}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0'.encode('utf-8')
+                ).hexdigest()
+        return 'type_b:none'
     except OSError:
         return None
 
@@ -414,7 +439,7 @@ def _cached_file_sha256(controller, path):
         return None
     if not p.is_file():
         return None
-    key = ('file', str(p.resolve()), st.st_size, st.st_mtime_ns)
+    key = ('file', str(p.resolve()), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     cache = controller._artifact_cache()
     if key not in cache:
         cache[key] = _file_sha256_full(p)
@@ -431,36 +456,44 @@ def _cached_delivery_artifact_info(controller, path, submission_filename=None, *
         return {'file': None, 'sha256': None}
     res_str = str(p.resolve())
     is_k = bool(is_kernels_only)
-    # For directories, include a metadata-only tree signature so in-place file edits invalidate cached SHA.
-    tree_sig = _bundle_dir_stat_sig(p) if p.is_dir() else None
-    # Reuse persisted delivery_identity on candidate record when stat/tree signature matches.
+    # For directories, include a metadata-only signature matching the exact bytes hashed by _delivery_artifact_info:
+    # Type C hashes the bundle tree (excluding external symlinks), while Type B hashes the selected submission file (including symlinks).
+    if p.is_dir():
+        tree_sig = _bundle_dir_stat_sig(p) if is_k else _type_b_dir_selected_stat_sig(p, submission_filename)
+    else:
+        tree_sig = None
+    # Reuse persisted delivery_identity on candidate record when full stat/tree signature matches.
     if isinstance(rec, dict):
         saved_id = rec.get('delivery_identity')
         if (isinstance(saved_id, dict)
                 and saved_id.get('path') == res_str
+                and saved_id.get('ino') == st.st_ino
                 and saved_id.get('size') == st.st_size
                 and saved_id.get('mtime_ns') == st.st_mtime_ns
+                and saved_id.get('ctime_ns') == st.st_ctime_ns
                 and saved_id.get('tree_sig') == tree_sig
                 and saved_id.get('submission_filename') == submission_filename
                 and bool(saved_id.get('is_kernels_only')) == is_k):
             return {'file': saved_id.get('file'), 'sha256': saved_id.get('sha256')}
-    key = ('deliv', res_str, st.st_size, st.st_mtime_ns, tree_sig, submission_filename, is_k)
+    key = ('deliv', res_str, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, tree_sig, submission_filename, is_k)
     cache = controller._artifact_cache()
     if key not in cache:
-        info = _delivery_artifact_info(p, submission_filename, is_kernels_only=is_k)
-        cache[key] = info
-        if isinstance(rec, dict):
-            rec['delivery_identity'] = {
-                'path': res_str,
-                'size': st.st_size,
-                'mtime_ns': st.st_mtime_ns,
-                'tree_sig': tree_sig,
-                'submission_filename': submission_filename,
-                'is_kernels_only': is_k,
-                'file': info['file'],
-                'sha256': info['sha256'],
-            }
-    return cache[key]
+        cache[key] = _delivery_artifact_info(p, submission_filename, is_kernels_only=is_k)
+    info = cache[key]
+    if isinstance(rec, dict):
+        rec['delivery_identity'] = {
+            'path': res_str,
+            'ino': st.st_ino,
+            'size': st.st_size,
+            'mtime_ns': st.st_mtime_ns,
+            'ctime_ns': st.st_ctime_ns,
+            'tree_sig': tree_sig,
+            'submission_filename': submission_filename,
+            'is_kernels_only': is_k,
+            'file': info['file'],
+            'sha256': info['sha256'],
+        }
+    return info
 
 
 def _cached_zip_find_member_by_sha256(controller, zip_path, target_sha256):
@@ -473,7 +506,7 @@ def _cached_zip_find_member_by_sha256(controller, zip_path, target_sha256):
         return None
     if not p.is_file() or p.suffix.lower() != '.zip':
         return None
-    key = ('zip_member', str(p.resolve()), st.st_size, st.st_mtime_ns, str(target_sha256).lower())
+    key = ('zip_member', str(p.resolve()), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, str(target_sha256).lower())
     cache = controller._artifact_cache()
     if key not in cache:
         cache[key] = _zip_find_member_by_sha256(p, target_sha256)

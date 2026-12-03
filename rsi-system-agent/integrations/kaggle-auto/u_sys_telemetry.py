@@ -48,6 +48,123 @@ def _safe_file_sha256(path: str | Path | None) -> str | None:
         return None
 
 
+def _infer_competition_and_run_name(run_root: Path, cfg: dict[str, Any], mid_competition: Any) -> tuple[str, str, str]:
+    """Infer canonical competition ID, platform ('darvin'|'kaggle'), and readable run_name."""
+    inferred = ""
+    try:
+        if __package__:
+            from .plugins import u_runner as _u_runner
+        else:
+            from plugins import u_runner as _u_runner
+        inferred = _u_runner._infer_run_competition(run_root) or ""
+    except Exception:
+        inferred = ""
+    competition = str(
+        mid_competition
+        or inferred
+        or cfg.get("competition")
+        or (cfg.get("mid_submissions") or {}).get("competition")
+        or run_root.name
+    )
+    platform = "darvin" if competition.lower().startswith("darvin-") else "kaggle"
+    run_name = run_root.name
+    if (
+        run_root.name == "launch"
+        and run_root.parent.name
+        and ((run_root.parent / "DARVIN_CASE.json").is_file() or (run_root.parent / "ROUND.json").is_file())
+    ):
+        run_name = run_root.parent.name
+    return competition, platform, run_name
+
+
+def _load_darvin_round_doc(run_root: Path) -> dict[str, Any]:
+    for cand in (run_root / "ROUND.json", run_root.parent / "ROUND.json"):
+        doc = _safe_load_json(cand)
+        if isinstance(doc, dict):
+            return doc
+    return {}
+
+
+def _extract_darvin_reference_scores(run_root: Path, cfg: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Extract (t0_dev_score, runnable_parent_dev_score) from ROUND.json or T0_REFERENCE.json."""
+    t0_ref: float | None = None
+    parent_ref: float | None = None
+
+    round_doc = _load_darvin_round_doc(run_root)
+    if round_doc:
+        for k in ("t0_dev_score", "t0_reference_score", "t0_reference"):
+            if isinstance(round_doc.get(k), (int, float)):
+                t0_ref = float(round_doc[k])
+                break
+        for k in ("runnable_parent_dev_score", "parent_dev_score", "baseline_dev_score", "startpoint_dev_score"):
+            if isinstance(round_doc.get(k), (int, float)):
+                parent_ref = float(round_doc[k])
+                break
+        sl = round_doc.get("startpoint_lineage")
+        if isinstance(sl, dict):
+            rp = sl.get("runnable_code_parent")
+            if parent_ref is None and isinstance(rp, dict) and isinstance(rp.get("dev_score"), (int, float)):
+                parent_ref = float(rp["dev_score"])
+            ha = sl.get("historical_anchor")
+            if t0_ref is None and isinstance(ha, dict) and isinstance(ha.get("dev_score"), (int, float)):
+                t0_ref = float(ha["dev_score"])
+        # Generic neutral text fallback in ROUND.json rules/question/hypothesis
+        if t0_ref is None or parent_ref is None:
+            chunks: list[str] = []
+            for k in ("question", "hypothesis"):
+                if isinstance(round_doc.get(k), str):
+                    chunks.append(round_doc[k])
+            if isinstance(round_doc.get("rules"), list):
+                chunks.extend(str(r) for r in round_doc["rules"] if isinstance(r, str))
+            blob = "\n".join(chunks)
+            if t0_ref is None:
+                m_t0 = re.search(r"T0_REFERENCE\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)", blob)
+                if m_t0:
+                    try:
+                        t0_ref = float(m_t0.group(1))
+                    except ValueError:
+                        pass
+            if parent_ref is None:
+                m_par = re.search(
+                    r"(?:已知基线|起点基线|startpoint baseline|runnable[_ ]parent[_ ]dev)\s*(?:为|[:=])?\s*([0-9]+(?:\.[0-9]+)?)",
+                    blob,
+                    re.I,
+                )
+                if m_par:
+                    try:
+                        parent_ref = float(m_par.group(1))
+                    except ValueError:
+                        pass
+
+    if t0_ref is None:
+        ref_candidates: list[Path] = []
+        eval_cmd = (cfg.get("evaluation") or {}).get("command") or []
+        if isinstance(eval_cmd, list):
+            for idx, tok in enumerate(eval_cmd):
+                if tok == "--reference" and idx + 1 < len(eval_cmd):
+                    ref_candidates.append(Path(str(eval_cmd[idx + 1])))
+        ref_candidates.extend([
+            run_root / "host-only" / "T0_REFERENCE.json",
+            run_root.parent / "host-only" / "T0_REFERENCE.json",
+        ])
+        for rp in ref_candidates:
+            if not rp.is_file():
+                continue
+            rdoc = _safe_load_json(rp)
+            if isinstance(rdoc, dict):
+                for k in ("t0_dev_score", "case_mean_score", "dev_score", "score", "value"):
+                    if isinstance(rdoc.get(k), (int, float)):
+                        t0_ref = float(rdoc[k])
+                        break
+                if t0_ref is None:
+                    ev_exp = (cfg.get("evaluation") or {}).get("expected") or {}
+                    if isinstance(ev_exp, dict) and str(ev_exp.get("mode") or "").lower() == "gsb_pairwise":
+                        t0_ref = 0.5
+                if t0_ref is not None:
+                    break
+    return t0_ref, parent_ref
+
+
 def _load_startpoint_lineage(run_dir: Path, cfg: dict[str, Any]) -> dict[str, Any] | None:
     lineage: dict[str, Any] = {}
     for fp in (
@@ -175,7 +292,12 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
     tiers_collapsed = bool(tiers_cfg and std_model and frt_model and std_model == frt_model)
     max_output_tokens = (cfg.get("budget") or {}).get("max_output_tokens") if isinstance(cfg.get("budget"), dict) else None
 
-    # Workspaces: check all local + remote workspace roots (deduplicated by resolved path!)
+    # Infer platform early so Darvin-only native workspace scan branches do not alter Kaggle F-06 denominator.
+    _early_mid_comp = (_safe_load_json(run_dir / "control" / "MID_LEDGER.json") or {}).get("competition")
+    _, _early_platform, _ = _infer_competition_and_run_name(run_root, cfg, _early_mid_comp)
+
+    # Workspaces: check all local + remote workspace roots (deduplicated by resolved path!);
+    # Darvin-only native task workspace scan branches are strictly scoped to platform == "darvin".
     ws_roots = [
         p for p in (
             run_root / "gpu-runtime" / "workspaces",
@@ -194,6 +316,25 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
                 if rp not in seen_ws:
                     seen_ws.add(rp)
                     workspaces.append(p)
+    if _early_platform == "darvin":
+        tasks_dir = run_dir / "tasks"
+        if tasks_dir.is_dir():
+            for td in sorted(tasks_dir.iterdir()):
+                ws_p = td / "workspace"
+                if ws_p.is_dir():
+                    rp = ws_p.resolve()
+                    if rp not in seen_ws:
+                        seen_ws.add(rp)
+                        workspaces.append(ws_p)
+        for _, t_obj in task_pairs:
+            ws_raw = t_obj.get("workspace")
+            if isinstance(ws_raw, str) and ws_raw.strip():
+                ws_p = Path(ws_raw.strip())
+                if ws_p.is_dir():
+                    rp = ws_p.resolve()
+                    if rp not in seen_ws:
+                        seen_ws.add(rp)
+                        workspaces.append(ws_p)
     assets = _inspect_assets(run_dir, workspaces)
 
     # Real executor tier request share from COST.json (catches frontier overuse hidden behind standard default!)
@@ -261,8 +402,21 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         or (last_event_epoch if state.get("status") not in ("running", "active", None) else now_ep)
     )
     mid_competition, now_ep, mid = _inspect_mid(run_dir, state, cfg, sign, start_ep_run=start_ep_run, end_ep_run=end_ep_run)
+    competition, platform, run_name = _infer_competition_and_run_name(run_root, cfg, mid_competition)
     sp_lineage = _load_startpoint_lineage(run_dir, cfg)
-    dev = _inspect_dev_scores(run_dir, cfg, cands, sign, startpoint_lineage=sp_lineage)
+    darvin_t0_ref, darvin_parent_ref = (
+        _extract_darvin_reference_scores(run_root, cfg) if platform == "darvin" else (None, None)
+    )
+    dev = _inspect_dev_scores(
+        run_dir,
+        cfg,
+        cands,
+        sign,
+        startpoint_lineage=sp_lineage,
+        fallback_t0_dev=darvin_t0_ref,
+        fallback_parent_dev=darvin_parent_ref,
+        platform=platform,
+    )
     selection_audit_info = _inspect_selection_quality(run_dir, state, cfg, cands, mid, dev, sign)
 
     elapsed_minutes = (
@@ -283,18 +437,13 @@ def inspect_single_run(run_root: Path) -> dict[str, Any]:
         if (float(gpu_budget) > 0 and gpu_used <= 0.0 and elapsed_minutes is not None and elapsed_minutes >= 25.0)
         else None
     )
-    competition = str(
-        mid_competition
-        or cfg.get("competition")
-        or (cfg.get("mid_submissions") or {}).get("competition")
-        or run_root.name
-    )
     cost_closed_epoch_set = cost.get("closed_epoch") is not None
 
     return {
-        "run_name": run_root.name,
+        "run_name": run_name,
         "run_root": str(run_root),
         "competition": competition,
+        "platform": platform,
         "mode": mode,
         "metric": metric,
         "status": state.get("status"),
@@ -747,7 +896,17 @@ def _inspect_mid(run_dir: Path, state: dict, cfg: dict, sign: float, *, start_ep
     }
 
 
-def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float, *, startpoint_lineage: dict[str, Any] | None = None) -> dict[str, Any]:
+def _inspect_dev_scores(
+    run_dir: Path,
+    cfg: dict,
+    cands: list,
+    sign: float,
+    *,
+    startpoint_lineage: dict[str, Any] | None = None,
+    fallback_t0_dev: float | None = None,
+    fallback_parent_dev: float | None = None,
+    platform: str = "kaggle",
+) -> dict[str, Any]:
     # Best local dev score across verified candidates (plus t0 dev baseline & artifact path for stranded-winner checks)
     best_dev_score: float | None = None
     best_dev_candidate: str | None = None
@@ -801,14 +960,29 @@ def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float, *, s
         thresh_ref = ((cfg.get("task") or {}).get("metrics") or {}).get("threshold_reference")
         if isinstance(thresh_ref, (int, float)):
             t0_dev_score = float(thresh_ref)
-    if t0_dev_score is None and isinstance(startpoint_lineage, dict):
-        rp_ref = startpoint_lineage.get("runnable_code_parent")
-        if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
-            t0_dev_score = float(rp_ref["dev_score"])
-    if t0_dev_score is None and isinstance(startpoint_lineage, dict):
-        hist = startpoint_lineage.get("historical_anchor")
-        if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
-            t0_dev_score = float(hist["dev_score"])
+    if platform == "darvin":
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            hist = startpoint_lineage.get("historical_anchor")
+            if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
+                t0_dev_score = float(hist["dev_score"])
+        if t0_dev_score is None and isinstance(fallback_t0_dev, (int, float)):
+            t0_dev_score = float(fallback_t0_dev)
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            rp_ref = startpoint_lineage.get("runnable_code_parent")
+            if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
+                t0_dev_score = float(rp_ref["dev_score"])
+    else:
+        # Kaggle preserves original precedence: runnable_code_parent before historical_anchor.
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            rp_ref = startpoint_lineage.get("runnable_code_parent")
+            if isinstance(rp_ref, dict) and isinstance(rp_ref.get("dev_score"), (int, float)):
+                t0_dev_score = float(rp_ref["dev_score"])
+        if t0_dev_score is None and isinstance(startpoint_lineage, dict):
+            hist = startpoint_lineage.get("historical_anchor")
+            if isinstance(hist, dict) and isinstance(hist.get("dev_score"), (int, float)):
+                t0_dev_score = float(hist["dev_score"])
+        if t0_dev_score is None and isinstance(fallback_t0_dev, (int, float)):
+            t0_dev_score = float(fallback_t0_dev)
     if best_dev_candidate and not best_dev_artifact_path:
         c_slug = best_dev_candidate.replace(":", "-")
         cand_dir = run_dir / "candidates" / c_slug
@@ -825,6 +999,8 @@ def _inspect_dev_scores(run_dir: Path, cfg: dict, cands: list, sign: float, *, s
         rp = startpoint_lineage.get("runnable_code_parent")
         if isinstance(rp, dict) and isinstance(rp.get("dev_score"), (int, float)):
             runnable_parent_dev = float(rp["dev_score"])
+    if runnable_parent_dev is None and isinstance(fallback_parent_dev, (int, float)):
+        runnable_parent_dev = float(fallback_parent_dev)
     best_non_t0_dev = max(non_t0_dev_scores, key=lambda x: sign * x) if non_t0_dev_scores else None
     return {
         "t0_dev_score": t0_dev_score,
