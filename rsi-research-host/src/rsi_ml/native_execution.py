@@ -146,14 +146,37 @@ def build_codex_cli(request):
         auto_compact = DEFAULT_CODEX_AUTO_COMPACT_LIMIT
     else:
         auto_compact = max(1, int(ctx_window * 0.85))
-    offline = bool(request.get('offline') or native.get('offline') or cli.get('offline')
-                   or native.get('network') in (False, 'none', 'disabled', 'offline'))
-    raw_ws = (cli.get('web_search') or native.get('codex_web_search')
-              or native.get('web_search') or request.get('web_search')
-              or os.environ.get('RSI_CODEX_WEB_SEARCH'))
-    web_search = 'disabled' if (auth_mode != 'chatgpt' or offline) else (str(raw_ws).strip().lower() if raw_ws else 'live')
-    if web_search not in ('disabled', 'live', 'cached'):
-        raise ValueError('Unsupported codex web_search: ' + str(web_search))
+    def _flag_on(v):
+        return v if isinstance(v, bool) else (bool(v) if isinstance(v, (int, float)) else str(v or '').strip().lower() in ('1', 'true', 'yes', 'on'))
+    def _net_blocked(layer):
+        if _flag_on(layer.get('offline')) or _flag_on(layer.get('network_disabled')):
+            return True
+        net = layer.get('network')
+        return net is False or net == 0 or (isinstance(net, str) and net.strip().lower() in ('none', 'off', 'disabled', 'offline', 'isolated', 'false', '0'))
+    def _empty_public_hosts(layer):
+        if 'public_hosts' not in layer:
+            return False
+        ph = layer.get('public_hosts')
+        if isinstance(ph, (list, tuple, set)):
+            return not any(str(h or '').strip() for h in ph)
+        return not (str(ph).strip() if isinstance(ph, str) else bool(ph))
+    offline = any(_net_blocked(layer) or _empty_public_hosts(layer) for layer in (request, native, cli))
+    raw_ws = next((c for c in (cli.get('web_search'), native.get('codex_web_search'),
+                               native.get('web_search'), request.get('web_search')) if c is not None), None)
+    if raw_ws is None:
+        env_ws = os.environ.get('RSI_CODEX_WEB_SEARCH')
+        if env_ws is not None and env_ws.strip() != '':
+            raw_ws = env_ws
+    if auth_mode != 'chatgpt' or offline:
+        web_search = 'disabled'
+    elif raw_ws is None:
+        web_search = 'live'
+    else:
+        if not isinstance(raw_ws, str):
+            raise ValueError('Unsupported codex web_search value')
+        web_search = raw_ws.strip().lower()
+        if web_search not in ('disabled', 'live', 'cached'):
+            raise ValueError('Unsupported codex web_search: ' + web_search)
     values = {'model': cli['model'],
         'model_provider': 'openai' if auth_mode == 'chatgpt' else 'rsi-task',
         'model_reasoning_effort': reasoning_effort, 'model_context_window': ctx_window,
