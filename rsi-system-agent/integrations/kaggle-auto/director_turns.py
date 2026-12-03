@@ -372,7 +372,7 @@ def start_director(controller):
     if goal_file.is_file():
         context['goal_md'] = goal_file.read_text(encoding='utf-8')
     if controller._is_competition():
-        context['two_anchor_brief_md'] = director_views.render_two_anchor_brief(config=controller.config, state=controller.state, ranking=ranking, health=health, budget=context['remaining_budget'], gpu_stats=gpu_stats, mid_feedback=context.get('mid_feedback'), root=controller.root, view=controller.config.get('director_view'))
+        context['two_anchor_brief_md'] = director_views.render_two_anchor_brief(config=controller.config, state=controller.state, ranking=ranking, health=health, budget=context['remaining_budget'], gpu_stats=gpu_stats, mid_feedback=context.get('mid_submissions') or context.get('mid_feedback'), root=controller.root)
         prior_docs = controller._collect_prior_findings_docs()
         if prior_docs:
             context['prior_findings_docs'] = prior_docs
@@ -454,7 +454,7 @@ def start_director(controller):
         prev_cands = set(prev_ds.get('seen_candidate_ids') or [])
         changed_tids = [tid for tid, sig in task_sigs.items() if prev_sigs.get(tid) != sig]
         active_tasks = {tid: feedback[tid] for tid, e in controller.state['tasks'].items() if e['status'] in ('pending', 'running', 'evaluating')}
-        changed_tasks = {tid: feedback[tid] for tid in changed_tids if tid in feedback}
+        changed_tasks = {tid: feedback[tid] for tid in changed_tids if tid in feedback and tid not in active_tasks}
         new_candidates = [c for c in context['candidate_pool'] if c.get('id') not in prev_cands]
         recent_decs = dict(list(decisions.items())[-3:])
         prev_in = max(int(prev_ds.get('last_input_tokens') or 0), int(prev_ds.get('max_input_tokens') or 0))
@@ -495,6 +495,8 @@ def start_director(controller):
             delta_ctx['exploration_health'] = context['exploration_health']
         if 'archive_frontier' in context:
             delta_ctx['archive_frontier'] = context['archive_frontier']
+        if controller._is_competition():
+            delta_ctx = {k: delta_ctx[k] for k in ('delta_update', 'revision', 'previous_revision', 'phase', 'decision_path', 'director_notes_path', 'live_state_path', 'live_budget_path') if k in delta_ctx} | {k: delta_ctx[k] for k in ('active_tasks', 'changed_tasks', 'new_candidates', 'last_rejection', 'session_context_tokens', 'session_rotation_limit', 'handbook_consolidation_hint') if delta_ctx.get(k)} | ({'board_path': context['shared_board_path']} if context.get('shared_board_path') else {})
         prev_research_ids = set(prev_ds.get('seen_research_ids') or [])
         new_research_ids = [rid for rid in seen_research_ids if rid not in prev_research_ids]
         if context.get('research_archive_md') and (
@@ -506,10 +508,11 @@ def start_director(controller):
         if controller.state['phase'] == 'closeout':
             delta_ctx['candidate_pool'] = context['candidate_pool']
         prompt = (
-            ((context.get('two_anchor_brief_md') or '').strip() + '\n\n' if context.get('two_anchor_brief_md') else '') +
             '复用同一 Director 原生会话（增量事实更新；冻结 P/M 与既有历史已在会话上下文中，无需重复通读；'
+            '按需读取已挂载的 BOARD.md / STATE.json / COST.json / MID_FEEDBACK.json；'
             '请持续通过 notes_delta 维护 DIRECTOR_NOTES.md 手册以备会话轮换无损交接）。'
             '基于以下最新反馈与余额，将当前 revision 的完整 DECISION JSON 写入 decision_path 并结构化返回。\n'
+            + ((context.get('two_anchor_brief_md') or '').strip() + '\n' if context.get('two_anchor_brief_md') else '')
             + json.dumps(delta_ctx, ensure_ascii=False)
         )
         session_id = prev_ds['session']

@@ -1,14 +1,14 @@
 """Exploration telemetry and the shared progress board."""
 
 import csv
-import hashlib, io, sys
+from decimal import Decimal, InvalidOperation; import hashlib, sys
 import json
 import math
 from pathlib import Path
 import re
 import time
 
-from rsi_agent.bridge import read_json
+from rsi_agent.bridge import read_json, write_json
 from rsi_agent.director_inputs import resolve_startpoint_lineage
 from rsi_agent.director_outcomes import TERMINAL
 from rsi_agent.director_ranking import primary_score
@@ -231,17 +231,29 @@ def _exploration_health(controller, scores=None, ranking=None):
     elif hist_anchor and type(hist_anchor.get('dev_score')) in (int, float) and math.isfinite(hist_anchor['dev_score']):
         t0_dev_val = float(hist_anchor['dev_score'])
 
-    running_dev = runnable_parent_dev if runnable_parent_dev is not None else t0_dev_val
-    running_pub, running_mg = t0_pub_val, 0.0
+    running_dev = None
+    running_pub = t0_pub_val
+    running_mg = 0.0
     for rec in candidates:
-        is_t0 = rec.get('source') == 'host_qualified_startpoint'
-        if not is_t0 and (tasks.get(rec.get('task_id', '')) or {}).get('status') not in TERMINAL: continue
-        ret = rec.get('return') or {}
-        dv, _ = controller._primary_score(ret)
-        if dv is not None:
-            if is_t0 and t0_dev_val is None: t0_dev_val = dv
-            if running_dev is None or sign * (dv - running_dev) > 1e-9: running_dev = dv
-        if mg_key and (mg_val := controller._marginal_gain(ret, mg_key)) is not None and mg_val > running_mg: running_mg = mg_val
+        if rec.get('source') == 'host_qualified_startpoint':
+            dv, _ = controller._primary_score(rec.get('return') or {})
+            if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
+                running_dev = dv
+                if t0_dev_val is None:
+                    t0_dev_val = dv
+            if mg_key:
+                mg0 = controller._marginal_gain(rec.get('return') or {}, mg_key)
+                if mg0 is not None and mg0 > running_mg:
+                    running_mg = mg0
+    if running_dev is None and runnable_parent_dev is not None:
+        running_dev = runnable_parent_dev
+    elif running_dev is None and t0_dev_val is not None:
+        running_dev = t0_dev_val
+    for rec in candidates:
+        if rec.get('source') == 'host_qualified_startpoint' or (tasks.get(rec.get('task_id', '')) or {}).get('status') not in TERMINAL: continue
+        ret = rec.get('return') or {}; dv, _ = controller._primary_score(ret)
+        if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9): running_dev = dv
+        if mg_key and (mg_val := controller._marginal_gain(ret, mg_key)) is not None and mg_val > running_mg + 1e-9: running_mg = mg_val
 
     # Reconcile running_pub with verified ranking eligible rows (never raw score-map aliases).
     if controller._is_competition() and isinstance(ranking, dict):
@@ -503,8 +515,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
     dg = diagnostics
     gran = granularity
     noop_of = health['noop_of']
-    mode = ((config.get('selection') or {}).get('mode')
-            or (config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
+    mode = _eff_mode(config, ranking)
     t0_ranked = _find_verified_t0_ranked(ranking)
     t0_desc = 'Current T0 startpoint'
     if t0_ranked and t0_ranked.get('default_delivery_file'):
@@ -689,7 +700,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             if sp_lineage.get('eligibility_note'):
                 parts.append(f"note={str(sp_lineage['eligibility_note']).replace(chr(10), ' ')[:140]}")
             lineage_lines = [f"> **Startpoint Lineage**: {' | '.join(parts)}", '']
-    disc_line = collect_discredited_block(root=Path(startpoint).parents[1] if startpoint and len(Path(startpoint).parents) >= 2 else None, config=config, baseline_lb=eff_t0_lb, mode=mode, max_bytes=280)
+    disc_line = collect_discredited_block(root=Path(startpoint).parents[1] if startpoint and len(Path(startpoint).parents) >= 2 else None, config=config, ranking=ranking, baseline_lb=eff_t0_lb, mode=mode, max_bytes=240)
     header = [
         '# Shared Progress Board (BOARD.md)',
         '',
@@ -752,124 +763,125 @@ def refresh_gpu_budget(controller, *, force=False):
             controller._last_gpu_budget_save = time.time()
 
 
-LEGACY_REMOVED_VIEWS = frozenset({'deanchor', 'score-plateau', 'score_plateau', 'principle_collapse'})
-
-def resolve_director_view(view=None):
-    v = str(view or 'two_anchor').strip().lower()
-    return 'two_anchor' if (not v or v in LEGACY_REMOVED_VIEWS or v not in ('two_anchor', 'board')) else v
-
-def _utf8_clip(text, n):
-    raw = str(text or '').encode('utf-8')
-    return str(text or '') if len(raw) <= n else raw[:max(0, n - 3)].decode('utf-8', 'ignore').rstrip() + ('...' if n >= 3 else '')
-
+LEGACY_REMOVED_VIEWS, _MID_TERM = frozenset({'deanchor', 'score-plateau', 'score_plateau', 'principle_collapse'}), frozenset({'scored', 'failed', 'rejected_quota', 'deduped_existing', 'stalled_timeout'})
+_NUM_RE, _ID_NAMES = re.compile(r'^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$'), frozenset({'id', 'row_id', 'sample_id', 'uid', 'key', 'spectrum_id', 'compound_id', 'molecule_id', 'inchikey', 'inchi_key', 'smiles'})
+resolve_director_view, _fin, _eff_mode = (lambda view=None: 'two_anchor'), (lambda v: type(v) in (int, float) and math.isfinite(v)), (lambda config=None, ranking=None, default='max': (ranking.get('mode') if isinstance(ranking, dict) and ranking.get('mode') else None) or ((config or {}).get('selection') or {}).get('mode') or ((config or {}).get('evaluation') or {}).get('mode') or ((config or {}).get('task') or {}).get('metrics', {}).get('direction') or default or 'max')
+_utf8_clip = lambda text, n: str(text or '') if len(raw := str(text or '').encode('utf-8')) <= n else raw[:max(0, n - 3)].decode('utf-8', 'ignore').rstrip() + ('...' if n >= 3 else '')
 def _safe_json_file(path):
-    try: return read_json(path) if path and Path(path).is_file() else {}
+    try: return obj if isinstance(obj := (read_json(path) if path and Path(path).is_file() else {}), dict) else {}
     except (OSError, ValueError): return {}
-
-def collect_discredited_block(*, root=None, config=None, tree_paths=None, ledger_path=None, ledger=None, baseline_lb=None, mode='max', max_items=5, max_bytes=320):
-    entries, seen = [], set()
-    def _add(txt):
-        c = re.sub(r'\s+', ' ', str(txt or '').strip().lstrip('-*• '))[:120]
-        if c and c.lower() not in seen: seen.add(c.lower()); entries.append(c)
-    paths = [Path(p) for p in (tree_paths or []) if p]
-    if not paths and root is not None:
-        r, ro = Path(root), [(it.get('source') or it.get('path')) if isinstance(it, dict) else it for it in (((config or {}).get('native') or {}).get('readonly_paths') or [])]
-        for b in [r / 'inputs/m_path', r / 'inputs', r / 'live', *(Path(x) for x in ro if x)]:
-            paths.extend([b] if b.is_file() and b.name.upper() == 'TREE.MD' else sorted(p for p in (*b.glob('TREE.md'), *b.glob('*/TREE.md')) if p.is_file()) if b.is_dir() else [])
+def collect_discredited_block(*, root=None, config=None, ranking=None, tree_paths=None, ledger_path=None, ledger=None, baseline_lb=None, mode=None, max_items=5, max_bytes=240):
+    entries, seen, mp = [], set(), (Path(root) / 'inputs/m_path' if root is not None else None)
+    _add = lambda txt: (seen.add(c.lower()) or entries.append(c)) if (c := re.sub(r'\s+', ' ', str(txt or '').strip().lstrip('-*• '))[:120]) and c.lower() not in seen else None
+    paths = [Path(p) for p in (tree_paths or []) if p] or ([p for p in [Path(root) / 'inputs/RESIDUAL_DIAGNOSIS.md', *(sorted((*mp.glob('TREE.md'), *mp.glob('*/TREE.md'))) if mp.is_dir() else [])] if p.is_file()] if root is not None else [])
     for tp in sorted({p.resolve() for p in paths if p.is_file()}):
-        try: lines = tp.read_text(encoding='utf-8', errors='replace').splitlines()
+        try: lines = tp.read_text(encoding='utf-8-sig', errors='replace').splitlines()
         except OSError: continue
-        in_lvl, sub = 0, ''
+        in_lvl, sub, fence = 0, '', False
         for s in (ln.strip() for ln in lines):
+            if s.startswith(('```', '~~~')): fence = not fence; continue
+            if fence or not s: continue
             if (m := re.match(r'^(#{1,6})\s+(.*)$', s)):
                 lvl, title = len(m.group(1)), m.group(2).strip()
-                if '[discredited]' in title.lower(): in_lvl, sub = lvl, re.sub(r'(?i)\[discredited\]\s*[:\-—]*\s*', '', title).strip(); (_add(sub) if sub else None)
+                if '[discredited]' in title.lower(): sub, in_lvl = re.sub(r'(?i)\[discredited\]\s*[:\-—]*\s*', '', title).strip(), (in_lvl if (in_lvl and lvl > in_lvl) else lvl); (sub and _add(sub))
                 elif in_lvl and lvl > in_lvl: sub = title; _add(sub)
-                elif in_lvl: in_lvl, sub = 0, ''
-            elif in_lvl and s and not s.startswith('```') and (item := re.sub(r'^[\-\*\d\.\)\s]+', '', s)):
-                folded = (f'{sub}: {item}' if sub and sub.lower() not in item.lower() else item)[:120]
-                if entries and sub and entries[-1] == sub[:120]: entries[-1] = folded; seen.add(folded.lower())
+                else: in_lvl, sub = 0, ''
+            elif (in_lvl or '[discredited]' in s.lower()) and (item := re.sub(r'(?i)\[discredited\]\s*[:\-—]*\s*', '', re.sub(r'^(?:[-*•]|\d+[.)])\s+', '', s)).strip()):
+                folded = (f'{sub}: {item}' if in_lvl and sub and sub.lower() not in item.lower() else item)[:120]
+                if in_lvl and sub and entries and entries[-1] == sub[:120]: entries[-1] = folded; seen.add(folded.lower())
                 else: _add(folded)
+    sign, cmp_sym = (1.0, '<') if _eff_mode(config, ranking, mode) == 'max' else (-1.0, '>')
     ldg = ledger if isinstance(ledger, dict) else _safe_json_file(ledger_path or (Path(root) / 'control/MID_LEDGER.json' if root is not None else None))
-    sign, items = (1.0 if mode == 'max' else -1.0), (ldg.get('items') or {})
-    for it in (items.values() if isinstance(items, dict) else (items if isinstance(items, list) else [])):
-        if not isinstance(it, dict): continue
-        ph, sc, cid = str(it.get('status') or it.get('phase') or '').lower(), it.get('public_score'), str(it.get('candidate_record_id') or it.get('candidate') or it.get('task_id') or it.get('key') or '-')
-        reg = type(baseline_lb) in (int, float) and math.isfinite(baseline_lb) and type(sc) in (int, float) and math.isfinite(sc) and cid != 't0-baseline' and it.get('task_id') != 't0-baseline' and sign * (float(sc) - float(baseline_lb)) < -1e-9
-        if it.get('discredited') is True or ph in ('discredited', 'rolled_back', 'reverted', 'invalidated', 'regressed') or reg:
-            _add(f"{cid}{f' LB={float(sc):.6g}' if type(sc) in (int, float) and math.isfinite(sc) else ''} ({str(it.get('discredited_reason') or it.get('reason') or (f'<{float(baseline_lb):.6g}' if reg else ph)).strip()[:40]})")
-    if not entries or max_bytes < 20: return ''
+    raw_items, best = (ldg.get('items') if isinstance(ldg, dict) else None), {}
+    for it in (x for x in (raw_items.values() if isinstance(raw_items, dict) else (raw_items if isinstance(raw_items, list) else [])) if isinstance(x, dict)):
+        ph, sc, cid = str(it.get('status') or it.get('phase') or '').strip().lower(), it.get('public_score'), str(it.get('candidate_record_id') or it.get('candidate') or it.get('task_id') or it.get('key') or '-')
+        if any(it.get(k) is True for k in ('discredited', 'rolled_back', 'reverted', 'invalidated')) or ph in ('discredited', 'rolled_back', 'reverted', 'invalidated', 'regressed'): _add(f"{cid}{('#' + str(it['bundle_fingerprint'])[:8]) if it.get('bundle_fingerprint') else (('@' + str(it['submission_ref'])) if it.get('submission_ref') else '')}{f' LB={float(sc):.6g}' if _fin(sc) else ''} ({str(it.get('discredited_reason') or it.get('reason') or ph or 'discredited').strip()[:40]})")
+        elif ph in ('scored', 'deduped_existing') and _fin(sc) and cid != 't0-baseline' and it.get('task_id') != 't0-baseline' and (cid not in best or sign * (float(sc) - best[cid]) > 0): best[cid] = float(sc)
+    if _fin(baseline_lb):
+        rk_rows = (ranking.get('eligible') or list((ranking.get('by_id') or {}).values())) if isinstance(ranking, dict) and (ranking.get('eligible') or ranking.get('by_id')) else None
+        [_add(f"{lb} LB={sc:.6g} ({cmp_sym}{float(baseline_lb):.6g})") for lb, sc in ([(f"{r['id']}{('#' + str(r['scored_sha256'])[:8]) if r.get('scored_sha256') else ''}", float(r['public_score'])) for r in rk_rows if isinstance(r, dict) and r.get('id') != 't0-baseline' and r.get('task_id') != 't0-baseline' and r.get('scored_file_available') is not False and _fin(r.get('public_score'))] if rk_rows is not None else list(best.items())) if sign * (sc - float(baseline_lb)) < -1e-9]
     prefix, kept, total = '> **[DISCREDITED]** DO NOT REUSE/SUBMIT: ', [], len(entries)
-    for e in entries[:max(1, int(max_items))]:
-        if len((prefix + '; '.join([*kept, e]) + (f' (+{total - len(kept) - 1})' if total > len(kept) + 1 else '')).encode('utf-8')) <= max_bytes: kept.append(e)
-        else: break
-    return (prefix + '; '.join(kept) + (f' (+{total - len(kept)})' if total > len(kept) else '')) if kept else _utf8_clip(prefix + entries[0], max_bytes)
-
-def render_two_anchor_brief(*, config=None, state=None, ranking=None, health=None, budget=None, gpu_stats=None,
-                            mid_feedback=None, root=None, tree_paths=None, ledger_path=None, ledger=None, extra_notes=None, view=None, max_bytes=1536):
-    resolve_director_view(view)
+    if not entries or int(max_items) <= 0 or int(max_bytes) < len(prefix) + 4: return ''
+    for e in entries[:int(max_items)]:
+        if len((prefix + '; '.join([*kept, e]) + (f' (+{total - len(kept) - 1})' if total > len(kept) + 1 else '')).encode('utf-8')) > int(max_bytes): break
+        kept.append(e)
+    tail = f' (+{total - (len(kept) or 1)})' if total > (len(kept) or 1) else ''
+    return (prefix + '; '.join(kept) + tail) if kept else ((prefix + _utf8_clip(entries[0], rem) + tail) if (rem := int(max_bytes) - len((prefix + tail).encode('utf-8'))) >= 4 else '')
+def render_two_anchor_brief(*, config=None, state=None, ranking=None, health=None, budget=None, gpu_stats=None, mid_feedback=None, root=None, tree_paths=None, ledger_path=None, ledger=None, extra_notes=None, view=None, max_bytes=1536):
     cfg, st, hl, rk = config or {}, state or {}, health or {}, ranking or {}
-    mode = ((cfg.get('selection') or {}).get('mode') or (cfg.get('task') or {}).get('metrics', {}).get('direction', 'max'))
-    sign, fmt = (1.0 if mode == 'max' else -1.0), (lambda v, d='pending': f'{float(v):.6f}' if (type(v) in (int, float) and math.isfinite(v)) else d)
+    mode = _eff_mode(cfg, rk); sign, fmt = (1.0 if mode == 'max' else -1.0), (lambda v, d='pending': f'{float(v):.6f}' if _fin(v) else d)
     t0_row, eligible = (_find_verified_t0_ranked(rk) or {}), (rk.get('eligible') if isinstance(rk.get('eligible'), list) else [])
-    t0_id, t0_dev, t0_lb = (t0_row.get('id') or 't0-baseline'), (hl.get('t0_dev') if hl.get('t0_dev') is not None else t0_row.get('dev_score')), (t0_row.get('public_score') if t0_row.get('public_score') is not None else hl.get('t0_lb'))
-    top = eligible[0] if eligible else {}
-    c_id, c_dev, c_lb = (top.get('id') or hl.get('best_candidate') or t0_id), (top.get('dev_score') if top.get('dev_score') is not None else hl.get('best_dev')), (top.get('public_score') if top.get('public_score') is not None else hl.get('our_best_lb'))
-    c_sha = str(top.get('default_delivery_sha256') or top.get('scored_sha256') or ((top.get('record') or {}).get('candidate_sha256') or ''))[:8]
-    pend = [r for r in eligible if isinstance(r, dict) and r.get('public_score') is None and type(r.get('dev_score')) in (int, float) and math.isfinite(r['dev_score'])]
-    p_top = max(pend, key=lambda r: sign * float(r['dev_score'])) if pend else None
-    p_txt = (f" | pending_dev={p_top.get('id')}({float(p_top['dev_score']):.6f})" if p_top and p_top.get('id') != c_id and (c_dev is None or sign * (float(p_top['dev_score']) - float(c_dev)) > 1e-9) else '')
-    mid_parts = [str(x).strip() for x in ((mid_feedback.get('active_refs') or []) + [mid_feedback.get('active_submission_ref'), mid_feedback.get('active_ref')]) if x and str(x).strip()] if isinstance(mid_feedback, dict) else []
+    t0_id, t0_dev, t0_lb = _utf8_clip(t0_row.get('id') or 't0-baseline', 64), (hl.get('t0_dev') if _fin(hl.get('t0_dev')) else t0_row.get('dev_score')), (t0_row.get('public_score') if _fin(t0_row.get('public_score')) else hl.get('t0_lb'))
+    champ, p_top = next((r for r in eligible if isinstance(r, dict) and _fin(r.get('public_score'))), None), max((r for r in eligible if isinstance(r, dict) and not _fin(r.get('public_score')) and _fin(r.get('dev_score'))), key=lambda r: sign * float(r['dev_score']), default=None)
+    c_sha = str(champ.get('scored_sha256') or champ.get('default_delivery_sha256') or ((champ.get('record') or {}).get('candidate_sha256') or ''))[:8] if champ else ''
+    champ_line, pend_line = ((f"- **CHAMP-LB**: id={_utf8_clip(champ.get('id') or 't0-baseline', 64)} | dev={fmt(champ.get('dev_score'), '-')} | LB={fmt(champ.get('public_score'))}" + (f" | sha={c_sha}" if c_sha else '')) if champ else '- **CHAMP-LB**: pending'), (f"- **PENDING-LEADER**: id={_utf8_clip(p_top.get('id') or '-', 64)} | dev={fmt(p_top['dev_score'])}" if p_top else '- **PENDING-LEADER**: none')
     ldg = ledger if isinstance(ledger, dict) else _safe_json_file(ledger_path or (Path(root) / 'control/MID_LEDGER.json' if root is not None else None))
-    raw_ldg, mf_items = ((ldg.get('items') or {}) if isinstance(ldg, dict) else {}), ((mid_feedback.get('items') if isinstance(mid_feedback, dict) else mid_feedback) or [])
-    all_mid = [it for it in (*(mf_items if isinstance(mf_items, list) else []), *(raw_ldg.values() if isinstance(raw_ldg, dict) else (raw_ldg if isinstance(raw_ldg, list) else []))) if isinstance(it, dict)]
-    for it in ([it for it in all_mid if str(it.get('phase') or it.get('status') or '').lower() in ('queued', 'running', 'submitted', 'pending', 'uploading', 'scoring', 'staged')] or all_mid)[-2:]:
-        ref, sc = (it.get('submission_ref') or it.get('kernel_ref') or it.get('ref') or it.get('kernel_slug') or it.get('candidate') or it.get('task_id') or ''), it.get('public_score')
-        tok = f"{ref}({it.get('phase') or it.get('status') or ''}{f' LB={float(sc):.6g}' if type(sc) in (int, float) and math.isfinite(sc) else ''})".strip()
-        if ref and tok not in mid_parts: mid_parts = [p for p in mid_parts if p != ref] + [tok]
+    merged, raw_ldg, mf_items, _mkey = {}, (ldg.get('items') if isinstance(ldg, dict) else None), ((mid_feedback.get('items') if isinstance(mid_feedback, dict) else mid_feedback) or []), (lambda it, i: str(it.get('key') or (f"{it.get('task_id')}::{it.get('candidate')}" if (it.get('task_id') or it.get('candidate')) else '') or it.get('submission_ref') or it.get('kernel') or f'#{i}'))
+    [merged.__setitem__(_mkey(it, i), it) for i, it in enumerate(mf_items if isinstance(mf_items, list) else []) if isinstance(it, dict)]
+    [merged.__setitem__(k, it) for i, (lk, it) in enumerate(raw_ldg.items() if isinstance(raw_ldg, dict) else enumerate(raw_ldg if isinstance(raw_ldg, list) else [])) if isinstance(it, dict) and ((prev := merged.get(k := (str(lk) if isinstance(raw_ldg, dict) else _mkey(it, i)))) is None or float(it.get('updated_epoch') or it.get('phase_updated_epoch') or 0) >= float(prev.get('updated_epoch') or prev.get('phase_updated_epoch') or 0))]
+    term_refs, active_items, mid_parts, seen_mid = {str(it.get('submission_ref') or it.get('ref') or '').strip() for it in merged.values() if str(it.get('phase') or it.get('status') or '').strip().lower() in _MID_TERM}, [], [], set()
+    for it in merged.values():
+        if not (ph := str(it.get('phase') or it.get('status') or '').strip().lower()) or ph in _MID_TERM: continue
+        k_slug, k_ver = str(it.get('kernel') or it.get('kernel_ref') or it.get('kernel_slug') or '').strip(), it.get('kernel_version')
+        if (ref := str(it.get('submission_ref') or it.get('ref') or '').strip() or (f'{k_slug}:v{k_ver}' if k_slug and k_ver not in (None, '') else k_slug) or str(it.get('candidate') or it.get('task_id') or '').strip()) and (tok := f'{ref}({ph})') not in seen_mid: seen_mid.add(tok); mid_parts.append(tok); active_items.append({'ref': ref, 'phase': ph, 'task_id': it.get('task_id'), 'candidate': it.get('candidate')})
+    [mid_parts.append(rs) or active_items.append({'ref': rs, 'phase': 'active'}) for rs in ([str(r or '').strip() for r in [*(mid_feedback.get('active_refs') or []), mid_feedback.get('active_submission_ref'), mid_feedback.get('active_ref')]] if isinstance(mid_feedback, dict) else []) if rs and rs not in term_refs and not any(p == rs or p.startswith(rs + '(') for p in mid_parts)]
     rem_b, gw = ((budget or {}).get('research_remaining') or (budget or {}).get('remaining') or {}), ((budget or {}).get('gpu_job_wall') or {})
-    wall_s, req_s = (f"{float(rem_b['seconds']) / 60.0:.1f}m" if type(rem_b.get('seconds')) in (int, float) else '-'), (str(rem_b['model_requests']) if rem_b.get('model_requests') is not None else 'inf')
-    gpu_s = f"{float(gpu_stats['gpu_wall_seconds']):.0f}/{int(gpu_stats['gpu_budget_seconds'])}s" if isinstance(gpu_stats, dict) else (f"{gw.get('charged_seconds', 0)}/{gw.get('limit_seconds')}s" if gw.get('limit_seconds') else 'cpu')
-    act_slots = sum(1 for e in (st.get('tasks') or {}).values() if isinstance(e, dict) and e.get('status') in ('pending', 'running', 'evaluating'))
-    title, tgt = f"# Two-Anchor Brief (rev={st.get('revision', 0)} | {st.get('phase', 'research')})", hl.get('target_sota')
-    core = [f"- **T0**: id={t0_id} | dev={fmt(t0_dev, '-')} | LB={fmt(t0_lb)}" + (f" | target={float(tgt):.6g}" if type(tgt) in (int, float) and math.isfinite(tgt) else ''), f"- **CHAMP**: id={c_id} | dev={fmt(c_dev, '-')} | LB={fmt(c_lb)}" + (f" | sha={c_sha}" if c_sha else '') + p_txt, f"- **ACTIVE_MID**: {'; '.join(mid_parts) if mid_parts else 'none'}", f"- **RES**: wall={wall_s} | req={req_s} | gpu={gpu_s} | slots={act_slots}/{cfg.get('max_executors', 1)}"]
-    disc = collect_discredited_block(root=root, config=cfg, tree_paths=tree_paths, ledger_path=ledger_path, ledger=ldg, baseline_lb=t0_lb, mode=mode, max_bytes=min(320, max(0, int(max_bytes) - len('\n'.join([title, *core]).encode('utf-8')) - 2)))
-    out_lines = ['\n'.join([title, *([disc] if disc else []), *core])]
-    used = len(out_lines[0].encode('utf-8'))
+    wall_s, req_s, gpu_s = (f"{float(rem_b['seconds']) / 60.0:.1f}m" if _fin(rem_b.get('seconds')) else '-'), (str(rem_b['model_requests']) if rem_b.get('model_requests') is not None else 'inf'), (f"{float(gpu_stats['gpu_wall_seconds']):.0f}/{int(gpu_stats['gpu_budget_seconds'])}s" if isinstance(gpu_stats, dict) else (f"{gw.get('charged_seconds', 0)}/{gw.get('limit_seconds')}s" if gw.get('limit_seconds') else 'cpu'))
+    title, t0_line, res_line = f"# Two-Anchor Brief (rev={st.get('revision', 0)} | {st.get('phase', 'research')})", f"- **T0**: id={t0_id} | dev={fmt(t0_dev, '-')} | LB={fmt(t0_lb)}" + (f" | target={float(tgt):.6g}" if _fin(tgt := hl.get('target_sota')) else ''), f"- **RES**: wall={wall_s} | req={req_s} | gpu={gpu_s} | slots={sum(1 for e in (st.get('tasks') or {}).values() if isinstance(e, dict) and e.get('status') in ('pending', 'running', 'evaluating'))}/{cfg.get('max_executors', 1)}"
+    disc = collect_discredited_block(root=root, config=cfg, ranking=rk, tree_paths=tree_paths, ledger_path=ledger_path, ledger=ldg, baseline_lb=t0_lb, mode=mode, max_bytes=min(240, max(0, int(max_bytes) - len('\n'.join([title, t0_line, champ_line, pend_line, res_line]).encode('utf-8')) - 96)))
+    mid_rem, ptr, kept = int(max_bytes) - len('\n'.join([title, *([disc] if disc else []), t0_line, champ_line, pend_line, res_line]).encode('utf-8')) - len('\n- **ACTIVE_MID**: '.encode('utf-8')) - 1, 'live/MID_FEEDBACK.json', []
+    if not mid_parts or len('; '.join(mid_parts).encode('utf-8')) <= mid_rem: mid_val = '; '.join(mid_parts) if mid_parts else 'none'
+    else:
+        if root is not None and (Path(root) / 'live').is_dir():
+            try: write_json(Path(root) / 'live/ACTIVE_MID.json', {'active_count': len(active_items), 'items': active_items}); ptr = 'live/ACTIVE_MID.json & live/MID_FEEDBACK.json'
+            except OSError: pass
+        for tok in mid_parts:
+            if len(('; '.join([*kept, tok]) + f' (+{len(mid_parts) - len(kept) - 1} more; see {ptr})').encode('utf-8')) > mid_rem: break
+            kept.append(tok)
+        mid_val = ('; '.join(kept) + f' (+{len(mid_parts) - len(kept)} more; see {ptr})') if kept else f'{len(mid_parts)} active; see {ptr}'
+    out_lines = [title, *([disc] if disc else []), t0_line, champ_line, pend_line, f'- **ACTIVE_MID**: {mid_val}', res_line]; used = len('\n'.join(out_lines).encode('utf-8'))
     for n in ([extra_notes] if isinstance(extra_notes, str) else list(extra_notes or [])):
-        clean, rem = re.sub(r'\s+', ' ', str(n or '').strip()), int(max_bytes) - used - 3
-        if not clean or rem < 12: break
-        clipped = _utf8_clip(clean, rem); out_lines.append('- ' + clipped); used += len(('\n- ' + clipped).encode('utf-8'))
-    text = '\n'.join(out_lines)
-    return text + '\n' if len((text + '\n').encode('utf-8')) <= int(max_bytes) else text
-
+        if not (clean := re.sub(r'\s+', ' ', str(n or '').strip())) or (rem := int(max_bytes) - used - 3) < 12: break
+        out_lines.append('- ' + (clipped := _utf8_clip(clean, rem))); used += len(('\n- ' + clipped).encode('utf-8'))
+    return (text + '\n') if len(((text := _utf8_clip(raw, int(max_bytes)) if len((raw := '\n'.join(out_lines)).encode('utf-8')) > int(max_bytes) else raw) + '\n').encode('utf-8')) <= int(max_bytes) else text
 def check_train_dev_zero_overlap(train_path, dev_path, *, id_cols=None, feature_cols=None, max_samples=5):
-    def _load(p):
-        fp = Path(p) if p else None
-        if not fp or not fp.is_file(): return None, 'missing_split_file'
-        suf = fp.suffix.lower()
+    _bad, _rej = (lambda r: {'ok': False, 'overlap_count': 0, 'sample_keys': [], 'reason': r}), (lambda x: (_ for _ in ()).throw(ValueError(f'non_finite:{x}')))
+    def _dec(s):
+        try: return ['n', '0' if (d := Decimal(s)) == 0 else str(d.normalize())]
+        except (InvalidOperation, OverflowError): return ['s', s]
+    def _norm(v): return None if v is None else (['b', v] if isinstance(v, bool) else ((_rej(v) if (isinstance(v, float) and not math.isfinite(v)) else _dec(str(v))) if isinstance(v, (int, float)) else ((_dec(s) if _NUM_RE.match(s := v.strip()) else ['s', s]) if isinstance(v, str) else ({str(k): _norm(val) for k, val in sorted(v.items())} if isinstance(v, dict) else ([_norm(x) for x in v] if isinstance(v, list) else ['s', str(v)])))))
+    _nid = lambda v: None if v is None else (_rej(v) if (isinstance(v, float) and not math.isfinite(v)) else (json.dumps(_norm(v), sort_keys=True, separators=(',', ':'), ensure_ascii=False) if isinstance(v, (dict, list)) else (str(v).strip() or None)))
+    def _iter_s(fp, suf, meta):
+        if suf == '.json': yield from meta; return
+        with fp.open('r', encoding='utf-8-sig', newline='' if suf in ('.csv', '.tsv') else None) as fh:
+            if suf == '.jsonl': yield from (json.loads(ln, parse_constant=_rej) for ln in fh if ln.strip()); return
+            r = csv.reader(fh, delimiter='\t' if suf == '.tsv' else ','); next(r, None)
+            for row in r: yield dict(zip(meta, row)) if len(row) == len(meta) else _rej('malformed_row')
+    def _open(p):
+        if not (fp := Path(p) if p else None) or not fp.is_file(): return None, None, 'missing_split_file'
+        if (suf := fp.suffix.lower()) not in ('.csv', '.tsv', '.json', '.jsonl'): return None, None, 'unsupported_split_format'
         try:
-            raw = fp.read_text(encoding='utf-8', errors='replace')
-            rows = (json.loads(raw) if suf == '.json' else [json.loads(ln) for ln in raw.splitlines() if ln.strip()]) if suf in ('.json', '.jsonl', '.ndjson') else list(csv.DictReader(io.StringIO(raw, newline=''), delimiter='\t' if suf == '.tsv' else ','))
-        except (OSError, ValueError, csv.Error) as exc: return None, f'unreadable_split:{type(exc).__name__}'
-        return (rows, None) if isinstance(rows, list) and rows and all(isinstance(r, dict) for r in rows) else (None, 'empty_or_invalid_split')
-    (tr, e1), (dv, e2) = _load(train_path), _load(dev_path)
-    if e1 or e2: return {'ok': False, 'overlap_count': 0, 'sample_keys': [], 'reason': e1 or e2}
-    tc, dc = {k for k in tr[0] if k is not None}, {k for k in dv[0] if k is not None}
-    shared = sorted(tc & dc)
-    ids = list(id_cols) if id_cols is not None else [c for c in shared if c.lower() in {'id', 'row_id', 'sample_id', 'uid', 'key', 'spectrum_id', 'compound_id', 'molecule_id', 'inchikey', 'inchi_key', 'smiles'}]
-    feats = list(feature_cols) if feature_cols is not None else ([c for c in shared if c not in ids and c.lower() not in ('split', 'fold', 'fold_id')] or shared)
-    if not shared or not (*ids, *feats) or any(c not in tc or c not in dc for c in (*ids, *feats)): return {'ok': False, 'overlap_count': 0, 'sample_keys': [], 'reason': 'no_shared_columns' if not shared else 'missing_specified_column'}
-    tr_ids, sig = {c: {str(r.get(c, '')).strip() for r in tr if str(r.get(c, '')).strip()} for c in ids}, (lambda r: hashlib.sha256('\x1f'.join(str(r.get(c, '')).strip() for c in feats).encode('utf-8')).hexdigest()[:16])
-    tr_sigs, hits, id_h, f_h, samples = {sig(r) for r in tr}, 0, 0, 0, []
-    for r in dv:
-        ik, fk = next((f'{c}:{str(r.get(c, "")).strip()}' for c in ids if str(r.get(c, '')).strip() in tr_ids[c]), None), (f'sha256:{s}' if (s := sig(r)) in tr_sigs else None)
-        if ik or fk:
-            hits += 1; id_h += bool(ik); f_h += bool(fk)
-            if len(samples) < max_samples and (k := ik or fk) not in samples: samples.append(k)
-    return {'ok': hits == 0, 'overlap_count': hits, 'sample_keys': samples, 'reason': 'ok' if not hits else ('id_and_feature_hash_overlap' if id_h and f_h else ('id_overlap' if id_h else 'feature_hash_overlap')), 'train_rows': len(tr), 'dev_rows': len(dv)}
-
+            with fp.open('r', encoding='utf-8-sig', newline='' if suf in ('.csv', '.tsv') else None) as fh:
+                if suf in ('.csv', '.tsv'): return (None, None, 'empty_or_invalid_split') if (not (hdr := next(csv.reader(fh, delimiter='\t' if suf == '.tsv' else ','), None)) or any(not h.strip() for h in hdr)) else ((None, None, 'duplicate_header') if len(set(hdr)) != len(hdr) else (set(hdr), (fp, suf, hdr), None))
+                if suf == '.json': return ({k for r in rows for k in r}, (fp, suf, rows), None) if (isinstance(rows := json.load(fh, parse_constant=_rej), list) and rows and all(isinstance(r, dict) for r in rows)) else (None, None, 'empty_or_invalid_split')
+                cols, n = set(), 0
+                for ln in (l for l in fh if l.strip()):
+                    if not isinstance(obj := json.loads(ln, parse_constant=_rej), dict): return None, None, 'empty_or_invalid_split'
+                    cols.update(obj.keys()); n += 1
+                return (cols, (fp, suf, None), None) if n else (None, None, 'empty_or_invalid_split')
+        except (OSError, ValueError, csv.Error) as exc: return None, None, f'unreadable_split:{type(exc).__name__}'
+    (tc, tr_s, e1), (dc, dv_s, e2) = _open(train_path), _open(dev_path)
+    if e1 or e2 or not (shared := sorted(tc & dc)): return _bad(e1 or e2 or 'no_shared_columns')
+    ids, feats = (list(id_cols) if id_cols is not None else [c for c in shared if c.lower() in _ID_NAMES]), (list(feature_cols) if feature_cols is not None else [c for c in shared if c not in (id_cols if id_cols is not None else [x for x in shared if x.lower() in _ID_NAMES]) and c.lower() not in ('split', 'fold', 'fold_id')])
+    if any(not str(c).strip() for c in (*ids, *feats)) or any(c not in tc or c not in dc for c in (*ids, *feats)) or (not ids and not feats): return _bad('invalid_column_spec' if any(not str(c).strip() for c in (*ids, *feats)) else ('missing_specified_column' if any(c not in tc or c not in dc for c in (*ids, *feats)) else 'no_comparable_columns'))
+    sig, tr_ids, tr_sigs, tr_n, dv_n, hits, id_h, f_h, samples = (lambda r: hashlib.sha256(json.dumps([_norm(r.get(c)) for c in feats], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()[:16]), {c: set() for c in ids}, set(), 0, 0, 0, 0, 0, []
+    try:
+        for r in _iter_s(*tr_s): tr_n += 1; [tr_ids[c].add(v) for c in ids if (v := _nid(r.get(c))) is not None]; (tr_sigs.add(sig(r)) if feats else None)
+        for r in _iter_s(*dv_s):
+            dv_n += 1; ik, fk = next((f'{c}:{v}' for c in ids if (v := _nid(r.get(c))) is not None and v in tr_ids[c]), None), (f'sha256:{s}' if feats and (s := sig(r)) in tr_sigs else None)
+            if ik or fk: hits += 1; id_h += bool(ik); f_h += bool(fk); (samples.append(k) if len(samples) < max_samples and (k := ik or fk) not in samples else None)
+    except (OSError, ValueError, csv.Error) as exc: return _bad('malformed_row' if 'malformed_row' in str(exc) else f'unreadable_split:{type(exc).__name__}')
+    return _bad('empty_or_invalid_split') if (not tr_n or not dv_n) else {'ok': hits == 0, 'overlap_count': hits, 'sample_keys': samples, 'reason': 'ok' if not hits else ('id_and_feature_hash_overlap' if id_h and f_h else ('id_overlap' if id_h else 'feature_hash_overlap')), 'train_rows': tr_n, 'dev_rows': dv_n}
 if __name__ == '__main__':
-    if len(sys.argv) < 3: raise SystemExit('usage: python -m rsi_agent.director_views <train_file> <dev_file> [id_col1,id_col2]')
-    res = check_train_dev_zero_overlap(sys.argv[1], sys.argv[2], id_cols=[c for c in sys.argv[3].split(',') if c] if len(sys.argv) > 3 else None)
-    print(json.dumps(res, ensure_ascii=False)); raise SystemExit(0 if res['ok'] else 1)
+    if len(sys.argv) not in (3, 4) or ((id_arg := ([c.strip() for c in sys.argv[3].split(',')] if len(sys.argv) == 4 else None)) is not None and (not id_arg or any(not c for c in id_arg))): raise SystemExit('usage: python -m rsi_agent.director_views <train_file> <dev_file> [id_col1,id_col2]')
+    res = check_train_dev_zero_overlap(sys.argv[1], sys.argv[2], id_cols=id_arg); print(json.dumps(res, ensure_ascii=False)); raise SystemExit(0 if res['ok'] else 1)
