@@ -9,6 +9,7 @@ import copy
 from contextlib import contextmanager
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -289,6 +290,65 @@ class Controller:
 
     def _forbidden_symlink_roots(self):
         return list(self.config.get('forbidden_symlink_roots') or [])
+
+    def _idle_wait_wake_seconds(self):
+        raw = self.config.get('idle_wait_wake_seconds', 1800.0)
+        if raw is None or raw is False:
+            return 0.0
+        return max(0.0, float(raw))
+
+    def _maybe_wake_idle_wait(self, *, active, waiting_for_closeout, director, now=None):
+        """Force a single Director re-wake after prolonged idle wait (default 30 min) without looping."""
+        if not (waiting_for_closeout and not active and self.state['revision'] == self.state['last_director_revision']):
+            if self.state.get('idle_wait_since_epoch') is not None or self.state.get('idle_wait_revision') is not None:
+                self.state.pop('idle_wait_since_epoch', None)
+                self.state.pop('idle_wait_revision', None)
+                self.save()
+            return False
+        now = time.time() if now is None else float(now)
+        cur_rev = self.state['revision']
+        since = self.state.get('idle_wait_since_epoch')
+        if since is None or self.state.get('idle_wait_revision') != cur_rev:
+            ended = (director or {}).get('ended_epoch') if isinstance(director, dict) else None
+            if type(ended) in (int, float) and math.isfinite(ended) and ended <= now:
+                since = float(ended)
+            else:
+                since = now
+            self.state['idle_wait_since_epoch'] = since
+            self.state['idle_wait_revision'] = cur_rev
+            self.save()
+        wake_cap = self._idle_wait_wake_seconds()
+        if wake_cap <= 0.0 or (now - float(since)) < wake_cap:
+            return False
+        waited = round(max(0.0, now - float(since)), 1)
+        self.state['revision'] += 1
+        new_rev = self.state['revision']
+        self.state['idle_wait_since_epoch'] = now
+        self.state['idle_wait_revision'] = new_rev
+        self.state['idle_wait_last_wake_epoch'] = now
+        self.state['idle_wait_wake_count'] = int(self.state.get('idle_wait_wake_count', 0) or 0) + 1
+        waited_min = round(waited / 60.0, 1)
+        msg = (
+            f'已空等 {waited_min} 分钟（无在途任务且无 revision 变化，触发 {int(round(wake_cap))}s 空等唤醒上限）；'
+            '请复查 MID/评测回执，或利用剩余研究时间推进下一轮可复用的结构资产，勿持续空等。'
+        )
+        self.state['idle_wait_wake_notice'] = {
+            'revision': new_rev,
+            'waited_seconds': waited,
+            'threshold_seconds': wake_cap,
+            'wake_epoch': now,
+            'wake_count': self.state['idle_wait_wake_count'],
+            'message': msg,
+        }
+        self.event('director.idle_wait_wake', {
+            'revision': new_rev,
+            'waited_seconds': waited,
+            'threshold_seconds': wake_cap,
+            'wake_count': self.state['idle_wait_wake_count'],
+            'message': msg,
+        })
+        self.save()
+        return True
 
     _artifact_cache = director_artifacts._artifact_cache
     _cached_file_sha256 = director_artifacts._cached_file_sha256
@@ -1292,6 +1352,8 @@ class Controller:
                                 for d in self.state['decisions'].values()))
                         if self.state['phase'] == 'closeout' and any(e['status'] == 'evaluating' for e in self.state['tasks'].values()):
                             pass
+                        elif self._maybe_wake_idle_wait(active=active, waiting_for_closeout=waiting_for_closeout, director=director):
+                            self.start_director()
                         elif self.state['revision'] != self.state['last_director_revision']:
                             self.start_director()
                         elif not active and not waiting_for_closeout:

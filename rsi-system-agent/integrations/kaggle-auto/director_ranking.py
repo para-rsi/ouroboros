@@ -178,11 +178,18 @@ def _t0_public_score(controller, scores=None, ledger_receipts=None):
     return None, None, None, None
 
 
+def _t0_dev_score(controller):
+    for raw in (
+        ((controller.config.get('task') or {}).get('metrics') or {}).get('threshold_reference'),
+        (controller.config.get('selection') or {}).get('t0_dev_score'),
+    ):
+        if type(raw) in (int, float) and math.isfinite(raw):
+            return float(raw)
+    return None
+
+
 def _competition_t0_record(controller, scores=None, ledger_receipts=None):
     if not controller._is_competition():
-        return None
-    t0_lb, _, _, t0_src = controller._t0_public_score(scores=scores, ledger_receipts=ledger_receipts)
-    if t0_lb is None:
         return None
     for r in controller.state.get('candidates', []):
         if r.get('id') == 't0-baseline' or r.get('task_id') == 't0-baseline' or r.get('source') == 'host_qualified_startpoint':
@@ -190,8 +197,24 @@ def _competition_t0_record(controller, scores=None, ledger_receipts=None):
     resolved = controller._resolve_startpoint_baseline_paths()
     if resolved is None:
         return None
+    t0_lb, _, _, t0_src = controller._t0_public_score(scores=scores, ledger_receipts=ledger_receipts)
+    t0_dev = _t0_dev_score(controller)
     deliv = resolved['delivery_path']
     dev_file = resolved['dev_file']
+    metric = (
+        (controller.config.get('selection') or {}).get('metric')
+        or (controller.config.get('evaluation') or {}).get('metric')
+        or ((controller.config.get('task') or {}).get('metrics') or {}).get('primary', 'dev_score')
+    )
+    ev_results = {metric: t0_dev, 'valid': True} if t0_dev is not None else {}
+    parts = [resolved['delivery_file']]
+    if t0_lb is not None:
+        parts.append(f'verified LB={t0_lb:.6g}')
+    if t0_dev is not None:
+        parts.append(f'same-scale dev={t0_dev:.6g}')
+    if t0_lb is None and t0_dev is None:
+        parts.append('startpoint anchor')
+    src_tag = t0_src or ('config_t0_dev' if t0_dev is not None else 'startpoint_anchor')
     return {
         'id': 't0-baseline',
         'task_id': 't0-baseline',
@@ -207,7 +230,7 @@ def _competition_t0_record(controller, scores=None, ledger_receipts=None):
         'return': {
             'status': 'completed',
             'task_id': 't0-baseline',
-            'conclusion': f'Current T0 startpoint ({resolved["delivery_file"]}, verified LB={t0_lb:.6g})',
+            'conclusion': f"Current T0 startpoint ({', '.join(parts)})",
             'candidate': {
                 'path': str(dev_file),
                 'delivery_path': str(deliv),
@@ -215,9 +238,9 @@ def _competition_t0_record(controller, scores=None, ledger_receipts=None):
             },
             'delivery_validation': {
                 'valid': True,
-                'reason': f'Verified startpoint baseline ({t0_src}, {resolved["kind"]}:{resolved["delivery_file"]})',
+                'reason': f'Verified startpoint baseline ({src_tag}, {resolved["kind"]}:{resolved["delivery_file"]})',
             },
-            'evaluation': {'config': {}, 'results': {}},
+            'evaluation': {'config': {'metric': metric} if t0_dev is not None else {}, 'results': ev_results},
         },
     }
 
@@ -705,6 +728,56 @@ def _marginal_gain(controller, result, key):
     return None
 
 
+_CONTRADICT_VERDICTS = frozenset({
+    'reject', 'rejected', 'contradict', 'contradicted', 'regressed',
+    'fail', 'failed', 'hold_t0', 'fallback_t0',
+})
+
+
+def _local_ruler_contradicts_dev(row, *, mode='max', t0_row=None):
+    """Detect explicit contradiction between primary dev and secondary local confirmation/replay ruler."""
+    ret = row.get('return') if isinstance(row.get('return'), dict) else {}
+    ev_res = ((ret.get('evaluation') or {}).get('results'))
+    ev_res = ev_res if isinstance(ev_res, dict) else {}
+    sign = 1.0 if mode == 'max' else -1.0
+    containers = [ev_res, ret]
+    for sub_k in ('confirmation', 'confirm_result', 'replay_check', 'replay_evaluation'):
+        for parent in (ev_res, ret):
+            sub = parent.get(sub_k)
+            if isinstance(sub, dict):
+                containers.append(sub)
+    for box in containers:
+        if box.get('ruler_contradiction') is True or box.get('local_ruler_conflict') is True:
+            return True, 'explicit_ruler_contradiction_flag'
+        for vk in ('confirm_verdict', 'replay_verdict', 'verdict'):
+            raw_v = box.get(vk)
+            if isinstance(raw_v, str) and raw_v.strip().lower() in _CONTRADICT_VERDICTS:
+                return True, f'{vk}={raw_v.strip().lower()}'
+        for dk in ('confirm_delta_vs_t0', 'replay_delta_vs_t0', 'confirmation_delta', 'replay_delta'):
+            dv = box.get(dk)
+            if type(dv) in (int, float) and math.isfinite(dv) and (sign * float(dv)) < -1e-12:
+                return True, f'{dk}={float(dv):.6g}'
+    # Compare candidate secondary confirm/replay score against T0 secondary score when both exist
+    t0_ev = (((t0_row or {}).get('return') or {}).get('evaluation') or {}).get('results')
+    t0_ev = t0_ev if isinstance(t0_ev, dict) else {}
+    for sk, t0_k in (('confirm_score', 't0_confirm_score'), ('replay_score', 't0_replay_score')):
+        c_val = ev_res.get(sk)
+        if not (type(c_val) in (int, float) and math.isfinite(c_val)):
+            continue
+        b_val = ev_res.get(t0_k)
+        if not (type(b_val) in (int, float) and math.isfinite(b_val)):
+            b_val = t0_ev.get(sk)
+        if type(b_val) in (int, float) and math.isfinite(b_val):
+            t0_dev = (t0_row or {}).get('dev_score')
+            c_dev = row.get('dev_score')
+            dev_improves = (
+                c_dev is not None and (t0_dev is None or (sign * (float(c_dev) - float(t0_dev))) > 1e-12)
+            )
+            if dev_improves and (sign * (float(c_val) - float(b_val))) < -1e-12:
+                return True, f'{sk}_below_t0({float(c_val):.6g} vs {float(b_val):.6g})'
+    return False, ''
+
+
 def rank_candidates(controller, scores=None, ledger_receipts=None):
     """Unified read-safe ranking across baseline + candidates with cached file-exact LB binding."""
     scores = controller._mid_public_score_map() if (scores is None and controller._is_competition()) else (scores or {})
@@ -783,6 +856,7 @@ def rank_candidates(controller, scores=None, ledger_receipts=None):
     ]
     unscored = [r['task_id'] for r in scored if r['public_score'] is None and r['dev_score'] is None]
     lb_tie_break = {'enabled': False, 'applied': False, 'epsilon': 0.0, 'protocol_validity': None, 'band_ids': []}
+    conservative_t0_fallback = {'applied': False, 'reason': None, 'contradicted_ids': []}
     if controller.config.get('evaluation') or controller.config.get('selection') or controller.config['condition'] == 'I':
         eligible = [r for r in scored if r['delivery_valid'] and (r['public_score'] is not None or r['dev_score'] is not None)]
         if controller._is_competition():
@@ -795,6 +869,33 @@ def rank_candidates(controller, scores=None, ledger_receipts=None):
                 r['idx'],
                 r['task_id'],
             ))
+            # Conservative fallback to T0 when NO verified Public LB exists AND local confirmation/replay
+            # rulers explicitly contradict the leading Dev challenger(s).
+            has_any_lb = any(r['public_score'] is not None for r in eligible)
+            t0_row = next(
+                (r for r in scored if (r['id'] == 't0-baseline' or r['task_id'] == 't0-baseline' or r.get('source') == 'host_qualified_startpoint') and r['delivery_valid']),
+                None,
+            )
+            if not has_any_lb and t0_row is not None and eligible:
+                contradicted = []
+                uncontradicted_challengers = []
+                sign = 1.0 if mode == 'max' else -1.0
+                for r in eligible:
+                    if r['id'] == t0_row['id']:
+                        continue
+                    is_bad, bad_reason = _local_ruler_contradicts_dev(r, mode=mode, t0_row=t0_row)
+                    if is_bad:
+                        contradicted.append((r['id'], bad_reason))
+                    else:
+                        if t0_row['dev_score'] is None or (r['dev_score'] is not None and sign * (float(r['dev_score']) - float(t0_row['dev_score'])) > 1e-12):
+                            uncontradicted_challengers.append(r)
+                if contradicted and not uncontradicted_challengers and eligible[0]['id'] != t0_row['id']:
+                    eligible = [t0_row] + [r for r in eligible if r['id'] != t0_row['id']]
+                    conservative_t0_fallback = {
+                        'applied': True,
+                        'reason': '; '.join(f'{cid}:{rsn}' for cid, rsn in contradicted[:4]),
+                        'contradicted_ids': [cid for cid, _ in contradicted],
+                    }
             # Guarded LB noise-band tie-break: ONLY when explicitly configured (lb_tie_epsilon > 0)
             # AND file-exact CV/LB protocol_validity is proven 'predictive' (never overrides unaligned CV!).
             lb_tie_eps = float((controller.config.get('selection') or {}).get('lb_tie_epsilon', 0.0) or 0.0)
@@ -844,6 +945,7 @@ def rank_candidates(controller, scores=None, ledger_receipts=None):
         'incomplete': incomplete,
         'unscored': unscored,
         'lb_tie_break': lb_tie_break,
+        'conservative_t0_fallback': conservative_t0_fallback,
     }
 
 

@@ -50,7 +50,25 @@ DEFAULT_PRIZE_CORPUS_DIR = competition_preflight.DEFAULT_PRIZE_CORPUS_DIR
 DEFAULT_GLOBAL_GPU_SCHED_STATE = competition_preflight.DEFAULT_GLOBAL_GPU_SCHED_STATE
 KNOWN_GPU_HOSTS = competition_preflight.KNOWN_GPU_HOSTS
 DEFAULT_GPU_RUNTIME_TEMPLATE = competition_preflight.DEFAULT_GPU_RUNTIME_TEMPLATE
-DEFAULT_GPU52_BASE_MOUNTS = competition_preflight.DEFAULT_GPU52_BASE_MOUNTS
+LEGACY_GPU52_PYTHON = "/mnt/disk3/zengzhitao/rsi-v3-sprint-20261123/enveda_r3/common/gpu-runtime/enveda-gpu52-python"
+PERSISTENT_GPU52_PYTHON = Path("/mnt/disk3/zengzhitao/rsi-competition-20261126/shared-runtime/enveda-gpu52-python")
+
+
+def _resolve_gpu52_base_mounts(base_mounts, *, persistent_wrapper: Path = PERSISTENT_GPU52_PYTHON):
+    """Replace deleted legacy sprint gpu52 wrapper path with persistent shared-runtime wrapper when present."""
+    pw = Path(persistent_wrapper)
+    use_persistent = pw.is_file() and not Path(LEGACY_GPU52_PYTHON).is_file()
+    out = []
+    for item in base_mounts:
+        if isinstance(item, dict) and str(item.get("source") or "") == LEGACY_GPU52_PYTHON and use_persistent:
+            out.append({**item, "source": str(pw)})
+        else:
+            out.append(dict(item) if isinstance(item, dict) else item)
+    return out
+
+
+DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(competition_preflight.DEFAULT_GPU52_BASE_MOUNTS)
+competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = list(DEFAULT_GPU52_BASE_MOUNTS)
 _ensure_worktree_shim = competition_preflight._ensure_worktree_shim
 build_dynamic_gpu_pool_policy = competition_preflight.build_dynamic_gpu_pool_policy
 sanitize_host_env_for_run = competition_preflight.sanitize_host_env_for_run
@@ -357,6 +375,18 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             f"Pass either --competition-tree ({comp_tree_raw}) or --residual-diagnosis ({res_diag_raw}), not two different files"
         )
     effective_diag_raw = comp_tree_raw or res_diag_raw
+    raw_u_mode = str(getattr(args, "post_round_u_mode", "auto") or "auto").strip().lower()
+    eff_u_mode = ("full" if comp_tree_raw else "off") if raw_u_mode == "auto" else raw_u_mode
+    zoo_export_raw = str(getattr(args, "zoo_export_path", "") or "").strip()
+    next_inputs_raw = str(getattr(args, "next_round_inputs", "") or "").strip()
+    history_paths_resolved: list[str] = []
+    inheritance_cfg = {
+        "tree_mode": eff_u_mode,
+        "tree_path": str(Path(comp_tree_raw).resolve()) if comp_tree_raw else None,
+        "zoo_export_path": str(Path(zoo_export_raw).resolve()) if zoo_export_raw else None,
+        "history_paths": list(history_paths_resolved),
+        "next_round_inputs": str(Path(next_inputs_raw).resolve()) if next_inputs_raw else None,
+    }
 
     cfg: dict = {
         "schema_version": 1,
@@ -447,6 +477,9 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             "resource_service_python": _abspath_preserve_venv(args.agent_python),
         },
         "u_enabled": False,
+        "inheritance": inheritance_cfg,
+        **({"zoo_export_path": str(Path(zoo_export_raw).resolve())} if zoo_export_raw else {}),
+        **({"next_round_inputs": str(Path(next_inputs_raw).resolve())} if next_inputs_raw else {}),
     }
     if args.host_env_file:
         cfg["mcp"]["host_environment_file"] = str(Path(args.host_env_file).resolve())
@@ -513,6 +546,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--post-round-u-model", default="", help="Optional model override for post-round U runner")
     ap.add_argument("--post-round-u-auth-mode", choices=("", "chatgpt", "gateway"), default="", help="Optional auth mode for post-round U runner (defaults to chatgpt when director-auth=chatgpt and executor=codex)")
     ap.add_argument("--post-round-u-proposal-id", default="", help="Optional stable proposal ID for post-round U runner")
+    ap.add_argument("--zoo-export-path", default="", help="Optional model zoo export directory for closeout candidate export")
+    ap.add_argument("--next-round-inputs", default="", help="Optional explicit next-round inputs path (reported factually in INHERITANCE)")
     ap.add_argument("--systemd-unit-path", default="", help="Optional path to render a systemd user unit (with TimeoutStopSec=1800 and ExecStopPost)")
     ap.add_argument("--t0-dev-score", type=float, default=None, help="Optional verified local dev score for T0 (stored as task.metrics.threshold_reference)")
     ap.add_argument("--startpoint-lineage-json", default="", help="Optional JSON file describing historical_anchor vs runnable_code_parent")
