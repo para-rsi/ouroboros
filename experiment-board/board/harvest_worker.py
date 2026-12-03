@@ -19,6 +19,12 @@ from typing import Any, Dict
 
 
 def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
+    item, settings = dict(payload["item"]), dict(payload.get("settings") or {})
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path: sys.path.insert(0, repo_root)
+    from board.late_writeback import validate_main_account_promotion
+    if str(item.get("phase") or "") != "score_wait":
+        validate_main_account_promotion(item, target_account=str(item.get("kaggle_owner") or settings.get("kaggle_owner") or "zhitaoz"), primary_account=str(settings.get("primary_account") or "zhitaoz"), baseline_score=settings.get("baseline_score", item.get("primary_public")), direction=str(settings.get("direction") or item.get("direction") or "max"), tree_path=Path(settings["tree_path"]) if settings.get("tree_path") else None, calibration_mode=bool(settings.get("calibration_mode")))
     host_src = str(payload.get("host_src") or "").strip()
     if host_src and host_src not in sys.path:
         sys.path.insert(0, host_src)
@@ -29,9 +35,6 @@ def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
         from rsi_ml import mid_publisher as mp
         from rsi_ml.baseline_sources import host_kaggle_api
-
-        item = dict(payload["item"])
-        settings = dict(payload.get("settings") or {})
         staging_run_dir = Path(str(payload["staging_run_dir"]))
         staging_run_dir.mkdir(parents=True, exist_ok=True)
 

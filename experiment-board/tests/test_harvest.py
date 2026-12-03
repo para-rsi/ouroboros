@@ -120,6 +120,9 @@ class HarvestStagingAndManagerTests(unittest.TestCase):
                         "candidate_id": "t10-2",
                         "artifact_path": str(sub_csv),
                         "is_kernels_only": False,
+                        "direction": "min",
+                        "public_score": 126629.0,
+                        "primary_public": 127000.0,
                     }
                 ],
                 "pending_verify": [],

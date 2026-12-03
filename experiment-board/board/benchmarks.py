@@ -1076,6 +1076,7 @@ class BenchmarkStore:
         live_fetcher: Optional[Callable[[str, str, Optional[str], float], Optional[Dict[str, Any]]]] = None,
         standings_fetcher: Optional[Callable[[str, str, Optional[str], float], Optional[Dict[str, Any]]]] = None,
         egguo_fetcher: Optional[Callable[[Optional[str], float], Optional[Dict[str, Any]]]] = None,
+        on_lb_refresh: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._portfolio_dir = portfolio_dir
@@ -1090,6 +1091,7 @@ class BenchmarkStore:
         self._live_fetcher = live_fetcher or fetch_kaggle_public_notebooks
         self._standings_fetcher = standings_fetcher or fetch_kaggle_live_standings
         self._egguo_fetcher = egguo_fetcher or fetch_egguo_live_dashboard
+        self._on_lb_refresh = on_lb_refresh
         self._custom_live_fetcher = live_fetcher is not None
         self._custom_standings_fetcher = standings_fetcher is not None
         self._custom_egguo_fetcher = egguo_fetcher is not None
@@ -1328,7 +1330,7 @@ class BenchmarkStore:
                         "direction": direction,
                         "source": "mid_public",
                         "primary_public": float(primary_pub),
-                        "candidate_score": cand_score,
+                        "candidate_score": cand_score, "public_score": cand_score, "main_promotion_eligible": True,
                         "gain": round(abs(cand_score - float(primary_pub)), 8),
                         "run_id": r.get("run_id"),
                         "run_name": r.get("name"),
@@ -1364,7 +1366,7 @@ class BenchmarkStore:
                         "direction": direction,
                         "source": "type_a_local",
                         "primary_public": float(primary_pub),
-                        "candidate_score": cand_score,
+                        "candidate_score": cand_score, "public_score": cand_score, "main_promotion_eligible": True,
                         "gain": round(abs(cand_score - float(primary_pub)), 8),
                         "run_id": r.get("run_id"),
                         "run_name": r.get("name"),
@@ -1401,7 +1403,7 @@ class BenchmarkStore:
                         "candidate_id": r.get("best_deliverable_candidate_id"),
                         "artifact_path": r.get("best_deliverable_artifact_path"),
                         "deadline": bm.get("deadline"),
-                        "is_kernels_only": bool(bm.get("kernels_only") or r.get("is_kernels_only")),
+                        "is_kernels_only": bool(bm.get("kernels_only") or r.get("is_kernels_only")), "main_promotion_eligible": False, "calibration_only": True,
                         "activity_epoch": act_ts,
                     }
 
@@ -1671,6 +1673,7 @@ class BenchmarkStore:
                             with self._lock:
                                 self._lb_cache[slug] = _merge_lb(self._lb_cache.get(slug), res)
                                 batch_updated = True
+                            if self._on_lb_refresh is not None: self._on_lb_refresh(slug, direction, res)
 
                     os_futs = [(slug, pool.submit(_call_os, slug, direction)) for slug, direction in os_items]
                     for slug, fut in os_futs:
