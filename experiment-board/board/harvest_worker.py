@@ -19,12 +19,9 @@ from typing import Any, Dict
 
 
 def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
-    item, settings = dict(payload["item"]), dict(payload.get("settings") or {})
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path: sys.path.insert(0, repo_root)
-    from board.late_writeback import validate_main_account_promotion
-    if str(item.get("phase") or "") != "score_wait":
-        validate_main_account_promotion(item, target_account=str(item.get("kaggle_owner") or settings.get("kaggle_owner") or "zhitaoz"), primary_account=str(settings.get("primary_account") or "zhitaoz"), baseline_score=settings.get("baseline_score", item.get("primary_public")), direction=str(settings.get("direction") or item.get("direction") or "max"), tree_path=Path(settings["tree_path"]) if settings.get("tree_path") else None, calibration_mode=bool(settings.get("calibration_mode")))
+    item, settings, rr = dict(payload["item"]), dict(payload.get("settings") or {}), str(Path(__file__).resolve().parent.parent); (sys.path.insert(0, rr) if rr not in sys.path else None); from board.config import BoardConfig; from board.late_writeback import MainAccountPromotionError, validate_main_account_promotion
+    trusted_pri, promo = (BoardConfig.from_env().kaggle_owner.strip().lower() or "zhitaoz"), (dict(payload["promotion_meta"]) if isinstance(payload.get("promotion_meta"), dict) else dict(item)); tgt, tpath = (str(item.get("kaggle_owner") or settings.get("kaggle_owner") or "").strip().lower() or trusted_pri), (Path(promo["tree_path"]) if promo.get("tree_path") else (Path(settings["tree_path"]) if settings.get("tree_path") else None))
+    _guard = lambda acct: (str(item.get("phase") or "") != "score_wait") and validate_main_account_promotion(promo, target_account=acct, primary_account=trusted_pri, baseline_score=promo.get("primary_public", settings.get("baseline_score")), direction=promo.get("direction") or settings.get("direction"), tree_path=tpath, calibration_mode=bool(settings.get("calibration_mode"))); (tgt == trusted_pri and _guard(tgt))
     host_src = str(payload.get("host_src") or "").strip()
     if host_src and host_src not in sys.path:
         sys.path.insert(0, host_src)
@@ -33,7 +30,7 @@ def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
     captured_out = io.StringIO()
     captured_err = io.StringIO()
     with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
-        from rsi_ml import mid_publisher as mp
+        from rsi_ml import kaggle_pool as kp, mid_publisher as mp
         from rsi_ml.baseline_sources import host_kaggle_api
         staging_run_dir = Path(str(payload["staging_run_dir"]))
         staging_run_dir.mkdir(parents=True, exist_ok=True)
@@ -46,10 +43,10 @@ def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         # Explicit user-triggered primary harvest: allow using the last available daily slot.
         item["account_reserve_final"] = 0
-        if not item.get("kaggle_owner"):
-            item["kaggle_owner"] = str(settings.get("kaggle_owner") or "zhitaoz")
-
-        api = mp._retry_net(host_kaggle_api)
+        if tgt == trusted_pri: api = mp._retry_net(host_kaggle_api)
+        elif (pool := kp.KaggleAccountPool(pp) if (pp := kp.resolve_pool_path(settings)) is not None else None) and (acc := next((a for a in pool.accounts if tgt in (str(a.get("name") or "").strip().lower(), str(a.get("owner") or "").strip().lower())), None)): api = mp._retry_net(lambda: pool.get_api(acc["name"]))
+        else: raise MainAccountPromotionError(f"blocked_pool_account_unavailable: {tgt}")
+        actual_owner = str(getattr(api, "get_config_value", lambda *_: None)(getattr(api, "CONFIG_NAME_USER", "username")) or "").strip().lower() or tgt; _guard(actual_owner); item["kaggle_owner"] = actual_owner
         updated = mp._advance_item(
             item,
             settings,

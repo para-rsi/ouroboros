@@ -1,87 +1,75 @@
 """Late Kaggle public LB writeback and primary-account promotion TCB guard."""
 from __future__ import annotations
-import json, math, os, re, time
+import fcntl, hashlib, json, math, os, re, time, urllib.request, zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
-class MainAccountPromotionError(ValueError):
-    """Fail-closed guard blocking unsafe promotion to the primary Kaggle account."""
-
-def _num(val: Any) -> Optional[float]:
+_BAD, _EXCL = ("pending", "error", "fail", "cancel", "running", "queued", "wait", "stalled", "timeout", "unknown"), {".git", "__pycache__", ".ipynb_checkpoints", ".DS_Store"}
+class MainAccountPromotionError(ValueError): """Fail-closed guard blocking unsafe promotion to the primary Kaggle account."""
+def _num(v) -> float | None:
+    try: f = float(v); return None if isinstance(v, bool) or not math.isfinite(f) else f
+    except (TypeError, ValueError): return None
+def _verdict(sc: float, base: float | None, d: str = "max") -> str: return "scored" if base is None else ("gain" if (df := (base - sc) if (d or "max").strip().lower() == "min" else (sc - base)) > 1e-12 else ("discredited" if df < -1e-12 else "tied"))
+def _is_terminal_scored(rec: dict) -> bool: return _num(rec.get("public_score")) is not None and not str(rec.get("error") or "").strip() and (not (sts := [str(rec.get(k) or "").strip().lower() for k in ("status", "submission_status", "phase") if rec.get(k) not in (None, "")]) or (all(not any(b in s for b in _BAD) for s in sts) and any(("complete" in s or "scored" in s) for s in sts)))
+def _awrite(p: Path, txt: str) -> None: p.parent.mkdir(parents=True, exist_ok=True); t = p.with_name(f".{p.name}.tmp.{os.getpid()}"); t.write_text(txt, encoding="utf-8"); os.replace(t, p)
+def _with_lock(lp: Path, fn):
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with lp.open("a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try: return fn()
+        finally: fcntl.flock(fh, fcntl.LOCK_UN)
+def _mc(p: Path):
     try:
-        f = float(val)
-        return None if isinstance(val, bool) or not math.isfinite(f) else f
-    except (TypeError, ValueError):
-        return None
-def _verdict(score: float, base: Optional[float], direction: str = "max") -> str:
-    if base is None: return "scored"
-    diff = (base - score) if (direction or "max").strip().lower() == "min" else (score - base)
-    return "gain" if diff > 1e-12 else ("discredited" if diff < -1e-12 else "tied")
-def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-def _match_rows(rows: List[Dict[str, Any]], rec: Dict[str, Any], by_comp: bool) -> List[Dict[str, Any]]:
-    hits = [r for r in rows if isinstance(r, dict) and rec["ref"] and str(r.get("submission_ref") or "").strip() == rec["ref"]]
-    if hits or not rec["kern"]: return hits
-    tk = rec["kern"].lower()
-    return [r for r in rows if isinstance(r, dict) and (rk := str(r.get("kernel") or r.get("kernel_ref") or r.get("kernel_slug") or "").strip().lower()) and (rk == tk or rk.split("/")[-1] == tk.split("/")[-1]) and (not rec["kver"] or str(r.get("kernel_version") or "").strip() == rec["kver"]) and (not by_comp or not rec["comp"] or str(r.get("competition") or "").strip().lower() == rec["comp"].lower()) and (by_comp or not rec["acct"] or not (ow := str(r.get("kaggle_owner") or r.get("account") or r.get("account_name") or "").strip().lower()) or ow == rec["acct"])]
-
-def sync_late_public_scores(receipts: List[Dict[str, Any]], *, mid_ledger_path: Optional[Path] = None, harvest_jobs_path: Optional[Path] = None, tree_path: Optional[Path] = None, baseline_score: Optional[float] = None, direction: str = "max") -> Dict[str, Any]:
-    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    norm = [{"ref": str(r.get("submission_ref") or "").strip(), "score": sc, "base": base, "verdict": _verdict(sc, base, str(r.get("direction") or direction or "max")), "comp": str(r.get("competition") or "").strip(), "acct": str(r.get("account") or r.get("kaggle_owner") or "").strip().lower(), "kern": str(r.get("kernel") or r.get("kernel_ref") or r.get("kernel_slug") or "").strip(), "kver": "" if r.get("kernel_version") in (None, "") else str(r["kernel_version"]).strip(), "cand": str(r.get("candidate_id") or "").strip(), "scored_at": sa, "date": str(r.get("date") or sa[:10])} for r in receipts if (sc := _num(r.get("public_score"))) is not None for base in [_num(r["baseline_score"]) if r.get("baseline_score") is not None else _num(baseline_score)] for sa in [str(r.get("scored_at") or "").strip() or now_iso]]
-    counts: Dict[str, Any] = {"mid_ledger_updated": 0, "harvest_jobs_updated": 0, "tree_updated": 0}
-    for kind, path, key_name, by_comp in (("mid_ledger_updated", mid_ledger_path, "items", False), ("harvest_jobs_updated", harvest_jobs_path, "jobs", True)):
-        if path is None or not Path(path).is_file(): continue
-        p, changed, data = Path(path), False, json.loads(Path(path).read_text(encoding="utf-8"))
-        raw = data.get(key_name) if isinstance(data, dict) else None
-        rows = list(raw.values()) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        if p.is_file() and p.suffix.lower() == ".zip":
+            with zipfile.ZipFile(p) as zf: bh = hashlib.sha256(); [bh.update(n.encode() + b"\0" + zf.read(n) + b"\0") for n in sorted(zf.namelist()) if not n.endswith("/") and not any(x in _EXCL for x in Path(n).parts)]; m = next((n for n in zf.namelist() if n.endswith("kernel-metadata.json")), None); meta = json.loads(zf.read(m)) if m else None; cf = str(Path(m).parent / str((meta or {}).get("code_file") or "")).lstrip("./") if m else ""; return meta, (zf.read(cf) if cf and cf in zf.namelist() else None), bh.hexdigest()
+        if p.is_dir() and ((k := p if (p / "kernel-metadata.json").is_file() else (p / "notebook")) / "kernel-metadata.json").is_file(): meta = json.loads((k / "kernel-metadata.json").read_text(encoding="utf-8")); cf = k / str(meta.get("code_file") or ""); return meta, (cf.read_bytes() if cf.is_file() else None), None
+    except Exception: pass
+    return None, None, None
+def _bundle_fp_and_diff(art: Path) -> dict:
+    h = hashlib.sha256(); (h.update(art.read_bytes()) if art.is_file() else ([h.update(p.relative_to(art.resolve()).as_posix().encode() + b"\0" + p.read_bytes() + b"\0") for p in sorted(art.resolve().rglob("*")) if p.is_file() and not any(x in _EXCL for x in p.relative_to(art.resolve()).parts) and p.resolve().is_relative_to(art.resolve())] if art.is_dir() else None)); cm, cc, bfp = _mc(art); out = {"artifact_fingerprint": h.hexdigest(), **({"bundle_fingerprint": bfp} if bfp else {})}; par = next((p for p in art.resolve().parents if (p / "CONFIG.json").is_file()), None) if cm else None
+    return {**out, **({"code_changed": cc != bm[1], "sources_changed": any(sorted(map(str, cm.get(k) or [])) != sorted(map(str, bm[0].get(k) or [])) for k in ("dataset_sources", "model_sources", "kernel_sources"))} if (cm and par and (bm := _mc(Path(sp) if (sp := (json.loads((par / "CONFIG.json").read_text(encoding="utf-8")).get("task") or {}).get("startpoint")) else (par / "selected" / "startpoint.zip")))[0]) else {})}
+def _match_rows(rows: list, rec: dict, dc: str, bc: bool) -> list:
+    _ok = lambda r, fk: (not ((rec["comp"] and (rc := str(r.get("competition") or dc or "").strip().lower()) and rc != rec["comp"].lower()) or (not bc and rec["acct"] and (ro := str(r.get("kaggle_owner") or r.get("account") or r.get("account_name") or "").strip().lower()) and ro != rec["acct"]) or (rec["kver"] and (rv := str(r.get("kernel_version") or "").strip()) and rv != rec["kver"]) or (rec["kern"] and (rk := str(r.get("kernel") or r.get("kernel_ref") or r.get("kernel_slug") or "").strip().lower()) and rk != rec["kern"].lower()))) and ((not fk) or (str(r.get("kernel") or r.get("kernel_ref") or r.get("kernel_slug") or "").strip().lower() == rec["kern"].lower() and bool(str(r.get("kernel_version") or "").strip()) and str(r.get("kernel_version") or "").strip() == rec["kver"]))
+    return hits if (hits := [r for r in rows if isinstance(r, dict) and rec["ref"] and str(r.get("submission_ref") or "").strip() == rec["ref"] and _ok(r, False)]) else (fb if len(fb := ([r for r in rows if isinstance(r, dict) and not str(r.get("submission_ref") or "").strip() and _ok(r, True)] if (rec["kern"] and "/" in rec["kern"] and rec["kver"]) else [])) == 1 else [])
+def reconcile_lb_refresh(slug: str, direction: str, lb_res: dict, store) -> None:
+    with store._lock: rdirs = [d.run_dir for d in store._discovered_by_id.values()]
+    recs, mids = [{**s, "competition": slug, "direction": direction} for s in (lb_res.get("recent_submissions") or []) if isinstance(s, dict)], [mp for rd in rdirs if (mp := Path(rd) / "control" / "MID_LEDGER.json").is_file() and str((json.loads(mp.read_text(encoding="utf-8")).get("competition") or "")).strip().lower() in ("", slug.lower())]
+    for a in sorted(a for a in ({str(it.get("kaggle_owner") or it.get("account_name") or "").strip().lower() for mp in mids for it in (json.loads(mp.read_text(encoding="utf-8")).get("items") or {}).values() if isinstance(it, dict) and str(it.get("phase") or "") != "scored"} | {str(j.get("kaggle_owner") or "").strip().lower() for j in store._harvest.list_jobs(limit=None) if j.get("competition") == slug and str(j.get("phase") or "") != "scored"}) if a and a != store.config.kaggle_owner.lower()):
+        try: got = store._late_receipts_fetcher(slug, a) if store._late_receipts_fetcher else ([{"submission_ref": str(x.get("ref") or "").strip() or None, "account": str(x.get("submittedBy") or a).strip().lower(), "status": str(x.get("status") or "").strip().lower(), "public_score": _num(x.get("publicScore")), "date": str(x.get("date") or "")[:10], "kernel": str(x.get("kernel") or x.get("kernelSlug") or "").strip() or None} for x in json.loads(urllib.request.build_opener(*([urllib.request.ProxyHandler({"http": store.config.kaggle_proxy_url, "https": store.config.kaggle_proxy_url})] if store.config.kaggle_proxy_url else [])).open(urllib.request.Request(f"https://www.kaggle.com/api/v1/competitions/submissions/list/{slug}?pageSize=50", headers={"Authorization": f"Bearer {tok}"}), timeout=15).read().decode("utf-8")) if isinstance(x, dict)] if (pp := Path(os.environ.get("RSI_KAGGLE_ACCOUNT_POOL", "")).expanduser()).is_file() and (acc := next((x for x in (json.loads(pp.read_text(encoding="utf-8")).get("accounts") or []) if isinstance(x, dict) and a in (str(x.get("name") or "").strip().lower(), str(x.get("owner") or "").strip().lower())), None)) and acc.get("token_file") and Path(acc["token_file"]).is_file() and (tok := Path(acc["token_file"]).read_text(encoding="utf-8").strip()) else []); recs.extend({**s, "competition": slug, "direction": direction, "account": s.get("account") or a} for s in (got or []) if isinstance(s, dict))
+        except Exception: pass
+    tpath = (tdir / "TREE.md") if (tdir := Path(getattr(store.config, "competition_memory_dir", "/mnt/disk1/zengzhitao/rsi-lab/memory/competitions")) / slug).is_dir() else None; [store._harvest.reconcile_late_scores(recs, mid_ledger_path=mp, tree_path=tpath, baseline_score=lb_res.get("my_public"), direction=direction) for mp in (mids or [None])]
+def sync_late_public_scores(receipts: list, *, mid_ledger_path=None, harvest_jobs_path=None, tree_path=None, baseline_score=None, direction=None) -> dict:
+    now_iso, counts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), {"mid_ledger_updated": 0, "harvest_jobs_updated": 0, "tree_updated": 0}
+    norm = [{"ref": str(r.get("submission_ref") or "").strip(), "score": sc, "base": base, "verdict": _verdict(sc, base, str(r.get("direction") or direction or "max")), "comp": str(r.get("competition") or "").strip(), "acct": str(r.get("account") or r.get("kaggle_owner") or "").strip().lower(), "kern": str(r.get("kernel") or r.get("kernel_ref") or r.get("kernel_slug") or "").strip(), "kver": "" if r.get("kernel_version") in (None, "") else str(r["kernel_version"]).strip(), "cand": str(r.get("candidate_id") or "").strip(), "scored_at": str(r.get("scored_at") or "").strip() or now_iso, "date": str(r.get("date") or str(r.get("scored_at") or "")[:10]), "raw_st": str(r.get("submission_status") or r.get("status") or "").strip(), "matched": False} for r in receipts if isinstance(r, dict) and _is_terminal_scored(r) and (sc := _num(r.get("public_score"))) is not None for base in [_num(r["baseline_score"]) if r.get("baseline_score") is not None else _num(baseline_score)]]
+    def _patch_json(kind: str, p: Path, kn: str, bc: bool) -> None:
+        data, changed = json.loads(p.read_text(encoding="utf-8")), False; raw, dc = (data.get(kn) if isinstance(data, dict) else None), str((data.get("competition") if isinstance(data, dict) else "") or ""); rows = list(raw.values()) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         for rec in norm:
-            for row in _match_rows(rows, rec, by_comp):
-                rec["cand"] = rec["cand"] or str(row.get("candidate_id") or row.get("candidate_record_id") or row.get("candidate") or "").strip()
-                keep_ts = row.get("scored_at") if (_num(row.get("public_score")) == rec["score"] and row.get("status") == "scored" and row.get("scored_at")) else rec["scored_at"]
-                upd = {"phase": "scored", "public_score": rec["score"], "submission_status": "complete", **({"verdict": rec["verdict"], "discredited": rec["verdict"] == "discredited"} if by_comp else {"status": "scored", "scored_at": keep_ts}), **({"submission_ref": rec["ref"]} if rec["ref"] else {})}
-                if any(row.get(k) != v for k, v in upd.items()):
-                    row.update(upd)
-                    changed, counts[kind] = True, counts[kind] + 1
-        if changed: _atomic_write(p, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    if tree_path is not None and norm:
-        tp, changed, hdr, lines = Path(tree_path), False, "## Late Public LB Writebacks", (Path(tree_path).read_text(encoding="utf-8").splitlines() if Path(tree_path).is_file() else [])
+            for row in _match_rows(rows, rec, dc, bc):
+                rec["matched"], rec["cand"] = True, (rec["cand"] or str(row.get("candidate_id") or row.get("candidate_record_id") or row.get("candidate") or "").strip()); st_val = rec["raw_st"] if "complete" in rec["raw_st"].lower() else (row.get("submission_status") if "complete" in str(row.get("submission_status") or "").lower() else "complete"); upd = {"phase": "scored", "public_score": rec["score"], "submission_status": st_val, **({"verdict": rec["verdict"], "discredited": rec["verdict"] == "discredited"} if bc else {"status": "scored", "scored_at": row.get("scored_at") if (_num(row.get("public_score")) == rec["score"] and row.get("phase") == "scored" and row.get("scored_at")) else rec["scored_at"]}), **({"submission_ref": rec["ref"]} if rec["ref"] and not str(row.get("submission_ref") or "").strip() else {})}
+                if any(row.get(k) != v for k, v in upd.items()): row.update(upd); changed, counts[kind] = True, counts[kind] + 1
+        if changed: _awrite(p, json.dumps(data, ensure_ascii=False, indent=2) + "\n"); (not bc and p.parent.name == "control" and isinstance(data, dict) and _awrite(p.parent.parent / "live" / "MID_FEEDBACK.json", json.dumps({"schema_version": 1, "competition": data.get("competition"), "max_mid": int(data.get("max_mid") or 0), "quota": data.get("quota"), "items": [{k: it.get(k) for k in ("task_id", "candidate", "candidate_record_id", "phase", "is_kernels_only", "dataset", "kernel", "kernel_version", "submission_ref", "public_score", "submission_status", "account_name", "kaggle_owner", "bundle_fingerprint", "deduped_from", "error", "quota_consumed", "updated_epoch") if it.get(k) is not None or k in ("task_id", "candidate", "phase")} for it in rows if isinstance(it, dict)], "updated_epoch": time.time()}, ensure_ascii=False, indent=2) + "\n"))
+    [_with_lock(Path(path).with_name("MID_LEDGER.lock" if not bc else f".{Path(path).name}.lock"), lambda k=kind, p=Path(path), n=kn, b=bc: _patch_json(k, p, n, b)) for kind, path, kn, bc in (("mid_ledger_updated", mid_ledger_path, "items", False), ("harvest_jobs_updated", harvest_jobs_path, "jobs", True)) if path is not None and Path(path).is_file()]
+    def _patch_tree(tp: Path) -> None:
+        hdr, lines, changed = "## Late Public LB Writebacks", (tp.read_text(encoding="utf-8").splitlines() if tp.is_file() else []), False; hidx = next((i for i, ln in enumerate(lines) if ln.strip() == hdr), None); s0, s1 = (hidx + 1, next((i for i in range(hidx + 1, len(lines)) if lines[i].startswith("## ")), len(lines))) if hidx is not None else (len(lines), len(lines))
         for rec in norm:
-            key = f"ref `{rec['ref']}`" if rec["ref"] else f"{rec['kern']}@v{rec['kver']}"
-            kv = f"{rec['kern']}@v{rec['kver']}" if (rec["kern"] and rec["kver"]) else (rec["kern"] or "n/a")
-            bstr, dstr = (f"{rec['base']:.6g}", f"{rec['score'] - rec['base']:+.6g}") if rec["base"] is not None else ("n/a", "n/a")
-            tag = "[DISCREDITED] regressed" if rec["verdict"] == "discredited" else ("[CONFIRMED_GAIN] improved" if rec["verdict"] == "gain" else f"[{rec['verdict'].upper()}]")
-            entry = f"- {rec['date']} | {rec['cand'] or 'unknown'} | {kv} | {key} | public={rec['score']:.6g} | baseline={bstr} | delta={dstr} | {tag}"
-            idx = next((i for i, ln in enumerate(lines) if key in ln), None)
-            if idx is None:
-                lines.extend((["", hdr] if (lines and lines[-1].strip()) else [hdr]) if hdr not in lines else [])
-                lines.append(entry)
-                changed, counts["tree_updated"] = True, counts["tree_updated"] + 1
-            elif lines[idx] != entry:
-                lines[idx], changed, counts["tree_updated"] = entry, True, counts["tree_updated"] + 1
-        if changed: _atomic_write(tp, "\n".join(lines).rstrip() + "\n")
+            if not rec["ref"] or not (rec["matched"] or rec["cand"] or rec["kern"]): continue
+            key = f"ref `{rec['ref']}`"; idx = next((i for i in range(s0, s1) if key in lines[i]), None); pdt = (m.group(1) if idx is not None and (m := re.match(r"^- (\d{4}-\d{2}-\d{2}) \|", lines[idx])) else ""); kv, (bs, ds) = (f"{rec['kern']}@v{rec['kver']}" if (rec["kern"] and rec["kver"]) else (rec["kern"] or "n/a")), ((f"{rec['base']:.6g}", f"{rec['score'] - rec['base']:+.6g}") if rec["base"] is not None else ("n/a", "n/a")); ent = f"- {rec['date'] or pdt or now_iso[:10]} | {rec['cand'] or 'unknown'} | {kv} | {key} | public={rec['score']:.6g} | baseline={bs} | delta={ds} | {'[DISCREDITED] regressed' if rec['verdict'] == 'discredited' else ('[CONFIRMED_GAIN] improved' if rec['verdict'] == 'gain' else '[' + rec['verdict'].upper() + ']')}"
+            if pdt and rec["date"] and rec["date"] < pdt: continue
+            if idx is not None: (lines.__setitem__(idx, ent), counts.__setitem__("tree_updated", counts["tree_updated"] + 1), (changed := True)) if lines[idx] != ent else None
+            else: (lines.extend(["", hdr] if (lines and lines[-1].strip()) else [hdr]) if hidx is None else None); hidx, s0, s1 = (hidx, s0, s1) if hidx is not None else (len(lines) - 1, len(lines), len(lines)); lines.insert(s1 - 1 if (s1 < len(lines) and s1 > s0 and not lines[s1 - 1].strip()) else s1, ent); s1 += 1; changed, counts["tree_updated"] = True, counts["tree_updated"] + 1
+        if changed: _awrite(tp, "\n".join(lines).rstrip() + "\n")
+    if tree_path is not None and norm: _with_lock(Path(tree_path).with_name(f".{Path(tree_path).name}.lock"), lambda: _patch_tree(Path(tree_path)))
     return {**counts, "discredited_refs": [r["ref"] for r in norm if r["verdict"] == "discredited" and r["ref"]], "gain_refs": [r["ref"] for r in norm if r["verdict"] == "gain" and r["ref"]]}
-
-def validate_main_account_promotion(candidate: Dict[str, Any], *, target_account: str = "zhitaoz", primary_account: str = "zhitaoz", baseline_score: Optional[float] = None, direction: str = "max", scored_record: Optional[Dict[str, Any]] = None, tree_path: Optional[Path] = None, calibration_mode: bool = False) -> Dict[str, Any]:
+def validate_main_account_promotion(candidate: dict, *, target_account: str = "zhitaoz", primary_account: str = "zhitaoz", baseline_score=None, direction=None, scored_record=None, tree_path=None, calibration_mode: bool = False) -> dict:
     tgt, pri = str(target_account or "").strip().lower(), str(primary_account or "zhitaoz").strip().lower()
     if tgt and pri and tgt != pri and calibration_mode: return {"allowed": True, "mode": "pool_calibration", "target_account": tgt}
-    markers = " ".join(str(candidate.get(k) or "") for k in ("tier", "status", "calibration_status", "verdict", "tags", "note", "label")).lower()
-    if "pending_verify" in markers or "calibrate_first" in markers: raise MainAccountPromotionError("blocked_unverified: pending_verify / CALIBRATE_FIRST cannot promote to primary account")
-    if "[discredited]" in markers or candidate.get("discredited") is True or str(candidate.get("verdict") or "").strip().lower() == "discredited": raise MainAccountPromotionError("blocked_discredited: candidate is marked [DISCREDITED]")
+    mk = " ".join(str(candidate.get(k) or "") for k in ("tier", "status", "calibration_status", "verdict", "tags", "note", "label")).lower()
+    if "pending_verify" in mk or "calibrate_first" in mk or "[discredited]" in mk or candidate.get("discredited") is True or str(candidate.get("verdict") or "").strip().lower() == "discredited": raise MainAccountPromotionError("blocked_unverified: pending_verify / CALIBRATE_FIRST" if ("pending_verify" in mk or "calibrate_first" in mk) else "blocked_discredited: candidate is marked [DISCREDITED]")
     if tree_path is not None and Path(tree_path).is_file():
-        ids = [x for x in (str(candidate.get(k) or "").strip() for k in ("submission_ref", "candidate_id", "artifact_fingerprint")) if x] + ([f"{candidate['kernel']}@v{candidate['kernel_version']}"] if candidate.get("kernel") and candidate.get("kernel_version") not in (None, "") else [])
-        if ids and any("[discredited]" in ln.lower() and any(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(tok)}(?![A-Za-z0-9_:-])", ln) for tok in ids) for ln in Path(tree_path).read_text(encoding="utf-8").splitlines()): raise MainAccountPromotionError("blocked_discredited_in_tree: marked [DISCREDITED] in TREE.md")
-    rec = scored_record if isinstance(scored_record, dict) else (candidate.get("scored_record") if isinstance(candidate.get("scored_record"), dict) else None)
-    pub = _num(rec.get("public_score")) if (rec and rec.get("public_score") is not None) else _num(candidate.get("public_score"))
-    base = _num(baseline_score if baseline_score is not None else candidate.get("primary_public", candidate.get("baseline_score")))
-    rdir = str(direction or candidate.get("direction") or "max").strip().lower()
-    if pub is None: raise MainAccountPromotionError("blocked_missing_public_score: numeric Kaggle public_score required")
-    if base is None or _verdict(pub, base, rdir) != "gain": raise MainAccountPromotionError(f"blocked_not_beating_baseline: {pub:.6g} vs {base} ({rdir})")
-    for k in ("kernel_version", "artifact_fingerprint", "submission_ref"):
-        rv = (rec or {}).get(k) if (rec or {}).get(k) not in (None, "") else candidate.get(f"scored_{k}")
-        if rv not in (None, "") and str(candidate.get(k) if candidate.get(k) is not None else "").strip() != str(rv).strip(): raise MainAccountPromotionError(f"blocked_identity_mismatch: {k} mismatch")
-    if bool(candidate.get("code_changed")) and (bool(candidate.get("sources_changed")) or any(candidate.get(sk) is not None and (bs := candidate.get(f"baseline_{sk}") if f"baseline_{sk}" in candidate else ((rec or {}).get(sk) if rec else None)) is not None and sorted(map(str, candidate[sk])) != sorted(map(str, bs)) for sk in ("dataset_sources", "model_sources", "kernel_sources"))):
-        raise MainAccountPromotionError("blocked_mixed_source_and_code_change: split mirror-repro and algorithm arms")
+        ids, ind = [x for x in (str(candidate.get(k) or "").strip() for k in ("submission_ref", "candidate_id", "artifact_fingerprint")) if x] + ([f"{candidate['kernel']}@v{candidate['kernel_version']}"] if candidate.get("kernel") and candidate.get("kernel_version") not in (None, "") else []), False
+        for ln in Path(tree_path).read_text(encoding="utf-8").splitlines():
+            if ln.lstrip().startswith("#"): ind = "[discredited]" in ln.lower()
+            elif (ind or "[discredited]" in ln.lower()) and any(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(t)}(?![A-Za-z0-9_.-]|:[A-Za-z0-9])", ln) for t in ids): raise MainAccountPromotionError("blocked_discredited_in_tree: marked [DISCREDITED] in TREE.md")
+    rec = scored_record if isinstance(scored_record, dict) else (candidate.get("scored_record") if isinstance(candidate.get("scored_record"), dict) else None); pub, base, rdir = (_num(rec.get("public_score")) if rec is not None else _num(candidate.get("public_score"))), _num(baseline_score if baseline_score is not None else candidate.get("primary_public", candidate.get("baseline_score"))), str(direction or candidate.get("direction") or (rec or {}).get("direction") or "max").strip().lower()
+    if (rec is not None and not _is_terminal_scored(rec)) or pub is None or base is None or _verdict(pub, base, rdir) != "gain": raise MainAccountPromotionError("blocked_unscored_receipt: scored_record not completed" if (rec is not None and not _is_terminal_scored(rec)) else ("blocked_missing_public_score: numeric Kaggle public_score required" if pub is None else f"blocked_not_beating_baseline: {pub:.6g} vs {base} ({rdir})"))
+    if any(rv not in (None, "") and str(rv).strip() not in ({str(candidate.get(k) if candidate.get(k) is not None else "").strip()} | ({str(candidate.get("bundle_fingerprint") or "").strip()} if k == "artifact_fingerprint" and candidate.get("bundle_fingerprint") else set())) for k in ("kernel_version", "artifact_fingerprint", "submission_ref") for rv in [(rec or {}).get(k) if (rec or {}).get(k) not in (None, "") else candidate.get(f"scored_{k}")]): raise MainAccountPromotionError("blocked_identity_mismatch: candidate identity mismatch against scored record")
+    if bool(candidate.get("code_changed")) and (bool(candidate.get("sources_changed")) or any(candidate.get(sk) is not None and (bs := candidate.get(f"baseline_{sk}") if f"baseline_{sk}" in candidate else ((rec or {}).get(sk) if rec else None)) is not None and sorted(map(str, candidate[sk])) != sorted(map(str, bs)) for sk in ("dataset_sources", "model_sources", "kernel_sources"))): raise MainAccountPromotionError("blocked_mixed_source_and_code_change: split mirror-repro and algorithm arms")
     return {"allowed": True, "mode": "primary_promotion", "target_account": tgt or pri, "public_score": pub, "baseline_score": base}

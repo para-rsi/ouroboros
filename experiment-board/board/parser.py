@@ -1149,7 +1149,7 @@ def parse_mid_and_public(
                 or (item.get("has_custom_payload") is False),
                 "has_custom_payload": item.get("has_custom_payload"),
                 "submission_filename": sub_fn,
-                "bundle_fingerprint": fp_short,
+                "bundle_fingerprint": fp_short, "bundle_fingerprint_full": raw_fp, "kernel_version": item.get("kernel_version"), "candidate_record_id": item.get("candidate_record_id"), "account_name": item.get("account_name"), "kaggle_owner": item.get("kaggle_owner"),
                 "kernel": item.get("kernel"),
                 "is_t0": is_t0,
                 "error": item.get("error"),
@@ -1729,6 +1729,8 @@ def parse_run_summary(
     elif bench_meta.get("task"):
         competition = str(bench_meta["task"])
 
+    _cby = {c["id"]: c for c in cand_summary["candidates"] if c.get("artifact_path")}
+    _best_psub = min([{**s, "candidate_id": cid, "artifact_path": _cby[cid]["artifact_path"], "artifact_fingerprint": s.get("bundle_fingerprint_full")} for s in public_info["submissions"] if s.get("phase") == "scored" and s.get("public_score") is not None and not s.get("error") and not any(b in str(s.get("submission_status") or "").lower() for b in ("error", "pending", "fail")) for cid in [next((k for k in (s.get("candidate_record_id"), s.get("candidate"), (f"{s.get('task_id')}:{str(s.get('candidate') or '').rsplit('-', 1)[-1]}" if s.get("task_id") and "-" in str(s.get("candidate") or "") else None)) if k and k in _cby), None)] if cid], key=lambda s: (-s["public_score"] if metric_mode == "max" else s["public_score"]), default=None)
     return {
         "run_id": discovered.run_id,
         "batch": discovered.batch,
@@ -1773,8 +1775,8 @@ def parse_run_summary(
         "best_deliverable_score": cand_summary["best_deliverable_score"],
         "best_deliverable_candidate_id": cand_summary["best_deliverable_candidate_id"],
         "best_deliverable_artifact_path": best_deliv_artifact,
-        "best_public_candidate_id": cand_summary.get("best_public_candidate_id"),
-        "best_public_artifact_path": cand_summary.get("best_public_artifact_path") or best_deliv_artifact,
+        "best_public_candidate_id": _best_psub["candidate_id"] if _best_psub else cand_summary.get("best_public_candidate_id"), "best_public_submission": _best_psub,
+        "best_public_artifact_path": _best_psub["artifact_path"] if _best_psub else cand_summary.get("best_public_artifact_path"),
         "chosen_candidate_id": cand_summary["chosen_candidate_id"],
         "delta_vs_baseline": cand_summary["delta_vs_baseline"],
         "delta_deliverable_vs_baseline": cand_summary["delta_deliverable_vs_baseline"],

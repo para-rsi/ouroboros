@@ -813,8 +813,7 @@ def fetch_kaggle_live_standings(
                             "date": raw_date,
                             "utc_day": utc_day,
                             "epoch": sub_epoch,
-                            "status": st_str,
-                            "public_score": ps,
+                            "status": st_str, "public_score": ps, "submission_ref": str(s.get("ref") or "").strip() or None, "account": sb or tn or None, "kernel": str(s.get("kernel") or s.get("kernelSlug") or "").strip() or None,
                         }
                     )
             recent_submissions = recent_list
@@ -1319,8 +1318,8 @@ class BenchmarkStore:
                 return (c < ref - tol) if direction == "min" else (c > ref + tol)
 
             # 1a. Confirmed via MID pool public LB strictly beating primary zhitaoz score
-            run_pub = r.get("best_public_score")
-            if _strictly_beats(run_pub, primary_pub):
+            psub = r.get("best_public_submission") if "best_public_submission" in r else ({"public_score": r.get("best_public_score"), "candidate_id": r.get("best_public_candidate_id") or r.get("chosen_candidate_id"), "artifact_path": r.get("best_public_artifact_path"), "phase": "scored", "submission_status": "complete"} if r.get("best_public_artifact_path") else None); run_pub = psub.get("public_score") if isinstance(psub, dict) else None
+            if isinstance(psub, dict) and psub.get("artifact_path") and _strictly_beats(run_pub, primary_pub):
                 cand_score = float(run_pub)
                 prev = confirmed_by_slug.get(slug)
                 if prev is None or is_better_score(cand_score, prev["candidate_score"], direction):
@@ -1330,12 +1329,11 @@ class BenchmarkStore:
                         "direction": direction,
                         "source": "mid_public",
                         "primary_public": float(primary_pub),
-                        "candidate_score": cand_score, "public_score": cand_score, "main_promotion_eligible": True,
+                        "candidate_score": cand_score, "public_score": cand_score, "main_promotion_eligible": True, "scored_record": dict(psub), "submission_ref": psub.get("submission_ref"), "kernel_version": psub.get("kernel_version"), "artifact_fingerprint": psub.get("artifact_fingerprint"),
                         "gain": round(abs(cand_score - float(primary_pub)), 8),
                         "run_id": r.get("run_id"),
                         "run_name": r.get("name"),
-                        "candidate_id": r.get("best_public_candidate_id") or r.get("chosen_candidate_id"),
-                        "artifact_path": r.get("best_public_artifact_path") or r.get("best_deliverable_artifact_path"),
+                        "candidate_id": psub.get("candidate_id"), "artifact_path": psub.get("artifact_path"),
                         "rank": bm.get("rank"),
                         "total_teams": bm.get("total_teams"),
                         "deadline": bm.get("deadline"),
@@ -1366,7 +1364,7 @@ class BenchmarkStore:
                         "direction": direction,
                         "source": "type_a_local",
                         "primary_public": float(primary_pub),
-                        "candidate_score": cand_score, "public_score": cand_score, "main_promotion_eligible": True,
+                        "candidate_score": cand_score, "public_score": cand_score, "main_promotion_eligible": True, "scored_record": {"public_score": cand_score, "phase": "scored", "submission_status": "complete", "source": "type_a_local"},
                         "gain": round(abs(cand_score - float(primary_pub)), 8),
                         "run_id": r.get("run_id"),
                         "run_name": r.get("name"),
@@ -1419,7 +1417,8 @@ class BenchmarkStore:
             for job in harvest_jobs:
                 if not isinstance(job, dict) or str(job.get("phase") or "") != "scored":
                     continue
-                j_slug = canonical_comp_slug(str(job.get("competition") or ""))
+                j_slug = canonical_comp_slug(str(job.get("competition") or "")); bm_j = benchmarks.get(j_slug) or {}
+                if j_slug and not bm_j.get("ended") and str(job.get("kaggle_owner") or "").strip().lower() not in ("", "zhitaoz") and _is_finite_num(job.get("public_score")) and _is_finite_num(bm_j.get("primary_public")) and is_better_score(float(job["public_score"]), float(bm_j["primary_public"]), str(bm_j.get("direction") or "max")) and (j_slug not in confirmed_by_slug or is_better_score(float(job["public_score"]), confirmed_by_slug[j_slug]["candidate_score"], str(bm_j.get("direction") or "max"))): confirmed_by_slug[j_slug] = {"competition": j_slug, "title": bm_j.get("title") or j_slug, "direction": str(bm_j.get("direction") or "max").lower(), "source": "mid_public", "primary_public": float(bm_j["primary_public"]), "candidate_score": float(job["public_score"]), "public_score": float(job["public_score"]), "main_promotion_eligible": True, "scored_record": {"public_score": float(job["public_score"]), "phase": "scored", "submission_status": job.get("submission_status") or "complete", "submission_ref": job.get("submission_ref"), "kernel_version": job.get("kernel_version"), "artifact_fingerprint": job.get("artifact_fingerprint")}, "submission_ref": job.get("submission_ref"), "kernel_version": job.get("kernel_version"), "artifact_fingerprint": job.get("artifact_fingerprint"), "gain": round(abs(float(job["public_score"]) - float(bm_j["primary_public"])), 8), "run_id": job.get("run_id"), "run_name": job.get("run_name"), "candidate_id": job.get("candidate_id"), "artifact_path": job.get("artifact_path"), "deadline": bm_j.get("deadline"), "is_kernels_only": bool(job.get("is_kernels_only") or bm_j.get("kernels_only"))}; pending_by_slug.pop(j_slug, None)
                 if not j_slug:
                     continue
                 j_art = self._norm_harvest_path(job.get("artifact_path"))

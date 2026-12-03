@@ -23,7 +23,7 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from board.late_writeback import MainAccountPromotionError, sync_late_public_scores, validate_main_account_promotion
+from board.late_writeback import MainAccountPromotionError, _bundle_fp_and_diff, sync_late_public_scores, validate_main_account_promotion
 
 TERMINAL_JOB_PHASES = frozenset({"scored", "failed", "rejected_quota"})
 ACTIVE_JOB_PHASES = frozenset(
@@ -447,12 +447,9 @@ class HarvestSubmitManager:
             return None, "artifact_not_found", 404
 
         is_kernels_only = bool(matched.get("is_kernels_only") or bm.get("kernels_only"))
-        fp = _sha256_file(art_path) if art_path.is_file() else hashlib.sha256(str(art_path).encode("utf-8")).hexdigest()
-        eff_owner = (target_account or self._kaggle_owner).strip() or self._kaggle_owner
-        try:
-            validate_main_account_promotion({**matched, "tier": matched_tier, "artifact_fingerprint": fp}, target_account=eff_owner, primary_account=self._kaggle_owner, baseline_score=bm.get("primary_public") if bm.get("primary_public") is not None else matched.get("primary_public"), direction=str(bm.get("direction") or matched.get("direction") or "max"), scored_record=matched.get("scored_record") if isinstance(matched.get("scored_record"), dict) else ({"artifact_fingerprint": matched["artifact_fingerprint"]} if matched.get("artifact_fingerprint") else None), tree_path=tree_path, calibration_mode=calibration_mode)
-        except MainAccountPromotionError as exc:
-            return None, str(exc), 403
+        binfo = _bundle_fp_and_diff(art_path); fp, eff_owner = binfo["artifact_fingerprint"], ((target_account or self._kaggle_owner).strip() or self._kaggle_owner); promo = {**binfo, **matched, "tier": matched_tier, "artifact_fingerprint": fp, **({"scored_artifact_fingerprint": matched["artifact_fingerprint"]} if matched.get("artifact_fingerprint") and not isinstance(matched.get("scored_record"), dict) else {}), "primary_public": bm.get("primary_public") if bm.get("primary_public") is not None else matched.get("primary_public"), "direction": str(bm.get("direction") or matched.get("direction") or "max"), "tree_path": str(tree_path) if tree_path else None}
+        try: validate_main_account_promotion(promo, target_account=eff_owner, primary_account=self._kaggle_owner, baseline_score=promo["primary_public"], direction=promo["direction"], scored_record=matched.get("scored_record") if isinstance(matched.get("scored_record"), dict) else None, tree_path=tree_path, calibration_mode=calibration_mode)
+        except MainAccountPromotionError as exc: return None, str(exc), 403
         now = self._clock()
 
         with self._lock:
@@ -462,7 +459,7 @@ class HarvestSubmitManager:
                     continue
                 ph = str(existing.get("phase") or "")
                 # Prevent two Type C kernels or two identical artifacts submitting simultaneously
-                if existing.get("artifact_fingerprint") == fp:
+                if existing.get("artifact_fingerprint") == fp and str(existing.get("kaggle_owner") or self._kaggle_owner).strip().lower() == eff_owner.lower():
                     if ph in ACTIVE_JOB_PHASES:
                         return self._public_job_view(existing), "already_in_flight", 409
                     if ph == "scored":
@@ -501,8 +498,7 @@ class HarvestSubmitManager:
                 "bundle_dir": staged["bundle_dir"],
                 "submission_filename": staged["submission_filename"],
                 "staging_run_dir": str(staging_dir / "run"),
-                "kaggle_owner": eff_owner, "calibration_mode": bool(calibration_mode),
-                "promotion_meta": {k: matched[k] for k in ("public_score", "primary_public", "direction", "code_changed", "sources_changed", "scored_record", "dataset_sources", "model_sources", "kernel_sources", "baseline_dataset_sources", "baseline_model_sources", "baseline_kernel_sources") if k in matched},
+                "kaggle_owner": eff_owner, "calibration_mode": bool(calibration_mode), "promotion_meta": promo,
                 "phase": staged["initial_phase"],
                 "dataset": None,
                 "dataset_created": False,
@@ -526,11 +522,8 @@ class HarvestSubmitManager:
         self._wake.set()
         return self._public_job_view(job), None, 202
 
-    def reconcile_late_scores(self, receipts: List[Dict[str, Any]], *, mid_ledger_path: Optional[Path] = None, tree_path: Optional[Path] = None, baseline_score: Optional[float] = None, direction: str = "max") -> Dict[str, Any]:
-        with self._lock:
-            res = sync_late_public_scores(receipts, mid_ledger_path=mid_ledger_path, harvest_jobs_path=self._jobs_path, tree_path=tree_path, baseline_score=baseline_score, direction=direction)
-            if res["harvest_jobs_updated"]: self._load_jobs()
-        return res
+    def reconcile_late_scores(self, receipts: List[Dict[str, Any]], *, mid_ledger_path: Optional[Path] = None, tree_path: Optional[Path] = None, baseline_score: Optional[float] = None, direction: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock: res = sync_late_public_scores(receipts, mid_ledger_path=mid_ledger_path, harvest_jobs_path=self._jobs_path, tree_path=tree_path, baseline_score=baseline_score, direction=direction); (self._load_jobs() if res["harvest_jobs_updated"] else None); return res
 
     def step_active_jobs_once(self) -> int:
         """Advance every active job by one step. Returns count of jobs stepped."""
@@ -579,13 +572,12 @@ class HarvestSubmitManager:
                 "submit_net_retries": int(job.get("submit_net_retries") or 0),
                 "dataset_wait_prop_retries": int(job.get("dataset_wait_prop_retries") or 0),
                 "quota_consumed": bool(job.get("quota_consumed")),
-                "created_epoch": job.get("created_epoch"), "tier": job.get("tier"), "artifact_fingerprint": job.get("artifact_fingerprint"),
-                **(job.get("promotion_meta") if isinstance(job.get("promotion_meta"), dict) else {}),
+                "created_epoch": job.get("created_epoch"),
             }
             settings_payload = {
                 "competition": comp,
                 "prefix": "hv",
-                "kaggle_owner": job.get("kaggle_owner") or self._kaggle_owner, "primary_account": self._kaggle_owner, "calibration_mode": bool(job.get("calibration_mode")),
+                "kaggle_owner": job.get("kaggle_owner") or self._kaggle_owner, "calibration_mode": bool(job.get("calibration_mode")),
                 "submission_filename": job.get("submission_filename") or "submission.csv",
                 "kernel_timeout_seconds": 3600,
                 "max_score_wait_seconds": 0,
@@ -596,6 +588,7 @@ class HarvestSubmitManager:
                 "staging_run_dir": job["staging_run_dir"],
                 "settings": settings_payload,
                 "item": item_payload,
+                "promotion_meta": job.get("promotion_meta"),
             }
 
         try:
@@ -613,7 +606,7 @@ class HarvestSubmitManager:
         now = self._clock()
         with self._lock:
             cur = self._jobs.get(job_id)
-            if cur is None:
+            if cur is None or str(cur.get("phase") or "") != prev_phase or str(cur.get("phase") or "") in TERMINAL_JOB_PHASES:
                 return False
             if res.get("ok") and isinstance(res.get("item"), dict):
                 upd = res["item"]
