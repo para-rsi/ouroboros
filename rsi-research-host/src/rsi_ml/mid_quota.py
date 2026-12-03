@@ -81,8 +81,9 @@ _HTTP_429_TOKENS = (
 
 def _is_http_429(exc):
     """Detect HTTP 429 / Too Many Requests even when status_code attribute is absent."""
-    if _exc_http_status(exc) == 429:
-        return True
+    st = _exc_http_status(exc)
+    if st is not None and 400 <= st <= 599:
+        return st == 429
     queue = [exc]
     seen = set()
     while queue:

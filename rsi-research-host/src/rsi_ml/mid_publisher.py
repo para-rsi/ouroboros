@@ -423,6 +423,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 raise RuntimeError(f'Dataset push error: {err}')
             item['phase'] = 'dataset_wait'
         elif phase == 'dataset_wait':
+            if time.time() < float(item.get('next_poll_epoch') or 0): return _stamp_phase(item)
             cur_api = _resolve_item_api()
             try:
                 st = str(_retry_net(lambda: cur_api.dataset_status(item['dataset']))).strip().lower()
@@ -441,11 +442,12 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         item['updated_epoch'] = time.time()
                         return _stamp_phase(item)
                 raise
+            item.pop('next_poll_epoch', None)
             item.pop('dataset_wait_prop_retries', None)
             if 'ready' in st:
                 item['phase'] = 'kernel_push'
             elif 'error' in st or 'fail' in st:
-                raise RuntimeError(f'Dataset indexing failed: {st}')
+                raise _PermanentMidError(f'Dataset indexing failed: {st}')
         elif phase == 'kernel_push':
             cur_api = _resolve_item_api()
             if not item.get('kernel_dir') or not Path(str(item['kernel_dir'])).is_dir() or (not item.get('kernel_push_attempted') and not item.get('run_item_id')):
@@ -466,8 +468,10 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
             item['kernel_version'] = ver
             item['phase'] = 'kernel_wait'
         elif phase == 'kernel_wait':
+            if time.time() < float(item.get('next_poll_epoch') or 0): return _stamp_phase(item)
             cur_api = _resolve_item_api()
             resp = _retry_net(lambda: cur_api.kernels_status(item['kernel']))
+            item.pop('next_poll_epoch', None)
             raw_status = str(_field(resp, 'status', default='')).upper()
             if 'COMPLETE' in raw_status:
                 sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
@@ -482,8 +486,9 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 item['phase'] = 'submit_pending'
             elif 'ERROR' in raw_status or 'CANCEL' in raw_status:
                 msg = _field(resp, 'failure_message', 'failureMessage', default=raw_status)
-                raise RuntimeError(f'Kaggle kernel failed: {msg}')
+                raise _PermanentMidError(f'Kaggle kernel failed: {msg}')
         elif phase == 'submit_pending':
+            if time.time() < float(item.get('next_poll_epoch') or 0): return _stamp_phase(item)
             max_attempts = (len(pool.accounts) + 1) if (pool is not None and not item.get('is_kernels_only')) else 1
             for _attempt in range(max_attempts):
                 cur_api = _resolve_item_api()
@@ -524,7 +529,19 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                             return _stamp_phase(item)
                         continue
                     raise RuntimeError('Daily quota exhausted when reserving final submission slot')
-                if item.get('is_kernels_only'): _verify_owner_kernel_private(cur_api, item['kernel'], int(item['kernel_version']))
+                if item.get('is_kernels_only'):
+                    try:
+                        _verify_owner_kernel_private(cur_api, item['kernel'], int(item['kernel_version']))
+                    except Exception as priv_exc:
+                        if _is_http_429(priv_exc):
+                            item.update(
+                                next_poll_epoch=time.time() + 30.0,
+                                last_transient_error=kaggle_pool.format_api_error(priv_exc, max_len=240),
+                                updated_epoch=time.time(),
+                            )
+                            return item
+                        raise
+                item.pop('next_poll_epoch', None)
                 item.update(submit_attempted=True, staged_fingerprint=item.get('bundle_fingerprint')); save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
                 if deadline_epoch and time.time() >= deadline_epoch: return _stamp_phase(item)
                 try:

@@ -693,10 +693,26 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
         settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot','python_bin') if k in contract})
         settings.update({k:allocation[k] for k in ('threads','memory_gib','cpu_slot') if k in allocation})
         resource_mounts=workspace/'control/RESOURCE_MOUNTS.json'
+        turn_ro_mounts=workspace/'control/TURN_READONLY_MOUNTS.json'
+        combined_ro_mounts=[]
         if resource_mounts.is_file():
+            combined_ro_mounts.extend(json.loads(resource_mounts.read_text()))
+        if turn_ro_mounts.is_file():
+            for tm in json.loads(turn_ro_mounts.read_text()):
+                if isinstance(tm, dict):
+                    src_s = str(tm.get('source') or '')
+                    if src_s.endswith('/kaggle-prize-corpus-202611') and 'optional' not in tm:
+                        tm = {**tm, 'optional': True}
+                elif isinstance(tm, str) and tm.rstrip('/').endswith('/kaggle-prize-corpus-202611'):
+                    tm = {'source': tm, 'target': tm, 'optional': True}
+                combined_ro_mounts.append(tm)
+        if combined_ro_mounts:
             settings['readonly_paths']=[]
-            for mount in json.loads(resource_mounts.read_text()):
+            seen_ro_targets=set()
+            for mount in combined_ro_mounts:
                 source=mount['source'] if isinstance(mount,dict) else mount
+                target_p=mount.get('target',source) if isinstance(mount,dict) else source
+                opt_flag=bool(mount.get('optional')) if isinstance(mount,dict) else False
                 if Path(source).is_relative_to(workspace) and not settings['shared_workspace']:
                     relative=str(Path(source).relative_to(workspace))
                     if relative not in settings['push_paths']:settings['push_paths'].append(relative)
@@ -704,8 +720,14 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
                 elif settings['shared_workspace'] and Path(source).is_relative_to(Path(settings['local_base'])):
                     remote=str(Path(target['base'])/Path(source).relative_to(Path(settings['local_base'])))
                 else:remote=execution_path(source,target.get('path_mappings',[]))
-                settings['readonly_paths'].append({'source':remote,'target':mount.get('target',source) if isinstance(mount,dict) else source})
-                if remote!=source:settings['readonly_paths'].append(remote)
+                if target_p not in seen_ro_targets:
+                    entry={'source':remote,'target':target_p}
+                    if opt_flag:entry['optional']=True
+                    settings['readonly_paths'].append(entry)
+                    seen_ro_targets.add(target_p)
+                if remote!=source and remote not in seen_ro_targets:
+                    settings['readonly_paths'].append({'source':remote,'target':remote,'optional':True} if opt_flag else remote)
+                    seen_ro_targets.add(remote)
         if not settings['shared_workspace']:
             public_assets = workspace / 'artifacts/public-assets'
             if public_assets.is_dir():
