@@ -482,13 +482,12 @@ class MidPublisherPlugin(ControllerPlugin):
                     return
             else:
                 return
-        if self.mid_process is not None and self.mid_process.poll() is None:
-            return
-        if (had_proc := self.mid_process is not None) or (controller.root / 'live' / 'MID_FEEDBACK.json').is_file():
+        if self.mid_process is not None and self.mid_process.poll() is None: return
+        if (had_proc := self.mid_process is not None) or (controller.root / 'live' / 'MID_FEEDBACK.json').is_file() or (controller.root / 'control' / 'MID_LEDGER.json').is_file():
             self.mid_process = None
             fb_path = controller.root / 'live' / 'MID_FEEDBACK.json'
-            if fb_path.is_file():
-                fb = read_json(fb_path)
+            if fb_path.is_file() or (controller.root / 'control' / 'MID_LEDGER.json').is_file():
+                fb = {'items': list(({f"{r.get('task_id')}::{r.get('candidate')}": r for r in (read_json(fb_path).get('items', []) if fb_path.is_file() else [])} | (read_json(lp).get('items') or {} if (lp := controller.root / 'control' / 'MID_LEDGER.json').is_file() else {})).values())}
                 seen = controller.state.setdefault('mid_seen_terminal', {})
                 changed = []
                 for row in fb.get('items', []):
@@ -516,8 +515,7 @@ class MidPublisherPlugin(ControllerPlugin):
                     if hasattr(controller, 'refresh_shared_board'):
                         controller.refresh_shared_board()
                     controller.save()
-            if had_proc:
-                return
+            if had_proc: return
         has_work, has_new = self._has_pending_mid_work(controller)
         if not has_work:
             return

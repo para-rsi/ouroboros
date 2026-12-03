@@ -374,6 +374,28 @@ class DirectorMidPublisherTests(unittest.TestCase):
         plugin2 = resumed2._mid_plugin() if hasattr(resumed2, '_mid_plugin') else next(p for p in getattr(resumed2, '_plugins', ()) if isinstance(p, MidPublisherPlugin))
         self.assertEqual(plugin2._has_pending_mid_work(resumed2), (False, False))
 
+        # R2 P1-D: Host persisted scored terminal in MID_LEDGER.json before MID_FEEDBACK.json updated (stale score_wait) ->
+        # real Controller(root, resume=True) projects scored (0.812) once and is idempotent on subsequent resume!
+        write_json(c.root / 'control/MID_LEDGER.json', {
+            'schema_version': 1,
+            'items': {
+                't1::c3': {'task_id': 't1', 'candidate': 'c3', 'phase': 'scored', 'public_score': 0.812, 'submission_ref': '59991111'},
+            },
+        })
+        write_json(c.root / 'live/MID_FEEDBACK.json', {
+            'max_mid': 2, 'used_mid': 1, 'remaining_mid': 1,
+            'items': [{'task_id': 't1', 'candidate': 'c3', 'phase': 'score_wait', 'submission_ref': '59991111'}],
+        })
+        rev_p1d = resumed2.state['revision']
+        resumed3 = Controller(c.root, resume=True)
+        resumed3.poll_mid_publisher()
+        self.assertEqual(resumed3.state['revision'], rev_p1d + 1)
+        self.assertEqual(resumed3.state['mid_seen_terminal']['t1::c3']['phase'], 'scored')
+        self.assertAlmostEqual(resumed3.state['mid_public_scores']['t1::c3'], 0.812)
+        resumed4 = Controller(c.root, resume=True)
+        resumed4.poll_mid_publisher()
+        self.assertEqual(resumed4.state['revision'], rev_p1d + 1)
+
     def test_delivery_validation_requires_explicit_valid_true_fail_closed(self):
         _, c = self._mid_fixture(daily_limit=5, is_kernels_only=False)
         ws = c.root / 'tasks/t-dv/workspace'
