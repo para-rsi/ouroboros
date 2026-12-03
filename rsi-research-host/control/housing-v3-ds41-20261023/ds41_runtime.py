@@ -89,9 +89,14 @@ def read_payload_exit(path):
 def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=16,
              cpu_slot=0, memory_gib=200, seed=2026102101, remote_settings=None,
              max_turns=96, on_event=None, readonly_extra=(), command_override=None, execution=None):
+    native = (execution or {}).get('native', {})
+    strict_readonly_mounts = bool(native.get('strict_readonly_mounts', False))
+    allow_writable_control = bool(native.get('allow_writable_control', False))
+    readonly_git_metadata = bool(native.get('readonly_git_metadata', False))
+    if strict_readonly_mounts and Path(workspace).is_symlink():
+        raise ValueError('strict_readonly_mounts refuses symlink workspace')
     workspace, evidence = Path(workspace).resolve(), Path(evidence).resolve()
     from rsi_ml.native_execution import build_cli, terminate_tree
-    native = (execution or {}).get('native', {})
     cli = (execution or {}).get('cli', {})
     gateway = (execution or {}).get('model_gateway')
     model = cli.get('model', MODEL)
@@ -103,7 +108,7 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
     client = Path(native['codex'] if codex else (native.get('python', ENV / 'bin/python') if thin_loop else native.get('claude', CLIENT)))
     interpreter = str(native.get('python', ENV / 'bin/python'))
     mounts = workspace / 'control/RESOURCE_MOUNTS.json'
-    if mounts.is_file():
+    if not strict_readonly_mounts and mounts.is_file():
         readonly_extra = [*readonly_extra, *json.loads(mounts.read_text())]
     from rsi_ml.baseline_m0 import required_for
     if required_for(workspace):
@@ -179,20 +184,48 @@ def run_turn(workspace, evidence, prompt, session, resume, deadline, *, threads=
         command = list(command_override)
     elif execution is not None:
         command = build_cli(execution, settings)
-    readonly = list(dict.fromkeys(str(p.absolute()) for p in [PYTHON, ENV, EXTRA_ENV, CLIENT_ROOT, UV, workspace / 'control'] if p.exists()))
+    control_ro_items = []
+    if allow_writable_control:
+        for fname in (
+            'agent-settings.json',
+            'RESOURCE_ACTIVE_MOUNTS.json',
+            'RESOURCE_MOUNTS.json',
+            'RESOURCE_CONTEXT.md',
+            'MCP_SEARCH.json',
+            'codex-schema-' + str(session) + '.json',
+        ):
+            c_item = workspace / 'control' / fname
+            if c_item.is_file() and not c_item.is_symlink():
+                control_ro_items.append(c_item)
+    else:
+        control_ro_items.append(workspace / 'control')
+    readonly = list(dict.fromkeys(str(p.absolute()) for p in [PYTHON, ENV, EXTRA_ENV, CLIENT_ROOT, UV, *control_ro_items] if p.exists()))
     if execution is not None:
         readonly = list(dict.fromkeys(str(p.absolute()) for p in
-            [PYTHON, ENV, Path(interpreter).parent.parent, client.resolve().parent, workspace / 'control'] if p.exists()))
-    for executable in [Path(sys.executable), ENV / 'bin/python', EXTRA_ENV / 'bin/python']:
+            [PYTHON, ENV, Path(interpreter).parent.parent, client.resolve().parent, *control_ro_items] if p.exists()))
+    for executable in [Path(sys.executable), Path(interpreter), ENV / 'bin/python', EXTRA_ENV / 'bin/python']:
         if executable.is_symlink():
             target = executable.readlink()
             target = target if target.is_absolute() else executable.parent / target
             prefix = target.parent.parent.absolute()
             if prefix.exists() and str(prefix) not in readonly:
                 readonly.append(str(prefix))
-    for name in ['data', '.agents']:
-        if (workspace / name).exists():
-            readonly.append(str((workspace / name).resolve()))
+    if not strict_readonly_mounts:
+        for name in ['data', '.agents']:
+            if (workspace / name).exists():
+                readonly.append(str((workspace / name).resolve()))
+    if readonly_git_metadata:
+        git_dir = workspace / '.git'
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            raise ValueError('readonly_git_metadata requires a non-symlink .git directory inside workspace')
+        git_dir_str = str(git_dir.resolve())
+        if git_dir_str not in readonly:
+            readonly.append(git_dir_str)
+        sub_git_dir = workspace / 'rsi-skills' / '.git'
+        if sub_git_dir.is_dir() and not sub_git_dir.is_symlink():
+            sub_git_str = str(sub_git_dir.resolve())
+            if sub_git_str not in readonly:
+                readonly.append(sub_git_str)
     readonly.extend(p if isinstance(p, dict) else str(Path(p).resolve()) for p in readonly_extra)
     if codex_chatgpt and codex_auth_src is not None:
         readonly.append({'source': str(codex_auth_src), 'target': str(auth_target)})
