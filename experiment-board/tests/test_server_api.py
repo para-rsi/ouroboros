@@ -14,6 +14,7 @@ from pathlib import Path
 from board.cache import BoardStateStore
 from board.config import BoardConfig
 from board.server import create_server
+from board.summaries import SummaryStore
 
 
 def _write_json(path: str, obj: object) -> None:
@@ -108,6 +109,12 @@ class ServerApiTests(unittest.TestCase):
             cfg,
             systemd_discoverer=lambda: [],
             cockpit_fetcher=lambda _url, _t: None,
+            summary_store=SummaryStore(
+                enable_auto=False,
+                primary_fn=lambda _pack: None,
+                fallback_fn=lambda _pack: None,
+                clock=lambda: 1500.0,
+            ),
             clock=lambda: 1500.0,
         )
         self.server = create_server(cfg, store=store)
@@ -151,6 +158,25 @@ class ServerApiTests(unittest.TestCase):
         self.assertEqual(len(ov["runs"]), 1)
         run_id = ov["runs"][0]["run_id"]
         self.assertEqual(run_id, "rsi-sprint--climx_r3_u007")
+
+        # Curated group (2026-12 medal pool 5+1) exposed cleanly even with zero local runs for new slugs
+        cgroups = ov.get("curated_groups") or []
+        medal_grp = next((g for g in cgroups if g.get("id") == "dec2026_medal_pool"), None)
+        self.assertIsNotNone(medal_grp)
+        assert medal_grp is not None
+        self.assertEqual(medal_grp["counts"]["total"], 6)
+        self.assertEqual(medal_grp["counts"]["medal_total"], 5)
+        self.assertEqual(medal_grp["counts"]["special_non_medal_total"], 1)
+        self.assertEqual(len(medal_grp["medal_items"]), 5)
+        self.assertEqual(len(medal_grp["special_items"]), 1)
+        self.assertIs(medal_grp["special_items"][0]["awards_points"], False)
+        self.assertEqual(medal_grp["special_items"][0]["competition"], "physical-engineerings-last-exam")
+
+        # Summary endpoint works safely for brand-new curated slugs with zero local run dirs
+        for new_slug in ("generalist-gaming-agent", "physical-engineerings-last-exam"):
+            st_ns, ns_sum = self._get(f"/api/summary?competition={new_slug}")
+            self.assertEqual(st_ns, 200)
+            self.assertEqual(ns_sum["competition"], new_slug)
 
         st, detail = self._get(f"/api/runs/{run_id}")
         self.assertEqual(st, 200)

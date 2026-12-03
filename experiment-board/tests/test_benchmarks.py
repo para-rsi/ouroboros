@@ -1067,6 +1067,202 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIn("climx-main-track", pend2)
             self.assertEqual(pend2["climx-main-track"]["run_id"], "climx-r7")
 
+    def test_dec2026_curated_medal_pool_group_reuses_live_data_and_isolates_non_medal(self) -> None:
+        from board.benchmarks import DEC2026_MEDAL_POOL_ID, PRIMARY_BOARD_ORDER
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "kaggle_live_cache.json"
+            mem_dir = Path(tmp) / "memory" / "competitions"
+            for slug in (
+                "google-verifiable-quantum-circuit-compilation",
+                "santa-2026",
+                "name-that-llm",
+                "enveda-CASMI26-molecule-id-mass-spectra",
+            ):
+                (mem_dir / slug).mkdir(parents=True)
+
+            # 2026-12-03 10:00:00 UTC
+            t_now = 1796292000.0
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "standings": {
+                            "google-verifiable-quantum-circuit-compilation": {
+                                "fetched_at": t_now - 60.0,
+                                "subs_ok": True,
+                                "direction": "max",
+                                "my_public": 33.62555,
+                                "subs": 20,
+                                "lb_top1": 35.16799,
+                                "lb_top10": 33.86322,
+                                "lb_gold": 33.71332,
+                                "lb_silver": 33.62331,
+                                "lb_bronze": 33.62245,
+                                "rank": 150,
+                                "total_teams": 4124,
+                            },
+                            "santa-2026": {
+                                "fetched_at": t_now - 60.0,
+                                "subs_ok": True,
+                                "direction": "min",
+                                "my_public": 126629.0,
+                                "subs": 20,
+                                "lb_top1": 122921.0,
+                                "lb_top10": 123994.0,
+                                "rank": 1541,
+                                "total_teams": 4248,
+                            },
+                            "name-that-llm": {
+                                "fetched_at": t_now - 60.0,
+                                "subs_ok": True,
+                                "direction": "max",
+                                "my_public": 0.72,
+                                "subs": 12,
+                                "lb_top1": 0.825,
+                                "rank": 1689,
+                                "total_teams": 7893,
+                            },
+                            "enveda-CASMI26-molecule-id-mass-spectra": {
+                                "fetched_at": t_now - 60.0,
+                                "subs_ok": True,
+                                "direction": "max",
+                                "my_public": 0.509,
+                                "subs": 16,
+                                "lb_top1": 0.573,
+                                "rank": 1595,
+                                "total_teams": 6631,
+                            },
+                        },
+                        "open_source": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            runs = [
+                {
+                    "run_id": "comp--quantum-r5",
+                    "name": "quantum-r5",
+                    "competition": "google-verifiable-quantum-circuit-compilation",
+                    "effective_status": "completed",
+                    "metric_mode": "max",
+                    "best_local_score": 33.62555,
+                    "best_public_score": 33.62555,
+                    "last_activity_epoch": t_now - 100.0,
+                },
+                {
+                    "run_id": "comp--santa-r2",
+                    "name": "santa-r2",
+                    "competition": "santa-2026",
+                    "effective_status": "completed",
+                    "metric_mode": "min",
+                    "best_local_score": 126629.0,
+                    "last_activity_epoch": t_now - 200.0,
+                },
+            ]
+
+            store = BenchmarkStore(
+                portfolio_dir=None,
+                egguo_registry_path=None,
+                roots=[],
+                cache_path=cache_file,
+                history_path=None,
+                enable_live_kaggle=False,
+                clock=lambda: t_now,
+            )
+            benchmarks, standings, _ = store.build_benchmarks(runs, {"running", "closeout", "crashed"})
+            groups = store.build_curated_groups(
+                benchmarks,
+                runs,
+                now=t_now,
+                competition_memory_dir=mem_dir,
+            )
+
+            # Original primary board order untouched and 2 uncached new slugs not injected into standings
+            self.assertEqual(len(PRIMARY_BOARD_ORDER), 13)
+            standings_slugs = {s["competition"] for s in standings}
+            self.assertNotIn("generalist-gaming-agent", standings_slugs)
+            self.assertNotIn("physical-engineerings-last-exam", standings_slugs)
+
+            grp = next((g for g in groups if g["id"] == DEC2026_MEDAL_POOL_ID), None)
+            self.assertIsNotNone(grp)
+            assert grp is not None
+
+            expected_slugs = [
+                "generalist-gaming-agent",
+                "google-verifiable-quantum-circuit-compilation",
+                "santa-2026",
+                "name-that-llm",
+                "enveda-CASMI26-molecule-id-mass-spectra",
+                "physical-engineerings-last-exam",
+            ]
+            self.assertEqual([it["competition"] for it in grp["items"]], expected_slugs)
+            self.assertEqual(len(grp["medal_items"]), 5)
+            self.assertEqual(len(grp["special_items"]), 1)
+            self.assertTrue(all(it["awards_points"] is True for it in grp["medal_items"]))
+            self.assertEqual(grp["special_items"][0]["competition"], "physical-engineerings-last-exam")
+            self.assertIs(grp["special_items"][0]["awards_points"], False)
+            self.assertEqual(grp["special_items"][0]["tier"], "special_non_medal")
+            self.assertIn("非奖牌", grp["special_items"][0]["tier_label"])
+
+            counts = grp["counts"]
+            self.assertEqual(counts["total"], 6)
+            self.assertEqual(counts["medal_total"], 5)
+            self.assertEqual(counts["special_non_medal_total"], 1)
+            self.assertEqual(counts["medal_entered"], 4)
+            self.assertEqual(counts["medal_new"], 1)
+            self.assertEqual(counts["medal_closing_soon"], 1)
+            self.assertEqual(counts["medal_total_prize_usd"], 350000)
+            self.assertEqual(counts["special_total_prize_usd"], 400000)
+            # Quantum rank 150/4124 -> silver medal (top 5% = 206); non-medal special must not affect medal tally
+            self.assertEqual(counts["medal_silver"], 1)
+            self.assertEqual(counts["medal_won_total"], 1)
+
+            by_slug = {it["competition"]: it for it in grp["items"]}
+
+            # 4 entered competitions reuse live scores, ranks, runs, and tree paths
+            q = by_slug["google-verifiable-quantum-circuit-compilation"]
+            self.assertAlmostEqual(q["my_public"], 33.62555)
+            self.assertEqual(q["rank"], 150)
+            self.assertEqual(q["total_runs"], 1)
+            self.assertEqual(q["latest_run"]["run_id"], "comp--quantum-r5")
+            self.assertIsNotNone(q["tree_path"])
+            self.assertEqual(q["reward"], "150,000 Usd")
+            self.assertEqual(q["merger_deadline"], "2027-01-13")
+
+            sa = by_slug["santa-2026"]
+            self.assertAlmostEqual(sa["my_public"], 126629.0)
+            self.assertEqual(sa["max_daily_submissions"], 100)
+            self.assertEqual(sa["total_runs"], 1)
+            self.assertIsNotNone(sa["tree_path"])
+
+            ev = by_slug["enveda-CASMI26-molecule-id-mass-spectra"]
+            self.assertTrue(ev["closing_soon"])
+            self.assertEqual(ev["merger_deadline"], "2026-12-07")
+
+            # 2 brand-new competitions with zero local runs/cache work cleanly without errors
+            gga = by_slug["generalist-gaming-agent"]
+            self.assertEqual(gga["participation"], "new")
+            self.assertIs(gga["awards_points"], True)
+            self.assertEqual(gga["total_runs"], 0)
+            self.assertIsNone(gga["my_public"])
+            self.assertIsNone(gga["tree_path"])
+            self.assertEqual(gga["total_teams"], 1365)
+            self.assertEqual(gga["max_daily_submissions"], 5)
+            self.assertTrue(gga["kernels_only"])
+            self.assertEqual(gga["kaggle_url"], "https://www.kaggle.com/competitions/generalist-gaming-agent")
+
+            pe = by_slug["physical-engineerings-last-exam"]
+            self.assertEqual(pe["participation"], "new")
+            self.assertIs(pe["awards_points"], False)
+            self.assertEqual(pe["total_runs"], 0)
+            self.assertIsNone(pe["my_public"])
+            self.assertIsNone(pe["tree_path"])
+            self.assertEqual(pe["total_teams"], 162)
+            self.assertEqual(pe["max_daily_submissions"], 1)
+            self.assertEqual(pe["reward"], "400,000 Usd")
+            self.assertEqual(pe["kaggle_url"], "https://www.kaggle.com/competitions/physical-engineerings-last-exam")
+
 
 if __name__ == "__main__":
     unittest.main()

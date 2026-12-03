@@ -432,6 +432,12 @@ class BoardStateStore:
             if a.get("effective_status") in _ACTIVE_STATUSES or a.get("code") != "RUN_FAILED"
         ]
         benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        curated_groups = self._benchmarks.build_curated_groups(
+            benchmarks,
+            all_runs,
+            now=now,
+            competition_memory_dir=self.config.competition_memory_dir,
+        )
         standings_history = self._benchmarks.get_standings_history(limit_days=60)
         all_harvest_jobs = self._harvest.list_jobs(limit=None)
         harvest_queue = self._benchmarks.build_harvest_queue(
@@ -467,6 +473,7 @@ class BoardStateStore:
             "gpu_waiters": gpu_waiters,
             "benchmarks": benchmarks,
             "standings": standings,
+            "curated_groups": curated_groups,
             "standings_history": standings_history,
             "harvest_queue": harvest_queue,
             "harvest_submit_enabled": self._harvest.is_enabled(),
@@ -479,12 +486,26 @@ class BoardStateStore:
     def get_competition_summary(self, competition: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
         now = self._clock()
         all_runs = self._build_all_summaries(now, include_cockpit=False)
-        _, standings, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        benchmarks, standings, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        curated_groups = self._benchmarks.build_curated_groups(
+            benchmarks,
+            all_runs,
+            now=now,
+            competition_memory_dir=self.config.competition_memory_dir,
+        )
+        known_slugs = {s["competition"] for s in standings if isinstance(s, dict) and s.get("competition")}
+        merged_standings = list(standings)
+        for cg in curated_groups:
+            for item in cg.get("items") or []:
+                slug = item.get("competition")
+                if slug and slug not in known_slugs:
+                    merged_standings.append(item)
+                    known_slugs.add(slug)
         with self._lock:
             run_dir_map = {rid: d.run_dir for rid, d in self._discovered_by_id.items()}
         return self._summaries.request_summary(
             competition,
-            standings=standings,
+            standings=merged_standings,
             all_runs=all_runs,
             run_dir_map=run_dir_map,
             force=refresh,
@@ -630,6 +651,12 @@ class BoardStateStore:
         filtered = self._filter_by_window(all_runs, norm_window, now, keep_active_and_critical=False)
         competitions = group_runs_by_competition(filtered)
         benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        curated_groups = self._benchmarks.build_curated_groups(
+            benchmarks,
+            all_runs,
+            now=now,
+            competition_memory_dir=self.config.competition_memory_dir,
+        )
         for comp in competitions:
             comp["benchmark"] = benchmarks.get(str(comp.get("competition") or ""))
         return {
@@ -637,5 +664,6 @@ class BoardStateStore:
             "window": norm_window,
             "competitions": competitions,
             "standings": standings,
+            "curated_groups": curated_groups,
             "benchmark_sync": sync_status,
         }

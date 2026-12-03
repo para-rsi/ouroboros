@@ -96,6 +96,8 @@ const COMP_COLORS = {
   sharechat: "#3b82f6",
   "santa-2026": "#ec4899",
   "squares-in-squares": "#6366f1",
+  "generalist-gaming-agent": "#14b8a6",
+  "physical-engineerings-last-exam": "#d97706",
 };
 
 const FALLBACK_PALETTE = ["#3b82f6", "#10b981", "#8b5cf6", "#f59e0b", "#0ea5e9", "#f43f5e"];
@@ -258,6 +260,8 @@ const COMP_MONOGRAMS = {
   "one-dollar": "1$",
   sharechat: "SC",
   "santa-2026": "SA",
+  "generalist-gaming-agent": "GA",
+  "physical-engineerings-last-exam": "PE",
 };
 
 export function compMonogram(slug) {

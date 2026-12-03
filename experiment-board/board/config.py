@@ -52,6 +52,9 @@ class BoardConfig:
             "/mnt/disk1/zengzhitao/rsi-lab/local-notes/director-multiline-20261112"
         )
     )
+    competition_memory_dir: Optional[Path] = field(
+        default_factory=lambda: Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competitions")
+    )
     egguo_registry_path: Optional[Path] = field(
         default_factory=lambda: Path(
             "/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/control/kaggle19-baseline-20261024/BASELINE_REGISTRY.json"

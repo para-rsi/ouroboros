@@ -80,6 +80,174 @@ PRIMARY_BOARD_ORDER: Tuple[str, ...] = (
 PRIMARY_BOARD_SLUGS = set(PRIMARY_BOARD_ORDER)
 _PRIMARY_BOARD_INDEX = {slug: idx for idx, slug in enumerate(PRIMARY_BOARD_ORDER)}
 
+# Curated Competition Cohorts (non-destructive overlay; never mutates PRIMARY_BOARD_ORDER or standings groups)
+DEC2026_MEDAL_POOL_ID = "dec2026_medal_pool"
+
+CURATED_GROUPS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": DEC2026_MEDAL_POOL_ID,
+        "name": "2026-12 精选奖牌新题库",
+        "short_name": "精选奖牌新题库 (5+1)",
+        "subtitle": "5 道全站正式奖牌活榜 + 1 道 $400K 特种备选（非奖牌独立隔离）",
+        "catalog_date": "2026-12-03",
+        "items": (
+            {
+                "competition": "generalist-gaming-agent",
+                "title": "Generalist Gaming Agent",
+                "category": "Research",
+                "reward": "50,000 Usd",
+                "prize_usd": 50000,
+                "awards_points": True,
+                "tier": "medal",
+                "tier_label": "正式奖牌",
+                "deadline": "2027-03-01 23:59",
+                "merger_deadline": "2027-02-22",
+                "team_count_fallback": 1365,
+                "max_daily_submissions_fallback": 5,
+                "kernels_only": True,
+                "direction": "max",
+                "metric": "Gaming generalist evaluation",
+                "has_numeric_lb_default": True,
+                "participation_default": "new",
+                "status_badge_entered": "已参赛 · 推进中",
+                "status_badge_new": "新引入 · 待侦察/未参赛",
+                "closing_soon": False,
+                "note": "全站唯一漏掉的真奖牌活榜；窗口最长（88天）、Agentic 游戏、已有公开核 0.360+（Top-1 0.588 / #10 0.420 / #20 0.382）与本地确定性游戏评测尺子。",
+            },
+            {
+                "competition": "google-verifiable-quantum-circuit-compilation",
+                "title": "Google Quantum AI - Verifiable Quantum Circuit Compilation",
+                "category": "Featured",
+                "reward": "150,000 Usd",
+                "prize_usd": 150000,
+                "awards_points": True,
+                "tier": "medal",
+                "tier_label": "正式奖牌",
+                "deadline": "2027-01-20 23:59",
+                "merger_deadline": "2027-01-13",
+                "team_count_fallback": 4124,
+                "max_daily_submissions_fallback": 5,
+                "kernels_only": False,
+                "direction": "max",
+                "metric": "Google Quantum AI Metric",
+                "has_numeric_lb_default": True,
+                "participation_default": "entered",
+                "status_badge_entered": "已参赛 · 守银冲金",
+                "status_badge_new": "待侦察 / 未参赛",
+                "closing_soon": False,
+                "note": "Type A 文件赛；无缝关联现有实盘分数、排名、研究树与轮次，当前主线守银冲金。",
+            },
+            {
+                "competition": "santa-2026",
+                "title": "Santa 2026 - The Elf Calculator",
+                "category": "Featured",
+                "reward": "50,000 Usd",
+                "prize_usd": 50000,
+                "awards_points": True,
+                "tier": "medal",
+                "tier_label": "正式奖牌",
+                "deadline": "2027-01-28 23:59",
+                "merger_deadline": "2027-01-21",
+                "team_count_fallback": 4248,
+                "max_daily_submissions_fallback": 100,
+                "kernels_only": False,
+                "direction": "min",
+                "metric": "Santa 2026 Metric",
+                "has_numeric_lb_default": True,
+                "participation_default": "entered",
+                "status_badge_entered": "已参赛 · 补铜冲银",
+                "status_badge_new": "待侦察 / 未参赛",
+                "closing_soon": False,
+                "note": "Type A 文件赛；日限 100/天，仅主号参赛零合规包袱，当前主线补铜冲银。",
+            },
+            {
+                "competition": "name-that-llm",
+                "title": "Name That LLM",
+                "category": "Featured",
+                "reward": "50,000 Usd",
+                "prize_usd": 50000,
+                "awards_points": True,
+                "tier": "medal",
+                "tier_label": "正式奖牌",
+                "deadline": "2027-01-14 23:59",
+                "merger_deadline": "2027-01-06",
+                "team_count_fallback": 7893,
+                "max_daily_submissions_fallback": 5,
+                "kernels_only": True,
+                "direction": "max",
+                "metric": "Balanced Accuracy Score",
+                "has_numeric_lb_default": True,
+                "participation_default": "entered",
+                "status_badge_entered": "已参赛 · 补银冲刺",
+                "status_badge_new": "待侦察 / 未参赛",
+                "closing_soon": False,
+                "note": "Type C 代码赛；无缝关联现有实盘监控与多轮树，当前主线补银冲刺。",
+            },
+            {
+                "competition": "enveda-CASMI26-molecule-id-mass-spectra",
+                "title": "Enveda CASMI 2026 - Molecule ID From Mass Spectra",
+                "category": "Featured",
+                "reward": "50,000 Usd",
+                "prize_usd": 50000,
+                "awards_points": True,
+                "tier": "medal",
+                "tier_label": "正式奖牌",
+                "deadline": "2026-12-14 23:59",
+                "merger_deadline": "2026-12-07",
+                "team_count_fallback": 6631,
+                "max_daily_submissions_fallback": 5,
+                "kernels_only": True,
+                "direction": "max",
+                "metric": "CASMI: Mean Average Precision",
+                "has_numeric_lb_default": True,
+                "participation_default": "entered",
+                "status_badge_entered": "临近收尾 · 12-08 前",
+                "status_badge_new": "临近收尾 · 12-08 前",
+                "closing_soon": True,
+                "note": "Type C 代码赛；合队 12-07、截榜 12-14，12-08 前临近收尾窗口，复用现有实盘监控。",
+            },
+            {
+                "competition": "physical-engineerings-last-exam",
+                "title": "Google - Agent Harness on Physical-Engineering's Last Exam",
+                "category": "Featured",
+                "reward": "400,000 Usd",
+                "prize_usd": 400000,
+                "awards_points": False,
+                "tier": "special_non_medal",
+                "tier_label": "$400K 特种 · 非奖牌",
+                "deadline": "2027-01-05 23:59",
+                "merger_deadline": "2027-01-05",
+                "team_count_fallback": 162,
+                "max_daily_submissions_fallback": 1,
+                "kernels_only": False,
+                "direction": "max",
+                "metric": "Agent Harness / 确定性校验",
+                "has_numeric_lb_default": False,
+                "participation_default": "new",
+                "status_badge_entered": "已参赛 · 特种备选",
+                "status_badge_new": "新引入 · 待侦察/未参赛",
+                "closing_soon": False,
+                "note": "Google $400K 特种高奖金备选（非奖牌 awards_points=false，严禁混入正式奖牌赛计数）；Agent Harness / 确定性校验，日限 1/天。",
+            },
+        ),
+    },
+)
+
+_CURATED_ITEM_BY_SLUG: Dict[str, Dict[str, Any]] = {}
+_CURATED_GROUP_IDS_BY_SLUG: Dict[str, List[str]] = {}
+for _cg in CURATED_GROUPS:
+    _gid = str(_cg["id"])
+    for _citem in _cg["items"]:
+        _cslug = str(_citem["competition"])
+        _CURATED_ITEM_BY_SLUG.setdefault(_cslug, _citem)
+        _CURATED_GROUP_IDS_BY_SLUG.setdefault(_cslug, []).append(_gid)
+
+CURATED_SLUGS = frozenset(_CURATED_ITEM_BY_SLUG.keys())
+CURATED_NUMERIC_SLUGS = frozenset(
+    slug for slug, spec in _CURATED_ITEM_BY_SLUG.items() if spec.get("has_numeric_lb_default", True)
+)
+_PRIORITY_SYNC_SLUGS = PRIMARY_BOARD_SLUGS | CURATED_NUMERIC_SLUGS
+
 
 def canonical_comp_slug(slug: str) -> str:
     raw = (slug or "").strip()
@@ -1684,10 +1852,10 @@ class BenchmarkStore:
                                 batch_updated = True
                     return batch_updated
 
-                primary_lb = [it for it in lb_queue if it[0] in PRIMARY_BOARD_SLUGS]
-                primary_os = [it for it in os_queue if it[0] in PRIMARY_BOARD_SLUGS]
-                other_lb = [it for it in lb_queue if it[0] not in PRIMARY_BOARD_SLUGS]
-                other_os = [it for it in os_queue if it[0] not in PRIMARY_BOARD_SLUGS]
+                primary_lb = [it for it in lb_queue if it[0] in _PRIORITY_SYNC_SLUGS]
+                primary_os = [it for it in os_queue if it[0] in _PRIORITY_SYNC_SLUGS]
+                other_lb = [it for it in lb_queue if it[0] not in _PRIORITY_SYNC_SLUGS]
+                other_os = [it for it in os_queue if it[0] not in _PRIORITY_SYNC_SLUGS]
 
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     # Finish primary 13 board competitions (both LB/submissions and daily limits) first
@@ -1855,10 +2023,13 @@ class BenchmarkStore:
             lb_rec = live_lb.get(slug) if isinstance(live_lb.get(slug), dict) else None
             os_rec = live_os.get(slug) if isinstance(live_os.get(slug), dict) else None
 
+            cur_spec = _CURATED_ITEM_BY_SLUG.get(slug)
+
             direction = (
                 (lb_rec.get("direction") if lb_rec else None)
                 or pf.get("direction")
                 or ra.get("mode")
+                or (cur_spec.get("direction") if cur_spec else None)
                 or "max"
             )
 
@@ -1870,6 +2041,8 @@ class BenchmarkStore:
             lb_bronze = lb_rec.get("lb_bronze") if (lb_rec and _is_finite_num(lb_rec.get("lb_bronze"))) else None
             rank = lb_rec.get("rank") if (lb_rec and isinstance(lb_rec.get("rank"), int)) else pf.get("rank")
             total_teams = lb_rec.get("total_teams") if (lb_rec and isinstance(lb_rec.get("total_teams"), int)) else pf.get("total_teams")
+            if total_teams is None and cur_spec and isinstance(cur_spec.get("team_count_fallback"), int):
+                total_teams = cur_spec["team_count_fallback"]
             gold_rank_calc, silver_rank_calc, bronze_rank_calc = compute_medal_ranks(total_teams)
             lb_gold_rank = lb_rec.get("lb_gold_rank") if (lb_rec and isinstance(lb_rec.get("lb_gold_rank"), int)) else gold_rank_calc
             lb_silver_rank = lb_rec.get("lb_silver_rank") if (lb_rec and isinstance(lb_rec.get("lb_silver_rank"), int)) else silver_rank_calc
@@ -1950,7 +2123,11 @@ class BenchmarkStore:
                 or os_best is not None
                 or slug in PRIMARY_BOARD_SLUGS
             )
-            eff_deadline = pf.get("deadline") or (os_rec.get("deadline") if os_rec else None)
+            eff_deadline = (
+                pf.get("deadline")
+                or (os_rec.get("deadline") if os_rec else None)
+                or (cur_spec.get("deadline") if cur_spec else None)
+            )
             dl_epoch = _parse_deadline_epoch(eff_deadline)
             is_past_deadline = bool(dl_epoch is not None and dl_epoch < now) or (pf.get("egguo_status") == "closed")
             is_ended_frozen = _is_ended_deadline(eff_deadline, now, grace_days=3.0)
@@ -1961,13 +2138,17 @@ class BenchmarkStore:
             eff_daily_limit = (
                 int(os_max_daily)
                 if isinstance(os_max_daily, int) and os_max_daily > 0
-                else ra.get("mid_daily_limit")
+                else (
+                    ra.get("mid_daily_limit")
+                    or (cur_spec.get("max_daily_submissions_fallback") if cur_spec else None)
+                )
             )
             os_num_scored = os_rec.get("num_scored_submissions") if os_rec else None
             eff_num_scored = int(os_num_scored) if isinstance(os_num_scored, int) and os_num_scored > 0 else None
             eff_kernels_only = bool(
                 pf.get("kernels_only")
                 or (os_rec.get("only_allow_kernel_submissions") is True if os_rec else False)
+                or (cur_spec.get("kernels_only") is True if cur_spec else False)
             )
             eff_subs_disabled = bool(
                 (os_rec.get("submissions_disabled") is True if os_rec else False)
@@ -2022,7 +2203,7 @@ class BenchmarkStore:
 
             benchmarks[slug] = {
                 "competition": slug,
-                "title": pf.get("title") or slug,
+                "title": pf.get("title") or (cur_spec.get("title") if cur_spec else None) or slug,
                 "group": group,
                 "has_numeric_lb": has_numeric_lb,
                 "ended": is_past_deadline,
@@ -2052,7 +2233,12 @@ class BenchmarkStore:
                 "total_teams": total_teams,
                 "subs": subs,
                 "deadline": eff_deadline,
-                "reward": pf.get("reward"),
+                "reward": pf.get("reward") or (cur_spec.get("reward") if cur_spec else None),
+                "awards_points": bool(cur_spec["awards_points"]) if cur_spec is not None else None,
+                "category": cur_spec.get("category") if cur_spec else None,
+                "merger_deadline": cur_spec.get("merger_deadline") if cur_spec else None,
+                "kaggle_url": f"{KAGGLE_BASE}/competitions/{slug}",
+                "curated_groups": list(_CURATED_GROUP_IDS_BY_SLUG.get(slug, ())),
                 "kernels_only": eff_kernels_only,
                 "submission_quota": sub_quota,
                 "my_local_best": ra.get("active_local_best"),
@@ -2069,8 +2255,15 @@ class BenchmarkStore:
             if target in benchmarks and alias not in benchmarks:
                 benchmarks[alias] = benchmarks[target]
 
-        # Prioritize active & primary-board competitions first in the background refresh queue
-        bg_targets.sort(key=lambda t: (0 if t[2] else 1, 0 if t[0] in PRIMARY_BOARD_SLUGS else 1, 1 if t[3] else 0, t[0]))
+        # Prioritize active, primary-board, and curated numeric-LB competitions first in background sync
+        bg_targets.sort(
+            key=lambda t: (
+                0 if t[2] else 1,
+                0 if t[0] in _PRIORITY_SYNC_SLUGS else 1,
+                1 if t[3] else 0,
+                t[0],
+            )
+        )
         with self._lock:
             self._maybe_trigger_bg_refresh_locked(bg_targets, now)
 
@@ -2110,3 +2303,263 @@ class BenchmarkStore:
             "utc_reset_in_seconds": max(0.0, round(next_utc_reset.timestamp() - now, 1)),
         }
         return benchmarks, standings, sync_status
+
+    def build_curated_groups(
+        self,
+        benchmarks: Dict[str, Dict[str, Any]],
+        all_runs: List[Dict[str, Any]],
+        now: Optional[float] = None,
+        competition_memory_dir: Optional[Path] = None,
+    ) -> List[Dict[str, Any]]:
+        """Build curated competition cohorts reusing live benchmark/run telemetry without altering `standings` groups."""
+        now_ts = self._clock() if now is None else float(now)
+
+        runs_by_slug: Dict[str, List[Dict[str, Any]]] = {}
+        for r in all_runs:
+            c = canonical_comp_slug(str(r.get("competition") or ""))
+            if c:
+                runs_by_slug.setdefault(c, []).append(r)
+
+        def _days_left(deadline_str: Optional[str]) -> Optional[float]:
+            ep = _parse_deadline_epoch(deadline_str)
+            if ep is None:
+                return None
+            return round((ep - now_ts) / 86400.0, 1)
+
+        def _find_tree_path(slug: str) -> Optional[str]:
+            if competition_memory_dir is not None:
+                cand = competition_memory_dir / slug
+                try:
+                    if cand.is_dir():
+                        return str(cand)
+                except OSError:
+                    pass
+            return None
+
+        out_groups: List[Dict[str, Any]] = []
+        for grp in CURATED_GROUPS:
+            gid = str(grp["id"])
+            items_out: List[Dict[str, Any]] = []
+            medal_items: List[Dict[str, Any]] = []
+            special_items: List[Dict[str, Any]] = []
+
+            medal_entered = 0
+            medal_new = 0
+            medal_active_runs = 0
+            medal_closing_soon = 0
+            medal_prize_usd = 0
+            special_prize_usd = 0
+            medal_gold = 0
+            medal_silver = 0
+            medal_bronze = 0
+            medal_ranked = 0
+
+            for spec in grp["items"]:
+                slug = str(spec["competition"])
+                awards_points = bool(spec["awards_points"])
+                tier = "medal" if awards_points else "special_non_medal"
+                comp_runs = runs_by_slug.get(slug, [])
+                latest_run_obj: Optional[Dict[str, Any]] = None
+                if comp_runs:
+                    newest = max(
+                        comp_runs,
+                        key=lambda r: (
+                            1 if r.get("effective_status") in {"running", "closeout", "crashed"} else 0,
+                            float(r.get("last_activity_epoch") or r.get("started_epoch") or 0.0),
+                        ),
+                    )
+                    latest_run_obj = {
+                        "run_id": newest.get("run_id"),
+                        "name": newest.get("name"),
+                        "effective_status": newest.get("effective_status"),
+                        "best_local_score": newest.get("best_local_score"),
+                        "best_public_score": newest.get("best_public_score"),
+                        "last_activity_epoch": newest.get("last_activity_epoch"),
+                    }
+
+                existing = benchmarks.get(slug)
+                if isinstance(existing, dict) and existing.get("competition") == slug:
+                    item = dict(existing)
+                    source_group = str(existing.get("group") or "other")
+                else:
+                    eff_dl = spec.get("deadline")
+                    dl_ep = _parse_deadline_epoch(eff_dl)
+                    is_ended = bool(dl_ep is not None and dl_ep < now_ts)
+                    daily_lim = spec.get("max_daily_submissions_fallback")
+                    sub_quota = _compute_submission_quota(
+                        now=now_ts,
+                        daily_limit=daily_lim if isinstance(daily_lim, int) else None,
+                        recent_submissions=None,
+                        subs_synced_at=None,
+                        deadline_str=eff_dl,
+                        is_past_deadline=is_ended,
+                        submissions_disabled=False,
+                        num_scored_submissions=None,
+                        fallback_used_today=None,
+                        fallback_checked_epoch=None,
+                        active_mid=None,
+                    )
+                    active_cnt = sum(
+                        1 for r in comp_runs if r.get("effective_status") in {"running", "closeout", "crashed"}
+                    )
+                    item = {
+                        "competition": slug,
+                        "title": spec["title"],
+                        "group": "curated_only",
+                        "has_numeric_lb": bool(spec.get("has_numeric_lb_default", True)),
+                        "ended": is_ended,
+                        "track_status": "在跑" if active_cnt > 0 else ("已截榜" if is_ended else "待侦察 / 未参赛"),
+                        "direction": spec.get("direction") or "max",
+                        "active_count": active_cnt,
+                        "total_runs": len(comp_runs),
+                        "my_public": None,
+                        "primary_public": None,
+                        "my_public_source": None,
+                        "open_source_best": None,
+                        "open_source_source": None,
+                        "open_source_ref": None,
+                        "open_source_title": None,
+                        "open_source_fetched_at": None,
+                        "baseline_public": None,
+                        "lb_top1": None,
+                        "lb_top10": None,
+                        "lb_gold": None,
+                        "lb_silver": None,
+                        "lb_bronze": None,
+                        "lb_gold_rank": None,
+                        "lb_silver_rank": None,
+                        "lb_bronze_rank": None,
+                        "lb_fetched_at": None,
+                        "rank": None,
+                        "total_teams": spec.get("team_count_fallback"),
+                        "subs": 0,
+                        "deadline": eff_dl,
+                        "reward": spec.get("reward"),
+                        "kernels_only": bool(spec.get("kernels_only", False)),
+                        "submission_quota": sub_quota,
+                        "my_local_best": None,
+                        "my_local_delta": None,
+                        "my_local_metric": None,
+                        "my_local_mode": None,
+                        "portfolio_updated_at": None,
+                        "portfolio_order_id": 999,
+                        "rank_delta": None,
+                        "rank_delta_date": None,
+                    }
+                    source_group = "curated_only"
+
+                # Ensure enriched curated metadata is always populated cleanly
+                eff_deadline = item.get("deadline") or spec.get("deadline")
+                merger_dl = spec.get("merger_deadline")
+                days_left = _days_left(eff_deadline)
+                merger_days_left = _days_left(f"{merger_dl} 23:59") if merger_dl else None
+                sq = item.get("submission_quota") if isinstance(item.get("submission_quota"), dict) else {}
+                eff_daily_limit = (
+                    sq.get("daily_limit")
+                    if isinstance(sq.get("daily_limit"), int) and sq["daily_limit"] > 0
+                    else spec.get("max_daily_submissions_fallback")
+                )
+                has_entered = bool(
+                    _is_finite_num(item.get("my_public"))
+                    or (item.get("total_runs") or 0) > 0
+                    or (item.get("subs") or 0) > 0
+                )
+                participation = "entered" if has_entered else str(spec.get("participation_default") or "new")
+                closing_soon = bool(
+                    spec.get("closing_soon")
+                    or (merger_days_left is not None and 0 <= merger_days_left <= 7.0)
+                )
+                if (item.get("active_count") or 0) > 0:
+                    status_badge = f"在跑 · {item['active_count']}路"
+                elif participation == "entered":
+                    status_badge = str(spec.get("status_badge_entered") or "已参赛")
+                else:
+                    status_badge = str(spec.get("status_badge_new") or "待侦察 / 未参赛")
+
+                item.update(
+                    {
+                        "title": item.get("title") or spec["title"],
+                        "category": spec["category"],
+                        "reward": item.get("reward") or spec["reward"],
+                        "prize_usd": int(spec.get("prize_usd") or 0),
+                        "awards_points": awards_points,
+                        "tier": tier,
+                        "tier_label": str(spec["tier_label"]),
+                        "deadline": eff_deadline,
+                        "days_left": days_left,
+                        "merger_deadline": merger_dl,
+                        "merger_days_left": merger_days_left,
+                        "total_teams": item.get("total_teams") or spec.get("team_count_fallback"),
+                        "max_daily_submissions": eff_daily_limit,
+                        "kernels_only": bool(item.get("kernels_only") or spec.get("kernels_only")),
+                        "metric": spec.get("metric") or "",
+                        "kaggle_url": f"{KAGGLE_BASE}/competitions/{slug}",
+                        "participation": participation,
+                        "status_badge": status_badge,
+                        "closing_soon": closing_soon,
+                        "curated_note": str(spec.get("note") or ""),
+                        "curated_group_id": gid,
+                        "in_primary_board": slug in PRIMARY_BOARD_SLUGS,
+                        "source_group": source_group,
+                        "tree_path": _find_tree_path(slug),
+                        "latest_run": latest_run_obj,
+                    }
+                )
+                if not has_entered and not item.get("ended") and not item.get("active_count"):
+                    item["track_status"] = "待侦察 / 未参赛"
+
+                items_out.append(item)
+                if awards_points:
+                    medal_items.append(item)
+                    medal_prize_usd += int(spec.get("prize_usd") or 0)
+                    medal_active_runs += int(item.get("active_count") or 0)
+                    if participation == "entered":
+                        medal_entered += 1
+                    else:
+                        medal_new += 1
+                    if closing_soon:
+                        medal_closing_soon += 1
+                    rk = item.get("rank")
+                    tot = item.get("total_teams")
+                    if isinstance(rk, int) and isinstance(tot, int) and rk > 0 and tot > 0:
+                        medal_ranked += 1
+                        g_cut, s_cut, b_cut = compute_medal_ranks(tot)
+                        if g_cut is not None and rk <= g_cut:
+                            medal_gold += 1
+                        elif s_cut is not None and rk <= s_cut:
+                            medal_silver += 1
+                        elif b_cut is not None and rk <= b_cut:
+                            medal_bronze += 1
+                else:
+                    special_items.append(item)
+                    special_prize_usd += int(spec.get("prize_usd") or 0)
+
+            out_groups.append(
+                {
+                    "id": gid,
+                    "name": str(grp["name"]),
+                    "short_name": str(grp["short_name"]),
+                    "subtitle": str(grp["subtitle"]),
+                    "catalog_date": str(grp["catalog_date"]),
+                    "counts": {
+                        "total": len(items_out),
+                        "medal_total": len(medal_items),
+                        "special_non_medal_total": len(special_items),
+                        "medal_entered": medal_entered,
+                        "medal_new": medal_new,
+                        "medal_active_runs": medal_active_runs,
+                        "medal_closing_soon": medal_closing_soon,
+                        "medal_ranked_count": medal_ranked,
+                        "medal_gold": medal_gold,
+                        "medal_silver": medal_silver,
+                        "medal_bronze": medal_bronze,
+                        "medal_won_total": medal_gold + medal_silver + medal_bronze,
+                        "medal_total_prize_usd": medal_prize_usd,
+                        "special_total_prize_usd": special_prize_usd,
+                    },
+                    "medal_items": medal_items,
+                    "special_items": special_items,
+                    "items": items_out,
+                }
+            )
+        return out_groups

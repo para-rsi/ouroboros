@@ -205,8 +205,9 @@ function stFmtDaysLeft(days) {
   return `剩 ${Math.round(days)} 天`;
 }
 
-function stBuildStrategyItems(data, includeEgguo, nowEpoch, excludedComps = null) {
+function stBuildStrategyItems(data, scope, nowEpoch, excludedComps = null) {
   const standings = data.standings || [];
+  const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
   const runs = data.runs || [];
   const summaries = data.summaries || {};
   const excl = excludedComps instanceof Set ? excludedComps : new Set();
@@ -228,12 +229,20 @@ function stBuildStrategyItems(data, includeEgguo, nowEpoch, excludedComps = null
     if (ts > cur.latestEpoch) cur.latestEpoch = ts;
   }
 
-  const targetStandings = standings.filter((s) => {
-    if (excl.has(s.competition)) return false;
-    if (s.group === "board") return true;
-    if (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended) return true;
-    return false;
-  });
+  let targetStandings;
+  const curatedMatch = curatedGroups.find((g) => g.id === scope) || null;
+  if (curatedMatch) {
+    // Strictly keep formal medal competitions (awards_points=true) in Strategy medal/rank analytics
+    targetStandings = (curatedMatch.medal_items || []).filter((s) => !excl.has(s.competition));
+  } else {
+    const includeEgguo = scope === "egguo";
+    targetStandings = standings.filter((s) => {
+      if (excl.has(s.competition)) return false;
+      if (s.group === "board") return true;
+      if (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended) return true;
+      return false;
+    });
+  }
 
   return targetStandings.map((s) => {
     const slug = s.competition;
@@ -906,18 +915,25 @@ function stRenderMedalPushSection(items, selectedSlug, nowEpoch) {
 
 export function renderStrategy(container, data, uiState, handlers) {
   const nowEpoch = data.generated_at || Date.now() / 1000;
-  const includeEgguo = Boolean(uiState.strategyIncludeEgguo);
+  const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
+  const primaryCurated = curatedGroups[0] || null;
+  const scope = uiState.strategyScope || (uiState.strategyIncludeEgguo ? "egguo" : "board");
+  const includeEgguo = scope === "egguo";
+  const activeCurated = curatedGroups.find((g) => g.id === scope) || null;
   const sortMode = uiState.strategySort || "urgency";
   const excludedSet = uiState.excludedComps instanceof Set ? uiState.excludedComps : new Set();
-  const items = stBuildStrategyItems(data, includeEgguo, nowEpoch, excludedSet);
-  const excludedList = (data.standings || []).filter(
-    (s) =>
-      excludedSet.has(s.competition) &&
-      (s.group === "board" || (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended))
-  );
+  const items = stBuildStrategyItems(data, scope, nowEpoch, excludedSet);
+  const excludedList = activeCurated
+    ? (activeCurated.medal_items || []).filter((s) => excludedSet.has(s.competition))
+    : (data.standings || []).filter(
+        (s) =>
+          excludedSet.has(s.competition) &&
+          (s.group === "board" || (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended))
+      );
   const egguoActiveCount = (data.standings || []).filter(
     (s) => s.group === "egguo_other" && s.has_numeric_lb && !s.ended && !excludedSet.has(s.competition)
   ).length;
+  const boardTotalCount = (data.standings || []).filter((s) => s.group === "board").length;
 
   const urgent7 = items.filter((c) => stIsNum(c.daysLeft) && c.daysLeft > 0 && c.daysLeft <= 7);
   const beatOsCount = items.filter((c) => c.beatOs || c.isTop1).length;
@@ -1006,13 +1022,13 @@ export function renderStrategy(container, data, uiState, handlers) {
       <div class="sec-head st-sec-head">
         <h2 class="sec-title">
           <span>战局四象限</span>
-          <span class="sec-count mono">截榜 × 排位</span>
+          <span class="sec-count mono">${activeCurated ? `仅 5 道正式奖牌活榜（特种非奖牌已隔离）` : "截榜 × 排位"}</span>
         </h2>
-        ${
-          egguoActiveCount > 0
-            ? `<button class="sum-refresh-btn" type="button" id="btn-st-egguo">${includeEgguo ? "仅主榜 13 场" : `+ egguo ${egguoActiveCount} 场`}</button>`
-            : ""
-        }
+        <div class="segmented" role="group" aria-label="战局范围">
+          <button class="seg-btn ${scope === "board" ? "active" : ""}" data-strategy-scope="board" type="button">主榜 ${boardTotalCount}</button>
+          ${primaryCurated ? `<button class="seg-btn ${scope === primaryCurated.id ? "active" : ""}" data-strategy-scope="${escapeHtml(primaryCurated.id)}" type="button">精选奖牌 5</button>` : ""}
+          ${egguoActiveCount > 0 ? `<button class="seg-btn ${scope === "egguo" ? "active" : ""}" data-strategy-scope="egguo" type="button">+egguo ${egguoActiveCount}</button>` : ""}
+        </div>
       </div>
       <div class="plate st-quad-plate">
         ${stRenderQuadrantSvg(items, selectedSlug)}
@@ -1047,10 +1063,13 @@ export function renderStrategy(container, data, uiState, handlers) {
     });
   });
 
-  const egBtn = container.querySelector("#btn-st-egguo");
-  if (egBtn) {
-    egBtn.addEventListener("click", () => handlers.toggleStrategyEgguo());
-  }
+  container.querySelectorAll("[data-strategy-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sc = btn.getAttribute("data-strategy-scope");
+      if (handlers.setStrategyScope) handlers.setStrategyScope(sc);
+      else if (handlers.toggleStrategyEgguo) handlers.toggleStrategyEgguo();
+    });
+  });
 
   container.querySelectorAll("[data-open-comp]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
@@ -1188,13 +1207,18 @@ function qtStatusText(st) {
   return { text: s || "未知", cls: "dim" };
 }
 
-function qtBuildItems(data, includeEgguo, nowEpoch) {
+function qtBuildItems(data, scope, nowEpoch) {
   const standings = data.standings || [];
-  const filtered = standings.filter((s) => {
-    if (s.group === "board") return true;
-    if (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended) return true;
-    return false;
-  });
+  const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
+  const curatedMatch = curatedGroups.find((g) => g.id === scope) || null;
+  const includeEgguo = scope === "egguo";
+  const filtered = curatedMatch
+    ? curatedMatch.items || []
+    : standings.filter((s) => {
+        if (s.group === "board") return true;
+        if (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended) return true;
+        return false;
+      });
 
   return filtered.map((s) => {
     const q = s.submission_quota || {};
@@ -1216,6 +1240,8 @@ function qtBuildItems(data, includeEgguo, nowEpoch) {
       ended,
       deadline: s.deadline || "",
       daysLeft,
+      awardsPoints: s.awards_points,
+      tierLabel: s.tier_label || "",
       kernelsOnly: Boolean(s.kernels_only),
       activeCount: s.active_count || 0,
       totalRuns: s.total_runs || 0,
@@ -1282,12 +1308,15 @@ function qtRenderRunwaySection(items, openSlugs) {
 export function renderQuota(container, data, uiState, handlers) {
   const nowEpoch = data.generated_at || Date.now() / 1000;
   const syncStatus = data.benchmark_sync || {};
-  const includeEgguo = Boolean(uiState.quotaIncludeEgguo);
+  const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
+  const primaryCurated = curatedGroups[0] || null;
+  const scope = uiState.quotaScope || (uiState.quotaIncludeEgguo ? "egguo" : "board");
   const filterMode = uiState.quotaFilter || "all";
   const sortMode = uiState.quotaSort || "rem_asc";
   const openSlugs = uiState.openQuotaSlugs || new Set();
 
-  const items = qtBuildItems(data, includeEgguo, nowEpoch);
+  const items = qtBuildItems(data, scope, nowEpoch);
+  const boardTotalCount = (data.standings || []).filter((s) => s.group === "board").length;
   const egguoAvailCount = (data.standings || []).filter(
     (s) => s.group === "egguo_other" && s.has_numeric_lb && !s.ended
   ).length;
@@ -1468,6 +1497,7 @@ export function renderQuota(container, data, uiState, handlers) {
                     <span class="comp-dot ${c.activeCount > 0 ? "is-live" : ""}" style="background:${escapeHtml(c.accent)}" aria-hidden="true"></span>
                     <strong class="qt-name" title="${escapeHtml(c.title)}">${escapeHtml(c.shortName)}</strong>
                     ${c.activeCount > 0 ? `<span class="sb-act mono">${c.activeCount}跑</span>` : ""}
+                    ${c.awardsPoints === false ? `<span class="cur-badge is-special mono">${escapeHtml(c.tierLabel || "$400K 特种 · 非奖牌")}</span>` : ""}
                     ${c.kernelsOnly ? `<span class="qt-type-tag mono" title="仅支持 Kernel 离线提交">Type C</span>` : ""}
                     ${stIsNum(c.daysLeft) && !c.ended ? `<span class="st-pace-dl mono ${dlUrgency}">${escapeHtml(stFmtDaysLeft(c.daysLeft))}</span>` : ""}
                   </div>
@@ -1537,11 +1567,11 @@ export function renderQuota(container, data, uiState, handlers) {
           <span>每日剩余提交 · 弹匣视图</span>
           <span class="sec-count mono">${filtered.length}/${items.length} 场</span>
         </h2>
-        ${
-          egguoAvailCount > 0
-            ? `<button class="sum-refresh-btn" type="button" id="btn-qt-egguo">${includeEgguo ? "仅主榜 13 场" : `+ egguo ${egguoAvailCount} 场`}</button>`
-            : ""
-        }
+        <div class="segmented" role="group" aria-label="配额范围">
+          <button class="seg-btn ${scope === "board" ? "active" : ""}" data-quota-scope="board" type="button">主榜 ${boardTotalCount}</button>
+          ${primaryCurated ? `<button class="seg-btn ${scope === primaryCurated.id ? "active" : ""}" data-quota-scope="${escapeHtml(primaryCurated.id)}" type="button">精选 5+1</button>` : ""}
+          ${egguoAvailCount > 0 ? `<button class="seg-btn ${scope === "egguo" ? "active" : ""}" data-quota-scope="egguo" type="button">+egguo ${egguoAvailCount}</button>` : ""}
+        </div>
       </div>
 
       <div class="plate qt-board-plate">
@@ -1597,8 +1627,12 @@ export function renderQuota(container, data, uiState, handlers) {
     handlers.setQuotaSort(ev.target.value);
   });
 
-  container.querySelector("#btn-qt-egguo")?.addEventListener("click", () => {
-    handlers.toggleQuotaEgguo();
+  container.querySelectorAll("[data-quota-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sc = btn.getAttribute("data-quota-scope");
+      if (handlers.setQuotaScope) handlers.setQuotaScope(sc);
+      else if (handlers.toggleQuotaEgguo) handlers.toggleQuotaEgguo();
+    });
   });
 
   container.querySelectorAll("[data-toggle-quota]").forEach((el) => {

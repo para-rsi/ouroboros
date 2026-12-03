@@ -98,6 +98,7 @@ const uiState = {
   search: "",
   activeView: "grouped",
   excludedComps: loadExcludedComps(),
+  standingsGroup: "board",
   egguoOtherOpen: false,
   egguoStatus: "all",
   egguoType: "all",
@@ -124,9 +125,11 @@ const uiState = {
   strategySelectedSlug: null,
   strategySort: "urgency",
   strategyIncludeEgguo: false,
+  strategyScope: "board",
   quotaFilter: "all",
   quotaSort: "rem_asc",
   quotaIncludeEgguo: false,
+  quotaScope: "board",
   openQuotaSlugs: new Set(),
   harvestPendingOpen: false,
   harvestModal: null,
@@ -515,6 +518,10 @@ function parseRoute() {
   if (hash.startsWith("#/bench") || hash.startsWith("#/mlebench")) {
     return { view: "mlebench", runId: null, subView: null };
   }
+  if (hash.startsWith("#/group/")) {
+    const gid = decodeURIComponent(hash.slice("#/group/".length)).trim();
+    if (gid) return { view: "overview", runId: null, standingsGroup: gid };
+  }
   return { view: "overview", runId: null };
 }
 
@@ -713,6 +720,16 @@ function renderOverviewFromCache() {
         renderOverviewFromCache();
       }
     },
+    setStandingsGroup: (gid, scrollToBoard = false) => {
+      uiState.standingsGroup = gid || "board";
+      renderOverviewFromCache();
+      if (scrollToBoard) {
+        const el = document.getElementById("standings-board-section");
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    },
     toggleEgguoOther: () => {
       uiState.egguoOtherOpen = !uiState.egguoOtherOpen;
       renderOverviewFromCache();
@@ -862,6 +879,14 @@ function renderStrategyFromCache() {
     },
     toggleStrategyEgguo: () => {
       uiState.strategyIncludeEgguo = !uiState.strategyIncludeEgguo;
+      uiState.strategyScope = uiState.strategyIncludeEgguo ? "egguo" : "board";
+      renderStrategyFromCache();
+    },
+    setStrategyScope: (scope) => {
+      const next = scope || "board";
+      uiState.strategyScope = next;
+      uiState.strategyIncludeEgguo = next === "egguo";
+      uiState.strategySelectedSlug = null;
       renderStrategyFromCache();
     },
     openCompetition: (slug) => {
@@ -904,6 +929,13 @@ function renderQuotaFromCache() {
     },
     toggleQuotaEgguo: () => {
       uiState.quotaIncludeEgguo = !uiState.quotaIncludeEgguo;
+      uiState.quotaScope = uiState.quotaIncludeEgguo ? "egguo" : "board";
+      renderQuotaFromCache();
+    },
+    setQuotaScope: (scope) => {
+      const next = scope || "board";
+      uiState.quotaScope = next;
+      uiState.quotaIncludeEgguo = next === "egguo";
       renderQuotaFromCache();
     },
     toggleQuotaRow: (slug) => {
@@ -1067,9 +1099,12 @@ async function refreshNow(userInitiated = false) {
   loading = true;
   updateStatusText();
   const route = parseRoute();
-  const routeKey = `${route.view}:${route.runId || ""}`;
+  const routeKey = `${route.view}:${route.runId || ""}:${route.standingsGroup || ""}`;
   const routeChanged = routeKey !== uiState.lastRouteKey;
   uiState.lastRouteKey = routeKey;
+  if (route.view === "overview" && route.standingsGroup) {
+    uiState.standingsGroup = route.standingsGroup;
+  }
   updateNav(route);
 
   try {

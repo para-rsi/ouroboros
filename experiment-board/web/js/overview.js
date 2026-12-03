@@ -738,12 +738,207 @@ function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, exclud
     .join("");
 }
 
-function renderStandingsBoard(standings, syncStatus, summaries, summaryStatus, uiState, nowEpoch) {
-  if (!standings || !standings.length) return "";
-  const boardList = standings.filter((s) => s.group === "board");
-  const egguoOther = standings.filter((s) => s.group === "egguo_other");
+function fmtPrizeCompact(prizeUsd, rewardStr) {
+  if (typeof prizeUsd === "number" && Number.isFinite(prizeUsd) && prizeUsd > 0) {
+    if (prizeUsd >= 1000) {
+      const k = prizeUsd / 1000;
+      return `$${Number.isInteger(k) ? k : k.toFixed(1)}K`;
+    }
+    return `$${prizeUsd}`;
+  }
+  return rewardStr ? String(rewardStr) : "";
+}
+
+function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch) {
+  return list
+    .map((s) => {
+      const accent = compColor(s.competition);
+      const dir = s.direction || "max";
+      const hasMy = isFiniteNum(s.my_public);
+      const beatOs = hasMy && isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
+      const behindOs = hasMy && isScoreStrictlyBetter(s.open_source_best, s.my_public, dir);
+      const myCls = beatOs ? "is-win" : behindOs ? "is-chase" : "";
+      const liveMark = s.my_public_source === "live_rsi" ? `<span class="live-micro">实时</span>` : "";
+      const endedMark = s.ended && s.active_count === 0 ? `<span class="ended-micro">截榜</span>` : "";
+      const rankInfo = getRankPctInfo(s.rank, s.total_teams);
+      const teamsTxt = isFiniteNum(s.total_teams) ? `${Number(s.total_teams).toLocaleString()}队` : "";
+      const rankLine =
+        s.rank && s.total_teams
+          ? `#${s.rank}/${s.total_teams}`
+          : teamsTxt
+            ? `${teamsTxt} · ${hasMy ? "已提交" : "未参赛"}`
+            : s.direction === "min"
+              ? "min"
+              : "max";
+      const rankDeltaHtml = renderRankDelta(s.rank_delta, s.rank_delta_date);
+      const pctBadgeHtml = renderRankPctBadge(s.rank, s.total_teams);
+      const sq = s.submission_quota || null;
+      const quotaPillHtml =
+        sq && !s.ended && isFiniteNum(sq.remaining_today) && isFiniteNum(sq.daily_limit)
+          ? `<span class="sb-quota-pill ${sq.remaining_today === 0 ? "crit" : sq.remaining_today <= 1 ? "warn" : "ok"} mono" title="今日 UTC 剩余 ${sq.remaining_today}/${sq.daily_limit} 次">余${sq.remaining_today}/${sq.daily_limit}</span>`
+          : isFiniteNum(s.max_daily_submissions)
+            ? `<span class="cur-pill mono" title="每日提交上限">日限${s.max_daily_submissions}/天</span>`
+            : "";
+      const dlPillHtml = renderDeadlineBadge(s.deadline, s.ended, nowEpoch);
+      const mergerShort = s.merger_deadline ? String(s.merger_deadline).slice(5, 10) : "";
+      const mergerPillHtml = mergerShort
+        ? `<span class="cur-pill ${s.closing_soon ? "is-urgent" : ""} mono" title="合队截止 ${escapeHtml(s.merger_deadline)} UTC">合队${escapeHtml(mergerShort)}</span>`
+        : "";
+      const prizeTxt = fmtPrizeCompact(s.prize_usd, s.reward);
+      const catPrizePill = `<span class="cur-pill mono">${escapeHtml([s.category, prizeTxt].filter(Boolean).join(" · "))}</span>`;
+      const formatPill = `<span class="cur-pill mono">${s.kernels_only ? "代码赛" : "Type A"}</span>`;
+      const medalTagPill = `<span class="cur-pill is-medal mono" title="Kaggle 正式发奖牌赛 (awards_points=true)">正式奖牌</span>`;
+      const statusCls = s.closing_soon ? "is-urgent" : s.participation === "new" ? "is-new" : "is-entered";
+      const statusPrefix = s.participation === "new" ? "✨ " : s.closing_soon ? "⏰ " : "";
+      const statusPill = s.status_badge
+        ? `<span class="cur-badge ${statusCls} mono">${statusPrefix}${escapeHtml(s.status_badge)}</span>`
+        : "";
+      const runsBtn =
+        (s.total_runs || 0) > 0
+          ? `<button class="cur-runs-btn mono" type="button" data-open-comp="${escapeHtml(s.competition)}" title="点击查看本机 ${s.total_runs} 轮实验对比">本机${s.total_runs}轮${s.tree_path ? " · 有树" : ""} →</button>`
+          : "";
+      const extLink = s.kaggle_url
+        ? `<a class="cur-ext-link mono" href="${escapeHtml(s.kaggle_url)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" title="在 Kaggle 打开 ${escapeHtml(s.competition)}">Kaggle ↗</a>`
+        : "";
+      const pctBarHtml = rankInfo
+        ? `<div class="sb-pct-bar"><span class="sb-pct-fill ${rankInfo.tier}" style="width:${rankInfo.barPct.toFixed(0)}%"></span></div>`
+        : "";
+      const osTag = s.open_source_source === "baseline" ? "基线" : "";
+      const medalTip = formatMedalTooltip(s);
+      const sumObj = summaries ? summaries[s.competition] : null;
+      const isOpen = Boolean(openSummarySlugs && openSummarySlugs.has(s.competition));
+      const hasRuns = (s.total_runs || 0) > 0;
+      const sumIndicator =
+        sumObj && sumObj.generating
+          ? `<span class="sb-sum-dot pulsing" title="方案总结生成中"></span>`
+          : `<span class="sb-chev ${isOpen ? "open" : ""}" aria-hidden="true">${iconChevron(isOpen ? "up" : "down")}</span>`;
+      const detailRow = isOpen
+        ? `<tr class="sb-sum-row"><td colspan="5">${renderSummaryBody(s.competition, sumObj, hasRuns, nowEpoch, false)}</td></tr>`
+        : "";
+      const medalCellHtml = renderMedalCutoffs(s, { compact: true }) || `<span class="t-dim mono">—</span>`;
+      const rowTone = beatOs ? "ok" : behindOs ? "over" : "mid";
+      const rowPct = rankInfo ? rankInfo.barPct.toFixed(1) : "0";
+      const myCellHtml = hasMy
+        ? `<div class="sb-val ${myCls}">${escapeHtml(fmtCompactScore(s.my_public))}${liveMark}</div>`
+        : `<div class="cur-unentered mono">未参赛</div><div class="sb-sub">待侦察</div>`;
+
+      return `
+        <tr class="sb-row clickable cur-row ${isOpen ? "is-open" : ""}" data-toggle-summary="${escapeHtml(s.competition)}" data-row-tone="${rowTone}" style="--row-pct:${rowPct}%" aria-expanded="${isOpen ? "true" : "false"}" title="${escapeHtml(`${s.title || s.competition} | 点击展开方案与卡点总结`)}">
+          <td class="sb-comp-cell">
+            <div class="sb-comp-main">
+              <span class="comp-dot ${s.active_count > 0 ? "is-live" : ""}" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
+              <span class="sb-comp-name" title="${escapeHtml(s.title || s.competition)}">${escapeHtml(shortComp(s.competition))}</span>
+              ${statusPill}
+              ${s.active_count > 0 ? `<span class="sb-act mono">${s.active_count}跑</span>` : endedMark}
+              ${extLink}
+              ${sumIndicator}
+            </div>
+            <div class="sb-rank-row mono">
+              <span class="sb-sub">${escapeHtml(rankLine)}</span>
+              ${rankDeltaHtml}
+              ${pctBadgeHtml}
+              ${quotaPillHtml}
+              ${dlPillHtml}
+              ${mergerPillHtml}
+            </div>
+            <div class="cur-meta-row">
+              ${medalTagPill}
+              ${catPrizePill}
+              ${formatPill}
+              ${runsBtn}
+            </div>
+            ${s.curated_note ? `<div class="cur-note">${escapeHtml(s.curated_note)}</div>` : ""}
+            ${pctBarHtml}
+          </td>
+          <td class="sb-num-cell mono">
+            ${myCellHtml}
+          </td>
+          <td class="sb-num-cell mono" title="${escapeHtml(openSourceTooltip(s))}">
+            <div class="sb-val t-sec">${escapeHtml(fmtCompactScore(s.open_source_best))}</div>
+            ${osTag ? `<div class="sb-sub">${osTag}</div>` : ""}
+          </td>
+          <td class="sb-medal-cell mono" title="${escapeHtml(medalTip || "同步公榜 CSV 后自动显示金/银/铜线")}">
+            ${medalCellHtml}
+          </td>
+          <td class="sb-num-cell mono">
+            <div class="sb-val">${escapeHtml(fmtCompactScore(s.lb_top1))}</div>
+            ${isFiniteNum(s.lb_top10) ? `<div class="sb-sub">T10 ${escapeHtml(fmtCompactScore(s.lb_top10))}</div>` : ""}
+          </td>
+        </tr>${detailRow}`;
+    })
+    .join("");
+}
+
+function renderCuratedSpecialSection(specialItems, summaries, openSummarySlugs, nowEpoch) {
+  if (!Array.isArray(specialItems) || !specialItems.length) return "";
+  const cardsHtml = specialItems
+    .map((s) => {
+      const accent = compColor(s.competition);
+      const prizeTxt = fmtPrizeCompact(s.prize_usd, s.reward);
+      const dlPillHtml = renderDeadlineBadge(s.deadline, s.ended, nowEpoch);
+      const mergerShort = s.merger_deadline ? String(s.merger_deadline).slice(5, 10) : "";
+      const teamsTxt = isFiniteNum(s.total_teams) ? `${Number(s.total_teams).toLocaleString()} 队` : "—";
+      const limitTxt = isFiniteNum(s.max_daily_submissions) ? `日限 ${s.max_daily_submissions}/天` : "";
+      const isOpen = Boolean(openSummarySlugs && openSummarySlugs.has(s.competition));
+      const sumObj = summaries ? summaries[s.competition] : null;
+      const hasRuns = (s.total_runs || 0) > 0;
+      const sumDrawer = isOpen
+        ? `<div class="cur-special-sum">${renderSummaryBody(s.competition, sumObj, hasRuns, nowEpoch, false)}</div>`
+        : "";
+      const extLink = s.kaggle_url
+        ? `<a class="cur-ext-link mono" href="${escapeHtml(s.kaggle_url)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1">Kaggle ↗</a>`
+        : "";
+
+      return `
+        <div class="cur-special-card ${isOpen ? "is-open" : ""}" data-toggle-summary="${escapeHtml(s.competition)}" role="button" tabindex="0" aria-expanded="${isOpen ? "true" : "false"}">
+          <div class="cur-special-top">
+            <div class="cur-special-id">
+              <span class="comp-dot" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
+              <strong class="cur-special-name">${escapeHtml(s.title || shortComp(s.competition))}</strong>
+              <span class="cur-badge is-special mono">${escapeHtml(s.tier_label || "$400K 特种 · 非奖牌")}</span>
+              <span class="cur-badge is-new mono">✨ ${escapeHtml(s.status_badge || "待侦察 / 未参赛")}</span>
+            </div>
+            <div class="cur-special-actions">
+              ${extLink}
+              <span class="sb-chev ${isOpen ? "open" : ""}" aria-hidden="true">${iconChevron(isOpen ? "up" : "down")}</span>
+            </div>
+          </div>
+          <div class="cur-meta-row mono">
+            <span class="cur-pill is-nonmedal">awards_points=false · 不计入奖牌统计</span>
+            <span class="cur-pill">${escapeHtml([s.category, prizeTxt || s.reward].filter(Boolean).join(" · "))}</span>
+            <span class="cur-pill">${escapeHtml(teamsTxt)}</span>
+            ${limitTxt ? `<span class="cur-pill">${escapeHtml(limitTxt)}</span>` : ""}
+            ${s.metric ? `<span class="cur-pill">${escapeHtml(s.metric)}</span>` : ""}
+            ${dlPillHtml}
+            ${mergerShort ? `<span class="cur-pill" title="合队截止 ${escapeHtml(s.merger_deadline)} UTC">合队 ${escapeHtml(mergerShort)}</span>` : ""}
+          </div>
+          ${s.curated_note ? `<div class="cur-note">${escapeHtml(s.curated_note)}</div>` : ""}
+          ${sumDrawer}
+        </div>`;
+    })
+    .join("");
+
+  return `
+    <div class="cur-special-wrap">
+      <div class="cur-subhead is-special mono">
+        <span>+1 道 · 特种高奖金备选（awards_points=false · 非奖牌）</span>
+        <span class="t-dim">独立隔离展示，不混入正式奖牌赛计数</span>
+      </div>
+      ${cardsHtml}
+    </div>`;
+}
+
+function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, summaryStatus, uiState, nowEpoch) {
+  const cgList = Array.isArray(curatedGroups) ? curatedGroups : [];
+  if ((!standings || !standings.length) && !cgList.length) return "";
+  const boardList = (standings || []).filter((s) => s.group === "board");
+  const egguoOther = (standings || []).filter((s) => s.group === "egguo_other");
   const egguoScored = egguoOther.filter((s) => s.has_numeric_lb);
   const egguoNonLb = egguoOther.filter((s) => !s.has_numeric_lb);
+
+  const selectedGroupId = uiState.standingsGroup || "board";
+  const activeCurated =
+    selectedGroupId !== "board" ? cgList.find((g) => g.id === selectedGroupId) || null : null;
 
   let syncText = "公榜口径";
   if (syncStatus) {
@@ -763,19 +958,101 @@ function renderStandingsBoard(standings, syncStatus, summaries, summaryStatus, u
           : ""
       : "";
 
-  const excludedSet = uiState.excludedComps instanceof Set ? uiState.excludedComps : new Set();
-  const includedBoard = boardList.filter((s) => !excludedSet.has(s.competition));
-  const excludedBoard = boardList.filter((s) => excludedSet.has(s.competition));
-  const boardStats = computeStandingsStats(includedBoard);
-  const scoreTip =
-    boardStats.avgScore100 !== null
-      ? `百分制 = 100 - (rank / total × 100)，越高越好 · 均位前 ${boardStats.avgPct.toFixed(1)}% · 中位百分制 ${boardStats.medianScore100.toFixed(1)} 分（前 ${boardStats.medianPct.toFixed(1)}%）`
-      : "暂无有效排名";
-  const beatOsPct = boardStats.osComparable > 0 ? Math.round((boardStats.beatOs / boardStats.osComparable) * 100) : 0;
+  const groupSwitcherHtml = cgList.length
+    ? `
+      <div class="segmented sb-group-switcher" role="tablist" aria-label="赛题分组切换">
+        <button class="seg-btn ${!activeCurated ? "active" : ""}" data-standings-group="board" type="button" role="tab" aria-selected="${!activeCurated ? "true" : "false"}">我的榜单 (${boardList.length})</button>
+        ${cgList
+          .map(
+            (g) =>
+              `<button class="seg-btn ${activeCurated && activeCurated.id === g.id ? "active" : ""}" data-standings-group="${escapeHtml(g.id)}" type="button" role="tab" aria-selected="${activeCurated && activeCurated.id === g.id ? "true" : "false"}" title="${escapeHtml(g.subtitle || g.name)}">${escapeHtml(g.short_name || g.name)}</button>`
+          )
+          .join("")}
+      </div>`
+    : "";
 
-  const boardSummaryStrip =
-    boardStats.rankedCount > 0
-      ? `
+  let group1Html = "";
+  if (activeCurated) {
+    const counts = activeCurated.counts || {};
+    const medalItems = Array.isArray(activeCurated.medal_items)
+      ? activeCurated.medal_items
+      : (activeCurated.items || []).filter((it) => it.awards_points === true);
+    const specialItems = Array.isArray(activeCurated.special_items)
+      ? activeCurated.special_items
+      : (activeCurated.items || []).filter((it) => it.awards_points === false);
+    const medalStats = computeStandingsStats(medalItems);
+    const medalPrizeTxt = fmtPrizeCompact(counts.medal_total_prize_usd, "");
+    const specialPrizeTxt = fmtPrizeCompact(counts.special_total_prize_usd, "");
+
+    const curatedKpiBar = `
+      <div class="sb-kpi-bar cur-kpi-bar">
+        <div class="sb-kpi-cell" title="全站正式发 Kaggle 奖牌活榜（严格仅计 awards_points=true）">
+          <span class="sb-kpi-lbl">正式奖牌活榜</span>
+          <span class="sb-kpi-val mono">${counts.medal_total ?? medalItems.length}<small> 场</small></span>
+          <span class="sb-kpi-sub mono">已参赛 ${counts.medal_entered ?? 0} · 新引入 ${counts.medal_new ?? 0}${counts.medal_closing_soon ? ` · 收尾 ${counts.medal_closing_soon}` : ""}</span>
+        </div>
+        <div class="sb-kpi-cell" title="仅统计 5 道正式奖牌赛的当前金/银/铜牌区，绝不混入非奖牌特种赛">
+          <span class="sb-kpi-lbl">奖牌题战况</span>
+          <span class="sb-kpi-val mono">${medalStats.medalTotal}<small>/${medalStats.rankedCount || (counts.medal_entered ?? 0)}</small></span>
+          <span class="sb-kpi-sub">${renderMedalCountChips(medalStats)}${medalStats.avgScore100 !== null ? ` · 均${medalStats.avgScore100.toFixed(1)}` : ""}</span>
+        </div>
+        <div class="sb-kpi-cell">
+          <span class="sb-kpi-lbl">奖牌池总奖金</span>
+          <span class="sb-kpi-val mono is-ok">${escapeHtml(medalPrizeTxt || "$350K")}</span>
+          <span class="sb-kpi-sub mono">5 道正式奖牌赛（不含特种赛）</span>
+        </div>
+        <div class="sb-kpi-cell cur-kpi-special" title="Google $400K 特种高奖金备选（awards_points=false，非奖牌）">
+          <span class="sb-kpi-lbl">特种备选 · 非奖牌</span>
+          <span class="sb-kpi-val mono">${counts.special_non_medal_total ?? specialItems.length}<small> 场 · ${escapeHtml(specialPrizeTxt || "$400K")}</small></span>
+          <span class="sb-kpi-sub mono">awards_points=false · 独立隔离</span>
+        </div>
+      </div>`;
+
+    group1Html = `
+      <section id="standings-board-section" class="sec-block">
+        <div class="sec-head sb-sec-head">
+          <h2 class="sec-title">
+            <span>${escapeHtml(activeCurated.name)}</span>
+            <span class="sec-count mono">${escapeHtml(activeCurated.subtitle || "")} · ${escapeHtml(syncText)}</span>
+          </h2>
+          ${groupSwitcherHtml}
+        </div>
+
+        <div class="plate cur-plate">
+          ${curatedKpiBar}
+          <div class="cur-subhead mono">
+            <span>核心 ${medalItems.length} 道 · 全站正式发奖牌活榜 (awards_points=true)</span>
+            <span class="t-dim">已参赛 4 题实时复用主库分数/排名/研究树 · 点行看方案</span>
+          </div>
+          <table class="sb-table cur-table">
+            <thead>
+              <tr>
+                <th>赛题</th>
+                <th class="num">我的公榜</th>
+                <th class="num">开源最高</th>
+                <th class="num sb-medal-th">金 / 银 / 铜线</th>
+                <th class="num">公榜最高</th>
+              </tr>
+            </thead>
+            <tbody>${renderCuratedMedalRows(medalItems, summaries, uiState.openSummarySlugs, nowEpoch)}</tbody>
+          </table>
+          ${renderCuratedSpecialSection(specialItems, summaries, uiState.openSummarySlugs, nowEpoch)}
+        </div>
+      </section>`;
+  } else if (boardList.length || cgList.length) {
+    const excludedSet = uiState.excludedComps instanceof Set ? uiState.excludedComps : new Set();
+    const includedBoard = boardList.filter((s) => !excludedSet.has(s.competition));
+    const excludedBoard = boardList.filter((s) => excludedSet.has(s.competition));
+    const boardStats = computeStandingsStats(includedBoard);
+    const scoreTip =
+      boardStats.avgScore100 !== null
+        ? `百分制 = 100 - (rank / total × 100)，越高越好 · 均位前 ${boardStats.avgPct.toFixed(1)}% · 中位百分制 ${boardStats.medianScore100.toFixed(1)} 分（前 ${boardStats.medianPct.toFixed(1)}%）`
+        : "暂无有效排名";
+    const beatOsPct = boardStats.osComparable > 0 ? Math.round((boardStats.beatOs / boardStats.osComparable) * 100) : 0;
+
+    const boardSummaryStrip =
+      boardStats.rankedCount > 0
+        ? `
       <div class="sb-kpi-bar">
         <div class="sb-kpi-cell" title="${escapeHtml(scoreTip)}">
           <span class="sb-kpi-lbl">平均百分制</span>
@@ -798,10 +1075,10 @@ function renderStandingsBoard(standings, syncStatus, summaries, summaryStatus, u
           <span class="sb-kpi-sub mono">胜率 ${beatOsPct}%</span>
         </div>
       </div>`
-      : "";
+        : "";
 
-  const excludedBarHtml = excludedBoard.length
-    ? `
+    const excludedBarHtml = excludedBoard.length
+      ? `
       <div class="sb-excl-bar mono">
         <span class="t-dim">统计已排除 ${excludedBoard.length} 场：</span>
         <span class="sb-excl-chips">
@@ -814,20 +1091,20 @@ function renderStandingsBoard(standings, syncStatus, summaries, summaryStatus, u
         </span>
         <button class="sb-excl-reset" type="button" id="btn-clear-excluded">恢复全部</button>
       </div>`
-    : "";
+      : "";
 
-  const boardCountLabel = excludedBoard.length
-    ? `${includedBoard.length}/${boardList.length} 场计入`
-    : `${boardList.length} 场`;
+    const boardCountLabel = excludedBoard.length
+      ? `${includedBoard.length}/${boardList.length} 场计入`
+      : `${boardList.length} 场`;
 
-  const group1Html = boardList.length
-    ? `
-    <section class="sec-block">
-      <div class="sec-head">
+    group1Html = `
+    <section id="standings-board-section" class="sec-block">
+      <div class="sec-head sb-sec-head">
         <h2 class="sec-title">
           <span>我的榜单</span>
           <span class="sec-count mono">${boardCountLabel} · ${escapeHtml(syncText)}${escapeHtml(sumMetaText)}</span>
         </h2>
+        ${groupSwitcherHtml}
       </div>
 
       <div class="plate">
@@ -846,8 +1123,8 @@ function renderStandingsBoard(standings, syncStatus, summaries, summaryStatus, u
           <tbody>${renderStandingsRows(boardList, summaries, uiState.openSummarySlugs, nowEpoch, excludedSet, true)}</tbody>
         </table>
       </div>
-    </section>`
-    : "";
+    </section>`;
+  }
 
   const egguoScoredActive = egguoScored.filter((s) => !s.ended).length;
 
@@ -1326,7 +1603,16 @@ function ovRenderWaitersStrip(gpuWaiters, nowEpoch) {
     </div>`;
 }
 
-function renderHeroDeck(summary, activeRuns, gpuMachines, standings, gpuWaiters, nowEpoch, excludedComps = null) {
+function renderHeroDeck(
+  summary,
+  activeRuns,
+  gpuMachines,
+  standings,
+  curatedGroups,
+  gpuWaiters,
+  nowEpoch,
+  excludedComps = null
+) {
   const totalGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
   const busyGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_busy || 0), 0);
   const usedGb = gpuMachines.reduce((acc, m) => acc + (m.memory_used_gb || 0), 0);
@@ -1366,6 +1652,10 @@ function renderHeroDeck(summary, activeRuns, gpuMachines, standings, gpuWaiters,
   }
   const egguoCount = (standings || []).filter((s) => s.group === "egguo_other").length;
   if (egguoCount > 0) deckParts.push(`另有 ${egguoCount} 场 egguo 赛题持续追踪`);
+  const primaryCurated = Array.isArray(curatedGroups) && curatedGroups.length ? curatedGroups[0] : null;
+  const curatedQuickJump = primaryCurated
+    ? `<button class="hero-curated-btn mono" type="button" data-jump-group="${escapeHtml(primaryCurated.id)}" title="${escapeHtml(primaryCurated.subtitle || "")}">★ ${escapeHtml(primaryCurated.short_name || primaryCurated.name)} →</button>`
+    : "";
 
   const gaugesHtml =
     totalGpus > 0
@@ -1415,6 +1705,7 @@ function renderHeroDeck(summary, activeRuns, gpuMachines, standings, gpuWaiters,
             <span class="live-dot ${activeRuns.length > 0 ? "pulsing" : ""}" style="width:6px;height:6px;"></span>
             <span>LIVE DISPATCH · RSI TELEMETRY</span>
             ${healthHtml}
+            ${curatedQuickJump}
           </div>
           <h1 class="hero-headline">${headlineHtml}</h1>
           ${deckParts.length ? `<p class="hero-deck">${deckParts.join("，")}。</p>` : ""}
@@ -1444,6 +1735,7 @@ export function renderOverview(container, data, uiState, handlers) {
   const runs = data.runs || [];
   const benchmarks = data.benchmarks || {};
   const standings = data.standings || [];
+  const curatedGroups = data.curated_groups || [];
   const benchmarkSync = data.benchmark_sync || null;
   const summaries = data.summaries || {};
   const summaryStatus = data.summary_status || null;
@@ -1604,7 +1896,7 @@ export function renderOverview(container, data, uiState, handlers) {
   }
 
   const nextHtml = `
-    ${renderHeroDeck(summary, activeRuns, gpuMachines, standings, gpuWaiters, nowEpoch, uiState.excludedComps)}
+    ${renderHeroDeck(summary, activeRuns, gpuMachines, standings, curatedGroups, gpuWaiters, nowEpoch, uiState.excludedComps)}
     ${alertHtml}
 
     <section class="sec-block">
@@ -1627,7 +1919,7 @@ export function renderOverview(container, data, uiState, handlers) {
     </section>
 
     ${renderHarvestSection(data.harvest_queue, data.harvest_jobs, Boolean(data.harvest_submit_enabled), uiState, nowEpoch)}
-    ${renderStandingsBoard(standings, benchmarkSync, summaries, summaryStatus, uiState, nowEpoch)}
+    ${renderStandingsBoard(standings, curatedGroups, benchmarkSync, summaries, summaryStatus, uiState, nowEpoch)}
 
     <section class="plate archive-plate">
       <button id="btn-toggle-history" class="archive-bar ${uiState.historyOpen ? "open" : ""}" type="button" aria-expanded="${uiState.historyOpen ? "true" : "false"}">
@@ -1663,11 +1955,40 @@ export function renderOverview(container, data, uiState, handlers) {
     });
   });
 
+  container.querySelectorAll("[data-stop-prop]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+    });
+  });
+
+  container.querySelectorAll("[data-standings-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = btn.getAttribute("data-standings-group");
+      if (handlers.setStandingsGroup) handlers.setStandingsGroup(gid, false);
+    });
+  });
+
+  container.querySelectorAll("[data-jump-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = btn.getAttribute("data-jump-group");
+      if (handlers.setStandingsGroup) handlers.setStandingsGroup(gid, true);
+    });
+  });
+
   container.querySelectorAll("[data-toggle-summary]").forEach((el) => {
-    el.addEventListener("click", () => {
+    const activate = () => {
       const slug = el.getAttribute("data-toggle-summary");
       if (slug && handlers.toggleSummary) handlers.toggleSummary(slug);
-    });
+    };
+    el.addEventListener("click", activate);
+    if (el.tagName !== "TR") {
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          activate();
+        }
+      });
+    }
   });
 
   container.querySelectorAll("[data-toggle-active-summary]").forEach((btn) => {
