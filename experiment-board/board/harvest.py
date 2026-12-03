@@ -23,7 +23,7 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from board.late_writeback import MainAccountPromotionError, _bundle_fp_and_diff, sync_late_public_scores, validate_main_account_promotion
+from board.late_writeback import MainAccountPromotionError, _bundle_fp_and_diff, _resolve_owner, sync_late_public_scores, validate_main_account_promotion
 
 TERMINAL_JOB_PHASES = frozenset({"scored", "failed", "rejected_quota"})
 ACTIVE_JOB_PHASES = frozenset(
@@ -447,7 +447,7 @@ class HarvestSubmitManager:
             return None, "artifact_not_found", 404
 
         is_kernels_only = bool(matched.get("is_kernels_only") or bm.get("kernels_only"))
-        binfo = _bundle_fp_and_diff(art_path); fp, eff_owner = binfo["artifact_fingerprint"], ((target_account or self._kaggle_owner).strip() or self._kaggle_owner); promo = {**binfo, **matched, "tier": matched_tier, "artifact_fingerprint": fp, **({"scored_artifact_fingerprint": matched["artifact_fingerprint"]} if matched.get("artifact_fingerprint") and not isinstance(matched.get("scored_record"), dict) else {}), "primary_public": bm.get("primary_public") if bm.get("primary_public") is not None else matched.get("primary_public"), "direction": str(bm.get("direction") or matched.get("direction") or "max"), "tree_path": str(tree_path) if tree_path else None}
+        binfo = _bundle_fp_and_diff(art_path); fp, eff_owner = binfo["artifact_fingerprint"], (_resolve_owner((target_account or self._kaggle_owner).strip() or self._kaggle_owner, art_path) or self._kaggle_owner); promo = {**binfo, **matched, "tier": matched_tier, "artifact_fingerprint": fp, **({"scored_artifact_fingerprint": matched["artifact_fingerprint"]} if matched.get("artifact_fingerprint") and not isinstance(matched.get("scored_record"), dict) else {}), "primary_public": bm.get("primary_public") if bm.get("primary_public") is not None else matched.get("primary_public"), "direction": str(bm.get("direction") or matched.get("direction") or "max"), "tree_path": str(tree_path) if tree_path else None}
         try: validate_main_account_promotion(promo, target_account=eff_owner, primary_account=self._kaggle_owner, baseline_score=promo["primary_public"], direction=promo["direction"], scored_record=matched.get("scored_record") if isinstance(matched.get("scored_record"), dict) else None, tree_path=tree_path, calibration_mode=calibration_mode)
         except MainAccountPromotionError as exc: return None, str(exc), 403
         now = self._clock()
@@ -459,7 +459,7 @@ class HarvestSubmitManager:
                     continue
                 ph = str(existing.get("phase") or "")
                 # Prevent two Type C kernels or two identical artifacts submitting simultaneously
-                if existing.get("artifact_fingerprint") == fp and str(existing.get("kaggle_owner") or self._kaggle_owner).strip().lower() == eff_owner.lower():
+                if existing.get("artifact_fingerprint") == fp and _resolve_owner(str(existing.get("kaggle_owner") or self._kaggle_owner), art_path) == eff_owner.lower():
                     if ph in ACTIVE_JOB_PHASES:
                         return self._public_job_view(existing), "already_in_flight", 409
                     if ph == "scored":

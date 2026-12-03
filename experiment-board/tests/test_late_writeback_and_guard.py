@@ -83,6 +83,7 @@ def test_ntl_late_regression_writeback_idempotent_and_blocks_repromotion(tmp_pat
             "kernel_version": 2,
             "submission_ref": "59246900",
             "public_score": 0.683,
+            "status": "complete",
             "date": "2026-12-02",
         }
     ]
@@ -207,8 +208,8 @@ def test_enveda_r5_late_regressions_writeback_and_idempotency(tmp_path: Path) ->
     )
 
     receipts = [
-        {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "submission_ref": "59274474", "public_score": 0.485, "kernel": "aodiwang/env-v1", "kernel_version": 1, "date": "2026-12-03"},
-        {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "submission_ref": "59274747", "public_score": 0.485, "kernel": "aodiwang/env-v2", "kernel_version": 1, "date": "2026-12-03"},
+        {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "submission_ref": "59274474", "public_score": 0.485, "status": "complete", "kernel": "aodiwang/env-v1", "kernel_version": 1, "date": "2026-12-03"},
+        {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "submission_ref": "59274747", "public_score": 0.485, "status": "complete", "kernel": "aodiwang/env-v2", "kernel_version": 1, "date": "2026-12-03"},
     ]
     res = sync_late_public_scores(
         receipts,
@@ -288,6 +289,7 @@ def test_smart_buildings_min_metric_late_gain_not_discredited(tmp_path: Path) ->
                 "competition": "neurips-2026-smart-buildings",
                 "submission_ref": "59243265",
                 "public_score": 0.00975,
+                "status": "complete",
                 "kernel": "zhitaoz/hv-neurips-2026-5a81da3a-mid-infer",
                 "kernel_version": 1,
                 "date": "2026-12-02",
@@ -345,12 +347,12 @@ def test_main_account_guard_blocks_all_forbidden_and_allows_verified_or_pool(tmp
         )
 
     # 3. Identity mismatch (kernel_version, artifact_fingerprint, submission_ref) + authoritative scored_record score
-    scored = {"public_score": 0.735, "kernel_version": 1, "artifact_fingerprint": fp, "submission_ref": "59043668"}
+    scored = {"public_score": 0.735, "status": "complete", "kernel_version": 1, "artifact_fingerprint": fp, "submission_ref": "59043668"}
     with pytest.raises(MainAccountPromotionError, match="blocked_not_beating_baseline"):
         validate_main_account_promotion(
             {"tier": "confirmed", "public_score": 0.750, "primary_public": 0.720, "direction": "max"},
             target_account="zhitaoz",
-            scored_record={"public_score": 0.683},
+            scored_record={"public_score": 0.683, "status": "complete", "artifact_fingerprint": fp},
         )
     for field, wrong in (("kernel_version", 2), ("artifact_fingerprint", "deadbeef"), ("submission_ref", "59246900")):
         cand = {
@@ -573,9 +575,14 @@ def test_harvest_manager_worker_and_benchmarks_enforce_guard(tmp_path: Path) -> 
                 "name": "obs-r2",
                 "competition": "obscura",
                 "metric_mode": "min",
-                "best_public_score": 1.01,
-                "best_public_candidate_id": "t2:1",
-                "best_public_artifact_path": str(sub_csv2),
+                "best_public_submission": {
+                    "public_score": 1.01,
+                    "candidate_id": "t2:1",
+                    "artifact_path": str(sub_csv2),
+                    "artifact_fingerprint": _sha256(sub_csv2),
+                    "phase": "scored",
+                    "submission_status": "complete",
+                },
                 "last_activity_epoch": 1000.0,
             },
         ],
@@ -710,7 +717,14 @@ def test_p0_1_real_http_pipeline_blocks_run_level_mismatch_tree_and_mixed_bundle
             urllib.request.urlopen(req, timeout=5)
         assert exc.value.code == 403
 
-        # 2) Even if t10:5 has 0.735 in MID_FEEDBACK, TREE.md [DISCREDITED] blocks POST /api/harvest/submit -> 403
+        # 2) Even if t10:5 has 0.735 in MID_FEEDBACK (without bundle_fingerprint, matching host sanitize_feedback)
+        #    and control/MID_LEDGER.json carries its real bundle_fingerprint, TREE.md [DISCREDITED] blocks -> 403
+        from board.late_writeback import _bundle_fp_and_diff
+        real_bfp = _bundle_fp_and_diff(cand_zip)["bundle_fingerprint"]
+        (run_dir / "control" / "MID_LEDGER.json").write_text(
+            json.dumps({"competition": "name-that-llm", "max_mid": 4, "items": {"k1": {"task_id": "t10-semantic-prompt-links", "candidate": "t10-semantic-prompt-links-5", "candidate_record_id": "t10-semantic-prompt-links:5", "phase": "scored", "public_score": 0.735, "kernel_version": 1, "submission_ref": "59299999", "submission_status": "SubmissionStatus.COMPLETE", "bundle_fingerprint": real_bfp, "kaggle_owner": "aodiwang"}}}),
+            encoding="utf-8",
+        )
         (run_dir / "live" / "MID_FEEDBACK.json").write_text(
             json.dumps({"items": [{"task_id": "t10-semantic-prompt-links", "candidate": "t10-semantic-prompt-links-5", "candidate_record_id": "t10-semantic-prompt-links:5", "phase": "scored", "public_score": 0.735, "kernel_version": 1, "submission_ref": "59299999", "submission_status": "SubmissionStatus.COMPLETE"}]}),
             encoding="utf-8",
@@ -727,6 +741,47 @@ def test_p0_1_real_http_pipeline_blocks_run_level_mismatch_tree_and_mixed_bundle
             urllib.request.urlopen(req, timeout=5)
         assert exc3.value.code == 403
         assert "blocked_mixed_source_and_code_change" in exc3.value.read().decode()
+
+        # 4) Single-dimension code change (same dataset_sources as startpoint) + in-place zip code tampering -> 403!
+        with zipfile.ZipFile(cand_zip, "w") as zf:
+            zf.writestr("kernel-metadata.json", json.dumps({"code_file": "infer.py", "dataset_sources": ["jamesliebel/m1"]}))
+            zf.writestr("infer.py", "print('v1-clean-algo')\n")
+        clean_bfp = _bundle_fp_and_diff(cand_zip)["bundle_fingerprint"]
+        (run_dir / "control" / "MID_LEDGER.json").write_text(
+            json.dumps({"competition": "name-that-llm", "max_mid": 4, "items": {"k1": {"task_id": "t10-semantic-prompt-links", "candidate": "t10-semantic-prompt-links-5", "candidate_record_id": "t10-semantic-prompt-links:5", "phase": "scored", "public_score": 0.735, "kernel_version": 1, "submission_ref": "59299999", "submission_status": "SubmissionStatus.COMPLETE", "bundle_fingerprint": clean_bfp, "kaggle_owner": "aodiwang"}}}),
+            encoding="utf-8",
+        )
+        # Mutate zip bytes in-place at same path (same candidate_id, version, ref, sources) -> MUST block 403!
+        with zipfile.ZipFile(cand_zip, "w") as zf:
+            zf.writestr("kernel-metadata.json", json.dumps({"code_file": "infer.py", "dataset_sources": ["jamesliebel/m1"]}))
+            zf.writestr("infer.py", "print('v2-tampered-after-scoring')\n")
+        store._sig_cache.clear()
+        with pytest.raises(urllib.error.HTTPError) as exc4:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc4.value.code == 403
+        assert "blocked_identity_mismatch" in exc4.value.read().decode()
+
+        # 5) Missing bundle_fingerprint in BOTH MID_FEEDBACK and MID_LEDGER -> NOT confirmed & POST blocked 403!
+        (run_dir / "control" / "MID_LEDGER.json").write_text(
+            json.dumps({"competition": "name-that-llm", "max_mid": 4, "items": {"k1": {"task_id": "t10-semantic-prompt-links", "candidate": "t10-semantic-prompt-links-5", "candidate_record_id": "t10-semantic-prompt-links:5", "phase": "scored", "public_score": 0.735, "kernel_version": 1, "submission_ref": "59299999", "submission_status": "SubmissionStatus.COMPLETE"}}}),
+            encoding="utf-8",
+        )
+        store._sig_cache.clear()
+        with pytest.raises(urllib.error.HTTPError) as exc5:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc5.value.code == 403
+
+        # 6) Restore intact zip matching control/MID_LEDGER.json bundle_fingerprint -> HTTP 202!
+        with zipfile.ZipFile(cand_zip, "w") as zf:
+            zf.writestr("kernel-metadata.json", json.dumps({"code_file": "infer.py", "dataset_sources": ["jamesliebel/m1"]}))
+            zf.writestr("infer.py", "print('v1-clean-algo')\n")
+        (run_dir / "control" / "MID_LEDGER.json").write_text(
+            json.dumps({"competition": "name-that-llm", "max_mid": 4, "items": {"k1": {"task_id": "t10-semantic-prompt-links", "candidate": "t10-semantic-prompt-links-5", "candidate_record_id": "t10-semantic-prompt-links:5", "phase": "scored", "public_score": 0.735, "kernel_version": 1, "submission_ref": "59299999", "submission_status": "SubmissionStatus.COMPLETE", "bundle_fingerprint": clean_bfp, "kaggle_owner": "aodiwang"}}}),
+            encoding="utf-8",
+        )
+        store._sig_cache.clear()
+        resp = urllib.request.urlopen(req, timeout=5)
+        assert resp.status == 202
     finally:
         srv.shutdown()
         srv.server_close()
@@ -809,14 +864,36 @@ def test_p0_2_worker_binds_real_pool_client_and_never_uses_primary_for_pool_or_s
         })
     assert calls == []
 
-    # 3) Misconfigured pool token that actually authenticates as zhitaoz -> blocked!
+    # 3) Misconfigured pool token that actually authenticates as zhitaoz -> blocked_account_mismatch!
     pool_user_box["user"] = "zhitaoz"
-    with pytest.raises(MainAccountPromotionError, match="blocked_unverified"):
+    with pytest.raises(MainAccountPromotionError, match="blocked_account_mismatch"):
         _step_job({
             "staging_run_dir": str(tmp_path / "r3"),
             "settings": {"competition": "name-that-llm", "kaggle_owner": "aodiwang", "account_pool_file": str(pool_file), "calibration_mode": True},
             "item": {"key": "k", "phase": "submit_pending", "tier": "pending_verify", "kaggle_owner": "aodiwang"},
         })
+    assert calls == []
+
+    # 3b) Even with a valid confirmed NTL receipt, pool alias "wangaodi" MUST fail closed if SDK authenticates as zhitaoz or ""!
+    confirmed_promo = {
+        "tier": "confirmed",
+        "public_score": 0.735,
+        "primary_public": 0.720,
+        "direction": "max",
+        "kernel_version": 1,
+        "submission_ref": "59299999",
+        "artifact_fingerprint": "abc123",
+        "scored_record": {"public_score": 0.735, "phase": "scored", "submission_status": "complete", "kernel_version": 1, "submission_ref": "59299999", "artifact_fingerprint": "abc123"},
+    }
+    for bad_user in ("zhitaoz", ""):
+        pool_user_box["user"] = bad_user
+        with pytest.raises(MainAccountPromotionError, match="blocked_account_mismatch"):
+            _step_job({
+                "staging_run_dir": str(tmp_path / "r3b"),
+                "settings": {"competition": "name-that-llm", "kaggle_owner": "wangaodi", "account_pool_file": str(pool_file)},
+                "item": {"key": "k", "phase": "submit_pending", "kaggle_owner": "wangaodi"},
+                "promotion_meta": confirmed_promo,
+            })
     assert calls == []
 
     # 4) Properly authenticated pool client (aodiwang) with calibration_mode=True -> allowed on aodiwang!
@@ -987,3 +1064,297 @@ def test_p0_3_p0_4_p0_5_p1_p2_full_regression(tmp_path: Path) -> None:
     ok_ref = validate_main_account_promotion({"tier": "confirmed", "submission_ref": "59246900", "public_score": 0.00975, "primary_public": 0.01018, "direction": "min"}, tree_path=t_colon)
     assert ok_ref["allowed"] is True
 
+
+
+def test_r2_p0_3_pool_from_config_frozen_baseline_error_clear_quota_and_repair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import urllib.request
+
+    from board.benchmarks import BenchmarkStore
+    from board.cache import BoardStateStore
+    from board.config import BoardConfig
+    from board.late_writeback import reconcile_lb_refresh
+    from board.parser import parse_mid_and_public, parse_run_summary
+
+    monkeypatch.delenv("RSI_KAGGLE_ACCOUNT_POOL", raising=False)
+
+    # 1) Pool discovery from run/CONFIG.json without RSI_KAGGLE_ACCOUNT_POOL env var,
+    #    clearing stalled_timeout error, preserving used_mid/remaining_mid, kernel_version, and repairing stale MID_FEEDBACK.
+    pool_file = tmp_path / "pool.json"
+    tok_file = tmp_path / "aodi.tok"
+    tok_file.write_text("tok-aodi\n", encoding="utf-8")
+    pool_file.write_text(json.dumps({"accounts": [{"name": "wangaodi", "owner": "aodiwang", "token_file": str(tok_file)}]}), encoding="utf-8")
+
+    run_dir = tmp_path / "roots" / "batch" / "enveda-r5" / "run"
+    (run_dir / "control").mkdir(parents=True)
+    (run_dir / "live").mkdir(parents=True)
+    cand_zip = run_dir / "candidates" / "v1" / "bundle.zip"
+    cand_zip.parent.mkdir(parents=True)
+    cand_zip.write_bytes(b"zip-bytes")
+    (run_dir / "CONFIG.json").write_text(
+        json.dumps({
+            "competition": "enveda-CASMI26-molecule-id-mass-spectra",
+            "selection": {"metric": "top1", "mode": "max"},
+            "mid_submissions": {"enabled": True, "is_kernels_only": True, "account_pool_file": str(pool_file), "t0_public_score": 0.509},
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "STATE.json").write_text(
+        json.dumps({
+            "status": "completed",
+            "candidates": [{"id": "t1:1", "task_id": "t1", "return": {"evaluation": {"results": {"valid": True, "top1": 0.55}}, "delivery_validation": {"valid": True}, "candidate": {"delivery_path": str(cand_zip)}}}],
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "control" / "MID_LEDGER.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "competition": "enveda-CASMI26-molecule-id-mass-spectra",
+            "max_mid": 4,
+            "items": {
+                "i1": {"task_id": "t1", "candidate": "t1-1", "candidate_record_id": "t1:1", "phase": "stalled_timeout", "error": "stalled_timeout waiting score", "kaggle_owner": "aodiwang", "account_name": "wangaodi", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": None, "bundle_fingerprint": "bfp-enveda-1", "quota_consumed": True},
+                "i2": {"task_id": "t2", "candidate": "t2-1", "phase": "scored", "public_score": 0.49, "submission_ref": "59270001", "submission_status": "complete", "quota_consumed": True},
+                "i3": {"task_id": "t3", "candidate": "t3-1", "phase": "scored", "public_score": 0.48, "submission_ref": "59270002", "submission_status": "complete", "quota_consumed": True},
+                "i4": {"task_id": "t4", "candidate": "t4-1", "phase": "scored", "public_score": 0.47, "submission_ref": "59270003", "submission_status": "complete", "quota_consumed": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    fetched_urls = []
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+        def read(self) -> bytes:
+            return self._body
+    class _FakeOpener:
+        def open(self, req, timeout=15):
+            fetched_urls.append((req.full_url, req.get_header("Authorization")))
+            return _FakeResp(json.dumps([
+                {"ref": 59274474, "submittedBy": "aodiwang", "status": "SubmissionStatus.COMPLETE", "publicScore": "0.525", "date": "2026-12-03T08:00:00Z", "kernel": "aodiwang/env-v1", "kernelVersion": 1}
+            ]).encode())
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+
+    mem_dir = tmp_path / "mem"
+    (mem_dir / "enveda-CASMI26-molecule-id-mass-spectra").mkdir(parents=True)
+    cfg = BoardConfig(roots=[], portfolio_dir=None, egguo_registry_path=None, benchmark_cache_path=None, standings_history_path=None, summary_cache_path=None, harvest_jobs_path=tmp_path / "jobs.json", harvest_staging_dir=tmp_path / "st", enable_live_kaggle=False)
+    store = BoardStateStore(cfg, systemd_discoverer=lambda: [], cockpit_fetcher=lambda *_: None, harvest_manager=HarvestSubmitManager(jobs_path=tmp_path / "jobs.json", staging_root=tmp_path / "st", start_background=False))
+    store.config = types.SimpleNamespace(**{k: getattr(cfg, k) for k in cfg.__dataclass_fields__}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
+    store._discovered_by_id["env-r5"] = types.SimpleNamespace(run_dir=str(run_dir))  # type: ignore[assignment]
+
+    reconcile_lb_refresh("enveda-CASMI26-molecule-id-mass-spectra", "max", {"my_public": 0.509, "recent_submissions": []}, store)
+    assert len(fetched_urls) == 1 and "enveda-CASMI26-molecule-id-mass-spectra" in fetched_urls[0][0]
+    fb = json.loads((run_dir / "live" / "MID_FEEDBACK.json").read_text(encoding="utf-8"))
+    assert fb["used_mid"] == 4 and fb["remaining_mid"] == 0
+    mid_after = json.loads((run_dir / "control" / "MID_LEDGER.json").read_text(encoding="utf-8"))
+    assert mid_after["items"]["i1"]["error"] is None
+    assert mid_after["items"]["i1"]["public_score"] == pytest.approx(0.525)
+
+    # Cleared error + enriched bundle_fingerprint -> real parse_run_summary exposes best_public_submission!
+    disc = types.SimpleNamespace(run_id="env-r5", batch="batch", name="enveda-r5", run_dir=str(run_dir), exp_dir=str(run_dir.parent), systemd=None)
+    summary = parse_run_summary(disc, 1796200000.0)
+    assert summary["best_public_submission"] is not None
+    assert summary["best_public_submission"]["public_score"] == pytest.approx(0.525)
+    assert summary["best_public_submission"]["artifact_fingerprint"] == "bfp-enveda-1"
+
+    # Legacy best_public_score synthetic dict without best_public_submission cannot promote to primary (403),
+    # while Type A deterministic path still passes!
+    leg_csv = tmp_path / "leg.csv"
+    leg_csv.write_text("id,y\n1,0.5\n", encoding="utf-8")
+    bms_leg = {
+        "obscura": {"title": "Obscura", "direction": "min", "primary_public": 1.04, "ended": False, "kernels_only": False, "submission_quota": {"remaining_today": 3}},
+        "squares-in-squares": {"title": "Squares", "direction": "min", "primary_public": 22.10, "ended": False, "kernels_only": False, "submission_quota": {"remaining_today": 3}},
+    }
+    hq_leg = BenchmarkStore(enable_live_kaggle=False).build_harvest_queue(
+        bms_leg,
+        [
+            {"run_id": "r-leg", "name": "leg", "competition": "obscura", "metric_mode": "min", "best_public_score": 1.01, "best_public_artifact_path": str(leg_csv), "last_activity_epoch": 1000.0},
+            {"run_id": "r-sq", "name": "sq", "competition": "squares-in-squares", "metric_mode": "min", "best_deliverable_score": 22.075, "best_deliverable_candidate_id": "sq:1", "best_deliverable_artifact_path": str(leg_csv), "has_non_baseline_deliverable_gain": True, "last_activity_epoch": 1000.0},
+        ],
+        now=1010.0,
+    )
+    leg_by_comp = {c["competition"]: c for c in hq_leg["confirmed"]}
+    assert leg_by_comp["obscura"]["main_promotion_eligible"] is False
+    assert leg_by_comp["squares-in-squares"]["main_promotion_eligible"] is True
+    mgr_leg = HarvestSubmitManager(jobs_path=tmp_path / "leg_jobs.json", staging_root=tmp_path / "st_leg", start_background=False)
+    _, err_leg, code_leg = mgr_leg.enqueue_from_harvest(competition="obscura", run_id="r-leg", candidate_id=None, harvest_queue=hq_leg, benchmarks=bms_leg)
+    assert code_leg == 403 and "blocked_identity_mismatch" in (err_leg or "")
+    job_sq, err_sq, code_sq = mgr_leg.enqueue_from_harvest(competition="squares-in-squares", run_id="r-sq", candidate_id="sq:1", harvest_queue=hq_leg, benchmarks=bms_leg)
+    assert code_sq == 202 and err_sq is None and job_sq is not None
+
+    # Simulate failed MID_FEEDBACK projection (stale score on disk while MID_LEDGER already has 0.525) -> same receipt repairs it!
+    (run_dir / "live" / "MID_FEEDBACK.json").write_text(json.dumps({"schema_version": 1, "competition": "enveda-CASMI26-molecule-id-mass-spectra", "max_mid": 4, "items": []}), encoding="utf-8")
+    res_repair = sync_late_public_scores(
+        [{"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "submission_ref": "59274474", "public_score": 0.525, "status": "submissionstatus.complete", "scored_at": "2026-12-03T08:00:00Z"}],
+        mid_ledger_path=run_dir / "control" / "MID_LEDGER.json",
+        baseline_score=0.509,
+        direction="max",
+    )
+    assert res_repair["mid_ledger_updated"] == 0
+    fb_repaired = json.loads((run_dir / "live" / "MID_FEEDBACK.json").read_text(encoding="utf-8"))
+    assert fb_repaired["used_mid"] == 4 and fb_repaired["remaining_mid"] == 0
+    assert any(it.get("submission_ref") == "59274474" and it.get("public_score") == pytest.approx(0.525) for it in fb_repaired["items"])
+
+    # 2) Frozen baseline on Smart Buildings: new my_public=0.00975 vs frozen _prev_my_public=0.01018 -> [CONFIRMED_GAIN] (NOT [TIED]!)
+    sb_jobs = tmp_path / "sb_jobs.json"
+    sb_jobs.write_text(
+        json.dumps({"jobs": {"hv-sb": {"job_id": "hv-sb", "competition": "neurips-2026-smart-buildings", "candidate_id": "t5:5", "phase": "score_wait", "kaggle_owner": "zhitaoz", "kernel": "zhitaoz/hv-sb", "kernel_version": 1, "submission_ref": "59243265", "public_score": None, "promotion_meta": {"primary_public": 0.01018}}}}),
+        encoding="utf-8",
+    )
+    (mem_dir / "neurips-2026-smart-buildings").mkdir(parents=True)
+    cfg_sb = BoardConfig(roots=[], portfolio_dir=None, egguo_registry_path=None, benchmark_cache_path=None, standings_history_path=None, summary_cache_path=None, harvest_jobs_path=sb_jobs, harvest_staging_dir=tmp_path / "st_sb", enable_live_kaggle=False)
+    store_sb = BoardStateStore(cfg_sb, systemd_discoverer=lambda: [], cockpit_fetcher=lambda *_: None, harvest_manager=HarvestSubmitManager(jobs_path=sb_jobs, staging_root=tmp_path / "st_sb", start_background=False))
+    store_sb.config = types.SimpleNamespace(**{k: getattr(cfg_sb, k) for k in cfg_sb.__dataclass_fields__}, competition_memory_dir=mem_dir)  # type: ignore[assignment]
+    reconcile_lb_refresh(
+        "neurips-2026-smart-buildings",
+        "min",
+        {
+            "my_public": 0.00975,
+            "_prev_my_public": 0.01018,
+            "recent_submissions": [{"submission_ref": "59243265", "account": "zhitaoz", "status": "complete", "public_score": 0.00975, "date": "2026-12-03T08:00:00Z", "kernel": "zhitaoz/hv-sb", "kernel_version": 1}],
+        },
+        store_sb,
+    )
+    sb_tree = (mem_dir / "neurips-2026-smart-buildings" / "TREE.md").read_text(encoding="utf-8")
+    assert "[CONFIRMED_GAIN]" in sb_tree and "[TIED]" not in sb_tree
+    assert json.loads(sb_jobs.read_text(encoding="utf-8"))["jobs"]["hv-sb"]["verdict"] == "gain"
+
+
+def test_r2_p0_4_p0_5_p1_p2_account_tree_monotonic_alias_headings_and_streaming_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import zipfile
+    from board.late_writeback import _bundle_fp_and_diff
+
+    # P0-4a: Harvest account check rejects wrong account even with matching ref/kernel/version
+    sb_jobs = tmp_path / "harvest_jobs.json"
+    sb_jobs.write_text(
+        json.dumps({"jobs": {"hv-sb": {"job_id": "hv-sb", "competition": "neurips-2026-smart-buildings", "phase": "score_wait", "kaggle_owner": "zhitaoz", "kernel": "zhitaoz/hv-sb", "kernel_version": 1, "submission_ref": "59243265", "public_score": None}}}),
+        encoding="utf-8",
+    )
+    sb_tree = tmp_path / "SB_TREE.md"
+    sb_tree.write_text("# SB\n", encoding="utf-8")
+    r_wrong_acct = sync_late_public_scores(
+        [{"competition": "neurips-2026-smart-buildings", "account": "aodiwang", "kernel": "zhitaoz/hv-sb", "kernel_version": 1, "submission_ref": "59243265", "public_score": 0.013, "status": "complete", "date": "2026-12-03"}],
+        harvest_jobs_path=sb_jobs,
+        tree_path=sb_tree,
+        baseline_score=0.01018,
+        direction="min",
+    )
+    assert r_wrong_acct == {"mid_ledger_updated": 0, "harvest_jobs_updated": 0, "tree_updated": 0, "discredited_refs": [], "gain_refs": []}
+    assert json.loads(sb_jobs.read_text(encoding="utf-8"))["jobs"]["hv-sb"]["public_score"] is None
+    assert sb_tree.read_text(encoding="utf-8") == "# SB\n"
+
+    # P0-4b: Rejected Enveda receipts (wrong comp/acct/kernel/version + status-less) cause ZERO TREE/discredited pollution
+    env_run = tmp_path / "env" / "run"
+    (env_run / "control").mkdir(parents=True)
+    (env_run / "live").mkdir(parents=True)
+    env_mid = env_run / "control" / "MID_LEDGER.json"
+    env_mid.write_text(
+        json.dumps({"competition": "enveda-CASMI26-molecule-id-mass-spectra", "max_mid": 4, "items": {"v1": {"task_id": "t1", "candidate": "v1", "candidate_record_id": "t1:1", "phase": "score_wait", "kaggle_owner": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": None}}}),
+        encoding="utf-8",
+    )
+    env_tree = tmp_path / "ENV_TREE.md"
+    env_tree.write_text("# Enveda\n", encoding="utf-8")
+    r_pollute = sync_late_public_scores(
+        [
+            {"competition": "wrong-comp", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.40, "status": "complete"},
+            {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "zhitaoz", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.40, "status": "complete"},
+            {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/other", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.40, "status": "complete"},
+            {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 9, "submission_ref": "59274474", "public_score": 0.40, "status": "complete"},
+            {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.40},  # status-less!
+        ],
+        mid_ledger_path=env_mid,
+        tree_path=env_tree,
+        baseline_score=0.509,
+        direction="max",
+    )
+    assert r_pollute == {"mid_ledger_updated": 0, "harvest_jobs_updated": 0, "tree_updated": 0, "discredited_refs": [], "gain_refs": []}
+    assert env_tree.read_text(encoding="utf-8") == "# Enveda\n"
+
+    # P0-4c: Status-less scored_record AND empty-fingerprint non-Type-A scored_record rejected by guard
+    with pytest.raises(MainAccountPromotionError, match="blocked_unscored_receipt"):
+        validate_main_account_promotion({"tier": "confirmed", "public_score": 0.75, "primary_public": 0.72, "artifact_fingerprint": "abc"}, scored_record={"public_score": 0.75, "artifact_fingerprint": "abc"})
+    with pytest.raises(MainAccountPromotionError, match="blocked_identity_mismatch"):
+        validate_main_account_promotion({"tier": "confirmed", "public_score": 0.75, "primary_public": 0.72, "artifact_fingerprint": "abc"}, scored_record={"public_score": 0.75, "status": "complete", "source": "mid_public"})
+
+    # P0-5: Monotonic ISO UTC scored_at ordering across MID_LEDGER, MID_FEEDBACK, harvest_jobs, and TREE + preserve FIRST date
+    env_jobs = tmp_path / "env_jobs.json"
+    env_jobs.write_text(
+        json.dumps({"jobs": {"hv-e1": {"job_id": "hv-e1", "competition": "enveda-CASMI26-molecule-id-mass-spectra", "phase": "score_wait", "kaggle_owner": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": None}}}),
+        encoding="utf-8",
+    )
+    # 1) First receipt on 2026-12-02: 0.485
+    sync_late_public_scores(
+        [{"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.485, "status": "complete", "date": "2026-12-02"}],
+        mid_ledger_path=env_mid, harvest_jobs_path=env_jobs, tree_path=env_tree, baseline_score=0.509, direction="max",
+    )
+    assert "- 2026-12-02 | " in env_tree.read_text(encoding="utf-8")
+    # 2) Correction on 2026-12-03T08:00:00Z (ISO date shape): 0.530 -> updates score, PRESERVES first date 2026-12-02!
+    sync_late_public_scores(
+        [{"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.530, "status": "complete", "date": "2026-12-03T08:00:00Z"}],
+        mid_ledger_path=env_mid, harvest_jobs_path=env_jobs, tree_path=env_tree, baseline_score=0.509, direction="max",
+    )
+    tree_after_corr = env_tree.read_text(encoding="utf-8")
+    assert "- 2026-12-02 | " in tree_after_corr and "public=0.53" in tree_after_corr and "[CONFIRMED_GAIN]" in tree_after_corr
+    # 3) Replay older day (2026-12-02) AND same-day earlier timestamp (2026-12-03T06:00:00Z) -> ZERO rollback anywhere!
+    for stale_rec in (
+        {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.485, "status": "complete", "date": "2026-12-02"},
+        {"competition": "enveda-CASMI26-molecule-id-mass-spectra", "account": "aodiwang", "kernel": "aodiwang/env-v1", "kernel_version": 1, "submission_ref": "59274474", "public_score": 0.485, "status": "complete", "scored_at": "2026-12-03T06:00:00Z", "date": "2026-12-03"},
+    ):
+        r_stale = sync_late_public_scores([stale_rec], mid_ledger_path=env_mid, harvest_jobs_path=env_jobs, tree_path=env_tree, baseline_score=0.509, direction="max")
+        assert r_stale == {"mid_ledger_updated": 0, "harvest_jobs_updated": 0, "tree_updated": 0, "discredited_refs": [], "gain_refs": []}
+    assert json.loads(env_mid.read_text(encoding="utf-8"))["items"]["v1"]["public_score"] == pytest.approx(0.530)
+    assert json.loads((env_run / "live" / "MID_FEEDBACK.json").read_text(encoding="utf-8"))["items"][0]["public_score"] == pytest.approx(0.530)
+    assert json.loads(env_jobs.read_text(encoding="utf-8"))["jobs"]["hv-e1"]["public_score"] == pytest.approx(0.530)
+    assert env_tree.read_text(encoding="utf-8") == tree_after_corr
+
+    # P1-1: Pool alias "wangaodi" deduplicates against existing canonical "aodiwang" scored job -> 409 already_submitted,
+    #       and new alias job saves canonical "aodiwang".
+    pool_file = tmp_path / "p1_pool.json"
+    pool_file.write_text(json.dumps({"accounts": [{"name": "wangaodi", "owner": "aodiwang"}]}), encoding="utf-8")
+    monkeypatch.setenv("RSI_KAGGLE_ACCOUNT_POOL", str(pool_file))
+    csv1 = tmp_path / "dup.csv"
+    csv1.write_text("id,y\n1,0.5\n", encoding="utf-8")
+    csv2 = tmp_path / "fresh.csv"
+    csv2.write_text("id,y\n1,0.9\n", encoding="utf-8")
+    p1_jobs = tmp_path / "p1_alias_jobs.json"
+    p1_jobs.write_text(
+        json.dumps({"jobs": {"hv-old": {"job_id": "hv-old", "competition": "eeg", "run_id": "r1", "candidate_id": "c1", "artifact_path": str(csv1), "artifact_fingerprint": _sha256(csv1), "kaggle_owner": "aodiwang", "phase": "scored", "public_score": 0.83}}}),
+        encoding="utf-8",
+    )
+    mgr_a = HarvestSubmitManager(jobs_path=p1_jobs, staging_root=tmp_path / "st_a", start_background=False)
+    bms_a = {"eeg": {"ended": False, "kernels_only": False, "direction": "max", "primary_public": 0.81, "submission_quota": {"remaining_today": 3}}}
+    hq_a = {"confirmed": [], "pending_verify": [{"competition": "eeg", "run_id": "r1", "candidate_id": "c1", "artifact_path": str(csv1)}, {"competition": "eeg", "run_id": "r2", "candidate_id": "c2", "artifact_path": str(csv2)}]}
+    _, err_dup, code_dup = mgr_a.enqueue_from_harvest(competition="eeg", run_id="r1", candidate_id="c1", harvest_queue=hq_a, benchmarks=bms_a, target_account="wangaodi", calibration_mode=True)
+    assert code_dup == 409 and err_dup == "already_submitted"
+    job_new, err_new, code_new = mgr_a.enqueue_from_harvest(competition="eeg", run_id="r2", candidate_id="c2", harvest_queue=hq_a, benchmarks=bms_a, target_account="wangaodi", calibration_mode=True)
+    assert code_new == 202 and err_new is None and job_new is not None and job_new["kaggle_owner"] == "aodiwang"
+
+    # P1-2: Subheading #### under ### [DISCREDITED] AND inline heading ### cand [DISCREDITED] both block,
+    #       while higher/sibling heading resets discredited scope.
+    t_hdr = tmp_path / "TREE_hdr.md"
+    t_hdr.write_text(
+        "# NTL\n\n### [DISCREDITED]\n#### t10 family\n- t10-semantic-prompt-links:5\n## Valid Winners\n- t11-clean:1\n### t12-inline:2 [DISCREDITED]\n",
+        encoding="utf-8",
+    )
+    for blocked_cid in ("t10-semantic-prompt-links:5", "t12-inline:2"):
+        with pytest.raises(MainAccountPromotionError, match="blocked_discredited_in_tree"):
+            validate_main_account_promotion({"tier": "confirmed", "candidate_id": blocked_cid, "public_score": 0.75, "primary_public": 0.72}, tree_path=t_hdr)
+    assert validate_main_account_promotion({"tier": "confirmed", "candidate_id": "t11-clean:1", "public_score": 0.75, "primary_public": 0.72}, tree_path=t_hdr)["allowed"] is True
+
+    # P2-new: Streaming SHA256 matches exact multi-chunk file & zip hash without calling Path.read_bytes()
+    big_bin = tmp_path / "big.bin"
+    payload = b"A" * (1 << 20) + b"B" * (1 << 20) + b"C" * 12345
+    big_bin.write_bytes(payload)
+    big_zip = tmp_path / "big.zip"
+    with zipfile.ZipFile(big_zip, "w") as zf:
+        zf.writestr("weights.bin", payload)
+    orig_read_bytes = Path.read_bytes
+    def _forbid_large_read_bytes(self: Path) -> bytes:
+        if self.name in ("big.bin", "big.zip"):
+            raise AssertionError(f"must stream instead of read_bytes on {self.name}")
+        return orig_read_bytes(self)
+    monkeypatch.setattr(Path, "read_bytes", _forbid_large_read_bytes)
+    assert _bundle_fp_and_diff(big_bin)["artifact_fingerprint"] == hashlib.sha256(payload).hexdigest()
+    zinfo = _bundle_fp_and_diff(big_zip)
+    assert zinfo["artifact_fingerprint"] == hashlib.sha256(orig_read_bytes(big_zip)).hexdigest()
+    assert zinfo["bundle_fingerprint"] == hashlib.sha256(b"weights.bin\0" + payload + b"\0").hexdigest()

@@ -43,10 +43,11 @@ def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         # Explicit user-triggered primary harvest: allow using the last available daily slot.
         item["account_reserve_final"] = 0
-        if tgt == trusted_pri: api = mp._retry_net(host_kaggle_api)
-        elif (pool := kp.KaggleAccountPool(pp) if (pp := kp.resolve_pool_path(settings)) is not None else None) and (acc := next((a for a in pool.accounts if tgt in (str(a.get("name") or "").strip().lower(), str(a.get("owner") or "").strip().lower())), None)): api = mp._retry_net(lambda: pool.get_api(acc["name"]))
+        if tgt == trusted_pri: expected_owner, api = trusted_pri, mp._retry_net(host_kaggle_api)
+        elif (pool := kp.KaggleAccountPool(pp) if (pp := kp.resolve_pool_path(settings)) is not None else None) and (acc := next((a for a in pool.accounts if tgt in (str(a.get("name") or "").strip().lower(), str(a.get("owner") or "").strip().lower())), None)) and (expected_owner := str(acc.get("owner") or "").strip().lower()): api = mp._retry_net(lambda: pool.get_api(acc["name"]))
         else: raise MainAccountPromotionError(f"blocked_pool_account_unavailable: {tgt}")
-        actual_owner = str(getattr(api, "get_config_value", lambda *_: None)(getattr(api, "CONFIG_NAME_USER", "username")) or "").strip().lower() or tgt; _guard(actual_owner); item["kaggle_owner"] = actual_owner
+        if (actual_owner := str(getattr(api, "get_config_value", lambda *_: None)(getattr(api, "CONFIG_NAME_USER", "username")) or "").strip().lower()) != expected_owner and str(item.get("phase") or "") != "score_wait": raise MainAccountPromotionError(f"blocked_account_mismatch: expected={expected_owner} actual={actual_owner or 'missing'}")
+        _guard(actual_owner or expected_owner); item["kaggle_owner"] = actual_owner or expected_owner
         updated = mp._advance_item(
             item,
             settings,
