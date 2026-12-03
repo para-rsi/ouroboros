@@ -16,6 +16,7 @@ from board.benchmarks import BenchmarkStore
 from board.config import BoardConfig
 from board.evolution import build_evolution_report
 from board.harvest import HarvestSubmitManager
+from board.late_writeback import reconcile_lb_refresh
 from board.mlebench import MleBenchCatalog, build_mlebench_report
 from board.summaries import SummaryStore
 from board.discovery import (
@@ -148,9 +149,10 @@ class BoardStateStore:
         benchmark_store: Optional[BenchmarkStore] = None,
         summary_store: Optional[SummaryStore] = None,
         harvest_manager: Optional[HarvestSubmitManager] = None,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.time, late_receipts_fetcher: Optional[Callable[[str, str], List[Dict[str, Any]]]] = None,
     ) -> None:
         self.config = config
+        self._late_receipts_fetcher = late_receipts_fetcher
         self._systemd_discoverer = systemd_discoverer
         self._disk_discoverer = disk_discoverer
         self._cockpit_fetcher = cockpit_fetcher
@@ -166,6 +168,7 @@ class BoardStateStore:
             live_ttl_seconds=config.live_kaggle_ttl_seconds,
             active_ttl_seconds=config.active_kaggle_ttl_seconds,
             enable_live_kaggle=config.enable_live_kaggle,
+            on_lb_refresh=lambda s, d, r: reconcile_lb_refresh(s, d, r, self),
             clock=clock,
         )
         self._summaries = summary_store or SummaryStore(
@@ -594,8 +597,7 @@ class BoardStateStore:
             run_id=run_id,
             candidate_id=candidate_id,
             harvest_queue=harvest_queue,
-            benchmarks=benchmarks,
-            retry=retry,
+            benchmarks=benchmarks, retry=retry, tree_path=os.path.join(str(getattr(self.config, "competition_memory_dir", "/mnt/disk1/zengzhitao/rsi-lab/memory/competitions")), competition, "TREE.md") if competition else None,
         )
 
     def get_evolution(self, window: str = "all") -> Dict[str, Any]:
