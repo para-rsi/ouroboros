@@ -38,21 +38,17 @@ _ACTIVE_PHASES = frozenset({'dataset_push', 'dataset_wait', 'kernel_push', 'kern
 
 
 def _exc_http_status(exc):
-    queue, seen = [exc], set()
-    while queue:
-        cur = queue.pop(0)
+    q, seen = [exc], set()
+    while q:
+        cur = q.pop(0)
         if cur is None or id(cur) in seen: continue
-        seen.add(id(cur))
-        resp = getattr(cur, 'response', None)
+        seen.add(id(cur)); resp = getattr(cur, 'response', None)
         for c in (getattr(cur, 'status', None), getattr(cur, 'status_code', None), getattr(cur, 'code', None), getattr(resp, 'status', None), getattr(resp, 'status_code', None)):
             if isinstance(c, int) and not isinstance(c, bool): return c
-        queue.extend(nxt for a in ('__cause__', '__context__', 'reason') if isinstance((nxt := getattr(cur, a, None)), BaseException))
+        q.extend(nxt for a in ('__cause__', '__context__', 'reason') if isinstance((nxt := getattr(cur, a, None)), BaseException))
     return None
-
-
 def _is_transient_net_error(exc):
-    if (st := _exc_http_status(exc)) is not None:
-        return st in (502, 503, 504)
+    if (st := _exc_http_status(exc)) is not None: return st in (408, 502, 503, 504)
     queue = [exc]
     seen = set()
     while queue:
@@ -417,7 +413,7 @@ def _claim_key_for(run_dir, item):
     return f"{Path(run_dir).resolve()}::{item['key']}"
 
 
-def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=False, ineligible=False, reason='', utc_today=None, busy_accounts=()):
+def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=False, ineligible=False, reason='', utc_today=None, busy_accounts=(), skip_probe_accounts=None):
     if pool is None:
         return False
     old_acc = item.get('account_name')
@@ -448,15 +444,14 @@ def _failover_item_account(item, settings, run_dir, pool, comp, *, exhausted=Fal
         exclude_accounts=set(item.get('tried_accounts') or ()) | set(busy_accounts or ()),
         utc_today=utc_today,
         type_c_exclusive=bool(item.get('is_kernels_only')),
+        skip_probe_accounts=skip_probe_accounts,
     )
     if chosen is None:
         tried_set = set(item.get('tried_accounts') or ())
         busy_set = set(busy_accounts or ())
         has_busy_alt = any(
             r.get('name') not in tried_set
-            and r.get('eligible')
-            and int(r.get('effective_available', 0) or 0) > 0
-            and (r.get('type_c_busy') or r.get('name') in busy_set)
+            and (r.get('reason') == 'rate_limit_backoff' or (r.get('eligible') and int(r.get('effective_available', 0) or 0) > 0 and (r.get('type_c_busy') or r.get('name') in busy_set)))
             for r in (probed or ())
         )
         if has_busy_alt:

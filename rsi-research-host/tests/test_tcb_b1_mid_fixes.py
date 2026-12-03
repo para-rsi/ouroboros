@@ -746,6 +746,314 @@ class TcbB1MidFixesTests(unittest.TestCase):
                 self.assertEqual(item['error_description'], expected_desc)
                 self.assertIn(expected_desc, item['error'])
 
+    # --- R2 P0-A: submit_attempted reconcile 429 preserves submit_pending + run slot (max_mid=1 never submits 2) ---
+
+    def test_r2_p0_a_submit_attempted_reconcile_429_preserves_slot_and_blocks_second_submit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir, ws = root / 'run', root / 'ws'
+            ws.mkdir()
+            (ws / 'a.csv').write_text('id,y\n1,0.5\n')
+            (ws / 'b.csv').write_text('id,y\n1,0.9\n')
+            _write_req(ws, 'a', bundle_dir='', sub_csv='a.csv')
+            settings = {'enabled': True, 'competition': 'csv-comp', 'prefix': 'p0a'}
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 1, 'is_kernels_only': False}
+
+            class CrashThen429Api(FakeKaggleApi):
+                def __init__(self):
+                    super().__init__(daily_limit=5, is_kernels=False)
+                    self.submit_calls = 0
+                    self.fail_429 = False
+
+                def competition_submit(self, file_name, message, competition, quiet=True):
+                    self.submit_calls += 1
+                    super().competition_submit(file_name, message, competition, quiet=quiet)
+                    if self.submit_calls == 1:
+                        raise BaseException('SIGKILL after server accept')
+                    return SimpleNamespace(ref=self.subs[-1].ref, message='ok')
+
+                def competition_submissions(self, competition, page_size=20):
+                    if self.fail_429:
+                        e = RuntimeError('429 Too Many Requests')
+                        e.response = SimpleNamespace(status_code=429)
+                        raise e
+                    return super().competition_submissions(competition, page_size=page_size)
+
+            api = CrashThen429Api()
+            now = [1000.0]
+            with patch('rsi_ml.mid_publisher.time.time', side_effect=lambda: now[0]):
+                mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)  # queued -> submit_pending
+                with self.assertRaises(BaseException):
+                    mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+                self.assertEqual(api.submit_calls, 1)
+
+                # Restart with 429 on reconcile -> A stays submit_pending, used_mid=1!
+                api.fail_429 = True
+                fb_429 = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+                self.assertEqual(fb_429['items'][0]['phase'], 'submit_pending')
+                self.assertEqual(fb_429['used_mid'], 1)
+
+                # B arrives while A is in 429 backoff -> B MUST be rejected_quota; 0 second submit!
+                _write_req(ws, 'b', bundle_dir='', sub_csv='b.csv')
+                now[0] = 1010.0
+                fb_b = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+                by_c = {r['candidate']: r for r in fb_b['items']}
+                self.assertEqual(by_c['a']['phase'], 'submit_pending')
+                self.assertEqual(by_c['b']['phase'], 'rejected_quota')
+                self.assertEqual(api.submit_calls, 1)
+
+                # After 30s backoff, A reconciles its ref without re-submitting!
+                api.fail_429 = False
+                now[0] = 1040.0
+                fb_rec = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+                self.assertEqual({r['candidate']: r['phase'] for r in fb_rec['items']}['a'], 'score_wait')
+                self.assertEqual(api.submit_calls, 1)
+
+    # --- R2 P0-B: deadline checked AFTER save(MID_LEDGER), before empty _load_ledger, and inside outer auth retry ---
+
+    def test_r2_p0_b_deadline_checked_after_prewrite_save_empty_load_ledger_and_outer_auth_retry(self):
+        # 1) Clock crosses deadline during pre-write save(MID_LEDGER) -> 0 competition_submit calls!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir, ws = root / 'run', root / 'ws'
+            ws.mkdir()
+            (ws / 'sub.csv').write_text('id,y\n1,0.5\n')
+            _write_req(ws, 'p0b', bundle_dir='', sub_csv='sub.csv')
+            now = [100.0]
+
+            class CountSubApi(FakeKaggleApi):
+                def __init__(self):
+                    super().__init__(daily_limit=5, is_kernels=False)
+                    self.sub_calls = 0
+
+                def competition_submit(self, *args, **kwargs):
+                    self.sub_calls += 1
+                    return super().competition_submit(*args, **kwargs)
+
+            api = CountSubApi()
+            settings = {'enabled': True, 'competition': 'csv-comp', 'prefix': 'p0b'}
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 2, 'is_kernels_only': False}
+            orig_save = mid_publisher.save
+
+            def _slow_save(path, data):
+                res = orig_save(path, data)
+                if Path(path).name == 'MID_LEDGER.json' and any(v.get('submit_attempted') for v in (data.get('items') or {}).values()):
+                    now[0] = 120.0  # Crosses deadline 110 during pre-write save!
+                return res
+
+            with patch('rsi_ml.mid_publisher.time.time', side_effect=lambda: now[0]):
+                mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota, deadline_epoch=110.0)
+                with patch('rsi_ml.mid_publisher.save', side_effect=_slow_save):
+                    fb = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota, deadline_epoch=110.0)
+            self.assertEqual(fb['items'][0]['phase'], 'submit_pending')
+            self.assertEqual(api.sub_calls, 0)
+
+        # 2) Empty run_dir + no quota + past deadline -> 0 resolve_mid_quota / auth calls!
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / 'empty-run'
+            with patch('rsi_ml.mid_publisher.resolve_mid_quota') as mock_q:
+                mid_publisher.step_once(run_dir, {'enabled': True, 'competition': 'q-comp', 'mode': 'dynamic'}, {}, deadline_epoch=time.time() - 5)
+            mock_q.assert_not_called()
+
+        # 3) Outer host_kaggle_api() retry stops if attempt 1 crosses deadline!
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / 'run'
+            (run_dir / 'control').mkdir(parents=True)
+            (run_dir / 'control' / 'MID_LEDGER.json').write_text(json.dumps({
+                'schema_version': 1, 'competition': 'q-comp', 'max_mid': 1, 'is_kernels_only': False,
+                'items': {'t1::c1': {'key': 't1::c1', 'task_id': 't1', 'workspace': td, 'candidate': 'c1',
+                                     'phase': 'score_wait', 'submission_ref': '1', 'quota_consumed': True}},
+            }))
+            now = [100.0]
+            auth_times = []
+
+            def _flaky_auth():
+                auth_times.append(now[0])
+                now[0] = 120.0
+                raise ConnectionResetError(104, 'reset during auth')
+
+            with patch('rsi_ml.mid_publisher.time.time', side_effect=lambda: now[0]), \
+                 patch('rsi_ml.mid_quota._net_retry_delays', return_value=(0.0, 0.0)), \
+                 patch('rsi_ml.baseline_sources.host_kaggle_api', side_effect=_flaky_auth):
+                mid_publisher.step_once(run_dir, {'enabled': True, 'competition': 'q-comp'}, {}, deadline_epoch=110.0)
+            self.assertEqual(auth_times, [100.0])
+
+    # --- R2 P1-A + R2 P1-B: long IDs unique msg, CSV fingerprint drift blocked, legacy staging isolated, SaveKernel crash adopt ---
+
+    def test_r2_p1_a_and_p1_b_long_id_msg_csv_drift_legacy_staging_and_savekernel_crash_adopt(self):
+        # 1) Long 54-char task_id + 64-char candidate across 2 runs -> distinct 120-char submit_message!
+        tid, cid = 't' + 'a' * 53, 'c' + 'b' * 63
+        m1 = mid_publisher._mid_submit_message({'task_id': tid, 'candidate': cid, 'is_kernels_only': True, 'kernel_version': 1, 'run_item_id': f'run1:1:{tid}::{cid}'}, {'prefix': 'sameprefix'})
+        m2 = mid_publisher._mid_submit_message({'task_id': tid, 'candidate': cid, 'is_kernels_only': True, 'kernel_version': 1, 'run_item_id': f'run2:2:{tid}::{cid}'}, {'prefix': 'sameprefix'})
+        self.assertLessEqual(len(m1), 120)
+        self.assertNotEqual(m1, m2)
+
+        # 2) CSV edited after submit_attempted transient failure -> blocked by staged_fingerprint!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir, ws = root / 'run', root / 'ws'
+            ws.mkdir()
+            (ws / 'sub.csv').write_text('id,y\n1,0.5\n')
+            _write_req(ws, 'csvdrift', bundle_dir='', sub_csv='sub.csv')
+            settings = {'enabled': True, 'competition': 'csv-comp', 'prefix': 'dr', 'max_submit_net_retries': 1}
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 2, 'is_kernels_only': False}
+
+            class ResetSubApi(FakeKaggleApi):
+                def competition_submit(self, *args, **kwargs):
+                    raise ConnectionResetError(104, 'reset')
+
+            api = ResetSubApi(daily_limit=5, is_kernels=False)
+            for _ in range(3):  # queued -> submit_pending -> reset x2 -> failed
+                mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            (ws / 'sub.csv').write_text('id,y\n1,0.9\n')
+            _write_req(ws, 'csvdrift', bundle_dir='', sub_csv='sub.csv', bump_ns=20_000_000)
+            fb = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb['items'][0]['phase'], 'failed')
+            self.assertIn('fingerprint changed', fb['items'][0]['error'])
+
+        # 3) Legacy ledger without run_item_id does NOT auto-adopt unrelated old v1!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir, ws = root / 'run', root / 'ws'
+            _make_type_c_bundle(ws, with_payload=False)
+            _write_req(ws, 'leg')
+            old_kdir = run_dir / 'mid-staging' / 'old-k'
+            old_kdir.mkdir(parents=True)
+            (old_kdir / 'infer.py').write_text("print('ok')\n")
+            (old_kdir / 'kernel-metadata.json').write_text(json.dumps({'id': 'testowner/legacy-slug', 'code_file': 'infer.py', 'is_private': True}))
+            (run_dir / 'control').mkdir(parents=True)
+            (run_dir / 'control' / 'MID_LEDGER.json').write_text(json.dumps({
+                'schema_version': 1, 'competition': 'q-comp', 'max_mid': 2, 'is_kernels_only': True,
+                'items': {'t1::leg': {
+                    'key': 't1::leg', 'task_id': 't1', 'workspace': str(ws), 'candidate': 'leg',
+                    'phase': 'kernel_push', 'is_kernels_only': True, 'bundle_dir': str(ws / 'bundle'),
+                    'kernel': 'testowner/legacy-slug', 'kernel_dir': str(old_kdir),
+                    'kernel_push_attempted': True, 'retry_adopt_pending': True,
+                    'request': {'candidate': 'leg', 'bundle_dir': 'bundle'},
+                }},
+            }))
+
+            class OldSlugExistsApi(FakeKaggleApi):
+                def kernels_list(self, mine=True, search=None, page_size=20):
+                    return [SimpleNamespace(ref='testowner/legacy-slug', is_private=True, current_version_number=1)]
+
+            api = OldSlugExistsApi(daily_limit=5, is_kernels=True)
+            # Because run_item_id is missing, _adopt_existing_remote does NOT adopt unrelated old v1!
+            adopted = mid_publisher._adopt_existing_remote(
+                json.loads((run_dir / 'control' / 'MID_LEDGER.json').read_text())['items']['t1::leg'],
+                'q-comp', api,
+            )
+            self.assertIsNone(adopted)
+
+        # 4) R2 P1-B: SIGKILL right after kernels_push creates v1 -> restart adopts v1 with 0 second kernels_push!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir, ws = root / 'run', root / 'ws'
+            _make_type_c_bundle(ws, with_payload=False)
+            _write_req(ws, 'kcrash')
+            settings = {'enabled': True, 'competition': 'q-comp', 'prefix': 'p1b'}
+            quota = {'status': 'ready', 'competition': 'q-comp', 'max_mid': 2, 'is_kernels_only': True}
+
+            class CrashAfterSaveKernelApi(FakeKaggleApi):
+                def __init__(self):
+                    super().__init__(daily_limit=5, is_kernels=True)
+                    self.push_calls = 0
+
+                def kernels_push(self, folder, timeout='3600'):
+                    self.push_calls += 1
+                    meta = json.loads((Path(folder) / 'kernel-metadata.json').read_text())
+                    self.pushed_kernels[meta['id']] = meta
+                    raise BaseException('SIGKILL right after SaveKernel created v1')
+
+            api = CrashAfterSaveKernelApi()
+            mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)  # queued -> kernel_push
+            with self.assertRaises(BaseException):
+                mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(api.push_calls, 1)
+            # Restart: consumes persisted retry_adopt_pending + kernel_push_attempted -> adopts v1, 0 second push!
+            fb = mid_publisher.step_once(run_dir, settings, {'t1': str(ws)}, api=api, quota=quota)
+            self.assertEqual(fb['items'][0]['phase'], 'kernel_wait')
+            self.assertEqual(fb['items'][0]['kernel_version'], 1)
+            self.assertEqual(api.push_calls, 1)
+
+    # --- R2 P1-C + P2-1: failover skips backed-off account + HTTP 408 stays transient in score_wait ---
+
+    def test_r2_p1_c_failover_skips_backoff_account_and_p2_1_http_408_stays_transient(self):
+        # 1) R2 P1-C: Account A is in 429 backoff; B triggers failover -> A gets 0 probe calls, B defers to queued!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir, ws = root / 'run', root / 'ws'
+            ws.mkdir()
+            (ws / 'b.csv').write_text('id,y\n1,0.5\n')
+            pool_path = _write_pool(root, [
+                {'name': 'accA', 'owner': 'ownerA', 'priority': 1},
+                {'name': 'accB', 'owner': 'ownerB', 'priority': 2},
+            ])
+
+            class CountingProbeApi(FakePoolKaggleApi):
+                def __init__(self, owner, daily_limit=5, subs=None):
+                    super().__init__(owner, daily_limit=daily_limit, is_kernels=False, subs=subs)
+                    self.probe_calls = 0
+
+                def competitions_list(self, search=''):
+                    self.probe_calls += 1
+                    return super().competitions_list(search=search)
+
+            now_dt = datetime.now(timezone.utc)
+            apis = {
+                'accA': CountingProbeApi('ownerA', daily_limit=5),
+                'accB': CountingProbeApi('ownerB', daily_limit=1, subs=[SimpleNamespace(ref='0', date=now_dt)]),
+            }
+            (run_dir / 'control').mkdir(parents=True)
+            (run_dir / 'control' / 'MID_LEDGER.json').write_text(json.dumps({
+                'schema_version': 1, 'competition': 'csv-comp', 'max_mid': 2, 'is_kernels_only': False,
+                'items': {
+                    't1::a': {'key': 't1::a', 'task_id': 't1', 'workspace': str(ws), 'candidate': 'a',
+                              'phase': 'score_wait', 'submission_ref': '100', 'account_name': 'accA',
+                              'next_poll_epoch': 2000.0, 'score_wait_started_epoch': 1000.0, 'quota_consumed': True},
+                    't2::b': {'key': 't2::b', 'task_id': 't2', 'workspace': str(ws), 'candidate': 'b',
+                              'phase': 'submit_pending', 'account_name': 'accB', 'account_reserve_final': 0,
+                              'submission_csv': str(ws / 'b.csv'), 'is_kernels_only': False, 'quota_consumed': False},
+                },
+            }))
+            settings = {'enabled': True, 'competition': 'csv-comp', 'account_pool_file': str(pool_path)}
+            quota = {'status': 'ready', 'competition': 'csv-comp', 'max_mid': 2, 'is_kernels_only': False, 'pool_mode': True}
+            with patch('rsi_ml.mid_publisher.time.time', return_value=1010.0):
+                fb = mid_publisher.step_once(run_dir, settings, {'t2': str(ws)}, quota=quota, api_factory=lambda a: apis[a['name']])
+            self.assertEqual(apis['accA'].probe_calls, 0)
+            self.assertEqual({r['candidate']: r['phase'] for r in fb['items']}['b'], 'queued')
+
+        # 2) P2-1: HTTP 408 Request Timeout stays transient in score_wait, then scores on next tick!
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / 'run'
+            (run_dir / 'control').mkdir(parents=True)
+            (run_dir / 'control' / 'MID_LEDGER.json').write_text(json.dumps({
+                'schema_version': 1, 'competition': 'q-comp', 'max_mid': 1, 'is_kernels_only': False,
+                'items': {'t1::c1': {'key': 't1::c1', 'task_id': 't1', 'workspace': td, 'candidate': 'c1',
+                                     'phase': 'score_wait', 'submission_ref': '59279944', 'quota_consumed': True,
+                                     'score_wait_started_epoch': time.time()}},
+            }))
+
+            class Http408ThenOkApi(FakeKaggleApi):
+                def __init__(self):
+                    super().__init__(daily_limit=5, is_kernels=False)
+                    self.n = 0
+
+                def competition_submissions(self, comp, page_size=50):
+                    self.n += 1
+                    if self.n <= 2:
+                        e = RuntimeError('408 Request Timeout')
+                        e.response = SimpleNamespace(status_code=408)
+                        raise e
+                    return [SimpleNamespace(ref='59279944', status='COMPLETE', public_score='0.888', error_description='')]
+
+            api = Http408ThenOkApi()
+            fb1 = mid_publisher.step_once(run_dir, {'enabled': True, 'competition': 'q-comp'}, {}, api=api)
+            self.assertEqual(fb1['items'][0]['phase'], 'score_wait')
+            fb2 = mid_publisher.step_once(run_dir, {'enabled': True, 'competition': 'q-comp'}, {}, api=api)
+            self.assertEqual(fb2['items'][0]['phase'], 'scored')
+            self.assertAlmostEqual(fb2['items'][0]['public_score'], 0.888)
+
 
 if __name__ == '__main__':
     unittest.main()

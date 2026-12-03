@@ -59,7 +59,7 @@ def _ledger_lock(run_dir):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _load_ledger(run_dir, settings, quota=None, *, api_factory=None):
+def _load_ledger(run_dir, settings, quota=None, *, api_factory=None, deadline_epoch=None):
     path = Path(run_dir) / 'control' / 'MID_LEDGER.json'
     if path.is_file():
         existing = load(path)
@@ -70,7 +70,7 @@ def _load_ledger(run_dir, settings, quota=None, *, api_factory=None):
                 existing['max_mid'] = max(int(existing.get('max_mid', 0) or 0), int(quota.get('max_mid', 0) or 0))
         return existing
     resolved = dict(quota or {})
-    if not resolved:
+    if not resolved and not (deadline_epoch and time.time() >= deadline_epoch):
         resolved = resolve_mid_quota((settings or {}).get('competition', ''), settings=settings, api_factory=api_factory)
     return {
         'schema_version': 1,
@@ -92,27 +92,22 @@ def _quota_consumed_count(ledger):
 
 
 def _mark_score_wait_timeout(item, settings, started_wait=None):
-    started = float(started_wait if started_wait is not None else (item.get('score_wait_started_epoch') or item.get('updated_epoch') or time.time()))
-    max_wait = float((settings or {}).get('max_score_wait_seconds', _DEFAULT_MAX_SCORE_WAIT_SECONDS) or 0)
-    if max_wait > 0 and (time.time() - started) > max_wait:
-        item.update(phase='stalled_timeout', error=f'score_wait exceeded {int(max_wait)}s without completion (submission_ref={item.get("submission_ref")})'); return True
+    started, max_wait = float(started_wait if started_wait is not None else (item.get('score_wait_started_epoch') or item.get('updated_epoch') or time.time())), float((settings or {}).get('max_score_wait_seconds', _DEFAULT_MAX_SCORE_WAIT_SECONDS) or 0)
+    if max_wait > 0 and (time.time() - started) > max_wait: item.update(phase='stalled_timeout', error=f'score_wait exceeded {int(max_wait)}s without completion (submission_ref={item.get("submission_ref")})'); return True
     return False
 def _is_retryable_terminal(item):
     if item.get('phase') == 'rejected_quota': return True
     if item.get('phase') != 'failed' or item.get('submission_ref') or item.get('quota_consumed') or item.get('retryable_push_error') is False: return False
-    err = str(item.get('error') or '')
-    return item.get('retryable_push_error') is True or (item.get('failed_phase') in ('dataset_push', 'kernel_push', 'submit_pending', None) and bool(err) and _is_transient_net_error(RuntimeError(err)))
+    return item.get('retryable_push_error') is True or (item.get('failed_phase') in ('dataset_push', 'kernel_push', 'submit_pending', None) and bool(err := str(item.get('error') or '')) and _is_transient_net_error(RuntimeError(err)))
 def _fetch_owner_kernel_metadata(api, kernel_ref):
     owner, _, slug = str(kernel_ref or '').partition('/')
     if not owner or not slug: raise _PermanentMidError(f'Invalid kernel ref for metadata check: {kernel_ref!r}')
     if hasattr(api, 'build_kaggle_client'):
         from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
         with api.build_kaggle_client() as client:
-            req = ApiGetKernelRequest(); req.user_name, req.kernel_slug = owner, slug
-            return getattr(client.kernels.kernels_api_client.get_kernel(req), 'metadata', None)
+            req = ApiGetKernelRequest(); req.user_name, req.kernel_slug = owner, slug; return getattr(client.kernels.kernels_api_client.get_kernel(req), 'metadata', None)
     if hasattr(api, 'kernels_list'):
-        target = f'{owner}/{slug}'.lower()
-        return next((r for r in (api.kernels_list(mine=True, search=slug, page_size=20) or []) if str(_field(r, 'ref', 'slug', default='') or '').strip().lower() == target), None)
+        return next((r for r in (api.kernels_list(mine=True, search=slug, page_size=20) or []) if str(_field(r, 'ref', 'slug', default='') or '').strip().lower() == f'{owner}/{slug}'.lower()), None)
     raise _PermanentMidError('Kaggle API client lacks read-only kernel metadata query')
 def _verify_owner_kernel_private(api, kernel_ref, expected_version):
     meta = _retry_net(lambda: _fetch_owner_kernel_metadata(api, kernel_ref))
@@ -124,21 +119,16 @@ def _verify_owner_kernel_private(api, kernel_ref, expected_version):
     raw_priv = (meta.get('isPrivate') if 'isPrivate' in meta else meta.get('is_private')) if isinstance(meta, dict) else (getattr(meta, '_is_private') if hasattr(meta, '_is_private') else _field(meta, 'isPrivate', 'is_private', default=None))
     if raw_priv is not True: raise _PermanentMidError(f'Kernel privacy check blocked submit: kernel {kernel_ref} isPrivate={raw_priv!r}')
 def _adopt_existing_remote(item, comp, cur_api):
-    msg = item.get('submit_message')
-    if isinstance(msg, str) and msg and (ref := _reconcile_submission_ref(cur_api, comp, msg)):
-        item.update(submission_ref=ref, quota_consumed=True, score_wait_started_epoch=time.time(), phase='score_wait', adopted_existing='submission'); item.pop('retry_adopt_pending', None)
-        return 'score_wait'
-    if item.get('is_kernels_only') and item.get('kernel_push_attempted') and item.get('kernel'):
+    if isinstance(msg := item.get('submit_message'), str) and msg and (ref := _reconcile_submission_ref(cur_api, comp, msg)):
+        item.update(submission_ref=ref, quota_consumed=True, score_wait_started_epoch=time.time(), phase='score_wait', adopted_existing='submission'); item.pop('retry_adopt_pending', None); return 'score_wait'
+    if item.get('is_kernels_only') and item.get('kernel_push_attempted') and not item.get('kernel_version') and item.get('run_item_id') and item.get('kernel'):
         try: meta = _fetch_owner_kernel_metadata(cur_api, item['kernel'])
         except Exception as meta_exc:
             if _exc_http_status(meta_exc) != 404: raise
             meta = None
         ver = int(_field(meta, 'currentVersionNumber', 'current_version_number', 'versionNumber', 'version_number', default=0) or 0) if (meta is not None and str(_field(meta, 'ref', 'slug', default='') or '').strip().lower() == str(item['kernel']).strip().lower()) else 0
-        if ver > 0:
-            item.update(kernel_version=ver, phase='kernel_wait', adopted_existing='kernel'); item.pop('retry_adopt_pending', None)
-            return 'kernel_wait'
-    item.pop('retry_adopt_pending', None)
-    return None
+        if ver > 0: item.update(kernel_version=ver, phase='kernel_wait', adopted_existing='kernel'); item.pop('retry_adopt_pending', None); return 'kernel_wait'
+    item.pop('retry_adopt_pending', None); return None
 
 
 def _discover_workspace_requests(run_dir, workspaces):
@@ -187,28 +177,24 @@ def _discover_workspace_requests(run_dir, workspaces):
 
 def sync_requests(run_dir, workspaces, settings, *, quota=None, api_factory=None, deadline_epoch=None):
     """Ingest workspace and Director MID requests into the run-wide ledger."""
-    ledger = _load_ledger(run_dir, settings, quota=quota, api_factory=api_factory)
+    ledger = _load_ledger(run_dir, settings, quota=quota, api_factory=api_factory, deadline_epoch=deadline_epoch)
     items = ledger.setdefault('items', {})
     max_mid = int(ledger.get('max_mid', 0) or 0)
     precheck_failures = sum(1 for v in items.values() if v.get('phase') == 'failed' and not v.get('quota_consumed'))
     max_attempts = max(4, max_mid * 3)
     for req in _discover_workspace_requests(run_dir, workspaces):
-        key = f"{req['task_id']}::{req['candidate']}"
-        req_ns = int(req.get('request_mtime_ns') or 0)
+        key, req_ns = f"{req['task_id']}::{req['candidate']}", int(req.get('request_mtime_ns') or 0)
         if key in items:
             prev, prev_ns = items[key], int(items[key].get('request_mtime_ns') or 0)
             is_newer = (req_ns > prev_ns) if prev_ns > 0 else ((req_ns / 1e9) > float(prev.get('updated_epoch') or 0))
             if _is_retryable_terminal(prev) and is_newer:
                 if not (deadline_epoch and time.time() >= deadline_epoch):
                     now = time.time(); prev['request_mtime_ns'] = max(prev_ns, req_ns)
-                    if _quota_consumed_count(ledger) >= max_mid:
-                        prev.update(phase='rejected_quota', error='Run-wide MID slot limit reached', updated_epoch=now)
+                    if _quota_consumed_count(ledger) >= max_mid: prev.update(phase='rejected_quota', error='Run-wide MID slot limit reached', updated_epoch=now)
                     else:
                         if prev.get('phase') == 'failed': prev['retry_adopt_pending'] = True
                         elif not prev.get('retry_adopt_pending'): prev.pop('tried_accounts', None)
-                        prev.update(phase='queued', retry_count=int(prev.get('retry_count', 0) or 0) + 1, phase_entered_epoch=now, updated_epoch=now)
-                        prev.setdefault('phase_timestamps', {})['queued'] = now
-                        for k in ('error', 'error_description', 'failed_phase', 'retryable_push_error', 'push_net_retries', 'submit_net_retries', 'pool_probe_retries', 'local_check_next_phase', 'conflict_detected'): prev.pop(k, None)
+                        prev.update(phase='queued', retry_count=int(prev.get('retry_count', 0) or 0) + 1, phase_entered_epoch=now, updated_epoch=now); prev.setdefault('phase_timestamps', {})['queued'] = now; [prev.pop(k, None) for k in ('error', 'error_description', 'failed_phase', 'retryable_push_error', 'push_net_retries', 'submit_net_retries', 'pool_probe_retries', 'local_check_next_phase', 'conflict_detected')]
                 continue
             if req_ns > prev_ns: prev['request_mtime_ns'] = req_ns
             if prev.get('request') != req['request']: prev['conflict_detected'] = True
@@ -257,7 +243,7 @@ def _mid_submit_message(item, settings):
             tag = hashlib.sha256(sub_path.read_bytes()).hexdigest()[:10]
         else:
             tag = 'nofile'
-    msg = (' '.join(filter(None, ('rsi-mid', prefix, item['task_id'], item['candidate'], tag, _unique_slug(item['run_item_id'], 12).rsplit('-', 1)[-1] if item.get('run_item_id') else ''))))[:120]
+    msg = (' '.join(filter(None, ('rsi-mid', _unique_slug(item['run_item_id'], 12).rsplit('-', 1)[-1] if item.get('run_item_id') else '', tag, prefix, item['task_id'], item['candidate']))))[:120]
     item['submit_message'] = msg
     return msg
 
@@ -461,15 +447,15 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 raise RuntimeError(f'Dataset indexing failed: {st}')
         elif phase == 'kernel_push':
             cur_api = _resolve_item_api()
-            if not item.get('kernel_dir') or not Path(str(item['kernel_dir'])).is_dir():
+            if not item.get('kernel_dir') or not Path(str(item['kernel_dir'])).is_dir() or (not item.get('kernel_push_attempted') and not item.get('run_item_id')):
                 owner = _owner_for_api(cur_api, settings, item=item)
                 upload, kernel_dir, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, run_dir, owner)
                 item.update(dataset=dataset_ref, kernel=kernel_ref, kernel_dir=str(kernel_dir),
                             upload_dir=str(upload) if upload is not None else None)
             try: _check_kernel_source_size(item.get('kernel_dir'), settings)
             except RuntimeError as sz_err: raise _PermanentMidError(str(sz_err)) from sz_err
+            item.update(kernel_push_attempted=True, retry_adopt_pending=True); save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
             if deadline_epoch and time.time() >= deadline_epoch: return _stamp_phase(item)
-            item['kernel_push_attempted'] = True; save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
             timeout = str((settings or {}).get('kernel_timeout_seconds', 3600))
             resp = cur_api.kernels_push(item['kernel_dir'], timeout=timeout)
             err = _field(resp, 'error')
@@ -502,16 +488,16 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 cur_api = _resolve_item_api()
                 msg = _mid_submit_message(item, settings)
                 if item.get('submit_attempted'):
+                    if time.time() < float(item.get('next_poll_epoch') or 0): return _stamp_phase(item)
                     try:
                         reconciled = _reconcile_submission_ref(cur_api, comp, msg)
                     except Exception as recon_exc:
-                        if _is_transient_net_error(recon_exc):
-                            item['quota_consumed'] = False
-                            item['last_transient_error'] = str(recon_exc)[:240]
-                            item['updated_epoch'] = time.time()
-                            return item
+                        if _exc_http_status(recon_exc) == 429 or _is_transient_net_error(recon_exc):
+                            if _exc_http_status(recon_exc) == 429: item['next_poll_epoch'] = time.time() + 30.0
+                            item.update(last_transient_error=kaggle_pool.format_api_error(recon_exc, max_len=240), updated_epoch=time.time()); return item
                         raise
                     if reconciled:
+                        item.pop('next_poll_epoch', None)
                         item['submission_ref'] = reconciled
                         item['quota_consumed'] = True
                         item['score_wait_started_epoch'] = time.time()
@@ -528,7 +514,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         _failover_item_account(
                             item, settings, run_dir, pool, comp,
                             exhausted=True, reason='live_quota_exhausted', utc_today=utc_today,
-                            busy_accounts=busy_type_c,
+                            busy_accounts=busy_type_c, skip_probe_accounts=backoff_accs,
                         )
                         if pool is not None else False
                     )
@@ -538,8 +524,8 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         continue
                     raise RuntimeError('Daily quota exhausted when reserving final submission slot')
                 if item.get('is_kernels_only'): _verify_owner_kernel_private(cur_api, item['kernel'], int(item['kernel_version']))
+                item.update(submit_attempted=True, staged_fingerprint=item.get('bundle_fingerprint')); save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
                 if deadline_epoch and time.time() >= deadline_epoch: return _stamp_phase(item)
-                item['submit_attempted'] = True; save(Path(run_dir) / 'control' / 'MID_LEDGER.json', ledger)
                 try:
                     if item.get('is_kernels_only'):
                         sub_name = str((settings or {}).get('submission_filename') or 'submission.csv')
@@ -602,7 +588,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                         fo_res = _failover_item_account(
                             item, settings, run_dir, pool, comp,
                             exhausted=is_q, ineligible=is_e, reason=kaggle_pool.format_api_error(submit_exc, max_len=240), utc_today=utc_today,
-                            busy_accounts=busy_type_c,
+                            busy_accounts=busy_type_c, skip_probe_accounts=backoff_accs,
                         )
                         if fo_res:
                             if fo_res == 'deferred' or item.get('is_kernels_only'):
@@ -683,7 +669,7 @@ def _advance_item(item, settings, run_dir, ledger, api, delivery_validator=None,
                 ineligible=kaggle_pool.is_eligibility_error(error),
                 reason=kaggle_pool.format_api_error(error, max_len=240),
                 utc_today=utc_today,
-                busy_accounts=busy_type_c,
+                busy_accounts=busy_type_c, skip_probe_accounts=backoff_accs,
             )
         ):
             pass
@@ -765,10 +751,10 @@ def step_once(
             pool_path = kaggle_pool.resolve_pool_path(settings)
             if pool_path is not None:
                 pool = kaggle_pool.KaggleAccountPool(pool_path, api_factory=api_factory, utc_today=utc_today)
-        needs_api = any(item.get('phase') in active_phases and not (item.get('phase') == 'score_wait' and time.time() < float(item.get('next_poll_epoch') or 0)) for item in items.values())
+        needs_api = any(item.get('phase') in active_phases and not (item.get('phase') in ('score_wait', 'submit_pending') and time.time() < float(item.get('next_poll_epoch') or 0)) for item in items.values())
         if needs_api and api is None and pool is None and not (deadline_epoch and time.time() >= deadline_epoch):
             from rsi_ml.baseline_sources import host_kaggle_api
-            api = _retry_net(host_kaggle_api)
+            api = _retry_net(lambda: None if (deadline_epoch and time.time() >= deadline_epoch) else host_kaggle_api())
         # First advance already active in-flight items and dedup_wait items.
         advanced_keys = set()
         for item in items.values():
