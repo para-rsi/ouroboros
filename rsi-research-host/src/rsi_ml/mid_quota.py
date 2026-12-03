@@ -1,10 +1,8 @@
 """Resolve MID capacity and bind or rotate Kaggle pool accounts."""
 
 from datetime import date, datetime, timezone
-from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
-import random
 import ssl
 import time
 
@@ -70,23 +68,19 @@ def _is_transient_net_error(exc):
     return False
 
 
-_RATE_LIMIT_TOKENS = (
+_HTTP_429_TOKENS = (
     'too many requests',
-    'rate limit',
-    'rate_limit',
     'resource_exhausted',
     'http 429',
     '429 client error',
     '429 too many',
-    'status 429',
-    'status=429',
     '"code":429',
     '"code": 429',
 )
 
 
-def _is_rate_limit_error(exc):
-    """Detect HTTP 429 / Too Many Requests / rate-limit errors even when status attributes are missing."""
+def _is_http_429(exc):
+    """Detect HTTP 429 / Too Many Requests even when status_code attribute is absent."""
     if _exc_http_status(exc) == 429:
         return True
     queue = [exc]
@@ -99,121 +93,13 @@ def _is_rate_limit_error(exc):
         text = f'{type(cur).__name__}: {cur}'.lower()
         body = kaggle_pool._extract_http_body(cur, max_len=400).lower()
         combined = f'{text} | {body}' if body else text
-        if any(tok in combined for tok in _RATE_LIMIT_TOKENS):
-            return True
-        if '429' in combined and ('request' in combined or 'kaggle' in combined or 'limit' in combined or 'exhausted' in combined):
+        if any(tok in combined for tok in _HTTP_429_TOKENS):
             return True
         for attr in ('__cause__', '__context__', 'reason'):
             nxt = getattr(cur, attr, None)
             if isinstance(nxt, BaseException):
                 queue.append(nxt)
     return False
-
-
-def _extract_retry_after_seconds(exc):
-    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) from an exception's response, if present."""
-    queue = [exc]
-    seen = set()
-    while queue:
-        cur = queue.pop(0)
-        if cur is None or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        resp = getattr(cur, 'response', None)
-        headers = getattr(resp, 'headers', None) if resp is not None else getattr(cur, 'headers', None)
-        if headers is not None and hasattr(headers, 'items'):
-            raw = None
-            for k, v in headers.items():
-                if str(k).lower() == 'retry-after':
-                    raw = str(v).strip()
-                    break
-            if raw:
-                try:
-                    val = float(raw)
-                    if val >= 0:
-                        return min(300.0, max(0.0, val))
-                except ValueError:
-                    try:
-                        dt = parsedate_to_datetime(raw)
-                        if dt is not None:
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=timezone.utc)
-                            delta = (dt - datetime.now(timezone.utc)).total_seconds()
-                            return min(300.0, max(0.0, delta))
-                    except (TypeError, ValueError, OverflowError):
-                        pass
-        for attr in ('__cause__', '__context__', 'reason'):
-            nxt = getattr(cur, attr, None)
-            if isinstance(nxt, BaseException):
-                queue.append(nxt)
-    return None
-
-
-def _rate_limit_retry_delays(settings=None):
-    cfg_raw = (settings or {}).get('rate_limit_retry_delays')
-    if isinstance(cfg_raw, (list, tuple)) and cfg_raw:
-        try:
-            vals = tuple(max(0.0, float(x)) for x in cfg_raw)
-            if vals:
-                return vals
-        except (TypeError, ValueError):
-            pass
-    raw = os.environ.get('RSI_MID_429_RETRY_DELAYS', '').strip()
-    if raw:
-        try:
-            vals = tuple(max(0.0, float(x)) for x in raw.split(',') if x.strip())
-            if vals:
-                return vals
-        except ValueError:
-            pass
-    return (10.0, 20.0, 40.0, 60.0)
-
-
-def _compute_429_backoff(attempt, *, settings=None, retry_after=None, jitter_fn=None):
-    delays = _rate_limit_retry_delays(settings)
-    idx = max(0, min(int(attempt), len(delays) - 1))
-    base = float(delays[idx])
-    if base > 0:
-        jitter = float(jitter_fn(base)) if callable(jitter_fn) else random.uniform(0.0, min(5.0, 0.25 * base))
-        delay = base + max(0.0, jitter)
-    else:
-        delay = 0.0
-    if retry_after is not None:
-        delay = max(delay, float(retry_after))
-    return min(300.0, max(0.0, delay))
-
-
-def _retry_poll_429(fn, *, settings=None, deadline_epoch=None, sleep_fn=None, jitter_fn=None):
-    """Retry polling API calls on transient net errors and HTTP 429 with exponential backoff + jitter."""
-    net_delays = _net_retry_delays()
-    rl_delays = _rate_limit_retry_delays(settings)
-    sleep = time.sleep if sleep_fn is None else sleep_fn
-    net_attempts = 0
-    rl_attempts = 0
-    while True:
-        try:
-            return fn()
-        except Exception as exc:
-            if _is_rate_limit_error(exc):
-                if rl_attempts >= len(rl_delays):
-                    raise
-                retry_after = _extract_retry_after_seconds(exc)
-                delay = _compute_429_backoff(rl_attempts, settings=settings, retry_after=retry_after, jitter_fn=jitter_fn)
-                rl_attempts += 1
-                if deadline_epoch and (time.time() + delay) >= deadline_epoch:
-                    raise
-                if delay > 0:
-                    sleep(delay)
-                continue
-            if _is_transient_net_error(exc) and net_attempts < len(net_delays):
-                delay = net_delays[net_attempts]
-                net_attempts += 1
-                if deadline_epoch and (time.time() + delay) >= deadline_epoch:
-                    raise
-                if delay > 0:
-                    sleep(delay)
-                continue
-            raise
 
 
 def _net_retry_delays():
