@@ -807,6 +807,36 @@ def collect_discredited_block(*, root=None, config=None, ranking=None, tree_path
         kept.append(e)
     tail = f' (+{total - (len(kept) or 1)})' if total > (len(kept) or 1) else ''
     return (prefix + '; '.join(kept) + tail) if kept else ((prefix + _utf8_clip(entries[0], rem) + tail) if (rem := int(max_bytes) - len((prefix + tail).encode('utf-8'))) >= 4 else '')
+def render_inheritance_fact_line(config=None):
+    """Build a single truthful, config-derived INHERITANCE fact line (never promises unconfigured carryover)."""
+    cfg = config if isinstance(config, dict) else {}
+    inh = cfg.get('inheritance') if isinstance(cfg.get('inheritance'), dict) else {}
+    inputs = cfg.get('inputs') if isinstance(cfg.get('inputs'), dict) else {}
+    raw_tree_mode = str(inh.get('tree_mode') or '').strip().lower()
+    tree_path = str(inh.get('tree_path') or inputs.get('residual_diagnosis') or '').strip()
+    if raw_tree_mode in ('off', 'tree-only', 'full'):
+        if raw_tree_mode == 'off' and tree_path:
+            tree_s = f"mounted({_utf8_clip(Path(tree_path).name, 20)},no-U)"
+        elif raw_tree_mode != 'off' and tree_path:
+            tree_s = f"{raw_tree_mode}({_utf8_clip(Path(tree_path).name, 28)})"
+        else:
+            tree_s = raw_tree_mode
+    elif tree_path:
+        tree_s = f"mounted({_utf8_clip(Path(tree_path).name, 28)})"
+    else:
+        tree_s = 'off'
+    zoo_p = str(inh.get('zoo_export_path') or cfg.get('zoo_export_path') or '').strip()
+    zoo_s = _utf8_clip(Path(zoo_p).name or zoo_p, 28) if zoo_p else 'off'
+    in_hist = inputs.get('history_paths') if isinstance(inputs.get('history_paths'), list) else []
+    inh_hist = inh.get('history_paths') if isinstance(inh.get('history_paths'), list) else []
+    hist = in_hist if in_hist else inh_hist
+    hist_clean = [str(p).strip() for p in hist if str(p or '').strip()]
+    hist_s = f"{len(hist_clean)}({_utf8_clip(Path(hist_clean[0]).name or hist_clean[0], 20)})" if hist_clean else '0'
+    nxt_p = str(inh.get('next_round_inputs') or cfg.get('next_round_inputs') or '').strip()
+    nxt_s = _utf8_clip(Path(nxt_p).name or nxt_p, 28) if nxt_p else 'none'
+    return f"- **INHERITANCE**: tree={tree_s} | zoo_export={zoo_s} | history={hist_s} | next_inputs={nxt_s}"
+
+
 def render_two_anchor_brief(*, config=None, state=None, ranking=None, health=None, budget=None, gpu_stats=None, mid_feedback=None, root=None, tree_paths=None, ledger_path=None, ledger=None, extra_notes=None, view=None, max_bytes=1536):
     cfg, st, hl, rk = config or {}, state or {}, health or {}, ranking or {}
     mode = _eff_mode(cfg, rk); sign, fmt = (1.0 if mode == 'max' else -1.0), (lambda v, d='pending': f'{float(v):.6f}' if _fin(v) else d)
@@ -828,8 +858,11 @@ def render_two_anchor_brief(*, config=None, state=None, ranking=None, health=Non
     rem_b, gw = ((budget or {}).get('research_remaining') or (budget or {}).get('remaining') or {}), ((budget or {}).get('gpu_job_wall') or {})
     wall_s, req_s, gpu_s = (f"{float(rem_b['seconds']) / 60.0:.1f}m" if _fin(rem_b.get('seconds')) else '-'), (str(rem_b['model_requests']) if rem_b.get('model_requests') is not None else 'inf'), (f"{float(gpu_stats['gpu_wall_seconds']):.0f}/{int(gpu_stats['gpu_budget_seconds'])}s" if isinstance(gpu_stats, dict) else (f"{gw.get('charged_seconds', 0)}/{gw.get('limit_seconds')}s" if gw.get('limit_seconds') else 'cpu'))
     title, t0_line, res_line = f"# Two-Anchor Brief (rev={st.get('revision', 0)} | {st.get('phase', 'research')})", f"- **T0**: id={t0_id} | dev={fmt(t0_dev, '-')} | LB={fmt(t0_lb)}" + (f" | target={float(tgt):.6g}" if _fin(tgt := hl.get('target_sota')) else ''), f"- **RES**: wall={wall_s} | req={req_s} | gpu={gpu_s} | slots={sum(1 for e in (st.get('tasks') or {}).values() if isinstance(e, dict) and e.get('status') in ('pending', 'running', 'evaluating'))}/{cfg.get('max_executors', 1)}"
-    disc = collect_discredited_block(root=root, config=cfg, ranking=rk, tree_paths=tree_paths, ledger_path=ledger_path, ledger=ldg, baseline_lb=t0_lb, mode=mode, max_bytes=min(240, max(0, int(max_bytes) - len('\n'.join([title, t0_line, champ_line, pend_line, res_line]).encode('utf-8')) - 96)))
-    mid_rem, ptr, kept = int(max_bytes) - len('\n'.join([title, *([disc] if disc else []), t0_line, champ_line, pend_line, res_line]).encode('utf-8')) - len('\n- **ACTIVE_MID**: '.encode('utf-8')) - 1, 'live/MID_FEEDBACK.json', []
+    has_inh_ctx = bool(cfg.get('profile') == 'competition' or cfg.get('inheritance') or cfg.get('zoo_export_path') or isinstance(cfg.get('inputs'), dict))
+    inh_line = render_inheritance_fact_line(cfg) if has_inh_ctx else ''
+    core_lines = [title, t0_line, champ_line, pend_line, res_line, *([inh_line] if inh_line else [])]
+    disc = collect_discredited_block(root=root, config=cfg, ranking=rk, tree_paths=tree_paths, ledger_path=ledger_path, ledger=ldg, baseline_lb=t0_lb, mode=mode, max_bytes=min(240, max(0, int(max_bytes) - len('\n'.join(core_lines).encode('utf-8')) - 96)))
+    mid_rem, ptr, kept = int(max_bytes) - len('\n'.join([title, *([disc] if disc else []), t0_line, champ_line, pend_line, res_line, *([inh_line] if inh_line else [])]).encode('utf-8')) - len('\n- **ACTIVE_MID**: '.encode('utf-8')) - 1, 'live/MID_FEEDBACK.json', []
     if not mid_parts or len('; '.join(mid_parts).encode('utf-8')) <= mid_rem: mid_val = '; '.join(mid_parts) if mid_parts else 'none'
     else:
         if root is not None and (Path(root) / 'live').is_dir():
@@ -839,7 +872,7 @@ def render_two_anchor_brief(*, config=None, state=None, ranking=None, health=Non
             if len(('; '.join([*kept, tok]) + f' (+{len(mid_parts) - len(kept) - 1} more; see {ptr})').encode('utf-8')) > mid_rem: break
             kept.append(tok)
         mid_val = ('; '.join(kept) + f' (+{len(mid_parts) - len(kept)} more; see {ptr})') if kept else f'{len(mid_parts)} active; see {ptr}'
-    out_lines = [title, *([disc] if disc else []), t0_line, champ_line, pend_line, f'- **ACTIVE_MID**: {mid_val}', res_line]; used = len('\n'.join(out_lines).encode('utf-8'))
+    out_lines = [title, *([disc] if disc else []), t0_line, champ_line, pend_line, f'- **ACTIVE_MID**: {mid_val}', res_line, *([inh_line] if inh_line else [])]; used = len('\n'.join(out_lines).encode('utf-8'))
     for n in ([extra_notes] if isinstance(extra_notes, str) else list(extra_notes or [])):
         if not (clean := re.sub(r'\s+', ' ', str(n or '').strip())) or (rem := int(max_bytes) - used - 3) < 12: break
         out_lines.append('- ' + (clipped := _utf8_clip(clean, rem))); used += len(('\n- ' + clipped).encode('utf-8'))

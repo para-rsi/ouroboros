@@ -50,7 +50,89 @@ DEFAULT_PRIZE_CORPUS_DIR = competition_preflight.DEFAULT_PRIZE_CORPUS_DIR
 DEFAULT_GLOBAL_GPU_SCHED_STATE = competition_preflight.DEFAULT_GLOBAL_GPU_SCHED_STATE
 KNOWN_GPU_HOSTS = competition_preflight.KNOWN_GPU_HOSTS
 DEFAULT_GPU_RUNTIME_TEMPLATE = competition_preflight.DEFAULT_GPU_RUNTIME_TEMPLATE
-DEFAULT_GPU52_BASE_MOUNTS = competition_preflight.DEFAULT_GPU52_BASE_MOUNTS
+LEGACY_GPU52_PYTHON = "/mnt/disk3/zengzhitao/rsi-v3-sprint-20261123/enveda_r3/common/gpu-runtime/enveda-gpu52-python"
+PERSISTENT_GPU52_PYTHON = Path("/mnt/disk3/zengzhitao/rsi-competition-20261126/shared-runtime/enveda-gpu52-python")
+_ENVEDA_ONLY_GPU52_MOUNT = "/mnt/disk0/zzt/rsi-lab/enveda-py311-local"
+
+
+def _resolve_gpu52_base_mounts(base_mounts, *, competition: str = "", persistent_wrapper: Path = PERSISTENT_GPU52_PYTHON):
+    """Resolve GPU52 default mounts: replace deleted legacy wrapper and omit Enveda-only mount for non-Enveda tasks."""
+    pw = Path(persistent_wrapper)
+    use_persistent = pw.is_file() and not Path(LEGACY_GPU52_PYTHON).is_file()
+    comp_l = str(competition or "").strip().lower()
+    is_enveda = (not comp_l) or ("enveda" in comp_l) or ("casmi" in comp_l)
+    out = []
+    for item in base_mounts:
+        if isinstance(item, str) and item == _ENVEDA_ONLY_GPU52_MOUNT and not is_enveda:
+            continue
+        if isinstance(item, dict) and str(item.get("source") or "") == _ENVEDA_ONLY_GPU52_MOUNT and not is_enveda:
+            continue
+        if isinstance(item, dict) and str(item.get("source") or "") == LEGACY_GPU52_PYTHON and use_persistent:
+            out.append({**item, "source": str(pw)})
+        else:
+            out.append(dict(item) if isinstance(item, dict) else item)
+    return out
+
+
+def _probe_remote_anchor_readonly_paths(
+    gpu_pool_policy: str,
+    anchor_paths: list[str],
+    *,
+    offline_dry_run: bool = False,
+) -> dict:
+    """Verify anchor_readonly_path readability on remote GPU hosts WITHOUT writing them to shared mounts.json."""
+    clean_anchors = [str(Path(p).resolve()) for p in (anchor_paths or []) if str(p or "").strip()]
+    if not clean_anchors or not gpu_pool_policy:
+        return {"ok": True, "checked": 0, "hosts": {}}
+    pol_path = Path(gpu_pool_policy)
+    if not pol_path.is_file():
+        return {"ok": True, "checked": 0, "hosts": {}}
+    pol = json.loads(pol_path.read_text(encoding="utf-8"))
+    hosts = pol.get("hosts") if isinstance(pol.get("hosts"), dict) else {}
+    checked_hosts: dict[str, dict] = {}
+    probe_py = (
+        "import json, os, stat, sys\n"
+        "paths, g03 = json.loads(sys.argv[1]), sys.argv[2] == '1'\n"
+        "missing, denied, bad = [], [], []\n"
+        "for src in paths:\n"
+        "  rp = os.path.normpath('/' + os.path.realpath(src).lstrip('/'))\n"
+        "  if g03 and (rp == '/mnt/disk0' or rp.startswith('/mnt/disk0/')): bad.append(f'{src}->{rp}'); continue\n"
+        "  try: st = os.stat(src)\n"
+        "  except PermissionError: denied.append(src); continue\n"
+        "  except (FileNotFoundError, NotADirectoryError): missing.append(src); continue\n"
+        "  is_d = stat.S_ISDIR(st.st_mode)\n"
+        "  if not os.access(src, (os.R_OK | os.X_OK) if is_d else os.R_OK): denied.append(src)\n"
+        "if bad: sys.exit(f'Cross-host GPU52 anchor mount forbidden: {bad}')\n"
+        "if denied: sys.exit(f'anchor_permission_denied: {denied}')\n"
+        "if missing: sys.exit(f'anchor_missing: {missing}')\n"
+        "print(json.dumps({'ok': True, 'checked': len(paths)}))\n"
+    )
+    for label, hcfg in hosts.items():
+        if not isinstance(hcfg, dict) or not hcfg.get("enabled", True):
+            continue
+        remote_host = str(hcfg.get("host") or "").strip()
+        if not remote_host:
+            continue
+        if offline_dry_run:
+            checked_hosts[label] = {"ok": True, "skipped": "offline_dry_run", "checked": len(clean_anchors)}
+            continue
+        is_g03 = competition_preflight._canon_host(label, remote_host) == "gpu03"
+        cmd = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", remote_host,
+            f"/usr/bin/python3 -c {shlex.quote(probe_py)} {shlex.quote(json.dumps(clean_anchors))} {'1' if is_g03 else '0'}",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Remote GPU anchor preflight failed on {label} ({remote_host}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        checked_hosts[label] = {"ok": True, "host": remote_host, "checked": len(clean_anchors)}
+    return {"ok": True, "checked": len(clean_anchors), "hosts": checked_hosts}
+
+
+_RAW_GPU52_BASE_MOUNTS = list(competition_preflight.DEFAULT_GPU52_BASE_MOUNTS)
+DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(_RAW_GPU52_BASE_MOUNTS)
+competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = list(DEFAULT_GPU52_BASE_MOUNTS)
 _ensure_worktree_shim = competition_preflight._ensure_worktree_shim
 build_dynamic_gpu_pool_policy = competition_preflight.build_dynamic_gpu_pool_policy
 sanitize_host_env_for_run = competition_preflight.sanitize_host_env_for_run
@@ -357,6 +439,18 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             f"Pass either --competition-tree ({comp_tree_raw}) or --residual-diagnosis ({res_diag_raw}), not two different files"
         )
     effective_diag_raw = comp_tree_raw or res_diag_raw
+    raw_u_mode = str(getattr(args, "post_round_u_mode", "auto") or "auto").strip().lower()
+    eff_u_mode = ("full" if comp_tree_raw else "off") if raw_u_mode == "auto" else raw_u_mode
+    zoo_export_raw = str(getattr(args, "zoo_export_path", "") or "").strip()
+    next_inputs_raw = str(getattr(args, "next_round_inputs", "") or "").strip()
+    history_paths_resolved: list[str] = []
+    inheritance_cfg = {
+        "tree_mode": eff_u_mode,
+        "tree_path": str(Path(comp_tree_raw).resolve()) if comp_tree_raw else None,
+        "zoo_export_path": str(Path(zoo_export_raw).resolve()) if zoo_export_raw else None,
+        "history_paths": list(history_paths_resolved),
+        "next_round_inputs": str(Path(next_inputs_raw).resolve()) if next_inputs_raw else None,
+    }
 
     cfg: dict = {
         "schema_version": 1,
@@ -447,6 +541,9 @@ def build_config(args, host_source: Path, agent_source: Path, run_root: Path) ->
             "resource_service_python": _abspath_preserve_venv(args.agent_python),
         },
         "u_enabled": False,
+        "inheritance": inheritance_cfg,
+        **({"zoo_export_path": str(Path(zoo_export_raw).resolve())} if zoo_export_raw else {}),
+        **({"next_round_inputs": str(Path(next_inputs_raw).resolve())} if next_inputs_raw else {}),
     }
     if args.host_env_file:
         cfg["mcp"]["host_environment_file"] = str(Path(args.host_env_file).resolve())
@@ -513,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--post-round-u-model", default="", help="Optional model override for post-round U runner")
     ap.add_argument("--post-round-u-auth-mode", choices=("", "chatgpt", "gateway"), default="", help="Optional auth mode for post-round U runner (defaults to chatgpt when director-auth=chatgpt and executor=codex)")
     ap.add_argument("--post-round-u-proposal-id", default="", help="Optional stable proposal ID for post-round U runner")
+    ap.add_argument("--zoo-export-path", default="", help="Optional model zoo export directory for closeout candidate export")
+    ap.add_argument("--next-round-inputs", default="", help="Optional explicit next-round inputs path (reported factually in INHERITANCE)")
     ap.add_argument("--systemd-unit-path", default="", help="Optional path to render a systemd user unit (with TimeoutStopSec=1800 and ExecStopPost)")
     ap.add_argument("--t0-dev-score", type=float, default=None, help="Optional verified local dev score for T0 (stored as task.metrics.threshold_reference)")
     ap.add_argument("--startpoint-lineage-json", default="", help="Optional JSON file describing historical_anchor vs runnable_code_parent")
@@ -629,15 +728,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.gpu_host and not args.gpu_pool_policy:
         args.gpu_pool_policy = str(build_dynamic_gpu_pool_policy(run_root, args.gpu_host, args.exclude_gpu_index))
     checks = _preflight_four_point(args, args.host_source)
+    competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(
+        _RAW_GPU52_BASE_MOUNTS, competition=args.competition
+    )
     checks["gpu_runtime_probe"] = _ensure_gpu_runtime_and_probe(
         run_root,
         args.gpu_pool_policy,
-        list(dict.fromkeys([*args.readonly_path, *args.anchor_readonly_path])),
+        list(dict.fromkeys(args.readonly_path)),
         args.gpu_runtime_template,
         offline_dry_run=bool(args.offline_dry_run),
         host_source=args.host_source,
         probe_imports=list(getattr(args, "probe_imports", []) or []),
     )
+    if args.anchor_readonly_path:
+        checks["gpu_anchor_probe"] = _probe_remote_anchor_readonly_paths(
+            args.gpu_pool_policy,
+            list(dict.fromkeys(args.anchor_readonly_path)),
+            offline_dry_run=bool(args.offline_dry_run),
+        )
     shim_root = _ensure_worktree_shim(run_root, args.agent_source)
     if args.host_env_file:
         isolated_env = sanitize_host_env_for_run(
