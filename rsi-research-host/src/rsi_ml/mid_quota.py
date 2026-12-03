@@ -14,6 +14,7 @@ _TRANSIENT_NET_TOKENS = (
     'connectionreseterror',
     'connection reset',
     'connection aborted',
+    'brokenpipeerror', 'broken pipe', 'connectionerror',
     'remotedisconnected',
     'sslerror',
     'ssleoferror',

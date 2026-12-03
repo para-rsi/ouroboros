@@ -71,6 +71,14 @@ class FakePoolKaggleApi:
         self.calls.append(('kernels_push', meta['id']))
         return SimpleNamespace(ref=meta['id'], version_number=1, error='')
 
+    def kernels_list(self, mine=True, search=None, page_size=20):
+        self.calls.append(('kernels_list', search))
+        return [
+            SimpleNamespace(ref=ref, is_private=bool(meta.get('is_private')), current_version_number=1)
+            for ref, meta in self.pushed_kernels.items()
+            if not search or search in ref
+        ]
+
     def kernels_status(self, kernel):
         self.calls.append(('kernels_status', kernel))
         return SimpleNamespace(status='COMPLETE', failure_message='')

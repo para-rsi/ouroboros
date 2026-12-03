@@ -183,6 +183,13 @@ class FakeTypeCKaggleAPI:
         self.pushed_kernels.append(meta)
         return {"versionNumber": 1, "error": None}
 
+    def kernels_list(self, mine=True, search=None, page_size=20):
+        return [
+            {"ref": meta["id"], "isPrivate": bool(meta.get("is_private")), "currentVersionNumber": 1}
+            for meta in self.pushed_kernels
+            if not search or search in meta["id"]
+        ]
+
     def kernels_status(self, ref):
         return {"status": "COMPLETE"}
 

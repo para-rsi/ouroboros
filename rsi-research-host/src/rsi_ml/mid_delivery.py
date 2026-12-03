@@ -223,12 +223,18 @@ def _run_local_check(item, settings, run_dir, ledger=None, delivery_validator=No
             if other_key == item.get('key'):
                 continue
             if other.get('bundle_fingerprint') == fp and other.get('phase') not in ('failed', 'rejected_quota', 'deduped_existing', 'dedup_wait'):
+                if other.get('phase') == 'stalled_timeout' and not other.get('submission_ref'):
+                    continue
                 item['deduped_from'] = other_key
                 item['quota_consumed'] = False
                 if other.get('phase') == 'scored':
                     if other.get('public_score') is not None:
                         item['public_score'] = other['public_score']
                     return 'deduped_existing'
+                if other.get('phase') == 'stalled_timeout':
+                    item['submission_ref'] = other['submission_ref']
+                    item['error'] = other.get('error') or f"Deduped source stalled_timeout (submission_ref={other['submission_ref']})"
+                    return 'stalled_timeout'
                 return 'dedup_wait'
 
     if is_kernels_only:
