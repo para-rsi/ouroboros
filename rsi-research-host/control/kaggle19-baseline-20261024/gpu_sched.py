@@ -157,12 +157,22 @@ def _nvidia(host):
         if not target['host'] or (REMOTE_POOLS and host not in REMOTE_POOLS):
             raise RuntimeError('Register this GPU host in RSI_GPU_REMOTE_POOLS')
         command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target['host'], shlex.join(command)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=40, check=True)
-    cards = json.loads(result.stdout)
-    for card in cards:
-        card['host'] = host
-        card['free_mib'] = max(0, card['free_mib'] - SAFETY_MARGIN_MIB)
-    return cards
+    last_err = None
+    for attempt in range(2 if host != 'gpu16' else 1):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=40, check=True)
+            cards = json.loads(result.stdout)
+            for card in cards:
+                card['host'] = host
+                card['free_mib'] = max(0, card['free_mib'] - SAFETY_MARGIN_MIB)
+            return cards
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            last_err = err
+            if attempt == 0 and host != 'gpu16':
+                time.sleep(0.5)
+                continue
+            raise
+    raise last_err
 
 def scan():
     policy = _load_pool_policy()
@@ -348,7 +358,15 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
             waiter_dirty = True
         policy = _load_pool_policy()
         prefer_hosts = list(policy.get('prefer_hosts') or []) if isinstance(policy, dict) and '_error' not in policy else []
-        cards = [c for c in scan() if 'error' not in c
+        scanned = scan()
+        scan_errors = [
+            {'host': c.get('host'), 'error': c.get('error')}
+            for c in scanned
+            if 'error' in c
+            and (not host or c.get('host') in (host, 'pool-policy'))
+            and (allowed_hosts is None or c.get('host') in allowed_hosts or c.get('host') == 'pool-policy')
+        ]
+        cards = [c for c in scanned if 'error' not in c
                  and (not host or c['host'] == host)
                  and (allowed_hosts is None or c['host'] in allowed_hosts)]
         if time.time() >= deadline_epoch:
@@ -359,7 +377,10 @@ def allocate(job_id, mib, deadline_epoch, avoid_shared=False, prefer_whole=True,
         if not eligible:
             if waiter_dirty:
                 _save(state)
-            return {'status': 'queued_no_card', 'checked_at': time.time()}
+            resp = {'status': 'queued_no_card', 'checked_at': time.time(), 'cards_seen': len(cards)}
+            if scan_errors:
+                resp['scan_errors'] = scan_errors
+            return resp
         my_order = (queued_epoch if queued_epoch is not None else now, job_id)
         older_waiters = [
             w for jid, w in (state.get('waiters') or {}).items()
@@ -672,10 +693,26 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
         settings.update({k: contract[k] for k in ('threads','memory_gib','cpu_slot','python_bin') if k in contract})
         settings.update({k:allocation[k] for k in ('threads','memory_gib','cpu_slot') if k in allocation})
         resource_mounts=workspace/'control/RESOURCE_MOUNTS.json'
+        turn_ro_mounts=workspace/'control/TURN_READONLY_MOUNTS.json'
+        combined_ro_mounts=[]
         if resource_mounts.is_file():
+            combined_ro_mounts.extend(json.loads(resource_mounts.read_text()))
+        if turn_ro_mounts.is_file():
+            for tm in json.loads(turn_ro_mounts.read_text()):
+                if isinstance(tm, dict):
+                    src_s = str(tm.get('source') or '')
+                    if src_s.endswith('/kaggle-prize-corpus-202611') and 'optional' not in tm:
+                        tm = {**tm, 'optional': True}
+                elif isinstance(tm, str) and tm.rstrip('/').endswith('/kaggle-prize-corpus-202611'):
+                    tm = {'source': tm, 'target': tm, 'optional': True}
+                combined_ro_mounts.append(tm)
+        if combined_ro_mounts:
             settings['readonly_paths']=[]
-            for mount in json.loads(resource_mounts.read_text()):
+            seen_ro_targets=set()
+            for mount in combined_ro_mounts:
                 source=mount['source'] if isinstance(mount,dict) else mount
+                target_p=mount.get('target',source) if isinstance(mount,dict) else source
+                opt_flag=bool(mount.get('optional')) if isinstance(mount,dict) else False
                 if Path(source).is_relative_to(workspace) and not settings['shared_workspace']:
                     relative=str(Path(source).relative_to(workspace))
                     if relative not in settings['push_paths']:settings['push_paths'].append(relative)
@@ -683,8 +720,14 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
                 elif settings['shared_workspace'] and Path(source).is_relative_to(Path(settings['local_base'])):
                     remote=str(Path(target['base'])/Path(source).relative_to(Path(settings['local_base'])))
                 else:remote=execution_path(source,target.get('path_mappings',[]))
-                settings['readonly_paths'].append({'source':remote,'target':mount.get('target',source) if isinstance(mount,dict) else source})
-                if remote!=source:settings['readonly_paths'].append(remote)
+                if target_p not in seen_ro_targets:
+                    entry={'source':remote,'target':target_p}
+                    if opt_flag:entry['optional']=True
+                    settings['readonly_paths'].append(entry)
+                    seen_ro_targets.add(target_p)
+                if remote!=source and remote not in seen_ro_targets:
+                    settings['readonly_paths'].append({'source':remote,'target':remote,'optional':True} if opt_flag else remote)
+                    seen_ro_targets.add(remote)
         if not settings['shared_workspace']:
             public_assets = workspace / 'artifacts/public-assets'
             if public_assets.is_dir():

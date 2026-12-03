@@ -195,19 +195,29 @@ def handle(v):
  threads=int(v.get('threads',contract.get('threads',CPU_THREADS)));memory_gib=int(v.get('memory_gib',contract.get('memory_gib',MEMORY_GIB)))
  shell=private/(name+'-bash');shell.write_text(f"#!/usr/bin/python3\nimport os,sys,resource\nresource.setrlimit(resource.RLIMIT_DATA,({min(SHELL_MEMORY_GIB,memory_gib)}*1024**3,{min(SHELL_MEMORY_GIB,memory_gib)}*1024**3))\na=[x for x in sys.argv[1:] if x not in ['-l','--login']]\na=['-c' if x=='-lc' else x for x in a]\nos.execv('/opt/rsi/real-bash',['bash','--noprofile','--norc',*a])\n");shell.chmod(0o700)
  base_mounts=json.loads((BASE/'mounts.json').read_text())
- mappings=[]
- for m in base_mounts:
-  if isinstance(m,dict) and m.get('optional'):
-   src=m.get('source','')
-   if not src or not Path(src).exists():continue
-   mappings.append({'source':src,'target':m.get('target',src)})
-  else:
-   mappings.append(m)
+ raw_mappings=list(base_mounts)
  if 'readonly_paths' in v:
-  mappings+=v['readonly_paths']
+  raw_mappings+=v['readonly_paths']
  else:
   resource_mounts=w/'control/RESOURCE_MOUNTS.json'
-  if resource_mounts.is_file():mappings+=json.loads(resource_mounts.read_text())
+  if resource_mounts.is_file():raw_mappings+=json.loads(resource_mounts.read_text())
+  turn_ro_mounts=w/'control/TURN_READONLY_MOUNTS.json'
+  if turn_ro_mounts.is_file():raw_mappings+=json.loads(turn_ro_mounts.read_text())
+ mappings=[]
+ seen_targets=set()
+ for m in raw_mappings:
+  if isinstance(m,dict):
+   src=m.get('source','')
+   tgt=os.path.normpath('/'+str(m.get('target',src)).lstrip('/'))
+   if m.get('optional') and (not src or not Path(src).exists()):continue
+   if tgt in seen_targets:continue
+   seen_targets.add(tgt)
+   mappings.append({'source':src,'target':m.get('target',src)})
+  else:
+   tgt=os.path.normpath('/'+str(m).lstrip('/'))
+   if tgt in seen_targets:continue
+   seen_targets.add(tgt)
+   mappings.append(m)
  mappings += [str(w/n) for n in ('control','.agents','artifacts/deps','artifacts/extra-deps') if (w/n).exists()]
  data=Path(v['data_view']) if v.get('data_view') else BASE/'data'
  if v.get('data_view'):

@@ -367,6 +367,8 @@ def run_request(request):
                   for item in (read(mounts) if mounts.exists() else [])]
         active += [item['target'] if isinstance(item, dict) else item for item in request.get('readonly', [])]
         save(workspace/'control/RESOURCE_ACTIVE_MOUNTS.json', {'paths': active, 'session': request['session']})
+        turn_ro = list((request.get('native') or {}).get('readonly_paths') or [])
+        save(workspace/'control/TURN_READONLY_MOUNTS.json', turn_ro)
         from rsi_ml.resource_scope import enter_partition
         n = request['native']
         partition = enter_partition(n)

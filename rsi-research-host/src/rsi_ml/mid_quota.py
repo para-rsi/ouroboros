@@ -68,6 +68,41 @@ def _is_transient_net_error(exc):
     return False
 
 
+_HTTP_429_TOKENS = (
+    'too many requests',
+    'resource_exhausted',
+    'http 429',
+    '429 client error',
+    '429 too many',
+    '"code":429',
+    '"code": 429',
+)
+
+
+def _is_http_429(exc):
+    """Detect HTTP 429 / Too Many Requests even when status_code attribute is absent."""
+    st = _exc_http_status(exc)
+    if st is not None and 400 <= st <= 599:
+        return st == 429
+    queue = [exc]
+    seen = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        text = f'{type(cur).__name__}: {cur}'.lower()
+        body = kaggle_pool._extract_http_body(cur, max_len=400).lower()
+        combined = f'{text} | {body}' if body else text
+        if any(tok in combined for tok in _HTTP_429_TOKENS):
+            return True
+        for attr in ('__cause__', '__context__', 'reason'):
+            nxt = getattr(cur, attr, None)
+            if isinstance(nxt, BaseException):
+                queue.append(nxt)
+    return False
+
+
 def _net_retry_delays():
     raw = os.environ.get('RSI_MID_NET_RETRY_DELAYS', '').strip()
     if raw:
