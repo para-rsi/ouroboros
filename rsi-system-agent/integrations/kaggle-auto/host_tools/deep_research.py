@@ -33,7 +33,8 @@ def _llm_config():
     url = os.environ.get('RSI_DEEP_RESEARCH_LLM_URL') or _DEFAULT_LLM_URL
     model = os.environ.get('RSI_DEEP_RESEARCH_MODEL') or _DEFAULT_LLM_MODEL
     key = os.environ.get('RSI_DEEP_RESEARCH_LLM_KEY')
-    if not key:
+    pu = urllib.parse.urlsplit(str(url or '').strip())
+    if not key and pu.scheme.lower() == 'https' and (pu.hostname or '').lower() == 'api.deepseek.com' and pu.port in (None, 443):
         try:
             key = search._key()
         except Exception:
@@ -47,11 +48,8 @@ def _chat_completion(messages, max_tokens=1400, temperature=0.1, timeout=45.0, r
         raise RuntimeError('No LLM API key available for deep_research synthesis')
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or '').lower()
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if host in ('127.0.0.1', 'localhost', '::1')
-        else urllib.request.build_opener()
-    )
+    is_local = host in ('127.0.0.1', 'localhost', '::1')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), search._NoRedirectHandler()) if is_local else None
     payload = {
         'model': model,
         'messages': messages,
@@ -68,11 +66,15 @@ def _chat_completion(messages, max_tokens=1400, temperature=0.1, timeout=45.0, r
         if rem <= 1.0:
             break
         req = urllib.request.Request(url, data=body, method='POST')
-        req.add_header('Authorization', 'Bearer ' + api_key)
+        req.add_unredirected_header('Authorization', 'Bearer ' + api_key)
         req.add_header('Content-Type', 'application/json')
         try:
-            with opener.open(req, timeout=max(3.0, min(35.0, rem))) as resp:
-                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            if is_local:
+                with opener.open(req, timeout=max(3.0, min(35.0, rem))) as resp:
+                    raw = resp.read()
+            else:
+                raw = search._open_bytes(url, data=body, headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'}, timeout=max(3.0, min(35.0, rem)), method='POST')
+            data = json.loads(raw.decode('utf-8', 'replace'))
             return ((data.get('choices') or [{}])[0].get('message') or {}).get('content') or ''
         except urllib.error.HTTPError as exc:
             if exc.code not in _RETRY_HTTP_CODES or attempt + 1 >= attempts:
