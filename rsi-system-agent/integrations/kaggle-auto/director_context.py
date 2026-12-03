@@ -596,6 +596,7 @@ def _render_competition_prompt(controller, role_text, context):
     orientation_md = slim.pop('orientation_md', None)
     handoff_md = slim.pop('handoff_cards_md', None)
     board_tail = slim.pop('shared_board_tail', None)
+    brief_md = slim.pop('two_anchor_brief_md', None)
     entries = slim.get('frozen_method_entries')
     if isinstance(entries, dict):
         slim['frozen_method_entries'] = {
@@ -634,6 +635,8 @@ def _render_competition_prompt(controller, role_text, context):
         dynamic_sections.append('## Director 外部记忆 (DIRECTOR_NOTES.md)\n\n' + str(notes_md).strip())
     if board_tail and str(board_tail).strip():
         dynamic_sections.append('## 共享进展板摘要 (BOARD.md)\n\n' + str(board_tail).strip())
+    if brief_md and str(brief_md).strip():
+        dynamic_sections.append(str(brief_md).strip())
     dynamic_sections.append('## 运行态上下文 (JSON)\n\n```json\n' + json.dumps(slim, ensure_ascii=False) + '\n```')
     return static_prefix + '\n\n' + '\n\n'.join(dynamic_sections) + '\n'
 

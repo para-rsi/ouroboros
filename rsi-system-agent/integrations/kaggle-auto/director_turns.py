@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 import uuid
 
+from rsi_agent import director_views
 from rsi_agent.bridge import read_json
 from rsi_agent.director_native import stop_owned
 from rsi_agent.plugins.transport_recovery import defer_transport_retry, native_session
@@ -317,14 +318,10 @@ def start_director(controller):
         context['exploration_health'] = {
             **{
                 k: health[k] for k in (
-                    'best_candidate', 'anchor_no_gain_streak', 'micro_gain_count',
-                    'target_sota', 'lb_scale_active', 'remaining_gap', 'lb_remaining_gap',
+                    'best_candidate', 'target_sota', 'lb_scale_active', 'remaining_gap', 'lb_remaining_gap',
                     'lb_gap_to_public_sota', 'best_dev', 't0_dev', 'runnable_parent_dev',
                     'dev_delta_vs_t0', 'dev_delta_vs_runnable_parent', 'our_best_lb',
-                    't0_lb', 'public_sota_lb', 'startpoint_lineage', 'last_gap_closure_pct',
-                    'principle_collapse', 'noop_count',
-                    'deanchor_count', 'total_dispatches', 'active_explore_slot',
-                    'dual_island_gate_active', 'stepping_stones', 'family_elites', 'ensemble_window',
+                    't0_lb', 'public_sota_lb', 'startpoint_lineage', 'noop_count', 'total_dispatches', 'family_elites', 'ensemble_window',
                 )
             },
             **timing,
@@ -375,6 +372,7 @@ def start_director(controller):
     if goal_file.is_file():
         context['goal_md'] = goal_file.read_text(encoding='utf-8')
     if controller._is_competition():
+        context['two_anchor_brief_md'] = director_views.render_two_anchor_brief(config=controller.config, state=controller.state, ranking=ranking, health=health, budget=context['remaining_budget'], gpu_stats=gpu_stats, mid_feedback=context.get('mid_feedback'), root=controller.root, view=controller.config.get('director_view'))
         prior_docs = controller._collect_prior_findings_docs()
         if prior_docs:
             context['prior_findings_docs'] = prior_docs
@@ -508,6 +506,7 @@ def start_director(controller):
         if controller.state['phase'] == 'closeout':
             delta_ctx['candidate_pool'] = context['candidate_pool']
         prompt = (
+            ((context.get('two_anchor_brief_md') or '').strip() + '\n\n' if context.get('two_anchor_brief_md') else '') +
             '复用同一 Director 原生会话（增量事实更新；冻结 P/M 与既有历史已在会话上下文中，无需重复通读；'
             '请持续通过 notes_delta 维护 DIRECTOR_NOTES.md 手册以备会话轮换无损交接）。'
             '基于以下最新反馈与余额，将当前 revision 的完整 DECISION JSON 写入 decision_path 并结构化返回。\n'

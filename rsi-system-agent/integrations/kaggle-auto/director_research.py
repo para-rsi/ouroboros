@@ -17,32 +17,6 @@ def _research_store_dir(controller):
     return controller.root / 'live' / 'research'
 
 
-def _has_fresh_deep_research_ref(controller, decision):
-    prior_refs = {
-        str(ref)
-        for d in controller.state.get('decisions', {}).values()
-        if d.get('action') == 'dispatch'
-        for ref in (d.get('evidence_refs') or [])
-    }
-    for ref in (decision.get('evidence_refs') or []):
-        sref = str(ref)
-        if 'deep-research-' in sref and sref not in prior_refs:
-            try:
-                if Path(sref).is_file():
-                    return True
-            except OSError:
-                pass
-    return False
-
-
-def _validate_dual_island_dispatch(controller, decision):
-    """Non-blocking plateau advisory check: records research_explore without forcing blind deanchor."""
-    health = controller._exploration_health()
-    if not health['dual_island_gate_active']:
-        return False
-    return _has_fresh_deep_research_ref(controller, decision)
-
-
 def _collect_handoff_cards(controller, entry):
     """Collect <=2KB HANDOFF.md cards from continued/inspired/required upstream roots. NEVER when deanchor=True."""
     if entry.get('deanchor') or (entry.get('task') or {}).get('deanchor'):

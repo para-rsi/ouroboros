@@ -1,6 +1,7 @@
 """Exploration telemetry and the shared progress board."""
 
 import csv
+import hashlib, io, sys
 import json
 import math
 from pathlib import Path
@@ -137,29 +138,17 @@ def _exploration_health(controller, scores=None, ranking=None):
             or (controller.config.get('evaluation') or {}).get('mode')
             or (controller.config.get('task') or {}).get('metrics', {}).get('direction', 'max'))
     sign = 1.0 if mode == 'max' else -1.0
-    common_sp = str((controller.root / 'inputs/startpoint').resolve())
     tasks = controller.state.get('tasks', {})
     candidates = controller.state.get('candidates', [])
 
     if ranking is None:
         ranking = controller.rank_candidates(scores=scores)
-    ranked_by_id = ranking.get('by_id') if isinstance(ranking, dict) else {}
 
     seen_shas = {}
     noop_of = {}
-    cand_by_task = {}
     for idx, rec in enumerate(candidates):
         rec_id = rec.get('id') or rec.get('task_id') or str(idx)
-        tid = rec.get('task_id', '')
         ret = rec.get('return') or {}
-        dev_val, _ = controller._primary_score(ret)
-        ranked_row = ranked_by_id.get(rec_id) if isinstance(ranked_by_id, dict) else None
-        raw_pub = ranked_row.get('public_score') if isinstance(ranked_row, dict) else None
-        pub_val = (
-            float(raw_pub)
-            if (controller._is_competition() and type(raw_pub) in (int, float) and math.isfinite(raw_pub))
-            else None
-        )
         sha = rec.get('candidate_sha256')
         if not sha and rec.get('source') != 'host_qualified_startpoint':
             cpath = (ret.get('candidate') or {}).get('path')
@@ -170,30 +159,10 @@ def _exploration_health(controller, scores=None, ranking=None):
                 noop_of[rec_id] = seen_shas[sha]
             else:
                 seen_shas[sha] = rec_id
-        cand_by_task.setdefault(tid, []).append((rec_id, dev_val, pub_val, sha, rec))
 
     top = ranking['eligible'][0] if ranking['eligible'] else None
     best_id = top['id'] if top else None
-    best_tid = top['task_id'] if top else None
     best_rec_obj = top.get('record') if top else None
-    best_sha = best_rec_obj.get('candidate_sha256') if best_rec_obj else None
-    best_family = best_rec_obj.get('family') if best_rec_obj else None
-    best_ws = None
-    if best_tid and best_tid in tasks:
-        best_ws = str(Path(tasks[best_tid]['workspace']).resolve())
-    elif top is not None:
-        best_ws = common_sp
-
-    # Transitive anchored descendant set rooted at best_ws (excluding deanchor=True branches).
-    anchored_ws = {best_ws} if best_ws else {common_sp}
-    for entry in tasks.values():
-        is_deanchor = bool(entry.get('deanchor') or (entry.get('task') or {}).get('deanchor'))
-        src = str(Path(entry.get('source') or (entry.get('task') or {}).get('startpoint') or common_sp).resolve())
-        if not is_deanchor and src in anchored_ws and entry.get('workspace'):
-            anchored_ws.add(str(Path(entry['workspace']).resolve()))
-
-    stepping_by_fam = {}
-    stepping_ws = set()
     if best_rec_obj is None and best_id is not None:
         best_rec_obj = next((r for r in candidates if (r.get('id') or r.get('task_id')) == best_id), None)
     family_elites_by_fam = {}
@@ -212,7 +181,6 @@ def _exploration_health(controller, scores=None, ranking=None):
         dev_val, _ = controller._primary_score(rec.get('return') or {})
         if dev_val is None:
             continue
-        sha = rec.get('candidate_sha256')
         fam = rec.get('family') or (t_entry.get('task') or {}).get('line_id') or tid
         cand_path = str(((rec.get('return') or {}).get('candidate') or {}).get('path') or ws)
         prev_fe = family_elites_by_fam.get(fam)
@@ -225,30 +193,12 @@ def _exploration_health(controller, scores=None, ranking=None):
                 'workspace': ws,
                 'diversity': 'BEST' if rec_id == best_id else controller._candidate_diversity_vs_best(best_rec_obj, rec),
             }
-        if rec_id == best_id:
-            continue
-        if ws in anchored_ws or ws == common_sp:
-            continue
-        if best_sha and sha and sha == best_sha:
-            continue
-        if not best_sha and best_family and fam == best_family:
-            continue
-        stepping_ws.add(ws)
-        prev = stepping_by_fam.get(fam)
-        if prev is None or sign * (dev_val - prev['local_dev']) > 1e-12:
-            stepping_by_fam[fam] = {'id': rec_id, 'family': fam, 'local_dev': dev_val, 'workspace': ws}
 
     target_sota = None
     for src_cfg in (controller.config.get('selection') or {}, controller.config.get('task') or {}):
         raw_t = src_cfg.get('target_sota') if isinstance(src_cfg, dict) else None
         if type(raw_t) in (int, float) and math.isfinite(raw_t):
             target_sota = float(raw_t)
-            break
-    min_closure_ratio = 0.01
-    for src_cfg in (controller.config.get('selection') or {}, controller.config.get('task') or {}):
-        raw_r = src_cfg.get('min_gap_closure_ratio') if isinstance(src_cfg, dict) else None
-        if type(raw_r) in (int, float) and math.isfinite(raw_r) and float(raw_r) > 0:
-            min_closure_ratio = float(raw_r)
             break
 
     mg_key = (controller.config.get('selection') or {}).get('marginal_gain_key')
@@ -281,87 +231,17 @@ def _exploration_health(controller, scores=None, ranking=None):
     elif hist_anchor and type(hist_anchor.get('dev_score')) in (int, float) and math.isfinite(hist_anchor['dev_score']):
         t0_dev_val = float(hist_anchor['dev_score'])
 
-    running_dev = None
-    running_pub = t0_pub_val
-    running_mg = 0.0
+    running_dev = runnable_parent_dev if runnable_parent_dev is not None else t0_dev_val
+    running_pub, running_mg = t0_pub_val, 0.0
     for rec in candidates:
-        if rec.get('source') == 'host_qualified_startpoint':
-            dv, _ = controller._primary_score(rec.get('return') or {})
-            if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
-                running_dev = dv
-                if t0_dev_val is None:
-                    t0_dev_val = dv
-            if mg_key:
-                mg0 = controller._marginal_gain(rec.get('return') or {}, mg_key)
-                if mg0 is not None and mg0 > running_mg:
-                    running_mg = mg0
-    if running_dev is None and runnable_parent_dev is not None:
-        running_dev = runnable_parent_dev
-    elif running_dev is None and t0_dev_val is not None:
-        running_dev = t0_dev_val
-    streak = 0
-    micro_gain_count = 0
-    last_gap_closure = None
-    deanchor_count = 0
-    active_explore = False
-    for tid, entry in tasks.items():
-        is_deanchor = bool(entry.get('deanchor') or (entry.get('task') or {}).get('deanchor'))
-        if is_deanchor:
-            deanchor_count += 1
-        src = str(Path(entry.get('source') or (entry.get('task') or {}).get('startpoint') or common_sp).resolve())
-        is_explore = is_deanchor or (src in stepping_ws) or bool(entry.get('research_explore'))
-        if entry.get('status') in ('pending', 'running', 'evaluating'):
-            if is_explore:
-                active_explore = True
-            continue
-        if entry.get('status') not in TERMINAL:
-            continue
-        prev_dev = running_dev
-        prev_pub = running_pub
-        improved = False
-        meaningful_improved = False
-        for _, dv, pv, _, rec_obj in cand_by_task.get(tid, []):
-            mg_val = controller._marginal_gain(rec_obj.get('return') or {}, mg_key) if mg_key else None
-            if mg_key and mg_val is not None and mg_val > running_mg + 1e-9:
-                running_mg = mg_val
-                improved = True
-                meaningful_improved = True
-            if dv is not None and (running_dev is None or sign * (dv - running_dev) > 1e-9):
-                gain = sign * (dv - prev_dev) if prev_dev is not None else None
-                # Only use `target_sota` against local `dev` when the task is NOT on a separate LB scale.
-                rem_gap = (
-                    sign * (target_sota - prev_dev)
-                    if (not lb_scale_active and target_sota is not None and prev_dev is not None)
-                    else None
-                )
-                running_dev = dv
-                improved = True
-                if not mg_key:
-                    if rem_gap is not None and rem_gap > 1e-6 and gain is not None:
-                        closure = gain / rem_gap
-                        last_gap_closure = closure
-                        if closure >= min_closure_ratio:
-                            meaningful_improved = True
-                    else:
-                        meaningful_improved = True
-            if pv is not None and (running_pub is None or sign * (pv - running_pub) > 1e-9):
-                gain = sign * (pv - prev_pub) if prev_pub is not None else None
-                rem_gap = sign * (target_sota - prev_pub) if (target_sota is not None and prev_pub is not None) else None
-                running_pub = pv
-                improved = True
-                if rem_gap is not None and rem_gap > 1e-6 and gain is not None:
-                    closure = gain / rem_gap
-                    last_gap_closure = closure
-                    if closure >= min_closure_ratio:
-                        meaningful_improved = True
-                else:
-                    meaningful_improved = True
-        if meaningful_improved or (is_explore and entry.get('status') == 'completed'):
-            streak = 0
-        else:
-            streak += 1
-            if improved and not meaningful_improved:
-                micro_gain_count += 1
+        is_t0 = rec.get('source') == 'host_qualified_startpoint'
+        if not is_t0 and (tasks.get(rec.get('task_id', '')) or {}).get('status') not in TERMINAL: continue
+        ret = rec.get('return') or {}
+        dv, _ = controller._primary_score(ret)
+        if dv is not None:
+            if is_t0 and t0_dev_val is None: t0_dev_val = dv
+            if running_dev is None or sign * (dv - running_dev) > 1e-9: running_dev = dv
+        if mg_key and (mg_val := controller._marginal_gain(ret, mg_key)) is not None and mg_val > running_mg: running_mg = mg_val
 
     # Reconcile running_pub with verified ranking eligible rows (never raw score-map aliases).
     if controller._is_competition() and isinstance(ranking, dict):
@@ -399,11 +279,6 @@ def _exploration_health(controller, scores=None, ranking=None):
         else None
     )
     remaining_gap = lb_remaining_gap if lb_scale_active else dev_remaining_gap
-    principle_collapse = bool(
-        (target_sota is not None and remaining_gap is not None and remaining_gap > 1e-6 and streak >= 3)
-        or (mg_key is not None and streak >= 3)
-    )
-    stepping_stones = sorted(stepping_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:5]
     family_elites = sorted(family_elites_by_fam.values(), key=lambda x: -sign * x['local_dev'])[:6]
     # Ensemble window: last <=20% of research wall clock when >=2 distinct families exist
     # and no multi-inspiration crossover/ensemble task has been dispatched yet.
@@ -426,9 +301,6 @@ def _exploration_health(controller, scores=None, ranking=None):
             ensemble_window = True
     return {
         'best_candidate': best_id,
-        'best_workspace': best_ws,
-        'anchor_no_gain_streak': streak,
-        'micro_gain_count': micro_gain_count,
         'marginal_gain_key': mg_key,
         'best_marginal_gain': round(running_mg, 8) if mg_key else None,
         'target_sota': target_sota,
@@ -445,18 +317,11 @@ def _exploration_health(controller, scores=None, ranking=None):
         't0_lb': round(t0_pub_val, 8) if t0_pub_val is not None else None,
         'public_sota_lb': round(pub_sota_val, 8) if pub_sota_val is not None else None,
         'startpoint_lineage': sp_lineage,
-        'last_gap_closure_pct': round(last_gap_closure * 100.0, 3) if last_gap_closure is not None else None,
-        'principle_collapse': principle_collapse,
         'noop_count': len(noop_of),
         'noop_of': noop_of,
-        'deanchor_count': deanchor_count,
         'total_dispatches': len(tasks),
-        'active_explore_slot': active_explore,
-        'stepping_stones': stepping_stones,
-        'stepping_stone_workspaces': sorted(stepping_ws),
         'family_elites': family_elites,
         'ensemble_window': ensemble_window,
-        'dual_island_gate_active': streak >= 3 and not active_explore,
     }
 
 
@@ -733,7 +598,6 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
     pinned_ids = {e[0] for e in scored_entries[:5]}
     pinned_rows = [e[3] for e in scored_entries[:5]]
     recent_rows = [e[3] for e in entries if e[0] not in pinned_ids][-35:]
-    stones_note = ', '.join(f"{s['family']}({s['id']}={s['local_dev']:.4f})" for s in health['stepping_stones'][:3]) or 'none'
     our_lb_vals = [float(eff_t0_lb)] if (type(eff_t0_lb) in (int, float) and math.isfinite(eff_t0_lb)) else []
     for row in (ranking.get('eligible') or []):
         rv = row.get('public_score') if isinstance(row, dict) else None
@@ -768,17 +632,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
     elif type(health.get('dev_delta_vs_t0')) in (int, float) and math.isfinite(health['dev_delta_vs_t0']):
         dev_parts.append(f"delta_vs_t0={health['dev_delta_vs_t0']:+.6f}")
     dev_compare_note = f" | DEV: {', '.join(dev_parts)}" if dev_parts else ''
-    sota_note = ''
-    if health.get('best_marginal_gain') is not None:
-        sota_note += f" | marginal_gain={health['best_marginal_gain']:.6f}"
-    if health.get('last_gap_closure_pct') is not None:
-        sota_note += f" | last_closure={health['last_gap_closure_pct']:.2f}%"
-    if health.get('principle_collapse'):
-        sota_note += ' | **PRINCIPLE_COLLAPSE**'
-    gate_note = (
-        ' | **PLATEAU_ADVISORY** (streak>=3; prefer orthogonal donor+blend gain, Top-K weak subproblem+merge, or crossover over full blind rewrite)'
-        if health['dual_island_gate_active'] else ''
-    )
+    sota_note = f" | marginal_gain={health['best_marginal_gain']:.6f}" if health.get('best_marginal_gain') is not None else ''
     ens_note = (
         f" | **ENSEMBLE_WINDOW** (<=20% budget left, {len(health['family_elites'])} diverse families ready — dispatch 1 standard-tier blend/union task)"
         if health.get('ensemble_window') else ''
@@ -807,9 +661,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             gpu_note = f" | gpu_used={gpu_stats['gpu_wall_seconds']:.0f}s/{gpu_stats['gpu_budget_seconds']}s (on-demand)"
     health_line = (
         f"> **Exploration Health**: best={health['best_candidate'] or 't0-baseline'}{lb_compare_note}{dev_compare_note} | "
-        f"anchor_no_gain_streak={health['anchor_no_gain_streak']} | no_op={health['noop_count']} | "
-        f"deanchor={health['deanchor_count']}/{health['total_dispatches']} | "
-        f"stepping_stones={stones_note}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{gate_note}{ens_note}"
+        f"no_op={health['noop_count']}{sota_note}{diag_note}{timing_note}{gran_note}{gpu_note}{ens_note}"
     )
     sp_lineage = health.get('startpoint_lineage') or resolve_startpoint_lineage(config, Path(startpoint).parent if startpoint else None)
     lineage_lines = []
@@ -837,9 +689,11 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             if sp_lineage.get('eligibility_note'):
                 parts.append(f"note={str(sp_lineage['eligibility_note']).replace(chr(10), ' ')[:140]}")
             lineage_lines = [f"> **Startpoint Lineage**: {' | '.join(parts)}", '']
+    disc_line = collect_discredited_block(root=Path(startpoint).parents[1] if startpoint and len(Path(startpoint).parents) >= 2 else None, config=config, baseline_lb=eff_t0_lb, mode=mode, max_bytes=280)
     header = [
         '# Shared Progress Board (BOARD.md)',
         '',
+        *([disc_line, ''] if disc_line else []),
         health_line,
         '',
         *lineage_lines,
@@ -896,3 +750,126 @@ def refresh_gpu_budget(controller, *, force=False):
             controller.budget.save()
             controller._last_gpu_budget_sig = sig
             controller._last_gpu_budget_save = time.time()
+
+
+LEGACY_REMOVED_VIEWS = frozenset({'deanchor', 'score-plateau', 'score_plateau', 'principle_collapse'})
+
+def resolve_director_view(view=None):
+    v = str(view or 'two_anchor').strip().lower()
+    return 'two_anchor' if (not v or v in LEGACY_REMOVED_VIEWS or v not in ('two_anchor', 'board')) else v
+
+def _utf8_clip(text, n):
+    raw = str(text or '').encode('utf-8')
+    return str(text or '') if len(raw) <= n else raw[:max(0, n - 3)].decode('utf-8', 'ignore').rstrip() + ('...' if n >= 3 else '')
+
+def _safe_json_file(path):
+    try: return read_json(path) if path and Path(path).is_file() else {}
+    except (OSError, ValueError): return {}
+
+def collect_discredited_block(*, root=None, config=None, tree_paths=None, ledger_path=None, ledger=None, baseline_lb=None, mode='max', max_items=5, max_bytes=320):
+    entries, seen = [], set()
+    def _add(txt):
+        c = re.sub(r'\s+', ' ', str(txt or '').strip().lstrip('-*• '))[:120]
+        if c and c.lower() not in seen: seen.add(c.lower()); entries.append(c)
+    paths = [Path(p) for p in (tree_paths or []) if p]
+    if not paths and root is not None:
+        r, ro = Path(root), [(it.get('source') or it.get('path')) if isinstance(it, dict) else it for it in (((config or {}).get('native') or {}).get('readonly_paths') or [])]
+        for b in [r / 'inputs/m_path', r / 'inputs', r / 'live', *(Path(x) for x in ro if x)]:
+            paths.extend([b] if b.is_file() and b.name.upper() == 'TREE.MD' else sorted(p for p in (*b.glob('TREE.md'), *b.glob('*/TREE.md')) if p.is_file()) if b.is_dir() else [])
+    for tp in sorted({p.resolve() for p in paths if p.is_file()}):
+        try: lines = tp.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError: continue
+        in_lvl, sub = 0, ''
+        for s in (ln.strip() for ln in lines):
+            if (m := re.match(r'^(#{1,6})\s+(.*)$', s)):
+                lvl, title = len(m.group(1)), m.group(2).strip()
+                if '[discredited]' in title.lower(): in_lvl, sub = lvl, re.sub(r'(?i)\[discredited\]\s*[:\-—]*\s*', '', title).strip(); (_add(sub) if sub else None)
+                elif in_lvl and lvl > in_lvl: sub = title; _add(sub)
+                elif in_lvl: in_lvl, sub = 0, ''
+            elif in_lvl and s and not s.startswith('```') and (item := re.sub(r'^[\-\*\d\.\)\s]+', '', s)):
+                folded = (f'{sub}: {item}' if sub and sub.lower() not in item.lower() else item)[:120]
+                if entries and sub and entries[-1] == sub[:120]: entries[-1] = folded; seen.add(folded.lower())
+                else: _add(folded)
+    ldg = ledger if isinstance(ledger, dict) else _safe_json_file(ledger_path or (Path(root) / 'control/MID_LEDGER.json' if root is not None else None))
+    sign, items = (1.0 if mode == 'max' else -1.0), (ldg.get('items') or {})
+    for it in (items.values() if isinstance(items, dict) else (items if isinstance(items, list) else [])):
+        if not isinstance(it, dict): continue
+        ph, sc, cid = str(it.get('status') or it.get('phase') or '').lower(), it.get('public_score'), str(it.get('candidate_record_id') or it.get('candidate') or it.get('task_id') or it.get('key') or '-')
+        reg = type(baseline_lb) in (int, float) and math.isfinite(baseline_lb) and type(sc) in (int, float) and math.isfinite(sc) and cid != 't0-baseline' and it.get('task_id') != 't0-baseline' and sign * (float(sc) - float(baseline_lb)) < -1e-9
+        if it.get('discredited') is True or ph in ('discredited', 'rolled_back', 'reverted', 'invalidated', 'regressed') or reg:
+            _add(f"{cid}{f' LB={float(sc):.6g}' if type(sc) in (int, float) and math.isfinite(sc) else ''} ({str(it.get('discredited_reason') or it.get('reason') or (f'<{float(baseline_lb):.6g}' if reg else ph)).strip()[:40]})")
+    if not entries or max_bytes < 20: return ''
+    prefix, kept, total = '> **[DISCREDITED]** DO NOT REUSE/SUBMIT: ', [], len(entries)
+    for e in entries[:max(1, int(max_items))]:
+        if len((prefix + '; '.join([*kept, e]) + (f' (+{total - len(kept) - 1})' if total > len(kept) + 1 else '')).encode('utf-8')) <= max_bytes: kept.append(e)
+        else: break
+    return (prefix + '; '.join(kept) + (f' (+{total - len(kept)})' if total > len(kept) else '')) if kept else _utf8_clip(prefix + entries[0], max_bytes)
+
+def render_two_anchor_brief(*, config=None, state=None, ranking=None, health=None, budget=None, gpu_stats=None,
+                            mid_feedback=None, root=None, tree_paths=None, ledger_path=None, ledger=None, extra_notes=None, view=None, max_bytes=1536):
+    resolve_director_view(view)
+    cfg, st, hl, rk = config or {}, state or {}, health or {}, ranking or {}
+    mode = ((cfg.get('selection') or {}).get('mode') or (cfg.get('task') or {}).get('metrics', {}).get('direction', 'max'))
+    sign, fmt = (1.0 if mode == 'max' else -1.0), (lambda v, d='pending': f'{float(v):.6f}' if (type(v) in (int, float) and math.isfinite(v)) else d)
+    t0_row, eligible = (_find_verified_t0_ranked(rk) or {}), (rk.get('eligible') if isinstance(rk.get('eligible'), list) else [])
+    t0_id, t0_dev, t0_lb = (t0_row.get('id') or 't0-baseline'), (hl.get('t0_dev') if hl.get('t0_dev') is not None else t0_row.get('dev_score')), (t0_row.get('public_score') if t0_row.get('public_score') is not None else hl.get('t0_lb'))
+    top = eligible[0] if eligible else {}
+    c_id, c_dev, c_lb = (top.get('id') or hl.get('best_candidate') or t0_id), (top.get('dev_score') if top.get('dev_score') is not None else hl.get('best_dev')), (top.get('public_score') if top.get('public_score') is not None else hl.get('our_best_lb'))
+    c_sha = str(top.get('default_delivery_sha256') or top.get('scored_sha256') or ((top.get('record') or {}).get('candidate_sha256') or ''))[:8]
+    pend = [r for r in eligible if isinstance(r, dict) and r.get('public_score') is None and type(r.get('dev_score')) in (int, float) and math.isfinite(r['dev_score'])]
+    p_top = max(pend, key=lambda r: sign * float(r['dev_score'])) if pend else None
+    p_txt = (f" | pending_dev={p_top.get('id')}({float(p_top['dev_score']):.6f})" if p_top and p_top.get('id') != c_id and (c_dev is None or sign * (float(p_top['dev_score']) - float(c_dev)) > 1e-9) else '')
+    mid_parts = [str(x).strip() for x in ((mid_feedback.get('active_refs') or []) + [mid_feedback.get('active_submission_ref'), mid_feedback.get('active_ref')]) if x and str(x).strip()] if isinstance(mid_feedback, dict) else []
+    ldg = ledger if isinstance(ledger, dict) else _safe_json_file(ledger_path or (Path(root) / 'control/MID_LEDGER.json' if root is not None else None))
+    raw_ldg, mf_items = ((ldg.get('items') or {}) if isinstance(ldg, dict) else {}), ((mid_feedback.get('items') if isinstance(mid_feedback, dict) else mid_feedback) or [])
+    all_mid = [it for it in (*(mf_items if isinstance(mf_items, list) else []), *(raw_ldg.values() if isinstance(raw_ldg, dict) else (raw_ldg if isinstance(raw_ldg, list) else []))) if isinstance(it, dict)]
+    for it in ([it for it in all_mid if str(it.get('phase') or it.get('status') or '').lower() in ('queued', 'running', 'submitted', 'pending', 'uploading', 'scoring', 'staged')] or all_mid)[-2:]:
+        ref, sc = (it.get('submission_ref') or it.get('kernel_ref') or it.get('ref') or it.get('kernel_slug') or it.get('candidate') or it.get('task_id') or ''), it.get('public_score')
+        tok = f"{ref}({it.get('phase') or it.get('status') or ''}{f' LB={float(sc):.6g}' if type(sc) in (int, float) and math.isfinite(sc) else ''})".strip()
+        if ref and tok not in mid_parts: mid_parts = [p for p in mid_parts if p != ref] + [tok]
+    rem_b, gw = ((budget or {}).get('research_remaining') or (budget or {}).get('remaining') or {}), ((budget or {}).get('gpu_job_wall') or {})
+    wall_s, req_s = (f"{float(rem_b['seconds']) / 60.0:.1f}m" if type(rem_b.get('seconds')) in (int, float) else '-'), (str(rem_b['model_requests']) if rem_b.get('model_requests') is not None else 'inf')
+    gpu_s = f"{float(gpu_stats['gpu_wall_seconds']):.0f}/{int(gpu_stats['gpu_budget_seconds'])}s" if isinstance(gpu_stats, dict) else (f"{gw.get('charged_seconds', 0)}/{gw.get('limit_seconds')}s" if gw.get('limit_seconds') else 'cpu')
+    act_slots = sum(1 for e in (st.get('tasks') or {}).values() if isinstance(e, dict) and e.get('status') in ('pending', 'running', 'evaluating'))
+    title, tgt = f"# Two-Anchor Brief (rev={st.get('revision', 0)} | {st.get('phase', 'research')})", hl.get('target_sota')
+    core = [f"- **T0**: id={t0_id} | dev={fmt(t0_dev, '-')} | LB={fmt(t0_lb)}" + (f" | target={float(tgt):.6g}" if type(tgt) in (int, float) and math.isfinite(tgt) else ''), f"- **CHAMP**: id={c_id} | dev={fmt(c_dev, '-')} | LB={fmt(c_lb)}" + (f" | sha={c_sha}" if c_sha else '') + p_txt, f"- **ACTIVE_MID**: {'; '.join(mid_parts) if mid_parts else 'none'}", f"- **RES**: wall={wall_s} | req={req_s} | gpu={gpu_s} | slots={act_slots}/{cfg.get('max_executors', 1)}"]
+    disc = collect_discredited_block(root=root, config=cfg, tree_paths=tree_paths, ledger_path=ledger_path, ledger=ldg, baseline_lb=t0_lb, mode=mode, max_bytes=min(320, max(0, int(max_bytes) - len('\n'.join([title, *core]).encode('utf-8')) - 2)))
+    out_lines = ['\n'.join([title, *([disc] if disc else []), *core])]
+    used = len(out_lines[0].encode('utf-8'))
+    for n in ([extra_notes] if isinstance(extra_notes, str) else list(extra_notes or [])):
+        clean, rem = re.sub(r'\s+', ' ', str(n or '').strip()), int(max_bytes) - used - 3
+        if not clean or rem < 12: break
+        clipped = _utf8_clip(clean, rem); out_lines.append('- ' + clipped); used += len(('\n- ' + clipped).encode('utf-8'))
+    text = '\n'.join(out_lines)
+    return text + '\n' if len((text + '\n').encode('utf-8')) <= int(max_bytes) else text
+
+def check_train_dev_zero_overlap(train_path, dev_path, *, id_cols=None, feature_cols=None, max_samples=5):
+    def _load(p):
+        fp = Path(p) if p else None
+        if not fp or not fp.is_file(): return None, 'missing_split_file'
+        suf = fp.suffix.lower()
+        try:
+            raw = fp.read_text(encoding='utf-8', errors='replace')
+            rows = (json.loads(raw) if suf == '.json' else [json.loads(ln) for ln in raw.splitlines() if ln.strip()]) if suf in ('.json', '.jsonl', '.ndjson') else list(csv.DictReader(io.StringIO(raw, newline=''), delimiter='\t' if suf == '.tsv' else ','))
+        except (OSError, ValueError, csv.Error) as exc: return None, f'unreadable_split:{type(exc).__name__}'
+        return (rows, None) if isinstance(rows, list) and rows and all(isinstance(r, dict) for r in rows) else (None, 'empty_or_invalid_split')
+    (tr, e1), (dv, e2) = _load(train_path), _load(dev_path)
+    if e1 or e2: return {'ok': False, 'overlap_count': 0, 'sample_keys': [], 'reason': e1 or e2}
+    tc, dc = {k for k in tr[0] if k is not None}, {k for k in dv[0] if k is not None}
+    shared = sorted(tc & dc)
+    ids = list(id_cols) if id_cols is not None else [c for c in shared if c.lower() in {'id', 'row_id', 'sample_id', 'uid', 'key', 'spectrum_id', 'compound_id', 'molecule_id', 'inchikey', 'inchi_key', 'smiles'}]
+    feats = list(feature_cols) if feature_cols is not None else ([c for c in shared if c not in ids and c.lower() not in ('split', 'fold', 'fold_id')] or shared)
+    if not shared or not (*ids, *feats) or any(c not in tc or c not in dc for c in (*ids, *feats)): return {'ok': False, 'overlap_count': 0, 'sample_keys': [], 'reason': 'no_shared_columns' if not shared else 'missing_specified_column'}
+    tr_ids, sig = {c: {str(r.get(c, '')).strip() for r in tr if str(r.get(c, '')).strip()} for c in ids}, (lambda r: hashlib.sha256('\x1f'.join(str(r.get(c, '')).strip() for c in feats).encode('utf-8')).hexdigest()[:16])
+    tr_sigs, hits, id_h, f_h, samples = {sig(r) for r in tr}, 0, 0, 0, []
+    for r in dv:
+        ik, fk = next((f'{c}:{str(r.get(c, "")).strip()}' for c in ids if str(r.get(c, '')).strip() in tr_ids[c]), None), (f'sha256:{s}' if (s := sig(r)) in tr_sigs else None)
+        if ik or fk:
+            hits += 1; id_h += bool(ik); f_h += bool(fk)
+            if len(samples) < max_samples and (k := ik or fk) not in samples: samples.append(k)
+    return {'ok': hits == 0, 'overlap_count': hits, 'sample_keys': samples, 'reason': 'ok' if not hits else ('id_and_feature_hash_overlap' if id_h and f_h else ('id_overlap' if id_h else 'feature_hash_overlap')), 'train_rows': len(tr), 'dev_rows': len(dv)}
+
+if __name__ == '__main__':
+    if len(sys.argv) < 3: raise SystemExit('usage: python -m rsi_agent.director_views <train_file> <dev_file> [id_col1,id_col2]')
+    res = check_train_dev_zero_overlap(sys.argv[1], sys.argv[2], id_cols=[c for c in sys.argv[3].split(',') if c] if len(sys.argv) > 3 else None)
+    print(json.dumps(res, ensure_ascii=False)); raise SystemExit(0 if res['ok'] else 1)

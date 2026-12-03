@@ -300,15 +300,14 @@ class CompetitionHardeningTests(unittest.TestCase):
             self.assertEqual(health['best_candidate'], 't1:1')
             self.assertEqual(health['noop_count'], 1)
             self.assertEqual(health['noop_of'].get('t2:1'), 't1:1')
-            self.assertEqual(health['anchor_no_gain_streak'], 3)
-            self.assertEqual(health['stepping_stones'], [])  # t3/t4 are anchored children of best_ws
-            self.assertTrue(health['dual_island_gate_active'])
+            for dead_key in ('anchor_no_gain_streak', 'stepping_stones', 'dual_island_gate_active', 'deanchor_count', 'active_explore_slot'):
+                self.assertNotIn(dead_key, health)
             board_txt = (ctrl.root / 'live/BOARD.md').read_text(encoding='utf-8')
             self.assertIn('[NO-OP=t1:1]', board_txt)
-            self.assertIn('PLATEAU_ADVISORY', board_txt)
+            self.assertNotIn('PLATEAU_ADVISORY', board_txt)
+            self.assertNotIn('stepping_stones=', board_txt)
 
-            # 3. Plateau advisory is non-blocking: anchored dispatch is allowed without raising ValueError,
-            #    while continuing to track anchor_no_gain_streak (does NOT mark research_explore).
+            # 3. Anchored dispatch works cleanly without legacy plateau gating.
             ctrl.apply_decision({
                 'id': 'd5-anchored', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
                 'reason': 'targeted subproblem tweak', 'evidence_refs': [], 'mid_submit': None,
@@ -316,10 +315,9 @@ class CompetitionHardeningTests(unittest.TestCase):
             })
             self.assertFalse(ctrl.state['tasks']['t5-anchored'].get('research_explore'))
             _complete('t5-anchored', 0.831, b'SLIGHT_TWEAK_T5', family='fake-fam-t5')
-            self.assertEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 4)
-            self.assertTrue(ctrl._exploration_health()['dual_island_gate_active'])
 
-            # 4. Dispatching a deanchor=True explore task (even alongside an anchored task) MUST succeed
+            # 4. Dispatching a deanchor=True explore task (alongside an anchored task) MUST succeed
+            #    (physical deanchor task admission remains intact even after removing legacy deanchor view).
             ctrl.apply_decision({
                 'id': 'd5-ok', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
                 'reason': 'dual island', 'evidence_refs': [], 'mid_submit': None,
@@ -328,72 +326,19 @@ class CompetitionHardeningTests(unittest.TestCase):
                     _mk_task('t5-exploit', best_ws, family='conv-b', deanchor=False),
                 ],
             })
-            # While t5-explore is active, dual_island_gate_active is False
-            self.assertTrue(ctrl._exploration_health()['active_explore_slot'])
-            self.assertFalse(ctrl._exploration_health()['dual_island_gate_active'])
-
-            # Complete t5-explore with a valid lower-score stepping stone (0.81) -> resets streak & creates stepping stone!
+            self.assertTrue(ctrl.state['tasks']['t5-explore']['deanchor'])
             _complete('t5-explore', 0.81, b'RIEMANN_STEPPING_STONE', family='riemann')
             _complete('t5-exploit', 0.838, b'CONV_B_BYTES', family='conv-b')
-            h2 = ctrl._exploration_health()
-            self.assertEqual(len(h2['stepping_stones']), 1)
-            self.assertEqual(h2['stepping_stones'][0]['family'], 'riemann')
-            stone_ws = h2['stepping_stones'][0]['workspace']
+            stone_ws = ctrl.state['tasks']['t5-explore']['workspace']
 
-            # Push streak back to 3 with anchored tasks
-            for idx, tid in enumerate(['t6', 't7'], start=6):
-                ctrl.apply_decision({
-                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                    'reason': 'tweak', 'evidence_refs': [], 'mid_submit': None,
-                    'tasks': [_mk_task(tid, best_ws)],
-                })
-                _complete(tid, 0.83, f'TWEAK_{tid}'.encode())
-            self.assertTrue(ctrl._exploration_health()['dual_island_gate_active'])
-
-            # 5. Branching from the non-best stepping-stone workspace MUST satisfy the gate!
+            # 5. Branching from a non-best workspace MUST still succeed cleanly.
             ctrl.apply_decision({
                 'id': 'd8-stone', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
                 'reason': 'refine stepping stone', 'evidence_refs': [], 'mid_submit': None,
                 'tasks': [_mk_task('t8-stone', stone_ws, family='riemann', deanchor=False)],
             })
             _complete('t8-stone', 0.825, b'RIEMANN_V2', family='riemann')
-            self.assertEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 0)
-
-            # 6. Push streak to 3 again -> fresh deep-research report satisfies gate ONCE, not twice
-            for idx, tid in enumerate(['t9', 't10', 't11'], start=9):
-                ctrl.apply_decision({
-                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                    'reason': 'tweak', 'evidence_refs': [], 'mid_submit': None,
-                    'tasks': [_mk_task(tid, best_ws)],
-                })
-                _complete(tid, 0.82, f'TWEAK_{tid}'.encode())
-            self.assertTrue(ctrl._exploration_health()['dual_island_gate_active'])
-            dr_report = root / 'deep-research-20261127.md'
-            dr_report.write_text('# Deep Research\nNew paper insight.\n', encoding='utf-8')
-            ctrl.apply_decision({
-                'id': 'd12-dr', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                'reason': 'implement deep research', 'evidence_refs': [str(dr_report)], 'mid_submit': None,
-                'tasks': [_mk_task('t12-dr', best_ws)],
-            })
-            self.assertTrue(ctrl.state['tasks']['t12-dr'].get('research_explore'))
-            _complete('t12-dr', 0.839, b'DR_ATTEMPT')
-            self.assertEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 0)
-            for idx, tid in enumerate(['t13', 't14', 't15'], start=13):
-                ctrl.apply_decision({
-                    'id': f'd{idx}', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                    'reason': 'tweak', 'evidence_refs': [], 'mid_submit': None,
-                    'tasks': [_mk_task(tid, best_ws)],
-                })
-                _complete(tid, 0.82, f'TWEAK_{tid}'.encode())
-            # Re-citing the exact same old deep-research report MUST NOT mark research_explore again!
-            ctrl.apply_decision({
-                'id': 'd16-stale-dr', 'based_on_revision': ctrl.state['revision'], 'action': 'dispatch',
-                'reason': 'reuse old report', 'evidence_refs': [str(dr_report)], 'mid_submit': None,
-                'tasks': [_mk_task('t16', best_ws)],
-            })
-            self.assertFalse(ctrl.state['tasks']['t16'].get('research_explore'))
-            _complete('t16', 0.82, b'STALE_DR_ATTEMPT')
-            self.assertGreaterEqual(ctrl._exploration_health()['anchor_no_gain_streak'], 4)
+            self.assertEqual(ctrl._exploration_health()['best_candidate'], 't1:1')
 
 
 if __name__ == '__main__':

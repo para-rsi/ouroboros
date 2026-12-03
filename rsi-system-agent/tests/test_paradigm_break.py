@@ -169,28 +169,19 @@ class ParadigmBreakTests(unittest.TestCase):
                 })
 
             health = ctrl._exploration_health()
-            self.assertEqual(health['anchor_no_gain_streak'], 3)
-            self.assertEqual(health['micro_gain_count'], 3)
-            self.assertTrue(health['principle_collapse'])
-            self.assertTrue(health['dual_island_gate_active'])
             self.assertAlmostEqual(health['remaining_gap'], 22.08947 - 22.03995, places=5)
+            self.assertAlmostEqual(health['best_dev'], 22.08947, places=5)
+            for dead_key in ('anchor_no_gain_streak', 'micro_gain_count', 'principle_collapse', 'dual_island_gate_active', 'last_gap_closure_pct'):
+                self.assertNotIn(dead_key, health)
+            self.assertFalse(hasattr(ctrl, '_validate_dual_island_dispatch'))
 
-            # Non-blocking plateau advisory: surfaces PRINCIPLE_COLLAPSE & PLATEAU_ADVISORY on BOARD.md
-            # without hard-rejecting anchored dispatches.
+            # Legacy score-plateau strategy views are removed from BOARD.md.
             ctrl.refresh_shared_board()
             board_txt = (ctrl.root / 'live' / 'BOARD.md').read_text(encoding='utf-8')
-            self.assertIn('PRINCIPLE_COLLAPSE', board_txt)
-            self.assertIn('PLATEAU_ADVISORY', board_txt)
-            self.assertFalse(ctrl._validate_dual_island_dispatch({
-                'action': 'dispatch',
-                'tasks': [{'id': 't4', 'startpoint': sp, 'deanchor': False}],
-            }))
-            self.assertFalse(ctrl._validate_dual_island_dispatch({
-                'action': 'dispatch',
-                'tasks': [{'id': 't4', 'startpoint': sp, 'deanchor': True}],
-            }))
+            self.assertNotIn('PRINCIPLE_COLLAPSE', board_txt)
+            self.assertNotIn('PLATEAU_ADVISORY', board_txt)
 
-            # Now simulate a genuine breakthrough (>1% gap closure, e.g. -0.002 -> ~4% closure): streak MUST reset to 0!
+            # Now simulate a genuine breakthrough: best_dev and remaining_gap update accurately.
             tid_big = 't_big'
             ws_big = ctrl.root / 'tasks' / tid_big / 'workspace'
             ws_big.mkdir(parents=True, exist_ok=True)
@@ -204,9 +195,8 @@ class ParadigmBreakTests(unittest.TestCase):
                 'return': {'status': 'completed', 'evaluation': {'results': {'score': 22.08740}}},
             })
             health2 = ctrl._exploration_health()
-            self.assertEqual(health2['anchor_no_gain_streak'], 0)
-            self.assertFalse(health2['principle_collapse'])
-            self.assertGreater(health2['last_gap_closure_pct'], 4.0)
+            self.assertAlmostEqual(health2['best_dev'], 22.08740, places=5)
+            self.assertAlmostEqual(health2['remaining_gap'], 22.08740 - 22.03995, places=5)
 
     def test_director_session_reuse_pushes_new_external_research_archive_files(self):
         with tempfile.TemporaryDirectory() as td:
@@ -297,13 +287,12 @@ class ParadigmBreakTests(unittest.TestCase):
                 })
 
             health = ctrl._exploration_health()
-            self.assertEqual(health['anchor_no_gain_streak'], 3)
             self.assertEqual(health['best_marginal_gain'], 0.0)
-            self.assertTrue(health['principle_collapse'])
-            self.assertTrue(health['dual_island_gate_active'])
+            self.assertNotIn('principle_collapse', health)
+            self.assertNotIn('dual_island_gate_active', health)
 
             # Now a candidate with worse raw slice_excess (0.457) achieves positive marginal gain (+0.000326)
-            # over the anchor floor -> MUST rank #1 AND reset streak to 0!
+            # over the anchor floor -> MUST rank #1!
             tid_win = 't_seam_win'
             ws_win = ctrl.root / 'tasks' / tid_win / 'workspace'
             ws_win.mkdir(parents=True, exist_ok=True)
@@ -323,9 +312,7 @@ class ParadigmBreakTests(unittest.TestCase):
             ranked = ctrl.rank_candidates()
             self.assertEqual(ranked['eligible'][0]['id'], 't_seam_win:1')
             health2 = ctrl._exploration_health()
-            self.assertEqual(health2['anchor_no_gain_streak'], 0)
             self.assertAlmostEqual(health2['best_marginal_gain'], 0.000326, places=6)
-            self.assertFalse(health2['principle_collapse'])
 
     def test_tier_routing_surfaces_live_frontier_share_and_budget_alert(self):
         with tempfile.TemporaryDirectory() as td:
