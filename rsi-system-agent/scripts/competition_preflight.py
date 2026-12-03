@@ -52,6 +52,14 @@ DEFAULT_GPU52_BASE_MOUNTS = [
     },
 ]
 
+_GPU03_RT = "/mnt/disk2/zengzhitao/data/unified-rsi-ml-mvp-20261015/model-backend-ab-20261106/runtime"
+_GPU03_SH = "/mnt/disk3/zengzhitao/rsi-competition-20261126/gpu03-wave-20261128/shared-runtime"
+DEFAULT_GPU03_BASE_MOUNTS = [
+    *(f"{_GPU03_RT}/{s}" for s in ("python", "site-packages", "deps", "extra-deps")),
+    "/mnt/disk3/zengzhitao/rsi-shared-hf-cache", f"{_GPU03_SH}/enveda-extra-site",
+    *({"source": f"{_GPU03_SH}/enveda-gpu03-python", "target": t} for t in ("/opt/rsi/python", "/opt/rsi/python3")),
+]
+
 
 def _ensure_worktree_shim(run_root: Path, agent_source: Path) -> Path:
     shim_root = run_root / ".pythonpath-shim"
@@ -216,12 +224,8 @@ def _ensure_gpu_runtime_and_probe(
     for label, hcfg in hosts.items():
         if not isinstance(hcfg, dict) or not hcfg.get("enabled", True):
             continue
-        remote_host = str(hcfg.get("host") or "").strip()
-        if not remote_host and label == "gpu52":
-            remote_host = os.environ.get("RSI_GPU_REMOTE_HOST", "zengzhitao@172.28.4.52").strip()
-        base_str = str(hcfg.get("base") or "").strip()
-        if not base_str and label == "gpu52":
-            base_str = str(run_root / "gpu-runtime")
+        remote_host = str(hcfg.get("host") or (os.environ.get("RSI_GPU_REMOTE_HOST", "zengzhitao@172.28.4.52") if label == "gpu52" else KNOWN_GPU_HOSTS.get(label.lower(), {}).get("host", ""))).strip()
+        base_str = str(hcfg.get("base") or (str(run_root / "gpu-runtime") if remote_host else "")).strip()
         if not remote_host or not base_str:
             continue
         base = Path(base_str)
@@ -256,22 +260,29 @@ def _ensure_gpu_runtime_and_probe(
                 return str(item.get("source") or "")
             return str(item or "")
 
+        is_gpu03 = label.lower() == "gpu03" or remote_host.endswith("@172.28.4.3") or remote_host == "172.28.4.3"
+        base_mounts = DEFAULT_GPU03_BASE_MOUNTS if is_gpu03 else DEFAULT_GPU52_BASE_MOUNTS
         mounts_p = base / "mounts.json"
         optional_remote_sources = {
             str(DEFAULT_PRIZE_CORPUS_DIR.resolve()),
-            *(_mount_src(m) for m in DEFAULT_GPU52_BASE_MOUNTS if _mount_src(m)),
+            *(() if is_gpu03 else (_mount_src(m) for m in base_mounts if _mount_src(m))),
         }
         if mounts_p.is_file():
             mounts = list(json.loads(mounts_p.read_text(encoding="utf-8")))
         else:
-            mounts = list(DEFAULT_GPU52_BASE_MOUNTS)
+            mounts = list(base_mounts)
             for rp in readonly_paths:
                 r_abs = str(Path(rp).resolve())
                 if r_abs not in mounts:
                     mounts.append(r_abs)
+        if is_gpu03:
+            bad = [_mount_src(m) for m in mounts if _mount_src(m).rstrip("/") == "/mnt/disk0" or "/mnt/disk0/" in _mount_src(m) or "enveda-gpu52-python" in _mount_src(m)]
+            if bad:
+                raise RuntimeError(f"Cross-host GPU52 mount forbidden on {label} ({remote_host}): {bad}")
+        if not mounts_p.is_file():
             mounts_p.write_text(json.dumps(mounts, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if offline_dry_run:
-            probed[label] = {"ok": True, "base": str(base), "ssh_probe": "skipped_offline_dry_run"}
+            probed[label] = {"ok": False, "preflight_ok": False, "host": remote_host, "base": str(base), "ssh_probe": "offline_dry_run_blocked"}
         else:
             # Verify runtime helpers AND every source path listed in mounts.json on the remote GPU host.
             # Optional host-local corpus/GPU52-only dirs absent on a remote GPU node (e.g. GPU03 local /mnt/disk2)
@@ -279,18 +290,21 @@ def _ensure_gpu_runtime_and_probe(
             probe_py = (
                 "import json, os, sys\n"
                 "ms = json.load(open(sys.argv[1]))\n"
-                "missing, conflicts, py_target = [], [], None\n"
+                "missing, denied, conflicts, py_target = [], [], [], None\n"
                 "for m in ms:\n"
                 "  src = m.get('source', '') if isinstance(m, dict) else str(m)\n"
                 "  tgt = m.get('target', '') if isinstance(m, dict) else ''\n"
-                "  if src and not os.path.exists(src):\n"
-                "    missing.append(src)\n"
-                "  elif tgt in ('/opt/rsi/python', '/opt/rsi/python3') and src:\n"
+                "  if not src: continue\n"
+                "  try: os.stat(src)\n"
+                "  except PermissionError: denied.append(src); continue\n"
+                "  except (FileNotFoundError, NotADirectoryError): missing.append(src); continue\n"
+                "  if not os.access(src, os.R_OK): denied.append(src); continue\n"
+                "  if tgt in ('/opt/rsi/python', '/opt/rsi/python3'):\n"
                 "    if os.path.isdir(src):\n"
                 "      conflicts.append(f'{src} -> {tgt} (source is directory, expected executable file)')\n"
-                "    elif py_target is None and os.access(src, os.X_OK):\n"
-                "      py_target = src\n"
-                "print(json.dumps({'missing': missing, 'conflicts': conflicts, 'py_target': py_target}))"
+                "    elif not os.access(src, os.X_OK): denied.append(f'{src} (not executable for {tgt})')\n"
+                "    elif py_target is None: py_target = src\n"
+                "print(json.dumps({'missing': missing, 'permission_denied': denied, 'conflicts': conflicts, 'py_target': py_target}))"
             )
             cmd = [
                 "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", remote_host,
@@ -315,6 +329,9 @@ def _ensure_gpu_runtime_and_probe(
                 )
             probe_out = json.loads((proc.stdout or "{}").strip().splitlines()[-1])
             missing_remote = list(probe_out.get("missing") or [])
+            denied_remote = list(probe_out.get("permission_denied") or [])
+            if denied_remote:
+                raise RuntimeError(f"Remote GPU mount preflight permission_denied on {label} ({remote_host}): {denied_remote}")
             mount_conflicts = list(probe_out.get("conflicts") or [])
             if mount_conflicts:
                 raise RuntimeError(
@@ -330,7 +347,7 @@ def _ensure_gpu_runtime_and_probe(
                 skip_set = set(skipped_optional)
                 filtered = [m for m in mounts if _mount_src(m) not in skip_set]
                 mounts_p.write_text(json.dumps(filtered, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            import_mods = [m.strip() for raw in (probe_imports or []) for m in str(raw).split(",") if m.strip()]
+            import_mods = list(dict.fromkeys([*(["torch"] if probe_out.get("py_target") else []), *(m.strip() for raw in (probe_imports or []) for m in str(raw).split(",") if m.strip())]))
             if import_mods:
                 py_exe = probe_out.get("py_target") or f"{base}/python/bin/python3.12"
                 imp_py = (
@@ -355,13 +372,15 @@ def _ensure_gpu_runtime_and_probe(
                     raise RuntimeError(
                         f"Remote GPU import probe failed on {label} ({remote_host}): {imp_proc.stderr.strip() or imp_proc.stdout.strip()}"
                     )
-                missing_mods = json.loads((imp_proc.stdout or "[]").strip().splitlines()[-1])
+                raw_imp = (imp_proc.stdout or "").strip()
+                missing_mods = json.loads(raw_imp.splitlines()[-1]) if raw_imp else ["<empty import probe output>"]
                 if missing_mods:
                     raise RuntimeError(
                         f"Remote GPU Python missing required imports on {label} ({remote_host}, {py_exe}): {missing_mods}"
                     )
             probed[label] = {
                 "ok": True,
+                "preflight_ok": True,
                 "host": remote_host,
                 "base": str(base),
                 "ssh_probe": "pass",
@@ -369,7 +388,8 @@ def _ensure_gpu_runtime_and_probe(
                 **({"probed_imports": import_mods} if import_mods else {}),
                 **({"skipped_missing_optional_mounts": skipped_optional} if skipped_optional else {}),
             }
-    return {"ok": True, "hosts": probed}
+    all_ok = all(bool(v.get("ok")) for v in probed.values())
+    return {"ok": all_ok, "preflight_ok": all_ok, "hosts": probed, **({} if all_ok else {"reason": "offline_dry_run_blocked"})}
 
 
 def _preflight_four_point(args, host_source: Path) -> dict:
