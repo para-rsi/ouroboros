@@ -100,7 +100,7 @@ class MountinfoAndAnchorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "autofs"):
             mi.validate_anchor("/mnt/auto_stub/data", role="remote_nfs", entries=rem_entries, check_access=False)
         # Fail-closed: local path resolved to NFS
-        with self.assertRaisesRegex(RuntimeError, "resolved to NFS"):
+        with self.assertRaisesRegex(RuntimeError, "disallowed fstype='nfs4'"):
             mi.validate_anchor("/mnt/zt/disk4/runtimes", role="remote_local", entries=rem_entries, check_access=False)
         # Fail-closed: NFS anchor backed by local ext4
         with self.assertRaisesRegex(RuntimeError, "expected nfs/nfs4"):
@@ -122,8 +122,57 @@ class MountinfoAndAnchorTests(unittest.TestCase):
 
     def test_gpu16_live_zt_mounts_pass_if_present(self):
         if Path("/mnt/zt/local").exists() and Path("/mnt/zt/disk4").exists():
-            mi.validate_anchor("/mnt/zt/disk4", role="gpu16_bind", expected_mountpoint="/mnt/zt/disk4", check_access=True)
-            mi.validate_anchor("/mnt/zt/local", role="gpu16_bind", expected_mountpoint="/mnt/zt/local", check_access=True)
+            mi.validate_anchor("/mnt/zt/disk4", role="gpu16_bind", expected_mountpoint="/mnt/zt/disk4", expected_root="/zengzhitao", check_access=True)
+            mi.validate_anchor("/mnt/zt/local", role="gpu16_bind", expected_mountpoint="/mnt/zt/local", expected_root="/zengzhitao-local", check_access=True)
+
+    def test_exact_mountinfo_anchors_phase1b_cancelled_and_gpu81_xfs(self):
+        # Phase 1B cancelled: GPU52 has whole-disk NFS 172.28.4.16:/mnt/disk3 at /mnt/disk3
+        gpu52_whole_mi = "\n".join([
+            "25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw",
+            "110 25 0:42 / /mnt/disk3 rw,noatime - nfs4 172.28.4.16:/mnt/disk3 rw,vers=4.2",
+            "111 25 0:43 / /mnt/zt/disk4 rw,noatime - nfs4 172.28.4.16:/mnt/disk4/zengzhitao/ rw,vers=4.2",
+            "112 25 259:2 /zengzhitao /mnt/zt/local rw,relatime - xfs /dev/nvme1 rw",
+        ]) + "\n"
+        entries_52 = mi.parse_mountinfo(gpu52_whole_mi)
+
+        # GPU52 accepts whole-disk /mnt/disk3 compat with mount_scope='whole_disk_gpu52_compat'
+        e52 = mi.validate_path_anchor("/mnt/disk3/zengzhitao/run1", is_remote=True, host_label="gpu52", entries=entries_52, check_access=False)
+        self.assertEqual(e52.mount_scope, "whole_disk_gpu52_compat")
+        self.assertEqual(e52.mount_point, "/mnt/disk3")
+
+        # GPU03 & GPU81 MUST REJECT whole-disk /mnt/disk3 (require scoped /mnt/disk3/zengzhitao)!
+        for strict_host in ("gpu03", "gpu81"):
+            with self.subTest(host=strict_host):
+                with self.assertRaisesRegex(RuntimeError, "mismatch"):
+                    mi.validate_path_anchor("/mnt/disk3/zengzhitao/run1", is_remote=True, host_label=strict_host, entries=entries_52, check_access=False)
+
+        # GPU81 /mnt/zt/local on xfs MUST be accepted; /mnt/zt/disk4 with trailing slash normalized MUST pass
+        e81_loc = mi.validate_path_anchor("/mnt/zt/local/runtimes", is_remote=True, host_label="gpu81", entries=entries_52, check_access=False)
+        self.assertEqual(e81_loc.fs_type, "xfs")
+        e81_d4 = mi.validate_path_anchor("/mnt/zt/disk4/archive", is_remote=True, host_label="gpu81", entries=entries_52, check_access=False)
+        self.assertEqual(e81_d4.mount_scope, "scoped")
+
+        # Wrong NFS server IP or wrong export -> fail-closed
+        bad_src_mi = mi.parse_mountinfo(
+            "25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw\n"
+            "110 25 0:42 / /mnt/disk3/zengzhitao rw,noatime - nfs4 10.0.0.99:/mnt/disk3/zengzhitao rw\n"
+            "111 25 0:43 / /mnt/zt/disk4 rw,noatime - nfs4 172.28.4.16:/mnt/disk4 rw\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "mismatch"):
+            mi.validate_path_anchor("/mnt/disk3/zengzhitao/run1", is_remote=True, host_label="gpu03", entries=bad_src_mi, check_access=False)
+        with self.assertRaisesRegex(RuntimeError, "mismatch"):
+            mi.validate_path_anchor("/mnt/zt/disk4/sub", is_remote=True, host_label="gpu52", entries=bad_src_mi, check_access=False)
+
+        # GPU16 wrong bind root -> fail-closed
+        bad_g16_mi = mi.parse_mountinfo(
+            "25 1 253:0 / / rw,relatime - ext4 /dev/mapper/root rw\n"
+            "3051 25 259:0 /wrong-root /mnt/zt/disk4 rw,relatime - ext4 /dev/nvme0 rw\n"
+            "2331 25 259:0 /wrong-local /mnt/zt/local rw,relatime - ext4 /dev/nvme0 rw\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "wrong mountinfo root"):
+            mi.validate_path_anchor("/mnt/zt/disk4/x", is_remote=False, host_label="gpu16", entries=bad_g16_mi, check_access=False)
+        with self.assertRaisesRegex(RuntimeError, "wrong mountinfo root"):
+            mi.validate_path_anchor("/mnt/zt/local/runtimes", is_remote=False, host_label="gpu16", entries=bad_g16_mi, check_access=False)
 
 
 class NamespaceHardeningTests(unittest.TestCase):
@@ -320,6 +369,48 @@ class NamespaceHardeningTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("USERNS_OK", proc.stdout)
 
+    @unittest.skipUnless(_can_unshare_userns(), "Requires Linux rootless user namespaces")
+    def test_real_userns_drop_capabilities_blocks_ro_remount_escape(self):
+        """P0-1 regression: dropping userns capabilities prevents payload from running mount -o remount,bind,rw."""
+        for rel in ("remote-runtime/namespace.py", "control/housing-v3-ds41-20261023/ds41_namespace.py"):
+            with self.subTest(module=rel):
+                script = (
+                    "import importlib.util, os, subprocess, tempfile\n"
+                    "from pathlib import Path\n"
+                    f"spec = importlib.util.spec_from_file_location('ns', {str(ROOT / rel)!r})\n"
+                    "ns = importlib.util.module_from_spec(spec); spec.loader.exec_module(ns)\n"
+                    "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+                    "d = Path(tempfile.mkdtemp())\n"
+                    "src = d / 'rw_src'; src.mkdir()\n"
+                    "subprocess.run(['mount', '-t', 'tmpfs', '-o', 'size=4M', 'tmpfs', str(src)], check=True)\n"
+                    "root = d / 'root'; root.mkdir()\n"
+                    "subprocess.run(['mount', '-t', 'tmpfs', '-o', 'size=16M', 'tmpfs', str(root)], check=True)\n"
+                    "tgt = root / 'ro_tgt'\n"
+                    "ns.mount(src, tgt, readonly=True)\n"
+                    "ns._drop_capabilities()\n"
+                    "st = {k.strip(): v.strip() for ln in Path('/proc/self/status').read_text().splitlines() if ':' in ln for k, v in [ln.split(':', 1)]}\n"
+                    "assert int(st['CapEff'], 16) == 0, st['CapEff']\n"
+                    "assert int(st['CapPrm'], 16) == 0, st['CapPrm']\n"
+                    "assert int(st['CapInh'], 16) == 0, st['CapInh']\n"
+                    "assert st.get('NoNewPrivs') == '1', st.get('NoNewPrivs')\n"
+                    "rm = subprocess.run(['mount', '-o', 'remount,bind,rw', str(tgt)], capture_output=True, text=True)\n"
+                    "assert rm.returncode != 0, f'remount rw unexpectedly succeeded: {rm.stdout} {rm.stderr}'\n"
+                    "try:\n"
+                    "  (tgt / 'escape.txt').write_text('pwn')\n"
+                    "  raise AssertionError('write after dropped caps unexpectedly succeeded')\n"
+                    "except OSError as e:\n"
+                    "  assert e.errno == 30, e\n"
+                    "print('CAP_DROP_OK')\n"
+                )
+                proc = subprocess.run(
+                    ["unshare", "--user", "--map-root-user", "--mount", sys.executable, "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn("CAP_DROP_OK", proc.stdout)
+
 
 class Gpu52JobDisk4AndGpuSchedTests(unittest.TestCase):
     def test_gpu52_job_disk4_default_denied_and_controlled_subdir_whitelist(self):
@@ -371,6 +462,58 @@ class Gpu52JobDisk4AndGpuSchedTests(unittest.TestCase):
                 worker.resolve_disk4_writable_mounts(
                     {"disk4_writable_subdirs": ["archive-runs/sym/sub"]}, {}, {"disk4_writable_allowlist": ["archive-runs"]}, disk4_root=str(d4)
                 )
+
+            # 4) P0-2: Missing or empty deployment allowlist MUST fail-closed and MUST NOT mkdir!
+            for dep_cfg in ({}, {"disk4_writable_allowlist": []}, {"allowed_disk4_subdirs": []}):
+                for field in ("disk4_writable_subdirs", "writable_archive_paths"):
+                    target_sub = d4 / "should-not-exist-dir"
+                    with self.subTest(dep_cfg=dep_cfg, field=field):
+                        with patch.dict(os.environ, {"RSI_DISK4_WRITABLE_ALLOWLIST": ""}, clear=False):
+                            with self.assertRaisesRegex(ValueError, "allowlist"):
+                                worker.resolve_disk4_writable_mounts(
+                                    {field: ["should-not-exist-dir"]}, {}, dep_cfg, disk4_root=str(d4)
+                                )
+                        self.assertFalse(target_sub.exists())
+
+            # 5) P0-2: Support deployment allowlist aliases + writable_archive_paths request alias
+            res_alias1 = worker.resolve_disk4_writable_mounts(
+                {"writable_archive_paths": ["exp-out/run1"]},
+                {},
+                {"allowed_disk4_subdirs": ["exp-out"]},
+                disk4_root=str(d4),
+            )
+            self.assertEqual(res_alias1, [str(d4 / "exp-out/run1")])
+            res_alias2 = worker.resolve_disk4_writable_mounts(
+                {"writable_archive_paths": ["pref-out/run2"]},
+                {},
+                {"allowed_archive_prefixes": ["pref-out"]},
+                disk4_root=str(d4),
+            )
+            self.assertEqual(res_alias2, [str(d4 / "pref-out/run2")])
+            with patch.dict(os.environ, {"RSI_DISK4_WRITABLE_ALLOWLIST": "env-ok"}, clear=False):
+                res_env = worker.resolve_disk4_writable_mounts(
+                    {"disk4_writable_subdirs": ["env-ok/r3"]}, {}, {}, disk4_root=str(d4)
+                )
+                self.assertEqual(res_env, [str(d4 / "env-ok/r3")])
+
+    def test_gpu52_job_handle_validates_mountinfo_before_mkdir(self):
+        """P0-3 regression: gpu52_job.handle fails closed on bad /mnt/disk3 mountinfo BEFORE creating workspaces/jobs."""
+        worker = _load("gpu52_job_mi_p2", "remote-runtime/gpu52_job.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad_mi = root / "bad_mountinfo"
+            bad_mi.write_text("25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw\n", encoding="utf-8")
+            fake_base = Path("/mnt/disk3/zengzhitao/nonexistent-p0-3-check-dir")
+            req = {
+                "cid": "c-fail-early", "name": "job-mi", "op": "start",
+                "gpu": "0", "gpu_limit_mib": 1024, "deadline_epoch": time.time() + 60,
+                "command": ["/usr/bin/python3", "train.py"],
+            }
+            with patch.object(worker, "BASE", fake_base), \
+                 patch.dict(os.environ, {"RSI_MOUNTINFO_PATH": str(bad_mi), "RSI_HOST_LABEL": "gpu03"}):
+                with self.assertRaisesRegex(RuntimeError, "(?i)not mounted"):
+                    worker.handle(req)
+            self.assertFalse(fake_base.exists())
 
     def test_gpu_sched_cleans_invalid_disk2_path_and_supports_ssh_field_and_mountinfo_guard(self):
         sched_src = (ROOT / "control/kaggle19-baseline-20261024/gpu_sched.py").read_text(encoding="utf-8")

@@ -5,13 +5,17 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 from typing import Mapping, Sequence
 
 DEFAULT_LOCAL_ROOT = "/mnt/zt/local"
 DEFAULT_DISK4_ROOT = "/mnt/zt/disk4"
+DEFAULT_NFS_SERVER = "172.28.4.16"
 NFS_FSTYPES = frozenset({"nfs", "nfs4"})
 AUTOFS_FSTYPES = frozenset({"autofs"})
+LOCAL_FSTYPES = frozenset({"ext4", "xfs", "btrfs", "zfs"})
+GPU16_BIND_FSTYPES = frozenset({"ext4", "xfs"})
 PRESERVED_VFS_MOUNT_FLAGS = (
     "nosuid",
     "nodev",
@@ -37,6 +41,7 @@ class MountEntry:
     fs_type: str
     mount_source: str
     super_options: tuple[str, ...]
+    mount_scope: str = "scoped"
 
     @property
     def is_ro(self) -> bool:
@@ -57,6 +62,44 @@ def norm_abs_path(path: str | Path) -> str:
     if not raw or not raw.startswith("/") or "\x00" in raw:
         raise ValueError(f"Expected absolute path without NUL bytes: {path!r}")
     return os.path.normpath("/" + raw.lstrip("/"))
+
+
+def norm_nfs_source(source: str) -> str:
+    """Normalize an NFS mount source (`host:/path/`) by stripping trailing slashes on export path."""
+    raw = str(source or "").strip()
+    if ":" not in raw:
+        return raw.rstrip("/") or "/"
+    host, exp = raw.split(":", 1)
+    if exp.startswith("/"):
+        exp = os.path.normpath("/" + exp.lstrip("/"))
+    return f"{host.strip()}:{exp}"
+
+
+def detect_host_label(explicit: str | None = None, env: Mapping[str, str] | None = None) -> str:
+    """Resolve canonical host label ('gpu16', 'gpu52', 'gpu03', 'gpu81', or '') without guessing whole-disk compat."""
+    src = os.environ if env is None else env
+    raw = str(explicit or src.get("RSI_HOST_LABEL") or "").strip().lower()
+    if raw:
+        tail = raw.rsplit("@", 1)[-1]
+        return {
+            "172.28.4.16": "gpu16", "gpu16": "gpu16",
+            "172.28.4.52": "gpu52", "gpu52": "gpu52",
+            "172.28.4.3": "gpu03", "gpu03": "gpu03", "gpu3": "gpu03",
+            "172.28.4.81": "gpu81", "gpu81": "gpu81",
+        }.get(tail, raw)
+    try:
+        hn = socket.gethostname().strip().lower()
+    except OSError:
+        return ""
+    for pattern, label in (
+        (r"(?:^|-)gpu-?0*16(?:$|-|\.)", "gpu16"),
+        (r"(?:^|-)gpu-?0*52(?:$|-|\.)", "gpu52"),
+        (r"(?:^|-)gpu-?0*3(?:$|-|\.)", "gpu03"),
+        (r"(?:^|-)gpu-?0*81(?:$|-|\.)", "gpu81"),
+    ):
+        if re.search(pattern, hn):
+            return label
+    return ""
 
 
 def resolve_local_root(env: Mapping[str, str] | None = None) -> Path:
@@ -197,6 +240,21 @@ def _check_path_accessible(path: str, *, require_dir: bool = False) -> None:
         )
 
 
+def _with_scope(entry: MountEntry, scope: str) -> MountEntry:
+    return MountEntry(
+        mount_id=entry.mount_id,
+        parent_id=entry.parent_id,
+        dev=entry.dev,
+        root=entry.root,
+        mount_point=entry.mount_point,
+        mount_options=entry.mount_options,
+        fs_type=entry.fs_type,
+        mount_source=entry.mount_source,
+        super_options=entry.super_options,
+        mount_scope=scope,
+    )
+
+
 def validate_anchor(
     path: str | Path,
     *,
@@ -206,39 +264,70 @@ def validate_anchor(
     check_access: bool = True,
     require_dir: bool = False,
     expected_mountpoint: str | Path | None = None,
+    expected_source: str | None = None,
+    expected_root: str | None = None,
+    allow_whole_disk_gpu52_compat: bool = False,
     resolve_symlinks: bool = False,
 ) -> MountEntry:
     """Fail-closed mountinfo + accessibility validation for a storage anchor.
 
-    Supported roles:
-    - 'remote_nfs': remote shared NFS mount (fstype in {'nfs', 'nfs4'}, mountpoint != '/', not autofs).
-    - 'remote_local': remote independent local mount (mountpoint != '/', fstype not NFS/autofs).
-    - 'gpu16_bind': GPU16 local ext4 non-recursive bind mount with its own mountpoint (!= '/').
-    - 'local_disk': mounted non-root, non-autofs filesystem (e.g. /mnt/disk{1..4} on GPU16).
+    Always parses /proc/self/mountinfo BEFORE any stat/access call so autofs is never triggered.
     """
     norm = norm_abs_path(path)
     parsed = list(entries) if entries is not None else read_mountinfo(mountinfo_path)
-    entry = find_mount_for_path(norm, parsed, resolve_symlinks=resolve_symlinks)
+    # Never resolve symlinks via filesystem before rejecting autofs on the logical path.
+    entry = find_mount_for_path(norm, parsed, resolve_symlinks=False)
     if entry is None:
         raise RuntimeError(f"No mountinfo entry found for anchor {norm}")
     if entry.fs_type in AUTOFS_FSTYPES:
         raise RuntimeError(
             f"Anchor {norm} resolved to autofs placeholder at {entry.mount_point} (fail-closed)"
         )
+    if resolve_symlinks:
+        entry = find_mount_for_path(norm, parsed, resolve_symlinks=True)
+        if entry is None:
+            raise RuntimeError(f"No mountinfo entry found for resolved anchor {norm}")
+        if entry.fs_type in AUTOFS_FSTYPES:
+            raise RuntimeError(
+                f"Resolved anchor {norm} hit autofs placeholder at {entry.mount_point} (fail-closed)"
+            )
     if entry.mount_point == "/":
         raise RuntimeError(
             f"Anchor {norm} is NOT mounted (fell back to root '/' fstype={entry.fs_type}; possible nofail empty directory)"
         )
 
+    mount_scope = "scoped"
     if role == "remote_nfs":
         if entry.fs_type not in NFS_FSTYPES:
             raise RuntimeError(
                 f"Remote NFS anchor {norm} has unexpected fstype={entry.fs_type!r} at {entry.mount_point} (expected nfs/nfs4)"
             )
-    elif role == "remote_local":
-        if entry.fs_type in NFS_FSTYPES:
+        actual_src = norm_nfs_source(entry.mount_source)
+        exp_mp = norm_abs_path(expected_mountpoint) if expected_mountpoint is not None else None
+        exp_src = norm_nfs_source(expected_source) if expected_source is not None else None
+        matched_scoped = (exp_mp is None or entry.mount_point == exp_mp) and (exp_src is None or actual_src == exp_src)
+        matched_gpu52_compat = (
+            allow_whole_disk_gpu52_compat
+            and exp_mp == "/mnt/disk3/zengzhitao"
+            and entry.mount_point == "/mnt/disk3"
+            and actual_src == f"{DEFAULT_NFS_SERVER}:/mnt/disk3"
+        )
+        if matched_scoped:
+            mount_scope = "scoped"
+        elif matched_gpu52_compat:
+            mount_scope = "whole_disk_gpu52_compat"
+        else:
             raise RuntimeError(
-                f"Remote local anchor {norm} resolved to NFS ({entry.fs_type} at {entry.mount_point}); expected independent local filesystem"
+                f"Remote NFS anchor {norm} mismatch: got mountpoint={entry.mount_point!r} source={actual_src!r} "
+                f"(expected mountpoint={exp_mp!r} source={exp_src!r}"
+                + (" or gpu52 whole-disk /mnt/disk3" if allow_whole_disk_gpu52_compat else "")
+                + ")"
+            )
+    elif role == "remote_local":
+        if entry.fs_type not in LOCAL_FSTYPES:
+            raise RuntimeError(
+                f"Remote local anchor {norm} has disallowed fstype={entry.fs_type!r} at {entry.mount_point} "
+                f"(expected one of {sorted(LOCAL_FSTYPES)})"
             )
         if expected_mountpoint is not None:
             exp_mp = norm_abs_path(expected_mountpoint)
@@ -247,26 +336,87 @@ def validate_anchor(
                     f"Remote local anchor {norm} resolved to {entry.mount_point} instead of dedicated mountpoint {exp_mp}"
                 )
     elif role == "gpu16_bind":
-        if entry.fs_type != "ext4":
+        if entry.fs_type not in GPU16_BIND_FSTYPES:
             raise RuntimeError(
-                f"GPU16 bind anchor {norm} has unexpected fstype={entry.fs_type!r} at {entry.mount_point} (expected ext4)"
+                f"GPU16 bind anchor {norm} has unexpected fstype={entry.fs_type!r} at {entry.mount_point} (expected ext4/xfs)"
             )
         exp_mp = norm_abs_path(expected_mountpoint or norm)
         if entry.mount_point != exp_mp:
             raise RuntimeError(
                 f"GPU16 bind anchor {norm} is not independently mounted at {exp_mp} (resolved to {entry.mount_point})"
             )
+        if expected_root is not None:
+            actual_root = norm_abs_path(entry.root) if entry.root.startswith("/") else entry.root
+            exp_r = norm_abs_path(expected_root)
+            if actual_root != exp_r:
+                raise RuntimeError(
+                    f"GPU16 bind anchor {norm} has wrong mountinfo root={entry.root!r} (expected {exp_r!r})"
+                )
     elif role == "local_disk":
-        if entry.fs_type in NFS_FSTYPES:
+        if entry.fs_type not in LOCAL_FSTYPES:
             raise RuntimeError(
-                f"Local disk anchor {norm} resolved to NFS ({entry.fs_type} at {entry.mount_point})"
+                f"Local disk anchor {norm} has unexpected fstype={entry.fs_type!r} at {entry.mount_point} (expected local fs)"
             )
+        if expected_mountpoint is not None:
+            exp_mp = norm_abs_path(expected_mountpoint)
+            if entry.mount_point != exp_mp:
+                raise RuntimeError(
+                    f"Local disk anchor {norm} resolved to {entry.mount_point} instead of {exp_mp}"
+                )
     else:
         raise ValueError(f"Unknown anchor role: {role!r}")
 
     if check_access:
         _check_path_accessible(norm, require_dir=require_dir)
-    return entry
+    return _with_scope(entry, mount_scope)
+
+
+def classify_anchor_spec(
+    path: str | Path,
+    *,
+    is_remote: bool,
+    host_label: str | None = None,
+    local_root: str | Path | None = None,
+    disk4_root: str | Path | None = None,
+) -> dict | None:
+    """Return exact expected mountinfo policy dict for a `/mnt/...` path, or None for non-/mnt paths."""
+    norm = norm_abs_path(path)
+    lr = norm_abs_path(local_root or resolve_local_root())
+    d4 = norm_abs_path(disk4_root or os.environ.get("RSI_DISK4_ROOT") or DEFAULT_DISK4_ROOT)
+    hlabel = detect_host_label(host_label) if is_remote else "gpu16"
+
+    if _is_same_or_under(norm, lr):
+        if is_remote:
+            return {"role": "remote_local", "expected_mountpoint": lr}
+        return {
+            "role": "gpu16_bind",
+            "expected_mountpoint": lr,
+            "expected_root": "/zengzhitao-local" if lr == DEFAULT_LOCAL_ROOT else None,
+        }
+    if _is_same_or_under(norm, d4):
+        if is_remote:
+            return {
+                "role": "remote_nfs",
+                "expected_mountpoint": d4,
+                "expected_source": f"{DEFAULT_NFS_SERVER}:/mnt/disk4/zengzhitao",
+            }
+        return {
+            "role": "gpu16_bind",
+            "expected_mountpoint": d4,
+            "expected_root": "/zengzhitao" if d4 == DEFAULT_DISK4_ROOT else None,
+        }
+    if _is_same_or_under(norm, "/mnt/disk3/zengzhitao"):
+        if is_remote:
+            return {
+                "role": "remote_nfs",
+                "expected_mountpoint": "/mnt/disk3/zengzhitao",
+                "expected_source": f"{DEFAULT_NFS_SERVER}:/mnt/disk3/zengzhitao",
+                "allow_whole_disk_gpu52_compat": hlabel == "gpu52",
+            }
+        return {"role": "local_disk", "expected_mountpoint": "/mnt/disk3"}
+    if norm.startswith("/mnt/"):
+        return {"role": "remote_local" if is_remote else "local_disk"}
+    return None
 
 
 def classify_anchor_role(
@@ -275,44 +425,45 @@ def classify_anchor_role(
     is_remote: bool,
     local_root: str | Path | None = None,
 ) -> tuple[str | None, str | None]:
-    """Return (role, expected_mountpoint) for known /mnt storage anchors, or (None, None) for non-/mnt paths."""
-    norm = norm_abs_path(path)
-    lr = norm_abs_path(local_root or resolve_local_root())
-    d4 = norm_abs_path(os.environ.get("RSI_DISK4_ROOT") or DEFAULT_DISK4_ROOT)
-
-    if _is_same_or_under(norm, lr):
-        return ("remote_local" if is_remote else "gpu16_bind"), lr
-    if _is_same_or_under(norm, d4):
-        return ("remote_nfs" if is_remote else "gpu16_bind"), d4
-    if _is_same_or_under(norm, "/mnt/disk3/zengzhitao"):
-        return ("remote_nfs" if is_remote else "local_disk"), None
-    if norm.startswith("/mnt/"):
-        return ("remote_local" if is_remote else "local_disk"), None
-    return None, None
+    spec = classify_anchor_spec(path, is_remote=is_remote, local_root=local_root)
+    if spec is None:
+        return None, None
+    return spec["role"], spec.get("expected_mountpoint")
 
 
 def validate_path_anchor(
     path: str | Path,
     *,
     is_remote: bool,
+    host_label: str | None = None,
     entries: Sequence[MountEntry] | None = None,
     mountinfo_path: str | Path = "/proc/self/mountinfo",
     check_access: bool = True,
     require_dir: bool = False,
     local_root: str | Path | None = None,
+    disk4_root: str | Path | None = None,
 ) -> MountEntry | None:
-    """Validate `/mnt/...` path against its expected mountinfo anchor policy; no-op for non-/mnt temp paths."""
-    role, exp_mp = classify_anchor_role(path, is_remote=is_remote, local_root=local_root)
-    if role is None:
+    """Validate `/mnt/...` path against exact host mountinfo policy; no-op for non-/mnt temp paths."""
+    spec = classify_anchor_spec(
+        path,
+        is_remote=is_remote,
+        host_label=host_label,
+        local_root=local_root,
+        disk4_root=disk4_root,
+    )
+    if spec is None:
         if check_access:
             _check_path_accessible(norm_abs_path(path), require_dir=require_dir)
         return None
     return validate_anchor(
         path,
-        role=role,
+        role=spec["role"],
         entries=entries,
         mountinfo_path=mountinfo_path,
         check_access=check_access,
         require_dir=require_dir,
-        expected_mountpoint=exp_mp,
+        expected_mountpoint=spec.get("expected_mountpoint"),
+        expected_source=spec.get("expected_source"),
+        expected_root=spec.get("expected_root"),
+        allow_whole_disk_gpu52_compat=bool(spec.get("allow_whole_disk_gpu52_compat", False)),
     )

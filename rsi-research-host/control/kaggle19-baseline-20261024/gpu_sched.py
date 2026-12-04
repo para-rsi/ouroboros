@@ -49,7 +49,7 @@ def _resolve_local_root(env=None):
     return _mountinfo_mod().resolve_local_root(env)
 
 
-def _validate_anchor_path(path, *, is_remote=False, mountinfo_path='/proc/self/mountinfo', check_access=True, local_root=None):
+def _validate_anchor_path(path, *, is_remote=False, host_label=None, mountinfo_path='/proc/self/mountinfo', check_access=True, local_root=None):
     """Fail-closed /proc/self/mountinfo + accessibility check for /mnt storage anchors."""
     p_str = str(path)
     if not p_str.startswith('/mnt/'):
@@ -58,6 +58,7 @@ def _validate_anchor_path(path, *, is_remote=False, mountinfo_path='/proc/self/m
     return mi.validate_path_anchor(
         p_str,
         is_remote=is_remote,
+        host_label=host_label,
         mountinfo_path=mountinfo_path,
         check_access=check_access,
         local_root=local_root,

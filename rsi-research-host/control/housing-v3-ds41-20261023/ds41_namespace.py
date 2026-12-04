@@ -1,11 +1,58 @@
 """Minimal filesystem/network boundary adapted from the working native pilot."""
 from pathlib import Path
-import json,os,re,sys,socket,socketserver,select,threading,subprocess,time
+import ctypes,json,os,re,sys,socket,socketserver,select,threading,subprocess,time
 
 _OCTAL_RE=re.compile(r'\\([0-7]{3})')
 _PRESERVED_VFS_FLAGS=('nosuid','nodev','noexec','noatime','nodiratime','relatime','strictatime','nosymfollow')
 _SYSFS_PSEUDO_FSTYPES=frozenset({'tracefs','debugfs','securityfs','pstore','bpf','configfs','efivarfs','fusectl'})
 _SYSTEM_PREFIXES=frozenset({'/','/usr','/bin','/sbin','/lib','/lib64','/etc','/tmp','/proc','/dev'})
+
+def _drop_capabilities():
+ """Drop all Linux capabilities (ambient, bounding, effective/permitted/inheritable) and set PR_SET_NO_NEW_PRIVS."""
+ libc=ctypes.CDLL(None,use_errno=True)
+ prctl=libc.prctl
+ prctl.argtypes=[ctypes.c_int,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong]
+ prctl.restype=ctypes.c_int
+ PR_CAPBSET_DROP=24
+ PR_SET_NO_NEW_PRIVS=38
+ PR_CAP_AMBIENT=47
+ PR_CAP_AMBIENT_CLEAR_ALL=4
+ if prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0:
+  err=ctypes.get_errno()
+  raise OSError(err,f'prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}')
+ if prctl(PR_CAP_AMBIENT,PR_CAP_AMBIENT_CLEAR_ALL,0,0,0)!=0:
+  err=ctypes.get_errno()
+  if err!=22:
+   raise OSError(err,f'prctl(PR_CAP_AMBIENT_CLEAR_ALL) failed: {os.strerror(err)}')
+ try:
+  last_cap=int(Path('/proc/sys/kernel/cap_last_cap').read_text().strip())
+ except (OSError,ValueError):
+  last_cap=63
+ for cap in range(last_cap+1):
+  if prctl(PR_CAPBSET_DROP,cap,0,0,0)!=0:
+   err=ctypes.get_errno()
+   if err==22:break
+   raise OSError(err,f'prctl(PR_CAPBSET_DROP,{cap}) failed: {os.strerror(err)}')
+ class _CapHeader(ctypes.Structure):
+  _fields_=[('version',ctypes.c_uint32),('pid',ctypes.c_int32)]
+ class _CapData(ctypes.Structure):
+  _fields_=[('effective',ctypes.c_uint32),('permitted',ctypes.c_uint32),('inheritable',ctypes.c_uint32)]
+ hdr=_CapHeader(0x20080522,0)
+ data=(_CapData*2)()
+ capset=libc.capset
+ capset.argtypes=[ctypes.POINTER(_CapHeader),ctypes.POINTER(_CapData)]
+ capset.restype=ctypes.c_int
+ if capset(ctypes.byref(hdr),data)!=0:
+  err=ctypes.get_errno()
+  raise OSError(err,f'capset failed: {os.strerror(err)}')
+ status_text=Path('/proc/self/status').read_text(encoding='utf-8',errors='replace')
+ for field in ('CapEff:','CapPrm:','CapInh:'):
+  for line in status_text.splitlines():
+   if line.startswith(field):
+    val=line.split(':',1)[1].strip()
+    if int(val,16)!=0:
+     raise RuntimeError(f'Capability drop verification failed: {field} {val}')
+    break
 
 def _norm_abs(path):
  return os.path.normpath('/'+str(path).lstrip('/'))
@@ -339,6 +386,7 @@ def main():
  if j.get('tool_memory_gib'):
   import resource
   size=j['tool_memory_gib']*1024**3;resource.setrlimit(resource.RLIMIT_DATA,(size,size))
+ _drop_capabilities()
  completed=subprocess.run(j['command'],input=j.get('prompt',''),text=True,env=env)
  if j.get('exit_receipt_fd') is not None:
   os.write(j['exit_receipt_fd'],json.dumps({'exit_code':completed.returncode,'ended_epoch':time.time()}).encode())
