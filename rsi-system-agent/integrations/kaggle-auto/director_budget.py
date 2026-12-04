@@ -44,6 +44,36 @@ def _should_bypass_proxy(url):
     return False
 
 
+def _is_localhost_url(url):
+    host = (urlsplit(str(url or '')).hostname or '').strip().lower().rstrip('.')
+    return host in _DIRECT_UPSTREAM_HOSTS
+
+
+def _select_upstream_api_key(target_base, *, primary_key, fallback_key=None, is_fallback=False, env=None):
+    """Bind local vs remote/cloud credential slots strictly by target endpoint URL."""
+    src = os.environ if env is None else env
+    local_slot = str(src.get('KAGGLE_AUTO_LOCAL_API_KEY') or '').strip()
+    remote_slot = str(src.get('KAGGLE_AUTO_REMOTE_API_KEY') or '').strip()
+    fb_key = str(fallback_key or '').strip()
+    pri_key = str(primary_key or '').strip()
+    is_local = _is_localhost_url(target_base)
+    if is_fallback:
+        if is_local:
+            return local_slot or fb_key or pri_key
+        if remote_slot:
+            return remote_slot
+        if fb_key and fb_key != local_slot:
+            return fb_key
+        return pri_key if pri_key and pri_key != local_slot else ''
+    if is_local:
+        return pri_key or local_slot
+    # Remote/cloud endpoint (e.g. https://cloud.phanthy.com/phanrouter):
+    # never send the local-only API key when primary_key equals the local slot.
+    if local_slot and pri_key == local_slot:
+        return remote_slot or (fb_key if fb_key and fb_key != local_slot else '')
+    return pri_key or remote_slot or fb_key
+
+
 def _open_upstream(req, *, timeout):
     if _should_bypass_proxy(req.full_url):
         return _DIRECT_OPENER.open(req, timeout=timeout)
@@ -619,10 +649,21 @@ class ModelBudget:
                 primary_base = active_model_cfg.get('base_url') or budget.config['model']['base_url']
                 fallback_base = active_model_cfg.get('fallback_base_url') or budget.config['model'].get('fallback_base_url')
                 fallback_upstream_model = active_model_cfg.get('fallback_upstream_model') or budget.config['model'].get('fallback_upstream_model')
-                fallback_key = os.environ.get('KAGGLE_AUTO_FALLBACK_API_KEY')
+                fallback_key = _select_upstream_api_key(
+                    fallback_base, primary_key=key, fallback_key=os.environ.get('KAGGLE_AUTO_FALLBACK_API_KEY'), is_fallback=True
+                ) if fallback_base else os.environ.get('KAGGLE_AUTO_FALLBACK_API_KEY')
                 use_fallback = bool(fallback_base and fallback_key and time.time() < budget.primary_exhausted_until.get(primary_base, 0.0))
                 active_base = fallback_base if use_fallback else primary_base
-                active_key = fallback_key if use_fallback else key
+                active_key = (
+                    fallback_key
+                    if use_fallback
+                    else _select_upstream_api_key(
+                        primary_base,
+                        primary_key=key,
+                        fallback_key=os.environ.get('KAGGLE_AUTO_FALLBACK_API_KEY'),
+                        is_fallback=False,
+                    )
+                )
                 record['upstream'] = 'fallback' if use_fallback else 'primary'
 
                 def _fallback_body():

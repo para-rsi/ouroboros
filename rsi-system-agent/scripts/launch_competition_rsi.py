@@ -58,14 +58,24 @@ PERSISTENT_GPU52_PYTHON = Path("/mnt/disk3/zengzhitao/rsi-competition-20261126/s
 _ENVEDA_ONLY_GPU52_MOUNT = "/mnt/disk0/zzt/rsi-lab/enveda-py311-local"
 
 
-def _resolve_gpu52_base_mounts(base_mounts, *, competition: str = "", persistent_wrapper: Path = PERSISTENT_GPU52_PYTHON):
-    """Resolve GPU52 default mounts: replace deleted legacy wrapper and omit Enveda-only mount for non-Enveda tasks."""
+def _resolve_gpu52_base_mounts(
+    base_mounts,
+    *,
+    competition: str = "",
+    persistent_wrapper: Path = PERSISTENT_GPU52_PYTHON,
+    keep_obsolete: bool = False,
+):
+    """Resolve GPU52 mounts: drop obsolete legacy paths by default, replace deleted legacy wrapper, and omit Enveda-only mount for non-Enveda tasks."""
     pw = Path(persistent_wrapper)
     use_persistent = pw.is_file() and not Path(LEGACY_GPU52_PYTHON).is_file()
     comp_l = str(competition or "").strip().lower()
     is_enveda = (not comp_l) or ("enveda" in comp_l) or ("casmi" in comp_l)
+    obsolete = set() if keep_obsolete else set(competition_preflight.OBSOLETE_LEGACY_GPU52_MOUNTS) - {LEGACY_GPU52_PYTHON}
     out = []
     for item in base_mounts:
+        src = str(item.get("source") or "") if isinstance(item, dict) else str(item or "")
+        if src in obsolete:
+            continue
         if isinstance(item, str) and item == _ENVEDA_ONLY_GPU52_MOUNT and not is_enveda:
             continue
         if isinstance(item, dict) and str(item.get("source") or "") == _ENVEDA_ONLY_GPU52_MOUNT and not is_enveda:
@@ -83,7 +93,7 @@ def _probe_remote_anchor_readonly_paths(
     *,
     offline_dry_run: bool = False,
 ) -> dict:
-    """Verify anchor_readonly_path readability on remote GPU hosts WITHOUT writing them to shared mounts.json."""
+    """Verify anchor_readonly_path readability and /proc/self/mountinfo anchors on GPU hosts WITHOUT writing them to shared mounts.json."""
     clean_anchors = [str(Path(p).resolve()) for p in (anchor_paths or []) if str(p or "").strip()]
     if not clean_anchors or not gpu_pool_policy:
         return {"ok": True, "checked": 0, "hosts": {}}
@@ -93,36 +103,33 @@ def _probe_remote_anchor_readonly_paths(
     pol = json.loads(pol_path.read_text(encoding="utf-8"))
     hosts = pol.get("hosts") if isinstance(pol.get("hosts"), dict) else {}
     checked_hosts: dict[str, dict] = {}
-    probe_py = (
-        "import json, os, stat, sys\n"
-        "paths, g03 = json.loads(sys.argv[1]), sys.argv[2] == '1'\n"
-        "missing, denied, bad = [], [], []\n"
-        "for src in paths:\n"
-        "  rp = os.path.normpath('/' + os.path.realpath(src).lstrip('/'))\n"
-        "  if g03 and (rp == '/mnt/disk0' or rp.startswith('/mnt/disk0/')): bad.append(f'{src}->{rp}'); continue\n"
-        "  try: st = os.stat(src)\n"
-        "  except PermissionError: denied.append(src); continue\n"
-        "  except (FileNotFoundError, NotADirectoryError): missing.append(src); continue\n"
-        "  is_d = stat.S_ISDIR(st.st_mode)\n"
-        "  if not os.access(src, (os.R_OK | os.X_OK) if is_d else os.R_OK): denied.append(src)\n"
-        "if bad: sys.exit(f'Cross-host GPU52 anchor mount forbidden: {bad}')\n"
-        "if denied: sys.exit(f'anchor_permission_denied: {denied}')\n"
-        "if missing: sys.exit(f'anchor_missing: {missing}')\n"
-        "print(json.dumps({'ok': True, 'checked': len(paths)}))\n"
-    )
+    local_root = str(competition_preflight.resolve_local_root())
+    disk4_root = str(os.environ.get("RSI_DISK4_ROOT") or competition_preflight.DEFAULT_DISK4_ROOT)
+    probe_py = competition_preflight._build_remote_anchor_probe_py()
     for label, hcfg in hosts.items():
         if not isinstance(hcfg, dict) or not hcfg.get("enabled", True):
             continue
-        remote_host = str(hcfg.get("host") or "").strip()
+        lbl = str(label or "").strip().lower()
+        remote_host = competition_preflight._resolve_host_endpoint(label, hcfg, allow_env_gpu52=True)
         if not remote_host:
+            if lbl == "gpu16":
+                competition_preflight.validate_gpu16_local_anchors(
+                    clean_anchors,
+                    local_root=local_root,
+                    disk4_root=disk4_root,
+                    require_zt_binds=True,
+                    require_disk3=True,
+                )
+                checked_hosts[label] = {"ok": True, "host": "local", "checked": len(clean_anchors)}
             continue
         if offline_dry_run:
             checked_hosts[label] = {"ok": True, "skipped": "offline_dry_run", "checked": len(clean_anchors)}
             continue
-        is_g03 = competition_preflight._canon_host(label, remote_host) == "gpu03"
+        host_canon = competition_preflight._canon_host(label, remote_host)
+        is_g03 = host_canon == "gpu03"
         cmd = [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", remote_host,
-            f"/usr/bin/python3 -c {shlex.quote(probe_py)} {shlex.quote(json.dumps(clean_anchors))} {'1' if is_g03 else '0'}",
+            f"/usr/bin/python3 -c {shlex.quote(probe_py)} {shlex.quote(json.dumps(clean_anchors))} {'1' if is_g03 else '0'} {shlex.quote(local_root)} {shlex.quote(disk4_root)} {shlex.quote(host_canon)}",
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if proc.returncode != 0:
@@ -134,8 +141,10 @@ def _probe_remote_anchor_readonly_paths(
 
 
 _RAW_GPU52_BASE_MOUNTS = list(competition_preflight.DEFAULT_GPU52_BASE_MOUNTS)
+_RAW_LEGACY_GPU52_BASE_MOUNTS = list(competition_preflight.LEGACY_GPU52_BASE_MOUNTS)
 DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(_RAW_GPU52_BASE_MOUNTS)
 competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = list(DEFAULT_GPU52_BASE_MOUNTS)
+competition_preflight.LEGACY_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(_RAW_LEGACY_GPU52_BASE_MOUNTS)
 _ensure_worktree_shim = competition_preflight._ensure_worktree_shim
 build_dynamic_gpu_pool_policy = competition_preflight.build_dynamic_gpu_pool_policy
 sanitize_host_env_for_run = competition_preflight.sanitize_host_env_for_run
@@ -792,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exclude-gpu-index", type=int, action="append", default=[], help="Optional GPU index to exclude when using --gpu-host")
     ap.add_argument("--gpu-sched-state", type=Path, default=DEFAULT_GLOBAL_GPU_SCHED_STATE, help=f"Shared global GPU scheduler lease file (default {DEFAULT_GLOBAL_GPU_SCHED_STATE})")
     ap.add_argument("--gpu-pool-policy", default="")
+    ap.add_argument("--runtime-preset", choices=("auto", "local", "legacy"), default=None, help="Remote GPU runtime preset: auto (prefer /mnt/zt/local/runtimes with 14d legacy fallback), local, or legacy")
     ap.add_argument("--gpu-runtime-template", type=Path, default=DEFAULT_GPU_RUNTIME_TEMPLATE, help="Template directory supplying gpu52_job.py and namespace.py for remote GPU pools")
     ap.add_argument("--gpu-mib", type=int, default=75000)
     ap.add_argument("--host-env-file", default="")
@@ -881,17 +891,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.gpu_host and not args.gpu_pool_policy:
         args.gpu_pool_policy = str(build_dynamic_gpu_pool_policy(run_root, args.gpu_host, args.exclude_gpu_index))
     checks = _preflight_four_point(args, args.host_source)
+    g16_local_paths: list[str | Path] = [run_root, *args.readonly_path, *args.anchor_readonly_path]
+    if any(str(p).startswith("/mnt/") for p in g16_local_paths) or Path("/mnt/zt").exists() or Path("/mnt/disk3").exists():
+        checks["gpu16_local_anchors"] = competition_preflight.validate_gpu16_local_anchors(
+            g16_local_paths,
+            require_zt_binds=Path("/mnt/zt").exists(),
+            require_disk3=Path("/mnt/disk3").exists(),
+        )
     competition_preflight.DEFAULT_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(
         _RAW_GPU52_BASE_MOUNTS, competition=args.competition
     )
+    competition_preflight.LEGACY_GPU52_BASE_MOUNTS = _resolve_gpu52_base_mounts(
+        _RAW_LEGACY_GPU52_BASE_MOUNTS, competition=args.competition
+    )
+    probe_kwargs = {
+        "offline_dry_run": bool(args.offline_dry_run),
+        "host_source": args.host_source,
+        "probe_imports": list(getattr(args, "probe_imports", []) or []),
+    }
+    if getattr(args, "runtime_preset", None):
+        probe_kwargs["runtime_preset"] = args.runtime_preset
     checks["gpu_runtime_probe"] = _ensure_gpu_runtime_and_probe(
         run_root,
         args.gpu_pool_policy,
         list(dict.fromkeys(args.readonly_path)),
         args.gpu_runtime_template,
-        offline_dry_run=bool(args.offline_dry_run),
-        host_source=args.host_source,
-        probe_imports=list(getattr(args, "probe_imports", []) or []),
+        **probe_kwargs,
     )
     if args.anchor_readonly_path:
         checks["gpu_anchor_probe"] = _probe_remote_anchor_readonly_paths(
@@ -900,15 +925,17 @@ def main(argv: list[str] | None = None) -> int:
             offline_dry_run=bool(args.offline_dry_run),
         )
     shim_root = _ensure_worktree_shim(run_root, args.agent_source)
-    if args.host_env_file:
+    generated_host_env: dict[str, str] = {}
+    if args.host_env_file or (int(args.gpu_mib) > 0 and args.gpu_pool_policy):
         isolated_env = sanitize_host_env_for_run(
-            Path(args.host_env_file),
+            Path(args.host_env_file) if args.host_env_file else None,
             run_root,
             shim_root=shim_root,
             gpu_pool_policy=args.gpu_pool_policy,
             gpu_sched_state=args.gpu_sched_state,
         )
         args.host_env_file = str(isolated_env)
+        generated_host_env = json.loads(isolated_env.read_text(encoding="utf-8"))
     cfg = build_config(args, args.host_source, args.agent_source, run_root)
     if args.score_command:
         checks["score_command_contract"] = _preflight_score_command_contract(
@@ -970,16 +997,49 @@ def main(argv: list[str] | None = None) -> int:
     if comp_tree_p is not None and comp_tree_p.is_file() and comp_tree_p.stat().st_size > 8192:
         print(f"WARNING: competition tree {comp_tree_p} is {comp_tree_p.stat().st_size} B (>8192 B cap)", file=sys.stderr)
 
+    gateway_urls = [
+        str(m.get("base_url") or "")
+        for m in (cfg.get("model"), cfg.get("director_model"), *(cfg.get("executor_tiers") or {}).values())
+        if isinstance(m, dict) and m.get("base_url")
+    ]
+    prefers_local_primary = any(
+        any(h in u for h in ("127.0.0.1", "localhost", "[::1]")) for u in gateway_urls
+    ) or not gateway_urls
     env_lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
-        'if [ -f "/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env" ]; then set -a; source "/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env"; set +a; fi',
-        'if [ -f "$HOME/.config/phanthy-local-api/api-key" ]; then',
-        '  export KAGGLE_AUTO_API_KEY="$(cat "$HOME/.config/phanthy-local-api/api-key")"',
-        '  export KAGGLE_AUTO_FALLBACK_API_KEY="${KAGGLE_PHANROUTER_API_KEY:-}"',
-        'elif [ -n "${KAGGLE_PHANROUTER_API_KEY:-}" ]; then',
-        '  export KAGGLE_AUTO_API_KEY="${KAGGLE_PHANROUTER_API_KEY}"',
-        '  export KAGGLE_AUTO_FALLBACK_API_KEY="${KAGGLE_PHANROUTER_API_KEY}"',
+        *competition_preflight.render_secret_loader_bash("rsi-lab-kaggle-provider.env", env_var="RSI_KAGGLE_PROVIDER_ENV"),
+        'if [ -z "${KAGGLE_AUTO_LOCAL_API_KEY:-}" ] && [ -f "$HOME/.config/phanthy-local-api/api-key" ]; then',
+        '  export KAGGLE_AUTO_LOCAL_API_KEY="$(cat "$HOME/.config/phanthy-local-api/api-key")"',
+        'fi',
+        'if [ -z "${KAGGLE_AUTO_REMOTE_API_KEY:-}" ] && [ -n "${KAGGLE_PHANROUTER_API_KEY:-}" ]; then',
+        '  export KAGGLE_AUTO_REMOTE_API_KEY="${KAGGLE_PHANROUTER_API_KEY}"',
+        'fi',
+        'if [ -z "${KAGGLE_AUTO_API_KEY:-}" ]; then',
+        *(
+            [
+                '  if [ -n "${KAGGLE_AUTO_LOCAL_API_KEY:-}" ]; then',
+                '    export KAGGLE_AUTO_API_KEY="${KAGGLE_AUTO_LOCAL_API_KEY}"',
+                '  elif [ -n "${KAGGLE_AUTO_REMOTE_API_KEY:-}" ]; then',
+                '    export KAGGLE_AUTO_API_KEY="${KAGGLE_AUTO_REMOTE_API_KEY}"',
+                '  fi',
+            ]
+            if prefers_local_primary
+            else [
+                '  if [ -n "${KAGGLE_AUTO_REMOTE_API_KEY:-}" ]; then',
+                '    export KAGGLE_AUTO_API_KEY="${KAGGLE_AUTO_REMOTE_API_KEY}"',
+                '  elif [ -n "${KAGGLE_AUTO_LOCAL_API_KEY:-}" ]; then',
+                '    export KAGGLE_AUTO_API_KEY="${KAGGLE_AUTO_LOCAL_API_KEY}"',
+                '  fi',
+            ]
+        ),
+        'fi',
+        'if [ -z "${KAGGLE_AUTO_FALLBACK_API_KEY:-}" ]; then',
+        '  if [ -n "${KAGGLE_AUTO_REMOTE_API_KEY:-}" ]; then',
+        '    export KAGGLE_AUTO_FALLBACK_API_KEY="${KAGGLE_AUTO_REMOTE_API_KEY}"',
+        '  elif [ -n "${KAGGLE_AUTO_API_KEY:-}" ]; then',
+        '    export KAGGLE_AUTO_FALLBACK_API_KEY="${KAGGLE_AUTO_API_KEY}"',
+        '  fi',
         'fi',
         'export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,172.28.4.16,172.28.4.52,172.28.4.3,172.28.4.81,cloud.phanthy.com,.phanthy.com}"',
         'export no_proxy="$NO_PROXY"',
@@ -990,6 +1050,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.gpu_pool_policy:
         env_lines.append(f'export RSI_GPU_POOL_POLICY="{Path(args.gpu_pool_policy).resolve()}"')
         env_lines.append(f'export GPU_SCHED_STATE="{Path(args.gpu_sched_state).resolve()}"')
+    for sched_key in (
+        "RSI_GPU_SCAN_HOSTS",
+        "RSI_GPU_REMOTE_POOLS",
+        "RSI_GPU_REMOTE_LABEL",
+        "RSI_GPU_REMOTE_HOST",
+        "RSI_REMOTE_BASE",
+        "RSI_REMOTE_LOCAL_BASE",
+        "RSI_GPU_SHARED_WORKSPACE",
+        "RSI_GPU_EVIDENCE_ROOT",
+    ):
+        val = generated_host_env.get(sched_key)
+        if isinstance(val, str) and val:
+            env_lines.append(f"export {sched_key}={shlex.quote(val)}")
     env_lines.append(
         f'exec "{args.agent_python}" -B -m rsi_agent.director '
         f'--config "{cfg_path}" --run-dir "{run_root / "run"}"'
@@ -1040,7 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
         post_u_lines = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
-            'if [ -f "/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env" ]; then set -a; source "/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env"; set +a; fi',
+            *competition_preflight.render_secret_loader_bash("rsi-lab-kaggle-provider.env", env_var="RSI_KAGGLE_PROVIDER_ENV"),
             'export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:17891}"',
             'export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:17891}"',
             'export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,172.28.4.16,172.28.4.52,172.28.4.3,172.28.4.81,cloud.phanthy.com,.phanthy.com}"',
