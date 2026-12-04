@@ -695,6 +695,48 @@ class P2LocalRuntimeAndSecretsTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("CODEX_CAP_DROP_OK", proc.stdout)
 
+    def test_minor_5_codex_namespace_real_userns_chroot_dev_fd_process_substitution(self):
+        """Minor-5 regression: codex namespace chroot /dev has /dev/fd -> /proc/self/fd so bash `< <(echo ok)` succeeds."""
+        try:
+            probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "/bin/true"], capture_output=True, timeout=5)
+        except OSError:
+            self.skipTest("unshare unavailable")
+        if probe.returncode != 0:
+            self.skipTest("rootless user/pid namespaces unavailable")
+
+        script = (
+            "import importlib.util, os, subprocess, tempfile\n"
+            "from pathlib import Path\n"
+            f"spec = importlib.util.spec_from_file_location('cns', {str(CODEX_NS_PATH)!r})\n"
+            "cns = importlib.util.module_from_spec(spec); spec.loader.exec_module(cns)\n"
+            "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+            "root = Path(tempfile.mkdtemp())\n"
+            "subprocess.run(['mount', '-t', 'tmpfs', '-o', 'size=64M', 'tmpfs', str(root)], check=True)\n"
+            "for p in ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc']:\n"
+            "  if Path(p).exists(): cns.mount(p, root / p.lstrip('/'))\n"
+            "for p in ['proc', 'dev', 'tmp']:\n"
+            "  (root / p).mkdir(parents=True, exist_ok=True)\n"
+            "subprocess.run(['mount', '-t', 'proc', 'proc', str(root / 'proc')], check=True)\n"
+            "for n in ['null', 'zero', 'random', 'urandom', 'tty']:\n"
+            "  if Path('/dev', n).exists(): cns.mount(Path('/dev', n), root / 'dev' / n, False)\n"
+            "cns.setup_dev_symlinks(root)\n"
+            "os.chroot(root); os.chdir('/')\n"
+            "assert os.readlink('/dev/fd') == '/proc/self/fd'\n"
+            "assert os.readlink('/dev/stdin') == '/proc/self/fd/0'\n"
+            "assert os.readlink('/dev/stdout') == '/proc/self/fd/1'\n"
+            "assert os.readlink('/dev/stderr') == '/proc/self/fd/2'\n"
+            "res = subprocess.run(['/bin/bash', '-c', 'cat <(echo ok)'], capture_output=True, text=True, check=True)\n"
+            "assert res.stdout.strip() == 'ok', repr(res.stdout)\n"
+            "assert res.stderr == '', repr(res.stderr)\n"
+            "print('CODEX_DEV_FD_CHROOT_OK')\n"
+        )
+        proc = subprocess.run(
+            ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", sys.executable, "-c", script],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("CODEX_DEV_FD_CHROOT_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
