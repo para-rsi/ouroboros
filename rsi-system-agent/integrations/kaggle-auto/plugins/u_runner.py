@@ -134,10 +134,23 @@ def _extract_env_file_value(path: Path, keys: tuple[str, ...]) -> str:
     return ""
 
 
+def _resolve_provider_env_file() -> Path:
+    explicit = os.environ.get("RSI_KAGGLE_PROVIDER_ENV", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return p
+    secrets_dir = Path(os.environ.get("RSI_SECRETS_DIR", "").strip() or str(Path.home() / ".config/rsi-secrets")).expanduser()
+    primary = secrets_dir / "rsi-lab-kaggle-provider.env"
+    if primary.is_file():
+        return primary
+    return Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
+
+
 def _resolve_gateway_api_keys(executor: str) -> tuple[str, str]:
     primary = os.environ.get("KAGGLE_AUTO_API_KEY", "").strip()
     fallback = os.environ.get("KAGGLE_AUTO_FALLBACK_API_KEY", "").strip()
-    provider_env = Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
+    provider_env = _resolve_provider_env_file()
     phan_key = os.environ.get("KAGGLE_PHANROUTER_API_KEY", "").strip() or _extract_env_file_value(
         provider_env, ("KAGGLE_PHANROUTER_API_KEY", "RSI_MODEL_API_KEY")
     )
