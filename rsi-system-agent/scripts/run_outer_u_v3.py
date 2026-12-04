@@ -51,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     p_in.add_argument("--delivery-dir", type=Path, required=True)
     p_in.add_argument("--forbid-pattern", action="append", default=[])
     p_in.add_argument("--holdout-fingerprints", type=Path, default=None)
+    p_in.add_argument("--host-python", type=Path, default=outer_u_v3.DEFAULT_HOST_PYTHON)
 
     p_ws = sub.add_parser("workspace", help="Manage standalone u-workspace Git repo")
     p_ws.add_argument("action", choices=("init", "status", "promote", "rollback"))
@@ -79,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "intake":
         res = outer_u_v3.intake_staging_to_delivery(
             args.staging_dir, args.delivery_dir, forbid_patterns=args.forbid_pattern,
-            holdout_fingerprints=args.holdout_fingerprints,
+            holdout_fingerprints=args.holdout_fingerprints, host_python=args.host_python,
         )
     else:
         mgr = outer_u_v3.UWorkspace(args.u_workspace)

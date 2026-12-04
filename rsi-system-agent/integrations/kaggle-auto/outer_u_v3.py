@@ -12,7 +12,7 @@ Bypass entry alongside legacy `u_runner.py` (without mutating its 23-probe pipel
 """
 from __future__ import annotations
 
-import csv, fcntl, hashlib, importlib, importlib.abc, importlib.machinery, importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tarfile, time, uuid, zipfile
+import csv, fcntl, hashlib, importlib, importlib.abc, importlib.machinery, importlib.util, io, json, math, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, time, uuid, zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,7 +50,99 @@ PUBLIC_MCP_CAPS = ("web_search", "web_fetch", "paper_search", "deep_research", "
 
 _SHA256_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _TEXT_EXTS = frozenset({".py", ".ipynb", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".md", ".txt", ".csv", ".tsv", ".sh", ".cfg", ".ini", ".r", ".cpp", ".c", ".h"})
+_TABULAR_EXTS = frozenset({".parquet", ".csv", ".tsv", ".jsonl"})
+_OVERLAP_SCAN_MAX_BYTES = 32 * 1024 * 1024
 _ID_COL_HINTS = ("id", "sample", "spectrum", "inchi", "smiles", "prompt", "fingerprint", "sha256", "key")
+_TEXT_COL_HINTS = ("text", "passage", "content", "prompt", "response", "body", "question", "answer", "smiles", "inchi", "context", "doc", "title")
+_PARQUET_COL_HINTS = tuple(dict.fromkeys((*_ID_COL_HINTS, *_TEXT_COL_HINTS)))
+_UNVERIFIABLE_OVERLAP_REASONS = frozenset({
+    "parquet_reader_unavailable",
+    "parquet_parse_error",
+    "parquet_overlap_scan_timeout",
+    "tabular_parse_error",
+    "tabular_asset_exceeds_overlap_scan_limit",
+    "zero_overlap_scan_coverage",
+    "unverifiable_tabular_asset",
+})
+_PARQUET_SUBPROC_SCRIPT = """
+import hashlib, json, re, sys
+path = sys.argv[1]
+hints = tuple(json.loads(sys.argv[2]))
+sha_re = re.compile(r"\\b[0-9a-fA-F]{64}\\b")
+hex64_re = re.compile(r"[0-9a-f]{64}")
+
+def norm(raw):
+    txt = " ".join(str(raw or "").strip().lower().split())
+    return txt if hex64_re.fullmatch(txt) else hashlib.sha256(txt.encode("utf-8")).hexdigest()
+
+def collect(val, out):
+    if val is None:
+        return
+    if isinstance(val, (bytes, bytearray)):
+        s = val.decode("utf-8", errors="replace")
+    else:
+        s = str(val)
+    if not s.strip():
+        return
+    for tok in sha_re.findall(s):
+        out.add(tok.lower())
+    out.add(norm(s))
+
+fps = set()
+pa = pq = None
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ImportError:
+    pa = pq = None
+
+if pq is not None:
+    try:
+        tbl = pq.read_table(path)
+        scanned = []
+        for i, col in enumerate(tbl.column_names):
+            ft = tbl.schema.field(i).type
+            is_str = (
+                pa.types.is_string(ft)
+                or pa.types.is_large_string(ft)
+                or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(ft))
+                or (pa.types.is_dictionary(ft) and (pa.types.is_string(ft.value_type) or pa.types.is_large_string(ft.value_type)))
+            )
+            if is_str or any(h in col.lower() for h in hints):
+                scanned.append(col)
+                for v in tbl[col].to_pylist():
+                    collect(v, fps)
+        print(json.dumps({"ok": True, "reader": "pyarrow", "rows": tbl.num_rows, "cols_scanned": scanned, "fingerprints": sorted(fps)}))
+        sys.exit(0)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "reason": "parquet_parse_error", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}))
+        sys.exit(1)
+
+try:
+    import pandas as pd
+except ImportError:
+    print(json.dumps({"ok": False, "reason": "parquet_reader_unavailable", "error": "neither pyarrow nor pandas available"}))
+    sys.exit(2)
+
+try:
+    df = pd.read_parquet(path)
+    scanned = []
+    for col in df.columns:
+        ser = df[col]
+        is_str = bool(pd.api.types.is_string_dtype(ser) or ser.dtype == object)
+        if is_str or any(h in str(col).lower() for h in hints):
+            scanned.append(str(col))
+            for v in ser.dropna().tolist():
+                collect(v, fps)
+    print(json.dumps({"ok": True, "reader": "pandas", "rows": len(df), "cols_scanned": scanned, "fingerprints": sorted(fps)}))
+    sys.exit(0)
+except ImportError as exc:
+    print(json.dumps({"ok": False, "reason": "parquet_reader_unavailable", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}))
+    sys.exit(2)
+except Exception as exc:
+    print(json.dumps({"ok": False, "reason": "parquet_parse_error", "error": f"{type(exc).__name__}: {str(exc)[:160]}"}))
+    sys.exit(1)
+"""
 _PERMISSIVE_LICENSES = frozenset({"mit", "apache-2.0", "apache 2.0", "apache2", "bsd", "bsd-2-clause", "bsd-3-clause", "isc", "cc0", "cc0-1.0", "cc-by-4.0", "cc by 4.0", "unlicense", "public domain", "mpl-2.0"})
 _RESTRICTIVE_LICENSE_RE = re.compile(r"\b(?:cc[- ]?by[- ]?nc|nc-sa|non[- ]?commercial|gpl|agpl|proprietary|research[- ]?only|unknown|unspecified|custom)\b", re.I)
 _TRUSTED_SPEC_CARRY_KEYS = (
@@ -101,7 +193,7 @@ _CONTRACT_AND_TRIGGER_TEMPLATE = """\
 
 ### 本次触发与运行边界
 - 触发身份：`{run_mode}/{competition}/{round_id}/{evidence_rev}`（第 `{attempt_num}` 次尝试）
-- 算力与时长上限：`0 GPU`（纯 CPU 隔离沙盒），上限 `{max_turns}` turns / `{time_budget_min}` 分钟，截止 `{deadline_utc}`
+- 算力与时长上限：`0 GPU`（纯 CPU 隔离沙盒），{budget_limit_display}
 - 结构化收尾：结束时严格按系统 JSON Schema 输出 `OUTER_U_SUMMARY.json`（仅 `summary`、`actions`、`method_updated` 三个字段，`additionalProperties=false`；禁止改变 schema）
 - 触发节奏：常态在全部晚到公榜出分或超时后单次运行；确需二次补分时以新 `evidence_rev` 重跑。本轮只写当前修订目录，既有证据与回执只读；下轮启动配置由 Host 自动生成并强制 `--post-round-u-mode off`
 
@@ -485,13 +577,22 @@ def _render_contract_and_trigger(
     handoff_dir: Path, staging_dir: Path, trial_dir: Path, trial_branch: str, base_main_sha: str,
     forbid_patterns: Iterable[str], channels: dict[str, Any], layer3_quota: str, prefed_reports: str,
     soft_reminders: Iterable[str], snapshot_path: Path, prior_tree: Path | None, readonly_inputs: Iterable[str | Path],
+    executor: str = "codex",
 ) -> str:
     """Immutable contract appended after METHOD.md; every template placeholder must be supplied."""
     forbids = [str(p) for p in forbid_patterns if str(p)]
+    time_budget_min = max(1, round(float(timeout_seconds) / 60.0))
+    deadline_utc = datetime.fromtimestamp(float(deadline_epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if str(executor or "").strip().lower() == "codex":
+        budget_limit_display = (
+            f"本轮由宿主机墙钟限时 `{time_budget_min}` 分钟"
+            f"（配置上限字段 `{int(max_turns)}` 仅作 claude 通道对齐参考），截止 `{deadline_utc}`"
+        )
+    else:
+        budget_limit_display = f"上限 `{int(max_turns)}` turns / `{time_budget_min}` 分钟，截止 `{deadline_utc}`"
     return _CONTRACT_AND_TRIGGER_TEMPLATE.format(
         run_mode=run_mode, competition=competition, round_id=round_id, evidence_rev=evidence_rev, attempt_num=attempt_num,
-        max_turns=int(max_turns), time_budget_min=max(1, round(float(timeout_seconds) / 60.0)),
-        deadline_utc=datetime.fromtimestamp(float(deadline_epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        budget_limit_display=budget_limit_display,
         goal_path=handoff_dir / "GOAL.md", goal_max_bytes=GOAL_MAX_BYTES,
         m_index_path=handoff_dir / "M" / "INDEX.md", m_dir=handoff_dir / "M", m_total_max_bytes=MEMORY_MAX_BYTES,
         residual_diagnosis_path=handoff_dir / "RESIDUAL_DIAGNOSIS.md", residual_soft_kb=RESIDUAL_DIAGNOSIS_SOFT_MAX_BYTES // 1024,
@@ -750,55 +851,134 @@ def _extract_json_value_fps(obj: Any, fps: set[str], *, parent_key: str = "") ->
     if isinstance(obj, dict):
         for k, v in obj.items():
             ks = str(k).lower()
-            if isinstance(v, (str, int)) and any(h in ks for h in _ID_COL_HINTS) and str(v).strip():
-                fps.add(normalize_fingerprint(str(v)))
+            if isinstance(v, (str, int)) and any(h in ks for h in _PARQUET_COL_HINTS) and str(v).strip():
+                _collect_cell_fps(v, fps)
             else:
                 _extract_json_value_fps(v, fps, parent_key=ks)
     elif isinstance(obj, list):
-        is_id_list = any(h in parent_key for h in _ID_COL_HINTS)
+        is_id_list = any(h in parent_key for h in _PARQUET_COL_HINTS)
         for item in obj:
             if isinstance(item, (str, int)) and is_id_list and str(item).strip():
-                fps.add(normalize_fingerprint(str(item)))
+                _collect_cell_fps(item, fps)
             elif isinstance(item, (dict, list)):
                 _extract_json_value_fps(item, fps, parent_key=parent_key)
 
 
-def _extract_fps_from_bytes(name: str, data: bytes, fps: set[str]) -> None:
+def _collect_cell_fps(val: Any, fps: set[str]) -> None:
+    if val is None:
+        return
+    s = val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else str(val)
+    if not s.strip():
+        return
+    fps.update(tok.lower() for tok in _SHA256_RE.findall(s))
+    fps.add(normalize_fingerprint(s))
+
+
+def _extract_parquet_fps_inprocess(data: bytes, fps: set[str]) -> tuple[bool, str | None]:
+    """Try in-process pyarrow/pandas Parquet scan. Returns `(handled, error_reason)`."""
+    pa = pq = None
+    try:
+        import pyarrow as pa  # type: ignore
+        import pyarrow.parquet as pq  # type: ignore
+    except ImportError:
+        pa = pq = None
+    if pq is not None and pa is not None:
+        try:
+            tbl = pq.read_table(io.BytesIO(data))
+            for i, col in enumerate(tbl.column_names):
+                ft = tbl.schema.field(i).type
+                is_str = (
+                    pa.types.is_string(ft)
+                    or pa.types.is_large_string(ft)
+                    or (hasattr(pa.types, "is_string_view") and pa.types.is_string_view(ft))
+                    or (pa.types.is_dictionary(ft) and (pa.types.is_string(ft.value_type) or pa.types.is_large_string(ft.value_type)))
+                )
+                if is_str or any(h in col.lower() for h in _PARQUET_COL_HINTS):
+                    for v in tbl[col].to_pylist():
+                        _collect_cell_fps(v, fps)
+            return True, None
+        except Exception:
+            return True, "parquet_parse_error"
+    try:
+        import pandas as pd  # type: ignore
+    except ImportError:
+        return False, None
+    try:
+        df = pd.read_parquet(io.BytesIO(data))
+        for col in df.columns:
+            ser = df[col]
+            is_str = bool(pd.api.types.is_string_dtype(ser) or ser.dtype == object)
+            if is_str or any(h in str(col).lower() for h in _PARQUET_COL_HINTS):
+                for v in ser.dropna().tolist():
+                    _collect_cell_fps(v, fps)
+        return True, None
+    except ImportError:
+        return False, None
+    except Exception:
+        return True, "parquet_parse_error"
+
+
+def _extract_parquet_fps_via_host_python(
+    data: bytes, host_python: Path | None, *, timeout: float = 30.0
+) -> tuple[set[str], list[str]]:
+    """Bounded subprocess fallback to `host_python` when current interpreter lacks pyarrow/pandas."""
+    if host_python is None:
+        return set(), ["parquet_reader_unavailable"]
+    hp = Path(host_python)
+    if not hp.is_file() or not os.access(hp, os.X_OK):
+        return set(), ["parquet_reader_unavailable"]
+    with tempfile.TemporaryDirectory(prefix="outer_u_pq_") as td:
+        pq_path = Path(td) / "asset.parquet"
+        pq_path.write_bytes(data)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("KAGGLE_")}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        try:
+            proc = subprocess.run(
+                [str(hp), "-B", "-c", _PARQUET_SUBPROC_SCRIPT, str(pq_path), json.dumps(list(_PARQUET_COL_HINTS))],
+                env=env, capture_output=True, text=True, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return set(), ["parquet_overlap_scan_timeout"]
+        except OSError:
+            return set(), ["parquet_reader_unavailable"]
+    try:
+        doc = json.loads((proc.stdout or "").strip())
+    except ValueError:
+        return set(), ["parquet_parse_error"]
+    if proc.returncode == 0 and isinstance(doc, dict) and doc.get("ok") is True:
+        return {str(x) for x in (doc.get("fingerprints") or []) if str(x).strip()}, []
+    reason = str(doc.get("reason") or "parquet_parse_error") if isinstance(doc, dict) else "parquet_parse_error"
+    return set(), [reason if reason in _UNVERIFIABLE_OVERLAP_REASONS else "parquet_parse_error"]
+
+
+def _extract_fps_from_bytes(
+    name: str, data: bytes, fps: set[str], *, host_python: Path | None = DEFAULT_HOST_PYTHON
+) -> list[str]:
     ext = Path(name).suffix.lower()
     if ext == ".parquet":
-        try:
-            import pyarrow.parquet as pq  # type: ignore
-            tbl = pq.read_table(io.BytesIO(data))
-            for col in tbl.column_names:
-                if any(h in col.lower() for h in _ID_COL_HINTS):
-                    for v in tbl[col].to_pylist():
-                        if v is not None and str(v).strip():
-                            fps.add(normalize_fingerprint(str(v)))
-            return
-        except Exception:
-            try:
-                import pandas as pd  # type: ignore
-                df = pd.read_parquet(io.BytesIO(data))
-                for col in df.columns:
-                    if any(h in str(col).lower() for h in _ID_COL_HINTS):
-                        for v in df[col].dropna().tolist():
-                            if str(v).strip():
-                                fps.add(normalize_fingerprint(str(v)))
-            except Exception:
-                pass
-        return
+        handled, err = _extract_parquet_fps_inprocess(data, fps)
+        if handled:
+            return [err] if err else []
+        sub_fps, errs = _extract_parquet_fps_via_host_python(data, host_python)
+        fps.update(sub_fps)
+        return errs
     if ext not in _TEXT_EXTS:
-        return
+        return []
     txt = data.decode("utf-8", errors="replace")
     fps.update(tok.lower() for tok in _SHA256_RE.findall(txt))
     if ext in (".csv", ".tsv"):
-        rows = list(csv.reader(txt.splitlines(), delimiter="\t" if ext == ".tsv" else ","))
+        try:
+            rows = list(csv.reader(txt.splitlines(), delimiter="\t" if ext == ".tsv" else ","))
+        except csv.Error:
+            return ["tabular_parse_error"]
         if rows:
-            id_cols = [i for i, col in enumerate(c.strip().lower() for c in rows[0]) if any(h in col for h in _ID_COL_HINTS)]
+            scan_cols = [i for i, col in enumerate(c.strip().lower() for c in rows[0]) if any(h in col for h in _PARQUET_COL_HINTS)]
             for r in rows[1:]:
                 if any(c.strip() for c in r):
                     fps.add(normalize_fingerprint(",".join(c.strip() for c in r)))
-                    fps.update(normalize_fingerprint(r[i]) for i in id_cols if i < len(r) and r[i].strip())
+                    for i in scan_cols:
+                        if i < len(r) and r[i].strip():
+                            _collect_cell_fps(r[i], fps)
     elif ext == ".json":
         try:
             _extract_json_value_fps(json.loads(txt), fps)
@@ -814,6 +994,7 @@ def _extract_fps_from_bytes(name: str, data: bytes, fps: set[str]) -> None:
                     pass
     elif ext == ".txt" and any(h in Path(name).name.lower() for h in ("sample", "id", "fingerprint", "split", "val", "dev")):
         fps.update(normalize_fingerprint(ln) for ln in txt.splitlines() if ln.strip())
+    return []
 
 
 def _stream_scan_forbid(fh: io.BufferedIOBase | Any, patterns: list[tuple[str, re.Pattern[str]]], where: str) -> list[dict[str, str]]:
@@ -837,11 +1018,13 @@ def _stream_scan_forbid(fh: io.BufferedIOBase | Any, patterns: list[tuple[str, r
 
 
 def _scan_asset_forbid_and_fps(
-    entry: Path, meta: dict[str, Any], patterns: list[tuple[str, re.Pattern[str]]], collect_fps: bool
-) -> tuple[list[dict[str, str]], set[str], list[str]]:
+    entry: Path, meta: dict[str, Any], patterns: list[tuple[str, re.Pattern[str]]], collect_fps: bool,
+    *, host_python: Path | None = DEFAULT_HOST_PYTHON,
+) -> tuple[list[dict[str, str]], set[str], list[str], bool]:
     forbid_hits: list[dict[str, str]] = []
     extra_reasons: list[str] = []
     fps: set[str] = set()
+    has_tabular = False
     if collect_fps:
         fps.update(normalize_fingerprint(str(v)) for k in ("sample_fingerprints", "sample_ids", "fingerprints")
                    for v in (meta.get(k) if isinstance(meta.get(k), list) else []) if str(v).strip())
@@ -849,6 +1032,27 @@ def _scan_asset_forbid_and_fps(
     for raw_pat, rx in patterns:
         if rx.search(entry.name) or rx.search(meta_blob):
             forbid_hits.append({"pattern": raw_pat, "where": "metadata_or_name"})
+
+    def _scan_member_fps(member_name: str, member_ext: str, size: int, read_bytes_fn: Callable[[], bytes]) -> None:
+        nonlocal has_tabular
+        is_tab = member_ext in _TABULAR_EXTS
+        if is_tab:
+            has_tabular = True
+        if not collect_fps or not (member_ext in _TEXT_EXTS or member_ext == ".parquet"):
+            return
+        if size > _OVERLAP_SCAN_MAX_BYTES:
+            if is_tab:
+                extra_reasons.append("tabular_asset_exceeds_overlap_scan_limit")
+            return
+        if is_tab:
+            file_fps: set[str] = set()
+            errs = _extract_fps_from_bytes(member_name, read_bytes_fn(), file_fps, host_python=host_python)
+            extra_reasons.extend(errs)
+            if not file_fps and not errs:
+                extra_reasons.append("zero_overlap_scan_coverage")
+            fps.update(file_fps)
+        else:
+            extra_reasons.extend(_extract_fps_from_bytes(member_name, read_bytes_fn(), fps, host_python=host_python))
 
     scan_files = [entry] if entry.is_file() else [p for p in sorted(entry.rglob("*")) if p.is_file()]
     for f in scan_files:
@@ -875,17 +1079,15 @@ def _scan_asset_forbid_and_fps(
                         if mext in _TEXT_EXTS and patterns:
                             with zf.open(info, "r") as zfh:
                                 forbid_hits.extend(_stream_scan_forbid(zfh, patterns, mwhere))
-                        if collect_fps and (mext in _TEXT_EXTS or mext == ".parquet") and info.file_size <= 32 * 1024 * 1024:
-                            _extract_fps_from_bytes(mname, zf.read(info), fps)
+                        _scan_member_fps(mname, mext, info.file_size, lambda _zf=zf, _info=info: _zf.read(_info))
             except zipfile.BadZipFile:
                 extra_reasons.append("corrupt_zip_archive")
             continue
         if ext in _TEXT_EXTS and patterns:
             with f.open("rb") as fh:
                 forbid_hits.extend(_stream_scan_forbid(fh, patterns, rel))
-        if collect_fps and (ext in _TEXT_EXTS or ext == ".parquet") and f.stat().st_size <= 32 * 1024 * 1024:
-            _extract_fps_from_bytes(f.name, f.read_bytes(), fps)
-    return forbid_hits, fps, extra_reasons
+        _scan_member_fps(f.name, ext, f.stat().st_size, f.read_bytes)
+    return forbid_hits, fps, extra_reasons, has_tabular
 
 
 def _detect_license(asset: Path, meta: dict[str, Any]) -> tuple[str, bool]:
@@ -908,9 +1110,32 @@ def _detect_license(asset: Path, meta: dict[str, Any]) -> tuple[str, bool]:
     return declared, True
 
 
+_SCORE_META_KEYS = (
+    "verified_t0_public_score", "verified_public_score", "public_score",
+    "verified_t0_dev_score", "verified_dev_score", "dev_score",
+)
+
+
+def _finite_score(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _first_finite(mapping: dict[str, Any] | None, keys: Iterable[str]) -> float | None:
+    if not isinstance(mapping, dict):
+        return None
+    for k in keys:
+        v = _finite_score(mapping.get(k))
+        if v is not None:
+            return v
+    return None
+
+
 def intake_staging_to_delivery(
     staging_dir: Path, delivery_dir: Path, *, forbid_patterns: Iterable[str] | None = None,
     holdout_fingerprints: Path | Iterable[str] | None = None, max_overlap_rate: float = 0.0,
+    host_python: Path | None = DEFAULT_HOST_PYTHON,
 ) -> dict[str, Any]:
     """Atomically promote clean assets `staging/` -> Host-owned `delivery/`. Zero-tolerance on blacklist & overlap."""
     if float(max_overlap_rate) > 0.0:
@@ -959,11 +1184,26 @@ def intake_staging_to_delivery(
                         if isinstance(loaded, dict):
                             meta.update(loaded)
 
-                forbid_hits, cand_fps, extra_reasons = _scan_asset_forbid_and_fps(entry, meta, patterns, overlap_configured)
+                forbid_hits, cand_fps, extra_reasons, has_tabular = _scan_asset_forbid_and_fps(
+                    entry, meta, patterns, overlap_configured, host_python=host_python,
+                )
                 overlap_count = len(cand_fps & holdout_set) if overlap_configured else 0
                 checked = len(cand_fps) if overlap_configured else 0
                 overlap_rate = round(overlap_count / checked, 6) if checked else 0.0
-                overlap_status = "unconfigured" if not overlap_configured else ("overlap_detected" if overlap_count > 0 else "verified_zero_overlap")
+                unverifiable = False
+                if overlap_configured:
+                    if has_tabular and checked == 0 and "zero_overlap_scan_coverage" not in extra_reasons:
+                        extra_reasons.append("zero_overlap_scan_coverage")
+                    if (has_tabular and checked == 0) or any(r in _UNVERIFIABLE_OVERLAP_REASONS for r in extra_reasons):
+                        unverifiable = True
+                if not overlap_configured:
+                    overlap_status = "unconfigured"
+                elif overlap_count > 0:
+                    overlap_status = "overlap_detected"
+                elif unverifiable:
+                    overlap_status = "unverifiable"
+                else:
+                    overlap_status = "verified_zero_overlap"
                 overlap_stats = {"status": overlap_status, "checked_items": checked, "overlap_count": overlap_count, "overlap_rate": overlap_rate}
 
                 if forbid_hits or overlap_count > 0 or extra_reasons:
@@ -982,12 +1222,14 @@ def intake_staging_to_delivery(
                 src_url = str(meta.get("source_url") or "").strip() or None
                 fetched_at = str(meta.get("fetched_at") or "").strip() or None
                 missing_prov = [k for k, v in (("source_url", src_url), ("fetched_at", fetched_at)) if v is None]
+                score_meta = {k: v for k in _SCORE_META_KEYS if (v := _finite_score(meta.get(k))) is not None}
                 admitted.append({
                     "asset_id": entry.name, "status": "admitted", "delivery_path": str(delivery / entry.name),
                     "sha256": _sha256_path(dst_tmp), "source_url": src_url, "fetched_at": fetched_at,
                     "admitted_at": _utc_now(), "provenance_missing": missing_prov,
                     "license": lic_str, "yellow_card": yellow, "tags": [YELLOW_CARD_LICENSE_TAG] if yellow else [],
                     "overlap_stats": overlap_stats,
+                    **({"score_meta": score_meta} if score_meta else {}),
                 })
 
         _write_json_atomic(tmp_delivery / "DELIVERY_MANIFEST.json", {"schema_version": 1, "updated_utc": _utc_now(), "assets": admitted})
@@ -1049,11 +1291,61 @@ def validate_handoff_dir(handoff_dir: Path) -> dict[str, Any]:
                       "residual_diagnosis": str(diag_p) if diag_p.is_file() else None}}
 
 
+def _run_launch_preflight(spec: dict[str, Any], *, host_source: Path = DEFAULT_HOST_SOURCE) -> dict[str, Any]:
+    """Structured non-fatal preflight for emitted `NEXT_ROUND_LAUNCH_SPEC.json` (Type C/forbid + remote ephemeral RO check)."""
+    eff_baseline = Path(spec["baseline_dir"]).resolve()
+    eff_forbids = list(spec.get("forbid_pattern") or [])
+    warnings: list[str] = []
+    try:
+        type_c_res = _load_type_c_validator(host_source)(eff_baseline, forbid_patterns=eff_forbids)
+    except Exception as exc:  # noqa: BLE001
+        type_c_res = {"delivery_valid": 0, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    type_c_ok = isinstance(type_c_res, dict) and type_c_res.get("delivery_valid") == 1
+    if not type_c_ok:
+        err_msg = type_c_res.get("error") if isinstance(type_c_res, dict) else str(type_c_res)
+        warnings.append(f"baseline_dir failed Type C / forbid preflight: {err_msg}")
+    allow_bin = bool(spec.get("allow_binary_startpoint"))
+    has_src = (
+        eff_baseline.is_dir()
+        and not eff_baseline.is_symlink()
+        and any(
+            p.is_file() and not p.is_symlink() and p.suffix.lower() in _RUNNABLE_SOURCE_EXTS and p.stat().st_size > 0
+            for p in eff_baseline.rglob("*")
+        )
+    )
+    if not allow_bin and not has_src:
+        warnings.append("baseline_dir has no non-empty runnable source file (allow_binary_startpoint is false)")
+    baseline_ok = bool(type_c_ok and (allow_bin or has_src))
+
+    gpu_host = str(spec.get("gpu_host") or "").strip().lower()
+    is_remote_gpu_host = bool(gpu_host) and gpu_host not in ("local", "localhost", "127.0.0.1", "gpu16")
+    ephemeral_readonly_paths: list[str] = []
+    if is_remote_gpu_host:
+        ro_raw = spec.get("readonly_path") or []
+        ro_list = [ro_raw] if isinstance(ro_raw, (str, Path)) else list(ro_raw)
+        for ro in ro_list:
+            ro_s = str(ro).strip()
+            if ro_s == "/tmp" or ro_s.startswith("/tmp/") or ro_s == "/var/tmp" or ro_s.startswith("/var/tmp/"):
+                ephemeral_readonly_paths.append(ro_s)
+        if ephemeral_readonly_paths:
+            warnings.append(
+                f"Remote gpu_host={spec.get('gpu_host')} cannot see local ephemeral readonly_path(s): "
+                + ", ".join(ephemeral_readonly_paths)
+            )
+    return {
+        "ok": bool(baseline_ok and not ephemeral_readonly_paths),
+        "baseline_ok": baseline_ok,
+        "baseline_type_c": type_c_res,
+        "ephemeral_readonly_paths": ephemeral_readonly_paths,
+        "warnings": warnings,
+    }
+
+
 def build_next_round_launch_args(
     *, competition: str, handoff_dir: Path, baseline_dir: Path, next_run_dir: Path | None = None,
     forbid_patterns: Iterable[str] | None = None, base_launch_spec: dict[str, Any] | None = None,
     extra_overrides: dict[str, Any] | None = None, extra_readonly_paths: Iterable[str | Path] | None = None,
-    baseline_switch: dict[str, Any] | None = None,
+    baseline_switch: dict[str, Any] | None = None, host_source: Path = DEFAULT_HOST_SOURCE,
 ) -> dict[str, Any]:
     """Emit flat `NEXT_ROUND_LAUNCH_SPEC.json` (directly parseable by `launch_competition_rsi.py --spec`) + `NEXT_ROUND_LAUNCH_ARGS.json`."""
     if Path(handoff_dir).is_symlink():
@@ -1088,17 +1380,46 @@ def build_next_round_launch_args(
         spec["readonly_path"] = merged_ro
     if isinstance(extra_overrides, dict):
         spec.update(extra_overrides)
+
+    # Clear or replace stale T0 anchor metadata when switching to a new baseline_dir.
+    cleared_stale_t0_fields: list[str] = []
+    if isinstance(baseline_switch, dict) and baseline_switch.get("status") == "switched":
+        if "startpoint_lineage_json" in spec:
+            spec.pop("startpoint_lineage_json", None)
+            cleared_stale_t0_fields.append("startpoint_lineage_json")
+        new_t0_pub = _first_finite(baseline_switch, ("verified_t0_public_score", "verified_public_score"))
+        if new_t0_pub is not None:
+            if "t0_public_score" in spec and _finite_score(spec.get("t0_public_score")) != new_t0_pub:
+                cleared_stale_t0_fields.append("t0_public_score")
+            spec["t0_public_score"] = new_t0_pub
+        elif "t0_public_score" in spec:
+            spec.pop("t0_public_score", None)
+            cleared_stale_t0_fields.append("t0_public_score")
+        new_t0_dev = _first_finite(baseline_switch, ("verified_t0_dev_score", "verified_dev_score"))
+        if new_t0_dev is not None:
+            if "t0_dev_score" in spec and _finite_score(spec.get("t0_dev_score")) != new_t0_dev:
+                cleared_stale_t0_fields.append("t0_dev_score")
+            spec["t0_dev_score"] = new_t0_dev
+        elif "t0_dev_score" in spec:
+            spec.pop("t0_dev_score", None)
+            cleared_stale_t0_fields.append("t0_dev_score")
+        baseline_switch["cleared_stale_t0_fields"] = cleared_stale_t0_fields
+
     # Hard anti-dual-U invariant: force `off` so `launch_competition_rsi.py` never spawns legacy `ExecStopPost`.
     spec["post_round_u_mode"] = "off"
     if spec.get("residual_diagnosis"):
         spec.pop("competition_tree", None)
 
+    launch_preflight = _run_launch_preflight(spec, host_source=host_source)
     spec_path = hdir / "NEXT_ROUND_LAUNCH_SPEC.json"
     _write_json_atomic(spec_path, spec)
     cli_args = ["--spec", str(spec_path), "--post-round-u-mode", "off"]
     payload = {
         "schema_version": 1, "generated_utc": _utc_now(), "post_round_u_mode": "off",
-        "launch_spec_path": str(spec_path), "launch_spec": spec, "cli_args": cli_args, "baseline_switch": baseline_switch,
+        "launch_spec_path": str(spec_path), "launch_spec": spec, "cli_args": cli_args,
+        "baseline_switch": baseline_switch,
+        "cleared_stale_t0_fields": cleared_stale_t0_fields,
+        "launch_preflight": launch_preflight,
     }
     _write_json_atomic(hdir / "NEXT_ROUND_LAUNCH_ARGS.json", payload)
     return payload
@@ -1367,8 +1688,9 @@ def _load_type_c_validator(host_source: Path) -> Callable[..., dict[str, Any]]:
 def _evaluate_next_baseline(
     host_delivery_dir: Path, intake: dict[str, Any], *, previous_baseline_dir: Path,
     forbid_patterns: Iterable[str] | None = None, host_source: Path = DEFAULT_HOST_SOURCE,
+    base_launch_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Q3b: adopt an admitted `next_baseline/` as next round's `baseline_dir` after static Type C + source checks.
+    """Q3b: adopt an admitted `next_baseline/` as next round's `baseline_dir` after static Type C + source + score-regression checks.
 
     Never raises and never fails the round: any miss keeps the previous baseline and records why.
     """
@@ -1380,7 +1702,8 @@ def _evaluate_next_baseline(
     rejected = next((r for r in intake.get("rejected") or [] if r.get("asset_id") == "next_baseline"), None)
     if rejected is not None:
         return _fallback("rejected_by_intake: " + ",".join(rejected.get("reasons") or []))
-    if not any(a.get("asset_id") == "next_baseline" for a in intake.get("admitted") or []):
+    admitted_entry = next((a for a in intake.get("admitted") or [] if a.get("asset_id") == "next_baseline"), None)
+    if admitted_entry is None:
         return {"status": "not_requested", "reason": None, "baseline_dir": prev, "previous_baseline_dir": prev}
     try:
         cand = Path(host_delivery_dir) / "next_baseline"
@@ -1393,8 +1716,42 @@ def _evaluate_next_baseline(
         res = _load_type_c_validator(host_source)(cand.resolve(), forbid_patterns=list(forbid_patterns or []))
         if not isinstance(res, dict) or res.get("delivery_valid") != 1:
             return _fallback(f"validate_type_c_bundle failed: {res.get('error') if isinstance(res, dict) else res}", type_c=res)
-        return {"status": "switched", "reason": None, "baseline_dir": str(cand.resolve()), "previous_baseline_dir": prev,
-                "source_files": sources[:20], "type_c": res}
+
+        nb_meta: dict[str, Any] = {}
+        if isinstance(admitted_entry.get("score_meta"), dict):
+            nb_meta.update(admitted_entry["score_meta"])
+        for k in _SCORE_META_KEYS:
+            if k in admitted_entry and _finite_score(admitted_entry.get(k)) is not None:
+                nb_meta[k] = admitted_entry[k]
+        meta_p = cand / "META.json"
+        if meta_p.is_file() and not meta_p.is_symlink():
+            loaded = _read_json(meta_p)
+            if isinstance(loaded, dict):
+                nb_meta.update(loaded)
+
+        cand_pub_guard = _first_finite(nb_meta, ("verified_t0_public_score", "verified_public_score", "public_score"))
+        prev_t0_pub = _finite_score((base_launch_spec or {}).get("t0_public_score"))
+        mode = str((base_launch_spec or {}).get("mode") or "max").strip().lower()
+        if cand_pub_guard is not None and prev_t0_pub is not None:
+            regressed = (cand_pub_guard > prev_t0_pub) if mode == "min" else (cand_pub_guard < prev_t0_pub)
+            if regressed:
+                return _fallback(
+                    f"next_baseline public_score ({cand_pub_guard}) regresses vs current t0_public_score ({prev_t0_pub}, mode={mode})",
+                    type_c=res, verified_public_score=cand_pub_guard, previous_t0_public_score=prev_t0_pub,
+                )
+
+        verified_t0_pub = _first_finite(nb_meta, ("verified_t0_public_score", "verified_public_score"))
+        verified_t0_dev = _first_finite(nb_meta, ("verified_t0_dev_score", "verified_dev_score"))
+        switched: dict[str, Any] = {
+            "status": "switched", "reason": None, "baseline_dir": str(cand.resolve()), "previous_baseline_dir": prev,
+            "source_files": sources[:20], "type_c": res,
+            "verified_t0_public_score": verified_t0_pub,
+            "verified_t0_dev_score": verified_t0_dev,
+            "verified_public_score": verified_t0_pub,
+        }
+        if cand_pub_guard is not None and verified_t0_pub is None:
+            switched["reported_public_score"] = cand_pub_guard
+        return switched
     except Exception as exc:  # noqa: BLE001 - a bad candidate must never fail the round
         return _fallback(f"next_baseline evaluation error: {type(exc).__name__}: {str(exc)[:160]}")
 
@@ -1511,6 +1868,10 @@ def run_outer_u_turn(
         ws_mgr = UWorkspace(u_workspace_dir)
         base_main_sha = ws_mgr.export_main_snapshot(trial_dir)
         snapshot = _collect_run_snapshot(Path(run_dir).resolve() if run_dir else None, late_lb_updates=late_lb_updates)
+        if base_launch_spec is not None:
+            if snapshot.get("base_launch_spec") is not None:
+                snapshot["historical_launch_spec"] = snapshot["base_launch_spec"]
+            snapshot["base_launch_spec"] = dict(base_launch_spec)
         snapshot_path = evidence_dir / "EVIDENCE_SNAPSHOT.json"
         _write_json_atomic(snapshot_path, snapshot)
         eff_spec = base_launch_spec if base_launch_spec is not None else snapshot.get("base_launch_spec")
@@ -1578,6 +1939,7 @@ def run_outer_u_turn(
                     forbid_patterns=eff_forbids, channels=ch, layer3_quota=layer3_quota, prefed_reports=prefed_reports,
                     soft_reminders=ws_mgr.collect_soft_reminders(trial_dir, competition, round_id, base_ref=base_main_sha),
                     snapshot_path=snapshot_path, prior_tree=prior_tree, readonly_inputs=explicit_ro,
+                    executor=executor,
                 )
             )
             request = build_outer_u_native_request(
@@ -1633,10 +1995,12 @@ def run_outer_u_turn(
         )
         intake = intake_staging_to_delivery(
             eff_staging_hint, host_delivery_dir, forbid_patterns=eff_forbids, holdout_fingerprints=holdout_fingerprints,
+            host_python=host_python,
         )
         # Q3/Q3b: admitted assets are mounted read-only next round; an admitted, valid `next_baseline/` becomes T0.
         baseline_switch = _evaluate_next_baseline(
-            host_delivery_dir, intake, previous_baseline_dir=baseline_dir, forbid_patterns=eff_forbids, host_source=host_source,
+            host_delivery_dir, intake, previous_baseline_dir=baseline_dir, forbid_patterns=eff_forbids,
+            host_source=host_source, base_launch_spec=eff_spec,
         )
         extra_ro = [str(host_delivery_dir.resolve())] if intake.get("admitted") else []
         if baseline_switch["status"] == "switched":
@@ -1644,7 +2008,7 @@ def run_outer_u_turn(
         largs = build_next_round_launch_args(
             competition=competition, handoff_dir=handoff_dir, baseline_dir=Path(baseline_switch["baseline_dir"]),
             next_run_dir=next_run_dir, forbid_patterns=eff_forbids, base_launch_spec=eff_spec,
-            extra_readonly_paths=extra_ro, baseline_switch=baseline_switch,
+            extra_readonly_paths=extra_ro, baseline_switch=baseline_switch, host_source=host_source,
         )
         tree = _publish_trajectory_tree(handoff_dir, rev_root, rev_tok, competition_tree_out)
         receipt = {
@@ -1659,7 +2023,8 @@ def run_outer_u_turn(
             "handoff_validation": hcheck,
             "next_round_launch_spec_path": largs["launch_spec_path"],
             "next_round_launch_args_path": str(handoff_dir / "NEXT_ROUND_LAUNCH_ARGS.json"),
-            "baseline_switch": baseline_switch,
+            "baseline_switch": largs["baseline_switch"],
+            "launch_preflight": largs["launch_preflight"],
             "post_round_u_mode": largs["post_round_u_mode"], "u_workspace": trial_commit, "intake": intake, "turn_summary": turn_summary,
         }
         _write_json_atomic(attempt_dir / "ATTEMPT_RECEIPT.json", receipt)

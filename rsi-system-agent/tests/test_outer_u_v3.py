@@ -661,7 +661,7 @@ class OuterUV31Tests(unittest.TestCase):
     """V3.1 boss decisions Q1-Q7: merged tree, Host MCP default + degrade, host_delivery RO + next_baseline, 45 min / 60 turns."""
 
     CONTRACT_FIELDS = {
-        "run_mode", "competition", "round_id", "evidence_rev", "attempt_num", "max_turns", "time_budget_min", "deadline_utc",
+        "run_mode", "competition", "round_id", "evidence_rev", "attempt_num", "budget_limit_display",
         "goal_path", "goal_max_bytes", "m_index_path", "m_dir", "m_total_max_bytes", "residual_diagnosis_path",
         "residual_soft_kb", "staging_dir", "forbid_patterns_display", "yellow_card_tag", "handoff_dir", "trial_method_dir",
         "trial_branch", "base_main_sha", "prefed_reports_display", "layer3_quota_display", "research_channels_block",
@@ -695,7 +695,8 @@ class OuterUV31Tests(unittest.TestCase):
             out = self._render(root)
             self.assertNotRegex(out, r"\{[a-z_]+\}")
             self.assertIn("以本节为准", out.splitlines()[0])
-            self.assertIn("上限 `60` turns / `45` 分钟，截止 `2027-01-15T08:00:00Z`", out)
+            self.assertIn("本轮由宿主机墙钟限时 `45` 分钟（配置上限字段 `60` 仅作 claude 通道对齐参考），截止 `2027-01-15T08:00:00Z`", out)
+            self.assertNotIn("上限 `60` turns", out)
             self.assertIn("软上限约 `20 KB`", out)
             self.assertIn("`a{2}b`", out)
             self.assertIn("Host 独占持有", out)
@@ -706,12 +707,12 @@ class OuterUV31Tests(unittest.TestCase):
             prior = root / "TREE.md"
             prior.write_text("# t\n", encoding="utf-8")
             out2 = self._render(root, prior_tree=prior, readonly_inputs=[root], soft_reminders=["METHOD.md is 5000 B"],
-                                forbid_patterns=[], max_turns=12, timeout_seconds=600)
+                                forbid_patterns=[], max_turns=12, timeout_seconds=600, executor="claude")
             self.assertIn(f"`{prior.resolve()}`（只读", out2)
             self.assertIn(f"  - `{root.resolve()}`", out2)
             self.assertIn("  - METHOD.md is 5000 B", out2)
             self.assertIn("无（本场未配置）", out2)
-            self.assertIn("上限 `12` turns / `10` 分钟", out2)
+            self.assertIn("上限 `12` turns / `10` 分钟，截止 `2027-01-15T08:00:00Z`", out2)
 
     # Q2/Q7 CLI defaults: Host MCP on, 2700 s / 60 turns; `--no-host-mcp` and overrides flow through
     def test_cli_defaults_overrides_and_request_budget(self):
@@ -1161,6 +1162,258 @@ class OuterUV31Tests(unittest.TestCase):
             self.assertIn("Missing or empty RESIDUAL_DIAGNOSIS.md", r4["receipt"]["handoff_validation"]["errors"])
             self.assertFalse(fresh.exists())
             self.assertEqual(list((root / "out" / "custom_runner" / "demo" / "r4").rglob("TREE_*.md")), [])
+
+    # Codex Review Fix #1: Parquet host_python fallback, full-content text scan, and fail-closed unverifiable tabular assets
+    def test_parquet_overlap_host_python_fallback_text_scan_and_unverifiable_fail_closed(self):
+        host_py = outer_u_v3.DEFAULT_HOST_PYTHON
+        self.assertTrue(host_py.is_file(), f"Expected host_python at {host_py}")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staging, delivery = root / "staging", root / "delivery"
+            staging.mkdir()
+
+            def _write_parquet(dest: Path, cols: dict[str, list]) -> None:
+                code = (
+                    "import json, sys, pyarrow as pa, pyarrow.parquet as pq\n"
+                    "cols = json.loads(sys.argv[2])\n"
+                    "arrays = {k: pa.array(v, type=pa.string()) if v == [] else pa.array(v) for k, v in cols.items()}\n"
+                    "pq.write_table(pa.table(arrays), sys.argv[1])\n"
+                )
+                proc = subprocess.run([str(host_py), "-B", "-c", code, str(dest), json.dumps(cols)],
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            secret_id = "HOLD_PROMPT_ID_999"
+            secret_text = "Unique holdout passage about quantum mass spectrometry fold4."
+            fp_file = root / "holdout.json"
+            fp_file.write_text(json.dumps({"fingerprints": [secret_id, secret_text]}), encoding="utf-8")
+
+            # 1. ID overlap in Parquet (caught via host_python fallback even when current interpreter has no pyarrow/pandas)
+            _write_parquet(staging / "leak_id.parquet", {"prompt_id": ["ok_1", secret_id], "text": ["clean a", "clean b"]})
+            # 2. Renamed ID (`ws/001`, `pv/002`) with leaked text column (caught via full-content string scan!)
+            _write_parquet(staging / "leak_text_renamed_id.parquet", {"prompt_id": ["ws/001", "pv/002"], "text": ["clean a", secret_text]})
+            # 3. Clean Parquet (non-overlapping IDs & text) -> admitted with checked_items > 0
+            _write_parquet(staging / "clean.parquet", {"prompt_id": ["clean_1", "clean_2"], "text": ["hello world", "another clean text"]})
+            # 4. Corrupt Parquet -> rejected with status="unverifiable" (NEVER verified_zero_overlap!)
+            (staging / "corrupt.parquet").write_bytes(b"NOT_A_VALID_PARQUET_FILE")
+            # 5. Empty 0-row Parquet -> zero coverage -> rejected with status="unverifiable"
+            _write_parquet(staging / "empty.parquet", {"prompt_id": [], "text": []})
+            # 6. Pure code directory (no tabular files) -> remains backwards-compatible & admitted
+            code_dir = staging / "cpu_tools"
+            code_dir.mkdir()
+            (code_dir / "helper.py").write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+
+            # Force in-process parquet reader unavailable to exercise host_python subprocess fallback deterministically
+            with patch.object(outer_u_v3, "_extract_parquet_fps_inprocess", return_value=(False, None)):
+                rep = outer_u_v3.intake_staging_to_delivery(
+                    staging, delivery, holdout_fingerprints=fp_file, host_python=host_py,
+                )
+
+            rej = {r["asset_id"]: r for r in rep["rejected"]}
+            adm = {a["asset_id"]: a for a in rep["admitted"]}
+            self.assertIn("leak_id.parquet", rej)
+            self.assertEqual(rej["leak_id.parquet"]["overlap_stats"]["status"], "overlap_detected")
+            self.assertGreater(rej["leak_id.parquet"]["overlap_stats"]["checked_items"], 0)
+            self.assertIn("holdout_fingerprint_overlap", rej["leak_id.parquet"]["reasons"])
+
+            self.assertIn("leak_text_renamed_id.parquet", rej)
+            self.assertEqual(rej["leak_text_renamed_id.parquet"]["overlap_stats"]["status"], "overlap_detected")
+            self.assertIn("holdout_fingerprint_overlap", rej["leak_text_renamed_id.parquet"]["reasons"])
+
+            self.assertIn("clean.parquet", adm)
+            self.assertEqual(adm["clean.parquet"]["overlap_stats"]["status"], "verified_zero_overlap")
+            self.assertGreaterEqual(adm["clean.parquet"]["overlap_stats"]["checked_items"], 4)
+
+            self.assertIn("corrupt.parquet", rej)
+            self.assertEqual(rej["corrupt.parquet"]["overlap_stats"]["status"], "unverifiable")
+            self.assertIn("parquet_parse_error", rej["corrupt.parquet"]["reasons"])
+
+            self.assertIn("empty.parquet", rej)
+            self.assertEqual(rej["empty.parquet"]["overlap_stats"]["status"], "unverifiable")
+            self.assertIn("zero_overlap_scan_coverage", rej["empty.parquet"]["reasons"])
+
+            self.assertIn("cpu_tools", adm)
+            self.assertEqual(adm["cpu_tools"]["overlap_stats"]["status"], "verified_zero_overlap")
+
+            # 7. Unavailable host_python + no in-process reader -> clean.parquet MUST fail-closed as unverifiable
+            staging2, delivery2 = root / "staging2", root / "delivery2"
+            staging2.mkdir()
+            _write_parquet(staging2 / "clean.parquet", {"prompt_id": ["clean_1"], "text": ["hello"]})
+            with patch.object(outer_u_v3, "_extract_parquet_fps_inprocess", return_value=(False, None)):
+                rep_no_hp = outer_u_v3.intake_staging_to_delivery(
+                    staging2, delivery2, holdout_fingerprints=fp_file, host_python=root / "nonexistent_python",
+                )
+            self.assertEqual(len(rep_no_hp["admitted"]), 0)
+            self.assertEqual(rep_no_hp["rejected"][0]["overlap_stats"]["status"], "unverifiable")
+            self.assertIn("parquet_reader_unavailable", rep_no_hp["rejected"][0]["reasons"])
+
+            # 8. Oversized tabular file (> _OVERLAP_SCAN_MAX_BYTES) -> fail-closed unverifiable
+            staging3, delivery3 = root / "staging3", root / "delivery3"
+            staging3.mkdir()
+            (staging3 / "big.csv").write_text("id,text\n" + ("a,hello world\n" * 50), encoding="utf-8")
+            with patch.object(outer_u_v3, "_OVERLAP_SCAN_MAX_BYTES", 64):
+                rep_big = outer_u_v3.intake_staging_to_delivery(
+                    staging3, delivery3, holdout_fingerprints=fp_file, host_python=host_py,
+                )
+            self.assertEqual(len(rep_big["admitted"]), 0)
+            self.assertEqual(rep_big["rejected"][0]["overlap_stats"]["status"], "unverifiable")
+            self.assertIn("tabular_asset_exceeds_overlap_scan_limit", rep_big["rejected"][0]["reasons"])
+
+    # Codex Review Fix #2: Automatic next_baseline switch clears stale T0 scores/lineage and refuses lower-score regression
+    def test_next_baseline_clears_stale_t0_and_blocks_score_regression(self):
+        nb_meta = json.dumps({"id": "demo/nb", "code_file": "main.py", "kernel_type": "script", "enable_internet": False})
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _make_baseline(root / "base")
+            old_spec = {
+                "mode": "max",
+                "t0_public_score": 0.729,
+                "t0_dev_score": 0.6908,
+                "startpoint_lineage_json": "/old/STARTPOINT_MANIFEST.json",
+            }
+            common = dict(competition="demo", round_id="r4", out_dir=root / "out", u_workspace_dir=root / "u-ws",
+                          baseline_dir=base, base_launch_spec=old_spec, offline=True)
+
+            # Case A: next_baseline without verified scores -> switches, MUST strip stale t0_public_score/t0_dev_score/lineage
+            r_unverified = outer_u_v3.run_outer_u_turn(
+                evidence_rev="rev1",
+                turn_runner=_staging_runner({
+                    "next_baseline/main.py": "print('clean v2')\n",
+                    "next_baseline/kernel-metadata.json": nb_meta,
+                }), **common,
+            )
+            sw_a = r_unverified["receipt"]["baseline_switch"]
+            self.assertEqual(sw_a["status"], "switched")
+            self.assertEqual(set(sw_a["cleared_stale_t0_fields"]), {"startpoint_lineage_json", "t0_public_score", "t0_dev_score"})
+            spec_a = json.loads(Path(r_unverified["receipt"]["next_round_launch_spec_path"]).read_text(encoding="utf-8"))
+            for stale_k in ("t0_public_score", "t0_dev_score", "startpoint_lineage_json"):
+                self.assertNotIn(stale_k, spec_a)
+            largs_a = json.loads(Path(r_unverified["receipt"]["next_round_launch_args_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(set(largs_a["cleared_stale_t0_fields"]), {"startpoint_lineage_json", "t0_public_score", "t0_dev_score"})
+
+            # Case B: next_baseline with strictly lower public_score -> REFUSED (fallback_kept_previous), preserves old T0
+            r_regress = outer_u_v3.run_outer_u_turn(
+                evidence_rev="rev2",
+                turn_runner=_staging_runner({
+                    "next_baseline/main.py": "print('worse v2')\n",
+                    "next_baseline/kernel-metadata.json": nb_meta,
+                    "next_baseline/META.json": json.dumps({"public_score": 0.725, "source_url": "self://cand", "license": "MIT", "fetched_at": "2026-12-04T00:00:00Z"}),
+                }), **common,
+            )
+            sw_b = r_regress["receipt"]["baseline_switch"]
+            self.assertEqual(sw_b["status"], "fallback_kept_previous")
+            self.assertIn("regresses", sw_b["reason"])
+            spec_b = json.loads(Path(r_regress["receipt"]["next_round_launch_spec_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(spec_b["baseline_dir"], str(base.resolve()))
+            self.assertEqual(spec_b["t0_public_score"], 0.729)
+            self.assertEqual(spec_b["startpoint_lineage_json"], "/old/STARTPOINT_MANIFEST.json")
+
+            # Case C: next_baseline with explicitly verified higher scores -> switches, replaces T0 scores, strips old lineage
+            r_verified = outer_u_v3.run_outer_u_turn(
+                evidence_rev="rev3",
+                turn_runner=_staging_runner({
+                    "next_baseline/main.py": "print('better v2')\n",
+                    "next_baseline/kernel-metadata.json": nb_meta,
+                    "next_baseline/META.json": json.dumps({
+                        "verified_public_score": 0.742, "verified_dev_score": 0.715,
+                        "source_url": "self://cand", "license": "MIT", "fetched_at": "2026-12-04T00:00:00Z",
+                    }),
+                }), **common,
+            )
+            sw_c = r_verified["receipt"]["baseline_switch"]
+            self.assertEqual(sw_c["status"], "switched")
+            self.assertEqual(sw_c["verified_t0_public_score"], 0.742)
+            self.assertEqual(sw_c["verified_t0_dev_score"], 0.715)
+            spec_c = json.loads(Path(r_verified["receipt"]["next_round_launch_spec_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(spec_c["t0_public_score"], 0.742)
+            self.assertEqual(spec_c["t0_dev_score"], 0.715)
+            self.assertNotIn("startpoint_lineage_json", spec_c)
+
+    # Codex Review Fix #3: launch_preflight flags forbidden baseline & remote /tmp readonly paths while keeping SPEC flat & parseable
+    def test_launch_preflight_checks_forbid_baseline_and_remote_ephemeral_ro(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hdir = root / "handoff"
+            _write_valid_handoff(hdir)
+            bad_base = _make_baseline(root / "bad_base")
+            (bad_base / "train.py").write_text("SRC = 'nuridudak/ntl-q14-lora-v4'\n", encoding="utf-8")
+
+            payload = outer_u_v3.build_next_round_launch_args(
+                competition="name-that-llm",
+                handoff_dir=hdir,
+                baseline_dir=bad_base,
+                forbid_patterns=["nuridudak/ntl-q14-lora-v4"],
+                base_launch_spec={
+                    "gpu_host": "gpu52",
+                    "readonly_path": ["/mnt/disk3/shared", "/tmp/outer_u_run/host_delivery"],
+                },
+            )
+            pf = payload["launch_preflight"]
+            self.assertFalse(pf["ok"])
+            self.assertFalse(pf["baseline_ok"])
+            self.assertEqual(pf["baseline_type_c"]["delivery_valid"], 0)
+            self.assertEqual(pf["ephemeral_readonly_paths"], ["/tmp/outer_u_run/host_delivery"])
+            self.assertGreaterEqual(len(pf["warnings"]), 2)
+
+            # NEXT_ROUND_LAUNCH_SPEC.json stays flat without launch_preflight and parses cleanly in real launch_competition_rsi.py
+            spec_doc = json.loads(Path(payload["launch_spec_path"]).read_text(encoding="utf-8"))
+            self.assertNotIn("launch_preflight", spec_doc)
+            largs_doc = json.loads((hdir / "NEXT_ROUND_LAUNCH_ARGS.json").read_text(encoding="utf-8"))
+            self.assertIn("launch_preflight", largs_doc)
+
+            l_spec = importlib.util.spec_from_file_location("_real_launcher_pf_test", SCRIPTS_DIR / "launch_competition_rsi.py")
+            assert l_spec and l_spec.loader
+            launcher = importlib.util.module_from_spec(l_spec)
+            l_spec.loader.exec_module(launcher)
+            with patch.object(launcher, "_preflight_four_point", side_effect=RuntimeError("__PARSED_OK__")), \
+                 patch.object(launcher, "build_dynamic_gpu_pool_policy", return_value=str(root / "pool.json")):
+                with self.assertRaisesRegex(RuntimeError, "__PARSED_OK__"):
+                    launcher.main(payload["cli_args"])
+
+            # Local gpu16 host + clean baseline -> launch_preflight ok=True even with /tmp/ readonly_path
+            clean_base = _make_baseline(root / "clean_base")
+            ok_payload = outer_u_v3.build_next_round_launch_args(
+                competition="name-that-llm",
+                handoff_dir=hdir,
+                baseline_dir=clean_base,
+                forbid_patterns=["nuridudak/ntl-q14-lora-v4"],
+                base_launch_spec={"gpu_host": "gpu16", "readonly_path": ["/tmp/local_only"]},
+            )
+            self.assertTrue(ok_payload["launch_preflight"]["ok"])
+            self.assertEqual(ok_payload["launch_preflight"]["ephemeral_readonly_paths"], [])
+
+    # Codex Review Fix #4: explicit base_launch_spec updates EVIDENCE_SNAPSHOT.json and preserves historical_launch_spec
+    def test_snapshot_reflects_explicit_base_launch_spec_and_preserves_historical(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "old_run"
+            run_dir.mkdir()
+            (run_dir / "LAUNCH_SPEC.json").write_text(
+                json.dumps({"score_command": ["python", "/old/score_dev.py"], "gpu_host": "gpu52"}),
+                encoding="utf-8",
+            )
+            new_spec = {"score_command": ["python", "/new/score_dev_fixed.py"], "gpu_host": "gpu52"}
+            seen: dict = {}
+
+            def _runner(req, hdir, tdir):
+                seen["prompt"] = req["prompt"]
+                _write_valid_handoff(hdir)
+                return (0, {"summary": "ok", "actions": [], "method_updated": False})
+
+            res = outer_u_v3.run_outer_u_turn(
+                competition="demo", round_id="r4", evidence_rev="rev2",
+                out_dir=root / "out", u_workspace_dir=root / "u-ws",
+                baseline_dir=_make_baseline(root / "base"),
+                run_dir=run_dir, base_launch_spec=new_spec,
+                executor="codex", offline=True, turn_runner=_runner,
+            )
+            self.assertEqual(res["status"], "executed")
+            snap = json.loads((Path(res["receipt"]["evidence_dir"]) / "EVIDENCE_SNAPSHOT.json").read_text(encoding="utf-8"))
+            self.assertEqual(snap["base_launch_spec"]["score_command"], ["python", "/new/score_dev_fixed.py"])
+            self.assertEqual(snap["historical_launch_spec"]["score_command"], ["python", "/old/score_dev.py"])
+            self.assertIn("本轮由宿主机墙钟限时", seen["prompt"])
+            self.assertIn("仅作 claude 通道对齐参考", seen["prompt"])
+            self.assertIn("launch_preflight", res["receipt"])
 
 
 if __name__ == "__main__":
