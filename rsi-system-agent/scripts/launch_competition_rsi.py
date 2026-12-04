@@ -11,13 +11,16 @@ Replaces bespoke 30 KB launch_*.py scripts with a single declarative launcher:
 from __future__ import annotations
 
 import argparse
+import ast
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import math
 import os
 import sys
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import time
 
 
@@ -150,6 +153,110 @@ DEFAULT_AUTH_REF = Path("/mnt/disk3/zengzhitao/rsi-v3-sprint-20261123/AUTHORIZAT
 DEFAULT_M_PATH = Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competition")
 DEFAULT_PRIOR_ART_SKILL = Path("/mnt/disk1/zengzhitao/rsi-lab/skills/comp-prior-art-evolution")
 DEFAULT_MAX_OUTPUT_TOKENS = 32768
+
+
+def validate_scorer_result_contract(
+    result: object,
+    *,
+    metric: str,
+    expected: dict | None = None,
+    expect_valid: bool = True,
+) -> float | None:
+    """Validate scorer JSON against Host `candidate_evaluation.validate_result` contract."""
+    if not isinstance(result, dict):
+        raise ValueError(f"Scorer output must be a JSON object, got {type(result).__name__}")
+    if expect_valid:
+        if result.get("valid") is not True:
+            if result.get("ok") is True:
+                raise ValueError(
+                    f'Scorer returned ok=true without valid=true; Host requires explicit "valid": true and a finite {metric}'
+                )
+            raise ValueError(f"Scorer must return valid=true and a finite {metric}")
+        val = result.get(metric)
+        if type(val) not in (int, float) or not math.isfinite(val):
+            raise ValueError(f"Scorer must return valid=true and a finite {metric}")
+        for key, exp_val in (expected or {}).items():
+            if result.get(key) != exp_val:
+                raise ValueError(f"Scoring protocol differs at {key}")
+        return float(val)
+    if result.get("valid") is not False:
+        if result.get("ok") is False:
+            raise ValueError('Failed scorer returned ok=false without valid=false; emit explicit "valid": false')
+        raise ValueError("Failed scorer must return explicit valid=false")
+    return None
+
+
+def _static_check_scorer_script(script_path: Path) -> None:
+    """Block custom Python scorers that serialize JSON output without emitting a `valid` key."""
+    src = script_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(script_path))
+    writes_json = False
+    has_valid_literal = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and node.value == "valid":
+            has_valid_literal = True
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if (isinstance(fn, ast.Attribute) and fn.attr in ("dumps", "dump")) or (
+                isinstance(fn, ast.Name) and fn.id in ("dumps", "dump")
+            ):
+                writes_json = True
+    if writes_json and not has_valid_literal:
+        raise RuntimeError(
+            f'Scorer script {script_path} serializes JSON without any "valid" field; '
+            'Host candidate_evaluation requires explicit "valid": true/false ("ok": true is rejected).'
+        )
+
+
+def _preflight_score_command_contract(cfg: dict, *, probe_candidate: Path | None = None) -> dict:
+    """Verify custom `evaluation.command` placeholders, static `valid` contract, and optional CPU probe."""
+    ev = cfg.get("evaluation") or {}
+    cmd = [str(part) for part in (ev.get("command") or [])]
+    metric = str(ev.get("metric") or "").strip()
+    expected = ev.get("expected") if isinstance(ev.get("expected"), dict) else None
+    if not cmd or not metric:
+        raise RuntimeError("Custom evaluation.command requires non-empty command and metric")
+    if not any("{candidate}" in part for part in cmd) or not any("{output}" in part for part in cmd):
+        raise RuntimeError("Custom evaluation.command must include both {candidate} and {output} placeholders")
+
+    checked_scripts: list[str] = []
+    for part in cmd:
+        if part.endswith(".py") and "{candidate}" not in part and "{output}" not in part:
+            sp = Path(part)
+            if not sp.is_file():
+                raise RuntimeError(f"Custom score_command script not found: {sp}")
+            _static_check_scorer_script(sp)
+            checked_scripts.append(str(sp))
+
+    probe_info: dict[str, object] = {"status": "skipped"}
+    if probe_candidate is not None:
+        cand = Path(probe_candidate).resolve()
+        if not cand.exists():
+            raise RuntimeError(f"Score probe candidate not found: {cand}")
+        with tempfile.TemporaryDirectory(prefix="rsi_score_probe_") as td:
+            out_json = Path(td) / "probe_result.json"
+            run_cmd = [
+                part.replace("{candidate}", str(cand)).replace("{output}", str(out_json))
+                for part in cmd
+            ]
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            timeout_s = min(300, max(10, int(ev.get("timeout_seconds") or 300)))
+            proc = subprocess.run(run_cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
+            if proc.returncode != 0 or not out_json.is_file():
+                detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[-800:]
+                raise RuntimeError(f"Score command contract probe failed on {cand}: {detail}")
+            parsed = json.loads(out_json.read_text(encoding="utf-8"))
+            score_val = validate_scorer_result_contract(parsed, metric=metric, expected=expected, expect_valid=True)
+            probe_info = {"status": "pass", "candidate": str(cand), "metric": metric, "value": score_val}
+
+    return {
+        "ok": True,
+        "metric": metric,
+        "checked_scripts": checked_scripts,
+        "live_probe": probe_info,
+    }
 
 
 def detect_config_warnings(cfg: dict) -> list[str]:
@@ -635,6 +742,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--forbidden-symlink-root", action="append", default=[])
     ap.add_argument("--rule", action="append", default=[])
     ap.add_argument("--score-command", nargs="+")
+    ap.add_argument(
+        "--score-probe-candidate",
+        type=Path,
+        default=None,
+        help="Optional candidate path to smoke-test custom --score-command against Host valid=true contract on CPU",
+    )
     ap.add_argument("--gpu-host", default="", help="Single-host dynamic GPU pool target (e.g. gpu52, gpu03, gpu16, gpu81; auto-generates indices=null policy)")
     ap.add_argument("--exclude-gpu-index", type=int, action="append", default=[], help="Optional GPU index to exclude when using --gpu-host")
     ap.add_argument("--gpu-sched-state", type=Path, default=DEFAULT_GLOBAL_GPU_SCHED_STATE, help=f"Shared global GPU scheduler lease file (default {DEFAULT_GLOBAL_GPU_SCHED_STATE})")
@@ -698,7 +811,7 @@ def main(argv: list[str] | None = None) -> int:
             attr = key.replace("-", "_")
             if attr not in values or attr in explicit:
                 continue
-            if isinstance(values[attr], Path) or attr in ("run_dir", "baseline_dir", "goal_md"):
+            if isinstance(values[attr], Path) or attr in ("run_dir", "baseline_dir", "goal_md", "score_probe_candidate"):
                 value = Path(value) if value else None
             values[attr] = value
     args = argparse.Namespace(**(values | explicit))
@@ -757,6 +870,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         args.host_env_file = str(isolated_env)
     cfg = build_config(args, args.host_source, args.agent_source, run_root)
+    if args.score_command:
+        checks["score_command_contract"] = _preflight_score_command_contract(
+            cfg, probe_candidate=getattr(args, "score_probe_candidate", None)
+        )
     live_q = checks.get("kaggle_quota") if isinstance(checks.get("kaggle_quota"), dict) else {}
     if live_q.get("is_kernels_only") is False:
         cfg["mid_submissions"]["is_kernels_only"] = False

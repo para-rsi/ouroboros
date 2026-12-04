@@ -1480,8 +1480,16 @@ def run_confirmation(
         anc_res, cand_res, seeds_used, expand, exp_reasons, judgment = _execute()
         ledger_info = None
 
+    sparse_mean = float(judgment["regime_stats"]["sparse_k1_4"]["mean"])
+    if not math.isfinite(sparse_mean):
+        raise ValueError(f"Non-finite sparse_k1_4 mean: {sparse_mean!r}")
+
     rep = {
         "schema_version": "1.1",
+        "valid": True,
+        "ok": True,
+        "metric": "official_balanced_accuracy",
+        "official_balanced_accuracy": sparse_mean,
         "advisory_only": True,
         "mode": mode,
         "eval_folds": list(eval_folds),
@@ -1523,18 +1531,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output-json", type=Path, default=None)
     a = ap.parse_args(argv)
     resolved_ledger = a.ledger if a.ledger is not None else (a.data_root / DEFAULT_LEDGER_PATH.name)
-    rep = run_confirmation(
-        a.candidate,
-        mode=a.mode,
-        batch_id=a.batch_id,
-        candidate_id=a.candidate_id,
-        anchor_path=a.anchor,
-        data_root=a.data_root,
-        ledger_path=resolved_ledger,
-        init_seeds=a.init_seeds,
-        expand_seeds=a.expand_seeds,
-        max_per_batch=a.max_per_batch,
-    )
+    try:
+        rep = run_confirmation(
+            a.candidate,
+            mode=a.mode,
+            batch_id=a.batch_id,
+            candidate_id=a.candidate_id,
+            anchor_path=a.anchor,
+            data_root=a.data_root,
+            ledger_path=resolved_ledger,
+            init_seeds=a.init_seeds,
+            expand_seeds=a.expand_seeds,
+            max_per_batch=a.max_per_batch,
+        )
+    except Exception as exc:
+        if a.output_json:
+            _atomic_write_json(
+                a.output_json,
+                {
+                    "schema_version": "1.1",
+                    "valid": False,
+                    "ok": False,
+                    "metric": "official_balanced_accuracy",
+                    "official_balanced_accuracy": None,
+                    "error": f"{type(exc).__name__}: {exc}"[-2000:],
+                },
+            )
+        raise
     if a.output_json:
         _atomic_write_json(a.output_json, rep)
     print(rep["plain_summary"])
