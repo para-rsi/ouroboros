@@ -6,6 +6,9 @@ Bypass entry alongside legacy `u_runner.py` (without mutating its 23-probe pipel
 3. Standalone Git method workspace (`u-workspace/`) with ownership guard, shared `flock`, `git archive`, `base_main_sha` trials, `promote`/`rollback`, and soft reminders.
 4. Full-identity `(run_mode, competition, round_id, evidence_rev)` versioned receipts, per-attempt evidence dirs, atomic publish, and directly-parseable `NEXT_ROUND_LAUNCH_SPEC.json` forcing `--post-round-u-mode off`.
 5. Host-exclusive `delivery/` + fail-closed `staging/ -> delivery/` intake gate (ZIP/streaming blacklist + JSON/Parquet/CSV holdout overlap zero-tolerance + yellow-card licensing + boundary symlink checks).
+6. V3.1: evolvable seed `METHOD.md` + immutable contract/trigger, `RESIDUAL_DIAGNOSIS.md` as the merged cross-round tree
+   (per-rev `TREE_<rev>.md` snapshot, optional competition writeback), Host MCP on by default with recorded degradation,
+   `host_delivery/` read-only next round, and admitted `next_baseline/` T0 switch with fallback.
 """
 from __future__ import annotations
 
@@ -22,6 +25,10 @@ if str(_KA_DIR) not in sys.path:
 
 GOAL_MAX_BYTES, MEMORY_MAX_BYTES = 2048, 15360
 METHOD_SOFT_MAX_BYTES, TOOLS_SOFT_MAX_COUNT, TOOL_STALE_DAYS = 4096, 8, 30
+RESIDUAL_DIAGNOSIS_SOFT_MAX_BYTES = 20480  # merged cross-round tree + round diagnosis: soft reminder only, never rejected
+DEFAULT_TURN_TIMEOUT_SEC, DEFAULT_MAX_TURNS = 2700.0, 60
+WEB_RESEARCH_TOOL_TIMEOUT_MS = 1_260_000  # >= plugin per-call window (960s wait + 240s reserve) plus margin
+_RUNNABLE_SOURCE_EXTS = frozenset({".py", ".ipynb", ".sh", ".c", ".cpp", ".cc", ".cu", ".r", ".rs"})  # == competition_preflight src_exts
 YELLOW_CARD_LICENSE_TAG = "needs_license_audit_before_final_award"
 WORKSPACE_MARKER = ".outer_u_v3_workspace.json"
 WEB_RESEARCH_PLUGIN_SPEC = "rsi_agent.tool_plugins.web_research:WebResearchToolPlugin"
@@ -59,13 +66,84 @@ _TRUSTED_SPEC_CARRY_KEYS = (
     "forbidden_symlink_root", "score_command", "readonly_path", "anchor_readonly_path", "rule",
     "authorization_ref", "codex_bin", "codex_auth",
 )
-_STARTER_METHOD_MD = (
-    "# Outer Agent U Method (V3)\n\n"
-    "- Diagnose root causes from authoritative round evidence and late-arriving Public LB scores.\n"
-    "- Keep `GOAL.md <= 2 KB`, total `M/*.md < 15 KB`, and `RESIDUAL_DIAGNOSIS.md` grounded in real evidence IDs.\n"
-    "- Stage reusable code/notebooks/data in the exact `staging_dir` path given in the trigger with provenance metadata (`source_url`, `license`, `fetched_at`).\n"
-    "- Propose method/tool edits only in `trial_method_dir` (committed to an isolated `trial/` branch; never overwrite `main`).\n"
-)
+# Evolvable seed (u-workspace `METHOD.md`); hard limits, paths and channel state live only in the fixed contract below.
+_STARTER_METHOD_MD = """\
+# 外层 U 方法论（跨题通用；单题细节入 M/ 与 RESIDUAL_DIAGNOSIS.md）
+
+## 定位与 KPI
+两轮间纯 CPU 研究与备料，唯一 KPI 是帮下轮内层在真实 Public/Private LB 拿更高分（轮内排卡/融合/MID 归内层，不复述）。每动先问：能否改写下轮前 3 决定、多拿多少分？
+
+## 1. 先验工程真伪，再谈归因
+区分**最强可交版**与**最近候选**，晚到 LB 覆盖未定论判断。下算法结论前先排 4 类伪信号：
+- **门禁误杀**：缺字段（如 `valid=true`）或格式偏差被拒，先小样例复现接纳链。
+- **假平局/未激活**：断言无差前必核开关命中与运行日志，无日志禁判无效。
+- **验证错配**：CPU/局部 `Δ=0` 只覆盖已测段，禁否定未跑的 GPU 读头，标「未验证」。
+- **隐藏集暗坑**：预览过≠隐藏集过；核异常兜底、峰值与排队加运行时长余量。
+公榜验整包，模块归因靠同口径配对。结论附证据 ID，无证标「假设」。
+
+## 2. 差距三分与可挽回上限
+差距拆为**工程失误**、**方法差**与 **CV–LB 噪声**；各线可挽回分注分母与假设，**多线合并必去重叠**，估不出写未知。按「可挽回分×把握÷GPU 成本与时钟」排序，`GOAL.md` 只写前 1–3 项。
+
+## 3. 预算内自主调研
+先查契约预置报告与只读输入，已覆盖即复用并核原件、禁重调层 3。缺口先用层 1/2 快查（`kaggle_read`、`web_search`/`web_fetch`、`paper_search`、`deep_research`）；仍有改写 `GOAL` 的分歧时，按契约剩余额度与时间自主调用 `web_research`：`chatgpt_pro` 快，`gemini_dr` 广度多引用，`chatgpt_dr` 最慢且占共享额度。一次问清约束与来源；外部数抽样核对，代码先过 CPU。
+
+## 4. 纯 CPU 备料、换底包与防超时
+- **先落底**：尽早写最小可用 `GOAL.md`/`M/INDEX.md`/`RESIDUAL_DIAGNOSIS.md` 防白卷，再迭代。
+- **备料**：公开核、权重、清洗/回放/压测脚本进 `staging_dir`（CPU 冒烟过才标「已验证」，协议不明贴黄牌；能落成代码就不只写摘要）；确认更强且静态合规的新底包放 `staging_dir/next_baseline/`，Host 过检即换下轮 `baseline_dir`，不过检保原 T0。
+- **分工**：`GOAL.md` 写 T0、1–3 主攻、判停与资产入口；`M/` 记本题增益、边界、回填表与协议；`RESIDUAL_DIAGNOSIS.md` 合载跨轮轨迹树（累计 `parent→child` DAG、关闭叶子与重开条件、冠军残差地图、晚到回填）与本轮诊断，超 20 KB 将早期已关闭轮次各压成 1 行。
+
+## 5. 单轮自进化（`trial_method_dir`）
+提炼出去掉题名/编号仍成立的跨题规则或通用 CPU 工具，且改前已用本轮轨迹或 CPU 小样例验真会改写决策，即可直接改本目录：有增必有删，旧条与闲置工具迁 `archive/`，`memory/changelog.md` 记一行（改法/证据/受益决策），由人工 `promote`；无跨题改进不硬改。严禁把赛题名、轮次、提交号/任务号或单题分数写进本文件。
+"""
+# Fixed system contract appended AFTER the evolvable METHOD.md (recency + precedence); rendered via `str.format`.
+_CONTRACT_AND_TRIGGER_TEMPLATE = """\
+## Contract & Trigger（系统固定契约，U 不可修改；与上方 METHOD.md 冲突时一律以本节为准）
+
+### 本次触发与运行边界
+- 触发身份：`{run_mode}/{competition}/{round_id}/{evidence_rev}`（第 `{attempt_num}` 次尝试）
+- 算力与时长上限：`0 GPU`（纯 CPU 隔离沙盒），上限 `{max_turns}` turns / `{time_budget_min}` 分钟，截止 `{deadline_utc}`
+- 结构化收尾：结束时严格按系统 JSON Schema 输出 `OUTER_U_SUMMARY.json`（仅 `summary`、`actions`、`method_updated` 三个字段，`additionalProperties=false`；禁止改变 schema）
+- 触发节奏：常态在全部晚到公榜出分或超时后单次运行；确需二次补分时以新 `evidence_rev` 重跑。本轮只写当前修订目录，既有证据与回执只读；下轮启动配置由 Host 自动生成并强制 `--post-round-u-mode off`
+
+### 必交付交接件与上限（Fail-Closed，写完用 `wc -c` 自查）
+1. `GOAL.md`：`{goal_path}` — 必填、非空、硬上限 `<= {goal_max_bytes} B`
+2. `M/INDEX.md`：`{m_index_path}` — 必填；`{m_dir}` 下全部 `*.md` 递归合计严格 `< {m_total_max_bytes} B`
+3. `RESIDUAL_DIAGNOSIS.md`：`{residual_diagnosis_path}` — 必填、非空；合载跨轮轨迹树（在上轮轨迹树上增量续写，不丢早期血缘）+ 本轮深度诊断；软上限约 `{residual_soft_kb} KB`（超量把早期已关闭轮次各压成 1 行，不硬拒）；挂载为下轮 `residual_diagnosis`，不计入 `M` 上限
+4. 零符号链接：`handoff/`、`staging_dir`、`trial_method_dir` 内严禁出现任何 symlink（Host fail-closed 拒收）
+
+### 资产备料与 Host 入库门禁（`staging_dir`）
+- `staging_dir`：`{staging_dir}`（直接写入该路径，勿另建平级目录）
+- 登记方式：在 `{staging_dir}/STAGING_MANIFEST.json` 的 `assets` 映射下以每项资产的顶层文件名或目录名为键（或以同级 `<asset_id>.meta.json` / `<asset_dir>/META.json`）登记非空 `source_url`、`license`、`fetched_at`（ISO-8601 UTC）。外部资产填上游原始 URL，协议未知填 `unspecified`；U 自制脚本以本次快照文件 URI 或 `self://` 登记内部来源与依据
+- 放宽复用 + 双硬红线：允许直接复用 Kaggle 公开高分 Notebook、讨论区方案与开源权重。Host 从 `staging/` 入库至独占 `host_delivery/` 时仅硬拦两项：
+  1. 命中本场明确黑名单：{forbid_patterns_display}（递归扫描文本、Notebook 与 ZIP 内部成员）；
+  2. 命中验证集/留出集指纹重叠（零容忍）。留出集指纹由 Host 独占持有、在 `intake` 阶段自动核验，沙盒不可读；禁止在交接件中擅自写成 `unconfigured`
+- 黄牌放行：协议不明或含非商用争议的资产探索期不拦截，由 Host 自动贴 `{yellow_card_tag}` 标签放行，留待最终主号选版前集中清账
+- 下轮挂载：入库有资产时，Host 自动把 `host_delivery/` 挂入下轮 `NEXT_ROUND_LAUNCH_SPEC.json` 的 `readonly_path`
+- 自动换底包：确认更强的新底包放 `{staging_dir}/next_baseline/`（目录，含 `kernel-metadata.json` 与非空可运行源码，同样登记来源）。Host 入库后做 `validate_type_c_bundle` 静态核验与源码检查（不跑旧 `score_command`），通过即切为下轮 `baseline_dir`，原 `baseline_dir` 留在下轮 `readonly_path` 兜底；未过检保留原 `baseline_dir` 并在回执记明原因，不影响本轮交接
+
+### 安全与隔离红线
+- 严禁访问、探测或操作 Kaggle 主号 `zhitaoz`、`~/.kaggle`、本地验证/留出集真值或指纹库、宿主机密钥与网关令牌（沙盒已物理隔离）；严禁发起任何 Kaggle 提交、启动内层轮次或留存后台常驻进程
+- 与 `rsi-research`（18 题固定考场）严格单向离线隔离：仅消费 Host 明确挂载的只读输入，零代码耦合、零反向回流
+- 仅可写入 `{handoff_dir}`、`{staging_dir}`、`{trial_method_dir}`；严禁在沙盒内执行 git 写操作或修改 `main`（试用分支提交由 Host 接管）
+
+### 可用调研通道与实时状态
+- 预置新鲜深度调研报告：{prefed_reports_display}（若非「无」，本轮严禁重复调用层 3 `web_research` 消耗每日配额）
+- 层 3 `web_research` 今日剩余额度：{layer3_quota_display}（未知时按紧张处理；不设次数硬上限，整轮剩余不足 10 分钟时 Host 拦截慢 DR；超时或失败不自动重试）
+- 本轮实际启用通道：
+{research_channels_block}
+
+### 自我进化工作区（`trial_method_dir`）
+- 路径：`{trial_method_dir}`（验收通过后由 Host 提交至隔离分支 `{trial_branch}`，基线 `main@{base_main_sha}`，绝不覆盖 `main`，由人工 `promote`）
+- 可编辑：`METHOD.md`、`tools/`、`memory/`、`archive/`（严禁修改或删除 `.outer_u_v3_workspace.json`）
+- 软提醒（不阻断，供精简与 `promote` 审阅参考）：
+{soft_reminders_block}
+
+### 权威只读输入
+- 证据快照：`{snapshot_path}`
+- 上轮轨迹树：{prior_tree_path}
+- 其他只读挂载：
+{readonly_inputs_block}
+"""
 
 
 class _CheckoutPackageFinder(importlib.abc.MetaPathFinder):
@@ -260,43 +338,174 @@ def _is_private_host(host: str) -> bool:
 # --- 2. Controlled Network & Host MCP Research Channels (incl. `web_research` ToolPlugin) ---
 def build_research_channels(
     *, workspace: Path, offline: bool = False, public_hosts: Iterable[str] | None = None,
-    enable_host_mcp: bool = False, enable_web_research_mcp: bool = True,
+    enable_host_mcp: bool = True, enable_web_research_mcp: bool = True, strict_host_mcp: bool = False,
     shim_root: Path | None = None, host_source: Path = DEFAULT_HOST_SOURCE,
     agent_python: Path = DEFAULT_AGENT_PYTHON, host_env_file: Path | None = None,
     web_research_bin: Path = DEFAULT_WEB_RESEARCH_BIN, web_research_url: str = DEFAULT_WEB_RESEARCH_URL,
     web_research_token_file: Path = DEFAULT_WEB_RESEARCH_TOKEN_FILE, deadline_epoch: float | None = None,
 ) -> dict[str, Any]:
     if offline:
-        return {"offline": True, "public_hosts": [], "web_search": "disabled", "mcp": {}, "services": []}
+        return {"offline": True, "public_hosts": [], "web_search": "disabled", "mcp": {}, "services": [],
+                "host_mcp": "offline", "mcp_degraded_reason": None, "web_research": False}
     raw = list(DEFAULT_PUBLIC_HOSTS) if public_hosts is None else list(public_hosts)
     hosts = list(dict.fromkeys(h.strip().lower() for h in raw if h and not _is_private_host(h)))
-    mcp_cfg, services = {}, []
+    mcp_cfg, services, eff_shim, degraded = {}, [], None, None
     if enable_host_mcp:
-        ensure_checkout_import_binding(_REPO_ROOT)
-        from rsi_agent.mcp_binding import prepare as prepare_mcp  # type: ignore
-        eff_shim = shim_root or ensure_checkout_import_binding(_REPO_ROOT, Path(workspace).resolve().parent)
-        caps = list(PUBLIC_MCP_CAPS)
-        tool_plugins: list[str] = []
-        if enable_web_research_mcp:
-            tool_plugins.append(WEB_RESEARCH_PLUGIN_SPEC)
-            caps.append("web_research")
-        cfg: dict[str, Any] = {
-            "mcp": {
-                "required": True, "tool_capabilities": caps, "tool_plugins": tool_plugins,
-                "binding": {"gpu_mib": 0},
-                "research_service_python": str(agent_python),
-                "research_service_pythonpath": str(eff_shim),
-                "web_research_bin": str(web_research_bin),
-                "web_research_url": str(web_research_url),
-                "web_research_token_file": str(web_research_token_file),
-                **({"host_environment_file": str(host_env_file.resolve())} if host_env_file else {}),
-            },
-            "native": {"python": str(agent_python)},
-        }
-        prepared = prepare_mcp(workspace, cfg, float(deadline_epoch or (time.time() + 1800)), str(host_source))
-        mcp_cfg, services = prepared.get("mcp") or {}, prepared.get("services") or []
+        try:
+            ensure_checkout_import_binding(_REPO_ROOT)
+            from rsi_agent.mcp_binding import prepare as prepare_mcp  # type: ignore
+            eff_shim = shim_root or ensure_checkout_import_binding(_REPO_ROOT, Path(workspace).resolve().parent)
+            caps = list(PUBLIC_MCP_CAPS)
+            tool_plugins: list[str] = []
+            if enable_web_research_mcp:
+                tool_plugins.append(WEB_RESEARCH_PLUGIN_SPEC)
+                caps.append("web_research")
+            cfg: dict[str, Any] = {
+                "mcp": {
+                    "required": True, "tool_capabilities": caps, "tool_plugins": tool_plugins,
+                    "binding": {"gpu_mib": 0},
+                    "research_service_python": str(agent_python),
+                    "research_service_pythonpath": str(eff_shim),
+                    "web_research_bin": str(web_research_bin),
+                    "web_research_url": str(web_research_url),
+                    "web_research_token_file": str(web_research_token_file),
+                    # Codex must outwait one blocking `web_research` call so the Host's structured timeout reaches U.
+                    **({"tool_timeout_ms": WEB_RESEARCH_TOOL_TIMEOUT_MS} if enable_web_research_mcp else {}),
+                    **({"host_environment_file": str(host_env_file.resolve())} if host_env_file else {}),
+                },
+                "native": {"python": str(agent_python)},
+            }
+            prepared = prepare_mcp(workspace, cfg, float(deadline_epoch or (time.time() + DEFAULT_TURN_TIMEOUT_SEC)), str(host_source))
+            mcp_cfg, services = prepared.get("mcp") or {}, prepared.get("services") or []
+        except Exception as exc:  # noqa: BLE001 - degrade to native allow-listed search unless strict
+            if strict_host_mcp:
+                raise
+            mcp_cfg, services, eff_shim = {}, [], None
+            degraded = f"{type(exc).__name__}: {str(exc)[:160]}"
+    host_mcp = "disabled" if not enable_host_mcp else ("degraded" if degraded else "enabled")
     return {"offline": False, "public_hosts": hosts, "web_search": "live" if hosts else "disabled",
-            "mcp": mcp_cfg, "services": services, "shim_root": str(eff_shim) if enable_host_mcp else None}
+            "mcp": mcp_cfg, "services": services, "shim_root": str(eff_shim) if eff_shim else None,
+            "host_mcp": host_mcp, "mcp_degraded_reason": degraded,
+            "web_research": host_mcp == "enabled" and enable_web_research_mcp}
+
+
+_PREFED_REPORT_NAME_RE = re.compile(r"(?:^dr[-_.]|deep[-_ ]?research|web[-_ ]?research|external[-_ ]?research|chatgpt|gemini|调研)", re.I)
+LAYER3_QUOTA_UNKNOWN = "unknown (probe unavailable)"
+
+
+def _detect_prefed_reports(readonly_paths: Iterable[str | Path] | None, *, max_items: int = 12) -> str:
+    """Deep/external research `.md` reports among explicit read-only inputs (a file, or a dir up to depth 2)."""
+    found: list[str] = []
+    for raw in readonly_paths or []:
+        try:
+            p = Path(raw)
+            if p.is_symlink():
+                continue
+            root = p.resolve()
+            if root.is_file():
+                cands = [root]
+            elif root.is_dir():
+                cands = [c for c in (*sorted(root.glob("*.md")), *sorted(root.glob("*/*.md")))
+                         if not c.is_symlink() and not c.parent.is_symlink() and c.resolve().is_relative_to(root)]
+            else:
+                continue
+            found.extend(str(c.resolve()) for c in cands
+                         if c.suffix.lower() == ".md" and c.is_file() and _PREFED_REPORT_NAME_RE.search(c.name))
+        except OSError:
+            continue
+    uniq = list(dict.fromkeys(found))
+    if not uniq:
+        return "无"
+    return "、".join(f"`{x}`" for x in uniq[:max_items]) + (f" 等共 {len(uniq)} 份" if len(uniq) > max_items else "")
+
+
+def _quota_display(label: str, entry: Any, default_limit: int) -> str | None:
+    def _num(v: Any) -> int | None:
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    if isinstance(entry, dict):
+        limit = next((n for k in ("limit", "max", "quota", "daily_limit", "cap") if (n := _num(entry.get(k))) is not None), None)
+        used = next((n for k in ("used", "count", "consumed") if (n := _num(entry.get(k))) is not None), None)
+        remaining = _num(entry.get("remaining"))
+    else:
+        limit, used, remaining = None, _num(entry), None  # a bare number under `daily_usage` counts today's usage
+    limit = default_limit if limit is None else limit
+    if remaining is None and used is not None:
+        remaining = max(0, limit - used)
+    return None if remaining is None else f"{label} 剩余 {remaining}/{limit}"
+
+
+def _probe_web_research_quota(
+    *, web_research_bin: Path = DEFAULT_WEB_RESEARCH_BIN, web_research_url: str = DEFAULT_WEB_RESEARCH_URL,
+    web_research_token_file: Path = DEFAULT_WEB_RESEARCH_TOKEN_FILE, offline: bool = False, timeout: float = 5.0,
+) -> str:
+    """Host-side read-only `web-research status` probe for the contract: never starts a job, never raises."""
+    if offline:
+        return "不可用（--offline）"
+    try:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("KAGGLE_")}
+        proc = subprocess.run(
+            [str(web_research_bin), "--url", str(web_research_url), "--token-file", str(web_research_token_file), "status"],
+            env=env, capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        if proc.returncode != 0:
+            return LAYER3_QUOTA_UNKNOWN
+        tok_p = Path(web_research_token_file)
+        tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip() if tok_p.is_file() else ""
+        out = proc.stdout.replace(tok, "[REDACTED_TOKEN]") if len(tok) >= 6 else proc.stdout
+        usage = json.loads(out).get("daily_usage")
+    except Exception:  # noqa: BLE001 - advisory probe only; schema of `daily_usage` is not pinned
+        return LAYER3_QUOTA_UNKNOWN
+    if not isinstance(usage, dict):
+        return LAYER3_QUOTA_UNKNOWN
+    parts = [(lbl, _quota_display(lbl, usage.get(key), cap)) for lbl, key, cap in (("ChatGPT", "chatgpt", 10), ("Gemini", "gemini", 20))]
+    if not any(txt for _, txt in parts):
+        return LAYER3_QUOTA_UNKNOWN
+    return "；".join(txt or f"{lbl} 未知" for lbl, txt in parts)
+
+
+def _research_channels_block(ch: dict[str, Any]) -> str:
+    if ch.get("offline"):
+        return "  - `--offline`：外网、Host MCP 与层 3 `web_research` 全部关闭，仅用只读输入与纯 CPU 推理"
+    hosts = list(ch.get("public_hosts") or [])
+    host_txt = f"（白名单 {len(hosts)} 个域名：{', '.join(hosts[:6])}{' 等' if len(hosts) > 6 else ''}）" if hosts else "（无白名单域名）"
+    lines = [f"  - 原生 `web_search`：{ch.get('web_search')}{host_txt}"]
+    if ch.get("host_mcp") == "enabled":
+        lines.append("  - Host MCP 层 1/2：已启用（" + "/".join(f"`{c}`" for c in PUBLIC_MCP_CAPS) + "）")
+    elif ch.get("host_mcp") == "degraded":
+        lines.append(f"  - Host MCP：绑定失败已降级（{ch.get('mcp_degraded_reason')}），本轮仅保留原生白名单检索，勿反复重试")
+    else:
+        lines.append("  - Host MCP：本轮按 `--no-host-mcp` 显式关闭，仅保留原生白名单检索")
+    lines.append("  - 层 3 `web_research`：" + ("已启用（Host 代调，令牌不入沙盒）" if ch.get("web_research") else "未启用"))
+    return "\n".join(lines)
+
+
+def _render_contract_and_trigger(
+    *, run_mode: str, competition: str, round_id: str, evidence_rev: str, attempt_num: int,
+    max_turns: int, timeout_seconds: float, deadline_epoch: float,
+    handoff_dir: Path, staging_dir: Path, trial_dir: Path, trial_branch: str, base_main_sha: str,
+    forbid_patterns: Iterable[str], channels: dict[str, Any], layer3_quota: str, prefed_reports: str,
+    soft_reminders: Iterable[str], snapshot_path: Path, prior_tree: Path | None, readonly_inputs: Iterable[str | Path],
+) -> str:
+    """Immutable contract appended after METHOD.md; every template placeholder must be supplied."""
+    forbids = [str(p) for p in forbid_patterns if str(p)]
+    return _CONTRACT_AND_TRIGGER_TEMPLATE.format(
+        run_mode=run_mode, competition=competition, round_id=round_id, evidence_rev=evidence_rev, attempt_num=attempt_num,
+        max_turns=int(max_turns), time_budget_min=max(1, round(float(timeout_seconds) / 60.0)),
+        deadline_utc=datetime.fromtimestamp(float(deadline_epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        goal_path=handoff_dir / "GOAL.md", goal_max_bytes=GOAL_MAX_BYTES,
+        m_index_path=handoff_dir / "M" / "INDEX.md", m_dir=handoff_dir / "M", m_total_max_bytes=MEMORY_MAX_BYTES,
+        residual_diagnosis_path=handoff_dir / "RESIDUAL_DIAGNOSIS.md", residual_soft_kb=RESIDUAL_DIAGNOSIS_SOFT_MAX_BYTES // 1024,
+        staging_dir=staging_dir, forbid_patterns_display="、".join(f"`{p}`" for p in forbids) or "无（本场未配置）",
+        yellow_card_tag=YELLOW_CARD_LICENSE_TAG, handoff_dir=handoff_dir, trial_method_dir=trial_dir,
+        trial_branch=trial_branch, base_main_sha=base_main_sha[:12],
+        prefed_reports_display=prefed_reports, layer3_quota_display=layer3_quota,
+        research_channels_block=_research_channels_block(channels),
+        soft_reminders_block="\n".join(f"  - {r}" for r in soft_reminders) or "  - 无",
+        snapshot_path=snapshot_path,
+        prior_tree_path=(f"`{Path(prior_tree).resolve()}`（只读；本轮在其上增量续写 `RESIDUAL_DIAGNOSIS.md`）"
+                         if prior_tree else "无（首轮或未提供；本轮起新建轨迹树）"),
+        readonly_inputs_block="\n".join(f"  - `{Path(p).resolve()}`" for p in readonly_inputs) or "  - 无",
+    )
 
 
 # --- 3. Independent Git Method Workspace (`u-workspace/`) ---
@@ -360,7 +569,9 @@ class UWorkspace:
                 self._git("-c", "user.name=outer-u", "-c", "user.email=outer-u@local", "commit", "-m", "init u-workspace")
         return self.status()
 
-    def collect_soft_reminders(self, target_dir: Path | None = None) -> list[str]:
+    def collect_soft_reminders(
+        self, target_dir: Path | None = None, competition: str = "", round_id: str = "", base_ref: str | None = None,
+    ) -> list[str]:
         base = Path(target_dir or self.root)
         reminders: list[str] = []
         mp = base / "METHOD.md"
@@ -376,7 +587,27 @@ class UWorkspace:
             age_d = (now - t.stat().st_mtime) / 86400.0
             if age_d > TOOL_STALE_DAYS and t.name not in mtxt:
                 reminders.append(f"tools/{t.name} is unreferenced in METHOD.md and untouched for {int(age_d)}d.")
+        hits = self._method_pollution_hits(mtxt, competition, round_id, base_ref)
+        if hits:
+            reminders.append(
+                f"METHOD.md adds {len(hits)} line(s) naming this competition/round or an 8+ digit ID "
+                f"(e.g. {hits[0][:80]!r}); move single-competition facts to M/ or RESIDUAL_DIAGNOSIS.md before promote."
+            )
         return reminders
+
+    def _method_pollution_hits(self, mtxt: str, competition: str, round_id: str, base_ref: str | None) -> list[str]:
+        """Read-only diff vs `base_ref` (or HEAD): added METHOD.md lines naming the competition, round, or long IDs."""
+        if not mtxt.strip():
+            return []
+        old = self._git("show", f"{base_ref or 'HEAD'}:METHOD.md", check=False) if (self.root / ".git").exists() else ""
+        old_lines = {ln.strip() for ln in old.splitlines()}
+        pats = [re.compile(r"\b\d{8,}\b", re.ASCII)]
+        for tok in (competition, round_id):
+            parts = [x for x in re.split(r"[-_\s]+", str(tok or "").strip()) if x]
+            if sum(len(x) for x in parts) >= 4:  # very short tokens (e.g. `r1`) would flag ordinary prose
+                pats.append(re.compile(r"(?<![0-9A-Za-z])" + r"[-_\s]+".join(map(re.escape, parts)) + r"(?![0-9A-Za-z])", re.I))
+        return [ln.strip() for ln in mtxt.splitlines()
+                if ln.strip() and ln.strip() not in old_lines and any(p.search(ln) for p in pats)]
 
     def export_main_snapshot(self, target_dir: Path) -> str:
         """Export committed `main` via `git archive` under lock (never copies dirty working tree)."""
@@ -418,7 +649,7 @@ class UWorkspace:
                 _copy_tree_no_symlinks(Path(edited_dir), wt, skip_names=frozenset({".git", WORKSPACE_MARKER}))
                 if not (wt / WORKSPACE_MARKER).exists():
                     shutil.copy2(self.root / WORKSPACE_MARKER, wt / WORKSPACE_MARKER)
-                reminders, committed = self.collect_soft_reminders(wt), False
+                reminders, committed = self.collect_soft_reminders(wt, competition, round_id, base_ref=start_ref), False
                 if self._git("status", "--porcelain", cwd=wt):
                     self._git("add", "-A", cwd=wt)
                     self._git("-c", "user.name=outer-u", "-c", "user.email=outer-u@local", "commit", "-m", message, cwd=wt)
@@ -784,10 +1015,12 @@ def intake_staging_to_delivery(
 def validate_handoff_dir(handoff_dir: Path) -> dict[str, Any]:
     raw_hdir = Path(handoff_dir)
     if raw_hdir.is_symlink():
-        return {"ok": False, "errors": [f"Symlink handoff_dir refused: {raw_hdir}"], "goal_bytes": 0, "memory_md_bytes": 0, "paths": {}}
+        return {"ok": False, "errors": [f"Symlink handoff_dir refused: {raw_hdir}"], "goal_bytes": 0, "memory_md_bytes": 0,
+                "residual_diagnosis_bytes": 0, "soft_reminders": [], "paths": {}}
     hdir = raw_hdir.resolve()
     goal_p, m_dir, m_idx, diag_p = hdir / "GOAL.md", hdir / "M", hdir / "M" / "INDEX.md", hdir / "RESIDUAL_DIAGNOSIS.md"
     errors: list[str] = []
+    soft: list[str] = []
     for label, p in (("GOAL.md", goal_p), ("M/", m_dir), ("RESIDUAL_DIAGNOSIS.md", diag_p)):
         try:
             _assert_no_symlinks_within(p, hdir, allow_missing=True)
@@ -803,7 +1036,15 @@ def validate_handoff_dir(handoff_dir: Path) -> dict[str, Any]:
         errors.append("Missing M/INDEX.md")
     elif mem_bytes >= MEMORY_MAX_BYTES:
         errors.append(f"Total M/*.md ({mem_bytes} B) must be < {MEMORY_MAX_BYTES} B")
+    # Merged cross-round trajectory tree + round diagnosis: required, outside the M/ budget, soft size target only.
+    diag_bytes = diag_p.stat().st_size if (diag_p.is_file() and not diag_p.is_symlink()) else 0
+    if diag_bytes == 0:
+        errors.append("Missing or empty RESIDUAL_DIAGNOSIS.md")
+    elif diag_bytes > RESIDUAL_DIAGNOSIS_SOFT_MAX_BYTES:
+        soft.append(f"RESIDUAL_DIAGNOSIS.md is {diag_bytes} B (>{RESIDUAL_DIAGNOSIS_SOFT_MAX_BYTES} B soft target); "
+                    "compress early closed rounds to one line each.")
     return {"ok": not errors, "errors": errors, "goal_bytes": goal_bytes, "memory_md_bytes": mem_bytes,
+            "residual_diagnosis_bytes": diag_bytes, "soft_reminders": soft,
             "paths": {"goal_md": str(goal_p) if goal_p.is_file() else None, "m_path": str(m_dir) if m_dir.is_dir() else None,
                       "residual_diagnosis": str(diag_p) if diag_p.is_file() else None}}
 
@@ -811,7 +1052,8 @@ def validate_handoff_dir(handoff_dir: Path) -> dict[str, Any]:
 def build_next_round_launch_args(
     *, competition: str, handoff_dir: Path, baseline_dir: Path, next_run_dir: Path | None = None,
     forbid_patterns: Iterable[str] | None = None, base_launch_spec: dict[str, Any] | None = None,
-    extra_overrides: dict[str, Any] | None = None,
+    extra_overrides: dict[str, Any] | None = None, extra_readonly_paths: Iterable[str | Path] | None = None,
+    baseline_switch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit flat `NEXT_ROUND_LAUNCH_SPEC.json` (directly parseable by `launch_competition_rsi.py --spec`) + `NEXT_ROUND_LAUNCH_ARGS.json`."""
     if Path(handoff_dir).is_symlink():
@@ -838,6 +1080,12 @@ def build_next_round_launch_args(
         spec["residual_diagnosis"] = str(_assert_no_symlinks_within(diag_p, hdir))
     if merged_forbids:
         spec["forbid_pattern"] = merged_forbids
+    carried_ro = spec.get("readonly_path") or []
+    merged_ro = list(dict.fromkeys(str(p) for p in [
+        *([carried_ro] if isinstance(carried_ro, (str, Path)) else list(carried_ro)), *list(extra_readonly_paths or []),
+    ] if str(p)))
+    if merged_ro:
+        spec["readonly_path"] = merged_ro
     if isinstance(extra_overrides, dict):
         spec.update(extra_overrides)
     # Hard anti-dual-U invariant: force `off` so `launch_competition_rsi.py` never spawns legacy `ExecStopPost`.
@@ -850,7 +1098,7 @@ def build_next_round_launch_args(
     cli_args = ["--spec", str(spec_path), "--post-round-u-mode", "off"]
     payload = {
         "schema_version": 1, "generated_utc": _utc_now(), "post_round_u_mode": "off",
-        "launch_spec_path": str(spec_path), "launch_spec": spec, "cli_args": cli_args,
+        "launch_spec_path": str(spec_path), "launch_spec": spec, "cli_args": cli_args, "baseline_switch": baseline_switch,
     }
     _write_json_atomic(hdir / "NEXT_ROUND_LAUNCH_ARGS.json", payload)
     return payload
@@ -919,26 +1167,31 @@ def build_outer_u_native_request(
     forbidden_roots: Iterable[str | Path] | None = None,
     holdout_fingerprints: Path | str | None = None,
     web_research_token_file: Path = DEFAULT_WEB_RESEARCH_TOKEN_FILE,
+    web_research_bin: Path = DEFAULT_WEB_RESEARCH_BIN, web_research_url: str = DEFAULT_WEB_RESEARCH_URL,
     offline: bool = False, public_hosts: Iterable[str] | None = None,
-    enable_host_mcp: bool = False, enable_web_research_mcp: bool = True, shim_root: Path | None = None,
+    enable_host_mcp: bool = True, enable_web_research_mcp: bool = True, strict_host_mcp: bool = False,
+    shim_root: Path | None = None, channels: dict[str, Any] | None = None,
     executor: str = "codex", model_name: str = "gpt-6.2-astra", auth_mode: str = "chatgpt",
     host_source: Path = DEFAULT_HOST_SOURCE, host_python: Path = DEFAULT_HOST_PYTHON, agent_python: Path = DEFAULT_AGENT_PYTHON,
     host_env_file: Path | None = None, gateway_port: int | None = None, deadline_epoch: float | None = None,
+    max_turns: int = DEFAULT_MAX_TURNS,
 ) -> dict[str, Any]:
+    """`channels` (from `build_research_channels`) is reused when the caller already rendered them into the prompt."""
     ws, ev = Path(workspace).resolve(), Path(evidence_dir).resolve()
     ws.mkdir(parents=True, exist_ok=True)
     ev.mkdir(parents=True, exist_ok=True)
-    deadline = float(deadline_epoch or (time.time() + 1800.0))
+    deadline = float(deadline_epoch or (time.time() + DEFAULT_TURN_TIMEOUT_SEC))
     eff_port = int(gateway_port) if gateway_port is not None else 0
     if eff_port < 0 or eff_port > 65535:
         raise ValueError(f"Invalid gateway_port: {eff_port}")
     needs_gateway = (not offline) and (executor == "claude" or auth_mode == "gateway")
     if needs_gateway and eff_port == 0:
         raise ValueError("Live codex+gateway and claude turns require a valid gateway_port > 0 (never port 0)")
-    ch = build_research_channels(
+    ch = channels if channels is not None else build_research_channels(
         workspace=ws, offline=offline, public_hosts=public_hosts, enable_host_mcp=enable_host_mcp,
-        enable_web_research_mcp=enable_web_research_mcp, shim_root=shim_root,
+        enable_web_research_mcp=enable_web_research_mcp, strict_host_mcp=strict_host_mcp, shim_root=shim_root,
         host_source=host_source, agent_python=agent_python, host_env_file=host_env_file,
+        web_research_bin=web_research_bin, web_research_url=web_research_url,
         web_research_token_file=web_research_token_file, deadline_epoch=deadline,
     )
     py_exe = agent_python if agent_python.is_file() else Path(sys.executable)
@@ -967,7 +1220,7 @@ def build_outer_u_native_request(
         "resume": False, "deadline_epoch": deadline, "offline": ch["offline"], "web_search": ch["web_search"], "native": native_cfg,
         "cli": {"model": model_name, "auth_mode": auth_mode, "tools": "Read,Edit,Write,Bash,Glob,Grep",
                 "allowed_tools": "Read,Edit,Write,Bash,Glob,Grep", "disallowed_tools": "Agent,Task,TeamCreate,TeamDelete,SendMessage",
-                "max_turns": 40, "max_output_tokens": 32768, "json_schema": schema, "output_path": str(ws / "OUTER_U_SUMMARY.json")},
+                "max_turns": int(max_turns), "max_output_tokens": 32768, "json_schema": schema, "output_path": str(ws / "OUTER_U_SUMMARY.json")},
         "readonly": ro_mounts,
         "model_gateway": ({"port": eff_port, "owner": "outer-u-v3"} if eff_port > 0 else None),
         "mcp": ch["mcp"], "services": ch["services"],
@@ -1018,10 +1271,50 @@ def _collect_run_snapshot(run_dir: Path | None, late_lb_updates: list[dict[str, 
             **({"score_command": (cfg.get("evaluation") or {}).get("command")} if (cfg.get("evaluation") or {}).get("command") else {}),
             **({"forbidden_symlink_root": cfg.get("forbidden_symlink_roots")} if cfg.get("forbidden_symlink_roots") else {}),
         }
+    snap["gpu_jobs_summary"] = _summarize_gpu_jobs(outer, inner)
     return snap
 
 
-def _offline_stub_turn(competition: str, round_id: str, evidence_rev: str, handoff_dir: Path, trial_dir: Path, snapshot: dict[str, Any]) -> dict[str, Any]:
+def _gpu_job_class(status: Any, pool: Any) -> str:
+    s = str(status or "").strip().lower()
+    remote = pool.get("remote") if isinstance(pool, dict) else None
+    # Explicit evidence only: the ledger books a job that never left the queue before the deadline as plain `failed`.
+    if "queue" in s or (isinstance(remote, dict) and remote.get("not_started") and s in ("", "failed", "error")):
+        return "queue_timeout"
+    if s in ("completed", "succeeded", "ok", "done"):
+        return "completed"
+    if s in ("failed", "error"):
+        return "failed"
+    if s in ("stopped", "cancelled", "canceled", "killed", "preempted"):
+        return "stopped"
+    if not s and isinstance(pool, dict):
+        turn = pool.get("turn")
+        return "completed" if isinstance(turn, dict) and turn.get("completed") else ("failed" if pool.get("terminal") else "other")
+    return "other"
+
+
+def _summarize_gpu_jobs(outer: Path, inner: Path) -> dict[str, int] | None:
+    """Compact tally over `control/GPU_BUDGET.json` jobs + `gpu-evidence/*/POOL_RESULT.json` (infra failures at a glance)."""
+    budget = _read_json(inner / "control" / "GPU_BUDGET.json")
+    raw_jobs = budget.get("jobs") if isinstance(budget, dict) else None
+    ledger = {str(k): v for k, v in raw_jobs.items() if isinstance(v, dict)} if isinstance(raw_jobs, dict) else {}
+    ev_root = outer / "gpu-evidence"
+    pools = ({p.parent.name: _read_json(p) for p in sorted(ev_root.glob("*/POOL_RESULT.json"))}
+             if ev_root.is_dir() and not ev_root.is_symlink() else {})
+    names = list(dict.fromkeys([*ledger, *pools]))
+    if not names:
+        return None
+    out = dict.fromkeys(("total", "completed", "failed", "stopped", "queue_timeout", "other"), 0)
+    out["total"] = len(names)
+    for name in names:
+        out[_gpu_job_class((ledger.get(name) or {}).get("status"), pools.get(name))] += 1
+    return out
+
+
+def _offline_stub_turn(
+    competition: str, round_id: str, evidence_rev: str, handoff_dir: Path, trial_dir: Path, snapshot: dict[str, Any],
+    prior_tree: Path | None = None,
+) -> dict[str, Any]:
     (handoff_dir / "M").mkdir(parents=True, exist_ok=True)
     late = snapshot.get("late_lb_updates") or []
     scored = ", ".join(f"{x.get('submission_ref')}={x.get('public_score')}" for x in late if x.get("public_score") is not None) or "pending_late_lb"
@@ -1033,14 +1326,108 @@ def _offline_stub_turn(competition: str, round_id: str, evidence_rev: str, hando
     (handoff_dir / "M" / "INDEX.md").write_text(
         f"# Competition Memory — {competition}\n\n- `{round_id}/{evidence_rev}`: selected `{cand}`, late LB: `{scored}`.\n"
         f"- Never infer module ablation from flat ON/OFF scores without runtime activation logs.\n", encoding="utf-8")
+    # Merged trajectory tree: carry prior node lines forward, then append this round's node under its parent.
+    node_id = f"{round_id}/{evidence_rev}"
+    carried: list[str] = []
+    if prior_tree is not None and Path(prior_tree).is_file():
+        sec = Path(prior_tree).read_text(encoding="utf-8", errors="replace").split("## 跨轮轨迹树", 1)[-1].split("\n## ", 1)[0]
+        carried = [ln for ln in sec.splitlines() if ln.startswith("- node `") and not ln.startswith(f"- node `{node_id}`")]
+    parent = (m.group(1) if carried and (m := re.match(r"- node `([^`]+)`", carried[-1])) else "root")
+    gsum = snapshot.get("gpu_jobs_summary") or {}
+    gpu_txt = (f"{gsum.get('completed', 0)}/{gsum.get('total', 0)} completed (failed={gsum.get('failed', 0)}, "
+               f"stopped={gsum.get('stopped', 0)}, queue_timeout={gsum.get('queue_timeout', 0)})") if gsum else "no GPU job receipts"
     (handoff_dir / "RESIDUAL_DIAGNOSIS.md").write_text(
-        f"# Residual Diagnosis — {competition} ({round_id} / {evidence_rev})\n\n"
-        f"- MID items: {len(snapshot.get('mid_items') or [])}; late LB records: {len(late)}; lines: {len(snapshot.get('lines') or [])}\n", encoding="utf-8")
-    note = trial_dir / "memory" / f"{_safe_token(round_id)}_{_safe_token(evidence_rev)}.md"
-    note.parent.mkdir(parents=True, exist_ok=True)
-    note.write_text(f"# Outer U Note ({round_id}/{evidence_rev})\n- Late LB: {scored}\n", encoding="utf-8")
+        f"# Residual Diagnosis — {competition}\n\n## 跨轮轨迹树\n"
+        + "".join(f"{ln}\n" for ln in carried)
+        + f"- node `{node_id}`: parent `{parent}`; selected `{cand}`; late LB `{scored}`; status open\n"
+        f"- Closed leaves / reopen conditions: none recorded by offline stub\n"
+        f"- Prior tree: {f'`{Path(prior_tree).resolve()}`' if prior_tree else 'none (first round)'}\n\n"
+        f"## 本轮诊断 ({node_id})\n"
+        f"- MID items: {len(snapshot.get('mid_items') or [])}; late LB records: {len(late)}; lines: {len(snapshot.get('lines') or [])}\n"
+        f"- GPU jobs: {gpu_txt}\n", encoding="utf-8")
+    log = trial_dir / "memory" / "changelog.md"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(f"- {_utc_now()} offline stub `{node_id}`: METHOD.md unchanged (no live evidence to justify an edit)\n")
     return {"summary": f"Offline stub synthesized handoff for {competition} {round_id} ({evidence_rev}).",
-            "actions": ["write_handoff", "record_trial_note"], "method_updated": True}
+            "actions": ["write_handoff", "record_changelog"], "method_updated": False}
+
+
+def _load_type_c_validator(host_source: Path) -> Callable[..., dict[str, Any]]:
+    try:
+        from rsi_ml.type_c_validator import validate_type_c_bundle  # type: ignore
+    except ImportError:
+        src = str(Path(host_source).resolve() / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        from rsi_ml.type_c_validator import validate_type_c_bundle  # type: ignore
+    return validate_type_c_bundle
+
+
+def _evaluate_next_baseline(
+    host_delivery_dir: Path, intake: dict[str, Any], *, previous_baseline_dir: Path,
+    forbid_patterns: Iterable[str] | None = None, host_source: Path = DEFAULT_HOST_SOURCE,
+) -> dict[str, Any]:
+    """Q3b: adopt an admitted `next_baseline/` as next round's `baseline_dir` after static Type C + source checks.
+
+    Never raises and never fails the round: any miss keeps the previous baseline and records why.
+    """
+    prev = str(Path(previous_baseline_dir).resolve())
+
+    def _fallback(reason: str, **extra: Any) -> dict[str, Any]:
+        return {"status": "fallback_kept_previous", "reason": reason, "baseline_dir": prev, "previous_baseline_dir": prev, **extra}
+
+    rejected = next((r for r in intake.get("rejected") or [] if r.get("asset_id") == "next_baseline"), None)
+    if rejected is not None:
+        return _fallback("rejected_by_intake: " + ",".join(rejected.get("reasons") or []))
+    if not any(a.get("asset_id") == "next_baseline" for a in intake.get("admitted") or []):
+        return {"status": "not_requested", "reason": None, "baseline_dir": prev, "previous_baseline_dir": prev}
+    try:
+        cand = Path(host_delivery_dir) / "next_baseline"
+        if cand.is_symlink() or not cand.is_dir():
+            return _fallback("next_baseline is not a real directory in host_delivery")
+        sources = sorted(str(p.relative_to(cand)) for p in cand.rglob("*") if p.is_file() and not p.is_symlink()
+                         and p.suffix.lower() in _RUNNABLE_SOURCE_EXTS and p.stat().st_size > 0)
+        if not sources:
+            return _fallback("no non-empty runnable source file (competition_preflight parity)")
+        res = _load_type_c_validator(host_source)(cand.resolve(), forbid_patterns=list(forbid_patterns or []))
+        if not isinstance(res, dict) or res.get("delivery_valid") != 1:
+            return _fallback(f"validate_type_c_bundle failed: {res.get('error') if isinstance(res, dict) else res}", type_c=res)
+        return {"status": "switched", "reason": None, "baseline_dir": str(cand.resolve()), "previous_baseline_dir": prev,
+                "source_files": sources[:20], "type_c": res}
+    except Exception as exc:  # noqa: BLE001 - a bad candidate must never fail the round
+        return _fallback(f"next_baseline evaluation error: {type(exc).__name__}: {str(exc)[:160]}")
+
+
+def _check_tree_out_target(target: Path) -> None:
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError(f"Symlink competition_tree_out refused: {target}")
+    if target.exists() and not target.is_file():
+        raise ValueError(f"competition_tree_out must be a regular file path: {target}")
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _publish_trajectory_tree(handoff_dir: Path, rev_root: Path, rev_tok: str, competition_tree_out: Path | None) -> dict[str, Any]:
+    """Snapshot the validated merged tree (`RESIDUAL_DIAGNOSIS.md`) per rev; optional competition-level writeback."""
+    data = (Path(handoff_dir) / "RESIDUAL_DIAGNOSIS.md").read_bytes()
+    snap = Path(rev_root) / f"TREE_{rev_tok}.md"
+    _write_bytes_atomic(snap, data)
+    out: dict[str, Any] = {"tree_snapshot_path": str(snap), "competition_tree_out": None}
+    if competition_tree_out is not None:
+        target = Path(competition_tree_out).absolute()
+        try:
+            _check_tree_out_target(target)  # re-checked at publish time: the path may have changed during the turn
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _write_bytes_atomic(target, data)
+            out["competition_tree_out"] = {"status": "written", "path": str(target), "bytes": len(data)}
+        except (OSError, ValueError) as exc:
+            out["competition_tree_out"] = {"status": "refused", "path": str(target), "reason": f"{type(exc).__name__}: {exc}"}
+    return out
 
 
 def _rev_sort_key(rev: str) -> tuple[int, int, str]:
@@ -1064,13 +1451,23 @@ def run_outer_u_turn(
     late_lb_updates: list[dict[str, Any]] | None = None, base_launch_spec: dict[str, Any] | None = None,
     readonly_paths: Iterable[str | Path] | None = None, forbidden_roots: Iterable[str | Path] | None = None,
     offline: bool = False, public_hosts: Iterable[str] | None = None,
-    enable_host_mcp: bool = False, enable_web_research_mcp: bool = True,
+    enable_host_mcp: bool = True, enable_web_research_mcp: bool = True, strict_host_mcp: bool = False,
     web_research_token_file: Path = DEFAULT_WEB_RESEARCH_TOKEN_FILE,
+    web_research_bin: Path = DEFAULT_WEB_RESEARCH_BIN, web_research_url: str = DEFAULT_WEB_RESEARCH_URL,
+    prior_tree: Path | None = None, competition_tree_out: Path | None = None,
+    timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SEC, max_turns: int = DEFAULT_MAX_TURNS,
     executor: str = "codex", model_name: str = "gpt-6.2-astra", auth_mode: str = "chatgpt",
     host_source: Path = DEFAULT_HOST_SOURCE, host_python: Path = DEFAULT_HOST_PYTHON, agent_python: Path = DEFAULT_AGENT_PYTHON,
     host_env_file: Path | None = None, gateway_port: int | None = None,
     turn_runner: Callable[[dict[str, Any], Path, Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if float(timeout_seconds) <= 0 or int(max_turns) <= 0:
+        raise ValueError("timeout_seconds and max_turns must be positive")
+    # Q1: the prior trajectory tree is mounted read-only; the competition tree is written back only after a valid handoff.
+    if prior_tree is not None and (Path(prior_tree).is_symlink() or not Path(prior_tree).is_file()):
+        raise ValueError(f"prior_tree must be a regular non-symlink file: {prior_tree}")
+    if competition_tree_out is not None:
+        _check_tree_out_target(Path(competition_tree_out))
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     shim_root = ensure_checkout_import_binding(_REPO_ROOT, out_root)
@@ -1118,31 +1515,22 @@ def run_outer_u_turn(
         _write_json_atomic(snapshot_path, snapshot)
         eff_spec = base_launch_spec if base_launch_spec is not None else snapshot.get("base_launch_spec")
         eff_staging_hint = Path(staging_dir) if staging_dir else default_staging_dir
-        ro_inputs = [
-            *list(readonly_paths or []),
-            *([Path(run_dir).resolve()] if run_dir else []),
-            snapshot_path,
-        ]
+        explicit_ro = [*list(readonly_paths or []), *([Path(run_dir).resolve()] if run_dir else [])]
+        ro_inputs = [*explicit_ro, *([Path(prior_tree).resolve()] if prior_tree else []), snapshot_path]
         eff_forbidden_roots = [
             *list(forbidden_roots or []),
             *(list(eff_spec.get("forbidden_symlink_root") or []) if isinstance(eff_spec, dict) else []),
         ]
-        ro_hint_lines = "".join(f"  - {Path(p).resolve()}\n" for p in ([*list(readonly_paths or []), *([Path(run_dir).resolve()] if run_dir else [])]))
-        prompt = (
-            f"{(trial_dir / 'METHOD.md').read_text(encoding='utf-8', errors='replace')}\n\n"
-            f"## Trigger\n- competition: {competition}\n- round_id: {round_id}\n- evidence_rev: {evidence_rev}\n- attempt: {attempt_num}\n"
-            f"- GOAL.md target (<=2 KB): {handoff_dir / 'GOAL.md'}\n"
-            f"- M/INDEX.md target (<15 KB total M): {handoff_dir / 'M' / 'INDEX.md'}\n"
-            f"- RESIDUAL_DIAGNOSIS.md target: {handoff_dir / 'RESIDUAL_DIAGNOSIS.md'}\n"
-            f"- staging_dir (place staged assets here): {eff_staging_hint}\n"
-            f"- trial_method_dir (branch {ws_mgr.branch_name(competition, round_id, evidence_rev)}, base {base_main_sha[:10]}): {trial_dir}\n"
-            f"- snapshot: {snapshot_path}\n"
-            + (f"- readonly_inputs:\n{ro_hint_lines}" if ro_hint_lines else "")
-        )
+        eff_forbids = list(dict.fromkeys([
+            *(list(eff_spec.get("forbid_pattern") or []) if isinstance(eff_spec, dict) else []),
+            *(list(forbid_patterns or [])),
+        ]))
 
         budget = None
         eff_gw_port = int(gateway_port) if gateway_port is not None else 0
-        eff_deadline: float | None = None
+        turn_deadline = time.time() + float(timeout_seconds)
+        ch: dict[str, Any] = {}
+        layer3_quota, prefed_reports = "", ""
         try:
             if run_mode == "live":
                 import rsi_agent  # type: ignore
@@ -1154,27 +1542,52 @@ def run_outer_u_turn(
                         raise ValueError("Live codex+gateway / claude requires --gateway-port > 0 or KAGGLE_AUTO_API_KEY for managed ModelBudget")
                     from rsi_agent.director_budget import ModelBudget  # type: ignore
                     now = time.time()
-                    eff_deadline = now + 1800.0
                     m_cfg = {"name": model_name, "auth_mode": auth_mode, "max_output_tokens": 32768}
                     budget = ModelBudget(attempt_dir / "budget", {"started_epoch": now, "model": m_cfg, "director_model": m_cfg,
-                                         "budget": {"deadline_epoch": eff_deadline, "model_requests": None, "request_bytes": None,
+                                         "budget": {"deadline_epoch": turn_deadline, "model_requests": None, "request_bytes": None,
                                                     "max_output_tokens": 32768, "gpu_seconds": 0}})
                     eff_gw_port = budget.start(api_key or "codex-subscription-local")
                     budget.owner_models["outer-u-v3"] = m_cfg
                     budget.owner_phases["outer-u-v3"] = "outer_u"
-                    budget.owner_deadlines["outer-u-v3"] = eff_deadline
+                    budget.owner_deadlines["outer-u-v3"] = turn_deadline
                     budget.owner_workspaces["outer-u-v3"] = str(sandbox_ws)
                 if eff_gw_port <= 0:
                     raise ValueError("Live native turn requires a bound gateway port > 0")
 
+            # Channels are resolved once so the contract shows exactly what the request mounts (incl. MCP degradation).
+            ch = build_research_channels(
+                workspace=sandbox_ws, offline=offline, public_hosts=public_hosts, enable_host_mcp=enable_host_mcp,
+                enable_web_research_mcp=enable_web_research_mcp, strict_host_mcp=strict_host_mcp, shim_root=shim_root,
+                host_source=host_source, agent_python=agent_python, host_env_file=host_env_file,
+                web_research_bin=web_research_bin, web_research_url=web_research_url,
+                web_research_token_file=web_research_token_file, deadline_epoch=turn_deadline,
+            )
+            layer3_quota = (
+                _probe_web_research_quota(web_research_bin=web_research_bin, web_research_url=web_research_url,
+                                          web_research_token_file=web_research_token_file)
+                if ch.get("web_research") else ("不可用（--offline）" if offline else "不可用（本轮未启用 `web_research` 通道）")
+            )
+            prefed_reports = _detect_prefed_reports(readonly_paths)
+            prompt = (
+                f"{(trial_dir / 'METHOD.md').read_text(encoding='utf-8', errors='replace').rstrip()}\n\n"
+                + _render_contract_and_trigger(
+                    run_mode=run_mode, competition=competition, round_id=round_id, evidence_rev=evidence_rev,
+                    attempt_num=attempt_num, max_turns=max_turns, timeout_seconds=timeout_seconds, deadline_epoch=turn_deadline,
+                    handoff_dir=handoff_dir, staging_dir=eff_staging_hint, trial_dir=trial_dir,
+                    trial_branch=ws_mgr.branch_name(competition, round_id, evidence_rev), base_main_sha=base_main_sha,
+                    forbid_patterns=eff_forbids, channels=ch, layer3_quota=layer3_quota, prefed_reports=prefed_reports,
+                    soft_reminders=ws_mgr.collect_soft_reminders(trial_dir, competition, round_id, base_ref=base_main_sha),
+                    snapshot_path=snapshot_path, prior_tree=prior_tree, readonly_inputs=explicit_ro,
+                )
+            )
             request = build_outer_u_native_request(
                 workspace=sandbox_ws, evidence_dir=evidence_dir, prompt=prompt, readonly_paths=ro_inputs,
                 forbidden_roots=eff_forbidden_roots, holdout_fingerprints=holdout_fingerprints if isinstance(holdout_fingerprints, (str, Path)) else None,
                 web_research_token_file=web_research_token_file, offline=offline, public_hosts=public_hosts,
                 enable_host_mcp=enable_host_mcp, enable_web_research_mcp=enable_web_research_mcp, shim_root=shim_root,
-                executor=executor, model_name=model_name, auth_mode=auth_mode, host_source=host_source,
+                channels=ch, executor=executor, model_name=model_name, auth_mode=auth_mode, host_source=host_source,
                 host_python=host_python, agent_python=agent_python, host_env_file=host_env_file, gateway_port=eff_gw_port or None,
-                deadline_epoch=eff_deadline,
+                deadline_epoch=turn_deadline, max_turns=max_turns,
             )
             _write_json_atomic(evidence_dir / "OUTER_U_REQUEST.json", request)
 
@@ -1186,7 +1599,8 @@ def run_outer_u_turn(
                     rc, turn_summary = (int(res_raw.get("exit_code", 0)) if isinstance(res_raw, dict) else 0), res_raw
             elif offline:
                 rc = 0
-                turn_summary = _offline_stub_turn(competition, round_id, evidence_rev, handoff_dir, trial_dir, snapshot)
+                turn_summary = _offline_stub_turn(competition, round_id, evidence_rev, handoff_dir, trial_dir, snapshot,
+                                                  prior_tree=prior_tree)
             else:
                 from rsi_agent import director_native  # type: ignore
                 rc = int(director_native.run_native_turn(host_source, request, evidence_dir, host_python=host_python))
@@ -1195,12 +1609,16 @@ def run_outer_u_turn(
             if budget is not None:
                 budget.close()
 
-        hcheck = validate_handoff_dir(handoff_dir) if rc == 0 else {"ok": False, "errors": [f"Turn exited with code {rc}"], "goal_bytes": 0, "memory_md_bytes": 0, "paths": {}}
+        channels_rec = {k: ch.get(k) for k in ("host_mcp", "mcp_degraded_reason", "web_search", "web_research")}
+        hcheck = validate_handoff_dir(handoff_dir) if rc == 0 else {
+            "ok": False, "errors": [f"Turn exited with code {rc}"], "goal_bytes": 0, "memory_md_bytes": 0,
+            "residual_diagnosis_bytes": 0, "soft_reminders": [], "paths": {},
+        }
         if rc != 0 or not hcheck["ok"]:
             fail_rec = {
                 "schema_version": 1, "status": "failed", "run_mode": run_mode, "competition": competition,
                 "round_id": round_id, "evidence_rev": evidence_rev, "attempt": attempt_num, "exit_code": rc or 1,
-                "completed_utc": _utc_now(), "evidence_dir": str(evidence_dir),
+                "completed_utc": _utc_now(), "evidence_dir": str(evidence_dir), "research_channels": channels_rec,
                 "handoff_validation": hcheck, "turn_summary": turn_summary,
             }
             _write_json_atomic(attempt_dir / "ATTEMPT_RECEIPT.json", fail_rec)
@@ -1213,26 +1631,35 @@ def run_outer_u_turn(
             competition, round_id, evidence_rev, trial_dir,
             f"outer-u {competition} {round_id} {evidence_rev}", base_main_sha=base_main_sha,
         )
-        eff_forbids = list(dict.fromkeys([
-            *(list(eff_spec.get("forbid_pattern") or []) if isinstance(eff_spec, dict) else []),
-            *(list(forbid_patterns or [])),
-        ]))
         intake = intake_staging_to_delivery(
             eff_staging_hint, host_delivery_dir, forbid_patterns=eff_forbids, holdout_fingerprints=holdout_fingerprints,
         )
-        largs = build_next_round_launch_args(
-            competition=competition, handoff_dir=handoff_dir, baseline_dir=baseline_dir,
-            next_run_dir=next_run_dir, forbid_patterns=eff_forbids, base_launch_spec=eff_spec,
+        # Q3/Q3b: admitted assets are mounted read-only next round; an admitted, valid `next_baseline/` becomes T0.
+        baseline_switch = _evaluate_next_baseline(
+            host_delivery_dir, intake, previous_baseline_dir=baseline_dir, forbid_patterns=eff_forbids, host_source=host_source,
         )
+        extra_ro = [str(host_delivery_dir.resolve())] if intake.get("admitted") else []
+        if baseline_switch["status"] == "switched":
+            extra_ro.append(baseline_switch["previous_baseline_dir"])
+        largs = build_next_round_launch_args(
+            competition=competition, handoff_dir=handoff_dir, baseline_dir=Path(baseline_switch["baseline_dir"]),
+            next_run_dir=next_run_dir, forbid_patterns=eff_forbids, base_launch_spec=eff_spec,
+            extra_readonly_paths=extra_ro, baseline_switch=baseline_switch,
+        )
+        tree = _publish_trajectory_tree(handoff_dir, rev_root, rev_tok, competition_tree_out)
         receipt = {
             "schema_version": 1, "status": "executed", "run_mode": run_mode, "competition": competition,
             "round_id": round_id, "evidence_rev": evidence_rev, "turn_mode": run_mode, "attempt": attempt_num,
             "exit_code": 0, "completed_utc": _utc_now(), "offline": bool(offline),
             "public_hosts": request["native"]["public_hosts"], "readonly_mount_count": len(request["readonly"]),
+            "timeout_seconds": float(timeout_seconds), "max_turns": int(max_turns),
+            "research_channels": channels_rec, "layer3_quota": layer3_quota, "prefed_reports": prefed_reports,
+            "prior_tree": str(Path(prior_tree).resolve()) if prior_tree else None, **tree,
             "handoff_dir": str(handoff_dir), "host_delivery_dir": str(host_delivery_dir), "evidence_dir": str(evidence_dir),
             "handoff_validation": hcheck,
             "next_round_launch_spec_path": largs["launch_spec_path"],
             "next_round_launch_args_path": str(handoff_dir / "NEXT_ROUND_LAUNCH_ARGS.json"),
+            "baseline_switch": baseline_switch,
             "post_round_u_mode": largs["post_round_u_mode"], "u_workspace": trial_commit, "intake": intake, "turn_summary": turn_summary,
         }
         _write_json_atomic(attempt_dir / "ATTEMPT_RECEIPT.json", receipt)

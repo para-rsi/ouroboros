@@ -1,10 +1,13 @@
 """Unit & regression tests for Autonomous Outer Agent U V3 (12 Must-Fix + 3 General items)."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import string
 import subprocess
 import sys
 import tempfile
@@ -23,6 +26,19 @@ for _p in (str(KA_DIR), str(SCRIPTS_DIR)):
 
 import outer_u_v3  # noqa: E402
 import run_outer_u_v3  # noqa: E402
+
+# Live-mode turns probe `web-research status`; unit tests must never reach the real Host gateway (127.0.0.1:18795).
+_REAL_QUOTA_PROBE = outer_u_v3._probe_web_research_quota
+_FAKE_QUOTA = "ChatGPT 剩余 7/10；Gemini 剩余 18/20"
+_QUOTA_PROBE_PATCH = patch.object(outer_u_v3, "_probe_web_research_quota", return_value=_FAKE_QUOTA)
+
+
+def setUpModule() -> None:
+    _QUOTA_PROBE_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _QUOTA_PROBE_PATCH.stop()
 
 
 def _make_baseline(path: Path) -> Path:
@@ -565,6 +581,16 @@ class OuterUV3Tests(unittest.TestCase):
             snap = str((captured["evidence_dir"] / "EVIDENCE_SNAPSHOT.json").resolve())
             self.assertIn(snap, req["readonly"])
             self.assertIn(str(ro_doc.resolve()), req["prompt"])
+            # V3.1 Q2/Q7: Host MCP on by default, quota + pre-fed reports surfaced in the contract, 60 turns / 45 min.
+            rc = res["receipt"]
+            self.assertIn(_FAKE_QUOTA, req["prompt"])
+            self.assertEqual((rc["research_channels"]["host_mcp"], rc["research_channels"]["web_research"]), ("enabled", True))
+            self.assertEqual(rc["layer3_quota"], _FAKE_QUOTA)
+            self.assertIn("dr_body.md", rc["prefed_reports"])
+            self.assertEqual(req["cli"]["max_turns"], 60)
+            self.assertAlmostEqual(req["deadline_epoch"] - time.time(), 2700.0, delta=120)
+            self.assertTrue(Path(rc["tree_snapshot_path"]).is_file())
+            self.assertIsNone(rc["competition_tree_out"])
             self.assertTrue(req["native"]["extra_env"].get("PYTHONPATH"))
             self.assertGreater(req["model_gateway"]["port"], 0)
             mcp_cfg = json.loads(Path(req["mcp"]["config_path"]).read_text(encoding="utf-8"))
@@ -587,6 +613,554 @@ class OuterUV3Tests(unittest.TestCase):
             lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
             tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
             self.assertIn("web_research", tool_names)
+
+
+def _staging_runner(assets: dict[str, str]):
+    def _run(req, hdir, tdir):
+        _write_valid_handoff(hdir)
+        for rel, txt in assets.items():
+            p = hdir / "staging" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(txt, encoding="utf-8")
+        return (0, {"summary": "ok", "actions": ["write_handoff"], "method_updated": False})
+    return _run
+
+
+_FAKE_WR_SRC = """#!{py}
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+mode = json.load(open(os.path.join(here, "mode.json")))
+with open(os.path.join(here, "calls.jsonl"), "a") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:], "kaggle": sorted(k for k in os.environ if k.upper().startswith("KAGGLE_"))}}) + "\\n")
+time.sleep(float(mode.get("sleep") or 0))
+out = mode.get("stdout", "")
+sys.stdout.write(out if isinstance(out, str) else json.dumps(out))
+sys.exit(int(mode.get("rc", 0)))
+"""
+
+
+def _make_fake_web_research(root: Path):
+    """Mode-driven stand-in for the Host `web-research` CLI: logs argv + leaked KAGGLE_* names, never touches a network."""
+    root.mkdir(parents=True, exist_ok=True)
+    binary = root / "web-research"
+    binary.write_text(_FAKE_WR_SRC.format(py=sys.executable), encoding="utf-8")
+    binary.chmod(0o755)
+    calls_p = root / "calls.jsonl"
+
+    def set_mode(**mode) -> None:
+        (root / "mode.json").write_text(json.dumps(mode), encoding="utf-8")
+
+    def calls() -> list[dict]:
+        return [json.loads(ln) for ln in calls_p.read_text(encoding="utf-8").splitlines()] if calls_p.is_file() else []
+
+    set_mode()
+    return binary, set_mode, calls
+
+
+class OuterUV31Tests(unittest.TestCase):
+    """V3.1 boss decisions Q1-Q7: merged tree, Host MCP default + degrade, host_delivery RO + next_baseline, 45 min / 60 turns."""
+
+    CONTRACT_FIELDS = {
+        "run_mode", "competition", "round_id", "evidence_rev", "attempt_num", "max_turns", "time_budget_min", "deadline_utc",
+        "goal_path", "goal_max_bytes", "m_index_path", "m_dir", "m_total_max_bytes", "residual_diagnosis_path",
+        "residual_soft_kb", "staging_dir", "forbid_patterns_display", "yellow_card_tag", "handoff_dir", "trial_method_dir",
+        "trial_branch", "base_main_sha", "prefed_reports_display", "layer3_quota_display", "research_channels_block",
+        "soft_reminders_block", "snapshot_path", "prior_tree_path", "readonly_inputs_block",
+    }
+    LIVE_CHANNELS = {"offline": False, "public_hosts": ["arxiv.org"], "web_search": "live", "host_mcp": "enabled",
+                     "mcp_degraded_reason": None, "web_research": True}
+
+    def _render(self, root: Path, **over) -> str:
+        kw = dict(
+            run_mode="live", competition="demo-comp", round_id="r7", evidence_rev="rev3", attempt_num=1,
+            max_turns=outer_u_v3.DEFAULT_MAX_TURNS, timeout_seconds=outer_u_v3.DEFAULT_TURN_TIMEOUT_SEC,
+            deadline_epoch=1_800_000_000.0, handoff_dir=root / "handoff", staging_dir=root / "handoff" / "staging",
+            trial_dir=root / "trial", trial_branch="trial/demo", base_main_sha="0123456789abcdef0123",
+            forbid_patterns=[r"\bnist[_ -]?23\b", "a{2}b"], channels=self.LIVE_CHANNELS, layer3_quota=_FAKE_QUOTA,
+            prefed_reports="无", soft_reminders=[], snapshot_path=root / "snap.json", prior_tree=None, readonly_inputs=[],
+        )
+        kw.update(over)
+        return outer_u_v3._render_contract_and_trigger(**kw)
+
+    # Q1-Q7 seed + immutable contract: <= 3500 B seed, every placeholder supplied, no stray braces
+    def test_seed_method_budget_and_contract_render(self):
+        seed = outer_u_v3._STARTER_METHOD_MD
+        self.assertLessEqual(len(seed.encode("utf-8")), 3500)
+        for kw in ("RESIDUAL_DIAGNOSIS.md", "next_baseline", "staging_dir", "web_research", "changelog.md", "promote", "archive/"):
+            self.assertIn(kw, seed)
+        fields = {f for _, f, _, _ in string.Formatter().parse(outer_u_v3._CONTRACT_AND_TRIGGER_TEMPLATE) if f}
+        self.assertEqual(fields, self.CONTRACT_FIELDS)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = self._render(root)
+            self.assertNotRegex(out, r"\{[a-z_]+\}")
+            self.assertIn("以本节为准", out.splitlines()[0])
+            self.assertIn("上限 `60` turns / `45` 分钟，截止 `2027-01-15T08:00:00Z`", out)
+            self.assertIn("软上限约 `20 KB`", out)
+            self.assertIn("`a{2}b`", out)
+            self.assertIn("Host 独占持有", out)
+            self.assertIn(_FAKE_QUOTA, out)
+            self.assertIn("Host MCP 层 1/2：已启用", out)
+            self.assertIn("无（首轮或未提供", out)
+            self.assertIn(str(root / "handoff" / "staging" / "next_baseline"), out)
+            prior = root / "TREE.md"
+            prior.write_text("# t\n", encoding="utf-8")
+            out2 = self._render(root, prior_tree=prior, readonly_inputs=[root], soft_reminders=["METHOD.md is 5000 B"],
+                                forbid_patterns=[], max_turns=12, timeout_seconds=600)
+            self.assertIn(f"`{prior.resolve()}`（只读", out2)
+            self.assertIn(f"  - `{root.resolve()}`", out2)
+            self.assertIn("  - METHOD.md is 5000 B", out2)
+            self.assertIn("无（本场未配置）", out2)
+            self.assertIn("上限 `12` turns / `10` 分钟", out2)
+
+    # Q2/Q7 CLI defaults: Host MCP on, 2700 s / 60 turns; `--no-host-mcp` and overrides flow through
+    def test_cli_defaults_overrides_and_request_budget(self):
+        calls: list[dict] = []
+
+        def _fake_turn(**kw):
+            calls.append(kw)
+            return {"status": "executed"}
+
+        base = ["run", "--competition", "c", "--round-id", "r1", "--evidence-rev", "rev1", "--out-dir", "/nonexistent/out",
+                "--u-workspace", "/nonexistent/ws", "--baseline-dir", "/nonexistent/base"]
+        with patch.object(outer_u_v3, "run_outer_u_turn", side_effect=_fake_turn), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_outer_u_v3.main(base), 0)
+            self.assertEqual(run_outer_u_v3.main([*base, "--no-host-mcp", "--timeout-seconds", "900", "--max-turns", "12",
+                                                  "--prior-tree", "/nonexistent/p.md", "--competition-tree-out", "/nonexistent/t.md"]), 0)
+        dflt, over = calls
+        self.assertEqual((dflt["timeout_seconds"], dflt["max_turns"], dflt["enable_host_mcp"]), (2700.0, 60, True))
+        self.assertEqual((dflt["prior_tree"], dflt["competition_tree_out"]), (None, None))
+        self.assertEqual((over["timeout_seconds"], over["max_turns"], over["enable_host_mcp"]), (900.0, 12, False))
+        self.assertEqual((over["prior_tree"], over["competition_tree_out"]), (Path("/nonexistent/p.md"), Path("/nonexistent/t.md")))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            req = outer_u_v3.build_outer_u_native_request(workspace=root / "ws", evidence_dir=root / "ev", prompt="p",
+                                                          readonly_paths=[], offline=True)
+            self.assertEqual(req["cli"]["max_turns"], 60)
+            self.assertAlmostEqual(req["deadline_epoch"] - time.time(), 2700.0, delta=60)
+            with self.assertRaises(ValueError):
+                outer_u_v3.run_outer_u_turn(competition="c", round_id="r1", evidence_rev="rev1", out_dir=root / "out",
+                                            u_workspace_dir=root / "u", baseline_dir=root / "b", offline=True, timeout_seconds=0)
+            self.assertFalse((root / "out").exists())
+
+    # Q2: Host MCP is on by default; a binding failure degrades (recorded) unless strict
+    def test_host_mcp_default_degrades_or_strict_raises(self):
+        outer_u_v3.ensure_checkout_import_binding(REPO_ROOT)
+        import rsi_agent.mcp_binding as mcp_binding
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.object(mcp_binding, "prepare", side_effect=RuntimeError("binding boom")) as prep:
+                ch = outer_u_v3.build_research_channels(workspace=root / "ws", public_hosts=["arxiv.org", "localhost", "gpu.internal"])
+                self.assertEqual(ch["host_mcp"], "degraded")
+                self.assertIn("binding boom", ch["mcp_degraded_reason"])
+                self.assertEqual((ch["web_search"], ch["public_hosts"], ch["mcp"], ch["services"], ch["web_research"]),
+                                 ("live", ["arxiv.org"], {}, [], False))
+                block = outer_u_v3._research_channels_block(ch)
+                self.assertIn("降级", block)
+                self.assertIn("binding boom", block)
+                with self.assertRaisesRegex(RuntimeError, "binding boom"):
+                    outer_u_v3.build_research_channels(workspace=root / "ws", strict_host_mcp=True)
+                with self.assertRaisesRegex(RuntimeError, "binding boom"):
+                    outer_u_v3.build_outer_u_native_request(workspace=root / "ws2", evidence_dir=root / "ev2", prompt="p",
+                                                            readonly_paths=[], strict_host_mcp=True)
+                req = outer_u_v3.build_outer_u_native_request(workspace=root / "ws3", evidence_dir=root / "ev3", prompt="p",
+                                                              readonly_paths=[])
+                self.assertEqual((req["mcp"], req["services"], req["web_search"]), ({}, [], "live"))
+                n_calls = prep.call_count
+                off = outer_u_v3.build_research_channels(workspace=root / "ws", enable_host_mcp=False)
+                self.assertEqual(prep.call_count, n_calls)
+                self.assertEqual((off["host_mcp"], off["web_research"], off["web_search"]), ("disabled", False, "live"))
+                self.assertIn("--no-host-mcp", outer_u_v3._research_channels_block(off))
+                self.assertEqual(outer_u_v3.build_research_channels(workspace=root / "ws", offline=True)["host_mcp"], "offline")
+
+                seen: dict = {}
+
+                def _runner(req, hdir, tdir):
+                    seen["req"] = req
+                    _write_valid_handoff(hdir)
+                    return (0, {"summary": "ok", "actions": [], "method_updated": False})
+
+                with patch.object(outer_u_v3, "_probe_web_research_quota") as probe:
+                    res = outer_u_v3.run_outer_u_turn(
+                        competition="demo", round_id="r1", evidence_rev="rev1", out_dir=root / "out",
+                        u_workspace_dir=root / "u-ws", baseline_dir=_make_baseline(root / "base"), turn_runner=_runner,
+                    )
+                    probe.assert_not_called()
+            self.assertEqual(res["status"], "executed")
+            rc = res["receipt"]
+            self.assertEqual(rc["research_channels"]["host_mcp"], "degraded")
+            self.assertIn("binding boom", rc["research_channels"]["mcp_degraded_reason"])
+            self.assertIn("未启用", rc["layer3_quota"])
+            self.assertIn("降级", seen["req"]["prompt"])
+            self.assertEqual((seen["req"]["mcp"], seen["req"]["web_search"]), ({}, "live"))
+            self.assertEqual((rc["timeout_seconds"], rc["max_turns"]), (2700.0, 60))
+
+    # Q2: read-only `web-research status` quota probe (fake binary; never the real 18795 gateway)
+    def test_quota_probe_parses_status_and_degrades_to_unknown(self):
+        unknown = outer_u_v3.LAYER3_QUOTA_UNKNOWN
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            binary, set_mode, calls = _make_fake_web_research(root / "bin")
+            tok = root / "token"
+            tok.write_text("tok-SECRET-123456\n", encoding="utf-8")
+
+            def probe(**kw) -> str:
+                return _REAL_QUOTA_PROBE(web_research_bin=kw.pop("binary", binary), web_research_url="http://127.0.0.1:1",
+                                         web_research_token_file=tok, **kw)
+
+            cases = [
+                ({"daily_usage": {"chatgpt": {"used": 3, "limit": 10}, "gemini": {"count": 5, "max": 20}}},
+                 "ChatGPT 剩余 7/10；Gemini 剩余 15/20"),
+                ({"daily_usage": {"chatgpt": 4, "gemini": 1}}, "ChatGPT 剩余 6/10；Gemini 剩余 19/20"),
+                ({"daily_usage": {"chatgpt": {"remaining": 8}}, "token": "tok-SECRET-123456"}, "ChatGPT 剩余 8/10；Gemini 未知"),
+                ({"status": "ok"}, unknown),
+                ({"daily_usage": {"chatgpt": "n/a"}}, unknown),
+            ]
+            with patch.dict(os.environ, {"KAGGLE_KEY": "must-not-leak"}, clear=False):
+                for stdout, want in cases:
+                    set_mode(stdout=stdout)
+                    self.assertEqual(probe(), want, stdout)
+                set_mode(stdout={"daily_usage": {"chatgpt": 1}}, rc=1)
+                self.assertEqual(probe(), unknown)
+                set_mode(stdout="not json")
+                self.assertEqual(probe(), unknown)
+                set_mode(stdout={"daily_usage": {"chatgpt": 1}}, sleep=3)
+                self.assertEqual(probe(timeout=0.5), unknown)
+            self.assertEqual(probe(binary=root / "missing-bin"), unknown)
+            self.assertEqual(probe(offline=True), "不可用（--offline）")
+            log = calls()
+            self.assertEqual(len(log), len(cases) + 3)
+            self.assertTrue(all(c["kaggle"] == [] for c in log))
+            self.assertEqual(log[0]["argv"], ["--url", "http://127.0.0.1:1", "--token-file", str(tok), "status"])
+
+    # Q2: fresh deep-research reports among explicit read-only inputs are surfaced so U skips layer-3 calls
+    def test_prefed_report_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ro = root / "ro"
+            (ro / "sub").mkdir(parents=True)
+            (ro / "a" / "b").mkdir(parents=True)
+            hits = [ro / "dr_body.md", ro / "gemini_deep_research.md", ro / "chatgpt-pro-report.md", ro / "调研结论.md",
+                    ro / "sub" / "External-Research-Summary.md"]
+            misses = [ro / "notes.md", ro / "plain.md", ro / "a" / "b" / "deep_research_deep.md", ro / "dr_raw.txt"]
+            for p in (*hits, *misses):
+                p.write_text("# r\n", encoding="utf-8")
+            (ro / "dr_link.md").symlink_to(ro / "notes.md")
+            single = root / "web_research_out.md"
+            single.write_text("# r\n", encoding="utf-8")
+            out = outer_u_v3._detect_prefed_reports([ro, single, root / "missing"])
+            for p in (*hits, single):
+                self.assertIn(f"`{p.resolve()}`", out)
+            for name in ("notes.md", "plain.md", "deep_research_deep.md", "dr_raw.txt", "dr_link.md"):
+                self.assertNotIn(name, out)
+            self.assertEqual(outer_u_v3._detect_prefed_reports([]), "无")
+            self.assertEqual(outer_u_v3._detect_prefed_reports(None), "无")
+            many = root / "many"
+            many.mkdir()
+            for i in range(14):
+                (many / f"dr_{i:02d}.md").write_text("# r\n", encoding="utf-8")
+            out14 = outer_u_v3._detect_prefed_reports([many])
+            self.assertTrue(out14.endswith(" 等共 14 份"))
+            self.assertEqual(out14.count("`") // 2, 12)
+
+    # Q2: Host-side slow-DR guard, bounded blocking wait, report inlining, honest quota/timeout semantics
+    def test_web_research_slow_dr_guard_timeout_and_quota_semantics(self):
+        from rsi_agent.tool_plugins import web_research as wr
+
+        self.assertEqual([wr.call_timeout_for(x) for x in (5000, 700, 100)], [960.0, 460.0, 5.0])
+        self.assertGreaterEqual(outer_u_v3.WEB_RESEARCH_TOOL_TIMEOUT_MS, wr.CALL_WINDOW_SEC * 1000)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            binary, set_mode, calls = _make_fake_web_research(root / "bin")
+            tok = root / "token"
+            secret = "tok-SECRET-123456"
+            tok.write_text(secret + "\n", encoding="utf-8")
+            rdir = root / "research"
+            rdir.mkdir()
+            report = rdir / "r.md"
+            report.write_text(f"# Report\nleak={secret}\n", encoding="utf-8")
+            outside = root / "outside.md"
+            outside.write_text("# outside\n", encoding="utf-8")
+            kw = {"binary": binary, "gateway_url": "http://127.0.0.1:1", "token_file": tok, "report_dir": rdir}
+
+            def serve(provider: str, remaining: float) -> dict:
+                resp_p = root / f"resp-{provider}.json"
+                wr._serve_request({"id": f"id-{provider}", "arguments": {"prompt": "q", "provider": provider},
+                                   "deadline_epoch": time.time() + remaining}, resp_p, **kw)
+                return json.loads(resp_p.read_text(encoding="utf-8"))
+
+            blocked = serve("gemini_dr", 300)
+            self.assertEqual((blocked["id"], blocked["ok"], blocked["quota_consumed"], blocked["timed_out"]),
+                             ("id-gemini_dr", False, False, False))
+            self.assertIn("< 600s", blocked["error"])
+            self.assertEqual(calls(), [])
+
+            set_mode(stdout={"status": "done", "gpu16_path": f"gpu16:{report}"})
+            ok = serve("chatgpt_pro", 300)
+            self.assertEqual((ok["ok"], ok["quota_consumed"], ok["timed_out"]), (True, True, False))
+            self.assertIn("[REDACTED_TOKEN]", ok["result"]["report_markdown"])
+            self.assertNotIn(secret, json.dumps(ok))
+            self.assertFalse(ok["result"]["report_truncated"])
+            argv = calls()[-1]["argv"]
+            self.assertEqual(argv[argv.index("--max-minutes") - 1:argv.index("--max-minutes") + 2], ["--wait", "--max-minutes", "5"])
+            self.assertEqual(argv[argv.index("--provider") + 1], "chatgpt_pro")
+
+            set_mode(stdout={"status": "done", "local_path": str(outside)})
+            self.assertNotIn("report_markdown", wr.execute_web_research_call({"prompt": "q"}, timeout=30, **kw)["result"])
+            set_mode(stdout={"status": "failed"}, rc=2)
+            rc2 = wr.execute_web_research_call({"prompt": "q", "provider": "chatgpt_dr"}, timeout=30, **kw)
+            self.assertEqual((rc2["ok"], rc2["quota_consumed"], rc2["returncode"]), (False, "unknown_possibly_consumed", 2))
+            set_mode(stdout="boom", rc=1)
+            self.assertIs(wr.execute_web_research_call({"prompt": "q"}, timeout=30, **kw)["quota_consumed"], False)
+            with patch.object(wr.subprocess, "run", side_effect=subprocess.TimeoutExpired(["web-research"], 5)):
+                to = wr.execute_web_research_call({"prompt": "q"}, timeout=5, **kw)
+            self.assertEqual((to["ok"], to["timed_out"], to["quota_consumed"]), (False, True, "unknown_possibly_consumed"))
+            self.assertIn("do not auto-retry", to["error"])
+            self.assertTrue(all(c["kaggle"] == [] for c in calls()))
+
+            # Sandbox side: widen past the 300s `tools.request` cap to the per-call window, bounded by the turn deadline.
+            ws = root / "ws"
+            seen: list[dict] = []
+
+            def _respond() -> None:
+                folder = ws / "artifacts" / "web-research-mcp"
+                for _ in range(200):
+                    reqs = sorted(folder.glob("req-*.json")) if folder.is_dir() else []
+                    if reqs:
+                        req = json.loads(reqs[0].read_text(encoding="utf-8"))
+                        seen.append(req)
+                        reqs[0].unlink()
+                        wr.write_json_atomic(folder / f"resp-{req['id']}.json", {"id": req["id"], "ok": True})
+                        return
+                    time.sleep(0.05)
+
+            plugin = wr.WebResearchToolPlugin()
+            for turn_left, want in ((5000.0, wr.CALL_WINDOW_SEC), (100.0, 100.0)):
+                t = threading.Thread(target=_respond, daemon=True)
+                t.start()
+                with patch.dict(os.environ, {"RSI_NATIVE_DEADLINE_EPOCH": str(time.time() + turn_left)}, clear=False):
+                    self.assertTrue(plugin.invoke(ws, "web_research", {"prompt": "q"}, time.time() + 10)["ok"])
+                t.join(timeout=5)
+                self.assertAlmostEqual(seen[-1]["deadline_epoch"] - seen[-1]["created_epoch"], want, delta=5)
+
+    # Q1/Q7: RESIDUAL_DIAGNOSIS.md (merged tree) is required and non-empty; 20 KB is a soft reminder outside the M/ cap
+    def test_handoff_requires_nonempty_residual_with_20kb_soft_reminder(self):
+        with tempfile.TemporaryDirectory() as td:
+            hdir = Path(td) / "handoff"
+            _write_valid_handoff(hdir)
+            diag = hdir / "RESIDUAL_DIAGNOSIS.md"
+            diag.unlink()
+            self.assertIn("Missing or empty RESIDUAL_DIAGNOSIS.md", outer_u_v3.validate_handoff_dir(hdir)["errors"])
+            diag.write_text("", encoding="utf-8")
+            self.assertFalse(outer_u_v3.validate_handoff_dir(hdir)["ok"])
+            diag.write_text("- closed node line\n" * 1200, encoding="utf-8")
+            res = outer_u_v3.validate_handoff_dir(hdir)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(res["residual_diagnosis_bytes"], 22800)
+            self.assertLess(res["memory_md_bytes"], outer_u_v3.MEMORY_MAX_BYTES)
+            self.assertEqual(len(res["soft_reminders"]), 1)
+            self.assertIn("20480", res["soft_reminders"][0])
+
+    # Q5: METHOD.md pollution (competition/round names or 8+ digit IDs added vs main) is a soft reminder only
+    def test_method_pollution_soft_reminder(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = outer_u_v3.UWorkspace(root / "u-ws")
+            trial = root / "trial"
+            sha = ws.export_main_snapshot(trial)
+            method = trial / "METHOD.md"
+
+            def pollution(comp: str, rnd: str) -> list[str]:
+                return [r for r in ws.collect_soft_reminders(trial, comp, rnd, base_ref=sha) if "naming this competition" in r]
+
+            with method.open("a", encoding="utf-8") as fh:
+                fh.write("- 通用：先核运行时激活日志，再判模块无效。\n")
+            self.assertEqual(pollution("enveda-casmi26", "r5"), [])
+            with method.open("a", encoding="utf-8") as fh:
+                fh.write("- Enveda CASMI26 的融合头在 r5 有效\n- 参考 kernel 51234567 的后处理\n")
+            hits = pollution("enveda-casmi26", "r5")
+            self.assertEqual(len(hits), 1)
+            self.assertIn("adds 2 line(s)", hits[0])
+            self.assertIn("adds 1 line(s)", pollution("x", "r5")[0])
+            self.assertEqual(pollution("", ""), pollution("x", "r5"))
+            self.assertTrue(all("METHOD.md is" not in r for r in ws.collect_soft_reminders(trial, "x", "r5", base_ref=sha)))
+
+    # Q1: compact GPU job tally (ledger + pool evidence; queue timeouts only on explicit evidence) feeds the stub tree
+    def test_gpu_jobs_summary_counts_queue_timeouts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rd = root / "round"
+            (rd / "run" / "control").mkdir(parents=True)
+            (rd / "LAUNCH_SPEC.json").write_text(json.dumps({"competition": "demo"}), encoding="utf-8")
+            (rd / "run" / "control" / "GPU_BUDGET.json").write_text(json.dumps({"jobs": {
+                "j1": {"status": "completed"}, "j2": {"status": "failed"}, "j3": {"status": "failed"},
+                "j4": {"status": "stopped"}, "j5": {"status": "Queue_Timeout"},
+            }}), encoding="utf-8")
+            for name, pool in (("j3", {"remote": {"not_started": True}}), ("j6", {"turn": {"completed": True}}),
+                               ("j7", {"turn": "garbled", "terminal": True})):
+                (rd / "gpu-evidence" / name).mkdir(parents=True)
+                (rd / "gpu-evidence" / name / "POOL_RESULT.json").write_text(json.dumps(pool), encoding="utf-8")
+            snap = outer_u_v3._collect_run_snapshot(rd)
+            self.assertEqual(snap["gpu_jobs_summary"],
+                             {"total": 7, "completed": 2, "failed": 2, "stopped": 1, "queue_timeout": 2, "other": 0})
+            self.assertEqual(snap["base_launch_spec"], {"competition": "demo"})
+            (root / "empty").mkdir()
+            self.assertIsNone(outer_u_v3._collect_run_snapshot(root / "empty")["gpu_jobs_summary"])
+            hdir, tdir = root / "handoff", root / "trial"
+            outer_u_v3._offline_stub_turn("demo", "r5", "rev1", hdir, tdir, snap)
+            diag = (hdir / "RESIDUAL_DIAGNOSIS.md").read_text(encoding="utf-8")
+            self.assertIn("GPU jobs: 2/7 completed (failed=2, stopped=1, queue_timeout=2)", diag)
+            self.assertIn("- node `r5/rev1`: parent `root`", diag)
+            self.assertIn("offline stub `r5/rev1`", (tdir / "memory" / "changelog.md").read_text(encoding="utf-8"))
+
+    # Q3b: `next_baseline/` becomes T0 only after intake + real dir + runnable source + Type C; otherwise keep previous
+    def test_next_baseline_evaluation_fallbacks(self):
+        meta = {"id": "demo/nb", "code_file": "main.py", "kernel_type": "script", "enable_internet": False}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prev = _make_baseline(root / "prev")
+            hd = root / "host_delivery"
+            nb = hd / "next_baseline"
+            admitted = {"admitted": [{"asset_id": "next_baseline"}], "rejected": []}
+
+            def ev(intake: dict, **kw) -> dict:
+                return outer_u_v3._evaluate_next_baseline(hd, intake, previous_baseline_dir=prev, **kw)
+
+            self.assertEqual(ev({"admitted": [{"asset_id": "notes.md"}]})["status"], "not_requested")
+            rej = ev({"admitted": [], "rejected": [{"asset_id": "next_baseline", "reasons": ["forbid_pattern_match"]}]})
+            self.assertEqual((rej["status"], rej["reason"], rej["baseline_dir"]),
+                             ("fallback_kept_previous", "rejected_by_intake: forbid_pattern_match", str(prev.resolve())))
+            self.assertIn("not a real directory", ev(admitted)["reason"])
+            nb.mkdir(parents=True)
+            (nb / "kernel-metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+            (nb / "main.py").write_text("", encoding="utf-8")
+            (nb / "helper.h").write_text("int x;\n", encoding="utf-8")
+            self.assertIn("no non-empty runnable source", ev(admitted)["reason"])
+            (nb / "main.py").write_text("print('v2')\n", encoding="utf-8")
+            (nb / "kernel-metadata.json").write_text(json.dumps({**meta, "code_file": "missing.py"}), encoding="utf-8")
+            bad = ev(admitted)
+            self.assertEqual(bad["status"], "fallback_kept_previous")
+            self.assertIn("validate_type_c_bundle failed", bad["reason"])
+            (nb / "kernel-metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+            self.assertIn("Forbidden pattern", ev(admitted, forbid_patterns=["v2"])["reason"])
+            ok = ev(admitted)
+            self.assertEqual((ok["status"], ok["baseline_dir"], ok["previous_baseline_dir"], ok["source_files"]),
+                             ("switched", str(nb.resolve()), str(prev.resolve()), ["main.py"]))
+            self.assertEqual(ok["type_c"]["delivery_valid"], 1)
+            real = root / "real_nb"
+            nb.rename(real)
+            nb.symlink_to(real, target_is_directory=True)
+            self.assertIn("not a real directory", ev(admitted)["reason"])
+
+    # Q3/Q3b end-to-end: host_delivery RO next round; switched T0 keeps the old baseline RO; fallbacks record why
+    def test_next_baseline_switch_and_host_delivery_readonly_next_round(self):
+        nb_meta = json.dumps({"id": "demo/nb", "code_file": "main.py", "kernel_type": "script", "enable_internet": False})
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _make_baseline(root / "base")
+            common = dict(competition="demo", round_id="r2", out_dir=root / "out", u_workspace_dir=root / "u-ws",
+                          baseline_dir=base, offline=True)
+
+            def spec_of(res: dict) -> dict:
+                return json.loads(Path(res["receipt"]["next_round_launch_spec_path"]).read_text(encoding="utf-8"))
+
+            r1 = outer_u_v3.run_outer_u_turn(
+                evidence_rev="rev1", base_launch_spec={"readonly_path": "/data/carried_ro"},
+                turn_runner=_staging_runner({"next_baseline/main.py": "print('v2 baseline')\n",
+                                             "next_baseline/kernel-metadata.json": nb_meta,
+                                             "feature_notes.md": "# notes\n- public kernel idea\n"}), **common)
+            self.assertEqual(r1["status"], "executed")
+            sw, hd1 = r1["receipt"]["baseline_switch"], Path(r1["receipt"]["host_delivery_dir"]).resolve()
+            self.assertEqual(sw["status"], "switched")
+            spec1 = spec_of(r1)
+            self.assertEqual(spec1["baseline_dir"], str(hd1 / "next_baseline"))
+            self.assertEqual(spec1["readonly_path"], ["/data/carried_ro", str(hd1), str(base.resolve())])
+            self.assertEqual(spec1["post_round_u_mode"], "off")
+            largs = json.loads(Path(r1["receipt"]["next_round_launch_args_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(largs["baseline_switch"]["status"], "switched")
+
+            r2 = outer_u_v3.run_outer_u_turn(
+                evidence_rev="rev2", forbid_patterns=["FORBIDDEN_SRC"],
+                turn_runner=_staging_runner({"next_baseline/main.py": "print('FORBIDDEN_SRC')\n",
+                                             "next_baseline/kernel-metadata.json": nb_meta,
+                                             "feature_notes.md": "# notes\n"}), **common)
+            sw2, hd2 = r2["receipt"]["baseline_switch"], Path(r2["receipt"]["host_delivery_dir"]).resolve()
+            self.assertEqual(sw2["status"], "fallback_kept_previous")
+            self.assertTrue(sw2["reason"].startswith("rejected_by_intake: "), sw2["reason"])
+            spec2 = spec_of(r2)
+            self.assertEqual((spec2["baseline_dir"], spec2["readonly_path"]), (str(base.resolve()), [str(hd2)]))
+            self.assertFalse((hd2 / "next_baseline").exists())
+
+            r3 = outer_u_v3.run_outer_u_turn(evidence_rev="rev3", turn_runner=_staging_runner({}), **common)
+            self.assertEqual(r3["receipt"]["baseline_switch"]["status"], "not_requested")
+            spec3 = spec_of(r3)
+            self.assertEqual(spec3["baseline_dir"], str(base.resolve()))
+            self.assertNotIn("readonly_path", spec3)
+
+    # Q1: per-rev TREE snapshot, competition-level writeback only after a valid handoff, prior tree mounted read-only
+    def test_tree_snapshot_competition_writeback_and_prior_tree_mount(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = _make_baseline(root / "base")
+            comp_tree = root / "comp" / "TREE.md"
+            common = dict(competition="demo", evidence_rev="rev1", out_dir=root / "out", u_workspace_dir=root / "u-ws",
+                          baseline_dir=base, offline=True)
+            r1 = outer_u_v3.run_outer_u_turn(round_id="r1", competition_tree_out=comp_tree, **common)
+            rc1 = r1["receipt"]
+            hand1 = (Path(rc1["handoff_dir"]) / "RESIDUAL_DIAGNOSIS.md").read_bytes()
+            self.assertEqual(Path(rc1["tree_snapshot_path"]).name, "TREE_rev1.md")
+            self.assertEqual(Path(rc1["tree_snapshot_path"]).read_bytes(), hand1)
+            self.assertEqual(comp_tree.read_bytes(), hand1)
+            self.assertEqual(rc1["competition_tree_out"], {"status": "written", "path": str(comp_tree), "bytes": len(hand1)})
+            self.assertIsNone(rc1["prior_tree"])
+
+            r2 = outer_u_v3.run_outer_u_turn(round_id="r2", prior_tree=comp_tree, competition_tree_out=comp_tree, **common)
+            rc2 = r2["receipt"]
+            req2 = json.loads((Path(rc2["evidence_dir"]) / "OUTER_U_REQUEST.json").read_text(encoding="utf-8"))
+            self.assertIn(str(comp_tree.resolve()), req2["readonly"])
+            self.assertIn(f"`{comp_tree.resolve()}`（只读", req2["prompt"])
+            self.assertEqual(rc2["prior_tree"], str(comp_tree.resolve()))
+            tree2 = comp_tree.read_text(encoding="utf-8")
+            self.assertIn("- node `r1/rev1`: parent `root`", tree2)
+            self.assertIn("- node `r2/rev1`: parent `r1/rev1`", tree2)
+
+            link = root / "tree_link.md"
+            link.symlink_to(comp_tree)
+            (root / "dir_link").symlink_to(root / "comp", target_is_directory=True)
+            for bad in (dict(prior_tree=link), dict(prior_tree=root / "missing.md"), dict(competition_tree_out=link),
+                        dict(competition_tree_out=root / "dir_link" / "T.md"), dict(competition_tree_out=root / "comp")):
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    outer_u_v3.run_outer_u_turn(round_id="r9", **bad, **common)
+
+            victim = root / "victim.md"
+            victim.write_text("keep me\n", encoding="utf-8")
+            late = root / "late" / "TREE.md"
+
+            def _swap_runner(req, hdir, tdir):
+                _write_valid_handoff(hdir)
+                late.parent.mkdir(parents=True, exist_ok=True)
+                late.symlink_to(victim)
+                return (0, {"summary": "ok", "actions": [], "method_updated": False})
+
+            r3 = outer_u_v3.run_outer_u_turn(round_id="r3", competition_tree_out=late, turn_runner=_swap_runner, **common)
+            rc3 = r3["receipt"]
+            self.assertEqual(r3["status"], "executed")
+            self.assertEqual(rc3["competition_tree_out"]["status"], "refused")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep me\n")
+            self.assertTrue(Path(rc3["tree_snapshot_path"]).is_file())
+
+            def _no_residual(req, hdir, tdir):
+                _write_valid_handoff(hdir)
+                (hdir / "RESIDUAL_DIAGNOSIS.md").unlink()
+                return (0, {"summary": "ok", "actions": [], "method_updated": False})
+
+            fresh = root / "fresh" / "TREE.md"
+            r4 = outer_u_v3.run_outer_u_turn(round_id="r4", competition_tree_out=fresh, turn_runner=_no_residual, **common)
+            self.assertEqual(r4["status"], "failed")
+            self.assertIn("Missing or empty RESIDUAL_DIAGNOSIS.md", r4["receipt"]["handoff_validation"]["errors"])
+            self.assertFalse(fresh.exists())
+            self.assertEqual(list((root / "out" / "custom_runner" / "demo" / "r4").rglob("TREE_*.md")), [])
 
 
 if __name__ == "__main__":
