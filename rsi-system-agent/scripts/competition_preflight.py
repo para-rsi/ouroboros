@@ -23,6 +23,7 @@ DEFAULT_GLOBAL_GPU_SCHED_STATE = Path("/mnt/disk3/zengzhitao/rsi-global-gpu-sche
 
 DEFAULT_LOCAL_ROOT = "/mnt/zt/local"
 DEFAULT_DISK4_ROOT = "/mnt/zt/disk4"
+DEFAULT_NFS_SERVER = "172.28.4.16"
 DEFAULT_SECRETS_DIR = Path.home() / ".config/rsi-secrets"
 KNOWN_SECRET_FILES: dict[str, Path] = {
     "rsi-lab-kaggle-provider.env": Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env"),
@@ -101,6 +102,18 @@ DEFAULT_GPU03_BASE_MOUNTS = list(DEFAULT_LOCAL_RUNTIME_MOUNTS)
 
 _OCTAL_RE = re.compile(r"\\([0-7]{3})")
 _NFS_FSTYPES = frozenset({"nfs", "nfs4"})
+_LOCAL_FSTYPES = frozenset({"ext4", "xfs", "btrfs", "zfs"})
+_GPU16_BIND_FSTYPES = frozenset({"ext4", "xfs"})
+
+
+def _norm_nfs_source(source: str) -> str:
+    raw = str(source or "").strip()
+    if ":" not in raw:
+        return raw.rstrip("/") or "/"
+    host, exp = raw.split(":", 1)
+    if exp.startswith("/"):
+        exp = os.path.normpath("/" + exp.lstrip("/"))
+    return f"{host.strip()}:{exp}"
 
 
 def unescape_mountinfo(raw: str) -> str:
@@ -152,8 +165,11 @@ def validate_mount_anchor(
     entries: list[dict] | None = None,
     check_access: bool = True,
     expected_mountpoint: str | Path | None = None,
+    expected_source: str | None = None,
+    expected_root: str | None = None,
+    allow_whole_disk_gpu52_compat: bool = False,
 ) -> dict:
-    """Fail-closed /proc/self/mountinfo + accessibility validation for storage anchors."""
+    """Fail-closed /proc/self/mountinfo + accessibility validation BEFORE touching target path."""
     norm = _norm_abs(str(path))
     parsed = entries if entries is not None else parse_mountinfo(Path(mountinfo_path).read_text(encoding="utf-8", errors="replace"))
     if not parsed:
@@ -165,21 +181,53 @@ def validate_mount_anchor(
         raise RuntimeError(f"Anchor {norm} resolved to autofs placeholder at {entry['mount_point']} (fail-closed)")
     if entry["mount_point"] == "/":
         raise RuntimeError(f"Anchor {norm} is NOT mounted (resolved to '/' fstype={entry['fs_type']}; possible nofail empty dir)")
+    scope = "scoped"
     if expect_kind == "remote_nfs":
         if entry["fs_type"] not in _NFS_FSTYPES:
             raise RuntimeError(f"Remote NFS anchor {norm} has fstype={entry['fs_type']!r} at {entry['mount_point']} (expected nfs/nfs4)")
+        actual_src = _norm_nfs_source(entry["mount_source"])
+        exp_mp = _norm_abs(str(expected_mountpoint)) if expected_mountpoint is not None else None
+        exp_src = _norm_nfs_source(expected_source) if expected_source is not None else None
+        matched_scoped = (exp_mp is None or entry["mount_point"] == exp_mp) and (exp_src is None or actual_src == exp_src)
+        matched_compat = (
+            allow_whole_disk_gpu52_compat
+            and exp_mp == "/mnt/disk3/zengzhitao"
+            and entry["mount_point"] == "/mnt/disk3"
+            and actual_src == f"{DEFAULT_NFS_SERVER}:/mnt/disk3"
+        )
+        if matched_scoped:
+            scope = "scoped"
+        elif matched_compat:
+            scope = "whole_disk_gpu52_compat"
+        else:
+            raise RuntimeError(
+                f"Remote NFS anchor {norm} mismatch: mp={entry['mount_point']!r} source={actual_src!r} "
+                f"(expected mp={exp_mp!r} source={exp_src!r})"
+            )
     elif expect_kind == "remote_local":
-        if entry["fs_type"] in _NFS_FSTYPES:
-            raise RuntimeError(f"Remote local anchor {norm} resolved to NFS ({entry['fs_type']} at {entry['mount_point']})")
+        if entry["fs_type"] not in _LOCAL_FSTYPES:
+            raise RuntimeError(
+                f"Remote local anchor {norm} has disallowed fstype={entry['fs_type']!r} at {entry['mount_point']} "
+                f"(expected one of {sorted(_LOCAL_FSTYPES)})"
+            )
         if expected_mountpoint is not None and entry["mount_point"] != _norm_abs(str(expected_mountpoint)):
             raise RuntimeError(f"Remote local anchor {norm} resolved to {entry['mount_point']} instead of {expected_mountpoint}")
     elif expect_kind == "gpu16_bind":
         exp_mp = _norm_abs(str(expected_mountpoint or norm))
-        if entry["fs_type"] != "ext4" or entry["mount_point"] != exp_mp:
-            raise RuntimeError(f"GPU16 bind anchor {norm} invalid: fstype={entry['fs_type']!r}, mp={entry['mount_point']} (expected ext4 at {exp_mp})")
+        if entry["fs_type"] not in _GPU16_BIND_FSTYPES or entry["mount_point"] != exp_mp:
+            raise RuntimeError(
+                f"GPU16 bind anchor {norm} invalid: fstype={entry['fs_type']!r}, mp={entry['mount_point']} (expected ext4/xfs at {exp_mp})"
+            )
+        if expected_root is not None:
+            actual_root = _norm_abs(entry["root"]) if entry["root"].startswith("/") else entry["root"]
+            exp_r = _norm_abs(expected_root)
+            if actual_root != exp_r:
+                raise RuntimeError(f"GPU16 bind anchor {norm} wrong mountinfo root={entry['root']!r} (expected {exp_r!r})")
     elif expect_kind == "local_disk":
-        if entry["fs_type"] in _NFS_FSTYPES:
-            raise RuntimeError(f"Local disk anchor {norm} resolved to NFS ({entry['fs_type']})")
+        if entry["fs_type"] not in _LOCAL_FSTYPES:
+            raise RuntimeError(f"Local disk anchor {norm} has unexpected fstype={entry['fs_type']!r}")
+        if expected_mountpoint is not None and entry["mount_point"] != _norm_abs(str(expected_mountpoint)):
+            raise RuntimeError(f"Local disk anchor {norm} resolved to {entry['mount_point']} instead of {expected_mountpoint}")
     else:
         raise ValueError(f"Unknown anchor kind: {expect_kind!r}")
     if check_access:
@@ -190,7 +238,91 @@ def validate_mount_anchor(
         need = (os.R_OK | os.X_OK) if stat.S_ISDIR(st.st_mode) else os.R_OK
         if not os.access(norm, need):
             raise RuntimeError(f"Anchor path permission denied: {norm}")
-    return entry
+    return {**entry, "mount_scope": scope}
+
+
+def validate_gpu16_local_anchors(
+    paths: list[str | Path] | None = None,
+    *,
+    local_root: str | Path | None = None,
+    disk4_root: str | Path | None = None,
+    mountinfo_path: str | Path | None = None,
+    check_access: bool = True,
+    require_zt_binds: bool = False,
+    require_disk3: bool = False,
+) -> dict[str, dict]:
+    """Validate GPU16 local ext4/xfs bind mounts (/mnt/zt/disk4, /mnt/zt/local) and /mnt/disk3 anchors.
+
+    Remote-only paths (e.g. GPU52's `/mnt/disk0/...`) are validated by cross-host rules and the
+    remote SSH mountinfo probe, not against GPU16's local mount table.
+    """
+    mi_path = mountinfo_path or os.environ.get("RSI_MOUNTINFO_PATH") or "/proc/self/mountinfo"
+    lr = _norm_abs(str(local_root or resolve_local_root()))
+    d4 = _norm_abs(str(disk4_root or os.environ.get("RSI_DISK4_ROOT") or DEFAULT_DISK4_ROOT))
+    entries = parse_mountinfo(Path(mi_path).read_text(encoding="utf-8", errors="replace"))
+    if not entries:
+        raise RuntimeError(f"Mountinfo empty or unreadable: {mi_path}")
+    results: dict[str, dict] = {}
+    targets: list[str] = []
+    for raw in paths or []:
+        s = str(raw or "").strip()
+        if s.startswith("/mnt/"):
+            targets.append(_norm_abs(s))
+    if require_zt_binds or Path("/mnt/zt").exists():
+        for anc in (d4, lr):
+            if anc.startswith("/mnt/") and anc not in targets:
+                targets.append(anc)
+    if require_disk3 and "/mnt/disk3/zengzhitao" not in targets:
+        targets.append("/mnt/disk3/zengzhitao")
+    for norm in list(dict.fromkeys(targets)):
+        if norm == d4 or norm.startswith(d4 + "/"):
+            ent = validate_mount_anchor(
+                norm,
+                expect_kind="gpu16_bind",
+                entries=entries,
+                check_access=check_access,
+                expected_mountpoint=d4,
+                expected_root="/zengzhitao" if d4 == DEFAULT_DISK4_ROOT else None,
+            )
+            results[norm] = {"mount_point": ent["mount_point"], "fs_type": ent["fs_type"], "root": ent["root"]}
+        elif norm == lr or norm.startswith(lr + "/"):
+            ent = validate_mount_anchor(
+                norm,
+                expect_kind="gpu16_bind",
+                entries=entries,
+                check_access=check_access,
+                expected_mountpoint=lr,
+                expected_root="/zengzhitao-local" if lr == DEFAULT_LOCAL_ROOT else None,
+            )
+            results[norm] = {"mount_point": ent["mount_point"], "fs_type": ent["fs_type"], "root": ent["root"]}
+        elif norm == "/mnt/disk3" or norm.startswith("/mnt/disk3/"):
+            ent = validate_mount_anchor(
+                norm,
+                expect_kind="local_disk",
+                entries=entries,
+                check_access=check_access,
+                expected_mountpoint="/mnt/disk3",
+            )
+            results[norm] = {"mount_point": ent["mount_point"], "fs_type": ent["fs_type"], "root": ent["root"]}
+        elif norm == "/mnt/disk1" or norm.startswith("/mnt/disk1/"):
+            ent = validate_mount_anchor(
+                norm,
+                expect_kind="local_disk",
+                entries=entries,
+                check_access=check_access,
+                expected_mountpoint="/mnt/disk1",
+            )
+            results[norm] = {"mount_point": ent["mount_point"], "fs_type": ent["fs_type"], "root": ent["root"]}
+        elif norm == "/mnt/disk2" or norm.startswith("/mnt/disk2/"):
+            ent = validate_mount_anchor(
+                norm,
+                expect_kind="local_disk",
+                entries=entries,
+                check_access=check_access,
+                expected_mountpoint="/mnt/disk2",
+            )
+            results[norm] = {"mount_point": ent["mount_point"], "fs_type": ent["fs_type"], "root": ent["root"]}
+    return results
 
 
 def resolve_secret_file(
@@ -426,17 +558,24 @@ def build_dynamic_gpu_pool_policy(
 
 
 def sanitize_host_env_for_run(
-    host_env_path: Path,
+    host_env_path: Path | None,
     run_root: Path,
     shim_root: Path | None = None,
     gpu_pool_policy: str = "",
     gpu_sched_state: Path | str | None = None,
 ) -> Path:
-    """Write a run-isolated SERVICE_ENV.json using the shared global GPU_SCHED_STATE and dynamic whole-host policy."""
-    raw = json.loads(Path(host_env_path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise RuntimeError(f"Host environment file must be a JSON object: {host_env_path}")
-    env = dict(raw)
+    """Write a run-isolated SERVICE_ENV.json using the shared global GPU_SCHED_STATE and dynamic whole-host policy.
+
+    Accepts `host_env_path=None` so GPU-enabled launches without `--host-env-file` still emit the
+    exact same resolved `RSI_GPU_SCAN_HOSTS`, `RSI_GPU_REMOTE_POOLS`, per-host `base`, and `shared_workspace`.
+    """
+    if host_env_path is not None:
+        raw = json.loads(Path(host_env_path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"Host environment file must be a JSON object: {host_env_path}")
+        env = dict(raw)
+    else:
+        env = {}
     run_gpu_base = str((run_root / "gpu-runtime").resolve())
     run_evidence = str((run_root / "gpu-evidence").resolve())
     sched_path = str(Path(gpu_sched_state or DEFAULT_GLOBAL_GPU_SCHED_STATE).resolve())
@@ -444,7 +583,7 @@ def sanitize_host_env_for_run(
         env["RSI_REMOTE_BASE"] = run_gpu_base
     if "RSI_REMOTE_LOCAL_BASE" in env:
         env["RSI_REMOTE_LOCAL_BASE"] = run_gpu_base
-    if "RSI_GPU_EVIDENCE_ROOT" in env:
+    if "RSI_GPU_EVIDENCE_ROOT" in env or gpu_pool_policy:
         env["RSI_GPU_EVIDENCE_ROOT"] = run_evidence
     # Always unify GPU_SCHED_STATE across runs so dynamic whole-host scheduling never double-books cold cards.
     if gpu_pool_policy or any(k in env for k in ("GPU_SCHED_STATE", "RSI_GPU_POOL_POLICY", "RSI_GPU_REMOTE_POOLS", "RSI_GPU_SCAN_HOSTS")):
@@ -484,8 +623,9 @@ def sanitize_host_env_for_run(
                     continue
                 ncfg = dict(pools.get(label) or {})
                 ncfg["host"] = r_host
-                ncfg["base"] = str(hcfg.get("base") or run_gpu_base)
-                ncfg["local_base"] = str(hcfg.get("base") or run_gpu_base)
+                resolved_base = str(Path(str(hcfg.get("base") or "").strip() or run_gpu_base).resolve())
+                ncfg["base"] = resolved_base
+                ncfg["local_base"] = resolved_base
                 ncfg["shared_workspace"] = bool(ncfg.get("shared_workspace", preset.get("shared_workspace", True)))
                 pbin = str(ncfg.get("python_bin") or preset.get("python_bin") or "/opt/rsi").strip()
                 if pbin.rstrip("/") == "/opt/rsi/python":
@@ -518,25 +658,42 @@ def sanitize_host_env_for_run(
                 env["RSI_REMOTE_BASE"] = only_cfg["base"]
                 env["RSI_REMOTE_LOCAL_BASE"] = only_cfg["local_base"]
                 env["RSI_GPU_SHARED_WORKSPACE"] = "1" if only_cfg.get("shared_workspace") else "0"
+            else:
+                bases = {c["base"] for c in updated.values() if isinstance(c, dict) and c.get("base")}
+                if len(bases) == 1:
+                    only_b = next(iter(bases))
+                    env["RSI_REMOTE_BASE"] = only_b
+                    env["RSI_REMOTE_LOCAL_BASE"] = only_b
+                if all(c.get("shared_workspace") for c in updated.values() if isinstance(c, dict)):
+                    env["RSI_GPU_SHARED_WORKSPACE"] = "1"
     if isinstance(env.get("PATH"), str) and "/usr/local/cuda/bin" not in env["PATH"].split(":"):
         env["PATH"] = env["PATH"] + ":/usr/local/cuda/bin"
     if shim_root is not None and isinstance(env.get("PYTHONPATH"), str):
         parts = [p for p in env["PYTHONPATH"].split(":") if p and not p.endswith("/.pythonpath-shim")]
         env["PYTHONPATH"] = ":".join([str(shim_root.resolve()), *parts])
     dst = run_root / "SERVICE_ENV.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(json.dumps(env, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return dst
 
 
-def _build_remote_probe_py() -> str:
-    """Return Python 3.6-compatible remote probe script with /proc/self/mountinfo anchor + auto local-runtime checks."""
+def _remote_mountinfo_validator_snippet() -> str:
+    """Shared Python 3.6-compatible /proc/self/mountinfo anchor validator for all remote SSH probes.
+
+    Reads /proc/self/mountinfo FIRST before touching any path on disk (never triggers autofs).
+    Enforces exact mountpoint + normalized NFS source + Phase 1B cancelled GPU52 whole-disk compat
+    + GPU81 xfs local mount support.
+    """
     return (
-        "import json, os, re, stat, sys\n"
-        "cfg = json.loads(sys.argv[1])\n"
-        "g03 = sys.argv[2] == '1'\n"
         "norm = lambda p: os.path.normpath('/' + p.lstrip('/'))\n"
         "oct_re = re.compile(r'\\\\([0-7]{3})')\n"
         "unesc = lambda s: oct_re.sub(lambda m: chr(int(m.group(1), 8)), s)\n"
+        "def norm_src(s):\n"
+        "  s = str(s or '').strip()\n"
+        "  if ':' not in s: return s.rstrip('/') or '/'\n"
+        "  h, e = s.split(':', 1)\n"
+        "  if e.startswith('/'): e = os.path.normpath('/' + e.lstrip('/'))\n"
+        "  return h.strip() + ':' + e\n"
         "mi_path = os.environ.get('RSI_MOUNTINFO_PATH', '/proc/self/mountinfo')\n"
         "def load_mi():\n"
         "  out = []\n"
@@ -549,33 +706,87 @@ def _build_remote_probe_py() -> str:
         "    if not sep: continue\n"
         "    lp, rp = left.split(' '), right.split(' ')\n"
         "    if len(lp) < 6 or len(rp) < 2: continue\n"
-        "    out.append((norm(unesc(lp[4])), unesc(rp[0]), tuple(lp[5].split(','))))\n"
+        "    out.append((norm(unesc(lp[4])), unesc(rp[0]), norm_src(unesc(rp[1])), tuple(lp[5].split(','))))\n"
         "  if not out: sys.exit('mountinfo_empty')\n"
         "  return out\n"
         "mi = load_mi()\n"
         "def find_mi(p):\n"
         "  np = norm(p); best = None; bl = -1\n"
-        "  for mp, fs, opts in mi:\n"
+        "  for mp, fs, src, opts in mi:\n"
         "    if mp == '/' or np == mp or np.startswith(mp + '/'):\n"
         "      ml = 0 if mp == '/' else len(mp)\n"
-        "      if ml >= bl: best = (mp, fs, opts); bl = ml\n"
+        "      if ml >= bl: best = (mp, fs, src, opts); bl = ml\n"
         "  return best\n"
-        "lr = norm(cfg.get('local_root') or '/mnt/zt/local')\n"
-        "d4 = norm(cfg.get('disk4_root') or '/mnt/zt/disk4')\n"
+        "local_fstypes = ('ext4', 'xfs', 'btrfs', 'zfs')\n"
+        "mount_scopes = {}\n"
         "def check_anchor(p):\n"
         "  np = norm(p)\n"
         "  if not np.startswith('/mnt/'): return None\n"
         "  ent = find_mi(np)\n"
         "  if ent is None: return 'no_mountinfo:' + np\n"
-        "  mp, fs, _ = ent\n"
+        "  mp, fs, src, _ = ent\n"
         "  if fs == 'autofs': return 'autofs_placeholder:' + np + '@' + mp\n"
         "  if mp == '/': return 'unmounted_root_fallback:' + np + '(fstype=' + fs + ')'\n"
-        "  if np == '/mnt/disk3/zengzhitao' or np.startswith('/mnt/disk3/zengzhitao/') or np == d4 or np.startswith(d4 + '/'):\n"
-        "    if fs not in ('nfs', 'nfs4'): return 'expected_nfs:' + np + '(fstype=' + fs + ',mp=' + mp + ')'\n"
+        "  if np == d4 or np.startswith(d4 + '/'):\n"
+        "    if fs not in ('nfs', 'nfs4') or mp != d4 or src != '172.28.4.16:/mnt/disk4/zengzhitao':\n"
+        "      return 'disk4_anchor_mismatch:' + np + '(fstype=' + fs + ',mp=' + mp + ',src=' + src + ')'\n"
+        "    mount_scopes['disk4'] = 'scoped'\n"
+        "  elif np == '/mnt/disk3/zengzhitao' or np.startswith('/mnt/disk3/zengzhitao/'):\n"
+        "    if fs not in ('nfs', 'nfs4'):\n"
+        "      return 'expected_nfs:' + np + '(fstype=' + fs + ',mp=' + mp + ',src=' + src + ')'\n"
+        "    if mp == '/mnt/disk3/zengzhitao' and src == '172.28.4.16:/mnt/disk3/zengzhitao':\n"
+        "      mount_scopes['disk3'] = 'scoped'\n"
+        "    elif host_canon == 'gpu52' and mp == '/mnt/disk3' and src == '172.28.4.16:/mnt/disk3':\n"
+        "      mount_scopes['disk3'] = 'whole_disk_gpu52_compat'\n"
+        "    else:\n"
+        "      return 'disk3_anchor_mismatch:' + np + '(host=' + host_canon + ',mp=' + mp + ',src=' + src + ')'\n"
         "  elif np == lr or np.startswith(lr + '/'):\n"
-        "    if fs in ('nfs', 'nfs4') or mp != lr: return 'expected_local_mount:' + np + '(fstype=' + fs + ',mp=' + mp + ',want=' + lr + ')'\n"
+        "    if fs not in local_fstypes or mp != lr:\n"
+        "      return 'expected_local_mount:' + np + '(fstype=' + fs + ',mp=' + mp + ',want=' + lr + ')'\n"
+        "    mount_scopes['local'] = 'scoped'\n"
         "  return None\n"
-        "base_dir = cfg.get('base') or ''\n"
+    )
+
+
+def _build_remote_anchor_probe_py() -> str:
+    """Return Python 3.6-compatible remote anchor_readonly_path probe sharing the exact mountinfo rules."""
+    return (
+        "import json, os, re, stat, sys\n"
+        "paths, g03, lr, d4, host_canon = json.loads(sys.argv[1]), sys.argv[2] == '1', sys.argv[3], sys.argv[4], sys.argv[5]\n"
+        + _remote_mountinfo_validator_snippet()
+        + "missing, denied, bad, anchor_bad = [], [], [], []\n"
+        "for src in paths:\n"
+        "  np = norm(src)\n"
+        "  aerr = check_anchor(np)\n"
+        "  if aerr: anchor_bad.append(aerr); continue\n"
+        "  rp = norm(os.path.realpath(src))\n"
+        "  if g03 and (rp == '/mnt/disk0' or rp.startswith('/mnt/disk0/')): bad.append(src + '->' + rp); continue\n"
+        "  raerr = check_anchor(rp)\n"
+        "  if raerr: anchor_bad.append(raerr); continue\n"
+        "  try: st = os.stat(src)\n"
+        "  except PermissionError: denied.append(src); continue\n"
+        "  except (FileNotFoundError, NotADirectoryError): missing.append(src); continue\n"
+        "  is_d = stat.S_ISDIR(st.st_mode)\n"
+        "  if not os.access(src, (os.R_OK | os.X_OK) if is_d else os.R_OK): denied.append(src)\n"
+        "if bad: sys.exit('Cross-host GPU52 anchor mount forbidden: ' + str(bad))\n"
+        "if anchor_bad: sys.exit('anchor_mountinfo_invalid: ' + str(anchor_bad))\n"
+        "if denied: sys.exit('anchor_permission_denied: ' + str(denied))\n"
+        "if missing: sys.exit('anchor_missing: ' + str(missing))\n"
+        "print(json.dumps({'ok': True, 'checked': len(paths), 'mount_scopes': mount_scopes}))\n"
+    )
+
+
+def _build_remote_probe_py() -> str:
+    """Return Python 3.6-compatible remote probe script with /proc/self/mountinfo anchor + auto local-runtime checks."""
+    return (
+        "import json, os, re, stat, sys\n"
+        "cfg = json.loads(sys.argv[1])\n"
+        "g03 = sys.argv[2] == '1'\n"
+        "lr = os.path.normpath('/' + str(cfg.get('local_root') or '/mnt/zt/local').lstrip('/'))\n"
+        "d4 = os.path.normpath('/' + str(cfg.get('disk4_root') or '/mnt/zt/disk4').lstrip('/'))\n"
+        "host_canon = str(cfg.get('host_canon') or ('gpu03' if g03 else '')).strip().lower()\n"
+        + _remote_mountinfo_validator_snippet()
+        + "base_dir = cfg.get('base') or ''\n"
         "if base_dir:\n"
         "  berr = check_anchor(base_dir)\n"
         "  if berr: sys.exit('mount_anchor_invalid: ' + berr)\n"
@@ -584,24 +795,29 @@ def _build_remote_probe_py() -> str:
         "if cfg.get('auto_fallback'):\n"
         "  rt_dir = lr + '/runtimes'\n"
         "  rt_wrap = rt_dir + '/bin/ml-py311-python'\n"
-        "  if os.path.exists(rt_dir):\n"
-        "    lerr = check_anchor(rt_dir)\n"
-        "    if lerr: sys.exit('mount_anchor_invalid: ' + lerr)\n"
+        "  lerr_pre = check_anchor(rt_dir)\n"
+        "  if lerr_pre is None and os.path.exists(rt_dir):\n"
         "    if os.path.lexists(rt_wrap):\n"
         "      ms = cfg['mounts']; sel = 'local'\n"
         "    else:\n"
         "      ms = cfg['legacy_mounts']; sel = 'legacy'\n"
+        "  elif lerr_pre is not None and (lerr_pre.startswith('autofs_placeholder:') or (not lerr_pre.startswith('unmounted_root_fallback:') and os.path.exists(rt_dir))):\n"
+        "    sys.exit('mount_anchor_invalid: ' + lerr_pre)\n"
+        "  elif lerr_pre is not None and lerr_pre.startswith('unmounted_root_fallback:') and os.path.exists(rt_dir):\n"
+        "    sys.exit('mount_anchor_invalid: ' + lerr_pre)\n"
         "  else:\n"
         "    ms = cfg['legacy_mounts']; sel = 'legacy'\n"
         "missing, denied, conflicts, bad, anchor_bad, pym = [], [], [], [], [], {}\n"
         "for m in ms:\n"
         "  src, tgt = (m['source'], norm(m['target'])) if isinstance(m, dict) else (m, norm(m))\n"
-        "  rp = norm(os.path.realpath(src))\n"
-        "  if g03 and (rp == '/mnt/disk0' or rp.startswith('/mnt/disk0/') or 'enveda-gpu52-python' in rp.split('/')): bad.append(src + '->' + rp); continue\n"
         "  aerr = check_anchor(src)\n"
         "  if aerr:\n"
-        "    if isinstance(m, dict) and m.get('optional') and not os.path.exists(src): missing.append(src); continue\n"
+        "    if isinstance(m, dict) and m.get('optional') and not aerr.startswith('autofs_placeholder:') and not os.path.exists(src): missing.append(src); continue\n"
         "    anchor_bad.append(aerr); continue\n"
+        "  rp = norm(os.path.realpath(src))\n"
+        "  if g03 and (rp == '/mnt/disk0' or rp.startswith('/mnt/disk0/') or 'enveda-gpu52-python' in rp.split('/')): bad.append(src + '->' + rp); continue\n"
+        "  raerr = check_anchor(rp)\n"
+        "  if raerr: anchor_bad.append(raerr); continue\n"
         "  try: st = os.stat(src)\n"
         "  except PermissionError: denied.append(src); continue\n"
         "  except (FileNotFoundError, NotADirectoryError): missing.append(src); continue\n"
@@ -623,8 +839,35 @@ def _build_remote_probe_py() -> str:
         "if anchor_bad: sys.exit('mount_anchor_invalid: ' + str(anchor_bad))\n"
         "if denied: sys.exit('permission_denied: ' + str(denied))\n"
         "pys = list(dict.fromkeys(pym.values()))\n"
-        "print('__RSI_PROBE__' + json.dumps({'missing': missing, 'conflicts': conflicts, 'py_target': pys[0] if pys else None, 'py_targets': pys, 'selected_runtime': sel, 'resolved_mounts': ms}))"
+        "print('__RSI_PROBE__' + json.dumps({'missing': missing, 'conflicts': conflicts, 'py_target': pys[0] if pys else None, 'py_targets': pys, 'selected_runtime': sel, 'resolved_mounts': ms, 'mount_scopes': mount_scopes}))"
     )
+
+
+def _extract_non_runtime_extra_mounts(existing_mounts: list, local_root: Path) -> list:
+    """Preserve operator extra RO mounts when an explicit runtime_preset overrides auto-generated runtime entries."""
+    lr = _norm_abs(str(local_root))
+    rt_dir = f"{lr}/runtimes"
+    known_rt_sources = {
+        rt_dir,
+        f"{rt_dir}/bin/ml-py311-python",
+        *OBSOLETE_LEGACY_GPU52_MOUNTS,
+        *(m["source"] if isinstance(m, dict) else m for m in LEGACY_GPU52_BASE_MOUNTS),
+        *(m["source"] if isinstance(m, dict) else m for m in LEGACY_GPU03_BASE_MOUNTS),
+    }
+    known_rt_targets = {"/opt/rsi/python", "/opt/rsi/python3", "/opt/rsi/ninja"}
+    extras = []
+    for m in existing_mounts:
+        if isinstance(m, dict):
+            s = str(m.get("source") or "")
+            t = str(m.get("target") or s)
+            if t in known_rt_targets or s in known_rt_sources:
+                continue
+            extras.append(m)
+        elif isinstance(m, str):
+            if m in known_rt_sources:
+                continue
+            extras.append(m)
+    return extras
 
 
 def _ensure_gpu_runtime_and_probe(
@@ -640,13 +883,31 @@ def _ensure_gpu_runtime_and_probe(
     """Ensure remote gpu-runtime has gpu52_job.py, namespace.py, clean mounts.json, and verify over SSH."""
     if not gpu_pool_policy:
         return {"ok": True, "mode": "no_gpu_pool_policy"}
-    eff_preset = str(runtime_preset or os.environ.get("RSI_RUNTIME_PRESET") or "auto").strip().lower()
+    raw_preset_arg = str(runtime_preset or "").strip().lower()
+    raw_preset_env = str(os.environ.get("RSI_RUNTIME_PRESET") or "").strip().lower()
+    eff_preset = raw_preset_arg or raw_preset_env or "auto"
+    explicit_preset_override = (raw_preset_arg in ("local", "legacy")) or (raw_preset_env in ("local", "legacy"))
     if eff_preset not in ("auto", "local", "legacy"):
         raise RuntimeError(f"Invalid runtime_preset {eff_preset!r}; expected auto, local, or legacy")
     local_root = resolve_local_root()
     pol = json.loads(Path(gpu_pool_policy).read_text(encoding="utf-8"))
     hosts = pol.get("hosts") or {}
     probed: dict[str, dict] = {}
+
+    # Validate GPU16 local bind anchors (/mnt/zt/disk4, /mnt/zt/local) and any /mnt run_root/readonly_paths before touching remote hosts.
+    g16_paths: list[str | Path] = [run_root, *readonly_paths]
+    has_g16_host = any(
+        isinstance(c, dict) and c.get("enabled", True) and str(l or "").strip().lower() == "gpu16"
+        for l, c in hosts.items()
+    )
+    g16_anchors: dict[str, dict] | None = None
+    if has_g16_host or any(str(p).startswith("/mnt/") for p in g16_paths):
+        g16_anchors = validate_gpu16_local_anchors(
+            g16_paths,
+            local_root=local_root,
+            require_zt_binds=has_g16_host,
+            require_disk3=has_g16_host,
+        )
 
     # Detect multi-host shared base: allow only on shared /mnt/disk3/zengzhitao with unified cross-host runtime.
     rem_bases_by_host: list[tuple[str, str]] = []
@@ -716,15 +977,22 @@ def _ensure_gpu_runtime_and_probe(
         has_existing_mounts = mounts_p.is_file()
         legacy_defaults = list(LEGACY_GPU03_BASE_MOUNTS if canon in ("gpu03", "gpu81") else LEGACY_GPU52_BASE_MOUNTS)
         local_defaults = build_local_runtime_mounts(local_root)
-        if has_existing_mounts:
+        if explicit_preset_override:
+            existing_extras: list = []
+            if has_existing_mounts:
+                prev_raw = json.loads(mounts_p.read_text(encoding="utf-8"))
+                if not isinstance(prev_raw, list) or not prev_raw:
+                    raise RuntimeError(f"Invalid mounts.json on {label} ({remote_host}): expected non-empty list")
+                existing_extras = _extract_non_runtime_extra_mounts(prev_raw, local_root)
+            base_preset = legacy_defaults if eff_preset == "legacy" else local_defaults
+            raw_mounts = [*base_preset, *existing_extras]
+            auto_fallback = False
+            probe_mode = eff_preset
+        elif has_existing_mounts:
             raw_mounts = json.loads(mounts_p.read_text(encoding="utf-8"))
             auto_fallback = False
             probe_mode = "explicit"
-        elif eff_preset == "legacy":
-            raw_mounts = legacy_defaults
-            auto_fallback = False
-            probe_mode = "legacy"
-        elif eff_preset == "local" or is_shared_multi_host:
+        elif is_shared_multi_host:
             raw_mounts = local_defaults
             auto_fallback = False
             probe_mode = "local"
@@ -814,10 +1082,12 @@ def _ensure_gpu_runtime_and_probe(
             "local_root": str(local_root),
             "disk4_root": str(os.environ.get("RSI_DISK4_ROOT") or DEFAULT_DISK4_ROOT),
             "base": str(base),
+            "host_canon": canon,
         }
+        # Run mountinfo-first probe_py BEFORE touching `base` (never ls/test/py_compile before mountinfo!).
         cmd = [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", remote_host,
-            f"ls -la {shlex.quote(str(base))} >/dev/null && test -x {shlex.quote(str(base / 'python/bin/python3.12'))} && /usr/bin/python3 -m py_compile {shlex.quote(str(base / 'gpu52_job.py'))} {shlex.quote(str(base / 'namespace.py'))} && /usr/bin/python3 -c {shlex.quote(probe_py)} {shlex.quote(json.dumps(probe_payload))} {'1' if is_gpu03 else '0'}",
+            f"/usr/bin/python3 -c {shlex.quote(probe_py)} {shlex.quote(json.dumps(probe_payload))} {'1' if is_gpu03 else '0'} && test -d {shlex.quote(str(base))} && test -x {shlex.quote(str(base / 'python/bin/python3.12'))} && /usr/bin/python3 -m py_compile {shlex.quote(str(base / 'gpu52_job.py'))} {shlex.quote(str(base / 'namespace.py'))}",
         ]
         probe_t0 = time.monotonic()
         try:
@@ -923,10 +1193,14 @@ def _ensure_gpu_runtime_and_probe(
             "ssh_probe": "pass",
             "probe_latency_ms": probe_latency_ms,
             **({"selected_runtime": probe_out["selected_runtime"]} if probe_out.get("selected_runtime") else {}),
+            **({"mount_scopes": probe_out["mount_scopes"]} if probe_out.get("mount_scopes") else {}),
             **({"probed_imports": import_mods} if import_mods else {}),
             **({"skipped_missing_optional_mounts": skipped_optional} if skipped_optional else {}),
         }
-    return {"ok": True, "hosts": probed}
+    out = {"ok": True, "hosts": probed}
+    if g16_anchors:
+        out["gpu16_local_anchors"] = g16_anchors
+    return out
 
 
 def _preflight_four_point(args, host_source: Path) -> dict:
