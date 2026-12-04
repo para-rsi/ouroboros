@@ -1098,8 +1098,13 @@ def run_confirmation(
         paired, judgment, rdkit_ver = _score_and_judge()
         ledger_info = None
 
+    mrr_at_25 = float(paired["overall"]["cand"]["mrr_at_25"])
+    if not math.isfinite(mrr_at_25):
+        raise ValueError(f"Non-finite candidate mrr_at_25: {mrr_at_25!r}")
+
     rep = {
-        "schema_version": "1.1", "advisory_only": True, "mode": mode, "tier": ruler["tier"], "rdkit_version": rdkit_ver,
+        "schema_version": "1.1", "valid": True, "ok": True, "metric": "mrr_at_25", "mrr_at_25": mrr_at_25,
+        "advisory_only": True, "mode": mode, "tier": ruler["tier"], "rdkit_version": rdkit_ver,
         "candidate_id": cid, "run_dir": str(prov["run_dir"]), "candidate_bundle_path": str(prov["bundle_path"]),
         "candidate_entry_sha256": prov["entry_sha256"], "candidate_bundle_sha256": prov["bundle_sha256"],
         "candidate_upload_dir": prov["upload_dir"], "candidate_mid_slug": prov["mid_slug"],
@@ -1142,35 +1147,50 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="With --execute, only print constructed isolated runner command without running")
     ap.add_argument("--output-json", type=Path, default=None)
     a = ap.parse_args(argv)
-    _validate_max_per_batch(a.max_per_batch)
     resolved_ledger = a.ledger if a.ledger is not None else (a.data_root / DEFAULT_LEDGER_NAME)
 
     res_id = ""
-    if a.execute is not None:
-        exec_res = execute_candidate_bundle(
-            a.execute, mode=a.mode, output_dir=a.execute_out_dir, data_root=a.data_root,
-            gpu_host=a.gpu_host, gpu_idx=a.gpu_idx, upload_dir=a.upload_dir, mid_slug=a.mid_slug,
-            gpu_lock_dir=a.gpu_lock_dir, batch_id=a.batch_id, candidate_id=a.candidate_id,
-            ledger_path=resolved_ledger, max_per_batch=a.max_per_batch, dry_run=a.dry_run,
-        )
-        if a.dry_run:
-            print(json.dumps({
-                "dry_run": True,
-                "output_dir": str(exec_res["spec"]["output_dir"]),
-                "gpu_lease_lock_path": exec_res["spec"]["gpu_lease_lock_path"],
-                "cmd": exec_res["spec"]["cmd"],
-                "mounts": exec_res["spec"]["mounts"],
-            }, indent=2))
-            return 0
-        target_run_dir, exp_bundle, res_id = exec_res["spec"]["output_dir"], a.execute, exec_res["reservation_id"]
-    else:
-        target_run_dir, exp_bundle = a.run_dir, a.bundle
+    try:
+        _validate_max_per_batch(a.max_per_batch)
+        if a.execute is not None:
+            exec_res = execute_candidate_bundle(
+                a.execute, mode=a.mode, output_dir=a.execute_out_dir, data_root=a.data_root,
+                gpu_host=a.gpu_host, gpu_idx=a.gpu_idx, upload_dir=a.upload_dir, mid_slug=a.mid_slug,
+                gpu_lock_dir=a.gpu_lock_dir, batch_id=a.batch_id, candidate_id=a.candidate_id,
+                ledger_path=resolved_ledger, max_per_batch=a.max_per_batch, dry_run=a.dry_run,
+            )
+            if a.dry_run:
+                print(json.dumps({
+                    "dry_run": True,
+                    "output_dir": str(exec_res["spec"]["output_dir"]),
+                    "gpu_lease_lock_path": exec_res["spec"]["gpu_lease_lock_path"],
+                    "cmd": exec_res["spec"]["cmd"],
+                    "mounts": exec_res["spec"]["mounts"],
+                }, indent=2))
+                return 0
+            target_run_dir, exp_bundle, res_id = exec_res["spec"]["output_dir"], a.execute, exec_res["reservation_id"]
+        else:
+            target_run_dir, exp_bundle = a.run_dir, a.bundle
 
-    rep = run_confirmation(
-        target_run_dir, mode=a.mode, batch_id=a.batch_id, candidate_id=a.candidate_id, data_root=a.data_root,
-        anchor_run_dir=a.anchor_run_dir, ledger_path=resolved_ledger, expected_bundle_path=exp_bundle,
-        max_per_batch=a.max_per_batch, bootstrap_samples=a.bootstrap_samples, reservation_id=res_id,
-    )
+        rep = run_confirmation(
+            target_run_dir, mode=a.mode, batch_id=a.batch_id, candidate_id=a.candidate_id, data_root=a.data_root,
+            anchor_run_dir=a.anchor_run_dir, ledger_path=resolved_ledger, expected_bundle_path=exp_bundle,
+            max_per_batch=a.max_per_batch, bootstrap_samples=a.bootstrap_samples, reservation_id=res_id,
+        )
+    except Exception as exc:
+        if a.output_json and not (a.output_json.exists() and a.output_json.stat().st_size > 0):
+            _atomic_write_json(
+                a.output_json,
+                {
+                    "schema_version": "1.1",
+                    "valid": False,
+                    "ok": False,
+                    "metric": "mrr_at_25",
+                    "mrr_at_25": None,
+                    "error": f"{type(exc).__name__}: {exc}"[-2000:],
+                },
+            )
+        raise
     if a.output_json:
         _atomic_write_json(a.output_json, rep)
     print(rep["plain_summary"])
