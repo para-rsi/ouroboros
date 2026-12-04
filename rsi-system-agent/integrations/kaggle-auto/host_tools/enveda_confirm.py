@@ -1147,11 +1147,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="With --execute, only print constructed isolated runner command without running")
     ap.add_argument("--output-json", type=Path, default=None)
     a = ap.parse_args(argv)
-    _validate_max_per_batch(a.max_per_batch)
     resolved_ledger = a.ledger if a.ledger is not None else (a.data_root / DEFAULT_LEDGER_NAME)
 
     res_id = ""
     try:
+        _validate_max_per_batch(a.max_per_batch)
         if a.execute is not None:
             exec_res = execute_candidate_bundle(
                 a.execute, mode=a.mode, output_dir=a.execute_out_dir, data_root=a.data_root,
@@ -1178,7 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
             max_per_batch=a.max_per_batch, bootstrap_samples=a.bootstrap_samples, reservation_id=res_id,
         )
     except Exception as exc:
-        if a.output_json:
+        if a.output_json and not (a.output_json.exists() and a.output_json.stat().st_size > 0):
             _atomic_write_json(
                 a.output_json,
                 {

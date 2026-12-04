@@ -13,7 +13,18 @@ import unittest
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-HOST_SRC = REPO_ROOT.parent / "rsi-research-host" / "src"
+
+
+def _resolve_host_src(repo_root: Path) -> Path:
+    """Locate sibling `rsi-research-host/src` across live checkout and `.worktrees/<name>` layouts."""
+    for base in (repo_root.parent, repo_root.parent.parent):
+        cand = base / "rsi-research-host" / "src"
+        if (cand / "rsi_ml" / "candidate_evaluation.py").is_file():
+            return cand
+    return repo_root.parent / "rsi-research-host" / "src"
+
+
+HOST_SRC = _resolve_host_src(REPO_ROOT)
 HOST_TOOLS_DIR = REPO_ROOT / "integrations" / "kaggle-auto"
 for _p in (str(HOST_TOOLS_DIR), str(HOST_SRC)):
     if _p not in sys.path:
@@ -167,6 +178,60 @@ class ScorerValidContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ok=true without valid=true"):
                 self.launcher._preflight_score_command_contract(wrap_cfg, probe_candidate=cand)
 
+            # P0-1: dict(valid=True, ...) keyword form MUST pass both static and live checks
+            kw_scorer = p / "kw_scorer.py"
+            kw_scorer.write_text(
+                "import argparse, json\n"
+                "from pathlib import Path\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--candidate', required=True)\n"
+                "ap.add_argument('--output', required=True)\n"
+                "a = ap.parse_args()\n"
+                "Path(a.output).write_text(json.dumps(dict(valid=True, official_balanced_accuracy=0.5)))\n",
+                encoding="utf-8",
+            )
+            kw_cfg = {
+                "evaluation": {
+                    "metric": "official_balanced_accuracy",
+                    "command": [sys.executable, "-B", str(kw_scorer), "--candidate", "{candidate}", "--output", "{output}"],
+                    "timeout_seconds": 30,
+                }
+            }
+            res_kw_static = self.launcher._preflight_score_command_contract(kw_cfg)
+            self.assertTrue(res_kw_static["ok"])
+            res_kw_live = self.launcher._preflight_score_command_contract(kw_cfg, probe_candidate=cand)
+            self.assertAlmostEqual(res_kw_live["live_probe"]["value"], 0.5)
+
+            # P0-1: Non-Python wrapper commands carrying `.py` option values (e.g. `--entry=solution.py`) MUST pass
+            sh_cfg = {
+                "evaluation": {
+                    "metric": "official_balanced_accuracy",
+                    "command": ["wrapper.sh", "--entry=solution.py", "{candidate}", "{output}"],
+                    "timeout_seconds": 30,
+                }
+            }
+            res_sh = self.launcher._preflight_score_command_contract(sh_cfg)
+            self.assertTrue(res_sh["ok"])
+            self.assertEqual(res_sh["checked_scripts"], [])
+
+            # P0-1: Forwarding Python wrapper that loads & dumps JSON without constructing a dict MUST pass static check
+            fwd_wrapper = p / "forward_wrapper.py"
+            fwd_wrapper.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "data = json.loads(Path(sys.argv[1]).read_text())\n"
+                "Path(sys.argv[2]).write_text(json.dumps(data))\n",
+                encoding="utf-8",
+            )
+            fwd_cfg = {
+                "evaluation": {
+                    "metric": "official_balanced_accuracy",
+                    "command": [sys.executable, "-B", str(fwd_wrapper), "{candidate}", "{output}"],
+                    "timeout_seconds": 30,
+                }
+            }
+            self.assertTrue(self.launcher._preflight_score_command_contract(fwd_cfg)["ok"])
+
             # Missing placeholders blocked
             bad_ph_cfg = {
                 "evaluation": {
@@ -255,13 +320,16 @@ class ScorerValidContractTests(unittest.TestCase):
             self.assertAlmostEqual(rep["official_balanced_accuracy"], 0.6908)
             self.launcher.validate_scorer_result_contract(rep, metric="official_balanced_accuracy", expect_valid=True)
 
-            # Verify exact compatibility with real Host candidate_evaluation.validate_result
-            if (HOST_SRC / "rsi_ml" / "candidate_evaluation.py").is_file():
-                from rsi_ml.candidate_evaluation import validate_result as host_validate_result
-                host_val = host_validate_result(rep, {"metric": "official_balanced_accuracy"})
-                self.assertAlmostEqual(host_val, 0.6908)
+            # P1-quick-1: Verify exact compatibility with real Host candidate_evaluation.validate_result (never silently skipped)
+            self.assertTrue(
+                (HOST_SRC / "rsi_ml" / "candidate_evaluation.py").is_file(),
+                f"Expected sibling rsi-research-host under {HOST_SRC}",
+            )
+            from rsi_ml.candidate_evaluation import validate_result as host_validate_result
+            host_val = host_validate_result(rep, {"metric": "official_balanced_accuracy"})
+            self.assertAlmostEqual(host_val, 0.6908)
 
-            # Negative CLI path writes explicit valid=False JSON before re-raising
+            # Negative CLI path writes explicit valid=False JSON when output target is absent
             with patch.object(nc, "run_confirmation", side_effect=ValueError("synthetic failure")):
                 with self.assertRaisesRegex(ValueError, "synthetic failure"):
                     nc.main(["--candidate", str(cand_nb), "--output-json", str(out_err)])
@@ -273,13 +341,30 @@ class ScorerValidContractTests(unittest.TestCase):
             self.launcher.validate_scorer_result_contract(
                 err_doc, metric="official_balanced_accuracy", expect_valid=False
             )
+            with self.assertRaisesRegex(ValueError, "valid=true"):
+                host_validate_result(err_doc, {"metric": "official_balanced_accuracy"})
 
             # Positive CLI path writes valid=True JSON
             with patch.object(nc, "run_confirmation", return_value=rep), redirect_stdout(StringIO()):
                 rc = nc.main(["--candidate", str(cand_nb), "--output-json", str(out_ok)])
             self.assertEqual(rc, 0)
-            ok_doc = json.loads(out_ok.read_text(encoding="utf-8"))
+            orig_ok_bytes = out_ok.read_bytes()
+            ok_doc = json.loads(orig_ok_bytes.decode("utf-8"))
             self.assertIs(ok_doc["valid"], True)
+
+            # P0-2: Failing rerun targeting existing non-empty receipt MUST NOT overwrite it
+            with patch.object(nc, "run_confirmation", side_effect=FileNotFoundError("missing rerun candidate")):
+                with self.assertRaisesRegex(FileNotFoundError, "missing rerun candidate"):
+                    nc.main(["--candidate", str(p / "missing.ipynb"), "--output-json", str(out_ok)])
+            self.assertEqual(out_ok.read_bytes(), orig_ok_bytes)
+
+            # P0-2: Empty 0-byte placeholder file SHOULD still receive valid=False JSON on failure
+            out_empty = p / "empty.json"
+            out_empty.write_bytes(b"")
+            with patch.object(nc, "run_confirmation", side_effect=ValueError("empty placeholder fail")):
+                with self.assertRaisesRegex(ValueError, "empty placeholder fail"):
+                    nc.main(["--candidate", str(cand_nb), "--output-json", str(out_empty)])
+            self.assertIs(json.loads(out_empty.read_text(encoding="utf-8"))["valid"], False)
 
     def test_enveda_confirm_emits_host_valid_true_and_false_on_error(self):
         with tempfile.TemporaryDirectory() as td:
@@ -315,8 +400,10 @@ class ScorerValidContractTests(unittest.TestCase):
             self.assertEqual(rep["metric"], "mrr_at_25")
             self.assertAlmostEqual(rep["mrr_at_25"], 0.5)
             self.launcher.validate_scorer_result_contract(rep, metric="mrr_at_25", expect_valid=True)
+            from rsi_ml.candidate_evaluation import validate_result as host_validate_result
+            self.assertAlmostEqual(host_validate_result(rep, {"metric": "mrr_at_25"}), 0.5)
 
-            # Negative CLI path writes explicit valid=False JSON
+            # Negative CLI path writes explicit valid=False JSON when target does not exist
             with patch.object(ec, "run_confirmation", side_effect=RuntimeError("enveda boom")):
                 with self.assertRaisesRegex(RuntimeError, "enveda boom"):
                     ec.main(["--run-dir", str(run_dir), "--output-json", str(out_err)])
@@ -325,6 +412,29 @@ class ScorerValidContractTests(unittest.TestCase):
             self.assertIs(err_doc["ok"], False)
             self.assertIsNone(err_doc["mrr_at_25"])
             self.assertIn("enveda boom", err_doc["error"])
+
+            # P1-quick-2: Invalid --max-per-batch 3 writes valid=False receipt to a new output path
+            out_cap_err = p / "enveda_cap_err.json"
+            with self.assertRaisesRegex(ValueError, "max_per_batch"):
+                ec.main(["--run-dir", str(run_dir), "--mode", "confirm", "--max-per-batch", "3", "--output-json", str(out_cap_err)])
+            cap_doc = json.loads(out_cap_err.read_text(encoding="utf-8"))
+            self.assertIs(cap_doc["valid"], False)
+            self.assertIs(cap_doc["ok"], False)
+            self.assertIsNone(cap_doc["mrr_at_25"])
+            self.assertIn("max_per_batch", cap_doc["error"])
+
+            # P0-2: Failing rerun targeting existing non-empty receipt MUST NOT overwrite it
+            out_ok = p / "enveda_ok.json"
+            with patch.object(ec, "run_confirmation", return_value=rep), redirect_stdout(StringIO()):
+                self.assertEqual(ec.main(["--run-dir", str(run_dir), "--output-json", str(out_ok)]), 0)
+            orig_ok_bytes = out_ok.read_bytes()
+            with patch.object(ec, "run_confirmation", side_effect=RuntimeError("enveda rerun fail")):
+                with self.assertRaisesRegex(RuntimeError, "enveda rerun fail"):
+                    ec.main(["--run-dir", str(p / "missing_run"), "--output-json", str(out_ok)])
+            self.assertEqual(out_ok.read_bytes(), orig_ok_bytes)
+            with self.assertRaisesRegex(ValueError, "max_per_batch"):
+                ec.main(["--run-dir", str(run_dir), "--mode", "confirm", "--max-per-batch", "3", "--output-json", str(out_ok)])
+            self.assertEqual(out_ok.read_bytes(), orig_ok_bytes)
 
 
 if __name__ == "__main__":

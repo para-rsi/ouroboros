@@ -186,22 +186,63 @@ def validate_scorer_result_contract(
     return None
 
 
+def _resolve_python_scorer_script(cmd: list[str]) -> Path | None:
+    """Return the Python entrypoint script path when `cmd` invokes a local `.py` scorer directly."""
+    if not cmd:
+        return None
+    head = cmd[0]
+    if head.endswith(".py") and "{candidate}" not in head and "{output}" not in head:
+        return Path(head)
+    exe_name = Path(head).name.lower()
+    if not (exe_name.startswith("python") or exe_name.startswith("pypy")):
+        return None
+    idx = 1
+    while idx < len(cmd):
+        tok = cmd[idx]
+        if tok == "--":
+            idx += 1
+            if idx < len(cmd):
+                cand = cmd[idx]
+                if cand.endswith(".py") and "{candidate}" not in cand and "{output}" not in cand:
+                    return Path(cand)
+            return None
+        if tok in ("-c", "-m"):
+            return None
+        if tok in ("-W", "-X"):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok.endswith(".py") and "{candidate}" not in tok and "{output}" not in tok:
+            return Path(tok)
+        return None
+    return None
+
+
 def _static_check_scorer_script(script_path: Path) -> None:
-    """Block custom Python scorers that serialize JSON output without emitting a `valid` key."""
+    """Block custom Python scorers that build & serialize a JSON dict without any `valid` field."""
     src = script_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(script_path))
     writes_json = False
-    has_valid_literal = False
+    constructs_dict = False
+    has_valid_field = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and node.value == "valid":
-            has_valid_literal = True
+            has_valid_field = True
+        elif isinstance(node, ast.keyword) and node.arg == "valid":
+            has_valid_field = True
+        elif isinstance(node, ast.Dict):
+            constructs_dict = True
         elif isinstance(node, ast.Call):
             fn = node.func
+            if isinstance(fn, ast.Name) and fn.id == "dict":
+                constructs_dict = True
             if (isinstance(fn, ast.Attribute) and fn.attr in ("dumps", "dump")) or (
                 isinstance(fn, ast.Name) and fn.id in ("dumps", "dump")
             ):
                 writes_json = True
-    if writes_json and not has_valid_literal:
+    if writes_json and constructs_dict and not has_valid_field:
         raise RuntimeError(
             f'Scorer script {script_path} serializes JSON without any "valid" field; '
             'Host candidate_evaluation requires explicit "valid": true/false ("ok": true is rejected).'
@@ -220,13 +261,12 @@ def _preflight_score_command_contract(cfg: dict, *, probe_candidate: Path | None
         raise RuntimeError("Custom evaluation.command must include both {candidate} and {output} placeholders")
 
     checked_scripts: list[str] = []
-    for part in cmd:
-        if part.endswith(".py") and "{candidate}" not in part and "{output}" not in part:
-            sp = Path(part)
-            if not sp.is_file():
-                raise RuntimeError(f"Custom score_command script not found: {sp}")
-            _static_check_scorer_script(sp)
-            checked_scripts.append(str(sp))
+    scorer_script = _resolve_python_scorer_script(cmd)
+    if scorer_script is not None:
+        if not scorer_script.is_file():
+            raise RuntimeError(f"Custom score_command script not found: {scorer_script}")
+        _static_check_scorer_script(scorer_script)
+        checked_scripts.append(str(scorer_script))
 
     probe_info: dict[str, object] = {"status": "skipped"}
     if probe_candidate is not None:

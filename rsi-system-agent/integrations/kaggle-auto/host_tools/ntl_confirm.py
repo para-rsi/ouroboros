@@ -1545,7 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
             max_per_batch=a.max_per_batch,
         )
     except Exception as exc:
-        if a.output_json:
+        if a.output_json and not (a.output_json.exists() and a.output_json.stat().st_size > 0):
             _atomic_write_json(
                 a.output_json,
                 {
