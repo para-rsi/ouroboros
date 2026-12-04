@@ -532,6 +532,42 @@ class OuterUV3Tests(unittest.TestCase):
             self.assertIn("RESIDUAL_DIAGNOSIS.md", seen_prompt["text"])
             self.assertIn("staging_dir", seen_prompt["text"])
 
+    def test_live_budget_init_and_snapshot_ro_mount(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ro_doc = root / "dr_body.md"
+            ro_doc.write_text("# research\n", encoding="utf-8")
+            captured: dict = {}
+
+            def _capture_live(host_source, request, evidence_dir, host_python=None):
+                captured["request"] = request
+                captured["evidence_dir"] = Path(evidence_dir)
+                hdir = Path(request["workspace"]) / "handoff"
+                _write_valid_handoff(hdir)
+                Path(request["cli"]["output_path"]).write_text(
+                    json.dumps({"summary": "live ok", "actions": ["write_handoff"], "method_updated": False}),
+                    encoding="utf-8",
+                )
+                return 0
+
+            with mock.patch("rsi_agent.director_native.run_native_turn", side_effect=_capture_live):
+                res = outer_u_v3.run_outer_u_turn(
+                    competition="name-that-llm", round_id="ntl-r4", evidence_rev="rev1",
+                    out_dir=root / "out", u_workspace_dir=root / "ws",
+                    baseline_dir=_make_baseline(root / "base"),
+                    readonly_paths=[ro_doc], enable_host_mcp=True,
+                    executor="codex", model_name="gpt-6.2-astra", auth_mode="chatgpt",
+                )
+            self.assertEqual(res["status"], "executed")
+            req = captured["request"]
+            snap = str((captured["evidence_dir"] / "EVIDENCE_SNAPSHOT.json").resolve())
+            self.assertIn(snap, req["readonly"])
+            self.assertIn(str(ro_doc.resolve()), req["prompt"])
+            self.assertTrue(req["native"]["extra_env"].get("PYTHONPATH"))
+            self.assertGreater(req["model_gateway"]["port"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

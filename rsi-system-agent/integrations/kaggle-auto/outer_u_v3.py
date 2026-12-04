@@ -1114,14 +1114,20 @@ def run_outer_u_turn(
         ws_mgr = UWorkspace(u_workspace_dir)
         base_main_sha = ws_mgr.export_main_snapshot(trial_dir)
         snapshot = _collect_run_snapshot(Path(run_dir).resolve() if run_dir else None, late_lb_updates=late_lb_updates)
-        _write_json_atomic(evidence_dir / "EVIDENCE_SNAPSHOT.json", snapshot)
+        snapshot_path = evidence_dir / "EVIDENCE_SNAPSHOT.json"
+        _write_json_atomic(snapshot_path, snapshot)
         eff_spec = base_launch_spec if base_launch_spec is not None else snapshot.get("base_launch_spec")
         eff_staging_hint = Path(staging_dir) if staging_dir else default_staging_dir
-        ro_inputs = [*list(readonly_paths or []), *([Path(run_dir).resolve()] if run_dir else [])]
+        ro_inputs = [
+            *list(readonly_paths or []),
+            *([Path(run_dir).resolve()] if run_dir else []),
+            snapshot_path,
+        ]
         eff_forbidden_roots = [
             *list(forbidden_roots or []),
             *(list(eff_spec.get("forbidden_symlink_root") or []) if isinstance(eff_spec, dict) else []),
         ]
+        ro_hint_lines = "".join(f"  - {Path(p).resolve()}\n" for p in ([*list(readonly_paths or []), *([Path(run_dir).resolve()] if run_dir else [])]))
         prompt = (
             f"{(trial_dir / 'METHOD.md').read_text(encoding='utf-8', errors='replace')}\n\n"
             f"## Trigger\n- competition: {competition}\n- round_id: {round_id}\n- evidence_rev: {evidence_rev}\n- attempt: {attempt_num}\n"
@@ -1130,11 +1136,13 @@ def run_outer_u_turn(
             f"- RESIDUAL_DIAGNOSIS.md target: {handoff_dir / 'RESIDUAL_DIAGNOSIS.md'}\n"
             f"- staging_dir (place staged assets here): {eff_staging_hint}\n"
             f"- trial_method_dir (branch {ws_mgr.branch_name(competition, round_id, evidence_rev)}, base {base_main_sha[:10]}): {trial_dir}\n"
-            f"- snapshot: {evidence_dir / 'EVIDENCE_SNAPSHOT.json'}\n"
+            f"- snapshot: {snapshot_path}\n"
+            + (f"- readonly_inputs:\n{ro_hint_lines}" if ro_hint_lines else "")
         )
 
         budget = None
         eff_gw_port = int(gateway_port) if gateway_port is not None else 0
+        eff_deadline: float | None = None
         try:
             if run_mode == "live":
                 import rsi_agent  # type: ignore
@@ -1145,15 +1153,16 @@ def run_outer_u_turn(
                     if (executor == "claude" or auth_mode == "gateway") and not api_key:
                         raise ValueError("Live codex+gateway / claude requires --gateway-port > 0 or KAGGLE_AUTO_API_KEY for managed ModelBudget")
                     from rsi_agent.director_budget import ModelBudget  # type: ignore
-                    deadline = time.time() + 1800.0
+                    now = time.time()
+                    eff_deadline = now + 1800.0
                     m_cfg = {"name": model_name, "auth_mode": auth_mode, "max_output_tokens": 32768}
-                    budget = ModelBudget(attempt_dir / "budget", {"model": m_cfg, "director_model": m_cfg,
-                                         "budget": {"deadline_epoch": deadline, "model_requests": None, "request_bytes": None,
+                    budget = ModelBudget(attempt_dir / "budget", {"started_epoch": now, "model": m_cfg, "director_model": m_cfg,
+                                         "budget": {"deadline_epoch": eff_deadline, "model_requests": None, "request_bytes": None,
                                                     "max_output_tokens": 32768, "gpu_seconds": 0}})
                     eff_gw_port = budget.start(api_key or "codex-subscription-local")
                     budget.owner_models["outer-u-v3"] = m_cfg
                     budget.owner_phases["outer-u-v3"] = "outer_u"
-                    budget.owner_deadlines["outer-u-v3"] = deadline
+                    budget.owner_deadlines["outer-u-v3"] = eff_deadline
                     budget.owner_workspaces["outer-u-v3"] = str(sandbox_ws)
                 if eff_gw_port <= 0:
                     raise ValueError("Live native turn requires a bound gateway port > 0")
@@ -1165,6 +1174,7 @@ def run_outer_u_turn(
                 enable_host_mcp=enable_host_mcp, enable_web_research_mcp=enable_web_research_mcp, shim_root=shim_root,
                 executor=executor, model_name=model_name, auth_mode=auth_mode, host_source=host_source,
                 host_python=host_python, agent_python=agent_python, host_env_file=host_env_file, gateway_port=eff_gw_port or None,
+                deadline_epoch=eff_deadline,
             )
             _write_json_atomic(evidence_dir / "OUTER_U_REQUEST.json", request)
 
