@@ -630,5 +630,207 @@ class PoolCtlTests(unittest.TestCase):
             self.assertFalse(any("fasth3" in str(m) or "miniconda3" in str(m) for m in mounts))
 
 
+class CanaryStep23RegressionTests(unittest.TestCase):
+    def test_p0_real_1_remote_disk1_disk2_nfs4_and_gpu03_local_exceptions(self):
+        """P0-Real-1 regression: /mnt/disk1/zengzhitao and /mnt/disk2/zengzhitao/... are remote NFS,
+        while /mnt/disk2/zengzhitao/local-gpu03, /mnt/zt/local, and /mnt/disk0/zzt remain remote local.
+        """
+        worker = _load("gpu52_job_p0real1", "remote-runtime/gpu52_job.py")
+        gpu52_mi = "\n".join([
+            "25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw",
+            "101 25 259:2 / /mnt/disk0 rw,relatime - ext4 /dev/nvme1 rw",
+            "102 25 0:41 / /mnt/disk1 ro,noatime - nfs4 172.28.4.16:/mnt/disk1 ro,vers=4.2",
+            "103 25 0:42 / /mnt/disk2 ro,noatime - nfs4 172.28.4.16:/mnt/disk2 ro,vers=4.2",
+            "104 25 0:43 / /mnt/disk3 rw,noatime - nfs4 172.28.4.16:/mnt/disk3 rw,vers=4.2",
+            "105 25 0:44 / /mnt/zt/disk4 rw,noatime - nfs4 172.28.4.16:/mnt/disk4/zengzhitao rw,vers=4.2",
+            "106 25 259:3 /zengzhitao /mnt/zt/local rw,relatime - ext4 /dev/nvme2 rw",
+        ]) + "\n"
+        gpu03_mi = "\n".join([
+            "25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw",
+            "101 25 259:2 / /mnt/disk2 rw,relatime - ext4 /dev/nvme2 rw",
+            "102 25 0:42 / /mnt/disk2/zengzhitao/data/kaggle ro,noatime - nfs4 172.28.4.16:/mnt/disk2/zengzhitao/data/kaggle ro,vers=4.2",
+            "103 25 0:43 / /mnt/disk3/zengzhitao rw,noatime - nfs4 172.28.4.16:/mnt/disk3/zengzhitao rw,vers=4.2",
+            "104 25 0:44 / /mnt/zt/disk4 rw,noatime - nfs4 172.28.4.16:/mnt/disk4/zengzhitao rw,vers=4.2",
+            "105 25 259:2 /zengzhitao/local-gpu03 /mnt/zt/local rw,relatime - ext4 /dev/nvme2 rw",
+        ]) + "\n"
+        gpu81_mi = "\n".join([
+            "25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw",
+            "101 25 0:41 / /mnt/disk1/zengzhitao ro,noatime - nfs4 172.28.4.16:/mnt/disk1/zengzhitao ro,vers=4.2",
+            "102 25 0:42 / /mnt/disk2/zengzhitao/data/kaggle ro,noatime - nfs4 172.28.4.16:/mnt/disk2/zengzhitao/data/kaggle ro,vers=4.2",
+            "103 25 0:43 / /mnt/disk3/zengzhitao rw,noatime - nfs4 172.28.4.16:/mnt/disk3/zengzhitao rw,vers=4.2",
+            "104 25 0:44 / /mnt/zt/disk4 rw,noatime - nfs4 172.28.4.16:/mnt/disk4/zengzhitao rw,vers=4.2",
+            "105 25 259:3 /zengzhitao-local /mnt/zt/local rw,relatime - xfs /dev/nvme1 rw",
+        ]) + "\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f52, f03, f81 = root / "mi52", root / "mi03", root / "mi81"
+            f52.write_text(gpu52_mi, encoding="utf-8")
+            f03.write_text(gpu03_mi, encoding="utf-8")
+            f81.write_text(gpu81_mi, encoding="utf-8")
+
+            # GPU52: /mnt/disk1/zengzhitao & /mnt/disk2/zengzhitao/data/kaggle pass as nfs4; /mnt/disk0/zzt passes as ext4
+            for p in ("/mnt/disk1/zengzhitao", "/mnt/disk2/zengzhitao/data/kaggle"):
+                e_mi = mi.validate_path_anchor(p, is_remote=True, host_label="gpu52", mountinfo_path=f52, check_access=False)
+                self.assertEqual(e_mi.fs_type, "nfs4")
+                e_wk = worker._validate_known_anchor(p, host_label="gpu52", mountinfo_path=f52, check_access=False)
+                self.assertEqual(e_wk["fs_type"], "nfs4")
+            e_d0 = mi.validate_path_anchor("/mnt/disk0/zzt/rt", is_remote=True, host_label="gpu52", mountinfo_path=f52, check_access=False)
+            self.assertEqual(e_d0.fs_type, "ext4")
+            self.assertEqual(
+                worker._validate_known_anchor("/mnt/disk0/zzt/rt", host_label="gpu52", mountinfo_path=f52, check_access=False)["fs_type"],
+                "ext4",
+            )
+
+            # GPU03: /mnt/disk2/zengzhitao/data/kaggle passes as nfs4, while /mnt/disk2/zengzhitao/local-gpu03 passes as local ext4!
+            self.assertEqual(
+                mi.validate_path_anchor("/mnt/disk2/zengzhitao/data/kaggle", is_remote=True, host_label="gpu03", mountinfo_path=f03, check_access=False).fs_type,
+                "nfs4",
+            )
+            self.assertEqual(
+                worker._validate_known_anchor("/mnt/disk2/zengzhitao/data/kaggle", host_label="gpu03", mountinfo_path=f03, check_access=False)["fs_type"],
+                "nfs4",
+            )
+            self.assertEqual(
+                mi.validate_path_anchor("/mnt/disk2/zengzhitao/local-gpu03/venv", is_remote=True, host_label="gpu03", mountinfo_path=f03, check_access=False).fs_type,
+                "ext4",
+            )
+            self.assertEqual(
+                worker._validate_known_anchor("/mnt/disk2/zengzhitao/local-gpu03/venv", host_label="gpu03", mountinfo_path=f03, check_access=False)["fs_type"],
+                "ext4",
+            )
+
+            # GPU81: /mnt/disk1/zengzhitao & /mnt/disk2/zengzhitao/data/kaggle pass as nfs4; /mnt/zt/local passes as xfs
+            for p in ("/mnt/disk1/zengzhitao", "/mnt/disk2/zengzhitao/data/kaggle"):
+                self.assertEqual(
+                    mi.validate_path_anchor(p, is_remote=True, host_label="gpu81", mountinfo_path=f81, check_access=False).fs_type,
+                    "nfs4",
+                )
+                self.assertEqual(
+                    worker._validate_known_anchor(p, host_label="gpu81", mountinfo_path=f81, check_access=False)["fs_type"],
+                    "nfs4",
+                )
+            self.assertEqual(
+                worker._validate_known_anchor("/mnt/zt/local/runtimes", host_label="gpu81", mountinfo_path=f81, check_access=False)["fs_type"],
+                "xfs",
+            )
+
+            # Fail-closed negatives: '/' fallback, autofs, or wrong fstype on disk1/disk2/local-gpu03
+            bad_mi = root / "mi_bad"
+            bad_mi.write_text(
+                "25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw\n"
+                "101 25 0:50 / /mnt/disk1/zengzhitao rw,relatime - autofs systemd-1 rw\n"
+                "102 25 259:2 / /mnt/disk2/zengzhitao/data/kaggle rw,relatime - ext4 /dev/nvme2 rw\n"
+                "103 25 0:51 / /mnt/disk2/zengzhitao/local-gpu03 rw,noatime - nfs4 172.28.4.16:/mnt/bad rw\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "autofs"):
+                mi.validate_path_anchor("/mnt/disk1/zengzhitao/repo", is_remote=True, host_label="gpu81", mountinfo_path=bad_mi, check_access=False)
+            with self.assertRaisesRegex(RuntimeError, "autofs"):
+                worker._validate_known_anchor("/mnt/disk1/zengzhitao/repo", host_label="gpu81", mountinfo_path=bad_mi, check_access=False)
+            with self.assertRaisesRegex(RuntimeError, "expected nfs/nfs4"):
+                mi.validate_path_anchor("/mnt/disk2/zengzhitao/data/kaggle", is_remote=True, host_label="gpu03", mountinfo_path=bad_mi, check_access=False)
+            with self.assertRaisesRegex(RuntimeError, "expected nfs/nfs4"):
+                worker._validate_known_anchor("/mnt/disk2/zengzhitao/data/kaggle", host_label="gpu03", mountinfo_path=bad_mi, check_access=False)
+            with self.assertRaisesRegex(RuntimeError, "disallowed fstype='nfs4'"):
+                mi.validate_path_anchor("/mnt/disk2/zengzhitao/local-gpu03/venv", is_remote=True, host_label="gpu03", mountinfo_path=bad_mi, check_access=False)
+            with self.assertRaisesRegex(RuntimeError, "disallowed fstype='nfs4'"):
+                worker._validate_known_anchor("/mnt/disk2/zengzhitao/local-gpu03/venv", host_label="gpu03", mountinfo_path=bad_mi, check_access=False)
+            unmounted_mi = root / "mi_unmounted"
+            unmounted_mi.write_text("25 1 259:1 / / rw,relatime - ext4 /dev/nvme0 rw\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "(?i)not mounted"):
+                worker._validate_known_anchor("/mnt/disk2/zengzhitao/data/kaggle", host_label="gpu52", mountinfo_path=unmounted_mi, check_access=False)
+
+    def test_p0_real_2_disk4_absolute_path_allowlist_and_escape_rejection(self):
+        """P0-Real-2 regression: RSI_DISK4_WRITABLE_ALLOWLIST accepts absolute /mnt/zt/disk4/<subdir> and rejects escapes."""
+        worker = _load("gpu52_job_p0real2", "remote-runtime/gpu52_job.py")
+        with tempfile.TemporaryDirectory() as td:
+            d4 = Path(td) / "disk4"
+            d4.mkdir()
+            # 1) Absolute allowlist via RSI_DISK4_WRITABLE_ALLOWLIST env var matches relative & absolute subdirs
+            with patch.dict(os.environ, {"RSI_DISK4_WRITABLE_ALLOWLIST": f"{d4}/p2-canary-20261204"}, clear=False):
+                out_rel = worker.resolve_disk4_writable_mounts(
+                    {"disk4_writable_subdirs": ["p2-canary-20261204/gpu52"]}, {}, {}, disk4_root=str(d4)
+                )
+                self.assertEqual(out_rel, [str(d4 / "p2-canary-20261204/gpu52")])
+                out_abs = worker.resolve_disk4_writable_mounts(
+                    {"disk4_writable_subdirs": [f"{d4}/p2-canary-20261204/gpu03"]}, {}, {}, disk4_root=str(d4)
+                )
+                self.assertEqual(out_abs, [str(d4 / "p2-canary-20261204/gpu03")])
+                with self.assertRaisesRegex(ValueError, "not in deployment disk4_writable_allowlist"):
+                    worker.resolve_disk4_writable_mounts(
+                        {"disk4_writable_subdirs": ["other-run/gpu52"]}, {}, {}, disk4_root=str(d4)
+                    )
+
+            # 2) Trailing slash + default /mnt/zt/disk4 parsing directly in _parse_deployment_disk4_allowlist
+            with patch.dict(os.environ, {"RSI_DISK4_WRITABLE_ALLOWLIST": "/mnt/zt/disk4/p2-canary-20261204/"}, clear=False):
+                parsed = worker._parse_deployment_disk4_allowlist({}, disk4_root="/mnt/zt/disk4")
+                self.assertEqual(parsed, [Path("p2-canary-20261204")])
+
+            # 3) Deployment.json allowlist with mixed absolute and relative entries
+            parsed_mix = worker._parse_deployment_disk4_allowlist(
+                {"disk4_writable_allowlist": ["/mnt/zt/disk4/p2-canary-20261204", "archive-runs"]},
+                disk4_root="/mnt/zt/disk4",
+            )
+            self.assertEqual(parsed_mix, [Path("p2-canary-20261204"), Path("archive-runs")])
+
+            # 4) Escape / whole-disk / traversal allowlist entries MUST fail-closed!
+            for bad_al in (
+                "/mnt/zt/disk4",
+                "/mnt/zt/disk4/",
+                "/mnt/disk3/zengzhitao/p2-canary-20261204",
+                "/tmp/evil",
+                "/mnt/zt/disk4/p2-canary-20261204/../../etc",
+                "p2-canary-20261204/../escape",
+                "..",
+                ".",
+            ):
+                with self.subTest(bad_allowlist=bad_al):
+                    with self.assertRaises(ValueError):
+                        worker._parse_deployment_disk4_allowlist(
+                            {"disk4_writable_allowlist": [bad_al]}, disk4_root="/mnt/zt/disk4"
+                        )
+
+    @unittest.skipUnless(_can_unshare_userns(), "Requires Linux rootless user namespaces")
+    def test_minor_5_real_userns_chroot_dev_fd_process_substitution(self):
+        """Minor-5 regression: chroot /dev has /dev/fd -> /proc/self/fd so bash `< <(echo ok)` succeeds cleanly."""
+        for rel in ("remote-runtime/namespace.py", "control/housing-v3-ds41-20261023/ds41_namespace.py"):
+            with self.subTest(module=rel):
+                script = (
+                    "import importlib.util, os, subprocess, tempfile\n"
+                    "from pathlib import Path\n"
+                    f"spec = importlib.util.spec_from_file_location('ns', {str(ROOT / rel)!r})\n"
+                    "ns = importlib.util.module_from_spec(spec); spec.loader.exec_module(ns)\n"
+                    "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+                    "root = Path(tempfile.mkdtemp())\n"
+                    "subprocess.run(['mount', '-t', 'tmpfs', '-o', 'size=64M', 'tmpfs', str(root)], check=True)\n"
+                    "for p in ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc']:\n"
+                    "  if Path(p).exists(): ns.mount(p, root / p.lstrip('/'))\n"
+                    "for p in ['proc', 'dev', 'tmp']:\n"
+                    "  (root / p).mkdir(parents=True, exist_ok=True)\n"
+                    "subprocess.run(['mount', '-t', 'proc', 'proc', str(root / 'proc')], check=True)\n"
+                    "for n in ['null', 'zero', 'random', 'urandom', 'tty']:\n"
+                    "  if Path('/dev', n).exists(): ns.mount(Path('/dev', n), root / 'dev' / n, False)\n"
+                    "ns.setup_dev_symlinks(root)\n"
+                    "os.chroot(root); os.chdir('/')\n"
+                    "assert os.readlink('/dev/fd') == '/proc/self/fd'\n"
+                    "assert os.readlink('/dev/stdin') == '/proc/self/fd/0'\n"
+                    "assert os.readlink('/dev/stdout') == '/proc/self/fd/1'\n"
+                    "assert os.readlink('/dev/stderr') == '/proc/self/fd/2'\n"
+                    "res = subprocess.run(['/bin/bash', '-c', 'cat <(echo ok)'], capture_output=True, text=True, check=True)\n"
+                    "assert res.stdout.strip() == 'ok', repr(res.stdout)\n"
+                    "assert res.stderr == '', repr(res.stderr)\n"
+                    "print('DEV_FD_CHROOT_OK')\n"
+                )
+                proc = subprocess.run(
+                    ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", sys.executable, "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn("DEV_FD_CHROOT_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

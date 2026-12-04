@@ -143,12 +143,27 @@ def _validate_known_anchor(path,*,host_label,mountinfo_path=None,check_access=Tr
   if is_g16:
    return validate_mount_anchor(norm,expect_kind='local_disk',mountinfo_path=mountinfo_path,check_access=check_access,expected_mountpoint='/mnt/disk3')
   return validate_mount_anchor(norm,expect_kind='remote_nfs',mountinfo_path=mountinfo_path,check_access=check_access,expected_mountpoint='/mnt/disk3/zengzhitao',expected_source=f'{DEFAULT_NFS_SERVER}:/mnt/disk3/zengzhitao',allow_whole_disk_gpu52_compat=(host_label=='gpu52'))
+ if norm=='/mnt/disk2/zengzhitao/local-gpu03' or norm.startswith('/mnt/disk2/zengzhitao/local-gpu03/'):
+  return validate_mount_anchor(norm,expect_kind='local_disk' if is_g16 else 'remote_local',mountinfo_path=mountinfo_path,check_access=check_access)
+ if norm=='/mnt/disk1/zengzhitao' or norm.startswith('/mnt/disk1/zengzhitao/'):
+  if is_g16:
+   return validate_mount_anchor(norm,expect_kind='local_disk',mountinfo_path=mountinfo_path,check_access=check_access,expected_mountpoint='/mnt/disk1')
+  return validate_mount_anchor(norm,expect_kind='remote_nfs',mountinfo_path=mountinfo_path,check_access=check_access)
+ if norm=='/mnt/disk2/zengzhitao' or norm.startswith('/mnt/disk2/zengzhitao/'):
+  if is_g16:
+   return validate_mount_anchor(norm,expect_kind='local_disk',mountinfo_path=mountinfo_path,check_access=check_access,expected_mountpoint='/mnt/disk2')
+  return validate_mount_anchor(norm,expect_kind='remote_nfs',mountinfo_path=mountinfo_path,check_access=check_access)
  if norm.startswith('/mnt/'):
   return validate_mount_anchor(norm,expect_kind='local_disk' if is_g16 else 'remote_local',mountinfo_path=mountinfo_path,check_access=check_access)
  return None
 
-def _parse_deployment_disk4_allowlist(deployment_cfg):
- """Load host-controlled disk4 allowlist from deployment.json or RSI_DISK4_WRITABLE_ALLOWLIST."""
+def _parse_deployment_disk4_allowlist(deployment_cfg,*,disk4_root=None):
+ """Load host-controlled disk4 allowlist from deployment.json or RSI_DISK4_WRITABLE_ALLOWLIST.
+
+ Accepts both relative subdirectories (e.g. 'p2-canary-20261204') and absolute paths
+ strictly under disk4_root (e.g. '/mnt/zt/disk4/p2-canary-20261204'), while rejecting
+ whole-disk entries, paths outside disk4_root, and any '..' traversal.
+ """
  cfg=deployment_cfg if isinstance(deployment_cfg,dict) else {}
  raw_al=None
  for key in ('disk4_writable_allowlist','allowed_disk4_subdirs','allowed_archive_prefixes'):
@@ -163,13 +178,28 @@ def _parse_deployment_disk4_allowlist(deployment_cfg):
     raw_al=[tok.strip() for tok in re.split(r'[,:]',env_al) if tok.strip()]
  if raw_al is None:return None
  if not isinstance(raw_al,list):raise ValueError('deployment disk4_writable_allowlist must be a list')
+ d4=Path(_norm_abs(disk4_root or _disk4_root()))
  allowed_rels=[]
  for item in raw_al:
-  s=str(item).strip().strip('/')
-  if not s or s=='.' or '\x00' in s:
+  raw_s=str(item).strip()
+  if not raw_s or '\x00' in raw_s:
    raise ValueError(f'Invalid disk4_writable_allowlist entry: {item!r}')
-  rel_a=Path(s)
-  if '..' in rel_a.parts or rel_a.is_absolute() or any(p in ('','.') for p in rel_a.parts):
+  cand=Path(raw_s)
+  if '..' in cand.parts:
+   raise ValueError(f'Invalid disk4_writable_allowlist entry (traversal forbidden): {item!r}')
+  if cand.is_absolute():
+   cand_norm=Path(_norm_abs(raw_s))
+   if cand_norm==d4:
+    raise ValueError(f'Whole-disk disk4_writable_allowlist entry is forbidden: {item!r}')
+   if not cand_norm.is_relative_to(d4):
+    raise ValueError(f'disk4_writable_allowlist entry outside {d4}: {item!r}')
+   rel_a=cand_norm.relative_to(d4)
+  else:
+   s=raw_s.strip('/')
+   if not s or s=='.':
+    raise ValueError(f'Invalid disk4_writable_allowlist entry: {item!r}')
+   rel_a=Path(s)
+  if not rel_a.parts or rel_a.parts==('.',) or '..' in rel_a.parts or rel_a.is_absolute() or any(p in ('','.') for p in rel_a.parts):
    raise ValueError(f'Invalid disk4_writable_allowlist entry: {item!r}')
   allowed_rels.append(rel_a)
  return allowed_rels
@@ -185,10 +215,10 @@ def resolve_disk4_writable_mounts(request,contract,deployment_cfg,*,disk4_root=N
   if raw is not None:break
  if not raw:return []
  if not isinstance(raw,list):raise ValueError('disk4_writable_subdirs must be a list of relative subdirectories')
- allowed_rels=_parse_deployment_disk4_allowlist(deployment_cfg)
+ d4=Path(_norm_abs(disk4_root or _disk4_root()))
+ allowed_rels=_parse_deployment_disk4_allowlist(deployment_cfg,disk4_root=str(d4))
  if not allowed_rels:
   raise ValueError('disk4_writable_subdirs requested, but deployment disk4_writable_allowlist is missing or empty (fail-closed)')
- d4=Path(_norm_abs(disk4_root or _disk4_root()))
  host_label=_detect_host_label(deployment_cfg)
  if str(d4).startswith('/mnt/'):
   _validate_known_anchor(str(d4),host_label=host_label,mountinfo_path=mountinfo_path,check_access=True)

@@ -302,6 +302,14 @@ def python_backing_prefixes(python_bin,root,workspace):
    break
  return prefixes
 
+def setup_dev_symlinks(root):
+ dev=Path(root)/'dev'
+ dev.mkdir(parents=True,exist_ok=True)
+ for name,target in (('fd','/proc/self/fd'),('stdin','/proc/self/fd/0'),('stdout','/proc/self/fd/1'),('stderr','/proc/self/fd/2')):
+  link=dev/name
+  if not link.exists() and not link.is_symlink():
+   link.symlink_to(target)
+
 def main():
  j=json.loads(Path(sys.argv[1]).read_text());root=Path(j['rootfs'])
  bind_cpus(j)
@@ -322,6 +330,7 @@ def main():
  devices=['null','zero','random','urandom','tty']+gpu_devices
  for n in devices:
   if Path('/dev',n).exists():mount(Path('/dev',n),root/'dev'/n,False)
+ setup_dev_symlinks(root)
  for p in j['writable']:
   if isinstance(p,dict):
    mount(p['source'],dest(p['target']),False)

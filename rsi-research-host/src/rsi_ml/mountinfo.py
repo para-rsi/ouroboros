@@ -414,6 +414,16 @@ def classify_anchor_spec(
                 "allow_whole_disk_gpu52_compat": hlabel == "gpu52",
             }
         return {"role": "local_disk", "expected_mountpoint": "/mnt/disk3"}
+    if _is_same_or_under(norm, "/mnt/disk2/zengzhitao/local-gpu03"):
+        return {"role": "remote_local" if is_remote else "local_disk"}
+    if _is_same_or_under(norm, "/mnt/disk1/zengzhitao"):
+        if is_remote:
+            return {"role": "remote_nfs"}
+        return {"role": "local_disk", "expected_mountpoint": "/mnt/disk1"}
+    if _is_same_or_under(norm, "/mnt/disk2/zengzhitao"):
+        if is_remote:
+            return {"role": "remote_nfs"}
+        return {"role": "local_disk", "expected_mountpoint": "/mnt/disk2"}
     if norm.startswith("/mnt/"):
         return {"role": "remote_local" if is_remote else "local_disk"}
     return None
