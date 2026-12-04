@@ -194,7 +194,11 @@ def serve(workspace):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--workspace',type=Path,default=Path.cwd());p.add_argument('--serve',action='store_true');p.add_argument('tool',nargs='?');p.add_argument('arguments',nargs='?',default='{}');a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--workspace',type=Path,default=Path.cwd());p.add_argument('--serve',action='store_true');p.add_argument('--pythonpath',default='');p.add_argument('tool',nargs='?');p.add_argument('arguments',nargs='?',default='{}');a=p.parse_args()
+ if a.pythonpath:
+  import sys
+  for entry in reversed([x for x in a.pythonpath.split(os.pathsep) if x]):
+   if entry not in sys.path:sys.path.insert(0,entry)
  if a.serve:serve(a.workspace.resolve());return 0
  if not a.tool:p.error('Supply --serve or TOOL JSON_ARGUMENTS')
  record=request(a.workspace,a.tool,json.loads(a.arguments));print(json.dumps(record,ensure_ascii=False));return 1 if record.get('status') in ('failed','error') else 0

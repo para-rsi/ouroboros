@@ -567,6 +567,26 @@ class OuterUV3Tests(unittest.TestCase):
             self.assertIn(str(ro_doc.resolve()), req["prompt"])
             self.assertTrue(req["native"]["extra_env"].get("PYTHONPATH"))
             self.assertGreater(req["model_gateway"]["port"], 0)
+            mcp_cfg = json.loads(Path(req["mcp"]["config_path"]).read_text(encoding="utf-8"))
+            srv = mcp_cfg["mcpServers"]["research"]
+            self.assertNotIn("env", srv)
+            self.assertIn("--pythonpath", srv["args"])
+            # Verify stripped-env MCP stdio subprocess resolves worktree web_research plugin via --pythonpath.
+            ws_dir = Path(req["workspace"])
+            for rel in ("artifacts/mcp-search/service.json", "artifacts/web-research-mcp/service.json"):
+                p = ws_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({"status": "running", "checked_epoch": time.time()}), encoding="utf-8")
+            proc = subprocess.run(
+                [srv["command"], *srv["args"]],
+                input='{"jsonrpc":"2.0","id":1,"method":"initialize"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n',
+                env={"PATH": "/usr/bin:/bin"},
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+            tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
+            self.assertIn("web_research", tool_names)
 
 
 if __name__ == "__main__":

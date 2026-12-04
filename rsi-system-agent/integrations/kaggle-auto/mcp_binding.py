@@ -47,11 +47,11 @@ def prepare(workspace, config, deadline, host_source):
         metadata = custom
     elif extra_tool_plugins:
         python_cmd = settings.get('research_service_python') or config.get('native', {}).get('python') or '/usr/bin/python3'
-        server_entry = {'serverName': 'research', 'transport': 'stdio', 'command': python_cmd,
-                        'args': [str(client), '--serve', '--workspace', str(work)]}
-        if settings.get('tool_plugins_pythonpath'):
-            server_entry['env'] = {'PYTHONPATH': settings['tool_plugins_pythonpath']}
-        metadata = [server_entry]
+        args = [str(client), '--serve', '--workspace', str(work)]
+        plugin_pp = settings.get('tool_plugins_pythonpath') or settings.get('research_service_pythonpath')
+        if plugin_pp:
+            args.extend(['--pythonpath', str(plugin_pp)])
+        metadata = [{'serverName': 'research', 'transport': 'stdio', 'command': python_cmd, 'args': args}]
     else:
         metadata = [{'serverName': 'research', 'transport': 'stdio', 'command': '/usr/bin/python3',
                      'args': [str(client), '--serve', '--workspace', str(work)]}]
