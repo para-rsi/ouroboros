@@ -34,6 +34,43 @@ if REMOTE_POOLS and 'RSI_GPU_SCAN_HOSTS' not in os.environ:
 SAFETY_MARGIN_MIB = 2048
 IDLE_VRAM_THRESHOLD_MIB = 512
 WAITER_STALE_SECONDS = 30.0
+DEFAULT_LOCAL_ROOT = '/mnt/zt/local'
+
+
+def _mountinfo_mod():
+    src_dir = str(ROOT / 'src')
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from rsi_ml import mountinfo
+    return mountinfo
+
+
+def _resolve_local_root(env=None):
+    return _mountinfo_mod().resolve_local_root(env)
+
+
+def _validate_anchor_path(path, *, is_remote=False, mountinfo_path='/proc/self/mountinfo', check_access=True, local_root=None):
+    """Fail-closed /proc/self/mountinfo + accessibility check for /mnt storage anchors."""
+    p_str = str(path)
+    if not p_str.startswith('/mnt/'):
+        return None
+    mi = _mountinfo_mod()
+    return mi.validate_path_anchor(
+        p_str,
+        is_remote=is_remote,
+        mountinfo_path=mountinfo_path,
+        check_access=check_access,
+        local_root=local_root,
+    )
+
+
+def _normalize_deployment_endpoint(cfg):
+    if not isinstance(cfg, dict):
+        return cfg
+    endpoint = str(cfg.get('ssh') or cfg.get('host') or cfg.get('ssh_target') or '').strip()
+    if endpoint and cfg.get('host') != endpoint:
+        return {**cfg, 'host': endpoint}
+    return cfg
 
 
 def _policy_path():
@@ -108,7 +145,23 @@ def _host_priority(card_host, prefer_hosts):
     return -(len(prefer_hosts) + 1)
 
 def deployment(label, reservation=None):
-    return (reservation or {}).get('remote_deployment') or REMOTE_POOLS.get(label) or {
+    base_dep = (reservation or {}).get('remote_deployment') or REMOTE_POOLS.get(label)
+    if base_dep:
+        return _normalize_deployment_endpoint(base_dep)
+    policy = _load_pool_policy()
+    if isinstance(policy, dict) and '_error' not in policy:
+        hp = policy.get('hosts', {}).get(label)
+        if isinstance(hp, dict):
+            endpoint = str(hp.get('ssh') or hp.get('host') or hp.get('ssh_target') or '').strip()
+            if endpoint:
+                return {
+                    'host': endpoint,
+                    'base': str(hp.get('base') or GPU52_BASE),
+                    'login_user': str(hp.get('login_user') or LOGIN_USER),
+                    'shared_workspace': bool(hp.get('shared_workspace', SHARED_WORKSPACE)),
+                    'local_base': str(hp.get('local_base') or hp.get('base') or LOCAL_BASE),
+                }
+    return {
         'host':GPU52,'base':GPU52_BASE,'login_user':LOGIN_USER,
         'shared_workspace':SHARED_WORKSPACE,'local_base':str(LOCAL_BASE)}
 
@@ -485,13 +538,15 @@ def _runtime():
 
 def _data_path(workspace, data_view):
     if data_view:
-        value = str(data_view).replace('/mnt/zengzhitao/disk2/', '/mnt/disk2/', 1)
-        path = Path(value)
+        path = Path(str(data_view))
         if not path.is_absolute(): path = workspace / path
     else:
         path = workspace / 'data'
+    if data_view and str(path).startswith('/mnt/'):
+        _validate_anchor_path(path, is_remote=False, check_access=True)
     path = path.resolve()
-    path = Path(str(path).replace('/mnt/zengzhitao/disk2/', '/mnt/disk2/', 1))
+    if data_view and str(path).startswith('/mnt/'):
+        _validate_anchor_path(path, is_remote=False, check_access=True)
     if data_view and not path.exists(): raise ValueError('Data view is missing: ' + str(path))
     return path
 
@@ -577,10 +632,14 @@ def _local(job, allocation, command, workspace, evidence, deadline, data_view):
                         src = Path(entry['source'])
                         if entry.get('optional') and not src.exists():
                             continue
+                        if str(src).startswith('/mnt/'):
+                            _validate_anchor_path(src, is_remote=False, check_access=True)
                         norm = {'source': entry['source'], 'target': entry.get('target', entry['source'])}
                         if src.exists() and norm not in readonly:
                             readonly.append(norm)
                     else:
+                        if str(entry).startswith('/mnt/'):
+                            _validate_anchor_path(entry, is_remote=False, check_access=True)
                         if Path(entry).exists() and entry not in readonly:
                             readonly.append(entry)
         resource_mounts = workspace/'control/RESOURCE_MOUNTS.json'
@@ -757,7 +816,7 @@ def _remote(job, allocation, command, workspace, evidence, deadline, data_view, 
             settings['data_view']=target.get('data_view',remote_data)
         return _shared_remote(job, allocation, argv, workspace, evidence, deadline, settings)
     if data.exists():
-        target = str(data).replace('/mnt/disk2/', '/mnt/zengzhitao/disk2/', 1)
+        target = str(data)
         view_name = 'pool-' + job
         view = LOCAL_BASE / 'data' / view_name
         view.symlink_to(target, target_is_directory=True)

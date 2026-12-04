@@ -1,6 +1,6 @@
 """Copied to the pilot's own GPU52 directory; controls only that pilot's units."""
 from pathlib import Path
-import fcntl,json,os,re,signal,subprocess,sys,time
+import fcntl,json,os,re,signal,stat,subprocess,sys,time
 
 os.environ.setdefault('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid()))
 os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS','unix:path='+os.environ['XDG_RUNTIME_DIR']+'/bus')
@@ -8,6 +8,141 @@ BASE=Path(__file__).resolve().parent
 MEMORY_GIB=int(os.environ.get("RSI_GPU_WORKER_MEMORY_GIB", "200"))
 CPU_THREADS=int(os.environ.get("RSI_GPU_WORKER_THREADS", "16"))
 SHELL_MEMORY_GIB=int(os.environ.get("RSI_GPU_SHELL_MEMORY_GIB", "60"))
+DEFAULT_LOCAL_ROOT='/mnt/zt/local'
+DEFAULT_DISK4_ROOT='/mnt/zt/disk4'
+_OCTAL_RE=re.compile(r'\\([0-7]{3})')
+_NFS_FSTYPES=frozenset({'nfs','nfs4'})
+
+def _norm_abs(path):
+ raw=str(path)
+ if not raw or not raw.startswith('/') or '\x00' in raw:
+  raise ValueError(f'Expected absolute path: {path!r}')
+ return os.path.normpath('/'+raw.lstrip('/'))
+
+def _unescape_mountinfo(raw):
+ return _OCTAL_RE.sub(lambda m:chr(int(m.group(1),8)),raw)
+
+def _parse_mountinfo(text):
+ entries=[]
+ for line in text.splitlines():
+  line=line.strip()
+  if not line:continue
+  left,sep,right=line.partition(' - ')
+  if not sep:continue
+  lp=left.split(' ');rp=right.split(' ')
+  if len(lp)<6 or len(rp)<2:continue
+  entries.append({
+   'mount_point':_norm_abs(_unescape_mountinfo(lp[4])),
+   'mount_options':tuple(o for o in lp[5].split(',') if o),
+   'fs_type':_unescape_mountinfo(rp[0]),
+   'mount_source':_unescape_mountinfo(rp[1]),
+   'root':_unescape_mountinfo(lp[3]),
+  })
+ return entries
+
+def _find_mount(path,entries):
+ norm=_norm_abs(path);best=None;best_len=-1
+ for e in entries:
+  mp=e['mount_point']
+  if mp=='/' or norm==mp or norm.startswith(mp+'/'):
+   ml=0 if mp=='/' else len(mp)
+   if ml>=best_len:best=e;best_len=ml
+ return best
+
+def _local_root():
+ return _norm_abs(os.environ.get('RSI_LOCAL_ROOT') or DEFAULT_LOCAL_ROOT)
+
+def _disk4_root():
+ return _norm_abs(os.environ.get('RSI_DISK4_ROOT') or DEFAULT_DISK4_ROOT)
+
+def validate_mount_anchor(path,*,expect_kind,mountinfo_path='/proc/self/mountinfo',check_access=True,expected_mountpoint=None):
+ """Fail-closed /proc/self/mountinfo check for /mnt storage anchors.
+ expect_kind: 'remote_nfs' | 'remote_local' | 'gpu16_bind' | 'local_disk'
+ """
+ norm=_norm_abs(path)
+ entries=_parse_mountinfo(Path(mountinfo_path).read_text(encoding='utf-8',errors='replace'))
+ if not entries:raise RuntimeError(f'Empty or unreadable mountinfo: {mountinfo_path}')
+ entry=_find_mount(norm,entries)
+ if entry is None:raise RuntimeError(f'No mountinfo entry for {norm}')
+ if entry['fs_type']=='autofs':
+  raise RuntimeError(f'Anchor {norm} resolved to autofs at {entry["mount_point"]} (fail-closed)')
+ if entry['mount_point']=='/':
+  raise RuntimeError(f'Anchor {norm} is not mounted (resolved to / fstype={entry["fs_type"]})')
+ if expect_kind=='remote_nfs':
+  if entry['fs_type'] not in _NFS_FSTYPES:
+   raise RuntimeError(f'Remote NFS anchor {norm} has fstype={entry["fs_type"]!r} at {entry["mount_point"]} (expected nfs/nfs4)')
+ elif expect_kind=='remote_local':
+  if entry['fs_type'] in _NFS_FSTYPES:
+   raise RuntimeError(f'Local anchor {norm} resolved to NFS ({entry["fs_type"]} at {entry["mount_point"]})')
+  if expected_mountpoint and entry['mount_point']!=_norm_abs(expected_mountpoint):
+   raise RuntimeError(f'Local anchor {norm} resolved to {entry["mount_point"]} instead of {expected_mountpoint}')
+ elif expect_kind=='gpu16_bind':
+  if entry['fs_type']!='ext4' or (expected_mountpoint and entry['mount_point']!=_norm_abs(expected_mountpoint)):
+   raise RuntimeError(f'GPU16 bind anchor {norm} invalid: fstype={entry["fs_type"]} mp={entry["mount_point"]}')
+ elif expect_kind=='local_disk':
+  if entry['fs_type'] in _NFS_FSTYPES:
+   raise RuntimeError(f'Local disk anchor {norm} resolved to NFS ({entry["fs_type"]})')
+ if check_access:
+  try:st=os.stat(norm)
+  except OSError as exc:raise RuntimeError(f'Anchor path inaccessible ({norm}): {exc}') from exc
+  need=(os.R_OK|os.X_OK) if stat.S_ISDIR(st.st_mode) else os.R_OK
+  if not os.access(norm,need):raise RuntimeError(f'Anchor path permission denied: {norm}')
+ return entry
+
+def resolve_disk4_writable_mounts(request,contract,deployment_cfg,*,disk4_root=None,mountinfo_path='/proc/self/mountinfo'):
+ """Return validated writable /mnt/zt/disk4 subdirectory paths; never allow whole-disk rw."""
+ raw=request.get('disk4_writable_subdirs') if 'disk4_writable_subdirs' in request else contract.get('disk4_writable_subdirs')
+ if not raw:return []
+ if not isinstance(raw,list):raise ValueError('disk4_writable_subdirs must be a list of relative subdirectories')
+ d4=Path(_norm_abs(disk4_root or _disk4_root()))
+ d4_resolved=d4.resolve()
+ if str(d4).startswith('/mnt/'):
+  expect_kind='gpu16_bind' if deployment_cfg.get('local_host')=='gpu16' else 'remote_nfs'
+  validate_mount_anchor(str(d4),expect_kind=expect_kind,mountinfo_path=mountinfo_path,check_access=True,expected_mountpoint=str(d4))
+ allowlist=deployment_cfg.get('disk4_writable_allowlist')
+ allowed_rels=None
+ if allowlist is not None:
+  if not isinstance(allowlist,list):raise ValueError('deployment.json disk4_writable_allowlist must be a list')
+  allowed_rels=[]
+  for item in allowlist:
+   rel_a=Path(str(item).strip('/'))
+   if not str(rel_a) or str(rel_a)=='.' or '..' in rel_a.parts or rel_a.is_absolute():
+    raise ValueError(f'Invalid disk4_writable_allowlist entry: {item!r}')
+   allowed_rels.append(rel_a)
+ out=[]
+ for item in raw:
+  if not isinstance(item,str) or not item.strip() or '\x00' in item:
+   raise ValueError(f'Invalid disk4_writable_subdirs entry: {item!r}')
+  raw_s=item.strip()
+  cand=Path(raw_s)
+  if cand.is_absolute():
+   cand_norm=Path(_norm_abs(raw_s))
+   if cand_norm==d4:
+    raise ValueError('Whole-disk /mnt/zt/disk4 writable mount is forbidden; specify an explicit subdirectory')
+   if not cand_norm.is_relative_to(d4):
+    raise ValueError(f'disk4 writable path must reside inside {d4}: {raw_s}')
+   rel=cand_norm.relative_to(d4)
+  else:
+   rel=cand
+  if not rel.parts or rel.parts==('.',) or '..' in rel.parts or any(p in ('','.') for p in rel.parts):
+   raise ValueError(f'Whole-disk or traversal /mnt/zt/disk4 writable path is forbidden: {raw_s!r}')
+  if allowed_rels is not None:
+   if not any(rel==a or rel.is_relative_to(a) for a in allowed_rels):
+    raise ValueError(f'disk4 writable subdir {str(rel)!r} is not in deployment disk4_writable_allowlist')
+  target=d4/rel
+  # Check symlink escape on any existing prefix before mkdir
+  cur=d4
+  for part in rel.parts:
+   cur=cur/part
+   if cur.is_symlink():
+    raise ValueError(f'Symlink in disk4 writable path is forbidden: {cur}')
+  target.mkdir(parents=True,exist_ok=True)
+  resolved=target.resolve()
+  if resolved==d4_resolved or not resolved.is_relative_to(d4_resolved):
+   raise ValueError(f'disk4 writable path escapes {d4}: {raw_s}')
+  s_tgt=str(target)
+  if s_tgt not in out:out.append(s_tgt)
+ return out
 
 def save(path,value):
  path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(value,indent=2))
@@ -231,6 +366,19 @@ def handle(v):
  target=data_link.readlink() if data_link.is_symlink() else data_link
  data_target=Path(os.path.abspath(target if target.is_absolute() else data_link.parent/target))
  deployment_cfg=json.loads((BASE/'deployment.json').read_text()) if (BASE/'deployment.json').is_file() else {}
+ is_local_gpu16=deployment_cfg.get('local_host')=='gpu16'
+ base_norm=_norm_abs(BASE)
+ if base_norm=='/mnt/disk3/zengzhitao' or base_norm.startswith('/mnt/disk3/zengzhitao/'):
+  validate_mount_anchor(base_norm,expect_kind='local_disk' if is_local_gpu16 else 'remote_nfs',check_access=True)
+ local_rt_root=_local_root()
+ for m in mappings:
+  msrc=_norm_abs(m['source'] if isinstance(m,dict) else m)
+  if msrc==local_rt_root or msrc.startswith(local_rt_root+'/'):
+   validate_mount_anchor(msrc,expect_kind='gpu16_bind' if is_local_gpu16 else 'remote_local',check_access=True,expected_mountpoint=local_rt_root)
+  elif msrc=='/mnt/disk3/zengzhitao' or msrc.startswith('/mnt/disk3/zengzhitao/'):
+   validate_mount_anchor(msrc,expect_kind='local_disk' if is_local_gpu16 else 'remote_nfs',check_access=True)
+  elif msrc==_disk4_root() or msrc.startswith(_disk4_root()+'/'):
+   validate_mount_anchor(msrc,expect_kind='gpu16_bind' if is_local_gpu16 else 'remote_nfs',check_access=True,expected_mountpoint=_disk4_root())
  python_bin=v.get('python_bin') or contract.get('python_bin') or deployment_cfg.get('python_bin')
  if not python_bin and (w/'.venv/bin').is_dir():python_bin=str(w/'.venv/bin')
  has_opt_rsi_python=any(isinstance(m,dict) and str(m.get('target','')) in ('/opt/rsi','/opt/rsi/python','/opt/rsi/python3') for m in base_mounts)
@@ -239,13 +387,17 @@ def handle(v):
    src=Path(m['source'] if isinstance(m,dict) else m);tgt=Path(m.get('target',src) if isinstance(m,dict) else m)
    if (src/'pyvenv.cfg').is_file() and ((src/'bin/python').exists() or (src/'bin/python3').exists()):
     python_bin=str(tgt/'bin');break
+   if (src/'ml-py311/pyvenv.cfg').is_file() and ((src/'ml-py311/bin/python').exists() or (src/'ml-py311/bin/python3').exists()):
+    python_bin=str(tgt/'ml-py311/bin');break
  if not python_bin and not has_opt_rsi_python:
   for m in reversed(base_mounts):
    src=Path(m['source'] if isinstance(m,dict) else m);tgt=Path(m.get('target',src) if isinstance(m,dict) else m)
    if (src/'bin/python').exists() or (src/'bin/python3').exists():
     python_bin=str(tgt/'bin');break
  python_bin=python_bin or str(w/'.venv/bin')
- j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':python_bin,'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':owner,'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(data_target)}],'writable':[str(w)],'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
+ writable_mounts=[str(w)]
+ writable_mounts+=resolve_disk4_writable_mounts(v,contract,deployment_cfg)
+ j={**v,'name':name,'rootfs':str(root),'workspace':str(w),'config':'/tmp/empty-codex','python_bin':python_bin,'threads':threads,'tool_memory_gib':memory_gib,'resource_owner':owner,'seed':v.get('seed',2026101401),'readonly':mappings+[{'source':str(data),'target':str(data_target)}],'writable':writable_mounts,'socket':None,'bash':str(shell),'command':v['command'],'prompt':'','stdout':str(private/(name+'.out')),'stderr':str(private/(name+'.err'))}
  if v.get('kaggle_input'):
   inputs=Path(v['kaggle_input'])
   if not inputs.is_relative_to(BASE/'public-reference'):raise ValueError('Kaggle input must be this project public reference')

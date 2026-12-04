@@ -44,7 +44,7 @@ class RemoteGPU:
   if self.settings.get('kaggle_input'):value['kaggle_input']=self.settings['kaggle_input']
   if self.settings.get('cpu_slot') is not None:value['cpu_slot']=self.settings['cpu_slot']
   if 'readonly_paths' in self.settings:value['readonly_paths']=self.settings['readonly_paths']
-  for name in ('threads','memory_gib','cpu_slot','resource_owner','python_bin'):
+  for name in ('threads','memory_gib','cpu_slot','resource_owner','python_bin','disk4_writable_subdirs'):
    if name in self.settings and self.settings[name] is not None:value[name]=self.settings[name]
   command=['/usr/bin/python3',self.base+'/gpu52_job.py']
   if self.settings.get('login_user'):
