@@ -521,6 +521,16 @@ def _is_ended_deadline(deadline_str: Optional[str], now: float, grace_days: floa
 FINAL_SELECTION_WINDOW_SECONDS = 24.0 * 3600.0
 
 
+def _safe_nonneg_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
+
+
 def evaluate_final_selection_status(
     slug: str,
     *,
@@ -530,6 +540,7 @@ def evaluate_final_selection_status(
     observed_accounts: Optional[List[str]] = None,
     receipt_dir: Optional[Path] = None,
     primary_owner: str = "zhitaoz",
+    num_scored_submissions: Optional[int] = None,
     window_seconds: float = FINAL_SELECTION_WINDOW_SECONDS,
 ) -> Dict[str, Any]:
     """Evaluate pre-deadline FINAL_SELECTION_RECEIPT.json status for one competition (read-only)."""
@@ -541,34 +552,68 @@ def evaluate_final_selection_status(
     receipt_path = (receipt_dir / slug / "FINAL_SELECTION_RECEIPT.json") if receipt_dir else None
     receipt: Dict[str, Any] = {}
     receipt_exists = False
-    if receipt_path is not None and receipt_path.is_file():
-        receipt_exists = True
+    receipt_malformed = False
+    if receipt_path is not None:
         try:
-            raw = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                receipt = raw
+            if receipt_path.is_file():
+                receipt_exists = True
+                raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    receipt = raw
+                else:
+                    receipt_malformed = True
         except (OSError, ValueError):
-            receipt = {}
+            receipt_malformed = True
 
-    obs_map = receipt.get("observed_accounts") if isinstance(receipt.get("observed_accounts"), dict) else {}
+    raw_obs = receipt.get("observed_accounts")
+    obs_map = raw_obs if isinstance(raw_obs, dict) else {}
     req_seen: Dict[str, str] = {}
+    malformed_obs_accounts: set[str] = set()
     for acct in observed_accounts or []:
         name = str(acct or "").strip()
         if name and name.lower() not in req_seen:
             req_seen[name.lower()] = name
     for acct, info in obs_map.items():
-        if isinstance(info, dict) and int(info.get("valid_submission_count") or 0) > 0:
-            name = str(acct or "").strip()
-            if name and name.lower() not in req_seen:
-                req_seen[name.lower()] = name
+        name = str(acct or "").strip()
+        if not name:
+            continue
+        if not isinstance(info, dict):
+            req_seen.setdefault(name.lower(), name)
+            malformed_obs_accounts.add(name.lower())
+            continue
+        raw_cnt = info.get("valid_submission_count")
+        parsed_cnt = _safe_nonneg_int(raw_cnt)
+        if raw_cnt is not None and parsed_cnt is None:
+            req_seen.setdefault(name.lower(), name)
+            malformed_obs_accounts.add(name.lower())
+        elif (parsed_cnt or 0) > 0:
+            req_seen.setdefault(name.lower(), name)
     if has_submissions and not req_seen and primary_owner:
         req_seen[primary_owner.lower()] = primary_owner
     required_accounts = list(req_seen.values())
 
-    rec_accounts = receipt.get("accounts") if isinstance(receipt.get("accounts"), dict) else {}
+    rec_max_slots = _safe_nonneg_int(receipt.get("max_selections"))
+    eff_max_slots: Optional[int] = (
+        int(num_scored_submissions)
+        if isinstance(num_scored_submissions, int) and not isinstance(num_scored_submissions, bool) and num_scored_submissions > 0
+        else (rec_max_slots if rec_max_slots and rec_max_slots > 0 else None)
+    )
+    slots_known = eff_max_slots is not None
+    max_allowed = eff_max_slots if eff_max_slots is not None else 2
+
+    raw_rec_accounts = receipt.get("accounts")
+    rec_accounts = raw_rec_accounts if isinstance(raw_rec_accounts, dict) else {}
+    if raw_rec_accounts is not None and not isinstance(raw_rec_accounts, dict):
+        receipt_malformed = True
+    if raw_obs is not None and not isinstance(raw_obs, dict):
+        receipt_malformed = True
+
     confirmed_accounts: List[str] = []
     unconfirmed_accounts: List[str] = []
     issues: List[Dict[str, Any]] = []
+
+    if receipt_malformed and required_accounts:
+        issues.append({"account": required_accounts[0], "reason": "receipt_malformed"})
 
     for acct in required_accounts:
         acct_l = acct.lower()
@@ -592,43 +637,69 @@ def evaluate_final_selection_status(
                 entry = rv
                 break
 
+        acct_issues: List[Dict[str, Any]] = []
+        if acct_l in malformed_obs_accounts:
+            acct_issues.append(
+                {"account": acct, "reason": "malformed_receipt_field", "field": "observed_accounts"}
+            )
+
         if entry is None:
             unconfirmed_accounts.append(acct)
-            issues.append(
-                {
-                    "account": acct,
-                    "reason": "receipt_missing" if not receipt_exists else "account_unconfirmed",
-                }
-            )
+            if receipt_malformed:
+                reason = "receipt_malformed"
+            elif not receipt_exists:
+                reason = "receipt_missing"
+            else:
+                reason = "account_unconfirmed"
+            acct_issues.append({"account": acct, "reason": reason})
+            issues.extend(acct_issues)
             continue
 
-        refs = [str(r).strip() for r in (entry.get("confirmed_refs") or []) if str(r or "").strip()]
-        acct_issues: List[Dict[str, Any]] = []
-        if not refs:
-            acct_issues.append({"account": acct, "reason": "empty_refs"})
-        elif len(set(refs)) != len(refs):
-            acct_issues.append({"account": acct, "reason": "duplicate_ref", "refs": refs})
-        elif len(refs) > 2:
-            acct_issues.append({"account": acct, "reason": "incomplete_selection", "refs": refs})
+        raw_refs = entry.get("confirmed_refs")
+        if not isinstance(raw_refs, list):
+            acct_issues.append({"account": acct, "reason": "malformed_confirmed_refs"})
+            refs: List[str] = []
+        else:
+            refs = [str(r).strip() for r in raw_refs if r is not None and not isinstance(r, (dict, list)) and str(r).strip()]
+            if not refs:
+                acct_issues.append({"account": acct, "reason": "empty_refs"})
+            elif len(set(refs)) != len(refs):
+                acct_issues.append({"account": acct, "reason": "duplicate_ref", "refs": refs})
+            elif len(refs) > max_allowed:
+                acct_issues.append({"account": acct, "reason": "incomplete_selection", "refs": refs})
 
-        valid_refs_set = (
-            {str(r).strip() for r in (obs_info.get("valid_refs") or []) if str(r or "").strip()}
-            if isinstance(obs_info, dict) and obs_info.get("valid_refs")
-            else None
-        )
-        if valid_refs_set is not None:
-            expected_slots = min(2, len(valid_refs_set))
-            if refs and len(refs) < expected_slots:
+        valid_refs_set: Optional[set[str]] = None
+        if isinstance(obs_info, dict) and obs_info.get("valid_refs") is not None:
+            raw_vrefs = obs_info.get("valid_refs")
+            if isinstance(raw_vrefs, list):
+                valid_refs_set = {
+                    str(r).strip()
+                    for r in raw_vrefs
+                    if r is not None and not isinstance(r, (dict, list)) and str(r).strip()
+                }
+            else:
+                acct_issues.append({"account": acct, "reason": "malformed_receipt_field", "field": "valid_refs"})
+
+        if valid_refs_set is not None and refs:
+            expected_slots = min(max_allowed, len(valid_refs_set)) if slots_known else min(1, len(valid_refs_set))
+            if len(refs) < expected_slots:
                 acct_issues.append({"account": acct, "reason": "incomplete_selection", "refs": refs})
             bad_refs = [r for r in refs if r not in valid_refs_set]
             if bad_refs:
                 acct_issues.append({"account": acct, "reason": "invalid_ref", "refs": bad_refs})
 
         fp_map: Dict[str, str] = {}
-        if isinstance(obs_info, dict) and isinstance(obs_info.get("ref_fingerprints"), dict):
-            fp_map.update({str(k): str(v) for k, v in obs_info["ref_fingerprints"].items() if v})
-        if isinstance(entry.get("confirmed_fingerprints"), dict):
-            fp_map.update({str(k): str(v) for k, v in entry["confirmed_fingerprints"].items() if v})
+        if isinstance(obs_info, dict) and obs_info.get("ref_fingerprints") is not None:
+            if isinstance(obs_info.get("ref_fingerprints"), dict):
+                fp_map.update({str(k): str(v) for k, v in obs_info["ref_fingerprints"].items() if v})
+            else:
+                acct_issues.append({"account": acct, "reason": "malformed_receipt_field", "field": "ref_fingerprints"})
+        if entry.get("confirmed_fingerprints") is not None:
+            if isinstance(entry.get("confirmed_fingerprints"), dict):
+                fp_map.update({str(k): str(v) for k, v in entry["confirmed_fingerprints"].items() if v})
+            else:
+                acct_issues.append({"account": acct, "reason": "malformed_receipt_field", "field": "confirmed_fingerprints"})
+
         seen_fps: Dict[str, List[str]] = {}
         for r in refs:
             fp = str(fp_map.get(r) or "").strip()
@@ -652,6 +723,9 @@ def evaluate_final_selection_status(
         "seconds_to_deadline": round(seconds_to_deadline, 1) if seconds_to_deadline is not None else None,
         "receipt_path": str(receipt_path) if receipt_path is not None else None,
         "receipt_exists": receipt_exists,
+        "receipt_malformed": receipt_malformed,
+        "max_selections": eff_max_slots,
+        "selection_slots_known": slots_known,
         "required_accounts": required_accounts,
         "confirmed_accounts": confirmed_accounts,
         "unconfirmed_accounts": unconfirmed_accounts,
@@ -2379,6 +2453,7 @@ class BenchmarkStore:
                 observed_accounts=obs_accts,
                 receipt_dir=self._competition_memory_dir,
                 primary_owner=self._kaggle_owner,
+                num_scored_submissions=eff_num_scored,
             )
 
             benchmarks[slug] = {

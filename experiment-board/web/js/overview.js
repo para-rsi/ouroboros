@@ -1768,8 +1768,22 @@ export function renderOverview(container, data, uiState, handlers) {
     ? `
       <div class="alert-stack">
         ${liveAlerts
-          .map(
-            (a) => `
+          .map((a) => {
+            if (a.code === "DEADLINE_FINAL_SELECTION_UNCONFIRMED" && a.submissions_url) {
+              const accts = Array.isArray(a.unconfirmed_accounts) && a.unconfirmed_accounts.length
+                ? ` [${a.unconfirmed_accounts.join(", ")}]`
+                : "";
+              return `
+            <a class="alert-row ${escapeHtml(a.severity)}" href="${escapeHtml(a.submissions_url)}" target="_blank" rel="noopener noreferrer">
+              <div class="ar-left">
+                <span class="ar-tag">${a.severity === "critical" ? "CRIT" : "WARN"}</span>
+                <strong>${escapeHtml(a.run_name)}</strong>
+                <span class="t-sec">${escapeHtml(a.title)}${escapeHtml(accts)}</span>
+              </div>
+              <span class="t-dim">Submissions ${iconChevron("right")}</span>
+            </a>`;
+            }
+            return `
             <div class="alert-row ${escapeHtml(a.severity)}" data-run-id="${escapeHtml(a.run_id)}">
               <div class="ar-left">
                 <span class="ar-tag">${a.severity === "critical" ? "CRIT" : "WARN"}</span>
@@ -1777,8 +1791,8 @@ export function renderOverview(container, data, uiState, handlers) {
                 <span class="t-sec">${escapeHtml(a.title)}</span>
               </div>
               <span class="t-dim">${iconChevron("right")}</span>
-            </div>`
-          )
+            </div>`;
+          })
           .join("")}
       </div>`
     : "";

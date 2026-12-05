@@ -267,6 +267,157 @@ class DeadlineFinalSelectionBoardTests(unittest.TestCase):
         deduped = detect_deadline_selection_anomalies(dup_bench, now=now)
         self.assertEqual(len(deduped), 1)
 
+    def test_severe4_single_slot_competition_validation(self) -> None:
+        now = self.dl_epoch - 3 * 3600
+        self._write_receipt(
+            {
+                "schema_version": 1,
+                "competition": self.slug,
+                "observed_accounts": {
+                    "zhitaoz": {
+                        "owner": "zhitaoz",
+                        "valid_submission_count": 3,
+                        "valid_refs": ["101", "102", "103"],
+                        "ref_fingerprints": {"101": "fp1", "102": "fp2", "103": "fp3"},
+                    }
+                },
+                "accounts": {
+                    "zhitaoz": {
+                        "account": "zhitaoz",
+                        "owner": "zhitaoz",
+                        "confirmed_refs": ["101"],
+                    }
+                },
+            }
+        )
+        # 1-slot competition (num_scored_submissions=1): 1 confirmed ref clears alert
+        fs_one = evaluate_final_selection_status(
+            self.slug,
+            deadline_str=self.deadline,
+            now=now,
+            has_submissions=True,
+            observed_accounts=["zhitaoz"],
+            receipt_dir=self.mem_dir,
+            num_scored_submissions=1,
+        )
+        self.assertFalse(fs_one["needs_confirmation"])
+        self.assertEqual(fs_one["max_selections"], 1)
+        self.assertEqual(fs_one["confirmed_accounts"], ["zhitaoz"])
+
+        # 2 confirmed refs on a 1-slot competition MUST trigger alert
+        self._write_receipt(
+            {
+                "schema_version": 1,
+                "competition": self.slug,
+                "accounts": {
+                    "zhitaoz": {
+                        "account": "zhitaoz",
+                        "owner": "zhitaoz",
+                        "confirmed_refs": ["101", "102"],
+                    }
+                },
+            }
+        )
+        fs_two = evaluate_final_selection_status(
+            self.slug,
+            deadline_str=self.deadline,
+            now=now,
+            has_submissions=True,
+            observed_accounts=["zhitaoz"],
+            receipt_dir=self.mem_dir,
+            num_scored_submissions=1,
+        )
+        self.assertTrue(fs_two["needs_confirmation"])
+        self.assertIn("incomplete_selection", {i["reason"] for i in fs_two["issues"]})
+
+    def test_severe7_malformed_receipt_field_types_never_crash_overview(self) -> None:
+        now = self.dl_epoch - 4 * 3600
+        pf_dir = self.root / "portfolio_malformed"
+        pf_dir.mkdir(parents=True, exist_ok=True)
+        (pf_dir / "KAGGLE_PORTFOLIO_DATA.json").write_text(
+            json.dumps(
+                {
+                    "updated_at": "2026-12-05T10:00:00Z",
+                    "items": [
+                        {
+                            "slug": self.slug,
+                            "title": "Malformed Receipt Comp",
+                            "order": "desc",
+                            "deadline": self.deadline,
+                            "best_score": 0.88,
+                            "subs": 3,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = BoardConfig(
+            roots=[str(self.root / "runs")],
+            portfolio_dir=pf_dir,
+            competition_memory_dir=self.mem_dir,
+            egguo_registry_path=None,
+            benchmark_cache_path=None,
+            standings_history_path=None,
+            summary_cache_path=None,
+            harvest_jobs_path=None,
+            harvest_staging_dir=self.root / "staging",
+            mlebench_source_dir=None,
+            mlebench_data_dir=None,
+            shared_gpu_sched_path=None,
+            legacy_gpu_sched_path=None,
+            enable_live_kaggle=False,
+            enable_auto_summary=False,
+        )
+        store = BoardStateStore(
+            cfg,
+            systemd_discoverer=lambda: [],
+            disk_discoverer=lambda _roots: [],
+            cockpit_fetcher=lambda _url, _t: None,
+            summary_store=SummaryStore(enable_auto=False, clock=lambda: now),
+            clock=lambda: now,
+        )
+
+        # Case A: confirmed_refs written as int, valid_submission_count written as non-int string
+        self._write_receipt(
+            {
+                "schema_version": 1,
+                "competition": self.slug,
+                "observed_accounts": {
+                    "zhitaoz": {"owner": "zhitaoz", "valid_submission_count": "bad_int", "valid_refs": 12345}
+                },
+                "accounts": {
+                    "zhitaoz": {"account": "zhitaoz", "owner": "zhitaoz", "confirmed_refs": 59217011}
+                },
+            }
+        )
+        ov_a = store.get_overview()
+        self.assertIn("DEADLINE_FINAL_SELECTION_UNCONFIRMED", [a["code"] for a in ov_a["alerts"]])
+        reasons_a = {i["reason"] for i in ov_a["benchmarks"][self.slug]["final_selection"]["issues"]}
+        self.assertIn("malformed_confirmed_refs", reasons_a)
+
+        # Case B: confirmed_refs written as string (must NOT iterate characters)
+        self._write_receipt(
+            {
+                "schema_version": 1,
+                "competition": self.slug,
+                "accounts": {
+                    "zhitaoz": {"account": "zhitaoz", "owner": "zhitaoz", "confirmed_refs": "59217011"}
+                },
+            }
+        )
+        ov_b = store.get_overview()
+        self.assertIn("DEADLINE_FINAL_SELECTION_UNCONFIRMED", [a["code"] for a in ov_b["alerts"]])
+        reasons_b = {i["reason"] for i in ov_b["benchmarks"][self.slug]["final_selection"]["issues"]}
+        self.assertIn("malformed_confirmed_refs", reasons_b)
+
+        # Case C: corrupt JSON file on disk
+        receipt_p = self.mem_dir / self.slug / "FINAL_SELECTION_RECEIPT.json"
+        receipt_p.write_text("{corrupt json", encoding="utf-8")
+        ov_c = store.get_overview()
+        self.assertIn("DEADLINE_FINAL_SELECTION_UNCONFIRMED", [a["code"] for a in ov_c["alerts"]])
+        self.assertTrue(ov_c["benchmarks"][self.slug]["final_selection"]["receipt_malformed"])
+
 
 if __name__ == "__main__":
     unittest.main()
