@@ -18,6 +18,12 @@ SCORER = 'grader/score_dev.py'
 RULER = 'traffic-public-development-s-state'
 SYSTEM_PYTHON = Path('/usr/bin/python3.10')
 WORKER = Path(__file__).with_name('gen2_traffic_worker.py').resolve()
+RUNS_SUBDIR = 'gen2-runs'
+
+
+def traffic_scratch(path, case, aliases=()):
+    path = path.resolve()
+    return case / RUNS_SUBDIR in path.parents or not intersects(path, case, aliases)
 
 
 def case_inputs(case):
@@ -71,7 +77,7 @@ class TrafficJudge:
         object.__setattr__(self, 'python', python)
 
     def _worker(self, mode, output, *args):
-        require(not intersects(output, self.lock.root), 'Traffic outputs require external Host scratch')
+        require(traffic_scratch(output, self.lock.root), 'Traffic outputs require Host scratch or gen2-runs')
         grader = self.lock.root / 'grader'
         env = {'PATH': '/usr/sbin:/usr/bin', 'LANG': 'C.UTF-8', 'HOME': str(output),
                'PYTHONPATH': f'{grader / "runtime"}:{grader}', 'PYTHONNOUSERSITE': '1',

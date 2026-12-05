@@ -63,6 +63,17 @@ class Ledger:
     def publish(self) -> None:
         write_json(self.root / 'CANARIES.json', self.canaries())
 
+    def selection_accounting(self, primary, direction, *, require_probe=False):
+        accepted = {event['candidate_id'] for event in self.of('judge')
+                    if event['mode'] == 'probe' and event['status'] == 'ok'}
+        ruler, selected = primary['ruler'], primary['public_score']
+        scores = ((event['Candidate']['id'], event['Evidence'][ruler]) for event in self.of('evaluate')
+                  if event['status'] != 'invalid' and event['Evidence'][ruler] is not None
+                  and (not require_probe or event['Candidate']['id'] in accepted))
+        best_id, best_score = max(scores, key=lambda item: direction * item[1])
+        return dict(best_seen_candidate=best_id, best_seen_score=best_score, selected_primary=primary['ref'],
+                    selected_primary_score=selected, selection_loss=direction * (best_score - selected))
+
     def canaries(self) -> dict:
         evaluations = self.of('evaluate')
         attempts = evaluations + self.of('tool')

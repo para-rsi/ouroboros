@@ -9,8 +9,8 @@ from uuid import uuid4
 
 from .budget import BudgetExpired, judge_call, native_limit
 from .contracts import (
-    Artifact, Candidate, Evidence, artifact_hash, artifact_kind, check_return,
-    digest, freeze_evidence, stage_artifact, stored_path, verify_delivery,
+    PREDICTION_FIELDS, Artifact, Candidate, Evidence, artifact_hash, artifact_kind, check_return,
+    digest, experiment_notes, freeze_evidence, stage_artifact, stored_path, verify_delivery,
 )
 from .gates import check_portfolio, check_split, require, split_configuration
 from .ledger import Ledger, write_json
@@ -190,14 +190,25 @@ class Host:
         seconds = time.monotonic() - started
         self.ledger.log('tool', status=receipt['status'], seconds=seconds,
                         invocation=self.ops.invocation, exit_code=receipt.get('exit_code'),
+                        input_tokens=receipt.get('input_tokens'),
                         transcript=receipt.get('transcript'), session_id=receipt.get('session_id'), workspace=str(workspace),
                         reason=receipt.get('reason', 'timeout' if receipt.get('exit_code') == 124 else None),
                         slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode, **binding)
         self._fallback()
         return {**receipt, 'seconds': seconds, 'execution_id': execution_id, 'slot_id': slot_id}
 
-    def line(self, id, *, parent=None, error_id=None, origin='internal', source=None, ablation=False, refs=()):
+    def cold_restart(self, telemetry):
+        stalled = telemetry['stalled_rounds']
+        tokens, baseline = telemetry.get('input_tokens'), telemetry.get('baseline_input_tokens')
+        if stalled >= 2 and (tokens > 1.5 * baseline if tokens and baseline else stalled % 2 == 0):
+            self.ledger.log('cold_restart', **telemetry)
+            return True
+        return False
+
+    def line(self, id, *, parent=None, error_id=None, origin='internal', source=None, ablation=False, refs=(),
+             competing_explanation=None, revisit_when=None):
         self._research_budget()
+        notes = experiment_notes(dict(competing_explanation=competing_explanation, revisit_when=revisit_when))
         require(id not in self.lines and (parent is None and not self.lines or
                 parent in self.records and self.records[parent]['status'] != 'invalid'), 'line requires its verified parent')
         require(parent is None or error_id in self.error_ids, 'line must address a measured residual')
@@ -209,7 +220,7 @@ class Host:
                          (ref['id'] not in self.research_refs and ref.get('source'))),
                     'research reference does not address the line’s error')
         self.ledger.log('line', id=id, parent=parent, error_id=error_id, origin=origin, source=source,
-                        ablation=ablation, refs=list(refs), opportunities=['research:' + ref['id'] for ref in refs])
+                        ablation=ablation, refs=list(refs), opportunities=['research:' + ref['id'] for ref in refs], **notes)
         self.lines[id] = self.ledger.events[-1]
         self.research_refs.update({ref['id']: error_id for ref in refs})
 
@@ -266,8 +277,9 @@ class Host:
         started = time.monotonic()
         end = started + self._research_budget()
         mode = 'refine' if revision_of else 'initial'
-        slot = None
+        slot, notes = None, {}
         try:
+            notes = experiment_notes(request) if isinstance(request, dict) else {}
             workspace = Path(workspace).resolve(strict=True)
             source, entry = check_return(workspace, request)
             line = self.lines[request['line_id']]
@@ -299,23 +311,26 @@ class Host:
                         require(old['Candidate']['entry'] == entry_name and old['Artifact']['kind'] == kind,
                                 'same fingerprint cannot change artifact type or entry')
                         self._frozen(old)
-                        self.ledger.log('reuse', id=old['Candidate']['id'], seconds=time.monotonic() - started)
+                        self.ledger.log('reuse', id=old['Candidate']['id'], seconds=time.monotonic() - started, **notes)
                         self._fallback()
                         return old
                 require(line['parent'] or not any(row['Candidate']['line_id'] == line['id'] and row['status'] != 'invalid'
                                                   for row in self.records.values()), 'T0 line already frozen')
                 artifact = Artifact(kind, sha, fp)
                 entry_sha = digest(frozen / entry_name if kind == 'directory' else frozen)
+                evidence = request.get('evidence', [])
+                predictions = {key: request[key] for key in PREDICTION_FIELDS if request.get(key) is not None}
+                archived = freeze_evidence(workspace, [*evidence, *predictions.values()], self.root, candidate_id)
                 cand = Candidate(candidate_id, line['id'], line['parent'], self.lock.version, entry_sha, entry_name,
-                                 freeze_evidence(workspace, request.get('evidence'), self.root, candidate_id))
+                                 archived[:len(evidence)], **dict(zip(predictions, archived[len(evidence):])))
                 snapshot.rename(self.root / 'artifacts' / candidate_id)
         except BudgetExpired as exc:
             return self._record(None, None, Evidence(invalid='budget', diagnostic=str(exc)), mode, started,
-                                slot=slot, execution_id=execution_id)
+                                slot=slot, execution_id=execution_id, notes=notes)
         except (KeyError, OSError, TypeError, ValueError) as exc:
             return self._record(None, None, Evidence(invalid='contract', diagnostic=str(exc)), mode, started,
-                                slot=slot, execution_id=execution_id)
-        return self._judge(cand, artifact, mode, started, end, slot=slot, execution_id=execution_id)
+                                slot=slot, execution_id=execution_id, notes=notes)
+        return self._judge(cand, artifact, mode, started, end, slot=slot, execution_id=execution_id, notes=notes)
 
     def remeasure(self, candidate_id, *, if_positive, if_negative):
         started = time.monotonic()
@@ -329,7 +344,7 @@ class Host:
         self.ledger.log('recheck', id=candidate_id, if_positive=if_positive, if_negative=if_negative)
         return self._judge(Candidate(**old['Candidate']), Artifact(**old['Artifact']), 're-measure', started, end)
 
-    def _judge(self, candidate, artifact, mode, started, end, *, slot=None, execution_id=None):
+    def _judge(self, candidate, artifact, mode, started, end, *, slot=None, execution_id=None, notes=None):
         self.lock.verify()
         parent = self.records.get(candidate.parent)
         record = {'Candidate': asdict(candidate), 'Artifact': asdict(artifact)}
@@ -364,7 +379,7 @@ class Host:
         if slot and not evidence.invalid:
             self.ledger.log('release', slot_id=slot['id'])
         return self._record(candidate, artifact, evidence, mode, started, family, mechanism,
-                            slot=slot, execution_id=execution_id)
+                            slot=slot, execution_id=execution_id, notes=notes)
 
     def _check_evidence(self, evidence, parent):
         require(isinstance(evidence, Evidence) and isinstance(evidence.exact, bool) and
@@ -384,7 +399,7 @@ class Host:
         return evidence
 
     def _record(self, candidate, artifact, evidence, mode, started, family=None, mechanism=None, *,
-                slot=None, execution_id=None):
+                slot=None, execution_id=None, notes=None):
         status, ruler, gain, pair, attribution = 'invalid', None, None, None, None
         line = self.lines.get(candidate.line_id) if candidate else None
         parent = self.records.get(candidate.parent) if candidate else None
@@ -424,7 +439,7 @@ class Host:
                         status=status, mode=mode, ruler=ruler, delta_from_own_parent=gain, paired_deltas=pair,
                         family=family, mechanism=mechanism, attribution=attribution, opportunities=opportunities,
                         slot_id=slot['id'] if slot else origin.get('slot_id'), execution_id=execution_id or origin.get('execution_id'),
-                        seconds=time.monotonic() - started)
+                        seconds=time.monotonic() - started, **(notes if notes is not None else experiment_notes(origin)))
         row = self.ledger.events[-1]
         if candidate:
             self.records[candidate.id] = row
@@ -539,9 +554,11 @@ class Host:
 
     def _seal(self, choices, reason):
         refs = [row['ref'] for row in choices]
+        accounting = self.ledger.selection_accounting(choices[0], self.lock.direction,
+                                                      require_probe=self.launch_config.require_judge_probe)
         self.ledger.log('final', refs=refs, ruler=choices[0]['ruler'], reason=reason, lock=self.lock.version,
                         seat_rulers={row['ref']: row['ruler'] for row in choices},
-                        seats={ref: self.promotions[ref]['identity'] for ref in refs})
+                        seats={ref: self.promotions[ref]['identity'] for ref in refs}, **accounting)
         receipt = self.ledger.events[-1]
         write_json(self.root / 'FINAL_SELECTION_RECEIPT.json', receipt)
         self.ops.finish_round()

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / 'integrations'), str(REPO)]
@@ -23,11 +24,17 @@ from gen2_harness.gates import Deadline, require
 from gen2_harness.host_loop import Host
 from gen2_harness.ledger import write_json
 from gen2_harness.presets import GpuPolicy, PiPreset, add_site_arguments, site_from_args
-from gen2_harness.sandbox import intersects
 from scripts.gen2_native_precheck import FIXTURE_MODEL, codex_tools, fake_gateway, stage_codex
-from scripts.gen2_traffic_judge import SYSTEM_PYTHON, TrafficJudge, case_inputs, shared_residuals
+from scripts.gen2_traffic_judge import RUNS_SUBDIR, SYSTEM_PYTHON, TrafficJudge, case_inputs, shared_residuals, traffic_scratch
 
 MAX_RETURN_BYTES = 64 * 1024
+DATA_CONTRACT = {
+    'row_unit': '每个面板、UTC 时刻、站点、路段和掩码组的一个状态键。',
+    'label_origin': '合法的未遮盖历史记录给出车速与流量真值。',
+    'test_visibility': '只用截至切点的历史与目标期获准掩码、匝道、路网及输出键。队列输入截至 T。',
+    'score_aggregation': '开发 S_state 先按面板计算，再在走廊内和走廊间各取等权均值。',
+    'runtime_constraints': '离线冷启 replay.py，保留 state、queue、odme，返回全部键并满足队列前缀不变性。',
+}
 DRY_REPLAY = '''
 import argparse
 from pathlib import Path
@@ -74,7 +81,8 @@ def code_diff(brief_dir, candidate, parent):
 
 
 def run(args, site, root):
-    require(not intersects(root, site.case, (site.disk4, *site.aliases)), 'run directory must be outside the sealed case')
+    require(traffic_scratch(root, site.case, (site.disk4, *site.aliases)),
+            'run directory must be in gen2-runs or outside the sealed case')
     require(args.budget_seconds > args.replay_window_seconds > 0 and args.turn_seconds > 0,
             'budget must exceed the positive replay window and turn time must be positive')
     gpu = GpuPolicy(args.gpu_policy, args.gpu_index, args.cuda_root)
@@ -87,6 +95,8 @@ def run(args, site, root):
         require(args.executor != 'codex' or args.codex_tools_json,
                 'production Codex requires the Host gateway tool inventory path')
 
+    if root.parent == site.case / RUNS_SUBDIR:
+        root.parent.mkdir(mode=0o700, exist_ok=True)
     root.mkdir(mode=0o700)
     deadline = Deadline(time.time() + args.budget_seconds, window_seconds=args.replay_window_seconds)
     work = root / 'work'
@@ -96,7 +106,8 @@ def run(args, site, root):
     with native_limit(deadline.freeze_at - time.time()):
         evaluator = judge.development(root / 'development')
         briefs = write_briefs(root / 'briefs', shared_residuals(site.case),
-                              source='共用合法历史的 2030-11 掩码日，使用前一日同站同时刻速度作残差对照。')
+                              source='共用合法历史的 2030-11 掩码日，使用前一日同站同时刻速度作残差对照。',
+                              data_contract=DATA_CONTRACT)
     brief_dir = root / 'briefs'
     mounts = {'briefs': brief_dir}
     if args.executor == 'codex':
@@ -125,6 +136,7 @@ def run(args, site, root):
     session = adapter = None
     parent, best_score = t0, seed['Evidence']['target']
     telemetry = {'stalled_rounds': 0}
+    baseline_input_tokens = None
     line = None
 
     def fixture_return():
@@ -157,12 +169,15 @@ def run(args, site, root):
                     'Start from /work/candidate with legal history from /inputs. Preserve state, queue and odme replay. '
                     f'Write /work/RETURN.json with line_id {line!r}, a workspace-relative directory artifact, '
                     'and entry replay.py. The Host compares on public development and checks queue prefix invariance. '
+                    'Optional competing_explanation and revisit_when record a rival hypothesis and retry condition. '
+                    'For decomposable tasks, oof_path and test_pred_path may name workspace files with shared fold and row keys. '
                     f'Prior objective telemetry {json.dumps(telemetry, ensure_ascii=False)}'
                 )
                 timeout = min(args.turn_seconds, host.remaining() - reserve)
                 if session:
                     turn = host.resume(adapter, session, prompt, timeout=timeout)
                 else:
+                    baseline_input_tokens = None
                     adapter = NativeExecutor(args.executor, root / 'native',
                                              tool_inventory=tool_inventory if args.executor == 'codex' else None)
                     turn = host.launch(adapter, RoleSpec('traffic research', prompt, command, model, timeout),
@@ -184,9 +199,11 @@ def run(args, site, root):
                         score = row['Evidence']['target']
                         if acceptance['status'] == 'ok' and row['status'] == 'promising' and score > best_score:
                             parent, best_score, improved = ref, score, True
-                telemetry = turn_telemetry(telemetry['stalled_rounds'], turn, row, diff_path=diff_path, improved=improved)
+                telemetry = turn_telemetry(telemetry['stalled_rounds'], turn, row, diff_path=diff_path, improved=improved,
+                                           baseline_input_tokens=baseline_input_tokens)
+                baseline_input_tokens = telemetry.get('baseline_input_tokens', baseline_input_tokens)
                 host.ledger.log('telemetry', **telemetry)
-                if telemetry['stalled_rounds'] and telemetry['stalled_rounds'] % 2 == 0:
+                if session and host.cold_restart(telemetry):
                     session = None
                 if args.dry_run:
                     require(session and row and row['status'] != 'invalid' and host.ledger.of('judge')[-1]['status'] == 'ok'
@@ -232,17 +249,17 @@ def main():
     parser.add_argument('--codex-tools-json', type=Path, help='Tool inventory JSON maintained by the trusted model relay')
     parser.add_argument('--judge-python', type=Path, default=SYSTEM_PYTHON)
     parser.add_argument('--python-env', type=Path, help='Approved read-only research venv for the Host interpreter')
-    parser.add_argument('--run-dir', type=Path, help='Fresh output directory outside the sealed case')
+    parser.add_argument('--run-dir', type=Path, help='Fresh output directory (production defaults to CASE/gen2-runs/)')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     if args.budget_seconds is None:
         args.budget_seconds = 600 if args.dry_run else 5400
     if args.replay_window_seconds is None:
         args.replay_window_seconds = 60 if args.dry_run else 900
-    if not args.dry_run and args.run_dir is None:
-        parser.error('production requires --run-dir')
     try:
         site = site_from_args(args)
+        if not args.dry_run and args.run_dir is None:
+            args.run_dir = site.case / RUNS_SUBDIR / f'{time.strftime("%Y%m%d-%H%M%S")}-{uuid4().hex[:8]}'
         if args.run_dir is None:
             with tempfile.TemporaryDirectory(prefix='gen2-traffic-run-') as folder:
                 result = run(args, site, Path(folder) / 'run')

@@ -11,8 +11,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'integrations'))
 
 from gen2_harness.presets import traffic_site
-from scripts.gen2_traffic_judge import TrafficJudge, case_inputs
-from scripts.gen2_traffic_run import ingest
+from scripts.gen2_traffic_judge import TrafficJudge, case_inputs, traffic_scratch
+from scripts.gen2_traffic_run import DATA_CONTRACT, ingest, write_briefs
 
 
 def test_traffic_evaluator_runs_candidate_only_in_a_fresh_namespace(tmp_path):
@@ -64,3 +64,23 @@ def test_driver_ingests_only_current_replay_return(tmp_path):
     path.write_text('x' * (64 * 1024 + 1))
     with pytest.raises(ValueError, match='small regular file'):
         ingest(tmp_path, 'current')
+
+
+def test_traffic_scratch_allows_only_run_descendants_in_the_case(tmp_path):
+    case = tmp_path / 'traffic-flow'
+    case.mkdir()
+    assert traffic_scratch(case / 'gen2-runs/trial/development', case)
+    assert traffic_scratch(tmp_path / 'scratch', case)
+    for name in ('.', 'gen2-runs', 'inputs/output', 'grader/output', 't0_baseline/output'):
+        assert not traffic_scratch(case / name, case)
+    (case / 'gen2-runs').symlink_to(case / 'grader')
+    assert not traffic_scratch(case / 'gen2-runs/trial', case)
+
+
+def test_traffic_opening_brief_renders_contract_and_gm(tmp_path):
+    write_briefs(tmp_path, [('group', 1)], source='fixture', data_contract=DATA_CONTRACT)
+    rendered = (tmp_path / 'DEV_BRIEF.md').read_text()
+    assert all(f'`{field}`' in rendered and answer in rendered for field, answer in DATA_CONTRACT.items())
+    assert '教师模型、外部伪标签、特征拟合、校准器、二阶段元模型均须折隔离' in rendered
+    memo = (tmp_path / 'GM_MEMO.md').read_text()
+    assert all(term in memo for term in ('Loss', 'RealMLP/TabM', '反向消融', 'MRR@K/MAP@K'))

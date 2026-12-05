@@ -104,14 +104,30 @@ def local_path(root: Path, name: str) -> Path:
     return candidate
 
 
+NOTE_FIELDS = ('competing_explanation', 'revisit_when')
+PREDICTION_FIELDS = ('oof_path', 'test_pred_path')
+
+
+def experiment_notes(row):
+    notes = {key: row[key] for key in NOTE_FIELDS if row.get(key) is not None}
+    if any(not isinstance(value, str) for value in notes.values()):
+        raise ValueError('experiment notes must be strings')
+    return notes
+
+
 def check_return(workspace: Path, request: dict) -> tuple[Path, Path]:
-    if not isinstance(request, dict) or set(request) - {'artifact', 'entry', 'line_id', 'evidence'}:
-        raise ValueError('return accepts artifact, entry, line_id and evidence only')
+    fields = {'artifact', 'entry', 'line_id', 'evidence', *NOTE_FIELDS, *PREDICTION_FIELDS}
+    if not isinstance(request, dict) or set(request) - fields:
+        raise ValueError('return contains unsupported fields')
+    experiment_notes(request)
     if not isinstance(request.get('line_id'), str) or not request['line_id'].strip():
         raise ValueError('a Host line_id is required')
     evidence = request.get('evidence', [])
     if not isinstance(evidence, list) or any(not local_path(workspace, item).is_file() for item in evidence):
         raise ValueError('evidence must list local files')
+    for key in PREDICTION_FIELDS:
+        if request.get(key) is not None and not local_path(workspace, request[key]).is_file():
+            raise ValueError(f'{key} must name a workspace file')
     artifact = local_path(workspace, request.get('artifact'))
     entry = local_path(artifact, request.get('entry')) if artifact.is_dir() else artifact
     if not entry.is_file() or (artifact.is_file() and request.get('entry') != artifact.name):
@@ -143,6 +159,8 @@ class Candidate:
     entry_sha256: str
     entry: str
     agent_evidence: list[str]
+    oof_path: str | None = None
+    test_pred_path: str | None = None
 
 
 @dataclass(frozen=True)

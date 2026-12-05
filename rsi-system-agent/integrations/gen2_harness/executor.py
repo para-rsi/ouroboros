@@ -40,6 +40,7 @@ class NativeExecutor:
         require(engine in {'codex', 'pi'}, 'unknown executor')
         self.engine, self.audit_root, self.tool_inventory = engine, audit_root.resolve(), tool_inventory
         self.session_id, self.receipt = None, None
+        self.codex_input_total = 0
 
     def isolated_launch(self, role_spec: RoleSpec, sandbox_cfg: SandboxConfig) -> dict:
         require(self.receipt is None, 'a native adapter owns one session')
@@ -121,6 +122,7 @@ class NativeExecutor:
         used = set()
         completed = native_failure = False
         pi_end = None
+        input_tokens = 0
         with log.open(encoding='utf-8', errors='replace', newline='\n') as stream:
             for line in stream:
                 if not line.endswith('\n'):
@@ -139,7 +141,20 @@ class NativeExecutor:
                         self.session_id = self.session_id or thread
                     elif kind in {'turn.completed', 'turn.failed'}:
                         completed = kind == 'turn.completed'
+                        usage = event.get('usage')
+                        total = usage.get('input_tokens') if isinstance(usage, dict) else None
+                        if type(total) is int and total >= self.codex_input_total:
+                            # The native terminal event reports the thread total, including on resume.
+                            input_tokens = total - self.codex_input_total
+                            self.codex_input_total = total
                         break
+                elif kind == 'message_end':
+                    message = event.get('message')
+                    usage = message.get('usage') if isinstance(message, dict) and message.get('role') == 'assistant' else None
+                    if isinstance(usage, dict):
+                        counts = [usage.get(key, 0) for key in ('input', 'cacheRead', 'cacheWrite')]
+                        if all(type(count) is int and count >= 0 for count in counts):
+                            input_tokens = max(input_tokens, sum(counts))
                 elif kind == 'agent_end' and pi_end is None and event.get('willRetry') is False:
                     messages = event.get('messages')
                     assistants = [message for message in messages if isinstance(message, dict)
@@ -165,7 +180,8 @@ class NativeExecutor:
         reason = None if status == 'ok' else ('timeout' if exit_code == 124 else 'native_exit' if exit_code else 'native_terminal')
         self.receipt = {'role': self.role.name, 'engine': self.engine, 'session_id': self.session_id,
                         'status': status, 'exit_code': exit_code, 'reason': reason,
-                        'seconds': time.monotonic() - started, 'transcript': str(log), 'tools': tools,
+                        'seconds': time.monotonic() - started, 'input_tokens': input_tokens if input_tokens > 0 else None,
+                        'transcript': str(log), 'tools': tools,
                         'isolation': self.isolation, 'resources': self.box.resource_policy}
         write_json(audit / 'EXECUTION.json', self.receipt)
         return self.receipt

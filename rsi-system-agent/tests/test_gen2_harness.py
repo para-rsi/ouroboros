@@ -145,7 +145,9 @@ def test_deadline_live_and_replay():
 
 
 @pytest.mark.parametrize('patch', [{'score': .9}, {'parent': 'spoof'}, {'entry_sha256': 'fake'},
-                                  {'artifact': '../ruler'}, {'entry': '/etc/passwd'}, {'evidence': ['../ruler/score.py']}])
+                                  {'artifact': '../ruler'}, {'entry': '/etc/passwd'}, {'evidence': ['../ruler/score.py']},
+                                  {'oof_path': '../ruler/score.py'}, {'test_pred_path': 'missing.csv'},
+                                  {'oof_path': 'seed'}, {'revisit_when': ['more rows']}])
 def test_agent_cannot_write_authority_fields_or_escape(run, patch):
     host, work, _, _, _ = run
     row = host.evaluate(work, {**{'artifact': 'seed', 'entry': 'main', 'line_id': 'seed'}, **patch})
@@ -294,6 +296,32 @@ def test_hash_portfolio_and_freeze(run):
         host.promote(ids['stable'])
 
 
+def test_selection_loss_retains_best_valid_score_seen(run):
+    host, _, _, submit, t0 = run
+    host.line('uncertain', parent=t0, error_id='E01')
+    best = submit('uncertain', target=.90)
+    assert best['status'] == 'inconclusive'
+    host.line('verified', parent=t0, error_id='E01')
+    selected = submit('verified', family='B', target=.75, exact=True)
+    host.line('other-ruler', parent=t0, error_id='E01')
+    submit('other-ruler', proxy=.99, exact=True)
+    final = host.closeout()
+    assert final['best_seen_candidate'] == best['Candidate']['id']
+    assert final['selected_primary'] == selected['Candidate']['id'] == final['refs'][0]
+    assert final['selection_loss'] == pytest.approx(.15)
+
+
+def test_selection_loss_minimizes_only_probe_accepted_scores(tmp_path):
+    ledger = Ledger(tmp_path / 'host')
+    for ref, score, probe in [('invalid-delivery', .1, 'invalid'), ('best', .2, 'ok'), ('selected', .3, 'ok')]:
+        ledger.log('evaluate', Candidate={'id': ref}, Evidence={'target': score}, status='inconclusive', opportunities=[])
+        ledger.log('judge', candidate_id=ref, mode='probe', status=probe)
+    result = ledger.selection_accounting(dict(ref='selected', ruler='target', public_score=.3), -1, require_probe=True)
+    assert result['best_seen_candidate'] == 'best'
+    assert result['selection_loss'] == pytest.approx(.1)
+    ledger.ownership.close()
+
+
 def test_help_plugin_and_measured_brief(tmp_path):
     case = tmp_path / 'case'
     brief = write_briefs(case, [('north', 2), ('north', -4), ('less', 1), ('less', float('nan'))], source='development')
@@ -335,6 +363,31 @@ def test_seed_line_is_frozen_and_agent_evidence_is_copied(run):
     receipt = host.evaluate(work, {'line_id': 'legit', 'artifact': 'legit', 'entry': 'main', 'evidence': ['notes.md']})
     (work / 'notes.md').write_text('edited after return')
     assert (host.root / receipt['Candidate']['agent_evidence'][0]).read_text() == 'paired residual observations'
+
+
+def test_experiment_notes_and_predictions_survive_workspace_edits(run):
+    host, work, _, _, t0 = run
+    host.line('trial', parent=t0, error_id='E01', competing_explanation='calendar', revisit_when='more weekdays')
+    assert host.ledger.of('line')[-1]['competing_explanation'] == 'calendar'
+    request = dict(line_id='trial', artifact='candidate.py', entry='candidate.py', oof_path='valid.csv',
+                   test_pred_path='test.csv', competing_explanation='station mix', revisit_when='new time fold')
+    failed = host.evaluate(work, request)
+    assert failed['status'] == 'invalid' and failed['revisit_when'] == 'new time fold'
+    (work / 'candidate.py').write_text('{"target":0.77}')
+    (work / 'valid.csv').write_text('fold,id,pred\n2,17,0.1\n')
+    (work / 'test.csv').write_text('id,pred\n18,0.2\n')
+    (work / 'linked.csv').symlink_to(work / 'valid.csv')
+    assert host.evaluate(work, {**request, 'oof_path': 'linked.csv'})['status'] == 'invalid'
+    receipt = host.evaluate(work, request)
+    assert receipt['status'] == 'inconclusive'
+    for key in ('oof_path', 'test_pred_path'):
+        source = work / request[key]
+        original = source.read_bytes()
+        source.unlink()
+        assert (host.root / receipt['Candidate'][key]).read_bytes() == original
+    assert host.ledger.of('evaluate')[-1]['competing_explanation'] == 'station mix'
+    assert host.ledger.of('line')[-1]['revisit_when'] == 'more weekdays'
+    assert host.ledger.of('evaluate')[-1]['revisit_when'] == 'new time fold'
 
 
 def test_platform_confirmation_counts_once_after_seal(run):
@@ -770,3 +823,17 @@ def test_telemetry_handoff_carries_objective_fields_and_stall_count():
     assert telemetry == {'stalled_rounds': 2, 'exit_code': 0, 'error_code': None, 'turn_seconds': .4,
                          'evaluation_seconds': .7, 'metrics': {'target': .78}, 'diff_path': '/work/ENTRY.diff'}
     assert turn_telemetry(2, turn, None, improved=True)['stalled_rounds'] == 0
+
+
+def test_cold_restart_requires_stall_and_strict_growth_when_metered(run):
+    host, _, _, _, _ = run
+    turn = {'seconds': .4, 'input_tokens': 100, 'transcript': 'private'}
+    first = turn_telemetry(0, turn, None)
+    assert first['baseline_input_tokens'] == 100 and not host.cold_restart(first)
+    capped = turn_telemetry(1, {**turn, 'input_tokens': 150}, None, baseline_input_tokens=100)
+    assert not host.cold_restart(capped)
+    bloated = turn_telemetry(2, {**turn, 'input_tokens': 151}, None, baseline_input_tokens=100)
+    assert not host.cold_restart({**bloated, 'stalled_rounds': 1})
+    assert host.cold_restart(bloated)
+    assert 'transcript' not in host.ledger.of('cold_restart')[-1]
+    assert host.cold_restart({'stalled_rounds': 2})

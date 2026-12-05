@@ -307,6 +307,7 @@ def test_real_frozen_pi_and_codex_start_and_resume_without_remote_services(roots
             assert first['status'] == 'ok' and first['exit_code'] == 0
             resumed = adapter.resume(first['session_id'], NATIVE_PROMPTS[1])
             assert resumed['status'] == 'ok' and resumed['exit_code'] == 0 and resumed['session_id'] == first['session_id']
+            assert first['input_tokens'] == resumed['input_tokens'] == 3
             assert resumed_context(requests, engine)
         assert (work / 'extension-ok').read_text() == 'yes'
         assert 'gen2-test-skill' in json.dumps(requests[0][1])
