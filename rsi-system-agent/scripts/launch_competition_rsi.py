@@ -745,6 +745,95 @@ def _initialize_competition_tree(args, run_root: Path, tree_path: Path) -> str |
     return None
 
 
+def _run_adversarial_split_preflight(args, run_root: Path) -> tuple[dict, list[str]]:
+    """Run optional pre-launch adversarial train/test shift check and enforce warn/block gates."""
+    train_data = getattr(args, "train_data", None)
+    test_data = getattr(args, "test_data", None)
+    if not train_data and not test_data:
+        return {"ok": True, "status": "skipped_not_configured"}, []
+    if not train_data or not test_data:
+        raise SystemExit("Both --train-data and --test-data must be provided together for adversarial split check")
+
+    warn_thr = float(getattr(args, "adversarial_warn", 0.75))
+    block_thr = float(getattr(args, "adversarial_block", 0.90))
+    ack_reason = str(getattr(args, "ack_adversarial_shift", "") or "").strip()
+    target_cols = list(getattr(args, "adversarial_target_col", None) or [])
+    out_path = run_root / "ADVERSARIAL_CHECK.json"
+
+    has_inproc_deps = False
+    try:
+        import pandas  # noqa: F401
+        try:
+            import lightgbm  # noqa: F401
+        except ImportError:
+            import sklearn.ensemble  # noqa: F401
+        has_inproc_deps = True
+    except ImportError:
+        has_inproc_deps = False
+
+    if has_inproc_deps:
+        adv_mod = _load_sibling_module("adversarial_split_check")
+        res = adv_mod.run_adversarial_split_check(
+            train_data,
+            test_data,
+            target_cols=target_cols,
+            warn_threshold=warn_thr,
+            block_threshold=block_thr,
+            ack_reason=ack_reason,
+            output_path=out_path,
+        )
+    else:
+        script_path = Path(__file__).resolve().with_name("adversarial_split_check.py")
+        py_bin = Path(getattr(args, "host_python", DEFAULT_HOST_PYTHON))
+        runner_py = str(py_bin) if py_bin.is_file() else sys.executable
+        cmd = [
+            runner_py,
+            "-B",
+            str(script_path),
+            "--train", str(train_data),
+            "--test", str(test_data),
+            "--warn-threshold", str(warn_thr),
+            "--block-threshold", str(block_thr),
+            "--output", str(out_path),
+        ]
+        for tc in target_cols:
+            cmd.extend(["--target-col", str(tc)])
+        if ack_reason:
+            cmd.extend(["--ack-adversarial-shift", ack_reason])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if not out_path.is_file():
+            raise RuntimeError(
+                f"Adversarial split check failed to produce {out_path} (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[:400]}"
+            )
+        res = json.loads(out_path.read_text(encoding="utf-8"))
+
+    res["output_path"] = str(out_path)
+    status = str(res.get("status") or "")
+    top_cols = ", ".join(res.get("top_columns") or []) or "(none)"
+    auc = res.get("auc")
+    warnings_out: list[str] = []
+    if status == "blocked":
+        raise RuntimeError(
+            f"Adversarial train/test shift check BLOCKED launch: ROC-AUC={auc} >= {block_thr} "
+            f"(top columns: {top_cols}; report: {out_path}). "
+            "Verify your validation split and pass --ack-adversarial-shift '<reason>' to proceed."
+        )
+    if status == "acknowledged":
+        warnings_out.append(
+            f"Adversarial train/test shift ROC-AUC={auc} >= {block_thr} (top columns: {top_cols}) "
+            f"acknowledged via --ack-adversarial-shift: {ack_reason}"
+        )
+    elif status == "warning":
+        warnings_out.append(
+            f"Adversarial train/test shift warning: ROC-AUC={auc} >= {warn_thr} "
+            f"(top columns: {top_cols}; report: {out_path})"
+        )
+    elif status == "timeout":
+        warnings_out.append(f"Adversarial train/test shift check timed out (report: {out_path})")
+    return res, warnings_out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     u_modes = ("auto", "off", "tree-only", "full")
@@ -780,6 +869,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("max", "min"), default="max")
     ap.add_argument("--submission-filename", default="submission.csv")
     ap.add_argument("--forbid-pattern", action="append", default=[])
+    ap.add_argument("--train-data", type=Path, default=None, help="Optional train table/dir for pre-launch adversarial train/test shift check")
+    ap.add_argument("--test-data", type=Path, default=None, help="Optional test table/dir for pre-launch adversarial train/test shift check")
+    ap.add_argument("--adversarial-target-col", action="append", default=[], help="Optional target column(s) to exclude from adversarial split check")
+    ap.add_argument("--adversarial-warn", type=float, default=0.75, help="Adversarial train/test ROC-AUC warning threshold (default 0.75)")
+    ap.add_argument("--adversarial-block", type=float, default=0.90, help="Adversarial train/test ROC-AUC block threshold (default 0.90)")
+    ap.add_argument("--ack-adversarial-shift", default="", help="Human confirmation reason to bypass >=block adversarial shift gate")
     ap.add_argument("--require-sota-sources", action="store_true", help="Enforce Type C delivery retains startpoint upstream sources and GPU flag")
     ap.add_argument("--readonly-path", action="append", default=[])
     ap.add_argument(
@@ -861,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
             attr = key.replace("-", "_")
             if attr not in values or attr in explicit:
                 continue
-            if isinstance(values[attr], Path) or attr in ("run_dir", "baseline_dir", "goal_md", "score_probe_candidate"):
+            if isinstance(values[attr], Path) or attr in ("run_dir", "baseline_dir", "goal_md", "score_probe_candidate", "train_data", "test_data"):
                 value = Path(value) if value else None
             values[attr] = value
     args = argparse.Namespace(**(values | explicit))
@@ -891,6 +986,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.gpu_host and not args.gpu_pool_policy:
         args.gpu_pool_policy = str(build_dynamic_gpu_pool_policy(run_root, args.gpu_host, args.exclude_gpu_index))
     checks = _preflight_four_point(args, args.host_source)
+    adv_warnings: list[str] = []
+    if getattr(args, "train_data", None) or getattr(args, "test_data", None):
+        adv_res, adv_warnings = _run_adversarial_split_preflight(args, run_root)
+        checks["adversarial_split_check"] = adv_res
     g16_local_paths: list[str | Path] = [run_root, *args.readonly_path, *args.anchor_readonly_path]
     if any(str(p).startswith("/mnt/") for p in g16_local_paths) or Path("/mnt/zt").exists() or Path("/mnt/disk3").exists():
         checks["gpu16_local_anchors"] = competition_preflight.validate_gpu16_local_anchors(
@@ -944,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
     live_q = checks.get("kaggle_quota") if isinstance(checks.get("kaggle_quota"), dict) else {}
     if live_q.get("is_kernels_only") is False:
         cfg["mid_submissions"]["is_kernels_only"] = False
-    config_warnings = detect_config_warnings(cfg)
+    config_warnings = [*adv_warnings, *detect_config_warnings(cfg)]
     if (
         args.mid_cap is not None
         and float(args.hours) >= 6.0
