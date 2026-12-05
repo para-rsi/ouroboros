@@ -8,6 +8,7 @@ import re
 import shutil
 import time
 
+from rsi_agent import director_help
 from rsi_agent.bridge import process_identity, read_json
 from rsi_agent.director_outcomes import TERMINAL
 
@@ -146,6 +147,13 @@ def _slim_competition_feedback(controller, feedback, candidate_pool=None):
             active_items.append((tid, view))
     terminal_items.sort(key=_terminal_recency_key)
     recent_tids = {tid for _, tid, _ in terminal_items[-3:]}
+    help_ctx = controller.director_help_context() if hasattr(controller, 'director_help_context') else None
+    pending_resume_tids = {
+        str(item.get('task_id') or '')
+        for item in ((help_ctx or {}).get('resolved_pending_resume') or [])
+        if item.get('task_id')
+    }
+    recent_tids |= pending_resume_tids
 
     def _compact_view(view, *, is_terminal):
         out = {'status': view.get('status')}
@@ -227,7 +235,10 @@ def _slim_competition_feedback(controller, feedback, candidate_pool=None):
         slim_fb[tid] = _compact_view(view, is_terminal=False)
     for _, tid, view in terminal_items:
         if tid in recent_tids:
-            slim_fb[tid] = _compact_view(view, is_terminal=True)
+            slim_row = _compact_view(view, is_terminal=True)
+            if tid in pending_resume_tids:
+                slim_row['help_request_status'] = 'resolved_pending_resume'
+            slim_fb[tid] = slim_row
         else:
             slim_fb[tid] = _one_line_terminal(view)
     return slim_fb, 0
@@ -635,6 +646,9 @@ def _render_competition_prompt(controller, role_text, context):
         dynamic_sections.append('## Director 外部记忆 (DIRECTOR_NOTES.md)\n\n' + str(notes_md).strip())
     if board_tail and str(board_tail).strip():
         dynamic_sections.append('## 共享进展板摘要 (BOARD.md)\n\n' + str(board_tail).strip())
+    help_md = director_help.render_help_markdown(slim.get('help_requests'))
+    if help_md:
+        dynamic_sections.append('## 求助通道与待续任务 (Help Requests)\n\n' + help_md)
     if brief_md and str(brief_md).strip():
         dynamic_sections.append(str(brief_md).strip())
     dynamic_sections.append('## 运行态上下文 (JSON)\n\n```json\n' + json.dumps(slim, ensure_ascii=False) + '\n```')

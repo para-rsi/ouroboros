@@ -24,6 +24,7 @@ from rsi_agent import (
     director_artifacts,
     director_context,
     director_evaluation,
+    director_help,
     director_inputs,
     director_native,
     director_ranking,
@@ -250,6 +251,11 @@ class Controller:
     finish_return = director_evaluation.finish_return
     evaluate_final_once = director_evaluation.evaluate_final_once
 
+    record_blocked_help_request = director_help.record_blocked_help_request
+    sync_help_requests = director_help.sync_help_requests
+    mark_help_requests_resumed = director_help.mark_help_requests_resumed
+    director_help_context = director_help.director_help_context
+
     def _primary_score(self, result):
         return director_ranking.primary_score(self.config, result)
 
@@ -278,6 +284,7 @@ class Controller:
             timing=self._mid_timing_facts() if self._is_competition() else None,
             granularity=self._task_granularity_stats(),
             gpu_stats=self._gpu_idle_stats(),
+            help_ctx=self.director_help_context(),
         )
         (board_dir / 'BOARD.md').write_text(content, encoding='utf-8')
         (live / 'BOARD.md').write_text(content, encoding='utf-8')
@@ -1374,6 +1381,7 @@ class Controller:
                 if self.state['status'] == 'running' and (self.state['phase']=='research' or self.config['condition'] in ('S','I')):
                     self.start_pending()
                 if self.state['status'] == 'running':
+                    self.sync_help_requests(wake_director=True)
                     self.poll_async_research()
                     self.plugins.dispatch_hook('on_tick', self)
                 self.publish_live()

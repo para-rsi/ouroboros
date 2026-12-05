@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 import uuid
 
-from rsi_agent import director_views
+from rsi_agent import director_help, director_views
 from rsi_agent.bridge import read_json
 from rsi_agent.director_native import stop_owned
 from rsi_agent.plugins.transport_recovery import defer_transport_retry, native_session
@@ -362,6 +362,9 @@ def start_director(controller):
         except (OSError, ValueError, TypeError):
             pass
     controller.plugins.dispatch_hook('on_build_director_context', controller, context)
+    help_ctx = controller.director_help_context() if hasattr(controller, 'director_help_context') else None
+    if help_ctx:
+        context['help_requests'] = help_ctx
     if not controller._mid_enabled() and 'mid_submissions' not in context:
         context['mid_submissions'] = {
             'enabled': False,
@@ -372,7 +375,7 @@ def start_director(controller):
     if goal_file.is_file():
         context['goal_md'] = goal_file.read_text(encoding='utf-8')
     if controller._is_competition():
-        context['two_anchor_brief_md'] = director_views.render_two_anchor_brief(config=controller.config, state=controller.state, ranking=ranking, health=health, budget=context['remaining_budget'], gpu_stats=gpu_stats, mid_feedback=context.get('mid_submissions') or context.get('mid_feedback'), root=controller.root)
+        context['two_anchor_brief_md'] = director_views.render_two_anchor_brief(config=controller.config, state=controller.state, ranking=ranking, health=health, budget=context['remaining_budget'], gpu_stats=gpu_stats, mid_feedback=context.get('mid_submissions') or context.get('mid_feedback'), root=controller.root, extra_notes=director_help.render_help_brief_lines(help_ctx))
         prior_docs = controller._collect_prior_findings_docs()
         if prior_docs:
             context['prior_findings_docs'] = prior_docs
@@ -495,8 +498,10 @@ def start_director(controller):
             delta_ctx['exploration_health'] = context['exploration_health']
         if 'archive_frontier' in context:
             delta_ctx['archive_frontier'] = context['archive_frontier']
+        if 'help_requests' in context:
+            delta_ctx['help_requests'] = context['help_requests']
         if controller._is_competition():
-            delta_ctx = {k: delta_ctx[k] for k in ('delta_update', 'revision', 'previous_revision', 'phase', 'decision_path', 'director_notes_path', 'live_state_path', 'live_budget_path') if k in delta_ctx} | {k: delta_ctx[k] for k in ('active_tasks', 'changed_tasks', 'new_candidates', 'last_rejection', 'session_context_tokens', 'session_rotation_limit', 'handbook_consolidation_hint') if delta_ctx.get(k)} | ({'board_path': context['shared_board_path']} if context.get('shared_board_path') else {})
+            delta_ctx = {k: delta_ctx[k] for k in ('delta_update', 'revision', 'previous_revision', 'phase', 'decision_path', 'director_notes_path', 'live_state_path', 'live_budget_path') if k in delta_ctx} | {k: delta_ctx[k] for k in ('active_tasks', 'changed_tasks', 'new_candidates', 'help_requests', 'last_rejection', 'session_context_tokens', 'session_rotation_limit', 'handbook_consolidation_hint') if delta_ctx.get(k)} | ({'board_path': context['shared_board_path']} if context.get('shared_board_path') else {})
         prev_research_ids = set(prev_ds.get('seen_research_ids') or [])
         new_research_ids = [rid for rid in seen_research_ids if rid not in prev_research_ids]
         if context.get('research_archive_md') and (

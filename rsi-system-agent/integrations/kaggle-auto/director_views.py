@@ -511,7 +511,7 @@ def _gpu_idle_stats(controller):
 
 
 def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, diagnostics,
-                        timing, granularity, gpu_stats):
+                        timing, granularity, gpu_stats, help_ctx=None):
     dg = diagnostics
     gran = granularity
     noop_of = health['noop_of']
@@ -725,6 +725,11 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             body_lines.append(
                 f"| {fe['family']} | {fe['id']} | {fe['local_dev']:.6f} | {fe['diversity']} | {fe['artifact']} |"
             )
+    if help_ctx:
+        from rsi_agent import director_help
+        help_md = director_help.render_help_markdown(help_ctx)
+        if help_md:
+            body_lines += ['', '## Help Requests', '', help_md]
     return '\n'.join(body_lines) + '\n'
 
 
