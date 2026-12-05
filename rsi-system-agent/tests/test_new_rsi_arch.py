@@ -677,16 +677,31 @@ class TestP02VersionExactUpstreamDependencyHandoff(unittest.TestCase):
             self.assertIn(str(up_ws.resolve()), spec_down['readonly'])
             self.assertNotIn(str(up_ws.resolve()), spec_green['readonly'])
 
-    @unittest.skipUnless(WAVE3_EEG_SINGLE.is_dir() and WAVE3_EEG_CROSS.is_dir(), 'Wave-3 runs not present')
     def test_wave3_replays_t21_t6_and_version_exact_t18_1(self):
         t14_ws = WAVE3_EEG_SINGLE / 'gpu-runtime/workspaces/t14-causal-mirepnet-repl-6dc292c1-8e89-4cc9-bb15-42453b096951'
         t3_ws = WAVE3_EEG_CROSS / 'gpu-runtime/workspaces/t3-conformer-gpu-9039ab52-0bd4-4862-a8a6-f8d07714d115'
         t18_ws = WAVE3_EEG_CROSS / 'gpu-runtime/workspaces/t18-random-kernels-1b643de7-3627-4ccd-bc08-481607a0b6a0'
         t18_c1 = WAVE3_EEG_CROSS / 'run/candidates/t18-random-kernels-1/dev_oof.csv'
-        self.assertTrue(t18_c1.is_file() and (t18_ws / 'dev_oof.csv').is_file())
+        t14_c1 = WAVE3_EEG_SINGLE / 'run/candidates/t14-causal-mirepnet-replay-1/dev_oof_causal.csv'
+        t3_c1 = WAVE3_EEG_CROSS / 'run/candidates/t3-conformer-gpu-1/dev_oof.csv'
+        t14_files = ('raw_logits.pkl', 'eval_causal.py')
+        t3_files = ('cache/deep_gpu/oof.npz', 'cache/deep_gpu/test.npz', 'delivery/dev_oof.csv')
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            inputs = [t18_c1, t18_ws / 'dev_oof.csv', t14_c1, t3_c1,
+                      *(t14_ws / name for name in t14_files), *(t3_ws / name for name in t3_files)]
+            if not all(path.is_file() for path in inputs):
+                # Reproduce the archived layout with distinct candidate and workspace bytes.
+                fixture = root / 'handoff-fixture'
+                t14_ws, t3_ws, t18_ws = (fixture / 'workspaces' / name for name in ('t14', 't3', 't18'))
+                t14_c1, t3_c1, t18_c1 = (fixture / 'candidates' / name / 'dev_oof.csv'
+                                         for name in ('t14-1', 't3-1', 't18-1'))
+                inputs = [t18_c1, t18_ws / 'dev_oof.csv', t14_c1, t3_c1,
+                          *(t14_ws / name for name in t14_files), *(t3_ws / name for name in t3_files)]
+                for path in inputs:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(str(path.relative_to(fixture)), encoding='utf-8')
             cfg = _sim_cfg(root)
             cfg['max_executors'] = 3
             cfg['simulation'] = {'tasks': {
@@ -699,12 +714,12 @@ class TestP02VersionExactUpstreamDependencyHandoff(unittest.TestCase):
             ctrl.state['tasks']['t14-causal-mirepnet-replay'] = {'status': 'completed', 'workspace': str(t14_ws), 'task': {'id': 't14-causal-mirepnet-replay'}}
             ctrl.state['candidates'].append({
                 'id': 't14-causal-mirepnet-replay:1', 'task_id': 't14-causal-mirepnet-replay',
-                'return': {'status': 'completed', 'candidate': {'path': str(WAVE3_EEG_SINGLE / 'run/candidates/t14-causal-mirepnet-replay-1/dev_oof_causal.csv')}, 'evaluation': {'config': {}, 'results': {'score': 0.848352}}},
+                'return': {'status': 'completed', 'candidate': {'path': str(t14_c1)}, 'evaluation': {'config': {}, 'results': {'score': 0.848352}}},
             })
             ctrl.state['tasks']['t3-conformer-gpu'] = {'status': 'completed', 'workspace': str(t3_ws), 'task': {'id': 't3-conformer-gpu'}}
             ctrl.state['candidates'].append({
                 'id': 't3-conformer-gpu:1', 'task_id': 't3-conformer-gpu',
-                'return': {'status': 'completed', 'candidate': {'path': str(WAVE3_EEG_CROSS / 'run/candidates/t3-conformer-gpu-1/dev_oof.csv')}, 'evaluation': {'config': {}, 'results': {'score': 0.82}}},
+                'return': {'status': 'completed', 'candidate': {'path': str(t3_c1)}, 'evaluation': {'config': {}, 'results': {'score': 0.82}}},
             })
             ctrl.state['tasks']['t18-random-kernels'] = {'status': 'completed', 'workspace': str(t18_ws), 'task': {'id': 't18-random-kernels'}}
             ctrl.state['candidates'].append({
@@ -1536,6 +1551,14 @@ class TestDirectorContextSlimming(unittest.TestCase):
                 ctrl = _clone_frozen_run_metadata(WAVE3_EEG_CROSS, Path(td))
                 de_plugin = ctrl.plugins.get('deanchor_inspirations')
                 if de_plugin:
+                    from rsi_agent.plugins.deanchor_inspirations import _list_inheritable_files
+                    upstream = ctrl.state['tasks']['t7-physionet-transfer']
+                    existing = _list_inheritable_files(Path(upstream['workspace']))
+                    if not existing:
+                        workspace = Path(td) / 't7-workspace'
+                        workspace.mkdir()
+                        (workspace / 'model.py').write_text('def predict(): return 0\n', encoding='utf-8')
+                        upstream['workspace'] = str(workspace)
                     de_plugin.on_build_director_context(ctrl, ctx18)
                 slim18_prompt = ctrl._render_competition_prompt('# Director Role', ctx18)
                 slim18 = json.loads(slim18_prompt.rsplit('```json\n', 1)[1].rsplit('\n```', 1)[0])

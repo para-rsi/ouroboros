@@ -7,15 +7,13 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KA_DIR = REPO_ROOT / "integrations" / "kaggle-auto"
-if str(KA_DIR) not in sys.path:
-    sys.path.insert(0, str(KA_DIR))
-
-import outer_u_v3  # noqa: E402
-
-outer_u_v3.ensure_checkout_import_binding(REPO_ROOT)
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None, defaults=None) -> argparse.Namespace:
+    """Parse legacy flags without loading or running the Outer U engine."""
+    def default(name):
+        return getattr(defaults, f"DEFAULT_{name}", None)
+
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -35,13 +33,13 @@ def main(argv: list[str] | None = None) -> int:
         ("--no-web-research-mcp", dict(dest="enable_web_research_mcp", action="store_false", default=True)),
         ("--offline", dict(action="store_true")),
         ("--prior-tree", dict(type=Path, default=None)), ("--competition-tree-out", dict(type=Path, default=None)),
-        ("--timeout-seconds", dict(type=float, default=outer_u_v3.DEFAULT_TURN_TIMEOUT_SEC)),
-        ("--max-turns", dict(type=int, default=outer_u_v3.DEFAULT_MAX_TURNS)),
+        ("--timeout-seconds", dict(type=float, default=default("TURN_TIMEOUT_SEC"))),
+        ("--max-turns", dict(type=int, default=default("MAX_TURNS"))),
         ("--executor", dict(choices=("codex", "claude"), default="codex")), ("--model", dict(default="gpt-6.2-astra")),
         ("--auth-mode", dict(choices=("chatgpt", "gateway"), default="chatgpt")),
-        ("--host-source", dict(type=Path, default=outer_u_v3.DEFAULT_HOST_SOURCE)),
-        ("--host-python", dict(type=Path, default=outer_u_v3.DEFAULT_HOST_PYTHON)),
-        ("--agent-python", dict(type=Path, default=outer_u_v3.DEFAULT_AGENT_PYTHON)),
+        ("--host-source", dict(type=Path, default=default("HOST_SOURCE"))),
+        ("--host-python", dict(type=Path, default=default("HOST_PYTHON"))),
+        ("--agent-python", dict(type=Path, default=default("AGENT_PYTHON"))),
         ("--host-env-file", dict(type=Path, default=None)), ("--gateway-port", dict(type=int, default=None)),
     ):
         p_run.add_argument(flag, **kw)
@@ -51,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     p_in.add_argument("--delivery-dir", type=Path, required=True)
     p_in.add_argument("--forbid-pattern", action="append", default=[])
     p_in.add_argument("--holdout-fingerprints", type=Path, default=None)
-    p_in.add_argument("--host-python", type=Path, default=outer_u_v3.DEFAULT_HOST_PYTHON)
+    p_in.add_argument("--host-python", type=Path, default=default("HOST_PYTHON"))
 
     p_ws = sub.add_parser("workspace", help="Manage standalone u-workspace Git repo")
     p_ws.add_argument("action", choices=("init", "status", "promote", "rollback"))
@@ -59,7 +57,16 @@ def main(argv: list[str] | None = None) -> int:
     p_ws.add_argument("--branch", default="")
     p_ws.add_argument("--steps", type=int, default=1)
 
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if str(KA_DIR) not in sys.path:
+        sys.path.insert(0, str(KA_DIR))
+    import outer_u_v3
+
+    outer_u_v3.ensure_checkout_import_binding(REPO_ROOT)
+    args = parse_args(argv, outer_u_v3)
     if args.cmd == "run":
         res = outer_u_v3.run_outer_u_turn(
             competition=args.competition, round_id=args.round_id, evidence_rev=args.evidence_rev,

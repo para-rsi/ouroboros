@@ -185,6 +185,7 @@ class ModelBudget:
         self.owner_phases = {}
         self.owner_deadlines = {}
         self.owner_workspaces = {}
+        self.owner_invocations = {}
         self.task_api = None
         self.denied_owners = set()
         self.denied_reasons = {}
@@ -243,7 +244,7 @@ class ModelBudget:
                 self._last_fsync_epoch = now
 
     def record_external_usage(self, owner, model, usage, *, upstream='codex_subscription',
-                              started_epoch=None, ended_epoch=None):
+                              started_epoch=None, ended_epoch=None, session_id=None, native_invocation=None):
         """Record non-gateway CLI turn usage (e.g. Codex subscription) into COST.json."""
         if not isinstance(usage, dict):
             return None
@@ -282,6 +283,10 @@ class ModelBudget:
                 'model': model,
                 'usage_complete': True,
             }
+            if isinstance(session_id, str) and session_id:
+                record['session_id'] = session_id
+            if type(native_invocation) is int and native_invocation > 0:
+                record['native_invocation'] = native_invocation
             self.data['requests'].append(record)
             self.data['model_requests'] += 1
         self.save()
@@ -515,6 +520,8 @@ class ModelBudget:
             record = {'index': self.data['model_requests'] + 1, 'owner': owner,
                       'started_epoch': time.time(), 'request_bytes': size,
                       'finished': False, 'usage': {}}
+            if owner in self.owner_invocations:
+                record['native_invocation'] = self.owner_invocations[owner]
             model=model or self.config['model'].get('name','')
             max_output_tokens=max_output_tokens or self.config['budget'].get('max_output_tokens')
             record['effective_max_output_tokens'] = max_output_tokens

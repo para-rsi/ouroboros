@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -17,6 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _resolve_host_src(repo_root: Path) -> Path:
     """Locate sibling `rsi-research-host/src` across live checkout and `.worktrees/<name>` layouts."""
+    configured = os.environ.get('RSI_TEST_HOST_SRC')
+    if configured:
+        return Path(configured).resolve(strict=True)
     for base in (repo_root.parent, repo_root.parent.parent):
         cand = base / "rsi-research-host" / "src"
         if (cand / "rsi_ml" / "candidate_evaluation.py").is_file():
