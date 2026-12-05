@@ -7,8 +7,9 @@ from urllib.request import ProxyHandler, build_opener
 
 from integrations.gen2_ops._host import read_object, write_object
 
+from .cluster_probe import query_supervisor
 from .gpu_switch import IDLE_MIB, MIN_FREE_MIB, GpuSwitch
-from .presets import DISK4
+from .presets import DISK4, current_host
 
 HANDOFF_EXIT = 75
 TARGET_BUSY_EXIT = 76
@@ -46,15 +47,22 @@ def cockpit_probe(url):
             if isinstance(row, dict) and row.get('hostname') in SITES and isinstance(row.get('gpus'), list)}
 
 
-def ssh_probe(source):
-    """Fallback telemetry when Cockpit does not publish the machine inventory."""
+def site_probe(source):
+    """Read the other machines from the supervisor or an SSH-capable Host."""
+    smi = ['nvidia-smi', '--query-gpu=index,name,memory.used,memory.free', '--format=csv,noheader,nounits']
+    local = current_host()
     for name, site in SITES.items():
         if name == source:
             continue
-        command = (f'test -x {site.python_env}/bin/python && test -d {site.cuda_root} && '
-                   'nvidia-smi --query-gpu=index,name,memory.used,memory.free --format=csv,noheader,nounits')
+        if name == local:
+            if not (site.python_env / 'bin/python').is_file() or not site.cuda_root.is_dir():
+                continue
+            command = smi
+        else:
+            command = [*site.ssh, f'test -x {site.python_env}/bin/python && test -d {site.cuda_root} && ' + ' '.join(smi)]
         try:
-            result = subprocess.check_output([*site.ssh, command], text=True, timeout=5, stderr=subprocess.DEVNULL)
+            result = subprocess.check_output(command, text=True, timeout=5, stdin=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
             yield name, [dict(index=int(index), model=model.strip(), used_mib=int(used), free_mib=int(free))
                          for index, model, used, free in (row.split(',') for row in result.splitlines())]
         except (ValueError, OSError, subprocess.SubprocessError):
@@ -62,19 +70,21 @@ def ssh_probe(source):
 
 
 class HostHandoff:
-    def __init__(self, run_dir, hostname, gpu_index, *, probe=None, url=COCKPIT, shared_root=DISK4):
+    def __init__(self, run_dir, hostname, gpu_index, *, probe=None, url=COCKPIT, shared_root=DISK4, supervised=False):
         self.root = Path(run_dir).resolve()
         self.path = self.root / 'host/HANDOFF_REQUEST.json'
         self.hostname, self.index = hostname, gpu_index
-        self.probe = probe if probe is not None else lambda: self._probe(url)
+        self.probe = probe if probe is not None else lambda: self._probe(url, supervised)
         self.enabled = hostname in SITES and gpu_index is not None and self.root.is_relative_to(shared_root.resolve())
         self.pending = None
 
-    def _probe(self, url):
+    def _probe(self, url, supervised):
         try:
             return cockpit_probe(url)
         except (OSError, ValueError):
-            return dict(ssh_probe(self.hostname))
+            if supervised:
+                return query_supervisor(self.root, self.hostname)
+            return dict(site_probe(self.hostname))
 
     def request(self, reason):
         if self.pending is None and self.enabled:

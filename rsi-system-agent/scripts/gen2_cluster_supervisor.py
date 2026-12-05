@@ -12,13 +12,14 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / 'integrations'), str(REPO)]
 
 from integrations.gen2_ops._host import read_object, write_object
-from gen2_harness.host_handoff import HANDOFF_EXIT, SITES, TARGET_BUSY_EXIT
+from gen2_harness.cluster_probe import serve_cluster_probes
+from gen2_harness.host_handoff import HANDOFF_EXIT, SITES, TARGET_BUSY_EXIT, site_probe
 from gen2_harness.model_relay import ModelRelay
 from gen2_harness.presets import DISK4, current_host
 from gen2_harness.run_state import RunState
 
 LOCAL_FLAGS = {'--hostname', '--preferred-gpu-host', '--run-dir', '--resume-run-dir', '--gpu-index', '--gpu-policy',
-               '--python-env', '--cuda-root', '--gateway-socket', '--relay-audit-log', '--codex-tools-json'}
+               '--python-env', '--cuda-root', '--gateway-socket', '--relay-audit-log', '--codex-tools-json', '--cluster-supervised'}
 
 
 def run_worker(args, driver_args, key):
@@ -33,7 +34,7 @@ def run_worker(args, driver_args, key):
                         tool_inventory=inventory) as relay:
             thread = Thread(target=relay.serve_forever, daemon=True)
             thread.start()
-            launch = ['--hostname', site.hostname, '--preferred-gpu-host', site.hostname, '--cluster-handoff',
+            launch = ['--hostname', site.hostname, '--preferred-gpu-host', site.hostname, '--cluster-handoff', '--cluster-supervised',
                       '--gpu-policy', 'single_gpu_passthrough', '--gpu-index', str(args.gpu_index),
                       '--python-env', str(site.python_env), '--cuda-root', str(site.cuda_root),
                       '--gateway-socket', str(socket), '--relay-audit-log', str(audit),
@@ -63,7 +64,8 @@ def remote_worker(args, driver_args, key):
     else:
         ready = f'test -x {shlex.quote(worker[0])} && test -d {shlex.quote(str(site.cuda_root))}'
         command = [*site.ssh, f'{ready} || exit {TARGET_BUSY_EXIT}; exec {shlex.join(worker)}']
-    return subprocess.run(command, input=key + b'\n').returncode
+    with serve_cluster_probes(args.run_dir, args.hostname, lambda source: dict(site_probe(source))):
+        return subprocess.run(command, input=key + b'\n').returncode
 
 
 def supervise(args, driver_args, key, *, launch=remote_worker):

@@ -153,7 +153,7 @@ def run(args, site, root):
         args.run_state = state
         args.budget_seconds, args.replay_window_seconds = state.data['budget_seconds'], state.deadline.seal_window
         handoff = HostHandoff(root, site.hostname, policy.index, shared_root=site.disk4,
-                              url=getattr(args, 'cluster_machine_url', COCKPIT))
+                              url=getattr(args, 'cluster_machine_url', COCKPIT), supervised=getattr(args, 'cluster_supervised', False))
         args.handoff = handoff if getattr(args, 'cluster_handoff', False) else None
         arrival = handoff.arrival(state.data['session_id'], policy.index) if resume else None
         try:
@@ -503,6 +503,7 @@ def main():
     directories.add_argument('--resume-run-dir', type=Path, help='Resume an existing run with its original wall clock')
     parser.add_argument('--cluster-handoff', action='store_true', help='Allow a supervisor to resume on another machine')
     parser.add_argument('--cluster-machine-url', default=COCKPIT)
+    parser.add_argument('--cluster-supervised', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--enable-host-tool', choices=('install_packages', 'request_help'), action='append', default=[])
     parser.add_argument('--wheelhouse', type=Path, help='Host-approved offline wheels directory')
     parser.add_argument('--allowed-wheel', action='append', default=[], help='Allow one wheel basename from the wheelhouse')

@@ -6,6 +6,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from gen2_harness.cluster_probe import serve_cluster_probes
 from gen2_harness.contracts import LaunchConfig
 from gen2_harness.gates import Deadline
 from gen2_harness.host_handoff import HANDOFF_EXIT, HostHandoff, handoff_notice
@@ -148,6 +149,27 @@ def test_supervisor_restarts_on_gpu16_using_same_shared_run(tmp_path, monkeypatc
     busy = HostHandoff(root, 'gpu52', 0, probe=lambda: {'gpu52': machine_view['gpu52']}, shared_root=tmp_path)
     assert busy.request('No other machines available')['status'] == 'no_free_gpu_in_cluster'
     assert busy.write_request('shared-session', 0) is None
+
+
+def test_cockpit_failure_uses_shared_supervisor_probe_without_node_ssh(tmp_path, monkeypatch):
+    run = tmp_path / 'run'
+    (run / 'host').mkdir(parents=True)
+    calls = []
+
+    def unavailable(_):
+        raise OSError('fixture Cockpit endpoint unavailable')
+
+    def from_supervisor(source):
+        calls.append(source)
+        return {'gpu81': [dict(index=2, model='H100', used_mib=12, free_mib=79_000)]}
+
+    monkeypatch.setattr('gen2_harness.host_handoff.cockpit_probe', unavailable)
+    monkeypatch.setattr('gen2_harness.host_handoff.site_probe', lambda _: pytest.fail('SSH from compute node'))
+    monkeypatch.setattr('gen2_harness.gpu_switch.GpuSwitch._reservations', lambda _: ())
+    with serve_cluster_probes(run, 'gpu52', from_supervisor):
+        handoff = HostHandoff(run, 'gpu52', 0, shared_root=tmp_path, supervised=True)
+        decision = handoff.request('GPU contention')
+    assert calls == ['gpu52'] and (decision['target_host'], decision['target_gpu_index']) == ('gpu81', 2)
 
 
 def test_codex_rejects_invalid_tool_inventory_before_creating_run(tmp_path):

@@ -64,4 +64,4 @@ Codex 和显式 `--session-mode turns` 沿用分回合交付，`--turn-seconds` 
 
 ## 跨主机续跑
 
-`gen2_cluster_supervisor.py` 使用 stdin 中的一行 relay 凭据，通过固定快照启动或接力同一 `/mnt/zt/disk4` 运行目录。可用 `--driver` 指定接受同一续跑合同的比赛驱动。Host 先尝试当前主机的空卡，再按 GPU52、GPU16、GPU03、GPU81 的顺序检查其他主机。Cockpit 不提供机器清单时，由 Host 通过只读 SSH 采集空卡和本机运行时可用性。目标 Host 加锁后重新核实空卡，按本机 CUDA 13.2 或 CUDA 12.9 绑定工具链与 Python。共享 `/work`、原 Pi 状态和 Host 账本沿用，本地 `/scratch` 在目标机重建。已请求的 wheel 在目标环境重新解析和安装。
+`gen2_cluster_supervisor.py` 使用 stdin 中的一行 relay 凭据，通过固定快照启动或接力同一 `/mnt/zt/disk4` 运行目录。可用 `--driver` 指定接受同一续跑合同的比赛驱动。Host 先尝试当前主机的空卡，再按 GPU52、GPU16、GPU03、GPU81 的顺序检查其他主机。Cockpit 不提供机器清单时，由监督器按需在自己的 SSH 授权范围内采集空卡和本机运行时可用性，通过共享运行目录回给 Host。目标 Host 加锁后重新核实空卡，按本机 CUDA 13.2 或 CUDA 12.9 绑定工具链与 Python。共享 `/work`、原 Pi 状态和 Host 账本沿用，本地 `/scratch` 在目标机重建。已请求的 wheel 在目标环境重新解析和安装。
