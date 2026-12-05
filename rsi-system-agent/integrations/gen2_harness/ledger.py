@@ -1,7 +1,11 @@
 """Host-only append log, paired ruler calibration and live counters."""
 import fcntl
 import json
+import logging
+import os
 from pathlib import Path
+
+LOG = logging.getLogger(__name__)
 
 
 def write_json(path: Path, value) -> None:
@@ -11,8 +15,25 @@ def write_json(path: Path, value) -> None:
 
 
 def append(path: Path, event: dict) -> None:
-    with path.open('a') as stream:
+    with path.open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def read_events(path: Path) -> list[dict]:
+    events = []
+    if not path.exists():
+        return events
+    with path.open('r+b') as stream:
+        while raw := stream.readline():
+            if not raw.endswith(b'\n'):
+                stream.truncate(stream.tell() - len(raw))
+                os.fsync(stream.fileno())
+                LOG.warning('Discarded %d bytes from an incomplete ledger entry in %s', len(raw), path)
+                break
+            events.append(json.loads(raw))
+    return events
 
 
 class Ledger:
@@ -23,7 +44,7 @@ class Ledger:
         try:
             fcntl.flock(self.ownership, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.path = root / 'LEDGER.jsonl'
-            self.events = [json.loads(line) for line in self.path.read_text().splitlines()] if self.path.exists() else []
+            self.events = read_events(self.path)
             self.publish()
         except BaseException:
             self.ownership.close()
@@ -45,7 +66,8 @@ class Ledger:
     def canaries(self) -> dict:
         evaluations = self.of('evaluate')
         attempts = evaluations + self.of('tool')
-        failures = sum(event.get('status') == 'invalid' for event in attempts)
+        failures = sum(event.get('status') == 'invalid' or bool((event.get('measurement') or {}).get('invalid'))
+                       for event in attempts)
         opportunities = {ref for event in self.of('line') + self.of('explore') for ref in event['opportunities']}
         verified = [event for event in evaluations if event['status'] != 'invalid']
         submissions = {event['candidate_id'] for event in self.of('submission')}

@@ -6,13 +6,18 @@ import os
 from pathlib import Path
 import pwd
 import re
+import selectors
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from .contracts import local_path
 from .gates import require
 from .namespace_runtime import PORT
+from .presets import GpuPolicy
+from .resources import ResourceLimits, limited_command
 
 HERE = Path(__file__).resolve().parent
 GATEWAY_URL = f'http://127.0.0.1:{PORT}'
@@ -27,6 +32,10 @@ class SandboxConfig:
     forbidden: tuple[Path, ...] = ()
     forbidden_patterns: tuple[str, ...] = ()
     python_env: Path | None = None
+    home_allowlist: tuple[Path, ...] = ()
+    mount_aliases: tuple[Path, ...] = ()
+    gpu_policy: GpuPolicy = GpuPolicy()
+    limits: ResourceLimits = ResourceLimits()
 
 
 @dataclass(frozen=True)
@@ -56,9 +65,15 @@ def inode(path):
     return stat.st_dev, stat.st_ino
 
 
-def intersects(left, right):
+def intersects(left, right, aliases=()):
     if left.is_relative_to(right) or right.is_relative_to(left):
         return True
+    for alias in aliases:
+        if left.is_relative_to(alias):
+            relative = left.relative_to(alias)
+            if any((root / relative).is_relative_to(right) or right.is_relative_to(root / relative)
+                   for root in aliases):
+                return True
     return any(identity is not None and any(identity == inode(path) for path in (other, *other.parents))
                for identity, other in ((inode(left), right), (inode(right), left)))
 
@@ -68,12 +83,20 @@ class Sandbox:
         self.work, self.home = config.workspace.resolve(strict=True), config.private_state.resolve()
         self.mounts = {name: source.resolve(strict=True) for name, source in config.readonly.items()}
         self.forbidden_patterns = config.forbidden_patterns
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.host_homes = tuple({account_home.resolve(), Path(os.environ.get('HOME', account_home)).resolve()})
+        self.home_allowlist = tuple(path.resolve(strict=True) for path in config.home_allowlist)
+        self.aliases = tuple(path.resolve(strict=True) for path in config.mount_aliases)
+        self.gpu, self.limits = config.gpu_policy, config.limits
+        self.cuda_root = self.gpu.cuda_root.resolve(strict=True) if self.gpu.cuda_root else None
+        self.resource_policy = None
+        credentials = ('.codex', '.claude', '.agents', '.config', '.pi', '.funes', '.kaggle',
+                       '.ssh', '.netrc', '.docker', '.git-credentials', '.aws', '.huggingface', '.cache/huggingface')
         self.denied = tuple(path.resolve() for path in (*config.forbidden, *protected,
-                            *(home / name for name in ('.codex', '.claude', '.agents', '.config', '.pi', '.funes', '.kaggle'))))
+                            *(home / name for home in self.host_homes for name in credentials)))
         for name in self.mounts:
             require(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', name) and name not in
-                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'python-env'},
+                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'python-env', 'cuda'},
                     f'invalid sandbox mount name: {name}')
         if config.python_env is not None:
             self.bind_python_env(config.python_env)
@@ -94,23 +117,33 @@ class Sandbox:
             return
         require('python-env' not in self.mounts, 'cannot change the frozen Python environment')
         self.mounts['python-env'] = venv
+        self.home_allowlist += (venv,)
         prefix = Path(sys.base_prefix).resolve()
         if prefix != Path('/usr'):
             name = prefix.relative_to('/').as_posix()
             require(name not in self.mounts, 'duplicate Python runtime mount')
             self.mounts[name] = prefix
+            self.home_allowlist += (prefix,)
         self.check_protected()
 
     def check_protected(self, *extra: Path) -> None:
-        paths = [self.work, self.home, *self.mounts.values()]
+        paths = [self.work, self.home, *self.mounts.values(), *([self.cuda_root] if self.cuda_root else [])]
         system = tuple(Path(base) for base in ('/etc', '/proc', '/sys', '/dev', '/run'))
         require(self.work.is_dir(), 'sandbox workspace must be a directory')
         denied = (*self.denied, *system, *(item.resolve() for item in extra))
+        def crosses_home(path, home):
+            return path == home or home.is_relative_to(path) or (
+                intersects(path, home, self.aliases) and not any(
+                    allowed != home and allowed.is_relative_to(home) and path.is_relative_to(allowed)
+                    for allowed in self.home_allowlist))
+
         protected = any(any(fragment in str(path) for fragment in self.forbidden_patterns) or
-                        any(intersects(path, root) for root in denied) for path in paths)
-        require(not protected and not any(intersects(left, right) for left, right in combinations(paths, 2)),
+                        any(crosses_home(path, home) for home in self.host_homes) or
+                        any(intersects(path, root, self.aliases) for root in denied) for path in paths)
+        require(not protected and not any(intersects(left, right, self.aliases) for left, right in combinations(paths, 2)),
                 'sandbox sources must be disjoint from other mounts, state and protected paths')
         require(all(path.is_dir() or path.is_file() for path in self.mounts.values()), 'invalid read-only source')
+        require(self.cuda_root is None or self.cuda_root.is_dir(), 'CUDA runtime must be a read-only directory')
 
     def readonly_file(self, name):
         path = Path(name)
@@ -121,22 +154,66 @@ class Sandbox:
         require(resource.is_file(), 'Pi resource must be a file')
         return resource
 
-    def run(self, command, *, timeout: float, input: bytes | None = None, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+    def run(self, command, *, timeout: float, input: bytes | None = None, transcript: Path | None = None):
         self.check_protected()
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix='gen2-ns-') as root:
             mounts = [str(item) for name, path in self.mounts.items() for item in (path, name)]
+            devices = self.gpu.devices()
+            if self.cuda_root:
+                mounts.extend((str(self.cuda_root), 'cuda'))
             argv = ['/usr/bin/unshare', '--user', '--map-root-user', '--mount', '--net', '--pid',
                     '--fork', '--kill-child=KILL', '/bin/bash', str(HERE / 'namespace.sh'), root,
                     str(self.work), str(self.home / 'state'), str(self.home / 'policy'),
-                    str(HERE / 'namespace_runtime.py'), str(self.gateway or '-'), *mounts, '--', *command]
-            return subprocess.run(argv, cwd='/', env={'PATH': '/usr/sbin:/usr/bin', 'LANG': 'C.UTF-8'},
-                                  input=input if input is not None else b'', stdout=stdout, stderr=stderr, timeout=timeout)
+                    str(HERE / 'namespace_runtime.py'), str(self.gateway or '-'), str(self.limits.root_gib),
+                    str(self.limits.root_inodes), str(self.limits.shm_gib),
+                    '0' if devices else '', *(str(path) for path in devices), '--', *mounts, '--', *command]
+            argv, self.resource_policy = limited_command(argv, self.limits, timeout)
+            env = {'PATH': '/usr/sbin:/usr/bin', 'LANG': 'C.UTF-8', **{
+                key: os.environ[key] for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if key in os.environ}}
+            env['GEN2_PIN_CPU'] = '1' if self.resource_policy.get('cpu_affinity_locked') else '0'
+            remaining = max(0, timeout - (time.monotonic() - started))
+            if transcript is not None:
+                return self._capture(argv, env, remaining, input or b'', transcript)
+            return subprocess.run(argv, cwd='/', env=env, input=input or b'', capture_output=True, timeout=remaining)
+
+    @staticmethod
+    def _capture(argv, env, timeout, prompt, transcript):
+        end = time.monotonic() + timeout
+        # A socket-backed pipe keeps inherited stdio usable and cannot be reopened through /proc/*/fd.
+        receiver, sender = socket.socketpair()
+        with receiver, sender, tempfile.TemporaryFile() as stdin, transcript.open('wb') as log:
+            stdin.write(prompt)
+            stdin.seek(0)
+            with subprocess.Popen(argv, cwd='/', env=env, stdin=stdin, stdout=sender,
+                                  stderr=subprocess.STDOUT) as process:
+                sender.close()
+                try:
+                    with selectors.DefaultSelector() as poll:
+                        poll.register(receiver, selectors.EVENT_READ)
+                        while poll.select(max(0, end - time.monotonic())):
+                            chunk = receiver.recv(65536)
+                            if not chunk:
+                                return subprocess.CompletedProcess(
+                                    argv, process.wait(timeout=max(0, end - time.monotonic())))
+                            log.write(chunk)
+                            if time.monotonic() >= end:
+                                break
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                except BaseException:
+                    process.kill()
+                    raise
 
     def selfcheck(self, *, timeout: float = 30, sentinels=None) -> dict:
         spec = {'denied': [str(path) for path in self.denied],
+                'host_homes': {str(path): inode(path) for path in self.host_homes},
                 'readable': {name: inode(path) for name, path in self.mounts.items()}, 'sentinels': sentinels or {},
+                'devices': [path.name for path in self.gpu.devices()], 'cuda_runtime': self.cuda_root is not None,
+                'root_bytes': self.limits.root_gib * 1024**3, 'root_inodes': self.limits.root_inodes,
+                'shm_bytes': self.limits.shm_gib * 1024**3,
                 'namespaces': {ns: os.readlink('/proc/self/ns/' + ns) for ns in ('user', 'mnt', 'pid', 'net')}}
         done = self.run(['/usr/bin/python3', '-I', '-B', '/namespace_runtime.py', 'probe', json.dumps(spec)],
                         timeout=timeout)
-        require(done.returncode == 0, f'isolation probe failed (exit {done.returncode})')
+        require(done.returncode == 0, f'isolation probe failed (exit {done.returncode}): '
+                f'{done.stdout.decode(errors="replace") or done.stderr.decode(errors="replace")[:300]}')
         return json.loads(done.stdout)

@@ -14,7 +14,7 @@ from gen2_harness.sandbox import GATEWAY_URL, MountPolicy, Sandbox, SandboxConfi
 from scripts.gen2_native_precheck import (
     FIXTURE_MODEL, HTTP_400_PROMPT, NATIVE_PROMPTS, codex_tools, fake_gateway, resumed_context, stage_runtimes,
 )
-from scripts.gen2_traffic_precheck import DISK4, DISK4_ALIAS, arm_a_plan, check_arm_a
+from scripts.gen2_traffic_precheck import DISK4, DISK4_ALIAS, MULTIPROCESS_PROBE, arm_a_plan, check_arm_a
 
 
 @pytest.fixture
@@ -84,10 +84,11 @@ def test_namespace_failure_does_not_launch_unsandboxed(roots, monkeypatch):
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 1, stdout=b'', stderr=b'permission denied')
 
+    monkeypatch.setattr('gen2_harness.resources._scope_limits', lambda _limits: (False, False))
     monkeypatch.setattr(subprocess, 'run', disallow)
     with pytest.raises(ValueError, match='isolation probe failed'):
         box.selfcheck()
-    assert len(calls) == 1 and calls[0][0] == '/usr/bin/unshare'
+    assert len(calls) == 1 and '/usr/bin/unshare' in calls[0] and '--mount' in calls[0]
 
 
 FAKE_CODEX = '''
@@ -238,6 +239,9 @@ SETTLED = {'type': 'agent_settled', 'aborted': False}
     ('pi', [{**PI_ERROR, 'willRetry': True}, PI_OK, SETTLED], '', 'ok'),
     ('pi', [], '', 'invalid'),
     ('codex', [THREAD, {'type': 'turn.failed'}, CODEX_OK], '', 'invalid'),
+    ('codex', [THREAD, CODEX_OK, {'type': 'turn.failed'}], '', 'ok'),
+    ('pi', [PI_ERROR, PI_OK, SETTLED], '', 'invalid'),
+    ('pi', [PI_OK, SETTLED, PI_ERROR, {**SETTLED, 'aborted': True}], '', 'ok'),
     ('codex', [THREAD], '{"type":"turn.completed"', 'invalid'),
     ('codex', [THREAD], '', 'invalid'),
     ('codex', [], '', 'invalid'),
@@ -312,3 +316,83 @@ def test_real_frozen_pi_and_codex_start_and_resume_without_remote_services(roots
         assert error['status'] == 'invalid' and error['exit_code'] == 0
         assert 'fixture 400' in Path(error['transcript']).read_text()
         assert [path for path, _ in requests] == ['/v1/messages', '/v1/messages', '/v1/responses', '/v1/responses', '/v1/messages']
+
+
+def test_root_tmpfs_limits_and_process_pool_are_effective(roots):
+    root, work, _, approved = roots
+    box = Sandbox(SandboxConfig(work, root / 'limits', {'input': approved}))
+    result = box.run(('/usr/bin/python3', '-I', '-B', '-c', MULTIPROCESS_PROBE), timeout=12)
+    assert result.returncode == 0, result.stderr.decode()
+    receipt = json.loads(result.stdout)
+    assert receipt['lock'] and receipt['process_pool']
+    assert receipt['root_bytes'] == 2 * 1024**3 and receipt['root_inodes'] == 65_536
+    assert receipt['shm_bytes'] == 1024**3
+    policy = box.resource_policy
+    if 'cpu_affinity' in policy:
+        assert 1 <= receipt['affinity_cpus'] <= 4
+        assert receipt['affinity_locked']
+    else:
+        assert policy['cpu_quota_percent'] == 400
+    assert policy.get('memory_max_bytes', policy.get('address_space_bytes_per_process')) == 16 * 1024**3
+
+
+def test_host_home_requires_precise_allowlist_and_never_includes_credentials(roots, monkeypatch):
+    from types import SimpleNamespace
+    from gen2_harness import sandbox
+
+    root, work, _, _ = roots
+    home = root / 'owner-home'
+    allowed = home / 'project-cache'
+    secret = home / '.ssh'
+    allowed.mkdir(parents=True)
+    secret.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setattr(sandbox.pwd, 'getpwuid', lambda uid: SimpleNamespace(pw_dir=str(home)))
+    for source in (home, allowed, secret):
+        with pytest.raises(ValueError, match='protected paths'):
+            Sandbox(SandboxConfig(work, root / 'blocked-state', {'test': source}))
+    for source in (home, secret):
+        with pytest.raises(ValueError, match='protected paths'):
+            Sandbox(SandboxConfig(work, root / 'blocked-state', {'test': source}, home_allowlist=(allowed, secret)))
+    box = Sandbox(SandboxConfig(work, root / 'approved-state', {'test': allowed}, home_allowlist=(allowed,)))
+    assert box.selfcheck()['readonly_inputs']
+
+
+def test_explicit_aliases_protect_paths_across_different_mount_identities(roots):
+    root, work, _, _ = roots
+    first, second = root / 'export', root / 'network-mount'
+    for path in (first, second):
+        (path / 'case/grader').mkdir(parents=True)
+    assert inode(first) != inode(second)
+    with pytest.raises(ValueError, match='protected paths'):
+        Sandbox(SandboxConfig(work, root / 'alias-state', {'blocked': second / 'case'},
+                              forbidden=(first / 'case/grader',), mount_aliases=(first, second)))
+
+
+def test_gpu_policy_only_selects_the_requested_physical_devices(tmp_path, monkeypatch):
+    from gen2_harness.presets import GpuPolicy
+
+    supported = ('nvidia3', 'nvidiactl', 'nvidia-uvm', 'nvidia-uvm-tools', 'nvidia-modeset')
+    for name in ('nvidia0', 'nvidia2', *supported, 'nvidia-unknown'):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(Path, 'is_char_device', lambda self: self.is_file())
+    assert GpuPolicy().devices(tmp_path) == ()
+    assert {device.name for device in GpuPolicy('single_gpu_passthrough', 3).devices(tmp_path)} == set(supported)
+    with pytest.raises(ValueError, match='unavailable'):
+        GpuPolicy('single_gpu_passthrough', 4).devices(tmp_path)
+
+
+def test_sandbox_cannot_reopen_native_transcript_pipe(roots):
+    root, work, _, approved = roots
+    (approved / 'turn.py').write_text(
+        '''import errno, json, os, subprocess
+code = "import os; os.open('/proc/1/fd/1', os.O_WRONLY)"
+child = subprocess.run(['/usr/bin/python3', '-c', code], capture_output=True)
+assert child.returncode != 0 and f'[Errno {errno.ENXIO}]'.encode() in child.stderr
+''' + f'for event in {[THREAD, CODEX_OK]!r}: print(json.dumps(event))\n')
+    adapter = NativeExecutor('codex', root / 'audit')
+    receipt = adapter.isolated_launch(RoleSpec('research', 'start', ('/usr/bin/python3', '/input/turn.py'),
+                                               'fixture', 8),
+                                      SandboxConfig(work, root / 'state', {'input': approved}))
+    assert receipt['status'] == 'ok'
+    assert len(Path(receipt['transcript']).read_text().splitlines()) == 2

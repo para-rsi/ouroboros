@@ -3,15 +3,21 @@
 set -euo pipefail
 root=$1 work=$2 state=$3 policy=$4 runtime=$5 gateway=$6
 shift 6
+root_gib=$1 root_inodes=$2 shm_gib=$3 cuda_visible=$4
+shift 4
 
 bind() {
-    if [[ -d $1 ]]; then mkdir -p "$root/$2"; else touch "$root/$2"; fi
+    if [[ -d $1 ]]; then
+        mkdir -p "$root/$2"
+    elif [[ ! -e $root/$2 ]]; then
+        touch "$root/$2"
+    fi
     mount --bind "$1" "$root/$2"
     mount -o "remount,bind,$3,nosuid,nodev" "$root/$2"
 }
 
 mount --make-rprivate /
-mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs "$root"
+mount -t tmpfs -o "mode=0755,nosuid,nodev,size=${root_gib}G,nr_inodes=$root_inodes" tmpfs "$root"
 mkdir -p "$root"/{usr,dev,proc,etc,tmp}
 chmod 1777 "$root/tmp"
 for part in bin lib lib64; do
@@ -22,10 +28,20 @@ for device in null zero urandom; do
     touch "$root/dev/$device"
     mount --bind "/dev/$device" "$root/dev/$device"
 done
+while [[ $1 != -- ]]; do
+    device=${1##*/}
+    touch "$root/dev/$device"
+    mount --bind "$1" "$root/dev/$device"
+    shift
+done
+shift
+mkdir "$root/dev/shm"
+mount -t tmpfs -o "mode=1777,nosuid,nodev,size=${shm_gib}G" tmpfs "$root/dev/shm"
 mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
 printf 'root:x:0:0:Sandbox:/state/home:/bin/bash\n' > "$root/etc/passwd"
 printf 'root:x:0:\n' > "$root/etc/group"
 bind "$work" work rw
+ln -s work "$root/out"
 for home in home claude; do bind "$state/$home" "state/$home" rw; done
 for home in codex pi; do bind "$state/$home/.agent-home" "state/$home" rw; done
 bind "$policy" policy ro
@@ -39,6 +55,10 @@ while [[ $1 != -- ]]; do
     shift 2
 done
 shift
+cuda_libs=
+if [[ -d $root/cuda ]]; then cuda_libs=/cuda/lib64:/cuda/targets/x86_64-linux/lib; fi
+nvidia_visible=void
+if [[ -n $cuda_visible ]]; then nvidia_visible=0; fi
 
 cd "$root"
 exec /usr/sbin/chroot "$root" /usr/bin/setpriv --no-new-privs \
@@ -47,5 +67,6 @@ PATH=/python-env/bin:/node/bin:/pi-runtime/node_modules/.bin:/runtime/bin:/usr/b
     LANG=C.UTF-8 TZ=UTC TMPDIR=/tmp \
     HOME=/state/home CODEX_HOME=/state/codex CLAUDE_CONFIG_DIR=/state/claude \
     PI_CODING_AGENT_DIR=/state/pi PI_OFFLINE=1 PI_TELEMETRY=0 \
-    CUDA_VISIBLE_DEVICES='' NVIDIA_VISIBLE_DEVICES=void \
+    CUDA_VISIBLE_DEVICES="$cuda_visible" NVIDIA_VISIBLE_DEVICES="$nvidia_visible" LD_LIBRARY_PATH="$cuda_libs" \
+    GEN2_PIN_CPU="${GEN2_PIN_CPU:-0}" \
     /usr/bin/python3 -I -B /namespace_runtime.py run "$@"

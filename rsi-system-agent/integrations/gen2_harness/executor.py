@@ -113,14 +113,14 @@ class NativeExecutor:
         argv, stdin = self._command(resume, prompt)
         limit = self.role.timeout if timeout is None else min(self.role.timeout, timeout)
         log = audit / 'transcript.jsonl'
-        with log.open('wb') as stream:
-            try:
-                exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
-                                         stdout=stream, stderr=subprocess.STDOUT).returncode
-            except subprocess.TimeoutExpired:
-                exit_code = 124
+        try:
+            exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
+                                     transcript=log).returncode
+        except subprocess.TimeoutExpired:
+            exit_code = 124
         used = set()
-        completed = pi_end = native_failure = False
+        completed = native_failure = False
+        pi_end = None
         with log.open(encoding='utf-8', errors='replace', newline='\n') as stream:
             for line in stream:
                 if not line.endswith('\n'):
@@ -137,20 +137,18 @@ class NativeExecutor:
                         thread = event.get('thread_id')
                         native_failure |= not isinstance(thread, str) or bool(self.session_id and thread != self.session_id)
                         self.session_id = self.session_id or thread
-                    elif kind in {'turn.started', 'turn.completed', 'turn.failed'}:
+                    elif kind in {'turn.completed', 'turn.failed'}:
                         completed = kind == 'turn.completed'
-                        native_failure |= kind == 'turn.failed'
-                elif kind == 'agent_start':
-                    completed = pi_end = False
-                elif kind == 'agent_end':
+                        break
+                elif kind == 'agent_end' and pi_end is None and event.get('willRetry') is False:
                     messages = event.get('messages')
                     assistants = [message for message in messages if isinstance(message, dict)
                                   and message.get('role') == 'assistant'] if isinstance(messages, list) else []
-                    completed = False
-                    pi_end = event.get('willRetry') is False and bool(assistants) and assistants[-1].get('stopReason') == 'stop'
-                elif kind == 'agent_settled':
-                    completed = pi_end and event.get('aborted') is False
-                    pi_end = False
+                    if assistants and isinstance(assistants[-1].get('stopReason'), str):
+                        pi_end = assistants[-1]['stopReason'] == 'stop'
+                elif kind == 'agent_settled' and isinstance(event.get('aborted'), bool):
+                    completed = pi_end is True and not event['aborted']
+                    break
                 if kind == 'tool_execution_start' and isinstance(event.get('toolName'), str):
                     used.add(event['toolName'])
                 item = event.get('item', {})
@@ -164,10 +162,11 @@ class NativeExecutor:
                          for name in tools['effective'])
         inventory_ok = self.engine == 'pi' or self.box.gateway is None or bool(tools['effective'])
         status = 'ok' if exit_code == 0 and completed and self.session_id and inventory_ok and not native_failure and not unexpected else 'invalid'
+        reason = None if status == 'ok' else ('timeout' if exit_code == 124 else 'native_exit' if exit_code else 'native_terminal')
         self.receipt = {'role': self.role.name, 'engine': self.engine, 'session_id': self.session_id,
-                        'status': status, 'exit_code': exit_code,
+                        'status': status, 'exit_code': exit_code, 'reason': reason,
                         'seconds': time.monotonic() - started, 'transcript': str(log), 'tools': tools,
-                        'isolation': self.isolation}
+                        'isolation': self.isolation, 'resources': self.box.resource_policy}
         write_json(audit / 'EXECUTION.json', self.receipt)
         return self.receipt
 

@@ -4,8 +4,9 @@ Host 固定输入、裁判、预算和交付制品。研究角色自行安排调
 
 ```bash
 PYTHONPATH="$PWD:$PWD/integrations" python -m gen2_harness.selfcheck /path/to/workspace RETURN.json
-python scripts/gen2_traffic_precheck.py
+python scripts/gen2_traffic_precheck.py --hostname gpu16 --mount-alias /mnt/disk4/zengzhitao
 python scripts/gen2_traffic_precheck.py --arm-a-command-json /path/to/outer-u-argv.json
+python scripts/gen2_traffic_run.py --dry-run
 ```
 
 ## 启动与执行
@@ -16,29 +17,35 @@ python scripts/gen2_traffic_precheck.py --arm-a-command-json /path/to/outer-u-ar
 
 显式绑定 Pi 时，`PiPreset` 使用 `/mnt/zt/disk4/runtimes/pi-1.8.0` 和 `node-v24.21.0`，由沙箱内的 Node 直接执行 Pi bundle。六个默认原子 Skill 逐目录只读挂载。设置 `PiPreset(tabular=True)` 可加表格 Skill，`competition_skills` 和 `extension_groups` 从预设中的条目选择题型 Skill 和官方扩展。四个组合流程 Skill 排除在挂载范围之外。Codex 使用独立挂载的可执行文件。原生会话续接同一执行器与隔离目录，以当轮终态确认成功。每轮保存提示词、事件流、隔离回执及工具清单。
 
-Linux 用户、挂载、PID 和网络命名空间覆盖角色及其子进程。挂载检查比较设备号和 inode 祖先关系。模型流量经过专用 Unix 套接字与回环转发，部署方在接入端执行目标地址、工具和预算策略。
+Linux 用户、挂载、PID 和网络命名空间覆盖角色及其子进程。挂载检查比较设备号、inode 祖先关系和显式登记的同源别名。宿主家目录的子路径须逐项经 Host 放行，凭据目录始终禁止挂载。原生事件由 Host 持有的 Unix 流管道接收，首个合法终态决定回合结果。模型流量经过专用 Unix 套接字与回环转发。
+
+研究沙箱默认根 tmpfs 为 2 GiB 和 65,536 个 inode，另有 1 GiB 的 `/dev/shm`。Host 优先使用 user scope 的 16 GiB `MemoryMax` 和四核 `CPUQuota`。若用户服务仅有内存控制器，CPU 由锁定的四核亲和性限制。无可用 scope 时用 `taskset` 与进程级 `prlimit`，实际策略写入执行回执。GPU 默认 `cpu_only`。单卡模式只挂载明确选择的 NVIDIA 设备与控制节点，CUDA toolkit 可作为单独的只读挂载提供。
 
 ## 研究与交付
 
 `RETURN.json` 接受 `line_id`、`artifact`、`entry` 和可选的 `evidence` 文件列表。目录包的 `entry` 相对于包根目录，单文件使用原文件名。Host 回执记录父本、裁判锁、制品类型、入口、SHA-256 和评分。区间和精确比较声明对应的尺名与冻结父本。校准使用领域规范化指纹和有方向的配对，单侧持平算作不一致，达到八对且同向率不低于 70% 后才采信代理尺。
 
-`explore` 返回槽 ID，`launch` 与 `resume` 用它绑定回合，`evaluate` 用 Host 产生的 `execution_id` 接收制品。有效槽内的结果计入该槽的转化。`remeasure` 在有明确决策分支时复验同一件制品。同线相同指纹复用最初验收的制品。预算耗尽时 Host 自动封箱已验证的最优件，有不同家族的合格件时保留第二席。
+`explore` 返回槽 ID，`launch` 与 `resume` 用它绑定回合，`evaluate` 用 Host 产生的 `execution_id` 接收制品。有效槽内的结果计入该槽的转化。每件制品最多重测两次，账本保存每次原始测量，决策使用最差分和配对区间的外包络。同线相同指纹复用最初验收的制品。封箱组合经过两席审计，只有一个合格件时封存该件。到预留窗口时，Host 保留显式封箱机会。
 
 `CANARIES.json` 随账本刷新。`write_briefs` 从开发数据残差生成简报。Host 通过 `OpsConfig` 绑定任务、轮次和运行模式，`host.ops` 暴露可信工具入口。
 
 | 调用 | 宿主绑定 |
 | --- | --- |
 | `request_help` | 下一次原生调用的 task ID 和 invocation。`launch`、`resume` 读取当前单号判定是否解封，已批准的恢复说明随下一次调用传入。 |
-| `freeze_env` | 独立任务 venv，盲考和回放在无网络命名空间中使用白名单 wheel。启动或续接时挂载为 `/python-env`。 |
+| `freeze_env` | 安装、依赖校验和清单都在独立命名空间内执行。实盘下载时使用仅允许批准 HTTPS 索引的代理，默认 wheel，源码包需明确登记。启动或续接时把冻结 venv 只读挂载为 `/python-env`。 |
 | `search_assets`、`read_quota` | 实盘的只读目录和账号快照，盲考和回放拒绝资产检索。 |
 | `review` | 私有 Host 网关文件、研究模型家族及本轮调用预算，返回文本建议。 |
-| `stage_submission`、`submit` | 封箱制品内已通过合规的上传文件。多文件 Type C 使用经过验证的归档作为上传文件。最终账号取自可信平台适配器，主号审批按账号和冻结字节复核。首次平台调用前绑定账号和上传对象。适配器以 `send_id` 幂等处理，并返回同一 ID 与 `receipt_ref`。 |
+| `stage_submission`、`submit` | 封箱制品内已通过合规的上传文件。多文件 Type C 使用经过验证的归档。Host 的 `AccountAuthority` 同时登记账号角色与凭据选择器。适配器用回执中的 `credential_ref` 绑定实际凭据，以 `send_id` 幂等处理，并返回同一 ID 与 `receipt_ref`。 |
 | 封箱后自动对账 | Codex 和 Pi 隔离 `.agent-home` 与原始费用快照合并到本轮 `COST.json`。若单独提供 `OpsConfig.cost_path`，该路径保留作原始账本。网关可在首次原生调用前用 `host.ops.usage_owner()` 取得对账 owner。 |
 
 `record_submission(ledger, candidate_id, send)` 提供冻结身份与回执关联，交通流预检用它绑定本地假平台。实盘入口通过 `host.ops.submit` 使用同一个封箱回执合同。
 
 ## 交通流回放
 
-零 GPU 预检解析 Arm A 的旧启动参数，并以本地假网关验证真实 Pi 与 Codex 的启动、完成和续接。Arm B 用明确标记的合成分数检验研究和交付流程。真实 Traffic 裁判用外部临时目录对一个新冻结候选执行完整和截断的队列回放，Host 收取 `sealed-judge` 的探针回执。用 `--full-lock` 可核对封存数据和运行时的全部库存。
+零 GPU 预检解析 Arm A 的旧启动参数，并以本地假网关验证真实 Pi 与 Codex 的启动、完成和续接。合成分数用于检验研究与交付合同，封存裁判另行执行队列前缀探针。预检报告研究沙箱的共享内存、根限额、实际资源限制和只读 Pi 版本。主机、共享挂载及别名、考场和 Arm A Host 均可显式传入。
+
+`gen2_traffic_run.py` 在合法 11 月开发视图上使用封存的 Task 1 评分器。候选入口只在独立子命名空间执行，评分进程验证输出键并返回分数。T0 和研究候选分别通过开发评分与封存队列探针。驱动在回合间传入退出码、耗时、指标、入口 diff 路径和连续停滞数，连续两轮停滞冷启原生会话。
+
+生产入口需要选择认证方式、执行器、真实模型和专用 Unix 模型套接字。套接字由部署方对应接到订阅或网关，Codex 另需要由接入端记录实际工具名的 JSON 数组。研究依赖可用 `--python-env` 绑定由 Host Python 创建的只读 venv。短跑可用 `--budget-seconds 5400 --replay-window-seconds 900`。目标机系统解释器与裁判锁字节不同时，使用 `--judge-python` 提供锁定的独立可执行文件。预检可加 `--full-lock` 核对封存数据和运行时的全部库存。
 
 正式揭盲时，由裁判方把另一臂的同锁封箱回执和发布时点传给 `Host.judge`。其 `TrafficJudge` 从 Host 暂存的封箱制品运行封存回放、交付重建与评分，并将可信结果记入 Host 私有账本。该步骤使用裁判方单独分配的时限。

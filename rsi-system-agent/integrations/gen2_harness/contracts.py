@@ -6,12 +6,17 @@ from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 from typing import Callable, Literal
 
-from .presets import PiPreset
+from .presets import GpuPolicy, PiPreset
+
+MAX_ARTIFACT_BYTES = 8 * 1024**3
+MAX_ARTIFACT_FILES = 16_384  # Count directory entries as well as regular files.
 
 
 def digest(path: Path) -> str:
@@ -22,10 +27,26 @@ def digest(path: Path) -> str:
 def artifact_items(path: Path) -> list[Path]:
     if path.is_symlink():
         raise ValueError('symbolic link is outside the artifact contract')
-    items = [path, *sorted(path.rglob('*'))] if path.is_dir() else [path]
-    if any(item.is_symlink() or not (item.is_file() or item.is_dir()) for item in items):
-        raise ValueError('artifact must contain only regular files and directories')
-    return items
+    items = []
+    size = 0
+    pending = [path]
+    while pending:
+        item = pending.pop()
+        info = item.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and not stat.S_ISREG(info.st_mode):
+            raise ValueError('artifact must contain only regular files and directories')
+        size += 0 if directory else info.st_size
+        items.append(item)
+        if size > MAX_ARTIFACT_BYTES:
+            raise ValueError('artifact exceeds the total byte or file count limit')
+        if directory:
+            with os.scandir(item) as entries:
+                for child in entries:
+                    pending.append(Path(child.path))
+                    if len(items) + len(pending) > MAX_ARTIFACT_FILES:
+                        raise ValueError('artifact exceeds the total byte or file count limit')
+    return sorted(items)
 
 
 def artifact_hash(path: Path) -> str:
@@ -175,6 +196,9 @@ class LaunchConfig:
     executor: Literal['codex', 'pi'] | None = None
     turn_seconds: float | None = None
     pi_preset: PiPreset = PiPreset()
+    gpu_policy: GpuPolicy = GpuPolicy()
+    require_judge_probe: bool = False
+    python_env: Path | None = None
 
     def __post_init__(self):
         if self.auth_mode not in {'subscription', 'gateway'} or not self.preferred_gpu_host.strip():
@@ -183,3 +207,5 @@ class LaunchConfig:
             raise ValueError('unknown launch executor')
         if self.turn_seconds is not None and not (isfinite(self.turn_seconds) and self.turn_seconds > 0):
             raise ValueError('turn wall limit must be finite and positive')
+        if type(self.require_judge_probe) is not bool:
+            raise ValueError('judge probe setting must be a boolean')

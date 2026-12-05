@@ -30,6 +30,7 @@ from gen2_harness.presets import (
 )
 from gen2_harness.sandbox import Sandbox, inode
 from integrations.gen2_ops.asset_catalog import DEFAULT_CATALOG
+from integrations.gen2_ops.live_quota_and_submit import AccountAuthority
 from integrations.gen2_ops.help_bridge import _protocol
 from integrations.gen2_ops.isolated_env import _remove_venv
 from scripts.gen2_native_precheck import FIXTURE_MODEL, HTTP_400_PROMPT, NATIVE_PROMPTS, fake_gateway, resumed_context
@@ -229,7 +230,8 @@ def critic_fixture(root):
 
 class LocalPlatform:
     account = 'primary-account'
-    account_role = 'main'
+    account_role = 'test'
+    credential_ref = 'primary-binding'
 
     def __init__(self, expected):
         self.expected, self.actions = expected, []
@@ -240,7 +242,7 @@ class LocalPlatform:
             self.actions.append((action, send_id))
 
     def push_kernel(self, request, artifact):
-        assert request['account'] == self.account and request['account_role'] == self.account_role
+        assert request['account'] == self.account and request['account_role'] == 'main' and request['credential_ref'] == self.credential_ref
         assert request['targets']['notebook']['is_private'] is True
         assert artifact.read_bytes() == self.expected and artifact.stat().st_mode & 0o222 == 0
         self.record('push', request['send_id'])
@@ -295,7 +297,9 @@ def test_live_host_help_critic_delivery_and_accounting(case):
                           platform_contract=PlatformContract('kaggle'))
     assert config.preferred_gpu_host == 'gpu52'
     with critic_fixture(root) as (critic, calls):
-        live = LiveOps('offline-cup', 'test-account', 'test', target, quota,
+        authority = AccountAuthority({'test-account': 'test', 'primary-account': 'main'},
+                                     {'test-binding': 'test-account', 'primary-binding': 'primary-account'})
+        live = LiveOps('offline-cup', 'test-account', authority, target, quota,
                        critic_config=critic, research_family='research')
         host, seed = launch(OpsConfig(task_id='task-live', round_id='round-live', mode='live', catalog=catalog,
                                       live=live, cost_path=base_cost), config, clock=lambda: now[0])
@@ -465,7 +469,7 @@ def test_limit_stops_native_process_and_delivers_frozen_best(case, limit):
     launch, work, root = case
     offset = [0]
     clock = (lambda: offset[0] + time.monotonic()) if limit == 'wall-clock' else (lambda: 0)
-    cap = 1.5 if limit == 'round-budget' else 60
+    cap = 3 if limit == 'round-budget' else 60
     host, seed = launch(OpsConfig(mode='blind'), LaunchConfig(auth_mode='subscription', executor='codex', turn_seconds=5),
                         clock=clock, budget=cap)
     host.line('better', parent=seed, error_id='residual')
@@ -473,15 +477,19 @@ def test_limit_stops_native_process_and_delivers_frozen_best(case, limit):
     result = evaluate(host, best, 'better')
     assert result['status'] == 'promising'
     if limit == 'wall-clock':
-        offset[0] += host.deadline.freeze_at - clock() - 1
+        offset[0] += host.deadline.freeze_at - clock() - 3
     code = "from pathlib import Path; import time; Path('started').touch(); time.sleep(6); Path('escaped').touch()"
     role = RoleSpec('hard limit', 'fixture', ('/usr/bin/python3', '-I', '-c', code), FIXTURE_MODEL, 10)
     receipt = host.launch(NativeExecutor('codex', root / 'audit'), role, host.sandbox_config(work, root / 'state', None))
     assert receipt['status'] == 'invalid' and receipt['reason'] == 'timeout'
     assert (work / 'started').is_file() and not (work / 'escaped').exists()
+    if limit == 'wall-clock':
+        assert not host.ledger.of('final')
+        host.closeout()
     final = json.loads((host.root / 'FINAL_SELECTION_RECEIPT.json').read_bytes())
     winner = result['Candidate']['id']
-    assert final['reason'] == 'research_budget_exhausted' and final['refs'][0] == winner
+    expected = 'research_budget_exhausted' if limit == 'round-budget' else 'selection'
+    assert final['reason'] == expected and final['refs'][0] == winner
     frozen = host.root / 'promoted' / winner / best.name
     assert frozen.read_bytes() == best.read_bytes() and fixture_metadata(frozen)['score'] == .81
     assert (host.root / 'COST.json').is_file()

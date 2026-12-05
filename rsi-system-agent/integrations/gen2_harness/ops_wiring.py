@@ -9,7 +9,7 @@ from integrations.gen2_ops.asset_catalog import AssetCatalog, DEFAULT_CATALOG
 from integrations.gen2_ops.help_bridge import HelpBridge
 from integrations.gen2_ops.heterogeneous_critic import HeterogeneousCritic
 from integrations.gen2_ops.isolated_env import IsolatedEnv
-from integrations.gen2_ops.live_quota_and_submit import LiveQuotaView, SubmissionGate
+from integrations.gen2_ops.live_quota_and_submit import AccountAuthority, LiveQuotaView, SubmissionGate
 from integrations.gen2_ops.usage_accounting import UsageSource, reconcile_cost, write_backfill
 
 from .budget import native_limit
@@ -22,7 +22,7 @@ from .hooks import record_submission
 class LiveOps:
     competition: str
     account: str
-    account_role: str
+    authority: AccountAuthority
     target_path: Path
     quota_path: Path
     mid_ledger_path: Path | None = None
@@ -39,6 +39,7 @@ class OpsConfig:
     catalog: Path = DEFAULT_CATALOG
     wheelhouse: Path | None = None
     allowed_wheels: tuple[str, ...] = ()
+    allowed_sdists: tuple[str, ...] = ()
     live: LiveOps | None = None
     cost_path: Path | None = None
 
@@ -56,17 +57,18 @@ class OpsWiring:
         self.catalog = AssetCatalog(config.catalog, blind_mode=mode != 'live')
         live = config.live
         self.env = IsolatedEnv(host.root.with_name(host.root.name + '.env'), mode=mode, wheelhouse=config.wheelhouse,
-                               allowed_wheels=config.allowed_wheels, index_url=live.install_index if live else None)
+                               allowed_wheels=config.allowed_wheels, allowed_sdists=config.allowed_sdists,
+                               index_url=live.install_index if live else None)
         self.critic = self.quota = self.gate = None
         protected = [config.cost_path, config.wheelhouse]
         if mode != 'live':
             protected.extend((DEFAULT_CATALOG, config.catalog))
         if live:
             self.quota = LiveQuotaView(competition=live.competition, account=live.account,
-                                       account_role=live.account_role, target_path=live.target_path,
+                                       authority=live.authority, target_path=live.target_path,
                                        quota_path=live.quota_path, mid_ledger_path=live.mid_ledger_path)
             self.gate = SubmissionGate(competition=live.competition, account=live.account,
-                                       account_role=live.account_role, control_root=host.root / 'control',
+                                       authority=live.authority, control_root=host.root / 'control',
                                        delivery_root=host.root / 'promoted')
             if live.critic_config is not None:
                 require(bool(live.research_family.strip()), 'live critic requires the research model family')
@@ -122,7 +124,8 @@ class OpsWiring:
         return task / 'venv' if (task / 'ENV_RECEIPT.json').is_file() else None
 
     def sandbox(self, config):
-        return replace(config, python_env=self.python_env, forbidden=(*config.forbidden, *self.protected))
+        return replace(config, python_env=self.python_env or config.python_env,
+                       forbidden=(*config.forbidden, *self.protected))
 
     def review(self, context, *, stalled_rounds, direction_split=False):
         if self.critic is None:
@@ -143,13 +146,8 @@ class OpsWiring:
     def submit(self, candidate_id, platform, *, targets=None):
         if self.gate is None:
             raise PermissionError('Submission requires a live Host platform account')
-        account, role = platform.account, platform.account_role
-        require(account != self.config.live.account or role == self.config.live.account_role,
-                'final platform role differs from the Host account binding')
-
         def send(_sealed_path, _identity, send_id):
-            return self.gate.consume_staged_request(candidate_id, account=account, account_role=role,
-                                                    platform=platform, targets=targets, send_id=send_id,
+            return self.gate.consume_staged_request(candidate_id, platform=platform, targets=targets, send_id=send_id,
                                                     on_verified=self._bind_upload)
 
         return record_submission(self.host.ledger, candidate_id, send)
@@ -157,7 +155,7 @@ class OpsWiring:
     def _bind_upload(self, request):
         ledger = self.host.ledger
         send_id = request['send_id']
-        binding = {key: request[key] for key in ('account', 'account_role', 'artifact_sha256')}
+        binding = {key: request[key] for key in ('account', 'account_role', 'credential_ref', 'artifact_sha256')}
         binding['targets'] = {kind: target.get('ref') for kind, target in request['targets'].items()}
         prior = next((row for row in ledger.of('upload') if row['send_id'] == send_id), None)
         if prior is None:

@@ -1,6 +1,7 @@
 """Create and freeze a Host-owned Python environment for a single task."""
 
 from collections.abc import Iterable
+from contextlib import contextmanager, nullcontext
 import grp
 import hashlib
 import json
@@ -11,14 +12,18 @@ import platform
 import pwd
 import re
 import shutil
+import socket
+import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
 from ._host import identifier, locked, read_object, write_object
+from ._offline_python import relay_stream
 
 DEFAULT_CACHE = Path("/mnt/zt/local/pip-cache")
 _DEFAULT_PACKAGE_PROXY = "http://127.0.0.1:17891"
@@ -58,9 +63,9 @@ def _run(argv: list[str], env: dict[str, str], deadline: float, step: str) -> st
     return done.stdout
 
 
-def _run_offline(
+def _run_isolated(
     argv: list[str], env: dict[str, str], deadline: float, step: str, *,
-    venv: Path, wheelhouse: Path | None, readonly: bool,
+    venv: Path, wheelhouse: Path | None, readonly: bool, cache: Path | None = None, proxy=None,
 ) -> str:
     with tempfile.TemporaryDirectory(prefix=".install-root-", dir=venv.parent) as root:
         command = [
@@ -69,9 +74,51 @@ def _run_offline(
             str(Path(sys._base_executable).resolve()), "-I", "-S",
             str(Path(__file__).with_name("_offline_python.py")),
             root, str(venv), str(wheelhouse) if wheelhouse is not None and wheelhouse.is_dir() else "",
-            "ro" if readonly else "rw", *argv,
+            "ro" if readonly else "rw", str(cache or ""), str(proxy or ""), *argv,
         ]
         return _run(command, env, deadline, step)
+
+
+@contextmanager
+def _package_proxy(proxy_url, index_url, timeout):
+    proxy, index = urlsplit(proxy_url or ''), urlsplit(index_url)
+    if (proxy.scheme != 'http' or not proxy.hostname or not proxy.port or proxy.username is not None
+            or proxy.path or proxy.query or proxy.fragment):
+        raise PermissionError('Live downloads require a Host-configured HTTP package proxy')
+    allowed = {f'{index.hostname}:{index.port or 443}'.encode()}
+    if index.hostname == 'pypi.org':
+        allowed.add(b'files.pythonhosted.org:443')
+
+    class Connect(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(timeout)
+            with self.request.makefile('rb', buffering=0) as stream:
+                line = stream.readline(1024)
+            fields = line.rstrip(b'\r\n').split(b' ')
+            if len(fields) != 3 or fields[0] != b'CONNECT' or fields[1].lower() not in allowed:
+                self.request.sendall(b'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+                return
+            with socket.create_connection((proxy.hostname, proxy.port), timeout=timeout) as upstream:
+                upstream.sendall(line)
+                relay_stream(self.request, upstream)
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+        def handle_error(self, request, address):
+            # pip receives a connection failure without exposing index or network details in the Host log.
+            pass
+
+    with tempfile.TemporaryDirectory(prefix='gen2-pip-') as root:
+        path = Path(root) / 'proxy'
+        with Server(str(path), Connect) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .1}, daemon=True)
+            thread.start()
+            try:
+                yield path
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 def _set_venv_readonly(venv: Path) -> None:
@@ -92,7 +139,8 @@ class IsolatedEnv:
     def __init__(
         self, root: Path, *, mode: str, wheelhouse: Path | None = None,
         allowed_wheels: Iterable[str] = (), cache_dir: Path = DEFAULT_CACHE,
-        index_url: str | None = None, proxy_url: str | None = _DEFAULT_PACKAGE_PROXY, timeout: float = 120,
+        allowed_sdists: Iterable[str] = (), index_url: str | None = None,
+        proxy_url: str | None = _DEFAULT_PACKAGE_PROXY, timeout: float = 120,
     ):
         if mode not in ("blind", "replay", "live"):
             raise ValueError("Expected blind, replay, or live mode")
@@ -102,6 +150,10 @@ class IsolatedEnv:
         self.mode = mode
         self.wheelhouse = Path(wheelhouse).resolve() if wheelhouse is not None else None
         self.allowed_wheels = tuple(sorted(set(allowed_wheels)))
+        sources = _requirements(allowed_sdists)
+        if any(version is not None for version in sources.values()):
+            raise ValueError('The Host source allowlist expects package names')
+        self.allowed_sdists = frozenset(sources)
         self.cache_dir = Path(cache_dir).resolve()
         self.index_url = index_url
         self.proxy_url = proxy_url
@@ -152,25 +204,26 @@ class IsolatedEnv:
         home = self.root / task_id
         venv_root = home / "venv"
         python = venv_root / "bin" / "python"
-        offline = self.mode in ("blind", "replay")
         receipt_path = home / "ENV_RECEIPT.json"
         install = {"mode": self.mode, "network": network, "requirements": requested,
                    "wheels": [] if network else [Path(p).name for p in packages]}
+        sources = sorted(requested.keys() & self.allowed_sdists) if network else []
+        if sources:
+            install['allowed_sdists'] = sources
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PIP_CONFIG_FILE": os.devnull,
                "PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
-        if network and self.proxy_url:
-            env.update(HTTPS_PROXY=self.proxy_url, HTTP_PROXY=self.proxy_url)
         pip = [str(python), "-I", "-B", "-m", "pip", "--disable-pip-version-check", "--no-input"]
         interpreter = {"implementation": sys.implementation.name, "version": platform.python_version(),
                        "machine": platform.machine()}
         with locked(self.root / f"{task_id}.lock"):
             deadline = time.monotonic() + self.timeout
 
-            def run(argv: list[str], step: str, *, readonly: bool = False) -> str:
-                if offline:
-                    return _run_offline(argv, env, deadline, step, venv=venv_root,
-                                        wheelhouse=self.wheelhouse, readonly=readonly)
-                return _run(argv, env, deadline, step)
+            def run(argv: list[str], step: str, *, readonly: bool = False, download=False) -> str:
+                proxy = _package_proxy(self.proxy_url, index, self.timeout) if download else nullcontext()
+                with proxy as relay:
+                    return _run_isolated(argv, env, deadline, step, venv=venv_root, readonly=readonly,
+                                         wheelhouse=None if network else self.wheelhouse,
+                                         cache=self.cache_dir if download else None, proxy=relay)
 
             def inventory(*, readonly: bool) -> dict:
                 rows = json.loads(run(pip + ["list", "--format=json"], "inventory", readonly=readonly))
@@ -178,7 +231,7 @@ class IsolatedEnv:
 
             if home.is_symlink() or venv_root.is_symlink() or receipt_path.is_symlink():
                 raise ValueError("Task environment paths must be Host-owned")
-            if offline and self.wheelhouse is not None and (
+            if self.wheelhouse is not None and (
                 self.wheelhouse.is_relative_to(venv_root) or venv_root.is_relative_to(self.wheelhouse)
             ):
                 raise ValueError("The task venv and wheelhouse need separate directories")
@@ -188,8 +241,7 @@ class IsolatedEnv:
                     raise PermissionError("Task environment is already frozen for different inputs")
                 if receipt != self._receipt(task_id, install, interpreter, inventory(readonly=True), python):
                     raise ValueError("Frozen task environment inventory changed")
-                if offline:
-                    _set_venv_readonly(venv_root)
+                _set_venv_readonly(venv_root)
                 return receipt
 
             if not network and any(
@@ -200,24 +252,25 @@ class IsolatedEnv:
             if venv_root.exists():
                 _remove_venv(venv_root)
             try:
-                executable = sys.executable
-                if offline:
-                    venv_root.mkdir(mode=0o700)
-                    executable = str(Path(sys._base_executable).resolve())
+                venv_root.mkdir(mode=0o700)
+                executable = str(Path(sys._base_executable).resolve())
                 run([executable, "-I", "-m", "venv", str(venv_root)], "venv creation")
                 if packages:
                     install_args = ["install", "--only-binary=:all:", "--no-deps"]
                     if network:
+                        if self.cache_dir.is_relative_to(home) or home.is_relative_to(self.cache_dir):
+                            raise ValueError('The live cache and task environment need separate directories')
                         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                         install_args += ["--index-url", index, "--cache-dir", str(self.cache_dir),
                                          "--retries", "0", "--timeout", str(max(1, math.ceil(self.timeout)))]
+                        if sources:
+                            install_args += ['--no-binary=' + ','.join(sources), '--no-build-isolation']
                     else:
                         install_args += ["--no-index", "--no-cache-dir"]
-                    run(pip + install_args + packages, "package install")
+                    run(pip + install_args + packages, "package install", download=network)
                 run(pip + ["check"], "dependency check", readonly=True)
                 receipt = self._receipt(task_id, install, interpreter, inventory(readonly=True), python)
-                if offline:
-                    _set_venv_readonly(venv_root)
+                _set_venv_readonly(venv_root)
                 write_object(receipt_path, receipt)
                 return receipt
             except BaseException:

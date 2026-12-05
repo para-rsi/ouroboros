@@ -13,11 +13,19 @@ HTTP_400_PROMPT = 'GEN2-PROBE-REJECT-MESSAGE'
 FIXTURE_MODEL = 'gen2-fixture'
 
 
-def stage_runtimes(root, codex=None):
+def stage_codex(root, codex=None):
     source = Path(codex or shutil.which('codex') or '/nonexistent/codex').resolve(strict=True)
+    with source.open('rb') as stream:
+        if stream.read(4) != b'\x7fELF':
+            raise ValueError('use --codex-bin with the standalone Codex executable')
     standalone = root / 'codex-bin'
     shutil.copy2(source, standalone)
-    return {'codex-bin': standalone, 'node': RUNTIMES / 'node-v24.21.0', 'pi-runtime': RUNTIMES / 'pi-1.8.0'}
+    return standalone
+
+
+def stage_runtimes(root, codex=None, runtimes=RUNTIMES):
+    return {'codex-bin': stage_codex(root, codex), 'node': runtimes / 'node-v24.21.0',
+            'pi-runtime': runtimes / 'pi-1.8.0'}
 
 
 def responses_events(model, number):
@@ -58,7 +66,7 @@ def codex_tools(requests):
 
 
 @contextmanager
-def fake_gateway(path):
+def fake_gateway(path, *, on_request=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -87,6 +95,8 @@ def fake_gateway(path):
                 self.end_headers()
                 self.wfile.write(b'{"type":"error","error":{"type":"invalid_request_error","message":"fixture 400"}}')
                 return
+            if on_request is not None:
+                on_request()
             events = responses_events if endpoint == '/v1/responses' else messages_events
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')

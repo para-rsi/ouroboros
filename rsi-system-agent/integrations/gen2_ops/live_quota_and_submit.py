@@ -1,6 +1,7 @@
 """Project live Host snapshots and stage requests for verified delivery bytes."""
 
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import math
@@ -22,6 +23,42 @@ def _account_role(value: str) -> str:
     if value not in ("main", "test"):
         raise ValueError("Expected a Host-bound main or test account role")
     return value
+
+
+def _account_name(value: str) -> str:
+    return identifier(value.strip().casefold() if isinstance(value, str) else value)
+
+
+@dataclass(frozen=True, init=False)
+class AccountAuthority:
+    """Host registry of platform accounts and the credential selectors bound to them."""
+    account_roles: tuple[tuple[str, str], ...]
+    credential_accounts: tuple[tuple[str, str], ...]
+
+    def __init__(self, account_roles, credential_accounts):
+        roles = {_account_name(account): _account_role(role) for account, role in account_roles.items()}
+        credentials = {_account_name(ref): _account_name(account) for ref, account in credential_accounts.items()}
+        if (not roles or len(roles) != len(account_roles) or len(credentials) != len(credential_accounts)
+                or set(credentials.values()) != roles.keys()):
+            raise ValueError('Each Host account needs an unambiguous role and credential binding')
+        object.__setattr__(self, 'account_roles', tuple(sorted(roles.items())))
+        object.__setattr__(self, 'credential_accounts', tuple(sorted(credentials.items())))
+
+    def role(self, account):
+        try:
+            return dict(self.account_roles)[_account_name(account)]
+        except (ValueError, KeyError):
+            raise PermissionError('Platform account is absent from the Host registry') from None
+
+    def verify_credential(self, account, credential_ref):
+        try:
+            ref = _account_name(credential_ref)
+            credential_account = dict(self.credential_accounts)[ref]
+        except (ValueError, KeyError):
+            raise PermissionError('Platform credential is absent from the Host registry') from None
+        if credential_account != account:
+            raise PermissionError('Platform credential belongs to a different Host account')
+        return ref
 
 
 def _count(value: object, field: str) -> int:
@@ -50,12 +87,12 @@ def _target_view(snapshot: dict) -> dict:
 
 class LiveQuotaView:
     def __init__(
-        self, *, competition: str, account: str, account_role: str, target_path: Path,
+        self, *, competition: str, account: str, authority: AccountAuthority, target_path: Path,
         quota_path: Path, mid_ledger_path: Path | None = None,
     ):
         self.competition = identifier(competition)
-        self.account = account
-        self.account_role = _account_role(account_role)
+        self.account_role = authority.role(account)
+        self.account = _account_name(account)
         self.target_path = Path(target_path)
         self.quota_path = Path(quota_path)
         self.mid_ledger_path = Path(mid_ledger_path) if mid_ledger_path is not None else None
@@ -68,7 +105,8 @@ class LiveQuotaView:
         references = set()
         for item_id, item in items.items():
             if (isinstance(item, dict) and item.get("phase") == "score_wait"
-                    and item.get("account_name") == self.account):
+                    and isinstance(item.get("account_name"), str)
+                    and item["account_name"].strip().casefold() == self.account):
                 ref = item.get("submission_ref")
                 references.add(("ref", str(ref)) if type(ref) in (int, str) and ref else ("item", item_id))
         return len(references)
@@ -90,11 +128,12 @@ class LiveQuotaView:
             pool = snapshot.get("pool_accounts")
             if not isinstance(pool, list):
                 raise ValueError("Invalid account pool in Host quota snapshot")
-            rows = [row for row in pool if isinstance(row, dict) and row.get("name") == self.account]
+            rows = [row for row in pool if isinstance(row, dict) and isinstance(row.get("name"), str)
+                    and row["name"].strip().casefold() == self.account]
             if len(rows) != 1:
                 raise ValueError("Expected one quota entry for the Host account")
             account = rows[0]
-        elif (snapshot.get("account_name") or snapshot.get("selected_account")) != self.account:
+        elif _account_name(snapshot.get("account_name") or snapshot.get("selected_account")) != self.account:
             raise ValueError("Quota snapshot does not match the Host account")
 
         checked = snapshot.get("checked_epoch")
@@ -131,12 +170,12 @@ class SubmissionGate:
     """Spool requests and hand frozen bytes to the final Host platform account."""
 
     def __init__(
-        self, *, competition: str, account_role: str, control_root: Path, delivery_root: Path,
-        account: str | None = None,
+        self, *, competition: str, account: str, authority: AccountAuthority, control_root: Path, delivery_root: Path,
     ):
         self.competition = identifier(competition)
-        self.account_role = _account_role(account_role)
-        self.account = identifier(account) if account is not None else None
+        self.account_role = authority.role(account)
+        self.account = _account_name(account)
+        self.authority = authority
         self.control_root = Path(control_root).resolve()
         self.delivery_root = Path(delivery_root).resolve()
 
@@ -166,22 +205,29 @@ class SubmissionGate:
             request["targets"] = _private_targets(validation["targets"])
         return request, artifact
 
-    def _check_approval(self, request: dict, account: str | None, role: str) -> None:
+    def _check_approval(self, request: dict, *, account: str, credential_ref: str) -> str:
+        role = self.authority.role(account)
+        # Resolve the actual credential binding even for test accounts.
+        self.authority.verify_credential(account, credential_ref)
+        self._check_main_approval(request, account, role)
+        return role
+
+    def _check_main_approval(self, request: dict, account: str, role: str) -> None:
         if role != "main":
             return
         binding = {key: request[key] for key in ("competition", "candidate_id", "artifact_sha256")}
-        binding.update(account=account, account_role=role)
-        if account is None:
-            raise PermissionError("Main account submission requires a Host-bound account")
+        binding.update(account_role=role)
         try:
             approval = read_object(
                 self.control_root / "approvals" / f"{request['candidate_id']}.json", "approval lock",
             )
         except ValueError:
             raise PermissionError("Main account submission requires a Host approval lock") from None
-        if approval.get("approved") is not True or any(
+        approval_account = approval.get("account")
+        if (not isinstance(approval_account, str) or approval_account.strip().casefold() != account
+            or approval.get("approved") is not True or any(
             approval.get(key) != value for key, value in binding.items()
-        ):
+        )):
             raise PermissionError("Main account approval does not match the final account and artifact")
 
     @staticmethod
@@ -223,7 +269,7 @@ class SubmissionGate:
         path = outbox / "SUBMIT_REQUEST.json"
         with locked(outbox / ".lock"):
             binding, artifact = self._candidate(candidate_id)
-            self._check_approval(binding, self.account, self.account_role)
+            self._check_main_approval(binding, self.account, self.account_role)
             try:
                 with artifact.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -239,34 +285,36 @@ class SubmissionGate:
         return request
 
     def verify_staged_request(
-        self, candidate_id: str, *, account: str, account_role: str, targets: dict | None = None,
+        self, candidate_id: str, *, account: str, credential_ref: str, targets: dict | None = None,
     ) -> tuple[dict, Path]:
         """Verify the final Host account and freeze the exact bytes the platform will use."""
         candidate_id = identifier(candidate_id)
-        account, role = identifier(account), _account_role(account_role)
+        self.authority.role(account)
+        account = _account_name(account)
         outbox = self.control_root / "submit" / candidate_id
         with locked(outbox / ".lock"):
             queued = read_object(outbox / "SUBMIT_REQUEST.json", "submission request")
             current, artifact = self._candidate(candidate_id)
-            queued_role = _account_role(queued.get("account_role"))
-            if queued != {**current, "account_role": queued_role}:
+            if queued != {**current, "account_role": self.account_role}:
                 raise PermissionError("Submission request differs from current Host validation")
-            self._check_approval(current, account, role)
+            role = self._check_approval(current, account=account, credential_ref=credential_ref)
             resources = current.get("targets", {}) | (_private_targets(targets) if targets is not None else {})
             if current.get("artifact_type") == "type_c":
                 ref = resources.get("notebook", {}).get("ref")
                 if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", ref):
                     raise ValueError("Type C delivery requires a private notebook reference")
             frozen = self._freeze(artifact, current, outbox)
-        return {**current, "targets": resources, "account": account, "account_role": role}, frozen
+        return {**current, "targets": resources, "account": account, "account_role": role,
+                "credential_ref": _account_name(credential_ref)}, frozen
 
     def consume_staged_request(
-        self, candidate_id: str, *, account: str, account_role: str, platform, targets: dict | None = None,
+        self, candidate_id: str, *, platform, targets: dict | None = None,
         send_id: str | None = None, on_verified=None,
     ):
         """Call a trusted platform adapter already bound to the selected account."""
         request, frozen = self.verify_staged_request(
-            candidate_id, account=account, account_role=account_role, targets=targets,
+            candidate_id, account=getattr(platform, 'account', None),
+            credential_ref=getattr(platform, 'credential_ref', None), targets=targets,
         )
         if send_id is not None:
             request['send_id'] = identifier(send_id)
@@ -280,6 +328,9 @@ class SubmissionGate:
                 raise ValueError("Type C push did not return the expected kernel and version")
             request.update(kernel=kernel, kernel_version=version)
         # A Type C push can take time. Recheck the approval before charging the slot.
-        self._check_approval(request, request["account"], request["account_role"])
+        if (_account_name(getattr(platform, 'account', None)) != request['account']
+                or _account_name(getattr(platform, 'credential_ref', None)) != request['credential_ref']):
+            raise PermissionError('Platform account or credential binding changed during handoff')
+        self._check_approval(request, account=request["account"], credential_ref=request["credential_ref"])
         platform.consume_budget(deepcopy(request))
         return platform.submit(request, frozen)

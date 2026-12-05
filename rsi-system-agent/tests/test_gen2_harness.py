@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 import shutil
@@ -11,12 +12,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations'))
 
-from gen2_harness.briefs import write_briefs
+from gen2_harness import contracts
+from gen2_harness.briefs import turn_telemetry, write_briefs
 from gen2_harness.contracts import Evaluator, Evidence, LaunchConfig, PlatformContract, artifact_hash, check_return, digest
 from gen2_harness.executor import RoleSpec
 from gen2_harness.gates import Deadline, OpeningInputs, ValidationLock, check_split
 from gen2_harness.host_loop import Host
 from gen2_harness.hooks import host_tool, record_submission, request_help
+from gen2_harness.ledger import Ledger
 from gen2_harness.sandbox import SandboxConfig
 from scripts import adversarial_split_check
 
@@ -181,10 +184,14 @@ def test_own_parent_interval_attribution_and_remeasurement(run):
     with pytest.raises(ValueError, match='different actions'):
         host.remeasure(identifier, if_positive='keep', if_negative=' keep ')
     again = host.remeasure(identifier, if_positive='promote', if_negative='drop')
-    assert again['status'] == 'promising' and again['mode'] == 're-measure'
+    assert again['status'] == 'inconclusive' and again['mode'] == 're-measure'
     assert again['Artifact'] == tried['Artifact'] and again['Candidate'] == tried['Candidate']
-    with pytest.raises(ValueError, match='inconclusive'):
+    assert tuple(again['measurement']['interval']) == (.02, .04)
+    assert again['Evidence']['interval'] == (-.02, .05)
+    host.remeasure(identifier, if_positive='promote', if_negative='drop')
+    with pytest.raises(ValueError, match='re-measurement limit'):
         host.remeasure(identifier, if_positive='promote', if_negative='drop')
+    assert len([row for row in host.ledger.of('evaluate') if row['Candidate']['id'] == identifier]) == 3
     refined = submit('revision', line='internal', target=.49, exact=True, revision_of=identifier)
     assert refined['mode'] == 'refine' and refined['Candidate']['parent'] == parent
 
@@ -490,7 +497,7 @@ def test_same_line_reuses_normalized_receipt_with_and_without_revision(run):
     revision = submit('revision', line='line', mech='same', target=.52, interval=[-.02, .04], revision_of=ref)
     assert equivalent == revision == original
     assert len(host.ledger.of('evaluate')) == 2 and len(host.ledger.of('reuse')) == 2
-    assert host.remeasure(ref, if_positive='keep', if_negative='drop')['status'] == 'promising'
+    assert host.remeasure(ref, if_positive='keep', if_negative='drop')['status'] == 'inconclusive'
 
 
 @pytest.mark.parametrize('operation', ['native', 'judge'])
@@ -675,3 +682,91 @@ def test_host_builds_mounts_from_locked_replay_policy(run):
         assert replay.launch(StubTurn(), role, cfg)['status'] == 'ok'
     finally:
         replay.ledger.ownership.close()
+
+
+def test_executor_runtime_error_consumes_one_invocation(run):
+    host, work, _, _, _ = run
+
+    class Unavailable:
+        engine = 'codex'
+
+        def isolated_launch(self, role, config):
+            raise RuntimeError('fixture stopped')
+
+    invocation = host.ops.invocation
+    before = host.remaining()
+    with pytest.raises(RuntimeError, match='fixture stopped'):
+        host.launch(Unavailable(), RoleSpec('fixture', 'start', ('/codex-bin',), 'fixture', 3),
+                    host.sandbox_config(work, work.parent / 'failed-state', None))
+    row = host.ledger.of('tool')[-1]
+    assert row['invocation'] == invocation and host.ops.invocation == invocation + 1
+    assert row['status'] == 'invalid' and row['reason'] == 'RuntimeError'
+    assert row['seconds'] > 0 and host.remaining() < before
+
+
+def test_partial_ledger_line_recovers_and_next_append_is_durable(tmp_path, caplog, monkeypatch):
+    fsync = os.fsync
+    syncs = []
+
+    def record(fd):
+        syncs.append(fd)
+        fsync(fd)
+
+    monkeypatch.setattr('gen2_harness.ledger.os.fsync', record)
+    first = Ledger(tmp_path)
+    first.log('checkpoint', id=1)
+    first.ownership.close()
+    with first.path.open('ab') as stream:
+        stream.write(b'{"kind":"broken","partial":"\xe4')
+    recovered = Ledger(tmp_path)
+    try:
+        assert recovered.events == [{'kind': 'checkpoint', 'id': 1}]
+        assert 'incomplete ledger entry' in caplog.text
+        recovered.log('checkpoint', id=2)
+        assert [json.loads(line)['id'] for line in recovered.path.read_bytes().splitlines()] == [1, 2]
+    finally:
+        recovered.ownership.close()
+    assert len(syncs) == 3
+
+
+@pytest.mark.parametrize('limit', ['MAX_ARTIFACT_BYTES', 'MAX_ARTIFACT_FILES'])
+def test_hash_and_staging_reject_oversize_artifacts(tmp_path, monkeypatch, limit):
+    candidate = tmp_path / 'candidate'
+    candidate.mkdir()
+    (candidate / 'replay.py').write_text('small entry')
+    monkeypatch.setattr(contracts, limit, 1)
+    with pytest.raises(ValueError, match='total byte or file count'):
+        artifact_hash(candidate)
+    with pytest.raises(ValueError, match='total byte or file count'), contracts.stage_artifact(candidate, tmp_path, 'replay.py'):
+        pytest.fail('oversize candidate staged')
+    assert not list(tmp_path.glob('.stage-*'))
+
+
+def test_reserved_replay_window_keeps_portfolio_audit_before_seal(run, monkeypatch):
+    host, _, now, submit, seed = run
+    host.deadline = Deadline(600, window_seconds=90)
+    host.line('alternative', parent=seed, error_id='E01')
+    alternative = submit('alternative', family='B', target=.8, exact=True)['Candidate']['id']
+    checked = []
+    from gen2_harness import host_loop
+    audit = host_loop.check_portfolio
+
+    def record(*args):
+        checked.append(args[:2])
+        return audit(*args)
+
+    monkeypatch.setattr(host_loop, 'check_portfolio', record)
+    now[0] = host.deadline.freeze_at
+    host._fallback()
+    assert not host.ledger.of('final')
+    assert host.closeout()['refs'] == [alternative, seed]
+    assert checked == [(alternative, seed)]
+
+
+def test_telemetry_handoff_carries_objective_fields_and_stall_count():
+    turn = {'exit_code': 0, 'reason': None, 'seconds': .4, 'transcript': 'private-chain-of-thought'}
+    evidence = {'target': .78, 'invalid': None, 'diagnostic': 'free-form model deliberation'}
+    telemetry = turn_telemetry(1, turn, {'Evidence': evidence, 'seconds': .7}, diff_path='/work/ENTRY.diff')
+    assert telemetry == {'stalled_rounds': 2, 'exit_code': 0, 'error_code': None, 'turn_seconds': .4,
+                         'evaluation_seconds': .7, 'metrics': {'target': .78}, 'diff_path': '/work/ENTRY.diff'}
+    assert turn_telemetry(2, turn, None, improved=True)['stalled_rounds'] == 0

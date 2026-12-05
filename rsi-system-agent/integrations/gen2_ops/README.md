@@ -8,7 +8,7 @@
 | 准备 Python 执行环境 | `IsolatedEnv.freeze()` | task ID、模式、wheel 白名单、实盘联网选项 |
 | 找本地模型与数据 | `AssetCatalog.search()`、`render_json()` 或 `render_markdown()` | 实盘开放，盲考与回放绑定 `blind_mode=True` |
 | 查看目标资源与公榜额度 | `LiveQuotaView.read()` | 竞赛、账号、目标规格、Host 额度快照 |
-| 正式提交申请与平台消费 | `SubmissionGate.request_submission()`、`consume_staged_request()` | 竞赛、最终账号身份与角色、验证和审批目录、交付根目录 |
+| 正式提交申请与平台消费 | `SubmissionGate.request_submission()`、`consume_staged_request()` | 竞赛、Host 账号和凭据注册表、验证和审批目录、交付根目录 |
 | 重要分叉或连续停滞 | `HeterogeneousCritic.review()` | Host 当前轮次、研究模型家族、触发计数、网关、预算 |
 | 轮末与 Post-Round-U 收尾 | `scan_workspace()`、`write_backfill()` | 隔离工作区、runner、原生调用回执目录、账本 owner、报表目标 |
 
@@ -61,7 +61,7 @@ Host 验证器保存 `<control>/validated/<candidate>.json`，绑定 `competitio
 
 主号还需要受信操作者写入 `<control>/approvals/<candidate>.json`。锁绑定同一竞赛、候选、SHA-256、最终 `account` 和 `account_role="main"`，并要求布尔值 `approved=true`。回执或最终平台配置声明的 `targets.notebook`、`targets.dataset` 和 `targets.model` 必须分别设置布尔值 `is_private=true`。Type C 另需提供 `targets.notebook.ref`。
 
-提交申请落在 `<control>/submit/<candidate>/SUBMIT_REQUEST.json`。平台选定账号后按最终 `account` 和 `account_role` 调用 `consume_staged_request()`，切换账号时用新身份重新调用。交付端通过 `verify_staged_request()` 重新检查回执、审批和目标配置，并取得 Host 原子冻结的只读副本与 SHA-256。平台上传使用该副本和验收后的目标元数据。Type C 使用从该副本推送所得的 `kernel` 和 `kernel_version`，推送结束后再次核验主号审批再扣减预算。实际 API 适配及平台重试状态由平台进程持有。
+提交申请落在 `<control>/submit/<candidate>/SUBMIT_REQUEST.json`。Host 通过 `AccountAuthority(account_roles, credential_accounts)` 注册账号、角色和非密钥凭据选择器。平台适配器提供当前 `account` 与 `credential_ref`，并以核验回执中的选择器使用实际凭据。切换账号时以新绑定重新调用 `consume_staged_request()`。交付端通过 `verify_staged_request()` 核验回执、审批、凭据反向绑定和目标配置，并取得原子冻结的只读副本与 SHA-256。Type C 使用从该副本推送所得的 `kernel` 和 `kernel_version`，推送结束后再次核验账号、凭据和主号审批。实际 API 适配及平台重试状态由平台进程持有。
 
 ## 异族只读复核
 

@@ -33,3 +33,13 @@ def write_briefs(output, residuals, *, source):
     (output / 'DEV_BRIEF.md').write_text('\n'.join(text) + '\n')
     (output / 'GM_MEMO.md').write_text(GM)
     return rows
+
+
+def turn_telemetry(stalled, turn, evaluation, *, diff_path=None, improved=False):
+    row = evaluation or {}
+    evidence = row.get('Evidence', {})
+    return {'stalled_rounds': 0 if improved else stalled + 1,
+            'exit_code': turn.get('exit_code'), 'error_code': turn.get('reason') or evidence.get('invalid'),
+            'turn_seconds': turn['seconds'], 'evaluation_seconds': row.get('seconds'),
+            'metrics': {name: evidence[name] for name in ('target', 'proxy') if evidence.get(name) is not None},
+            'diff_path': diff_path}

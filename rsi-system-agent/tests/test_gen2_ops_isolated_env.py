@@ -3,13 +3,19 @@ import os
 from pathlib import Path
 import re
 import socket
+import socketserver
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from integrations.gen2_ops.isolated_env import DEFAULT_CACHE, IsolatedEnv, _run, docker_group_diagnostic
+from integrations.gen2_ops.isolated_env import (
+    DEFAULT_CACHE, IsolatedEnv, _package_proxy, _run, _run_isolated, docker_group_diagnostic,
+)
 
 
 class IsolatedEnvTests(unittest.TestCase):
@@ -94,7 +100,7 @@ if "check" in sys.argv:
     print("fixture startup checked")
 """,
             })
-            for mode in ("blind", "replay"):
+            for mode in ("blind", "replay", "live"):
                 with self.subTest(mode=mode):
                     installer = IsolatedEnv(self.root, mode=mode, wheelhouse=self.wheels,
                                             allowed_wheels=[self.wheel_name])
@@ -155,11 +161,76 @@ if "check" in sys.argv:
         self.assertIn("https://example.test/simple", install_args)
         self.assertIn(str(self.base / "cache"), install_args)
         self.assertIn("--no-deps", install_args)
+        self.assertIn("--net", install_args)
+        self.assertIn("--only-binary=:all:", install_args)
+        self.assertFalse(any(value.startswith("--no-binary") for value in install_args))
+        self.assertTrue(all(call.args[0][0] == "/usr/bin/unshare" for call in run.call_args_list))
         self.assertEqual(install_env["PIP_CONFIG_FILE"], os.devnull)
-        self.assertEqual(install_env["HTTPS_PROXY"], "http://localhost:8123")
+        self.assertNotIn("HTTPS_PROXY", install_env)
         self.assertNotIn(fixture_only, str(run.call_args_list))
         self.assertEqual(receipt["packages"], {"demo": "1.0"})
         self.assertEqual(DEFAULT_CACHE, Path("/mnt/zt/local/pip-cache"))
+
+    def test_only_explicit_source_packages_are_allowed(self):
+        installer = IsolatedEnv(self.root, mode="live", cache_dir=self.base / "cache",
+                                index_url="https://example.test/simple", allowed_sdists=("Source.Pkg",))
+        with patch("integrations.gen2_ops.isolated_env._run", return_value="[]") as run:
+            receipt = installer.freeze("task", ["source-pkg", "wheel-pkg"], network=True)
+        install_args = run.call_args_list[1].args[0]
+        self.assertIn("--only-binary=:all:", install_args)
+        self.assertIn("--no-binary=source-pkg", install_args)
+        self.assertIn("--no-build-isolation", install_args)
+        self.assertEqual(receipt["install"]["allowed_sdists"], ["source-pkg"])
+
+    def test_live_namespace_can_reach_only_approved_proxy_destination(self):
+        requests = []
+
+        class Upstream(socketserver.StreamRequestHandler):
+            def handle(self):
+                requests.append(self.rfile.readline().strip())
+                while self.rfile.readline().strip():
+                    pass
+                self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n')
+
+        home, cache, sentinel = self.base / "private", self.base / "cache", self.base / "host-only"
+        venv = home / "venv"
+        venv.mkdir(parents=True)
+        cache.mkdir()
+        sentinel.touch()
+        with socketserver.TCPServer(("127.0.0.1", 0), Upstream) as proxy:
+            port = proxy.server_address[1]
+            worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with _package_proxy(f"http://127.0.0.1:{port}", "https://example.test/simple", 4) as relay:
+                    code = f"""
+import http.client, os, socket
+from pathlib import Path
+from urllib.parse import urlsplit
+assert not Path({str(sentinel)!r}).exists()
+assert not Path({str(home / 'private-receipt.json')!r}).is_file()
+assert os.getenv('HOME') == '/tmp'
+proxy = urlsplit(os.environ['HTTPS_PROXY'])
+for target, status in [('example.test:443', 200), ('other.test:443', 403)]:
+    conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=2)
+    conn.request('CONNECT', target)
+    assert conn.getresponse().status == status
+    conn.close()
+with socket.socket() as client:
+    assert client.connect_ex(('127.0.0.1', {port})) != 0
+Path({str(cache / 'download')!r}).touch()
+Path({str(venv / 'installed')!r}).touch()
+"""
+                    (home / 'private-receipt.json').touch()
+                    _run_isolated([str(Path(sys._base_executable).resolve()), "-I", "-S", "-c", code],
+                                  {"HOME": str(home), "PATH": "/usr/bin:/bin"}, time.monotonic() + 12,
+                                  "local proxy probe", venv=venv, wheelhouse=None, readonly=False,
+                                  cache=cache, proxy=relay)
+            finally:
+                proxy.shutdown()
+                worker.join()
+        self.assertEqual(requests, [b'CONNECT example.test:443 HTTP/1.1'])
+        self.assertTrue((cache / "download").exists() and (venv / "installed").exists())
 
     def test_timeout_removes_unfrozen_venv_for_retry(self):
         installer = IsolatedEnv(self.root, mode="replay")

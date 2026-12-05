@@ -14,6 +14,7 @@ from .contracts import (
 )
 from .gates import check_portfolio, check_split, require, split_configuration
 from .ledger import Ledger, write_json
+from .measurements import conservative_evidence
 from .ops_wiring import OpsConfig, OpsWiring
 from .presets import PI_COMMAND
 from .sandbox import MountPolicy, SandboxConfig
@@ -21,7 +22,8 @@ from .sandbox import MountPolicy, SandboxConfig
 
 class Host:
     def __init__(self, root, lock, evaluator, split, deadline, *, opening, launch_config, error_ids, research_refs,
-                 min_effect, budget_seconds, clock=time.time, split_options=None, extra_mounts=None, ops_config=OpsConfig()):
+                 min_effect, budget_seconds, clock=time.time, split_options=None, extra_mounts=None,
+                 ops_config=OpsConfig(), mount_aliases=(), max_remeasurements=2):
         require(evaluator.entry == lock.entry and evaluator.target_ruler != evaluator.proxy_ruler and
                 min_effect > 0 and budget_seconds > 0 and all(isfinite(x) for x in (min_effect, budget_seconds)),
                 'invalid Host ruler or budget')
@@ -30,6 +32,9 @@ class Host:
         self.error_ids, self.research_refs = frozenset(error_ids), dict(research_refs)
         self.min_effect, self.budget, self.clock = min_effect, budget_seconds, clock
         self.launch_config = launch_config
+        require(type(max_remeasurements) is int and max_remeasurements >= 0, 'invalid re-measurement limit')
+        self.max_remeasurements = max_remeasurements
+        self.mount_aliases = tuple(Path(path).resolve(strict=True) for path in mount_aliases)
         self.ops = OpsWiring(self, ops_config)
         self.pi_mounts, self.pi_skills, self.pi_extensions = ({}, (), ())
         self.pi_forbidden = ()
@@ -49,7 +54,8 @@ class Host:
         binding = dict(lock=lock.version, deadline=asdict(deadline), effect=min_effect, budget=budget_seconds,
                        errors=sorted(self.error_ids), research=dict(self.research_refs), inputs=self.opening,
                        split_options=options, launch=asdict(launch_config), ops=asdict(self.ops.config),
-                       rulers=[evaluator.target_ruler, evaluator.proxy_ruler], evidence_source=evaluator.source)
+                       rulers=[evaluator.target_ruler, evaluator.proxy_ruler], evidence_source=evaluator.source,
+                       mount_aliases=self.mount_aliases, max_remeasurements=max_remeasurements)
         if self.mount_policy:
             binding['mounts'] = asdict(self.mount_policy)
         binding = json.loads(json.dumps(binding, default=str))
@@ -82,7 +88,11 @@ class Host:
                 f'operation requires {expected} window')
         if expected == 'research':
             require(not self.ledger.of('seal_window'), 'research is closed')
-        elif not self.ledger.of('seal_window'):
+        else:
+            self._open_closeout()
+
+    def _open_closeout(self):
+        if not self.ledger.of('seal_window'):
             if slot := self.active_exploration():
                 self.ledger.log('release', slot_id=slot['id'])
             self.ledger.log('seal_window')
@@ -118,7 +128,9 @@ class Host:
         grader = (self.lock.path.parent,) if self.lock.path.parent != self.lock.root else (self.lock.root / self.lock.entry,)
         denied = (self.root, self.lock.path, *grader, *self.pi_forbidden,
                   *(policy.forbidden if policy else ()))
-        return self.ops.sandbox(SandboxConfig(work, state, mounts, gateway, denied, policy.patterns if policy else ()))
+        return self.ops.sandbox(SandboxConfig(work, state, mounts, gateway, denied, policy.patterns if policy else (),
+                                              python_env=self.launch_config.python_env, mount_aliases=self.mount_aliases,
+                                              gpu_policy=self.launch_config.gpu_policy))
 
     def launch(self, executor, role, config, *, slot_id=None):
         started = time.monotonic()
@@ -140,7 +152,7 @@ class Host:
         return self._execute(lambda limit: executor.isolated_launch(replace(role, timeout=limit), config),
                              started, end, slot, config.workspace.resolve(), binding, timeout=role.timeout)
 
-    def resume(self, executor, session_id, prompt, *, slot_id=None):
+    def resume(self, executor, session_id, prompt, *, slot_id=None, timeout=float('inf')):
         started = time.monotonic()
         end = started + self._research_budget()
         turn = next((row for row in self.ledger.of('tool') if row.get('session_id') == session_id), None)
@@ -151,33 +163,38 @@ class Host:
         if self.ops.python_env is not None:
             executor.bind_python_env(self.ops.python_env)
         return self._execute(lambda limit: executor.resume(session_id, prompt, timeout=limit),
-                             started, end, self._slot(slot_id), Path(turn['workspace']), binding)
+                             started, end, self._slot(slot_id), Path(turn['workspace']), binding, timeout=timeout)
 
     def _execute(self, run, started, end, slot, workspace, binding, *, timeout=float('inf')):
         execution_id = uuid4().hex
         receipt = {}
-        self.lock.verify()
         try:
+            self.lock.verify()
             limit = min(self._left(end, slot), timeout, self.launch_config.turn_seconds or float('inf'))
             with native_limit(limit):
                 receipt = run(limit)
+                require(isinstance(receipt, dict) and receipt.get('status') in ('ok', 'invalid'),
+                        'executor returned an invalid receipt')
             if not self._left(end, slot):
                 raise BudgetExpired('native turn exceeded Host budget')
         except (BudgetExpired, subprocess.TimeoutExpired):
             receipt = {**receipt, 'status': 'invalid', 'reason': 'timeout'}
-        except (OSError, ValueError, subprocess.SubprocessError):
-            self._tool_receipt(execution_id, slot, workspace, started, {'status': 'invalid'}, binding)
+        except Exception as exc:
+            self._tool_receipt(execution_id, slot, workspace, started,
+                               {'status': 'invalid', 'reason': type(exc).__name__}, binding)
             raise
         return self._tool_receipt(execution_id, slot, workspace, started, receipt, binding)
 
     def _tool_receipt(self, execution_id, slot, workspace, started, receipt, binding):
         slot_id = slot['id'] if slot else None
-        self.ledger.log('tool', status=receipt['status'], seconds=time.monotonic() - started,
+        seconds = time.monotonic() - started
+        self.ledger.log('tool', status=receipt['status'], seconds=seconds,
+                        invocation=self.ops.invocation, exit_code=receipt.get('exit_code'),
                         transcript=receipt.get('transcript'), session_id=receipt.get('session_id'), workspace=str(workspace),
                         reason=receipt.get('reason', 'timeout' if receipt.get('exit_code') == 124 else None),
                         slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode, **binding)
         self._fallback()
-        return {**receipt, 'execution_id': execution_id, 'slot_id': slot_id}
+        return {**receipt, 'seconds': seconds, 'execution_id': execution_id, 'slot_id': slot_id}
 
     def line(self, id, *, parent=None, error_id=None, origin='internal', source=None, ablation=False, refs=()):
         self._research_budget()
@@ -304,6 +321,8 @@ class Host:
         started = time.monotonic()
         end = started + self._research_budget()
         old = self.records[candidate_id]
+        require(sum(row['id'] == candidate_id for row in self.ledger.of('recheck')) < self.max_remeasurements,
+                'candidate reached the re-measurement limit')
         require(old['status'] == 'inconclusive' and old['Candidate']['parent'] and
                 if_positive.strip() and if_negative.strip() and if_positive.strip() != if_negative.strip(),
                 're-measure requires inconclusive evidence and different actions')
@@ -369,6 +388,13 @@ class Host:
         status, ruler, gain, pair, attribution = 'invalid', None, None, None, None
         line = self.lines.get(candidate.line_id) if candidate else None
         parent = self.records.get(candidate.parent) if candidate else None
+        measurement = asdict(evidence)
+        origin = self.records[candidate.id] if mode == 're-measure' else {}
+        if origin:
+            history = [row for row in self.ledger.of('evaluate')
+                       if row['Candidate'] and row['Candidate']['id'] == candidate.id]
+            evidence = conservative_evidence(history, evidence, parent, self.evaluator, self.lock.direction)
+            family, mechanism = origin['family'], origin['mechanism']
         if not evidence.invalid:
             status = 'inconclusive'
             if parent:
@@ -390,9 +416,8 @@ class Host:
         opportunities = list(line['opportunities']) if line else []
         if slot and not evidence.invalid:
             opportunities.extend(slot['opportunities'])
-        origin = self.records[candidate.id] if mode == 're-measure' else {}
         self.ledger.log('evaluate', Candidate=asdict(candidate) if candidate else None,
-                        Artifact=asdict(artifact) if artifact else None, Evidence=asdict(evidence),
+                        Artifact=asdict(artifact) if artifact else None, Evidence=asdict(evidence), measurement=measurement,
                         Evaluator={'entry': self.evaluator.entry, 'sha256': dict(self.lock.files)[self.evaluator.entry],
                                    'target_ruler': self.evaluator.target_ruler, 'proxy_ruler': self.evaluator.proxy_ruler,
                                    'source': self.evaluator.source},
@@ -411,6 +436,11 @@ class Host:
 
     def _eligible(self, record, ruler):
         if record['Evidence'][ruler] is None or record['status'] == 'invalid':
+            return False
+        if self.launch_config.require_judge_probe and not any(
+            row['candidate_id'] == record['Candidate']['id'] and row['mode'] == 'probe' and row['status'] == 'ok'
+            for row in self.ledger.of('judge')
+        ):
             return False
         parent = record['Candidate']['parent']
         if not parent:
@@ -470,9 +500,20 @@ class Host:
         return self._seal([row for ref in (stable, diverse) for row in choices if row['ref'] == ref], 'selection')
 
     def _fallback(self):
-        if self.remaining() or self.ledger.of('final'):
+        if self.remaining() or self.ledger.of('final') or self.deadline.phase(self.clock()) == 'sealed':
             return
+        return self._seal_best('research_budget_exhausted')
+
+    def closeout(self):
+        if finals := self.ledger.of('final'):
+            return finals[-1]
+        self.lock.verify()
+        self._open_closeout()
+        return self._seal_best('closeout_fallback')
+
+    def _seal_best(self, reason):
         selected = []
+        failed = set()
         choices = sorted(self._choices(), key=lambda row: (row['ruler'] == 'target',
                          self.lock.direction * row['public_score']), reverse=True)
         for choice in choices:
@@ -481,13 +522,20 @@ class Host:
             try:
                 self._promote(choice['ref'])
             except (OSError, ValueError):
+                failed.add(choice['ref'])
                 continue
             selected.append(choice)
             if len(selected) == 2:
                 break
         if selected:
-            self.active_exploration()
-            self._seal(selected, 'research_budget_exhausted')
+            self._open_closeout()
+            if len(selected) == 2:
+                stable, diverse = selected
+                check_portfolio(stable['ref'], diverse['ref'], [row for row in choices if row['ref'] not in failed],
+                                self.lock.direction, stable['ruler'])
+                if reason == 'closeout_fallback':
+                    reason = 'selection'
+            return self._seal(selected, reason)
 
     def _seal(self, choices, reason):
         refs = [row['ref'] for row in choices]
