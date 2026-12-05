@@ -1,7 +1,7 @@
 """The request is agent-owned. The four receipt sections are Host-owned."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
@@ -11,8 +11,10 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+import time
 from typing import Callable, Literal
 
+from .budget import BudgetExpired
 from .presets import GpuPolicy, PiPreset
 
 MAX_ARTIFACT_BYTES = 8 * 1024**3
@@ -86,12 +88,65 @@ def copy_artifact(source: Path, destination: Path, *, into_empty_dir=False) -> N
         shutil.copy2(source, destination, follow_symlinks=False)
 
 
+def copy_live_artifact(workspace, relative, destination, deadline):
+    """Freeze a live workspace without following renamed or substituted symlinks."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    size = count = 0
+
+    def checkpoint():
+        if time.monotonic() >= deadline:
+            raise BudgetExpired('candidate capture exceeded Host budget')
+
+    def copy(fd, target):
+        nonlocal size, count
+        checkpoint()
+        info = os.fstat(fd)
+        directory = stat.S_ISDIR(info.st_mode)
+        if not (directory or stat.S_ISREG(info.st_mode)):
+            raise ValueError('artifact must contain only regular files and directories')
+        count += 1
+        size += 0 if directory else info.st_size
+        if count > MAX_ARTIFACT_FILES or size > MAX_ARTIFACT_BYTES:
+            raise ValueError('artifact exceeds the total byte or file count limit')
+        if directory:
+            target.mkdir(exist_ok=True)
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    child = os.open(entry.name, flags, dir_fd=fd)
+                    try:
+                        copy(child, target / entry.name)
+                    finally:
+                        os.close(child)
+        else:
+            remaining = info.st_size
+            with open(fd, 'rb', closefd=False) as reader, target.open('xb') as writer:
+                while remaining:
+                    checkpoint()
+                    chunk = reader.read(min(remaining, 1024**2))
+                    if not chunk:
+                        raise ValueError('artifact changed during capture')
+                    writer.write(chunk)
+                    remaining -= len(chunk)
+        target.chmod(info.st_mode & 0o777)
+
+    with ExitStack() as opened:
+        fd = os.open(workspace, flags | os.O_DIRECTORY)
+        opened.callback(os.close, fd)
+        for name in relative.parts:
+            fd = os.open(name, flags, dir_fd=fd)
+            opened.callback(os.close, fd)
+        copy(fd, destination)
+
+
 @contextmanager
-def stage_artifact(source, parent, entry):
+def stage_artifact(source, parent, entry, *, live_workspace=None, deadline=float('inf')):
     with tempfile.TemporaryDirectory(prefix='.stage-', dir=parent) as temporary:
         root = Path(temporary)
         path = root if source.is_dir() else root / entry
-        copy_artifact(source, path, into_empty_dir=source.is_dir())
+        if live_workspace is None:
+            copy_artifact(source, path, into_empty_dir=source.is_dir())
+        else:
+            copy_live_artifact(live_workspace, source.relative_to(live_workspace), path, deadline)
         yield root, path
 
 
@@ -104,7 +159,7 @@ def local_path(root: Path, name: str) -> Path:
     return candidate
 
 
-NOTE_FIELDS = ('competing_explanation', 'revisit_when')
+NOTE_FIELDS = ('hypothesis', 'competing_explanation', 'revisit_when')
 PREDICTION_FIELDS = ('oof_path', 'test_pred_path')
 
 
@@ -115,7 +170,7 @@ def experiment_notes(row):
     return notes
 
 
-def check_return(workspace: Path, request: dict) -> tuple[Path, Path]:
+def check_return(workspace: Path, request: dict, *, live=False) -> tuple[Path, Path]:
     fields = {'artifact', 'entry', 'line_id', 'evidence', *NOTE_FIELDS, *PREDICTION_FIELDS}
     if not isinstance(request, dict) or set(request) - fields:
         raise ValueError('return contains unsupported fields')
@@ -132,11 +187,12 @@ def check_return(workspace: Path, request: dict) -> tuple[Path, Path]:
     entry = local_path(artifact, request.get('entry')) if artifact.is_dir() else artifact
     if not entry.is_file() or (artifact.is_file() and request.get('entry') != artifact.name):
         raise ValueError('entry must name a file in the artifact')
-    artifact_items(artifact)
+    if not live:
+        artifact_items(artifact)
     return artifact, entry
 
 
-def freeze_evidence(workspace, names, host_root, candidate_id):
+def freeze_evidence(workspace, names, host_root, candidate_id, *, live=False, deadline=float('inf')):
     if not names:
         return []
     vault = host_root / 'evidence' / candidate_id
@@ -145,7 +201,10 @@ def freeze_evidence(workspace, names, host_root, candidate_id):
     for index, name in enumerate(names):
         source = local_path(workspace, name)
         dest = vault / f'{index}-{source.name}'
-        copy_artifact(source, dest)
+        if live:
+            copy_live_artifact(workspace, source.relative_to(workspace), dest, deadline)
+        else:
+            copy_artifact(source, dest)
         refs.append(dest.relative_to(host_root).as_posix())
     return refs
 

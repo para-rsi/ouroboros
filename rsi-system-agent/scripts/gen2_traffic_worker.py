@@ -33,7 +33,7 @@ def isolated_replay(candidate, data, output, task, filename, threads, log, histo
         command = ['/usr/bin/unshare', '--user', '--map-root-user', '--mount', '--net', '--pid',
                    '--fork', '--kill-child=KILL', '/bin/bash', os.environ['GEN2_NAMESPACE'], str(scratch / 'root'),
                    str(output), str(scratch / 'state'), str(scratch / 'policy'), os.environ['GEN2_RUNTIME'],
-                   '-', '2', '65536', '1', '',
+                   '-', '-', '2', '65536', '1', '',
                    '--', os.environ['GEN2_LOCKED_PYTHON'], 'usr/bin/python3.10']
         for source, mount in mounts.items():
             command.extend((str(source), mount))

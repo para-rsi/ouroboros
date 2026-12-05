@@ -44,7 +44,11 @@ Linux 用户、挂载、PID 和网络命名空间覆盖角色及其子进程。�
 
 零 GPU 预检解析 Arm A 的旧启动参数，并以本地假网关验证真实 Pi 与 Codex 的启动、完成和续接。合成分数用于检验研究与交付合同，封存裁判另行执行队列前缀探针。预检报告研究沙箱的共享内存、根限额、实际资源限制和只读 Pi 版本。主机、共享挂载及别名、考场和 Arm A Host 均可显式传入。
 
-`gen2_traffic_run.py` 在合法 11 月开发视图上使用封存的 Task 1 评分器。候选入口只在独立子命名空间执行，评分进程验证输出键并返回分数。T0 和研究候选分别通过开发评分与封存队列探针。回合间只传退出码、耗时、指标、入口 diff 路径、停滞数和可用的原生 token 遥测。连续至少两轮停滞且输入用量高于本会话首个实测回合的 1.5 倍时冷启。缺少用量时沿用每两轮停滞冷启。
+`gen2_traffic_run.py` 在合法 11 月开发视图上使用封存的 Task 1 评分器。候选入口只在独立子命名空间执行，评分进程验证输出键并返回分数。T0 和研究候选分别通过开发评分与封存队列探针。
+
+Pi 默认使用 `--session-mode stream`。会话内可以随时调用 `budget_status` 查询剩余时间和当前最优分，或调用 `evaluate_candidate` 冻结工作区产物、评分并运行队列探针。两个工具通过独立的只读 `/host-tools.sock` 挂载访问 Host。每次评测写入 Host 账本，入口差异可在 `/briefs/ENTRY.diff` 查看。连续两次评测无提升、会话输入量超过首个实测回合的 1.5 倍且剩余时间超过两分钟时，Host 冷启新会话。会话退出后仍可接收 `RETURN.json`。
+
+Codex 和显式 `--session-mode turns` 沿用分回合交付，`--turn-seconds` 默认为 900 秒。开启 `--dry-run` 时，Pi 流式模式默认使用本地 OpenAI Responses 假网关，在同一会话完成两次在线评测。
 
 生产入口需要选择认证方式、执行器、真实模型和专用 Unix 模型套接字。套接字由部署方对应接到订阅或网关，Codex 另需要由接入端记录实际工具名的 JSON 数组。研究依赖可用 `--python-env` 绑定由 Host Python 创建的只读 venv。短跑可用 `--budget-seconds 5400 --replay-window-seconds 900`。`--run-dir` 默认为 `/mnt/zt/disk4/rsi-replay-eval-20261205/traffic-flow/gen2-runs/` 下的独立运行目录，也可显式给出尚未创建的子目录。GPU52 可用 `--judge-python /mnt/zt/disk4/runtimes/traffic-judge-py310/python3.10` 绑定与裁判锁一致的可执行文件。预检可加 `--full-lock` 核对封存数据和运行时的全部库存。
 

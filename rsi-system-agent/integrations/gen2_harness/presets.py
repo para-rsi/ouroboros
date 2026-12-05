@@ -12,6 +12,7 @@ NODE_ROOT = RUNTIMES / 'node-v24.21.0'
 ATOMIC_ROOT = RUNTIMES / 'rsi-skills-1.0.0/skills/atomic'
 COMPETITION_ROOT = Path('/mnt/disk1/zengzhitao/rsi-lab/memory/competition/skills')
 PI_COMMAND = ('/node/bin/node', '/pi-runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js')
+HOST_TOOLS_EXTENSION = '/gen2-extensions/host_tools.mjs'
 ATOMIC_SKILLS = (
     'rsi-validation-design', 'rsi-error-analysis', 'rsi-experiment-review',
     'rsi-artifact-check', 'rsi-input-snapshot', 'rsi-submission-contract-audit',
@@ -29,11 +30,13 @@ EXTENSION_GROUPS = {
     'truncated-tool': ('truncated-tool.ts',),
     'structured-output': ('structured-output.ts',),
     'protected-paths': ('protected-paths.ts', 'permission-gate.ts'),
+    'host-tools': (HOST_TOOLS_EXTENSION,),
 }
 EXTENSION_TOOLS = {
-    '/pi-runtime/curated-extensions/subagent/index.ts': 'subagent',
-    '/pi-runtime/curated-extensions/truncated-tool.ts': 'rg',
-    '/pi-runtime/curated-extensions/structured-output.ts': 'structured_output',
+    '/pi-runtime/curated-extensions/subagent/index.ts': ('subagent',),
+    '/pi-runtime/curated-extensions/truncated-tool.ts': ('rg',),
+    '/pi-runtime/curated-extensions/structured-output.ts': ('structured_output',),
+    HOST_TOOLS_EXTENSION: ('evaluate_candidate', 'budget_status'),
 }
 
 
@@ -132,8 +135,11 @@ class PiPreset:
                   **{name: atomic_root / name for name in atomic},
                   **{name: self.competition_root / name for name in self.competition_skills}}
         skills = tuple(f'/{name}/SKILL.md' for name in (*atomic, *self.competition_skills))
-        extensions = tuple(f'/pi-runtime/curated-extensions/{entry}' for group in self.extension_groups
+        extensions = tuple(entry if entry.startswith('/') else f'/pi-runtime/curated-extensions/{entry}'
+                           for group in self.extension_groups
                            for entry in EXTENSION_GROUPS[group])
+        if HOST_TOOLS_EXTENSION in extensions:
+            mounts['gen2-extensions'] = Path(__file__).resolve().with_name('extensions')
         return mounts, skills, extensions
 
     def excluded_roots(self):

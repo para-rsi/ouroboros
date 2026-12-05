@@ -402,8 +402,9 @@ def test_live_host_help_critic_delivery_and_accounting(case):
 def test_frozen_pi_allowlists_native_resume_exit_zero_and_append_usage(case):
     launch, work, root = case
     now = [0]
-    preset = PiPreset(tabular=True, competition_skills=('comp-tabular-metrics',), extension_groups=tuple(EXTENSION_GROUPS))
-    assert len(COMPETITION_SKILLS) == 6 and len(EXTENSION_GROUPS) == 5
+    curated = tuple(group for group in EXTENSION_GROUPS if group != 'host-tools')
+    preset = PiPreset(tabular=True, competition_skills=('comp-tabular-metrics',), extension_groups=curated)
+    assert len(COMPETITION_SKILLS) == 6 and len(curated) == 5
     default_mounts, default_skills, default_extensions = PiPreset().resources()
     assert set(default_mounts) == {'node', 'pi-runtime', *ATOMIC_SKILLS}
     assert len(default_skills) == 6 and not default_extensions

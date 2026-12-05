@@ -4,6 +4,7 @@ import json
 from math import isfinite
 from pathlib import Path
 import subprocess
+from threading import Lock
 import time
 from uuid import uuid4
 
@@ -20,6 +21,12 @@ from .presets import PI_COMMAND
 from .sandbox import MountPolicy, SandboxConfig
 
 
+def research_cost(row):
+    if row['kind'] in ('evaluate', 'tool', 'reuse', 'ops') or row['kind'] == 'judge' and row['mode'] == 'probe':
+        return row['seconds'] - row.get('overlap_seconds', 0)
+    return 0
+
+
 class Host:
     def __init__(self, root, lock, evaluator, split, deadline, *, opening, launch_config, error_ids, research_refs,
                  min_effect, budget_seconds, clock=time.time, split_options=None, extra_mounts=None,
@@ -32,6 +39,7 @@ class Host:
         self.error_ids, self.research_refs = frozenset(error_ids), dict(research_refs)
         self.min_effect, self.budget, self.clock = min_effect, budget_seconds, clock
         self.launch_config = launch_config
+        self.evaluation_lock = Lock()
         require(type(max_remeasurements) is int and max_remeasurements >= 0, 'invalid re-measurement limit')
         self.max_remeasurements = max_remeasurements
         self.mount_aliases = tuple(Path(path).resolve(strict=True) for path in mount_aliases)
@@ -98,8 +106,7 @@ class Host:
             self.ledger.log('seal_window')
 
     def remaining(self):
-        spent = sum(row['seconds'] for kind in ('evaluate', 'tool', 'reuse', 'ops') for row in self.ledger.of(kind))
-        spent += sum(row['seconds'] for row in self.ledger.of('judge') if row['mode'] == 'probe')
+        spent = sum(map(research_cost, self.ledger.events))
         return max(0, min(self.deadline.freeze_at - self.clock(), self.budget - spent))
 
     def _research_budget(self):
@@ -120,7 +127,7 @@ class Host:
                 'sandbox mount conflicts with the frozen Pi preset')
         return {**readonly, **self.pi_mounts}
 
-    def sandbox_config(self, work, state, gateway, *, readonly=None):
+    def sandbox_config(self, work, state, gateway, *, readonly=None, tools_socket: Path | None = None):
         policy = self.mount_policy
         require(policy is None or readonly is None or readonly == policy.readonly,
                 'sandbox mounts differ from the sealed Host policy')
@@ -130,7 +137,7 @@ class Host:
                   *(policy.forbidden if policy else ()))
         return self.ops.sandbox(SandboxConfig(work, state, mounts, gateway, denied, policy.patterns if policy else (),
                                               python_env=self.launch_config.python_env, mount_aliases=self.mount_aliases,
-                                              gpu_policy=self.launch_config.gpu_policy))
+                                              gpu_policy=self.launch_config.gpu_policy, tools_socket=tools_socket))
 
     def launch(self, executor, role, config, *, slot_id=None):
         started = time.monotonic()
@@ -140,7 +147,8 @@ class Host:
         slot = self._slot(slot_id)
         engine = getattr(executor, 'engine', None)
         require(self.launch_config.executor in (None, engine), 'executor differs from the Host launch binding')
-        expected = self.sandbox_config(config.workspace, config.private_state, config.gateway_socket, readonly=config.readonly)
+        expected = self.sandbox_config(config.workspace, config.private_state, config.gateway_socket,
+                                       readonly=config.readonly, tools_socket=config.tools_socket)
         config = replace(expected, forbidden=tuple(dict.fromkeys((*expected.forbidden, *config.forbidden))),
                          forbidden_patterns=tuple(dict.fromkeys((*expected.forbidden_patterns, *config.forbidden_patterns))))
         if self.launch_config.executor == 'pi':
@@ -150,7 +158,8 @@ class Host:
         role = replace(role, prompt=self.ops.turn_prompt(role.prompt))
         binding = dict(engine=engine, private_state=str(config.private_state.resolve()), usage_owner=self.ops.usage_owner())
         return self._execute(lambda limit: executor.isolated_launch(replace(role, timeout=limit), config),
-                             started, end, slot, config.workspace.resolve(), binding, timeout=role.timeout)
+                             started, end, slot, config.workspace.resolve(), binding, timeout=role.timeout,
+                             online=config.tools_socket is not None)
 
     def resume(self, executor, session_id, prompt, *, slot_id=None, timeout=float('inf')):
         started = time.monotonic()
@@ -163,10 +172,12 @@ class Host:
         if self.ops.python_env is not None:
             executor.bind_python_env(self.ops.python_env)
         return self._execute(lambda limit: executor.resume(session_id, prompt, timeout=limit),
-                             started, end, self._slot(slot_id), Path(turn['workspace']), binding, timeout=timeout)
+                             started, end, self._slot(slot_id), Path(turn['workspace']), binding, timeout=timeout,
+                             online=turn.get('online_tools', False))
 
-    def _execute(self, run, started, end, slot, workspace, binding, *, timeout=float('inf')):
+    def _execute(self, run, started, end, slot, workspace, binding, *, timeout=float('inf'), online=False):
         execution_id = uuid4().hex
+        online_from = len(self.ledger.events) if online else None
         receipt = {}
         try:
             self.lock.verify()
@@ -181,20 +192,24 @@ class Host:
             receipt = {**receipt, 'status': 'invalid', 'reason': 'timeout'}
         except Exception as exc:
             self._tool_receipt(execution_id, slot, workspace, started,
-                               {'status': 'invalid', 'reason': type(exc).__name__}, binding)
+                               {'status': 'invalid', 'reason': type(exc).__name__}, binding, online_from)
             raise
-        return self._tool_receipt(execution_id, slot, workspace, started, receipt, binding)
+        return self._tool_receipt(execution_id, slot, workspace, started, receipt, binding, online_from)
 
-    def _tool_receipt(self, execution_id, slot, workspace, started, receipt, binding):
+    def _tool_receipt(self, execution_id, slot, workspace, started, receipt, binding, online_from):
         slot_id = slot['id'] if slot else None
-        seconds = time.monotonic() - started
-        self.ledger.log('tool', status=receipt['status'], seconds=seconds,
-                        invocation=self.ops.invocation, exit_code=receipt.get('exit_code'),
-                        input_tokens=receipt.get('input_tokens'),
-                        transcript=receipt.get('transcript'), session_id=receipt.get('session_id'), workspace=str(workspace),
-                        reason=receipt.get('reason', 'timeout' if receipt.get('exit_code') == 124 else None),
-                        slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode, **binding)
-        self._fallback()
+        with self.evaluation_lock:
+            seconds = time.monotonic() - started
+            if online_from is not None:
+                overlap = sum(map(research_cost, self.ledger.events[online_from:]))
+                binding = {**binding, 'online_tools': True, 'overlap_seconds': min(seconds, overlap)}
+            self.ledger.log('tool', status=receipt['status'], seconds=seconds,
+                            invocation=self.ops.invocation, exit_code=receipt.get('exit_code'),
+                            input_tokens=receipt.get('input_tokens'),
+                            transcript=receipt.get('transcript'), session_id=receipt.get('session_id'), workspace=str(workspace),
+                            reason=receipt.get('reason', 'timeout' if receipt.get('exit_code') == 124 else None),
+                            slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode, **binding)
+            self._fallback()
         return {**receipt, 'seconds': seconds, 'execution_id': execution_id, 'slot_id': slot_id}
 
     def cold_restart(self, telemetry):
@@ -273,15 +288,15 @@ class Host:
         verify_delivery(path, identity)
         return path
 
-    def evaluate(self, workspace, request, *, revision_of=None, execution_id=None):
+    def evaluate(self, workspace, request, *, revision_of=None, execution_id=None, live=False, timeout=float('inf')):
         started = time.monotonic()
-        end = started + self._research_budget()
+        end = started + min(timeout, self._research_budget())
         mode = 'refine' if revision_of else 'initial'
         slot, notes = None, {}
         try:
             notes = experiment_notes(request) if isinstance(request, dict) else {}
             workspace = Path(workspace).resolve(strict=True)
-            source, entry = check_return(workspace, request)
+            source, entry = check_return(workspace, request, live=live)
             line = self.lines[request['line_id']]
             explored = any(row['line'] == line['id'] for row in self.ledger.of('explore'))
             if execution_id or explored:
@@ -299,7 +314,9 @@ class Host:
             candidate_id = uuid4().hex
             entry_name = entry.relative_to(source).as_posix() if source.is_dir() else entry.name
             kind = artifact_kind(source)
-            with stage_artifact(source, self.root / 'artifacts', entry_name) as (snapshot, frozen):
+            with stage_artifact(source, self.root / 'artifacts', entry_name,
+                                live_workspace=workspace if live else None, deadline=end) as (snapshot, frozen):
+                require(artifact_kind(frozen) == kind, 'artifact changed during capture')
                 sha = artifact_hash(frozen)
                 if line['parent'] is None:
                     require(sha == self.opening['t0_sha256'] and entry_name == self.opening['t0_entry'],
@@ -320,7 +337,8 @@ class Host:
                 entry_sha = digest(frozen / entry_name if kind == 'directory' else frozen)
                 evidence = request.get('evidence', [])
                 predictions = {key: request[key] for key in PREDICTION_FIELDS if request.get(key) is not None}
-                archived = freeze_evidence(workspace, [*evidence, *predictions.values()], self.root, candidate_id)
+                archived = freeze_evidence(workspace, [*evidence, *predictions.values()], self.root, candidate_id,
+                                           live=live, deadline=end)
                 cand = Candidate(candidate_id, line['id'], line['parent'], self.lock.version, entry_sha, entry_name,
                                  archived[:len(evidence)], **dict(zip(predictions, archived[len(evidence):])))
                 snapshot.rename(self.root / 'artifacts' / candidate_id)

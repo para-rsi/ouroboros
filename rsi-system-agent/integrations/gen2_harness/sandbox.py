@@ -36,6 +36,7 @@ class SandboxConfig:
     mount_aliases: tuple[Path, ...] = ()
     gpu_policy: GpuPolicy = GpuPolicy()
     limits: ResourceLimits = ResourceLimits()
+    tools_socket: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -98,11 +99,15 @@ class Sandbox:
             require(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', name) and name not in
                     {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'python-env', 'cuda'},
                     f'invalid sandbox mount name: {name}')
+        self.gateway = config.gateway_socket.resolve(strict=True) if config.gateway_socket else None
+        require(self.gateway is None or self.gateway.is_socket(), 'model gateway must be a dedicated UNIX socket')
+        self.tools_socket = config.tools_socket.resolve(strict=True) if config.tools_socket else None
+        require(self.tools_socket is None or (self.tools_socket.is_socket() and
+                (self.gateway is None or not self.tools_socket.samefile(self.gateway))),
+                'Host tools must use a separate UNIX socket')
         if config.python_env is not None:
             self.bind_python_env(config.python_env)
         self.check_protected()
-        self.gateway = config.gateway_socket.resolve(strict=True) if config.gateway_socket else None
-        require(self.gateway is None or self.gateway.is_socket(), 'model gateway must be a dedicated UNIX socket')
         self.home.mkdir(mode=0o700, parents=True, exist_ok=False)
         for name in ('state', 'policy'):
             (self.home / name).mkdir()
@@ -128,6 +133,8 @@ class Sandbox:
 
     def check_protected(self, *extra: Path) -> None:
         paths = [self.work, self.home, *self.mounts.values(), *([self.cuda_root] if self.cuda_root else [])]
+        if self.tools_socket:
+            paths.append(self.tools_socket)
         system = tuple(Path(base) for base in ('/etc', '/proc', '/sys', '/dev', '/run'))
         require(self.work.is_dir(), 'sandbox workspace must be a directory')
         denied = (*self.denied, *system, *(item.resolve() for item in extra))
@@ -154,7 +161,8 @@ class Sandbox:
         require(resource.is_file(), 'Pi resource must be a file')
         return resource
 
-    def run(self, command, *, timeout: float, input: bytes | None = None, transcript: Path | None = None):
+    def run(self, command, *, timeout: float, input: bytes | None = None, transcript: Path | None = None,
+            stop_on_output=None):
         self.check_protected()
         started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix='gen2-ns-') as root:
@@ -165,7 +173,8 @@ class Sandbox:
             argv = ['/usr/bin/unshare', '--user', '--map-root-user', '--mount', '--net', '--pid',
                     '--fork', '--kill-child=KILL', '/bin/bash', str(HERE / 'namespace.sh'), root,
                     str(self.work), str(self.home / 'state'), str(self.home / 'policy'),
-                    str(HERE / 'namespace_runtime.py'), str(self.gateway or '-'), str(self.limits.root_gib),
+                    str(HERE / 'namespace_runtime.py'), str(self.gateway or '-'), str(self.tools_socket or '-'),
+                    str(self.limits.root_gib),
                     str(self.limits.root_inodes), str(self.limits.shm_gib),
                     '0' if devices else '', *(str(path) for path in devices), '--', *mounts, '--', *command]
             argv, self.resource_policy = limited_command(argv, self.limits, timeout)
@@ -174,11 +183,11 @@ class Sandbox:
             env['GEN2_PIN_CPU'] = '1' if self.resource_policy.get('cpu_affinity_locked') else '0'
             remaining = max(0, timeout - (time.monotonic() - started))
             if transcript is not None:
-                return self._capture(argv, env, remaining, input or b'', transcript)
+                return self._capture(argv, env, remaining, input or b'', transcript, stop_on_output)
             return subprocess.run(argv, cwd='/', env=env, input=input or b'', capture_output=True, timeout=remaining)
 
     @staticmethod
-    def _capture(argv, env, timeout, prompt, transcript):
+    def _capture(argv, env, timeout, prompt, transcript, stop_on_output):
         end = time.monotonic() + timeout
         # A socket-backed pipe keeps inherited stdio usable and cannot be reopened through /proc/*/fd.
         receiver, sender = socket.socketpair()
@@ -197,6 +206,9 @@ class Sandbox:
                                 return subprocess.CompletedProcess(
                                     argv, process.wait(timeout=max(0, end - time.monotonic())))
                             log.write(chunk)
+                            if stop_on_output and stop_on_output(chunk):
+                                process.kill()
+                                return subprocess.CompletedProcess(argv, process.wait())
                             if time.monotonic() >= end:
                                 break
                         raise subprocess.TimeoutExpired(argv, timeout)
@@ -205,9 +217,12 @@ class Sandbox:
                     raise
 
     def selfcheck(self, *, timeout: float = 30, sentinels=None) -> dict:
+        readable = {name: inode(path) for name, path in self.mounts.items()}
+        if self.tools_socket:
+            readable['host-tools.sock'] = inode(self.tools_socket)
         spec = {'denied': [str(path) for path in self.denied],
                 'host_homes': {str(path): inode(path) for path in self.host_homes},
-                'readable': {name: inode(path) for name, path in self.mounts.items()}, 'sentinels': sentinels or {},
+                'readable': readable, 'sentinels': sentinels or {},
                 'devices': [path.name for path in self.gpu.devices()], 'cuda_runtime': self.cuda_root is not None,
                 'root_bytes': self.limits.root_gib * 1024**3, 'root_inodes': self.limits.root_inodes,
                 'shm_bytes': self.limits.shm_gib * 1024**3,

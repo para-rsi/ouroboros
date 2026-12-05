@@ -38,7 +38,7 @@ packages = [
 package-dir = {gen2_harness = "integrations/gen2_harness", rsi_agent = "integrations/kaggle-auto", "rsi_agent.methods" = "skills", "rsi_agent.memory" = "memory"}
 
 [tool.setuptools.package-data]
-gen2_harness = ["README.md", "namespace.sh"]
+gen2_harness = ["README.md", "namespace.sh", "extensions/*.mjs"]
 "integrations.gen2_ops" = ["README.md"]
 rsi_agent = ["prompt.md", "dsh_prompt.md", "pi_prompt.md", "task-guide.md", "dsh.md", "pi.md", "README.md", "engine.example.json", "director_role.md", "executor_role.md", "competition_director_role.md", "competition_executor_role.md"]
 "rsi_agent.methods" = ["rsi-agent/SKILL.md", "rsi-agent/references/*.md", "rsi-agent-competition/SKILL.md"]

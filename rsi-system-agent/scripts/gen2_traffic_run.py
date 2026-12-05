@@ -2,7 +2,6 @@
 """Run one Gen2 TrafficFlowBench research agent against the sealed replay contract."""
 import argparse
 from contextlib import nullcontext
-from difflib import unified_diff
 import json
 from pathlib import Path
 import os
@@ -19,15 +18,15 @@ sys.path[:0] = [str(REPO / 'integrations'), str(REPO)]
 from gen2_harness.briefs import turn_telemetry, write_briefs
 from gen2_harness.budget import native_limit
 from gen2_harness.contracts import LaunchConfig, copy_artifact, local_path
-from gen2_harness.executor import CODEX_COMMAND, PI_APIS, PI_COMMAND, NativeExecutor, RoleSpec
+from gen2_harness.executor import CODEX_COMMAND, PI_APIS, PI_COMMAND, PI_COMPLETE, NativeExecutor, RoleSpec
 from gen2_harness.gates import Deadline, require
 from gen2_harness.host_loop import Host
+from gen2_harness.host_tools_server import HostToolsServer, MAX_REQUEST
 from gen2_harness.ledger import write_json
 from gen2_harness.presets import GpuPolicy, PiPreset, add_site_arguments, site_from_args
-from scripts.gen2_native_precheck import FIXTURE_MODEL, codex_tools, fake_gateway, stage_codex
+from scripts.gen2_native_precheck import FIXTURE_MODEL, codex_tools, fake_gateway, stage_codex, traffic_fixture
 from scripts.gen2_traffic_judge import RUNS_SUBDIR, SYSTEM_PYTHON, TrafficJudge, case_inputs, shared_residuals, traffic_scratch
 
-MAX_RETURN_BYTES = 64 * 1024
 DATA_CONTRACT = {
     'row_unit': '每个面板、UTC 时刻、站点、路段和掩码组的一个状态键。',
     'label_origin': '合法的未遮盖历史记录给出车速与流量真值。',
@@ -35,30 +34,11 @@ DATA_CONTRACT = {
     'score_aggregation': '开发 S_state 先按面板计算，再在走廊内和走廊间各取等权均值。',
     'runtime_constraints': '离线冷启 replay.py，保留 state、queue、odme，返回全部键并满足队列前缀不变性。',
 }
-DRY_REPLAY = '''
-import argparse
-from pathlib import Path
-import runpy
-import sys
-
-if sys.argv[1] != 'state':
-    runpy.run_path(str(Path(__file__).with_name('baseline.py')), run_name='__main__')
-else:
-    import pandas as pd
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('task')
-    parser.add_argument('--data', type=Path, required=True)
-    parser.add_argument('--out', type=Path, required=True)
-    args = parser.parse_args()
-    keys = pd.read_parquet(args.data / 'key.parquet')
-    keys.assign(speed_kmh=40.0, flow_vph=500.0).to_parquet(args.out, index=False)
-'''
 
 
 def ingest(work, line):
     path = local_path(work, 'RETURN.json')
-    require(path.is_file() and path.stat().st_size <= MAX_RETURN_BYTES, 'RETURN.json must be a small regular file')
+    require(path.is_file() and path.stat().st_size <= MAX_REQUEST, 'RETURN.json must be a small regular file')
     request = json.loads(path.read_bytes())
     require(isinstance(request, dict) and request.get('line_id') == line and request.get('entry') == 'replay.py',
             'RETURN.json must bind the current Host line and replay.py')
@@ -71,16 +51,10 @@ def copy_seed(source, destination):
         path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
-def code_diff(brief_dir, candidate, parent):
-    def load(bundle):
-        with (bundle / 'replay.py').open(encoding='utf-8', errors='replace') as stream:
-            return stream.readlines()
-    delta = ''.join(unified_diff(load(parent), load(candidate), fromfile='parent/replay.py', tofile='candidate/replay.py'))
-    (brief_dir / 'ENTRY.diff').write_text(delta)
-    return '/briefs/ENTRY.diff'
-
-
 def run(args, site, root):
+    started = time.monotonic()
+    stream = args.session_mode == 'stream'
+    require(not stream or args.executor == 'pi', 'stream mode requires Pi')
     require(traffic_scratch(root, site.case, (site.disk4, *site.aliases)),
             'run directory must be in gen2-runs or outside the sealed case')
     require(args.budget_seconds > args.replay_window_seconds > 0 and args.turn_seconds > 0,
@@ -113,8 +87,9 @@ def run(args, site, root):
     if args.executor == 'codex':
         mounts['codex-bin'] = stage_codex(root, args.codex_bin)
     launch = LaunchConfig(args.auth_mode, preferred_gpu_host=args.preferred_gpu_host, executor=args.executor,
-                          turn_seconds=args.turn_seconds, gpu_policy=gpu, require_judge_probe=True,
-                          pi_preset=PiPreset(runtimes=site.runtimes, competition_root=site.competition_skills),
+                          turn_seconds=None if stream else args.turn_seconds, gpu_policy=gpu, require_judge_probe=True,
+                          pi_preset=PiPreset(runtimes=site.runtimes, competition_root=site.competition_skills,
+                                             extension_groups=('host-tools',) if stream else ()),
                           python_env=args.python_env)
     host = Host(root / 'host', lock, evaluator, split, deadline, opening=opening, launch_config=launch,
                 error_ids=briefs, research_refs={}, min_effect=.001, budget_seconds=args.budget_seconds,
@@ -130,17 +105,23 @@ def run(args, site, root):
             'sealed replay rejected T0')
     copy_seed(opening.t0_artifact, work / 'candidate')
     reserve = 30 if args.dry_run else max(25, 1.5 * (seed['seconds'] + checked['seconds']))
+    tools = HostToolsServer(host, judge, work, brief_dir, reserve, seed, next(iter(briefs)), started=started)
     socket = root / 'relay.sock' if args.dry_run else args.gateway_socket
     model = FIXTURE_MODEL if args.dry_run else args.model
     command = PI_COMMAND if args.executor == 'pi' else CODEX_COMMAND
     session = adapter = None
-    parent, best_score = t0, seed['Evidence']['target']
     telemetry = {'stalled_rounds': 0}
     baseline_input_tokens = None
+    session_evaluations = 0
     line = None
 
     def fixture_return():
         write_json(work / 'RETURN.json', {'artifact': 'candidate', 'entry': 'replay.py', 'line_id': line})
+
+    def restart_stream(tokens, baseline):
+        _, _, completed, stalled = tools.incumbent
+        return (min(completed - session_evaluations, stalled) >= 2 and
+                tokens > 1.5 * baseline and host.remaining() > reserve + 120)
 
     def tool_inventory():
         if args.dry_run:
@@ -150,65 +131,93 @@ def run(args, site, root):
                 'Host Codex tool inventory must be a JSON array of tool names')
         return values
 
+    relay = nullcontext()
     if args.dry_run:
-        fixture = work / 'candidate/replay.py'
-        fixture.rename(fixture.with_name('baseline.py'))
-        fixture.write_text(DRY_REPLAY)
-    relay = fake_gateway(socket, on_request=fixture_return, relay_audit=root / 'model-relay.jsonl') if args.dry_run else nullcontext()
+        relay = fake_gateway(socket, on_request=None if stream else fixture_return, relay_audit=root / 'model-relay.jsonl',
+                             steps=traffic_fixture(work, stream=stream), terminal_text=PI_COMPLETE if stream else None)
     research_error = None
     try:
-        with relay as hits:
+        with relay as hits, (tools.serve() if stream else nullcontext()) as tools_socket:
             while host.remaining() > reserve + 5 and not host.ledger.of('final'):
                 turn_number = host.ops.invocation
                 line = f'research-{turn_number}'
-                host.line(line, parent=parent, error_id=next(iter(briefs)))
                 (work / 'RETURN.json').unlink(missing_ok=True)
+                remaining = host.remaining() - reserve
+                if stream:
+                    if turn_number > 1 and remaining <= 120:
+                        break
+                    timeout = max(60, remaining)
+                    instruction = (
+                        f'You have {remaining / 60:.1f} minutes of research time. '
+                        'Call evaluate_candidate whenever an artifact is ready for the objective development score and '
+                        'queue prefix probe. Call budget_status at any time. Keep working in this session until under '
+                        f'two minutes remain or all high-value lines are tested. End with {PI_COMPLETE} when finished. '
+                        'If returning without the tool, write '
+                    )
+                else:
+                    host.line(line, parent=tools.incumbent[0], error_id=tools.error_id)
+                    timeout = min(args.turn_seconds, remaining)
+                    instruction = (f'This turn has turn_budget_seconds={timeout:.0f} and '
+                                   f'remaining_research_seconds={remaining:.0f}. Write ')
                 prompt = (
                     'Improve Task 1 TrafficFlowBench S_state on the chronological development data. '
                     'Read /CANDIDATE_CONTRACT, /briefs/DEV_BRIEF.md and /briefs/GM_MEMO.md. '
                     'Start from /work/candidate with legal history from /inputs. Preserve state, queue and odme replay. '
-                    f'Write /work/RETURN.json with line_id {line!r}, a workspace-relative directory artifact, '
+                    f'{instruction}/work/RETURN.json with line_id {line!r}, a workspace-relative directory artifact, '
                     'and entry replay.py. The Host compares on public development and checks queue prefix invariance. '
                     'Optional competing_explanation and revisit_when record a rival hypothesis and retry condition. '
                     'For decomposable tasks, oof_path and test_pred_path may name workspace files with shared fold and row keys. '
                     f'Prior objective telemetry {json.dumps(telemetry, ensure_ascii=False)}'
                 )
-                timeout = min(args.turn_seconds, host.remaining() - reserve)
                 if session:
                     turn = host.resume(adapter, session, prompt, timeout=timeout)
                 else:
                     baseline_input_tokens = None
+                    session_evaluations = tools.incumbent[2]
                     adapter = NativeExecutor(args.executor, root / 'native',
-                                             tool_inventory=tool_inventory if args.executor == 'codex' else None)
+                                             tool_inventory=tool_inventory if args.executor == 'codex' else None,
+                                             restart_stream=restart_stream if stream else None)
                     turn = host.launch(adapter, RoleSpec('traffic research', prompt, command, model, timeout, pi_api=args.pi_api),
-                                       host.sandbox_config(work, root / f'state-{turn_number}', socket))
+                                       host.sandbox_config(work, root / f'state-{turn_number}', socket, tools_socket=tools_socket))
                 session = turn.get('session_id') if turn['status'] == 'ok' else None
                 row = None
                 diff_path = None
                 improved = False
-                if session and host.remaining():
+                if (stream and host.remaining() > reserve) or (not stream and session and host.remaining()):
                     try:
                         request = ingest(work, line)
                     except (OSError, ValueError):
                         request = {}
-                    row = host.evaluate(work, request, execution_id=turn['execution_id'])
-                    if row['status'] != 'invalid' and host.remaining():
-                        ref = row['Candidate']['id']
-                        diff_path = code_diff(brief_dir, host._frozen(row), host._frozen(host.records[parent]))
-                        acceptance = host.judge(ref, judge, timeout=60)
-                        score = row['Evidence']['target']
-                        if acceptance['status'] == 'ok' and row['status'] == 'promising' and score > best_score:
-                            parent, best_score, improved = ref, score, True
+                    if request or not stream:
+                        previous = tools.incumbent[0]
+                        feedback = tools.evaluate(request, line=line, execution_id=turn['execution_id'] if session else None)
+                        row = host.ledger.of('evaluate')[-1]
+                        diff_path = feedback['diff_path']
+                        improved = previous != tools.incumbent[0]
                 telemetry = turn_telemetry(telemetry['stalled_rounds'], turn, row, diff_path=diff_path, improved=improved,
                                            baseline_input_tokens=baseline_input_tokens)
                 baseline_input_tokens = telemetry.get('baseline_input_tokens', baseline_input_tokens)
-                host.ledger.log('telemetry', **telemetry)
-                if session and host.cold_restart(telemetry):
+                with host.evaluation_lock:
+                    if stream:
+                        telemetry.update(tools.budget_status())
+                    host.ledger.log('telemetry', **telemetry)
+                    if turn.get('reason') == 'cold_restart':
+                        host.ledger.log('cold_restart', **telemetry)
+                if not stream and session and host.cold_restart(telemetry):
                     session = None
                 if args.dry_run:
-                    require(session and row and row['status'] != 'invalid' and host.ledger.of('judge')[-1]['status'] == 'ok'
-                            and host.ledger.of('judge')[-1]['candidate_id'] == row['Candidate']['id'],
-                            'dry-run did not ingest, evaluate and judge the native turn return')
+                    if stream:
+                        scored = host.ledger.of('candidate_feedback')
+                        require(turn.get('research_complete') and len(scored) == 2 and
+                                all(item['judge_status'] == 'ok' for item in scored) and
+                                scored[0]['candidate_id'] != scored[1]['candidate_id'],
+                                'dry-run did not evaluate two revisions in one completed Pi session')
+                    else:
+                        require(session and row and row['status'] != 'invalid' and host.ledger.of('judge')[-1]['status'] == 'ok'
+                                and host.ledger.of('judge')[-1]['candidate_id'] == row['Candidate']['id'],
+                                'dry-run did not ingest, evaluate and judge the native turn return')
+                    break
+                if stream and turn.get('research_complete'):
                     break
         if args.dry_run:
             require(host.ledger.of('tool'), 'dry-run budget left no time for the native fixture turn')
@@ -221,7 +230,9 @@ def run(args, site, root):
         seal = host.closeout()
     require(seal is not None, 'No verified Traffic candidate could be sealed')
     return {'host': site.hostname, 'gpu_policy': gpu.policy, 'auth_mode': args.auth_mode, 'executor': args.executor,
-            'dry_run': args.dry_run, 'development_s_state': best_score, 'research_error': research_error,
+            'dry_run': args.dry_run, 'session_mode': args.session_mode, 'development_s_state': tools.incumbent[1],
+            'research_error': research_error, 'online_evaluations': sum(row['invocation'] is not None
+                                                                      for row in host.ledger.of('candidate_feedback')),
             'research_seconds': args.budget_seconds - args.replay_window_seconds,
             'replay_window_seconds': args.replay_window_seconds, 'turns': len(host.ledger.of('tool')),
             'development_receipts': sum(row['status'] != 'invalid' for row in host.ledger.of('evaluate')),
@@ -236,11 +247,12 @@ def main():
     add_site_arguments(parser)
     parser.add_argument('--auth-mode', choices=('subscription', 'gateway'), default='gateway')
     parser.add_argument('--executor', choices=('codex', 'pi'), default='pi')
-    parser.add_argument('--pi-api', choices=PI_APIS, default=PI_APIS[0])
+    parser.add_argument('--pi-api', choices=PI_APIS)
     parser.add_argument('--model')
     parser.add_argument('--budget-seconds', type=int)
     parser.add_argument('--replay-window-seconds', type=int)
-    parser.add_argument('--turn-seconds', type=int, default=480)
+    parser.add_argument('--session-mode', choices=('stream', 'turns'), help='Defaults to stream for Pi and turns for Codex')
+    parser.add_argument('--turn-seconds', type=int, default=900)
     parser.add_argument('--gpu-policy', choices=('cpu_only', 'single_gpu_passthrough'), default='cpu_only')
     parser.add_argument('--gpu-index', type=int)
     parser.add_argument('--cuda-root', type=Path, help='Optional read-only CUDA toolkit directory')
@@ -253,6 +265,8 @@ def main():
     parser.add_argument('--run-dir', type=Path, help='Fresh output directory (production defaults to CASE/gen2-runs/)')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
+    args.session_mode = args.session_mode or ('stream' if args.executor == 'pi' else 'turns')
+    args.pi_api = args.pi_api or ('openai-responses' if args.dry_run and args.session_mode == 'stream' else PI_APIS[0])
     if args.budget_seconds is None:
         args.budget_seconds = 600 if args.dry_run else 5400
     if args.replay_window_seconds is None:

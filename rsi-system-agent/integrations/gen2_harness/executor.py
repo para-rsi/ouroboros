@@ -10,12 +10,22 @@ from uuid import uuid4
 
 from .gates import require
 from .ledger import write_json
-from .presets import EXTENSION_TOOLS, PI_COMMAND
+from .presets import EXTENSION_TOOLS, HOST_TOOLS_EXTENSION, PI_COMMAND
 from .sandbox import GATEWAY_URL, Sandbox, SandboxConfig
 
 PI_TOOLS = ('read', 'bash', 'edit', 'write', 'grep', 'find', 'ls')
 PI_APIS = ('anthropic-messages', 'openai-responses', 'openai-completions')
 CODEX_COMMAND = ('/codex-bin',)
+PI_COMPLETE = 'RESEARCH_COMPLETE'
+
+
+def pi_input_tokens(message):
+    usage = message.get('usage') if isinstance(message, dict) and message.get('role') == 'assistant' else None
+    if isinstance(usage, dict):
+        counts = [usage.get(key, 0) for key in ('input', 'cacheRead', 'cacheWrite')]
+        if all(type(count) is int and count >= 0 for count in counts):
+            return sum(counts)
+    return 0
 
 
 @dataclass(frozen=True)
@@ -41,11 +51,14 @@ class Executor(Protocol):
 
 
 class NativeExecutor:
-    def __init__(self, engine: str, audit_root: Path, *, tool_inventory: Callable[[], list[str]] | None = None):
+    def __init__(self, engine: str, audit_root: Path, *, tool_inventory: Callable[[], list[str]] | None = None,
+                 restart_stream=None):
         require(engine in {'codex', 'pi'}, 'unknown executor')
         self.engine, self.audit_root, self.tool_inventory = engine, audit_root.resolve(), tool_inventory
         self.session_id, self.receipt = None, None
         self.codex_input_total = 0
+        self.pi_input_baseline = 0
+        self.restart_stream = restart_stream
 
     def isolated_launch(self, role_spec: RoleSpec, sandbox_cfg: SandboxConfig) -> dict:
         require(self.receipt is None, 'a native adapter owns one session')
@@ -53,7 +66,9 @@ class NativeExecutor:
         self.role = role_spec
         self.box = Sandbox(sandbox_cfg, protected=(self.audit_root,))
         self.resources = self._pi_resources()
-        self.pi_tools = (*PI_TOOLS, *(EXTENSION_TOOLS[path] for path in self.role.extensions if path in EXTENSION_TOOLS))
+        self.pi_tools = (*PI_TOOLS, *(name for path in self.role.extensions for name in EXTENSION_TOOLS.get(path, ())))
+        require(bool(self.box.tools_socket) == (HOST_TOOLS_EXTENSION in self.role.extensions),
+                'the Pi Host tools extension requires its dedicated socket')
         require(self.engine != 'codex' or self.box.gateway is None or self.tool_inventory is not None,
                 'a Codex model relay must expose the actual tool list')
         self.isolation = self.box.selfcheck(timeout=min(role_spec.timeout, 30))
@@ -126,13 +141,28 @@ class NativeExecutor:
         argv, stdin = self._command(resume, prompt)
         limit = self.role.timeout if timeout is None else min(self.role.timeout, timeout)
         log = audit / 'transcript.jsonl'
+        pending, restarted = b'', False
+
+        def watch(chunk):
+            nonlocal pending, restarted
+            *lines, pending = (pending + chunk).split(b'\n')
+            for raw in lines:
+                if raw.startswith(b'{"type":"turn_end",'):
+                    tokens = pi_input_tokens(json.loads(raw).get('message'))
+                    self.pi_input_baseline = self.pi_input_baseline or tokens
+                    if tokens and self.restart_stream(tokens, self.pi_input_baseline):
+                        restarted = True
+                        return True
+            return False
+
         try:
             exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
-                                     transcript=log).returncode
+                                     transcript=log, stop_on_output=watch if self.restart_stream else None).returncode
         except subprocess.TimeoutExpired:
             exit_code = 124
         used = set()
         completed = native_failure = False
+        research_complete = False
         pi_end = None
         input_tokens = 0
         with log.open(encoding='utf-8', errors='replace', newline='\n') as stream:
@@ -161,18 +191,15 @@ class NativeExecutor:
                             self.codex_input_total = total
                         break
                 elif kind == 'message_end':
-                    message = event.get('message')
-                    usage = message.get('usage') if isinstance(message, dict) and message.get('role') == 'assistant' else None
-                    if isinstance(usage, dict):
-                        counts = [usage.get(key, 0) for key in ('input', 'cacheRead', 'cacheWrite')]
-                        if all(type(count) is int and count >= 0 for count in counts):
-                            input_tokens = max(input_tokens, sum(counts))
+                    input_tokens = max(input_tokens, pi_input_tokens(event.get('message')))
                 elif kind == 'agent_end' and pi_end is None and event.get('willRetry') is False:
                     messages = event.get('messages')
                     assistants = [message for message in messages if isinstance(message, dict)
                                   and message.get('role') == 'assistant'] if isinstance(messages, list) else []
                     if assistants and isinstance(assistants[-1].get('stopReason'), str):
                         pi_end = assistants[-1]['stopReason'] == 'stop'
+                        research_complete = any(part.get('text', '').strip().endswith(PI_COMPLETE) for part in
+                                                assistants[-1].get('content', []) if part.get('type') == 'text')
                 elif kind == 'agent_settled' and isinstance(event.get('aborted'), bool):
                     completed = pi_end is True and not event['aborted']
                     break
@@ -191,7 +218,8 @@ class NativeExecutor:
         status = 'ok' if exit_code == 0 and completed and self.session_id and inventory_ok and not native_failure and not unexpected else 'invalid'
         reason = None if status == 'ok' else ('timeout' if exit_code == 124 else 'native_exit' if exit_code else 'native_terminal')
         self.receipt = {'role': self.role.name, 'engine': self.engine, 'session_id': self.session_id,
-                        'status': status, 'exit_code': exit_code, 'reason': reason,
+                        'status': status, 'exit_code': exit_code, 'reason': 'cold_restart' if restarted else reason,
+                        'research_complete': status == 'ok' and research_complete,
                         'seconds': time.monotonic() - started, 'input_tokens': input_tokens if input_tokens > 0 else None,
                         'transcript': str(log), 'tools': tools,
                         'isolation': self.isolation, 'resources': self.box.resource_policy}

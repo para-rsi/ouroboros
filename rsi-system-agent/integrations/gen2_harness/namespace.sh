@@ -1,8 +1,8 @@
 #!/bin/bash
 # Runs in an unshared user, PID, mount and network namespace.
 set -euo pipefail
-root=$1 work=$2 state=$3 policy=$4 runtime=$5 gateway=$6
-shift 6
+root=$1 work=$2 state=$3 policy=$4 runtime=$5 gateway=$6 tools=$7
+shift 7
 root_gib=$1 root_inodes=$2 shm_gib=$3 cuda_visible=$4
 shift 4
 
@@ -49,6 +49,9 @@ bind "$runtime" namespace_runtime.py ro
 if [[ $gateway != - ]]; then
     bind "$gateway" model.sock ro
     ip link set lo up
+fi
+if [[ $tools != - ]]; then
+    bind "$tools" host-tools.sock ro
 fi
 while [[ $1 != -- ]]; do
     bind "$1" "$2" ro
