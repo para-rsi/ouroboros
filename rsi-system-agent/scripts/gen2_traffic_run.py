@@ -19,7 +19,7 @@ sys.path[:0] = [str(REPO / 'integrations'), str(REPO)]
 from gen2_harness.briefs import turn_telemetry, write_briefs
 from gen2_harness.budget import native_limit
 from gen2_harness.contracts import LaunchConfig, copy_artifact, local_path
-from gen2_harness.executor import CODEX_COMMAND, PI_COMMAND, NativeExecutor, RoleSpec
+from gen2_harness.executor import CODEX_COMMAND, PI_APIS, PI_COMMAND, NativeExecutor, RoleSpec
 from gen2_harness.gates import Deadline, require
 from gen2_harness.host_loop import Host
 from gen2_harness.ledger import write_json
@@ -154,7 +154,7 @@ def run(args, site, root):
         fixture = work / 'candidate/replay.py'
         fixture.rename(fixture.with_name('baseline.py'))
         fixture.write_text(DRY_REPLAY)
-    relay = fake_gateway(socket, on_request=fixture_return) if args.dry_run else nullcontext()
+    relay = fake_gateway(socket, on_request=fixture_return, relay_audit=root / 'model-relay.jsonl') if args.dry_run else nullcontext()
     research_error = None
     try:
         with relay as hits:
@@ -180,7 +180,7 @@ def run(args, site, root):
                     baseline_input_tokens = None
                     adapter = NativeExecutor(args.executor, root / 'native',
                                              tool_inventory=tool_inventory if args.executor == 'codex' else None)
-                    turn = host.launch(adapter, RoleSpec('traffic research', prompt, command, model, timeout),
+                    turn = host.launch(adapter, RoleSpec('traffic research', prompt, command, model, timeout, pi_api=args.pi_api),
                                        host.sandbox_config(work, root / f'state-{turn_number}', socket))
                 session = turn.get('session_id') if turn['status'] == 'ok' else None
                 row = None
@@ -236,6 +236,7 @@ def main():
     add_site_arguments(parser)
     parser.add_argument('--auth-mode', choices=('subscription', 'gateway'), default='gateway')
     parser.add_argument('--executor', choices=('codex', 'pi'), default='pi')
+    parser.add_argument('--pi-api', choices=PI_APIS, default=PI_APIS[0])
     parser.add_argument('--model')
     parser.add_argument('--budget-seconds', type=int)
     parser.add_argument('--replay-window-seconds', type=int)

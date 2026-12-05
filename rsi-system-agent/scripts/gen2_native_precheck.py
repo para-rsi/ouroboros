@@ -7,6 +7,8 @@ import shutil
 import socketserver
 import threading
 
+from gen2_harness.model_relay import ModelRelay
+
 RUNTIMES = Path('/mnt/zt/disk4/runtimes')
 NATIVE_PROMPTS = ('GEN2-NATIVE-START: reply with fixture text', 'GEN2-NATIVE-RESUME: reply again')
 HTTP_400_PROMPT = 'GEN2-PROBE-REJECT-MESSAGE'
@@ -66,7 +68,19 @@ def codex_tools(requests):
 
 
 @contextmanager
-def fake_gateway(path, *, on_request=None):
+def running(server):
+    with server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def fake_gateway(path, *, on_request=None, relay_audit=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -86,7 +100,7 @@ def fake_gateway(path, *, on_request=None):
             endpoint = self.path.split('?', 1)[0]
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             requests.append((endpoint, body))
-            if endpoint not in {'/v1/responses', '/v1/messages'}:
+            if endpoint not in {'/v1/responses', '/v1/chat/completions', '/v1/messages'}:
                 self.send_error(404)
                 return
             if HTTP_400_PROMPT in json.dumps(body):
@@ -97,21 +111,26 @@ def fake_gateway(path, *, on_request=None):
                 return
             if on_request is not None:
                 on_request()
-            events = responses_events if endpoint == '/v1/responses' else messages_events
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
+            if endpoint == '/v1/chat/completions':
+                chunk = {'id': 'chatcmpl_fixture', 'object': 'chat.completion.chunk', 'created': 0, 'model': body['model'],
+                         'choices': [{'index': 0, 'delta': {'content': 'local fixture response'}, 'finish_reason': 'stop'}],
+                         'usage': {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5}}
+                self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode())
+                return
+            events = responses_events if endpoint == '/v1/responses' else messages_events
             for event in events(body['model'], len(requests)):
                 self.wfile.write(('event: ' + event['type'] + '\ndata: ' + json.dumps(event) + '\n\n').encode())
 
-    with socketserver.UnixStreamServer(str(path), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
+    if relay_audit is None:
+        with running(socketserver.UnixStreamServer(str(path), Handler)):
             yield requests
-        finally:
-            server.shutdown()
-            thread.join()
+        return
+    with running(socketserver.TCPServer(('127.0.0.1', 0), Handler)) as server:
+        with running(ModelRelay(path, f'http://127.0.0.1:{server.server_address[1]}', 'bearer', 'fixture-only', relay_audit)):
+            yield requests
 
 
 def resumed_context(requests, engine):

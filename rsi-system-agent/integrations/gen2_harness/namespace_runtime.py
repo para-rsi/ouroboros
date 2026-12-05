@@ -1,4 +1,5 @@
 """Code inside the chroot. Only the judge's mounted UNIX socket can carry model traffic."""
+from contextlib import suppress
 import ctypes
 import errno
 import json
@@ -20,15 +21,15 @@ HOMES = {'HOME': '/state/home', 'CODEX_HOME': '/state/codex',
 
 class ModelRelay(socketserver.BaseRequestHandler):
     def handle(self):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream, suppress(OSError):
             upstream.connect('/model.sock')
             peers = {self.request: upstream, upstream: self.request}
-            while True:
+            while peers:
                 for source in select.select(list(peers), [], [])[0]:
-                    data = source.recv(65536)
-                    if not data:
-                        return
-                    peers[source].sendall(data)
+                    if data := source.recv(65536):
+                        peers[source].sendall(data)
+                    else:
+                        peers.pop(source).shutdown(socket.SHUT_WR)
 
 
 def lock_cpu_affinity():

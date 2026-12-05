@@ -14,6 +14,7 @@ from .presets import EXTENSION_TOOLS, PI_COMMAND
 from .sandbox import GATEWAY_URL, Sandbox, SandboxConfig
 
 PI_TOOLS = ('read', 'bash', 'edit', 'write', 'grep', 'find', 'ls')
+PI_APIS = ('anthropic-messages', 'openai-responses', 'openai-completions')
 CODEX_COMMAND = ('/codex-bin',)
 
 
@@ -26,6 +27,10 @@ class RoleSpec:
     timeout: float
     extensions: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
+    pi_api: str = 'anthropic-messages'
+
+    def __post_init__(self):
+        require(self.pi_api in PI_APIS, 'unknown Pi API')
 
 
 class Executor(Protocol):
@@ -54,9 +59,16 @@ class NativeExecutor:
         self.isolation = self.box.selfcheck(timeout=min(role_spec.timeout, 30))
         if self.engine == 'pi':
             self.session_id = str(uuid4())
+            api = role_spec.pi_api
+            model = {'id': role_spec.model, 'name': role_spec.model, 'input': ['text']}
+            base_url = GATEWAY_URL
+            if api != 'anthropic-messages':
+                base_url += '/v1'
+                model.update(api=api, reasoning=True, contextWindow=200000, maxTokens=16384,
+                             cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0),
+                             compat={'supportsMaxOutputTokens': True})
             write_json(self.box.home / 'policy/models.json', {'providers': {'gen2': {
-                'baseUrl': GATEWAY_URL, 'api': 'anthropic-messages', 'apiKey': 'local-relay',
-                'models': [{'id': self.role.model, 'name': self.role.model, 'input': ['text']}]}}})
+                'baseUrl': base_url, 'api': api, 'apiKey': 'local-relay', 'models': [model]}}})
         return self._turn(role_spec.prompt, resume=False, timeout=max(0, role_spec.timeout - (time.monotonic() - started)))
 
     def resume(self, session_id: str, prompt: str, *, timeout: float | None = None) -> dict:
