@@ -1,0 +1,245 @@
+"""Transactional cache-miss reservation across all runs sharing one account."""
+
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+import json
+import sqlite3
+import time
+
+MILLION = Decimal(1_000_000)
+OUTPUT_FIELDS = {"/v1/responses": "max_output_tokens", "/v1/messages": "max_tokens",
+                 "/v1/chat/completions": "max_completion_tokens"}
+
+
+class RelayError(ValueError):
+    def __init__(self, code, status=400, *, terminal=False):
+        super().__init__(code)
+        self.code, self.status, self.terminal = code, status, terminal
+
+
+def decimal(value):
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError("invalid pricing or budget") from None
+    if not result.is_finite() or result < 0:
+        raise ValueError("expect nonnegative finite pricing and budget")
+    return result
+
+
+def micro(value):
+    return int((decimal(value) * MILLION).to_integral_value(rounding=ROUND_FLOOR))
+
+
+def amount(value):
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
+
+
+@dataclass(frozen=True)
+class Pricing:
+    model: str
+    context_window: int
+    max_output_tokens: int
+    input_per_million: str
+    output_per_million: str
+    cached_input_per_million: str | None = None
+    cache_write_per_million: str | None = None
+    image_tokens_upper: int = 0
+    request_overhead_tokens: int = 1024
+    per_item_overhead_tokens: int = 32
+    max_body_bytes: int = 16 * 1024 * 1024
+    accepted_models: tuple = ()
+    service_tier: str = "default"
+
+    def __post_init__(self):
+        if not self.model or self.service_tier not in {"default", "priority"}:
+            raise ValueError("model and explicit pricing tier required")
+        for number in (self.context_window, self.max_output_tokens, self.max_body_bytes,
+                       self.request_overhead_tokens, self.per_item_overhead_tokens, self.image_tokens_upper):
+            if type(number) is not int or number < 0:
+                raise ValueError("invalid model bounds")
+        if not 0 < self.max_output_tokens <= self.context_window or not self.max_body_bytes:
+            raise ValueError("invalid model context/output bounds")
+        for rate in self.rates:
+            decimal(rate)
+
+    @property
+    def rates(self):
+        return tuple(decimal(value) for value in (
+            self.input_per_million, self.output_per_million,
+            self.input_per_million if self.cached_input_per_million is None else self.cached_input_per_million,
+            self.input_per_million if self.cache_write_per_million is None else self.cache_write_per_million,
+        ))
+
+    def price(self, input_tokens, output_tokens, cached=0, cache_written=0):
+        plain, output, read, write = self.rates
+        return amount((input_tokens - cached - cache_written) * plain + output_tokens * output +
+                      cached * read + cache_written * write)
+
+    def prepare(self, body, endpoint, *, uncapped_provider=False):
+        try:
+            request = json.loads(body)
+            if request["model"] != self.model:
+                raise RelayError("route_mismatch", 409, terminal=True)
+            if (request.get("stream") is not True or request.get("n", 1) != 1
+                    or request.get("best_of", 1) != 1 or request.get("previous_response_id")
+                    or request.get("conversation") or request.get("service_tier") not in
+                    (None, self.service_tier) or request.get("background")):
+                raise ValueError
+            # Pi's tools are executed locally. Provider tools can add metered work beyond the reserved request.
+            if any(tool.get("type", "function") not in ("function", "custom")
+                   for tool in request.get("tools", [])):
+                raise ValueError
+            field = OUTPUT_FIELDS[endpoint]
+            if endpoint == "/v1/chat/completions" and "max_tokens" in request:
+                if field in request:
+                    raise ValueError
+                field = "max_tokens"
+            output = request.setdefault(field, self.max_output_tokens)
+            if type(output) is not int or not 0 < output <= self.max_output_tokens:
+                raise ValueError
+            if endpoint == "/v1/messages":
+                thinking = request.get("thinking") or {}
+                if thinking.get("budget_tokens", 0) >= output:
+                    raise ValueError
+            if endpoint == "/v1/chat/completions":
+                request["stream_options"] = {"include_usage": True}
+            if endpoint in ("/v1/responses", "/v1/chat/completions") and not uncapped_provider:
+                request["service_tier"] = self.service_tier
+            if uncapped_provider:
+                request.pop(field)
+                request["store"] = False
+                request["instructions"] = request.get("instructions") or "You are a research coding assistant."
+                request["include"] = ["reasoning.encrypted_content"]
+                # This provider can decline a request-side output limit. Reserve the full
+                # route context for output, including any hidden reasoning tokens.
+                output = self.context_window
+            images = 0
+            pending = [request]
+            items = 0
+            while pending:
+                value = pending.pop()
+                if isinstance(value, dict):
+                    items += 1
+                    content = value.get("type")
+                    if content in {"input_file", "file", "input_audio", "audio", "video", "input_video",
+                                   "document", "file_url"}:
+                        raise ValueError
+                    if content in {"image", "image_url", "input_image"}:
+                        if not self.image_tokens_upper:
+                            raise ValueError
+                        # Do not let the upstream fetch remote image URLs or resolve uploaded files.
+                        image = value.get("image_url", value.get("source"))
+                        if isinstance(image, dict):
+                            image = image.get("url") or (image.get("data") if image.get("type") == "base64" else None)
+                            inline = bool(image and (image.startswith("data:image/") or content == "image"))
+                        else:
+                            inline = isinstance(image, str) and image.startswith("data:image/")
+                        if not inline or value.get("file_id"):
+                            raise ValueError
+                        images += 1
+                    pending.extend(value.values())
+                elif isinstance(value, list):
+                    pending.extend(value)
+            prepared = json.dumps(request, separators=(",", ":"), allow_nan=False).encode()
+            if len(prepared) > self.max_body_bytes:
+                raise RelayError("request_too_large", 413)
+        except RelayError:
+            raise
+        except (AttributeError, ValueError, TypeError, KeyError, RecursionError):
+            raise RelayError("invalid_budget_request") from None
+        # Text tokens cannot exceed the bytes of the supplied JSON plus provider framing.
+        # Count every vision input at its configured worst case, then apply the route's context limit.
+        input_tokens = min(self.context_window, max(len(body), len(prepared)) + self.request_overhead_tokens
+                           + items * self.per_item_overhead_tokens + images * self.image_tokens_upper)
+        plain, price_out, cached, written = self.rates
+        maximum = amount(input_tokens * max(plain, cached, written) + output * price_out)
+        return prepared, maximum, input_tokens, output
+
+
+class RequestBudget:
+    def __init__(self, path, run_id, deadline, *, max_requests, max_cost_usd, account,
+                 account_max_cost_usd, account_max_in_flight, max_in_flight, pricing,
+                 fallback_account=None, fallback_account_max_cost_usd=None):
+        self.path, self.run_id, self.deadline = path, run_id, deadline
+        self.pricing = Pricing(**pricing)
+        self.max_requests, self.max_in_flight = max_requests, max_in_flight
+        self.max_cost = micro(max_cost_usd)
+        self.account_limit = {account: micro(account_max_cost_usd)}
+        if fallback_account:
+            self.account_limit[fallback_account] = micro(fallback_account_max_cost_usd)
+        self.account, self.fallback_account = account, fallback_account
+        self.account_in_flight = account_max_in_flight
+        if not all(type(n) is int and n > 0 for n in (max_requests, max_in_flight, account_max_in_flight)):
+            raise ValueError("request and in-flight limits must be positive integers")
+        binding = json.dumps([deadline, max_requests, max_in_flight, self.max_cost, self.account_limit,
+                              account_max_in_flight, asdict(self.pricing)], sort_keys=True)
+        with self.transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS run_budget (run TEXT PRIMARY KEY, binding TEXT, terminal TEXT)")
+            db.execute("""CREATE TABLE IF NOT EXISTS reservation (
+                id INTEGER PRIMARY KEY, run TEXT, account TEXT, value INTEGER, phase TEXT, expires REAL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS reservation_run ON reservation(run)")
+            db.execute("CREATE INDEX IF NOT EXISTS reservation_account ON reservation(account)")
+            db.execute("CREATE TABLE IF NOT EXISTS account_budget (name TEXT PRIMARY KEY, max_cost INTEGER, max_in_flight INTEGER)")
+            for name, cost in self.account_limit.items():
+                db.execute("INSERT OR IGNORE INTO account_budget VALUES (?, ?, ?)", (name, cost, account_max_in_flight))
+                if db.execute("SELECT max_cost,max_in_flight FROM account_budget WHERE name=?", (name,)).fetchone() != (
+                        cost, account_max_in_flight):
+                    raise ValueError("account budget differs from the persisted account limit")
+            db.execute("INSERT OR IGNORE INTO run_budget VALUES (?, ?, NULL)", (run_id, binding))
+            if db.execute("SELECT binding FROM run_budget WHERE run=?", (run_id,)).fetchone()[0] != binding:
+                raise ValueError("run model budget differs from the persisted contract")
+
+    @contextmanager
+    def transaction(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            db.close()
+
+    def reserve(self, value, account):
+        now = time.time()
+        with self.transaction() as db:
+            db.execute("UPDATE reservation SET phase='unknown' WHERE phase='reserved' AND expires<=?", (now,))
+            requests, total, active = db.execute(
+                "SELECT count(*), coalesce(sum(value),0), count(CASE WHEN phase='reserved' THEN 1 END) "
+                "FROM reservation WHERE run=?", (self.run_id,)).fetchone()
+            account_total, account_active = db.execute(
+                "SELECT coalesce(sum(value),0), count(CASE WHEN phase='reserved' THEN 1 END) "
+                "FROM reservation WHERE account=?", (account,)).fetchone()
+            terminal = db.execute("SELECT terminal FROM run_budget WHERE run=?", (self.run_id,)).fetchone()[0]
+            if terminal:
+                raise RelayError(terminal, 429, terminal=True)
+            if (now >= self.deadline or requests >= self.max_requests or total + value > self.max_cost
+                    or account_total + value > self.account_limit[account]):
+                raise RelayError("budget_exhausted", 429, terminal=True)
+            if active >= self.max_in_flight or account_active >= self.account_in_flight:
+                raise RelayError("budget_in_flight", 429)
+            return db.execute("INSERT INTO reservation (run,account,value,phase,expires) VALUES (?,?,?,?,?)",
+                              (self.run_id, account, value, "reserved", self.deadline + 120)).lastrowid
+
+    def settle(self, ticket, actual=None):
+        with self.transaction() as db:
+            if actual is None:
+                db.execute("UPDATE reservation SET phase='unknown' WHERE id=? AND phase='reserved'", (ticket,))
+            else:
+                db.execute("UPDATE reservation SET phase='spent',value=? WHERE id=? AND phase IN ('reserved','unknown')",
+                           (actual, ticket))
+
+    def terminal(self, code):
+        with self.transaction() as db:
+            db.execute("UPDATE run_budget SET terminal=coalesce(terminal,?) WHERE run=?", (code, self.run_id))
+
+    def status(self):
+        with self.transaction() as db:
+            rows = dict(db.execute("SELECT phase, sum(value) FROM reservation WHERE run=? GROUP BY phase",
+                                   (self.run_id,)))
+            count = db.execute("SELECT count(*) FROM reservation WHERE run=?", (self.run_id,)).fetchone()[0]
+            terminal = db.execute("SELECT terminal FROM run_budget WHERE run=?", (self.run_id,)).fetchone()[0]
+        return {**{key: rows.get(key, 0) / 1_000_000 for key in ("spent", "reserved", "unknown")},
+                "remaining": (self.max_cost - sum(rows.values())) / 1_000_000,
+                "requests": count, "max_requests": self.max_requests, "terminal": terminal}

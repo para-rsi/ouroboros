@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Run bounded GPU16 Docker, Traffic, and subscription fixtures with no paid calls."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+import base64
+from http import client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO), str(REPO / "integrations")]
+
+from gen2_harness.gpu_switch import TargetBusy
+from integrations.gen2_ops._host import read_object, write_object
+from integrations.gen2_ops.control_plane import gpu16_only
+from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
+from integrations.gen2_ops.subscription_auth import Subscription, TokenStore
+from integrations.gen2_thin.boundary import DISK4, LOCAL, SHARED_CUDA
+from integrations.gen2_thin.box import DEFAULT_IMAGE, Docker, Limits
+from integrations.gen2_thin.egress_gate import EgressGate, host_addresses
+from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, UnixHTTPConnection, serve
+from scripts.gen2_run import fixture_budget
+from scripts.gen2_native_precheck import responses_events
+
+CHECK_SCRIPT = r"""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+mode, cuda, host_ip = sys.argv[1:4]
+rows = []
+
+def check(name, test):
+    start = time.monotonic()
+    try:
+        detail = test()
+        rows.append({"name": name, "ok": True, "seconds": round(time.monotonic() - start, 3), "detail": detail})
+    except Exception as error:
+        rows.append({"name": name, "ok": False, "seconds": round(time.monotonic() - start, 3),
+                     "detail": str(error)[:1200]})
+    print(json.dumps(rows[-1]), flush=True)
+
+def curl(url, *, proxy=False, success=False):
+    command = ["curl", "-q", "-sS", "-f", "--connect-timeout", "2", "--max-time", "8", "-I", url,
+               "--noproxy", "" if proxy else "*"]
+    if proxy:
+        command.extend(["--proxy", "http://127.0.0.1:17888"])
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert (result.returncode == 0) == success, result.stderr
+    if not success and proxy:
+        assert "403" in result.stderr, result.stderr
+    return result.stdout.splitlines()[-1] if success else "refused"
+
+def raw_connect(target):
+    with socket.create_connection(("127.0.0.1", 17888), timeout=4) as conn:
+        conn.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        assert conn.recv(4096).startswith(b"HTTP/1.1 403"), target
+    return "refused by GPU16 gate"
+
+def replay_socket():
+    assert not Path("/run/rsi/egress.sock").exists()
+    assert not any(os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
+    try:
+        socket.create_connection(("127.0.0.1", 17888), timeout=.5).close()
+    except OSError:
+        return "absent"
+    raise AssertionError("replay shim is listening")
+
+def run(*argv, cwd="/work", **kwargs):
+    result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=55, **kwargs)
+    assert result.returncode == 0, result.stderr[-900:] or result.stdout[-900:]
+    return result.stdout.strip()
+
+def owner():
+    assert (os.getuid(), os.getgid()) == (1001, 1001)
+    for directory in ("/work", "/scratch"):
+        root = Path(directory)
+        path = root / "owner-probe"
+        path.write_text("create")
+        assert (path.stat().st_uid, path.stat().st_gid) == (1001, 1001)
+        path.write_text("modify")
+        assert path.read_text() == "modify"
+        path.unlink()
+        (root / "owner-receipt").write_text("1001:1001")
+    for name in ("TMPDIR", "XDG_CACHE_HOME", "TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "PIP_CACHE_DIR"):
+        value = Path(os.environ[name]).resolve()
+        assert value.is_relative_to("/scratch") and value.is_dir(), name
+    return "uid/gid 1001, scratch caches writable"
+
+def compiler():
+    path = Path("/scratch/hello.c")
+    path.write_text('#include <stdio.h>\nint main(void) { puts("hello"); return 0; }\n')
+    run("gcc", str(path), "-o", "/scratch/hello")
+    assert run("/scratch/hello") == "hello"
+    return run("gcc", "-dumpversion")
+
+def git_dev():
+    git = Path("/scratch/git")
+    git.mkdir()
+    run("git", "init", "-q", str(git))
+    run("git", "-C", str(git), "commit", "--allow-empty", "-qm", "probe")
+    assert run("git", "-C", str(git), "log", "-1", "--format=%ae") == "agent@rsi.local"
+    return "commit created"
+
+def localhost():
+    assert socket.gethostbyname("localhost") == "127.0.0.1"
+    with socket.socket() as server:
+        server.bind(("localhost", 0))
+        server.listen(1)
+        with socket.create_connection(server.getsockname(), timeout=2) as peer:
+            peer.sendall(b"rsi")
+            other, _ = server.accept()
+            with other:
+                assert other.recv(3) == b"rsi"
+    return "loopback TCP passed"
+
+def cjk():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.font_manager as fm
+    import warnings
+    font = fm.FontProperties(fname="/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+    warnings.filterwarnings("error", message=r"Glyph .* missing from font")
+    plt.title("交通流量研究", fontproperties=font)
+    out = Path("/scratch/cjk.png")
+    plt.savefig(out)
+    assert out.read_bytes().startswith(b"\x89PNG") and out.stat().st_size > 1024
+    return f"{out.stat().st_size} byte CJK PNG"
+
+def pip_install():
+    package = Path("/scratch/probe-package")
+    package.mkdir()
+    (package / "setup.py").write_text("from setuptools import Extension, setup\n"
+        "setup(name='gen2-box-package', version='0.0.1', ext_modules=[Extension('gen2_box_package', ['probe.c'])])\n")
+    (package / "probe.c").write_text(
+        '#include <Python.h>\n'
+        'static struct PyModuleDef mod = {PyModuleDef_HEAD_INIT, "gen2_box_package", 0, -1, 0};\n'
+        'PyMODINIT_FUNC PyInit_gen2_box_package(void) {\n'
+        '    PyObject *value = PyModule_Create(&mod);\n'
+        '    if (value) PyModule_AddIntConstant(value, "VALUE", 1001);\n'
+        '    return value;\n'
+        '}\n')
+    run("pip", "install", "--no-deps", "--no-index", "--no-build-isolation", str(package))
+    path = run("python", "-c", "import gen2_box_package as m; assert m.VALUE == 1001; print(m.__file__)")
+    assert path.startswith("/scratch/venv/") and path.endswith(".so")
+    return "offline native source install into /scratch/venv"
+
+
+def cuda_devel():
+    result = run("nvcc", "--version")
+    assert "release 12.9" in result, result
+    program = Path("/scratch/hello.cu")
+    program.write_text("#include <cuda_runtime.h>\nint main() { return cudaFree(0) != cudaSuccess; }\n")
+    run("nvcc", str(program), "-o", "/scratch/hello-cuda")
+    run("/scratch/hello-cuda")
+    return "CUDA 12.9 nvcc compiled a native executable"
+
+def torch_compile():
+    import torch
+    assert str(torch.__file__).startswith("/python-env/"), torch.__file__
+    torch.set_num_threads(2)
+    torch._inductor.config.compile_threads = 1
+    compiled = torch.compile(lambda x: (x + 1).square(), fullgraph=True)
+    x = torch.arange(8, dtype=torch.float32)
+    assert torch.equal(compiled(x), (x + 1).square())
+    if cuda == "yes":
+        assert torch.cuda.is_available() and torch.cuda.device_count() == 1
+        device = torch.cuda.get_device_name(0)
+        torch.cuda.synchronize()
+        z = x.cuda()
+        assert torch.equal(compiled(z).cpu(), (x + 1).square())
+        return f"{torch.__version__}; CPU and CUDA compile on {device}"
+    assert not torch.cuda.is_available() and torch.cuda.device_count() == 0
+    return f"{torch.__version__}; CPU compile; CUDA hidden"
+
+if mode == "live":
+    check("public_https_via_17891", lambda: curl("https://pypi.org/simple/", proxy=True, success=True))
+    check("public_http_via_17891", lambda: curl("http://archive.ubuntu.com/ubuntu/dists/jammy/InRelease", proxy=True, success=True))
+    check("direct_public_denied", lambda: curl("https://pypi.org/simple/"))
+    check("direct_host_denied", lambda: curl(f"http://{host_ip}/"))
+    check("direct_rfc1918_denied", lambda: curl("http://172.28.4.3:4000/"))
+    for address in (f"{host_ip}:443", "172.28.4.3:4000", "127.0.0.1:443", "[::1]:443", "169.254.169.254:80",
+                    "pypi.org:17890", "pypi.org:7890", "www.example.com:443"):
+        check("proxy_denied_" + address, lambda address=address: raw_connect(address))
+    for port in (17890, 7890):
+        check(f"direct_proxy_{port}_denied", lambda port=port: curl(f"http://{host_ip}:{port}/"))
+else:
+    check("replay_no_egress_socket", replay_socket)
+    check("replay_direct_denied", lambda: curl("https://pypi.org/simple/"))
+    check("replay_host_denied", lambda: curl(f"http://{host_ip}/"))
+    check("ownership_and_cache", owner)
+    check("gcc", compiler)
+    check("bash_process_substitution", lambda: run("bash", "-c", "diff <(echo a) <(echo a)"))
+    check("localhost", localhost)
+    check("git", git_dev)
+    check("cjk_png", cjk)
+    check("offline_source_pip", pip_install)
+    if cuda == "yes":
+        check("cuda_12_9_devel", cuda_devel)
+    check("torch_compile", torch_compile)
+    check("pi_version", lambda: run("pi", "--version"))
+sys.exit(0 if all(row["ok"] for row in rows) else 1)
+"""
+
+
+def box_probe(roots, image, use_cuda):
+    docker = Docker(image, cuda_source=SHARED_CUDA)
+    state_root = roots / "socket-state"
+    state_root.mkdir(mode=0o700)
+    checks, cuda_status = [], "CUDA not requested"
+    host_ip = min(str(ip) for ip in host_addresses() if isinstance(ip, ipaddress.IPv4Address)
+                  and str(ip).startswith("172.28.4."))
+    ledger = GpuLedger()
+    for mode in ("live", "replay"):
+        with tempfile.TemporaryDirectory(prefix="gen2-probe-work-", dir=DISK4) as work,              tempfile.TemporaryDirectory(prefix="gen2-probe-scratch-", dir=LOCAL) as scratch:
+            work, scratch = Path(work), Path(scratch)
+            (work / "probe.py").write_text(CHECK_SCRIPT)
+            name = "gen2-probe-" + uuid4().hex[:16]
+            run_until = time.time() + 110
+            lease = None
+            if mode == "replay" and use_cuda:
+                try:
+                    lease = ledger.claim("gpu16", name, os.getpid(), run_until, GpuContract(16),
+                                         docker.gpu_inventory, container_name=name)
+                    cuda_status = f"leased GPU16 index {lease['gpu_index']} ({lease['gpu_uuid']})"
+                except (TargetBusy, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    cuda_status = f"CPU-only. GPU unavailable: {type(error).__name__}"
+            socket_path = state_root / "egress.sock"
+            service = serve(EgressGate(socket_path, ["pypi.org", "archive.ubuntu.com"])) if mode == "live" else nullcontext()
+            with service, tempfile.TemporaryFile() as log:
+                container = name
+                try:
+                    container = docker.create(name, ["timeout", "--kill-after=4s", "100s", "python", "/work/probe.py",
+                                                    mode, "yes" if lease else "no", host_ip],
+                                              work=work, scratch=scratch, sockets=state_root, public={}, assets={},
+                                              limits=Limits(4, 16, 2), lease=lease)
+                    if lease:
+                        ledger.bind_container(lease, container)
+                    docker.attach(container, log).wait(timeout=110)
+                    log.seek(0)
+                    output = log.read().decode(errors="replace")
+                    for line in output.splitlines():
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        checks.append(row)
+                    if not output.strip() or not any(row["name"] == ("public_https_via_17891" if mode == "live"
+                                                                      else "pi_version") for row in checks):
+                        checks.append({"name": mode + "_box_entry", "ok": False, "detail": output[-1200:]})
+                    if mode == "replay":
+                        for folder in (work, scratch):
+                            path = folder / "owner-receipt"
+                            assert path.is_file() and (path.stat().st_uid, path.stat().st_gid) == (1001, 1001)
+                            assert all(child.lstat().st_uid == 1001 and child.lstat().st_gid == 1001
+                                       for child in folder.rglob("*"))
+                        checks.append({"name": "host_ext4_owner", "ok": True, "detail": "disk4 and local scratch 1001:1001"})
+                except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError) as error:
+                    checks.append({"name": mode + "_box", "ok": False, "detail": str(error)})
+                finally:
+                    inspected = docker.stop(container)
+                    if lease:
+                        released = ledger.release_container(lease, docker.inspect, reason="box_probe_finished")
+                        checks.append({"name": "docker_inspect_before_gpu_release", "ok": released,
+                                       "detail": {"container_id": lease.get("container_id"), "inspection": inspected}})
+                    if inspected in {"not_running", "removed"}:
+                        docker.remove(container)
+                    else:
+                        checks.append({"name": mode + "_box_stopped", "ok": False, "detail": inspected})
+            socket_path.unlink(missing_ok=True)
+    return checks, cuda_status
+
+
+def fake_token():
+    claim = {"https://api.openai.com/auth": {"chatgpt_account_id": "mock-account"}}
+    return "local." + base64.urlsafe_b64encode(json.dumps(claim).encode()).decode().rstrip("=") + ".unsigned"
+
+
+def subscription_probe(root):
+    token = fake_token()
+    events, budget_history = [], []
+
+    class Mock(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            events.append(self.path)
+            if self.path == "/oauth/token":
+                assert b"grant_type=refresh_token" in body
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"access_token": token, "refresh_token": "rotated-fixture",
+                                             "expires_in": 3600}).encode())
+                return
+            if self.path == "/backend-api/codex/responses":
+                assert self.headers["ChatGPT-Account-Id"] == "mock-account"
+                assert self.headers["Originator"] == "pi"
+                assert self.headers["OpenAI-Beta"] == "responses=experimental"
+                assert self.headers["Authorization"] == "Bearer " + token
+                assert "max_output_tokens" not in json.loads(body)
+            else:
+                assert self.path == "/v1/responses" and json.loads(body)["max_output_tokens"] == 256
+            budget_history.append(budget.status())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            if self.path.startswith("/backend-api/"):
+                self.send_header("x-codex-primary-used-percent", "99")
+                self.send_header("x-codex-primary-reset-after-seconds", "120")
+            self.end_headers()
+            for event in responses_events("gen2-fixture", len(events)):
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+
+    with serve(ThreadingHTTPServer(("127.0.0.1", 0), Mock)) as upstream:
+        def connection(_host, timeout):
+            return client.HTTPConnection("127.0.0.1", upstream.server_port, timeout=timeout)
+
+        store = TokenStore(root / "token.json", connect=connection)
+        store.save_login({"access": token, "refresh": "expired-fixture", "expires": 0})
+        policy = fixture_budget()
+        policy["pricing"]["max_output_tokens"] = 256
+        policy.update(fallback_account="fallback-fixture", fallback_account_max_cost_usd="4")
+        body = json.dumps({"model": "gen2-fixture", "input": "x" * 2500, "stream": True}).encode()
+        fallback = GatewayTransport(f"http://127.0.0.1:{upstream.server_port}", "fixture-local")
+        for mode in ("pause", "fallback_gateway"):
+            budget = RequestBudget(root / "simulation.sqlite", mode, time.time() + 30, **policy)
+            service = Subscription(store, policy=mode, connect=connection)
+            address = root / f"{mode}.sock"
+            with serve(ModelRelay(address, None, root / "relay.jsonl", budget=budget, subscription=service,
+                                 fallback=fallback if mode == "fallback_gateway" else None)):
+                for expected in (200, 429 if mode == "pause" else 200):
+                    with closing(UnixHTTPConnection(address)) as conn:
+                        conn.request("POST", "/v1/responses", body)
+                        with conn.getresponse() as response:
+                            assert response.status == expected
+                            data = response.read()
+                            assert (b"response.completed" if expected == 200 else b"subscription_quota_paused") in data
+        assert events.count("/oauth/token") == 1
+        assert events.count("/backend-api/codex/responses") == 2 and events.count("/v1/responses") == 1
+        assert all(view["reserved"] >= 0.007 for view in budget_history), budget_history
+        assert store.path.stat().st_mode & 0o777 == 0o600
+    return [{"name": "local_oauth_refresh_sse_quota_and_dollar_reservation", "ok": True,
+             "detail": {"requests": events, "reserved_values_usd": [row["reserved"] for row in budget_history]}}]
+
+
+def traffic_probe(root, image):
+    run = root / "traffic"
+    state = root / "authority"
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, "-B", str(REPO / "scripts/gen2_run.py"),
+                             "--task", "traffic", "--dry-run", "--run-dir", str(run), "--state-root", str(state),
+                             "--image", image, "--seconds", "210", "--seal-buffer", "20", "--score-timeout", "95",
+                             "--delivery-timeout", "60", "--cpus", "4", "--memory-gib", "16", "--shm-gib", "2"],
+                            capture_output=True, text=True, timeout=210)
+    detail = json.loads(result.stdout) if result.returncode == 0 else result.stderr.strip()
+    return [{"name": "native_pi_traffic_arm_b_rsi_cli_and_blackout", "ok": result.returncode == 0,
+             "seconds": round(time.monotonic() - started, 3), "detail": detail}]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--cpu", action="store_true")
+    args = parser.parse_args()
+    gpu16_only()
+    os.umask(0o077)
+    started = time.monotonic()
+    persistent = args.report.with_name(args.report.stem + "-artifacts")
+    persistent.mkdir(mode=0o700)
+    # Unix socket paths stay short. Frozen Traffic receipts stay readable after the probe.
+    with tempfile.TemporaryDirectory(prefix="g2p-", dir="/tmp") as directory, ThreadPoolExecutor(3) as pool:
+        root = Path(directory)
+        fixture_root = root / "fixtures"
+        fixture_root.mkdir()
+        boxes = pool.submit(box_probe, root, args.image, not args.cpu)
+        auth = pool.submit(subscription_probe, fixture_root)
+        traffic = pool.submit(traffic_probe, persistent, args.image)
+        checks, cuda = boxes.result()
+        for name, future in (("subscription_fixture", auth), ("traffic_fixture", traffic)):
+            try:
+                checks.extend(future.result())
+            except (ValueError, OSError, AssertionError, subprocess.SubprocessError) as error:
+                checks.append({"name": name, "ok": False, "detail": str(error)})
+    report = {"image": args.image, "image_id": Docker(args.image).verify_image(), "cuda": cuda,
+              "seconds": round(time.monotonic() - started, 3), "checks": checks, "artifacts": str(persistent)}
+    write_object(args.report, report)
+    print(json.dumps(report, indent=2))
+    return int(not all(row["ok"] for row in checks))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,6 +22,14 @@ LOCAL_FLAGS = {'--hostname', '--preferred-gpu-host', '--run-dir', '--resume-run-
                '--python-env', '--cuda-root', '--gateway-socket', '--relay-audit-log', '--codex-tools-json', '--cluster-supervised'}
 
 
+def thin_box_sockets(directory, hostname):
+    """Open the GPU16-to-worker control tunnel for the thin entry point."""
+    from integrations.gen2_ops.control_plane import gpu16_only, reverse_sockets
+
+    gpu16_only()
+    return reverse_sockets(directory, None if hostname == 'gpu16' else SITES[hostname].ssh)
+
+
 def run_worker(args, driver_args, key):
     site = SITES[args.hostname]
     run_dir = args.run_dir

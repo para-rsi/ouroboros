@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Run the Gen 2 Docker Pi arm with GPU16-only judging and platform state."""
+
+from contextlib import ExitStack
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+import argparse
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO), str(REPO / "integrations")]
+
+from gen2_harness.contracts import copy_artifact, stored_path
+from gen2_harness.host_handoff import SITES
+from gen2_harness.resources import ResourceLimits
+from integrations.gen2_ops._host import identifier, read_object, write_object
+from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
+from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
+from integrations.gen2_ops.kaggle_bridge import KaggleBridge
+from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
+from integrations.gen2_ops.research_tools import WebSearch
+from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
+from integrations.gen2_thin.assets import Assets, record_public_asset
+from integrations.gen2_thin.boundary import DISK4, STATE, disjoint, local_private, private_directory, run_paths, writer
+from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
+from integrations.gen2_thin.box import DEFAULT_IMAGE, Docker, Limits
+from integrations.gen2_thin.egress_gate import EgressGate
+from integrations.gen2_thin.eval_queue import EvalQueue
+from integrations.gen2_thin.executor import ENDPOINT, Pi, opening
+from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
+from integrations.gen2_thin.platform import Submissions, check_deployment_parity, kaggle_platform
+from integrations.gen2_thin.runner import Runner
+from integrations.gen2_thin.service import Host, HostSocket
+from integrations.gen2_thin import traffic
+from scripts.gen2_cluster_supervisor import thin_box_sockets
+
+
+def gateway(path, header):
+    route = auth_preflight("gateway", path, header=header)
+    return GatewayTransport(route.origin, route.key, route.header)
+
+
+def judge_job(private, cid, stage):
+    gpu16_only()
+    private_directory(private)
+    row = read_object(private / "host/eval" / f"{identifier(cid)}.json", "eval job")
+    config = read_object(private / "JUDGE.json", "judge job policy")
+    artifact = stored_path(private / "host", cid, row["identity"])
+    if config["task"] == "traffic":
+        result = traffic.judge_job(config, row, artifact, stage, private)
+    else:
+        task = KaggleTask(**config["kaggle"])
+        binding = task.binding(validate_private=private_directory)
+        if stage == "score":
+            evaluator = binding.evaluator()
+            evidence = evaluator.measure(artifact, None, row["identity"]["entry"], "target",
+                                         oof_path=private / "host" / row["oof"] if row["oof"] else None,
+                                         test_pred_path=private / "host" / row["test_pred"] if row["test_pred"] else None)
+            result = {"dev_score": evidence.target, "proxy_score": evidence.proxy}
+        elif task.type == "csv":
+            binding.schema.check(private / "host" / row["test_pred"], development=False, submission=True)
+            result = {"delivery_ready": True, "csv_schema_passed": True}
+        else:
+            check_deployment_parity(binding)
+            platform = kaggle_platform(private, config["platform"])
+            platform.stage({"id": cid, "artifact_path": str(artifact), "artifact_sha": row["identity"]["sha256"],
+                            "account": task.accounts.selected_account, "filename": task.submission_filename,
+                            "competition": task.competition}, binding)
+            result = {"delivery_ready": True, "type_c_static_and_staged_smoke": True}
+    print(json.dumps(result, allow_nan=False))
+
+
+def fixtures(stack, work):
+    from scripts.gen2_native_precheck import fake_gateway, traffic_fixture
+
+    traffic_fixture(work, stream=False)
+    bash = """
+set -euo pipefail
+printf 'Traffic fixture evaluation\n' > NOTES.md
+j=$(rsi eval submit --artifact candidate --entry replay.py)
+id=$(jq -r .eval_id <<< "$j")
+rsi eval status "$id"
+rsi eval submit --artifact candidate --entry replay.py | jq -e '.deduplicated'
+rsi asset search whisper | jq -e '.matches > 0'
+rsi help --reason 'local fixture request' | jq -e '.state == "open"'
+rsi status | jq -e '.notes.exists'
+rsi eval wait "$id" | jq -e '.state == "scored" and .delivery.blackout_rows_checked > 0'
+rsi submit --candidate "$id" --kind mid | jq -e '.job_id'
+"""
+    folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gen2-mock-", dir="/tmp"))
+    raw = Path(folder) / "mock.sock"
+    stack.enter_context(fake_gateway(raw, steps=[("bash", {"command": bash, "timeout": 180})],
+                                     terminal_text="Traffic fixture completed"))
+    return SocketTransport(raw)
+
+
+def fixture_budget():
+    return {"max_requests": 12, "max_cost_usd": "1", "account": "local-probe",
+            "account_max_cost_usd": "8", "max_in_flight": 2, "account_max_in_flight": 2,
+            "pricing": {"model": "gen2-fixture", "context_window": 32000, "max_output_tokens": 2048,
+                        "input_per_million": "2", "output_per_million": "10"}}
+
+
+def public_mounts(inputs, run, private, box):
+    mounts = {}
+    for target, source in inputs.items():
+        identifier(target)
+        path = Path(source).resolve(strict=True)
+        disjoint(run, private, path)
+        if not path.is_relative_to(DISK4) or path == DISK4:
+            raise ValueError("Kaggle inputs must name individual frozen public disk4 resources")
+        if {"grader", "truth", "private", "host", "kaggle-outbox"} & set(path.parts):
+            raise ValueError("a private path cannot be a public mount")
+        if box.read(("test", "-e", str(path))).returncode:
+            raise ValueError("public input is inaccessible on the selected worker")
+        mounts["/inputs/" + target] = path
+    return mounts
+
+
+def setup(args, run, private, box):
+    now = time.time()
+    config = {"task": args.task}
+    if args.task == "traffic":
+        if args.mode == "live":
+            raise ValueError("Traffic requires replay mode")
+        case = args.judge_case.resolve(strict=True)
+        disjoint(case, run, private)
+        lock, source, _ = traffic.contract(case)
+        deadline = now + args.seconds
+        research_end, submission_end = deadline - args.seal_buffer, deadline
+        t0, entry = source.t0_artifact, source.t0_entry
+        rules = (case / "CANDIDATE_CONTRACT.md").read_text() + "\nUse /development read-only for the fixed dev view."
+        dev = case / "development/data"
+        if args.worker != "gpu16":
+            if not args.traffic_dev_public or not args.traffic_dev_public.resolve().is_relative_to(DISK4):
+                raise ValueError("remote Traffic requires the frozen shared public development view")
+            dev = args.traffic_dev_public.resolve()
+        mounts = {"/development": dev}
+        limits = ResourceLimits(memory_gib=args.memory_gib, cpu_cores=args.cpus, shm_gib=min(2, args.shm_gib))
+        config.update(case=str(case), resources=asdict(limits))
+        budget = fixture_budget() if args.dry_run else read_object(private_file(args.model_budget), "model budget")
+        return config, mounts, t0, entry, lock.direction, traffic.RULER, research_end, submission_end, rules, budget, None
+
+    if args.dry_run or args.mode != "live":
+        raise ValueError("Kaggle launch requires the explicit live contract")
+    task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
+    binding = task.binding(validate_private=private_directory)
+    check_deployment_parity(binding)
+    if args.pi_api != task.pi_api and args.pi_api is not None:
+        raise ValueError("Kaggle Pi API differs from the frozen contract")
+    args.pi_api, args.auth_mode = task.pi_api, task.auth_mode
+    mounts = public_mounts(task.readonly or {}, run, private, box)
+    rules = Path(private_file(args.rules)).read_text() if args.rules else ""
+    if not rules:
+        raise ValueError("Kaggle requires frozen competition rules")
+    judge_config = read_object(private_file(args.platform_config), "platform config")
+    pts = ("accounts_file", "selection_evidence", "approvals")
+    for name in pts:
+        if judge_config.get(name):
+            local_private(judge_config[name])
+    config.update(kaggle=asdict(task), platform=judge_config)
+    ruler = (task.metric, binding.schema.document["fold"], binding.schema.document["seed"])
+    return (config, mounts, binding.t0, task.t0_entry, binding.lock.direction, ruler, task.research_end,
+            task.submission_end, rules, task.model_budget, binding)
+
+
+def budget_route(args, run_id, until, config, *, fixture=None):
+    account = private_directory(args.state_root / "_model-accounts")
+    budget = RequestBudget(account / "budget.sqlite", run_id, until, **config)
+    subscription, fallback = None, None
+    if fixture:
+        transport = fixture
+    elif args.auth_mode == "subscription":
+        local_private(TOKEN_STORE)
+        store = TokenStore()
+        # Validate the file and account claim locally. Refresh happens on the first admitted request.
+        store.validate()
+        subscription = Subscription(store, policy=args.quota_policy, used_percent_limit=args.quota_limit)
+        transport = None
+        if args.quota_policy == "fallback_gateway":
+            fallback = gateway(args.fallback_gateway_env, args.auth_header)
+    else:
+        transport = gateway(args.gateway_env_file, args.auth_header)
+    return budget, transport, subscription, fallback
+
+
+def seed_work(source, work):
+    target = work / ("candidate" if source.is_dir() else source.name)
+    copy_artifact(source, target)
+    for path in (target, *target.rglob("*")):
+        path.chmod(path.stat().st_mode | 0o200)
+    return target.name
+
+
+def frozen_policy(args, private, *, resume):
+    domains = read_object(private_file(args.egress_policy), "egress policy") if args.mode == "live" else {}
+    assets = read_object(private_file(args.asset_policy), "frozen assets") if args.asset_policy else {}
+    policy = {"worker": args.worker, "mode": args.mode, "auth_mode": args.auth_mode, "pi_api": args.pi_api,
+              "vision": args.vision, "auth_header": args.auth_header, "quota_policy": args.quota_policy,
+              "quota_limit": args.quota_limit, "egress": domains, "assets": assets,
+              "platform": args.enable_platform, "gpu": args.gpu, "gpu_index": args.gpu_index,
+              "crash_limit": args.crash_limit, "score_timeout": args.score_timeout,
+              "delivery_timeout": args.delivery_timeout, "eval_concurrency": args.eval_concurrency,
+              "limits": asdict(Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids))}
+    for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
+        path = getattr(args, name)
+        policy[name] = str(path.resolve()) if path else None
+    receipt = private / "LAUNCH_POLICY.json"
+    if resume:
+        if policy != read_object(receipt, "frozen launch policy"):
+            raise ValueError("resume policy differs from the frozen launch")
+    else:
+        write_object(receipt, policy)
+    return policy
+
+
+def reconcile_platform(run_id, args):
+    gpu16_only()
+    private = private_directory(args.state_root / identifier(run_id))
+    with writer(private):
+        state = read_object(private / "RUN.json", "thin run")
+        if state["phase"] != "sealed" or not state.get("writer_exited_at") or state.get("box_stopped") is not True:
+            raise ValueError("late platform reconciliation requires a stopped, sealed run")
+        config = read_object(private / "JUDGE.json", "judge policy")
+        if config["task"] != "kaggle" or not read_object(private / "LAUNCH_POLICY.json", "launch policy")["platform"]:
+            raise ValueError("no platform consumer belongs to this run")
+        binding = KaggleTask(**config["kaggle"]).binding(validate_private=private_directory)
+        bridge = KaggleBridge(private, binding, kaggle_platform(private, config["platform"]))
+        bridge.reconcile_only()
+        scores = bridge.public_results()
+        verified = [{"candidate_id": cid, **row["public_lb_verified"]} for cid, row in scores.items()
+                    if row["public_lb_verified"]]
+        summary = board_summary(private / "BOARD_SUMMARY.json")
+        for key in ("schema", "summary"):
+            summary.pop(key)
+        platform = Submissions(private, None, state["research_end"], state["submission_end"], bridge=bridge)
+        summary.update(heartbeat=time.time(), submissions=platform.status(),
+                       public_lb_pending={cid: row["public_lb_pending"] for cid, row in scores.items()
+                                          if row["public_lb_pending"]},
+                       public_lb_verified=max(verified, default=None,
+                                              key=lambda row: state["direction"] * row["score"]))
+        publish_board(private / "BOARD_SUMMARY.json", summary)
+        publish_board(Path(state["run_path"]) / "BOARD_SUMMARY.json", summary)
+        if args.tree_writeback:
+            write_late_scores(args.tree_writeback, run_id, scores, binding.task.metric)
+        return summary
+
+
+def run(args):
+    gpu16_only()
+    run, work, private = run_paths(args.run_dir, args.state_root)
+    docker = Docker(args.image, ssh=() if args.worker == "gpu16" else SITES[args.worker].ssh)
+    image_id = docker.verify_image()
+    expected = read_object(args.image_manifest, "image manifest")["image_id"] if args.image_manifest else None
+    if (args.worker != "gpu16" and not expected) or (expected and image_id != expected):
+        raise ValueError("worker image does not match the frozen image receipt")
+    if args.worker != "gpu16" and not run.is_relative_to(DISK4):
+        raise ValueError("remote workspaces must be on shared disk4")
+    with writer(private), ExitStack() as stack:
+        state_path = private / "RUN.json"
+        existing = read_object(state_path, "thin run") if state_path.exists() else None
+        if bool(existing) != args.resume or (existing and existing.get("phase") == "sealed"):
+            raise ValueError("run ID is already used or cannot be resumed")
+        if existing and (existing["run_path"] != str(run) or existing["host"] != args.worker or existing["image_id"] != image_id):
+            raise ValueError("resumed run ownership or image differs")
+        (private / "host").mkdir(mode=0o700, exist_ok=True)
+        config, mounts, source, entry, direction, ruler, research_end, submission_end, rules, budget_config, binding = setup(
+            args, run, private, docker)
+        if existing:
+            research_end, submission_end = existing["research_end"], existing["submission_end"]
+            if config != read_object(private / "JUDGE.json", "judge policy"):
+                raise ValueError("resume judge policy differs from the frozen launch")
+        else:
+            if run.exists():
+                raise ValueError("run output directory already exists")
+            work.mkdir(mode=0o700, parents=True)
+            seed = seed_work(source, work)
+            write_object(private / "JUDGE.json", config)
+        if time.time() >= research_end and not existing:
+            raise ValueError("research deadline already passed")
+        policy = frozen_policy(args, private, resume=args.resume)
+        public = run / "public-config"
+        public.mkdir(mode=0o700, exist_ok=True)
+        mounts["/inputs/gen2"] = public
+        model = budget_config["pricing"]
+        if binding and (model["model"] != binding.task.model or model["context_window"] != binding.task.context_window):
+            raise ValueError("Kaggle Pi and model budget bindings differ")
+        pi = Pi(model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
+                binding.task.vision_input if binding else args.vision)
+        if args.auth_mode == "subscription" and pi.api != "openai-responses":
+            raise ValueError("subscription routes only the Responses protocol")
+        if not existing:
+            if args.tree:
+                shutil.copy2(args.tree, public / "TREE.md")
+            pi.configure(public, opening(rules=rules, deadline=research_end, has_tree=bool(args.tree),
+                                        has_platform=bool(binding), artifact=seed, entry=entry))
+        session = existing["session_id"] if existing else str(uuid4())
+        sockets = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gen2-thin-", dir="/tmp")))
+        stages = [(stage, limit, (lambda row, _, stage=stage:
+                   [sys.executable, "-B", str(Path(__file__)), "--judge-job", str(private), row["id"], stage]))
+                  for stage, limit in (("score", args.score_timeout), ("delivery", args.delivery_timeout))]
+        evals = EvalQueue(private / "host", work, ruler, research_end, stages, concurrency=args.eval_concurrency)
+        stack.callback(evals.close)
+        if not existing:
+            t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
+            t0.update(dev_score=None, delivery={"baseline": "frozen_t0", "prior_delivery": args.task == "traffic"})
+            write_object(state_path, dict(run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
+                                          session_id=session, research_end=research_end, submission_end=submission_end,
+                                          direction=direction, box_stopped=True, phase="starting", t0=t0, baseline_source=str(source.resolve())))
+        else:
+            t0 = existing["t0"]
+        bridge = None
+        if binding and args.enable_platform:
+            platform = kaggle_platform(private, config["platform"])
+            platform.preflight(binding.task.accounts.selected_account)
+            bridge = KaggleBridge(private, binding, platform, approvals=config["platform"].get("approvals"),
+                                  account_state=private_directory(args.state_root / "_kaggle-accounts"))
+        submissions = Submissions(private, evals, research_end, submission_end, bridge=bridge,
+                                  fixture=args.dry_run, tree=args.tree_writeback)
+        fixture = fixtures(stack, work) if args.dry_run else None
+        budget, transport, subscription, fallback = budget_route(args, run.name, research_end, budget_config, fixture=fixture)
+        assets = Assets(private, args.worker, policy["assets"])
+        search = (WebSearch(args.search_env_file).search if args.search_env_file and args.mode == "live"
+                  and binding and "web_search" in binding.task.online_tools else None)
+        host = Host(run, private, evals, submissions, assets, research_end, direction,
+                    live=args.mode == "live", search=search, budget=budget, submission_end=submission_end)
+        host.subscription = subscription
+        stack.enter_context(serve(HostSocket(sockets / "host.sock", host)))
+        stack.enter_context(serve(ModelRelay(sockets / "model.sock", transport, private / "model-relay.jsonl",
+                                             budget=budget, subscription=subscription, fallback=fallback,
+                                             endpoint=ENDPOINT[pi.api], session=session)))
+        if args.mode == "live":
+            domains = policy["egress"]
+            stack.enter_context(serve(EgressGate(sockets / "egress.sock", domains["domains"],
+                                                 ports=domains.get("ports", [80, 443]))))
+        args.owner_pid = os.getpid()
+        args.limits = Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)
+        args.gpu = args.gpu or bool(binding)
+        ledger = GpuLedger()
+        contract = binding.task.gpu_contract if binding else GpuContract(args.min_free_gib)
+        consumer = submissions.start()
+        try:
+            with thin_box_sockets(sockets, args.worker) as (worker_sockets, tunnel):
+                runner = Runner(host, docker, args.task, pi, worker_sockets, tunnel, args, mounts, ledger=ledger,
+                                gpu_contract=contract)
+                result = runner.run(t0)
+            if bridge:
+                host.phase = "platform_followup"
+                while time.time() < submission_end:
+                    host.heartbeat()
+                    time.sleep(min(10, max(0, submission_end - time.time())))
+                host.phase = "sealed"
+                host.heartbeat()
+            if args.dry_run and result["reason"].startswith("t0_fallback"):
+                raise RuntimeError("Traffic Docker fixture did not deliver a candidate")
+            return {"run": str(run), "private_state": str(private), "session_id": session,
+                    "image_id": image_id, "seal": result, "status": host.status()}
+        finally:
+            submissions.stopped.set()
+            consumer.join(timeout=30)
+            if not consumer.is_alive():
+                state = read_object(state_path, "thin run state")
+                write_object(state_path, {**state, "writer_exited_at": time.time()})
+
+
+def relay_only(args):
+    gpu16_only()
+    account = private_directory(args.state_root / "_model-accounts")
+    path = local_private(args.relay_socket)
+    private_directory(path.parent)
+    if path.exists():
+        raise ValueError("model relay socket already exists")
+    end = time.time() + args.seconds
+    config = read_object(private_file(args.model_budget), "model budget")
+    budget = RequestBudget(account / "budget.sqlite", identifier(args.relay_id), end, **config)
+    with serve(ModelRelay(path, gateway(args.gateway_env_file, args.auth_header), path.with_suffix(".relay.jsonl"),
+                          budget=budget, endpoint=ENDPOINT[args.pi_api or "openai-responses"])):
+        try:
+            while time.time() < end and not budget.status()["terminal"]:
+                time.sleep(.5)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", choices=("traffic", "kaggle"), default="traffic")
+    parser.add_argument("--mode", choices=("live", "replay"), default="replay")
+    parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--state-root", type=Path, default=STATE)
+    parser.add_argument("--worker", choices=tuple(SITES), default="gpu16")
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--image-manifest", type=Path)
+    parser.add_argument("--judge-case", type=Path, default=traffic.JUDGE_CASE)
+    parser.add_argument("--traffic-dev-public", type=Path)
+    parser.add_argument("--prepare-traffic", type=Path, metavar="FROZEN_CASE")
+    parser.add_argument("--seconds", type=int, default=3600)
+    parser.add_argument("--seal-buffer", type=int, default=600)
+    parser.add_argument("--score-timeout", type=int, default=600)
+    parser.add_argument("--delivery-timeout", type=int, default=240)
+    parser.add_argument("--eval-concurrency", type=int, default=2)
+    parser.add_argument("--crash-limit", type=int, default=2)
+    parser.add_argument("--cpus", type=int, default=16)
+    parser.add_argument("--memory-gib", type=int, default=64)
+    parser.add_argument("--shm-gib", type=int, default=16)
+    parser.add_argument("--pids", type=int, default=1024)
+    parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--gpu-index", type=int)
+    parser.add_argument("--min-free-gib", type=float, default=16)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--auth-mode", choices=("gateway", "subscription"), default="gateway")
+    parser.add_argument("--auth-header", choices=("bearer", "x-api-key"), default="bearer")
+    parser.add_argument("--gateway-env-file", type=Path)
+    parser.add_argument("--fallback-gateway-env", type=Path)
+    parser.add_argument("--quota-policy", choices=("pause", "fallback_gateway"), default="pause")
+    parser.add_argument("--quota-limit", type=float, default=95)
+    parser.add_argument("--pi-api", choices=tuple(ENDPOINT))
+    parser.add_argument("--vision", action="store_true")
+    parser.add_argument("--model-budget", type=Path)
+    parser.add_argument("--egress-policy", type=Path)
+    parser.add_argument("--asset-policy", type=Path)
+    parser.add_argument("--search-env-file", type=Path)
+    parser.add_argument("--rules", type=Path)
+    parser.add_argument("--tree", type=Path)
+    parser.add_argument("--tree-writeback", type=Path)
+    parser.add_argument("--kaggle-contract", type=Path)
+    parser.add_argument("--platform-config", type=Path)
+    parser.add_argument("--enable-platform", action="store_true")
+    parser.add_argument("--reconcile-platform", metavar="RUN_ID")
+    parser.add_argument("--relay-socket", type=Path)
+    parser.add_argument("--relay-id")
+    parser.add_argument("--judge-job", nargs=3, help=argparse.SUPPRESS)
+    parser.add_argument("--record-asset", nargs=5, metavar=("NAME", "KIND", "SOURCE", "LICENSE", "PATH"))
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.judge_job:
+            private, cid, stage = args.judge_job
+            judge_job(Path(private), cid, stage)
+        elif args.record_asset:
+            gpu16_only()
+            name, kind, source, license_id, path = args.record_asset
+            print(record_public_asset(private_directory(args.state_root / "_asset-intake"),
+                                      name=name, kind=kind, source=source, license_id=license_id, path=path))
+        elif args.prepare_traffic:
+            gpu16_only()
+            print(traffic.prepare_case(args.prepare_traffic, args.judge_case))
+        elif args.reconcile_platform:
+            print(json.dumps(reconcile_platform(args.reconcile_platform, args), indent=2))
+        elif args.relay_socket:
+            if not all((args.relay_id, args.model_budget, args.gateway_env_file)) or args.seconds <= 0:
+                raise ValueError("relay requires an ID, budget, gateway and positive deadline")
+            relay_only(args)
+        else:
+            if not args.run_dir or not 0 < args.seal_buffer < args.seconds or args.crash_limit < 0:
+                raise ValueError("run requires an output path and positive research window")
+            if args.dry_run and (args.gpu or args.worker != "gpu16" or args.enable_platform or args.task != "traffic"
+                                 or args.resume):
+                raise ValueError("fixture is local, fresh, CPU-only and has no platform writes")
+            if args.mode == "live" and not args.egress_policy:
+                raise ValueError("live mode requires a frozen egress policy")
+            if not args.dry_run and args.task == "traffic" and not args.model_budget:
+                raise ValueError("Traffic needs a model budget")
+            print(json.dumps(run(args), indent=2, allow_nan=False))
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        # Never print a provider body, account file, or subprocess command containing credentials.
+        parser.exit(1, f"Gen2 failed: {error if type(error) is ValueError else type(error).__name__}\n")
+
+
+if __name__ == "__main__":
+    main()

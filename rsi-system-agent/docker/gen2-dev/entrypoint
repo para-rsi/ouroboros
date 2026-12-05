@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+mkdir -p /scratch/home "$TMPDIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$PIP_CACHE_DIR"
+if [ ! -f /scratch/venv/.gen2-ready ]; then
+    /python-env/bin/python -m venv /scratch/venv
+    site=$(/scratch/venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    printf '%s\n' /python-env/lib/python3.11/site-packages > "$site/gen2-runtime.pth"
+    touch /scratch/venv/.gen2-ready
+fi
+export PATH="/scratch/venv/bin:/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
+export VIRTUAL_ENV=/scratch/venv
+if [ -f /inputs/gen2/models.json ]; then
+    mkdir -p /scratch/pi
+    cp /inputs/gen2/models.json /scratch/pi/models.json
+fi
+if [ -d /usr/local/cuda-12.9 ]; then
+    export CUDA_HOME=/usr/local/cuda-12.9
+    export PATH="$CUDA_HOME/bin:$PATH"
+fi
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+if [ -S /run/rsi/egress.sock ]; then
+    rsi-egress-shim egress 17888 &
+    export HTTP_PROXY=http://127.0.0.1:17888 HTTPS_PROXY=http://127.0.0.1:17888 NO_PROXY=localhost,127.0.0.1
+    export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY no_proxy=$NO_PROXY
+fi
+if [ -S /run/rsi/model.sock ] && [ "${RSI_MODEL_SHIM:-1}" = 1 ]; then
+    rsi-egress-shim model 17889 &
+fi
+exec "$@"

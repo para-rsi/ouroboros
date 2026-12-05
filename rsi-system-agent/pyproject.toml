@@ -26,6 +26,7 @@ py-modules = ["scripts.adversarial_split_check", "scripts.pre_deadline_selection
 packages = [
     "gen2_harness",
     "integrations.gen2_ops",
+    "integrations.gen2_thin",
     "rsi_agent",
     "rsi_agent.methods",
     "rsi_agent.memory",
