@@ -60,6 +60,11 @@ def network_closed():
 
 
 def probe(spec, child=False):
+    def readonly_mount(name, identity):
+        path = '/' + name
+        info = os.stat(path)
+        return [info.st_dev, info.st_ino] == identity and bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+
     result = {
         'forbidden_paths_unreadable': all(unreadable(path) for path in spec['denied']),
         'fresh_homes': all(os.environ.get(key) == path and not list(Path(path).iterdir())
@@ -67,8 +72,9 @@ def probe(spec, child=False):
         'clean_environment': set(os.environ) == ENV and os.environ['CUDA_VISIBLE_DEVICES'] == '',
         'private_namespaces': all(os.readlink('/proc/self/ns/' + ns) != host for ns, host in spec['namespaces'].items()),
         'network_closed': network_closed(),
-        'readonly_inputs': all(Path('/' + name).exists() and os.statvfs('/' + name).f_flag & os.ST_RDONLY
-                               for name in spec['readable']),
+        'readonly_inputs': all(readonly_mount(name, identity) for name, identity in spec['readable'].items()),
+        'sentinels_match': all(unreadable(path) if expected is None else Path(path).read_text() == expected
+                               for path, expected in spec['sentinels'].items()),
         'gpu_devices_hidden': not list(Path('/dev').glob('nvidia*')) and not Path('/dev/dri').exists(),
     }
     if not child:

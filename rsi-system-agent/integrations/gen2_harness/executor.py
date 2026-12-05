@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 from typing import Callable, Protocol
@@ -12,6 +13,8 @@ from .ledger import write_json
 from .sandbox import GATEWAY_URL, Sandbox, SandboxConfig
 
 PI_TOOLS = ('read', 'bash', 'edit', 'write', 'grep', 'find', 'ls')
+PI_COMMAND = ('/node/bin/node', '/pi-runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js')
+CODEX_COMMAND = ('/codex-bin',)
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,8 @@ class RoleSpec:
     command: tuple[str, ...]  # Inside the namespace, e.g. /runtime/bin/codex or node + cli.js.
     model: str
     timeout: float
+    extensions: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
 
 
 class Executor(Protocol):
@@ -40,6 +45,7 @@ class NativeExecutor:
         started = time.monotonic()
         self.role = role_spec
         self.box = Sandbox(sandbox_cfg, protected=(self.audit_root,))
+        self.resources = self._pi_resources()
         require(self.engine != 'codex' or self.box.gateway is None or self.tool_inventory is not None,
                 'a Codex model relay must expose the actual tool list')
         self.isolation = self.box.selfcheck(timeout=min(role_spec.timeout, 30))
@@ -55,12 +61,31 @@ class NativeExecutor:
                 'resume requires the adapter’s own native session')
         return self._turn(prompt, resume=True, timeout=timeout)
 
+    def _pi_resources(self):
+        if self.engine != 'pi':
+            require(not (self.role.extensions or self.role.skills), 'explicit Pi resources require Pi')
+            return []
+        flags, names = [], set()
+        for extension in self.role.extensions:
+            self.box.readonly_file(extension)
+            require(Path(extension).suffix in {'.js', '.mjs', '.ts'}, 'Pi extension must name a module')
+            flags.extend(('-e', extension))
+        for skill in self.role.skills:
+            header, closing, _ = self.box.readonly_file(skill).read_text().partition('\n---\n')
+            declared = re.findall(r'''^name:[ \t]*['"]?([a-z0-9-]+)['"]?[ \t]*$''', header, re.M)
+            require(Path(skill).name == 'SKILL.md' and header.startswith('---\n') and closing and
+                    len(declared) == 1 and declared[0] not in names,
+                    'Pi skills require distinct atomic SKILL.md names')
+            names.add(declared[0])
+            flags.extend(('--skill', skill))
+        return flags
+
     def _command(self, resume: bool, prompt: str) -> tuple[list[str], bytes]:
         if self.engine == 'pi':
             argv = [*self.role.command, '--mode', 'json', '--print', '--provider', 'gen2', '--model', self.role.model,
                     '--no-extensions', '--no-mcp', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files',
                     '--tools', ','.join(PI_TOOLS), '--session-id', self.session_id, '--session-dir', '/state/pi/sessions']
-            return [*argv, '--', prompt], b''
+            return [*argv, *self.resources, '--', prompt], b''
         provider = f'{{name="Gen2 relay",base_url="{GATEWAY_URL}/v1",wire_api="responses"}}'
         argv = [*self.role.command, 'exec', *(['resume'] if resume else []), '--json', '--skip-git-repo-check',
                 '--ignore-user-config', '--ignore-rules', '--dangerously-bypass-approvals-and-sandbox',
@@ -70,6 +95,7 @@ class NativeExecutor:
         return [*argv, *([self.session_id] if resume else []), '-'], prompt.encode()
 
     def _turn(self, prompt: str, *, resume: bool, timeout=None) -> dict:
+        started = time.monotonic()
         audit = self.audit_root / uuid4().hex
         audit.mkdir(mode=0o700, parents=True)
         (audit / 'prompt.txt').write_text(prompt)
@@ -80,36 +106,50 @@ class NativeExecutor:
             temp.write_bytes((self.box.home / 'policy/models.json').read_bytes())
             temp.replace(config)
         argv, stdin = self._command(resume, prompt)
-        started = time.monotonic()
         limit = self.role.timeout if timeout is None else min(self.role.timeout, timeout)
         log = audit / 'transcript.jsonl'
         with log.open('wb') as stream:
             try:
-                exit_code = self.box.run(argv, input=stdin, timeout=limit,
+                exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
                                          stdout=stream, stderr=subprocess.STDOUT).returncode
             except subprocess.TimeoutExpired:
                 exit_code = 124
         used = set()
-        native_failure = False
-        with log.open(encoding='utf-8', errors='replace') as stream:
+        completed = pi_end = native_failure = False
+        with log.open(encoding='utf-8', errors='replace', newline='\n') as stream:
             for line in stream:
+                if not line.endswith('\n'):
+                    continue
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(event, dict):
                     continue
-                if self.engine == 'codex' and event.get('type') == 'thread.started':
-                    self.session_id = self.session_id or event.get('thread_id')
-                if event.get('type') == 'turn.failed':
-                    native_failure = True
-                message = event.get('message')
-                if event.get('type') == 'message_end' and isinstance(message, dict) and message.get('role') == 'assistant':
-                    native_failure = message.get('stopReason') in {'error', 'aborted'}
-                if event.get('type') == 'tool_execution_start' and isinstance(event.get('toolName'), str):
+                kind = event.get('type')
+                if self.engine == 'codex':
+                    if kind == 'thread.started':
+                        thread = event.get('thread_id')
+                        native_failure |= not isinstance(thread, str) or bool(self.session_id and thread != self.session_id)
+                        self.session_id = self.session_id or thread
+                    elif kind in {'turn.started', 'turn.completed', 'turn.failed'}:
+                        completed = kind == 'turn.completed'
+                        native_failure |= kind == 'turn.failed'
+                elif kind == 'agent_start':
+                    completed = pi_end = False
+                elif kind == 'agent_end':
+                    messages = event.get('messages')
+                    assistants = [message for message in messages if isinstance(message, dict)
+                                  and message.get('role') == 'assistant'] if isinstance(messages, list) else []
+                    completed = False
+                    pi_end = event.get('willRetry') is False and bool(assistants) and assistants[-1].get('stopReason') == 'stop'
+                elif kind == 'agent_settled':
+                    completed = pi_end and event.get('aborted') is False
+                    pi_end = False
+                if kind == 'tool_execution_start' and isinstance(event.get('toolName'), str):
                     used.add(event['toolName'])
                 item = event.get('item', {})
-                if isinstance(item, dict) and event.get('type') == 'item.started' and item.get('type') in {'command_execution', 'mcp_tool_call', 'file_change'}:
+                if isinstance(item, dict) and kind in {'item.started', 'item.completed'} and item.get('type') in {'command_execution', 'mcp_tool_call', 'file_change'}:
                     used.add(item.get('tool') or item['type'])
         tools = {'mcp': [], 'web_search': False, 'used': sorted(used),
                  'effective': sorted(set(self.tool_inventory())) if self.tool_inventory else
@@ -118,7 +158,7 @@ class NativeExecutor:
         unexpected = any(name.startswith(('mcp__', 'multi_agent', 'web_search')) or 'funes' in name.lower()
                          for name in tools['effective'])
         inventory_ok = self.engine == 'pi' or self.box.gateway is None or bool(tools['effective'])
-        status = 'ok' if exit_code == 0 and self.session_id and inventory_ok and not native_failure and not unexpected else 'invalid'
+        status = 'ok' if exit_code == 0 and completed and self.session_id and inventory_ok and not native_failure and not unexpected else 'invalid'
         self.receipt = {'role': self.role.name, 'engine': self.engine, 'session_id': self.session_id,
                         'status': status, 'exit_code': exit_code,
                         'seconds': time.monotonic() - started, 'transcript': str(log), 'tools': tools,

@@ -60,13 +60,23 @@ class Ledger:
                                      'rate': failures / len(attempts) if attempts else None}}
 
     def calibration(self, parent: str, records: dict) -> dict:
-        pairs = {event['Artifact']['fingerprint']: event['paired_deltas'] for event in records.values()
-                 if event['Candidate']['parent'] == parent and event.get('paired_deltas') is not None}
+        def parent_identity(record):
+            return record['Artifact']['sha256'], record['Candidate']['entry']
+
         def sign(value):
-            return (value > 1e-9) - (value < -1e-9)
+            return (value > 0) - (value < 0)
+
+        identity = parent_identity(records[parent])
+        pairs = {}
+        for event in records.values():
+            parent_id, deltas = event['Candidate']['parent'], event['paired_deltas']
+            if parent_id and deltas is not None and parent_identity(records[parent_id]) == identity:
+                directions = tuple(map(sign, deltas))
+                if any(directions):
+                    pairs.setdefault(event['Artifact']['fingerprint'], directions)
 
         count = len(pairs)
-        agreement = sum(sign(a) == sign(b) for a, b in pairs.values()) / count if count else None
+        agreement = sum(a == b for a, b in pairs.values()) / count if count else None
         warning = count >= 8 and agreement < 0.70
         return {'pairs': count, 'agreement': agreement, 'warning': warning,
                 'status': 'calibrated' if count >= 8 and not warning else 'uncalibrated'}

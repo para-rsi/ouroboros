@@ -2,12 +2,13 @@
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from inspect import Parameter, signature
 from math import isfinite
 import json
 from pathlib import Path
 import re
 
-from .contracts import digest, local_path
+from .contracts import artifact_hash, artifact_items, digest, local_path
 
 
 def require(condition: bool, message: str) -> None:
@@ -62,6 +63,74 @@ def check_split(train: Path, test: Path, **options) -> dict:
     require(report['status'] in {'ok', 'warning', 'acknowledged'} and isfinite(report['auc']),
             f"adversarial split check failed: {report['status']}")
     return report
+
+
+def split_configuration(options):
+    from scripts.adversarial_split_check import run_adversarial_split_check
+
+    defaults = {name: param.default for name, param in signature(run_adversarial_split_check).parameters.items()
+                if param.kind is Parameter.KEYWORD_ONLY and param.default is not Parameter.empty}
+    return json.loads(json.dumps({**defaults, **(options or {})}, default=str, allow_nan=False))
+
+
+@dataclass(frozen=True)
+class OpeningInputs:
+    manifest: Path
+    t0_receipt: Path
+    t0_artifact: Path
+    t0_entry: str
+
+    def bind(self, lock, split) -> dict:
+        from scripts.adversarial_split_check import _resolve_tabular_source
+
+        manifest, receipt, t0 = (path.absolute() for path in (self.manifest, self.t0_receipt, self.t0_artifact))
+        for path in (manifest, receipt, t0):
+            local_path(lock.root, path.relative_to(lock.root).as_posix())
+        locked = dict(lock.files)
+        manifest_sha = digest(manifest)
+        require(locked.get(manifest.relative_to(lock.root).as_posix()) == manifest_sha,
+                'input manifest must be bound by the validation lock')
+        rows = {row['file']: row for row in json.loads(manifest.read_bytes())['files']}
+        views = []
+        for path in split:
+            path = Path(path).absolute()
+            local_path(manifest.parent, path.relative_to(manifest.parent).as_posix())
+            _, files, _ = _resolve_tabular_source(path)
+            require(files, 'split must select files from the sealed input manifest')
+            used = {}
+            for file in files:
+                name = file.relative_to(manifest.parent).as_posix()
+                expected = rows.get(name, {})
+                source = local_path(manifest.parent, name)
+                require(source.stat().st_size == expected.get('bytes') and digest(source) == expected.get('sha256'),
+                        'split input differs from the sealed manifest')
+                used[name] = expected['sha256']
+            views.append(dict(path=str(path), files=used))
+        require(len(views) == 2 and not views[0]['files'].keys() & views[1]['files'].keys(),
+                'train and development split must use distinct sealed inputs')
+
+        receipt_bytes = receipt.read_bytes()
+        trust = json.loads(receipt_bytes)
+        t0_sha = artifact_hash(t0)
+        entry = local_path(t0, self.t0_entry) if t0.is_dir() else t0
+        require(entry.is_file() and (t0.is_dir() or self.t0_entry == t0.name) and
+                trust.get('entry', self.t0_entry) == self.t0_entry, 'T0 entry differs from its receipt')
+        require(trust['status'] == 'ready' and trust['public_snapshot_sha256'] == manifest_sha,
+                'T0 start receipt and sealed inputs differ')
+        if 'package_sha256' in trust:
+            bundle_file = t0 / 'BUNDLE_MANIFEST.json'
+            require(locked.get(bundle_file.relative_to(lock.root).as_posix()) == digest(bundle_file),
+                    'T0 package manifest must be bound by the validation lock')
+            bundle = json.loads(bundle_file.read_bytes())
+            actual = {file.relative_to(t0).as_posix(): (file.stat().st_size, digest(file))
+                      for file in artifact_items(t0) if file.is_file() and file != bundle_file}
+            require(trust['package_sha256'] == bundle['package_sha256'] and actual == {
+                row['file']: (row['bytes'], row['sha256']) for row in bundle['files']}, 'T0 package differs from its receipt')
+        else:
+            require(trust.get('artifact_sha256') == t0_sha, 'T0 artifact differs from its receipt')
+        return dict(manifest=str(manifest), manifest_sha256=manifest_sha, split=views,
+                    t0_receipt=str(receipt), t0_receipt_sha256=sha256(receipt_bytes).hexdigest(), t0_sha256=t0_sha,
+                    t0_entry=self.t0_entry)
 
 
 @dataclass(frozen=True)

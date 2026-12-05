@@ -1,18 +1,23 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
+from uuid import uuid4
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations'))
 
 from gen2_harness.briefs import write_briefs
-from gen2_harness.contracts import Evaluator, Evidence, check_return, digest
-from gen2_harness.gates import Deadline, ValidationLock, check_split
+from gen2_harness.contracts import Evaluator, Evidence, LaunchConfig, PlatformContract, artifact_hash, check_return, digest
+from gen2_harness.executor import RoleSpec
+from gen2_harness.gates import Deadline, OpeningInputs, ValidationLock, check_split
 from gen2_harness.host_loop import Host
 from gen2_harness.hooks import host_tool, record_submission, request_help
+from gen2_harness.sandbox import SandboxConfig
 from scripts import adversarial_split_check
 
 
@@ -22,14 +27,34 @@ def inputs(tmp_path, monkeypatch):
     locked.mkdir()
     for name in ('score.py', 'dependency.py'):
         (locked / name).write_text(name)
+    dev, t0 = locked / 'inputs', locked / 'baseline'
+    dev.mkdir()
+    t0.mkdir()
+    for i in range(3):
+        (dev / f'{i}.csv').write_text(f'value\n{i}\n')
+    manifest = dev / 'manifest.json'
+    manifest.write_text(json.dumps({'files': [dict(file=p.name, bytes=p.stat().st_size, sha256=digest(p))
+                                              for p in sorted(dev.glob('*.csv'))]}))
+    (t0 / 'mechanism.txt').write_text('A seed')
+    (t0 / 'main').write_text(json.dumps({'target': .5, 'proxy': .5}))
+    (locked / 'T0.json').write_text(json.dumps(dict(status='ready', artifact_sha256=artifact_hash(t0),
+                                                  public_snapshot_sha256=digest(manifest))))
     doc = {'version': 1, 'data_version': '2026-dev', 'split_keys': ['time', 'group'],
            'metric': 'raw', 'direction': 'max', 'cutoff': '2026-01-02T00:00:00Z',
-           'sha256': {name: digest(locked / name) for name in ('score.py', 'dependency.py')}}
+           'sha256': {name: digest(locked / name) for name in ('score.py', 'dependency.py', 'inputs/manifest.json')}}
     file = locked / 'VALIDATION_LOCK.json'
     file.write_text(json.dumps(doc))
     monkeypatch.setattr(adversarial_split_check, 'run_adversarial_split_check',
                         lambda *a, **kw: {'status': 'ok', 'auc': .52})
     return locked, file, doc
+
+
+def opening_options(root, now, **options):
+    split = tuple(root / 'inputs' / f'{index}.csv' for index in range(2))
+    defaults = dict(opening=OpeningInputs(root / 'inputs/manifest.json', root / 'T0.json', root / 'baseline', 'main'),
+                    launch_config=LaunchConfig(auth_mode='gateway'), error_ids=['E01', 'E02'], research_refs={'R1': 'E01'},
+                    min_effect=.01, budget_seconds=300, clock=lambda: now[0])
+    return split, {**defaults, **options}
 
 
 @pytest.fixture
@@ -40,33 +65,42 @@ def run(tmp_path, inputs):
     work.mkdir()
 
     def classify(path):
-        return tuple((path / 'mechanism.txt').read_text().split())
+        return tuple((path / 'mechanism.txt').read_text().split()) if path.is_dir() else ('file', 'file-entry')
 
     def evaluate(path, parent, entry, mode):
-        spec = json.loads((path / entry).read_text())
+        spec = json.loads((path / entry if path.is_dir() else path).read_text())
         if spec.pop('timeout', False):
             raise subprocess.TimeoutExpired('judge-fixture', 1)
+        if marker := spec.pop('after_delay', None):
+            subprocess.run([sys.executable, '-c', 'import sys,time;from pathlib import Path;'
+                            'time.sleep(.8);Path(sys.argv[1]).touch()', marker], check=True)
         if mode == 're-measure':
             spec['interval'] = [.02, .04]
+        if parent and (spec.get('exact') or spec.get('interval') is not None):
+            spec.setdefault('parent_sha256', artifact_hash(parent))
+            spec.setdefault('ruler', 'independent_holdout' if 'target' in spec else 'local_proxy')
         return Evidence(**spec)
 
     def normalize(path):
-        return (path / 'mechanism.txt').read_text() + (path / 'main').read_text().strip()
+        fields = (path / 'main').read_text() if path.is_dir() else path.read_text()
+        return ' '.join(classify(path)) + json.dumps(json.loads(fields), sort_keys=True)
 
     lock = ValidationLock.open(file, root, 'score.py')
     evaluator = Evaluator('score.py', evaluate, classify, normalize)
-    host = Host(tmp_path / 'host', lock, evaluator, (work, work), Deadline(7200), error_ids=['E01', 'E02'],
-                research_refs={'R1': 'E01'}, min_effect=.01, budget_seconds=300, clock=lambda: now[0])
+    split, options = opening_options(root, now)
+    host = Host(tmp_path / 'host', lock, evaluator, split, Deadline(7200), **options)
 
-    def submit(name, *, line=None, family='A', mech=None, revision_of=None, **scores):
+    def submit(name, *, line=None, family='A', mech=None, revision_of=None, execution_id=None, **scores):
         art = work / name
         art.mkdir()
         (art / 'mechanism.txt').write_text(f'{family} {mech or name}')
         (art / 'main').write_text(json.dumps(scores))
-        return host.evaluate(work, {'artifact': name, 'entry': 'main', 'line_id': line or name}, revision_of=revision_of)
+        return host.evaluate(work, {'artifact': name, 'entry': 'main', 'line_id': line or name},
+                             revision_of=revision_of, execution_id=execution_id)
 
     host.line('seed')
-    baseline = submit('seed', target=.5, proxy=.5, exact=True)['Candidate']['id']
+    shutil.copytree(options['opening'].t0_artifact, work / 'seed')
+    baseline = host.evaluate(work, {'artifact': 'seed', 'entry': 'main', 'line_id': 'seed'})['Candidate']['id']
     yield host, work, now, submit, baseline
     host.ledger.ownership.close()
 
@@ -168,7 +202,7 @@ def test_invalid_infrastructure_does_not_refute_or_count_as_conversion(run):
 
 
 def test_exploration_target_lineage_actual_mechanism_and_expiration(run):
-    host, _, now, submit, t0 = run
+    host, work, now, submit, t0 = run
     with pytest.raises(ValueError, match='residual'):
         host.line('madeup', parent=t0, error_id='invented')
     with pytest.raises(ValueError, match='does not address'):
@@ -179,16 +213,18 @@ def test_exploration_target_lineage_actual_mechanism_and_expiration(run):
         host.explore('slot', 'seed', 're-run baseline', seconds=5)
     with pytest.raises(ValueError, match='affordable'):
         host.explore('slot', 'orthogonal', 'too large', seconds=500)
-    host.explore('slot', 'orthogonal', 'paired dev', seconds=5)
+    slot = host.explore('slot', 'orthogonal', 'paired dev', seconds=5)
     with pytest.raises(ValueError, match='in use'):
         host.explore('second', 'other', 'another', seconds=2)
-    assert submit('tiny_tweak', line='slot', mech='seed', target=.51)['status'] == 'invalid'
+    trial, executor = run_turn(host, work, slot)
+    assert executor.timeout <= 5 and trial['slot_id'] == slot['id']
+    assert submit('tiny_tweak', line='slot', mech='seed', target=.51, execution_id=trial['execution_id'])['status'] == 'invalid'
     now[0] = 5
     assert host.active_exploration() is None
     with pytest.raises(ValueError, match='same parent'):
         host.explore('second', 'orthogonal', 'rename probe', seconds=10)
     host.explore('second', 'other', 'orthogonal slice', seconds=100)
-    host.ledger.log('tool', status='ok', seconds=250)
+    host.ledger.log('tool', status='ok', seconds=300)
     assert host.active_exploration() is None
     assert host.ledger.canaries()['research_conversion']['opportunities'] == 2
 
@@ -265,10 +301,9 @@ def test_help_plugin_and_measured_brief(tmp_path):
 
 
 def test_host_reopens_same_run_with_lineage(run):
-    host, work, now, _, t0 = run
-    args = (host.root, host.lock, host.evaluator, (work, work), host.deadline)
-    options = dict(error_ids=['E01', 'E02'], research_refs={'R1': 'E01'}, min_effect=.01, budget_seconds=300,
-                   clock=lambda: now[0])
+    host, _, now, _, t0 = run
+    split, options = opening_options(host.lock.root, now)
+    args = (host.root, host.lock, host.evaluator, split, host.deadline)
     with pytest.raises(BlockingIOError):
         Host(*args, **options)
     host.ledger.ownership.close()
@@ -283,7 +318,7 @@ def test_host_reopens_same_run_with_lineage(run):
 def test_seed_line_is_frozen_and_agent_evidence_is_copied(run):
     host, work, _, submit, t0 = run
     spoof = submit('replacement', line='seed', target=.99, exact=True)
-    assert spoof['status'] == 'invalid' and 'already frozen' in spoof['Evidence']['diagnostic']
+    assert spoof['status'] == 'invalid' and 'sealed artifact' in spoof['Evidence']['diagnostic']
     host.line('legit', parent=t0, error_id='E01')
     candidate = work / 'legit'
     candidate.mkdir()
@@ -299,19 +334,32 @@ def test_platform_confirmation_counts_once_after_seal(run):
     host, _, now, submit, t0 = run
     host.line('next', parent=t0, error_id='E01', refs=[{'id': 'R1', 'error_id': 'E01'}])
     new = submit('next', family='B', target=.61, exact=True)['Candidate']['id']
+    sends = []
+
+    def deliver(path, identity, send_id):
+        assert path.is_relative_to(host.root / 'promoted')
+        assert identity['sha256'] == artifact_hash(path)
+        sends.append(send_id)
+        return dict(send_id=send_id, receipt_ref='platform-id')
+
     with pytest.raises(ValueError, match='sealed seat'):
-        record_submission(host.ledger, new, 'platform-id')
+        record_submission(host.ledger, new, deliver)
     now[0] = 3600
     host.promote(new)
     host.promote(t0)
     host.seal(new, t0)
     assert host.ledger.canaries()['research_conversion']['submitted'] == 0
-    record_submission(host.ledger, new, 'platform-id')
-    record_submission(host.ledger, new, 'platform-id')
+    with pytest.raises(ValueError, match='trusted sender'):
+        record_submission(host.ledger, new, 'platform-id')
+    with pytest.raises(ValueError, match='this Host send'):
+        record_submission(host.ledger, new, lambda *_: {'send_id': 'wrong', 'receipt_ref': 'forged'})
+    confirmed = record_submission(host.ledger, new, deliver)
+    assert record_submission(host.ledger, new, deliver) == confirmed
+    assert confirmed['send_id'] == host.ledger.of('send')[0]['send_id'] == sends[0] and len(sends) == 1
     assert len(host.ledger.of('submission')) == 1
     assert host.ledger.canaries()['research_conversion']['submitted'] == 1
     with pytest.raises(ValueError, match='different candidate'):
-        record_submission(host.ledger, t0, 'platform-id')
+        record_submission(host.ledger, t0, deliver)
 
 
 def test_research_refs_can_bind_new_development_findings(run):
@@ -323,3 +371,307 @@ def test_research_refs_can_bind_new_development_findings(run):
         host.line('misbound', parent=t0, error_id='E02',
                   refs=[{'id': 'trial-notebook', 'error_id': 'E02', 'source': 'different source'}])
     assert host.ledger.canaries()['research_conversion']['opportunities'] == 1
+
+
+@pytest.mark.parametrize('change', ['split-selection', 'split-options', 'split-bytes', 'manifest', 't0-receipt', 't0-bytes',
+                                    't0-entry', 'auth'])
+def test_opening_receipt_rejects_drift_on_resume(run, change):
+    host, _, now, _, _ = run
+    root = host.lock.root
+    split, options = opening_options(root, now)
+    binding = host.ledger.of('start')[0]['binding']
+    assert binding['inputs']['t0_receipt_sha256'] == digest(root / 'T0.json')
+    assert binding['inputs']['split'][0]['files'] == {'0.csv': digest(split[0])}
+    if change == 'split-selection':
+        split = (split[0], split[1].with_name('2.csv'))
+    if change == 'split-options':
+        options['split_options'] = {'seed': 7}
+    if change == 'split-bytes':
+        split[0].write_text('value\n9\n')
+    if change == 'manifest':
+        (root / 'inputs/manifest.json').write_text('{}')
+    if change == 't0-receipt':
+        path = root / 'T0.json'
+        path.write_text(path.read_text() + '\n')
+    if change == 't0-bytes':
+        (root / 'baseline/main').write_text('{}')
+    if change == 't0-entry':
+        options['opening'] = replace(options['opening'], t0_entry='mechanism.txt')
+    if change == 'auth':
+        options['launch_config'] = LaunchConfig(auth_mode='subscription')
+    host.ledger.ownership.close()
+    with pytest.raises(ValueError, match='changed|differ|cannot change'):
+        Host(host.root, host.lock, host.evaluator, split, host.deadline, **options)
+
+
+def test_explicit_launch_config_keeps_platform_hooks_optional():
+    cfg = LaunchConfig(auth_mode='subscription', platform_contract=PlatformContract('darvin', evidence='judge:v1'))
+    assert cfg.preferred_gpu_host == 'gpu52' and cfg.platform_contract.evidence == 'judge:v1'
+    assert LaunchConfig(auth_mode='gateway', preferred_gpu_host='gpu16').preferred_gpu_host == 'gpu16'
+    with pytest.raises(TypeError):
+        LaunchConfig()
+    with pytest.raises(ValueError, match='auth mode'):
+        LaunchConfig(auth_mode='unknown')
+
+
+class StubTurn:
+    def __init__(self, delay=0):
+        self.session_id = uuid4().hex
+        self.delay = delay
+
+    def isolated_launch(self, role, config):
+        self.timeout = role.timeout
+        time.sleep(self.delay)
+        return {'status': 'ok', 'session_id': self.session_id}
+
+    def resume(self, session_id, prompt, *, timeout):
+        assert session_id == self.session_id
+        self.timeout = timeout
+        return {'status': 'ok', 'session_id': session_id}
+
+
+def run_turn(host, work, slot=None, delay=0):
+    runner = StubTurn(delay)
+    receipt = host.launch(runner, RoleSpec('probe', 'CPU fixture', ('/usr/bin/true',), 'fixture', 5),
+                          SandboxConfig(work, work.parent / 'fixture-state', {}), slot_id=slot['id'] if slot else None)
+    return receipt, runner
+
+
+def test_exploration_binds_turn_resume_and_valid_receipt(run):
+    host, work, now, submit, t0 = run
+    host.line('probe', parent=t0, error_id='E01')
+    slot = host.explore('probe', 'new', 'one paired probe', seconds=3)
+    launch, runner = run_turn(host, work, slot)
+    now[0] = 1
+    with pytest.raises(ValueError, match='original Host slot'):
+        host.resume(runner, launch['session_id'], 'invalid')
+    resume = host.resume(runner, launch['session_id'], 'measure', slot_id=slot['id'])
+    assert runner.timeout <= 2 and resume['slot_id'] == slot['id']
+    row = submit('valid', line='probe', mech='new', target=.7, exact=True, execution_id=resume['execution_id'])
+    assert row['status'] == 'promising' and row['slot_id'] == slot['id']
+    assert row['execution_id'] == resume['execution_id'] and row['opportunities'] == slot['opportunities']
+    assert host.active_exploration() is None
+    assert host.ledger.canaries()['research_conversion']['validated'] == 1
+
+
+def test_late_exploration_return_cannot_convert(run):
+    host, work, now, submit, t0 = run
+    host.line('probe', parent=t0, error_id='E01')
+    slot = host.explore('probe', 'new', 'one paired probe', seconds=3)
+    turn, _ = run_turn(host, work, slot)
+    now[0] = slot['until']
+    late = submit('late', line='probe', mech='new', target=.7, exact=True, execution_id=turn['execution_id'])
+    assert late['status'] == 'invalid' and late['slot_id'] == slot['id'] and late['opportunities'] == []
+    assert host.active_exploration() is None
+    assert host.ledger.canaries()['research_conversion']['validated'] == 0
+
+
+def test_exploration_cannot_repeat_same_frozen_parent_via_another_id(run):
+    host, _, now, submit, t0 = run
+    parents = []
+    for name in ('prior-a', 'prior-b'):
+        host.line(name, parent=t0, error_id='E01')
+        parents.append(submit(name, mech='shared', target=.55, exact=True))
+    assert parents[0]['Artifact'] == parents[1]['Artifact'] and parents[0]['Candidate']['id'] != parents[1]['Candidate']['id']
+    host.line('probe-a', parent=parents[0]['Candidate']['id'], error_id='E01')
+    host.line('probe-b', parent=parents[1]['Candidate']['id'], error_id='E01')
+    slot = host.explore('probe-a', 'new', 'measure', seconds=3)
+    now[0] = slot['until']
+    with pytest.raises(ValueError, match='same parent'):
+        host.explore('probe-b', 'new', 'same probe', seconds=3)
+
+
+def test_same_line_reuses_normalized_receipt_with_and_without_revision(run):
+    host, _, _, submit, t0 = run
+    host.line('line', parent=t0, error_id='E01')
+    original = submit('original', line='line', mech='same', target=.52, interval=[-.02, .04])
+    ref = original['Candidate']['id']
+    equivalent = submit('equivalent', line='line', mech='same', interval=[-.02, .04], target=.52)
+    revision = submit('revision', line='line', mech='same', target=.52, interval=[-.02, .04], revision_of=ref)
+    assert equivalent == revision == original
+    assert len(host.ledger.of('evaluate')) == 2 and len(host.ledger.of('reuse')) == 2
+    assert host.remeasure(ref, if_positive='keep', if_negative='drop')['status'] == 'promising'
+
+
+@pytest.mark.parametrize('operation', ['native', 'judge'])
+def test_budget_timeout_invalidates_and_auto_seals_best_verified_artifact(run, operation):
+    host, work, _, submit, t0 = run
+    host.line('best', parent=t0, error_id='E01')
+    best = submit('best', target=.8, exact=True)['Candidate']['id']
+    host.budget = host.budget - host.remaining() + .25
+    started = time.monotonic()
+    marker = work / 'judge-child-finished'
+    if operation == 'native':
+        result, _ = run_turn(host, work, delay=2)
+    else:
+        host.line('slow', parent=t0, error_id='E01')
+        result = submit('slow', target=.99, exact=True, after_delay=str(marker))
+        assert result['Evidence']['invalid'] == 'budget'
+    assert time.monotonic() - started < 1.0 and result['status'] == 'invalid'
+    final = host.ledger.of('final')[-1]
+    assert final['reason'] == 'research_budget_exhausted' and final['refs'] == [best]
+    assert final['seats'][best]['sha256'] == artifact_hash(host.root / 'promoted' / best)
+    if operation == 'judge':
+        time.sleep(.85)
+        assert not marker.exists()
+
+
+def test_expiry_falls_back_to_t0_when_no_candidate_is_better(run):
+    host, work, _, _, t0 = run
+    host.budget = host.budget - host.remaining() + .06
+    result, _ = run_turn(host, work, delay=1)
+    assert result['status'] == 'invalid'
+    assert host.ledger.of('final')[-1]['refs'] == [t0]
+
+
+@pytest.mark.parametrize('interval,exact', [([.02, .04], False), (None, True)])
+def test_proxy_uncertainty_cannot_classify_target_evidence(run, interval, exact):
+    host, _, now, submit, t0 = run
+    host.line('wrong-ruler', parent=t0, error_id='E01')
+    receipt = submit('wrong-ruler', proxy=.53, target=.49, interval=interval, exact=exact, ruler='local_proxy')
+    assert receipt['status'] == 'inconclusive' and receipt['delta_from_own_parent'] == pytest.approx(-.01)
+    now[0] = 3600
+    with pytest.raises(ValueError, match='promotion requires'):
+        host.promote(receipt['Candidate']['id'])
+
+
+def test_comparison_against_wrong_frozen_parent_is_invalid(run):
+    host, _, _, submit, t0 = run
+    host.line('wrong-parent', parent=t0, error_id='E01')
+    row = submit('wrong-parent', target=.9, exact=True, parent_sha256='different')
+    assert row['status'] == 'invalid' and 'frozen parent' in row['Evidence']['diagnostic']
+
+
+def test_calibration_discards_dual_ties_penalizes_one_sided_ties_and_dedups(run):
+    host, _, _, submit, t0 = run
+    for index in range(8):
+        line = f'tie{index}'
+        host.line(line, parent=t0, error_id='E01')
+        submit(line, target=.5, proxy=.5, exact=True)
+    assert host.ledger.calibration(t0, host.records) == dict(pairs=0, agreement=None, warning=False, status='uncalibrated')
+    for index in range(9):
+        line = f'delta{index}'
+        host.line(line, parent=t0, error_id='E01')
+        submit(line, mech=f'delta{min(index, 7)}', target=.6, proxy=.5 if index < 3 else .6, exact=True)
+    report = host.ledger.calibration(t0, host.records)
+    assert report == dict(pairs=8, agreement=5/8, warning=True, status='uncalibrated')
+
+
+def test_artifact_type_empty_directory_and_staging_entry_are_bound(run):
+    host, work, now, _, t0 = run
+    t0_path = host._frozen(host.records[t0])
+    copy = work / 'copy'
+    shutil.copytree(t0_path, copy)
+    assert artifact_hash(copy) == artifact_hash(t0_path)
+    (copy / 'empty').mkdir()
+    assert artifact_hash(copy) != artifact_hash(t0_path)
+    # This standalone file reproduced the old untyped directory digest.
+    serialized = json.dumps([(p.name, digest(p), p.stat().st_mode & 0o111)
+                             for p in sorted(t0_path.iterdir())], separators=(',', ':'))
+    payload = work / 'standalone'
+    payload.write_text(serialized)
+    assert artifact_hash(payload) != artifact_hash(t0_path)
+
+    host.line('file', parent=t0, error_id='E01')
+    payload = work / 'result.py'
+    payload.write_text('{"target":0.7,"exact":true}')
+    row = host.evaluate(work, {'artifact': payload.name, 'entry': payload.name, 'line_id': 'file'})
+    new = row['Candidate']['id']
+    now[0] = 3600
+    with pytest.raises(ValueError, match='SHA-256 differ'):
+        host.promote(t0, copy)
+    with pytest.raises(ValueError, match='artifact type'):
+        host.promote(t0, payload)
+    staged = host.promote(new)
+    host.promote(t0)
+    seal = host.seal(new, t0)
+    assert staged.name == 'result.py'
+    assert seal['seats'][new] == dict(kind='file', entry='result.py', sha256=artifact_hash(staged),
+                                      entry_sha256=digest(staged))
+    staged.write_text('changed after seal')
+    with pytest.raises(ValueError, match='SHA-256 differ'):
+        record_submission(host.ledger, new, lambda *_: pytest.fail('drifted staging file sent'))
+
+
+def test_trusted_judge_rejects_forgery_and_only_releases_after_both_arms_seal(run):
+    host, _, now, submit, t0 = run
+    host.line('alternate', parent=t0, error_id='E01')
+    ref = submit('alternate', family='B', target=.7, exact=True)['Candidate']['id']
+
+    class Judge:
+        lock = host.lock
+        source = 'sealed-judge'
+
+        def run(self, path, identity, mode, root):
+            assert path.is_relative_to(root / ('promoted' if mode == 'final' else 'artifacts'))
+            receipt = dict(source=self.source, verified=True, lock=self.lock.version, mode=mode,
+                           entry=self.lock.entry, identity=identity)
+            if mode == 'final':
+                receipt['score'] = .42
+            return receipt
+
+    judge = Judge()
+    probe = host.judge(ref, judge, timeout=2)
+    assert probe['status'] == 'ok' and 'score' not in probe['receipt']
+    judge.source = 'synthetic'
+    assert host.judge(ref, judge, timeout=2)['status'] == 'invalid'
+    judge.source = 'sealed-judge'
+    peer = host.root / 'peer-final.json'
+    with pytest.raises(ValueError, match='embargo'):
+        host.judge(ref, judge, timeout=2, peer_final=peer, reveal_at=3601)
+    now[0] = 3600
+    host.promote(ref)
+    host.promote(t0)
+    final = host.seal(ref, t0)
+    with pytest.raises(ValueError, match='embargo'):
+        host.judge(ref, judge, timeout=2, peer_final=peer, reveal_at=3601)
+    now[0] = 3601
+    peer.write_text(json.dumps(final))
+    with pytest.raises(ValueError, match='other arm'):
+        host.judge(ref, judge, timeout=2, peer_final=peer, reveal_at=3601)
+    peer.write_text(json.dumps(dict(kind='final', lock=host.lock.version, seats={'peer-seat': final['seats'][t0]})))
+    result = host.judge(ref, judge, timeout=2, peer_final=peer, reveal_at=3601)
+    assert result['status'] == 'ok' and result['receipt']['score'] == .42
+    assert result['identity'] == final['seats'][ref]
+
+
+def test_exploration_cannot_use_a_different_workspace_or_finish_after_its_limit(run):
+    host, work, _, submit, t0 = run
+    host.line('probe', parent=t0, error_id='E01')
+    slot = host.explore('probe', 'new', 'bounded comparison', seconds=.35)
+    other_work = work.parent / 'other-work'
+    other_work.mkdir()
+    wrong, _ = run_turn(host, other_work, slot)
+    correct, _ = run_turn(host, work, slot)
+    rejected = submit('misbound', line='probe', mech='new', target=.9, exact=True, execution_id=wrong['execution_id'])
+    assert rejected['status'] == 'invalid' and 'own workspace' in rejected['Evidence']['diagnostic']
+    marker = work / 'late-judge'
+    late = submit('slow-probe', line='probe', mech='new', target=.9, exact=True, after_delay=str(marker),
+                  execution_id=correct['execution_id'])
+    assert late['status'] == 'invalid' and late['Evidence']['invalid'] == 'budget' and late['slot_id'] == slot['id']
+    assert not late['opportunities'] and not host.ledger.of('final')
+
+
+def test_host_builds_mounts_from_locked_replay_policy(run):
+    host, work, now, _, _ = run
+    root = host.lock.root
+    policy = root / 'REPLAY_POLICY.json'
+    policy.write_text(json.dumps(dict(forbidden_read_roots=[str(root / 'score.py')], development_read_only_paths=['inputs'])))
+    lock_file = root / 'VALIDATION_LOCK.json'
+    doc = json.loads(lock_file.read_bytes())
+    doc['sha256'][policy.name] = digest(policy)
+    lock_file.write_text(json.dumps(doc))
+    lock = ValidationLock.open(lock_file, root, 'score.py')
+    split, options = opening_options(root, now)
+    replay = Host(work.parent / 'replay-host', lock, host.evaluator, split, host.deadline, **options)
+    try:
+        replay.line('seed')
+        assert replay.evaluate(work, {'artifact': 'seed', 'entry': 'main', 'line_id': 'seed'})['status'] != 'invalid'
+        cfg = replay.sandbox_config(work, work.parent / 'state', None)
+        assert cfg.readonly == {'inputs': root / 'inputs'} and cfg.forbidden == (root / 'score.py',)
+        role = RoleSpec('replay', 'test', ('/usr/bin/true',), 'fixture', 2)
+        with pytest.raises(ValueError, match='sealed Host policy'):
+            replay.launch(StubTurn(), role, SandboxConfig(work, cfg.private_state, {'other': root / 'inputs'}))
+        assert replay.launch(StubTurn(), role, cfg)['status'] == 'ok'
+    finally:
+        replay.ledger.ownership.close()

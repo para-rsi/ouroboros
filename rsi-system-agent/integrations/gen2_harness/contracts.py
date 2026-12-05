@@ -1,12 +1,14 @@
 """The request is agent-owned. The four receipt sections are Host-owned."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import shutil
-from typing import Callable
+import tempfile
+from typing import Callable, Literal
 
 
 def digest(path: Path) -> str:
@@ -14,32 +16,59 @@ def digest(path: Path) -> str:
         return file_digest(stream, 'sha256').hexdigest()
 
 
-def artifact_files(path: Path) -> list[Path]:
+def artifact_items(path: Path) -> list[Path]:
     if path.is_symlink():
         raise ValueError('symbolic link is outside the artifact contract')
     items = [path, *sorted(path.rglob('*'))] if path.is_dir() else [path]
     if any(item.is_symlink() or not (item.is_file() or item.is_dir()) for item in items):
         raise ValueError('artifact must contain only regular files and directories')
-    return [item for item in items if item.is_file()]
+    return items
 
 
 def artifact_hash(path: Path) -> str:
-    files = artifact_files(path)
-    if not files:
+    items = artifact_items(path)
+    if not any(item.is_file() for item in items):
         raise ValueError('empty artifact')
-    if path.is_file():
-        return digest(path)
-    inventory = [(item.relative_to(path).as_posix(), digest(item), item.stat().st_mode & 0o111)
-                 for item in files]
-    return sha256(json.dumps(inventory, separators=(',', ':')).encode()).hexdigest()
+    kind = artifact_kind(path)
+    inventory = [(item.relative_to(path).as_posix(), artifact_kind(item), item.stat().st_mode & 0o777,
+                  digest(item) if item.is_file() else None) for item in items]
+    return sha256(kind.encode() + b'\0' + json.dumps(inventory, separators=(',', ':')).encode()).hexdigest()
 
 
-def copy_artifact(source: Path, destination: Path) -> None:
-    artifact_files(source)
+def artifact_kind(path: Path) -> str:
+    return 'directory' if path.is_dir() else 'file'
+
+
+def verify_delivery(path: Path, identity: dict) -> None:
+    if artifact_kind(path) != identity['kind']:
+        raise ValueError('delivery artifact type differs')
+    if artifact_hash(path) != identity['sha256']:
+        raise ValueError('validated and delivery SHA-256 differ')
+    entry = local_path(path, identity['entry']) if path.is_dir() else path
+    if not entry.is_file() or digest(entry) != identity['entry_sha256']:
+        raise ValueError('delivery entry differs')
+
+
+def stored_path(root: Path, candidate_id: str, identity: dict, *, area='promoted') -> Path:
+    path = root / area / candidate_id
+    return path / identity['entry'] if identity['kind'] == 'file' else path
+
+
+def copy_artifact(source: Path, destination: Path, *, into_empty_dir=False) -> None:
+    artifact_items(source)
     if source.is_dir():
-        shutil.copytree(source, destination, symlinks=True)
+        shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=into_empty_dir)
     else:
         shutil.copy2(source, destination, follow_symlinks=False)
+
+
+@contextmanager
+def stage_artifact(source, parent, entry):
+    with tempfile.TemporaryDirectory(prefix='.stage-', dir=parent) as temporary:
+        root = Path(temporary)
+        path = root if source.is_dir() else root / entry
+        copy_artifact(source, path, into_empty_dir=source.is_dir())
+        yield root, path
 
 
 def local_path(root: Path, name: str) -> Path:
@@ -63,7 +92,7 @@ def check_return(workspace: Path, request: dict) -> tuple[Path, Path]:
     entry = local_path(artifact, request.get('entry')) if artifact.is_dir() else artifact
     if not entry.is_file() or (artifact.is_file() and request.get('entry') != artifact.name):
         raise ValueError('entry must name a file in the artifact')
-    artifact_files(artifact)
+    artifact_items(artifact)
     return artifact, entry
 
 
@@ -94,6 +123,7 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Artifact:
+    kind: str
     sha256: str
     fingerprint: str
 
@@ -102,8 +132,10 @@ class Artifact:
 class Evidence:
     target: float | None = None
     proxy: float | None = None
-    interval: tuple[float, float] | None = None  # Paired directional delta on the reported ruler.
+    interval: tuple[float, float] | None = None  # Directional delta against the stated parent.
     exact: bool = False
+    ruler: str | None = None
+    parent_sha256: str | None = None
     diagnostic: str = ''
     invalid: str | None = None
 
@@ -116,3 +148,28 @@ class Evaluator:
     fingerprint: Callable[[Path], str] = artifact_hash
     target_ruler: str = 'independent_holdout'
     proxy_ruler: str = 'local_proxy'
+    source: Literal['development', 'synthetic'] = 'development'
+
+
+@dataclass(frozen=True)
+class PlatformContract:
+    platform: Literal['kaggle', 'darvin', 'research'] = 'research'
+    candidate: str | None = None
+    artifact: str | None = None
+    evaluator: str | None = None
+    evidence: str | None = None
+
+    def __post_init__(self):
+        if self.platform not in {'kaggle', 'darvin', 'research'}:
+            raise ValueError('unknown Gen2 platform')
+
+
+@dataclass(frozen=True)
+class LaunchConfig:
+    auth_mode: Literal['subscription', 'gateway']
+    preferred_gpu_host: str = 'gpu52'
+    platform_contract: PlatformContract = PlatformContract()
+
+    def __post_init__(self):
+        if self.auth_mode not in {'subscription', 'gateway'} or not self.preferred_gpu_host.strip():
+            raise ValueError('launch requires an auth mode and GPU host preference')
