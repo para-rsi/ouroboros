@@ -262,11 +262,16 @@ class SubmissionGate:
 
     def consume_staged_request(
         self, candidate_id: str, *, account: str, account_role: str, platform, targets: dict | None = None,
+        send_id: str | None = None, on_verified=None,
     ):
         """Call a trusted platform adapter already bound to the selected account."""
         request, frozen = self.verify_staged_request(
             candidate_id, account=account, account_role=account_role, targets=targets,
         )
+        if send_id is not None:
+            request['send_id'] = identifier(send_id)
+        if on_verified is not None:
+            on_verified(request)
         if request.get("artifact_type") == "type_c":
             result = platform.push_kernel(deepcopy(request), frozen)
             kernel = request["targets"]["notebook"]["ref"]

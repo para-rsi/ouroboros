@@ -5,10 +5,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
+from math import isfinite
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Callable, Literal
+
+from .presets import PiPreset
 
 
 def digest(path: Path) -> str:
@@ -169,7 +172,14 @@ class LaunchConfig:
     auth_mode: Literal['subscription', 'gateway']
     preferred_gpu_host: str = 'gpu52'
     platform_contract: PlatformContract = PlatformContract()
+    executor: Literal['codex', 'pi'] | None = None
+    turn_seconds: float | None = None
+    pi_preset: PiPreset = PiPreset()
 
     def __post_init__(self):
         if self.auth_mode not in {'subscription', 'gateway'} or not self.preferred_gpu_host.strip():
             raise ValueError('launch requires an auth mode and GPU host preference')
+        if self.executor not in {None, 'codex', 'pi'}:
+            raise ValueError('unknown launch executor')
+        if self.turn_seconds is not None and not (isfinite(self.turn_seconds) and self.turn_seconds > 0):
+            raise ValueError('turn wall limit must be finite and positive')

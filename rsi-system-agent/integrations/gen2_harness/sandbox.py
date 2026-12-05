@@ -7,6 +7,7 @@ from pathlib import Path
 import pwd
 import re
 import subprocess
+import sys
 import tempfile
 
 from .contracts import local_path
@@ -25,6 +26,7 @@ class SandboxConfig:
     gateway_socket: Path | None = None
     forbidden: tuple[Path, ...] = ()
     forbidden_patterns: tuple[str, ...] = ()
+    python_env: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -71,8 +73,10 @@ class Sandbox:
                             *(home / name for name in ('.codex', '.claude', '.agents', '.config', '.pi', '.funes', '.kaggle'))))
         for name in self.mounts:
             require(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', name) and name not in
-                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp'},
+                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'python-env'},
                     f'invalid sandbox mount name: {name}')
+        if config.python_env is not None:
+            self.bind_python_env(config.python_env)
         self.check_protected()
         self.gateway = config.gateway_socket.resolve(strict=True) if config.gateway_socket else None
         require(self.gateway is None or self.gateway.is_socket(), 'model gateway must be a dedicated UNIX socket')
@@ -81,6 +85,21 @@ class Sandbox:
             (self.home / name).mkdir()
         for name in ('home', 'codex', 'claude', 'pi'):
             (self.home / 'state' / name).mkdir()
+        for name in ('codex', 'pi'):
+            (self.home / 'state' / name / '.agent-home').mkdir()
+
+    def bind_python_env(self, venv: Path) -> None:
+        venv = venv.resolve(strict=True)
+        if self.mounts.get('python-env') == venv:
+            return
+        require('python-env' not in self.mounts, 'cannot change the frozen Python environment')
+        self.mounts['python-env'] = venv
+        prefix = Path(sys.base_prefix).resolve()
+        if prefix != Path('/usr'):
+            name = prefix.relative_to('/').as_posix()
+            require(name not in self.mounts, 'duplicate Python runtime mount')
+            self.mounts[name] = prefix
+        self.check_protected()
 
     def check_protected(self, *extra: Path) -> None:
         paths = [self.work, self.home, *self.mounts.values()]

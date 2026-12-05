@@ -1,13 +1,12 @@
 """Optional integrations owned by the trusted Host."""
-from datetime import datetime, timezone
-import fcntl
 from importlib import import_module
 from pathlib import Path
 from uuid import uuid4
 
+from integrations.gen2_ops.help_bridge import HelpBridge
+
 from .contracts import stored_path, verify_delivery
 from .gates import require
-from .ledger import append
 
 
 def host_tool(module: str, name: str):
@@ -15,18 +14,9 @@ def host_tool(module: str, name: str):
 
 
 def request_help(root: Path, task: str, line: str, summary: str, *, hook=None) -> dict:
-    """Trusted Host supplies a short, credential-free summary. The hook owns any notification."""
-    now = datetime.now(timezone.utc)
-    record = {'schema_version': 1, 'request_id': f'help-{task}-{uuid4().hex}', 'task_id': task,
-              'line_id': line, 'status': 'open', 'created_at': now.isoformat(), 'created_epoch': now.timestamp(),
-              'blocker_summary': summary, 'action_owner': 'operator_triage', 'requires_boss_approval': False,
-              'auto_action_allowed': False, 'resolution': None, 'evidence_refs': []}
-    control = root / 'control'
-    control.mkdir(exist_ok=True)
-    with (control / 'HELP_REQUESTS.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        append(control / 'HELP_REQUESTS.jsonl', record)
-    if hook:
+    """Record a legacy Host notification through the scoped help protocol."""
+    record, created = HelpBridge(root).record_help(task_id=task, invocation=1, line_id=line, reason=summary)
+    if created and hook:
         hook(record)
     return record
 

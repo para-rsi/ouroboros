@@ -668,7 +668,7 @@ def test_host_builds_mounts_from_locked_replay_policy(run):
         replay.line('seed')
         assert replay.evaluate(work, {'artifact': 'seed', 'entry': 'main', 'line_id': 'seed'})['status'] != 'invalid'
         cfg = replay.sandbox_config(work, work.parent / 'state', None)
-        assert cfg.readonly == {'inputs': root / 'inputs'} and cfg.forbidden == (root / 'score.py',)
+        assert cfg.readonly == {'inputs': root / 'inputs'} and root / 'score.py' in cfg.forbidden
         role = RoleSpec('replay', 'test', ('/usr/bin/true',), 'fixture', 2)
         with pytest.raises(ValueError, match='sealed Host policy'):
             replay.launch(StubTurn(), role, SandboxConfig(work, cfg.private_state, {'other': root / 'inputs'}))

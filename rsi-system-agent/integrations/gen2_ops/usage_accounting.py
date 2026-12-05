@@ -105,9 +105,12 @@ def _pi(paths: list[Path], stats: Counter) -> dict[str, Counter]:
             if row.get("type") == "session" and isinstance(row.get("id"), str):
                 session = row["id"]
             message = row.get("message")
-            if row.get("type") != "message" or not isinstance(message, dict) or message.get("role") != "assistant":
+            if row.get("type") == "usage":  # Pi 1.8.0 appendUsage entries have their own model attribution.
+                usage = row.get("usage")
+            elif row.get("type") == "message" and isinstance(message, dict) and message.get("role") == "assistant":
+                usage = message.get("usage")
+            else:
                 continue
-            usage = message.get("usage")
             if not isinstance(usage, dict) or not all(_number(usage.get(k)) for k in ("input", "output")):
                 stats["unmetered_messages"] += 1
                 continue

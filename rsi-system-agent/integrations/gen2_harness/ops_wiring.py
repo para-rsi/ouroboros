@@ -1,0 +1,194 @@
+"""Trusted Host bindings for Gen2 operations."""
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+import time
+
+from integrations.gen2_ops._host import identifier, read_object, write_object
+from integrations.gen2_ops.asset_catalog import AssetCatalog, DEFAULT_CATALOG
+from integrations.gen2_ops.help_bridge import HelpBridge
+from integrations.gen2_ops.heterogeneous_critic import HeterogeneousCritic
+from integrations.gen2_ops.isolated_env import IsolatedEnv
+from integrations.gen2_ops.live_quota_and_submit import LiveQuotaView, SubmissionGate
+from integrations.gen2_ops.usage_accounting import UsageSource, reconcile_cost, write_backfill
+
+from .budget import native_limit
+from .contracts import stored_path, verify_delivery
+from .gates import require
+from .hooks import record_submission
+
+
+@dataclass(frozen=True)
+class LiveOps:
+    competition: str
+    account: str
+    account_role: str
+    target_path: Path
+    quota_path: Path
+    mid_ledger_path: Path | None = None
+    critic_config: Path | None = None
+    research_family: str = ''
+    install_index: str | None = None
+
+
+@dataclass(frozen=True)
+class OpsConfig:
+    task_id: str = 'gen2'
+    round_id: str = 'round-1'
+    mode: str | None = None
+    catalog: Path = DEFAULT_CATALOG
+    wheelhouse: Path | None = None
+    allowed_wheels: tuple[str, ...] = ()
+    live: LiveOps | None = None
+    cost_path: Path | None = None
+
+
+class OpsWiring:
+    def __init__(self, host, config):
+        self.host = host
+        mode = config.mode if config.mode is not None else ('replay' if host.deadline.replay else 'live')
+        require(mode in ('live', 'blind', 'replay') and (mode != 'live' or not host.deadline.replay)
+                and (mode == 'live' or config.live is None), 'operations mode differs from the Host deadline or policy')
+        self.config = replace(config, mode=mode)
+        identifier(f'help-{identifier(config.task_id)}-1')
+        identifier(config.round_id)
+        self.help = HelpBridge(host.root)
+        self.catalog = AssetCatalog(config.catalog, blind_mode=mode != 'live')
+        live = config.live
+        self.env = IsolatedEnv(host.root.with_name(host.root.name + '.env'), mode=mode, wheelhouse=config.wheelhouse,
+                               allowed_wheels=config.allowed_wheels, index_url=live.install_index if live else None)
+        self.critic = self.quota = self.gate = None
+        protected = [config.cost_path, config.wheelhouse]
+        if mode != 'live':
+            protected.extend((DEFAULT_CATALOG, config.catalog))
+        if live:
+            self.quota = LiveQuotaView(competition=live.competition, account=live.account,
+                                       account_role=live.account_role, target_path=live.target_path,
+                                       quota_path=live.quota_path, mid_ledger_path=live.mid_ledger_path)
+            self.gate = SubmissionGate(competition=live.competition, account=live.account,
+                                       account_role=live.account_role, control_root=host.root / 'control',
+                                       delivery_root=host.root / 'promoted')
+            if live.critic_config is not None:
+                require(bool(live.research_family.strip()), 'live critic requires the research model family')
+                self.critic = HeterogeneousCritic(mode=mode, config_path=live.critic_config,
+                                                  state_dir=host.root / 'control/critic')
+            protected.extend((live.target_path, live.quota_path, live.mid_ledger_path, live.critic_config))
+        self.protected = tuple(Path(path).resolve() for path in protected if path is not None)
+
+    @property
+    def invocation(self):
+        return len(self.host.ledger.of('tool')) + 1
+
+    def request_help(self, *, reason, unblock_steps='', line_id=None, evidence_refs=None):
+        self.host._research_budget()
+        return self.help.request_help(task_id=self.config.task_id, invocation=self.invocation, reason=reason,
+                                      unblock_steps=unblock_steps, line_id=line_id, evidence_refs=evidence_refs)
+
+    def turn_prompt(self, prompt):
+        state = self.help.current_unblock(task_id=self.config.task_id, invocation=self.invocation)
+        if state is None:
+            return prompt
+        if not state['can_resume']:
+            raise PermissionError(f"Task is blocked by Host help request {state['request_id']}")
+        hint = state['resume_hint']
+        return f'{prompt}\n\nHost unblock: {hint}' if hint else prompt
+
+    def search_assets(self, **filters):
+        return self.catalog.search(**filters)
+
+    def read_quota(self):
+        if self.quota is None:
+            raise PermissionError('Live quota view requires a Host-bound account')
+        return self.quota.read(now=self.host.clock())
+
+    @contextmanager
+    def _research_operation(self, name):
+        limit = self.host._research_budget()
+        started = time.monotonic()
+        try:
+            with native_limit(limit):
+                yield
+        finally:
+            self.host.ledger.log('ops', operation=name, seconds=time.monotonic() - started)
+            self.host._fallback()
+
+    def freeze_env(self, requirements=(), *, network=False):
+        with self._research_operation('python_env'):
+            return self.env.freeze(self.config.task_id, requirements, network=network)
+
+    @property
+    def python_env(self):
+        task = self.env.root / self.config.task_id
+        return task / 'venv' if (task / 'ENV_RECEIPT.json').is_file() else None
+
+    def sandbox(self, config):
+        return replace(config, python_env=self.python_env, forbidden=(*config.forbidden, *self.protected))
+
+    def review(self, context, *, stalled_rounds, direction_split=False):
+        if self.critic is None:
+            raise PermissionError('Heterogeneous review requires a live Host credential binding')
+        with self._research_operation('critic'):
+            return self.critic.review(round_id=self.config.round_id, source_family=self.config.live.research_family,
+                                      context=context, stalled_rounds=stalled_rounds, direction_split=direction_split)
+
+    def stage_submission(self, candidate_id):
+        if self.gate is None:
+            raise PermissionError('Submission requires a live Host platform account')
+        finals = self.host.ledger.of('final')
+        require(finals and candidate_id in finals[-1]['seats'], 'submission requires a sealed seat')
+        identity = finals[-1]['seats'][candidate_id]
+        verify_delivery(stored_path(self.host.root, candidate_id, identity), identity)
+        return self.gate.request_submission(candidate_id)
+
+    def submit(self, candidate_id, platform, *, targets=None):
+        if self.gate is None:
+            raise PermissionError('Submission requires a live Host platform account')
+        account, role = platform.account, platform.account_role
+        require(account != self.config.live.account or role == self.config.live.account_role,
+                'final platform role differs from the Host account binding')
+
+        def send(_sealed_path, _identity, send_id):
+            return self.gate.consume_staged_request(candidate_id, account=account, account_role=role,
+                                                    platform=platform, targets=targets, send_id=send_id,
+                                                    on_verified=self._bind_upload)
+
+        return record_submission(self.host.ledger, candidate_id, send)
+
+    def _bind_upload(self, request):
+        ledger = self.host.ledger
+        send_id = request['send_id']
+        binding = {key: request[key] for key in ('account', 'account_role', 'artifact_sha256')}
+        binding['targets'] = {kind: target.get('ref') for kind, target in request['targets'].items()}
+        prior = next((row for row in ledger.of('upload') if row['send_id'] == send_id), None)
+        if prior is None:
+            ledger.log('upload', candidate_id=request['candidate_id'], send_id=send_id, binding=binding)
+        else:
+            require(prior['binding'] == binding, 'cannot change the final upload binding across sends')
+
+    def usage_owner(self):
+        return f'{self.config.task_id}.{self.invocation}'
+
+    def finish_round(self):
+        sources = {}
+        for row in self.host.ledger.of('tool'):
+            engine, state = row.get('engine'), row.get('private_state')
+            if engine in ('pi', 'codex') and state:
+                workspace = Path(state) / 'state' / engine
+                owner = row['usage_owner']
+                sources.setdefault(workspace, UsageSource(owner, workspace, engine,
+                                                          gateway_metered=row['auth_mode'] == 'gateway',
+                                                          ledger_owners=(owner,)))
+        target = self.host.root / 'COST.json'
+        error = self.host.root / 'COST_ERROR.json'
+        try:
+            if self.config.cost_path is not None:
+                report = write_backfill(self.config.cost_path, target, list(sources.values()))
+            else:
+                original = read_object(target, 'COST ledger') if target.is_file() else {'schema_version': 1, 'requests': []}
+                report = reconcile_cost(original, list(sources.values()))
+                write_object(target, report)
+            error.unlink(missing_ok=True)
+            return report
+        except (OSError, ValueError) as exc:
+            write_object(error, {'status': 'accounting_failed', 'error': type(exc).__name__})
+            return None

@@ -52,6 +52,16 @@ class HelpBridge:
         line_id: str | None = None, evidence_refs: list[str] | None = None,
     ) -> dict:
         """Open a help request. Task and invocation are bound by the Host."""
+        record, created = self.record_help(task_id=task_id, invocation=invocation, reason=reason,
+                                           unblock_steps=unblock_steps, line_id=line_id, evidence_refs=evidence_refs)
+        return {"request_id": record["request_id"], "created": created,
+                "requires_boss_approval": _protocol().effective_requires_boss_approval(record)}
+
+    def record_help(
+        self, *, task_id: str, invocation: int, reason: str, unblock_steps: str = "",
+        line_id: str | None = None, evidence_refs: list[str] | None = None,
+    ) -> tuple[dict, bool]:
+        """Return the stored record for trusted Host notifications."""
         task_id = _safe_identifier(task_id)
         line_id = _safe_identifier(line_id) if line_id is not None else task_id
         if type(invocation) is not int or invocation < 1:
@@ -74,21 +84,31 @@ class HelpBridge:
             )
         except (OSError, ValueError):
             raise ValueError("Unable to record help request in the Host ledger") from None
-        return {"request_id": record["request_id"], "created": created,
-                "requires_boss_approval": protocol.effective_requires_boss_approval(record)}
+        return record, created
 
     def check_unblock(self, request_id: str) -> dict:
         """Read the latest folded operator decision for one request."""
         request_id = _safe_identifier(request_id)
+        return self._unblock(next((row for row in self._records() if row['request_id'] == request_id), None))
+
+    def current_unblock(self, *, task_id: str, invocation: int) -> dict | None:
+        group = _safe_identifier(f'help-{task_id}-{invocation}')
+        for record in reversed(self._records()):
+            if record.get('blocker_group') == group and record.get('task_id') == task_id:
+                return {**self._unblock(record), 'request_id': record['request_id']}
+        return None
+
+    def _records(self):
         protocol = _protocol()
         try:
-            records = protocol.load_help_requests(protocol.scoped_help_path(self.run_root), strict=True)
+            return protocol.load_help_requests(protocol.scoped_help_path(self.run_root), strict=True)
         except (OSError, ValueError):
             raise ValueError("Unable to read the Host help ledger") from None
-        for record in records:
-            if record["request_id"] != request_id:
-                continue
-            needs_approval = protocol.effective_requires_boss_approval(record)
+
+    @staticmethod
+    def _unblock(record):
+        if record is not None:
+            needs_approval = _protocol().effective_requires_boss_approval(record)
             approved = record.get("boss_approved") is True
             can_resume = record["status"] in ("resolved", "resumed") and (approved or not needs_approval)
             return {

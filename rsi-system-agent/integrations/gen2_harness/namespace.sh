@@ -26,7 +26,8 @@ mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
 printf 'root:x:0:0:Sandbox:/state/home:/bin/bash\n' > "$root/etc/passwd"
 printf 'root:x:0:\n' > "$root/etc/group"
 bind "$work" work rw
-for home in home codex claude pi; do bind "$state/$home" "state/$home" rw; done
+for home in home claude; do bind "$state/$home" "state/$home" rw; done
+for home in codex pi; do bind "$state/$home/.agent-home" "state/$home" rw; done
 bind "$policy" policy ro
 bind "$runtime" namespace_runtime.py ro
 if [[ $gateway != - ]]; then
@@ -42,7 +43,8 @@ shift
 cd "$root"
 exec /usr/sbin/chroot "$root" /usr/bin/setpriv --no-new-privs \
     --bounding-set=-all --inh-caps=-all --ambient-caps=-all /usr/bin/env -i \
-    PATH=/runtime/bin:/usr/bin:/bin LANG=C.UTF-8 TZ=UTC TMPDIR=/tmp \
+PATH=/python-env/bin:/node/bin:/pi-runtime/node_modules/.bin:/runtime/bin:/usr/bin:/bin:/pi-runtime/bin \
+    LANG=C.UTF-8 TZ=UTC TMPDIR=/tmp \
     HOME=/state/home CODEX_HOME=/state/codex CLAUDE_CONFIG_DIR=/state/claude \
     PI_CODING_AGENT_DIR=/state/pi PI_OFFLINE=1 PI_TELEMETRY=0 \
     CUDA_VISIBLE_DEVICES='' NVIDIA_VISIBLE_DEVICES=void \

@@ -14,12 +14,14 @@ from .contracts import (
 )
 from .gates import check_portfolio, check_split, require, split_configuration
 from .ledger import Ledger, write_json
+from .ops_wiring import OpsConfig, OpsWiring
+from .presets import PI_COMMAND
 from .sandbox import MountPolicy, SandboxConfig
 
 
 class Host:
     def __init__(self, root, lock, evaluator, split, deadline, *, opening, launch_config, error_ids, research_refs,
-                 min_effect, budget_seconds, clock=time.time, split_options=None, extra_mounts=None):
+                 min_effect, budget_seconds, clock=time.time, split_options=None, extra_mounts=None, ops_config=OpsConfig()):
         require(evaluator.entry == lock.entry and evaluator.target_ruler != evaluator.proxy_ruler and
                 min_effect > 0 and budget_seconds > 0 and all(isfinite(x) for x in (min_effect, budget_seconds)),
                 'invalid Host ruler or budget')
@@ -27,21 +29,30 @@ class Host:
         self.root, self.lock, self.evaluator, self.deadline = Path(root).resolve(), lock, evaluator, deadline
         self.error_ids, self.research_refs = frozenset(error_ids), dict(research_refs)
         self.min_effect, self.budget, self.clock = min_effect, budget_seconds, clock
+        self.launch_config = launch_config
+        self.ops = OpsWiring(self, ops_config)
+        self.pi_mounts, self.pi_skills, self.pi_extensions = ({}, (), ())
+        self.pi_forbidden = ()
+        if launch_config.executor == 'pi':
+            self.pi_mounts, self.pi_skills, self.pi_extensions = launch_config.pi_preset.resources()
+            self.pi_forbidden = launch_config.pi_preset.excluded_roots()
         policy = lock.path.with_name('REPLAY_POLICY.json')
         self.mount_policy = None
         policy_locked = policy.relative_to(lock.root).as_posix() in dict(lock.files)
         if policy_locked or policy.exists() or extra_mounts:
             require(policy_locked, 'replay mounts require a sealed policy')
-            self.mount_policy = MountPolicy.replay(lock.root, json.loads(policy.read_bytes()), extras=extra_mounts)
-        self.launch_config = launch_config
+            require(self.ops.config.mode in ('blind', 'replay'), 'sealed replay policy prohibits live operations')
+            self.mount_policy = MountPolicy.replay(lock.root, json.loads(policy.read_bytes()),
+                                                   extras=self._runtime_mounts(extra_mounts))
         self.opening = opening.bind(lock, split)
         options = split_configuration(split_options)
         binding = dict(lock=lock.version, deadline=asdict(deadline), effect=min_effect, budget=budget_seconds,
                        errors=sorted(self.error_ids), research=dict(self.research_refs), inputs=self.opening,
-                       split_options=options, launch=asdict(launch_config),
+                       split_options=options, launch=asdict(launch_config), ops=asdict(self.ops.config),
                        rulers=[evaluator.target_ruler, evaluator.proxy_ruler], evidence_source=evaluator.source)
         if self.mount_policy:
-            binding['mounts'] = json.loads(json.dumps(asdict(self.mount_policy), default=str))
+            binding['mounts'] = asdict(self.mount_policy)
+        binding = json.loads(json.dumps(binding, default=str))
         self.ledger = Ledger(self.root)
         try:
             starts = self.ledger.of('start')
@@ -59,6 +70,7 @@ class Host:
                 (self.root / name).mkdir(exist_ok=True)
             if final := self.ledger.of('final'):
                 write_json(self.root / 'FINAL_SELECTION_RECEIPT.json', final[-1])
+                self.ops.finish_round()
             else:
                 self._fallback()
         except BaseException:
@@ -76,7 +88,7 @@ class Host:
             self.ledger.log('seal_window')
 
     def remaining(self):
-        spent = sum(row['seconds'] for kind in ('evaluate', 'tool', 'reuse') for row in self.ledger.of(kind))
+        spent = sum(row['seconds'] for kind in ('evaluate', 'tool', 'reuse', 'ops') for row in self.ledger.of(kind))
         spent += sum(row['seconds'] for row in self.ledger.of('judge') if row['mode'] == 'probe')
         return max(0, min(self.deadline.freeze_at - self.clock(), self.budget - spent))
 
@@ -92,38 +104,61 @@ class Host:
         window = min(self.deadline.freeze_at, slot['until']) if slot else self.deadline.freeze_at
         return max(0, min(end - time.monotonic(), window - self.clock()))
 
-    def sandbox_config(self, work, state, gateway):
+    def _runtime_mounts(self, readonly):
+        readonly = readonly or {}
+        require(all(readonly[name] == self.pi_mounts[name] for name in readonly.keys() & self.pi_mounts.keys()),
+                'sandbox mount conflicts with the frozen Pi preset')
+        return {**readonly, **self.pi_mounts}
+
+    def sandbox_config(self, work, state, gateway, *, readonly=None):
         policy = self.mount_policy
-        require(policy is not None, 'Host has no configured mount policy')
-        return SandboxConfig(work, state, policy.readonly, gateway, policy.forbidden, policy.patterns)
+        require(policy is None or readonly is None or readonly == policy.readonly,
+                'sandbox mounts differ from the sealed Host policy')
+        mounts = policy.readonly if policy else self._runtime_mounts(readonly)
+        grader = (self.lock.path.parent,) if self.lock.path.parent != self.lock.root else (self.lock.root / self.lock.entry,)
+        denied = (self.root, self.lock.path, *grader, *self.pi_forbidden,
+                  *(policy.forbidden if policy else ()))
+        return self.ops.sandbox(SandboxConfig(work, state, mounts, gateway, denied, policy.patterns if policy else ()))
 
     def launch(self, executor, role, config, *, slot_id=None):
-        end = time.monotonic() + self._research_budget()
+        started = time.monotonic()
+        end = started + self._research_budget()
         require(any(not row['Candidate']['parent'] and row['status'] != 'invalid' for row in self.records.values()),
                 'launch requires a verified frozen T0')
         slot = self._slot(slot_id)
-        if self.mount_policy:
-            expected = self.sandbox_config(config.workspace, config.private_state, config.gateway_socket)
-            require(config.readonly == expected.readonly, 'sandbox mounts differ from the sealed Host policy')
-            config = expected
-        config = replace(config, forbidden=(*config.forbidden, self.root, self.lock.path.parent))
+        engine = getattr(executor, 'engine', None)
+        require(self.launch_config.executor in (None, engine), 'executor differs from the Host launch binding')
+        expected = self.sandbox_config(config.workspace, config.private_state, config.gateway_socket, readonly=config.readonly)
+        config = replace(expected, forbidden=tuple(dict.fromkeys((*expected.forbidden, *config.forbidden))),
+                         forbidden_patterns=tuple(dict.fromkeys((*expected.forbidden_patterns, *config.forbidden_patterns))))
+        if self.launch_config.executor == 'pi':
+            require(role.command == PI_COMMAND and role.skills in ((), self.pi_skills) and
+                    role.extensions in ((), self.pi_extensions), 'Pi role differs from the frozen runtime and resource preset')
+            role = replace(role, skills=self.pi_skills, extensions=self.pi_extensions)
+        role = replace(role, prompt=self.ops.turn_prompt(role.prompt))
+        binding = dict(engine=engine, private_state=str(config.private_state.resolve()), usage_owner=self.ops.usage_owner())
         return self._execute(lambda limit: executor.isolated_launch(replace(role, timeout=limit), config),
-                             end, slot, config.workspace.resolve(), timeout=role.timeout)
+                             started, end, slot, config.workspace.resolve(), binding, timeout=role.timeout)
 
     def resume(self, executor, session_id, prompt, *, slot_id=None):
-        end = time.monotonic() + self._research_budget()
+        started = time.monotonic()
+        end = started + self._research_budget()
         turn = next((row for row in self.ledger.of('tool') if row.get('session_id') == session_id), None)
         require(turn and turn['slot_id'] == slot_id, 'resume requires the session’s original Host slot')
+        require(turn.get('engine') == getattr(executor, 'engine', None), 'resume requires the session’s original executor')
+        binding = {key: turn.get(key) for key in ('engine', 'private_state', 'usage_owner')}
+        prompt = self.ops.turn_prompt(prompt)
+        if self.ops.python_env is not None:
+            executor.bind_python_env(self.ops.python_env)
         return self._execute(lambda limit: executor.resume(session_id, prompt, timeout=limit),
-                             end, self._slot(slot_id), Path(turn['workspace']))
+                             started, end, self._slot(slot_id), Path(turn['workspace']), binding)
 
-    def _execute(self, run, end, slot, workspace, *, timeout=float('inf')):
-        started = time.monotonic()
+    def _execute(self, run, started, end, slot, workspace, binding, *, timeout=float('inf')):
         execution_id = uuid4().hex
         receipt = {}
         self.lock.verify()
         try:
-            limit = min(self._left(end, slot), timeout)
+            limit = min(self._left(end, slot), timeout, self.launch_config.turn_seconds or float('inf'))
             with native_limit(limit):
                 receipt = run(limit)
             if not self._left(end, slot):
@@ -131,16 +166,16 @@ class Host:
         except (BudgetExpired, subprocess.TimeoutExpired):
             receipt = {**receipt, 'status': 'invalid', 'reason': 'timeout'}
         except (OSError, ValueError, subprocess.SubprocessError):
-            self._tool_receipt(execution_id, slot, workspace, started, {'status': 'invalid'})
+            self._tool_receipt(execution_id, slot, workspace, started, {'status': 'invalid'}, binding)
             raise
-        return self._tool_receipt(execution_id, slot, workspace, started, receipt)
+        return self._tool_receipt(execution_id, slot, workspace, started, receipt, binding)
 
-    def _tool_receipt(self, execution_id, slot, workspace, started, receipt):
+    def _tool_receipt(self, execution_id, slot, workspace, started, receipt, binding):
         slot_id = slot['id'] if slot else None
         self.ledger.log('tool', status=receipt['status'], seconds=time.monotonic() - started,
                         transcript=receipt.get('transcript'), session_id=receipt.get('session_id'), workspace=str(workspace),
                         reason=receipt.get('reason', 'timeout' if receipt.get('exit_code') == 124 else None),
-                        slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode)
+                        slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode, **binding)
         self._fallback()
         return {**receipt, 'execution_id': execution_id, 'slot_id': slot_id}
 
@@ -461,6 +496,7 @@ class Host:
                         seats={ref: self.promotions[ref]['identity'] for ref in refs})
         receipt = self.ledger.events[-1]
         write_json(self.root / 'FINAL_SELECTION_RECEIPT.json', receipt)
+        self.ops.finish_round()
         return receipt
 
     def judge(self, candidate_id, adapter, *, timeout, peer_final=None, reveal_at=None):

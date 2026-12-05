@@ -1,6 +1,6 @@
 # 第二代研究 Harness 的 Host 运维组件
 
-从源码或 Agent wheel 导入 `integrations.gen2_ops`。Codex 与 Pi 共用下表中的 Host 调用。启动时由 Host 绑定当前任务、轮次、执行模式、账号、输入输出目录和预算，Agent 提供求助文本、检索条件、依赖清单、候选 ID 或复核上下文。控制目录、网关配置、已验证制品和审批锁由 Host 持有，Agent 通过工具调用取得结果。
+从源码或 Agent wheel 导入 `integrations.gen2_ops`。Gen2 统一 Host 通过 `host.ops` 绑定下表中的组件。启动时由 Host 绑定当前任务、轮次、执行模式、账号、输入输出目录和预算。控制目录、网关配置、已验证制品和审批锁由 Host 持有。任务方可提供求助文本、检索条件、依赖清单、候选 ID 或复核上下文。
 
 | 薄壳调用点 | Host 接口 | 绑定 |
 | --- | --- | --- |
