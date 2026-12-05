@@ -85,7 +85,7 @@ class TrafficJudge:
         require(traffic_scratch(output, self.lock.root), 'Traffic outputs require Host scratch or gen2-runs')
         grader = self.lock.root / 'grader'
         env = {'PATH': '/usr/sbin:/usr/bin', 'LANG': 'C.UTF-8', 'HOME': str(output),
-               'PYTHONPATH': f'{grader / "runtime"}:{grader}', 'PYTHONNOUSERSITE': '1',
+               'PYTHONPATH': f'{grader / "runtime"}:{grader}:{HERE.parent}', 'PYTHONNOUSERSITE': '1',
                'OPENBLAS_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1',
                'CUDA_VISIBLE_DEVICES': '', 'NVIDIA_VISIBLE_DEVICES': 'void', 'GEN2_LOCKED_PYTHON': str(self.python),
                'GEN2_NAMESPACE': str(HERE / 'namespace.sh'), 'GEN2_RUNTIME': str(HERE / 'namespace_runtime.py'),
@@ -99,16 +99,18 @@ class TrafficJudge:
             proc = subprocess.run(command, cwd=output, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=log)
             if proc.returncode:
+                log.seek(max(0, log.tell() - 1024))
+                worker_error = log.read().decode(errors='replace').strip()
                 replay_log = output / 'replay.log'
                 if mode == 'development' and replay_log.is_file():
                     with replay_log.open('rb') as replay:
                         replay.seek(max(0, replay_log.stat().st_size - 1024))
                         tail = replay.read().decode(errors='replace')
-                    log.seek(max(0, log.tell() - 1024))
-                    worker_error = log.read().decode(errors='replace')
                     if 'TimeoutExpired' in worker_error:
                         raise BudgetExpired('development replay exceeded its execution limit')
                     raise ValueError(diagnostic(tail or worker_error))
+                if mode == 'probe' and proc.returncode == 2 and worker_error:
+                    raise ValueError(worker_error)
                 raise RuntimeError(f'Traffic {mode} worker exited with code {proc.returncode}')
         return {**json.loads((output / 'GEN2_JUDGE.json').read_bytes()), 'resources': resources}
 
@@ -120,6 +122,8 @@ class TrafficJudge:
             receipt = self._worker(mode, Path(folder), candidate)
         require(receipt['queue_prefix_invariant'] is True and (mode != 'final' or receipt['delivery_valid'] is True),
                 'sealed Traffic judge did not accept the replay')
+        if mode == 'probe':
+            require(receipt['blackout_rows_checked'] > 0, 'Traffic blackout probe did not check predictions')
         return {**receipt, 'source': 'sealed-judge', 'verified': True, 'lock': self.lock.version, 'entry': self.lock.entry,
                 'identity': identity, 'mode': mode, 'probe_ok': mode == 'probe',
                 'delivery_ready': mode == 'final' and receipt['delivery_valid'] is True}

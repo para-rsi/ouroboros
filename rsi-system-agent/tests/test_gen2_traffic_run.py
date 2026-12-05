@@ -11,6 +11,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'integrations'))
 
+from gen2_harness.contracts import artifact_hash, digest
+from gen2_harness.predictions import check_finite_predictions
 from gen2_harness.presets import traffic_site
 from scripts.gen2_traffic_judge import TrafficJudge, case_inputs, traffic_scratch
 from scripts.gen2_traffic_run import DATA_CONTRACT, ingest, write_briefs
@@ -45,6 +47,45 @@ pd.read_parquet(args.data / 'key.parquet').assign(speed_kmh=40., flow_vph=500.).
     evidence = development.measure(candidate, None, 'replay.py', 'initial')
     assert 0 <= evidence.target < 1 and evidence.invalid is None
     assert sentinel.read_text() == 'synthetic'
+
+
+def test_finite_prediction_contract_counts_invalid_values_and_missing_columns():
+    predictions = {'flow_vph': [0, -1, float('nan'), float('inf'), float('-inf')]}
+    with pytest.raises(ValueError, match='speed_kmh: missing column .*flow_vph: NaN=1, Inf=2, negative=1'):
+        check_finite_predictions(predictions, ['speed_kmh', 'flow_vph'], expected_rows=5)
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_traffic_probe_enforces_blackout_predictions(tmp_path, missing):
+    lock, _, _, _ = case_inputs(traffic_site().case)
+    candidate = tmp_path / 'candidate'
+    candidate.mkdir()
+    entry = candidate / 'replay.py'
+    entry.write_text(f'''import sys
+from pathlib import Path
+import pandas as pd
+task, _, data, _, out = sys.argv[1:]
+if task == 'queue':
+    pd.read_csv(Path(data) / 'keys.csv').assign(queue_pred=0).to_csv(out, index=False)
+else:
+    keys = pd.read_parquet(Path(data) / 'key.parquet')
+    assert keys.timestamp.nunique() == 5
+    for path in Path(data).glob('corridors/*/target/*/*/*.parquet'):
+        frame = pd.read_parquet(path)
+        blind = frame.timestamp.isin(keys.timestamp)
+        sensors = list(frame.columns.intersection(['speed_kmh', 'flow_vph']))
+        assert blind.any() and frame.loc[blind, sensors].isna().all().all()
+    keys.assign(speed_kmh=40., flow_vph=float('nan') if {missing!r} else 500.).to_parquet(out)
+''')
+    identity = dict(kind='directory', entry='replay.py', sha256=artifact_hash(candidate), entry_sha256=digest(entry))
+    judge = TrafficJudge(lock)
+    if missing:
+        with pytest.raises(ValueError, match=r'flow_vph: NaN=[1-9][0-9]*, Inf=0, negative=0'):
+            judge.run(candidate, identity, 'probe', tmp_path)
+    else:
+        receipt = judge.run(candidate, identity, 'probe', tmp_path)
+        assert receipt['probe_ok'] and receipt['queue_prefix_invariant']
+        assert receipt['blackout_slots_checked'] == 5 and receipt['blackout_rows_checked'] > 0
 
 
 def test_driver_dry_run_refuses_gpu_before_creating_run(tmp_path):

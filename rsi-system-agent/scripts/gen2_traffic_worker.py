@@ -15,6 +15,7 @@ from delivery_validate import receipts, validate
 from prepare_state import keys_from_mask
 from replay_common import FIXTURES, GRADER, HISTORY, PANELS, PRIVATE, QUEUE_KEYS, STATE_KEYS, STATIC, prediction_keys
 from seal_case import verify
+from gen2_harness.predictions import check_finite_predictions
 
 DEV_START = '2030_11_12'
 DEV_CUTOFF = '2030_11_19'
@@ -111,6 +112,47 @@ def measure(candidate, output, dev):
     return {'score': float(score), 'rows': len(keys)}
 
 
+def blackout_probe(candidate, output):
+    data = output / 'blackout-data'
+    step = pd.Timedelta(minutes=5)
+    slots = pd.date_range(DEV_CUTOFF.replace('_', '-') + ' 12:00', periods=5, freq=step, tz='UTC')
+    values = ['speed_kmh', 'flow_vph']
+    keys = []
+    for panel in PANELS:
+        corridor = Path('corridors') / panel
+        copy_tree(STATIC / corridor / 'network', data / corridor / 'network')
+        source = HISTORY / corridor / 'train'
+        for day in ('2030_06_01', '2030_11_18', DEV_CUTOFF):
+            for item in sorted(source.glob(f'*/*/*_{day}.parquet')):
+                relative = item.relative_to(source)
+                if day != DEV_CUTOFF:
+                    dest = data / corridor / 'train' / relative
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(item, dest)
+                elif relative.parts[0] != 'mainline_states':
+                    frame = pd.read_parquet(item)
+                    time = pd.to_datetime(frame.timestamp, utc=True)
+                    frame = frame.loc[time.between(slots[0] - step, slots[-1] + step)].copy()
+                    blind = time.loc[frame.index].isin(slots)
+                    sensors = frame.columns.intersection([*values, 'occupancy', 'density_occ_linear_vehpkm'])
+                    frame.loc[blind, sensors] = float('nan')
+                    if relative.parts[0] == 'mainline_states_masked':
+                        rows = frame.loc[blind & frame.is_score_eligible.eq(1), STATE_KEYS[1:]]
+                        if rows.timestamp.nunique() != len(slots):
+                            raise ValueError(f'Blackout fixture lacks eligible keys for all slots in {panel}')
+                        keys.append(rows.assign(panel=panel))
+                    dest = data / corridor / 'target' / relative
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    frame.to_parquet(dest, index=False)
+    expected = pd.concat(keys, ignore_index=True)[STATE_KEYS]
+    expected.to_parquet(data / 'key.parquet', index=False)
+    path = isolated_replay(candidate, data, output / 'blackout', 'state', 'state.parquet', 2, output / 'blackout.log')
+    predictions = pd.read_parquet(path)
+    check_finite_predictions(predictions, values, expected_rows=len(expected))
+    prediction_keys(predictions, expected, STATE_KEYS, values, 'blackout state')
+    return {'blackout_rows_checked': len(expected), 'blackout_slots_checked': len(slots)}
+
+
 def probe(candidate, output, lock):
     _, prior_queue, _ = receipts(PRIVATE / 'runs/T0')
     window = next(row for row in json.loads((FIXTURES / 'queue_windows.json').read_text())
@@ -124,7 +166,7 @@ def probe(candidate, output, lock):
         predictions.append(prediction_keys(pd.read_csv(path, dtype=str), keys, QUEUE_KEYS, ['queue_pred'], view))
     if not predictions[0].queue_pred.equals(predictions[1].queue_pred):
         raise ValueError('Sealed queue probe failed prefix invariance')
-    return {'queue_cells_checked': len(keys), 'queue_prefix_invariant': True,
+    return {**blackout_probe(candidate, output), 'queue_cells_checked': len(keys), 'queue_prefix_invariant': True,
             'official_rows': lock['official_delivery']['rows'], 't0_receipt_windows': prior_queue['windows']}
 
 
@@ -151,7 +193,11 @@ if __name__ == '__main__':
     elif mode == 'development':
         receipt = measure(Path(args[0]), output, Path(args[1]))
     elif mode == 'probe':
-        receipt = probe(Path(args[0]), output, lock)
+        try:
+            receipt = probe(Path(args[0]), output, lock)
+        except ValueError as error:
+            print(f'Traffic probe rejected: {error}', file=sys.stderr)
+            sys.exit(2)
     elif mode == 'final':
         receipt = final(Path(args[0]), output)
     else:
