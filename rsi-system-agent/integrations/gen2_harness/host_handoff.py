@@ -1,0 +1,132 @@
+"""Choose and record another machine for a run on shared storage."""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+from urllib.request import ProxyHandler, build_opener
+
+from integrations.gen2_ops._host import read_object, write_object
+
+from .gpu_switch import IDLE_MIB, MIN_FREE_MIB, GpuSwitch
+from .presets import DISK4
+
+HANDOFF_EXIT = 75
+TARGET_BUSY_EXIT = 76
+COCKPIT = 'http://172.28.4.16:4016/api/machines'
+
+
+@dataclass(frozen=True)
+class Site:
+    hostname: str
+    ip: str
+    cuda: str
+    python_env: Path = Path('/mnt/zt/local/runtimes/ml-py311')
+
+    @property
+    def cuda_root(self):
+        return Path(f'/usr/local/cuda-{self.cuda}')
+
+    @property
+    def ssh(self):
+        return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4', f'zengzhitao@{self.ip}']
+
+
+SITES = {name: Site(name, f'172.28.4.{number}', cuda) for name, number, cuda in (
+    ('gpu52', 52, '13.2'), ('gpu16', 16, '12.9'), ('gpu03', 3, '13.2'), ('gpu81', 81, '13.2'),
+)}
+
+
+def cockpit_probe(url):
+    with build_opener(ProxyHandler({})).open(url, timeout=3) as response:
+        payload = json.load(response)
+    machines = payload.get('machines') if isinstance(payload, dict) else payload
+    if not isinstance(machines, list):
+        raise ValueError('Expected a cluster machine inventory')
+    return {row['hostname']: row['gpus'] for row in machines
+            if isinstance(row, dict) and row.get('hostname') in SITES and isinstance(row.get('gpus'), list)}
+
+
+def ssh_probe(source):
+    """Fallback telemetry when Cockpit does not publish the machine inventory."""
+    for name, site in SITES.items():
+        if name == source:
+            continue
+        command = (f'test -x {site.python_env}/bin/python && test -d {site.cuda_root} && '
+                   'nvidia-smi --query-gpu=index,name,memory.used,memory.free --format=csv,noheader,nounits')
+        try:
+            result = subprocess.check_output([*site.ssh, command], text=True, timeout=5, stderr=subprocess.DEVNULL)
+            yield name, [dict(index=int(index), model=model.strip(), used_mib=int(used), free_mib=int(free))
+                         for index, model, used, free in (row.split(',') for row in result.splitlines())]
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+
+
+class HostHandoff:
+    def __init__(self, run_dir, hostname, gpu_index, *, probe=None, url=COCKPIT, shared_root=DISK4):
+        self.root = Path(run_dir).resolve()
+        self.path = self.root / 'host/HANDOFF_REQUEST.json'
+        self.hostname, self.index = hostname, gpu_index
+        self.probe = probe if probe is not None else lambda: self._probe(url)
+        self.enabled = hostname in SITES and gpu_index is not None and self.root.is_relative_to(shared_root.resolve())
+        self.pending = None
+
+    def _probe(self, url):
+        try:
+            return cockpit_probe(url)
+        except (OSError, ValueError):
+            return dict(ssh_probe(self.hostname))
+
+    def request(self, reason):
+        if self.pending is None and self.enabled:
+            cards = self.probe()
+            targets = []
+            for name, site in SITES.items():
+                if name == self.hostname:
+                    continue
+                gpu = GpuSwitch(None, name)
+                reservations = gpu._reservations()
+                if reservations is None:
+                    continue
+                for row in sorted(cards.get(name, ()), key=lambda row: row.get('index', -1)):
+                    index, used, free = (row.get(key) for key in ('index', 'used_mib', 'free_mib'))
+                    if (row.get('reserved') or not all(type(value) is int and value >= 0 for value in (index, used, free))
+                            or used >= IDLE_MIB or free < MIN_FREE_MIB or any(
+                                item.get('active') and item.get('host') == name and item.get('index') == index
+                                for item in reservations)):
+                        continue
+                    targets.append(dict(target_host=name, target_gpu_index=index, gpu_model=row.get('model'),
+                                        cuda=site.cuda))
+            if targets:
+                self.pending = {**targets[0], 'alternatives': targets[1:], 'reason': reason}
+        if self.pending is None:
+            return dict(status='no_free_gpu_in_cluster', available_free_gpus=[])
+        return dict(status='handoff_scheduled', **{k: self.pending[k] for k in ('target_host', 'target_gpu_index')},
+                    instruction='Checkpoint to shared /work and finish this response. /scratch stays on this host.')
+
+    def write_request(self, session_id, source_gpu_index):
+        if not self.pending:
+            return None
+        if not session_id:
+            raise ValueError('Cluster handoff requires a persisted native session')
+        request = {**self.pending, 'session_id': session_id, 'run_dir': str(self.root),
+                   'source_host': self.hostname, 'source_gpu_index': source_gpu_index}
+        write_object(self.path, request)
+        return request
+
+    def arrival(self, session_id, index):
+        if not self.path.is_file():
+            return None
+        request = read_object(self.path, 'handoff request')
+        if (request['target_host'], request['target_gpu_index'], request['session_id'], request['run_dir']) != (
+                self.hostname, index, session_id, str(self.root)):
+            raise ValueError('Launch does not match the pending handoff, GPU and session')
+        return request
+
+
+def handoff_notice(request):
+    return (
+        f"The Host switched from {request['source_host']} GPU {request['source_gpu_index']} to "
+        f"{request['target_host']} GPU {request['target_gpu_index']} ({request.get('gpu_model') or 'GPU'}, "
+        f"CUDA {request['cuda']}). Shared /work and the native session were preserved. "
+        'Rebuild local /scratch caches as needed.'
+    )

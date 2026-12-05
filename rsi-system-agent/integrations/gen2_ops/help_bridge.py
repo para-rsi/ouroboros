@@ -11,15 +11,15 @@ from ._host import identifier
 @lru_cache(maxsize=1)
 def _protocol():
     # In a checkout, bind the logger to this checkout even with another Agent installed.
-    source = Path(__file__).resolve().parents[1] / "kaggle-auto" / "director_help.py"
+    source = Path(__file__).resolve().parents[1] / "kaggle-auto" / "help_protocol.py"
     if source.is_file():
-        spec = importlib.util.spec_from_file_location("_gen2_director_help", source)
+        spec = importlib.util.spec_from_file_location("_gen2_help_protocol", source)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
-    from rsi_agent import director_help
+    from rsi_agent import help_protocol
 
-    return director_help
+    return help_protocol
 
 
 def redact_text(value: str, *, max_len: int | None = None) -> str:
@@ -91,12 +91,21 @@ class HelpBridge:
         request_id = _safe_identifier(request_id)
         return self._unblock(next((row for row in self._records() if row['request_id'] == request_id), None))
 
-    def current_unblock(self, *, task_id: str, invocation: int) -> dict | None:
-        group = _safe_identifier(f'help-{task_id}-{invocation}')
-        for record in reversed(self._records()):
-            if record.get('blocker_group') == group and record.get('task_id') == task_id:
-                return {**self._unblock(record), 'request_id': record['request_id']}
+    def current_unblock(self, *, task_id: str, invocation: int | None = None) -> dict | None:
+        _safe_identifier(task_id)
+        active = [row for row in self._records() if row.get('task_id') == task_id
+                  and row['status'] != 'resumed' and not row.get('superseded_by')]
+        if active:
+            # An earlier unresolved blocker survives a new parent invocation.
+            record = next((row for row in active if row['status'] == 'open'), active[-1])
+            return {**self._unblock(record), 'request_id': record['request_id']}
         return None
+
+    def mark_resumed(self, request_id):
+        _protocol().mark_help_resumed(self.run_root, _safe_identifier(request_id))
+
+    def _records_path(self):
+        return _protocol().scoped_help_path(self.run_root)
 
     def _records(self):
         protocol = _protocol()

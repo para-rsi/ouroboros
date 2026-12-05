@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from integrations.gen2_ops.help_bridge import HelpBridge, redact_text, validate_redaction
+from integrations.gen2_ops.help_bridge import HelpBridge, _protocol, redact_text, validate_redaction
 
 
 class HelpBridgeTests(unittest.TestCase):
@@ -168,6 +168,21 @@ class HelpBridgeTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--resolve", self.root, "--id", second, "--boss-approved").returncode, 0)
         self.assertTrue(bridge.check_unblock(second)["can_resume"])
         self.assertFalse(bridge.check_unblock(first)["can_resume"])
+
+    def test_active_help_follows_task_across_invocations(self):
+        bridge = HelpBridge(self.root)
+        blocked = bridge.request_help(task_id='current', invocation=1, reason='missing inputs')
+        bridge.request_help(task_id='other', invocation=2, reason='unrelated')
+        state = bridge.current_unblock(task_id='current', invocation=4)
+        self.assertEqual(state['request_id'], blocked['request_id'])
+        self.assertFalse(state['can_resume'])
+        ledger = bridge.run_root / 'control/HELP_REQUESTS.jsonl'
+        _protocol().resolve_help_request(ledger, blocked['request_id'], resume_hint='prepared fixture')
+        state = bridge.current_unblock(task_id='current', invocation=7)
+        self.assertTrue(state['can_resume'])
+        self.assertEqual(state['resume_hint'], 'prepared fixture')
+        bridge.mark_resumed(blocked['request_id'])
+        self.assertIsNone(bridge.current_unblock(task_id='current'))
 
     def test_concurrent_duplicate_uses_full_untruncated_blocker_and_shared_lock(self):
         reason = "network whitelist " + "x" * 500 + "A"

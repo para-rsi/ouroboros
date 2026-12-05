@@ -66,13 +66,18 @@ def card_inventory(root_pid=None):
         return {}
 
 
+class TargetBusy(ValueError):
+    pass
+
+
 class GpuSwitch:
-    def __init__(self, index, hostname, *, leases=None, scheduler=None):
+    def __init__(self, index, hostname, *, leases=None, scheduler=None, claim_idle=False):
         self.index, self.hostname = index, hostname
         self.leases = leases if leases is not None else Path(os.getenv('RSI_GPU_LEASES_DIR') or LEASES)
         self.scheduler = scheduler if scheduler is not None else Path(os.getenv('GPU_SCHED_STATE') or SCHEDULER)
         self.mutex = Lock()
         self.current = self.pending = None
+        self.claim_idle = claim_idle
         allow = os.getenv('RSI_GPU_ALLOWED_INDICES')
         self.allowed = {int(index) for index in allow.split(',')} if allow else None
 
@@ -89,7 +94,22 @@ class GpuSwitch:
     def __enter__(self):
         if self.index is not None:
             self.leases.mkdir(mode=0o770, exist_ok=True)
-            self.current = self._lock(self.index)
+            try:
+                self.current = self._lock(self.index)
+            except BlockingIOError:
+                if self.claim_idle:
+                    raise TargetBusy('Target GPU lease is already held') from None
+                raise
+            if self.claim_idle:
+                try:
+                    card = card_inventory().get(self.index)
+                    reservations = self._reservations()
+                    if (card is None or reservations is None or card.total_mib - card.free_mib >= IDLE_MIB
+                            or not self._unreserved(card, reservations)):
+                        raise TargetBusy('Target GPU is no longer idle')
+                except BaseException:
+                    os.close(self.current)
+                    raise
         return self
 
     def __exit__(self, *_):

@@ -17,7 +17,7 @@ from .gates import check_portfolio, check_split, require, split_configuration
 from .ledger import Ledger, write_json
 from .measurements import check_evidence, conservative_evidence, verdict
 from .ops_wiring import OpsConfig, OpsWiring
-from .presets import PI_COMMAND
+from .presets import HOST_TOOLS_EXTENSION, PI_COMMAND
 from .sandbox import MountPolicy, SandboxConfig
 
 
@@ -30,7 +30,7 @@ def research_cost(row):
 class Host:
     def __init__(self, root, lock, evaluator, split, deadline, *, opening, launch_config, error_ids, research_refs,
                  min_effect, budget_seconds, clock=time.time, split_options=None, extra_mounts=None,
-                 ops_config=OpsConfig(), mount_aliases=(), max_remeasurements=2):
+                 ops_config=OpsConfig(), mount_aliases=(), max_remeasurements=2, run_state=None, env_root=None):
         require(evaluator.entry == lock.entry and evaluator.target_ruler != evaluator.proxy_ruler and
                 min_effect > 0 and budget_seconds > 0 and all(isfinite(x) for x in (min_effect, budget_seconds)),
                 'invalid Host ruler or budget')
@@ -39,11 +39,22 @@ class Host:
         self.error_ids, self.research_refs = frozenset(error_ids), dict(research_refs)
         self.min_effect, self.budget, self.clock = min_effect, budget_seconds, clock
         self.launch_config = launch_config
+        self.run_state, self.env_root = run_state, env_root
+        if run_state:
+            require(deadline == run_state.deadline and budget_seconds == run_state.data['budget_seconds'],
+                    'Host clock differs from the persisted run')
         self.evaluation_lock = Lock()
         require(type(max_remeasurements) is int and max_remeasurements >= 0, 'invalid re-measurement limit')
         self.max_remeasurements = max_remeasurements
         self.mount_aliases = tuple(Path(path).resolve(strict=True) for path in mount_aliases)
         self.ops = OpsWiring(self, ops_config)
+        self.default_live_tools = (self.ops.config.mode == 'live' and launch_config.executor == 'pi'
+                                   and 'host-tools' not in launch_config.pi_preset.extension_groups)
+        if self.default_live_tools:
+            preset = launch_config.pi_preset
+            launch_config = replace(launch_config, pi_preset=replace(
+                preset, extension_groups=(*preset.extension_groups, 'host-tools')))
+            self.launch_config = launch_config
         self.pi_mounts, self.pi_skills, self.pi_extensions = ({}, (), ())
         self.pi_forbidden = ()
         if launch_config.executor == 'pi':
@@ -64,6 +75,12 @@ class Host:
                        split_options=options, launch=asdict(launch_config), ops=asdict(self.ops.config),
                        rulers=[evaluator.target_ruler, evaluator.proxy_ruler], evidence_source=evaluator.source,
                        mount_aliases=self.mount_aliases, max_remeasurements=max_remeasurements)
+        if run_state:
+            # These resources belong to the current machine and are rebound on resume.
+            for field in ('python_env', 'preferred_gpu_host'):
+                binding['launch'].pop(field)
+            binding['launch']['gpu_policy'] = {'policy': launch_config.gpu_policy.policy}
+            binding.pop('mount_aliases')
         if self.mount_policy:
             binding['mounts'] = asdict(self.mount_policy)
         binding = json.loads(json.dumps(binding, default=str))
@@ -154,11 +171,16 @@ class Host:
         config = replace(expected, forbidden=tuple(dict.fromkeys((*expected.forbidden, *config.forbidden))),
                          forbidden_patterns=tuple(dict.fromkeys((*expected.forbidden_patterns, *config.forbidden_patterns))))
         if self.launch_config.executor == 'pi':
+            extensions = self.pi_extensions
+            if self.default_live_tools and config.tools_socket is None:
+                extensions = tuple(path for path in extensions if path != HOST_TOOLS_EXTENSION)
             require(role.command == PI_COMMAND and role.skills in ((), self.pi_skills) and
-                    role.extensions in ((), self.pi_extensions), 'Pi role differs from the frozen runtime and resource preset')
-            role = replace(role, skills=self.pi_skills, extensions=self.pi_extensions)
-        role = replace(role, prompt=self.ops.turn_prompt(role.prompt))
-        binding = dict(engine=engine, private_state=str(config.private_state.resolve()), usage_owner=self.ops.usage_owner())
+                    role.extensions in ((), extensions), 'Pi role differs from the frozen runtime and resource preset')
+            role = replace(role, skills=self.pi_skills, extensions=extensions)
+        prompt, help_id = self.ops.prepare_prompt(role.prompt)
+        role = replace(role, prompt=prompt)
+        binding = dict(engine=engine, private_state=str(config.private_state.resolve()), usage_owner=self.ops.usage_owner(),
+                       help_request_id=help_id)
         return self._execute(executor, role.prompt, lambda limit: executor.isolated_launch(replace(role, timeout=limit), config),
                              started, end, slot, config.workspace.resolve(), binding, timeout=role.timeout,
                              online=config.tools_socket is not None, execution_id=execution_id, role=role.name)
@@ -167,10 +189,12 @@ class Host:
         started = time.monotonic()
         end = started + self._research_budget()
         turn = next((row for row in self.ledger.of('tool') if row.get('session_id') == session_id), None)
+        turn = turn or (self.run_state.session(session_id) if self.run_state else None)
         require(turn and turn['slot_id'] == slot_id, 'resume requires the session’s original Host slot')
         require(turn.get('engine') == getattr(executor, 'engine', None), 'resume requires the session’s original executor')
-        binding = {key: turn.get(key) for key in ('engine', 'private_state', 'usage_owner')}
-        prompt = self.ops.turn_prompt(prompt)
+        binding = {key: turn.get(key) for key in ('engine', 'private_state')}
+        binding['usage_owner'] = turn.get('usage_owner') or self.ops.usage_owner()
+        prompt, binding['help_request_id'] = self.ops.prepare_prompt(prompt)
         if self.ops.python_env is not None:
             executor.bind_python_env(self.ops.python_env)
         return self._execute(executor, prompt, lambda limit: executor.resume(session_id, prompt, timeout=limit),
@@ -185,6 +209,10 @@ class Host:
         recover = getattr(executor, 'recover_receipt', None)
         if begin:
             begin(execution_id, prompt, role)
+        if self.run_state:
+            self.run_state.update(workspace=str(workspace), online_tools=online)
+            self.run_state.track_session(getattr(executor, 'session_id', None), engine=binding['engine'],
+                                         private_state=binding['private_state'], slot_id=slot['id'] if slot else None)
         receipt = {}
         try:
             self.lock.verify()
@@ -219,6 +247,11 @@ class Host:
                             transcript=receipt.get('transcript'), session_id=receipt.get('session_id'), workspace=str(workspace),
                             reason=receipt.get('reason', 'timeout' if receipt.get('exit_code') == 124 else None),
                             slot_id=slot_id, execution_id=execution_id, auth_mode=self.launch_config.auth_mode, **binding)
+            if receipt['status'] == 'ok' and binding.get('help_request_id'):
+                self.ops.help.mark_resumed(binding['help_request_id'])
+            if self.run_state:
+                self.run_state.track_session(receipt.get('session_id'), engine=binding['engine'],
+                                             private_state=binding['private_state'], slot_id=slot_id)
             self._fallback()
         return {**receipt, 'seconds': seconds, 'execution_id': execution_id, 'slot_id': slot_id}
 

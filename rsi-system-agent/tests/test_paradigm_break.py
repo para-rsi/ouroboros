@@ -399,9 +399,11 @@ class ParadigmBreakTests(unittest.TestCase):
                 'raw_records': [],
                 'candidate': {'path': str(cand_file)},
             }
+            previous = list(ctrl.state['candidates'])
             ctrl.finish_return(tid, ctrl.state['tasks'][tid], ret)
-            self.assertEqual(len(ctrl.state['candidates']), 1)
-            self.assertEqual(ctrl.state['candidates'][0]['task_id'], tid)
+            self.assertEqual(ctrl.state['candidates'][:-1], previous)
+            candidate = ctrl.state['candidates'][-1]
+            self.assertEqual(candidate['task_id'], tid)
             # Refuted tasks MUST stay terminal (never requeued even if action=='checkpoint')
             self.assertEqual(ctrl.state['tasks'][tid]['status'], 'refuted')
             # Archive lineage must treat refuted as terminal and expose workspace
@@ -411,7 +413,7 @@ class ParadigmBreakTests(unittest.TestCase):
                     plg.on_build_director_context(ctrl, ctx)
             self.assertEqual(ctx['candidate_pool'][0]['workspace'], str(ws))
             # Choose must accept the archived refuted candidate
-            ctrl.choose(f'{tid}:1', ctrl.state['candidates'][0]['return']['candidate']['path'], final=True)
+            ctrl.choose(f'{tid}:1', candidate['return']['candidate']['path'], final=True)
             self.assertEqual(ctrl.state['selection']['task_id'], tid)
 
     def test_graceful_stop_preserves_verified_selection_with_stopped_status(self):

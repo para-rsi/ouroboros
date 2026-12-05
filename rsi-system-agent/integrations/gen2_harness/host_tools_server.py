@@ -11,9 +11,12 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 
+from integrations.gen2_ops.help_bridge import redact_text
+
 from .briefs import diagnostic
 from .contracts import NOTE_FIELDS, PREDICTION_FIELDS, stored_path
 from .gpu_switch import GpuSwitch
+from .host_ops_tools import OPS_FIELDS, OnlineOps
 
 MAX_REQUEST = 64 * 1024
 DIFF_LIMIT = 32 * 1024
@@ -41,7 +44,9 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        if self.command != 'POST' or self.requestline.split()[1] not in ROUTES:
+        path = self.requestline.split()[1]
+        if self.command != 'POST' or (path not in ROUTES and
+                                     (not path.startswith('/tools/') or path[7:] not in self.server.tools.online.enabled)):
             self.reply(403, {'error': 'forbidden'})
             return False
         return True
@@ -58,14 +63,29 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw) if len(raw) == size else None
         except (UnicodeError, ValueError, RecursionError):
             data = None
-        required = ROUTES[self.path]
-        allowed = FIELDS if self.path == '/tools/evaluate_candidate' else required
+        name = self.path.removeprefix('/tools/')
+        if name in OPS_FIELDS:
+            required, allowed = OPS_FIELDS[name]
+        else:
+            required = ROUTES[self.path]
+            allowed = FIELDS if name == 'evaluate_candidate' else required
+
+        def valid_value(key, value):
+            if key in ('packages', 'evidence_refs'):
+                return isinstance(value, list) and (key != 'packages' or bool(value)) and len(value) <= 32 and all(
+                    isinstance(item, str) and 0 < len(item.encode()) <= 256 for item in value)
+            if key == 'limit':
+                return type(value) is int and 1 <= value <= 100
+            return isinstance(value, str)
+
         if (not isinstance(data, dict) or not required <= data.keys() <= allowed or
-                any(not isinstance(value, str) for value in data.values())):
+                not all(valid_value(key, value) for key, value in data.items())):
             return self.reply(400, {'error': 'invalid_request'})
         try:
             tools = self.server.tools
-            if self.path == '/tools/budget_status':
+            if name in OPS_FIELDS:
+                result = tools.online.dispatch(name, data)
+            elif self.path == '/tools/budget_status':
                 result = tools.budget_status()
             elif self.path == '/tools/request_gpu_switch':
                 if not data['reason'].strip() or len(data['reason'].encode()) > 1024:
@@ -73,8 +93,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = tools.request_gpu_switch(data['reason'])
             else:
                 result = tools.evaluate(data)
-        except (OSError, RuntimeError, ValueError, SubprocessError):
-            return self.reply(500, {'error': 'host_tool_failed'})
+        except (ValueError, PermissionError) as exc:
+            return self.reply(409, {'error': redact_text(str(exc), max_len=512)})
+        except (OSError, RuntimeError, SubprocessError) as exc:
+            code = redact_text(str(exc), max_len=512) if name == 'install_packages' else 'host_tool_failed'
+            return self.reply(500, {'error': code})
         self.reply(200, result)
 
 
@@ -113,7 +136,7 @@ def entry_diff(parent_root, candidate_root, parent_entry, candidate_entry):
 
 
 class HostToolsServer:
-    def __init__(self, host, judge, work, brief_dir, reserve, seed, error_id=None, *, started=None, gpu=None):
+    def __init__(self, host, judge, work, brief_dir, reserve, seed, error_id=None, *, started=None, gpu=None, platform=None, handoff=None):
         self.host, self.judge, self.work, self.brief_dir = host, judge, work, brief_dir
         self.reserve = self.initial_reserve = reserve
         self.error_id = error_id
@@ -126,6 +149,22 @@ class HostToolsServer:
         self.turn_end = float('inf')
         self.bases = {}
         self.last_feedback = None
+        self.online = OnlineOps(self, platform=platform)
+        self.handoff = handoff
+        for feedback in host.ledger.of('candidate_feedback'):
+            cid = feedback.get('candidate_id')
+            if cid in host.records and feedback.get('probe_ok') and (feedback.get('delta_vs_best') or 0) > 0:
+                row = host.records[cid]
+                if host._eligible(row, 'target') and row['Evidence']['target'] > self.incumbent[1]:
+                    self.incumbent = cid, row['Evidence']['target'], self.incumbent[2] + 1, 0
+                    continue
+            self.incumbent = (*self.incumbent[:2], self.incumbent[2] + 1, self.incumbent[3] + 1)
+        if host.run_state:
+            for cid, row in host.records.items():
+                score = row['Evidence']['target']
+                if host._eligible(row, 'target') and score > self.incumbent[1]:
+                    self.incumbent = cid, score, self.incumbent[2], 0
+            host.run_state.update(best_candidate_id=self.incumbent[0])
 
     @contextmanager
     def serve(self):
@@ -147,6 +186,7 @@ class HostToolsServer:
             self.execution_id, self.adapter, self.workspace_base = execution_id, adapter, workspace_base
             self.turn_end = time.monotonic() + timeout
             self.bases = {}
+            self.online.restart_at = None
 
     def end_turn(self):
         with self.host.evaluation_lock:
@@ -166,7 +206,16 @@ class HostToolsServer:
 
     def request_gpu_switch(self, reason):
         if self.execution_id and self.turn_end > time.monotonic():
-            return self.gpu.request(reason, self._sandbox_pid())
+            with self.host.evaluation_lock:
+                if self.handoff and self.handoff.pending:
+                    return self.handoff.request(reason)
+                local = self.gpu.request(reason, self._sandbox_pid())
+                if local['status'] == 'no_free_gpu' and self.handoff and self.handoff.enabled:
+                    remote = self.handoff.request(reason)
+                    if remote['status'] == 'handoff_scheduled':
+                        self.online.restart_at = time.monotonic() + 1
+                    return remote
+                return local
         return dict(status='no_free_gpu', available_free_gpus=[])
 
     def _diff(self, parent, row):
@@ -188,6 +237,8 @@ class HostToolsServer:
         self.host.ledger.log('candidate_feedback', invocation=self.host.ops.invocation if live else None,
                              execution_id=execution_id, **result)
         self.last_feedback = {key: result[key] for key in ('status', 'probe_ok', 'error_stage')}
+        if self.host.run_state:
+            self.host.run_state.update(best_candidate_id=self.incumbent[0])
         return {**result, **self.budget_status()}
 
     def ingest_error(self, execution_id, error, *, salvage=False):

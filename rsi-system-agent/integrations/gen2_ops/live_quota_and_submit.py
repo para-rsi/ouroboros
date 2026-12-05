@@ -13,6 +13,7 @@ import time
 
 from ._host import identifier, locked, read_object, write_object
 from .help_bridge import validate_redaction
+from .submission_progress import SubmissionProgress
 
 _PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _VERSION = re.compile(r"(?:[~<>=!]{0,2}[0-9][0-9A-Za-z.*!+_-]{0,23})(?:,\s*[~<>=!]{0,2}[0-9][0-9A-Za-z.*!+_-]{0,23})*")
@@ -91,13 +92,14 @@ class LiveQuotaView:
         quota_path: Path, mid_ledger_path: Path | None = None,
     ):
         self.competition = identifier(competition)
+        self.authority = authority
         self.account_role = authority.role(account)
         self.account = _account_name(account)
         self.target_path = Path(target_path)
         self.quota_path = Path(quota_path)
         self.mid_ledger_path = Path(mid_ledger_path) if mid_ledger_path is not None else None
 
-    def _run_in_flight(self) -> int:
+    def _run_in_flight(self, account) -> int:
         ledger = read_object(self.mid_ledger_path, "MID ledger")
         items = ledger.get("items")
         if ledger.get("competition") != self.competition or not isinstance(items, dict):
@@ -106,14 +108,16 @@ class LiveQuotaView:
         for item_id, item in items.items():
             if (isinstance(item, dict) and item.get("phase") == "score_wait"
                     and isinstance(item.get("account_name"), str)
-                    and item["account_name"].strip().casefold() == self.account):
+                    and item["account_name"].strip().casefold() == account):
                 ref = item.get("submission_ref")
                 references.add(("ref", str(ref)) if type(ref) in (int, str) and ref else ("item", item_id))
         return len(references)
 
-    def read(self, *, now: float | None = None) -> dict:
+    def read(self, *, now: float | None = None, account: str | None = None) -> dict:
         """Return the approved environment and UTC daily quota for one account."""
         now = time.time() if now is None else now
+        name = self.account if account is None else _account_name(account)
+        role = self.authority.role(name)
         today = datetime.fromtimestamp(now, timezone.utc).date()
         target_snapshot = read_object(self.target_path, "target environment")
         if target_snapshot.get("competition", self.competition) != self.competition:
@@ -122,38 +126,41 @@ class LiveQuotaView:
         snapshot = read_object(self.quota_path, "public quota snapshot")
         if snapshot.get("competition") != self.competition:
             raise ValueError("Quota snapshot does not match the Host competition")
-        # TODO: accept producer-bound legacy account snapshots and explicit pool collection failures.
-        account = snapshot
-        if snapshot.get("pool_mode") is True:
+        available = (snapshot.get("status", "ready") == "ready" and not snapshot.get("quota_unavailable")
+                     and snapshot.get("source") not in ("fixed_daily_limit", "config_fallback"))
+        account = {}
+        if available and snapshot.get("pool_mode") is True:
             pool = snapshot.get("pool_accounts")
             if not isinstance(pool, list):
                 raise ValueError("Invalid account pool in Host quota snapshot")
             rows = [row for row in pool if isinstance(row, dict) and isinstance(row.get("name"), str)
-                    and row["name"].strip().casefold() == self.account]
+                    and row["name"].strip().casefold() == name]
             if len(rows) != 1:
                 raise ValueError("Expected one quota entry for the Host account")
             account = rows[0]
-        elif _account_name(snapshot.get("account_name") or snapshot.get("selected_account")) != self.account:
-            raise ValueError("Quota snapshot does not match the Host account")
+        elif available:
+            if _account_name(snapshot.get("account_name") or snapshot.get("selected_account")) != name:
+                raise ValueError("Quota snapshot does not match the Host account")
+            account = snapshot
 
         checked = snapshot.get("checked_epoch")
-        fresh = (type(checked) in (int, float) and math.isfinite(checked)
-                 and 0 < checked <= now
-                 and datetime.fromtimestamp(checked, timezone.utc).date() == today)
-        available = (snapshot.get("status", "ready") == "ready" and account.get("eligible") is not False
-                     and snapshot.get("source") not in ("fixed_daily_limit", "config_fallback"))
+        age = now - checked if type(checked) in (int, float) and math.isfinite(checked) and 0 < checked <= now else None
+        fresh = age is not None and age <= 86400 and datetime.fromtimestamp(checked, timezone.utc).date() == today
+        available = available and account.get("eligible") is not False
         status = "unavailable" if not available else ("current" if fresh else "stale")
         quota = {"date_utc": today.isoformat(), "status": status,
                  "used_today": None, "remaining_today": None,
-                 "in_flight": None, "in_flight_scope": None}
+                 "in_flight": None, "in_flight_scope": None,
+                 "checked_epoch": checked if type(checked) in (int, float) and math.isfinite(checked) else None,
+                 "age_seconds": age}
         if available and fresh:
             quota["used_today"] = _count(account.get("used_today"), "used")
             quota["remaining_today"] = _count(account.get("remaining_today"), "remaining")
-        if fresh and account.get("in_flight") is not None:
+        if available and fresh and account.get("in_flight") is not None:
             quota.update(in_flight=_count(account["in_flight"], "in-flight"), in_flight_scope="account")
         elif self.mid_ledger_path is not None:
-            quota.update(in_flight=self._run_in_flight(), in_flight_scope="run")
-        return {"competition": self.competition, "account_role": self.account_role,
+            quota.update(in_flight=self._run_in_flight(name), in_flight_scope="run")
+        return {"competition": self.competition, "account_role": role,
                 "target": target, "quota": quota}
 
 
@@ -164,6 +171,12 @@ def _private_targets(value: object) -> dict:
            for target in value.values()):
         raise PermissionError("Every declared upload target must have boolean is_private=true")
     return deepcopy(value)
+
+
+def submission_kind(value):
+    if value not in ('mid', 'final'):
+        raise ValueError('Submission kind must be mid or final')
+    return value
 
 
 class SubmissionGate:
@@ -205,6 +218,10 @@ class SubmissionGate:
             request["targets"] = _private_targets(validation["targets"])
         return request, artifact
 
+    def _outbox(self, candidate_id, kind):
+        root = self.control_root / "submit" / candidate_id
+        return root / "mid" if submission_kind(kind) == "mid" else root
+
     def _check_approval(self, request: dict, *, account: str, credential_ref: str) -> str:
         role = self.authority.role(account)
         # Resolve the actual credential binding even for test accounts.
@@ -217,15 +234,18 @@ class SubmissionGate:
             return
         binding = {key: request[key] for key in ("competition", "candidate_id", "artifact_sha256")}
         binding.update(account_role=role)
+        kind = request.get("submission_kind", "final")
+        name = request['candidate_id']
+        if kind == "mid":
+            name += ".mid"
+            binding["submission_kind"] = "mid"
         try:
-            approval = read_object(
-                self.control_root / "approvals" / f"{request['candidate_id']}.json", "approval lock",
-            )
+            approval = read_object(self.control_root / "approvals" / f"{name}.json", "approval lock")
         except ValueError:
             raise PermissionError("Main account submission requires a Host approval lock") from None
         approval_account = approval.get("account")
         if (not isinstance(approval_account, str) or approval_account.strip().casefold() != account
-            or approval.get("approved") is not True or any(
+            or approval.get("submission_kind", "final") != kind or approval.get("approved") is not True or any(
             approval.get(key) != value for key, value in binding.items()
         )):
             raise PermissionError("Main account approval does not match the final account and artifact")
@@ -262,13 +282,15 @@ class SubmissionGate:
             temp.unlink(missing_ok=True)
         return target
 
-    def request_submission(self, candidate_id: str) -> dict:
+    def request_submission(self, candidate_id: str, *, submission_kind: str = 'final') -> dict:
         """Stage a structured request after all Host checks pass."""
         candidate_id = identifier(candidate_id)
-        outbox = self.control_root / "submit" / candidate_id
+        outbox = self._outbox(candidate_id, submission_kind)
         path = outbox / "SUBMIT_REQUEST.json"
         with locked(outbox / ".lock"):
             binding, artifact = self._candidate(candidate_id)
+            if submission_kind == 'mid':
+                binding['submission_kind'] = 'mid'
             self._check_main_approval(binding, self.account, self.account_role)
             try:
                 with artifact.open("rb") as stream:
@@ -286,15 +308,18 @@ class SubmissionGate:
 
     def verify_staged_request(
         self, candidate_id: str, *, account: str, credential_ref: str, targets: dict | None = None,
+        submission_kind: str = 'final',
     ) -> tuple[dict, Path]:
         """Verify the final Host account and freeze the exact bytes the platform will use."""
         candidate_id = identifier(candidate_id)
         self.authority.role(account)
         account = _account_name(account)
-        outbox = self.control_root / "submit" / candidate_id
+        outbox = self._outbox(candidate_id, submission_kind)
         with locked(outbox / ".lock"):
             queued = read_object(outbox / "SUBMIT_REQUEST.json", "submission request")
             current, artifact = self._candidate(candidate_id)
+            if submission_kind == 'mid':
+                current['submission_kind'] = 'mid'
             if queued != {**current, "account_role": self.account_role}:
                 raise PermissionError("Submission request differs from current Host validation")
             role = self._check_approval(current, account=account, credential_ref=credential_ref)
@@ -308,29 +333,77 @@ class SubmissionGate:
                 "credential_ref": _account_name(credential_ref)}, frozen
 
     def consume_staged_request(
-        self, candidate_id: str, *, platform, targets: dict | None = None,
-        send_id: str | None = None, on_verified=None,
+        self, candidate_id: str, *, platform, send_id: str, targets: dict | None = None,
+        submission_kind: str = 'final', check_quota=None, reserve_final: int = 1, on_verified=None,
+        release_if_absent=False, before_action=None,
     ):
-        """Call a trusted platform adapter already bound to the selected account."""
-        request, frozen = self.verify_staged_request(
-            candidate_id, account=getattr(platform, 'account', None),
-            credential_ref=getattr(platform, 'credential_ref', None), targets=targets,
-        )
-        if send_id is not None:
-            request['send_id'] = identifier(send_id)
-        if on_verified is not None:
-            on_verified(request)
-        if request.get("artifact_type") == "type_c":
-            result = platform.push_kernel(deepcopy(request), frozen)
-            kernel = request["targets"]["notebook"]["ref"]
-            version = result.get("kernel_version") if isinstance(result, dict) else None
-            if type(version) is not int or version < 1 or result.get("kernel") != kernel:
-                raise ValueError("Type C push did not return the expected kernel and version")
-            request.update(kernel=kernel, kernel_version=version)
-        # A Type C push can take time. Recheck the approval before charging the slot.
-        if (_account_name(getattr(platform, 'account', None)) != request['account']
-                or _account_name(getattr(platform, 'credential_ref', None)) != request['credential_ref']):
-            raise PermissionError('Platform account or credential binding changed during handoff')
-        self._check_approval(request, account=request["account"], credential_ref=request["credential_ref"])
-        platform.consume_budget(deepcopy(request))
-        return platform.submit(request, frozen)
+        """The trusted adapter reconciles ambiguous operations by send ID and enforces quota atomically."""
+        outbox = self._outbox(identifier(candidate_id), submission_kind)
+        send_id = identifier(send_id)
+        if submission_kind == 'mid' and (not callable(check_quota) or reserve_final < 1):
+            raise ValueError('MID requires a stable send ID, live quota and a final reservation')
+        with locked(outbox / '.send.lock'):
+            request, frozen = self.verify_staged_request(
+                candidate_id, account=getattr(platform, 'account', None),
+                credential_ref=getattr(platform, 'credential_ref', None), targets=targets,
+                submission_kind=submission_kind,
+            )
+            request['submission_kind'] = submission_kind
+
+            def authority():
+                if before_action is not None:
+                    before_action()
+                if (_account_name(getattr(platform, 'account', None)) != request['account']
+                        or _account_name(getattr(platform, 'credential_ref', None)) != request['credential_ref']):
+                    raise PermissionError('Platform account or credential binding changed during handoff')
+                self._check_approval(request, account=request['account'], credential_ref=request['credential_ref'])
+
+            kernel = request['targets'].get('notebook', {}).get('ref')
+
+            def version(result):
+                value = result.get('kernel_version') if isinstance(result, dict) else None
+                if type(value) is not int or value < 1 or result.get('kernel') != kernel:
+                    raise ValueError('Type C push did not return the expected kernel and version')
+                return value
+
+            request.update(send_id=send_id, reserve_final=reserve_final if submission_kind == 'mid' else 0)
+            binding = {key: request[key] for key in ('account', 'account_role', 'credential_ref', 'artifact_sha256',
+                                                     'targets', 'submission_kind')}
+            progress = SubmissionProgress(outbox / f'{send_id}.json', binding)
+            if release_if_absent:
+                progress.release(platform, request)
+                return {'status': 'released', 'send_id': send_id}
+            if on_verified is not None:
+                on_verified(request)
+            def require_quota():
+                authority()
+                if check_quota is not None:
+                    check_quota(request)
+
+            if request.get('artifact_type') == 'type_c':
+                pushed = progress.phase('pushed_version', platform, request,
+                                        lambda: platform.push_kernel(deepcopy(request), frozen), version,
+                                        before=require_quota)
+                request.update(kernel=kernel, kernel_version=pushed)
+
+            def consume():
+                result = platform.consume_budget(deepcopy(request))
+                return True if result is None else result
+
+            progress.phase('quota_consumed', platform, request, consume, _quota_ack, before=require_quota)
+
+            def submission(result):
+                ref = result.get('receipt_ref') if isinstance(result, dict) else None
+                if result is None or not isinstance(ref, str) or not ref.strip() or result.get('send_id') != send_id:
+                    raise ValueError('Platform receipt must confirm this Host send')
+                return ref
+
+            receipt = progress.phase('platform_submission_id', platform, request,
+                                     lambda: platform.submit(deepcopy(request), frozen), submission, before=authority)
+            return {'send_id': send_id, 'receipt_ref': receipt}
+
+
+def _quota_ack(result):
+    if result is not True:
+        raise ValueError('Platform must confirm quota consumption')
+    return result

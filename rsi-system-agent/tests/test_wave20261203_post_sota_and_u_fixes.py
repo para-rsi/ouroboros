@@ -1584,6 +1584,8 @@ class CodexReviewBlockerRegressionTests(unittest.TestCase):
             sha_other = _sha256_bytes(b"DIFFERENT-T0-ARTIFACT-BYTES")
             self.assertNotEqual(sha_real, sha_other)
 
+            # This case covers a run registered with a non-literal baseline ID.
+            ctrl.state['candidates'] = [row for row in ctrl.state['candidates'] if row['id'] != 't0-baseline']
             # Register non-literal `baseline-host` via supported `source='host_qualified_startpoint'`
             ctrl.state["candidates"].append({
                 "id": "baseline-host",

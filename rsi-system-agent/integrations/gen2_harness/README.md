@@ -11,7 +11,7 @@ python scripts/gen2_traffic_run.py --dry-run
 
 ## 启动与执行
 
-发车可显式绑定 `LaunchConfig(auth_mode="gateway", executor="pi", preferred_gpu_host="gpu52", turn_seconds=60)`。认证支持 `subscription` 和 `gateway`，执行器支持 `codex` 和 `pi`。部署方按认证模式绑定专用模型 Unix 套接字，认证留在可信接入端。`preferred_gpu_host` 默认是 `gpu52`，供调度端优先安排 H100。单次原生回合同时受 `turn_seconds`、角色时限、轮预算和研究截止约束。`PlatformContract` 可声明 `kaggle`、`darvin` 或 `research`，并携带适配器引用。
+发车可显式绑定 `LaunchConfig(auth_mode="gateway", executor="pi", preferred_gpu_host="gpu52", turn_seconds=60)`。认证支持 `subscription` 和 `gateway`，执行器支持 `codex` 和 `pi`。部署方按认证模式绑定专用模型 Unix 套接字，认证留在可信接入端。`preferred_gpu_host` 默认是 `gpu52`，供调度端优先安排 H100。单次原生回合同时受 `turn_seconds`、角色时限、轮预算和研究截止约束。`Deadline.run_end` 与 `seal_window` 管单场，例如 8 小时含 30 分钟封箱。可选的 `competition_end` 和 48–72 小时 `final_freeze_window` 单独控制最终送件。`PlatformContract` 可声明 `kaggle`、`darvin` 或 `research`，并携带适配器引用。
 
 `OpeningInputs` 绑定封存输入清单、实际参与 split 检查的文件与配置，以及 T0 制品和开赛回执。Host 续开时重新校验这些身份，匹配后复用 split 结果。带封存 `REPLAY_POLICY.json` 的任务由 Host 从策略生成只读来源和禁读根，部署方可显式提供额外运行时挂载。
 
@@ -33,14 +33,14 @@ Traffic 将单场缓存挂载到可写 `/scratch`，优先使用 `/mnt/zt/local/
 
 | 调用 | 宿主绑定 |
 | --- | --- |
-| `request_help` | 下一次原生调用的 task ID 和 invocation。`launch`、`resume` 读取当前单号判定是否解封，已批准的恢复说明随下一次调用传入。 |
-| `freeze_env` | 安装、依赖校验和清单都在独立命名空间内执行。实盘下载时使用仅允许批准 HTTPS 索引的代理，默认 wheel，源码包需明确登记。启动或续接时把冻结 venv 只读挂载为 `/python-env`。 |
+| `request_help` | 按任务追踪活动单号。原会话在操作者解封后收到恢复说明。 |
+| `freeze_env` | 在 Host 的隔离命名空间安装和校验 wheel。成功后将下一版只读环境挂到 `/python-env`，保持原会话和原研究 venv。 |
 | `search_assets`、`read_quota` | 实盘的只读目录和账号快照，盲考和回放拒绝资产检索。 |
 | `review` | 私有 Host 网关文件、研究模型家族及本轮调用预算，返回文本建议。 |
-| `stage_submission`、`submit` | 封箱制品内已通过合规的上传文件。多文件 Type C 使用经过验证的归档。Host 的 `AccountAuthority` 同时登记账号角色与凭据选择器。适配器用回执中的 `credential_ref` 绑定实际凭据，以 `send_id` 幂等处理，并返回同一 ID 与 `receipt_ref`。 |
+| `stage_submission`、`submit` | MID 发送通过开发和交付核验的工件，始终保留至少一个当日最终额度。Final 发送封箱席位。Host 对两种送件分别分配稳定 `send_id`，并保留平台各阶段回执。 |
 | 封箱后自动对账 | Codex 和 Pi 隔离 `.agent-home` 与原始费用快照合并到本轮 `COST.json`。若单独提供 `OpsConfig.cost_path`，该路径保留作原始账本。网关可在首次原生调用前用 `host.ops.usage_owner()` 取得对账 owner。 |
 
-`record_submission(ledger, candidate_id, send)` 提供冻结身份与回执关联，交通流预检用它绑定本地假平台。实盘入口通过 `host.ops.submit` 使用同一个封箱回执合同。
+`record_submission(ledger, candidate_id, send)` 提供冻结身份与回执关联，交通流预检用它绑定本地假平台。实盘可将带审批和配额政策的可信适配器绑定到 `HostToolsServer(..., platform=adapter)`。套接字工具启用时，live 模式提供 `install_packages`、`search_assets`、`request_help` 和 `submit_candidate`。未绑定适配器时，提交工具返回已通过门控的排队请求。
 
 ## 交通流回放
 
@@ -48,16 +48,20 @@ Traffic 将单场缓存挂载到可写 `/scratch`，优先使用 `/mnt/zt/local/
 
 `gen2_traffic_run.py` 在合法 11 月开发视图上使用封存的 Task 1 评分器。候选入口只在独立子命名空间执行，评分进程验证输出键并返回分数。T0 和研究候选分别通过开发评分与封存队列探针。
 
-Pi 默认使用 `--session-mode stream`，并挂载 `comp-timeseries-control`。可重复指定 `--competition-skill` 或 `--extension-group`，表格能力通过 `--tabular` 启用。三个在线工具通过只读 `/host-tools.sock` 访问 Host。
+Pi 默认使用 `--session-mode stream`，并挂载 `comp-timeseries-control`。可重复指定 `--competition-skill` 或 `--extension-group`，表格能力通过 `--tabular` 启用。默认三个在线工具通过只读 `/host-tools.sock` 访问 Host。可用 `--enable-host-tool` 开启求助或安装，安装还需配置 `--wheelhouse` 和重复指定获准的 `--allowed-wheel`。
 
 - `budget_status` 返回剩余时间、最优分、当前卡的外部显存占用和空闲替换卡。
 - `evaluate_candidate` 冻结工作区产物、评分并运行队列探针。每次评测独立保存 `replay.py` 和 `model/*.py` 的代码差异，最近一次也显示在 `/briefs/ENTRY.diff`。
 - 遇到抢卡或 OOM 时，将检查点写入 `/work` 或 `/scratch`，调用 `request_gpu_switch` 并结束本次响应。Host 在下次执行时用同一 Pi 会话和保留的目录挂载已预约的卡。
 
-连续两次评测无提升、会话输入量超过首个实测回合的 1.5 倍且剩余时间超过两分钟时，Host 冷启新会话。超时后保留已知会话，记录退出码 124、事件流和最新用量。当前执行写出且尚未在线评分的 `RETURN.json` 可在余额内抢救并注明 `salvage`。`RUN_DEADLINE.json` 在启动时记录绝对截止。
+连续两次评测无提升、会话输入量超过首个实测回合的 1.5 倍且剩余时间超过两分钟时，Host 冷启新会话。超时后保留已知会话，记录退出码 124、事件流和最新用量。当前执行写出且尚未在线评分的 `RETURN.json` 可在余额内抢救并注明 `salvage`。`host/RUN_STATE.json` 保存原始绝对截止、Pi 会话和在评分账本中可恢复的最优候选。`--resume-run-dir` 沿用这份状态与共享工作区。
 
 Codex 和显式 `--session-mode turns` 沿用分回合交付，`--turn-seconds` 默认为 900 秒。开启 `--dry-run` 时，Pi 流式模式默认使用本地 OpenAI Responses 假网关，在同一会话完成两次在线评测。
 
 生产入口需要选择认证方式、执行器、模型和专用 Unix 模型套接字。部署方通过 `--relay-audit-log` 指定该场 relay 的 JSONL 路径，默认取套接字同名的 `.relay.jsonl`。Host 用 SSE 上游响应与 Pi 会话用量对账，汇总到 `COST.json`。Codex 在 runner 和 relay 上使用相同的 `--codex-tools-json` 将实际请求工具记录到回执。研究依赖可用 `--python-env` 绑定只读 venv。短跑可用 `--budget-seconds 5400 --replay-window-seconds 900`。`--run-dir` 接收尚未创建的子目录，默认位于考场的 `gen2-runs/`。GPU52 可用 `--judge-python /mnt/zt/disk4/runtimes/traffic-judge-py310/python3.10` 绑定与裁判锁一致的可执行文件。
 
 研究阶段的 `probe_ok` 表示单窗队列探针通过，封箱时保留该记录。正式揭盲时，裁判方把另一臂的同锁封箱回执和发布时点传给 `Host.judge`。完整回放和交付重建通过后，裁判回执登记 `delivery_ready`。
+
+## 跨主机续跑
+
+`gen2_cluster_supervisor.py` 使用 stdin 中的一行 relay 凭据，通过固定快照启动或接力同一 `/mnt/zt/disk4` 运行目录。可用 `--driver` 指定接受同一续跑合同的比赛驱动。Host 先尝试当前主机的空卡，再按 GPU52、GPU16、GPU03、GPU81 的顺序检查其他主机。Cockpit 不提供机器清单时，由 Host 通过只读 SSH 采集空卡和本机运行时可用性。目标 Host 加锁后重新核实空卡，按本机 CUDA 13.2 或 CUDA 12.9 绑定工具链与 Python。共享 `/work`、原 Pi 状态和 Host 账本沿用，本地 `/scratch` 在目标机重建。已请求的 wheel 在目标环境重新解析和安装。

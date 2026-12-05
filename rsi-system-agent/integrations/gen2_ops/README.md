@@ -25,7 +25,7 @@
 
 每项任务用独立 venv，首次成功后生成 `ENV_RECEIPT.json`。回执包含 Python 版本、已安装的包版本、请求清单和环境清单 SHA-256。Host 将该 venv 只读绑定给研究进程。变更依赖时使用新任务环境。
 
-盲考和回放只接受 Host wheelhouse 中逐项白名单允许的 wheel。Linux `unshare` 为 venv 创建、安装、验收及回执重验建立独立的网络和挂载边界。系统 Python 与 wheelhouse 只读，安装阶段可写任务 venv 和私有临时目录，验收及回执重验将 venv 只读挂载。依赖允许包名和 `==` 精确版本，离线 pip 使用 `--no-index --no-deps`。实盘联网由 Host 显式启用并配置 HTTPS 软件源，GPU16 默认走项目公共下载代理并使用 `/mnt/zt/local/pip-cache`。
+盲考和回放只接受 Host wheelhouse 中逐项白名单允许的 wheel。Linux `unshare` 为 venv 创建、安装、验收及回执重验建立独立的网络和挂载边界。系统 Python 与 wheelhouse 只读，安装阶段可写任务 venv 和私有临时目录，验收及回执重验将 venv 只读挂载。依赖允许包名和 `==` 精确版本。离线 pip 使用 `--no-index --find-links` 并检查 Host 指定的 wheel。实盘网络安装由 Host 配置 HTTPS 软件源和代理，允许 pip 解析传递依赖并限定为 binary wheel。每次增量安装成功后发布新的只读 `venv-vN`。基础 venv 继续提供已批准的 Python 和 CUDA 相关包。
 
 在 GPU16 本机和另外三台机器的登录会话中，仅用 `id`、`getent group`、`stat` 和文件权限判断核查。2026-12-05 的四机探测均看到 `root:docker`、权限 `0660` 的 Docker socket。
 
@@ -44,11 +44,11 @@ sudo usermod -aG docker zengzhitao
 
 ## 资产检索
 
-`AssetCatalog` 默认读取 `/mnt/zt/disk4/asset-catalog/ASSET_CATALOG.json`。关键词对资产名和元数据做匹配，主机和路径条件在同一条位置映射上生效，大小条件以字节计。模态由清单中的模型架构、数据集主题及名称推断，`unknown` 表示信息不足。JSON 返回 Host 映射和目录完整度。使用资产前由任务的现有合规流程确认许可证和泄漏限制。
+`AssetCatalog` 默认读取 `/mnt/zt/disk4/asset-catalog/ASSET_CATALOG.json`。关键词对资产名和元数据做匹配，主机和路径条件在同一条位置映射上生效，大小条件以字节计。模态由清单中的模型架构、数据集主题及名称推断，`unknown` 表示信息不足。JSON 返回 Host 映射和目录完整度。通过 Host 套接字查询时，结果还标明本机可用性和沙箱内已挂载的路径。使用资产前由任务的现有合规流程确认许可证和泄漏限制。
 
 ## 额度快照与提交审批
 
-目标规格文件使用如下结构。额度使用现有 `MID_QUOTA.json`，按 `pool_accounts[].name` 选择绑定账号，单账号快照写入 `account_name` 或 `selected_account`。额度按 UTC 日期判断，过日快照的已用和剩余额度为空。Host 可填写账号维度 `in_flight`，也可从已绑定账号的 `MID_LEDGER.json` 读取本轮评分在途数。返回中的 `in_flight_scope` 标记统计范围。
+目标规格文件使用如下结构。额度使用现有 `MID_QUOTA.json`，按 `pool_accounts[].name` 选择绑定账号，单账号快照写入 `account_name` 或 `selected_account`。额度按 UTC 日期判断，过日快照的已用和剩余额度为空。Host 可填写账号维度 `in_flight`，也可从已绑定账号的 `MID_LEDGER.json` 读取本轮评分在途数。返回中的 `in_flight_scope` 标记统计范围。`checked_epoch` 和 `age_seconds` 表明快照的检查时间和年龄。旧生产者报告 `quota_unavailable` 时可缺省账号。
 
 ```json
 {
@@ -61,13 +61,15 @@ Host 验证器保存 `<control>/validated/<candidate>.json`，绑定 `competitio
 
 主号还需要受信操作者写入 `<control>/approvals/<candidate>.json`。锁绑定同一竞赛、候选、SHA-256、最终 `account` 和 `account_role="main"`，并要求布尔值 `approved=true`。回执或最终平台配置声明的 `targets.notebook`、`targets.dataset` 和 `targets.model` 必须分别设置布尔值 `is_private=true`。Type C 另需提供 `targets.notebook.ref`。
 
-提交申请落在 `<control>/submit/<candidate>/SUBMIT_REQUEST.json`。Host 通过 `AccountAuthority(account_roles, credential_accounts)` 注册账号、角色和非密钥凭据选择器。平台适配器提供当前 `account` 与 `credential_ref`，并以核验回执中的选择器使用实际凭据。切换账号时以新绑定重新调用 `consume_staged_request()`。交付端通过 `verify_staged_request()` 核验回执、审批、凭据反向绑定和目标配置，并取得原子冻结的只读副本与 SHA-256。Type C 使用从该副本推送所得的 `kernel` 和 `kernel_version`，推送结束后再次核验账号、凭据和主号审批。实际 API 适配及平台重试状态由平台进程持有。
+Final 申请落在 `<control>/submit/<candidate>/SUBMIT_REQUEST.json`，MID 申请落在候选目录下的 `mid/`。MID 主号批准用独立的 `<candidate>.mid.json` 锁并绑定 `submission_kind="mid"`。即使已有实盘额度快照，适配器在扣额时也须原子核实当日剩余量大于回执中的 `reserve_final`。默认至少保留一席。
+
+平台消费者用 Host 提供的 `send_id` 调用 `consume_staged_request()`。Host 保存 `pushed_version`、`quota_consumed` 和 `platform_submission_id`。适配器用 `reconcile(send_id, phase, request)` 核实待决操作，返回 `{"status":"confirmed","result":...}` 或确认该操作从未生效的 `{"status":"absent"}`。推送阶段回执包含 `kernel` 和 `kernel_version`，额度阶段确认值为 `true`，送件阶段包含原 `send_id` 和 `receipt_ref`。第一阶段未确认且平台明确确认无副作用后，操作者可用 `release_upload` 解除账号绑定。Host 在每次新的平台动作前核验批准、账号和相应截止。
 
 ## 异族只读复核
 
-Host 专用网关配置为 `0600` 文件，有 `url`、`model`、`family`、`token` 四个字段。Host 进程读取配置并发起 HTTPS Chat Completions 请求。本机 mock 可以使用 loopback HTTP。鉴权头只在该请求中构造。
+Host 专用网关配置为 `0600` 文件，需要 `url`、`model`、`family`、`token`，可选 `proxy_url` 指定网关使用的 HTTP 代理。Host 进程读取配置并发起 HTTPS Chat Completions 请求。本机 mock 可以使用 loopback HTTP。鉴权头只在该请求中构造。
 
-默认连续停滞两轮或出现大方向分叉时开放。发送的 JSON 请求体需小于 20,000 UTF-8 字节。每轮默认最多两个调用尝试，Host 在转发前扣减次数，重启及网关失败后仍保留已尝试次数。返回包含 `summary` 与结构化 `probes`，每个探针提供 `hypothesis`、`procedure` 和 `expected_signal` 供研究者验证。
+默认连续停滞两轮或出现大方向分叉时开放。发送的 JSON 请求体需小于 20,000 UTF-8 字节。每轮默认最多两次已取得 HTTP 响应的调用。连接或代理建连失败可在原额度内重试。返回包含 `summary` 与结构化 `probes`，每个探针提供 `hypothesis`、`procedure` 和 `expected_signal` 供研究者验证。
 
 ## 隔离会话计费
 

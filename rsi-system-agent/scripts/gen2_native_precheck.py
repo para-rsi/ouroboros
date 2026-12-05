@@ -113,7 +113,7 @@ def running(server):
 
 
 @contextmanager
-def fake_gateway(path, *, on_request=None, relay_audit=None, steps=(), terminal_text=None, token_counts=()):
+def fake_gateway(path, *, on_request=None, relay_audit=None, steps=(), terminal_text=None, token_counts=(), sequence_start=0):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -144,9 +144,10 @@ def fake_gateway(path, *, on_request=None, relay_audit=None, steps=(), terminal_
                 return
             if on_request is not None:
                 on_request()
-            number = len(requests)
-            step = steps[number - 1] if number <= len(steps) else None
-            input_tokens = token_counts[number - 1] if number <= len(token_counts) else 3
+            index = len(requests) - 1
+            step = steps[index] if index < len(steps) else None
+            input_tokens = token_counts[index] if index < len(token_counts) else 3
+            number = index + 1 + sequence_start
             text = terminal_text or 'local fixture response'
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')

@@ -252,6 +252,10 @@ class LocalPlatform:
         assert request['kernel_version'] == 7
         self.record('budget', request['send_id'])
 
+    def reconcile(self, send_id, phase, request):
+        assert phase == 'platform_submission_id' and ('submit', send_id) in self.actions
+        return {'status': 'confirmed', 'result': {'send_id': send_id, 'receipt_ref': 'local-platform-7'}}
+
     def submit(self, request, artifact):
         assert artifact.read_bytes() == self.expected
         self.record('submit', request['send_id'])

@@ -24,6 +24,7 @@ IMPLEMENTATION_FILES = (
     'director_context.py',
     'director_evaluation.py',
     'director_help.py',
+    'help_protocol.py',
     'director_inputs.py',
     'director_native.py',
     'director_outcomes.py',

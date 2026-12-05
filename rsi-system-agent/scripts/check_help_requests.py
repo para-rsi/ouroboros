@@ -29,17 +29,17 @@ import time
 HELP_REQUESTS_REL = Path('control') / 'HELP_REQUESTS.jsonl'
 
 
-def _load_director_help():
-    module_path = Path(__file__).resolve().parent.parent / 'integrations' / 'kaggle-auto' / 'director_help.py'
-    spec = importlib.util.spec_from_file_location('_rsi_director_help', module_path)
+def _load_help_protocol():
+    module_path = Path(__file__).resolve().parent.parent / 'integrations' / 'kaggle-auto' / 'help_protocol.py'
+    spec = importlib.util.spec_from_file_location('_rsi_help_protocol', module_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f'Unable to load director_help module from {module_path}')
+        raise ImportError(f'Unable to load help protocol from {module_path}')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-_DH = _load_director_help()
+_DH = _load_help_protocol()
 
 
 def _utc_iso(epoch: float | None = None) -> str:
@@ -52,7 +52,7 @@ def _redact(text: object, max_len: int = 300) -> str:
 
 
 def load_help_requests_strict(jsonl_path: Path) -> list[dict]:
-    """Read and fold HELP_REQUESTS.jsonl strictly using the shared director_help rules."""
+    """Read and fold HELP_REQUESTS.jsonl strictly using the shared help protocol."""
     return _DH.load_help_requests(jsonl_path, strict=True)
 
 

@@ -204,6 +204,7 @@ class ModelRelay(ThreadingUnixStreamServer):
         super().__init__(str(path), RelayHandler)
         if tool_inventory is not None:
             write_json(tool_inventory, [])
+            write_json(tool_inventory.with_suffix('.producer.json'), {'socket': str(path.resolve())})
 
     def server_bind(self):
         super().server_bind()

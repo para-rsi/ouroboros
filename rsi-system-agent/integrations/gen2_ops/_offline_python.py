@@ -46,7 +46,7 @@ def _bind(root: Path, source: Path, *, readonly: bool) -> None:
 
 
 def main() -> None:
-    root, venv, wheelhouse, access, cache, proxy, *command = sys.argv[1:]
+    root, venv, wheelhouse, access, cache, proxy, base_venv, *command = sys.argv[1:]
     root = Path(root)
     _mount("-t", "tmpfs", "-o", "nosuid,nodev,mode=0755,size=2G,nr_inodes=65536", "tmpfs", str(root))
     system = [Path(path) for path in ("/usr", "/bin", "/lib", "/lib64", "/dev/null", "/dev/urandom",
@@ -61,6 +61,8 @@ def main() -> None:
     prefix = Path(sys.base_prefix).resolve()
     if not any(prefix.is_relative_to(path) for path in system):
         _bind(root, prefix, readonly=True)
+    if base_venv:
+        _bind(root, Path(base_venv), readonly=True)
     if wheelhouse:
         _bind(root, Path(wheelhouse), readonly=True)
     if cache:

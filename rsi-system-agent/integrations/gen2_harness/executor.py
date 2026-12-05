@@ -54,13 +54,13 @@ class Executor(Protocol):
 
 class NativeExecutor:
     def __init__(self, engine: str, audit_root: Path, *, tool_inventory: Callable[[], list[str]] | None = None,
-                 restart_stream=None):
+                 restart_stream=None, interrupt=None):
         require(engine in {'codex', 'pi'}, 'unknown executor')
         self.engine, self.audit_root, self.tool_inventory = engine, audit_root.resolve(), tool_inventory
         self.session_id, self.receipt = None, None
         self.codex_input_total = 0
         self.pi_input_baseline = 0
-        self.restart_stream = restart_stream
+        self.restart_stream, self.interrupt = restart_stream, interrupt
         self.isolation, self.pi_tools = None, ()
 
     def begin_execution(self, execution_id, prompt, role=None):
@@ -92,15 +92,27 @@ class NativeExecutor:
             return self.recover_receipt('timeout', exit_code=124)
 
     def _launch(self, sandbox_cfg):
+        self._configure(sandbox_cfg)
+        return self._turn(self.role.prompt, resume=False, timeout=max(0, self.role.timeout - (time.monotonic() - self.started)))
+
+    def restore(self, session_id, role, sandbox_cfg):
+        require(not hasattr(self, 'box') and bool(session_id), 'restore requires a persisted native session')
+        self.session_id, self.role = session_id, role
+        self._configure(sandbox_cfg, reuse_state=True)
+        self.receipt = {'status': 'restored'}
+        return self
+
+    def _configure(self, sandbox_cfg, *, reuse_state=False):
         role_spec = self.role
-        self.box = Sandbox(sandbox_cfg, protected=(self.audit_root,))
+        self.box = Sandbox(sandbox_cfg, protected=(self.audit_root,), reuse_state=reuse_state)
         self.resources = self._pi_resources()
-        self.pi_tools = (*PI_TOOLS, *(name for path in self.role.extensions for name in EXTENSION_TOOLS.get(path, ())))
+        self.pi_tools = (*PI_TOOLS, *(name for path in self.role.extensions for name in EXTENSION_TOOLS.get(path, ())),
+                         *(self.box.ops_tools if self.box.tools_socket else ()))
         require(bool(self.box.tools_socket) == (HOST_TOOLS_EXTENSION in self.role.extensions),
                 'the Pi Host tools extension requires its dedicated socket')
         require(self.engine != 'codex' or self.box.gateway is None or self.tool_inventory is not None,
                 'a Codex model relay must expose the actual tool list')
-        self.isolation = self.box.selfcheck(timeout=min(role_spec.timeout, 30))
+        self.isolation = None if reuse_state else self.box.selfcheck(timeout=min(role_spec.timeout, 30))
         if self.engine == 'pi':
             api = role_spec.pi_api
             model = {'id': role_spec.model, 'name': role_spec.model, 'input': ['text']}
@@ -112,7 +124,6 @@ class NativeExecutor:
                              compat={'supportsMaxOutputTokens': True})
             write_json(self.box.home / 'policy/models.json', {'providers': {'gen2': {
                 'baseUrl': base_url, 'api': api, 'apiKey': 'local-relay', 'models': [model]}}})
-        return self._turn(role_spec.prompt, resume=False, timeout=max(0, role_spec.timeout - (time.monotonic() - self.started)))
 
     def resume(self, session_id: str, prompt: str, *, timeout: float | None = None) -> dict:
         require(bool(session_id) and session_id == self.session_id and self.receipt is not None,
@@ -124,7 +135,10 @@ class NativeExecutor:
             return self.recover_receipt('timeout', exit_code=124)
 
     def bind_python_env(self, venv: Path) -> None:
+        old = self.box.mounts.get('python-env')
         self.box.bind_python_env(venv)
+        if self.box.mounts.get('python-env') != old:
+            self.isolation = None
 
     def bind_gpu(self, index) -> None:
         self.box.bind_gpu(index)
@@ -203,7 +217,7 @@ class NativeExecutor:
 
         exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
                                  transcript=log, stop_on_output=watch if self.restart_stream else None,
-                                 runtime=runtime).returncode
+                                 runtime=runtime, interrupt=self.interrupt).returncode
         return self._finish(exit_code)
 
     def recover_receipt(self, reason, *, exit_code=None):

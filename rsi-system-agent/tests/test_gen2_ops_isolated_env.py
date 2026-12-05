@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from integrations.gen2_ops.python_runtime import PythonRuntime
 from integrations.gen2_ops.isolated_env import (
     DEFAULT_CACHE, IsolatedEnv, _package_proxy, _run, _run_isolated, docker_group_diagnostic,
 )
@@ -66,8 +67,7 @@ class IsolatedEnvTests(unittest.TestCase):
         self.assertEqual(run.stdout.strip(), "1.2.0")
         (self.wheels / self.wheel_name).unlink()
         self.assertEqual(receipt, installer.freeze("task", ["ops-fixture==1.2.0"]))
-        with self.assertRaises(PermissionError):
-            installer.freeze("task")
+        self.assertEqual(receipt, installer.freeze("task"))
 
     def test_offline_wheel_startup_and_receipt_revalidation_share_the_namespace_boundary(self):
         sentinel = self.base / "host-only"
@@ -114,7 +114,7 @@ if "check" in sys.argv:
                     with patch("integrations.gen2_ops.isolated_env._run", side_effect=record):
                         installed = installer.freeze(mode, ["ops-fixture"])
                         self.assertEqual(installed, installer.freeze(mode, ["ops-fixture"]))
-                    self.assertEqual([step for step, _, _ in steps],
+                    self.assertEqual([step.split(" (")[0] for step, _, _ in steps],
                                      ["venv creation", "package install", "dependency check", "inventory", "inventory"])
                     self.assertIn("fixture startup checked", steps[2][2])
                     for _, argv, _ in steps:
@@ -160,7 +160,7 @@ if "check" in sys.argv:
         install_args, install_env, _, _ = run.call_args_list[1].args
         self.assertIn("https://example.test/simple", install_args)
         self.assertIn(str(self.base / "cache"), install_args)
-        self.assertIn("--no-deps", install_args)
+        self.assertNotIn("--no-deps", install_args)
         self.assertIn("--net", install_args)
         self.assertIn("--only-binary=:all:", install_args)
         self.assertFalse(any(value.startswith("--no-binary") for value in install_args))
@@ -171,16 +171,10 @@ if "check" in sys.argv:
         self.assertEqual(receipt["packages"], {"demo": "1.0"})
         self.assertEqual(DEFAULT_CACHE, Path("/mnt/zt/local/pip-cache"))
 
-    def test_only_explicit_source_packages_are_allowed(self):
-        installer = IsolatedEnv(self.root, mode="live", cache_dir=self.base / "cache",
-                                index_url="https://example.test/simple", allowed_sdists=("Source.Pkg",))
-        with patch("integrations.gen2_ops.isolated_env._run", return_value="[]") as run:
-            receipt = installer.freeze("task", ["source-pkg", "wheel-pkg"], network=True)
-        install_args = run.call_args_list[1].args[0]
-        self.assertIn("--only-binary=:all:", install_args)
-        self.assertIn("--no-binary=source-pkg", install_args)
-        self.assertIn("--no-build-isolation", install_args)
-        self.assertEqual(receipt["install"]["allowed_sdists"], ["source-pkg"])
+    def test_source_packages_are_rejected_for_live_installs(self):
+        with self.assertRaisesRegex(ValueError, 'binary wheels'):
+            IsolatedEnv(self.root, mode="live", cache_dir=self.base / "cache",
+                        index_url="https://example.test/simple", allowed_sdists=("Source.Pkg",))
 
     def test_live_namespace_can_reach_only_approved_proxy_destination(self):
         requests = []
@@ -235,14 +229,17 @@ Path({str(venv / 'installed')!r}).touch()
     def test_timeout_removes_unfrozen_venv_for_retry(self):
         installer = IsolatedEnv(self.root, mode="replay")
 
+        runtime = PythonRuntime.inspect(Path(sys.executable))
+
         def interrupted(*args, **kwargs):
-            (self.root / "task" / "venv" / "partial").touch()
+            (self.root / "task" / "venv-v1" / "partial").touch()
             raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
 
-        with patch("integrations.gen2_ops.isolated_env.subprocess.run", side_effect=interrupted):
+        with patch.object(PythonRuntime, "inspect", return_value=runtime), \
+                patch("integrations.gen2_ops.isolated_env.subprocess.run", side_effect=interrupted):
             with self.assertRaises(TimeoutError):
                 installer.freeze("task")
-        self.assertFalse((self.root / "task" / "venv").exists())
+        self.assertFalse((self.root / "task" / "venv-v1").exists())
         self.assertFalse((self.root / "task" / "ENV_RECEIPT.json").exists())
 
     def test_docker_diagnostic_handles_missing_socket_without_daemon_calls(self):

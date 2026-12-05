@@ -138,10 +138,14 @@ def test_deadline_live_and_replay():
     assert Deadline(7200).phase(3599) == 'research'
     assert Deadline(7200).phase(3600) == 'sealed'
     assert Deadline(7200).phase(7200) == 'expired'
-    assert Deadline(500_000, replay=False).window_seconds == 48 * 3600
-    assert Deadline(500_000, replay=False, window_seconds=72 * 3600).window_seconds == 259_200
-    with pytest.raises(ValueError, match='closeout'):
-        Deadline(500_000, replay=False, window_seconds=24 * 3600)
+    live = Deadline(28_800, replay=False, seal_window=1800, competition_end=500_000)
+    assert live.freeze_at == 27_000 and live.phase(0) == 'research'
+    assert live.phase(27_000) == 'sealed' and live.phase(28_800) == 'expired'
+    assert live.final_phase(28_800) == 'research' and live.final_phase(500_000 - 48 * 3600) == 'sealed'
+    assert live.final_phase(500_000) == 'expired'
+    assert Deadline(28_800, replay=False).seal_window == 1800
+    with pytest.raises(ValueError, match='competition freeze'):
+        Deadline(28_800, replay=False, final_freeze_window=24 * 3600)
 
 
 @pytest.mark.parametrize('patch', [{'score': .9}, {'parent': 'spoof'}, {'entry_sha256': 'fake'},

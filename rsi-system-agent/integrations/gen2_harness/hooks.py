@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from integrations.gen2_ops.help_bridge import HelpBridge
+from integrations.gen2_ops.live_quota_and_submit import submission_kind as validate_kind
 
 from .contracts import stored_path, verify_delivery
 from .gates import require
@@ -21,20 +22,31 @@ def request_help(root: Path, task: str, line: str, summary: str, *, hook=None) -
     return record
 
 
-def record_submission(ledger, candidate_id: str, send) -> dict:
-    """Send a rechecked Host staging artifact with a stable, idempotent send ID."""
+def submission_identity(ledger, candidate_id, kind, identity=None):
+    if validate_kind(kind) == 'mid':
+        require(identity is not None, 'MID submission requires a locally qualified candidate')
+        return identity
     finals = ledger.of('final')
-    require(finals and candidate_id in finals[-1]['refs'] and callable(send),
-            'submission needs a sealed seat and trusted sender')
-    identity = finals[-1]['seats'][candidate_id]
+    require(finals and candidate_id in finals[-1]['refs'], 'submission needs a sealed seat')
+    return finals[-1]['seats'][candidate_id]
+
+
+def record_submission(ledger, candidate_id: str, send, *, submission_kind='final', identity=None):
+    """Send one immutable delivery per candidate and submission kind."""
+    require(callable(send), 'submission needs a trusted sender')
+    identity = submission_identity(ledger, candidate_id, submission_kind, identity)
     staged = stored_path(ledger.root, candidate_id, identity)
     verify_delivery(staged, identity)
-    for prior in ledger.of('submission'):
-        if prior['candidate_id'] == candidate_id:
-            return prior
-    pending = next((row for row in ledger.of('send') if row['candidate_id'] == candidate_id), None)
+
+    def match(row):
+        return row['candidate_id'] == candidate_id and row.get('submission_kind', 'final') == submission_kind
+
+    if prior := next(filter(match, ledger.of('submission')), None):
+        return prior
+    pending = next(filter(match, ledger.of('send')), None)
     if pending is None:
-        ledger.log('send', candidate_id=candidate_id, send_id=uuid4().hex, identity=identity)
+        ledger.log('send', candidate_id=candidate_id, send_id=uuid4().hex, identity=identity,
+                   submission_kind=submission_kind)
         pending = ledger.events[-1]
     require(pending['identity'] == identity, 'sealed delivery identity changed across sends')
     ack = send(staged, dict(identity), pending['send_id'])
@@ -45,5 +57,5 @@ def record_submission(ledger, candidate_id: str, send) -> dict:
     require(not any(row['receipt_ref'] == ack['receipt_ref'] for row in ledger.of('submission')),
             'submission receipt has a different candidate')
     ledger.log('submission', candidate_id=candidate_id, send_id=pending['send_id'], identity=identity,
-               receipt_ref=ack['receipt_ref'])
+               receipt_ref=ack['receipt_ref'], submission_kind=submission_kind)
     return ledger.events[-1]

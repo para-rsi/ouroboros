@@ -133,24 +133,48 @@ class OpeningInputs:
                     t0_entry=self.t0_entry)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Deadline:
-    end: float
-    replay: bool = True
-    window_seconds: float | None = None
+    run_end: float
+    seal_window: float
+    replay: bool
+    competition_end: float | None
+    final_freeze_window: float
 
-    def __post_init__(self):
-        window = self.window_seconds if self.window_seconds is not None else (3600 if self.replay else 48 * 3600)
-        require(isfinite(self.end) and isfinite(window) and
-                (window > 0 if self.replay else 48 * 3600 <= window <= 72 * 3600), 'invalid closeout window')
-        object.__setattr__(self, 'window_seconds', window)
+    def __init__(self, run_end, replay=True, window_seconds=None, *, seal_window=None,
+                 competition_end=None, final_freeze_window=48 * 3600):
+        require(window_seconds is None or seal_window is None, 'provide one run seal window')
+        window = seal_window if seal_window is not None else window_seconds
+        if window is None:
+            window = 3600 if replay else 1800
+        require(isfinite(run_end) and isfinite(window) and window > 0, 'invalid run seal window')
+        require((competition_end is None or isfinite(competition_end)) and
+                48 * 3600 <= final_freeze_window <= 72 * 3600, 'invalid competition freeze window')
+        for name, value in dict(run_end=run_end, seal_window=window, replay=replay,
+                                competition_end=competition_end, final_freeze_window=final_freeze_window).items():
+            object.__setattr__(self, name, value)
 
     @property
-    def freeze_at(self) -> float:
-        return self.end - self.window_seconds
+    def end(self):
+        return self.run_end
+
+    @property
+    def window_seconds(self):
+        return self.seal_window
+
+    @property
+    def freeze_at(self):
+        return self.run_end - self.seal_window
 
     def phase(self, now: float) -> str:
-        return 'expired' if now >= self.end else 'sealed' if now >= self.freeze_at else 'research'
+        return 'expired' if now >= self.run_end else 'sealed' if now >= self.freeze_at else 'research'
+
+    def final_phase(self, now: float) -> str:
+        if self.competition_end is None:
+            return 'sealed'
+        if now >= self.competition_end:
+            return 'expired'
+        return 'sealed' if now >= self.competition_end - self.final_freeze_window else 'research'
 
 
 def check_portfolio(stable: str, diverse: str, choices: list[dict], direction: int, ruler: str, *, distinct_families=True) -> None:

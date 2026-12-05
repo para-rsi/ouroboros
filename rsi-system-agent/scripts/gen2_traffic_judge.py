@@ -124,9 +124,10 @@ class TrafficJudge:
                 'identity': identity, 'mode': mode, 'probe_ok': mode == 'probe',
                 'delivery_ready': mode == 'final' and receipt['delivery_valid'] is True}
 
-    def development(self, directory):
-        directory.mkdir(mode=0o700)
-        receipt = self._worker('prepare', directory)
+    def development(self, directory, *, resume=False):
+        directory.mkdir(mode=0o700, exist_ok=resume)
+        path = directory / 'GEN2_JUDGE.json'
+        receipt = json.loads(path.read_bytes()) if resume and path.is_file() else self._worker('prepare', directory)
         require(receipt['rows'] > 0, 'Traffic development has no licensed target keys')
         return Evaluator(SCORER, TrafficMeasure(self, directory), classify, target_ruler=RULER)
 

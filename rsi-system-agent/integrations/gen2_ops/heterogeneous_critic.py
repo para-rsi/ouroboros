@@ -134,17 +134,30 @@ class HeterogeneousCritic:
                 })
             except (ValueError, UnicodeError):
                 raise ValueError("Invalid critic gateway endpoint or input exceeds the 20 KB limit") from None
-            write_object(state_path, {"attempts": used + 1})
-
-        opener = build_opener(ProxyHandler({}), _NoRedirect())
-        try:
-            with opener.open(req, timeout=self.timeout) as response:
-                raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        except HTTPError as error:
-            error.close()
-            raise RuntimeError("Host critic gateway request failed") from None
-        except (URLError, OSError, ValueError, HTTPException):
-            raise RuntimeError("Host critic gateway request failed") from None
+            proxy = config.get('proxy_url')
+            if proxy is not None:
+                try:
+                    parsed = urlsplit(proxy)
+                    if (parsed.scheme != 'http' or not parsed.hostname or not parsed.port or parsed.username
+                            or parsed.path not in ('', '/') or parsed.query or parsed.fragment):
+                        raise ValueError
+                except (TypeError, ValueError, AttributeError):
+                    raise ValueError('Invalid Host critic HTTP proxy') from None
+            if proxy:
+                req.set_proxy(parsed.netloc, 'http')
+            opener = build_opener(ProxyHandler({}), _NoRedirect())
+            try:
+                with opener.open(req, timeout=self.timeout) as response:
+                    write_object(state_path, {"attempts": used + 1})
+                    raw = response.read(_MAX_RESPONSE_BYTES + 1)
+            except HTTPError as error:
+                # The gateway returned an HTTP response. Proxy connection failures
+                # before reaching the gateway raise URLError instead.
+                error.close()
+                write_object(state_path, {"attempts": used + 1})
+                raise RuntimeError("Host critic gateway request failed") from None
+            except (URLError, OSError, ValueError, HTTPException):
+                raise RuntimeError("Host critic gateway request failed") from None
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise ValueError("Critic gateway response exceeded its limit")
         return _advice(raw, secret)

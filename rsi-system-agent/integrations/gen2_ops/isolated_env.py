@@ -8,7 +8,6 @@ import json
 import math
 import os
 from pathlib import Path
-import platform
 import pwd
 import re
 import shutil
@@ -24,6 +23,7 @@ from urllib.parse import urlsplit
 
 from ._host import identifier, locked, read_object, write_object
 from ._offline_python import relay_stream
+from .python_runtime import BASE_VENV_MARKER, PythonRuntime
 
 DEFAULT_CACHE = Path("/mnt/zt/local/pip-cache")
 _DEFAULT_PACKAGE_PROXY = "http://127.0.0.1:17891"
@@ -66,15 +66,16 @@ def _run(argv: list[str], env: dict[str, str], deadline: float, step: str) -> st
 def _run_isolated(
     argv: list[str], env: dict[str, str], deadline: float, step: str, *,
     venv: Path, wheelhouse: Path | None, readonly: bool, cache: Path | None = None, proxy=None,
+    runtime: PythonRuntime | None = None, base_venv: Path | None = None,
 ) -> str:
     with tempfile.TemporaryDirectory(prefix=".install-root-", dir=venv.parent) as root:
         command = [
             "/usr/bin/unshare", "--user", "--map-root-user", "--mount", "--net",
             "--pid", "--fork", "--kill-child", "--propagation", "private",
-            str(Path(sys._base_executable).resolve()), "-I", "-S",
+            str(runtime.executable if runtime else Path(sys._base_executable).resolve()), "-I", "-S",
             str(Path(__file__).with_name("_offline_python.py")),
             root, str(venv), str(wheelhouse) if wheelhouse is not None and wheelhouse.is_dir() else "",
-            "ro" if readonly else "rw", str(cache or ""), str(proxy or ""), *argv,
+            "ro" if readonly else "rw", str(cache or ""), str(proxy or ""), str(base_venv or ""), *argv,
         ]
         return _run(command, env, deadline, step)
 
@@ -141,6 +142,7 @@ class IsolatedEnv:
         allowed_wheels: Iterable[str] = (), cache_dir: Path = DEFAULT_CACHE,
         allowed_sdists: Iterable[str] = (), index_url: str | None = None,
         proxy_url: str | None = _DEFAULT_PACKAGE_PROXY, timeout: float = 120,
+        base_venv: Path | None = None,
     ):
         if mode not in ("blind", "replay", "live"):
             raise ValueError("Expected blind, replay, or live mode")
@@ -150,10 +152,9 @@ class IsolatedEnv:
         self.mode = mode
         self.wheelhouse = Path(wheelhouse).resolve() if wheelhouse is not None else None
         self.allowed_wheels = tuple(sorted(set(allowed_wheels)))
-        sources = _requirements(allowed_sdists)
-        if any(version is not None for version in sources.values()):
-            raise ValueError('The Host source allowlist expects package names')
-        self.allowed_sdists = frozenset(sources)
+        if allowed_sdists:
+            raise ValueError('Isolated package installation requires binary wheels')
+        self.base_venv = Path(base_venv).resolve(strict=True) if base_venv is not None else None
         self.cache_dir = Path(cache_dir).resolve()
         self.index_url = index_url
         self.proxy_url = proxy_url
@@ -175,7 +176,7 @@ class IsolatedEnv:
             matches = [file for dist, version, file in wheels
                        if dist == name and (pin is None or version == pin)]
             if len(matches) != 1 or self.wheelhouse is None:
-                raise PermissionError("Each offline dependency needs one matching Host-allowed wheel")
+                raise PermissionError(f"Offline wheel selection failed for {name}: expected one Host-allowed wheel")
             chosen.append(str(self.wheelhouse / matches[0]))
         return chosen
 
@@ -186,95 +187,109 @@ class IsolatedEnv:
             raise PermissionError("Live installs require an approved HTTPS package index")
         return self.index_url
 
-    def freeze(self, task_id: str, requirements: Iterable[str] = (), *, network: bool = False) -> dict:
-        """Return the frozen inventory and interpreter path for an authorized task."""
+    def current(self, task_id):
+        path = self.root / identifier(task_id) / 'ENV_RECEIPT.json'
+        return read_object(path, 'environment receipt') if path.is_file() else None
+
+    def freeze(self, task_id: str, requirements: Iterable[str] = (), *, network: bool = False, timeout=None) -> dict:
+        """Publish a new immutable version only after the full package set passes pip check."""
         if type(network) is not bool:
             raise ValueError("Expected a boolean network setting")
         if network and self.mode != "live":
             raise PermissionError("This task mode allows only offline wheels")
         task_id = identifier(task_id)
-        requested = _requirements(requirements)
-        if network:
-            index = self._live_index()
-            packages = [f"{name}=={version}" if version else name
-                        for name, version in requested.items()]
-        else:
-            packages = self._local_wheels(requested)
+        additions = _requirements(requirements)
+        index = self._live_index() if network else None
+        if not network:
+            self._local_wheels(additions)
 
         home = self.root / task_id
-        venv_root = home / "venv"
-        python = venv_root / "bin" / "python"
         receipt_path = home / "ENV_RECEIPT.json"
-        install = {"mode": self.mode, "network": network, "requirements": requested,
-                   "wheels": [] if network else [Path(p).name for p in packages]}
-        sources = sorted(requested.keys() & self.allowed_sdists) if network else []
-        if sources:
-            install['allowed_sdists'] = sources
-        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PIP_CONFIG_FILE": os.devnull,
-               "PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
-        pip = [str(python), "-I", "-B", "-m", "pip", "--disable-pip-version-check", "--no-input"]
-        interpreter = {"implementation": sys.implementation.name, "version": platform.python_version(),
-                       "machine": platform.machine()}
+        if home.is_symlink() or receipt_path.is_symlink():
+            raise ValueError("Task environment paths must be Host-owned")
+        runtime = PythonRuntime.inspect(self.base_venv / 'bin/python' if self.base_venv else Path(sys.executable))
+        interpreter = dict(implementation=runtime.implementation, version=runtime.version, machine=runtime.machine)
         with locked(self.root / f"{task_id}.lock"):
-            deadline = time.monotonic() + self.timeout
+            deadline = time.monotonic() + (self.timeout if timeout is None else min(self.timeout, timeout))
+            previous = self.current(task_id)
+            installed = previous['install']['requirements'] if previous else {}
+            if previous and (previous['interpreter'] != interpreter or
+                             previous['install'].get('base_venv') != (str(self.base_venv) if self.base_venv else None)):
+                raise ValueError('Frozen task interpreter changed')
+            if installed and previous['install']['network'] != network:
+                raise ValueError('Task package access mode changed')
+            requested = dict(installed)
+            for name, pin in additions.items():
+                if pin is not None and installed.get(name) not in (None, pin):
+                    raise ValueError(f'Existing package {name} is pinned to {installed[name]}')
+                requested[name] = pin or installed.get(name)
+            unchanged = previous is not None and requested == installed and previous['install']['network'] == network
+            number = previous.get('version', 1) + (not unchanged) if previous else 1
+            venv_root = Path(previous['python']).parents[1] if unchanged else home / f'venv-v{number}'
+            python = venv_root / 'bin/python'
+            if venv_root.is_symlink():
+                raise ValueError("Task environment paths must be Host-owned")
+            if self.wheelhouse and (self.wheelhouse.is_relative_to(venv_root) or venv_root.is_relative_to(self.wheelhouse)):
+                raise ValueError("The task venv and wheelhouse need separate directories")
+            env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PIP_CONFIG_FILE": os.devnull,
+                   "PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+            pip = [str(python), "-I", "-B", "-m", "pip", "--disable-pip-version-check", "--no-input"]
 
-            def run(argv: list[str], step: str, *, readonly: bool = False, download=False) -> str:
-                proxy = _package_proxy(self.proxy_url, index, self.timeout) if download else nullcontext()
+            def run(argv, step, *, readonly=False, download=False):
+                proxy = _package_proxy(self.proxy_url, index, max(1, deadline - time.monotonic())) if download else nullcontext()
                 with proxy as relay:
                     return _run_isolated(argv, env, deadline, step, venv=venv_root, readonly=readonly,
                                          wheelhouse=None if network else self.wheelhouse,
-                                         cache=self.cache_dir if download else None, proxy=relay)
+                                         cache=self.cache_dir if download else None, proxy=relay,
+                                         runtime=runtime, base_venv=self.base_venv)
 
-            def inventory(*, readonly: bool) -> dict:
-                rows = json.loads(run(pip + ["list", "--format=json"], "inventory", readonly=readonly))
+            def inventory():
+                rows = json.loads(run(pip + ["list", "--format=json"], "inventory", readonly=True))
                 return dict(sorted((_normalize(row["name"]), row["version"]) for row in rows))
 
-            if home.is_symlink() or venv_root.is_symlink() or receipt_path.is_symlink():
-                raise ValueError("Task environment paths must be Host-owned")
-            if self.wheelhouse is not None and (
-                self.wheelhouse.is_relative_to(venv_root) or venv_root.is_relative_to(self.wheelhouse)
-            ):
-                raise ValueError("The task venv and wheelhouse need separate directories")
-            if receipt_path.is_file():
-                receipt = read_object(receipt_path, "environment receipt")
-                if receipt.get("install") != install or receipt.get("interpreter") != interpreter:
-                    raise PermissionError("Task environment is already frozen for different inputs")
-                if receipt != self._receipt(task_id, install, interpreter, inventory(readonly=True), python):
+            if unchanged:
+                if previous['packages'] != inventory():
                     raise ValueError("Frozen task environment inventory changed")
-                _set_venv_readonly(venv_root)
-                return receipt
-
-            if not network and any(
-                not Path(p).is_file() or not Path(p).resolve().is_relative_to(self.wheelhouse) for p in packages
-            ):
-                raise PermissionError("Host-allowed wheel is unavailable in the local wheelhouse")
+                return previous
+            packages = ([f'{name}=={pin}' if pin else name for name, pin in requested.items()]
+                        if network else self._local_wheels(requested))
+            if not network:
+                for name, wheel in zip(requested, packages):
+                    path = Path(wheel)
+                    if not path.is_file() or not path.resolve().is_relative_to(self.wheelhouse):
+                        raise PermissionError(f'Offline wheel unavailable for {name}')
+            install = {"mode": self.mode, "network": network, "requirements": requested,
+                       "wheels": [] if network else [Path(p).name for p in packages]}
+            if self.base_venv:
+                install['base_venv'] = str(self.base_venv)
             home.mkdir(mode=0o700, exist_ok=True)
             if venv_root.exists():
                 _remove_venv(venv_root)
             try:
                 venv_root.mkdir(mode=0o700)
-                executable = str(Path(sys._base_executable).resolve())
-                run([executable, "-I", "-m", "venv", str(venv_root)], "venv creation")
+                run([str(runtime.executable), "-I", "-m", "venv", str(venv_root)], "venv creation")
+                if self.base_venv:
+                    (venv_root / BASE_VENV_MARKER).write_text(str(self.base_venv))
+                    (runtime.site_packages(venv_root) / 'gen2_base.pth').write_text(
+                        str(runtime.site_packages(self.base_venv)) + '\n')
                 if packages:
-                    install_args = ["install", "--only-binary=:all:", "--no-deps"]
+                    install_args = ["install", "--only-binary=:all:"]
                     if network:
                         if self.cache_dir.is_relative_to(home) or home.is_relative_to(self.cache_dir):
                             raise ValueError('The live cache and task environment need separate directories')
                         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                         install_args += ["--index-url", index, "--cache-dir", str(self.cache_dir),
-                                         "--retries", "0", "--timeout", str(max(1, math.ceil(self.timeout)))]
-                        if sources:
-                            install_args += ['--no-binary=' + ','.join(sources), '--no-build-isolation']
+                                         "--retries", "0", "--timeout", str(max(1, math.ceil(deadline - time.monotonic())))]
                     else:
-                        install_args += ["--no-index", "--no-cache-dir"]
-                    run(pip + install_args + packages, "package install", download=network)
-                run(pip + ["check"], "dependency check", readonly=True)
-                receipt = self._receipt(task_id, install, interpreter, inventory(readonly=True), python)
+                        install_args += ["--no-deps", "--no-index", "--no-cache-dir", "--find-links", str(self.wheelhouse)]
+                    run(pip + install_args + packages, f"package install ({', '.join(requested)})", download=network)
+                run(pip + ["check"], f"dependency check ({', '.join(requested)})", readonly=True)
+                receipt = {**self._receipt(task_id, install, interpreter, inventory(), python), 'version': number}
                 _set_venv_readonly(venv_root)
                 write_object(receipt_path, receipt)
                 return receipt
             except BaseException:
-                if venv_root.is_dir() and not receipt_path.is_file():
+                if venv_root.is_dir():
                     _remove_venv(venv_root)
                 raise
 

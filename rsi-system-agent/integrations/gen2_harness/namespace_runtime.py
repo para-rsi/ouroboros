@@ -127,7 +127,8 @@ def probe(spec, child=False):
                                    for path, identity in spec['host_homes'].items()),
         'fresh_homes': all(os.environ.get(key) == path and (not spec['fresh_homes'] or not list(Path(path).iterdir()))
                            for key, path in HOMES.items()),
-        'clean_environment': set(os.environ) == ENV and
+        'clean_environment': set(os.environ) == ENV | {'GEN2_ONLINE_TOOLS'} and
+        os.environ['GEN2_ONLINE_TOOLS'] == spec['ops_tools'] and
         os.environ['CUDA_VISIBLE_DEVICES'] == spec['cuda_visible'] and
         os.environ['NVIDIA_VISIBLE_DEVICES'] == (spec['cuda_visible'] or 'void') and
         bool(os.environ['LD_LIBRARY_PATH']) == spec['cuda_runtime'] and

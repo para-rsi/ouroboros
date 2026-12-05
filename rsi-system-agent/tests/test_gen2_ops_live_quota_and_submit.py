@@ -48,7 +48,7 @@ class LiveQuotaTests(unittest.TestCase):
         self.assertEqual(view["target"]["gpu"], {"name": "NVIDIA T4", "count": 2, "vram_mib_each": 15360})
         self.assertEqual(view["quota"], {
             "date_utc": "2026-12-05", "status": "current", "used_today": 2, "remaining_today": 3,
-            "in_flight": 1, "in_flight_scope": "run",
+            "in_flight": 1, "in_flight_scope": "run", "checked_epoch": self.now - 12, "age_seconds": 12,
         })
         body = json.dumps(view)
         for secret in (self.fake_credential, "kaggle.json", "fixture-account", "other"):
@@ -73,6 +73,14 @@ class LiveQuotaTests(unittest.TestCase):
         self.assertEqual(result["quota"]["status"], "unavailable")
         self.assertIsNone(result["quota"]["used_today"])
         self.assertIsNone(result["quota"]["remaining_today"])
+
+    def test_legacy_collection_failure_has_age_without_an_account(self):
+        self.quota = {'status': 'quota_unavailable', 'competition': 'demo', 'checked_epoch': self.now - 19}
+        result = self.view().read(now=self.now)['quota']
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertIsNone(result['remaining_today'])
+        self.assertEqual(result['checked_epoch'], self.now - 19)
+        self.assertEqual(result['age_seconds'], 19)
 
     def test_rejects_wrong_account_and_credential_like_target_values(self):
         with self.assertRaises(PermissionError):
@@ -175,9 +183,12 @@ class SubmissionTests(unittest.TestCase):
 
     @staticmethod
     def platform(role="test"):
-        return Mock(spec_set=["push_kernel", "consume_budget", "submit", "account", "credential_ref",
-                              "account_role"], account=f"fixture-{role}", credential_ref=f"{role}-key",
-                    account_role="test")
+        adapter = Mock(spec_set=["push_kernel", "consume_budget", "submit", "account", "credential_ref",
+                                 "account_role"], account=f"fixture-{role}", credential_ref=f"{role}-key",
+                       account_role="test")
+        adapter.consume_budget.return_value = True
+        adapter.submit.side_effect = lambda request, _: {'send_id': request['send_id'], 'receipt_ref': 'local-stub'}
+        return adapter
 
     def test_platform_failover_requires_current_approval_for_the_final_account(self):
         gate = self.gate()
@@ -187,11 +198,11 @@ class SubmissionTests(unittest.TestCase):
             if approval is not None:
                 self.approve(**approval)
             with self.subTest(approval=approval), self.assertRaises(PermissionError):
-                gate.consume_staged_request("demo-1", platform=platform)
+                gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
             self.assertEqual(platform.mock_calls, [])
 
         self.approve()
-        gate.consume_staged_request("demo-1", platform=platform)
+        gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         final = platform.submit.call_args.args[0]
         self.assertEqual((final["account"], final["account_role"]), ("fixture-main", "main"))
         self.assertEqual(platform.consume_budget.call_args.args[0], final)
@@ -202,18 +213,18 @@ class SubmissionTests(unittest.TestCase):
         platform = self.platform('main')
         platform.account = "  FIXTURE-MAIN  "
         with self.assertRaisesRegex(PermissionError, "approval lock"):
-            gate.consume_staged_request("demo-1", platform=platform)
+            gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         self.approve(account="  Fixture-Main  ")
         platform.account = "fixture-test"
         with self.assertRaisesRegex(PermissionError, "different Host account"):
-            gate.consume_staged_request("demo-1", platform=platform)
+            gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         platform.account = "new-account"
         with self.assertRaisesRegex(PermissionError, "absent from the Host registry"):
-            gate.consume_staged_request("demo-1", platform=platform)
+            gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         self.assertEqual(platform.mock_calls, [])
         platform.account = "  FIXTURE-MAIN  "
         platform.credential_ref = " MAIN-KEY "
-        gate.consume_staged_request("demo-1", platform=platform)
+        gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         self.assertEqual(platform.submit.call_args.args[0]["account_role"], "main")
 
     def test_host_account_registry_snapshots_configuration_and_rejects_alias_conflicts(self):
@@ -234,10 +245,10 @@ class SubmissionTests(unittest.TestCase):
         for resource in ("notebook", "dataset", "model"):
             for metadata in ({}, {"is_private": False}, {"is_private": "true"}, {"is_private": 1}):
                 with self.subTest(resource=resource, metadata=metadata), self.assertRaises(PermissionError):
-                    gate.consume_staged_request("demo-1", targets={resource: metadata}, platform=platform)
+                    gate.consume_staged_request("demo-1", send_id="fixture-send", targets={resource: metadata}, platform=platform)
         self.artifact.write_bytes(b"changed before handoff")
         with self.assertRaises(PermissionError):
-            gate.consume_staged_request("demo-1", platform=platform)
+            gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         self.assertEqual(platform.mock_calls, [])
 
     def test_declared_nonprivate_target_cannot_be_staged(self):
@@ -251,12 +262,19 @@ class SubmissionTests(unittest.TestCase):
         gate.request_submission("demo-1")
         platform = self.platform()
         original = self.artifact.read_bytes()
-        platform.consume_budget.side_effect = lambda _: self.artifact.write_bytes(b"changed after handoff")
-        platform.submit.side_effect = lambda request, frozen: (
-            request["artifact_sha256"], frozen.read_bytes(), frozen.stat().st_mode & 0o222,
-        )
-        result = gate.consume_staged_request("demo-1", platform=platform)
-        self.assertEqual(result, (hashlib.sha256(original).hexdigest(), original, 0))
+        def consume(_):
+            self.artifact.write_bytes(b"changed after handoff")
+            return True
+
+        def submit(request, frozen):
+            self.assertEqual((request["artifact_sha256"], frozen.read_bytes(), frozen.stat().st_mode & 0o222),
+                             (hashlib.sha256(original).hexdigest(), original, 0))
+            return {'send_id': request['send_id'], 'receipt_ref': 'local-stub'}
+
+        platform.consume_budget.side_effect = consume
+        platform.submit.side_effect = submit
+        result = gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
+        self.assertEqual(result['receipt_ref'], 'local-stub')
         platform.push_kernel.assert_not_called()
 
     def type_c_gate(self):
@@ -279,7 +297,7 @@ class SubmissionTests(unittest.TestCase):
             return {"kernel": "fixture-main/private-kernel", "kernel_version": 17}
 
         platform.push_kernel.side_effect = push
-        gate.consume_staged_request("demo-1", platform=platform)
+        gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         final, frozen = platform.submit.call_args.args
         self.assertEqual(final["kernel"], "fixture-main/private-kernel")
         self.assertEqual(final["kernel_version"], 17)
@@ -289,14 +307,15 @@ class SubmissionTests(unittest.TestCase):
 
     def test_type_c_checks_push_identity_and_revocation_before_budget_or_submit(self):
         gate = self.type_c_gate()
-        for result in ({"kernel": "fixture-main/wrong-kernel", "kernel_version": 17},
-                       {"kernel": "fixture-main/private-kernel", "kernel_version": True}):
+        invalid = ({"kernel": "fixture-main/wrong-kernel", "kernel_version": 17},
+                   {"kernel": "fixture-main/private-kernel", "kernel_version": True})
+        for index, result in enumerate(invalid):
             with self.subTest(result=result):
                 self.approve()
                 platform = self.platform("main")
                 platform.push_kernel.return_value = result
                 with self.assertRaises(ValueError):
-                    gate.consume_staged_request("demo-1", platform=platform)
+                    gate.consume_staged_request("demo-1", send_id=f"invalid-{index}", platform=platform)
                 platform.consume_budget.assert_not_called()
                 platform.submit.assert_not_called()
 
@@ -307,7 +326,7 @@ class SubmissionTests(unittest.TestCase):
         platform = self.platform("main")
         platform.push_kernel.side_effect = revoke
         with self.assertRaises(PermissionError):
-            gate.consume_staged_request("demo-1", platform=platform)
+            gate.consume_staged_request("demo-1", send_id="fixture-send", platform=platform)
         platform.push_kernel.assert_called_once()
         platform.consume_budget.assert_not_called()
         platform.submit.assert_not_called()

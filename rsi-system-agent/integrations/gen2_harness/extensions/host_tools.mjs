@@ -47,7 +47,7 @@ export default function registerHostTools(pi) {
     pi.registerTool({
         name: 'request_gpu_switch',
         label: 'Switch GPU',
-        description: 'After saving checkpoints to /work or /scratch, reserve an idle GPU on this host. End your response to resume the same session there.',
+        description: 'Reserve an idle GPU. Save cross-machine checkpoints in /work, then finish the response to continue the same session.',
         parameters: {
             type: 'object',
             properties: { reason: string('Describe GPU contention or an out-of-memory failure') },
@@ -76,4 +76,28 @@ export default function registerHostTools(pi) {
         },
         execute: (_id, parameters, signal) => post('evaluate_candidate', parameters, signal),
     });
+
+    const enabled = new Set((process.env.GEN2_ONLINE_TOOLS ?? '').split(','));
+    const strings = description => ({ type: 'array', items: string(description), maxItems: 32 });
+    const operations = [
+        ['install_packages', 'Install packages', 'Add binary packages to a new read-only Python environment. The Host restarts the same session with the new environment.',
+            { packages: { ...strings('Package name or exact version pin'), minItems: 1 } }, ['packages']],
+        ['search_assets', 'Search cluster assets', 'Search the Host catalog for assets and their availability in this sandbox.',
+            { query: string('Search terms'), modality: string('Data modality'), kind: { enum: ['model', 'dataset'], type: 'string' },
+                host: string('Machine filter'), limit: { type: 'integer', minimum: 1, maximum: 100 } }, []],
+        ['request_help', 'Request Host help', 'Ask the operator for help and pause until the request is cleared.',
+            { reason: string('What is blocking work'), unblock_steps: string('What would unblock work'),
+                line_id: string('Associated research line'), evidence_refs: strings('Evidence reference') }, ['reason']],
+        ['submit_candidate', 'Submit candidate', 'Request public leaderboard feedback or submit a sealed seat through approved Host credentials and quota.',
+            { candidate_id: string('Verified candidate ID'), submission_kind: { type: 'string', enum: ['mid', 'final'] } },
+            ['candidate_id', 'submission_kind']],
+    ];
+    for (const [name, label, description, properties, required] of operations) {
+        if (!enabled.has(name)) continue;
+        pi.registerTool({ name, label, description,
+            parameters: { type: 'object', properties, required, additionalProperties: false },
+            execute: (_id, parameters, signal) => post(name, parameters, signal),
+        });
+    }
+
 }

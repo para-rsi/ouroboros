@@ -9,9 +9,10 @@ import re
 import selectors
 import socket
 import subprocess
-import sys
 import tempfile
 import time
+
+from integrations.gen2_ops.python_runtime import BASE_VENV_MARKER, PythonRuntime
 
 from .contracts import local_path
 from .gates import require
@@ -41,6 +42,7 @@ class SandboxConfig:
     tools_socket: Path | None = None
     scratch: Path | None = None
     runtime_contract: str = ''
+    ops_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,17 +86,18 @@ def intersects(left, right, aliases=()):
 
 
 class Sandbox:
-    def __init__(self, config: SandboxConfig, *, protected: tuple[Path, ...] = ()):
+    def __init__(self, config: SandboxConfig, *, protected: tuple[Path, ...] = (), reuse_state=False):
         self.work, self.home = config.workspace.resolve(strict=True), config.private_state.resolve()
         self.mounts = {name: source.resolve(strict=True) for name, source in config.readonly.items()}
         self.forbidden_patterns = config.forbidden_patterns
         account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
         self.host_homes = tuple({account_home.resolve(), Path(os.environ.get('HOME', account_home)).resolve()})
         self.home_allowlist = tuple(path.resolve(strict=True) for path in config.home_allowlist)
+        self.python_mounts = ()
         self.aliases = tuple(path.resolve(strict=True) for path in config.mount_aliases)
         self.gpu, self.limits = config.gpu_policy, config.limits
         self.scratch = config.scratch.resolve(strict=True) if config.scratch else None
-        self.runtime_contract = config.runtime_contract
+        self.runtime_contract, self.ops_tools = config.runtime_contract, config.ops_tools
         self.cuda_root = self.gpu.cuda_root.resolve(strict=True) if self.gpu.cuda_root else None
         self.resource_policy = self.card = self.pid = None
         credentials = ('.codex', '.claude', '.agents', '.config', '.pi', '.funes', '.kaggle',
@@ -115,28 +118,37 @@ class Sandbox:
         if config.python_env is not None:
             self.bind_python_env(config.python_env)
         self.check_protected()
-        self.home.mkdir(mode=0o700, parents=True, exist_ok=False)
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=reuse_state)
         for name in ('state', 'policy'):
-            (self.home / name).mkdir()
+            (self.home / name).mkdir(exist_ok=reuse_state)
         for name in ('home', 'codex', 'claude', 'pi'):
-            (self.home / 'state' / name).mkdir()
+            (self.home / 'state' / name).mkdir(exist_ok=reuse_state)
         for name in ('codex', 'pi'):
-            (self.home / 'state' / name / '.agent-home').mkdir()
+            (self.home / 'state' / name / '.agent-home').mkdir(exist_ok=reuse_state)
 
     def bind_python_env(self, venv: Path) -> None:
         venv = venv.resolve(strict=True)
         if self.mounts.get('python-env') == venv:
             return
-        require('python-env' not in self.mounts, 'cannot change the frozen Python environment')
-        self.mounts['python-env'] = venv
-        self.home_allowlist += (venv,)
-        prefix = Path(sys.base_prefix).resolve()
-        if prefix != Path('/usr'):
-            name = prefix.relative_to('/').as_posix()
-            require(name not in self.mounts, 'duplicate Python runtime mount')
-            self.mounts[name] = prefix
-            self.home_allowlist += (prefix,)
-        self.check_protected()
+        require(self.pid is None, 'change the Python environment between sandbox invocations')
+        prefix = PythonRuntime.inspect(venv / 'bin/python').prefix
+        extra = [] if prefix == Path('/usr') else [prefix]
+        marker = venv / BASE_VENV_MARKER
+        if marker.is_file():
+            extra.append(Path(marker.read_text()).resolve(strict=True))
+        mounts = {'python-env': venv, **{path.relative_to('/').as_posix(): path for path in extra}}
+        old = self.mounts, self.home_allowlist
+        existing = {name: path for name, path in self.mounts.items() if name not in self.python_mounts}
+        require(not existing.keys() & mounts.keys(), 'duplicate Python runtime mount')
+        previous = {self.mounts[key] for key in self.python_mounts}
+        self.mounts = {**existing, **mounts}
+        self.home_allowlist = (*[path for path in self.home_allowlist if path not in previous], *mounts.values())
+        try:
+            self.check_protected()
+        except Exception:
+            self.mounts, self.home_allowlist = old
+            raise
+        self.python_mounts = tuple(mounts)
 
     def check_protected(self, *extra: Path) -> None:
         paths = [self.work, self.home, *self.mounts.values(), *([self.cuda_root] if self.cuda_root else [])]
@@ -199,7 +211,7 @@ class Sandbox:
         return prefix, info
 
     def run(self, command, *, timeout: float, input: bytes | None = None, transcript: Path | None = None,
-            stop_on_output=None, runtime=None):
+            stop_on_output=None, runtime=None, interrupt=None):
         self.check_protected()
         started = time.monotonic()
         prefix, resources = runtime or self.prepare_runtime(timeout)
@@ -220,14 +232,15 @@ class Sandbox:
                 key: os.environ[key] for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if key in os.environ}}
             env['GEN2_PIN_CPU'] = '1' if resources.get('cpu_affinity_locked') else '0'
             env['GEN2_CPU_THREADS'] = str(resources['cpu_cores'])
+            env['GEN2_ONLINE_TOOLS'] = ','.join(self.ops_tools)
             if self.scratch:
                 env['GEN2_SCRATCH_PATH'] = str(self.scratch)
             remaining = max(0, timeout - (time.monotonic() - started))
             if transcript is not None:
-                return self._capture(argv, env, remaining, input or b'', transcript, stop_on_output)
+                return self._capture(argv, env, remaining, input or b'', transcript, stop_on_output, interrupt)
             return subprocess.run(argv, cwd='/', env=env, input=input or b'', capture_output=True, timeout=remaining)
 
-    def _capture(self, argv, env, timeout, prompt, transcript, stop_on_output):
+    def _capture(self, argv, env, timeout, prompt, transcript, stop_on_output, interrupt=None):
         end = time.monotonic() + timeout
         # A socket-backed pipe keeps inherited stdio usable and cannot be reopened through /proc/*/fd.
         receiver, sender = socket.socketpair()
@@ -241,7 +254,12 @@ class Sandbox:
                     sender.close()
                     with selectors.DefaultSelector() as poll:
                         poll.register(receiver, selectors.EVENT_READ)
-                        while poll.select(max(0, end - time.monotonic())):
+                        while (left := end - time.monotonic()) > 0:
+                            if interrupt and interrupt():
+                                process.kill()
+                                return subprocess.CompletedProcess(argv, process.wait())
+                            if not poll.select(min(left, .2) if interrupt else left):
+                                continue
                             chunk = receiver.recv(65536)
                             if not chunk:
                                 return subprocess.CompletedProcess(
@@ -270,7 +288,7 @@ class Sandbox:
                 'readable': readable, 'sentinels': sentinels or {},
                 'devices': [path.name for path in self.gpu.devices()], 'cuda_runtime': self.cuda_root is not None,
                 'cuda_visible': self.cuda_visible, 'scratch': inode(self.scratch) if self.scratch else None,
-                'fresh_homes': fresh_homes, 'cpu_threads': str(runtime[1]['cpu_cores']),
+                'fresh_homes': fresh_homes, 'cpu_threads': str(runtime[1]['cpu_cores']), 'ops_tools': ','.join(self.ops_tools),
                 'root_bytes': self.limits.root_gib * 1024**3, 'root_inodes': self.limits.root_inodes,
                 'shm_bytes': self.limits.shm_gib * 1024**3,
                 'namespaces': {ns: os.readlink('/proc/self/ns/' + ns) for ns in ('user', 'mnt', 'pid', 'net')}}

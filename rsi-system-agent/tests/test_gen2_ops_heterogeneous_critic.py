@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 
 from integrations.gen2_ops.heterogeneous_critic import HeterogeneousCritic
 
@@ -126,6 +127,22 @@ class CriticTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             critic.review(**args)
         self.assertEqual(len(self.calls), 1)
+
+    def test_proxy_connection_failure_preserves_round_budget(self):
+        config = json.loads(self.config.read_text())
+        config['proxy_url'] = config['url'].removesuffix('/critic')
+        config['url'] = 'https://critic.example.test/v1/chat/completions'
+        self.config.write_text(json.dumps(config))
+        with patch('integrations.gen2_ops.heterogeneous_critic.build_opener') as opener:
+            opener.return_value.open.side_effect = URLError('connection refused')
+            with self.assertRaises(RuntimeError):
+                self.review()
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request._tunnel_host, 'critic.example.test')
+            self.assertIn(config['proxy_url'].split('://', 1)[1], request.host)
+        self.assertFalse((self.root / 'state/round-3.json').exists())
+        self.config.write_text(json.dumps({**config, 'url': config['proxy_url'] + '/critic', 'proxy_url': None}))
+        self.assertTrue(self.review()['probes'])
 
     def test_redirect_is_not_followed_with_host_credentials(self):
         self.redirect = True

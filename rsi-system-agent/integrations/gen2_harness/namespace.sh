@@ -72,6 +72,7 @@ exec /usr/sbin/chroot "$root" /usr/bin/setpriv --no-new-privs \
 PATH=/python-env/bin:/node/bin:/pi-runtime/node_modules/.bin:/runtime/bin:/usr/bin:/bin:/pi-runtime/bin \
     LANG=C.UTF-8 TZ=UTC TMPDIR=/tmp \
     HOME=/state/home CODEX_HOME=/state/codex CLAUDE_CONFIG_DIR=/state/claude \
+    GEN2_ONLINE_TOOLS="${GEN2_ONLINE_TOOLS:-}" \
     PI_CODING_AGENT_DIR=/state/pi PI_OFFLINE=1 PI_TELEMETRY=0 \
     OMP_NUM_THREADS="${GEN2_CPU_THREADS:-1}" OPENBLAS_NUM_THREADS="${GEN2_CPU_THREADS:-1}" \
     MKL_NUM_THREADS="${GEN2_CPU_THREADS:-1}" \
