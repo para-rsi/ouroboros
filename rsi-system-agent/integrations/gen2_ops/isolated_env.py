@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -55,6 +56,36 @@ def _run(argv: list[str], env: dict[str, str], deadline: float, step: str) -> st
     except (subprocess.CalledProcessError, OSError):
         raise RuntimeError(f"Python environment failed during {step}") from None
     return done.stdout
+
+
+def _run_offline(
+    argv: list[str], env: dict[str, str], deadline: float, step: str, *,
+    venv: Path, wheelhouse: Path | None, readonly: bool,
+) -> str:
+    with tempfile.TemporaryDirectory(prefix=".install-root-", dir=venv.parent) as root:
+        command = [
+            "/usr/bin/unshare", "--user", "--map-root-user", "--mount", "--net",
+            "--pid", "--fork", "--kill-child", "--propagation", "private",
+            str(Path(sys._base_executable).resolve()), "-I", "-S",
+            str(Path(__file__).with_name("_offline_python.py")),
+            root, str(venv), str(wheelhouse) if wheelhouse is not None and wheelhouse.is_dir() else "",
+            "ro" if readonly else "rw", *argv,
+        ]
+        return _run(command, env, deadline, step)
+
+
+def _set_venv_readonly(venv: Path) -> None:
+    for path in (*venv.rglob("*"), venv):
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode & ~0o222)
+
+
+def _remove_venv(venv: Path) -> None:
+    # A failure writing the receipt can leave a frozen tree to clean up.
+    for directory, _, _ in os.walk(venv):
+        path = Path(directory)
+        path.chmod(path.stat().st_mode | stat.S_IWUSR)
+    shutil.rmtree(venv)
 
 
 class IsolatedEnv:
@@ -121,6 +152,7 @@ class IsolatedEnv:
         home = self.root / task_id
         venv_root = home / "venv"
         python = venv_root / "bin" / "python"
+        offline = self.mode in ("blind", "replay")
         receipt_path = home / "ENV_RECEIPT.json"
         install = {"mode": self.mode, "network": network, "requirements": requested,
                    "wheels": [] if network else [Path(p).name for p in packages]}
@@ -128,24 +160,36 @@ class IsolatedEnv:
                "PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
         if network and self.proxy_url:
             env.update(HTTPS_PROXY=self.proxy_url, HTTP_PROXY=self.proxy_url)
-        pip = [str(python), "-I", "-m", "pip", "--disable-pip-version-check", "--no-input"]
+        pip = [str(python), "-I", "-B", "-m", "pip", "--disable-pip-version-check", "--no-input"]
         interpreter = {"implementation": sys.implementation.name, "version": platform.python_version(),
                        "machine": platform.machine()}
         with locked(self.root / f"{task_id}.lock"):
             deadline = time.monotonic() + self.timeout
 
-            def inventory() -> dict:
-                rows = json.loads(_run(pip + ["list", "--format=json"], env, deadline, "inventory"))
+            def run(argv: list[str], step: str, *, readonly: bool = False) -> str:
+                if offline:
+                    return _run_offline(argv, env, deadline, step, venv=venv_root,
+                                        wheelhouse=self.wheelhouse, readonly=readonly)
+                return _run(argv, env, deadline, step)
+
+            def inventory(*, readonly: bool) -> dict:
+                rows = json.loads(run(pip + ["list", "--format=json"], "inventory", readonly=readonly))
                 return dict(sorted((_normalize(row["name"]), row["version"]) for row in rows))
 
             if home.is_symlink() or venv_root.is_symlink() or receipt_path.is_symlink():
                 raise ValueError("Task environment paths must be Host-owned")
+            if offline and self.wheelhouse is not None and (
+                self.wheelhouse.is_relative_to(venv_root) or venv_root.is_relative_to(self.wheelhouse)
+            ):
+                raise ValueError("The task venv and wheelhouse need separate directories")
             if receipt_path.is_file():
                 receipt = read_object(receipt_path, "environment receipt")
                 if receipt.get("install") != install or receipt.get("interpreter") != interpreter:
                     raise PermissionError("Task environment is already frozen for different inputs")
-                if receipt != self._receipt(task_id, install, interpreter, inventory(), python):
+                if receipt != self._receipt(task_id, install, interpreter, inventory(readonly=True), python):
                     raise ValueError("Frozen task environment inventory changed")
+                if offline:
+                    _set_venv_readonly(venv_root)
                 return receipt
 
             if not network and any(
@@ -154,9 +198,13 @@ class IsolatedEnv:
                 raise PermissionError("Host-allowed wheel is unavailable in the local wheelhouse")
             home.mkdir(mode=0o700, exist_ok=True)
             if venv_root.exists():
-                shutil.rmtree(venv_root)
+                _remove_venv(venv_root)
             try:
-                _run([sys.executable, "-I", "-m", "venv", str(venv_root)], env, deadline, "venv creation")
+                executable = sys.executable
+                if offline:
+                    venv_root.mkdir(mode=0o700)
+                    executable = str(Path(sys._base_executable).resolve())
+                run([executable, "-I", "-m", "venv", str(venv_root)], "venv creation")
                 if packages:
                     install_args = ["install", "--only-binary=:all:", "--no-deps"]
                     if network:
@@ -165,14 +213,16 @@ class IsolatedEnv:
                                          "--retries", "0", "--timeout", str(max(1, math.ceil(self.timeout)))]
                     else:
                         install_args += ["--no-index", "--no-cache-dir"]
-                    _run(pip + install_args + packages, env, deadline, "package install")
-                    _run(pip + ["check"], env, deadline, "dependency check")
-                receipt = self._receipt(task_id, install, interpreter, inventory(), python)
+                    run(pip + install_args + packages, "package install")
+                run(pip + ["check"], "dependency check", readonly=True)
+                receipt = self._receipt(task_id, install, interpreter, inventory(readonly=True), python)
+                if offline:
+                    _set_venv_readonly(venv_root)
                 write_object(receipt_path, receipt)
                 return receipt
             except BaseException:
                 if venv_root.is_dir() and not receipt_path.is_file():
-                    shutil.rmtree(venv_root, ignore_errors=True)
+                    _remove_venv(venv_root)
                 raise
 
     @staticmethod

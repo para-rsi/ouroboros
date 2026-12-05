@@ -1,10 +1,13 @@
 """Project live Host snapshots and stage requests for verified delivery bytes."""
 
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 import time
 
 from ._host import identifier, locked, read_object, write_object
@@ -81,6 +84,7 @@ class LiveQuotaView:
         snapshot = read_object(self.quota_path, "public quota snapshot")
         if snapshot.get("competition") != self.competition:
             raise ValueError("Quota snapshot does not match the Host competition")
+        # TODO: accept producer-bound legacy account snapshots and explicit pool collection failures.
         account = snapshot
         if snapshot.get("pool_mode") is True:
             pool = snapshot.get("pool_accounts")
@@ -114,18 +118,29 @@ class LiveQuotaView:
                 "target": target, "quota": quota}
 
 
+def _private_targets(value: object) -> dict:
+    if not isinstance(value, dict) or value.keys() - {"notebook", "dataset", "model"}:
+        raise ValueError("Expected Host notebook, dataset, or model target metadata")
+    if any(not isinstance(target, dict) or target.get("is_private") is not True
+           for target in value.values()):
+        raise PermissionError("Every declared upload target must have boolean is_private=true")
+    return deepcopy(value)
+
+
 class SubmissionGate:
-    """Validate and spool requests in private Host control directories."""
+    """Spool requests and hand frozen bytes to the final Host platform account."""
 
     def __init__(
         self, *, competition: str, account_role: str, control_root: Path, delivery_root: Path,
+        account: str | None = None,
     ):
         self.competition = identifier(competition)
         self.account_role = _account_role(account_role)
+        self.account = identifier(account) if account is not None else None
         self.control_root = Path(control_root).resolve()
         self.delivery_root = Path(delivery_root).resolve()
 
-    def _check(self, candidate_id: str) -> tuple[dict, Path]:
+    def _candidate(self, candidate_id: str) -> tuple[dict, Path]:
         validation = read_object(self.control_root / "validated" / f"{candidate_id}.json", "validation receipt")
         identity = {"competition": self.competition, "candidate_id": candidate_id}
         if any(validation.get(key) != value for key, value in identity.items()):
@@ -136,28 +151,70 @@ class SubmissionGate:
         validated_sha = validation.get("artifact_sha256")
         if not isinstance(validated_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", validated_sha):
             raise ValueError("Validation receipt requires a SHA-256 digest")
-        binding = {**identity, "account_role": self.account_role, "artifact_sha256": validated_sha}
-        if self.account_role == "main":
-            try:
-                approval = read_object(self.control_root / "approvals" / f"{candidate_id}.json", "approval lock")
-            except ValueError:
-                raise PermissionError("Main account submission requires a Host approval lock") from None
-            if approval.get("approved") is not True or any(
-                approval.get(key) != value for key, value in binding.items()
-            ):
-                raise PermissionError("Main account approval does not match the verified artifact")
         filename = identifier(validation.get("artifact_filename"))
         artifact = (self.delivery_root / candidate_id / filename).resolve()
         if not artifact.is_relative_to(self.delivery_root / candidate_id) or not artifact.is_file():
             raise ValueError("Delivery artifact is missing from the Host staging directory")
+        request = {"schema_version": 1, **identity, "artifact_sha256": validated_sha,
+                   "artifact_filename": filename}
+        kind = validation.get("artifact_type", "csv")
+        if kind not in ("csv", "type_c"):
+            raise ValueError("Expected a CSV or Type C artifact")
+        if "artifact_type" in validation:
+            request["artifact_type"] = kind
+        if "targets" in validation:
+            request["targets"] = _private_targets(validation["targets"])
+        return request, artifact
+
+    def _check_approval(self, request: dict, account: str | None, role: str) -> None:
+        if role != "main":
+            return
+        binding = {key: request[key] for key in ("competition", "candidate_id", "artifact_sha256")}
+        binding.update(account=account, account_role=role)
+        if account is None:
+            raise PermissionError("Main account submission requires a Host-bound account")
         try:
-            with artifact.open("rb") as stream:
-                delivery_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        except OSError:
-            raise ValueError("Unable to read the staged delivery artifact") from None
-        if delivery_sha != validated_sha:
+            approval = read_object(
+                self.control_root / "approvals" / f"{request['candidate_id']}.json", "approval lock",
+            )
+        except ValueError:
+            raise PermissionError("Main account submission requires a Host approval lock") from None
+        if approval.get("approved") is not True or any(
+            approval.get(key) != value for key, value in binding.items()
+        ):
+            raise PermissionError("Main account approval does not match the final account and artifact")
+
+    @staticmethod
+    def _check_digest(actual: str, expected: str) -> None:
+        if actual != expected:
             raise PermissionError("Staged delivery bytes differ from the validated SHA-256")
-        return {"schema_version": 1, **binding, "artifact_filename": filename}, artifact
+
+    def _freeze(self, artifact: Path, request: dict, outbox: Path) -> Path:
+        """Publish only a complete, digest-checked copy in the Host's private outbox."""
+        digest = request["artifact_sha256"]
+        directory = outbox / "frozen" / digest
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = directory / request["artifact_filename"]
+        hasher = hashlib.sha256()
+        fd, name = tempfile.mkstemp(prefix=".artifact-", dir=directory)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output, artifact.open("rb") as source:
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    output.write(block)
+                    hasher.update(block)
+                self._check_digest(hasher.hexdigest(), digest)
+                output.flush()
+                os.fchmod(output.fileno(), 0o400)
+                os.fsync(output.fileno())
+            os.replace(temp, target)
+        except PermissionError:
+            raise
+        except OSError:
+            raise ValueError("Unable to freeze the staged delivery artifact") from None
+        finally:
+            temp.unlink(missing_ok=True)
+        return target
 
     def request_submission(self, candidate_id: str) -> dict:
         """Stage a structured request after all Host checks pass."""
@@ -165,7 +222,15 @@ class SubmissionGate:
         outbox = self.control_root / "submit" / candidate_id
         path = outbox / "SUBMIT_REQUEST.json"
         with locked(outbox / ".lock"):
-            request, _ = self._check(candidate_id)
+            binding, artifact = self._candidate(candidate_id)
+            self._check_approval(binding, self.account, self.account_role)
+            try:
+                with artifact.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError:
+                raise ValueError("Unable to read the staged delivery artifact") from None
+            self._check_digest(digest, binding["artifact_sha256"])
+            request = {**binding, "account_role": self.account_role}
             if path.is_file():
                 if read_object(path, "submission request") != request:
                     raise PermissionError("Candidate already has a different submission request")
@@ -173,12 +238,43 @@ class SubmissionGate:
                 write_object(path, request)
         return request
 
-    def verify_staged_request(self, candidate_id: str) -> tuple[dict, Path]:
-        """Recheck approval and bytes at handoff to the Host's delivery process."""
+    def verify_staged_request(
+        self, candidate_id: str, *, account: str, account_role: str, targets: dict | None = None,
+    ) -> tuple[dict, Path]:
+        """Verify the final Host account and freeze the exact bytes the platform will use."""
         candidate_id = identifier(candidate_id)
-        path = self.control_root / "submit" / candidate_id / "SUBMIT_REQUEST.json"
-        queued = read_object(path, "submission request")
-        current, artifact = self._check(candidate_id)
-        if queued != current:
-            raise PermissionError("Submission request differs from current Host validation")
-        return current, artifact
+        account, role = identifier(account), _account_role(account_role)
+        outbox = self.control_root / "submit" / candidate_id
+        with locked(outbox / ".lock"):
+            queued = read_object(outbox / "SUBMIT_REQUEST.json", "submission request")
+            current, artifact = self._candidate(candidate_id)
+            queued_role = _account_role(queued.get("account_role"))
+            if queued != {**current, "account_role": queued_role}:
+                raise PermissionError("Submission request differs from current Host validation")
+            self._check_approval(current, account, role)
+            resources = current.get("targets", {}) | (_private_targets(targets) if targets is not None else {})
+            if current.get("artifact_type") == "type_c":
+                ref = resources.get("notebook", {}).get("ref")
+                if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", ref):
+                    raise ValueError("Type C delivery requires a private notebook reference")
+            frozen = self._freeze(artifact, current, outbox)
+        return {**current, "targets": resources, "account": account, "account_role": role}, frozen
+
+    def consume_staged_request(
+        self, candidate_id: str, *, account: str, account_role: str, platform, targets: dict | None = None,
+    ):
+        """Call a trusted platform adapter already bound to the selected account."""
+        request, frozen = self.verify_staged_request(
+            candidate_id, account=account, account_role=account_role, targets=targets,
+        )
+        if request.get("artifact_type") == "type_c":
+            result = platform.push_kernel(deepcopy(request), frozen)
+            kernel = request["targets"]["notebook"]["ref"]
+            version = result.get("kernel_version") if isinstance(result, dict) else None
+            if type(version) is not int or version < 1 or result.get("kernel") != kernel:
+                raise ValueError("Type C push did not return the expected kernel and version")
+            request.update(kernel=kernel, kernel_version=version)
+        # A Type C push can take time. Recheck the approval before charging the slot.
+        self._check_approval(request, request["account"], request["account_role"])
+        platform.consume_budget(deepcopy(request))
+        return platform.submit(request, frozen)

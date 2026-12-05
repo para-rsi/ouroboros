@@ -8,24 +8,24 @@
 | 准备 Python 执行环境 | `IsolatedEnv.freeze()` | task ID、模式、wheel 白名单、实盘联网选项 |
 | 找本地模型与数据 | `AssetCatalog.search()`、`render_json()` 或 `render_markdown()` | 实盘开放，盲考与回放绑定 `blind_mode=True` |
 | 查看目标资源与公榜额度 | `LiveQuotaView.read()` | 竞赛、账号、目标规格、Host 额度快照 |
-| 发起正式提交申请 | `SubmissionGate.request_submission()` | 竞赛、账号角色、验证和审批目录、交付根目录 |
+| 正式提交申请与平台消费 | `SubmissionGate.request_submission()`、`consume_staged_request()` | 竞赛、最终账号身份与角色、验证和审批目录、交付根目录 |
 | 重要分叉或连续停滞 | `HeterogeneousCritic.review()` | Host 当前轮次、研究模型家族、触发计数、网关、预算 |
-| 轮末与 Post-Round-U 收尾 | `scan_workspace()`、`write_backfill()` | 隔离工作区、runner、账本 owner、报表目标 |
+| 轮末与 Post-Round-U 收尾 | `scan_workspace()`、`write_backfill()` | 隔离工作区、runner、原生调用回执目录、账本 owner、报表目标 |
 
 ## 求助与解封
 
-使用薄壳的 `<run>/control/HELP_REQUESTS.jsonl`，或将旧比赛的 `<competition>/run` 传给构造器。同一 task 和 invocation 复用已有单号。只有 `check_unblock()` 返回 `can_resume=true` 才恢复该请求。敏感项的人工解封继续使用已有命令，日志与解析协议共用原实现。
+将薄壳的运行根目录或旧比赛的 `<competition>/run` 显式传给构造器。Host 固定使用该根目录下的 `control/HELP_REQUESTS.jsonl` 和共用锁。任务和 invocation 内只有完整内容相同的阻塞复用已有单号。新阻塞会关闭旧单，人工解封与恢复使用当前单号。只有 `check_unblock()` 返回 `can_resume=true` 才恢复该请求。
 
 ```bash
-/usr/bin/python3 scripts/check_help_requests.py --json /path/to/run
-/usr/bin/python3 scripts/check_help_requests.py --json /path/to/competition-or-wave
+/usr/bin/python3 -I -S scripts/check_help_requests.py --json /path/to/run
+/usr/bin/python3 -I -S scripts/check_help_requests.py --json /path/to/competition-or-wave
 ```
 
 ## 装包与四机 Docker 权限
 
 每项任务用独立 venv，首次成功后生成 `ENV_RECEIPT.json`。回执包含 Python 版本、已安装的包版本、请求清单和环境清单 SHA-256。Host 将该 venv 只读绑定给研究进程。变更依赖时使用新任务环境。
 
-盲考和回放只接受 Host wheelhouse 中逐项白名单允许的 wheel。实盘联网由 Host 显式启用并配置 HTTPS 软件源，GPU16 默认走项目公共下载代理并使用 `/mnt/zt/local/pip-cache`。依赖逐项声明，接受包名和 `==` 精确版本。pip 安装使用 wheel 和显式清单，随后用 `pip check` 验收完整依赖。Host 将 PyPI 访问和回执保存在装包进程一侧。
+盲考和回放只接受 Host wheelhouse 中逐项白名单允许的 wheel。Linux `unshare` 为 venv 创建、安装、验收及回执重验建立独立的网络和挂载边界。系统 Python 与 wheelhouse 只读，安装阶段可写任务 venv 和私有临时目录，验收及回执重验将 venv 只读挂载。依赖允许包名和 `==` 精确版本，离线 pip 使用 `--no-index --no-deps`。实盘联网由 Host 显式启用并配置 HTTPS 软件源，GPU16 默认走项目公共下载代理并使用 `/mnt/zt/local/pip-cache`。
 
 在 GPU16 本机和另外三台机器的登录会话中，仅用 `id`、`getent group`、`stat` 和文件权限判断核查。2026-12-05 的四机探测均看到 `root:docker`、权限 `0660` 的 Docker socket。
 
@@ -57,11 +57,11 @@ sudo usermod -aG docker zengzhitao
 }
 ```
 
-Host 验证器保存 `<control>/validated/<candidate>.json`，绑定 `competition`、`candidate_id`、`artifact_filename` 和 `artifact_sha256`。只有 `valid=true`、`compliance="passed"`、`blacklisted=false` 的回执可以晋升。CSV 和 Type C 交付均使用已冻结文件，Type C 绑定到实际验收的归档字节。交付文件放在 `<delivery>/<candidate>/<artifact_filename>`。
+Host 验证器保存 `<control>/validated/<candidate>.json`，绑定 `competition`、`candidate_id`、`artifact_filename` 和 `artifact_sha256`。只有 `valid=true`、`compliance="passed"`、`blacklisted=false` 的回执可以晋升。交付文件放在 `<delivery>/<candidate>/<artifact_filename>`。Type C 回执声明 `artifact_type="type_c"` 并绑定实际验收的归档字节。
 
-主号还需要受信操作者写入 `<control>/approvals/<candidate>.json`。锁绑定同一竞赛、候选、SHA-256 和 `account_role="main"`，并要求布尔值 `approved=true`。
+主号还需要受信操作者写入 `<control>/approvals/<candidate>.json`。锁绑定同一竞赛、候选、SHA-256、最终 `account` 和 `account_role="main"`，并要求布尔值 `approved=true`。回执或最终平台配置声明的 `targets.notebook`、`targets.dataset` 和 `targets.model` 必须分别设置布尔值 `is_private=true`。Type C 另需提供 `targets.notebook.ref`。
 
-提交申请落在 `<control>/submit/<candidate>/SUBMIT_REQUEST.json`。平台交付进程在使用已冻结文件前调用 `verify_staged_request()`，会重新读取验证与审批并计算制品 SHA-256。实际提交和计额继续由既有平台进程执行。
+提交申请落在 `<control>/submit/<candidate>/SUBMIT_REQUEST.json`。平台选定账号后按最终 `account` 和 `account_role` 调用 `consume_staged_request()`，切换账号时用新身份重新调用。交付端通过 `verify_staged_request()` 重新检查回执、审批和目标配置，并取得 Host 原子冻结的只读副本与 SHA-256。平台上传使用该副本和验收后的目标元数据。Type C 使用从该副本推送所得的 `kernel` 和 `kernel_version`，推送结束后再次核验主号审批再扣减预算。实际 API 适配及平台重试状态由平台进程持有。
 
 ## 异族只读复核
 
@@ -71,6 +71,6 @@ Host 专用网关配置为 `0600` 文件，有 `url`、`model`、`family`、`tok
 
 ## 隔离会话计费
 
-给每个工作区绑定一个 `UsageSource`，标明 Codex 或 Pi，并用 `phase="post_round_u"` 标记赛后会话。Codex 读取 `.agent-home/sessions` 和 `archived_sessions` 的累计用量，合并同一会话的重复快照。Pi 读取 `.agent-home/pi-sessions` 和角色使用的 `sessions` 目录，逐条统计 assistant 用量，输入计数含缓存读写。报表保留缓存、推理和 Pi 价格来源，Codex 订阅用量以 token 计。
+给每个工作区绑定一个 `UsageSource`，标明 Codex 或 Pi，并用 `phase="post_round_u"` 标记赛后会话。Codex 读取 `.agent-home/sessions` 和 `archived_sessions` 的累计用量与尚未纳入快照的增量，合并同一会话的重复归档。Pi 读取 `.agent-home/pi-sessions` 和角色使用的 `sessions` 目录，逐条统计 assistant 用量，输入计数含缓存读写。报表保留缓存、推理和 Pi 价格来源，Codex 订阅用量以 token 计。
 
-若原账本已记录该工作区的调用，在 `ledger_owners` 中给出该工作区独占的 owner，网关已计量的工作区同时标记 `gateway_metered=True`。独立采集按实际观察和可比较的已有账本计数补增量，坏行或覆盖关系不明确时在报表里记录状态。轮末 `write_backfill(source_cost, report_cost, sources)` 在另一路径原子写出统一报表，保留原始请求行和网关计数供核对。运行时继续使用原来的活跃账本。
+混合路由的工作区绑定 `native_root=<run>/native`，通过 Host 的 `SPEC.json` 与会话回执将 owner、invocation、实际 session 和计费路由对齐。单会话历史数据可用 `ledger_owners` 绑定独占 owner，并用 `gateway_metered=True` 标记已明确为网关的会话。仅回填可归属的外部用量差值。历史记录覆盖关系无法确认时标记 `ledger_coverage_unresolved`。轮末 `write_backfill(source_cost, report_cost, sources)` 在独立路径写出统一报表，保留原始请求行供核对。

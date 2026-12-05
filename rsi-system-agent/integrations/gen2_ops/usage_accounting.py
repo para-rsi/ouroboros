@@ -1,6 +1,6 @@
 """Read isolated session usage and reconcile it with a Host COST snapshot."""
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from decimal import Decimal
 import json
@@ -11,7 +11,8 @@ from ._host import identifier, locked, read_object, write_object
 
 _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens",
                  "cache_write_input_tokens", "reasoning_output_tokens")
-_EXTERNAL_PROTOCOLS = {"codex": {"codex_subscription"}, "pi": {"pi_isolated"}}
+_EXTERNAL_PROTOCOLS = {"codex": "codex_subscription", "pi": "pi_isolated"}
+_GATEWAY_PROTOCOLS = {"responses", "anthropic-messages"}
 
 
 def _number(value: object) -> bool:
@@ -42,8 +43,7 @@ def _events(path: Path, stats: Counter):
 
 def _codex(path: Path, stats: Counter) -> tuple[str, Counter]:
     session = path.stem
-    totals, watermark, deltas = Counter(), Counter(), Counter()
-    samples = 0
+    totals, watermark, tail = Counter(), Counter(), deque()
     for row in _events(path, stats):
         payload = row.get("payload")
         if not isinstance(payload, dict):
@@ -55,43 +55,50 @@ def _codex(path: Path, stats: Counter) -> tuple[str, Counter]:
         elif row.get("type") == "token_usage_record":
             current = _tokens(payload.get("thread_token_usage"))
             if current:
-                samples += _advance_watermark(current, watermark, totals)
+                _advance_watermark(current, watermark, totals, tail)
         elif row.get("type") == "event_msg" and payload.get("type") == "token_count":
             info = payload.get("info")
             if not isinstance(info, dict):
                 continue
             current = _tokens(info.get("total_token_usage"))
             if current:
-                samples += _advance_watermark(current, watermark, totals)
+                _advance_watermark(current, watermark, totals, tail)
             else:
                 last = _tokens(info.get("last_token_usage"))
                 if last and (last["input_tokens"] or last["output_tokens"]):
-                    deltas.update(last)
-                    deltas["model_calls"] += 1
-    if samples:
-        totals.update(watermark)
-        totals["model_calls"] = samples
-        return session, totals
-    return session, deltas
+                    tail.append(last)
+    totals.update(watermark)
+    _add_tail(totals, tail)
+    return session, totals
 
 
-def _advance_watermark(current: Counter, watermark: Counter, totals: Counter) -> int:
+def _add_tail(totals: Counter, tail: deque) -> None:
+    totals["model_calls"] += len(tail)
+    while tail:
+        totals.update(tail.popleft())
+
+
+def _advance_watermark(current: Counter, watermark: Counter, totals: Counter, tail: deque) -> None:
     if not (current["input_tokens"] or current["output_tokens"]):
-        return 0
+        return
     # Codex can write token_usage_record and token_count for the same response.
     if any(current[k] < watermark[k] for k in _TOKEN_FIELDS[:2]):
         totals.update(watermark)
+        _add_tail(totals, tail)
         watermark.clear()
-    newer = any(current[k] > watermark[k] for k in _TOKEN_FIELDS[:2])
+    advance = current - watermark
+    while tail and all(tail[0][key] <= advance[key] for key in _TOKEN_FIELDS[:2]):
+        advance.subtract(tail.popleft())
+        totals["model_calls"] += 1
+    if any(advance[key] > 0 for key in _TOKEN_FIELDS[:2]):
+        totals["model_calls"] += 1
     for key, value in current.items():
         watermark[key] = max(watermark[key], value)
-    return int(newer)
 
 
-def _pi(paths: list[Path], stats: Counter) -> Counter:
+def _pi(paths: list[Path], stats: Counter) -> dict[str, Counter]:
     seen = set()
-    totals = Counter()
-    sessions = set()
+    sessions = {}
     for path in paths:
         session = path.stem
         for index, row in enumerate(_events(path, stats)):
@@ -106,11 +113,11 @@ def _pi(paths: list[Path], stats: Counter) -> Counter:
                 continue
             entry = row.get("id")
             stamp = row.get("timestamp")
-            key = (entry, stamp) if isinstance(entry, str) and isinstance(stamp, str) else (session, index)
+            key = (session, entry, stamp) if isinstance(entry, str) and isinstance(stamp, str) else (session, index)
             if key in seen:
                 continue
             seen.add(key)
-            sessions.add(session)
+            totals = sessions.setdefault(session, Counter())
             cached = usage.get("cacheRead")
             written = usage.get("cacheWrite")
             reasoning = usage.get("reasoning")
@@ -126,8 +133,7 @@ def _pi(paths: list[Path], stats: Counter) -> Counter:
                 if type(amount) in (int, float) and math.isfinite(amount) and amount >= 0:
                     field = "provider_reported" if cost.get("totalFromProvider") is True else "estimated"
                     totals[f"{field}_cost_usd"] += Decimal(str(amount))
-    stats["sessions"] = len(sessions)
-    return totals
+    return sessions
 
 
 @dataclass(frozen=True)
@@ -138,15 +144,17 @@ class UsageSource:
     phase: str = "research"
     gateway_metered: bool = False
     ledger_owners: tuple[str, ...] = ()
+    native_root: Path | None = None
 
     def __post_init__(self):
         identifier(self.source_id)
         if self.runner not in ("codex", "pi") or self.phase not in ("research", "post_round_u"):
             raise ValueError("Invalid isolated usage source runner or phase")
+        if any(not isinstance(owner, str) or not owner for owner in self.ledger_owners):
+            raise ValueError("Expected Host ledger owner names")
 
 
-def scan_workspace(source: UsageSource) -> dict:
-    """Inspect transcript counters for an explicit isolated workspace."""
+def _scan_workspace(source: UsageSource) -> tuple[dict, dict[str, Counter]]:
     home = Path(source.workspace) / ".agent-home"
     stats, totals = Counter(), Counter()
     # Keep session roots confined to the declared workspace, including archive discovery.
@@ -173,59 +181,205 @@ def scan_workspace(source: UsageSource) -> dict:
                 prior["input_tokens"] + prior["output_tokens"], prior["model_calls"],
             ):
                 sessions[sid] = reading
-        for reading in sessions.values():
-            totals.update(reading)
-        stats["sessions"] = len(sessions)
     else:
-        totals = _pi(paths, stats)
+        sessions = _pi(paths, stats)
+    for reading in sessions.values():
+        totals.update(reading)
 
     return {
         "source_id": source.source_id, "runner": source.runner, "phase": source.phase,
         "gateway_metered": source.gateway_metered,
-        "files": stats["files"], "sessions": stats["sessions"], "parse_errors": stats["parse_errors"],
+        "files": stats["files"], "sessions": len(sessions), "parse_errors": stats["parse_errors"],
         "unmetered_messages": stats["unmetered_messages"], "model_calls": totals["model_calls"],
         **{key: totals[key] for key in _TOKEN_FIELDS},
         **{key: float(totals[key]) if key in totals else None
            for key in ("provider_reported_cost_usd", "estimated_cost_usd")},
-    }
+    }, sessions
 
 
-def _reconcile(source: UsageSource, report: dict, requests: list[dict]) -> Counter:
-    matching = [request for request in requests if request.get("owner") in source.ledger_owners]
+def scan_workspace(source: UsageSource) -> dict:
+    """Inspect transcript counters for an explicit isolated workspace."""
+    report, _ = _scan_workspace(source)
+    return report
+
+
+def _route(runner: str, request: dict) -> str | None:
+    protocol = request.get("protocol", request.get("upstream"))
+    if not isinstance(protocol, str):
+        return None
+    if protocol == _EXTERNAL_PROTOCOLS[runner]:
+        return "external"
+    if protocol in _GATEWAY_PROTOCOLS:
+        return "gateway"
+    return None
+
+
+@dataclass(frozen=True)
+class _Invocation:
+    number: int
+    session: str | None
+    route: str | None
+
+
+def _native_invocations(source: UsageSource) -> dict[str, list[_Invocation]]:
+    root = Path(source.native_root).resolve()
+    workspace = Path(source.workspace).resolve()
+    owners = {}
+    for path in (*root.glob("*/SPEC.json"), *root.glob("*/round-*/SPEC.json")):
+        if not path.resolve().is_relative_to(root):
+            continue
+        try:
+            spec = read_object(path, "native invocation spec")
+        except ValueError:
+            continue
+        owner = path.relative_to(root).parts[0]
+        work = spec.get("workspace")
+        if spec.get("owner") != owner or not isinstance(work, str) or Path(work).resolve() != workspace:
+            continue
+        number = 1
+        if path.parent != root / owner:
+            suffix = path.parent.name.removeprefix("round-")
+            if not suffix.isdecimal():
+                continue
+            number = int(suffix)
+        session = None
+        auth = spec.get("auth_mode")
+        for filename, field in (("EXIT.json", "session_id"), ("NATIVE_SESSION.json", "actual_session")):
+            try:
+                receipt = read_object(path.with_name(filename), "native session receipt")
+            except ValueError:
+                continue
+            if receipt.get("auth_mode", auth) != auth:
+                auth = None
+            value = receipt.get(field)
+            if isinstance(value, str) and value:
+                session = value
+                break
+        external = "chatgpt" if source.runner == "codex" else "isolated"
+        route = "external" if auth == external else ("gateway" if auth == "gateway" else None)
+        owners.setdefault(owner, []).append(_Invocation(number, session, route))
+    return owners
+
+
+def _uncovered(observed: Counter, recorded: Counter) -> tuple[str, Counter]:
+    if any(recorded[key] > observed[key] for key in _TOKEN_FIELDS[:2]):
+        return "ledger_exceeds_transcript", Counter()
+    delta = observed - recorded
+    return ("backfilled" if any(delta[key] for key in _TOKEN_FIELDS[:2]) else "already_recorded"), delta
+
+
+def _legacy_coverage(source: UsageSource, sessions: dict[str, Counter], matching: list[dict]) -> tuple[str, Counter]:
+    routes = {_route(source.runner, request) for request in matching}
+    if len(sessions) != 1:
+        return "ledger_coverage_unresolved", Counter()
     if source.gateway_metered:
-        report["reconciliation"] = "covered_by_gateway" if matching else "gateway_ledger_missing"
-        return Counter()
-    if report["parse_errors"] or report["unmetered_messages"]:
-        report["reconciliation"] = "incomplete_transcript"
-        return Counter()
-    if not report["model_calls"]:
-        report["reconciliation"] = "no_usage_observed"
-        return Counter()
+        status = "covered_by_gateway" if routes == {"gateway"} else "ledger_coverage_unresolved"
+        return (status if matching else "gateway_ledger_missing"), Counter()
+    if routes - {"external"}:
+        return "ledger_coverage_unresolved", Counter()
+    session, observed = next(iter(sessions.items()))
     covered = Counter()
     for request in matching:
-        protocol = request.get("protocol") or request.get("upstream")
         known = _tokens(request.get("usage"))
-        if protocol not in _EXTERNAL_PROTOCOLS[source.runner] or known is None:
-            report["reconciliation"] = "ledger_coverage_unresolved"
-            return Counter()
+        if (known is None or request.get("session_id", session) != session
+                or request.get("finished") is False or request.get("usage_complete") is False):
+            return "ledger_coverage_unresolved", Counter()
         covered.update(known)
-    observed = _tokens(report)
-    if any(covered[key] > observed[key] for key in _TOKEN_FIELDS[:2]):
-        report["reconciliation"] = "ledger_exceeds_transcript"
-        return Counter()
-    delta = observed - covered
-    report["reconciliation"] = "backfilled" if any(delta[key] for key in _TOKEN_FIELDS[:2]) else "already_recorded"
+    return _uncovered(observed, covered)
+
+
+def _native_coverage(
+    source: UsageSource, report: dict, sessions: dict[str, Counter], matching: list[dict],
+    owners: dict[str, list[_Invocation]],
+) -> tuple[str, Counter]:
+    routes = {session: set() for session in sessions}
+    for invocations in owners.values():
+        for invocation in invocations:
+            if invocation.session in routes:
+                routes[invocation.session].add(invocation.route)
+
+    recorded, unresolved, gateway = {}, set(), set()
+    for request in matching:
+        route = _route(source.runner, request)
+        invocation_number = request.get("native_invocation")
+        session_id = request.get("session_id")
+        invocations = owners.get(request["owner"], ())
+        related = [inv.session for inv in invocations if inv.session in sessions]
+        if ((invocation_number is not None and (not _number(invocation_number) or invocation_number == 0))
+                or (session_id is not None and (not isinstance(session_id, str) or not session_id))):
+            unresolved.update(related or sessions)
+            continue
+        candidates = [
+            inv for inv in invocations
+            if (invocation_number is None or inv.number == invocation_number)
+            and (session_id is None or inv.session in (None, session_id))
+            and (route is None or inv.route in (None, route))
+        ]
+        identities = {(inv.session, inv.route) for inv in candidates}
+        if len(identities) != 1 or not route:
+            unresolved.update([inv.session for inv in candidates if inv.session in sessions] or related or sessions)
+            continue
+        session, mode = identities.pop()
+        if not session or mode != route:
+            unresolved.update(related or sessions)
+            continue
+        if session not in sessions:
+            continue
+        known = _tokens(request.get("usage"))
+        if known is None or request.get("finished") is False or request.get("usage_complete") is False:
+            unresolved.add(session)
+        elif route == "gateway":
+            gateway.add(session)
+        else:
+            recorded.setdefault(session, Counter()).update(known)
+
+    statuses, delta = Counter(), Counter()
+    for session, observed in sessions.items():
+        modes = routes[session]
+        if session in unresolved or modes not in ({"gateway"}, {"external"}):
+            status = "ledger_coverage_unresolved"
+        elif modes == {"gateway"}:
+            status = "covered_by_gateway" if session in gateway else "gateway_ledger_missing"
+        else:
+            status, added = _uncovered(observed, recorded.get(session, Counter()))
+            delta.update(added)
+        statuses[status] += 1
+    report["session_reconciliation"] = dict(statuses)
+    for status in ("ledger_coverage_unresolved", "ledger_exceeds_transcript", "gateway_ledger_missing",
+                   "backfilled", "already_recorded", "covered_by_gateway"):
+        if status in statuses:
+            return status, delta
+    return "no_usage_observed", delta
+
+
+def _reconcile(
+    source: UsageSource, report: dict, sessions: dict[str, Counter], matching: list[dict],
+    owners: dict[str, list[_Invocation]],
+) -> Counter:
+    if report["parse_errors"] or report["unmetered_messages"]:
+        status, delta = "incomplete_transcript", Counter()
+    elif not sessions:
+        status, delta = "no_usage_observed", Counter()
+    elif source.native_root is None:
+        status, delta = _legacy_coverage(source, sessions, matching)
+    else:
+        status, delta = _native_coverage(source, report, sessions, matching, owners)
+    report["reconciliation"] = status
     return delta
 
 
 def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
     """Build a unified reporting snapshot and preserve the original ledger rows."""
+    if not isinstance(cost, dict):
+        raise ValueError("Expected an object for the Host COST ledger")
     requests = cost.get("requests", [])
     if not isinstance(requests, list) or any(not isinstance(row, dict) for row in requests):
         raise ValueError("Invalid Host COST requests")
     if cost.get("view_only") is True:
         raise ValueError("Use the full Host COST ledger for reconciliation")
-    original = cost.get("isolated_usage", {}).get("original_tokens", cost)
+    isolated = cost.get("isolated_usage", {})
+    if not isinstance(isolated, dict) or not isinstance(original := isolated.get("original_tokens", cost), dict):
+        raise ValueError("Invalid Host COST isolated_usage or original_tokens")
     baseline = {key: original.get(key) for key in _TOKEN_FIELDS[:2]}
     if any(value is not None and not _number(value) for value in baseline.values()):
         raise ValueError("Invalid Host COST token totals")
@@ -233,14 +387,17 @@ def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
     delta, by_phase, reports = Counter(), {}, []
     for source in sources:
         workspace = (Path(source.workspace).resolve(), source.runner)
-        owners = set(source.ledger_owners)
+        invocations = _native_invocations(source) if source.native_root is not None else {}
+        owners = set(source.ledger_owners) | invocations.keys()
         if source.source_id in ids or workspace in workspaces or used_owners & owners:
             raise ValueError("Usage source, workspace, and covered ledger owners must be unique")
         ids.add(source.source_id)
         workspaces.add(workspace)
         used_owners.update(owners)
-        report = scan_workspace(source)
-        added = _reconcile(source, report, requests)
+        report, sessions = _scan_workspace(source)
+        matching = [request for request in requests
+                    if isinstance(request.get("owner"), str) and request["owner"] in owners]
+        added = _reconcile(source, report, sessions, matching, invocations)
         report["added_tokens"] = {key: added[key] for key in _TOKEN_FIELDS[:2]}
         delta.update(added)
         phase = by_phase.setdefault(source.phase, Counter())

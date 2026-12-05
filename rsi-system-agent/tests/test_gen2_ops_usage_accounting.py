@@ -1,9 +1,14 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 
 from integrations.gen2_ops.usage_accounting import UsageSource, reconcile_cost, scan_workspace, write_backfill
+from rsi_agent.director_budget import ModelBudget
+from rsi_agent.director_native import _record_subscription_usage
 
 
 def write_jsonl(path, *events):
@@ -34,10 +39,20 @@ class AccountingTests(unittest.TestCase):
                          {"owner": "some-task", "protocol": "responses", "usage": usage_row(10, 2)},
                      ]}
 
-    def codex_rollout(self, source, *events, directory="sessions"):
-        file = source.workspace / f".agent-home/{directory}/2026/12/05/rollout-fixture.jsonl"
-        write_jsonl(file, {"type": "session_meta", "payload": {"id": "session-fixture"}}, *events)
+    def codex_rollout(self, source, *events, directory="sessions", session="session-fixture"):
+        file = source.workspace / f".agent-home/{directory}/2026/12/05/rollout-{session}.jsonl"
+        write_jsonl(file, {"type": "session_meta", "payload": {"id": session}}, *events)
         return file
+
+    def native_invocation(self, source, owner, number, session, auth):
+        directory = source.native_root / owner
+        if number > 1:
+            directory /= f"round-{number}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "SPEC.json").write_text(json.dumps({
+            "owner": owner, "native_invocation": number, "workspace": str(source.workspace), "auth_mode": auth,
+        }))
+        (directory / "EXIT.json").write_text(json.dumps({"session_id": session, "auth_mode": auth}))
 
     def pi_transcript(self, directory="pi-sessions"):
         file = self.pi.workspace / f".agent-home/{directory}/ws/pi.jsonl"
@@ -71,6 +86,20 @@ class AccountingTests(unittest.TestCase):
         self.codex_rollout(self.u, token_event(usage_row(100, 20), None), token_event(usage_row(0, 0), None),
                            token_event(usage_row(10, 2), None))
         self.assertEqual(scan_workspace(self.u)["input_tokens"], 110)
+
+    def test_codex_cumulative_reports_keep_only_delta_tail_not_yet_included(self):
+        self.codex_rollout(
+            self.u,
+            token_event(usage_row(10, 2, 3), usage_row(10, 2, 3)),
+            token_event(None, usage_row(3, 1, 1)),
+            token_event(usage_row(13, 3, 4), usage_row(3, 1, 1)),
+            token_event(None, usage_row(4, 1, 1)),
+            {"type": "token_usage_record", "payload": {"thread_token_usage": usage_row(13, 3, 4)}},
+            token_event(None, usage_row(5, 2, 2)),
+        )
+        result = scan_workspace(self.u)
+        self.assertEqual((result["input_tokens"], result["output_tokens"], result["cached_input_tokens"],
+                          result["model_calls"]), (22, 6, 7, 4))
 
     def test_pi_cache_counts_are_inclusive_and_cost_keeps_provenance(self):
         self.pi_transcript()
@@ -119,6 +148,83 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(result["isolated_usage"]["sources"][0]["reconciliation"], "ledger_coverage_unresolved")
         with self.assertRaises(ValueError):
             reconcile_cost(self.cost, [self.codex, self.codex])
+
+    def test_mixed_subscription_gateway_switch_reconciles_sessions_and_is_idempotent(self):
+        source = replace(self.codex, native_root=self.root / "native")
+        for owner, number, session, auth, tokens in (
+            ("director-1", 1, "subscription-a", "chatgpt", (20, 4)),
+            ("director-1", 2, "gateway-b", "gateway", (30, 6)),
+            ("director-2", 1, "subscription-c", "chatgpt", (10, 2)),
+        ):
+            self.native_invocation(source, owner, number, session, auth)
+            self.codex_rollout(source, token_event(usage_row(*tokens), None), session=session)
+        cost = {"input_tokens": 35, "output_tokens": 7, "requests": [
+            # A legacy gateway row owned by the same director as the prior subscription.
+            {"owner": "director-1", "protocol": "responses", "usage": usage_row(30, 6)},
+            {"owner": "director-2", "protocol": "codex_subscription", "usage": usage_row(5, 1),
+             "session_id": "subscription-c", "native_invocation": 1},
+        ]}
+        for metered in (False, True):
+            selected = replace(source, gateway_metered=metered)
+            result = reconcile_cost(cost, [selected])
+            self.assertEqual((result["input_tokens"], result["output_tokens"]), (60, 12))
+            report = result["isolated_usage"]["sources"][0]
+            self.assertEqual(report["added_tokens"], {"input_tokens": 25, "output_tokens": 5})
+            self.assertEqual(report["session_reconciliation"], {"backfilled": 2, "covered_by_gateway": 1})
+            self.assertEqual(reconcile_cost(result, [selected]), result)
+        historical = reconcile_cost(cost, [replace(source, native_root=None, ledger_owners=("director-2",))])
+        self.assertEqual(historical["input_tokens"], 35)
+        self.assertEqual(historical["isolated_usage"]["sources"][0]["reconciliation"],
+                         "ledger_coverage_unresolved")
+
+    def test_reused_owner_needs_invocation_identity_when_route_alone_is_ambiguous(self):
+        source = replace(self.codex, native_root=self.root / "native")
+        for number in (1, 2):
+            session = f"subscription-{number}"
+            self.native_invocation(source, "director-1", number, session, "chatgpt")
+            self.codex_rollout(source, token_event(usage_row(10, 2), None), session=session)
+        request = {"owner": "director-1", "protocol": "codex_subscription", "usage": usage_row(5, 1)}
+        cost = {"input_tokens": 5, "output_tokens": 1, "requests": [request]}
+        result = reconcile_cost(cost, [source])
+        self.assertEqual(result["input_tokens"], 5)
+        self.assertEqual(result["isolated_usage"]["sources"][0]["session_reconciliation"],
+                         {"ledger_coverage_unresolved": 2})
+        request["native_invocation"] = 2
+        result = reconcile_cost(cost, [source])
+        self.assertEqual((result["input_tokens"], result["output_tokens"]), (20, 4))
+
+    def test_native_accounting_producers_stamp_the_ledger_before_reconciliation(self):
+        root = self.root / "run"
+        source = replace(self.codex, native_root=root / "native")
+        owner = "director-1"
+        self.native_invocation(source, owner, 1, "subscription-fixture", "chatgpt")
+        evidence = source.native_root / owner
+        (evidence / "EXIT.json").write_text(json.dumps({
+            "session_id": "subscription-fixture", "auth_mode": "chatgpt", "usage": usage_row(20, 4),
+        }))
+        config = {"started_epoch": time.time(), "backend": "native", "model": {"name": "fixture"},
+                  "budget": {"deadline_epoch": time.time() + 60, "max_output_tokens": 512}}
+        budget = ModelBudget(root, config)
+        self.addCleanup(budget.close)
+        controller = SimpleNamespace(config=config, state={}, budget=budget)
+        _record_subscription_usage(controller, owner, evidence)
+        budget.owner_invocations[owner] = 2
+        gateway_request = budget.reserve(owner, 48, meter_api=False)
+        self.assertEqual(gateway_request["native_invocation"], 2)
+        row = json.loads((root / "COST.json").read_text())["requests"][0]
+        self.assertEqual((row["session_id"], row["native_invocation"], row["protocol"]),
+                         ("subscription-fixture", 1, "codex_subscription"))
+
+    def test_invalid_cost_objects_and_protocols_are_reported_explicitly(self):
+        self.codex_rollout(self.codex, token_event(usage_row(25, 5), None))
+        for invalid in (None, [], {"original_tokens": None}, {"original_tokens": "legacy-invalid"}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "isolated_usage or original_tokens"):
+                reconcile_cost({**self.cost, "isolated_usage": invalid}, [self.codex])
+        for protocol in ([], {}, 1, None):
+            self.cost["requests"][0]["protocol"] = protocol
+            report = reconcile_cost(self.cost, [self.codex])["isolated_usage"]["sources"][0]
+            self.assertEqual(report["reconciliation"], "ledger_coverage_unresolved")
+            self.assertEqual(report["added_tokens"], {"input_tokens": 0, "output_tokens": 0})
 
     def test_backfill_output_keeps_source_bytes_unchanged(self):
         source = self.root / "run" / "COST.json"

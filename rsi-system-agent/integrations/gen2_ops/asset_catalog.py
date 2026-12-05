@@ -51,6 +51,9 @@ class AssetCatalog:
     ) -> dict:
         if self.blind_mode:
             raise PermissionError("Asset catalog is disabled for blind and replay tasks")
+        if (not all(isinstance(value, str) for value in (query, path_contains))
+                or any(value is not None and not isinstance(value, str) for value in (modality, host))):
+            raise ValueError("Asset search filters must be strings")
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Expected a result limit from 1 to 100")
         if kind not in (None, "model", "dataset"):

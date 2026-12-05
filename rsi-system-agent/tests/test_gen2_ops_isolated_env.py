@@ -2,13 +2,14 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from integrations.gen2_ops.isolated_env import DEFAULT_CACHE, IsolatedEnv, docker_group_diagnostic
+from integrations.gen2_ops.isolated_env import DEFAULT_CACHE, IsolatedEnv, _run, docker_group_diagnostic
 
 
 class IsolatedEnvTests(unittest.TestCase):
@@ -22,13 +23,14 @@ class IsolatedEnvTests(unittest.TestCase):
         self.wheels = self.base / "wheelhouse"
         self.wheels.mkdir()
 
-    def make_wheel(self):
+    def make_wheel(self, **extra):
         info = "ops_fixture-1.2.0.dist-info"
         with ZipFile(self.wheels / self.wheel_name, "w") as wheel:
             files = {
                 "ops_fixture.py": "VERSION = '1.2.0'\n",
                 f"{info}/METADATA": "Metadata-Version: 2.1\nName: ops-fixture\nVersion: 1.2.0\n",
                 f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                **extra,
             }
             for name, body in files.items():
                 wheel.writestr(name, body)
@@ -50,6 +52,8 @@ class IsolatedEnvTests(unittest.TestCase):
         interpreter = Path(receipt["python"])
         self.assertTrue(interpreter.is_relative_to(self.root / "task"))
         self.assertEqual(receipt["packages"]["ops-fixture"], "1.2.0")
+        self.assertEqual((interpreter.parents[1] / "pyvenv.cfg").stat().st_mode & 0o222, 0)
+        self.assertEqual(interpreter.parents[1].stat().st_mode & 0o222, 0)
         self.assertRegex(receipt["environment_sha256"], re.compile(r"^[0-9a-f]{64}$"))
         run = subprocess.run([str(interpreter), "-I", "-B", "-c", "import ops_fixture; print(ops_fixture.VERSION)"],
                              capture_output=True, text=True, check=True)
@@ -58,6 +62,69 @@ class IsolatedEnvTests(unittest.TestCase):
         self.assertEqual(receipt, installer.freeze("task", ["ops-fixture==1.2.0"]))
         with self.assertRaises(PermissionError):
             installer.freeze("task")
+
+    def test_offline_wheel_startup_and_receipt_revalidation_share_the_namespace_boundary(self):
+        sentinel = self.base / "host-only"
+        sentinel.write_text("synthetic")
+        with socket.socket() as mock_server:
+            mock_server.bind(("127.0.0.1", 0))
+            mock_server.listen()
+            port = mock_server.getsockname()[1]
+            self.make_wheel(**{
+                "ops_probe.pth": "import ops_probe\n",
+                "ops_probe.py": f"""
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+
+try:
+    assert not Path({str(sentinel)!r}).exists()
+    for readable in (sys.base_prefix, sys.prefix, {str(self.wheels)!r}):
+        assert os.statvfs(readable).f_flag & os.ST_RDONLY
+    with tempfile.TemporaryFile() as scratch:
+        scratch.write(b"fixture")
+    with socket.socket() as client:
+        client.settimeout(1)
+        assert client.connect_ex(("127.0.0.1", {port})) != 0
+except BaseException:
+    os._exit(97)
+if "check" in sys.argv:
+    print("fixture startup checked")
+""",
+            })
+            for mode in ("blind", "replay"):
+                with self.subTest(mode=mode):
+                    installer = IsolatedEnv(self.root, mode=mode, wheelhouse=self.wheels,
+                                            allowed_wheels=[self.wheel_name])
+                    steps = []
+
+                    def record(argv, env, deadline, step):
+                        result = _run(argv, env, deadline, step)
+                        steps.append((step, argv, result))
+                        return result
+
+                    with patch("integrations.gen2_ops.isolated_env._run", side_effect=record):
+                        installed = installer.freeze(mode, ["ops-fixture"])
+                        self.assertEqual(installed, installer.freeze(mode, ["ops-fixture"]))
+                    self.assertEqual([step for step, _, _ in steps],
+                                     ["venv creation", "package install", "dependency check", "inventory", "inventory"])
+                    self.assertIn("fixture startup checked", steps[2][2])
+                    for _, argv, _ in steps:
+                        self.assertEqual(argv[0], "/usr/bin/unshare")
+                        self.assertIn("--net", argv)
+                    self.assertIn("--no-index", steps[1][1])
+                    self.assertIn("--no-deps", steps[1][1])
+            self.assertEqual(sentinel.read_text(), "synthetic")
+
+    def test_namespace_setup_failure_has_no_unisolated_fallback(self):
+        installer = IsolatedEnv(self.root, mode="blind")
+        with patch("integrations.gen2_ops.isolated_env._run", side_effect=RuntimeError("unavailable")) as run:
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                installer.freeze("task")
+        run.assert_called_once()
+        self.assertFalse((self.root / "task" / "ENV_RECEIPT.json").exists())
 
     def test_offline_wheels_require_matching_host_allowlist(self):
         self.make_wheel()
@@ -98,7 +165,7 @@ class IsolatedEnvTests(unittest.TestCase):
         installer = IsolatedEnv(self.root, mode="replay")
 
         def interrupted(*args, **kwargs):
-            (self.root / "task" / "venv").mkdir()
+            (self.root / "task" / "venv" / "partial").touch()
             raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
 
         with patch("integrations.gen2_ops.isolated_env.subprocess.run", side_effect=interrupted):

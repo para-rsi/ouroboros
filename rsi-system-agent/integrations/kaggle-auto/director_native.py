@@ -433,16 +433,20 @@ def _record_subscription_usage(controller, owner, evidence_dir):
         sess_watermark = {k: raw_usage[k] for k in usage_keys if type(raw_usage.get(k)) is int}
     model_name = controller.config['model']['name']
     spec_path = ev / 'SPEC.json'
+    invocation = None
     if spec_path.is_file():
         try:
-            model_name = read_json(spec_path).get('model') or model_name
+            usage_spec = read_json(spec_path)
+            model_name = usage_spec.get('model') or model_name
+            invocation = usage_spec.get('native_invocation')
         except (OSError, ValueError):
             pass
     ended = time.time()
     started = max(0.0, ended - float(receipt.get('seconds') or 0.0))
     if controller.budget.record_external_usage(owner, model_name, usage_to_record,
                                          upstream='codex_subscription',
-                                         started_epoch=started, ended_epoch=ended):
+                                         started_epoch=started, ended_epoch=ended,
+                                         session_id=sess_id, native_invocation=invocation):
         recorded.append(key)
         if isinstance(sess_id, str) and sess_id and sess_watermark:
             controller.state.setdefault('subscription_session_usage', {})[sess_id] = sess_watermark
@@ -500,7 +504,7 @@ def start(controller, owner, role, workspace, prompt, output, entry, fixture=Non
     base_readonly = [str(controller.root / 'inputs')]
     model_cfg = controller._resolve_model_cfg(role, entry)
     auth_mode = model_cfg.get('auth_mode') or controller.config.get('native', {}).get('codex_auth_mode') or 'gateway'
-    spec = {'backend': controller.config['backend'], 'owner': owner, 'role': role,
+    spec = {'backend': controller.config['backend'], 'owner': owner, 'role': role, 'native_invocation': invocation,
             'workspace': str(workspace), 'output': str(output), 'evidence': str(evidence),
             'session': entry['session'],
             'model': model_cfg['name'],
@@ -580,6 +584,7 @@ def start(controller, owner, role, workspace, prompt, output, entry, fixture=Non
     controller.budget.owner_phases[owner] = entry.get('phase', 'research')
     controller.budget.owner_deadlines[owner]=entry['deadline_epoch']
     controller.budget.owner_workspaces[owner]=str(workspace)
+    controller.budget.owner_invocations[owner]=invocation
     command = [sys.executable, '-m', 'rsi_agent.director_native', str(evidence / 'SPEC.json')]
     with (evidence / 'helper.log').open('a') as log:
         process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)

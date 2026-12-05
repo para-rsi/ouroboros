@@ -61,3 +61,10 @@ class AssetCatalogTests(unittest.TestCase):
         for kwargs in ({"max_bytes": -1}, {"min_bytes": 2, "max_bytes": 1}, {"limit": 101}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.catalog.search(**kwargs)
+
+    def test_filter_type_errors_are_clear_and_blind_permission_has_priority(self):
+        for field, value in (("query", None), ("modality", []), ("host", 0), ("path_contains", {})):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "must be strings"):
+                self.catalog.search(**{field: value})
+        with self.assertRaises(PermissionError):
+            AssetCatalog(self.path, blind_mode=True).search(query=[])

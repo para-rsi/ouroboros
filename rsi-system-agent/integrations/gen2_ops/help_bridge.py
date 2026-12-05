@@ -41,13 +41,11 @@ def _safe_identifier(value: str) -> str:
 
 class HelpBridge:
     def __init__(self, run_root: str | Path):
-        self.run_root = Path(run_root)
-
-    def _ledger(self) -> Path:
-        path = _protocol().resolve_jsonl_path(self.run_root)
-        if path.name != "HELP_REQUESTS.jsonl" or path.parent.name != "control":
-            raise ValueError("Expected a run root or a control/HELP_REQUESTS.jsonl ledger")
-        return path
+        # Legacy callers explicitly pass <competition>/run.
+        path = Path(run_root)
+        if path.is_symlink():
+            raise ValueError("Expected the Host run directory itself")
+        self.run_root = path.resolve()
 
     def request_help(
         self, *, task_id: str, invocation: int, reason: str, unblock_steps: str = "",
@@ -62,24 +60,18 @@ class HelpBridge:
         if not isinstance(reason, str) or not reason.strip() or not isinstance(unblock_steps, str):
             raise ValueError("Expected a reason and optional unblock steps")
 
-        path = self._ledger()
         protocol = _protocol()
         try:
-            # Surface corruption before adding a request, using the operator CLI's strict fold.
-            existing = protocol.load_help_requests(path, strict=True)
             record = protocol.build_help_request(
                 task_id, {"native_invocations": invocation, "task": {"line_id": line_id}},
                 {"reason": reason, "next_plan": unblock_steps,
                  "plan_outcome": {"evidence_refs": evidence_refs}},
-                run_root=path.parent.parent,
+                run_root=self.run_root,
             )
-            previous = next((row for row in existing if row["request_id"] == record["request_id"]), None)
-            if previous is None:
-                record, created = protocol.append_help_request(
-                    path.parent.parent, {**record, "boss_approved": False},
-                )
-            else:
-                record, created = previous, False
+            refs = [ref for ref in evidence_refs if isinstance(ref, str)] if isinstance(evidence_refs, list) else []
+            record, created = protocol.append_scoped_help_request(
+                self.run_root, record, [line_id, reason, unblock_steps, refs],
+            )
         except (OSError, ValueError):
             raise ValueError("Unable to record help request in the Host ledger") from None
         return {"request_id": record["request_id"], "created": created,
@@ -90,7 +82,7 @@ class HelpBridge:
         request_id = _safe_identifier(request_id)
         protocol = _protocol()
         try:
-            records = protocol.load_help_requests(self._ledger(), strict=True)
+            records = protocol.load_help_requests(protocol.scoped_help_path(self.run_root), strict=True)
         except (OSError, ValueError):
             raise ValueError("Unable to read the Host help ledger") from None
         for record in records:

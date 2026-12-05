@@ -71,6 +71,15 @@ class CriticTests(unittest.TestCase):
         self.assertEqual(result["probes"][0]["expected_signal"], "Intersection is empty")
         self.assertNotIn("tools", self.calls[0][2])
 
+    def test_legacy_kaggle_json_key_is_redacted_in_loopback_request_body(self):
+        secret = "fixture-legacy-review-value"
+        context = "Found config " + json.dumps({"key": secret, "username": "fixture-account"})
+        self.review(context=context)
+        body = json.dumps(self.calls[0][2])
+        self.assertNotIn(secret, body)
+        self.assertIn("fixture-account", body)
+        self.assertIn("[REDACTED]", body)
+
     def test_trigger_or_split_and_different_family(self):
         with self.assertRaises(PermissionError):
             self.review(stalled_rounds=1)

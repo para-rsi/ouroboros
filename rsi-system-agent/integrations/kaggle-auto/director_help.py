@@ -5,13 +5,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 import datetime as dt
 import fcntl
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import tempfile
 import time
+import uuid
 
 try:
     from rsi_agent.bridge import write_json as _bridge_write_json
@@ -72,6 +75,8 @@ _HOST_EVAL_OR_TOOLING_RE = re.compile(
 
 # Unified credential redaction patterns (always applied BEFORE any truncation).
 _CREDENTIAL_PATTERNS = (
+    # The legacy kaggle.json stores its API key under a standalone JSON "key".
+    (re.compile(r'("key"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"[REDACTED]"'),
     # HTTP Cookie / Set-Cookie headers or dict/JSON entries (supports multi-pair "k=v; k2=v2").
     (
         re.compile(
@@ -251,14 +256,34 @@ def _lock_path_for(jsonl_path: Path) -> Path:
     return jsonl_path.parent / Path(HELP_REQUESTS_LOCK_REL).name
 
 
+def scoped_help_path(run_root: Path) -> Path:
+    """Use only the control ledger under the Host's canonical run root."""
+    if run_root.resolve() != run_root:
+        raise ValueError('Help run root no longer resolves to the bound path')
+    path = _help_file_path(run_root)
+    for target, is_expected_type in (
+        (run_root, stat.S_ISDIR), (path.parent, stat.S_ISDIR),
+        (path, stat.S_ISREG), (_lock_path_for(path), stat.S_ISREG),
+    ):
+        try:
+            mode = target.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not is_expected_type(mode):
+            raise ValueError('Help ledger and lock must use regular paths inside the bound run')
+    return path
+
+
 @contextmanager
-def _help_lock(jsonl_path: Path):
+def _help_lock(jsonl_path: Path, *, scoped: bool = False):
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     lock_p = _lock_path_for(jsonl_path)
-    with lock_p.open('a', encoding='utf-8') as fh:
+    flags = os.O_NOFOLLOW if scoped else 0
+    fd = os.open(lock_p, os.O_CREAT | os.O_RDWR | flags, 0o600)
+    with os.fdopen(fd, 'r+b') as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
-            yield
+            yield fh
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
@@ -360,6 +385,9 @@ def _finalize_folded_record(rec: dict) -> dict:
         rec.pop('boss_approval_missing', None)
         rec.pop('unapproved_status', None)
 
+    if rec.get('superseded_by'):
+        rec.update(status='dismissed', boss_approved=False, resume_hint=None)
+
     # Severe #1: Always redact on read (covers in-place manual edits) BEFORE any truncation.
     if rec.get('blocker_summary') is not None:
         rec['blocker_summary'] = redact_credentials(rec['blocker_summary'], max_len=400)
@@ -440,7 +468,11 @@ def load_help_requests(jsonl_path: str | Path, *, strict: bool = False) -> list[
 
         # Support task_id-only resolution lines (resolves matching open requests for that task).
         if not req_id and tid:
-            matched = [by_id[k] for k in order if by_id[k].get('task_id') == tid and by_id[k].get('status') == 'open']
+            matched = [
+                rec for rec in by_id.values()
+                if rec.get('task_id') == tid and rec.get('status') == 'open'
+                and 'blocker_group' not in rec
+            ]
             if matched and status != 'open':
                 for rec in matched:
                     _merge_record_patch(rec, obj, status, skip_request_id=True)
@@ -489,6 +521,38 @@ def append_help_request(run_root: str | Path, record: dict) -> tuple[dict, bool]
                 return row, False
         _append_lines_atomic(path, [json.dumps(record, ensure_ascii=False)])
     return record, True
+
+
+def append_scoped_help_request(run_root: Path, record: dict, blocker: list) -> tuple[dict, bool]:
+    """Replace the current blocker and its approval atomically when its full content changes."""
+    path = scoped_help_path(run_root)
+    with _help_lock(path, scoped=True) as lock:
+        existing = load_help_requests(scoped_help_path(run_root), strict=True)
+        # A private key in the shared lock lets us compare the full request across Host
+        # restarts without retaining unbounded text or a guessable digest of credentials.
+        key = lock.read()
+        if not key:
+            key = secrets.token_bytes(32)
+            os.fchmod(lock.fileno(), 0o600)
+            lock.write(key)
+            lock.flush()
+            os.fsync(lock.fileno())
+        digest = hmac.digest(key, json.dumps(blocker).encode(), 'sha256').hex()
+        group = record['request_id']
+        previous = next(
+            (row for row in reversed(existing) if row.get('blocker_group', row['request_id']) == group),
+            None,
+        )
+        if previous is not None and previous.get('blocker_digest') == digest:
+            return previous, False
+        current = {**record, 'blocker_group': group, 'blocker_digest': digest, 'boss_approved': False}
+        patches = []
+        if previous is not None:
+            current['request_id'] = f'help-{uuid.uuid4().hex}'
+            patches.append({'request_id': previous['request_id'], 'status': 'dismissed',
+                            'superseded_by': current['request_id']})
+        _append_lines_atomic(path, [json.dumps(row, ensure_ascii=False) for row in (*patches, current)])
+        return current, True
 
 
 def resolve_jsonl_path(target: str | Path) -> Path:
@@ -548,7 +612,10 @@ def resolve_help_request(
         records = load_help_requests(path, strict=True)
         matches = [
             r for r in records
-            if r.get('status') == 'open' and (r.get('request_id') == target_id or r.get('task_id') == target_id)
+            if r.get('status') == 'open' and (
+                r.get('request_id') == target_id
+                or ('blocker_group' not in r and r.get('task_id') == target_id)
+            )
         ]
         if not matches:
             raise KeyError(f'No open help request matching {target_id!r} in {path}')
@@ -667,12 +734,16 @@ def _build_live_payload(controller, records: list[dict]) -> dict:
                     'resolution': res_clean,
                     'resume_hint': hint_clean,
                 }
+                if 'blocker_group' in rec:
+                    pending_item['requires_request_id'] = True
                 if can_redispatch:
                     pending_item['resumable_startpoint'] = _resumable_startpoint(controller, rec)
                     pending_item['action_hint'] = (
                         f'Unblocked by operator; re-dispatch with a new task_id (e.g. {tid}-resume) '
                         f'reusing line_id and startpoint=resumable_startpoint.'
                     )
+                    if pending_item.get('requires_request_id'):
+                        pending_item['action_hint'] += f' Set resumes_help_request_id={req_id}.'
                 resolved_pending.append(pending_item)
     return {
         'schema_version': 1,
@@ -927,7 +998,7 @@ def mark_help_requests_resumed(controller, task: dict, entry: dict) -> list[str]
             ws_match = bool(src_resolved and item_ws and item_ws != common_sp and src_resolved == item_ws)
             line_match = bool(line_id and item_line and line_id == item_line)
             explicit_match = bool(explicit_req and explicit_req == req_id)
-            if explicit_match or line_match or ws_match:
+            if explicit_match or (not item.get('requires_request_id') and (line_match or ws_match)):
                 resumed_map[req_id] = {
                     'resumed_by_task_id': tid,
                     'epoch': round(time.time(), 3),
