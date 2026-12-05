@@ -574,6 +574,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             summary or '-', str(ws),
         )))
     # Include terminal refuted/failed/blocked/stopped/budget_exhausted tasks with no candidate so peers see dead ends and partial work.
+    from rsi_agent import director_help
     offset = len(entries)
     for tid, t_entry in state.get('tasks', {}).items():
         if tid in cand_tids or t_entry.get('status') not in TERMINAL:
@@ -581,7 +582,8 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
         ret = t_entry.get('return') or {}
         line = (t_entry.get('task') or {}).get('line_id', tid)
         st_lbl = str(t_entry.get('status') or '-')
-        raw_sum = str(ret.get('reason') or ret.get('conclusion') or st_lbl).replace('\n', ' ').replace('|', '/')
+        raw_note = ret.get('reason') or ret.get('conclusion') or st_lbl
+        raw_sum = director_help.redact_credentials(raw_note).replace('|', '/')
         if st_lbl == 'refuted':
             prefix = '[REFUTED] '
         elif ret.get('outcome_group') == 'INFRA_CTRL':

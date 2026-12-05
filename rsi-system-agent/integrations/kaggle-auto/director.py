@@ -1351,6 +1351,8 @@ class Controller:
                                     self.event('selection.promoted_from_saved', {'reason': str(error), 'task_id': self.state['selection']['task_id'], 'status': 'failed'})
                                 else:
                                     self.finish('failed', str(error))
+                    if self.state['status'] == 'running':
+                        self.sync_help_requests(wake_director=True)
                     active = (
                         any(e['status'] in ('running', 'pending', 'evaluating') for e in self.state['tasks'].values())
                         or any(isinstance(j, dict) and j.get('status') == 'running'
@@ -1381,7 +1383,8 @@ class Controller:
                 if self.state['status'] == 'running' and (self.state['phase']=='research' or self.config['condition'] in ('S','I')):
                     self.start_pending()
                 if self.state['status'] == 'running':
-                    self.sync_help_requests(wake_director=True)
+                    if self.config['condition'] != 'D':
+                        self.sync_help_requests(wake_director=False)
                     self.poll_async_research()
                     self.plugins.dispatch_hook('on_tick', self)
                 self.publish_live()

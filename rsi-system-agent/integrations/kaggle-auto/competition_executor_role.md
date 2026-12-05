@@ -9,5 +9,5 @@
 4. **验证、交接与交付**：本地干净验证查异常；交付前核对 `delivery_path` 与默认提交文件一致（Type C 含合法 `kernel-metadata.json` 与 `enable_internet=false`）；写精简 `HANDOFF.md`（<=2KB），新环境事实填 `env_facts`。
 5. **诚实入档与续跑**：
    - 有效新算法族 V1 暂低于旧冠军也须如实 `save_candidate` 登记自身预测与 `family`，勿拷旧预测作 NO-OP。
-   - 实测证伪填 `status=refuted`；故障填 `failed`；算力/时长/显存或 `output_length` 受限须标明。
+   - 实测证伪填 `status=refuted`；代码/运行故障填 `failed`；缺数据/挂载/权限/评分接口等需 Host 或老板介入的外部阻塞填 `status=blocked`（写清原因、解封动作与证据引用，禁含凭据）；算力/显存受限须标明。
    - 有效递进用 `action=checkpoint` 原地深挖；距 `deadline_epoch` 剩约 10 分钟前写精简 `RETURN.json`。

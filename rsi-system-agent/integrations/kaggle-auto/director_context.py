@@ -180,11 +180,19 @@ def _slim_competition_feedback(controller, feedback, candidate_pool=None):
             cand = ret.get('candidate') if isinstance(ret.get('candidate'), dict) else None
             dv = ret.get('delivery_validation') if isinstance(ret.get('delivery_validation'), dict) else None
             r_slim = {'status': ret.get('status')}
+            is_blocked_ret = ret.get('status') == 'blocked'
             if ret.get('conclusion'):
-                r_slim['conclusion'] = str(ret['conclusion'])[:240]
+                r_slim['conclusion'] = (
+                    director_help.redact_credentials(ret['conclusion'], max_len=240)
+                    if is_blocked_ret else str(ret['conclusion'])[:240]
+                )
             if ret.get('reason'):
-                r_slim['reason'] = str(ret['reason'])[:160]
-            np_txt = _clean_next_plan(ret.get('next_plan'), max_len=300)
+                r_slim['reason'] = (
+                    director_help.redact_credentials(ret['reason'], max_len=160)
+                    if is_blocked_ret else str(ret['reason'])[:160]
+                )
+            np_src = director_help.redact_credentials(ret.get('next_plan')) if (is_blocked_ret and ret.get('next_plan')) else ret.get('next_plan')
+            np_txt = _clean_next_plan(np_src, max_len=300)
             if np_txt:
                 r_slim['next_plan'] = np_txt
             if ret.get('native_interruption'):
@@ -220,11 +228,14 @@ def _slim_competition_feedback(controller, feedback, candidate_pool=None):
         res = ((ret.get('evaluation') or {}).get('results'))
         if isinstance(res, dict) and primary_metric in res and type(res[primary_metric]) in (int, float) and math.isfinite(res[primary_metric]):
             row['score'] = res[primary_metric]
-        # Preserve failure/block reason verbatim for non-completed tasks so Director never re-dispatches dead ends.
+        # Preserve failure/block reason verbatim (redacted for blocked) so Director never re-dispatches dead ends.
         raw_note = (ret.get('reason') or ret.get('conclusion')) if st != 'completed' else (ret.get('conclusion') or ret.get('reason'))
         if raw_note:
             cap = 160 if st != 'completed' else 100
-            row['summary'] = str(raw_note).replace('\n', ' ')[:cap]
+            if st == 'blocked':
+                row['summary'] = director_help.redact_credentials(raw_note, max_len=cap)
+            else:
+                row['summary'] = str(raw_note).replace('\n', ' ')[:cap]
         ex = view.get('execution') if isinstance(view.get('execution'), dict) else {}
         if ex.get('partial_files'):
             row['partial_files'] = list(ex['partial_files'][:6])
@@ -233,11 +244,12 @@ def _slim_competition_feedback(controller, feedback, candidate_pool=None):
     slim_fb = {}
     for tid, view in active_items:
         slim_fb[tid] = _compact_view(view, is_terminal=False)
+    can_redispatch_help = bool((help_ctx or {}).get('can_redispatch', True))
     for _, tid, view in terminal_items:
         if tid in recent_tids:
             slim_row = _compact_view(view, is_terminal=True)
             if tid in pending_resume_tids:
-                slim_row['help_request_status'] = 'resolved_pending_resume'
+                slim_row['help_request_status'] = 'resolved_pending_resume' if can_redispatch_help else 'resolved'
             slim_fb[tid] = slim_row
         else:
             slim_fb[tid] = _one_line_terminal(view)
@@ -704,14 +716,18 @@ def compact_return(controller, value):
     results=evaluation.get('results') or {}
     config=evaluation.get('config') or {}
     delivery=value.get('delivery_validation') or {}
-    return {'status':value.get('status'),'reason':str(value.get('reason',''))[:400],
-        'conclusion':str(value.get('conclusion',''))[:900],
+    is_blocked = value.get('status') == 'blocked'
+    reason_val = director_help.redact_credentials(value.get('reason', ''), max_len=400) if is_blocked else str(value.get('reason',''))[:400]
+    conc_val = director_help.redact_credentials(value.get('conclusion', ''), max_len=900) if is_blocked else str(value.get('conclusion',''))[:900]
+    nplan_val = director_help.redact_credentials(value.get('next_plan', ''), max_len=600) if is_blocked else str(value.get('next_plan',''))[:600]
+    return {'status':value.get('status'),'reason':reason_val,
+        'conclusion':conc_val,
         'native_interruption':value.get('native_interruption'),
         'candidate':value.get('candidate'),'host_evaluation':value.get('host_evaluation'),
         'evaluation':{'config':{k:config[k] for k in ('metric','mode','receipt') if k in config},
             'results':{k:v for k,v in results.items() if v is None or type(v) in (int,float,bool) or isinstance(v,str) and len(v)<160}},
         'delivery_validation':{'valid':delivery.get('valid'),'reason':str(delivery.get('reason',''))[:300]},
-        'next_plan':str(value.get('next_plan',''))[:600],
+        'next_plan':nplan_val,
         'summary_scope':'Prompt projection only; full return remains in live state and original task records.'}
 
 

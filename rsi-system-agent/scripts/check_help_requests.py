@@ -2,8 +2,10 @@
 """Zero-token remote check (and optional resolve) CLI for RSI help requests.
 
 Check mode exit codes (designed for Mac SSH pre-check automation):
-  - 0: Wakeup needed — at least one `open` help request exists, OR an error/exception occurred
-       (missing target path, unreadable file, malformed JSONL, unexpected exception).
+  - 0: Wakeup needed — at least one `open` help request exists (including sensitive items
+       missing `boss_approved: true`), OR an error/exception occurred (missing target path,
+       ELOOP/ENOTDIR, non-regular log path, empty/truncated log, invalid status, malformed
+       JSONL, unreadable file, unexpected exception).
   - 1: Healthy / no-op — all targets exist, parsed cleanly, and 0 `open` help requests remain.
 
 Examples:
@@ -16,35 +18,28 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
-import re
+import stat
 import sys
 import time
 
 HELP_REQUESTS_REL = Path('control') / 'HELP_REQUESTS.jsonl'
-HELP_REQUESTS_LOCK_NAME = 'HELP_REQUESTS.lock'
 
-_CREDENTIAL_PATTERNS = (
-    (re.compile(r'(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s,;\]"\']+'), r'\1[REDACTED]'),
-    (re.compile(r'(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}'), r'\1[REDACTED]'),
-    (re.compile(r'(https?://)([^/\s:@]+):([^/\s@]+)@'), r'\1[REDACTED]:[REDACTED]@'),
-    (re.compile(r'\b(?:sk|pk)-[A-Za-z0-9_-]{12,}\b'), '[REDACTED]'),
-    (re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{12,}\b'), '[REDACTED]'),
-    (re.compile(r'\bhf_[A-Za-z0-9]{12,}\b'), '[REDACTED]'),
-    (re.compile(r'\bKGAT_[A-Za-z0-9_-]{8,}\b'), '[REDACTED]'),
-    (re.compile(r'\bAIza[0-9A-Za-z_-]{20,}\b'), '[REDACTED]'),
-    (
-        re.compile(
-            r'(?i)\b((?:kaggle_key|kaggle_token|api_key|apikey|access_token|auth_token|'
-            r'secret_key|client_secret|password|passwd|pwd|private_key|token|secret)\s*[:=]\s*)'
-            r'(?:"[^"]*"|\'[^\']*\'|[^\s,;\]}]+)'
-        ),
-        r'\1[REDACTED]',
-    ),
-)
+
+def _load_director_help():
+    module_path = Path(__file__).resolve().parent.parent / 'integrations' / 'kaggle-auto' / 'director_help.py'
+    spec = importlib.util.spec_from_file_location('_rsi_director_help', module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Unable to load director_help module from {module_path}')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_DH = _load_director_help()
 
 
 def _utc_iso(epoch: float | None = None) -> str:
@@ -53,62 +48,23 @@ def _utc_iso(epoch: float | None = None) -> str:
 
 
 def _redact(text: object, max_len: int = 300) -> str:
-    cleaned = '' if text is None else str(text)
-    for pattern, repl in _CREDENTIAL_PATTERNS:
-        cleaned = pattern.sub(repl, cleaned)
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    if max_len > 0 and len(cleaned) > max_len:
-        cleaned = cleaned[: max(0, max_len - 3)].rstrip() + '...'
-    return cleaned
+    return _DH.redact_credentials(text, max_len=max_len)
 
 
 def load_help_requests_strict(jsonl_path: Path) -> list[dict]:
-    """Read and fold HELP_REQUESTS.jsonl strictly (raise ValueError on any malformed entry)."""
-    text = jsonl_path.read_text(encoding='utf-8')
-    by_id: dict[str, dict] = {}
-    order: list[str] = []
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError as exc:
-            raise ValueError(f'{jsonl_path}:{lineno}: invalid JSON: {exc}') from exc
-        if not isinstance(obj, dict):
-            raise ValueError(f'{jsonl_path}:{lineno}: expected JSON object')
-        status = str(obj.get('status') or '').strip().lower()
-        req_id = str(obj.get('request_id') or '').strip()
-        tid = str(obj.get('task_id') or '').strip()
-        if not status or (not req_id and not tid):
-            raise ValueError(f'{jsonl_path}:{lineno}: missing status or request_id/task_id')
+    """Read and fold HELP_REQUESTS.jsonl strictly using the shared director_help rules."""
+    return _DH.load_help_requests(jsonl_path, strict=True)
 
-        if not req_id and tid:
-            matched = [by_id[k] for k in order if by_id[k].get('task_id') == tid and by_id[k].get('status') == 'open']
-            if matched and status != 'open':
-                for rec in matched:
-                    for key, val in obj.items():
-                        if key == 'request_id':
-                            continue
-                        if val is not None or key == 'status':
-                            rec[key] = val
-                    rec['status'] = status
-                continue
-            req_id = f'help-{tid}'
 
-        if req_id in by_id:
-            rec = by_id[req_id]
-            for key, val in obj.items():
-                if val is not None or key == 'status':
-                    rec[key] = val
-            rec['status'] = status
-        else:
-            rec = dict(obj)
-            rec['request_id'] = req_id
-            rec['status'] = status
-            by_id[req_id] = rec
-            order.append(req_id)
-    return [by_id[k] for k in order]
+def _probe_help_file(candidate: Path) -> Path | None:
+    """Explicitly stat a candidate log path; only FileNotFoundError means 'not yet created'."""
+    try:
+        st = os.stat(candidate)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f'Help requests path is not a regular file: {candidate}')
+    return candidate
 
 
 def discover_help_files(targets: list[str]) -> list[Path]:
@@ -119,37 +75,35 @@ def discover_help_files(targets: list[str]) -> list[Path]:
     seen: set[Path] = set()
 
     def _add(p: Path) -> None:
-        rp = p.resolve()
+        rp = p.resolve(strict=True)
         if rp not in seen:
             seen.add(rp)
             found.append(rp)
 
     for raw in targets:
         p = Path(raw)
-        if not p.exists():
-            raise FileNotFoundError(f'Target path does not exist: {p}')
-        if p.is_file():
+        st = os.stat(p)
+        if stat.S_ISREG(st.st_mode):
             _add(p)
             continue
-        if not p.is_dir():
-            raise ValueError(f'Target path is neither file nor directory: {p}')
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f'Target path is neither regular file nor directory: {p}')
 
-        direct = p / HELP_REQUESTS_REL
-        nested_run = p / 'run' / HELP_REQUESTS_REL
-        if direct.is_file():
-            _add(direct)
-        if nested_run.is_file():
-            _add(nested_run)
+        for candidate in (p / HELP_REQUESTS_REL, p / 'run' / HELP_REQUESTS_REL):
+            probed = _probe_help_file(candidate)
+            if probed is not None:
+                _add(probed)
 
         for child in sorted(p.iterdir()):
-            if not child.is_dir() or child.name.startswith('.') or child.name == '_source':
+            if child.name.startswith('.') or child.name == '_source':
                 continue
-            c_run = child / 'run' / HELP_REQUESTS_REL
-            c_dir = child / HELP_REQUESTS_REL
-            if c_run.is_file():
-                _add(c_run)
-            elif c_dir.is_file():
-                _add(c_dir)
+            child_st = os.stat(child)
+            if not stat.S_ISDIR(child_st.st_mode):
+                continue
+            for candidate in (child / 'run' / HELP_REQUESTS_REL, child / HELP_REQUESTS_REL):
+                probed = _probe_help_file(candidate)
+                if probed is not None:
+                    _add(probed)
     return found
 
 
@@ -165,68 +119,26 @@ def _run_label(jsonl_path: Path) -> str:
         return str(jsonl_path)
 
 
-def _resolve_target_jsonl(target: str) -> Path:
-    p = Path(target)
-    if p.is_file():
-        return p
-    if (p / HELP_REQUESTS_REL).is_file():
-        return p / HELP_REQUESTS_REL
-    if (p / 'run' / HELP_REQUESTS_REL).is_file():
-        return p / 'run' / HELP_REQUESTS_REL
-    raise FileNotFoundError(f'HELP_REQUESTS.jsonl not found under: {p}')
-
-
 def _do_resolve(args: argparse.Namespace) -> int:
     try:
-        path = _resolve_target_jsonl(args.resolve)
-        lock_p = path.parent / HELP_REQUESTS_LOCK_NAME
-        with lock_p.open('a', encoding='utf-8') as lock_fh:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-            try:
-                records = load_help_requests_strict(path)
-                matches = [
-                    r for r in records
-                    if r.get('status') == 'open'
-                    and (r.get('request_id') == args.id or r.get('task_id') == args.id)
-                ]
-                if not matches:
-                    print(f'[HELP_RESOLVE ERROR] No open help request matching {args.id!r} in {path}', file=sys.stderr)
-                    return 2
-                for rec in matches:
-                    if rec.get('requires_boss_approval') and args.status == 'resolved' and not args.boss_approved:
-                        print(
-                            f"[HELP_RESOLVE BLOCKED] {rec['request_id']} ({rec.get('task_id')}) requires explicit "
-                            f'boss approval; pass --boss-approved only after boss approves.',
-                            file=sys.stderr,
-                        )
-                        return 2
-                ts = time.time()
-                iso = _utc_iso(ts)
-                with path.open('a', encoding='utf-8') as fh:
-                    for rec in matches:
-                        patch = {
-                            'schema_version': 1,
-                            'request_id': rec['request_id'],
-                            'task_id': rec.get('task_id'),
-                            'status': args.status,
-                            'resolution': _redact(args.resolution, 500) if args.resolution else None,
-                            'resolved_by': _redact(args.by or 'operator', 80),
-                            'resolved_at': iso,
-                            'resolved_epoch': round(ts, 3),
-                            'resume_hint': _redact(args.resume_hint, 400) if args.resume_hint else None,
-                        }
-                        if rec.get('requires_boss_approval') and args.boss_approved:
-                            patch['boss_approved'] = True
-                        fh.write(json.dumps(patch, ensure_ascii=False) + '\n')
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            finally:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        ids = ','.join(str(r['request_id']) for r in matches)
+        updated = _DH.resolve_help_request(
+            args.resolve,
+            args.id,
+            resolution=args.resolution,
+            resolved_by=args.by or 'operator',
+            resume_hint=args.resume_hint,
+            status=args.status,
+            boss_approved=bool(args.boss_approved),
+        )
+        ids = ','.join(str(r['request_id']) for r in updated)
+        path = _DH.resolve_jsonl_path(args.resolve)
         print(f'[HELP_RESOLVE OK] status={args.status} ids={ids} file={path}')
         return 0
+    except PermissionError as exc:
+        print(f'[HELP_RESOLVE BLOCKED] {_redact(exc, 300)}', file=sys.stderr)
+        return 2
     except Exception as exc:
-        print(f'[HELP_RESOLVE ERROR] {type(exc).__name__}: {exc}', file=sys.stderr)
+        print(f'[HELP_RESOLVE ERROR] {type(exc).__name__}: {_redact(exc, 300)}', file=sys.stderr)
         return 2
 
 
@@ -243,7 +155,7 @@ def _do_check(targets: list[str], *, as_json: bool = False) -> int:
             for rec in records:
                 st = str(rec.get('status') or '').lower()
                 if st == 'open':
-                    open_items.append({
+                    item = {
                         'run': run_lbl,
                         'file': str(fpath),
                         'request_id': rec.get('request_id'),
@@ -254,7 +166,10 @@ def _do_check(targets: list[str], *, as_json: bool = False) -> int:
                         'created_at': rec.get('created_at'),
                         'blocker_summary': _redact(rec.get('blocker_summary') or '', 220),
                         'unblock_steps': _redact(rec.get('unblock_steps') or '', 260),
-                    })
+                    }
+                    if rec.get('boss_approval_missing'):
+                        item['boss_approval_missing'] = True
+                    open_items.append(item)
                 elif st == 'resolved':
                     resolved_count += 1
                 else:
@@ -277,7 +192,12 @@ def _do_check(targets: list[str], *, as_json: bool = False) -> int:
                     f'resolved={resolved_count} files={len(files)}'
                 )
                 for item in open_items:
-                    boss_tag = ' [BOSS_APPROVAL]' if item['requires_boss_approval'] else ''
+                    if item.get('boss_approval_missing'):
+                        boss_tag = ' [BOSS_APPROVAL_MISSING]'
+                    elif item['requires_boss_approval']:
+                        boss_tag = ' [BOSS_APPROVAL]'
+                    else:
+                        boss_tag = ''
                     print(
                         f"  - [{item['run']}] {item['request_id']} task={item['task_id']} "
                         f"owner={item['action_owner']}{boss_tag} at={item['created_at']}"
@@ -304,15 +224,16 @@ def _do_check(targets: list[str], *, as_json: bool = False) -> int:
             )
         return 1
     except Exception as exc:
+        err_msg = _redact(exc, 300)
         if as_json:
             print(json.dumps({
                 'status': 'error',
                 'checked_at': now_utc,
                 'error_type': type(exc).__name__,
-                'error': str(exc),
+                'error': err_msg,
             }, ensure_ascii=False))
         else:
-            print(f'[HELP_CHECK ERROR {now_utc}] {type(exc).__name__}: {exc}')
+            print(f'[HELP_CHECK ERROR {now_utc}] {type(exc).__name__}: {err_msg}')
         return 0
 
 
