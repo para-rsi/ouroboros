@@ -5,13 +5,75 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 
+def _build_deadline_selection_alert(
+    fs_status: Dict[str, Any],
+    *,
+    competition: str = "",
+) -> Dict[str, str] | None:
+    if not isinstance(fs_status, dict) or not fs_status.get("needs_confirmation"):
+        return None
+    unconfirmed = [str(a) for a in (fs_status.get("unconfirmed_accounts") or []) if str(a).strip()]
+    issues = [i for i in (fs_status.get("issues") or []) if isinstance(i, dict)]
+    sec_left = fs_status.get("seconds_to_deadline")
+    hrs_str = f"{max(0.0, float(sec_left)) / 3600.0:.1f}h" if isinstance(sec_left, (int, float)) else "<=24h"
+    reasons = sorted({str(i.get("reason") or "unconfirmed") for i in issues})
+    comp_tag = f"{competition} " if competition else ""
+    acct_list = ", ".join(unconfirmed) if unconfirmed else "未核销账号"
+    url = str(fs_status.get("submissions_url") or "").strip()
+    detail_parts = [f"距截榜仅剩 {hrs_str}，待确认账号：{acct_list}"]
+    if reasons:
+        detail_parts.append(f"问题：{', '.join(reasons)}")
+    if url:
+        detail_parts.append(f"请核对勾选并登记回执：{url}")
+    return {
+        "code": "DEADLINE_FINAL_SELECTION_UNCONFIRMED",
+        "severity": "critical",
+        "title": f"截榜前24h未确认最终勾选（{comp_tag}剩 {hrs_str}，缺 {len(unconfirmed) or 1} 账号）",
+        "detail": "；".join(detail_parts) + "。",
+    }
+
+
+def detect_deadline_selection_anomalies(
+    benchmarks: Dict[str, Dict[str, Any]],
+    now: float,
+) -> List[Dict[str, Any]]:
+    """Emit red critical board alerts for competitions within 24h of deadline lacking confirmed receipts."""
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for slug, bm in (benchmarks or {}).items():
+        if not isinstance(bm, dict):
+            continue
+        comp = str(bm.get("competition") or slug)
+        if comp != slug or comp in seen:
+            continue
+        seen.add(comp)
+        fs_status = bm.get("final_selection")
+        alert = _build_deadline_selection_alert(fs_status, competition=comp)
+        if alert is None:
+            continue
+        out.append(
+            {
+                "run_id": f"competition::{comp}",
+                "run_name": str(bm.get("title") or comp),
+                "batch": "deadline",
+                "competition": comp,
+                "effective_status": "deadline_alert",
+                "last_activity_epoch": float(now),
+                "unconfirmed_accounts": list(fs_status.get("unconfirmed_accounts") or []),
+                "submissions_url": fs_status.get("submissions_url"),
+                **alert,
+            }
+        )
+    return out
+
+
 def detect_anomalies(
     summary: Dict[str, Any],
     now: float,
     stall_threshold_seconds: int = 1200,
     deadline_warning_seconds: int = 2700,
 ) -> List[Dict[str, str]]:
-    """Evaluate the 6 deterministic anomaly rules against a run summary."""
+    """Evaluate deterministic anomaly rules against a run summary."""
     alerts: List[Dict[str, str]] = []
     effective_status = str(summary.get("effective_status") or "").lower()
     raw_status = str(summary.get("raw_status") or "").lower()
@@ -146,5 +208,13 @@ def detect_anomalies(
                     "detail": "MID 处于 kernel_wait 超过 60 分钟，可能存在 Kaggle 排队或运行卡死。",
                 }
             )
+
+    # 8. DEADLINE_FINAL_SELECTION_UNCONFIRMED (within 24h of competition deadline without valid receipt)
+    fs_alert = _build_deadline_selection_alert(
+        summary.get("final_selection"),
+        competition=str(summary.get("competition") or ""),
+    )
+    if fs_alert is not None:
+        alerts.append(fs_alert)
 
     return alerts

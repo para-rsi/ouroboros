@@ -518,6 +518,149 @@ def _is_ended_deadline(deadline_str: Optional[str], now: float, grace_days: floa
     return ep < (now - grace_days * 86400.0)
 
 
+FINAL_SELECTION_WINDOW_SECONDS = 24.0 * 3600.0
+
+
+def evaluate_final_selection_status(
+    slug: str,
+    *,
+    deadline_str: Optional[str],
+    now: float,
+    has_submissions: bool,
+    observed_accounts: Optional[List[str]] = None,
+    receipt_dir: Optional[Path] = None,
+    primary_owner: str = "zhitaoz",
+    window_seconds: float = FINAL_SELECTION_WINDOW_SECONDS,
+) -> Dict[str, Any]:
+    """Evaluate pre-deadline FINAL_SELECTION_RECEIPT.json status for one competition (read-only)."""
+    dl_epoch = _parse_deadline_epoch(deadline_str)
+    seconds_to_deadline = (dl_epoch - float(now)) if dl_epoch is not None else None
+    within_24h = bool(
+        seconds_to_deadline is not None and 0.0 < seconds_to_deadline <= float(window_seconds)
+    )
+    receipt_path = (receipt_dir / slug / "FINAL_SELECTION_RECEIPT.json") if receipt_dir else None
+    receipt: Dict[str, Any] = {}
+    receipt_exists = False
+    if receipt_path is not None and receipt_path.is_file():
+        receipt_exists = True
+        try:
+            raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                receipt = raw
+        except (OSError, ValueError):
+            receipt = {}
+
+    obs_map = receipt.get("observed_accounts") if isinstance(receipt.get("observed_accounts"), dict) else {}
+    req_seen: Dict[str, str] = {}
+    for acct in observed_accounts or []:
+        name = str(acct or "").strip()
+        if name and name.lower() not in req_seen:
+            req_seen[name.lower()] = name
+    for acct, info in obs_map.items():
+        if isinstance(info, dict) and int(info.get("valid_submission_count") or 0) > 0:
+            name = str(acct or "").strip()
+            if name and name.lower() not in req_seen:
+                req_seen[name.lower()] = name
+    if has_submissions and not req_seen and primary_owner:
+        req_seen[primary_owner.lower()] = primary_owner
+    required_accounts = list(req_seen.values())
+
+    rec_accounts = receipt.get("accounts") if isinstance(receipt.get("accounts"), dict) else {}
+    confirmed_accounts: List[str] = []
+    unconfirmed_accounts: List[str] = []
+    issues: List[Dict[str, Any]] = []
+
+    for acct in required_accounts:
+        acct_l = acct.lower()
+        obs_info = None
+        for ok, ov in obs_map.items():
+            if not isinstance(ov, dict):
+                continue
+            if acct_l in {str(ok).lower(), str(ov.get("owner") or "").lower()}:
+                obs_info = ov
+                break
+        entry = None
+        for rk, rv in rec_accounts.items():
+            if not isinstance(rv, dict):
+                continue
+            keys = {
+                str(rk).lower(),
+                str(rv.get("account") or "").lower(),
+                str(rv.get("owner") or "").lower(),
+            }
+            if acct_l in keys or (obs_info and str(obs_info.get("owner") or "").lower() in keys):
+                entry = rv
+                break
+
+        if entry is None:
+            unconfirmed_accounts.append(acct)
+            issues.append(
+                {
+                    "account": acct,
+                    "reason": "receipt_missing" if not receipt_exists else "account_unconfirmed",
+                }
+            )
+            continue
+
+        refs = [str(r).strip() for r in (entry.get("confirmed_refs") or []) if str(r or "").strip()]
+        acct_issues: List[Dict[str, Any]] = []
+        if not refs:
+            acct_issues.append({"account": acct, "reason": "empty_refs"})
+        elif len(set(refs)) != len(refs):
+            acct_issues.append({"account": acct, "reason": "duplicate_ref", "refs": refs})
+        elif len(refs) > 2:
+            acct_issues.append({"account": acct, "reason": "incomplete_selection", "refs": refs})
+
+        valid_refs_set = (
+            {str(r).strip() for r in (obs_info.get("valid_refs") or []) if str(r or "").strip()}
+            if isinstance(obs_info, dict) and obs_info.get("valid_refs")
+            else None
+        )
+        if valid_refs_set is not None:
+            expected_slots = min(2, len(valid_refs_set))
+            if refs and len(refs) < expected_slots:
+                acct_issues.append({"account": acct, "reason": "incomplete_selection", "refs": refs})
+            bad_refs = [r for r in refs if r not in valid_refs_set]
+            if bad_refs:
+                acct_issues.append({"account": acct, "reason": "invalid_ref", "refs": bad_refs})
+
+        fp_map: Dict[str, str] = {}
+        if isinstance(obs_info, dict) and isinstance(obs_info.get("ref_fingerprints"), dict):
+            fp_map.update({str(k): str(v) for k, v in obs_info["ref_fingerprints"].items() if v})
+        if isinstance(entry.get("confirmed_fingerprints"), dict):
+            fp_map.update({str(k): str(v) for k, v in entry["confirmed_fingerprints"].items() if v})
+        seen_fps: Dict[str, List[str]] = {}
+        for r in refs:
+            fp = str(fp_map.get(r) or "").strip()
+            if fp:
+                seen_fps.setdefault(fp, []).append(r)
+        for fp, dup_refs in seen_fps.items():
+            if len(dup_refs) >= 2:
+                acct_issues.append(
+                    {"account": acct, "reason": "duplicate_fingerprint", "fingerprint": fp, "refs": dup_refs}
+                )
+
+        if acct_issues:
+            unconfirmed_accounts.append(acct)
+            issues.extend(acct_issues)
+        else:
+            confirmed_accounts.append(acct)
+
+    needs_confirmation = bool(within_24h and required_accounts and (unconfirmed_accounts or issues))
+    return {
+        "within_24h": within_24h,
+        "seconds_to_deadline": round(seconds_to_deadline, 1) if seconds_to_deadline is not None else None,
+        "receipt_path": str(receipt_path) if receipt_path is not None else None,
+        "receipt_exists": receipt_exists,
+        "required_accounts": required_accounts,
+        "confirmed_accounts": confirmed_accounts,
+        "unconfirmed_accounts": unconfirmed_accounts,
+        "issues": issues,
+        "needs_confirmation": needs_confirmation,
+        "submissions_url": f"{KAGGLE_BASE}/competitions/{slug}/submissions",
+    }
+
+
 def _load_kaggle_auth_header() -> Optional[str]:
     """Read local Kaggle API token/key into Authorization header (in-memory only, never persisted)."""
     env_tok = (os.environ.get("KAGGLE_API_TOKEN") or "").strip()
@@ -1244,6 +1387,8 @@ class BenchmarkStore:
         standings_fetcher: Optional[Callable[[str, str, Optional[str], float], Optional[Dict[str, Any]]]] = None,
         egguo_fetcher: Optional[Callable[[Optional[str], float], Optional[Dict[str, Any]]]] = None,
         on_lb_refresh: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
+        competition_memory_dir: Optional[Path] = None,
+        kaggle_owner: str = "zhitaoz",
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._portfolio_dir = portfolio_dir
@@ -1259,6 +1404,8 @@ class BenchmarkStore:
         self._standings_fetcher = standings_fetcher or fetch_kaggle_live_standings
         self._egguo_fetcher = egguo_fetcher or fetch_egguo_live_dashboard
         self._on_lb_refresh = on_lb_refresh
+        self._competition_memory_dir = competition_memory_dir
+        self._kaggle_owner = str(kaggle_owner or "zhitaoz").strip() or "zhitaoz"
         self._custom_live_fetcher = live_fetcher is not None
         self._custom_standings_fetcher = standings_fetcher is not None
         self._custom_egguo_fetcher = egguo_fetcher is not None
@@ -1883,9 +2030,21 @@ class BenchmarkStore:
         self,
         all_runs: List[Dict[str, Any]],
         active_statuses: set[str],
+        harvest_jobs: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
         """Return (benchmarks_by_slug, ordered_standings, sync_status) without blocking."""
         now = self._clock()
+        observed_accounts_by_slug: Dict[str, List[str]] = {}
+        for job in harvest_jobs or []:
+            if not isinstance(job, dict):
+                continue
+            j_slug = canonical_comp_slug(str(job.get("competition") or ""))
+            if not j_slug:
+                continue
+            if job.get("phase") == "scored" or _is_finite_num(job.get("public_score")):
+                owner = str(job.get("kaggle_owner") or self._kaggle_owner).strip()
+                if owner and owner not in observed_accounts_by_slug.setdefault(j_slug, []):
+                    observed_accounts_by_slug[j_slug].append(owner)
         with self._lock:
             self._refresh_local_locked(now)
             portfolio = {k: dict(v) for k, v in self._portfolio_map.items()}
@@ -2203,6 +2362,25 @@ class BenchmarkStore:
                 )
             )
 
+            obs_accts = list(observed_accounts_by_slug.get(slug) or [])
+            has_any_subs = bool(
+                (isinstance(subs, int) and subs > 0)
+                or primary_public is not None
+                or my_public is not None
+                or obs_accts
+            )
+            if (isinstance(subs, int) and subs > 0 or primary_public is not None) and self._kaggle_owner not in obs_accts:
+                obs_accts.insert(0, self._kaggle_owner)
+            final_selection_status = evaluate_final_selection_status(
+                slug,
+                deadline_str=eff_deadline,
+                now=now,
+                has_submissions=has_any_subs,
+                observed_accounts=obs_accts,
+                receipt_dir=self._competition_memory_dir,
+                primary_owner=self._kaggle_owner,
+            )
+
             benchmarks[slug] = {
                 "competition": slug,
                 "title": pf.get("title") or (cur_spec.get("title") if cur_spec else None) or slug,
@@ -2243,6 +2421,7 @@ class BenchmarkStore:
                 "curated_groups": list(_CURATED_GROUP_IDS_BY_SLUG.get(slug, ())),
                 "kernels_only": eff_kernels_only,
                 "submission_quota": sub_quota,
+                "final_selection": final_selection_status,
                 "my_local_best": ra.get("active_local_best"),
                 "my_local_delta": ra.get("active_local_delta"),
                 "my_local_metric": ra.get("active_local_metric"),

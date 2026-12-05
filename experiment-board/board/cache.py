@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from board.anomalies import detect_anomalies
+from board.anomalies import detect_anomalies, detect_deadline_selection_anomalies
 from board.bench_ledger import BenchLedgerStore, build_bench_ledger_report
 from board.benchmarks import BenchmarkStore
 from board.config import BoardConfig
@@ -169,6 +169,8 @@ class BoardStateStore:
             active_ttl_seconds=config.active_kaggle_ttl_seconds,
             enable_live_kaggle=config.enable_live_kaggle,
             on_lb_refresh=lambda s, d, r: reconcile_lb_refresh(s, d, r, self),
+            competition_memory_dir=config.competition_memory_dir,
+            kaggle_owner=config.kaggle_owner,
             clock=clock,
         )
         self._summaries = summary_store or SummaryStore(
@@ -429,12 +431,26 @@ class BoardStateStore:
             key=lambda x: (x.get("queued_epoch") or 0.0, str(x.get("job_id") or "")),
         )
 
+        all_harvest_jobs = self._harvest.list_jobs(limit=None)
+        benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(
+            all_runs, _ACTIVE_STATUSES, harvest_jobs=all_harvest_jobs
+        )
+        deadline_alerts = detect_deadline_selection_anomalies(benchmarks, now=now)
+        if deadline_alerts:
+            alerts.extend(deadline_alerts)
+            alerts.sort(
+                key=lambda al: (
+                    0 if al.get("severity") == "critical" else 1,
+                    0 if al.get("effective_status") in _ACTIVE_STATUSES or al.get("effective_status") == "deadline_alert" else 1,
+                    -(float(al.get("last_activity_epoch") or 0.0)),
+                    str(al.get("run_id") or ""),
+                )
+            )
         live_alerts = [
             a
             for a in alerts
             if a.get("effective_status") in _ACTIVE_STATUSES or a.get("code") != "RUN_FAILED"
         ]
-        benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
         curated_groups = self._benchmarks.build_curated_groups(
             benchmarks,
             all_runs,
@@ -442,7 +458,6 @@ class BoardStateStore:
             competition_memory_dir=self.config.competition_memory_dir,
         )
         standings_history = self._benchmarks.get_standings_history(limit_days=60)
-        all_harvest_jobs = self._harvest.list_jobs(limit=None)
         harvest_queue = self._benchmarks.build_harvest_queue(
             benchmarks,
             all_runs,
