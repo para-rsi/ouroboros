@@ -31,7 +31,43 @@ DEFAULT_COMPETITION_MEMORY_DIR = Path(
 )
 DEFAULT_ROOTS = ["/mnt/disk3/zengzhitao"]
 DEFAULT_WINDOW_HOURS = 24.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_AUDIT_TIMEOUT_SECONDS = 120.0
+DEFAULT_MAX_PAGES = 50
 KAGGLE_WEB_BASE = "https://www.kaggle.com"
+
+
+class _AuditError(RuntimeError):
+    """Structured audit error whose safe code never contains credentials."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _AuditAuthError(_AuditError):
+    pass
+
+
+class _AuditIdentityError(_AuditError):
+    pass
+
+
+class _AuditIncompleteError(_AuditError):
+    pass
+
+
+def _sanitize_error_reason(exc: BaseException) -> str:
+    """Return only exception class / HTTP status / safe internal code (never raw body or headers)."""
+    if isinstance(exc, _AuditError):
+        return exc.code
+    if isinstance(exc, SystemExit):
+        return "sdk_auth_system_exit"
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        return f"{type(exc).__name__}(status={status})"
+    return type(exc).__name__
 
 _SKIP_SCAN_DIRS = frozenset({
     ".git",
@@ -176,39 +212,67 @@ class LocalArtifactIndex:
     def __init__(self, records: list[dict[str, Any]]) -> None:
         self.records = records
         self.by_ref: dict[str, dict[str, Any]] = {}
-        self.by_message: dict[str, dict[str, Any]] = {}
-        self.by_kernel_ver: dict[tuple[str, int], dict[str, Any]] = {}
-        self.by_kernel_slug: dict[str, list[dict[str, Any]]] = {}
+        self.by_owner_message: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.by_owner_kernel_ver: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        self.by_owner_kernel_slug: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
         for rec in records:
             ref = str(rec.get("submission_ref") or "").strip()
             if ref and (ref not in self.by_ref or (not self.by_ref[ref].get("fingerprint") and rec.get("fingerprint"))):
                 self.by_ref[ref] = rec
+            owners = {
+                str(o).strip().lower()
+                for o in (rec.get("owner"), rec.get("account_name"))
+                if str(o or "").strip()
+            }
+            if not owners:
+                owners = {""}
             msg = str(rec.get("submit_message") or "").strip()
-            if msg and (msg not in self.by_message or (not self.by_message[msg].get("fingerprint") and rec.get("fingerprint"))):
-                self.by_message[msg] = rec
+            if msg:
+                for ow in owners:
+                    self.by_owner_message.setdefault((ow, msg), []).append(rec)
             kernel = str(rec.get("kernel") or "").strip().lower()
             kver = rec.get("kernel_version")
             if kernel:
                 slug = kernel.split("/", 1)[-1]
-                self.by_kernel_slug.setdefault(slug, []).append(rec)
-                if kver is not None:
-                    try:
-                        self.by_kernel_ver[(kernel, int(kver))] = rec
-                        self.by_kernel_ver[(slug, int(kver))] = rec
-                    except (TypeError, ValueError):
-                        pass
+                for ow in owners:
+                    self.by_owner_kernel_slug.setdefault((ow, slug), []).append(rec)
+                    if kver is not None:
+                        try:
+                            self.by_owner_kernel_ver.setdefault((ow, slug, int(kver)), []).append(rec)
+                        except (TypeError, ValueError):
+                            pass
 
-    def match(self, sub: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    @staticmethod
+    def _pick_unique(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not candidates:
+            return None
+        # Deduplicate identical ledger+candidate entries; refuse ambiguous multiple distinct fingerprints/artifacts.
+        uniq: dict[tuple[str, str], dict[str, Any]] = {}
+        for rec in candidates:
+            key = (str(rec.get("fingerprint") or ""), str(rec.get("artifact_path") or rec.get("candidate_id") or ""))
+            uniq.setdefault(key, rec)
+        if len(uniq) == 1:
+            return next(iter(uniq.values()))
+        return None
+
+    def match(self, sub: dict[str, Any], *, owner: str = "", account_name: str = "") -> tuple[dict[str, Any] | None, str | None]:
         ref = str(sub.get("ref") or "").strip()
         if ref and ref in self.by_ref:
             return self.by_ref[ref], "submission_ref"
 
+        owner_keys = [
+            k for k in dict.fromkeys([owner.strip().lower(), account_name.strip().lower(), ""])
+            if k is not None
+        ]
         desc = str(sub.get("description") or "").strip()
-        if desc and desc in self.by_message:
-            return self.by_message[desc], "description"
+        if desc:
+            for ow in owner_keys:
+                hit = self._pick_unique(self.by_owner_message.get((ow, desc), []))
+                if hit is not None:
+                    return hit, "description"
 
-        # Match kernel slug + version token (e.g. `kv2` in description or kernel slug in file_name/url/description).
+        # Match kernel slug + exact version token within same owner (never fall back from kvN to another version).
         hay = " ".join(
             [
                 desc.lower(),
@@ -218,17 +282,22 @@ class LocalArtifactIndex:
         )
         kv_match = re.search(r"\bkv(\d+)\b", hay)
         kv_num = int(kv_match.group(1)) if kv_match else None
-        for slug, recs in self.by_kernel_slug.items():
-            if slug and slug in hay:
-                if kv_num is not None and (slug, kv_num) in self.by_kernel_ver:
-                    return self.by_kernel_ver[(slug, kv_num)], "kernel_version"
-                return recs[0], "kernel"
+        for ow in owner_keys:
+            matched_slugs = [
+                slug for (rec_ow, slug) in self.by_owner_kernel_slug.keys()
+                if rec_ow == ow and slug and slug in hay
+            ]
+            for slug in matched_slugs:
+                if kv_num is not None:
+                    hit = self._pick_unique(self.by_owner_kernel_ver.get((ow, slug, kv_num), []))
+                    if hit is not None:
+                        return hit, "kernel_version"
+                    # Explicit kvN was requested; do NOT guess an older version.
+                    continue
+                hit = self._pick_unique(self.by_owner_kernel_slug.get((ow, slug), []))
+                if hit is not None:
+                    return hit, "kernel"
 
-        # Substring fallback on explicit rsi-mid submit_message prefix if unique
-        if desc:
-            hits = [rec for msg, rec in self.by_message.items() if msg and (msg in desc or desc in msg)]
-            if len(hits) == 1:
-                return hits[0], "description_partial"
         return None, None
 
 
@@ -339,22 +408,29 @@ def load_local_artifact_index(
     return LocalArtifactIndex(records)
 
 
-def reconcile_submission(sub: dict[str, Any], index: LocalArtifactIndex) -> dict[str, Any]:
-    matched, method = index.match(sub)
+def reconcile_submission(
+    sub: dict[str, Any],
+    index: LocalArtifactIndex,
+    *,
+    owner: str = "",
+    account_name: str = "",
+) -> dict[str, Any]:
+    matched, method = index.match(sub, owner=owner, account_name=account_name)
     out = dict(sub)
     if matched is not None:
         art_path = matched.get("artifact_path")
+        exists_on_disk = bool(art_path and Path(art_path).exists())
         out.update(
             {
                 "match_source": matched["source"],
                 "match_method": method,
                 "local_artifact_path": art_path,
-                "artifact_exists_on_disk": bool(art_path and Path(art_path).exists()),
+                "artifact_exists_on_disk": exists_on_disk,
                 "fingerprint": matched.get("fingerprint"),
                 "candidate_id": matched.get("candidate_id"),
                 "run_id": matched.get("run_id"),
                 "kernel": matched.get("kernel"),
-                "missing_local": False,
+                "missing_local": not exists_on_disk,
             }
         )
     else:
@@ -378,10 +454,17 @@ def _is_valid_scored_submission(sub: dict[str, Any]) -> bool:
     return sub.get("status") == "complete" and _is_finite(sub.get("public_score")) and bool(sub.get("ref"))
 
 
-def select_recommended_top2(submissions: list[dict[str, Any]], *, direction: str = "max") -> list[dict[str, Any]]:
+def select_recommended_top2(
+    submissions: list[dict[str, Any]],
+    *,
+    direction: str = "max",
+    max_selections: int | None = None,
+) -> list[dict[str, Any]]:
+    """Select up to `max_selections` (default cap 2 when unknown) distinct-fingerprint top submissions."""
     valid = [s for s in submissions if _is_valid_scored_submission(s)]
     if not valid:
         return []
+    slot_cap = int(max_selections) if isinstance(max_selections, int) and max_selections > 0 else 2
     sign = 1.0 if str(direction).lower() == "min" else -1.0
     ordered = sorted(
         valid,
@@ -391,17 +474,17 @@ def select_recommended_top2(submissions: list[dict[str, Any]], *, direction: str
             str(s.get("date") or ""),
         ),
     )
-    chosen = [ordered[0]]
-    if len(ordered) == 1:
-        return chosen
-    fp0 = str(ordered[0].get("fingerprint") or "").strip()
-    if fp0:
-        for cand in ordered[1:]:
-            fp_c = str(cand.get("fingerprint") or "").strip()
-            if not fp_c or fp_c != fp0:
-                chosen.append(cand)
-                return chosen
-    chosen.append(ordered[1])
+    chosen: list[dict[str, Any]] = []
+    used_fps: set[str] = set()
+    for cand in ordered:
+        if len(chosen) >= slot_cap:
+            break
+        fp_c = str(cand.get("fingerprint") or "").strip()
+        if fp_c and fp_c in used_fps:
+            continue
+        chosen.append(cand)
+        if fp_c:
+            used_fps.add(fp_c)
     return chosen
 
 
@@ -440,11 +523,14 @@ def validate_confirmed_refs(
     valid_submissions: list[dict[str, Any]],
     *,
     receipt_fingerprints: dict[str, str] | None = None,
+    max_selections: int | None = None,
 ) -> list[dict[str, Any]]:
     """Validate confirmed submission refs for one account (no mutation)."""
     issues: list[dict[str, Any]] = []
     valid_by_ref = {str(s["ref"]): s for s in valid_submissions if s.get("ref")}
-    expected_slots = min(2, len(valid_by_ref))
+    slots_known = isinstance(max_selections, int) and max_selections > 0
+    max_allowed = int(max_selections) if slots_known else 2
+    expected_slots = min(max_allowed, len(valid_by_ref)) if slots_known else min(1, len(valid_by_ref))
     clean_refs = [str(r).strip() for r in confirmed_refs if str(r or "").strip()]
 
     if not clean_refs:
@@ -467,14 +553,18 @@ def validate_confirmed_refs(
             }
         )
 
-    if len(clean_refs) < expected_slots or len(clean_refs) > 2:
+    if len(clean_refs) < expected_slots or len(clean_refs) > max_allowed:
         issues.append(
             {
                 "account": account_name,
                 "reason": "incomplete_selection",
                 "refs": clean_refs,
                 "expected_slots": expected_slots,
-                "detail": f"账号 {account_name} 需确认 {expected_slots} 席（最多 2 席），当前仅登记 {len(clean_refs)} 席。",
+                "max_selections": max_allowed if slots_known else None,
+                "detail": (
+                    f"账号 {account_name} 需确认 {expected_slots} 席（比赛上限 {max_allowed} 席），"
+                    f"当前登记 {len(clean_refs)} 席。"
+                ),
             }
         )
 
@@ -554,38 +644,194 @@ def load_account_specs(
     return specs
 
 
-def _build_readonly_kaggle_api(account_spec: dict[str, Any]):
-    """Instantiate a read-only KaggleApi for one account without printing credentials."""
+def _disable_sdk_verbose_env() -> None:
+    """Disable Kaggle SDK verbose switches before import so tokens are never printed to stdout."""
+    os.environ["VERBOSE"] = "false"
+    os.environ["VERBOSE_OUTPUT"] = "false"
+
+
+def _import_kaggle_api_quietly():
+    """Import KaggleApi with verbose logging suppressed and class-level --verbose stripped."""
+    _disable_sdk_verbose_env()
     from kaggle.api.kaggle_api_extended import KaggleApi
 
-    if account_spec.get("is_primary"):
-        api = KaggleApi()
-        api.authenticate()
-        return api
+    if hasattr(KaggleApi, "args") and isinstance(KaggleApi.args, list):
+        KaggleApi.args = [a for a in KaggleApi.args if a not in ("--verbose", "-v")]
+    return KaggleApi
 
+
+def _build_quiet_kaggle_client(
+    api,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    api_token: str | None = None,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+):
+    """Build a kagglesdk KaggleClient with verbose=False and an explicit per-request HTTP timeout."""
+    safe_args = [a for a in (getattr(api, "args", None) or []) if a not in ("--verbose", "-v")]
+    client = type(api).build_kaggle_client_with_params(
+        args=safe_args,
+        username=username,
+        password=password,
+        api_token=api_token,
+        response_processor=api.get_response_processor() if hasattr(api, "get_response_processor") else None,
+    )
+    http_client = getattr(client, "_http_client", None)
+    if http_client is not None:
+        if hasattr(http_client, "_verbose"):
+            http_client._verbose = False
+        orig_init = getattr(http_client, "_init_session", None)
+        if callable(orig_init):
+            def _wrapped_init_session():
+                orig_init()
+                sess = getattr(http_client, "_session", None)
+                if sess is not None and not getattr(sess, "_rsi_timeout_wrapped", False):
+                    orig_send = sess.send
+                    def _send_with_timeout(request, **kwargs):
+                        if kwargs.get("timeout") is None:
+                            kwargs["timeout"] = float(request_timeout)
+                        return orig_send(request, **kwargs)
+                    sess.send = _send_with_timeout
+                    sess._rsi_timeout_wrapped = True
+            http_client._init_session = _wrapped_init_session
+    return client
+
+
+def _introspect_token_quiet(api, access_token: str, *, request_timeout: float) -> str | None:
+    """Introspect an explicit Kaggle API token without falling back to any other machine credentials."""
+    from kagglesdk.security.types.oauth_service import IntrospectTokenRequest
+
+    with _build_quiet_kaggle_client(api, request_timeout=request_timeout) as kaggle:
+        req = IntrospectTokenRequest()
+        req.token = access_token
+        try:
+            resp = kaggle.security.oauth_client.introspect_token(req)
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (400, 401, 403, 404):
+                return None
+            raise
+        if not getattr(resp, "active", False) or not getattr(resp, "username", None):
+            return None
+        return str(resp.username).strip() or None
+
+
+def _build_readonly_kaggle_api(
+    account_spec: dict[str, Any],
+    *,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+) -> tuple[Any, str]:
+    """Instantiate an isolated, quiet, identity-verified read-only KaggleApi (returns (api, actual_user))."""
+    KaggleApi = _import_kaggle_api_quietly()
+    expected_owner = str(account_spec.get("owner") or account_spec.get("name") or "").strip()
+
+    api = KaggleApi()
+    api.args = [a for a in (getattr(api, "args", None) or []) if a not in ("--verbose", "-v")]
+
+    if account_spec.get("is_primary"):
+        try:
+            api.authenticate()
+        except SystemExit as exc:
+            raise _AuditAuthError("sdk_auth_system_exit") from exc
+        actual_user = str(api.config_values.get(api.CONFIG_NAME_USER) or "").strip()
+        if not actual_user:
+            tok = str(api.config_values.get(api.CONFIG_NAME_TOKEN) or "").strip()
+            if tok:
+                actual_user = _introspect_token_quiet(api, tok, request_timeout=request_timeout) or ""
+        if not actual_user:
+            raise _AuditAuthError("unverified_primary_identity")
+        if expected_owner and actual_user.lower() != expected_owner.lower():
+            raise _AuditIdentityError(
+                f"identity_mismatch:expected={expected_owner},actual={actual_user}"
+            )
+        return api, actual_user
+
+    # Pool account: strictly explicit token only — NEVER fall back to ~/.kaggle/kaggle.json or other creds.
     token = ""
     tf = account_spec.get("token_file")
     if tf:
         p = Path(str(tf))
         if not p.is_file():
-            raise FileNotFoundError(f"Missing token file for account {account_spec['name']}")
+            raise _AuditAuthError("missing_token_file")
         token = p.read_text(encoding="utf-8").strip()
     elif account_spec.get("token_env"):
         token = str(os.environ.get(str(account_spec["token_env"])) or "").strip()
     if not token:
-        raise ValueError(f"No token configured for pool account {account_spec['name']}")
+        raise _AuditAuthError("empty_pool_token")
 
-    prev_token = os.environ.get("KAGGLE_API_TOKEN")
-    os.environ["KAGGLE_API_TOKEN"] = token
-    try:
-        api = KaggleApi()
-        api.authenticate()
-        return api
-    finally:
-        if prev_token is None:
-            os.environ.pop("KAGGLE_API_TOKEN", None)
-        else:
-            os.environ["KAGGLE_API_TOKEN"] = prev_token
+    actual_user = _introspect_token_quiet(api, token, request_timeout=request_timeout)
+    if not actual_user:
+        raise _AuditAuthError("invalid_or_expired_pool_token")
+    if expected_owner and actual_user.lower() != expected_owner.lower():
+        raise _AuditIdentityError(
+            f"identity_mismatch:expected={expected_owner},actual={actual_user}"
+        )
+    api.config_values = {
+        api.CONFIG_NAME_TOKEN: token,
+        api.CONFIG_NAME_USER: actual_user,
+    }
+    api._authenticated = True
+    return api, actual_user
+
+
+def _default_list_submissions_request(competition: str, page_size: int, page_token: str):
+    from kagglesdk.competitions.types.competition_api_service import ApiListSubmissionsRequest
+    from kagglesdk.competitions.types.competition_enums import SubmissionGroup, SubmissionSortBy
+
+    req = ApiListSubmissionsRequest()
+    req.competition_name = competition
+    req.group = SubmissionGroup.SUBMISSION_GROUP_ALL
+    req.sort_by = SubmissionSortBy.SUBMISSION_SORT_BY_DATE
+    req.page_size = int(page_size)
+    if page_token:
+        req.page_token = page_token
+    return req
+
+
+def _list_all_submissions_via_client(
+    api,
+    competition: str,
+    *,
+    page_size: int = 50,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    deadline_monotonic: float | None = None,
+    request_builder: Callable[[str, int, str], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Paginate ListSubmissions via next_page_token until exhausted; raise on truncation/failure."""
+    build_req = request_builder or _default_list_submissions_request
+    all_subs: list[dict[str, Any]] = []
+    page_token = ""
+    seen_tokens: set[str] = set()
+    username = api.config_values.get(api.CONFIG_NAME_USER)
+    password = api.config_values.get(api.CONFIG_NAME_KEY)
+    api_token = api.config_values.get(api.CONFIG_NAME_TOKEN)
+
+    with _build_quiet_kaggle_client(
+        api,
+        username=username,
+        password=password,
+        api_token=api_token,
+        request_timeout=request_timeout,
+    ) as kaggle:
+        for _ in range(max_pages):
+            if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+                raise _AuditIncompleteError("audit_timeout_during_pagination")
+            req = build_req(competition, int(page_size), page_token)
+            resp = kaggle.competitions.competition_api_client.list_submissions(req)
+            page_items = getattr(resp, "submissions", None) or []
+            for item in page_items:
+                if item is not None:
+                    all_subs.append(normalize_platform_submission(item))
+            next_tok = str(getattr(resp, "next_page_token", "") or "").strip()
+            if not next_tok:
+                return all_subs
+            if next_tok in seen_tokens:
+                raise _AuditIncompleteError("pagination_token_loop")
+            seen_tokens.add(next_tok)
+            page_token = next_tok
+    raise _AuditIncompleteError("pagination_max_pages_exceeded")
 
 
 def fetch_submissions_readonly(
@@ -593,12 +839,18 @@ def fetch_submissions_readonly(
     account_spec: dict[str, Any],
     *,
     page_size: int = 50,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    deadline_monotonic: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Strictly read-only ListSubmissions call for a single account."""
-    api = _build_readonly_kaggle_api(account_spec)
-    resp = api.competition_submissions(competition, page_size=page_size)
-    raw_subs = getattr(resp, "submissions", resp) or []
-    return [normalize_platform_submission(s) for s in raw_subs]
+    """Strictly read-only paginated ListSubmissions call for a single verified account."""
+    api, _actual_user = _build_readonly_kaggle_api(account_spec, request_timeout=request_timeout)
+    return _list_all_submissions_via_client(
+        api,
+        competition,
+        page_size=page_size,
+        request_timeout=request_timeout,
+        deadline_monotonic=deadline_monotonic,
+    )
 
 
 def lookup_cached_competition_meta(
@@ -610,17 +862,25 @@ def lookup_cached_competition_meta(
         data = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
     out: dict[str, Any] = {}
-    os_rec = (data.get("open_source") or {}).get(competition) if isinstance(data, dict) else None
-    if isinstance(os_rec, dict) and os_rec.get("deadline"):
-        out["deadline"] = os_rec["deadline"]
-    eg = (data.get("egguo") or {}).get("competitions") if isinstance(data, dict) else None
-    if isinstance(eg, dict) and isinstance(eg.get(competition), dict):
-        rec = eg[competition]
+    os_rec = (data.get("open_source") or {}).get(competition) if isinstance(data.get("open_source"), dict) else None
+    st_rec = (data.get("standings") or {}).get(competition) if isinstance(data.get("standings"), dict) else None
+    eg_comps = (data.get("egguo") or {}).get("competitions") if isinstance(data.get("egguo"), dict) else None
+    eg_rec = eg_comps.get(competition) if isinstance(eg_comps, dict) else None
+
+    for rec in (os_rec, st_rec, eg_rec):
+        if not isinstance(rec, dict):
+            continue
         if rec.get("deadline") and not out.get("deadline"):
-            out["deadline"] = rec["deadline"]
-        if rec.get("direction"):
-            out["direction"] = rec["direction"]
+            out["deadline"] = str(rec["deadline"])
+        raw_dir = str(rec.get("direction") or "").strip().lower()
+        if raw_dir in ("min", "max") and not out.get("direction"):
+            out["direction"] = raw_dir
+        raw_slots = rec.get("num_scored_submissions")
+        if isinstance(raw_slots, int) and raw_slots > 0 and "num_scored_submissions" not in out:
+            out["num_scored_submissions"] = raw_slots
     return out
 
 
@@ -629,7 +889,9 @@ def audit_competition(
     *,
     direction: str = "max",
     deadline: str | None = None,
+    max_selections: int | None = None,
     window_hours: float = DEFAULT_WINDOW_HOURS,
+    audit_timeout_seconds: float = DEFAULT_AUDIT_TIMEOUT_SECONDS,
     primary_account: str = DEFAULT_PRIMARY_ACCOUNT,
     pool_path: Path | None = DEFAULT_POOL_PATH,
     mid_ledger_paths: list[str | Path] | None = None,
@@ -647,10 +909,14 @@ def audit_competition(
 ) -> dict[str, Any]:
     now_ts = time.time() if now is None else float(now)
     dl_epoch = _parse_deadline_epoch(deadline)
+    deadline_known = dl_epoch is not None
     hours_to_deadline = ((dl_epoch - now_ts) / 3600.0) if dl_epoch is not None else None
     within_window = (
         hours_to_deadline is not None and 0.0 <= hours_to_deadline <= float(window_hours)
     )
+    slots_known = isinstance(max_selections, int) and max_selections > 0
+    eff_max_slots = int(max_selections) if slots_known else None
+    audit_deadline_mono = time.monotonic() + max(5.0, float(audit_timeout_seconds))
 
     index = load_local_artifact_index(
         competition,
@@ -661,23 +927,37 @@ def audit_competition(
     specs = account_specs if account_specs is not None else load_account_specs(
         primary_account=primary_account, pool_path=pool_path
     )
-    fetcher = submissions_fetcher or fetch_submissions_readonly
+    if submissions_fetcher is not None:
+        fetcher = submissions_fetcher
+    else:
+        fetcher = lambda comp, sp: fetch_submissions_readonly(
+            comp, sp, deadline_monotonic=audit_deadline_mono
+        )
 
     accounts_report: dict[str, dict[str, Any]] = {}
-    skipped_accounts: list[dict[str, Any]] = []
+    failed_accounts: list[dict[str, Any]] = []
     missing_local_gaps: list[dict[str, Any]] = []
 
     for spec in specs:
         acct_name = str(spec["name"])
         owner = str(spec.get("owner") or acct_name)
-        try:
-            raw_subs = fetcher(competition, spec)
-        except Exception as exc:
-            skipped_accounts.append(
+        if time.monotonic() > audit_deadline_mono:
+            failed_accounts.append(
                 {
                     "account": acct_name,
                     "owner": owner,
-                    "reason": f"{type(exc).__name__}: {str(exc)[:160]}",
+                    "reason": "audit_timeout_exceeded",
+                }
+            )
+            continue
+        try:
+            raw_subs = fetcher(competition, spec)
+        except (Exception, SystemExit) as exc:
+            failed_accounts.append(
+                {
+                    "account": acct_name,
+                    "owner": owner,
+                    "reason": _sanitize_error_reason(exc),
                 }
             )
             continue
@@ -685,10 +965,14 @@ def audit_competition(
         norm_subs = [normalize_platform_submission(s) for s in (raw_subs or [])]
         if not norm_subs:
             continue
-        reconciled = [reconcile_submission(s, index) for s in norm_subs]
+        reconciled = [reconcile_submission(s, index, owner=owner, account_name=acct_name) for s in norm_subs]
         valid_subs = [s for s in reconciled if _is_valid_scored_submission(s)]
-        rec_top2 = select_recommended_top2(reconciled, direction=direction)
-        best_score = rec_top2[0]["public_score"] if rec_top2 else None
+        rec_top = select_recommended_top2(
+            reconciled, direction=direction, max_selections=eff_max_slots
+        )
+        best_score = rec_top[0]["public_score"] if rec_top else None
+        target_slots = min(eff_max_slots or 2, len(valid_subs))
+        distinct_shortfall = bool(len(valid_subs) >= target_slots and len(rec_top) < target_slots)
 
         for s in valid_subs:
             if s.get("missing_local"):
@@ -709,7 +993,8 @@ def audit_competition(
             "total_submissions": len(reconciled),
             "valid_submission_count": len(valid_subs),
             "best_public_score": best_score,
-            "recommended_top2": rec_top2,
+            "recommended_top2": rec_top,
+            "distinct_slots_shortfall": distinct_shortfall,
             "submissions": reconciled,
         }
 
@@ -749,6 +1034,8 @@ def audit_competition(
     receipt["direction"] = direction
     if deadline:
         receipt["deadline"] = deadline
+    if eff_max_slots is not None:
+        receipt["max_selections"] = eff_max_slots
     receipt["submissions_url"] = f"{KAGGLE_WEB_BASE}/competitions/{competition}/submissions"
     receipt.setdefault("accounts", {})
     receipt.setdefault("observed_accounts", {})
@@ -757,6 +1044,15 @@ def audit_competition(
     confirm_error: str | None = None
     confirm_saved = False
     if confirm_account:
+        failed_target = next(
+            (
+                f
+                for f in failed_accounts
+                if confirm_account.strip().lower()
+                in {str(f.get("account") or "").lower(), str(f.get("owner") or "").lower()}
+            ),
+            None,
+        )
         target_key = next(
             (
                 k
@@ -765,7 +1061,11 @@ def audit_competition(
             ),
             None,
         )
-        if target_key is None:
+        if failed_target is not None:
+            confirm_error = (
+                f"Account {confirm_account!r} failed platform fetch ({failed_target['reason']}); cannot confirm."
+            )
+        elif target_key is None:
             confirm_error = (
                 f"Account {confirm_account!r} has no observed submissions for competition {competition!r}."
             )
@@ -773,7 +1073,9 @@ def audit_competition(
             acct_info = accounts_report[target_key]
             valid_subs = [s for s in acct_info["submissions"] if _is_valid_scored_submission(s)]
             req_refs = [r.strip() for r in (confirm_refs or []) if str(r).strip()]
-            c_issues = validate_confirmed_refs(target_key, req_refs, valid_subs)
+            c_issues = validate_confirmed_refs(
+                target_key, req_refs, valid_subs, max_selections=eff_max_slots
+            )
             if c_issues:
                 confirm_error = "; ".join(i["detail"] for i in c_issues)
             else:
@@ -792,7 +1094,8 @@ def audit_competition(
                     "confirmed_epoch": now_ts,
                     "confirmed_by": confirmed_by,
                     "note": confirm_note,
-                    "expected_slots": min(2, len(valid_subs)),
+                    "expected_slots": min(eff_max_slots or 2, len(valid_subs)),
+                    "max_selections": eff_max_slots,
                 }
                 for k, info in accounts_report.items():
                     vsubs = [s for s in info["submissions"] if _is_valid_scored_submission(s)]
@@ -835,14 +1138,17 @@ def audit_competition(
             receipt_issues.append(issue)
             unconfirmed_accounts.append(acct_name)
             continue
+        raw_refs = entry.get("confirmed_refs")
+        refs_list = list(raw_refs) if isinstance(raw_refs, list) else []
         issues = validate_confirmed_refs(
             acct_name,
-            list(entry.get("confirmed_refs") or []),
+            refs_list,
             valid_subs,
             receipt_fingerprints=entry.get("confirmed_fingerprints"),
+            max_selections=eff_max_slots,
         )
         info["receipt_issues"] = issues
-        info["confirmed_refs"] = list(entry.get("confirmed_refs") or [])
+        info["confirmed_refs"] = refs_list
         if issues:
             info["receipt_status"] = "invalid"
             receipt_issues.extend(issues)
@@ -851,30 +1157,49 @@ def audit_competition(
             info["receipt_status"] = "confirmed"
             confirmed_accounts.append(acct_name)
 
-    should_fail = bool(confirm_error) or (
-        bool(receipt_issues) and (within_window or strict)
+    has_fetch_failures = bool(failed_accounts)
+    should_fail = (
+        bool(confirm_error)
+        or (has_fetch_failures and (within_window or strict or not deadline_known))
+        or (bool(receipt_issues) and (within_window or strict))
+        or (not deadline_known and strict)
     )
+    if should_fail:
+        verdict_status = "failed"
+    elif not deadline_known:
+        verdict_status = "incomplete_unknown_deadline"
+    elif has_fetch_failures:
+        verdict_status = "warn_fetch_failed_outside_window"
+    elif receipt_issues:
+        verdict_status = "warn_outside_window"
+    else:
+        verdict_status = "ok"
+
     return {
         "schema_version": 1,
         "competition": competition,
         "direction": direction,
         "deadline": deadline,
+        "deadline_known": deadline_known,
         "hours_to_deadline": round(hours_to_deadline, 2) if hours_to_deadline is not None else None,
         "window_hours": float(window_hours),
         "within_deadline_window": within_window,
+        "max_selections": eff_max_slots,
+        "selection_slots_known": slots_known,
         "submissions_url": f"{KAGGLE_WEB_BASE}/competitions/{competition}/submissions",
         "receipt_path": str(eff_receipt_path),
         "receipt_exists": eff_receipt_path.is_file(),
         "confirm_saved": confirm_saved,
         "confirm_error": confirm_error,
         "accounts": accounts_report,
-        "skipped_accounts": skipped_accounts,
+        "failed_accounts": failed_accounts,
+        "skipped_accounts": failed_accounts,
         "confirmed_accounts": confirmed_accounts,
         "unconfirmed_accounts": unconfirmed_accounts,
         "receipt_issues": receipt_issues,
         "missing_local_gaps": missing_local_gaps,
         "unsynced_primary_gaps": unsynced_primary_gaps,
-        "status": "failed" if should_fail else ("ok" if not receipt_issues else "warn_outside_window"),
+        "status": verdict_status,
         "exit_code": 2 if should_fail else 0,
     }
 
@@ -884,11 +1209,18 @@ def format_audit_report(report: dict[str, Any]) -> str:
     comp = report["competition"]
     hrs = report.get("hours_to_deadline")
     hrs_str = f"{hrs:.1f}h" if hrs is not None else "unknown"
+    max_sel = report.get("max_selections")
+    slots_str = str(max_sel) if isinstance(max_sel, int) and max_sel > 0 else "unknown (verify on web)"
     lines.append(f"=== Pre-Deadline Final Selection Audit: {comp} ===")
     lines.append(
-        f"Direction: {report['direction']} | Deadline: {report.get('deadline') or 'unknown'} "
+        f"Direction: {report['direction']} | Max Selections: {slots_str} | "
+        f"Deadline: {report.get('deadline') or 'unknown'} "
         f"(remaining: {hrs_str}, within_{int(report['window_hours'])}h={report['within_deadline_window']})"
     )
+    if not report.get("deadline_known", True):
+        lines.append("[WARN] 截止时间未知，本次核验不完整；请显式传入 --deadline 'YYYY-MM-DD HH:MM'（UTC）。")
+    if not report.get("selection_slots_known", True):
+        lines.append("[WARN] 比赛允许席数（num_scored_submissions）未知，请核对网页提示或传入 --max-selections。")
     lines.append(f"Kaggle Submissions URL: {report['submissions_url']}")
     lines.append(f"Receipt File: {report['receipt_path']} (exists={report['receipt_exists']})")
 
@@ -896,6 +1228,14 @@ def format_audit_report(report: dict[str, Any]) -> str:
         lines.append(f"[ERROR] Confirmation rejected: {report['confirm_error']}")
     elif report.get("confirm_saved"):
         lines.append("[OK] Confirmation saved to receipt.")
+
+    if report.get("failed_accounts"):
+        lines.append("")
+        lines.append(f"[FETCH FAILED] {len(report['failed_accounts'])} account(s) failed platform fetch:")
+        for fa in report["failed_accounts"]:
+            lines.append(
+                f"  - account={fa['account']} (owner={fa.get('owner') or fa['account']}) status=fetch_failed reason={fa['reason']}"
+            )
 
     for acct_name, info in (report.get("accounts") or {}).items():
         lines.append("")
@@ -907,24 +1247,32 @@ def format_audit_report(report: dict[str, Any]) -> str:
         for s in info["submissions"][:20]:
             fp_short = (s.get("fingerprint") or "-")[:12]
             art = s.get("local_artifact_path") or "(MISSING_LOCAL)"
+            if s.get("local_artifact_path") and not s.get("artifact_exists_on_disk", True):
+                art = f"{art} [MISSING_ON_DISK]"
             score_s = f"{s['public_score']}" if s.get("public_score") is not None else "-"
             lines.append(
                 f"{s['ref']} | {s['date']} | {score_s} | {s['status']} | {s['match_source']} | "
                 f"{fp_short} | {art} | {s['description']}"
             )
-        rec_top2 = info.get("recommended_top2") or []
-        if rec_top2:
-            lines.append("Recommended 2-slot selection checklist:")
-            for idx, s in enumerate(rec_top2, start=1):
+        rec_top = info.get("recommended_top2") or []
+        if rec_top:
+            slot_label = f"{max_sel}-slot" if isinstance(max_sel, int) and max_sel > 0 else "selection (verify slot count on web)"
+            lines.append(f"Recommended {slot_label} checklist:")
+            for idx, s in enumerate(rec_top, start=1):
                 fp_short = (s.get("fingerprint") or "-")[:12]
                 lines.append(
                     f"  [{idx}] ref={s['ref']} | date={s['date']} | score={s['public_score']} | "
                     f"fp={fp_short} | desc={s['description']}"
                 )
-            refs_csv = ",".join(s["ref"] for s in rec_top2)
-            lines.append(
-                f"  Confirm after ticking on web: --confirm-account {acct_name} --refs {refs_csv}"
-            )
+            if info.get("distinct_slots_shortfall"):
+                lines.append(
+                    "  [GAP] 剩余提交均为同一制品指纹，缺少异质次优席位，请先补交不同制品后再确认。"
+                )
+            else:
+                refs_csv = ",".join(s["ref"] for s in rec_top)
+                lines.append(
+                    f"  Confirm after ticking on web: --confirm-account {acct_name} --refs {refs_csv}"
+                )
 
     if report.get("missing_local_gaps"):
         lines.append("")
@@ -962,7 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--competition", required=True, help="Kaggle competition slug")
     ap.add_argument("--direction", choices=("max", "min"), default="", help="Metric direction (max/min)")
     ap.add_argument("--deadline", default="", help="UTC deadline (e.g. '2026-12-14 23:59' or ISO-8601)")
+    ap.add_argument("--max-selections", type=int, default=None, help="Competition max final selection slots (auto-read from cache if omitted)")
     ap.add_argument("--window-hours", type=float, default=DEFAULT_WINDOW_HOURS, help="Deadline enforcement window in hours (default 24)")
+    ap.add_argument("--audit-timeout", type=float, default=DEFAULT_AUDIT_TIMEOUT_SECONDS, help=f"Overall audit timeout seconds (default {DEFAULT_AUDIT_TIMEOUT_SECONDS})")
     ap.add_argument("--primary-account", default=DEFAULT_PRIMARY_ACCOUNT)
     ap.add_argument("--pool-config", type=Path, default=DEFAULT_POOL_PATH)
     ap.add_argument("--no-pool", action="store_true", help="Only inspect primary account")
@@ -971,18 +1321,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--harvest-jobs", type=Path, default=DEFAULT_HARVEST_JOBS_PATH)
     ap.add_argument("--receipt", type=Path, default=None, help="Path to FINAL_SELECTION_RECEIPT.json")
     ap.add_argument("--confirm-account", default="", help="Register human confirmation receipt for this account")
-    ap.add_argument("--refs", default="", help="Comma-separated submission refs confirmed on Kaggle web UI (1-2 refs)")
+    ap.add_argument("--refs", default="", help="Comma-separated submission refs confirmed on Kaggle web UI")
     ap.add_argument("--confirmed-by", default="human")
     ap.add_argument("--note", default="")
     ap.add_argument("--strict", action="store_true", help="Exit non-zero on receipt issues even outside the 24h deadline window")
-    ap.add_argument("--offline-submissions-json", type=Path, default=None, help="Offline JSON mapping account -> submissions list (no Kaggle API calls)")
+    ap.add_argument("--offline-submissions-json", type=Path, default=None, help="Offline JSON mapping account -> submissions list (read-only replay; cannot combine with --confirm-account)")
     ap.add_argument("--json", dest="as_json", action="store_true", help="Print JSON report to stdout")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional file path to save JSON report")
     args = ap.parse_args(argv)
 
+    if args.offline_submissions_json is not None and args.confirm_account.strip():
+        ap.error("--confirm-account cannot be combined with --offline-submissions-json")
+
     cached_meta = lookup_cached_competition_meta(args.competition)
     direction = args.direction or str(cached_meta.get("direction") or "max")
     deadline = args.deadline or cached_meta.get("deadline")
+    max_selections = (
+        args.max_selections
+        if args.max_selections is not None
+        else cached_meta.get("num_scored_submissions")
+    )
     roots = args.roots if args.roots else (None if args.mid_ledgers else DEFAULT_ROOTS)
 
     fetcher = None
@@ -1004,7 +1362,9 @@ def main(argv: list[str] | None = None) -> int:
         args.competition,
         direction=direction,
         deadline=deadline,
+        max_selections=max_selections,
         window_hours=args.window_hours,
+        audit_timeout_seconds=args.audit_timeout,
         primary_account=args.primary_account,
         pool_path=None if args.no_pool else args.pool_config,
         mid_ledger_paths=args.mid_ledgers,

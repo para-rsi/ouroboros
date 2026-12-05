@@ -159,9 +159,10 @@ def _sample_csv(path: Path, sep: str, max_rows: int, seed: int, deadline: float)
             n_rep = int(mask.sum())
             if n_rep > 0:
                 n_rep = min(n_rep, len(reservoir))
-                replace_idx = rng.choice(len(reservoir), size=n_rep, replace=False)
+                drop_idx = set(rng.choice(len(reservoir), size=n_rep, replace=False).tolist())
+                keep_idx = [i for i in range(len(reservoir)) if i not in drop_idx]
                 new_rows = rem.loc[mask].iloc[:n_rep].reset_index(drop=True)
-                reservoir.iloc[replace_idx] = new_rows.values
+                reservoir = pd.concat([reservoir.iloc[keep_idx], new_rows], ignore_index=True)
     return reservoir if reservoir is not None else pd.DataFrame()
 
 
@@ -173,6 +174,28 @@ def _load_sampled_table(path: Path, max_rows: int, seed: int, deadline: float):
         return _sample_parquet(files, max_rows=max_rows, seed=seed, deadline=deadline), None
     sep = "\t" if kind == "tsv" else ","
     return _sample_csv(files[0], sep=sep, max_rows=max_rows, seed=seed, deadline=deadline), None
+
+
+def _is_nested_series(series) -> bool:
+    import numpy as np
+    import pandas as pd
+
+    dtype = series.dtype
+    pyarrow_dtype = getattr(dtype, "pyarrow_dtype", None)
+    if pyarrow_dtype is not None:
+        try:
+            import pyarrow.types as pat  # type: ignore
+
+            if pat.is_nested(pyarrow_dtype):
+                return True
+        except Exception:
+            pass
+    if pd.api.types.is_object_dtype(dtype):
+        non_null = series.dropna()
+        for val in non_null.iloc[:64]:
+            if isinstance(val, (list, dict, set, tuple, np.ndarray)):
+                return True
+    return False
 
 
 def _looks_like_datetime_series(series) -> bool:
@@ -191,7 +214,7 @@ def _looks_like_datetime_series(series) -> bool:
         return False
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
+        parsed = pd.to_datetime(sample, errors="coerce", format="mixed", utc=True)
     return float(parsed.notna().mean()) >= 0.8
 
 
@@ -208,11 +231,20 @@ def _encode_generic_features(
     feature_to_source: dict[str, str] = {}
     skipped_constant: list[str] = []
     skipped_high_card: list[str] = []
+    skipped_nested: list[str] = []
 
     for col in shared_cols:
         _check_deadline(deadline)
         s = combined[col]
-        if s.nunique(dropna=False) <= 1:
+        if _is_nested_series(s):
+            skipped_nested.append(col)
+            continue
+        try:
+            n_all = int(s.nunique(dropna=False))
+        except TypeError:
+            skipped_nested.append(col)
+            continue
+        if n_all <= 1:
             skipped_constant.append(col)
             continue
 
@@ -225,7 +257,7 @@ def _encode_generic_features(
         if _looks_like_datetime_series(s):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                dt = pd.to_datetime(s, errors="coerce", format="mixed")
+                dt = pd.to_datetime(s, errors="coerce", format="mixed", utc=True)
             parts = {
                 f"{col}__year": dt.dt.year,
                 f"{col}__month": dt.dt.month,
@@ -238,7 +270,11 @@ def _encode_generic_features(
                     feature_to_source[fname] = col
             continue
 
-        nunique = int(s.nunique(dropna=True))
+        try:
+            nunique = int(s.nunique(dropna=True))
+        except TypeError:
+            skipped_nested.append(col)
+            continue
         if nunique <= max_cardinality:
             codes = pd.Categorical(s).codes.astype(np.float32)
             codes[codes < 0] = np.nan
@@ -249,7 +285,7 @@ def _encode_generic_features(
             skipped_high_card.append(col)
 
     X = pd.DataFrame(encoded)
-    return X, feature_to_source, skipped_constant, skipped_high_card
+    return X, feature_to_source, skipped_constant, skipped_high_card, skipped_nested
 
 
 def _single_feature_auc(col_values, y) -> float | None:
@@ -321,6 +357,7 @@ def _fit_and_score(X, y, feature_to_source: dict[str, str], seed: int, deadline:
 
     auc = float(roc_auc_score(y, oof))
 
+    # Main ROC-AUC is already computed; attribution uses only remaining budget and never discards AUC.
     if use_lgb:
         imp_vec = lgb_importances / 3.0
         backend = "lightgbm"
@@ -344,13 +381,16 @@ def _fit_and_score(X, y, feature_to_source: dict[str, str], seed: int, deadline:
                         scoring="roc_auc",
                     )
                     imp_vec = np.maximum(0.0, np.asarray(pi.importances_mean, dtype=np.float64))
-                except Exception:
+                except (Exception, _CheckTimeout):
                     pass
 
-    single_aucs: dict[str, float | None] = {}
-    for fname in feat_names:
-        _check_deadline(deadline)
-        single_aucs[fname] = _single_feature_auc(X[fname].to_numpy(dtype=np.float64, copy=False), y)
+    single_aucs: dict[str, float | None] = {fname: None for fname in feat_names}
+    try:
+        for fname in feat_names:
+            _check_deadline(deadline)
+            single_aucs[fname] = _single_feature_auc(X[fname].to_numpy(dtype=np.float64, copy=False), y)
+    except _CheckTimeout:
+        pass
 
     ranked = sorted(
         range(len(feat_names)),
@@ -408,7 +448,7 @@ def run_adversarial_split_check(
 
     result: dict[str, Any] = {
         "schema_version": 1,
-        "status": "ok",
+        "status": "error",
         "auc": None,
         "warn_threshold": float(warn_threshold),
         "block_threshold": float(block_threshold),
@@ -422,6 +462,7 @@ def run_adversarial_split_check(
         "excluded_target_columns": sorted(excluded_targets),
         "skipped_constant_columns": [],
         "skipped_high_cardinality_columns": [],
+        "skipped_nested_columns": [],
         "top_features": [],
         "top_columns": [],
         "ack_reason": ack_clean,
@@ -441,6 +482,15 @@ def run_adversarial_split_check(
         armed_alarm = True
 
     try:
+        if not train_p.exists():
+            result["status"] = "error"
+            result["reason"] = f"path_not_found:{train_p}"
+            return result
+        if not test_p.exists():
+            result["status"] = "error"
+            result["reason"] = f"path_not_found:{test_p}"
+            return result
+
         train_kind, _, train_skip = _resolve_tabular_source(train_p)
         test_kind, _, test_skip = _resolve_tabular_source(test_p)
         if train_kind is None or test_kind is None:
@@ -448,8 +498,13 @@ def run_adversarial_split_check(
             result["reason"] = train_skip or test_skip or "unsupported_modality"
             return result
 
-        import numpy as np
-        import pandas as pd
+        try:
+            import numpy as np
+            import pandas as pd
+        except ImportError as exc:
+            result["status"] = "error"
+            result["reason"] = f"missing_dependency:{exc}"
+            return result
 
         train_df, tr_err = _load_sampled_table(train_p, max_rows=max_rows, seed=seed, deadline=deadline)
         test_df, te_err = _load_sampled_table(test_p, max_rows=max_rows, seed=seed + 1, deadline=deadline)
@@ -479,11 +534,12 @@ def run_adversarial_split_check(
             [train_df[shared_cols].reset_index(drop=True), test_df[shared_cols].reset_index(drop=True)],
             ignore_index=True,
         )
-        X, feat_map, skipped_const, skipped_hc = _encode_generic_features(
+        X, feat_map, skipped_const, skipped_hc, skipped_nested = _encode_generic_features(
             combined, shared_cols, max_cardinality=max_cardinality, deadline=deadline
         )
         result["skipped_constant_columns"] = skipped_const
         result["skipped_high_cardinality_columns"] = skipped_hc
+        result["skipped_nested_columns"] = skipped_nested
         result["n_encoded_features"] = int(X.shape[1])
         if X.shape[1] == 0:
             result["status"] = "skipped_no_shared_features"
@@ -517,6 +573,10 @@ def run_adversarial_split_check(
     except _CheckTimeout as exc:
         result["status"] = "timeout"
         result["reason"] = str(exc)
+        return result
+    except Exception as exc:
+        result["status"] = "error"
+        result["reason"] = f"{type(exc).__name__}: {exc}"
         return result
     finally:
         if armed_alarm:
@@ -558,6 +618,9 @@ def main(argv: list[str] | None = None) -> int:
         output_path=args.output,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
+    if res["status"] == "error":
+        print(f"ERROR: adversarial split check failed: {res.get('reason')}", file=sys.stderr)
+        return 1
     if res["status"] == "blocked":
         top_cols = ", ".join(res.get("top_columns") or []) or "(none)"
         print(

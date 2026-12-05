@@ -782,10 +782,13 @@ def _run_adversarial_split_preflight(args, run_root: Path) -> tuple[dict, list[s
             ack_reason=ack_reason,
             output_path=out_path,
         )
+        sub_rc = 2 if res.get("status") == "blocked" else (1 if res.get("status") == "error" else 0)
     else:
         script_path = Path(__file__).resolve().with_name("adversarial_split_check.py")
         py_bin = Path(getattr(args, "host_python", DEFAULT_HOST_PYTHON))
         runner_py = str(py_bin) if py_bin.is_file() else sys.executable
+        if out_path.exists():
+            out_path.unlink()
         cmd = [
             runner_py,
             "-B",
@@ -800,16 +803,45 @@ def _run_adversarial_split_preflight(args, run_root: Path) -> tuple[dict, list[s
             cmd.extend(["--target-col", str(tc)])
         if ack_reason:
             cmd.extend(["--ack-adversarial-shift", ack_reason])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=90)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Adversarial split check subprocess timed out after 90s: {exc}") from exc
+        sub_rc = proc.returncode
         if not out_path.is_file():
             raise RuntimeError(
-                f"Adversarial split check failed to produce {out_path} (rc={proc.returncode}): "
+                f"Adversarial split check failed to produce {out_path} (rc={sub_rc}): "
                 f"{(proc.stderr or proc.stdout).strip()[:400]}"
             )
-        res = json.loads(out_path.read_text(encoding="utf-8"))
+        try:
+            res = json.loads(out_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise RuntimeError(f"Adversarial split check wrote malformed JSON at {out_path} (rc={sub_rc})") from exc
+        if not isinstance(res, dict):
+            raise RuntimeError(f"Adversarial split check wrote non-object JSON at {out_path} (rc={sub_rc})")
 
     res["output_path"] = str(out_path)
     status = str(res.get("status") or "")
+    valid_non_error_statuses = {
+        "ok",
+        "warning",
+        "blocked",
+        "acknowledged",
+        "skipped_unsupported_modality",
+        "skipped_no_shared_features",
+        "skipped_insufficient_rows",
+        "timeout",
+    }
+    if (
+        status == "error"
+        or status not in valid_non_error_statuses
+        or sub_rc not in (0, 2)
+        or (sub_rc == 2 and status != "blocked")
+    ):
+        raise RuntimeError(
+            f"Adversarial split check failed (status={status!r}, rc={sub_rc}, "
+            f"reason={res.get('reason')!r}, report={out_path})"
+        )
     top_cols = ", ".join(res.get("top_columns") or []) or "(none)"
     auc = res.get("auc")
     warnings_out: list[str] = []
