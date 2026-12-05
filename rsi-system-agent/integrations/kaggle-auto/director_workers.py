@@ -203,6 +203,8 @@ def dispatch(controller, task):
     entry['cpu_slot'] = next(slot for slot in range(controller.config['max_executors']) if slot not in occupied_slots)
     controller.state['tasks'][tid] = entry
     controller.budget.owner_limits[tid] = task['budget']
+    if hasattr(controller, 'mark_help_requests_resumed'):
+        controller.mark_help_requests_resumed(task, entry)
     controller.save()  # Ownership is durable before launching anything.
     controller.event('dispatch', {'task': task})
 

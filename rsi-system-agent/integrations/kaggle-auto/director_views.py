@@ -511,7 +511,7 @@ def _gpu_idle_stats(controller):
 
 
 def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, diagnostics,
-                        timing, granularity, gpu_stats):
+                        timing, granularity, gpu_stats, help_ctx=None):
     dg = diagnostics
     gran = granularity
     noop_of = health['noop_of']
@@ -574,6 +574,7 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             summary or '-', str(ws),
         )))
     # Include terminal refuted/failed/blocked/stopped/budget_exhausted tasks with no candidate so peers see dead ends and partial work.
+    from rsi_agent import director_help
     offset = len(entries)
     for tid, t_entry in state.get('tasks', {}).items():
         if tid in cand_tids or t_entry.get('status') not in TERMINAL:
@@ -581,7 +582,8 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
         ret = t_entry.get('return') or {}
         line = (t_entry.get('task') or {}).get('line_id', tid)
         st_lbl = str(t_entry.get('status') or '-')
-        raw_sum = str(ret.get('reason') or ret.get('conclusion') or st_lbl).replace('\n', ' ').replace('|', '/')
+        raw_note = ret.get('reason') or ret.get('conclusion') or st_lbl
+        raw_sum = director_help.redact_credentials(raw_note).replace('|', '/')
         if st_lbl == 'refuted':
             prefix = '[REFUTED] '
         elif ret.get('outcome_group') == 'INFRA_CTRL':
@@ -725,6 +727,11 @@ def render_shared_board(*, config, state, startpoint, ranking, health, t0_lb, di
             body_lines.append(
                 f"| {fe['family']} | {fe['id']} | {fe['local_dev']:.6f} | {fe['diversity']} | {fe['artifact']} |"
             )
+    if help_ctx:
+        from rsi_agent import director_help
+        help_md = director_help.render_help_markdown(help_ctx)
+        if help_md:
+            body_lines += ['', '## Help Requests', '', help_md]
     return '\n'.join(body_lines) + '\n'
 
 

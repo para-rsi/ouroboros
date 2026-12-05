@@ -478,6 +478,8 @@ def finish_return(controller, tid, entry, result):
         improved = _update_best_tracker(controller, result)
         if hasattr(controller, 'sync_best_saved_selection'):
             controller.sync_best_saved_selection()
+    if result.get('status') == 'blocked' and hasattr(controller, 'record_blocked_help_request'):
+        controller.record_blocked_help_request(tid, entry, result)
     controller.refresh_shared_board()
     write_json(controller.root/'tasks'/tid/'RETURN.json',result)
     deferred = False

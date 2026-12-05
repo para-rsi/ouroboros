@@ -23,6 +23,7 @@ IMPLEMENTATION_FILES = (
     'director_budget.py',
     'director_context.py',
     'director_evaluation.py',
+    'director_help.py',
     'director_inputs.py',
     'director_native.py',
     'director_outcomes.py',
