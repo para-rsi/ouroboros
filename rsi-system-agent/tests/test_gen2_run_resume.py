@@ -1,4 +1,5 @@
 """Original run state, package restart and cluster continuation paths."""
+from io import BytesIO
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,10 +7,10 @@ from zipfile import ZipFile
 
 import pytest
 
-from gen2_harness.cluster_probe import serve_cluster_probes
+from gen2_harness.cluster_probe import COCKPIT, serve_cluster_probes
 from gen2_harness.contracts import LaunchConfig
 from gen2_harness.gates import Deadline
-from gen2_harness.host_handoff import HANDOFF_EXIT, HostHandoff, handoff_notice
+from gen2_harness.host_handoff import HANDOFF_EXIT, HostHandoff, cockpit_probe, handoff_notice
 from gen2_harness.host_tools_server import HostToolsServer
 from gen2_harness.ops_wiring import OpsConfig
 from gen2_harness.presets import PiPreset
@@ -149,6 +150,35 @@ def test_supervisor_restarts_on_gpu16_using_same_shared_run(tmp_path, monkeypatc
     busy = HostHandoff(root, 'gpu52', 0, probe=lambda: {'gpu52': machine_view['gpu52']}, shared_root=tmp_path)
     assert busy.request('No other machines available')['status'] == 'no_free_gpu_in_cluster'
     assert busy.write_request('shared-session', 0) is None
+
+
+def test_cockpit_simple_machines_supplies_gpu_handoff(tmp_path, monkeypatch):
+    run = tmp_path / 'run'
+    (run / 'host').mkdir(parents=True)
+    a100 = dict(index=4, name='NVIDIA A100', memory_used_mb=12.0, memory_total_mb=81920.0)
+    h100 = dict(index=2, name='NVIDIA H100', memory_used_mb=76200.0, memory_total_mb=81559.0)
+    legacy = dict(index=3, model='NVIDIA A100', used_mib=25000, free_mib=50000)
+    payload = {'machines': [
+        dict(machine_id='local', name='GPU16', last_probe=dict(status='online', gpus=[a100])),
+        dict(machine_id='gpu52', name='GPU52', last_probe=dict(status='online', gpus=[h100])),
+        dict(machine_id='gpu03', name='GPU03', gpus=[legacy]),
+        dict(machine_id='gpu81', name='GPU81', last_probe=dict(status='online', gpus=[])),
+        dict(machine_id='unconfigured', name='other', gpus=[a100]),
+    ]}
+
+    def open_machines(url, *, timeout):
+        assert url.endswith('/api/simple/machines') and timeout > 0
+        return BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr('gen2_harness.host_handoff.build_opener', lambda _: SimpleNamespace(open=open_machines))
+    monkeypatch.setattr('gen2_harness.gpu_switch.GpuSwitch._reservations', lambda _: ())
+    inventory = cockpit_probe(COCKPIT)
+    assert set(inventory) == {'gpu16', 'gpu52', 'gpu03', 'gpu81'}
+    assert inventory['gpu16'] == [dict(index=4, model='NVIDIA A100', used_mib=12, free_mib=81908, reserved=False)]
+    assert inventory['gpu52'][0]['free_mib'] == 5359 and inventory['gpu03'] == [legacy]
+    handoff = HostHandoff(run, 'gpu52', 0, shared_root=tmp_path)
+    decision = handoff.request('GPU contention')
+    assert (decision['target_host'], decision['target_gpu_index']) == ('gpu16', 4)
 
 
 def test_cockpit_failure_uses_shared_supervisor_probe_without_node_ssh(tmp_path, monkeypatch):

@@ -148,6 +148,12 @@ def probe(spec, child=False):
     if spec.get('scratch'):
         result['persistent_scratch'] = (stat_identity('/scratch') == spec['scratch'] and
                                         not os.statvfs('/scratch').f_flag & os.ST_RDONLY)
+    if spec['devices']:
+        inventory = Path('/proc/driver/nvidia/gpus')
+        result['gpu_proc_isolated'] = (
+            not os.statvfs('/proc/self/task').f_flag & os.ST_RDONLY and
+            all(os.statvfs(path).f_flag & os.ST_RDONLY for path in ('/proc/1', '/proc/sys', '/proc/driver')) and
+            (not inventory.is_dir() or not any(inventory.iterdir())))
     if not child:
         done = subprocess.run([sys.executable, '-I', '-B', __file__, 'child', json.dumps(spec)], capture_output=True)
         result['gpu_child'] = json.loads(done.stdout) if done.stdout else False

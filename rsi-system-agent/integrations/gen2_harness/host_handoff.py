@@ -1,19 +1,19 @@
 """Choose and record another machine for a run on shared storage."""
 from dataclasses import dataclass
 import json
+from math import ceil, floor, inf
 from pathlib import Path
 import subprocess
 from urllib.request import ProxyHandler, build_opener
 
 from integrations.gen2_ops._host import read_object, write_object
 
-from .cluster_probe import query_supervisor
+from .cluster_probe import COCKPIT, query_supervisor
 from .gpu_switch import IDLE_MIB, MIN_FREE_MIB, GpuSwitch
 from .presets import DISK4, current_host
 
 HANDOFF_EXIT = 75
 TARGET_BUSY_EXIT = 76
-COCKPIT = 'http://172.28.4.16:4016/api/machines'
 
 
 @dataclass(frozen=True)
@@ -43,8 +43,35 @@ def cockpit_probe(url):
     machines = payload.get('machines') if isinstance(payload, dict) else payload
     if not isinstance(machines, list):
         raise ValueError('Expected a cluster machine inventory')
-    return {row['hostname']: row['gpus'] for row in machines
-            if isinstance(row, dict) and row.get('hostname') in SITES and isinstance(row.get('gpus'), list)}
+    inventory = {}
+    for row in machines:
+        if not isinstance(row, dict):
+            continue
+        # Cockpit calls the machine serving this API "local" and reports its site name separately.
+        host = next((name.lower() for name in (row.get('machine_id'), row.get('name'), row.get('hostname'))
+                     if isinstance(name, str) and name.lower() in SITES), None)
+        if host is None:
+            continue
+        gpus = row.get('gpus')
+        if gpus is None:
+            probe = row.get('last_probe')
+            gpus = probe.get('gpus') if isinstance(probe, dict) and probe.get('status') == 'online' else None
+        if isinstance(gpus, list):
+            inventory[host] = list(_cockpit_gpus(gpus))
+    return inventory
+
+
+def _cockpit_gpus(gpus):
+    for gpu in gpus:
+        if not isinstance(gpu, dict) or type(gpu.get('index')) is not int:
+            continue
+        if 'used_mib' in gpu and 'free_mib' in gpu:
+            yield gpu
+            continue
+        used, total = gpu.get('memory_used_mb'), gpu.get('memory_total_mb')
+        if type(used) in (int, float) and type(total) in (int, float) and 0 <= used <= total < inf:
+            yield dict(index=gpu['index'], model=gpu.get('name'), used_mib=ceil(used), free_mib=floor(total - used),
+                       reserved=gpu.get('reserved', False))
 
 
 def site_probe(source):
@@ -80,11 +107,13 @@ class HostHandoff:
 
     def _probe(self, url, supervised):
         try:
-            return cockpit_probe(url)
+            if cards := cockpit_probe(url):
+                return cards
         except (OSError, ValueError):
-            if supervised:
-                return query_supervisor(self.root, self.hostname)
-            return dict(site_probe(self.hostname))
+            pass
+        if supervised:
+            return query_supervisor(self.root, self.hostname)
+        return dict(site_probe(self.hostname))
 
     def request(self, reason):
         if self.pending is None and self.enabled:

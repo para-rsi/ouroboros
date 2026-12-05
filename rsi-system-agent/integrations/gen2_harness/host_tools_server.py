@@ -236,6 +236,9 @@ class HostToolsServer:
     def _record_feedback(self, result, live, execution_id):
         self.host.ledger.log('candidate_feedback', invocation=self.host.ops.invocation if live else None,
                              execution_id=execution_id, **result)
+        # A gain can pass the queue probe while falling below the ledger's minimum effect threshold.
+        if live and result['status'] == 'refuted' and result['probe_ok'] and (result['delta_vs_best'] or 0) > 0:
+            result = {**result, 'status': 'minor_gain'}
         self.last_feedback = {key: result[key] for key in ('status', 'probe_ok', 'error_stage')}
         if self.host.run_state:
             self.host.run_state.update(best_candidate_id=self.incumbent[0])

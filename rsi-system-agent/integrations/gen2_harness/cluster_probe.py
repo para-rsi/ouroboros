@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from integrations.gen2_ops._host import read_object, write_object
 
+COCKPIT = 'http://172.28.4.16:4016/api/simple/machines'
+
 
 def _paths(run_dir):
     control = run_dir / 'host'

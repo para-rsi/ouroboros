@@ -77,13 +77,14 @@ def test_routes_request_size_budget_and_feedback(start_tools):
     (work / 'oof.csv').write_text('key,score\n1,0.7\n')
     with tools.serve() as path:
         assert path.stat().st_mode & 0o777 == 0o600
+        # These requests are rejected from their headers before the server reads any body.
         for method in ('GET', 'PUT', 'HEAD', 'DELETE', 'PATCH', 'CONNECT', 'TRACE'):
-            assert request(path, '/tools/budget_status', method=method)[0] == 403
+            assert request(path, '/tools/budget_status', method=method, raw='')[0] == 403
         for target in ('/tools/budget_status?alias=1', '//tools/budget_status', '/v1/responses'):
-            assert request(path, target)[0] == 403
+            assert request(path, target, raw='')[0] == 403
         assert request(path, '/tools/budget_status', {'unused': 1})[0] == 400
         assert request(path, '/tools/budget_status', raw=b'{}' + b' ' * (MAX_REQUEST - 2))[0] == 200
-        assert request(path, '/tools/budget_status', headers={'Content-Length': str(MAX_REQUEST + 1)})[0] == 413
+        assert request(path, '/tools/budget_status', raw='', headers={'Content-Length': str(MAX_REQUEST + 1)})[0] == 413
         assert request(path, '/tools/evaluate_candidate', {**params, 'line_id': 'untrusted'})[0] == 400
         status, before = request(path, '/tools/budget_status')
         assert status == 200 and before['best_s_state'] == .5 and before['evaluations_count'] == 0
@@ -104,6 +105,27 @@ def test_routes_request_size_budget_and_feedback(start_tools):
         assert exhausted['evaluations_count'] == 1
     assert not path.exists()
     assert len(tools.host.ledger.of('evaluate')) == 2
+
+
+@pytest.mark.parametrize('score,probe_ok,status', ((.505, True, 'minor_gain'), (.495, True, 'refuted'),
+                                                  (.505, False, 'refuted')))
+def test_minor_gain_feedback_preserves_ledger_verdict(start_tools, monkeypatch, score, probe_ok, status):
+    start, work, _ = start_tools
+    tools = start()
+    if not probe_ok:
+        def reject(*args):
+            raise ValueError('fixture queue probe failed')
+
+        monkeypatch.setattr(tools.judge, 'run', reject)
+    with tools.serve() as path:
+        code, feedback = request(path, '/tools/evaluate_candidate', candidate(work, score=score))
+        assert code == 200
+        assert feedback['status'] == status and feedback['probe_ok'] is probe_ok
+        assert feedback['delta_vs_best'] == pytest.approx(score - .5)
+        _, budget = request(path, '/tools/budget_status')
+        assert budget['last_evaluation']['status'] == status
+    assert tools.host.records[feedback['candidate_id']]['status'] == 'refuted'
+    assert tools.host.ledger.of('candidate_feedback')[-1]['status'] == 'refuted'
 
 
 @pytest.mark.parametrize('field', ('artifact', 'entry', 'oof_path', 'test_pred_path'))

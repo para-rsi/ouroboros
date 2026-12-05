@@ -24,6 +24,9 @@ from .resources import ResourceLimits, limited_command
 
 HERE = Path(__file__).resolve().parent
 GATEWAY_URL = f'http://127.0.0.1:{PORT}'
+# CUDA and NVML check these before using the bound devices.
+NVIDIA_MODULE_STATE = {name: Path('/') / name for name in
+                       ('sys/module/nvidia/initstate', 'sys/module/nvidia_uvm/initstate')}
 
 
 @dataclass(frozen=True)
@@ -106,7 +109,7 @@ class Sandbox:
                             *(home / name for home in self.host_homes for name in credentials)))
         for name in self.mounts:
             require(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', name) and name not in
-                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'scratch',
+                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'sys', 'etc', 'tmp', 'scratch',
                      'python-env', 'cuda'},
                     f'invalid sandbox mount name: {name}')
         self.gateway = config.gateway_socket.resolve(strict=True) if config.gateway_socket else None
@@ -218,6 +221,8 @@ class Sandbox:
         with tempfile.TemporaryDirectory(prefix='gen2-ns-') as root:
             mounts = [str(item) for name, path in self.mounts.items() for item in (path, name)]
             devices = self.gpu.devices()
+            if devices:
+                mounts.extend(str(item) for name, path in NVIDIA_MODULE_STATE.items() for item in (path, name))
             if self.cuda_root:
                 mounts.extend((str(self.cuda_root), 'cuda'))
             argv = ['/usr/bin/unshare', '--user', '--map-root-user', '--mount', '--net', '--pid',
@@ -281,12 +286,15 @@ class Sandbox:
         runtime = self.prepare_runtime(timeout)
         readable = {name: inode(path) for name, path in self.mounts.items()}
         readable['policy'] = inode(self.home / 'policy')
+        devices = self.gpu.devices()
+        if devices:
+            readable.update({name: inode(path) for name, path in NVIDIA_MODULE_STATE.items()})
         if self.tools_socket:
             readable['host-tools.sock'] = inode(self.tools_socket)
         spec = {'denied': [str(path) for path in self.denied],
                 'host_homes': {str(path): inode(path) for path in self.host_homes},
                 'readable': readable, 'sentinels': sentinels or {},
-                'devices': [path.name for path in self.gpu.devices()], 'cuda_runtime': self.cuda_root is not None,
+                'devices': [path.name for path in devices], 'cuda_runtime': self.cuda_root is not None,
                 'cuda_visible': self.cuda_visible, 'scratch': inode(self.scratch) if self.scratch else None,
                 'fresh_homes': fresh_homes, 'cpu_threads': str(runtime[1]['cpu_cores']), 'ops_tools': ','.join(self.ops_tools),
                 'root_bytes': self.limits.root_gib * 1024**3, 'root_inodes': self.limits.root_inodes,

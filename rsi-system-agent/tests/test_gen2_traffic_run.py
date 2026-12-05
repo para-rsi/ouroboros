@@ -88,6 +88,12 @@ def test_traffic_opening_brief_renders_contract_and_gm(tmp_path):
     assert '数据截点' in memo and all(term not in memo for term in ('RealMLP', 'TabM', 'MRR'))
 
 
+def test_streaming_prompt_encourages_cpu_iteration_with_time_remaining():
+    prompt = driver.research_prompt('opening', 1200, 1200, {}, True, True, None)
+    assert 'more than 15 minutes' in prompt and 'using CPU when GPUs are busy' in prompt
+    assert 'more than 15 minutes' not in driver.research_prompt('opening', 1200, 1200, {}, True, False, None)
+
+
 def test_traffic_cli_resources_and_opt_in_preset(tmp_path, monkeypatch):
     config = []
     site = SimpleNamespace(runtimes=tmp_path, competition_skills=tmp_path)

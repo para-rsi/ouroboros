@@ -25,7 +25,8 @@ from gen2_harness.contracts import LaunchConfig, artifact_hash, copy_artifact, l
 from gen2_harness.executor import CODEX_COMMAND, PI_APIS, PI_COMMAND, PI_COMPLETE, NativeExecutor, RoleSpec
 from gen2_harness.gates import Deadline, require
 from gen2_harness.gpu_switch import GpuSwitch, TargetBusy
-from gen2_harness.host_handoff import COCKPIT, HANDOFF_EXIT, TARGET_BUSY_EXIT, HostHandoff, handoff_notice
+from gen2_harness.cluster_probe import COCKPIT
+from gen2_harness.host_handoff import HANDOFF_EXIT, TARGET_BUSY_EXIT, HostHandoff, handoff_notice
 from gen2_harness.host_loop import Host
 from gen2_harness.host_tools_server import HostToolsServer, MAX_REQUEST, judge_timeout
 from gen2_harness.ledger import write_json
@@ -415,6 +416,8 @@ def research_prompt(line, remaining, timeout, telemetry, online, stream, notice)
                             'On contention or OOM, checkpoint to /work or /scratch, call request_gpu_switch, '
                             'then finish the response so the Host can resume the session on the reserved card.')
     if stream:
+        instructions.append('If more than 15 minutes remain and there is room to improve, keep iterating, '
+                            'using CPU when GPUs are busy.')
         instructions.append(f'Work until under two minutes remain or the useful lines are tested. End with {PI_COMPLETE} when done.')
     if notice:
         if notice['status'] == 'handoff':

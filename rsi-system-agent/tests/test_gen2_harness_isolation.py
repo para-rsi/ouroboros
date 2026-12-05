@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations'))
 
 from gen2_harness.executor import CODEX_COMMAND, PI_COMMAND, NativeExecutor, PI_TOOLS, RoleSpec
+from gen2_harness.presets import GpuPolicy
 from gen2_harness.sandbox import GATEWAY_URL, MountPolicy, Sandbox, SandboxConfig, inode
 from scripts.gen2_native_precheck import (
     FIXTURE_MODEL, HTTP_400_PROMPT, NATIVE_PROMPTS, codex_tools, fake_gateway, resumed_context, stage_runtimes,
@@ -40,6 +41,43 @@ def test_real_mount_environment_and_gpu_child(roots, monkeypatch):
     probe = sandbox.run(['/bin/sh', '-c', 'cat /input/visible && ! touch /input/modification'], timeout=4)
     assert probe.returncode == 0 and b'common development input' in probe.stdout
     assert not (approved / 'modification').exists()
+
+
+def test_gpu_namespace_allows_thread_names_with_readonly_driver_and_host_proc(roots, monkeypatch):
+    root, work, private, approved = roots
+    module_state = {}
+    for module in ('nvidia', 'nvidia_uvm'):
+        state = root / module
+        state.write_text('live\n')
+        module_state[f'sys/module/{module}/initstate'] = state
+    device = root / 'nvidia3'
+    device.symlink_to('/dev/full')
+    monkeypatch.setattr('gen2_harness.sandbox.NVIDIA_MODULE_STATE', module_state)
+    monkeypatch.setattr('gen2_harness.sandbox.card_inventory', dict)
+    monkeypatch.setattr(GpuPolicy, 'devices', lambda _: (device,))
+    box = Sandbox(SandboxConfig(work, root / 'state', {'input': approved}, forbidden=(private,),
+                                gpu_policy=GpuPolicy('single_gpu_passthrough', 3)))
+    receipt = box.selfcheck()
+    assert receipt['gpu_child']['gpu_proc_isolated'] and receipt['readonly_inputs']
+    done = box.run(['/usr/bin/python3', '-I', '-Bc', '''
+from pathlib import Path
+from threading import Event, Thread
+
+for module in ('nvidia', 'nvidia_uvm'):
+    assert Path(f'/sys/module/{module}/initstate').read_text() == 'live\\n'
+assert not Path('/sys/bus').exists() and not Path('/sys/devices').exists()
+stop = Event()
+worker = Thread(target=stop.wait)
+worker.start()
+try:
+    name = Path(f'/proc/self/task/{worker.native_id}/comm')
+    name.write_text('cuda-worker')
+    assert name.read_text().strip() == 'cuda-worker'
+finally:
+    stop.set()
+    worker.join()
+'''], timeout=8)
+    assert done.returncode == 0, done.stderr
 
 
 @pytest.mark.parametrize('kind', ['parent', 'direct', 'symlink', 'system'])
@@ -371,8 +409,6 @@ def test_explicit_aliases_protect_paths_across_different_mount_identities(roots)
 
 
 def test_gpu_policy_only_selects_the_requested_physical_devices(tmp_path, monkeypatch):
-    from gen2_harness.presets import GpuPolicy
-
     supported = ('nvidia3', 'nvidiactl', 'nvidia-uvm', 'nvidia-uvm-tools', 'nvidia-modeset')
     for name in ('nvidia0', 'nvidia2', *supported, 'nvidia-unknown'):
         (tmp_path / name).touch()

@@ -10,6 +10,7 @@ bind() {
     if [[ -d $1 ]]; then
         mkdir -p "$root/$2"
     elif [[ ! -e $root/$2 ]]; then
+        mkdir -p "$(dirname -- "$root/$2")"
         touch "$root/$2"
     fi
     mount --bind "$1" "$root/$2"
@@ -28,7 +29,9 @@ for device in null zero urandom; do
     touch "$root/dev/$device"
     mount --bind "/dev/$device" "$root/dev/$device"
 done
+gpu=0
 while [[ $1 != -- ]]; do
+    gpu=1
     device=${1##*/}
     touch "$root/dev/$device"
     mount --bind "$1" "$root/dev/$device"
@@ -37,7 +40,22 @@ done
 shift
 mkdir "$root/dev/shm"
 mount -t tmpfs -o "mode=1777,nosuid,nodev,size=${shm_gib}G" tmpfs "$root/dev/shm"
-mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
+if [[ $gpu == 1 ]]; then
+    # CUDA sets cross-thread names through /proc/self/task/*/comm. Keep global entries and PID 1 read-only.
+    mount -t proc -o nosuid,nodev,noexec proc "$root/proc"
+    proc_globals=$(find "$root/proc" -mindepth 1 -maxdepth 1 ! -name '[0-9]*' \
+        \( -type d -o -type f -perm /222 \) -printf '%f\n')
+    while IFS= read -r entry; do
+        path="$root/proc/$entry"
+        mount --bind "$path" "$path"
+        mount -o remount,bind,ro,nosuid,nodev,noexec "$path"
+    done <<< $'1\n'"$proc_globals"
+    if [[ -d $root/proc/driver/nvidia/gpus ]]; then
+        mount -t tmpfs -o mode=0555,ro,nosuid,nodev,noexec tmpfs "$root/proc/driver/nvidia/gpus"
+    fi
+else
+    mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
+fi
 printf 'root:x:0:0:Sandbox:/state/home:/bin/bash\n' > "$root/etc/passwd"
 printf 'root:x:0:\n' > "$root/etc/group"
 bind "$work" work rw
