@@ -5,20 +5,24 @@ from http.client import HTTPConnection
 import json
 from pathlib import Path
 import socket
-import sys
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 from test_gen2_unified_integration import case, package
+from test_gen2_gpu_switch import mock_smi
+from gen2_harness import gpu_switch, resources
 from gen2_harness import contracts
 from gen2_harness.contracts import LaunchConfig
 from gen2_harness.executor import PI_COMMAND, PI_COMPLETE, NativeExecutor, RoleSpec
+from gen2_harness.gpu_switch import GpuSwitch
 from gen2_harness.host_tools_server import MAX_REQUEST, HostToolsServer
 from gen2_harness.ops_wiring import OpsConfig
-from gen2_harness.presets import PiPreset
+from gen2_harness.presets import GpuPolicy, PiPreset
 from gen2_harness.sandbox import Sandbox, SandboxConfig
 from scripts.gen2_native_precheck import FIXTURE_MODEL, fake_gateway
+from scripts.gen2_traffic_run import TRAFFIC_RUNTIME, research
 
 
 def request(path, endpoint, body=None, *, method='POST', raw=None, headers=None):
@@ -48,13 +52,15 @@ def start_tools(case):
     launch, work, root = case
     (root / 'briefs').mkdir()
 
-    def start(*, pi=False):
+    def start(*, pi=False, gpu=None, relay_audit=None):
         config = LaunchConfig('gateway', executor='pi' if pi else None, require_judge_probe=True,
-                              pi_preset=PiPreset(extension_groups=('host-tools',) if pi else ()))
-        host, t0 = launch(OpsConfig(mode='replay'), config)
+                              pi_preset=PiPreset(extension_groups=('host-tools',) if pi else ()),
+                              gpu_policy=GpuPolicy('single_gpu_passthrough', gpu.index) if gpu else GpuPolicy(),
+                              runtime_contract=TRAFFIC_RUNTIME if gpu else '')
+        host, t0 = launch(OpsConfig(mode='replay', relay_path=relay_audit), config)
         judge = Judge(host.lock)
         assert host.judge(t0, judge, timeout=5)['status'] == 'ok'
-        return HostToolsServer(host, judge, work, root / 'briefs', 5, host.records[t0], 'residual')
+        return HostToolsServer(host, judge, work, root / 'briefs', 5, host.records[t0], 'residual', gpu=gpu)
 
     return start, work, root
 
@@ -87,7 +93,8 @@ def test_routes_request_size_budget_and_feedback(start_tools):
         assert feedback['status'] == 'promising' and feedback['judge_status'] == 'ok'
         assert feedback['development_s_state'] == feedback['best_s_state'] == .75
         assert feedback['delta_vs_best'] == .25 and feedback['stalled_evals'] == 0 and feedback['error'] is None
-        assert feedback['diff_path'] == '/briefs/ENTRY.diff' and (root / 'briefs/ENTRY.diff').is_file()
+        assert feedback['diff_path'] == f"/briefs/diffs/{feedback['candidate_id']}.diff"
+        assert (root / 'briefs/ENTRY.diff').read_bytes() == (root / feedback['diff_path'].lstrip('/')).read_bytes()
         row = tools.host.records[feedback['candidate_id']]
         assert row['hypothesis'] == 'changes score' and row['competing_explanation'] == 'noise'
         assert (tools.host.root / row['Candidate']['oof_path']).read_text() == (work / 'oof.csv').read_text()
@@ -247,3 +254,62 @@ def test_real_pi_180_online_evaluates_twice_inside_one_session(start_tools, cold
         assert len(requests) == 4 and turn['status'] == 'ok' and turn['research_complete']
         assert first in json.dumps(requests[2][1]) and second in json.dumps(requests[3][1])
         assert seal['selected_primary'] == second
+
+
+def test_real_pi_180_keeps_context_and_scratch_across_gpu_switch(start_tools, mock_smi, monkeypatch, tmp_path):
+    start, work, root = start_tools
+    (work / 'candidate').mkdir()
+    (work / 'candidate/replay.py').write_text('pass\n')
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    mounted = []
+
+    def devices(policy):
+        mounted.append(policy.index)
+        return ()  # The real Pi process runs in a CPU-only fixture namespace.
+
+    monkeypatch.setattr(GpuPolicy, 'devices', devices)
+    monkeypatch.setattr(gpu_switch, 'sandbox_pids', lambda root: {222} if root else set())
+    monkeypatch.setattr(resources, '_scope_limits', lambda _: (False, False))
+    monkeypatch.setenv('RSI_GPU_ALLOWED_INDICES', '0,2')
+    audit = root / 'audit.relay.jsonl'
+    params = dict(session_mode='stream', executor='pi', dry_run=False, pi_api='openai-responses', model=FIXTURE_MODEL)
+    model = root / 'model.sock'
+    args = SimpleNamespace(**params)
+    steps = [('budget_status', {}), ('evaluate_candidate', candidate(work)),
+             ('bash', {'command': 'echo checkpoint >/scratch/features; echo work >/work/progress'}),
+             ('request_gpu_switch', {'reason': 'Saved checkpoint after GPU contention'}), None,
+             ('bash', {'command': 'test "$(cat /scratch/features)" = checkpoint && test -f /work/progress && '
+                                   'test "$CUDA_VISIBLE_DEVICES" = GPU-card2 && '
+                                   'echo resumed >/scratch/resumed'}),
+             ('evaluate_candidate', candidate(work, 'second.zip', .9))]
+    with GpuSwitch(0, 'gpu52', leases=tmp_path / 'leases', scheduler=tmp_path / 'reservations') as gpu:
+        tools = start(pi=True, gpu=gpu, relay_audit=audit)
+        with tools.serve() as socket, fake_gateway(model, steps=steps, terminal_text=PI_COMPLETE,
+                                                 relay_audit=audit) as requests:
+            research(args, root, scratch, model, socket, tools, None)
+        assert gpu.index == 2
+    host = tools.host
+    first, second = host.ledger.of('tool')
+    assert first['session_id'] == second['session_id']
+    assert first['gpu_index'] == 0 and second['gpu_index'] == 2
+    assert mounted == sorted(mounted) and set(mounted) == {0, 2}
+    assert first['usage_owner'] == second['usage_owner']
+    receipts = [json.loads(Path(turn['transcript']).with_name('EXECUTION.json').read_text()) for turn in (first, second)]
+    assert set(receipts[0]['resources']['cpu_affinity']).isdisjoint(receipts[1]['resources']['cpu_affinity'])
+    assert [turn['execution_id'] for turn in receipts] == [first['execution_id'], second['execution_id']]
+    assert (scratch / 'resumed').read_text().strip() == 'resumed'
+    assert 'switch_scheduled' in json.dumps(requests[4][1])
+    resumed = json.dumps(requests[5][1])
+    assert 'GPU 0 to GPU 2' in resumed and 'Improve Task 1 TrafficFlowBench' in resumed
+    assert resumed.count('Improve Task 1 TrafficFlowBench') == 2
+    assert 'traffic-judge-py310' in resumed
+    assert [row['execution_id'] for row in host.ledger.of('candidate_feedback')] == [
+        first['execution_id'], second['execution_id']]
+    seal = host.closeout()
+    assert seal['selected_primary_score'] == .9
+    report = json.loads((host.root / 'COST.json').read_text())
+    assert report['request_count'] == len(requests) == 8
+    assert report['input_tokens'] == 24 and report['output_tokens'] == 16
+    assert {row['session_id'] for row in report['requests']} == {first['session_id']}
+    assert report['isolated_usage']['sources'][0]['reconciliation'] == 'reconciled_zero_tariff'

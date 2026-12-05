@@ -13,6 +13,8 @@ _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens",
                  "cache_write_input_tokens", "reasoning_output_tokens")
 _EXTERNAL_PROTOCOLS = {"codex": "codex_subscription", "pi": "pi_isolated"}
 _GATEWAY_PROTOCOLS = {"responses", "anthropic-messages"}
+_RELAY_PROTOCOLS = {"/v1/responses": "responses", "/v1/chat/completions": "chat-completions",
+                    "/v1/messages": "anthropic-messages"}
 
 
 def _number(value: object) -> bool:
@@ -371,7 +373,63 @@ def _reconcile(
     return delta
 
 
-def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
+def _relay_requests(path, turns):
+    requests, stats = [], Counter()
+    if not Path(path).is_file():
+        return requests, stats
+    windows = [turn for turn in turns if turn.get("started_at") and turn.get("finished_at")]
+    for row in _events(Path(path), stats):
+        protocol = _RELAY_PROTOCOLS.get(row.get("path"))
+        if protocol is None or row.get("method") != "POST":
+            continue
+        stamp = row.get("request_started_at")
+        if type(stamp) not in (int, float):
+            continue
+        turn = next((turn for turn in windows if turn["started_at"] <= stamp <= turn["finished_at"]), None)
+        if turn is None:
+            stats["unattributed_requests"] += 1
+            continue
+        stream_complete = row.get("stream_complete") is True
+        usage = _tokens(row.get("usage"))
+        verified = (stream_complete and row.get("status") == 200 and bool(row.get("upstream_response_id"))
+                    and bool(row.get("upstream_model")) and usage is not None)
+        requests.append({**row, "protocol": protocol, "source": "model_relay", "owner": turn["usage_owner"],
+                         "session_id": turn.get("session_id"), "execution_id": turn["execution_id"],
+                         "native_invocation": turn["invocation"], "finished": stream_complete,
+                         "usage_complete": verified})
+    return requests, stats
+
+
+def _relay_totals(requests):
+    totals = Counter()
+    for row in requests:
+        if row["usage_complete"]:
+            totals.update(_tokens(row["usage"]))
+    return {**{key: totals[key] for key in _TOKEN_FIELDS}, "request_count": len(requests),
+            "completed_requests": sum(row["finished"] for row in requests),
+            "verified_requests": sum(row["usage_complete"] for row in requests)}
+
+
+def _compare_relay(report, matching):
+    totals = report["relay"] = _relay_totals(matching)
+    comparable = _TOKEN_FIELDS if report["reasoning_output_tokens"] else _TOKEN_FIELDS[:-1]
+    report["relay_token_delta"] = {key: totals[key] - report[key] for key in comparable}
+    if not matching:
+        return "gateway_ledger_missing" if report["model_calls"] else "no_usage_observed"
+    if totals["completed_requests"] != totals["request_count"]:
+        return "relay_stream_incomplete"
+    if totals["verified_requests"] != totals["request_count"]:
+        return "relay_usage_unverified"
+    if report["parse_errors"] or report["unmetered_messages"]:
+        return "incomplete_transcript"
+    if (report["runner"] == "pi" and report["model_calls"] != totals["verified_requests"]
+            or any(report["relay_token_delta"].values())):
+        return "relay_usage_mismatch"
+    # This relay observes token usage. It has no price table or provider bill.
+    return "reconciled_zero_tariff"
+
+
+def reconcile_cost(cost: dict, sources: list[UsageSource], *, relay_path=None, relay_turns=()) -> dict:
     """Build a unified reporting snapshot and preserve the original ledger rows."""
     if not isinstance(cost, dict):
         raise ValueError("Expected an object for the Host COST ledger")
@@ -380,6 +438,8 @@ def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
         raise ValueError("Invalid Host COST requests")
     if cost.get("view_only") is True:
         raise ValueError("Use the full Host COST ledger for reconciliation")
+    requests = [row for row in requests if row.get("source") != "model_relay"]
+    relay, relay_stats = _relay_requests(relay_path, relay_turns) if relay_path is not None else ([], Counter())
     isolated = cost.get("isolated_usage", {})
     if not isinstance(isolated, dict) or not isinstance(original := isolated.get("original_tokens", cost), dict):
         raise ValueError("Invalid Host COST isolated_usage or original_tokens")
@@ -400,7 +460,11 @@ def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
         report, sessions = _scan_workspace(source)
         matching = [request for request in requests
                     if isinstance(request.get("owner"), str) and request["owner"] in owners]
-        added = _reconcile(source, report, sessions, matching, invocations)
+        if relay_path is not None and (bound := [request for request in relay if request["owner"] in owners]):
+            report["reconciliation"] = _compare_relay(report, bound)
+            added = Counter()
+        else:
+            added = _reconcile(source, report, sessions, matching, invocations)
         report["added_tokens"] = {key: added[key] for key in _TOKEN_FIELDS[:2]}
         delta.update(added)
         phase = by_phase.setdefault(source.phase, Counter())
@@ -410,6 +474,14 @@ def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
     merged = dict(cost)
     for key, original_count in baseline.items():
         merged[key] = (original_count or 0) + delta[key] if original_count is not None or delta[key] else None
+    if relay_path is not None:
+        totals = _relay_totals(relay)
+        merged["requests"] = [*requests, *relay]
+        merged["relay_usage"] = {**totals, "parse_errors": relay_stats["parse_errors"],
+                                 "unattributed_requests": relay_stats["unattributed_requests"]}
+        if not requests and all(value is None for value in baseline.values()):
+            merged.update({key: totals[key] if totals["verified_requests"] else None for key in _TOKEN_FIELDS})
+            merged["request_count"] = totals["request_count"]
     merged["isolated_usage"] = {
         "schema_version": 1, "original_tokens": baseline,
         "added_tokens": {key: delta[key] for key in _TOKEN_FIELDS[:2]},
@@ -419,12 +491,12 @@ def reconcile_cost(cost: dict, sources: list[UsageSource]) -> dict:
     return merged
 
 
-def write_backfill(cost_path: Path, target: Path, sources: list[UsageSource]) -> dict:
+def write_backfill(cost_path: Path, target: Path, sources: list[UsageSource], **relay) -> dict:
     """Write the unified ledger to a separate reporting path."""
     cost_path, target = Path(cost_path), Path(target)
     if cost_path.resolve() == target.resolve():
         raise ValueError("Backfill needs a separate reporting path")
     with locked(target.with_name(f".{target.name}.lock")):
-        merged = reconcile_cost(read_object(cost_path, "COST ledger"), sources)
+        merged = reconcile_cost(read_object(cost_path, "COST ledger"), sources, **relay)
         write_object(target, merged)
     return merged

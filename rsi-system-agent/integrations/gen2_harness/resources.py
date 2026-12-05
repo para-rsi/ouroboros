@@ -3,7 +3,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from math import ceil, isfinite
 import os
+from pathlib import Path
+import shutil
 import subprocess
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 
 
 @dataclass(frozen=True)
@@ -44,13 +48,16 @@ def _scope_limits(limits):
     return memory_ok, cpu_ok
 
 
-def limited_command(argv, limits, timeout):
+def limited_command(argv, limits, timeout, gpu_index: int | None = None):
     memory = limits.memory_gib * 1024**3
     scope_memory, scope_cpu = _scope_limits(limits)
-    if scope_memory and scope_cpu:
+    if scope_memory and scope_cpu and gpu_index is None:
         return [*_scope(limits), *argv], dict(strategy='systemd-user-scope', memory_max_bytes=memory,
                                             cpu_quota_percent=100 * limits.cpu_cores)
-    cpus = sorted(os.sched_getaffinity(0))[:limits.cpu_cores]
+    available = sorted(os.sched_getaffinity(0))
+    lanes = max(1, len(available) // limits.cpu_cores)
+    offset = ((gpu_index or 0) % lanes) * limits.cpu_cores
+    cpus = available[offset:offset + limits.cpu_cores]
     affinity = ['/usr/bin/taskset', '-c', ','.join(map(str, cpus))]
     if scope_memory:
         return [*_scope(limits), *affinity, *argv], dict(strategy='systemd-user-scope+taskset',
@@ -61,3 +68,21 @@ def limited_command(argv, limits, timeout):
             f'--as={memory}', f'--cpu={cpu_seconds}', '--', *argv], dict(
                 strategy='taskset-prlimit', address_space_bytes_per_process=memory,
                 cpu_affinity=cpus, cpu_affinity_locked=True, cpu_seconds_per_process=cpu_seconds)
+
+
+@contextmanager
+def run_scratch(run_id, local=Path('/mnt/zt/local'), fallback=Path('/tmp')):
+    preferred = local / 'gen2-scratch'
+    path = preferred / run_id
+    try:
+        # Do not create the mount itself if this host lacks local NVMe.
+        preferred.mkdir(mode=0o700, exist_ok=True)
+        path.mkdir(mode=0o700)
+    except OSError:
+        with TemporaryDirectory(prefix=f'gen2-scratch-{run_id}-', dir=fallback) as folder:
+            yield Path(folder)
+    else:
+        try:
+            yield path
+        finally:
+            shutil.rmtree(path)

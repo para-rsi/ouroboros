@@ -17,23 +17,34 @@ sys.path[:0] = [str(REPO / 'integrations'), str(REPO)]
 
 from gen2_harness.briefs import turn_telemetry, write_briefs
 from gen2_harness.budget import native_limit
-from gen2_harness.contracts import LaunchConfig, copy_artifact, local_path
+from gen2_harness.contracts import LaunchConfig, artifact_hash, copy_artifact, local_path
 from gen2_harness.executor import CODEX_COMMAND, PI_APIS, PI_COMMAND, PI_COMPLETE, NativeExecutor, RoleSpec
 from gen2_harness.gates import Deadline, require
+from gen2_harness.gpu_switch import GpuSwitch
 from gen2_harness.host_loop import Host
-from gen2_harness.host_tools_server import HostToolsServer, MAX_REQUEST
+from gen2_harness.host_tools_server import HostToolsServer, MAX_REQUEST, judge_timeout
 from gen2_harness.ledger import write_json
-from gen2_harness.presets import GpuPolicy, PiPreset, add_site_arguments, site_from_args
+from gen2_harness.model_relay import disabled_tool
+from gen2_harness.ops_wiring import OpsConfig
+from gen2_harness.presets import COMPETITION_SKILLS, EXTENSION_GROUPS, GpuPolicy, PiPreset, add_site_arguments, site_from_args
+from gen2_harness.resources import ResourceLimits, run_scratch
 from scripts.gen2_native_precheck import FIXTURE_MODEL, codex_tools, fake_gateway, stage_codex, traffic_fixture
 from scripts.gen2_traffic_judge import RUNS_SUBDIR, SYSTEM_PYTHON, TrafficJudge, case_inputs, shared_residuals, traffic_scratch
 
 DATA_CONTRACT = {
     'row_unit': '每个面板、UTC 时刻、站点、路段和掩码组的一个状态键。',
     'label_origin': '合法的未遮盖历史记录给出车速与流量真值。',
-    'test_visibility': '只用截至切点的历史与目标期获准掩码、匝道、路网及输出键。队列输入截至 T。',
+    'test_visibility': '开发评分输入在 /development。训练使用 11 月 12–18 日及用于路段排序的 6 月 1 日数据，'
+                       '目标期为 11 月 19–30 日。队列输入截至 T。',
     'score_aggregation': '开发 S_state 先按面板计算，再在走廊内和走廊间各取等权均值。',
     'runtime_constraints': '离线冷启 replay.py，保留 state、queue、odme，返回全部键并满足队列前缀不变性。',
 }
+TRAFFIC_RUNTIME = (
+    'For training, use the assigned H100 and /python-env/bin/python (PyTorch/CUDA) when provisioned. '
+    'Both the development scorer and the official judge run /candidate/replay.py on the locked CPU '
+    'python3.10 (traffic-judge-py310) without CUDA or PyTorch. Export neural models as ONNX or portable lightweight '
+    'weights and implement CPU inference using dependencies available in the locked judge environment.'
+)
 
 
 def ingest(work, line):
@@ -45,180 +56,131 @@ def ingest(work, line):
     return request
 
 
+def salvage_return(tools, line, turn, turn_started_ns):
+    """Score a fresh return even when the native process stopped before its terminal event."""
+    salvage = turn['status'] != 'ok'
+    try:
+        if (tools.work / 'RETURN.json').lstat().st_mtime_ns <= turn_started_ns:
+            return None
+        request = ingest(tools.work, line)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        return tools.ingest_error(turn['execution_id'], str(exc), salvage=salvage)
+    return tools.evaluate(request, line=line, execution_id=turn['execution_id'], salvage=salvage)
+
+
 def copy_seed(source, destination):
     copy_artifact(source, destination)
     for path in (destination, *destination.rglob('*')):
         path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
+def read_inventory(path, *, allow_empty=False):
+    values = json.loads(path.read_bytes())
+    require(isinstance(values, list) and (allow_empty or values) and
+            all(isinstance(value, str) and value.strip() for value in values),
+            'Host Codex tool inventory must be a JSON array of tool names')
+    require(not any(map(disabled_tool, values)), 'Codex inventory contains a disabled tool')
+    return values
+
+
+def traffic_limits(args):
+    defaults = ResourceLimits() if args.dry_run else ResourceLimits(cpu_cores=16, memory_gib=64, shm_gib=16, root_gib=16)
+    overrides = {key: getattr(args, key) for key in ('cpu_cores', 'memory_gib', 'root_gib', 'shm_gib')
+                 if getattr(args, key) is not None}
+    return ResourceLimits(**{**vars(defaults), **overrides})
+
+
+def traffic_preset(args, site):
+    groups = (*args.extension_group, *(('host-tools',) if args.session_mode == 'stream' else ()))
+    return PiPreset(tabular=args.tabular, runtimes=site.runtimes, competition_root=site.competition_skills,
+                    competition_skills=tuple(dict.fromkeys(args.competition_skill or ('comp-timeseries-control',))),
+                    extension_groups=tuple(dict.fromkeys(groups)))
+
+
 def run(args, site, root):
-    started = time.monotonic()
-    stream = args.session_mode == 'stream'
-    require(not stream or args.executor == 'pi', 'stream mode requires Pi')
+    require(args.session_mode != 'stream' or args.executor == 'pi', 'stream mode requires Pi')
     require(traffic_scratch(root, site.case, (site.disk4, *site.aliases)),
             'run directory must be in gen2-runs or outside the sealed case')
     require(args.budget_seconds > args.replay_window_seconds > 0 and args.turn_seconds > 0,
             'budget must exceed the positive replay window and turn time must be positive')
-    gpu = GpuPolicy(args.gpu_policy, args.gpu_index, args.cuda_root)
-    require(not args.dry_run or gpu.policy == 'cpu_only', 'dry-run requires cpu_only')
-    require(gpu.policy == 'cpu_only' or site.hostname == args.preferred_gpu_host,
+    policy = GpuPolicy(args.gpu_policy, args.gpu_index, args.cuda_root)
+    require(not args.dry_run or policy.policy == 'cpu_only', 'dry-run requires cpu_only')
+    require(policy.index is None or site.hostname == args.preferred_gpu_host,
             'run single-GPU research directly on the preferred host')
     if not args.dry_run:
         require(args.model and args.gateway_socket and args.gateway_socket.is_socket(),
                 'production requires a model and a dedicated Host model socket')
-        require(args.executor != 'codex' or args.codex_tools_json,
-                'production Codex requires the Host gateway tool inventory path')
+        if args.executor == 'codex':
+            require(args.codex_tools_json is not None, 'production Codex requires the Host gateway tool inventory path')
+            read_inventory(args.codex_tools_json, allow_empty=True)
 
     if root.parent == site.case / RUNS_SUBDIR:
         root.parent.mkdir(mode=0o700, exist_ok=True)
     root.mkdir(mode=0o700)
-    deadline = Deadline(time.time() + args.budget_seconds, window_seconds=args.replay_window_seconds)
+    started_at = time.time()
+    deadline = Deadline(started_at + args.budget_seconds, window_seconds=args.replay_window_seconds)
+    write_json(root / 'RUN_DEADLINE.json', dict(started_at=started_at, research_end_at=deadline.freeze_at,
+                                               end_at=deadline.end, budget_seconds=args.budget_seconds,
+                                               replay_window_seconds=deadline.window_seconds))
+    with run_scratch(root.name) as scratch, GpuSwitch(policy.index, site.hostname) as gpu:
+        return run_traffic(args, site, root, deadline, scratch, policy, gpu)
+
+
+def run_traffic(args, site, root, deadline, scratch, policy, gpu):
+    started = time.monotonic()
+    stream = args.session_mode == 'stream'
     work = root / 'work'
     work.mkdir()
     lock, opening, trust, split = case_inputs(site.case)
-    judge = TrafficJudge(lock, python=args.judge_python)
+    limits, preset = traffic_limits(args), traffic_preset(args, site)
+    judge = TrafficJudge(lock, python=args.judge_python, resources=limits, gpu_index=lambda: gpu.index)
     with native_limit(deadline.freeze_at - time.time()):
         evaluator = judge.development(root / 'development')
         briefs = write_briefs(root / 'briefs', shared_residuals(site.case),
                               source='共用合法历史的 2030-11 掩码日，使用前一日同站同时刻速度作残差对照。',
-                              data_contract=DATA_CONTRACT)
+                              data_contract=DATA_CONTRACT,
+                              guidance='先用同一时序切分检查主件的误差。保留队列前缀不变性并验证 ODME 入口。' +
+                              (' 表格特征拟合和目标编码只读训练期。' if preset.tabular else ''))
     brief_dir = root / 'briefs'
-    mounts = {'briefs': brief_dir}
+    mounts = {'briefs': brief_dir, 'development': root / 'development/data'}
     if args.executor == 'codex':
         mounts['codex-bin'] = stage_codex(root, args.codex_bin)
+    socket = root / 'relay.sock' if args.dry_run else args.gateway_socket
+    relay_audit = root / 'model-relay.jsonl' if args.dry_run else (
+        args.relay_audit_log or socket.with_suffix('.relay.jsonl'))
     launch = LaunchConfig(args.auth_mode, preferred_gpu_host=args.preferred_gpu_host, executor=args.executor,
-                          turn_seconds=None if stream else args.turn_seconds, gpu_policy=gpu, require_judge_probe=True,
-                          pi_preset=PiPreset(runtimes=site.runtimes, competition_root=site.competition_skills,
-                                             extension_groups=('host-tools',) if stream else ()),
-                          python_env=args.python_env)
+                          turn_seconds=None if stream else args.turn_seconds, gpu_policy=policy, require_judge_probe=True,
+                          pi_preset=preset, python_env=args.python_env, resources=limits, runtime_contract=TRAFFIC_RUNTIME,
+                          distinct_seat_families=False)
     host = Host(root / 'host', lock, evaluator, split, deadline, opening=opening, launch_config=launch,
                 error_ids=briefs, research_refs={}, min_effect=.001, budget_seconds=args.budget_seconds,
                 split_options={'max_rows': 2000, 'target_cols': ['date', 'timestamp']}, extra_mounts=mounts,
-                mount_aliases=(site.disk4, *site.aliases))
+                mount_aliases=(site.disk4, *site.aliases), ops_config=OpsConfig(relay_path=relay_audit))
     host.line('t0')
     copy_artifact(opening.t0_artifact, work / 't0')
     seed = host.evaluate(work, {'line_id': 't0', 'artifact': 't0', 'entry': 'replay.py'})
-    require(seed['status'] != 'invalid', f"T0 failed real development evaluation ({seed['Evidence']['invalid']})")
-    t0 = seed['Candidate']['id']
-    checked = host.judge(t0, judge, timeout=60)
-    require(checked['status'] == 'ok' and checked['receipt']['official_rows'] == trust['full_template_rows'],
+    require(seed['status'] != 'invalid', f"T0 failed development evaluation ({seed['Evidence']['invalid']})")
+    checked = host.judge(seed['Candidate']['id'], judge, timeout=min(judge_timeout(0), host.remaining()))
+    require(checked['probe_ok'] and checked['receipt']['official_rows'] == trust['full_template_rows'],
             'sealed replay rejected T0')
     copy_seed(opening.t0_artifact, work / 'candidate')
-    reserve = 30 if args.dry_run else max(25, 1.5 * (seed['seconds'] + checked['seconds']))
-    tools = HostToolsServer(host, judge, work, brief_dir, reserve, seed, next(iter(briefs)), started=started)
-    socket = root / 'relay.sock' if args.dry_run else args.gateway_socket
-    model = FIXTURE_MODEL if args.dry_run else args.model
-    command = PI_COMMAND if args.executor == 'pi' else CODEX_COMMAND
-    session = adapter = None
-    telemetry = {'stalled_rounds': 0}
-    baseline_input_tokens = None
-    session_evaluations = 0
-    line = None
-
+    reserve = 30 if args.dry_run else max(60, 1.5 * (seed['seconds'] + checked['seconds']))
+    tools = HostToolsServer(host, judge, work, brief_dir, reserve, seed, started=started, gpu=gpu)
     def fixture_return():
-        write_json(work / 'RETURN.json', {'artifact': 'candidate', 'entry': 'replay.py', 'line_id': line})
+        write_json(work / 'RETURN.json', {'artifact': 'candidate', 'entry': 'replay.py',
+                                         'line_id': f'research-{host.ops.invocation}'})
 
-    def restart_stream(tokens, baseline):
-        _, _, completed, stalled = tools.incumbent
-        return (min(completed - session_evaluations, stalled) >= 2 and
-                tokens > 1.5 * baseline and host.remaining() > reserve + 120)
-
-    def tool_inventory():
-        if args.dry_run:
-            return codex_tools(hits)
-        values = json.loads(args.codex_tools_json.read_bytes())
-        require(isinstance(values, list) and all(isinstance(value, str) for value in values),
-                'Host Codex tool inventory must be a JSON array of tool names')
-        return values
-
-    relay = nullcontext()
-    if args.dry_run:
-        relay = fake_gateway(socket, on_request=None if stream else fixture_return, relay_audit=root / 'model-relay.jsonl',
-                             steps=traffic_fixture(work, stream=stream), terminal_text=PI_COMPLETE if stream else None)
+    relay = (fake_gateway(socket, relay_audit=relay_audit, on_request=None if stream else fixture_return,
+                          steps=traffic_fixture(work, stream=stream),
+                          terminal_text=PI_COMPLETE if stream else None) if args.dry_run else nullcontext())
     research_error = None
     try:
-        with relay as hits, (tools.serve() if stream else nullcontext()) as tools_socket:
-            while host.remaining() > reserve + 5 and not host.ledger.of('final'):
-                turn_number = host.ops.invocation
-                line = f'research-{turn_number}'
-                (work / 'RETURN.json').unlink(missing_ok=True)
-                remaining = host.remaining() - reserve
-                if stream:
-                    if turn_number > 1 and remaining <= 120:
-                        break
-                    timeout = max(60, remaining)
-                    instruction = (
-                        f'You have {remaining / 60:.1f} minutes of research time. '
-                        'Call evaluate_candidate whenever an artifact is ready for the objective development score and '
-                        'queue prefix probe. Call budget_status at any time. Keep working in this session until under '
-                        f'two minutes remain or all high-value lines are tested. End with {PI_COMPLETE} when finished. '
-                        'If returning without the tool, write '
-                    )
-                else:
-                    host.line(line, parent=tools.incumbent[0], error_id=tools.error_id)
-                    timeout = min(args.turn_seconds, remaining)
-                    instruction = (f'This turn has turn_budget_seconds={timeout:.0f} and '
-                                   f'remaining_research_seconds={remaining:.0f}. Write ')
-                prompt = (
-                    'Improve Task 1 TrafficFlowBench S_state on the chronological development data. '
-                    'Read /CANDIDATE_CONTRACT, /briefs/DEV_BRIEF.md and /briefs/GM_MEMO.md. '
-                    'Start from /work/candidate with legal history from /inputs. Preserve state, queue and odme replay. '
-                    f'{instruction}/work/RETURN.json with line_id {line!r}, a workspace-relative directory artifact, '
-                    'and entry replay.py. The Host compares on public development and checks queue prefix invariance. '
-                    'Optional competing_explanation and revisit_when record a rival hypothesis and retry condition. '
-                    'For decomposable tasks, oof_path and test_pred_path may name workspace files with shared fold and row keys. '
-                    f'Prior objective telemetry {json.dumps(telemetry, ensure_ascii=False)}'
-                )
-                if session:
-                    turn = host.resume(adapter, session, prompt, timeout=timeout)
-                else:
-                    baseline_input_tokens = None
-                    session_evaluations = tools.incumbent[2]
-                    adapter = NativeExecutor(args.executor, root / 'native',
-                                             tool_inventory=tool_inventory if args.executor == 'codex' else None,
-                                             restart_stream=restart_stream if stream else None)
-                    turn = host.launch(adapter, RoleSpec('traffic research', prompt, command, model, timeout, pi_api=args.pi_api),
-                                       host.sandbox_config(work, root / f'state-{turn_number}', socket, tools_socket=tools_socket))
-                session = turn.get('session_id') if turn['status'] == 'ok' else None
-                row = None
-                diff_path = None
-                improved = False
-                if (stream and host.remaining() > reserve) or (not stream and session and host.remaining()):
-                    try:
-                        request = ingest(work, line)
-                    except (OSError, ValueError):
-                        request = {}
-                    if request or not stream:
-                        previous = tools.incumbent[0]
-                        feedback = tools.evaluate(request, line=line, execution_id=turn['execution_id'] if session else None)
-                        row = host.ledger.of('evaluate')[-1]
-                        diff_path = feedback['diff_path']
-                        improved = previous != tools.incumbent[0]
-                telemetry = turn_telemetry(telemetry['stalled_rounds'], turn, row, diff_path=diff_path, improved=improved,
-                                           baseline_input_tokens=baseline_input_tokens)
-                baseline_input_tokens = telemetry.get('baseline_input_tokens', baseline_input_tokens)
-                with host.evaluation_lock:
-                    if stream:
-                        telemetry.update(tools.budget_status())
-                    host.ledger.log('telemetry', **telemetry)
-                    if turn.get('reason') == 'cold_restart':
-                        host.ledger.log('cold_restart', **telemetry)
-                if not stream and session and host.cold_restart(telemetry):
-                    session = None
-                if args.dry_run:
-                    if stream:
-                        scored = host.ledger.of('candidate_feedback')
-                        require(turn.get('research_complete') and len(scored) == 2 and
-                                all(item['judge_status'] == 'ok' for item in scored) and
-                                scored[0]['candidate_id'] != scored[1]['candidate_id'],
-                                'dry-run did not evaluate two revisions in one completed Pi session')
-                    else:
-                        require(session and row and row['status'] != 'invalid' and host.ledger.of('judge')[-1]['status'] == 'ok'
-                                and host.ledger.of('judge')[-1]['candidate_id'] == row['Candidate']['id'],
-                                'dry-run did not ingest, evaluate and judge the native turn return')
-                    break
-                if stream and turn.get('research_complete'):
-                    break
+        online = args.executor == 'pi' and 'host-tools' in preset.extension_groups
+        with relay as hits, (tools.serve() if online else nullcontext()) as tools_socket:
+            inventory = (lambda: codex_tools(hits)) if args.dry_run else (lambda: read_inventory(args.codex_tools_json))
+            research(args, root, scratch, socket, tools_socket, tools, inventory)
         if args.dry_run:
             require(host.ledger.of('tool'), 'dry-run budget left no time for the native fixture turn')
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -229,15 +191,126 @@ def run(args, site, root):
     finally:
         seal = host.closeout()
     require(seal is not None, 'No verified Traffic candidate could be sealed')
-    return {'host': site.hostname, 'gpu_policy': gpu.policy, 'auth_mode': args.auth_mode, 'executor': args.executor,
-            'dry_run': args.dry_run, 'session_mode': args.session_mode, 'development_s_state': tools.incumbent[1],
-            'research_error': research_error, 'online_evaluations': sum(row['invocation'] is not None
-                                                                      for row in host.ledger.of('candidate_feedback')),
-            'research_seconds': args.budget_seconds - args.replay_window_seconds,
+    return {'host': site.hostname, 'gpu_policy': policy.policy, 'gpu_index': gpu.index, 'auth_mode': args.auth_mode,
+            'executor': args.executor, 'dry_run': args.dry_run, 'session_mode': args.session_mode,
+            'development_s_state': seal['selected_primary_score'], 'research_error': research_error,
+            'online_evaluations': sum(row['invocation'] is not None for row in host.ledger.of('candidate_feedback')),
+            'research_budget_seconds': args.budget_seconds - args.replay_window_seconds,
             'replay_window_seconds': args.replay_window_seconds, 'turns': len(host.ledger.of('tool')),
             'development_receipts': sum(row['status'] != 'invalid' for row in host.ledger.of('evaluate')),
-            'judge_probes': sum(row['status'] == 'ok' for row in host.ledger.of('judge')),
-            'seal_reason': seal['reason'], 'seats': len(seal['seats']), 'run_dir': str(root)}
+            'judge_probes': sum(row['mode'] == 'probe' and row['status'] == 'ok' for row in host.ledger.of('judge')),
+            'seal_reason': seal['reason'], 'seats': len(seal['seats']), 'seats_why': seal['seats_why'],
+            'seat_acceptance': seal['seat_acceptance'], 'run_dir': str(root)}
+
+
+def research(args, root, scratch, socket, tools_socket, tools, inventory):
+    host, work = tools.host, tools.work
+    stream = args.session_mode == 'stream'
+    model = FIXTURE_MODEL if args.dry_run else args.model
+    command = PI_COMMAND if args.executor == 'pi' else CODEX_COMMAND
+    session = adapter = notice = None
+    telemetry = {'stalled_rounds': 0}
+    baseline_input_tokens = None
+    session_evaluations = 0
+
+    def restart_stream(tokens, baseline):
+        return (tools.gpu.pending is None and
+                min(tools.incumbent[2] - session_evaluations, tools.incumbent[3]) >= 2 and
+                tokens > 1.5 * baseline and host.remaining() > tools.reserve + 120)
+
+    while host.remaining() > tools.reserve + 5 and not host.ledger.of('final'):
+        number = host.ops.invocation
+        line = f'research-{number}'
+        remaining = host.remaining() - tools.reserve
+        if stream and number > 1 and remaining <= 120 and not notice:
+            break
+        timeout = remaining if stream else min(args.turn_seconds, remaining)
+        try:
+            with native_limit(timeout):
+                base = f'sha256:{artifact_hash(work / "candidate")}'
+        except (OSError, ValueError):
+            base = None
+        if not session:
+            baseline_input_tokens = None
+            session_evaluations = tools.incumbent[2]
+            adapter = NativeExecutor(args.executor, root / 'native', tool_inventory=inventory if args.executor == 'codex' else None,
+                                     restart_stream=restart_stream if stream else None)
+        execution_id = uuid4().hex
+        timeout = min(timeout, host.remaining() - tools.reserve)
+        if timeout <= 0:
+            break
+        tools.begin_turn(execution_id, adapter, timeout, base)
+        prompt = research_prompt(line, remaining, timeout, telemetry, tools_socket, stream, notice)
+        turn_started_ns = time.time_ns()
+        original = tools.incumbent[0]
+        try:
+            if session:
+                turn = host.resume(adapter, session, prompt, timeout=timeout, execution_id=execution_id)
+            else:
+                turn = host.launch(adapter, RoleSpec('traffic research', prompt, command, model, timeout, pi_api=args.pi_api),
+                                   host.sandbox_config(work, root / f'state-{number}', socket, tools_socket=tools_socket,
+                                                       scratch=scratch), execution_id=execution_id)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            logged = host.ledger.of('tool')
+            if logged and logged[-1]['execution_id'] == execution_id:
+                salvage_return(tools, line, logged[-1], turn_started_ns)
+            raise
+        finally:
+            tools.end_turn()
+        session = turn.get('session_id') or session
+        feedback = salvage_return(tools, line, turn, turn_started_ns)
+        if feedback is None:
+            feedback = next((row for row in reversed(host.ledger.of('candidate_feedback'))
+                             if row['execution_id'] == execution_id), None)
+        improved = tools.incumbent[0] != original
+        telemetry = turn_telemetry(telemetry['stalled_rounds'], turn, feedback, improved=improved,
+                                   baseline_input_tokens=baseline_input_tokens)
+        baseline_input_tokens = telemetry.get('baseline_input_tokens', baseline_input_tokens)
+        host.ledger.log('telemetry', execution_id=execution_id, **telemetry)
+        notice = tools.gpu.advance()
+        if notice:
+            host.ledger.log('gpu_switch', execution_id=execution_id, session_id=session, **notice)
+            if notice['status'] == 'switched':
+                adapter.bind_gpu(notice['new_gpu_index'])
+            if session:
+                continue
+        if turn.get('reason') == 'cold_restart':
+            host.ledger.log('cold_restart', **telemetry)
+            session = None
+        elif (not stream or turn['status'] != 'ok') and host.cold_restart(telemetry):
+            session = None
+        if args.dry_run:
+            scored = [row for row in host.ledger.of('candidate_feedback') if row.get('probe_ok')]
+            require(len(scored) == (2 if stream else 1) and session and (not stream or turn['research_complete']),
+                    'dry-run did not complete the fixture evaluations')
+            break
+        if stream and turn.get('research_complete'):
+            break
+
+
+def research_prompt(line, remaining, timeout, telemetry, online, stream, notice):
+    instructions = [f'You have {remaining:.0f} seconds of research time and {timeout:.0f} seconds in this invocation.']
+    if online:
+        instructions.append('Call evaluate_candidate when an artifact is ready, and budget_status to check time and GPU contention. '
+                            'On contention or OOM, checkpoint to /work or /scratch, call request_gpu_switch, '
+                            'then finish the response so the Host can resume the session on the reserved card.')
+    if stream:
+        instructions.append(f'Work until under two minutes remain or the useful lines are tested. End with {PI_COMPLETE} when done.')
+    if notice:
+        if notice['status'] == 'switched':
+            instructions.append(f"The Host switched from GPU {notice['old_gpu_index']} to GPU {notice['new_gpu_index']}. "
+                                'Resume training from /work or /scratch if needed.')
+        else:
+            instructions.append(f"The reserved replacement became busy. You are still on GPU {notice['old_gpu_index']}.")
+    return (
+        'Improve Task 1 TrafficFlowBench S_state on chronological development data. '
+        'Read /CANDIDATE_CONTRACT, /briefs/DEV_BRIEF.md and /briefs/GM_MEMO.md. Start from /work/candidate. '
+        'Legal history is in /inputs and the scoring input view is /development. Preserve state, queue and odme replay. '
+        f'{" ".join(instructions)} If returning a candidate, write /work/RETURN.json with line_id {line!r}, '
+        'a workspace-relative artifact directory and entry replay.py. An evaluation includes the development score '
+        'and a single-window queue probe. Optional error_id, competing_explanation and revisit_when record what you tested. '
+        f'Previous turn {json.dumps(telemetry, ensure_ascii=False)}'
+    )
 
 
 def main():
@@ -257,7 +330,15 @@ def main():
     parser.add_argument('--gpu-index', type=int)
     parser.add_argument('--cuda-root', type=Path, help='Optional read-only CUDA toolkit directory')
     parser.add_argument('--preferred-gpu-host', default='gpu52')
+    parser.add_argument('--cpu-cores', type=int)
+    parser.add_argument('--memory-gib', type=int)
+    parser.add_argument('--shm-gib', type=int)
+    parser.add_argument('--root-gib', type=int)
+    parser.add_argument('--competition-skill', action='append', choices=COMPETITION_SKILLS)
+    parser.add_argument('--tabular', action='store_true')
+    parser.add_argument('--extension-group', action='append', choices=tuple(EXTENSION_GROUPS), default=[])
     parser.add_argument('--gateway-socket', type=Path, help='Trusted Unix model relay for the selected auth mode')
+    parser.add_argument('--relay-audit-log', type=Path, help='Audit JSONL for the dedicated relay, defaults to SOCKET.relay.jsonl')
     parser.add_argument('--codex-bin', type=Path, help='Standalone Codex executable')
     parser.add_argument('--codex-tools-json', type=Path, help='Tool inventory JSON maintained by the trusted model relay')
     parser.add_argument('--judge-python', type=Path, default=SYSTEM_PYTHON)

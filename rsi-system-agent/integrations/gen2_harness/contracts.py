@@ -16,23 +16,38 @@ from typing import Callable, Literal
 
 from .budget import BudgetExpired
 from .presets import GpuPolicy, PiPreset
+from .resources import ResourceLimits
 
 MAX_ARTIFACT_BYTES = 8 * 1024**3
 MAX_ARTIFACT_FILES = 16_384  # Count directory entries as well as regular files.
 
 
-def digest(path: Path) -> str:
+def capture_checkpoint(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise BudgetExpired('artifact capture or verification exceeded Host budget')
+
+
+def digest(path: Path, *, deadline=None) -> str:
     with path.open('rb') as stream:
-        return file_digest(stream, 'sha256').hexdigest()
+        if deadline is None:
+            return file_digest(stream, 'sha256').hexdigest()
+        hashed = sha256()
+        while True:
+            capture_checkpoint(deadline)
+            chunk = stream.read(1024**2)
+            if not chunk:
+                return hashed.hexdigest()
+            hashed.update(chunk)
 
 
-def artifact_items(path: Path) -> list[Path]:
+def artifact_items(path: Path, *, deadline=None) -> list[Path]:
     if path.is_symlink():
         raise ValueError('symbolic link is outside the artifact contract')
     items = []
     size = 0
     pending = [path]
     while pending:
+        capture_checkpoint(deadline)
         item = pending.pop()
         info = item.lstat()
         directory = stat.S_ISDIR(info.st_mode)
@@ -51,13 +66,13 @@ def artifact_items(path: Path) -> list[Path]:
     return sorted(items)
 
 
-def artifact_hash(path: Path) -> str:
-    items = artifact_items(path)
+def artifact_hash(path: Path, *, deadline=None) -> str:
+    items = artifact_items(path, deadline=deadline)
     if not any(item.is_file() for item in items):
         raise ValueError('empty artifact')
     kind = artifact_kind(path)
     inventory = [(item.relative_to(path).as_posix(), artifact_kind(item), item.stat().st_mode & 0o777,
-                  digest(item) if item.is_file() else None) for item in items]
+                  digest(item, deadline=deadline) if item.is_file() else None) for item in items]
     return sha256(kind.encode() + b'\0' + json.dumps(inventory, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -65,13 +80,13 @@ def artifact_kind(path: Path) -> str:
     return 'directory' if path.is_dir() else 'file'
 
 
-def verify_delivery(path: Path, identity: dict) -> None:
+def verify_delivery(path: Path, identity: dict, *, deadline=None) -> None:
     if artifact_kind(path) != identity['kind']:
         raise ValueError('delivery artifact type differs')
-    if artifact_hash(path) != identity['sha256']:
+    if artifact_hash(path, deadline=deadline) != identity['sha256']:
         raise ValueError('validated and delivery SHA-256 differ')
     entry = local_path(path, identity['entry']) if path.is_dir() else path
-    if not entry.is_file() or digest(entry) != identity['entry_sha256']:
+    if not entry.is_file() or digest(entry, deadline=deadline) != identity['entry_sha256']:
         raise ValueError('delivery entry differs')
 
 
@@ -93,13 +108,9 @@ def copy_live_artifact(workspace, relative, destination, deadline):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     size = count = 0
 
-    def checkpoint():
-        if time.monotonic() >= deadline:
-            raise BudgetExpired('candidate capture exceeded Host budget')
-
     def copy(fd, target):
         nonlocal size, count
-        checkpoint()
+        capture_checkpoint(deadline)
         info = os.fstat(fd)
         directory = stat.S_ISDIR(info.st_mode)
         if not (directory or stat.S_ISREG(info.st_mode)):
@@ -121,7 +132,7 @@ def copy_live_artifact(workspace, relative, destination, deadline):
             remaining = info.st_size
             with open(fd, 'rb', closefd=False) as reader, target.open('xb') as writer:
                 while remaining:
-                    checkpoint()
+                    capture_checkpoint(deadline)
                     chunk = reader.read(min(remaining, 1024**2))
                     if not chunk:
                         raise ValueError('artifact changed during capture')
@@ -171,7 +182,7 @@ def experiment_notes(row):
 
 
 def check_return(workspace: Path, request: dict, *, live=False) -> tuple[Path, Path]:
-    fields = {'artifact', 'entry', 'line_id', 'evidence', *NOTE_FIELDS, *PREDICTION_FIELDS}
+    fields = {'artifact', 'entry', 'line_id', 'evidence', 'error_id', 'workspace_base', *NOTE_FIELDS, *PREDICTION_FIELDS}
     if not isinstance(request, dict) or set(request) - fields:
         raise ValueError('return contains unsupported fields')
     experiment_notes(request)
@@ -276,6 +287,9 @@ class LaunchConfig:
     gpu_policy: GpuPolicy = GpuPolicy()
     require_judge_probe: bool = False
     python_env: Path | None = None
+    resources: ResourceLimits = ResourceLimits()
+    runtime_contract: str = ''
+    distinct_seat_families: bool = True
 
     def __post_init__(self):
         if self.auth_mode not in {'subscription', 'gateway'} or not self.preferred_gpu_host.strip():

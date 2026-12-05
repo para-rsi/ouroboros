@@ -238,3 +238,34 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), original)
         with self.assertRaises(ValueError):
             write_backfill(source, source, [self.pi])
+
+
+def test_relay_counts_interrupted_and_unattributed_requests_without_claiming_their_tokens(tmp_path):
+    audit = tmp_path / "model.relay.jsonl"
+    source = UsageSource("gen2.1", tmp_path / "state", "pi", gateway_metered=True, ledger_owners=("gen2.1",))
+    write_jsonl(source.workspace / ".agent-home/sessions/session.jsonl",
+                {"type": "session", "id": "retained"},
+                {"type": "message", "message": {"role": "assistant",
+                 "usage": {"input": 11, "output": 5, "cacheRead": 4, "cacheWrite": 1, "reasoning": 2}}})
+    turn = dict(started_at=10, finished_at=20, usage_owner="gen2.1",
+                invocation=1, execution_id="invocation-id", session_id="retained")
+    complete = dict(timestamp=12, request_started_at=11, method="POST", path="/v1/responses", status=200,
+                    stream_complete=True, upstream_response_id="resp-1", upstream_model="served-model",
+                    usage=dict(input_tokens=16, output_tokens=5, cached_input_tokens=4,
+                               cache_write_input_tokens=1, reasoning_output_tokens=2))
+    write_jsonl(audit, complete)
+    original = {"requests": []}
+    kwargs = dict(relay_path=audit, relay_turns=[turn])
+    report = reconcile_cost(original, [source], **kwargs)
+    assert report["request_count"] == 1 and report["input_tokens"] == 16
+    assert report["reasoning_output_tokens"] == 2
+    assert report["isolated_usage"]["sources"][0]["reconciliation"] == "reconciled_zero_tariff"
+    assert reconcile_cost(report, [source], **kwargs) == report
+
+    write_jsonl(audit, complete, {**complete, "request_started_at": 4},
+                {**complete, "request_started_at": 16, "upstream_response_id": "partial", "stream_complete": False})
+    report = reconcile_cost(original, [source], **kwargs)
+    assert report["request_count"] == 2 and report["input_tokens"] == 16
+    assert report["relay_usage"]["unattributed_requests"] == 1
+    assert report["relay_usage"]["verified_requests"] == 1
+    assert report["isolated_usage"]["sources"][0]["reconciliation"] == "relay_stream_incomplete"

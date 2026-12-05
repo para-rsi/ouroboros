@@ -1,5 +1,5 @@
 """Build a fresh mount and network namespace for each research turn or local job."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 import json
 import os
@@ -15,6 +15,8 @@ import time
 
 from .contracts import local_path
 from .gates import require
+from .gpu_switch import card_inventory
+from .ledger import write_json
 from .namespace_runtime import PORT
 from .presets import GpuPolicy
 from .resources import ResourceLimits, limited_command
@@ -37,6 +39,8 @@ class SandboxConfig:
     gpu_policy: GpuPolicy = GpuPolicy()
     limits: ResourceLimits = ResourceLimits()
     tools_socket: Path | None = None
+    scratch: Path | None = None
+    runtime_contract: str = ''
 
 
 @dataclass(frozen=True)
@@ -89,15 +93,18 @@ class Sandbox:
         self.home_allowlist = tuple(path.resolve(strict=True) for path in config.home_allowlist)
         self.aliases = tuple(path.resolve(strict=True) for path in config.mount_aliases)
         self.gpu, self.limits = config.gpu_policy, config.limits
+        self.scratch = config.scratch.resolve(strict=True) if config.scratch else None
+        self.runtime_contract = config.runtime_contract
         self.cuda_root = self.gpu.cuda_root.resolve(strict=True) if self.gpu.cuda_root else None
-        self.resource_policy = None
+        self.resource_policy = self.card = self.pid = None
         credentials = ('.codex', '.claude', '.agents', '.config', '.pi', '.funes', '.kaggle',
                        '.ssh', '.netrc', '.docker', '.git-credentials', '.aws', '.huggingface', '.cache/huggingface')
         self.denied = tuple(path.resolve() for path in (*config.forbidden, *protected,
                             *(home / name for home in self.host_homes for name in credentials)))
         for name in self.mounts:
             require(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', name) and name not in
-                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'python-env', 'cuda'},
+                    {'work', 'state', 'policy', 'usr', 'bin', 'lib', 'lib64', 'dev', 'proc', 'etc', 'tmp', 'scratch',
+                     'python-env', 'cuda'},
                     f'invalid sandbox mount name: {name}')
         self.gateway = config.gateway_socket.resolve(strict=True) if config.gateway_socket else None
         require(self.gateway is None or self.gateway.is_socket(), 'model gateway must be a dedicated UNIX socket')
@@ -133,6 +140,8 @@ class Sandbox:
 
     def check_protected(self, *extra: Path) -> None:
         paths = [self.work, self.home, *self.mounts.values(), *([self.cuda_root] if self.cuda_root else [])]
+        if self.scratch:
+            paths.append(self.scratch)
         if self.tools_socket:
             paths.append(self.tools_socket)
         system = tuple(Path(base) for base in ('/etc', '/proc', '/sys', '/dev', '/run'))
@@ -151,6 +160,7 @@ class Sandbox:
                 'sandbox sources must be disjoint from other mounts, state and protected paths')
         require(all(path.is_dir() or path.is_file() for path in self.mounts.values()), 'invalid read-only source')
         require(self.cuda_root is None or self.cuda_root.is_dir(), 'CUDA runtime must be a read-only directory')
+        require(self.scratch is None or self.scratch.is_dir(), 'scratch must be a directory')
 
     def readonly_file(self, name):
         path = Path(name)
@@ -161,10 +171,38 @@ class Sandbox:
         require(resource.is_file(), 'Pi resource must be a file')
         return resource
 
+    def bind_gpu(self, index):
+        require(self.gpu.policy == 'single_gpu_passthrough', 'GPU changes require a single-card sandbox')
+        self.gpu = replace(self.gpu, index=index)
+        self.card = None
+
+    @property
+    def cuda_visible(self):
+        if self.gpu.index is None:
+            return ''
+        return self.card.uuid if self.card else str(self.gpu.index)
+
+    def prepare_runtime(self, timeout):
+        prefix, self.resource_policy = limited_command([], self.limits, timeout, self.gpu.index)
+        if self.gpu.index is not None and self.card is None:
+            self.card = card_inventory().get(self.gpu.index)
+        cpu = len(self.resource_policy.get('cpu_affinity', ())) or min(
+            self.limits.cpu_cores, len(os.sched_getaffinity(0)))
+        info = {**self.resource_policy, 'cpu_cores': cpu, 'gpu_index': self.gpu.index,
+                'gpu_model': self.card.model if self.card else None,
+                'gpu_total_mib': self.card.total_mib if self.card else None,
+                'shm_gib': self.limits.shm_gib, 'root_tmpfs_gib': self.limits.root_gib,
+                'scratch': '/scratch' if self.scratch else None,
+                'python_env': '/python-env/bin/python' if 'python-env' in self.mounts else None,
+                'contract': self.runtime_contract}
+        write_json(self.home / 'policy/RUNTIME_ENV.json', info)
+        return prefix, info
+
     def run(self, command, *, timeout: float, input: bytes | None = None, transcript: Path | None = None,
-            stop_on_output=None):
+            stop_on_output=None, runtime=None):
         self.check_protected()
         started = time.monotonic()
+        prefix, resources = runtime or self.prepare_runtime(timeout)
         with tempfile.TemporaryDirectory(prefix='gen2-ns-') as root:
             mounts = [str(item) for name, path in self.mounts.items() for item in (path, name)]
             devices = self.gpu.devices()
@@ -176,18 +214,20 @@ class Sandbox:
                     str(HERE / 'namespace_runtime.py'), str(self.gateway or '-'), str(self.tools_socket or '-'),
                     str(self.limits.root_gib),
                     str(self.limits.root_inodes), str(self.limits.shm_gib),
-                    '0' if devices else '', *(str(path) for path in devices), '--', *mounts, '--', *command]
-            argv, self.resource_policy = limited_command(argv, self.limits, timeout)
+                    self.cuda_visible, *(str(path) for path in devices), '--', *mounts, '--', *command]
+            argv = [*prefix, *argv]
             env = {'PATH': '/usr/sbin:/usr/bin', 'LANG': 'C.UTF-8', **{
                 key: os.environ[key] for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if key in os.environ}}
-            env['GEN2_PIN_CPU'] = '1' if self.resource_policy.get('cpu_affinity_locked') else '0'
+            env['GEN2_PIN_CPU'] = '1' if resources.get('cpu_affinity_locked') else '0'
+            env['GEN2_CPU_THREADS'] = str(resources['cpu_cores'])
+            if self.scratch:
+                env['GEN2_SCRATCH_PATH'] = str(self.scratch)
             remaining = max(0, timeout - (time.monotonic() - started))
             if transcript is not None:
                 return self._capture(argv, env, remaining, input or b'', transcript, stop_on_output)
             return subprocess.run(argv, cwd='/', env=env, input=input or b'', capture_output=True, timeout=remaining)
 
-    @staticmethod
-    def _capture(argv, env, timeout, prompt, transcript, stop_on_output):
+    def _capture(self, argv, env, timeout, prompt, transcript, stop_on_output):
         end = time.monotonic() + timeout
         # A socket-backed pipe keeps inherited stdio usable and cannot be reopened through /proc/*/fd.
         receiver, sender = socket.socketpair()
@@ -196,8 +236,9 @@ class Sandbox:
             stdin.seek(0)
             with subprocess.Popen(argv, cwd='/', env=env, stdin=stdin, stdout=sender,
                                   stderr=subprocess.STDOUT) as process:
-                sender.close()
+                self.pid = process.pid
                 try:
+                    sender.close()
                     with selectors.DefaultSelector() as poll:
                         poll.register(receiver, selectors.EVENT_READ)
                         while poll.select(max(0, end - time.monotonic())):
@@ -215,20 +256,26 @@ class Sandbox:
                 except BaseException:
                     process.kill()
                     raise
+                finally:
+                    self.pid = None
 
-    def selfcheck(self, *, timeout: float = 30, sentinels=None) -> dict:
+    def selfcheck(self, *, timeout: float = 30, sentinels=None, fresh_homes=True) -> dict:
+        runtime = self.prepare_runtime(timeout)
         readable = {name: inode(path) for name, path in self.mounts.items()}
+        readable['policy'] = inode(self.home / 'policy')
         if self.tools_socket:
             readable['host-tools.sock'] = inode(self.tools_socket)
         spec = {'denied': [str(path) for path in self.denied],
                 'host_homes': {str(path): inode(path) for path in self.host_homes},
                 'readable': readable, 'sentinels': sentinels or {},
                 'devices': [path.name for path in self.gpu.devices()], 'cuda_runtime': self.cuda_root is not None,
+                'cuda_visible': self.cuda_visible, 'scratch': inode(self.scratch) if self.scratch else None,
+                'fresh_homes': fresh_homes, 'cpu_threads': str(runtime[1]['cpu_cores']),
                 'root_bytes': self.limits.root_gib * 1024**3, 'root_inodes': self.limits.root_inodes,
                 'shm_bytes': self.limits.shm_gib * 1024**3,
                 'namespaces': {ns: os.readlink('/proc/self/ns/' + ns) for ns in ('user', 'mnt', 'pid', 'net')}}
         done = self.run(['/usr/bin/python3', '-I', '-B', '/namespace_runtime.py', 'probe', json.dumps(spec)],
-                        timeout=timeout)
+                        timeout=timeout, runtime=runtime)
         require(done.returncode == 0, f'isolation probe failed (exit {done.returncode}): '
                 f'{done.stdout.decode(errors="replace") or done.stderr.decode(errors="replace")[:300]}')
         return json.loads(done.stdout)

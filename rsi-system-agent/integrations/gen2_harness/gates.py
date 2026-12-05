@@ -153,14 +153,15 @@ class Deadline:
         return 'expired' if now >= self.end else 'sealed' if now >= self.freeze_at else 'research'
 
 
-def check_portfolio(stable: str, diverse: str, choices: list[dict], direction: int, ruler: str) -> None:
+def check_portfolio(stable: str, diverse: str, choices: list[dict], direction: int, ruler: str, *, distinct_families=True) -> None:
     from scripts.pre_deadline_selection_audit import select_recommended_top2, validate_confirmed_refs
 
     refs = [stable, diverse]
     issues = validate_confirmed_refs('gen2', refs, choices, max_selections=2)
     require(not issues, f"final selection audit failed: {[issue['reason'] for issue in issues]}")
     by_ref = {row['ref']: row for row in choices}
-    require(by_ref[stable]['family'] != by_ref[diverse]['family'], 'final seats require distinct verified families')
+    if distinct_families:
+        require(by_ref[stable]['family'] != by_ref[diverse]['family'], 'final seats require distinct verified families')
     comparable = [row for row in choices if row['ruler'] == ruler]
     best = select_recommended_top2(comparable, direction='max' if direction == 1 else 'min', max_selections=1)
     require(by_ref[stable]['ruler'] == ruler and by_ref[stable]['public_score'] == best[0]['public_score'],

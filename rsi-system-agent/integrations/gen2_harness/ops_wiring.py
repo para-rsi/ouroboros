@@ -42,6 +42,7 @@ class OpsConfig:
     allowed_sdists: tuple[str, ...] = ()
     live: LiveOps | None = None
     cost_path: Path | None = None
+    relay_path: Path | None = None
 
 
 class OpsWiring:
@@ -60,7 +61,7 @@ class OpsWiring:
                                allowed_wheels=config.allowed_wheels, allowed_sdists=config.allowed_sdists,
                                index_url=live.install_index if live else None)
         self.critic = self.quota = self.gate = None
-        protected = [config.cost_path, config.wheelhouse]
+        protected = [config.cost_path, config.relay_path, config.wheelhouse]
         if mode != 'live':
             protected.extend((DEFAULT_CATALOG, config.catalog))
         if live:
@@ -168,22 +169,25 @@ class OpsWiring:
 
     def finish_round(self):
         sources = {}
-        for row in self.host.ledger.of('tool'):
+        turns = self.host.ledger.of('tool')
+        for row in turns:
             engine, state = row.get('engine'), row.get('private_state')
             if engine in ('pi', 'codex') and state:
                 workspace = Path(state) / 'state' / engine
                 owner = row['usage_owner']
                 sources.setdefault(workspace, UsageSource(owner, workspace, engine,
-                                                          gateway_metered=row['auth_mode'] == 'gateway',
+                                                          gateway_metered=row['auth_mode'] == 'gateway' or
+                                                          self.config.relay_path is not None,
                                                           ledger_owners=(owner,)))
         target = self.host.root / 'COST.json'
         error = self.host.root / 'COST_ERROR.json'
+        relay = dict(relay_path=self.config.relay_path, relay_turns=turns)
         try:
             if self.config.cost_path is not None:
-                report = write_backfill(self.config.cost_path, target, list(sources.values()))
+                report = write_backfill(self.config.cost_path, target, list(sources.values()), **relay)
             else:
                 original = read_object(target, 'COST ledger') if target.is_file() else {'schema_version': 1, 'requests': []}
-                report = reconcile_cost(original, list(sources.values()))
+                report = reconcile_cost(original, list(sources.values()), **relay)
                 write_object(target, report)
             error.unlink(missing_ok=True)
             return report

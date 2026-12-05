@@ -7,7 +7,7 @@ import shutil
 import socketserver
 import threading
 
-from gen2_harness.model_relay import ModelRelay
+from gen2_harness.model_relay import ModelRelay, tool_names
 from gen2_harness.contracts import copy_artifact
 
 RUNTIMES = Path('/mnt/zt/disk4/runtimes')
@@ -96,17 +96,8 @@ def messages_events(model, number, step=None, text='local fixture response', inp
 
 
 def codex_tools(requests):
-    def names(tools, prefix=''):
-        for tool in tools:
-            if tool.get('type') == 'namespace':
-                yield from names(tool['tools'], prefix + tool['name'] + '.')
-            elif tool.get('name'):
-                yield prefix + tool['name']
-            elif tool.get('type'):
-                yield tool['type']
-
     req = next((body for endpoint, body in reversed(requests) if endpoint == '/v1/responses'), {})
-    return list(names(req.get('tools', [])))
+    return list(tool_names(req.get('tools', [])))
 
 
 @contextmanager

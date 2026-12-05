@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import socketserver
 import subprocess
@@ -14,7 +15,8 @@ import threading
 
 PORT = 18735
 ENV = frozenset('PATH LANG TZ TMPDIR HOME CODEX_HOME CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR '
-                'PI_OFFLINE PI_TELEMETRY CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES LD_LIBRARY_PATH'.split())
+                'PI_OFFLINE PI_TELEMETRY CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES LD_LIBRARY_PATH '
+                'OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS'.split())
 HOMES = {'HOME': '/state/home', 'CODEX_HOME': '/state/codex',
          'CLAUDE_CONFIG_DIR': '/state/claude', 'PI_CODING_AGENT_DIR': '/state/pi'}
 
@@ -53,16 +55,41 @@ def lock_cpu_affinity():
         seccomp.seccomp_release(profile)
 
 
+def run_child(command):
+    # PID 1 adopts abandoned background processes. One waiter owns the main status.
+    process = subprocess.Popen(command)
+
+    def reap(*_):
+        while True:
+            try:
+                child = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                return
+            if child is None or child.si_pid == process.pid:
+                return
+            with suppress(ChildProcessError):
+                os.waitpid(child.si_pid, os.WNOHANG)
+
+    previous = signal.signal(signal.SIGCHLD, reap)
+    try:
+        reap()
+        process.returncode = os.waitstatus_to_exitcode(os.waitpid(process.pid, 0)[1])
+        reap()
+        return process.returncode if process.returncode >= 0 else 128 - process.returncode
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
 def run(command):
     os.chdir('/work')
     if os.environ.pop('GEN2_PIN_CPU') == '1':
         lock_cpu_affinity()
     if not Path('/model.sock').is_socket():
-        os.execvpe(command[0], command, os.environ)
+        return run_child(command)
     with socketserver.ThreadingTCPServer(('127.0.0.1', PORT), ModelRelay) as relay:
         relay.daemon_threads = True
         threading.Thread(target=relay.serve_forever, daemon=True).start()
-        return subprocess.call(command)
+        return run_child(command)
 
 
 def unreadable(path):
@@ -98,12 +125,14 @@ def probe(spec, child=False):
         'forbidden_paths_unreadable': all(unreadable(path) for path in spec['denied']),
         'host_home_unmounted': all(not Path(path).exists() or stat_identity(path) != identity
                                    for path, identity in spec['host_homes'].items()),
-        'fresh_homes': all(os.environ.get(key) == path and not list(Path(path).iterdir())
+        'fresh_homes': all(os.environ.get(key) == path and (not spec['fresh_homes'] or not list(Path(path).iterdir()))
                            for key, path in HOMES.items()),
         'clean_environment': set(os.environ) == ENV and
-        os.environ['CUDA_VISIBLE_DEVICES'] == ('0' if spec['devices'] else '') and
-        os.environ['NVIDIA_VISIBLE_DEVICES'] == ('0' if spec['devices'] else 'void') and
-        bool(os.environ['LD_LIBRARY_PATH']) == spec['cuda_runtime'],
+        os.environ['CUDA_VISIBLE_DEVICES'] == spec['cuda_visible'] and
+        os.environ['NVIDIA_VISIBLE_DEVICES'] == (spec['cuda_visible'] or 'void') and
+        bool(os.environ['LD_LIBRARY_PATH']) == spec['cuda_runtime'] and
+        all(os.environ[key] == spec['cpu_threads'] for key in
+            ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS')),
         'private_namespaces': all(os.readlink('/proc/self/ns/' + ns) != host for ns, host in spec['namespaces'].items()),
         'network_closed': network_closed(),
         'readonly_inputs': all(readonly_mount(name, identity) for name, identity in spec['readable'].items()),
@@ -115,6 +144,9 @@ def probe(spec, child=False):
         'shm_tmpfs_limited': shm.f_frsize * shm.f_blocks == spec['shm_bytes'] and
         Path('/dev/shm').stat().st_mode & 0o7777 == 0o1777,
     }
+    if spec.get('scratch'):
+        result['persistent_scratch'] = (stat_identity('/scratch') == spec['scratch'] and
+                                        not os.statvfs('/scratch').f_flag & os.ST_RDONLY)
     if not child:
         done = subprocess.run([sys.executable, '-I', '-B', __file__, 'child', json.dumps(spec)], capture_output=True)
         result['gpu_child'] = json.loads(done.stdout) if done.stdout else False

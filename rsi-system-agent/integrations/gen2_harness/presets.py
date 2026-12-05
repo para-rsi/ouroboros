@@ -25,7 +25,7 @@ COMPETITION_SKILLS = (
     'comp-tabular-metrics', 'comp-timeseries-control', 'comp-vision-geometry',
 )
 EXTENSION_GROUPS = {
-    'custom-compaction': ('custom-compaction.ts', 'trigger-compact.ts'),
+    'custom-compaction': ('custom-compaction.ts',),
     'subagent': ('subagent/index.ts',),
     'truncated-tool': ('truncated-tool.ts',),
     'structured-output': ('structured-output.ts',),
@@ -36,7 +36,7 @@ EXTENSION_TOOLS = {
     '/pi-runtime/curated-extensions/subagent/index.ts': ('subagent',),
     '/pi-runtime/curated-extensions/truncated-tool.ts': ('rg',),
     '/pi-runtime/curated-extensions/structured-output.ts': ('structured_output',),
-    HOST_TOOLS_EXTENSION: ('evaluate_candidate', 'budget_status'),
+    HOST_TOOLS_EXTENSION: ('evaluate_candidate', 'budget_status', 'request_gpu_switch'),
 }
 
 

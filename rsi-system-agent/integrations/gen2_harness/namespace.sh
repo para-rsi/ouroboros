@@ -41,6 +41,9 @@ mount -t proc -o ro,nosuid,nodev,noexec proc "$root/proc"
 printf 'root:x:0:0:Sandbox:/state/home:/bin/bash\n' > "$root/etc/passwd"
 printf 'root:x:0:\n' > "$root/etc/group"
 bind "$work" work rw
+if [[ -n ${GEN2_SCRATCH_PATH:-} ]]; then
+    bind "$GEN2_SCRATCH_PATH" scratch rw
+fi
 ln -s work "$root/out"
 for home in home claude; do bind "$state/$home" "state/$home" rw; done
 for home in codex pi; do bind "$state/$home/.agent-home" "state/$home" rw; done
@@ -61,7 +64,7 @@ shift
 cuda_libs=
 if [[ -d $root/cuda ]]; then cuda_libs=/cuda/lib64:/cuda/targets/x86_64-linux/lib; fi
 nvidia_visible=void
-if [[ -n $cuda_visible ]]; then nvidia_visible=0; fi
+if [[ -n $cuda_visible ]]; then nvidia_visible=$cuda_visible; fi
 
 cd "$root"
 exec /usr/sbin/chroot "$root" /usr/bin/setpriv --no-new-privs \
@@ -70,6 +73,8 @@ PATH=/python-env/bin:/node/bin:/pi-runtime/node_modules/.bin:/runtime/bin:/usr/b
     LANG=C.UTF-8 TZ=UTC TMPDIR=/tmp \
     HOME=/state/home CODEX_HOME=/state/codex CLAUDE_CONFIG_DIR=/state/claude \
     PI_CODING_AGENT_DIR=/state/pi PI_OFFLINE=1 PI_TELEMETRY=0 \
+    OMP_NUM_THREADS="${GEN2_CPU_THREADS:-1}" OPENBLAS_NUM_THREADS="${GEN2_CPU_THREADS:-1}" \
+    MKL_NUM_THREADS="${GEN2_CPU_THREADS:-1}" \
     CUDA_VISIBLE_DEVICES="$cuda_visible" NVIDIA_VISIBLE_DEVICES="$nvidia_visible" LD_LIBRARY_PATH="$cuda_libs" \
     GEN2_PIN_CPU="${GEN2_PIN_CPU:-0}" \
     /usr/bin/python3 -I -B /namespace_runtime.py run "$@"

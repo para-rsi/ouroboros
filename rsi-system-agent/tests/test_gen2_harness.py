@@ -589,7 +589,8 @@ def test_proxy_uncertainty_cannot_classify_target_evidence(run, interval, exact)
     host, _, now, submit, t0 = run
     host.line('wrong-ruler', parent=t0, error_id='E01')
     receipt = submit('wrong-ruler', proxy=.53, target=.49, interval=interval, exact=exact, ruler='local_proxy')
-    assert receipt['status'] == 'inconclusive' and receipt['delta_from_own_parent'] == pytest.approx(-.01)
+    assert receipt['status'] == 'promising' and receipt['ruler'] == 'proxy'
+    assert receipt['delta_from_own_parent'] == pytest.approx(.03) and not host._eligible(receipt, 'target')
     now[0] = 3600
     with pytest.raises(ValueError, match='promotion requires'):
         host.promote(receipt['Candidate']['id'])
@@ -804,9 +805,9 @@ def test_reserved_replay_window_keeps_portfolio_audit_before_seal(run, monkeypat
     from gen2_harness import host_loop
     audit = host_loop.check_portfolio
 
-    def record(*args):
+    def record(*args, **kwargs):
         checked.append(args[:2])
-        return audit(*args)
+        return audit(*args, **kwargs)
 
     monkeypatch.setattr(host_loop, 'check_portfolio', record)
     now[0] = host.deadline.freeze_at
@@ -818,10 +819,11 @@ def test_reserved_replay_window_keeps_portfolio_audit_before_seal(run, monkeypat
 
 def test_telemetry_handoff_carries_objective_fields_and_stall_count():
     turn = {'exit_code': 0, 'reason': None, 'seconds': .4, 'transcript': 'private-chain-of-thought'}
-    evidence = {'target': .78, 'invalid': None, 'diagnostic': 'free-form model deliberation'}
-    telemetry = turn_telemetry(1, turn, {'Evidence': evidence, 'seconds': .7}, diff_path='/work/ENTRY.diff')
+    feedback = dict(development_s_state=.78, evaluation_seconds=.7, diff_path='/briefs/diff', probe_ok=True)
+    telemetry = turn_telemetry(1, turn, feedback)
     assert telemetry == {'stalled_rounds': 2, 'exit_code': 0, 'error_code': None, 'turn_seconds': .4,
-                         'evaluation_seconds': .7, 'metrics': {'target': .78}, 'diff_path': '/work/ENTRY.diff'}
+                         'evaluation_seconds': .7, 'development_s_state': .78, 'probe_ok': True,
+                         'diff_path': '/briefs/diff', 'error_stage': None, 'stderr': None}
     assert turn_telemetry(2, turn, None, improved=True)['stalled_rounds'] == 0
 
 

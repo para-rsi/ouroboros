@@ -1,4 +1,5 @@
 """Offline contract checks for the Host relay and frozen Pi CLI."""
+from contextlib import suppress
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +10,7 @@ import select
 import socket
 import subprocess
 import sys
+from threading import Event
 import time
 
 import pytest
@@ -18,6 +20,7 @@ sys.path.insert(0, str(REPO / 'integrations'))
 
 from gen2_harness.executor import PI_COMMAND, NativeExecutor, RoleSpec
 from gen2_harness.model_relay import ModelRelay
+from gen2_harness.relay_stream import StreamUsage
 from gen2_harness.sandbox import GATEWAY_URL, Sandbox, SandboxConfig
 from scripts.gen2_native_precheck import FIXTURE_MODEL, RUNTIMES, fake_gateway, running
 
@@ -108,8 +111,10 @@ def test_relay_cli_first_stdin_line_permissions_auth_and_audit(tmp_path, auth):
     assert all(value not in log for value in (key, body.decode(), answer.decode(), 'forged', 'sensitive-query'))
     row = json.loads(log)
     assert row.pop('elapsed_ms') >= 0 and row.pop('timestamp') > 0
+    assert row.pop('request_started_at') > 0
     assert row == dict(method='POST', path='/v1/responses', status=201, upstream_request_id='fixture-id',
-                       request_bytes=len(body), response_bytes=len(answer))
+                       request_bytes=len(body), response_bytes=len(answer), upstream_response_id=None,
+                       upstream_model=None, usage=None, stream_complete=False)
 
 
 def test_relay_denies_every_method_and_route_outside_allowlist(tmp_path):
@@ -207,3 +212,90 @@ def test_frozen_pi_180_uses_openai_protocol_through_host_relay(tmp_path, api, en
 def test_role_rejects_unknown_pi_api():
     with pytest.raises(ValueError, match='unknown Pi API'):
         RoleSpec('fixture', 'test', PI_COMMAND, FIXTURE_MODEL, 10, pi_api='unsupported')
+
+
+@pytest.mark.parametrize('endpoint,events,count', (
+    ('responses', [
+        {'type': 'response.created', 'response': {'id': 'response-42', 'model': 'served-42'}},
+        {'type': 'response.completed', 'response': {'id': 'response-42', 'model': 'served-42',
+         'usage': {'input_tokens': 21, 'output_tokens': 10, 'input_tokens_details': {'cached_tokens': 6},
+                   'output_tokens_details': {'reasoning_tokens': 2}}}},
+    ], dict(input_tokens=21, output_tokens=10, cached_input_tokens=6, reasoning_output_tokens=2)),
+    ('chat/completions', [
+        {'id': 'response-42', 'model': 'served-42', 'choices': [{'finish_reason': 'stop'}]},
+        {'id': 'response-42', 'model': 'served-42', 'choices': [],
+         'usage': {'prompt_tokens': 21, 'completion_tokens': 10, 'prompt_tokens_details': {'cached_tokens': 6},
+                   'completion_tokens_details': {'reasoning_tokens': 2}}},
+    ], dict(input_tokens=21, output_tokens=10, cached_input_tokens=6, reasoning_output_tokens=2)),
+    ('messages', [
+        {'type': 'message_start', 'message': {'id': 'response-42', 'model': 'served-42',
+         'usage': {'input_tokens': 11, 'cache_read_input_tokens': 6, 'cache_creation_input_tokens': 4,
+                   'output_tokens': 1}}},
+        {'type': 'message_delta', 'usage': {'output_tokens': 10}},
+        {'type': 'message_stop'},
+    ], dict(input_tokens=21, output_tokens=10, cached_input_tokens=6, cache_write_input_tokens=4)),
+))
+def test_fragmented_sse_terminal_reports_upstream_id_model_and_provider_usage(endpoint, events, count):
+    payload = b''.join(b'data: ' + json.dumps(event).encode() + b'\r\n\r\n' for event in events)
+    upstream = StreamUsage('/v1/' + endpoint)
+    for offset in range(0, len(payload), 7):
+        upstream.feed(payload[offset:offset + 7])
+    assert upstream.receipt(clean=True) == dict(upstream_response_id='response-42', upstream_model='served-42',
+                                                stream_complete=True, usage=count)
+
+
+def test_cancelled_sse_is_audited_without_waiting_for_next_upstream_chunk(tmp_path):
+    path, audit = tmp_path / 'relay.sock', tmp_path / 'relay.jsonl'
+    release = Event()
+    initial = b'data: {"type":"response.created","response":{"id":"cancelled","model":"fixture"}}\n\n'
+
+    class Upstream(GatewayHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(initial)
+            release.wait(10)
+            with suppress(OSError):
+                self.wfile.write(b'data: {"type":"response.completed","response":{}}\n\n')
+
+    with running(ThreadingHTTPServer(('127.0.0.1', 0), Upstream)) as gateway:
+        try:
+            with running(ModelRelay(path, f'http://127.0.0.1:{gateway.server_port}', 'bearer', 'fixture-auth', audit)):
+                conn = UnixConnection(str(path), timeout=5)
+                conn.request('POST', '/v1/responses', '{}')
+                with conn.getresponse() as response:
+                    assert response.read(len(initial)) == initial
+                conn.close()
+                assert wait_for(audit.is_file, timeout=3)
+                assert wait_for(lambda: audit.stat().st_size > 0, timeout=3)
+                row = json.loads(audit.read_text())
+                assert row['upstream_response_id'] == 'cancelled' and row['stream_complete'] is False
+                assert row['client_disconnected'] is True and row['usage'] is None
+        finally:
+            release.set()
+
+
+def test_codex_inventory_is_published_and_invalid_tools_are_rejected_before_upstream(tmp_path):
+    path, audit, inventory = (tmp_path / name for name in ('relay.sock', 'relay.jsonl', 'tools.json'))
+    calls = []
+
+    class Upstream(GatewayHandler):
+        def do_POST(self):
+            calls.append(self.rfile.read(int(self.headers['Content-Length'])))
+            self.send_response(204)
+            self.end_headers()
+
+    with running(ThreadingHTTPServer(('127.0.0.1', 0), Upstream)) as gateway:
+        with running(ModelRelay(path, f'http://127.0.0.1:{gateway.server_port}', 'bearer', 'fixture-auth', audit,
+                                tool_inventory=inventory)):
+            assert json.loads(inventory.read_text()) == []
+            forbidden = [{'name': 'nested', 'type': 'namespace', 'tools': [{'name': 'mcp__forbidden'}]}]
+            assert post(path, '/v1/responses', json.dumps({'tools': forbidden}), {})[0] == 403
+            assert calls == []
+            tools = [{'name': 'shell', 'type': 'namespace', 'tools': [{'name': 'exec_command'}]}]
+            assert post(path, '/v1/responses', json.dumps({'tools': tools}), {})[0] == 204
+            assert json.loads(inventory.read_text()) == ['shell.exec_command']
+            assert len(calls) == 1

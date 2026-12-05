@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import Callable
 
+from gen2_harness.budget import BudgetExpired
+from gen2_harness.briefs import diagnostic
 from gen2_harness.contracts import Evaluator, Evidence, artifact_hash, digest, verify_delivery
 from gen2_harness.gates import OpeningInputs, ValidationLock, require
 from gen2_harness.resources import ResourceLimits, limited_command
@@ -69,6 +72,8 @@ class TrafficJudge:
     lock: ValidationLock
     full_lock: bool = False
     python: Path = SYSTEM_PYTHON
+    resources: ResourceLimits = ResourceLimits()
+    gpu_index: Callable[[], int | None] = lambda: None
 
     def __post_init__(self):
         python = self.python.resolve(strict=True)
@@ -88,10 +93,23 @@ class TrafficJudge:
         command = [str(self.python), '-B', str(WORKER), mode,
                    'full' if self.full_lock and mode in ('probe', 'final') else 'quick', str(output),
                    *map(str, args)]
-        command, resources = limited_command(command, ResourceLimits(), 3600)
+        command, resources = limited_command(command, self.resources, 3600, self.gpu_index())
         env['GEN2_PIN_CPU'] = '1' if resources.get('cpu_affinity_locked') else '0'
-        subprocess.run(command, check=True, cwd=output, env=env, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with (output / 'worker.log').open('w+b') as log:
+            proc = subprocess.run(command, cwd=output, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=log)
+            if proc.returncode:
+                replay_log = output / 'replay.log'
+                if mode == 'development' and replay_log.is_file():
+                    with replay_log.open('rb') as replay:
+                        replay.seek(max(0, replay_log.stat().st_size - 1024))
+                        tail = replay.read().decode(errors='replace')
+                    log.seek(max(0, log.tell() - 1024))
+                    worker_error = log.read().decode(errors='replace')
+                    if 'TimeoutExpired' in worker_error:
+                        raise BudgetExpired('development replay exceeded its execution limit')
+                    raise ValueError(diagnostic(tail or worker_error))
+                raise RuntimeError(f'Traffic {mode} worker exited with code {proc.returncode}')
         return {**json.loads((output / 'GEN2_JUDGE.json').read_bytes()), 'resources': resources}
 
     def run(self, candidate, identity, mode, host_root):
@@ -103,7 +121,8 @@ class TrafficJudge:
         require(receipt['queue_prefix_invariant'] is True and (mode != 'final' or receipt['delivery_valid'] is True),
                 'sealed Traffic judge did not accept the replay')
         return {**receipt, 'source': 'sealed-judge', 'verified': True, 'lock': self.lock.version, 'entry': self.lock.entry,
-                'identity': identity, 'mode': mode}
+                'identity': identity, 'mode': mode, 'probe_ok': mode == 'probe',
+                'delivery_ready': mode == 'final' and receipt['delivery_valid'] is True}
 
     def development(self, directory):
         directory.mkdir(mode=0o700)
@@ -115,16 +134,8 @@ class TrafficJudge:
 def classify(path):
     entry = path / 'replay.py'
     require(entry.is_file() and entry.stat().st_size <= 1024**2, 'expected a Traffic replay.py under 1 MiB')
-    tree = ast.parse(entry.read_bytes())
-    imports = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imports.update(name.name.split('.')[0] for name in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            imports.add(node.module.split('.')[0])
-    libraries = imports & {'lightgbm', 'xgboost', 'catboost', 'torch', 'tensorflow', 'jax', 'sklearn'}
-    family = '+'.join(sorted(libraries)) or 'other-python'
-    return family, family
+    ast.parse(entry.read_bytes())
+    return 'traffic-replay', 'traffic-replay'
 
 
 @dataclass(frozen=True)

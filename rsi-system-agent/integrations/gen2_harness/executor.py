@@ -8,8 +8,10 @@ import time
 from typing import Callable, Protocol
 from uuid import uuid4
 
+from .budget import BudgetExpired
 from .gates import require
 from .ledger import write_json
+from .model_relay import disabled_tool
 from .presets import EXTENSION_TOOLS, HOST_TOOLS_EXTENSION, PI_COMMAND
 from .sandbox import GATEWAY_URL, Sandbox, SandboxConfig
 
@@ -59,11 +61,38 @@ class NativeExecutor:
         self.codex_input_total = 0
         self.pi_input_baseline = 0
         self.restart_stream = restart_stream
+        self.isolation, self.pi_tools = None, ()
+
+    def begin_execution(self, execution_id, prompt, role=None):
+        if self.engine == 'pi' and self.session_id is None:
+            self.session_id = str(uuid4())
+        self.audit = self.audit_root / execution_id
+        self.audit.mkdir(mode=0o700, parents=True)
+        self.started = time.monotonic()
+        self.restarted = False
+        log = self.audit / 'transcript.jsonl'
+        log.touch()
+        (self.audit / 'prompt.txt').write_text(prompt)
+        self.receipt = dict(execution_id=execution_id, role=role or self.role.name, engine=self.engine,
+                            session_id=self.session_id, status='running', exit_code=None,
+                            started_at=time.time(), transcript=str(log))
+        write_json(self.audit / 'EXECUTION.json', self.receipt)
+
+    def _begin_if_needed(self, prompt, role=None):
+        if self.receipt is None or self.receipt['status'] != 'running':
+            self.begin_execution(uuid4().hex, prompt, role)
 
     def isolated_launch(self, role_spec: RoleSpec, sandbox_cfg: SandboxConfig) -> dict:
-        require(self.receipt is None, 'a native adapter owns one session')
-        started = time.monotonic()
+        require(not hasattr(self, 'box'), 'a native adapter owns one session')
         self.role = role_spec
+        self._begin_if_needed(role_spec.prompt, role_spec.name)
+        try:
+            return self._launch(sandbox_cfg)
+        except (BudgetExpired, subprocess.TimeoutExpired):
+            return self.recover_receipt('timeout', exit_code=124)
+
+    def _launch(self, sandbox_cfg):
+        role_spec = self.role
         self.box = Sandbox(sandbox_cfg, protected=(self.audit_root,))
         self.resources = self._pi_resources()
         self.pi_tools = (*PI_TOOLS, *(name for path in self.role.extensions for name in EXTENSION_TOOLS.get(path, ())))
@@ -73,7 +102,6 @@ class NativeExecutor:
                 'a Codex model relay must expose the actual tool list')
         self.isolation = self.box.selfcheck(timeout=min(role_spec.timeout, 30))
         if self.engine == 'pi':
-            self.session_id = str(uuid4())
             api = role_spec.pi_api
             model = {'id': role_spec.model, 'name': role_spec.model, 'input': ['text']}
             base_url = GATEWAY_URL
@@ -84,15 +112,23 @@ class NativeExecutor:
                              compat={'supportsMaxOutputTokens': True})
             write_json(self.box.home / 'policy/models.json', {'providers': {'gen2': {
                 'baseUrl': base_url, 'api': api, 'apiKey': 'local-relay', 'models': [model]}}})
-        return self._turn(role_spec.prompt, resume=False, timeout=max(0, role_spec.timeout - (time.monotonic() - started)))
+        return self._turn(role_spec.prompt, resume=False, timeout=max(0, role_spec.timeout - (time.monotonic() - self.started)))
 
     def resume(self, session_id: str, prompt: str, *, timeout: float | None = None) -> dict:
         require(bool(session_id) and session_id == self.session_id and self.receipt is not None,
                 'resume requires the adapter’s own native session')
-        return self._turn(prompt, resume=True, timeout=timeout)
+        self._begin_if_needed(prompt)
+        try:
+            return self._turn(prompt, resume=True, timeout=timeout)
+        except (BudgetExpired, subprocess.TimeoutExpired):
+            return self.recover_receipt('timeout', exit_code=124)
 
     def bind_python_env(self, venv: Path) -> None:
         self.box.bind_python_env(venv)
+
+    def bind_gpu(self, index) -> None:
+        self.box.bind_gpu(index)
+        self.isolation = None
 
     def _pi_resources(self):
         if self.engine != 'pi':
@@ -129,9 +165,20 @@ class NativeExecutor:
 
     def _turn(self, prompt: str, *, resume: bool, timeout=None) -> dict:
         started = time.monotonic()
-        audit = self.audit_root / uuid4().hex
-        audit.mkdir(mode=0o700, parents=True)
-        (audit / 'prompt.txt').write_text(prompt)
+        limit = self.role.timeout if timeout is None else timeout
+        if self.isolation is None:
+            self.isolation = self.box.selfcheck(timeout=min(limit, 30), fresh_homes=False)
+        runtime = self.box.prepare_runtime(limit)
+        if self.box.runtime_contract:
+            env = runtime[1]
+            gpu = (f"GPU {env['gpu_index']} {env['gpu_model'] or ''} ({env['gpu_total_mib']} MiB)"
+                   if env['gpu_index'] is not None else 'CPU only')
+            memory = env.get('memory_max_bytes', env.get('address_space_bytes_per_process'))
+            memory_kind = 'process tree' if 'memory_max_bytes' in env else 'per-process address space'
+            prompt += (f"\n\nRuntime from /policy/RUNTIME_ENV.json: {gpu}, {env['cpu_cores']} CPU cores, "
+                       f"{memory // 1024**3} GiB {memory_kind}, {env['shm_gib']} GiB shared memory, "
+                       f"{env['root_tmpfs_gib']} GiB root tmpfs, cache at {env['scratch']}. {env['contract']}")
+            (self.audit / 'prompt.txt').write_text(prompt)
         # Pi reads models.json from its session directory, whose settings are regenerated by Host on every turn.
         if self.engine == 'pi':
             config = self.box.home / 'state/pi/.agent-home/models.json'
@@ -139,33 +186,43 @@ class NativeExecutor:
             temp.write_bytes((self.box.home / 'policy/models.json').read_bytes())
             temp.replace(config)
         argv, stdin = self._command(resume, prompt)
-        limit = self.role.timeout if timeout is None else min(self.role.timeout, timeout)
-        log = audit / 'transcript.jsonl'
-        pending, restarted = b'', False
+        log = Path(self.receipt['transcript'])
+        pending = b''
 
         def watch(chunk):
-            nonlocal pending, restarted
+            nonlocal pending
             *lines, pending = (pending + chunk).split(b'\n')
             for raw in lines:
                 if raw.startswith(b'{"type":"turn_end",'):
                     tokens = pi_input_tokens(json.loads(raw).get('message'))
                     self.pi_input_baseline = self.pi_input_baseline or tokens
                     if tokens and self.restart_stream(tokens, self.pi_input_baseline):
-                        restarted = True
+                        self.restarted = True
                         return True
             return False
 
-        try:
-            exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
-                                     transcript=log, stop_on_output=watch if self.restart_stream else None).returncode
-        except subprocess.TimeoutExpired:
-            exit_code = 124
+        exit_code = self.box.run(argv, input=stdin, timeout=max(0, limit - (time.monotonic() - started)),
+                                 transcript=log, stop_on_output=watch if self.restart_stream else None,
+                                 runtime=runtime).returncode
+        return self._finish(exit_code)
+
+    def recover_receipt(self, reason, *, exit_code=None):
+        if self.receipt['status'] == 'running':
+            return self._finish(exit_code, reason=reason)
+        self.receipt.update(status='invalid', reason=reason, research_complete=False)
+        if exit_code is not None:
+            self.receipt['exit_code'] = exit_code
+        write_json(self.audit / 'EXECUTION.json', self.receipt)
+        return self.receipt
+
+    def _finish(self, exit_code, *, reason=None):
         used = set()
         completed = native_failure = False
         research_complete = False
         pi_end = None
         input_tokens = 0
-        with log.open(encoding='utf-8', errors='replace', newline='\n') as stream:
+        latest = {}
+        with Path(self.receipt['transcript']).open(encoding='utf-8', errors='replace', newline='\n') as stream:
             for line in stream:
                 if not line.endswith('\n'):
                     continue
@@ -179,19 +236,30 @@ class NativeExecutor:
                 if self.engine == 'codex':
                     if kind == 'thread.started':
                         thread = event.get('thread_id')
-                        native_failure |= not isinstance(thread, str) or bool(self.session_id and thread != self.session_id)
-                        self.session_id = self.session_id or thread
+                        if isinstance(thread, str) and thread and self.session_id in (None, thread):
+                            self.session_id = thread
+                        else:
+                            native_failure = True
+                    elif kind == 'item.completed' and isinstance(event.get('usage'), dict):
+                        latest = event['usage']
                     elif kind in {'turn.completed', 'turn.failed'}:
                         completed = kind == 'turn.completed'
                         usage = event.get('usage')
+                        if isinstance(usage, dict):
+                            latest = usage
                         total = usage.get('input_tokens') if isinstance(usage, dict) else None
                         if type(total) is int and total >= self.codex_input_total:
                             # The native terminal event reports the thread total, including on resume.
                             input_tokens = total - self.codex_input_total
                             self.codex_input_total = total
                         break
-                elif kind == 'message_end':
-                    input_tokens = max(input_tokens, pi_input_tokens(event.get('message')))
+                elif kind in {'message_end', 'turn_end'}:
+                    message = event.get('message')
+                    tokens = pi_input_tokens(message)
+                    if tokens or (isinstance(message, dict) and isinstance(message.get('usage'), dict)
+                                  and message['usage'].get('output')):
+                        input_tokens = tokens
+                        latest = message['usage']
                 elif kind == 'agent_end' and pi_end is None and event.get('willRetry') is False:
                     messages = event.get('messages')
                     assistants = [message for message in messages if isinstance(message, dict)
@@ -208,22 +276,27 @@ class NativeExecutor:
                 item = event.get('item', {})
                 if isinstance(item, dict) and kind in {'item.started', 'item.completed'} and item.get('type') in {'command_execution', 'mcp_tool_call', 'file_change'}:
                     used.add(item.get('tool') or item['type'])
-        tools = {'mcp': [], 'web_search': False, 'used': sorted(used),
-                 'effective': sorted(set(self.tool_inventory())) if self.tool_inventory else
-                 (list(self.pi_tools) if self.engine == 'pi' else [])}
-        write_json(audit / 'tools.json', tools)
-        unexpected = any(name.startswith(('mcp__', 'multi_agent', 'web_search')) or 'funes' in name.lower()
-                         for name in tools['effective'])
-        inventory_ok = self.engine == 'pi' or self.box.gateway is None or bool(tools['effective'])
-        status = 'ok' if exit_code == 0 and completed and self.session_id and inventory_ok and not native_failure and not unexpected else 'invalid'
-        reason = None if status == 'ok' else ('timeout' if exit_code == 124 else 'native_exit' if exit_code else 'native_terminal')
-        self.receipt = {'role': self.role.name, 'engine': self.engine, 'session_id': self.session_id,
-                        'status': status, 'exit_code': exit_code, 'reason': 'cold_restart' if restarted else reason,
+        try:
+            effective = sorted(set(self.tool_inventory())) if self.tool_inventory else list(self.pi_tools)
+        except (OSError, ValueError, TypeError):
+            effective, reason = [], reason or 'tool_inventory'
+        tools = dict(mcp=[], web_search=False, used=sorted(used), effective=effective)
+        write_json(self.audit / 'tools.json', tools)
+        unexpected = any(map(disabled_tool, tools['effective']))
+        box = getattr(self, 'box', None)
+        inventory_ok = self.engine == 'pi' or not getattr(box, 'gateway', None) or bool(effective)
+        status = 'ok' if (reason is None and exit_code == 0 and completed and self.session_id and inventory_ok
+                          and not native_failure and not unexpected) else 'invalid'
+        if status != 'ok' and not reason:
+            reason = 'timeout' if exit_code == 124 else 'native_exit' if exit_code else 'native_terminal'
+        self.receipt = {**self.receipt, 'session_id': self.session_id,
+                        'status': status, 'exit_code': exit_code, 'reason': 'cold_restart' if self.restarted else reason,
                         'research_complete': status == 'ok' and research_complete,
-                        'seconds': time.monotonic() - started, 'input_tokens': input_tokens if input_tokens > 0 else None,
-                        'transcript': str(log), 'tools': tools,
-                        'isolation': self.isolation, 'resources': self.box.resource_policy}
-        write_json(audit / 'EXECUTION.json', self.receipt)
+                        'finished_at': time.time(), 'seconds': time.monotonic() - self.started,
+                        'input_tokens': input_tokens or latest.get('input_tokens'), 'latest_usage': latest,
+                        'tools': tools, 'isolation': self.isolation, 'resources': getattr(box, 'resource_policy', None),
+                        'gpu_index': box.gpu.index if box else None}
+        write_json(self.audit / 'EXECUTION.json', self.receipt)
         return self.receipt
 
     def collect_receipt(self) -> dict:

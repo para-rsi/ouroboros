@@ -40,9 +40,21 @@ export default function registerHostTools(pi) {
     pi.registerTool({
         name: 'budget_status',
         label: 'Research budget',
-        description: 'Get remaining research time in seconds, elapsed time, and the best judge-accepted development score.',
+        description: 'Get remaining research time, the best development score after the queue probe, and live GPU contention and free cards.',
         parameters: { type: 'object', properties: {}, additionalProperties: false },
         execute: (_id, parameters, signal) => post('budget_status', parameters, signal),
+    });
+    pi.registerTool({
+        name: 'request_gpu_switch',
+        label: 'Switch GPU',
+        description: 'After saving checkpoints to /work or /scratch, reserve an idle GPU on this host. End your response to resume the same session there.',
+        parameters: {
+            type: 'object',
+            properties: { reason: string('Describe GPU contention or an out-of-memory failure') },
+            required: ['reason'],
+            additionalProperties: false,
+        },
+        execute: (_id, parameters, signal) => post('request_gpu_switch', parameters, signal),
     });
     pi.registerTool({
         name: 'evaluate_candidate',
@@ -56,8 +68,8 @@ export default function registerHostTools(pi) {
                 hypothesis: string('What this experiment tests'),
                 competing_explanation: string('Rival explanation for the effect'),
                 revisit_when: string('Evidence or conditions that justify revisiting the result'),
-                oof_path: string('Optional workspace-relative out-of-fold predictions'),
-                test_pred_path: string('Optional workspace-relative test predictions'),
+                error_id: string('Optional error ID from the development brief'),
+                workspace_base: string('Optional candidate ID used as a starting point when forking'),
             },
             required: ['artifact', 'entry'],
             additionalProperties: false,
