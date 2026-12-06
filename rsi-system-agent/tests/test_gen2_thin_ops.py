@@ -399,6 +399,11 @@ def test_streamlocal_reverse_only_for_present_services(tmp_path):
                     conn.connect(str(forwarded / "host.sock"))
                     assert conn.recv(80) == b"local gate"
             assert not forwarded.exists()
+            empty = local / "empty"
+            empty.mkdir()
+            with reverse_sockets(empty, ssh) as (forwarded_empty, alive_empty):
+                assert alive_empty() and forwarded_empty.is_dir() and not list(forwarded_empty.iterdir())
+            assert not forwarded_empty.exists()
 
 
 def test_reject_unfrozen_type_c_parity(tmp_path):

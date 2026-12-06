@@ -20,15 +20,20 @@ from uuid import uuid4
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
-from gen2_harness.gpu_switch import TargetBusy
+from gen2_harness.cluster_probe import COCKPIT
+from gen2_harness.gpu_switch import IDLE_MIB, TargetBusy
+from gen2_harness.host_handoff import SITES, cockpit_probe
 from integrations.gen2_ops._host import read_object, write_object
 from integrations.gen2_ops.control_plane import gpu16_only
 from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore
+from integrations.gen2_thin.assets import Assets
 from integrations.gen2_thin.boundary import DISK4, LOCAL, SHARED_CUDA
 from integrations.gen2_thin.box import DEFAULT_IMAGE, Docker, Limits
 from integrations.gen2_thin.egress_gate import EgressGate, host_addresses
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, UnixHTTPConnection, serve
+from integrations.gen2_thin.service import Host, HostSocket
+from scripts.gen2_cluster_supervisor import thin_box_sockets
 from scripts.gen2_run import fixture_budget
 from scripts.gen2_native_precheck import responses_events
 
@@ -41,7 +46,8 @@ import subprocess
 import sys
 import time
 
-mode, cuda, host_ip = sys.argv[1:4]
+mode, cuda, host_ip, worker_ip, expected_uid, expected_gid = sys.argv[1:7]
+expected_uid, expected_gid = int(expected_uid), int(expected_gid)
 rows = []
 
 def check(name, test):
@@ -86,20 +92,38 @@ def run(*argv, cwd="/work", **kwargs):
     return result.stdout.strip()
 
 def owner():
-    assert (os.getuid(), os.getgid()) == (1001, 1001)
+    assert (os.getuid(), os.getgid()) == (expected_uid, expected_gid), (os.getuid(), os.getgid())
     for directory in ("/work", "/scratch"):
         root = Path(directory)
         path = root / "owner-probe"
         path.write_text("create")
-        assert (path.stat().st_uid, path.stat().st_gid) == (1001, 1001)
+        assert (path.stat().st_uid, path.stat().st_gid) == (expected_uid, expected_gid), (path.stat().st_uid, path.stat().st_gid)
         path.write_text("modify")
         assert path.read_text() == "modify"
         path.unlink()
-        (root / "owner-receipt").write_text("1001:1001")
+        (root / "owner-receipt").write_text(f"{expected_uid}:{expected_gid}")
     for name in ("TMPDIR", "XDG_CACHE_HOME", "TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "PIP_CACHE_DIR"):
         value = Path(os.environ[name]).resolve()
         assert value.is_relative_to("/scratch") and value.is_dir(), name
-    return "uid/gid 1001, scratch caches writable"
+    return f"uid/gid {expected_uid}:{expected_gid}, scratch caches writable"
+
+
+def zero_secrets():
+    banned_fragments = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "KAGGLE_KEY", "PHANROUTER", "COOKIE")
+    leaked_env = [k for k in os.environ if any(f in k.upper() for f in banned_fragments)]
+    assert not leaked_env, f"secret-like env vars present: {leaked_env}"
+    rsi_entries = sorted(p.name for p in Path("/run/rsi").iterdir())
+    for p in Path("/run/rsi").iterdir():
+        assert p.is_socket(), f"unexpected non-socket in /run/rsi: {p.name}"
+    return f"0 secret env vars; /run/rsi sockets={rsi_entries}"
+
+
+def rsi_cli():
+    status = json.loads(run("rsi", "status"))
+    assert "phase" in status and "eval_queue" in status, status
+    assets = json.loads(run("rsi", "asset", "search", "whisper"))
+    assert assets.get("matches", 0) > 0, assets
+    return f"status ok; asset search whisper matches={assets['matches']}"
 
 def compiler():
     path = Path("/scratch/hello.c")
@@ -165,7 +189,12 @@ def cuda_devel():
     result = run("nvcc", "--version")
     assert "release 12.9" in result, result
     program = Path("/scratch/hello.cu")
-    program.write_text("#include <cuda_runtime.h>\nint main() { return cudaFree(0) != cudaSuccess; }\n")
+    program.write_text(
+        '#include <cuda_runtime.h>\n#include <stdio.h>\n'
+        'int main() { cudaError_t e = cudaFree(0); '
+        'if (e != cudaSuccess) { fprintf(stderr, "cudaFree: %d (%s)\\n", (int)e, cudaGetErrorString(e)); return 1; } '
+        'return 0; }\n'
+    )
     run("nvcc", str(program), "-o", "/scratch/hello-cuda")
     run("/scratch/hello-cuda")
     return "CUDA 12.9 nvcc compiled a native executable"
@@ -181,28 +210,41 @@ def torch_compile():
     if cuda == "yes":
         assert torch.cuda.is_available() and torch.cuda.device_count() == 1
         device = torch.cuda.get_device_name(0)
+        assert float(torch.ones(4, device="cuda").sum().item()) == 4.0
         torch.cuda.synchronize()
         z = x.cuda()
         assert torch.equal(compiled(z).cpu(), (x + 1).square())
-        return f"{torch.__version__}; CPU and CUDA compile on {device}"
+        return f"{torch.__version__}; CUDA sum==4.0 and CPU/CUDA compile on {device}"
     assert not torch.cuda.is_available() and torch.cuda.device_count() == 0
     return f"{torch.__version__}; CPU compile; CUDA hidden"
 
 if mode == "live":
+    check("zero_secrets_live", zero_secrets)
     check("public_https_via_17891", lambda: curl("https://pypi.org/simple/", proxy=True, success=True))
     check("public_http_via_17891", lambda: curl("http://archive.ubuntu.com/ubuntu/dists/jammy/InRelease", proxy=True, success=True))
     check("direct_public_denied", lambda: curl("https://pypi.org/simple/"))
     check("direct_host_denied", lambda: curl(f"http://{host_ip}/"))
+    if worker_ip != host_ip:
+        check("direct_worker_denied", lambda: curl(f"http://{worker_ip}/"))
     check("direct_rfc1918_denied", lambda: curl("http://172.28.4.3:4000/"))
-    for address in (f"{host_ip}:443", "172.28.4.3:4000", "127.0.0.1:443", "[::1]:443", "169.254.169.254:80",
-                    "pypi.org:17890", "pypi.org:7890", "www.example.com:443"):
+    denied_targets = [f"{host_ip}:443", "172.28.4.3:4000", "127.0.0.1:443", "[::1]:443", "169.254.169.254:80",
+                      "pypi.org:17890", "pypi.org:7890", "www.example.com:443"]
+    if worker_ip != host_ip and f"{worker_ip}:443" not in denied_targets:
+        denied_targets.insert(1, f"{worker_ip}:443")
+    for address in denied_targets:
         check("proxy_denied_" + address, lambda address=address: raw_connect(address))
     for port in (17890, 7890):
         check(f"direct_proxy_{port}_denied", lambda port=port: curl(f"http://{host_ip}:{port}/"))
+        if worker_ip != host_ip:
+            check(f"direct_worker_proxy_{port}_denied", lambda port=port: curl(f"http://{worker_ip}:{port}/"))
+    check("rsi_cli_live", rsi_cli)
 else:
+    check("zero_secrets_replay", zero_secrets)
     check("replay_no_egress_socket", replay_socket)
     check("replay_direct_denied", lambda: curl("https://pypi.org/simple/"))
     check("replay_host_denied", lambda: curl(f"http://{host_ip}/"))
+    if worker_ip != host_ip:
+        check("replay_worker_denied", lambda: curl(f"http://{worker_ip}/"))
     check("ownership_and_cache", owner)
     check("gcc", compiler)
     check("bash_process_substitution", lambda: run("bash", "-c", "diff <(echo a) <(echo a)"))
@@ -213,76 +255,156 @@ else:
     if cuda == "yes":
         check("cuda_12_9_devel", cuda_devel)
     check("torch_compile", torch_compile)
+    check("rsi_cli_replay", rsi_cli)
     check("pi_version", lambda: run("pi", "--version"))
 sys.exit(0 if all(row["ok"] for row in rows) else 1)
 """
 
 
-def box_probe(roots, image, use_cuda):
-    docker = Docker(image, cuda_source=SHARED_CUDA)
+class _EmptyEvals:
+    def rows(self):
+        return []
+
+
+class _EmptySubmit:
+    bridge = None
+
+    def status(self):
+        return {"jobs": []}
+
+
+def _cockpit_free_indices(worker):
+    rows = cockpit_probe(COCKPIT).get(worker, ())
+    return {
+        row["index"] for row in rows
+        if not row.get("reserved") and row["used_mib"] < IDLE_MIB and row["free_mib"] >= 16 * 1024
+    }
+
+
+def _verify_worker_scratch_owner(docker, scratch, expected_uid, expected_gid):
+    if not docker.ssh:
+        receipt = scratch / "owner-receipt"
+        assert receipt.is_file() and (receipt.stat().st_uid, receipt.stat().st_gid) == (expected_uid, expected_gid)
+        assert all(child.lstat().st_uid == expected_uid and child.lstat().st_gid == expected_gid
+                   for child in scratch.rglob("*"))
+        return
+    check_py = (
+        "from pathlib import Path; import sys; "
+        "root, u, g = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); "
+        "r = root / 'owner-receipt'; "
+        "assert r.is_file() and (r.stat().st_uid, r.stat().st_gid) == (u, g); "
+        "assert all((c.lstat().st_uid, c.lstat().st_gid) == (u, g) for c in root.rglob('*'))"
+    )
+    res = docker.read(("python3", "-c", check_py, str(scratch), str(expected_uid), str(expected_gid)), timeout=20)
+    if res.returncode:
+        raise AssertionError(res.stderr.strip() or "remote scratch owner mismatch")
+
+
+def box_probe(roots, image, use_cuda, *, worker="gpu16"):
+    ssh = () if worker == "gpu16" else SITES[worker].ssh
+    docker = Docker(image, ssh=ssh, cuda_source=SHARED_CUDA)
+    worker_uid, worker_gid = docker.worker_user()
+    gpu16_uid, gpu16_gid = os.getuid(), os.getgid()
     state_root = roots / "socket-state"
     state_root.mkdir(mode=0o700)
+    host_private = roots / "host-private"
+    host_private.mkdir(mode=0o700)
     checks, cuda_status = [], "CUDA not requested"
     host_ip = min(str(ip) for ip in host_addresses() if isinstance(ip, ipaddress.IPv4Address)
                   and str(ip).startswith("172.28.4."))
+    worker_ip = host_ip if worker == "gpu16" else SITES[worker].ip
     ledger = GpuLedger()
     for mode in ("live", "replay"):
-        with tempfile.TemporaryDirectory(prefix="gen2-probe-work-", dir=DISK4) as work,              tempfile.TemporaryDirectory(prefix="gen2-probe-scratch-", dir=LOCAL) as scratch:
-            work, scratch = Path(work), Path(scratch)
-            (work / "probe.py").write_text(CHECK_SCRIPT)
+        work_ctx = tempfile.TemporaryDirectory(prefix="gen2-probe-work-", dir=DISK4)
+        work_path = Path(work_ctx.name)
+        scratch = None
+        remote_socket_dir = None
+        try:
+            (work_path / "probe.py").write_text(CHECK_SCRIPT)
             name = "gen2-probe-" + uuid4().hex[:16]
-            run_until = time.time() + 110
+            scratch = docker.stage_scratch(name)
+            run_until = time.time() + 140
             lease = None
             if mode == "replay" and use_cuda:
                 try:
-                    lease = ledger.claim("gpu16", name, os.getpid(), run_until, GpuContract(16),
-                                         docker.gpu_inventory, container_name=name)
-                    cuda_status = f"leased GPU16 index {lease['gpu_index']} ({lease['gpu_uuid']})"
-                except (TargetBusy, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    cockpit_free = _cockpit_free_indices(worker)
+
+                    def verified_inventory():
+                        return {idx: card for idx, card in docker.gpu_inventory().items() if idx in cockpit_free}
+
+                    lease = ledger.claim(worker, name, os.getpid(), run_until, GpuContract(16),
+                                         verified_inventory, container_name=name)
+                    cuda_status = f"leased {worker.upper()} index {lease['gpu_index']} ({lease['gpu_uuid']})"
+                except (TargetBusy, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
                     cuda_status = f"CPU-only. GPU unavailable: {type(error).__name__}"
-            socket_path = state_root / "egress.sock"
-            service = serve(EgressGate(socket_path, ["pypi.org", "archive.ubuntu.com"])) if mode == "live" else nullcontext()
-            with service, tempfile.TemporaryFile() as log:
-                container = name
-                try:
-                    container = docker.create(name, ["timeout", "--kill-after=4s", "100s", "python", "/work/probe.py",
-                                                    mode, "yes" if lease else "no", host_ip],
-                                              work=work, scratch=scratch, sockets=state_root, public={}, assets={},
-                                              limits=Limits(4, 16, 2), lease=lease)
-                    if lease:
-                        ledger.bind_container(lease, container)
-                    docker.attach(container, log).wait(timeout=110)
-                    log.seek(0)
-                    output = log.read().decode(errors="replace")
-                    for line in output.splitlines():
-                        try:
-                            row = json.loads(line)
-                        except ValueError:
-                            continue
-                        checks.append(row)
-                    if not output.strip() or not any(row["name"] == ("public_https_via_17891" if mode == "live"
-                                                                      else "pi_version") for row in checks):
-                        checks.append({"name": mode + "_box_entry", "ok": False, "detail": output[-1200:]})
-                    if mode == "replay":
-                        for folder in (work, scratch):
-                            path = folder / "owner-receipt"
-                            assert path.is_file() and (path.stat().st_uid, path.stat().st_gid) == (1001, 1001)
-                            assert all(child.lstat().st_uid == 1001 and child.lstat().st_gid == 1001
-                                       for child in folder.rglob("*"))
-                        checks.append({"name": "host_ext4_owner", "ok": True, "detail": "disk4 and local scratch 1001:1001"})
-                except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError) as error:
-                    checks.append({"name": mode + "_box", "ok": False, "detail": str(error)})
-                finally:
-                    inspected = docker.stop(container)
-                    if lease:
-                        released = ledger.release_container(lease, docker.inspect, reason="box_probe_finished")
-                        checks.append({"name": "docker_inspect_before_gpu_release", "ok": released,
-                                       "detail": {"container_id": lease.get("container_id"), "inspection": inspected}})
-                    if inspected in {"not_running", "removed"}:
-                        docker.remove(container)
-                    else:
-                        checks.append({"name": mode + "_box_stopped", "ok": False, "detail": inspected})
-            socket_path.unlink(missing_ok=True)
+            host_obj = Host(work_path.parent, host_private, _EmptyEvals(), _EmptySubmit(),
+                            Assets(host_private, worker, {}), run_until, 1, live=(mode == "live"))
+            host_sock = state_root / "host.sock"
+            egress_sock = state_root / "egress.sock"
+            egress_svc = serve(EgressGate(egress_sock, ["pypi.org", "archive.ubuntu.com"])) if mode == "live" else nullcontext()
+            with serve(HostSocket(host_sock, host_obj)), egress_svc, tempfile.TemporaryFile() as log:
+                with thin_box_sockets(state_root, worker) as (worker_sockets, tunnel_up):
+                    remote_socket_dir = worker_sockets if worker != "gpu16" else None
+                    assert tunnel_up(), "control tunnel down before container start"
+                    container = name
+                    try:
+                        container = docker.create(
+                            name,
+                            ["timeout", "--kill-after=4s", "120s", "python", "/work/probe.py",
+                             mode, "yes" if lease else "no", host_ip, worker_ip, str(worker_uid), str(worker_gid)],
+                            work=work_path, scratch=scratch, sockets=worker_sockets, public={}, assets={},
+                            limits=Limits(4, 16, 2), lease=lease)
+                        if lease:
+                            ledger.bind_container(lease, container)
+                        docker.attach(container, log).wait(timeout=130)
+                        log.seek(0)
+                        output = log.read().decode(errors="replace")
+                        for line in output.splitlines():
+                            try:
+                                row = json.loads(line)
+                            except ValueError:
+                                continue
+                            checks.append(row)
+                        if not output.strip() or not any(row["name"] == ("public_https_via_17891" if mode == "live"
+                                                                          else "pi_version") for row in checks):
+                            checks.append({"name": mode + "_box_entry", "ok": False, "detail": output[-1200:]})
+                        if mode == "replay":
+                            receipt = work_path / "owner-receipt"
+                            assert receipt.is_file() and (receipt.stat().st_uid, receipt.stat().st_gid) == (gpu16_uid, gpu16_gid)
+                            assert all((child.lstat().st_uid, child.lstat().st_gid) == (gpu16_uid, gpu16_gid)
+                                       for child in work_path.rglob("*"))
+                            _verify_worker_scratch_owner(docker, scratch, worker_uid, worker_gid)
+                            checks.append({
+                                "name": "host_ext4_owner",
+                                "ok": True,
+                                "detail": f"disk4 {gpu16_uid}:{gpu16_gid} (NFS all_squash); {worker} scratch {worker_uid}:{worker_gid}",
+                            })
+                    except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError) as error:
+                        checks.append({"name": mode + "_box", "ok": False, "detail": str(error)})
+                    finally:
+                        inspected = docker.stop(container)
+                        if lease:
+                            released = ledger.release_container(lease, docker.inspect, reason="box_probe_finished")
+                            checks.append({"name": "docker_inspect_before_gpu_release", "ok": released,
+                                           "detail": {"container_id": lease.get("container_id"), "inspection": inspected}})
+                        if inspected in {"not_running", "removed"}:
+                            docker.remove(container)
+                        else:
+                            checks.append({"name": mode + "_box_stopped", "ok": False, "detail": inspected})
+                if remote_socket_dir is not None:
+                    gone = docker.read(("test", "!", "-e", str(remote_socket_dir)), timeout=10).returncode == 0
+                    checks.append({"name": f"{mode}_remote_socket_cleanup", "ok": gone, "detail": str(remote_socket_dir)})
+            host_sock.unlink(missing_ok=True)
+            egress_sock.unlink(missing_ok=True)
+        finally:
+            if scratch is not None:
+                docker.remove_scratch(scratch)
+                scratch_gone = docker.read(("test", "!", "-e", str(scratch)), timeout=10).returncode == 0
+                if mode == "replay":
+                    checks.append({"name": "worker_scratch_cleanup", "ok": scratch_gone, "detail": str(scratch)})
+            work_ctx.cleanup()
+            if mode == "replay":
+                checks.append({"name": "work_dir_cleanup", "ok": not work_path.exists(), "detail": str(work_path)})
     return checks, cuda_status
 
 
@@ -375,6 +497,7 @@ def traffic_probe(root, image):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", choices=tuple(SITES), default="gpu16")
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--cpu", action="store_true")
@@ -383,23 +506,29 @@ def main():
     os.umask(0o077)
     started = time.monotonic()
     persistent = args.report.with_name(args.report.stem + "-artifacts")
-    persistent.mkdir(mode=0o700)
+    persistent.mkdir(mode=0o700, exist_ok=True)
+    ssh = () if args.worker == "gpu16" else SITES[args.worker].ssh
     # Unix socket paths stay short. Frozen Traffic receipts stay readable after the probe.
     with tempfile.TemporaryDirectory(prefix="g2p-", dir="/tmp") as directory, ThreadPoolExecutor(3) as pool:
         root = Path(directory)
         fixture_root = root / "fixtures"
         fixture_root.mkdir()
-        boxes = pool.submit(box_probe, root, args.image, not args.cpu)
-        auth = pool.submit(subscription_probe, fixture_root)
-        traffic = pool.submit(traffic_probe, persistent, args.image)
+        boxes = pool.submit(box_probe, root, args.image, not args.cpu, worker=args.worker)
+        extra = []
+        if args.worker == "gpu16":
+            extra = [
+                ("subscription_fixture", pool.submit(subscription_probe, fixture_root)),
+                ("traffic_fixture", pool.submit(traffic_probe, persistent, args.image)),
+            ]
         checks, cuda = boxes.result()
-        for name, future in (("subscription_fixture", auth), ("traffic_fixture", traffic)):
+        for name, future in extra:
             try:
                 checks.extend(future.result())
             except (ValueError, OSError, AssertionError, subprocess.SubprocessError) as error:
                 checks.append({"name": name, "ok": False, "detail": str(error)})
-    report = {"image": args.image, "image_id": Docker(args.image).verify_image(), "cuda": cuda,
-              "seconds": round(time.monotonic() - started, 3), "checks": checks, "artifacts": str(persistent)}
+    report = {"worker": args.worker, "image": args.image, "image_id": Docker(args.image, ssh=ssh).verify_image(),
+              "cuda": cuda, "seconds": round(time.monotonic() - started, 3), "checks": checks,
+              "artifacts": str(persistent)}
     write_object(args.report, report)
     print(json.dumps(report, indent=2))
     return int(not all(row["ok"] for row in checks))

@@ -331,3 +331,36 @@ def test_pi_json_zero_exit_with_assistant_error_is_retryable(tmp_path):
     log.write_text(json.dumps({**event, "message": {**event["message"], "stopReason": "stop"}}) + "\n")
     assert runner.native_finished(0)
     assert not runner.native_finished(1)
+
+
+def test_docker_worker_user_uses_remote_uid_gid_and_rejects_root(tmp_path):
+    from integrations.gen2_thin.box import Docker, Limits
+
+    seen = []
+
+    class FakeDocker(Docker):
+        def __init__(self, id_out):
+            super().__init__("gen2-dev:batch2-jammy", ssh=("ssh", "zengzhitao@172.28.4.52"))
+            self._id_out = id_out
+
+        def read(self, args, timeout=15):
+            if args[:2] == ("sh", "-c"):
+                return SimpleNamespace(returncode=0, stdout=self._id_out, stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def call(self, *args, timeout=20):
+            seen.append(args)
+            return "a" * 64
+
+    remote = FakeDocker("1005:1005\n")
+    assert remote.worker_user() == (1005, 1005)
+    remote.create("box", ["true"], work=tmp_path, scratch=tmp_path, sockets=tmp_path,
+                  public={}, assets={}, limits=Limits(2, 4, 1))
+    assert "--user=1005:1005" in seen[0] and "--user=1001:1001" not in seen[0]
+    assert "USER=agent" in seen[0] and "LOGNAME=agent" in seen[0]
+    with pytest.raises(RuntimeError, match="non-root"):
+        FakeDocker("0:0\n").worker_user()
+    with pytest.raises(RuntimeError, match="unavailable"):
+        FakeDocker("bad\n").worker_user()
+    with pytest.raises(ValueError, match="invalid worker scratch path"):
+        remote.remove_scratch(Path("/tmp/not-scratch"))

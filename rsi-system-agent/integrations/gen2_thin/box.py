@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -31,6 +32,23 @@ class Docker:
     def __init__(self, image, *, ssh=(), cuda_source=None):
         self.image, self.ssh = image, tuple(ssh)
         self.cuda_source = cuda_source
+        self._user = None
+
+    def worker_user(self):
+        if self._user is not None:
+            return self._user
+        if not self.ssh:
+            uid, gid = os.getuid(), os.getgid()
+        else:
+            result = self.read(("sh", "-c", 'printf "%s:%s\\n" "$(id -u)" "$(id -g)"'))
+            parts = result.stdout.strip().split(":") if result.returncode == 0 else []
+            if len(parts) != 2 or not all(part.isdecimal() for part in parts):
+                raise RuntimeError("worker user identity is unavailable")
+            uid, gid = int(parts[0]), int(parts[1])
+        if uid <= 0 or gid <= 0:
+            raise RuntimeError("worker user identity must be non-root")
+        self._user = (uid, gid)
+        return self._user
 
     def command(self, args):
         return [*self.ssh, shlex.join(args)] if self.ssh else list(args)
@@ -54,12 +72,14 @@ class Docker:
                  (CATALOG, "/catalog/ASSET_CATALOG.json", True),
                  (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True)]
         binds.extend((src, target, True) for target, src in {**public, **assets}.items())
+        uid, gid = self.worker_user()
         args = ["create", "--pull=never", "--name", name, "--label", "rsi.gen2.thin=1",
-                "--network=none", "--user=1001:1001", "--cap-drop=ALL",
+                "--network=none", f"--user={uid}:{gid}", "--cap-drop=ALL",
                 "--security-opt=no-new-privileges:true", "--pids-limit", str(limits.pids),
                 "--memory", f"{limits.memory_gib}g", "--shm-size", f"{limits.shm_gib}g",
                 "--cpus", str(limits.cpus), "--log-driver=json-file", "--log-opt", "max-size=50m",
                 "--log-opt", "max-file=3", "--read-only", "--init",
+                "-e", "USER=agent", "-e", "LOGNAME=agent",
                 "-e", f"OMP_NUM_THREADS={limits.cpus}", "-e", "OPENBLAS_NUM_THREADS=1",
                 "-e", "MKL_NUM_THREADS=1"]
         if lease:
@@ -117,6 +137,14 @@ class Docker:
         if result.returncode or path.parent != Path("/mnt/zt/local") or not path.name.startswith(f"gen2-{run_id}."):
             raise RuntimeError("worker scratch is unavailable")
         return path
+
+    def remove_scratch(self, path):
+        path = Path(path)
+        if path.parent != Path("/mnt/zt/local") or not path.name.startswith("gen2-"):
+            raise ValueError("invalid worker scratch path")
+        result = self.read(("rm", "-rf", "--", str(path)), timeout=20)
+        if result.returncode:
+            raise RuntimeError("worker scratch cleanup failed")
 
     def gpu_inventory(self):
         def query(kind, fields):

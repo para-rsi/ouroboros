@@ -85,17 +85,20 @@ def reverse_sockets(local_directory, ssh):
         stdin=subprocess.DEVNULL, timeout=15, text=True).strip())
     if not re.fullmatch(r'/tmp/gen2-box\.[A-Za-z0-9]{8}', str(folder)):
         raise RuntimeError('invalid box socket directory')
+    sockets = sorted(local_directory.glob('*.sock'))
     forwards = []
-    for path in local_directory.glob('*.sock'):
+    for path in sockets:
         forwards.extend(('-R', f'{folder / path.name}:{path}'))
     tunnel = None
     try:
+        if not sockets:
+            yield folder, lambda: True
+            return
         tunnel = subprocess.Popen([*base, '-o', 'SendEnv=-*', '-o', 'ExitOnForwardFailure=yes',
                                    '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
                                    *forwards, '-N', destination], stdin=subprocess.DEVNULL)
         until = time.monotonic() + 12
-        ready = ' && '.join(f'test -S {shlex.quote(str(folder / path.name))}'
-                            for path in local_directory.glob('*.sock'))
+        ready = ' && '.join(f'test -S {shlex.quote(str(folder / path.name))}' for path in sockets)
         while tunnel.poll() is None and time.monotonic() < until:
             if subprocess.run([*command, ready], stdin=subprocess.DEVNULL, timeout=6).returncode == 0:
                 break
