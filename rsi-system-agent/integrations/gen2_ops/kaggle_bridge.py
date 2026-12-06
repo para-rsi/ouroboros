@@ -83,6 +83,9 @@ class KaggleBridge:
             if not artifact.is_dir():
                 raise ValueError('Type C requires a frozen delivery directory')
             return artifact, identity['sha256']
+        if self.task.type == 'direct_zip':
+            source = self.binding.resolve_zip(artifact, identity.get('entry'))
+            return source, digest(source)
         if prediction_ref:
             source = local_path(self.host, prediction_ref)
             if source.parent != self.host / 'evidence' / candidate:
@@ -111,14 +114,14 @@ class KaggleBridge:
         with locked(path.with_suffix('.lock')):
             if path.exists():
                 return {'status': 'already_queued', 'id': delivery_id, 'candidate_id': candidate, 'artifact_sha': sha}
-            if self.task.type == 'csv':
+            if self.task.type in ('csv', 'direct_zip'):
                 target = self.outbox / delivery_id / self.task.submission_filename
                 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(prefix='.csv-', dir=target.parent) as folder:
+                with tempfile.TemporaryDirectory(prefix='.stage-', dir=target.parent) as folder:
                     staged = Path(folder) / target.name
                     shutil.copyfile(source, staged)
                     if digest(staged) != sha:
-                        raise ValueError('frozen CSV changed during capture')
+                        raise ValueError('frozen submission file changed during capture')
                     staged.replace(target)
                 source = target
             row = dict(id=delivery_id, candidate_id=candidate, account=account, competition=self.task.competition,
@@ -171,7 +174,7 @@ class KaggleBridge:
 
     def _verify_frozen(self, row):
         artifact = Path(row['artifact_path'])
-        if (digest(artifact) if row['type'] == 'csv' else artifact_hash(artifact)) != row['artifact_sha']:
+        if (digest(artifact) if row['type'] in ('csv', 'direct_zip') else artifact_hash(artifact)) != row['artifact_sha']:
             raise PlatformRejected('frozen_delivery_changed')
         for name in ('dataset_dir', 'kernel_dir'):
             if row.get(name) and artifact_hash(Path(row[name])) != row[name + '_sha']:
@@ -205,7 +208,7 @@ class KaggleBridge:
         if phase == 'queued':
             if stalled or self.clock() >= self.task.submission_end:
                 return
-            if row['type'] == 'csv':
+            if row['type'] in ('csv', 'direct_zip'):
                 self._phase(row, 'submit')
             else:
                 self._approval(row)

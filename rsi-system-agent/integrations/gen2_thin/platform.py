@@ -43,7 +43,7 @@ def detect_revocation_signal(text: str | None) -> str | None:
 
 
 def check_deployment_parity(binding):
-    if binding.task.type == "csv":
+    if binding.task.type in ("csv", "direct_zip"):
         return
     rules = binding.task.type_c
     parity = rules.get("deployment_parity_receipt")

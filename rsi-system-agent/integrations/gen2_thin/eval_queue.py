@@ -218,6 +218,8 @@ def build_eval_telemetry(
     error_slices = sanitize_error_slices(result.get("error_slices"))
     if error_slices is not None:
         telemetry["error_slices"] = error_slices
+    if isinstance(result.get("breakdown"), dict) and result["breakdown"]:
+        telemetry["breakdown"] = result["breakdown"]
     return telemetry
 
 

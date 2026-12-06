@@ -80,17 +80,22 @@ def judge_job(private, cid, stage):
         task = KaggleTask(**config["kaggle"])
         binding = task.binding(validate_private=private_directory)
         if stage == "score":
-            evaluator = binding.evaluator()
-            evidence = evaluator.measure(artifact, None, row["identity"]["entry"], "target",
-                                         oof_path=private / "host" / row["oof"] if row["oof"] else None,
-                                         test_pred_path=private / "host" / row["test_pred"] if row["test_pred"] else None)
-            result = {"dev_score": evidence.target, "proxy_score": evidence.proxy}
-            if row["oof"]:
-                try:
-                    sample_count = binding.schema.check(private / "host" / row["oof"], development=True)
-                    result["sample_count"] = sample_count
-                except ValueError:
-                    pass
+            if task.type == "direct_zip":
+                result = binding.score_direct_zip(artifact, row["identity"].get("entry"))
+            else:
+                evaluator = binding.evaluator()
+                evidence = evaluator.measure(artifact, None, row["identity"]["entry"], "target",
+                                             oof_path=private / "host" / row["oof"] if row["oof"] else None,
+                                             test_pred_path=private / "host" / row["test_pred"] if row["test_pred"] else None)
+                result = {"dev_score": evidence.target, "proxy_score": evidence.proxy}
+                if row["oof"]:
+                    try:
+                        sample_count = binding.schema.check(private / "host" / row["oof"], development=True)
+                        result["sample_count"] = sample_count
+                    except ValueError:
+                        pass
+        elif task.type == "direct_zip":
+            result = binding.validate_direct_zip_delivery(artifact, row["identity"].get("entry"))
         elif task.type == "csv":
             binding.schema.check(private / "host" / row["test_pred"], development=False, submission=True)
             result = {"delivery_ready": True, "csv_schema_passed": True}
@@ -195,8 +200,11 @@ def setup(args, run, private, box):
             local_private(judge_config[name])
     config.update(kaggle=asdict(task), platform=judge_config)
     ruler = (task.metric, binding.schema.document["fold"], binding.schema.document["seed"])
-    return (config, mounts, binding.t0, task.t0_entry, binding.lock.direction, ruler, task.research_end,
-            task.submission_end, rules, task.model_budget, binding)
+    round_submission_end = min(task.submission_end, now + args.seconds)
+    effective_seal = max(args.seal_buffer, task.seal_buffer_sec)
+    round_research_end = min(task.research_end, round_submission_end - effective_seal)
+    return (config, mounts, binding.t0, task.t0_entry, binding.lock.direction, ruler, round_research_end,
+            round_submission_end, rules, task.model_budget, binding)
 
 
 def budget_route(args, run_id, until, config, *, fixture=None):
@@ -691,6 +699,10 @@ def run(args):
                 host.phase = "platform_followup"
                 while time.time() < submission_end:
                     host.heartbeat()
+                    items = bridge.submission_status().get("items", [])
+                    intents = [row for row in submissions.status().get("jobs", []) if row.get("phase") == "queued"]
+                    if not intents and not any(item.get("phase") not in ("scored", "failed") for item in items):
+                        break
                     time.sleep(min(10, max(0, submission_end - time.time())))
                 host.phase = "sealed"
                 host.heartbeat()

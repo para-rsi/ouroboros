@@ -177,11 +177,42 @@ def _stage(payload):
 
 
 def _submissions(api, competition):
+    page_size = 50
     token = None
-    while True:
-        page = api.competition_submissions(competition, page_token=token, page_size=50)
-        yield from (entry for entry in page.submissions or [] if entry is not None)
-        next_token = page.next_page_token
+    page_number = 1
+    seen_refs = set()
+    for _ in range(50):
+        if token is not None:
+            page = api.competition_submissions(competition, page_token=token, page_size=page_size)
+        elif page_number > 1:
+            try:
+                page = api.competition_submissions(competition, page_number=page_number, page_size=page_size)
+            except TypeError:
+                return
+        else:
+            page = api.competition_submissions(competition, page_token=None, page_size=page_size)
+        if page is None:
+            return
+        if isinstance(page, list):
+            items = [entry for entry in page if entry is not None]
+            if not items:
+                return
+            new_count = 0
+            for entry in items:
+                ref = entry.get('ref') if isinstance(entry, dict) else getattr(entry, 'ref', None)
+                key = str(ref) if ref is not None else None
+                if key is not None:
+                    if key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                new_count += 1
+                yield entry
+            if new_count == 0 or len(page) < page_size:
+                return
+            page_number += 1
+            continue
+        yield from (entry for entry in (getattr(page, 'submissions', None) or []) if entry is not None)
+        next_token = getattr(page, 'next_page_token', None)
         if not next_token or next_token == token:
             return
         token = next_token
