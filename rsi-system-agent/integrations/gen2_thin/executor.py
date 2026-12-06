@@ -193,7 +193,7 @@ class Pi:
             agent_file.write_text(profile, encoding="utf-8")
             agent_file.chmod(0o444)
 
-    def argv(self, session, *, resume=False, session_file=None, prompt=None):
+    def argv(self, session, *, resume=False, session_file=None, prompt=None, session_dir="/work/.pi/sessions", tools=None):
         cmd = ["pi", "--offline", "--no-mcp", "--no-extensions"]
         for ext_path in self.extensions:
             cmd.extend(("--extension", ext_path))
@@ -205,13 +205,13 @@ class Pi:
         cmd.extend([
             "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json",
             "--thinking", self.thinking,
-            "--agent-dir", "/scratch/pi", "--session-dir", "/work/.pi/sessions",
+            "--agent-dir", "/scratch/pi", "--session-dir", str(session_dir),
         ])
         if resume and session_file:
             cmd.extend(["--session", str(session_file)])
         else:
             cmd.extend(["--session-id", session])
-        tools = ["read", "bash", "edit", "write", "find", "grep", "ls"]
+        selected_tools = list(tools) if tools is not None else ["read", "bash", "edit", "write", "find", "grep", "ls"]
         extra_tools: list[str] = []
         for ext in self.extensions:
             ext_name = Path(ext).name
@@ -222,11 +222,11 @@ class Pi:
             if "async-runtime" in ext_name:
                 extra_tools.extend(("bg_start", "bg_status", "bg_stop"))
         for tool_name in extra_tools:
-            if tool_name not in tools:
-                tools.append(tool_name)
+            if tool_name not in selected_tools:
+                selected_tools.append(tool_name)
         message = prompt if prompt is not None else (RESUME if resume else "@/inputs/gen2/OPENING.md")
         cmd.extend([
-            "--provider", "gen2", "--model", self.model, "--tools", ",".join(tools),
+            "--provider", "gen2", "--model", self.model, "--tools", ",".join(selected_tools),
             message,
         ])
         return cmd

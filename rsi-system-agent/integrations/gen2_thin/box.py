@@ -142,18 +142,27 @@ class Docker:
         # Docker 29.5.3 CSV parser requires quoted device=... when passing multiple comma-separated UUIDs.
         return f'"device={",".join(uuids)}"'
 
-    def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None):
+    def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None, model_only=False):
+        if model_only and lease is not None:
+            raise ValueError("model_only container must be CPU-only with lease=None")
         tmp_dir, var_tmp = self.ensure_scratch_tmp(scratch)
         self.ensure_scratch_pi_settings(scratch, public)
         binds = [(work, "/work", False), (scratch, "/scratch", False),
                  (tmp_dir, "/tmp", False), (var_tmp, "/var/tmp", False),
                  (sockets, "/run/rsi", True),
-                 (PI, str(PI), True),
-                 (CATALOG, "/catalog/ASSET_CATALOG.json", True),
-                 (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True)]
+                 (PI, str(PI), True)]
+        if not model_only:
+            binds.extend([
+                (CATALOG, "/catalog/ASSET_CATALOG.json", True),
+                (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True),
+            ])
         cli_src = Path(__file__).resolve().parent / "cli.py"
         ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
-        for src, target in ((cli_src, "/usr/local/bin/rsi"), (ep_src, "/usr/local/bin/gen2-entrypoint")):
+        host_bins = ((ep_src, "/usr/local/bin/gen2-entrypoint"),) if model_only else (
+            (cli_src, "/usr/local/bin/rsi"),
+            (ep_src, "/usr/local/bin/gen2-entrypoint"),
+        )
+        for src, target in host_bins:
             if not src.is_file():
                 continue
             if not self.ssh:
@@ -161,7 +170,7 @@ class Docker:
                     binds.append((src, target, True))
             elif src.resolve().is_relative_to(DISK4) and self.read(("test", "-x", str(src))).returncode == 0:
                 binds.append((src, target, True))
-        if self.image_profile != "vllm":
+        if not model_only and self.image_profile != "vllm":
             binds.append((self.resolve_python_env(), "/python-env", True))
         # Sort target paths by depth so parent mounts (e.g. /inputs/gen2) precede nested mounts (/inputs/gen2/inbox).
         for target, src in sorted({**public, **assets}.items(), key=lambda kv: (kv[0].count("/"), kv[0])):
@@ -181,6 +190,8 @@ class Docker:
                 "-e", f"OMP_NUM_THREADS={limits.cpus}",
                 "-e", f"OPENBLAS_NUM_THREADS={blas_threads}",
                 "-e", f"MKL_NUM_THREADS={blas_threads}"]
+        if model_only:
+            args.extend(("-e", "GEN2_MODEL_ONLY=1"))
         if lease:
             if self.image_profile != "vllm":
                 source = self.resolve_cuda_source()
