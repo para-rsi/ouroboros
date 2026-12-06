@@ -69,6 +69,24 @@ class Host:
         )
         self.competition_deadline_utc = competition_deadline_utc
         self.host_snapshot = host_snapshot
+        self.agent_requested_finish = None
+
+    @property
+    def finish_requested(self) -> bool:
+        return self.agent_requested_finish is not None
+
+    def request_finish(self, reason: str = "") -> dict:
+        now = self.clock()
+        clean_reason = redact_text(str(reason or "").strip(), max_len=1000) or "unspecified"
+        record = {
+            "ts_utc": _utc_log_stamp(now),
+            "ts": round(now, 3),
+            "reason": clean_reason,
+        }
+        with self.lock:
+            self.agent_requested_finish = record
+        self._append_live_log("FINISH_REQUESTED", f"reason={clean_reason}")
+        return {"ok": True, "finish_requested": True, **record}
 
     def _append_live_log(self, tag: str, message: str) -> None:
         line = f"[{_utc_log_stamp(self.clock())}] [{tag}] {sanitize_line(message, max_len=280)}\n"
@@ -161,6 +179,7 @@ class Host:
             "competition_deadline_utc": fs_info["competition_deadline_utc"],
             "hours_to_competition_deadline": fs_info["hours_to_deadline"],
             "host_snapshot": self.host_snapshot,
+            "agent_requested_finish": self.agent_requested_finish,
             "last_error": self.last_error,
             "diagnostics": sorted(self.diagnostics),
         }
@@ -269,6 +288,8 @@ class Host:
                 with self.lock:
                     self.actions["help"] = (rid, until)
             return {"request_id": rid, "state": "blocking" if blocking else "open", "expires": until}
+        if op == "finish":
+            return self.request_finish(data.get("reason") or "")
         if op == "asset.search":
             return self.assets.search(data.get("query", ""))
         if op == "asset.request":
@@ -349,6 +370,8 @@ class Host:
                     note_id=payload.get("note_id"),
                     ack_all=bool(payload.get("ack_all")),
                 )
+            if method == "POST" and path == "/v1/finish":
+                return 200, self.request_finish(payload.get("reason") or "")
             if method == "POST" and path == "/v1/dr/submit":
                 res = self.dispatch("dr.submit", payload)
                 return (200 if res.get("ok") else int(res.get("http_status") or 400)), res

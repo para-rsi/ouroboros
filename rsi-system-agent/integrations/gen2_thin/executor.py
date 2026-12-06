@@ -38,7 +38,7 @@ class Pi:
             "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": [model]}}})
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
 
-    def argv(self, session, *, resume=False):
+    def argv(self, session, *, resume=False, session_file=None, prompt=None):
         cmd = ["pi", "--offline", "--no-mcp", "--no-extensions"]
         if self.skills:
             for skill_path in self.skills:
@@ -47,30 +47,47 @@ class Pi:
             cmd.append("--no-skills")
         cmd.extend([
             "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json",
-            "--agent-dir", "/scratch/pi", "--session-dir", "/work/.pi/sessions", "--session-id", session,
+            "--agent-dir", "/scratch/pi", "--session-dir", "/work/.pi/sessions",
+        ])
+        if resume and session_file:
+            cmd.extend(["--session", str(session_file)])
+        else:
+            cmd.extend(["--session-id", session])
+        message = prompt if prompt is not None else (RESUME if resume else "@/inputs/gen2/OPENING.md")
+        cmd.extend([
             "--provider", "gen2", "--model", self.model, "--tools", "read,bash,edit,write,find,grep,ls",
-            RESUME if resume else "@/inputs/gen2/OPENING.md",
+            message,
         ])
         return cmd
 
 
 def opening(*, rules, deadline, has_tree, has_platform, artifact, entry):
     instructions = (
-        f"{rules}\n\nResearch stops at Unix time {deadline:.0f} UTC. Check rsi status for remaining time.\n"
-        f"The writable start point is /work/{artifact}.\n"
+        f"{rules}\n\n"
+        "## Autonomous Session Contract\n"
+        f"- Research stops at Unix time {deadline:.0f} UTC (`rsi status` reports exact remaining seconds).\n"
+        "- You are running autonomously in a headless session until the research deadline. Do not stop to send a "
+        "conversational progress reply after one step — keep using tools to iterate until the deadline, or explicitly "
+        "run `rsi finish --reason \"...\"` if you intentionally want to end the run early.\n"
+        f"- Editable start point: `/work/{artifact}` (entry: `{entry}`).\n"
+        "- Maintain `/work/NOTES.md` with hypotheses, measured outcomes, candidate IDs, failure causes, and current best checkpoint.\n"
     )
     if has_tree:
-        instructions += "Read /inputs/gen2/TREE.md for prior results.\n"
+        instructions += "- Read `/inputs/gen2/TREE.md` for prior results.\n"
     instructions += (
-        "Maintain /work/NOTES.md after important results and before changing resources. Record hypotheses, measured "
-        "outcomes, frozen candidate IDs, failure causes, the best checkpoint and the next experiment.\n"
-        f"Submit candidates with rsi eval submit --artifact {artifact} --entry {entry} and check the returned ID "
-        "with rsi eval status or rsi eval wait. Freeze out-of-fold and test predictions with --oof and --test-pred "
-        "when the task requires them. Use the ruler in the frozen contract. Keep scoring and delivery separate. "
-        "Choose hypotheses from errors, run small falsifying tests, and record negative findings.\n"
-        "Use rsi help --reason ... for assistance while continuing independent work. Request blocking help only after "
-        "saving a checkpoint. Use rsi gpu for the lease and rsi gpu --stage cpu during CPU-only work.\n"
+        "\n## Host CLI (`rsi`) Quick Reference\n"
+        "- `rsi status` — run phase, remaining time, eval queue, best dev score, GPU lease, unread owner notes\n"
+        f"- `rsi eval submit --artifact {artifact} --entry {entry} [--oof <path>] [--test-pred <path>] [--note \"...\"]` "
+        "— freeze and asynchronously evaluate a candidate\n"
+        "- `rsi eval status <eval_id>` — inspect score, delivery probe receipt, failure reason (if any), and timing/VRAM telemetry\n"
+        "- `rsi eval wait <eval_id>` — wait for an eval to finish (if a bash call times out before eval finishes, poll with `rsi eval status <eval_id>`)\n"
+        "- `rsi eval cancel <eval_id>` — cancel a queued or running evaluation\n"
+        "- `rsi inbox [--all] [--ack <note_id> | --ack-all]` — read/acknowledge owner notes (`/inputs/gen2/inbox/INBOX.md`)\n"
+        "- `rsi gpu [--stage cpu|gpu] [--switch <UUID|auto|cpu>]` — check/update GPU lease or mark CPU-only stage\n"
+        "- `rsi env freeze` — freeze extra packages installed in `/scratch/venv` to `/work/.gen2/extra-requirements.txt`\n"
+        "- `rsi help --reason \"...\" [--blocking]` — send a help request to Host/owner (use only when genuinely blocked)\n"
+        "- `rsi finish [--reason \"...\"]` — explicitly end this autonomous session early\n"
     )
     if has_platform:
-        instructions += "Use rsi submit --candidate ID --kind mid for asynchronous platform feedback.\n"
+        instructions += "- `rsi submit --candidate <eval_id> --kind mid` — request asynchronous platform feedback\n"
     return instructions

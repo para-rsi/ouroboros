@@ -282,6 +282,8 @@ class EvalQueue:
                         )
                     else:
                         row["delivery"] = result
+                        if isinstance(row.get("telemetry"), dict):
+                            row["telemetry"]["probe_wall_sec"] = round(max(0.0, float(stage_wall)), 4)
                 row["state"] = "scored"
         except InterruptedError:
             row.update(state="cancelled", error="cancelled")

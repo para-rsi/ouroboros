@@ -101,8 +101,9 @@ rsi eval submit --artifact candidate --entry replay.py | jq -e '.deduplicated'
 rsi asset search whisper | jq -e '.matches > 0'
 rsi help --reason 'local fixture request' | jq -e '.state == "open"'
 rsi status | jq -e '.notes.exists'
-rsi eval wait "$id" | jq -e '.state == "scored" and .delivery.blackout_rows_checked > 0'
+rsi eval wait "$id" | jq -e '.state == "scored" and .delivery.blackout_rows_checked > 0 and .delivery.probe_ok == true'
 rsi submit --candidate "$id" --kind mid | jq -e '.job_id'
+rsi finish --reason 'local fixture completed' | jq -e '.finish_requested == true'
 """
     folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gen2-mock-", dir="/tmp"))
     raw = Path(folder) / "mock.sock"
@@ -146,7 +147,7 @@ def setup(args, run, private, box):
         deadline = now + args.seconds
         research_end, submission_end = deadline - args.seal_buffer, deadline
         t0, entry = source.t0_artifact, source.t0_entry
-        rules = (case / "CANDIDATE_CONTRACT.md").read_text() + "\nUse /development read-only for the fixed dev view."
+        rules = traffic.task_briefing(case)
         dev = case / "development/data"
         if args.worker != "gpu16":
             if not args.traffic_dev_public or not args.traffic_dev_public.resolve().is_relative_to(DISK4):
@@ -368,6 +369,12 @@ def run(args):
         mounts["/inputs/gen2"] = public
         mounts["/inputs/gen2/inbox"] = inbox_dir
         mounts["/inputs/gen2/dr"] = dr_dir
+        if args.task == "traffic":
+            contract_copy = public / "CANDIDATE_CONTRACT.md"
+            if not contract_copy.exists():
+                shutil.copy2(Path(config["case"]) / "CANDIDATE_CONTRACT.md", contract_copy)
+                contract_copy.chmod(0o444)
+            mounts["/inputs/CANDIDATE_CONTRACT.md"] = contract_copy
         skills_dir, container_skills = stage_skills(args.skill, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir

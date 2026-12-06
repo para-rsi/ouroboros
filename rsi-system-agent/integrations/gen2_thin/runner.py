@@ -11,7 +11,7 @@ from uuid import uuid4
 from integrations.gen2_ops._host import read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
-from .progress import ProgressTracker
+from .progress import ProgressTracker, delivery_passed
 from .trajectory import assemble_trajectory
 
 
@@ -35,7 +35,7 @@ def _candidate_artifact_sha256(host, row) -> str | None:
 
 
 def select(host, t0, task, *, top_k=1):
-    rows = [row for row in host.evals.rows() if row["state"] == "scored" and row.get("delivery")]
+    rows = [row for row in host.evals.rows() if row["state"] == "scored" and delivery_passed(row.get("delivery"))]
     public = host.public_scores()
     max_slots = max(1, int(top_k))
 
@@ -235,7 +235,63 @@ class Runner:
             if not self.stop("recovered_previous_writer"):
                 raise RuntimeError("previous container state is unknown")
 
-    def start(self, request, resume, log):
+    def _find_session_file(self) -> str | None:
+        sessions_dir = self.host.run / "work/.pi/sessions"
+        if not sessions_dir.is_dir():
+            return None
+        files = [p for p in sessions_dir.rglob("*.jsonl") if p.is_file() and not p.is_symlink()]
+        if not files:
+            return None
+        sid = str(self.state.get("session_id") or "")
+        if sid:
+            matching = [p for p in files if sid in p.name]
+            if matching:
+                chosen = max(matching, key=lambda p: p.stat().st_mtime)
+                return "/work/.pi/sessions/" + chosen.relative_to(sessions_dir).as_posix()
+        chosen = max(files, key=lambda p: p.stat().st_mtime)
+        return "/work/.pi/sessions/" + chosen.relative_to(sessions_dir).as_posix()
+
+    def _last_turn_tool_calls(self) -> int:
+        log_path = self.host.private / "pi.log"
+        if not log_path.is_file():
+            return 0
+        count = 0
+        with log_path.open("rb") as stream:
+            stream.seek(self.log_offset)
+            for raw in stream.read().splitlines():
+                try:
+                    event = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "tool_execution_start":
+                    count += 1
+                elif (event.get("type") == "message_end"
+                      and isinstance(event.get("message"), dict)
+                      and event["message"].get("role") == "assistant"
+                      and event["message"].get("stopReason") == "toolUse"):
+                    count += 1
+        return count
+
+    def _continuation_prompt(self, remaining_sec: float) -> str:
+        mins = max(1, int(round(remaining_sec / 60.0)))
+        status = self.host.status()
+        champ = status.get("dev_champion")
+        best = (
+            f"{champ['dev_score']:.6g}"
+            if isinstance(champ, dict) and isinstance(champ.get("dev_score"), (int, float))
+            else "none"
+        )
+        scored = int((status.get("eval_queue") or {}).get("scored", 0))
+        return (
+            f"Your session paused with {mins}m remaining before the research deadline "
+            f"(best dev score: {best}; scored evals: {scored}). "
+            "This is a headless run — keep working autonomously until the deadline, "
+            "or run `rsi finish --reason '...'` if you intentionally want to stop early."
+        )
+
+    def start(self, request, resume, log, *, session_file=None, prompt=None):
         self.name = "gen2-" + uuid4().hex[:22]
         self.persist(container_name=self.name, box_stopped=False)
         if request != "cpu":
@@ -260,7 +316,7 @@ class Runner:
             assets[target] = path
         seconds = max(1, int(self.host.deadline - time.time()))
         command = ["/usr/bin/timeout", "--kill-after=5s", f"{seconds}s",
-                   *self.pi.argv(self.state["session_id"], resume=resume)]
+                   *self.pi.argv(self.state["session_id"], resume=resume, session_file=session_file, prompt=prompt)]
         self.host.container = self.docker.create(self.name, command, work=self.host.run / "work",
                                                  scratch=self.scratch, sockets=self.sockets, public=self.mounts,
                                                  assets=assets, limits=self.args.limits, lease=self.lease)
@@ -349,8 +405,11 @@ class Runner:
             self.scratch = self.docker.stage_scratch(self.host.run.name)
             self.persist(scratch=str(self.scratch))
         request = self.state.get("gpu_request", "initial" if self.args.gpu else "cpu")
-        resume = bool(list((self.host.run / "work/.pi/sessions").glob("**/*.jsonl")))
+        resume = bool(self._find_session_file())
         crashes = self.state.get("crashes", 0)
+        consecutive_empty_exits = int(self.state.get("consecutive_empty_exits", 0))
+        resumes = int(self.state.get("session_resumes", 0))
+        next_prompt = None
         reason = "research_deadline"
         self.host.phase = "research"
         self._update_reproduce_shell()
@@ -359,7 +418,9 @@ class Runner:
                 self.pause((pending["id"], pending["expires"]))
             with (self.host.private / "pi.log").open("ab") as log:
                 while time.time() < self.host.deadline and self.tunnel_up():
-                    self.start(request, resume, log)
+                    session_file = self._find_session_file() if resume else None
+                    self.start(request, resume, log, session_file=session_file, prompt=next_prompt)
+                    next_prompt = None
                     reason, actions = self.watch()
                     if not self.stop(reason):
                         break
@@ -374,12 +435,45 @@ class Runner:
                             self.host.heartbeat()
                             time.sleep(min(5, max(0, min(self.host.deadline, actions["quota"]) - time.time())))
                         self.host.phase = "research"
+                    elif reason == "native_finished":
+                        self._poll_progress()
+                        if getattr(self.host, "finish_requested", False):
+                            reason = "agent_finished"
+                            break
+                        remaining_sec = self.host.deadline - time.time()
+                        budget_terminal = self.host.budget.status()["terminal"] if self.host.budget else None
+                        if budget_terminal or not self.tunnel_up() or remaining_sec <= 120:
+                            if budget_terminal:
+                                reason = budget_terminal
+                            break
+                        tool_calls = self._last_turn_tool_calls()
+                        if tool_calls == 0:
+                            consecutive_empty_exits += 1
+                        else:
+                            consecutive_empty_exits = 0
+                        self.persist(consecutive_empty_exits=consecutive_empty_exits)
+                        if consecutive_empty_exits >= 3:
+                            reason = "repeated_idle_exit"
+                            if hasattr(self.host, "degrade"):
+                                self.host.degrade("repeated_idle_exit")
+                            break
+                        resumes += 1
+                        self.persist(session_resumes=resumes)
+                        next_prompt = self._continuation_prompt(remaining_sec)
+                        resumed_target = self._find_session_file() or self.state.get("session_id")
+                        if hasattr(self.host, "_append_live_log"):
+                            self.host._append_live_log(
+                                "SESSION_RESUME",
+                                f"count={resumes} remaining={max(1, int(round(remaining_sec / 60.0)))}m "
+                                f"empty_exits={consecutive_empty_exits} last_turn_tools={tool_calls} "
+                                f"session={resumed_target}",
+                            )
                     elif reason == "native_crashed" and crashes < self.args.crash_limit:
                         crashes += 1
                         self.persist(crashes=crashes)
                     else:
                         break
-                    resume = bool(list((self.host.run / "work/.pi/sessions").glob("**/*.jsonl")))
+                    resume = bool(self._find_session_file()) or (next_prompt is not None)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             reason = "box_start_or_watch_" + type(error).__name__
         finally:
@@ -392,14 +486,16 @@ class Runner:
             self.host.heartbeat()
             self._archive_trajectory(reason)
             raise RuntimeError("container stop is unverified")
-        if reason == "native_finished":
+        if reason in ("native_finished", "agent_finished", "repeated_idle_exit"):
             # Let already admitted jobs finish without holding the container or GPU.
             while time.time() < self.host.deadline and self.host.evals.events:
                 self.host.heartbeat()
                 self._poll_progress()
                 time.sleep(.5)
         self.host.evals.close()
-        self.host.last_error = None if reason in ("native_finished", "research_deadline") else reason
+        self.host.last_error = (
+            None if reason in ("native_finished", "agent_finished", "research_deadline", "repeated_idle_exit") else reason
+        )
         final_slots = getattr(self.args, "final_slots", 2 if self.task == "kaggle" else 1)
         result = select(self.host, t0, self.task, top_k=final_slots)
         self.host.phase = "sealed"

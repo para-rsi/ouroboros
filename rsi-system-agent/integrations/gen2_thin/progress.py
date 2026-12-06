@@ -107,14 +107,37 @@ def _summarize_tool_result(event: dict) -> str:
     return f"{status} | {tail}" if tail else status
 
 
+def delivery_passed(delivery) -> bool:
+    if not delivery:
+        return False
+    if isinstance(delivery, dict):
+        if delivery.get("failure_reason"):
+            return False
+        if "probe_ok" in delivery or "delivery_probe_ok" in delivery or "official_5fold_delivery" in delivery:
+            if delivery.get("probe_ok") is False or delivery.get("delivery_probe_ok") is False:
+                return False
+            if delivery.get("queue_prefix_invariant") is False:
+                return False
+            return bool(delivery.get("probe_ok") is True or delivery.get("delivery_probe_ok") is True)
+        if delivery.get("delivery_ready") is False:
+            return False
+        return True
+    return True
+
+
 def _delivery_label(row: dict) -> str:
     delivery = row.get("delivery")
     if not delivery:
         return "NONE"
     if isinstance(delivery, dict):
-        if delivery.get("delivery_ready") is False or delivery.get("probe_ok") is False:
-            return "FAIL"
-        return "PASS"
+        is_probe = (
+            "probe_ok" in delivery
+            or "delivery_probe_ok" in delivery
+            or "official_5fold_delivery" in delivery
+        )
+        if is_probe:
+            return "probe=OK" if delivery_passed(delivery) else "probe=FAIL"
+        return "PASS" if delivery_passed(delivery) else "FAIL"
     return "PASS"
 
 
@@ -249,6 +272,13 @@ class ProgressTracker:
             key_event = True
             score = row.get("dev_score")
             delivery = _delivery_label(row)
+            deliv_field = delivery if "=" in delivery else f"delivery={delivery}"
+            deliv_obj = row.get("delivery") if isinstance(row.get("delivery"), dict) else {}
+            fail_reason = deliv_obj.get("failure_reason")
+            reason_suffix = f" reason={sanitize_line(str(fail_reason), max_len=100)}" if fail_reason else ""
+            telem = row.get("telemetry") if isinstance(row.get("telemetry"), dict) else {}
+            wall_sec = telem.get("eval_wall_sec")
+            wall_suffix = f" wall={float(wall_sec):.1f}s" if isinstance(wall_sec, (int, float)) else ""
             if isinstance(score, (int, float)):
                 if self._best_score is None:
                     delta_str = "baseline"
@@ -259,10 +289,10 @@ class ProgressTracker:
                     delta_str = f"{raw_delta:+.6g}" + (" (NEW BEST)" if improved else "")
                     if improved:
                         self._best_score = float(score)
-                msg = f"{cid[:14]} state={state} dev={score:.6g} delta={delta_str} delivery={delivery}"
+                msg = f"{cid[:14]} state={state} dev={score:.6g} delta={delta_str} {deliv_field}{wall_suffix}{reason_suffix}"
             else:
                 err = row.get("error") or state
-                msg = f"{cid[:14]} state={state} delivery={delivery} err={err}"
+                msg = f"{cid[:14]} state={state} {deliv_field}{wall_suffix} err={err}{reason_suffix}"
             self._emit(new_lines, "EVAL", msg, now)
 
         # 4. Periodic or key-event summary line

@@ -13,7 +13,7 @@ import time
 
 from integrations.gen2_ops._host import read_object, write_object
 
-from .progress import SECRET_RE, sanitize_line
+from .progress import SECRET_RE, _delivery_label, sanitize_line
 
 TEXT_DIFF_SUFFIXES = {".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".md", ".txt", ".c", ".cu", ".h"}
 MAX_DIFF_FILE_BYTES = 256 * 1024
@@ -118,7 +118,7 @@ def _collect_eval_ledger(private_dir: Path, dest: Path) -> list[dict]:
                 rows.append(read_object(path, "eval receipt"))
     rows.sort(key=lambda r: float(r.get("queued_at") or 0))
     safe_keys = ("id", "state", "stage", "metric", "fold", "seed", "dev_score", "proxy_score",
-                 "delivery", "error", "note", "queued_at", "started_at", "finished_at", "identity")
+                 "delivery", "telemetry", "error", "note", "queued_at", "started_at", "finished_at", "identity")
     sanitized = []
     with dest.open("w", encoding="utf-8") as dst:
         for row in rows:
@@ -350,10 +350,7 @@ def assemble_trajectory(
             cid = str(row.get("id") or "")
             dev = f"{row['dev_score']:.6g}" if isinstance(row.get("dev_score"), (int, float)) else "-"
             proxy = f"{row['proxy_score']:.6g}" if isinstance(row.get("proxy_score"), (int, float)) else "-"
-            delivery = row.get("delivery")
-            deliv = "PASS" if delivery else "NONE"
-            if isinstance(delivery, dict) and (delivery.get("delivery_ready") is False or delivery.get("probe_ok") is False):
-                deliv = "FAIL"
+            deliv = _delivery_label(row)
             diff_label = diff_summaries.get(cid, "-")
             note = sanitize_line(str(row.get("note") or ""), max_len=60).replace("|", "/")
             md.append(f"| `{cid[:14]}` | `{row.get('state', '-')}` | `{dev}` | `{proxy}` | `{deliv}` | `{diff_label}` | {note} |")

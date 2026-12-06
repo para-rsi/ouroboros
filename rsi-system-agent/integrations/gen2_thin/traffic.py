@@ -2,7 +2,9 @@
 
 from pathlib import Path
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 
 from gen2_harness.resources import ResourceLimits
@@ -10,10 +12,76 @@ from integrations.gen2_ops._host import locked, read_object, write_object
 from scripts.gen2_traffic_judge import TrafficJudge, case_inputs
 
 from .boundary import DISK4, LOCAL, local_private, private_directory
+from .progress import sanitize_line
 
 CASE = DISK4 / "rsi-replay-eval-20261205/traffic-flow"
 JUDGE_CASE = LOCAL / "gen2-traffic-frozen"
 RULER = ("S_state", "2030-11-public-dev", 0)
+_PRIVATE_PATH_RE = re.compile(r"(/mnt/zt/local/[^\s'\",;]+|/home/[^\s'\",;]+/\.local/state/[^\s'\",;]+)")
+
+
+def task_briefing(case: Path) -> str:
+    """Build factual, zero-steering Traffic Flow task briefing with read-only contract text."""
+    contract_text = (Path(case) / "CANDIDATE_CONTRACT.md").read_text(encoding="utf-8").strip()
+    header = (
+        "## Task Briefing (IEEE TrafficFlowBench — Replay Mode)\n"
+        "- **Task Contract (read-only)**: `/inputs/CANDIDATE_CONTRACT.md` "
+        "(mirrored at `/inputs/gen2/CANDIDATE_CONTRACT.md` and reproduced in full below).\n"
+        "- **Primary Metric (Ruler)**: `S_state` (**maximize**, range `[0, 1]`).\n"
+        "- **What `rsi eval` Evaluates**:\n"
+        "  1. **Score stage**: runs `/work/candidate/replay.py state` in an isolated offline judge namespace on the "
+        "fixed public dev split (`2030-11-public-dev`) and returns `dev_score` (`S_state`) plus `telemetry` "
+        "(`eval_wall_sec`, `sample_count`, `ms_per_sample`, `peak_vram_mb`).\n"
+        "  2. **Delivery probe stage**: runs the fast dev delivery & Task-2 queue prefix-invariance probe "
+        "(`probe_ok`, `delivery_probe_ok`, `queue_prefix_invariant`, `blackout_rows_checked`, "
+        "`queue_cells_checked`, `official_rows`). Full 5-fold official holdout delivery is **deferred until after "
+        "the session seals** (`official_5fold_delivery: \"deferred_to_post_run_seal\"`).\n"
+        "- **Workspace & Runtime Layout**:\n"
+        "  - Writable candidate bundle: `/work/candidate/` (entry point `/work/candidate/replay.py`).\n"
+        "  - Fixed public development data (read-only): `/development` (`key.parquet` and `corridors/<panel>/...`).\n"
+        "  - Fast local scratch & temp: `/scratch` (`/tmp` and `/var/tmp` are backed by `/scratch`).\n"
+        "  - Python & GPU: `/scratch/venv` is pre-linked to `ml-py311-full` (PyTorch/CUDA, LightGBM, scikit-learn, "
+        "SciPy, pandas, pyarrow); check `nvidia-smi` / `rsi gpu` for the attached GPU.\n"
+    )
+    return f"{header}\n{contract_text}\n"
+
+
+def _sanitize_failure_reason(text: str) -> str:
+    masked = _PRIVATE_PATH_RE.sub("[host-private]", str(text or ""))
+    return sanitize_line(masked, max_len=240) or "delivery_probe_failed"
+
+
+def format_probe_delivery(receipt: dict, *, failure_reason: str | None = None) -> dict:
+    """Format honest factual Traffic dev delivery probe telemetry (never misleading delivery_ready=false)."""
+    raw_reason = _sanitize_failure_reason(failure_reason) if failure_reason else None
+    probe_ok = bool(receipt.get("probe_ok")) and bool(receipt.get("queue_prefix_invariant")) and not raw_reason
+    if not probe_ok and not raw_reason:
+        reasons = []
+        if receipt.get("queue_prefix_invariant") is False:
+            reasons.append("queue_prefix_invariant=false")
+        if receipt.get("probe_ok") is False:
+            reasons.append("probe_ok=false")
+        if not int(receipt.get("blackout_rows_checked") or 0):
+            reasons.append("blackout_rows_checked=0")
+        raw_reason = "; ".join(reasons) or "delivery_probe_failed"
+    out = {
+        "probe_ok": probe_ok,
+        "delivery_probe_ok": probe_ok,
+        "queue_prefix_invariant": bool(receipt.get("queue_prefix_invariant")),
+        "blackout_rows_checked": int(receipt.get("blackout_rows_checked") or 0),
+        "blackout_slots_checked": int(receipt.get("blackout_slots_checked") or 0),
+        "queue_cells_checked": int(receipt.get("queue_cells_checked") or 0),
+        "official_rows": int(receipt.get("official_rows") or 0),
+        "official_5fold_delivery": "deferred_to_post_run_seal" if probe_ok else "blocked_by_probe_failure",
+        "delivery_note": (
+            "Dev delivery & Task-2 prefix-invariance probe PASSED; full 5-fold official delivery runs after session seals."
+            if probe_ok
+            else f"Dev delivery probe FAILED: {raw_reason}"
+        ),
+    }
+    if raw_reason:
+        out["failure_reason"] = raw_reason
+    return out
 
 
 def prepare_case(source, destination):
@@ -98,7 +166,9 @@ def judge_job(config, row, artifact, stage, scratch):
         if not 0 <= scored["score"] <= 1 or not scored["rows"]:
             raise ValueError("invalid Traffic development receipt")
         return {"dev_score": scored["score"], "proxy_score": None, "sample_count": int(scored["rows"])}
-    receipt = judge.run(artifact, row["identity"], "probe", scratch)
-    return {key: receipt[key] for key in ("probe_ok", "queue_prefix_invariant", "blackout_rows_checked",
-                                         "blackout_slots_checked", "queue_cells_checked",
-                                         "official_rows", "delivery_ready")}
+    try:
+        receipt = judge.run(artifact, row["identity"], "probe", scratch)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        reason = str(exc) or type(exc).__name__
+        return format_probe_delivery({}, failure_reason=reason)
+    return format_probe_delivery(receipt)

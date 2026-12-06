@@ -124,6 +124,8 @@ def main():
     help_request.add_argument("--reason", required=True)
     help_request.add_argument("--blocking", action="store_true")
     help_request.add_argument("--timeout-sec", type=int, default=300)
+    finish_cmd = sub.add_parser("finish")
+    finish_cmd.add_argument("--reason", default="")
     search = sub.add_parser("search")
     search.add_argument("--query", required=True)
     search.add_argument("--provider", choices=("tavily", "serper"), required=True)
