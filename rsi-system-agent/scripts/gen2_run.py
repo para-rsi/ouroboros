@@ -31,7 +31,16 @@ from integrations.gen2_thin.assets import Assets, record_public_asset
 from integrations.gen2_thin.boundary import DISK4, STATE, disjoint, local_private, private_directory, run_paths, writer
 from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
 from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Limits
-from integrations.gen2_thin.deep_research import DEFAULT_WEB_RESEARCH_BIN, DeepResearchManager, ensure_dr_dir
+from integrations.gen2_thin.deep_research import (
+    DEFAULT_GATEWAY_HEALTH_URL,
+    DEFAULT_JOB_TIMEOUT_SEC,
+    DEFAULT_MAX_DR_PER_DAY,
+    DEFAULT_MAX_DR_PER_RUN,
+    DEFAULT_MIN_REMAINING_SEC,
+    DEFAULT_WEB_RESEARCH_BIN,
+    DeepResearchManager,
+    ensure_dr_dir,
+)
 from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
 from integrations.gen2_thin.eval_queue import EvalQueue
 from integrations.gen2_thin.executor import (
@@ -634,12 +643,18 @@ def run(args):
             max_per_run=args.max_dr_per_run,
             max_per_day=args.max_dr_per_day,
             daily_ledger_path=args.state_root / "_dr-daily-ledger.json",
+            gateway_health_url=args.dr_health_url,
+            job_timeout_sec=args.dr_timeout,
+            research_end=research_end,
+            min_remaining_sec=args.dr_min_remaining,
         )
+        stack.callback(dr_manager.close)
         host = Host(run, private, evals, submissions, assets, research_end, direction,
                     live=args.mode == "live", search=search, budget=budget, submission_end=submission_end,
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta)
         host_ref["host"] = host
         dr_manager.on_error = host.record_tool_error
+        dr_manager.on_log = host._append_live_log
         submissions.on_circuit_breaker = host.record_circuit_breaker
         host.subscription = subscription
         relay = ModelRelay(sockets / "model.sock", transport, private / "model-relay.jsonl",
@@ -745,8 +760,16 @@ def main():
                         help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
     parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")
     parser.add_argument("--final-slots", type=int, default=None, help="Max distinct artifact final selection slots (default: 2 kaggle, 1 traffic)")
-    parser.add_argument("--max-dr-per-run", type=int, default=2)
-    parser.add_argument("--max-dr-per-day", type=int, default=4)
+    parser.add_argument("--dr-max-per-run", "--max-dr-per-run", dest="max_dr_per_run", type=int, default=DEFAULT_MAX_DR_PER_RUN,
+                        help="Max logical Deep Research jobs per run (default: 10)")
+    parser.add_argument("--dr-max-per-day", "--max-dr-per-day", dest="max_dr_per_day", type=int, default=DEFAULT_MAX_DR_PER_DAY,
+                        help="Max logical Deep Research jobs per UTC day across runs (default: 50)")
+    parser.add_argument("--dr-timeout", type=float, default=DEFAULT_JOB_TIMEOUT_SEC,
+                        help="Hard subprocess timeout in seconds per Deep Research sub-provider (default: 2400.0)")
+    parser.add_argument("--dr-min-remaining", type=float, default=DEFAULT_MIN_REMAINING_SEC,
+                        help="Minimum seconds before research_end required to start Deep Research (default: 600.0)")
+    parser.add_argument("--dr-health-url", default=DEFAULT_GATEWAY_HEALTH_URL,
+                        help="Deep Research gateway /health endpoint URL (default: http://127.0.0.1:18795/health)")
     parser.add_argument("--web-research-bin", type=Path, default=DEFAULT_WEB_RESEARCH_BIN)
     parser.add_argument("--note", nargs="+", metavar="RUN_DIR_OR_ID [TEXT]",
                         help="Append a live steering owner note to a running Gen 2 box without restart")
@@ -813,6 +836,10 @@ def main():
         parser.error("--gpus must be between 1 and 8")
     if args.eval_intake_margin < 0:
         parser.error("--eval-intake-margin must be nonnegative")
+    if args.dr_timeout <= 0:
+        parser.error("--dr-timeout must be positive")
+    if args.dr_min_remaining < 0:
+        parser.error("--dr-min-remaining must be nonnegative")
     os.umask(0o077)
     try:
         if args.judge_job:

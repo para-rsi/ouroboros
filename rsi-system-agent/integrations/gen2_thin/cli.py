@@ -113,7 +113,7 @@ def main():
     dr = sub.add_parser("dr").add_subparsers(dest="action", required=True)
     dr_sub = dr.add_parser("submit")
     dr_sub.add_argument("topic")
-    dr_sub.add_argument("--provider", default="auto", choices=("auto", "gemini", "chatgpt", "gemini_dr", "chatgpt_dr", "chatgpt_pro"))
+    dr_sub.add_argument("--provider", default="auto", choices=("auto", "both", "gemini", "chatgpt", "gemini_dr", "chatgpt_dr", "chatgpt_pro"))
     dr.add_parser("status").add_argument("job_id")
     dr.add_parser("list")
     env_cmd = sub.add_parser("env").add_subparsers(dest="action", required=True)

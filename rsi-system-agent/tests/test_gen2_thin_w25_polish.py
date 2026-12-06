@@ -190,7 +190,8 @@ def test_a2_deep_research_replay_403_and_live_async_quotas_and_errors(tmp_path):
     dr = DeepResearchManager(
         run, private, live=True, web_research_bin=mock_ok,
         max_per_run=2, max_per_day=3, max_concurrent=1,
-        daily_ledger_path=daily_ledger, on_error=live_host.record_tool_error,
+        daily_ledger_path=daily_ledger, gateway_health_url=None,
+        transient_retry_backoffs=(), on_error=live_host.record_tool_error,
     )
     live_host.dr = dr
 
@@ -235,7 +236,8 @@ def test_a2_deep_research_replay_403_and_live_async_quotas_and_errors(tmp_path):
     dr2 = DeepResearchManager(
         run2, priv2, live=True, web_research_bin=mock_fail,
         max_per_run=2, max_per_day=3, max_concurrent=1,
-        daily_ledger_path=daily_ledger, on_error=live_host2.record_tool_error,
+        daily_ledger_path=daily_ledger, gateway_health_url=None,
+        transient_retry_backoffs=(), on_error=live_host2.record_tool_error,
     )
     live_host2.dr = dr2
     res_fail_sub = live_host2.dispatch("dr.submit", {"topic": "failing dr test", "provider": "auto"})

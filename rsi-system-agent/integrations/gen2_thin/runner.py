@@ -482,6 +482,9 @@ class Runner:
             else:
                 self._archive_trajectory(reason)
         if self.name:
+            if getattr(self.host, "dr", None) is not None and hasattr(self.host.dr, "close"):
+                with suppress(Exception):
+                    self.host.dr.close()
             self.host.phase = "fault"
             self.host.heartbeat()
             self._archive_trajectory(reason)
@@ -502,6 +505,9 @@ class Runner:
                 self._poll_progress()
                 time.sleep(.5)
         self.host.evals.close()
+        if getattr(self.host, "dr", None) is not None and hasattr(self.host.dr, "close"):
+            with suppress(Exception):
+                self.host.dr.close()
         self.host.last_error = (
             None if reason in ("native_finished", "agent_finished", "research_deadline", "repeated_idle_exit") else reason
         )

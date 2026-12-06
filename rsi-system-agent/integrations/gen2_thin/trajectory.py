@@ -303,7 +303,9 @@ def assemble_trajectory(
             target_job = dr_dest / job_dir.name
             target_job.mkdir(parents=True, exist_ok=True)
             for item in sorted(job_dir.iterdir()):
-                if item.is_file() and not item.is_symlink():
+                if item.is_symlink():
+                    continue
+                if item.is_file():
                     if item.suffix.lower() in {".md", ".txt", ".json", ".log"}:
                         (target_job / item.name).write_text(
                             _redact_multiline(item.read_text(encoding="utf-8", errors="replace")),
@@ -311,6 +313,18 @@ def assemble_trajectory(
                         )
                     else:
                         shutil.copy2(item, target_job / item.name)
+                elif item.is_dir():
+                    sub_dest = target_job / item.name
+                    sub_dest.mkdir(parents=True, exist_ok=True)
+                    for sub_item in sorted(item.iterdir()):
+                        if sub_item.is_file() and not sub_item.is_symlink():
+                            if sub_item.suffix.lower() in {".md", ".txt", ".json", ".log"}:
+                                (sub_dest / sub_item.name).write_text(
+                                    _redact_multiline(sub_item.read_text(encoding="utf-8", errors="replace")),
+                                    encoding="utf-8",
+                                )
+                            else:
+                                shutil.copy2(sub_item, sub_dest / sub_item.name)
 
     # Archive COST_SUMMARY.json if present
     cost_src = run_dir / "COST_SUMMARY.json"

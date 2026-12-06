@@ -21,6 +21,8 @@ from .boundary import atomic_line
 from .model_budget import OUTPUT_FIELDS, RelayError, RequestBudget
 
 MAX_ROUTE_PREFIX = 1024 * 1024
+DEFAULT_RETRY_BACKOFFS = (2.0, 6.0, 15.0)
+TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 SAFE_RATE_LIMIT_HEADERS = (
     "x-ratelimit-limit-requests",
     "x-ratelimit-remaining-requests",
@@ -201,10 +203,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("auth_hard_error", status, terminal=True)
                         if status == 429:
                             actual = 0
-                            if attempt < self.server.retries and self.retry(response, subscription):
+                            if attempt < self.server.retries and self.retry(response, subscription, attempt=attempt, transient=False):
+                                observed = StreamUsage(endpoint)
                                 continue
                             code = "subscription_quota_paused" if subscription else "upstream_rate_limited"
                             raise RelayError(code, 429)
+                        if status in TRANSIENT_HTTP_STATUSES:
+                            actual = 0
+                            if attempt < self.server.retries and self.retry(response, subscription, attempt=attempt, transient=True):
+                                observed = StreamUsage(endpoint)
+                                continue
+                            raise RelayError("gateway_rejected", 502)
                         ct = (response.getheader("Content-Type") or "").lower()
                         sse_ok = ("text/event-stream" in ct) or (subscription and not ct)
                         if status != 200 or not sse_ok:
@@ -245,7 +254,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                     actual = 0
                     raise RelayError("auth_hard_error", 401, terminal=True) from None
                 except (OSError, client.HTTPException):
-                    if started or attempt >= self.server.retries or not self.retry(None, subscription):
+                    if not started:
+                        actual = 0
+                    if started or attempt >= self.server.retries or not self.retry(None, subscription, attempt=attempt, transient=True):
                         raise RelayError("upstream_disconnected", 502) from None
                     observed = StreamUsage(endpoint)
                 finally:
@@ -268,7 +279,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                 rate_headers=rate_headers,
             )
 
-    def retry(self, response, subscription):
+    def retry(self, response, subscription, *, attempt=0, transient=False):
+        if transient:
+            backoffs = self.server.retry_backoffs
+            delay = float(backoffs[min(attempt, len(backoffs) - 1)]) if backoffs else 0.0
+            if time.time() + delay >= self.server.budget.deadline:
+                return False
+            if delay > 0:
+                self.server.sleep(delay)
+            return True
         if subscription and response is not None:
             return self.server.fallback is not None
         delay = .25
@@ -279,7 +298,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return False
         if delay > 3 or time.time() + delay >= self.server.budget.deadline:
             return False
-        time.sleep(delay)
+        self.server.sleep(delay)
         return True
 
     @staticmethod
@@ -303,13 +322,19 @@ class ModelRelay(ThreadingUnixStreamServer):
     daemon_threads = True
 
     def __init__(self, path, gateway, audit_log, *, budget, subscription=None, fallback=None,
-                 endpoint=None, retries=1, session="gen2", cost_summary_path=None):
-        if (gateway is None) == (subscription is None) or not 0 <= retries <= 2:
+                 endpoint=None, retries=3, retry_backoffs=DEFAULT_RETRY_BACKOFFS,
+                 sleep=time.sleep, session="gen2", cost_summary_path=None):
+        if (gateway is None) == (subscription is None) or not 0 <= retries <= 5:
             raise ValueError("expected exactly one main upstream and a bounded retry count")
         if fallback and (not subscription or subscription.policy != "fallback_gateway" or not budget.fallback_account):
             raise ValueError("fallback requires an explicit gateway and budget account")
+        parsed_backoffs = tuple(float(b) for b in (retry_backoffs or ()))
+        if any(b < 0 or b != b for b in parsed_backoffs):
+            raise ValueError("retry_backoffs must be nonnegative numbers")
         self.gateway, self.subscription, self.fallback = gateway, subscription, fallback
         self.budget, self.endpoint, self.retries, self.session = budget, endpoint, retries, session
+        self.retry_backoffs = parsed_backoffs
+        self.sleep = sleep
         self.audit_log, self.lock = Path(audit_log), Lock()
         self.cost_summary_path = Path(cost_summary_path) if cost_summary_path is not None else None
         self.upstream_mode = "subscription" if subscription is not None else "gateway"

@@ -65,7 +65,9 @@ class Host:
         self.status_path = private / "BOARD_SUMMARY.json"
         self.inbox = InboxStore(Path(run), Path(private), clock=clock)
         self.dr = dr if dr is not None else DeepResearchManager(
-            Path(run), Path(private), live=live, clock=clock, on_error=self.record_tool_error,
+            Path(run), Path(private), live=live, clock=clock,
+            research_end=deadline,
+            on_error=self.record_tool_error, on_log=self._append_live_log,
         )
         self.competition_deadline_utc = competition_deadline_utc
         self.host_snapshot = host_snapshot
@@ -250,7 +252,8 @@ class Host:
             try:
                 return self.dr.submit(data.get("topic"), provider=data.get("provider", "auto"))
             except DeepResearchError as exc:
-                self.record_tool_error("dr", exc.error_code, exc.message, http_status=exc.http_status)
+                if not getattr(exc, "_recorded", False):
+                    self.record_tool_error("dr", exc.error_code, exc.message, http_status=exc.http_status)
                 return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
         if op == "dr.status":
             try:
@@ -412,7 +415,7 @@ class Host:
             if method == "GET" and path.startswith("/v1/dr/status/"):
                 job_id = urllib.parse.unquote(path[len("/v1/dr/status/"):])
                 res = self.dispatch("dr.status", {"job_id": job_id})
-                code = 200 if res.get("ok") or res.get("status") == "failed" else int(res.get("http_status") or 400)
+                code = 200 if res.get("ok") or res.get("status") in {"failed", "infra_failed"} else int(res.get("http_status") or 400)
                 return code, res
             return 404, _structured_error("not_found", f"unknown endpoint {method} {path}", http_status=404)
         except ValueError as exc:
@@ -449,7 +452,10 @@ class HostRequest(StreamRequestHandler):
         except (OSError, ValueError, TypeError) as exc:
             code, payload = 400, _structured_error("invalid_http_request", str(exc), http_status=400)
         body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        reasons = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 502: "Bad Gateway"}
+        reasons = {
+            200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
+            429: "Too Many Requests", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout",
+        }
         reason = reasons.get(code, "Error")
         resp = (
             f"HTTP/1.1 {code} {reason}\r\n"
