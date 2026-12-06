@@ -191,14 +191,33 @@ def approved_address(host, port, domains, ports, denied, resolve=socket.getaddri
     return next((ip for ip in answers if ip.version == 4), answers[0])
 
 
+class UpstreamProxyError(ConnectionError):
+    def __init__(self, message, *, http_status=502, error_code="egress_upstream_error"):
+        super().__init__(message)
+        self.http_status = http_status
+        self.error_code = error_code
+
+
 def _open_via_17891(host, port, upstream_addr=UPSTREAM):
     authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    sock = socket.create_connection(upstream_addr, timeout=15)
+    try:
+        sock = socket.create_connection(upstream_addr, timeout=15)
+    except TimeoutError as exc:
+        raise UpstreamProxyError(f"upstream proxy timeout: {exc}", http_status=504, error_code="egress_proxy_timeout") from None
+    except OSError as exc:
+        raise UpstreamProxyError(f"upstream proxy unreachable: {exc}", http_status=502, error_code="egress_proxy_unreachable") from None
     try:
         sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
         line, _ = read_head(sock)
-        if line.split(" ", 2)[1] != "200":
-            raise ConnectionError(f"upstream proxy returned {line}")
+        parts = line.split(" ", 2)
+        status_str = parts[1] if len(parts) >= 2 else ""
+        if status_str != "200":
+            code = int(status_str) if status_str.isdecimal() and 400 <= int(status_str) <= 599 else 502
+            raise UpstreamProxyError(
+                f"upstream proxy returned {line}",
+                http_status=code,
+                error_code=f"egress_upstream_http_{code}",
+            )
         return sock
     except BaseException:
         sock.close()
@@ -275,12 +294,34 @@ class EgressRequest(BaseRequestHandler):
                         self.request.sendall(data)
         except (OSError, ValueError, IndexError) as exc:
             err_note = str(exc) or type(exc).__name__
+            err_code = getattr(exc, "error_code", None)
+            if isinstance(exc, UpstreamProxyError):
+                code = exc.http_status
+            elif isinstance(exc, TimeoutError) and code == 502:
+                code = 504
+                err_code = "egress_timeout"
+            elif isinstance(exc, PermissionError):
+                code = 403
+                err_code = "egress_policy_denied"
+            elif not err_code:
+                err_code = f"egress_http_{code or 502}"
             if code:
+                payload = json.dumps({
+                    "ok": False,
+                    "error_code": err_code,
+                    "http_status": code,
+                    "message": err_note[:240],
+                }, ensure_ascii=False).encode("utf-8")
+                reason = "Proxy Refused" if code == 403 else "Upstream Error"
                 with suppress(OSError):
                     self.request.sendall(
-                        f"HTTP/1.1 {code} Proxy Refused\r\nConnection: close\r\n"
-                        "Content-Length: 0\r\n\r\n".encode("ascii")
+                        f"HTTP/1.1 {code} {reason}\r\nConnection: close\r\n"
+                        f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n".encode("ascii")
+                        + payload
                     )
+                if self.server.on_error is not None and code >= 400:
+                    with suppress(Exception):
+                        self.server.on_error("egress", err_code, f"{host}:{port} -> {err_note}", http_status=code)
         finally:
             self.server.record_audit({
                 "timestamp": round(time.time(), 3),
@@ -317,6 +358,7 @@ class EgressGate(ThreadingUnixStreamServer):
         audit_log=None,
         upstream=UPSTREAM,
         stream_timeout=STREAM_TIMEOUT,
+        on_error=None,
     ):
         self.domains = _validate_domain_list(domains, "allowed domain") if domains else ()
         self.blocked_domains = _validate_domain_list(blocked_domains, "blocked domain") if blocked_domains else ()
@@ -329,6 +371,7 @@ class EgressGate(ThreadingUnixStreamServer):
         self.audit_log = Path(audit_log) if audit_log is not None else None
         self.upstream = upstream
         self.stream_timeout = stream_timeout
+        self.on_error = on_error
         self._audit_lock = Lock()
         self.audit_records = []
         super().__init__(str(path), EgressRequest)

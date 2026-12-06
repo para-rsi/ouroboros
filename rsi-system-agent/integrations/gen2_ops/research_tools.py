@@ -30,7 +30,15 @@ class WebSearch:
         key_name = SEARCH_KEYS[provider]
         key = env_file(self.env_path, {key_name}).get(key_name)
         if not key:
-            return {'provider': provider, 'status': 'missing_provider_credential', 'results': []}
+            return {
+                'ok': False,
+                'provider': provider,
+                'status': 'missing_provider_credential',
+                'error_code': 'missing_provider_credential',
+                'http_status': 401,
+                'message': f'missing credential {key_name} for {provider}',
+                'results': [],
+            }
         if provider == 'tavily':
             data = self.fetch.post_json('https://api.tavily.com/search',
                                         {'query': query, 'max_results': limit, 'search_depth': 'basic'},
@@ -51,4 +59,4 @@ class WebSearch:
                 text = row.get(snippet) if isinstance(row.get(snippet), str) else ''
                 results.append({'title': redact_text(title.replace(key, '[redacted]'), max_len=180),
                                 'snippet': redact_text(text.replace(key, '[redacted]'), max_len=600), 'url': url})
-        return {'provider': provider, 'status': 'ok', 'results': results}
+        return {'ok': True, 'provider': provider, 'status': 'ok', 'results': results}

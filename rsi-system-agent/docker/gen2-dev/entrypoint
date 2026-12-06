@@ -33,4 +33,21 @@ fi
 if [ -S /run/rsi/model.sock ] && [ "${RSI_MODEL_SHIM:-1}" = 1 ]; then
     rsi-egress-shim model 17889 &
 fi
+if [ -f /work/.gen2/extra-requirements.txt ] && [ -x /scratch/venv/bin/pip ]; then
+    if grep -qvE '^[[:space:]]*(#|$)' /work/.gen2/extra-requirements.txt; then
+        mkdir -p /work/.gen2
+        if [ -n "${HTTP_PROXY:-}" ]; then
+            PIP_CMD="/scratch/venv/bin/pip install --no-build-isolation --cache-dir $PIP_CACHE_DIR -r /work/.gen2/extra-requirements.txt"
+        else
+            PIP_CMD="/scratch/venv/bin/pip install --no-build-isolation --no-index --find-links $PIP_CACHE_DIR -r /work/.gen2/extra-requirements.txt"
+        fi
+        if sh -c "$PIP_CMD" >/work/.gen2/extra-restore.log 2>&1; then
+            printf '{"ok":true,"status":"restored","requirements":"/work/.gen2/extra-requirements.txt"}\n' > /work/.gen2/extra-restore.json
+        else
+            rc=$?
+            printf '{"ok":false,"status":"restore_failed","exit_code":%d,"log":"/work/.gen2/extra-restore.log"}\n' "$rc" > /work/.gen2/extra-restore.json
+            echo "gen2-entrypoint: extra-requirements restore failed (exit=$rc); see /work/.gen2/extra-restore.log" >&2
+        fi
+    fi
+fi
 exec "$@"

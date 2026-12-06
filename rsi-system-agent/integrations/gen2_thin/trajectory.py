@@ -29,6 +29,7 @@ SAFE_RELAY_FIELDS = (
     "response_bytes",
     "attempts",
     "error",
+    "upstream_mode",
     "upstream_model",
     "upstream_response_id",
     "stream_complete",
@@ -263,6 +264,37 @@ def assemble_trajectory(
 
     eval_rows = _collect_eval_ledger(private_dir, traj_dir / "eval-ledger.jsonl")
     relay_totals = _collect_relay_summary(private_dir / "model-relay.jsonl", traj_dir / "model-relay-summary.jsonl")
+
+    # Archive owner steering inbox (INBOX.md + notes.jsonl)
+    inbox_dir = run_dir / "inbox"
+    for fname in ("INBOX.md", "notes.jsonl"):
+        src = inbox_dir / fname
+        if src.is_file() and not src.is_symlink():
+            (traj_dir / fname).write_text(_redact_multiline(src.read_text(encoding="utf-8", errors="replace")), encoding="utf-8")
+
+    # Archive completed Deep Research artifacts under trajectory/dr/
+    dr_dir = run_dir / "dr"
+    if dr_dir.is_dir():
+        dr_dest = traj_dir / "dr"
+        for job_dir in sorted(dr_dir.iterdir()):
+            if not job_dir.is_dir() or job_dir.is_symlink():
+                continue
+            target_job = dr_dest / job_dir.name
+            target_job.mkdir(parents=True, exist_ok=True)
+            for item in sorted(job_dir.iterdir()):
+                if item.is_file() and not item.is_symlink():
+                    if item.suffix.lower() in {".md", ".txt", ".json", ".log"}:
+                        (target_job / item.name).write_text(
+                            _redact_multiline(item.read_text(encoding="utf-8", errors="replace")),
+                            encoding="utf-8",
+                        )
+                    else:
+                        shutil.copy2(item, target_job / item.name)
+
+    # Archive COST_SUMMARY.json if present
+    cost_src = run_dir / "COST_SUMMARY.json"
+    if cost_src.is_file() and not cost_src.is_symlink():
+        shutil.copy2(cost_src, traj_dir / "COST_SUMMARY.json")
 
     notes_src = run_dir / "work/NOTES.md"
     notes_dst = traj_dir / "NOTES.md"

@@ -1,28 +1,57 @@
-"""Research-only Host RPC. Worker-side callers receive no scoring or platform authority."""
+"""Research-only Host RPC & HTTP control endpoints. Worker-side callers receive no scoring or platform authority."""
 
 from collections import Counter
+from contextlib import suppress
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 from threading import Lock
 import time
+import urllib.parse
 from uuid import uuid4
 
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.help_bridge import redact_text
+from integrations.gen2_ops.proxy_guard import SearchTransportError
 
 from .board import publish_board
+from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
+from .deep_research import DeepResearchError, DeepResearchManager
+from .inbox import InboxStore
+from .platform import SubmitCircuitBreakerError
+from .progress import sanitize_line
+
+
+def _utc_log_stamp(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _structured_error(error_code: str, message: str, *, http_status: int = 400, retryable: bool | None = None) -> dict:
+    clean = sanitize_line(str(message or error_code), max_len=300)
+    doc = {
+        "ok": False,
+        "error": clean,
+        "error_code": str(error_code),
+        "http_status": int(http_status),
+        "message": clean,
+    }
+    if retryable is not None:
+        doc["retryable"] = bool(retryable)
+    return doc
 
 
 class Host:
     def __init__(self, run, private, evals, submit, assets, deadline, direction, *, live=False,
-                 search=None, budget=None, submission_end=None, clock=time.time):
+                 search=None, budget=None, submission_end=None, clock=time.time,
+                 dr=None, competition_deadline_utc=None, host_snapshot=None):
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
         self.deadline, self.submission_end, self.direction = deadline, submission_end, direction
         self.live, self.search, self.budget, self.clock = live, search, budget, clock
         self.phase = "starting"
         self.activity = self.subscription = None
+        self.cost_relay = None
         self.lease = self.container = self.last_error = None
         self.actions = {}
         self.mounted_assets = set()
@@ -31,8 +60,38 @@ class Host:
         self.help = private / "help"
         self.help.mkdir(mode=0o700, exist_ok=True)
         self.errors = Counter()
+        self.tool_errors = Counter()
         self.diagnostics = set()
         self.status_path = private / "BOARD_SUMMARY.json"
+        self.inbox = InboxStore(Path(run), Path(private), clock=clock)
+        self.dr = dr if dr is not None else DeepResearchManager(
+            Path(run), Path(private), live=live, clock=clock, on_error=self.record_tool_error,
+        )
+        self.competition_deadline_utc = competition_deadline_utc
+        self.host_snapshot = host_snapshot
+
+    def _append_live_log(self, tag: str, message: str) -> None:
+        line = f"[{_utc_log_stamp(self.clock())}] [{tag}] {sanitize_line(message, max_len=280)}\n"
+        with suppress(OSError):
+            log_path = Path(self.run) / "LIVE_PROGRESS.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+
+    def record_tool_error(self, tool: str, error_code: str, message: str, *, http_status: int | None = None) -> None:
+        key = str(tool or "tool")[:40]
+        self.tool_errors[key] += 1
+        code_str = f"http={http_status} " if http_status is not None else ""
+        self._append_live_log("TOOL_ERROR", f"tool={key} code={error_code} {code_str}{message}")
+        if self.tool_errors[key] >= 3:
+            self.degrade(f"repeated_tool_error:{key}")
+
+    def record_circuit_breaker(self, state: dict) -> None:
+        reason = state.get("reason") or "platform_revocation"
+        sid = state.get("submission_id")
+        self._append_live_log("CIRCUIT_BREAKER", f"submit_circuit_breaker OPEN reason={reason} submission_id={sid}")
+        self.degrade("submit_circuit_breaker_open")
 
     def public_scores(self):
         return self.submit.bridge.public_results() if self.submit.bridge else {}
@@ -50,6 +109,15 @@ class Host:
                              "expires": request["expires"]})
         return rows
 
+    def _cost_summary(self):
+        if self.cost_relay is not None and hasattr(self.cost_relay, "cost_summary"):
+            return self.cost_relay.cost_summary()
+        path = Path(self.run) / "COST_SUMMARY.json"
+        if path.is_file():
+            with suppress(OSError, ValueError):
+                return read_object(path, "cost summary")
+        return None
+
     def status(self):
         now = self.clock()
         rows = self.evals.rows()
@@ -60,20 +128,47 @@ class Host:
             champion = {key: champion[key] for key in ("id", "dev_score", "proxy_score", "state", "delivery")}
         lb = [{"candidate_id": cid, **row["public_lb_verified"]} for cid, row in scores.items()
               if row["public_lb_verified"]]
-        return {"run_id": self.run.name, "phase": self.phase, "heartbeat": now,
-                "research_end": self.deadline, "submission_end": self.submission_end,
-                "remaining_sec": max(0, round(self.deadline - now)),
-                "budget": self.budget.status() if self.budget else None,
-                "subscription_quota": self.subscription.quota() if self.subscription else None,
-                "gpu_lease": self.lease.copy() if self.lease else None, "container_id": self.container,
-                "eval_queue": dict(Counter(row["state"] for row in rows)), "submissions": self.submit.status(),
-                "dev_champion": champion, "public_lb_verified": max(lb, default=None,
-                                                             key=lambda row: self.direction * row["score"]),
-                "public_lb_pending": {cid: row["public_lb_pending"] for cid, row in scores.items()
-                                      if row["public_lb_pending"]},
-                "help": self.help_status(now), "notes": notes_health(self.run / "work", now),
-                "last_error": self.last_error,
-                "diagnostics": sorted(self.diagnostics)}
+        unread = self.inbox.unread_count()
+        sub_status = self.submit.status()
+        breaker = sub_status.get("circuit_breaker") if isinstance(sub_status, dict) else None
+        if breaker is None and hasattr(self.submit, "circuit_breaker"):
+            breaker = self.submit.circuit_breaker()
+        fs_info = evaluate_final_selection_status(
+            Path(self.run),
+            deadline_utc=self.competition_deadline_utc,
+            private_dir=Path(self.private),
+            now=now,
+        )
+        out = {
+            "run_id": self.run.name, "phase": self.phase, "heartbeat": now,
+            "direction": self.direction,
+            "research_end": self.deadline, "submission_end": self.submission_end,
+            "remaining_sec": max(0, round(self.deadline - now)),
+            "budget": self.budget.status() if self.budget else None,
+            "cost_summary": self._cost_summary(),
+            "subscription_quota": self.subscription.quota() if self.subscription else None,
+            "gpu_lease": self.lease.copy() if self.lease else None, "container_id": self.container,
+            "eval_queue": dict(Counter(row["state"] for row in rows)), "submissions": sub_status,
+            "submit_circuit_breaker": breaker or {"open": False, "reason": None, "ts_utc": None, "submission_id": None},
+            "dev_champion": champion, "public_lb_verified": max(lb, default=None,
+                                                                key=lambda row: self.direction * row["score"]),
+            "public_lb_pending": {cid: row["public_lb_pending"] for cid, row in scores.items()
+                                  if row["public_lb_pending"]},
+            "help": self.help_status(now), "notes": notes_health(self.run / "work", now),
+            "unread_notes_count": unread,
+            "tool_errors": dict(self.tool_errors),
+            "final_selection_status": fs_info["status"],
+            "competition_deadline_utc": fs_info["competition_deadline_utc"],
+            "hours_to_competition_deadline": fs_info["hours_to_deadline"],
+            "host_snapshot": self.host_snapshot,
+            "last_error": self.last_error,
+            "diagnostics": sorted(self.diagnostics),
+        }
+        if unread > 0:
+            out["unread_notes_notice"] = (
+                f"{unread} unread owner note(s): run 'rsi inbox' or read /inputs/gen2/inbox/INBOX.md"
+            )
+        return out
 
     def degrade(self, name):
         if name in self.diagnostics:
@@ -101,18 +196,53 @@ class Host:
     def dispatch(self, op, data):
         if op == "status":
             return self.status()
+        if op in ("inbox", "inbox.list"):
+            return self.inbox.list_notes(include_all=bool(data.get("include_all") or data.get("all")))
+        if op == "inbox.ack":
+            return self.inbox.ack(note_id=data.get("note_id"), ack_all=bool(data.get("ack_all")))
+        if op == "dr.submit":
+            try:
+                return self.dr.submit(data.get("topic"), provider=data.get("provider", "auto"))
+            except DeepResearchError as exc:
+                self.record_tool_error("dr", exc.error_code, exc.message, http_status=exc.http_status)
+                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
+        if op == "dr.status":
+            try:
+                return self.dr.status(data.get("job_id"))
+            except DeepResearchError as exc:
+                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
+        if op == "dr.list":
+            try:
+                return self.dr.list_jobs()
+            except DeepResearchError as exc:
+                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
         if op == "eval.submit":
             return self.evals.submit(data)
         if op == "eval.cancel":
             return self.evals.cancel(data.get("id"))
         if op == "eval.status":
             row = self.evals.status(data.get("id"))
-            # Return judge receipts, but no internal filesystem paths or scorer stderr.
-            public = {k: row[k] for k in ("id", "state", "stage", "dev_score", "proxy_score", "delivery", "error")
+            # Return judge receipts + sanitized telemetry, never internal paths, scorer stderr, or hidden labels.
+            public = {k: row[k] for k in ("id", "state", "stage", "dev_score", "proxy_score",
+                                          "delivery", "error", "telemetry")
                       if k in row}
             return {**public, **self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))}
         if op == "submit":
-            return self.submit.request(data.get("candidate"), data.get("kind"))
+            try:
+                return self.submit.request(data.get("candidate"), data.get("kind"))
+            except SubmitCircuitBreakerError as exc:
+                self.record_tool_error("submit", exc.error_code, str(exc), http_status=403)
+                return _structured_error(exc.error_code, str(exc), http_status=403, retryable=False)
+            except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+                if hasattr(self.submit, "inspect_platform_response"):
+                    tripped = self.submit.inspect_platform_response(exc)
+                    if tripped:
+                        self.record_tool_error("submit", "submit_circuit_breaker_open", str(exc), http_status=403)
+                        return _structured_error("submit_circuit_breaker_open", str(exc), http_status=403, retryable=False)
+                code = "submit_forbidden" if isinstance(exc, PermissionError) else "submit_error"
+                http_code = 403 if isinstance(exc, PermissionError) else 400
+                self.record_tool_error("submit", code, str(exc), http_status=http_code)
+                raise
         if op == "gpu":
             if stage := data.get("stage"):
                 if stage not in ("cpu", "gpu"):
@@ -143,12 +273,17 @@ class Host:
             return self.assets.search(data.get("query", ""))
         if op == "asset.request":
             if not self.live:
+                self.record_tool_error("asset", "asset_disabled_in_replay", "asset mounts are disabled for replay", http_status=403)
                 raise PermissionError("asset mounts are disabled for replay")
             apply_mode = data.get("apply", "next")
             if apply_mode not in ("next", "now"):
                 raise ValueError("asset apply mode must be 'next' or 'now'")
             reattach = bool(data.get("reattach", False))
-            result = self.assets.request(data.get("asset_id"))
+            try:
+                result = self.assets.request(data.get("asset_id"))
+            except (PermissionError, ValueError, OSError) as exc:
+                self.record_tool_error("asset", "asset_request_failed", str(exc), http_status=403 if isinstance(exc, PermissionError) else 400)
+                raise
             with self.lock:
                 if result["path"] in self.mounted_assets:
                     result["state"] = "mounted"
@@ -171,18 +306,115 @@ class Host:
                         result["apply"] = "now"
                         self.actions["asset"] = True
             return result
-        if op == "search" and self.live and self.search:
-            return self.search(data.get("provider"), data.get("query"))
+        if op == "search":
+            if not (self.live and self.search):
+                self.record_tool_error("search", "search_unavailable", "search is unavailable in this run", http_status=403)
+                return _structured_error("search_unavailable", "search is unavailable in this run", http_status=403)
+            try:
+                res = self.search(data.get("provider"), data.get("query"))
+            except SearchTransportError as exc:
+                self.record_tool_error("search", exc.error_code, exc.message, http_status=exc.http_status or 502)
+                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status or 502)
+            except (OSError, RuntimeError, ValueError) as exc:
+                code = "search_timeout" if isinstance(exc, TimeoutError) else "search_upstream_error"
+                http_code = 504 if isinstance(exc, TimeoutError) else 502
+                self.record_tool_error("search", code, str(exc), http_status=http_code)
+                return _structured_error(code, str(exc), http_status=http_code)
+            if isinstance(res, dict) and res.get("ok") is False:
+                self.record_tool_error(
+                    "search",
+                    str(res.get("error_code") or "search_error"),
+                    str(res.get("message") or res.get("status") or "search failed"),
+                    http_status=res.get("http_status") or 502,
+                )
+                return {**res, "error": res.get("message") or res.get("error_code") or "search failed"}
+            return res
         raise ValueError("tool is unavailable in this run")
+
+    def http_dispatch(self, method: str, target: str, body: dict | None = None) -> tuple[int, dict]:
+        """Route HTTP REST endpoints over Host socket (GET/POST /v1/inbox, /v1/dr/*, /v1/status)."""
+        parsed = urllib.parse.urlsplit(target)
+        path = parsed.path.rstrip("/") or "/"
+        query = urllib.parse.parse_qs(parsed.query)
+        payload = body if isinstance(body, dict) else {}
+
+        try:
+            if method == "GET" and path == "/v1/status":
+                return 200, self.status()
+            if method == "GET" and path == "/v1/inbox":
+                include_all = (query.get("all") or ["0"])[0].lower() in {"1", "true", "yes"}
+                return 200, self.inbox.list_notes(include_all=include_all)
+            if method == "POST" and path == "/v1/inbox/ack":
+                return 200, self.inbox.ack(
+                    note_id=payload.get("note_id"),
+                    ack_all=bool(payload.get("ack_all")),
+                )
+            if method == "POST" and path == "/v1/dr/submit":
+                res = self.dispatch("dr.submit", payload)
+                return (200 if res.get("ok") else int(res.get("http_status") or 400)), res
+            if method == "GET" and path == "/v1/dr/list":
+                res = self.dispatch("dr.list", {})
+                return (200 if res.get("ok") else int(res.get("http_status") or 400)), res
+            if method == "GET" and path.startswith("/v1/dr/status/"):
+                job_id = urllib.parse.unquote(path[len("/v1/dr/status/"):])
+                res = self.dispatch("dr.status", {"job_id": job_id})
+                code = 200 if res.get("ok") or res.get("status") == "failed" else int(res.get("http_status") or 400)
+                return code, res
+            return 404, _structured_error("not_found", f"unknown endpoint {method} {path}", http_status=404)
+        except ValueError as exc:
+            return 400, _structured_error("bad_request", str(exc), http_status=400)
+        except PermissionError as exc:
+            return 403, _structured_error("forbidden", str(exc), http_status=403)
 
 
 class HostRequest(StreamRequestHandler):
     timeout = 45
 
+    def _handle_http(self, first_line: bytes):
+        try:
+            req_line = first_line.decode("ascii").strip()
+            parts = req_line.split(" ")
+            if len(parts) < 2:
+                raise ValueError("invalid http request line")
+            method, target = parts[0].upper(), parts[1]
+            content_length = 0
+            while True:
+                hdr = self.rfile.readline(8192)
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+                name, _, val = hdr.decode("latin-1").partition(":")
+                if name.strip().lower() == "content-length":
+                    content_length = int(val.strip())
+            body_obj = {}
+            if content_length > 0:
+                if content_length > 65536:
+                    raise ValueError("request body too large")
+                raw_body = self.rfile.read(content_length)
+                body_obj = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+            code, payload = self.server.host.http_dispatch(method, target, body_obj)
+        except (OSError, ValueError, TypeError) as exc:
+            code, payload = 400, _structured_error("invalid_http_request", str(exc), http_status=400)
+        body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        reasons = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 502: "Bad Gateway"}
+        reason = reasons.get(code, "Error")
+        resp = (
+            f"HTTP/1.1 {code} {reason}\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body_bytes)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body_bytes
+        with suppress(OSError):
+            self.wfile.write(resp)
+
     def handle(self):
         op = "protocol"
         try:
             line = self.rfile.readline(32769)
+            if not line:
+                return
+            if line.startswith((b"GET ", b"POST ", b"HEAD ")):
+                self._handle_http(line)
+                return
             if len(line) > 32768:
                 raise ValueError("oversized host request")
             row = json.loads(line)
@@ -193,8 +425,9 @@ class HostRequest(StreamRequestHandler):
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             name = f"{op[:80]}:{type(error).__name__}"
             self.server.host.errors[name] += 1
-            result = {"error": str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError)
-                      else type(error).__name__}
+            msg = str(error) if isinstance(error, (ValueError, PermissionError)) and not isinstance(error, UnicodeError) else type(error).__name__
+            http_status = 403 if isinstance(error, PermissionError) else 400
+            result = _structured_error(type(error).__name__, msg, http_status=http_status)
         try:
             self.wfile.write(json.dumps(result, allow_nan=False).encode() + b"\n")
         except OSError:

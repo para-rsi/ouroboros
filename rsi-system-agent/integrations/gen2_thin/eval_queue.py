@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 import time
 
 from gen2_harness.contracts import stored_path
@@ -17,15 +17,154 @@ from integrations.gen2_ops._host import identifier, read_object, write_object
 from .artifacts import Artifacts
 
 ACTIVE = {"queued", "running"}
+SENSITIVE_RESIDUAL_KEYS = frozenset({"y_true", "target", "targets", "label", "labels", "ground_truth", "truth"})
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 6)
+    pos = (len(sorted_vals) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return round(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac, 6)
+
+
+def summarize_residuals(per_sample_errors, *, expose_val_residuals: bool = False, top_k: int = 10) -> dict | None:
+    """Compute non-leaky aggregate residual diagnostics; emit row-level residuals ONLY if explicitly authorized."""
+    if not isinstance(per_sample_errors, list) or not per_sample_errors:
+        return None
+    finite_abs: list[float] = []
+    nan_or_inf = 0
+    detailed_rows: list[tuple[float, dict]] = []
+
+    for idx, item in enumerate(per_sample_errors):
+        if isinstance(item, dict):
+            raw_err = item.get("error")
+            if raw_err is None and isinstance(item.get("y_true"), (int, float)) and isinstance(item.get("y_pred"), (int, float)):
+                raw_err = float(item["y_pred"]) - float(item["y_true"])
+            if not isinstance(raw_err, (int, float)) or not isfinite(float(raw_err)):
+                nan_or_inf += 1
+                continue
+            err_val = float(raw_err)
+            abs_err = abs(err_val)
+            finite_abs.append(abs_err)
+            if expose_val_residuals:
+                detailed_rows.append((
+                    abs_err,
+                    {
+                        "id": item.get("id", idx),
+                        "y_true": item.get("y_true"),
+                        "y_pred": item.get("y_pred"),
+                        "error": round(err_val, 6),
+                    },
+                ))
+        elif isinstance(item, (int, float)):
+            if not isfinite(float(item)):
+                nan_or_inf += 1
+                continue
+            err_val = float(item)
+            abs_err = abs(err_val)
+            finite_abs.append(abs_err)
+            if expose_val_residuals:
+                detailed_rows.append((abs_err, {"id": idx, "y_true": None, "y_pred": None, "error": round(err_val, 6)}))
+        else:
+            nan_or_inf += 1
+
+    finite_abs.sort()
+    if finite_abs:
+        p50 = _quantile(finite_abs, 0.50)
+        p90 = _quantile(finite_abs, 0.90)
+        p95 = _quantile(finite_abs, 0.95)
+        p99 = _quantile(finite_abs, 0.99)
+        vmax = round(finite_abs[-1], 6)
+        quantiles = {"p50": p50, "p90": p90, "p95": p95, "p99": p99, "max": vmax}
+        p25 = _quantile(finite_abs, 0.25)
+        p75 = _quantile(finite_abs, 0.75)
+        iqr = max(0.0, p75 - p25)
+        threshold = max(p95 * 3.0, p50 + 5.0 * iqr) if (p95 > 0 or iqr > 0) else p99
+        extreme_outliers = sum(1 for v in finite_abs if v > threshold)
+    else:
+        quantiles = None
+        extreme_outliers = 0
+
+    out = {
+        "error_quantiles": quantiles,
+        "nan_or_inf_count": nan_or_inf,
+        "extreme_outlier_count": extreme_outliers,
+    }
+    if expose_val_residuals:
+        detailed_rows.sort(key=lambda pair: pair[0], reverse=True)
+        out["worst_residuals"] = [row for _, row in detailed_rows[: max(1, int(top_k))]]
+    return out
+
+
+def build_eval_telemetry(
+    result: dict,
+    *,
+    eval_wall_sec: float,
+    vram_peak: tuple[int | None, int | None] = (None, None),
+    telemetry_config: dict | None = None,
+) -> dict:
+    """Build objective factual telemetry for `rsi eval` while enforcing strict anti-leakage on residuals."""
+    cfg = telemetry_config or {}
+    expose = bool(cfg.get("expose_val_residuals", False))
+    raw_errors = result.get("per_sample_errors")
+    if raw_errors is None:
+        raw_errors = result.get("residuals")
+
+    sample_count = result.get("sample_count")
+    if not isinstance(sample_count, int) or sample_count <= 0:
+        if isinstance(result.get("rows"), int) and result["rows"] > 0:
+            sample_count = int(result["rows"])
+        elif isinstance(raw_errors, list) and len(raw_errors) > 0:
+            sample_count = len(raw_errors)
+        else:
+            sample_count = None
+
+    wall = round(max(0.0, float(eval_wall_sec)), 4)
+    ms_per_sample = round((wall * 1000.0) / sample_count, 4) if sample_count else None
+
+    full_test_samples = cfg.get("full_test_samples")
+    full_test_scale = cfg.get("full_test_scale")
+    estimated_full = None
+    if isinstance(full_test_samples, int) and full_test_samples > 0 and sample_count:
+        estimated_full = round(wall * (full_test_samples / sample_count), 3)
+    elif isinstance(full_test_scale, (int, float)) and isfinite(float(full_test_scale)) and float(full_test_scale) > 0:
+        estimated_full = round(wall * float(full_test_scale), 3)
+
+    peak_vram_mb, total_vram_mb = vram_peak
+    telemetry: dict = {
+        "eval_wall_sec": wall,
+        "sample_count": sample_count,
+        "ms_per_sample": ms_per_sample,
+        "estimated_full_test_sec": estimated_full,
+        "peak_vram_mb": peak_vram_mb,
+        "total_vram_mb": total_vram_mb,
+    }
+    budget_sec = cfg.get("inference_budget_sec")
+    if isinstance(budget_sec, (int, float)) and isfinite(float(budget_sec)) and float(budget_sec) > 0:
+        telemetry["inference_budget_sec"] = float(budget_sec)
+        if estimated_full is not None:
+            telemetry["within_inference_budget"] = bool(estimated_full <= float(budget_sec))
+
+    residual_summary = summarize_residuals(raw_errors, expose_val_residuals=expose)
+    if residual_summary is not None:
+        telemetry.update(residual_summary)
+    return telemetry
 
 
 class EvalQueue:
-    def __init__(self, host, work, ruler, deadline, stages, *, concurrency=2, queue_limit=32):
+    def __init__(self, host, work, ruler, deadline, stages, *, concurrency=2, queue_limit=32, telemetry_config=None):
         if not stages or not all(type(limit) in (int, float) and isfinite(limit) and limit > 0
                                  for _, limit, _ in stages) or not 1 <= concurrency <= queue_limit:
             raise ValueError("invalid evaluation stage policy")
         self.host, self.work, self.artifacts = host, work, Artifacts(host)
         self.ruler, self.deadline, self.stages, self.limit = ruler, deadline, stages, queue_limit
+        self.telemetry_config = dict(telemetry_config or {})
+        self.vram_sampler = self.telemetry_config.get("vram_sampler")
         self.latest_start = deadline - sum(limit for _, limit, _ in stages)
         self.jobs = host / "eval"
         self.jobs.mkdir(mode=0o700, exist_ok=True)
@@ -97,7 +236,36 @@ class EvalQueue:
                         raise InterruptedError
                     row.update(stage=stage)
                     write_object(path, row)
-                    result = self._run_stage(command(row, artifact), event, limit, self.host / f"{row['id']}-{stage}.log")
+                    stage_start = time.monotonic()
+                    vram_stop = Event()
+                    vram_peak = [None, None]
+
+                    def _sample_vram():
+                        sampler = self.vram_sampler
+                        if sampler is None:
+                            return
+                        while not vram_stop.is_set():
+                            with suppress(Exception):
+                                snap = sampler()
+                                if isinstance(snap, tuple) and len(snap) == 2:
+                                    used, total = snap
+                                    if isinstance(used, (int, float)):
+                                        vram_peak[0] = int(used) if vram_peak[0] is None else max(vram_peak[0], int(used))
+                                    if isinstance(total, (int, float)):
+                                        vram_peak[1] = int(total) if vram_peak[1] is None else max(vram_peak[1], int(total))
+                            vram_stop.wait(0.25)
+
+                    vram_thread = None
+                    if stage == "score" and self.vram_sampler is not None:
+                        vram_thread = Thread(target=_sample_vram, daemon=True)
+                        vram_thread.start()
+                    try:
+                        result = self._run_stage(command(row, artifact), event, limit, self.host / f"{row['id']}-{stage}.log")
+                    finally:
+                        vram_stop.set()
+                        if vram_thread is not None:
+                            vram_thread.join(timeout=1.0)
+                    stage_wall = time.monotonic() - stage_start
                     if stage == "score":
                         for key in ("dev_score", "proxy_score"):
                             value = result.get(key)
@@ -106,6 +274,12 @@ class EvalQueue:
                             if type(value) not in (int, float) or not isfinite(value):
                                 raise ValueError("invalid judge score")
                             row[key] = value
+                        row["telemetry"] = build_eval_telemetry(
+                            result,
+                            eval_wall_sec=stage_wall,
+                            vram_peak=(vram_peak[0], vram_peak[1]),
+                            telemetry_config=self.telemetry_config,
+                        )
                     else:
                         row["delivery"] = result
                 row["state"] = "scored"

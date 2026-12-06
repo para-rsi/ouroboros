@@ -38,6 +38,14 @@ def public_url(url, domains):
     return parsed
 
 
+class SearchTransportError(RuntimeError):
+    def __init__(self, error_code, message, *, http_status=None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.http_status = http_status
+        self.message = message
+
+
 class SearchTransport:
     def __init__(self, proxy=DOWNLOAD_PROXY, *, connection=HTTPSConnection):
         self.proxy = urlsplit(enforce_proxy(proxy))
@@ -53,8 +61,18 @@ class SearchTransport:
                                headers={'Host': target.hostname, 'Content-Type': 'application/json', **headers})
             with connection.getresponse() as response:
                 if response.status != 200:
-                    raise RuntimeError(f'search_provider_http_{response.status}')
+                    raise SearchTransportError(
+                        f'search_provider_http_{response.status}',
+                        f'search_provider_http_{response.status}: search upstream returned HTTP {response.status}',
+                        http_status=response.status,
+                    )
                 raw = response.read(1024 * 1024 + 1)
+        except SearchTransportError:
+            raise
+        except TimeoutError as exc:
+            raise SearchTransportError('search_timeout', f'search upstream timed out: {exc}', http_status=504) from None
+        except OSError as exc:
+            raise SearchTransportError('search_transport_error', f'search upstream unreachable: {exc}', http_status=502) from None
         finally:
             connection.close()
         if len(raw) > 1024 * 1024:

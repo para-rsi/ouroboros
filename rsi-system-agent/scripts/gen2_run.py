@@ -31,14 +31,17 @@ from integrations.gen2_thin.assets import Assets, record_public_asset
 from integrations.gen2_thin.boundary import DISK4, STATE, disjoint, local_private, private_directory, run_paths, writer
 from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
 from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Limits
+from integrations.gen2_thin.deep_research import DEFAULT_WEB_RESEARCH_BIN, DeepResearchManager, ensure_dr_dir
 from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
 from integrations.gen2_thin.eval_queue import EvalQueue
 from integrations.gen2_thin.executor import ENDPOINT, Pi, opening
+from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, kaggle_platform
-from integrations.gen2_thin.progress import list_runs, watch_run
+from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import Host, HostSocket
+from integrations.gen2_thin.snapshot import create_host_snapshot, snapshot_env
 from integrations.gen2_thin import traffic
 from scripts.gen2_cluster_supervisor import thin_box_sockets
 
@@ -65,6 +68,12 @@ def judge_job(private, cid, stage):
                                          oof_path=private / "host" / row["oof"] if row["oof"] else None,
                                          test_pred_path=private / "host" / row["test_pred"] if row["test_pred"] else None)
             result = {"dev_score": evidence.target, "proxy_score": evidence.proxy}
+            if row["oof"]:
+                try:
+                    sample_count = binding.schema.check(private / "host" / row["oof"], development=True)
+                    result["sample_count"] = sample_count
+                except ValueError:
+                    pass
         elif task.type == "csv":
             binding.schema.check(private / "host" / row["test_pred"], development=False, submission=True)
             result = {"delivery_ready": True, "csv_schema_passed": True}
@@ -259,6 +268,7 @@ def frozen_policy(args, private, *, resume, resolved_vision):
               "image_profile": args.image_profile,
               "python_env": str(args.python_env.resolve()) if args.python_env else None,
               "platform": args.enable_platform, "gpu": args.gpu, "gpu_index": args.gpu_index,
+              "gpus": args.gpus, "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
               "crash_limit": args.crash_limit, "score_timeout": args.score_timeout,
               "delivery_timeout": args.delivery_timeout, "eval_concurrency": args.eval_concurrency,
               "limits": asdict(Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids))}
@@ -337,7 +347,7 @@ def run(args):
             if config != read_object(private / "JUDGE.json", "judge policy"):
                 raise ValueError("resume judge policy differs from the frozen launch")
         else:
-            if run.exists():
+            if run.exists() and any(child.name != "_host_snapshot" for child in run.iterdir()):
                 raise ValueError("run output directory already exists")
             work.mkdir(mode=0o700, parents=True)
             seed = seed_work(source, work)
@@ -350,8 +360,14 @@ def run(args):
         resolved_vision = resolve_vision(args, model, binding)
         policy = frozen_policy(args, private, resume=args.resume, resolved_vision=resolved_vision)
         public = run / "public-config"
-        public.mkdir(mode=0o700, exist_ok=True)
+        public.mkdir(mode=0o755, exist_ok=True)
+        (public / "inbox").mkdir(mode=0o755, exist_ok=True)
+        (public / "dr").mkdir(mode=0o755, exist_ok=True)
+        inbox_dir = ensure_inbox_dir(run)
+        dr_dir = ensure_dr_dir(run)
         mounts["/inputs/gen2"] = public
+        mounts["/inputs/gen2/inbox"] = inbox_dir
+        mounts["/inputs/gen2/dr"] = dr_dir
         skills_dir, container_skills = stage_skills(args.skill, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
@@ -369,14 +385,59 @@ def run(args):
         stages = [(stage, limit, (lambda row, _, stage=stage:
                    [sys.executable, "-B", str(Path(__file__)), "--judge-job", str(private), row["id"], stage]))
                   for stage, limit in (("score", args.score_timeout), ("delivery", args.delivery_timeout))]
-        evals = EvalQueue(private / "host", work, ruler, research_end, stages, concurrency=args.eval_concurrency)
+        snapshot_meta = None
+        if os.environ.get("GEN2_FROZEN_SNAPSHOT_META"):
+            try:
+                snapshot_meta = json.loads(os.environ["GEN2_FROZEN_SNAPSHOT_META"])
+            except ValueError:
+                snapshot_meta = None
+        comp_deadline_utc = args.competition_deadline_utc or (binding.task.submission_deadline if binding else None)
+        manifest_doc = {
+            "schema": "gen2-run-manifest-v1",
+            "run_id": run.name,
+            "task": args.task,
+            "competition": binding.task.competition if binding else args.task,
+            "mode": args.mode,
+            "worker": args.worker,
+            "image": image_name,
+            "image_id": image_id,
+            "gpus": args.gpus,
+            "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
+            "competition_deadline_utc": comp_deadline_utc,
+            "host_snapshot": snapshot_meta,
+            "created_at": round(time.time(), 3),
+        }
+        write_object(run / "RUN_MANIFEST.json", manifest_doc)
+
+        host_ref = {"host": None}
+
+        def _vram_sampler():
+            h = host_ref["host"]
+            if h is None or not h.lease:
+                return None
+            stats = docker.lease_gpu_stats(h.lease)
+            if stats is None:
+                return None
+            return stats.get("used_mib"), stats.get("total_mib")
+
+        telemetry_cfg = {
+            "expose_val_residuals": bool(binding.task.expose_val_residuals) if binding else False,
+            "full_test_samples": binding.task.full_test_samples if binding else None,
+            "full_test_scale": binding.task.full_test_scale if binding else None,
+            "inference_budget_sec": binding.task.inference_budget_sec if binding else None,
+            "vram_sampler": _vram_sampler,
+        }
+        evals = EvalQueue(private / "host", work, ruler, research_end, stages,
+                          concurrency=args.eval_concurrency, telemetry_config=telemetry_cfg)
         stack.callback(evals.close)
         if not existing:
             t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
             t0.update(dev_score=None, delivery={"baseline": "frozen_t0", "prior_delivery": args.task == "traffic"})
             write_object(state_path, dict(run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
                                           session_id=session, research_end=research_end, submission_end=submission_end,
-                                          direction=direction, box_stopped=True, phase="starting", t0=t0, baseline_source=str(source.resolve())))
+                                          direction=direction, box_stopped=True, phase="starting", t0=t0,
+                                          baseline_source=str(source.resolve()),
+                                          competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta))
         else:
             t0 = existing["t0"]
         bridge = None
@@ -394,13 +455,29 @@ def run(args):
             assets.request(asset_id)
         search = (WebSearch(args.search_env_file).search if args.search_env_file and args.mode == "live"
                   and binding and "web_search" in binding.task.online_tools else None)
+        dr_manager = DeepResearchManager(
+            run,
+            private,
+            live=(args.mode == "live"),
+            web_research_bin=args.web_research_bin,
+            max_per_run=args.max_dr_per_run,
+            max_per_day=args.max_dr_per_day,
+            daily_ledger_path=args.state_root / "_dr-daily-ledger.json",
+        )
         host = Host(run, private, evals, submissions, assets, research_end, direction,
-                    live=args.mode == "live", search=search, budget=budget, submission_end=submission_end)
+                    live=args.mode == "live", search=search, budget=budget, submission_end=submission_end,
+                    dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta)
+        host_ref["host"] = host
+        dr_manager.on_error = host.record_tool_error
+        submissions.on_circuit_breaker = host.record_circuit_breaker
         host.subscription = subscription
+        relay = ModelRelay(sockets / "model.sock", transport, private / "model-relay.jsonl",
+                           budget=budget, subscription=subscription, fallback=fallback,
+                           endpoint=ENDPOINT[pi.api], session=session,
+                           cost_summary_path=run / "COST_SUMMARY.json")
+        host.cost_relay = relay
         stack.enter_context(serve(HostSocket(sockets / "host.sock", host)))
-        stack.enter_context(serve(ModelRelay(sockets / "model.sock", transport, private / "model-relay.jsonl",
-                                             budget=budget, subscription=subscription, fallback=fallback,
-                                             endpoint=ENDPOINT[pi.api], session=session)))
+        stack.enter_context(serve(relay))
         if args.mode == "live":
             egress_cfg = policy["egress"]
             stack.enter_context(serve(EgressGate(
@@ -410,12 +487,14 @@ def run(args):
                 direct_domains=egress_cfg.get("direct_domains", DEFAULT_DIRECT_DOMAINS),
                 ports=egress_cfg.get("ports", [80, 443]),
                 audit_log=private / "egress-audit.jsonl",
+                on_error=host.record_tool_error,
             )))
         args.owner_pid = os.getpid()
         args.limits = Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)
-        args.gpu = args.gpu or bool(binding)
+        args.gpu = args.gpu or bool(binding) or args.gpus > 1 or bool(args.gpu_indices)
+        args.final_slots = args.final_slots if args.final_slots is not None else (2 if args.task == "kaggle" else 1)
         ledger = GpuLedger()
-        contract = binding.task.gpu_contract if binding else GpuContract(args.min_free_gib)
+        contract = binding.task.gpu_contract if binding else GpuContract(args.min_free_gib, gpu_count=args.gpus)
         consumer = submissions.start()
         try:
             with thin_box_sockets(sockets, args.worker) as (worker_sockets, tunnel):
@@ -485,8 +564,21 @@ def main():
     parser.add_argument("--shm-gib", type=int, default=16)
     parser.add_argument("--pids", type=int, default=1024)
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--gpus", type=int, default=1, help="Number of whole GPUs to lease atomically on one host")
     parser.add_argument("--gpu-index", type=int)
+    parser.add_argument("--gpu-indices", default=None, help="Explicit comma-separated GPU indices, e.g. 0,1")
     parser.add_argument("--min-free-gib", type=float, default=16)
+    parser.add_argument("--frozen-snapshot", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
+    parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")
+    parser.add_argument("--final-slots", type=int, default=None, help="Max distinct artifact final selection slots (default: 2 kaggle, 1 traffic)")
+    parser.add_argument("--max-dr-per-run", type=int, default=2)
+    parser.add_argument("--max-dr-per-day", type=int, default=4)
+    parser.add_argument("--web-research-bin", type=Path, default=DEFAULT_WEB_RESEARCH_BIN)
+    parser.add_argument("--note", nargs="+", metavar="RUN_DIR_OR_ID [TEXT]",
+                        help="Append a live steering owner note to a running Gen 2 box without restart")
+    parser.add_argument("--note-file", type=Path, default=None, help="Read owner note text from a UTF-8 file")
+    parser.add_argument("--sender", default="owner", help="Sender label for --note (default: owner)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--auth-mode", choices=("gateway", "subscription"), default="gateway")
@@ -519,11 +611,33 @@ def main():
     parser.add_argument("--judge-job", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--record-asset", nargs=5, metavar=("NAME", "KIND", "SOURCE", "LICENSE", "PATH"))
     args = parser.parse_args()
+    if args.gpu_indices is not None:
+        raw_parts = [p.strip() for p in str(args.gpu_indices).split(",") if p.strip()]
+        if not raw_parts or not all(p.isdecimal() for p in raw_parts):
+            parser.error("--gpu-indices must be a comma-separated list of nonnegative integers")
+        args.gpu_indices = tuple(int(p) for p in raw_parts)
+        if args.gpus == 1 and len(args.gpu_indices) > 1:
+            args.gpus = len(args.gpu_indices)
+        elif len(args.gpu_indices) != args.gpus:
+            parser.error("--gpu-indices count must match --gpus")
+    if args.gpus < 1 or args.gpus > 8:
+        parser.error("--gpus must be between 1 and 8")
     os.umask(0o077)
     try:
         if args.judge_job:
             private, cid, stage = args.judge_job
             judge_job(Path(private), cid, stage)
+        elif args.note:
+            target = args.note[0]
+            if len(args.note) == 2 and args.note_file is None:
+                note_text = args.note[1]
+            elif len(args.note) == 1 and args.note_file is not None:
+                note_text = args.note_file.read_text(encoding="utf-8")
+            else:
+                raise ValueError("--note expects <run_dir_or_id> \"<text>\" or <run_dir_or_id> --note-file <path>")
+            run_dir = resolve_run_dir(target, state_root=args.state_root)
+            entry = append_note(run_dir, note_text, sender=args.sender)
+            print(json.dumps({"ok": True, "run_dir": str(run_dir), **entry}, indent=2, ensure_ascii=False))
         elif args.list_runs:
             print(json.dumps(list_runs(state_root=args.state_root), indent=2, ensure_ascii=False))
         elif args.watch:
@@ -545,11 +659,22 @@ def main():
         else:
             if not args.run_dir or not 0 < args.seal_buffer < args.seconds or args.crash_limit < 0:
                 raise ValueError("run requires an output path and positive research window")
-            if args.dry_run and (args.gpu or args.worker != "gpu16" or args.enable_platform or args.task != "traffic"
-                                 or args.resume):
+            if args.dry_run and (args.gpu or args.gpus > 1 or args.gpu_indices or args.worker != "gpu16"
+                                 or args.enable_platform or args.task != "traffic" or args.resume):
                 raise ValueError("fixture is local, fresh, CPU-only and has no platform writes")
             if not args.dry_run and args.task == "traffic" and not args.model_budget:
                 raise ValueError("Traffic needs a model budget")
+            use_snapshot = (
+                args.frozen_snapshot is True
+                or (args.frozen_snapshot is None and args.seconds >= 1800 and not args.dry_run)
+            )
+            if use_snapshot and os.environ.get("GEN2_FROZEN_SNAPSHOT_ACTIVE") != "1":
+                meta = create_host_snapshot(REPO, args.run_dir)
+                snap_dir = Path(meta["snapshot_path"])
+                env = snapshot_env(snap_dir, meta)
+                snap_script = snap_dir / "scripts/gen2_run.py"
+                proc = subprocess.run([sys.executable, "-B", str(snap_script), *sys.argv[1:]], env=env, check=False)
+                raise SystemExit(proc.returncode)
             print(json.dumps(run(args), indent=2, allow_nan=False))
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         # Never print a provider body, account file, or subprocess command containing credentials.

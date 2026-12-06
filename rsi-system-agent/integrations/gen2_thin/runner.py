@@ -1,6 +1,7 @@
 """Watch one persistent Pi session and seal from Host-owned receipts."""
 
 from contextlib import suppress
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -9,31 +10,95 @@ from uuid import uuid4
 
 from integrations.gen2_ops._host import read_object, write_object
 
+from .env_freeze import freeze_in_container, write_reproduce_shell
 from .progress import ProgressTracker
 from .trajectory import assemble_trajectory
 
 
+def _candidate_artifact_sha256(host, row) -> str | None:
+    pred_sha = row.get("prediction_sha")
+    if isinstance(pred_sha, dict) and pred_sha.get("test_pred"):
+        return str(pred_sha["test_pred"])
+    test_pred_rel = row.get("test_pred")
+    if test_pred_rel and getattr(host, "private", None):
+        pred_file = Path(host.private) / "host" / str(test_pred_rel)
+        if pred_file.is_file():
+            h = sha256()
+            with pred_file.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
+            return h.hexdigest()
+    ident = row.get("identity")
+    if isinstance(ident, dict) and ident.get("sha256"):
+        return str(ident["sha256"])
+    return None
 
-def select(host, t0, task):
+
+def select(host, t0, task, *, top_k=1):
     rows = [row for row in host.evals.rows() if row["state"] == "scored" and row.get("delivery")]
     public = host.public_scores()
+    max_slots = max(1, int(top_k))
 
     def ranked(row):
         lb = public.get(row["id"], {}).get("public_lb_verified")
         return (bool(lb), host.direction * lb["score"] if lb else 0, host.direction * row["dev_score"])
 
+    deduplicated = []
+    artifact_sha256s = {}
     if rows:
-        selected = max(rows, key=ranked)
+        ordered = sorted(rows, key=ranked, reverse=True)
+        chosen = []
+        seen_shas: dict[str, str] = {}
+        for row in ordered:
+            cid = row["id"]
+            sha = _candidate_artifact_sha256(host, row)
+            if sha and sha in seen_shas:
+                deduplicated.append({
+                    "candidate_id": cid,
+                    "duplicate_of": seen_shas[sha],
+                    "artifact_sha256": sha,
+                    "dev_score": row.get("dev_score"),
+                })
+                continue
+            if sha:
+                seen_shas[sha] = cid
+            if len(chosen) < max_slots:
+                chosen.append((row, sha))
+                if sha:
+                    artifact_sha256s[cid] = sha
+        selected = chosen[0][0]
         reason = "highest_verified_public_lb" if ranked(selected)[0] else "best_delivery_checked_development"
+        refs = [row["id"] for row, _ in chosen]
+        seats = {row["id"]: row["identity"] for row, _ in chosen}
     else:
         selected, reason = t0, "t0_fallback_no_candidate_passed_delivery"
+        cid = selected["id"]
+        refs = [cid]
+        seats = {cid: selected["identity"]}
+        sha = _candidate_artifact_sha256(host, selected)
+        if sha:
+            artifact_sha256s[cid] = sha
+
     cid = selected["id"]
-    receipt = {"refs": [cid], "seats": {cid: selected["identity"]}, "reason": reason,
-               "dev_score": selected.get("dev_score"), "proxy_score": selected.get("proxy_score"),
-               "delivery": selected.get("delivery"), "public_lb": public.get(cid),
-               "official_delivery": "prior_t0_acceptance" if selected is t0 and task == "traffic" else "pending",
-               "sealed_at": time.time(), "task": task}
+    receipt = {
+        "refs": refs,
+        "seats": seats,
+        "artifact_sha256s": artifact_sha256s,
+        "deduplicated_candidates": deduplicated,
+        "reason": reason,
+        "dev_score": selected.get("dev_score"),
+        "proxy_score": selected.get("proxy_score"),
+        "delivery": selected.get("delivery"),
+        "public_lb": public.get(cid),
+        "official_delivery": "prior_t0_acceptance" if selected is t0 and task == "traffic" else "pending",
+        "sealed_at": time.time(),
+        "task": task,
+    }
     write_object(host.private / "host/FINAL_SELECTION_RECEIPT.json", receipt)
+    run_dir = getattr(host, "run", None)
+    if run_dir is not None and Path(run_dir).is_dir():
+        with suppress(OSError):
+            write_object(Path(run_dir) / "FINAL_SELECTION_RECEIPT.json", receipt)
     return receipt
 
 
@@ -52,8 +117,53 @@ class Runner:
         self.log_offset = 0
         self.started_at = time.time()
         self.last_gpu_stats = None
+        self._last_restore_mtime = 0.0
         self.progress = ProgressTracker(host.run, host.private, started_at=self.started_at, direction=host.direction)
         self.host.active_workload_check = lambda: self.docker.active_jobs(self.host.container)
+
+    def _update_reproduce_shell(self, *, best_candidate=None):
+        with suppress(OSError, ValueError, RuntimeError):
+            uid, gid = self.docker.worker_user()
+            snap = getattr(self.host, "host_snapshot", None) or {}
+            write_reproduce_shell(
+                self.host.run,
+                run_id=self.host.run.name,
+                host=self.state.get("host", "gpu16"),
+                image=self.docker.image,
+                python_env=self.docker.resolve_python_env(),
+                work_dir=self.host.run / "work",
+                trajectory_dir=self.host.run / "trajectory",
+                uid=uid,
+                gid=gid,
+                image_profile=self.docker.image_profile,
+                public_mounts=self.mounts,
+                assets={t: Path(r["path"]) for t, r in self.host.assets.mounts().items()} if hasattr(self.host, "assets") else {},
+                snapshot_sha=snap.get("host_git_sha"),
+                snapshot_path=snap.get("snapshot_path"),
+                best_candidate=best_candidate,
+                cuda_source=self.docker.cuda_source,
+            )
+
+    def _check_extra_restore_receipt(self):
+        receipt_path = self.host.run / "work/.gen2/extra-restore.json"
+        if not receipt_path.is_file():
+            return
+        with suppress(OSError, ValueError):
+            mtime = receipt_path.stat().st_mtime
+            if mtime <= self._last_restore_mtime:
+                return
+            self._last_restore_mtime = mtime
+            doc = read_object(receipt_path, "extra requirements restore receipt")
+            if doc.get("ok") is True:
+                if hasattr(self.host, "_append_live_log"):
+                    self.host._append_live_log("ENV_RESTORE", "restored /work/.gen2/extra-requirements.txt into /scratch/venv")
+            else:
+                if hasattr(self.host, "record_tool_error"):
+                    self.host.record_tool_error(
+                        "env_restore",
+                        "extra_requirements_restore_failed",
+                        f"exit={doc.get('exit_code')} log={doc.get('log')}",
+                    )
 
     def _poll_progress(self, *, force_summary=False):
         with suppress(OSError, ValueError, RuntimeError):
@@ -83,6 +193,9 @@ class Runner:
         container = self.host.container or self.name
         if not container:
             return True
+        if self.host.container:
+            with suppress(Exception):
+                freeze_in_container(self.docker, self.host.container)
         stopped = self.docker.stop(container) in {"not_running", "removed"}
         if self.lease:
             stopped = self.ledger.release_container(self.lease, self.docker.inspect, reason=reason)
@@ -122,9 +235,13 @@ class Runner:
         self.name = "gen2-" + uuid4().hex[:22]
         self.persist(container_name=self.name, box_stopped=False)
         if request != "cpu":
+            req_indices = getattr(self.args, "gpu_indices", None) if request == "initial" else None
+            req_count = getattr(self.args, "gpus", 1) if request in ("initial", "auto") else 1
             self.lease = self.ledger.claim(self.state["host"], self.host.run.name, self.args.owner_pid,
                                            self.host.deadline, self.gpu_contract, self.docker.gpu_inventory,
-                                           index=self.args.gpu_index if request == "initial" else None,
+                                           index=self.args.gpu_index if (request == "initial" and not req_indices) else None,
+                                           indices=req_indices,
+                                           count=req_count if not request.startswith("GPU-") else 1,
                                            gpu_uuid=request if request.startswith("GPU-") else None,
                                            container_name=self.name)
             self.host.lease = self.lease
@@ -198,9 +315,13 @@ class Runner:
             if rc is not None:
                 return ("native_finished" if self.native_finished(rc) else "native_crashed"), {}
             if now >= heartbeat:
+                self._check_extra_restore_receipt()
                 if self.lease and self.host.activity != "cpu":
                     try:
-                        stats = self.docker.gpu_stats(self.lease["gpu_uuid"], gpu_index=self.lease.get("gpu_index"))
+                        if hasattr(self.docker, "lease_gpu_stats"):
+                            stats = self.docker.lease_gpu_stats(self.lease)
+                        else:
+                            stats = self.docker.gpu_stats(self.lease["gpu_uuid"], gpu_index=self.lease.get("gpu_index"))
                         self.last_gpu_stats = stats
                         busy = stats["util_pct"] > 0 if stats is not None else self.docker.gpu_busy(self.lease["gpu_uuid"])
                         self.idle = None if busy else self.idle or now
@@ -228,6 +349,7 @@ class Runner:
         crashes = self.state.get("crashes", 0)
         reason = "research_deadline"
         self.host.phase = "research"
+        self._update_reproduce_shell()
         try:
             if pending := self.state.get("blocking_help"):
                 self.pause((pending["id"], pending["expires"]))
@@ -274,9 +396,11 @@ class Runner:
                 time.sleep(.5)
         self.host.evals.close()
         self.host.last_error = None if reason in ("native_finished", "research_deadline") else reason
-        result = select(self.host, t0, self.task)
+        final_slots = getattr(self.args, "final_slots", 2 if self.task == "kaggle" else 1)
+        result = select(self.host, t0, self.task, top_k=final_slots)
         self.host.phase = "sealed"
         self.persist(phase="sealed", writer_exited_at=None, research_stop=reason)
         self.host.heartbeat()
         self._archive_trajectory(reason)
+        self._update_reproduce_shell(best_candidate=self.host.status().get("dev_champion"))
         return result

@@ -97,7 +97,7 @@ def judge_job(config, row, artifact, stage, scratch):
             scored = judge._worker("development", Path(folder), artifact, case / "development")
         if not 0 <= scored["score"] <= 1 or not scored["rows"]:
             raise ValueError("invalid Traffic development receipt")
-        return {"dev_score": scored["score"], "proxy_score": None}
+        return {"dev_score": scored["score"], "proxy_score": None, "sample_count": int(scored["rows"])}
     receipt = judge.run(artifact, row["identity"], "probe", scratch)
     return {key: receipt[key] for key in ("probe_ok", "queue_prefix_invariant", "blackout_rows_checked",
                                          "blackout_slots_checked", "queue_cells_checked",

@@ -95,6 +95,18 @@ class Docker:
     def verify_image(self):
         return self.call("image", "inspect", "--format", "{{.Id}}", self.image)
 
+    @staticmethod
+    def gpu_device_arg(lease):
+        uuids = list(lease.get("gpu_uuids") or ())
+        if not uuids and lease.get("gpu_uuid"):
+            uuids = [str(lease["gpu_uuid"])]
+        if not uuids:
+            raise ValueError("GPU lease missing gpu_uuid")
+        if len(uuids) == 1:
+            return f"device={uuids[0]}"
+        # Docker 29.5.3 CSV parser requires quoted device=... when passing multiple comma-separated UUIDs.
+        return f'"device={",".join(uuids)}"'
+
     def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None):
         tmp_dir, var_tmp = self.ensure_scratch_tmp(scratch)
         binds = [(work, "/work", False), (scratch, "/scratch", False),
@@ -103,9 +115,18 @@ class Docker:
                  (PI, str(PI), True),
                  (CATALOG, "/catalog/ASSET_CATALOG.json", True),
                  (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True)]
+        if not self.ssh:
+            cli_src = Path(__file__).resolve().parent / "cli.py"
+            if cli_src.is_file() and os.access(cli_src, os.X_OK):
+                binds.append((cli_src, "/usr/local/bin/rsi", True))
+            ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
+            if ep_src.is_file() and os.access(ep_src, os.X_OK):
+                binds.append((ep_src, "/usr/local/bin/gen2-entrypoint", True))
         if self.image_profile != "vllm":
             binds.append((self.resolve_python_env(), "/python-env", True))
-        binds.extend((src, target, True) for target, src in {**public, **assets}.items())
+        # Sort target paths by depth so parent mounts (e.g. /inputs/gen2) precede nested mounts (/inputs/gen2/inbox).
+        for target, src in sorted({**public, **assets}.items(), key=lambda kv: (kv[0].count("/"), kv[0])):
+            binds.append((src, target, True))
         uid, gid = self.worker_user()
         blas_threads = str(min(limits.cpus, 8))
         args = ["create", "--pull=never", "--name", name, "--label", "rsi.gen2.thin=1",
@@ -127,7 +148,7 @@ class Docker:
                 if self.read(("test", "-x", str(source / "bin/nvcc"))).returncode:
                     raise RuntimeError("CUDA 12.9 devel is unavailable on the worker")
                 binds.append((source, str(CUDA), True))
-            args.extend(("--runtime=nvidia", "--gpus", f"device={lease['gpu_uuid']}",
+            args.extend(("--runtime=nvidia", "--gpus", self.gpu_device_arg(lease),
                          "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"))
         for source, target, read_only in binds:
             args.extend(("--mount", mount_arg(source, target, read_only)))
@@ -246,4 +267,32 @@ class Docker:
             "util_pct": int(parts[0]),
             "used_mib": int(parts[1]),
             "total_mib": int(parts[2]),
+        }
+
+    def lease_gpu_stats(self, lease):
+        uuids = list(lease.get("gpu_uuids") or ())
+        indices = list(lease.get("gpu_indices") or ())
+        if not uuids and lease.get("gpu_uuid"):
+            uuids = [str(lease["gpu_uuid"])]
+            indices = [lease.get("gpu_index")]
+        if not uuids:
+            return None
+        items = []
+        for idx, uuid in enumerate(uuids):
+            g_idx = indices[idx] if idx < len(indices) else None
+            stat = self.gpu_stats(uuid, gpu_index=g_idx)
+            if stat is not None:
+                items.append(stat)
+        if not items:
+            return None
+        if len(items) == 1:
+            return items[0]
+        return {
+            "gpu_uuid": items[0]["gpu_uuid"],
+            "gpu_index": items[0]["gpu_index"],
+            "gpu_count": len(items),
+            "util_pct": max(s["util_pct"] for s in items),
+            "used_mib": max(s["used_mib"] for s in items),
+            "total_mib": max(s["total_mib"] for s in items),
+            "gpus": items,
         }

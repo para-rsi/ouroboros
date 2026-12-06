@@ -17,9 +17,36 @@ from gen2_harness.relay_stream import StreamUsage
 
 from integrations.gen2_ops.subscription_auth import SubscriptionAuthError
 
+from .boundary import atomic_line
 from .model_budget import OUTPUT_FIELDS, RelayError, RequestBudget
 
 MAX_ROUTE_PREFIX = 1024 * 1024
+SAFE_RATE_LIMIT_HEADERS = (
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens",
+    "x-codex-primary-used-percent",
+    "x-codex-primary-reset-after-seconds",
+    "x-codex-secondary-used-percent",
+    "x-codex-secondary-reset-after-seconds",
+    "retry-after",
+)
+
+
+def _extract_safe_rate_headers(response) -> dict[str, str]:
+    if response is None or not hasattr(response, "getheader"):
+        return {}
+    out = {}
+    for name in SAFE_RATE_LIMIT_HEADERS:
+        val = response.getheader(name)
+        if val is not None:
+            clean = str(val).strip()
+            if clean and len(clean) <= 120 and re.fullmatch(r"[A-Za-z0-9._:/ -]+", clean):
+                out[name] = clean
+    return out
 
 
 class UnixHTTPConnection(client.HTTPConnection):
@@ -124,6 +151,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         wire_bytes = 0
         started = False
         body = b""
+        used_subscription = self.server.subscription is not None
+        rate_headers: dict[str, str] = {}
+        settled_usd = 0.0
         try:
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
@@ -137,6 +167,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
                 route, account, subscription = self.server.route()
+                used_subscription = bool(subscription)
                 pricing = self.server.budget.pricing
                 if subscription and endpoint != "/v1/responses":
                     raise RelayError("route_mismatch", 409, terminal=True)
@@ -152,6 +183,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                     conn, response = route.request(endpoint, safe_body, self.server.session, min(left, 60))
                     with closing(conn), response:
                         status = response.status
+                        hdrs = _extract_safe_rate_headers(response)
+                        if hdrs:
+                            rate_headers.update(hdrs)
                         if status in (401, 403):
                             actual = 0
                             raise RelayError("auth_hard_error", status, terminal=True)
@@ -161,7 +195,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 continue
                             code = "subscription_quota_paused" if subscription else "upstream_rate_limited"
                             raise RelayError(code, 429)
-                        if status != 200 or "text/event-stream" not in response.getheader("Content-Type", "").lower():
+                        ct = (response.getheader("Content-Type") or "").lower()
+                        sse_ok = ("text/event-stream" in ct) or (subscription and not ct)
+                        if status != 200 or not sse_ok:
                             raise RelayError("route_mismatch" if status in (200, 404, 405, 301, 302, 307, 308)
                                              else "gateway_rejected", 502,
                                              terminal=status in (200, 404, 405, 301, 302, 307, 308))
@@ -192,7 +228,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                             writes = usage.get("cache_write_input_tokens", 0)
                             if inputs > input_cap or outputs > output_cap or cache + writes > inputs:
                                 raise RelayError("route_mismatch", 409, terminal=True)
-                            actual = pricing.price(inputs, outputs, cache, writes)
+                            actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
+                            settled_usd = 0.0 if subscription else (actual / 1_000_000)
                         return
                 except SubscriptionAuthError:
                     actual = 0
@@ -211,10 +248,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                 status = error.status
                 self.failure(error)
         finally:
-            self.server.log(dict(timestamp=time.time(), request_started_at=start, method="POST", path=endpoint,
-                                 status=status, elapsed_ms=round(1000 * (time.time() - start)),
-                                 request_bytes=len(body), response_bytes=wire_bytes, attempts=attempts,
-                                 error=error.code if error else None, **observed.receipt(False)))
+            mode = "subscription" if used_subscription else "gateway"
+            self.server.log(
+                dict(timestamp=time.time(), request_started_at=start, method="POST", path=endpoint,
+                     status=status, elapsed_ms=round(1000 * (time.time() - start)),
+                     request_bytes=len(body), response_bytes=wire_bytes, attempts=attempts,
+                     upstream_mode=mode, usd_cost=round(settled_usd, 6),
+                     error=error.code if error else None, **observed.receipt(False)),
+                rate_headers=rate_headers,
+            )
 
     def retry(self, response, subscription):
         if subscription and response is not None:
@@ -251,7 +293,7 @@ class ModelRelay(ThreadingUnixStreamServer):
     daemon_threads = True
 
     def __init__(self, path, gateway, audit_log, *, budget, subscription=None, fallback=None,
-                 endpoint=None, retries=1, session="gen2"):
+                 endpoint=None, retries=1, session="gen2", cost_summary_path=None):
         if (gateway is None) == (subscription is None) or not 0 <= retries <= 2:
             raise ValueError("expected exactly one main upstream and a bounded retry count")
         if fallback and (not subscription or subscription.policy != "fallback_gateway" or not budget.fallback_account):
@@ -259,8 +301,34 @@ class ModelRelay(ThreadingUnixStreamServer):
         self.gateway, self.subscription, self.fallback = gateway, subscription, fallback
         self.budget, self.endpoint, self.retries, self.session = budget, endpoint, retries, session
         self.audit_log, self.lock = Path(audit_log), Lock()
+        self.cost_summary_path = Path(cost_summary_path) if cost_summary_path is not None else None
+        self.upstream_mode = "subscription" if subscription is not None else "gateway"
+        self._cost_state = {
+            "schema": "gen2-cost-summary-v1",
+            "run_id": budget.run_id,
+            "upstream_mode": self.upstream_mode,
+            "model": budget.pricing.model,
+            "requests": 0,
+            "errors": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "usd_spent": 0.0,
+            "usd_budget": round(budget.max_cost / 1_000_000, 6),
+            "rate_limit_headers": {},
+            "updated_at": round(time.time(), 3),
+        }
+        if self.cost_summary_path is not None:
+            self.cost_summary_path.parent.mkdir(parents=True, exist_ok=True)
+            with suppress(OSError):
+                atomic_line(self.cost_summary_path, self._cost_state)
         super().__init__(str(path), RelayHandler)
         Path(path).chmod(0o600)
+
+    def cost_summary(self):
+        with self.lock:
+            return {**self._cost_state, "rate_limit_headers": dict(self._cost_state["rate_limit_headers"])}
 
     def route(self):
         if self.gateway:
@@ -271,12 +339,32 @@ class ModelRelay(ThreadingUnixStreamServer):
             return self.fallback, self.budget.fallback_account, False
         raise RelayError("subscription_quota_paused", 429)
 
-    def log(self, row):
+    def log(self, row, *, rate_headers=None):
         for name in ("upstream_model", "upstream_response_id"):
             value = row.get(name)
             if value and not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", value):
                 row[name] = None
             if value and any(transport.key in value for transport in (self.gateway, self.fallback) if transport and transport.key):
                 row[name] = None
-        with self.lock, self.audit_log.open("a") as stream:
-            stream.write(json.dumps(row, allow_nan=False) + "\n")
+        with self.lock:
+            with self.audit_log.open("a") as stream:
+                stream.write(json.dumps(row, allow_nan=False) + "\n")
+            self._cost_state["requests"] += 1
+            if row.get("error"):
+                self._cost_state["errors"] += 1
+            if row.get("upstream_mode"):
+                self._cost_state["upstream_mode"] = row["upstream_mode"]
+            usage = row.get("usage")
+            if isinstance(usage, dict):
+                self._cost_state["input_tokens"] += int(usage.get("input_tokens") or 0)
+                self._cost_state["output_tokens"] += int(usage.get("output_tokens") or 0)
+                self._cost_state["cached_tokens"] += int(usage.get("cached_input_tokens") or 0)
+                self._cost_state["cache_write_tokens"] += int(usage.get("cache_write_input_tokens") or 0)
+            usd_cost = float(row.get("usd_cost") or 0.0)
+            self._cost_state["usd_spent"] = round(self._cost_state["usd_spent"] + usd_cost, 6)
+            if rate_headers:
+                self._cost_state["rate_limit_headers"].update(rate_headers)
+            self._cost_state["updated_at"] = round(time.time(), 3)
+            if self.cost_summary_path is not None:
+                with suppress(OSError):
+                    atomic_line(self.cost_summary_path, self._cost_state)

@@ -94,6 +94,10 @@ class KaggleTask:
     type_c: dict | None = None
     timeouts: dict | None = None
     min_effect: float = 0.000001
+    expose_val_residuals: bool = False
+    full_test_samples: int | None = None
+    full_test_scale: float | None = None
+    inference_budget_sec: float | None = None
 
     def __post_init__(self):
         identifier(self.competition)
