@@ -26,6 +26,10 @@ if [ -f /inputs/gen2/models.json ]; then
     mkdir -p /scratch/pi
     cp /inputs/gen2/models.json /scratch/pi/models.json
 fi
+if [ -f /inputs/gen2/settings.json ]; then
+    mkdir -p /scratch/pi
+    cp /inputs/gen2/settings.json /scratch/pi/settings.json
+fi
 if [ -d /inputs/gen2/agents ]; then
     mkdir -p /scratch/pi/agents
     cp -f /inputs/gen2/agents/*.md /scratch/pi/agents/ 2>/dev/null || true

@@ -77,6 +77,27 @@ class Docker:
                 raise RuntimeError("failed to prepare writable /tmp and /var/tmp in worker scratch")
         return tmp_dir, var_tmp
 
+    def ensure_scratch_pi_settings(self, scratch, public):
+        """Ensure /scratch/pi/settings.json is staged even on remote workers with older container entrypoints."""
+        if not isinstance(public, dict):
+            return
+        gen2_pub = public.get("/inputs/gen2")
+        if not gen2_pub:
+            return
+        src = Path(gen2_pub) / "settings.json"
+        if not src.is_file():
+            return
+        scratch = Path(scratch)
+        pi_dir = scratch / "pi"
+        dst = pi_dir / "settings.json"
+        if not self.ssh:
+            pi_dir.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        else:
+            result = self.read(("sh", "-c", f"mkdir -p {shlex.quote(str(pi_dir))} && cp {shlex.quote(str(src))} {shlex.quote(str(dst))}"))
+            if result.returncode:
+                raise RuntimeError("failed to stage /scratch/pi/settings.json in worker scratch")
+
     def worker_user(self):
         if self._user is not None:
             return self._user
@@ -123,6 +144,7 @@ class Docker:
 
     def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None):
         tmp_dir, var_tmp = self.ensure_scratch_tmp(scratch)
+        self.ensure_scratch_pi_settings(scratch, public)
         binds = [(work, "/work", False), (scratch, "/scratch", False),
                  (tmp_dir, "/tmp", False), (var_tmp, "/var/tmp", False),
                  (sockets, "/run/rsi", True),

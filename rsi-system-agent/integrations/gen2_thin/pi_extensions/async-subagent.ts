@@ -67,6 +67,30 @@ interface SubagentJob {
 
 const DEFAULT_SUBAGENT_TIMEOUT_SEC = 1800;
 const KILL_GRACE_MS = 3000;
+const STALE_AFTER_RESTART_MSG =
+	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
+
+function readDiskMeta(jobId: string): Record<string, unknown> | null {
+	const diskMetaPath = path.join(resolveSubagentsRoot(), jobId, "meta.json");
+	if (!fs.existsSync(diskMetaPath)) return null;
+	try {
+		const parsed = JSON.parse(fs.readFileSync(diskMetaPath, "utf-8"));
+		return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+	} catch {
+		return null;
+	}
+}
+
+function normalizePersistedMeta(diskMeta: Record<string, unknown>): Record<string, unknown> {
+	const wasRunning = diskMeta.status === "running";
+	return {
+		...diskMeta,
+		status: wasRunning ? "stopped" : diskMeta.status,
+		active: false,
+		from_previous_session: true,
+		...(wasRunning ? { stale_after_restart: true, note: STALE_AFTER_RESTART_MSG } : {}),
+	};
+}
 
 function resolveSubagentsRoot(): string {
 	const preferred = process.env.GEN2_SUBAGENTS_DIR || "/scratch/subagents";
@@ -709,24 +733,20 @@ export default function (pi: ExtensionAPI) {
 						details: payload,
 					};
 				}
-				// Check persisted metadata on disk (e.g., from before a container restart)
-				const diskMetaPath = path.join(resolveSubagentsRoot(), params.job_id, "meta.json");
-				if (fs.existsSync(diskMetaPath)) {
-					try {
-						const diskMeta = JSON.parse(fs.readFileSync(diskMetaPath, "utf-8"));
-						const logPath = typeof diskMeta.log_path === "string" ? diskMeta.log_path : "";
-						const payload = {
-							ok: true,
-							...diskMeta,
-							recent_log_lines: logPath ? readTailLines(logPath, tailLines) : [],
-						};
-						return {
-							content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-							details: payload,
-						};
-					} catch {
-						// fall through to not found
-					}
+				// Check persisted metadata on disk (e.g., from before a session/container restart)
+				const diskMeta = readDiskMeta(params.job_id);
+				if (diskMeta) {
+					const normalized = normalizePersistedMeta(diskMeta);
+					const logPath = typeof diskMeta.log_path === "string" ? diskMeta.log_path : "";
+					const payload = {
+						ok: true,
+						...normalized,
+						recent_log_lines: logPath ? readTailLines(logPath, tailLines) : [],
+					};
+					return {
+						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						details: payload,
+					};
 				}
 				return {
 					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown subagent job_id: ${params.job_id}` }) }],
@@ -739,19 +759,15 @@ export default function (pi: ExtensionAPI) {
 			const seen = new Set<string>();
 			for (const job of jobs.values()) {
 				seen.add(job.jobId);
-				list.push(serializeMeta(job));
+				list.push({ ...serializeMeta(job), active: job.status === "running" });
 			}
 			const root = resolveSubagentsRoot();
 			try {
 				for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
 					if (!entry.isDirectory() || seen.has(entry.name)) continue;
-					const mpath = path.join(root, entry.name, "meta.json");
-					if (!fs.existsSync(mpath)) continue;
-					try {
-						list.push(JSON.parse(fs.readFileSync(mpath, "utf-8")));
-					} catch {
-						// ignore corrupt meta
-					}
+					const diskMeta = readDiskMeta(entry.name);
+					if (!diskMeta) continue;
+					list.push(normalizePersistedMeta(diskMeta));
 				}
 			} catch {
 				// ignore read errors
@@ -774,9 +790,23 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params) {
 			const job = jobs.get(params.job_id);
 			if (!job) {
+				const diskMeta = readDiskMeta(params.job_id);
+				const error = diskMeta
+					? `${STALE_AFTER_RESTART_MSG} (job_id=${params.job_id})`
+					: `Unknown subagent job_id: ${params.job_id}. ${STALE_AFTER_RESTART_MSG}`;
 				return {
-					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown subagent job_id: ${params.job_id}` }) }],
-					details: { ok: false },
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								ok: false,
+								job_id: params.job_id,
+								stale_after_restart: Boolean(diskMeta),
+								error,
+							}),
+						},
+					],
+					details: { ok: false, stale_after_restart: Boolean(diskMeta) },
 					isError: true,
 				};
 			}
@@ -826,8 +856,31 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params) {
 			const job = jobs.get(params.job_id);
 			if (!job) {
+				const diskMeta = readDiskMeta(params.job_id);
+				if (diskMeta) {
+					const payload = {
+						ok: true,
+						job_id: params.job_id,
+						was_running: false,
+						status: diskMeta.status === "running" ? "stopped" : diskMeta.status,
+						stale_after_restart: true,
+						note: STALE_AFTER_RESTART_MSG,
+					};
+					return {
+						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						details: payload,
+					};
+				}
 				return {
-					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown subagent job_id: ${params.job_id}` }) }],
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								ok: false,
+								error: `Unknown subagent job_id: ${params.job_id}. ${STALE_AFTER_RESTART_MSG}`,
+							}),
+						},
+					],
 					details: { ok: false },
 					isError: true,
 				};

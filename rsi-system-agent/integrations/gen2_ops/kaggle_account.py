@@ -6,9 +6,11 @@ from math import isfinite
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import time
 
 from gen2_harness.contracts import artifact_items, local_path
 from gen2_harness.sandbox import Sandbox, SandboxConfig
@@ -18,6 +20,40 @@ from .control_plane import gpu16_only, private_file
 from .kaggle_bridge import PlatformRejected, PlatformUnavailable
 from .kaggle_task import utc_epoch
 from .proxy_guard import download_environment
+
+_RETRY_BACKOFF_SECONDS = (1.0, 3.0)
+_TRANSIENT_EXC_NAMES = frozenset({
+    'SSLError', 'SSLEOFError', 'SSLZeroReturnError', 'SSLWantReadError',
+    'ConnectionError', 'ConnectionResetError', 'ConnectionAbortedError', 'BrokenPipeError',
+    'TimeoutError', 'Timeout', 'ConnectTimeout', 'ReadTimeout',
+    'ConnectTimeoutError', 'ReadTimeoutError', 'MaxRetryError',
+    'ProtocolError', 'RemoteDisconnected', 'ChunkedEncodingError', 'ProxyError',
+})
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    seen = set()
+    cur: BaseException | None = exc
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, (ssl.SSLError, ConnectionError, TimeoutError)):
+            return True
+        if any(cls.__name__ in _TRANSIENT_EXC_NAMES for cls in type(cur).__mro__):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _call_with_transient_retry(fn):
+    for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_transient_transport_error(exc) or attempt >= len(_RETRY_BACKOFF_SECONDS):
+                raise
+            time.sleep(_RETRY_BACKOFF_SECONDS[attempt])
 
 
 class KaggleProcess:
@@ -86,11 +122,15 @@ class KaggleProcess:
                 raise PlatformUnavailable('kaggle_subprocess_unavailable') from None
             try:
                 reply = json.loads(result.stdout)
+                if not isinstance(reply, dict):
+                    raise ValueError
                 if reply.get('rejection') in ('kaggle_account_identity_mismatch', 'external_source_inaccessible',
                                               'type_c_bundle_rejected', 'platform_kernel_version_changed',
                                               'kaggle_sdk_or_research_host_unavailable'):
                     raise PlatformRejected(reply['rejection'])
-                if result.returncode or not isinstance(reply, dict):
+                if reply.get('unavailable'):
+                    raise PlatformUnavailable(str(reply['unavailable']))
+                if result.returncode:
                     raise ValueError
                 return reply
             except (ValueError, AttributeError) as error:
@@ -250,19 +290,52 @@ def _sdk(operation, row):
     from rsi_ml.mid_quota import _field, resolve_mid_quota
     from rsi_ml.mid_publisher import _fetch_owner_kernel_metadata, _verify_owner_kernel_private
 
-    if str(api.get_config_value(api.CONFIG_NAME_USER) or '').lower() != row['account']:
+    def _read_authenticated_user():
+        raw_user = api.get_config_value(api.CONFIG_NAME_USER)
+        return str(raw_user).strip() if raw_user is not None else ''
+
+    user = _read_authenticated_user()
+    if not user:
+        authenticate = getattr(api, 'authenticate', None)
+        if callable(authenticate):
+            for delay in _RETRY_BACKOFF_SECONDS:
+                time.sleep(delay)
+                try:
+                    authenticate()
+                except Exception as exc:
+                    if not _is_transient_transport_error(exc):
+                        break
+                user = _read_authenticated_user()
+                if user:
+                    break
+    if not user:
+        return {'unavailable': 'kaggle_identity_probe_unavailable'}
+    if user.lower() != str(row['account']).strip().lower():
         return {'rejection': 'kaggle_account_identity_mismatch'}
     competition = row['competition']
 
     def reconcile():
-        for submission in _submissions(api, competition):
-            if _field(submission, 'description', 'message') == row['message']:
-                return _field(submission, 'ref') or None
-        return None
+        def _scan():
+            for submission in _submissions(api, competition):
+                if _field(submission, 'description', 'message') == row['message']:
+                    return _field(submission, 'ref') or None
+            return None
+
+        return _call_with_transient_retry(_scan)
 
     if operation == 'quota':
-        result = resolve_mid_quota(competition, api=api, settings=dict(
-            enabled=True, reserve_final=row['reserve_final'], is_kernels_only=row['type'] == 'type_c'))
+        try:
+            result = _call_with_transient_retry(
+                lambda: resolve_mid_quota(
+                    competition,
+                    api=api,
+                    settings=dict(enabled=True, reserve_final=row['reserve_final'], is_kernels_only=row['type'] == 'type_c'),
+                )
+            )
+        except Exception as exc:
+            if _is_transient_transport_error(exc):
+                return {'unavailable': f'kaggle_transport_unavailable:{type(exc).__name__}'}
+            raise
         return {key: result[key] for key in ('competition', 'source', 'status', 'remaining_today', 'used_today',
                 'daily_limit', 'max_mid', 'is_kernels_only', 'submissions_disabled') if key in result}
     if operation == 'create_dataset':
@@ -299,7 +372,12 @@ def _sdk(operation, row):
     if operation == 'kernel_status':
         return _kernel_status(api, row, _field, _fetch_owner_kernel_metadata, _verify_owner_kernel_private)
     if operation == 'reconcile':
-        return {'ref': reconcile()}
+        try:
+            return {'ref': reconcile()}
+        except Exception as exc:
+            if _is_transient_transport_error(exc):
+                return {'unavailable': f'kaggle_transport_unavailable:{type(exc).__name__}'}
+            raise
     if operation == 'submit':
         if row['type'] == 'type_c':
             _verify_owner_kernel_private(api, row['kernel_ref'], row['kernel_version'])
@@ -322,33 +400,42 @@ def _sdk(operation, row):
                 }
             ref = reconcile()
         return {'ref': ref}
-    successes, selected = [], []
-    observed_selection_field = False
-    for submission in _submissions(api, competition):
-        ref = str(_field(submission, 'ref', default=''))
-        state = _state(_field(submission, 'status'))
-        raw = _field(submission, 'public_score', 'publicScore')
-        try:
-            score = float(raw)
-        except (TypeError, ValueError):
-            score = None
-        scored = state == 'ready' and score is not None and isfinite(score)
-        if operation == 'score' and ref == row['ref']:
-            return dict(ref=ref, status='scored' if scored else 'failed' if state in ('failed', 'ready') else 'pending',
-                        public_score=score if scored else None)
-        if operation == 'selection' and scored:
-            successes.append(ref)
-            flag = _field(submission, 'isSelectedForFinalScoring', 'is_selected_for_final_scoring')
-            observed_selection_field |= type(flag) is bool
-            if flag is True:
-                selected.append(ref)
-    if operation == 'selection':
-        data = dict(scored_refs=successes)
-        if observed_selection_field:
-            data.update(confirmed_refs=selected, confirmed_at=datetime.now(timezone.utc).timestamp(),
-                        evidence='Kaggle account submission selection field')
-        return data
-    return {}
+
+    def _scan_submissions():
+        successes, selected = [], []
+        observed_selection_field = False
+        for submission in _submissions(api, competition):
+            ref = str(_field(submission, 'ref', default=''))
+            state = _state(_field(submission, 'status'))
+            raw = _field(submission, 'public_score', 'publicScore')
+            try:
+                score = float(raw)
+            except (TypeError, ValueError):
+                score = None
+            scored = state == 'ready' and score is not None and isfinite(score)
+            if operation == 'score' and ref == row['ref']:
+                return dict(ref=ref, status='scored' if scored else 'failed' if state in ('failed', 'ready') else 'pending',
+                            public_score=score if scored else None)
+            if operation == 'selection' and scored:
+                successes.append(ref)
+                flag = _field(submission, 'isSelectedForFinalScoring', 'is_selected_for_final_scoring')
+                observed_selection_field |= type(flag) is bool
+                if flag is True:
+                    selected.append(ref)
+        if operation == 'selection':
+            data = dict(scored_refs=successes)
+            if observed_selection_field:
+                data.update(confirmed_refs=selected, confirmed_at=datetime.now(timezone.utc).timestamp(),
+                            evidence='Kaggle account submission selection field')
+            return data
+        return {}
+
+    try:
+        return _call_with_transient_retry(_scan_submissions)
+    except Exception as exc:
+        if _is_transient_transport_error(exc):
+            return {'unavailable': f'kaggle_transport_unavailable:{type(exc).__name__}'}
+        raise
 
 
 def _visible_kernel_source(api, ref, get_metadata):

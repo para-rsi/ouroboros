@@ -1,9 +1,13 @@
 /**
  * Gen 2 Headless-Safe Compaction Extension for Pi 1.8.0
  *
- * 1. Triggers proactive compaction on `turn_end` when context usage crosses
- *    the configured percentage threshold (default: 82% of contextWindow),
- *    without calling TUI-only `ctx.ui.*` APIs in headless mode.
+ * 1. Relies on Pi 1.8.0's native auto-compaction (`_compactBeforeNextAssistantResponse`
+ *    and `_checkCompaction` configured via `/scratch/pi/settings.json` with
+ *    `compaction: { enabled: true, reserveTokens, keepRecentTokens }`) instead of
+ *    calling manual `ctx.compact()` from `turn_end`. In Pi 1.8.0, `ctx.compact()`
+ *    invokes `AgentSession.compact()` -> `await this.abort()`, which immediately
+ *    aborts the active headless `-p` / `--mode json` agent loop before compaction
+ *    finishes writing the session.
  * 2. On `session_before_compact`, summarizes using the active session model
  *    (`ctx.model`) and appends a deterministic live snapshot of `/work/NOTES.md`,
  *    current best dev score, scored candidate IDs, and remaining research time.
@@ -12,11 +16,9 @@
 import * as fs from "node:fs";
 import * as net from "node:net";
 import { uuidv7 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
-const DEFAULT_COMPACT_PERCENT = 82;
-const COMPACT_COOLDOWN_TURNS = 4;
 const MAX_NOTES_BYTES = 4096;
 
 function getHostSockPath(): string {
@@ -110,44 +112,11 @@ async function buildPreservedStateBlock(): Promise<string> {
 }
 
 export default function (pi: ExtensionAPI) {
-	const compactPercent = Math.min(95, Math.max(50, Number(process.env.GEN2_COMPACT_PERCENT) || DEFAULT_COMPACT_PERCENT));
-	let turnsSinceCompact = COMPACT_COOLDOWN_TURNS;
-	let compactInFlight = false;
-
-	const triggerCompaction = (ctx: ExtensionContext, customInstructions?: string) => {
-		if (compactInFlight) return;
-		compactInFlight = true;
-		turnsSinceCompact = 0;
-		if (ctx.hasUI) {
-			ctx.ui.notify("Compaction started", "info");
-		}
-		ctx.compact({
-			customInstructions,
-			onComplete: () => {
-				compactInFlight = false;
-				if (ctx.hasUI) ctx.ui.notify("Compaction completed", "info");
-			},
-			onError: (err) => {
-				compactInFlight = false;
-				if (ctx.hasUI) ctx.ui.notify(`Compaction failed: ${err.message}`, "error");
-			},
-		});
-	};
-
-	pi.on("turn_end", (_event, ctx) => {
-		turnsSinceCompact += 1;
-		if (compactInFlight || turnsSinceCompact < COMPACT_COOLDOWN_TURNS) return;
-		const usage = ctx.getContextUsage();
-		if (!usage || usage.tokens === null || !usage.contextWindow) return;
-		const pct = usage.percent ?? (usage.tokens / usage.contextWindow) * 100;
-		if (pct >= compactPercent) {
-			triggerCompaction(
-				ctx,
-				"Preserve exact file paths, measured validation/dev scores, scored candidate IDs, failure causes, and current next experiment.",
-			);
-		}
-	});
-
+	// Never call manual ctx.compact() inside turn_end in headless (!ctx.hasUI) mode:
+	// Pi 1.8.0's AgentSession.compact() calls this.abort() and terminates `pi -p`
+	// before compaction completes. Native auto-compaction runs synchronously via
+	// settings.json (`compaction.enabled`, `reserveTokens`, `keepRecentTokens`)
+	// and fires `session_before_compact` below without aborting the agent loop.
 	pi.on("session_before_compact", async (event, ctx) => {
 		const model = ctx.model;
 		if (!model) return;

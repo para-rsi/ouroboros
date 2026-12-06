@@ -62,6 +62,8 @@ class Pi:
     subagent_model: str | None = None
     subagent_thinking: str | None = None
     subagent_name: str = "sol-worker"
+    compaction_reserve_tokens: int | None = None
+    compaction_keep_recent_tokens: int | None = None
 
     def __post_init__(self):
         if (not self.model or self.api not in ENDPOINT or type(self.context_window) is not int
@@ -74,10 +76,34 @@ class Pi:
                 or not isinstance(self.extensions, tuple)
                 or not all(isinstance(e, str) and e for e in self.extensions)
                 or (self.subagent_model is not None and (not isinstance(self.subagent_model, str) or not self.subagent_model))
-                or (self.subagent_thinking is not None and self.subagent_thinking not in THINKING_LEVELS)):
+                or (self.subagent_thinking is not None and self.subagent_thinking not in THINKING_LEVELS)
+                or (self.compaction_reserve_tokens is not None and (
+                    type(self.compaction_reserve_tokens) is not int
+                    or not 0 < self.compaction_reserve_tokens < self.context_window))
+                or (self.compaction_keep_recent_tokens is not None and (
+                    type(self.compaction_keep_recent_tokens) is not int
+                    or not 0 < self.compaction_keep_recent_tokens < self.context_window))):
             raise ValueError("invalid Pi context, output, vision, thinking, skills or subagent contract")
         if self.subagent_model is not None:
             identifier(self.subagent_name)
+
+    def compaction_settings(self) -> dict:
+        if self.compaction_reserve_tokens is not None:
+            reserve = self.compaction_reserve_tokens
+        else:
+            raw_reserve = (self.context_window * 18) // 100
+            rounded = (raw_reserve // 1000) * 1000 if raw_reserve >= 10000 else raw_reserve
+            reserve = max(1024, min(rounded, self.context_window // 2))
+        if self.compaction_keep_recent_tokens is not None:
+            keep_recent = self.compaction_keep_recent_tokens
+        else:
+            usable = max(1024, self.context_window - reserve)
+            keep_recent = min(20000, max(1024, usable // 4))
+        return {
+            "enabled": True,
+            "reserveTokens": int(reserve),
+            "keepRecentTokens": int(keep_recent),
+        }
 
     def _model_entry(self, model_id: str) -> dict:
         entry = {
@@ -106,6 +132,7 @@ class Pi:
         base = "http://127.0.0.1:17889" + ("" if self.api == "anthropic-messages" else "/v1")
         write_object(public / "models.json", {"providers": {"gen2": {
             "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": models}}})
+        write_object(public / "settings.json", {"compaction": self.compaction_settings()})
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
         if write_gm_memo:
             memo_path = public / "GM_MEMO.md"
