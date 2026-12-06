@@ -141,7 +141,11 @@ class Runner:
                 snapshot_sha=snap.get("host_git_sha"),
                 snapshot_path=snap.get("snapshot_path"),
                 best_candidate=best_candidate,
-                cuda_source=self.docker.cuda_source,
+                cuda_source=(
+                    self.docker.resolve_cuda_source()
+                    if hasattr(self.docker, "resolve_cuda_source")
+                    else self.docker.cuda_source
+                ),
             )
 
     def _check_extra_restore_receipt(self):

@@ -798,3 +798,44 @@ def test_b4_seal_artifact_sha256_dedup_and_final_selection_statuses(tmp_path):
     })
     conf = evaluate_final_selection_status(run_dir, deadline_utc=iso(3), now=now)
     assert conf["status"] == "confirmed" and conf["confirmed_submission_ids"] == ["sub-101", "sub-102"]
+
+
+def test_cross_host_snapshot_binds_cli_entrypoint_and_shared_cuda(tmp_path, monkeypatch):
+    import integrations.gen2_thin.box as box_mod
+
+    fake_disk4 = tmp_path / "disk4"
+    snap_box = fake_disk4 / "run/_host_snapshot/integrations/gen2_thin/box.py"
+    snap_cli = fake_disk4 / "run/_host_snapshot/integrations/gen2_thin/cli.py"
+    snap_ep = fake_disk4 / "run/_host_snapshot/docker/gen2-dev/entrypoint"
+    for p in (snap_box, snap_cli, snap_ep):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+        p.chmod(0o500)
+
+    monkeypatch.setattr(box_mod, "DISK4", fake_disk4)
+    monkeypatch.setattr(box_mod, "__file__", str(snap_box))
+
+    seen = []
+
+    class FakeRemoteDocker(box_mod.Docker):
+        def read(self, args, timeout=15):
+            if args[:2] == ("sh", "-c"):
+                return SimpleNamespace(returncode=0, stdout="1005:1005\n", stderr="")
+            if args[:2] == ("test", "-x") and str(box_mod.CUDA / "bin/nvcc") in args[2]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def call(self, *args, timeout=20):
+            seen.append(args)
+            return "c" * 64
+
+    remote = FakeRemoteDocker("gen2-dev:full", ssh=("ssh", "zengzhitao@172.28.4.52"),
+                              python_env=tmp_path / "ml-py311-full")
+    assert remote.resolve_cuda_source() == box_mod.SHARED_CUDA
+    remote.create("box-remote", ["true"], work=tmp_path, scratch=tmp_path, sockets=tmp_path,
+                  public={}, assets={}, limits=box_mod.Limits(4, 16, 2),
+                  lease={"gpu_uuid": "GPU-27779b79-0a8b-e967-5b6b-0f820aed10c8"})
+    args = seen[-1]
+    assert any(f"source={snap_cli},target=/usr/local/bin/rsi,readonly" in a for a in args)
+    assert any(f"source={snap_ep},target=/usr/local/bin/gen2-entrypoint,readonly" in a for a in args)
+    assert any(f"source={box_mod.SHARED_CUDA},target={box_mod.CUDA},readonly" in a for a in args)

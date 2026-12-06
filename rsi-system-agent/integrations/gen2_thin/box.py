@@ -10,7 +10,7 @@ import subprocess
 
 from gen2_harness.gpu_switch import Card
 
-from .boundary import CATALOG, CUDA, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
+from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
 
 DEFAULT_IMAGE = "gen2-dev:full"
 VLLM_IMAGE = "gen2-dev:vllm"
@@ -40,6 +40,20 @@ class Docker:
         self.image_profile = image_profile
         self._user = None
         self._resolved_python_env = None
+        self._resolved_cuda_source = None
+
+    def resolve_cuda_source(self):
+        if self.cuda_source is not None:
+            return Path(self.cuda_source)
+        if self._resolved_cuda_source is not None:
+            return self._resolved_cuda_source
+        has_local = (
+            (CUDA / "bin/nvcc").is_file() and os.access(CUDA / "bin/nvcc", os.X_OK)
+            if not self.ssh
+            else self.read(("test", "-x", str(CUDA / "bin/nvcc"))).returncode == 0
+        )
+        self._resolved_cuda_source = CUDA if has_local else SHARED_CUDA
+        return self._resolved_cuda_source
 
     def resolve_python_env(self):
         if self.python_env is not None:
@@ -115,13 +129,16 @@ class Docker:
                  (PI, str(PI), True),
                  (CATALOG, "/catalog/ASSET_CATALOG.json", True),
                  (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True)]
-        if not self.ssh:
-            cli_src = Path(__file__).resolve().parent / "cli.py"
-            if cli_src.is_file() and os.access(cli_src, os.X_OK):
-                binds.append((cli_src, "/usr/local/bin/rsi", True))
-            ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
-            if ep_src.is_file() and os.access(ep_src, os.X_OK):
-                binds.append((ep_src, "/usr/local/bin/gen2-entrypoint", True))
+        cli_src = Path(__file__).resolve().parent / "cli.py"
+        ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
+        for src, target in ((cli_src, "/usr/local/bin/rsi"), (ep_src, "/usr/local/bin/gen2-entrypoint")):
+            if not src.is_file():
+                continue
+            if not self.ssh:
+                if os.access(src, os.X_OK):
+                    binds.append((src, target, True))
+            elif src.resolve().is_relative_to(DISK4) and self.read(("test", "-x", str(src))).returncode == 0:
+                binds.append((src, target, True))
         if self.image_profile != "vllm":
             binds.append((self.resolve_python_env(), "/python-env", True))
         # Sort target paths by depth so parent mounts (e.g. /inputs/gen2) precede nested mounts (/inputs/gen2/inbox).
@@ -142,9 +159,7 @@ class Docker:
                 "-e", f"MKL_NUM_THREADS={blas_threads}"]
         if lease:
             if self.image_profile != "vllm":
-                source = self.cuda_source
-                if source is None:
-                    source = CUDA if self.read(("test", "-x", str(CUDA / "bin/nvcc"))).returncode == 0 else SHARED_CUDA
+                source = self.resolve_cuda_source()
                 if self.read(("test", "-x", str(source / "bin/nvcc"))).returncode:
                     raise RuntimeError("CUDA 12.9 devel is unavailable on the worker")
                 binds.append((source, str(CUDA), True))
