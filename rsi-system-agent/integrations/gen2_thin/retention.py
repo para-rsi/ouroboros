@@ -9,6 +9,23 @@ from integrations.gen2_ops._host import identifier, locked, read_object
 from .boundary import STATE, private_directory, writer
 
 
+def is_protected_trajectory(path, run_path=None):
+    """Return True if path is or overlaps a saved <run_dir>/trajectory/ archive."""
+    resolved = Path(path).resolve()
+    if "trajectory" in resolved.parts:
+        return True
+    if run_path:
+        traj = (Path(run_path) / "trajectory").resolve()
+        if resolved == traj or resolved.is_relative_to(traj) or traj.is_relative_to(resolved):
+            return True
+    return False
+
+
+def assert_not_trajectory(path, run_path=None):
+    if is_protected_trajectory(path, run_path=run_path):
+        raise ValueError("retention refuses to delete protected trajectory archive")
+
+
 def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
     private = private_directory(Path(state_base) / identifier(run_id))
     if type(top_k) is not int or top_k < 0:
@@ -17,6 +34,7 @@ def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
         state = read_object(private / "RUN.json", "run state")
         if state["run_id"] != run_id or not state.get("writer_exited_at") or state.get("box_stopped") is not True:
             raise ValueError("retention requires an exited writer and verified container stop")
+        run_path = Path(state["run_path"]) if state.get("run_path") else None
         host = private / "host"
         seal = read_object(host / "FINAL_SELECTION_RECEIPT.json", "seal")
         evals = [read_object(path, "eval") for path in (host / "eval").glob("*.json")]
@@ -47,6 +65,7 @@ def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
                 for area in ("promoted", "evidence"):
                     folder = host / area / cid
                     if folder.is_dir():
+                        assert_not_trajectory(folder, run_path=run_path)
                         shutil.rmtree(folder)
                 (host / "eval" / f"{cid}.json").unlink()
                 removed.append(cid)
@@ -55,11 +74,18 @@ def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
                     blob.unlink()
         if scratch and state["host"] == "gpu16" and state.get("scratch"):
             target = Path(state["scratch"]).resolve()
+            assert_not_trajectory(target, run_path=run_path)
             if target.parent != Path("/mnt/zt/local") or not target.name.startswith(f"gen2-{run_id}."):
                 raise ValueError("scratch path is outside this run")
             if target.exists():
                 shutil.rmtree(target)
-        return {"run_id": run_id, "preserved": sorted(keep), "removed": removed}
+        traj_dir = (run_path / "trajectory") if run_path else None
+        return {
+            "run_id": run_id,
+            "preserved": sorted(keep),
+            "removed": removed,
+            "trajectory_preserved": str(traj_dir) if traj_dir and traj_dir.is_dir() else None,
+        }
 
 
 def main():

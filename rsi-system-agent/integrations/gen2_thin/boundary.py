@@ -15,6 +15,7 @@ STATE = Path.home() / ".local/state/gen2-host"
 LOCAL = Path("/mnt/zt/local")
 DISK4 = Path("/mnt/zt/disk4")
 PYTHON_ENV = LOCAL / "runtimes/ml-py311"
+PYTHON_ENV_FULL = LOCAL / "runtimes/ml-py311-full"
 PI = DISK4 / "runtimes/pi-1.8.0"
 CATALOG = DISK4 / "asset-catalog/ASSET_CATALOG.json"
 CUDA = Path("/usr/local/cuda-12.9")

@@ -7,12 +7,15 @@ import socket
 import socketserver
 
 
-def relay(left, right):
+STREAM_TIMEOUT = 600
+
+
+def relay(left, right, *, timeout=STREAM_TIMEOUT):
     with selectors.DefaultSelector() as selector:
         selector.register(left, selectors.EVENT_READ, right)
         selector.register(right, selectors.EVENT_READ, left)
         while selector.get_map():
-            events = selector.select(timeout=180)
+            events = selector.select(timeout=timeout)
             if not events:
                 return
             for key, _ in events:
@@ -28,11 +31,11 @@ def relay(left, right):
 class Forward(socketserver.BaseRequestHandler):
     def handle(self):
         with socket.socket(socket.AF_UNIX) as upstream:
-            upstream.settimeout(180)
-            self.request.settimeout(180)
+            upstream.settimeout(STREAM_TIMEOUT)
+            self.request.settimeout(STREAM_TIMEOUT)
             try:
                 upstream.connect(self.server.socket_path)
-                relay(self.request, upstream)
+                relay(self.request, upstream, timeout=STREAM_TIMEOUT)
             except OSError:
                 pass
 

@@ -29,9 +29,10 @@ from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore
 from integrations.gen2_thin.assets import Assets
 from integrations.gen2_thin.boundary import DISK4, LOCAL, SHARED_CUDA
-from integrations.gen2_thin.box import DEFAULT_IMAGE, Docker, Limits
-from integrations.gen2_thin.egress_gate import EgressGate, host_addresses
+from integrations.gen2_thin.box import DEFAULT_IMAGE, VLLM_IMAGE, Docker, Limits
+from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate, host_addresses
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, UnixHTTPConnection, serve
+from integrations.gen2_thin.retention import assert_not_trajectory, clean as retention_clean
 from integrations.gen2_thin.service import Host, HostSocket
 from scripts.gen2_cluster_supervisor import thin_box_sockets
 from scripts.gen2_run import fixture_budget
@@ -61,7 +62,7 @@ def check(name, test):
     print(json.dumps(rows[-1]), flush=True)
 
 def curl(url, *, proxy=False, success=False):
-    command = ["curl", "-q", "-sS", "-f", "--connect-timeout", "2", "--max-time", "8", "-I", url,
+    command = ["curl", "-q", "-sS", "-f", "--connect-timeout", "4", "--max-time", "15", "-I", url,
                "--noproxy", "" if proxy else "*"]
     if proxy:
         command.extend(["--proxy", "http://127.0.0.1:17888"])
@@ -69,7 +70,7 @@ def curl(url, *, proxy=False, success=False):
     assert (result.returncode == 0) == success, result.stderr
     if not success and proxy:
         assert "403" in result.stderr, result.stderr
-    return result.stdout.splitlines()[-1] if success else "refused"
+    return result.stdout.splitlines()[0] if (success and result.stdout.splitlines()) else "refused"
 
 def raw_connect(target):
     with socket.create_connection(("127.0.0.1", 17888), timeout=4) as conn:
@@ -218,8 +219,41 @@ def torch_compile():
     assert not torch.cuda.is_available() and torch.cuda.device_count() == 0
     return f"{torch.__version__}; CPU compile; CUDA hidden"
 
+def tmp_and_tmux():
+    p_tmp = Path("/tmp/gen2-probe-hardcoded.txt")
+    p_vtmp = Path("/var/tmp/gen2-probe-vartmp.txt")
+    p_tmp.write_text("ok-tmp")
+    p_vtmp.write_text("ok-vartmp")
+    assert p_tmp.read_text() == "ok-tmp" and p_vtmp.read_text() == "ok-vartmp"
+    p_tmp.unlink()
+    p_vtmp.unlink()
+    run("tmux", "new-session", "-d", "-s", "gen2probe", "sleep 2")
+    sessions = run("tmux", "list-sessions", "-F", "#{session_name}")
+    assert "gen2probe" in sessions.splitlines(), sessions
+    run("tmux", "kill-session", "-t", "gen2probe")
+    return f"writable /tmp & /var/tmp; {run('tmux', '-V')} session ok"
+
+def multicore_blas():
+    openblas = int(os.environ.get("OPENBLAS_NUM_THREADS", "0"))
+    mkl = int(os.environ.get("MKL_NUM_THREADS", "0"))
+    assert openblas > 1 and mkl > 1, (openblas, mkl)
+    return f"OPENBLAS_NUM_THREADS={openblas}, MKL_NUM_THREADS={mkl}"
+
+def ml_full_imports():
+    mods = ["sklearn", "lightgbm", "xgboost", "catboost", "statsmodels", "numba",
+            "shap", "albumentations", "trl", "faiss", "librosa", "pptx", "torch"]
+    loaded = {}
+    for name in mods:
+        m = __import__(name)
+        loaded[name] = getattr(m, "__version__", "ok")
+    import torch
+    return f"13/13 imports ok; torch={torch.__version__} (cuda={torch.version.cuda})"
+
 if mode == "live":
     check("zero_secrets_live", zero_secrets)
+    check("domestic_direct_tuna_pypi", lambda: curl("https://pypi.tuna.tsinghua.edu.cn/simple/", proxy=True, success=True))
+    check("overseas_huggingface_via_17891", lambda: curl("https://huggingface.co/robots.txt", proxy=True, success=True))
+    check("overseas_github_via_17891", lambda: curl("https://github.com/robots.txt", proxy=True, success=True))
     check("public_https_via_17891", lambda: curl("https://pypi.org/simple/", proxy=True, success=True))
     check("public_http_via_17891", lambda: curl("http://archive.ubuntu.com/ubuntu/dists/jammy/InRelease", proxy=True, success=True))
     check("direct_public_denied", lambda: curl("https://pypi.org/simple/"))
@@ -228,7 +262,8 @@ if mode == "live":
         check("direct_worker_denied", lambda: curl(f"http://{worker_ip}/"))
     check("direct_rfc1918_denied", lambda: curl("http://172.28.4.3:4000/"))
     denied_targets = [f"{host_ip}:443", "172.28.4.3:4000", "127.0.0.1:443", "[::1]:443", "169.254.169.254:80",
-                      "pypi.org:17890", "pypi.org:7890", "www.example.com:443"]
+                      "localhost:443", "harbor-contest.4pd.io:443", "svc.internal:443",
+                      "pypi.org:17890", "pypi.org:17891", "pypi.org:7890", "blocked.example.com:443"]
     if worker_ip != host_ip and f"{worker_ip}:443" not in denied_targets:
         denied_targets.insert(1, f"{worker_ip}:443")
     for address in denied_targets:
@@ -246,6 +281,9 @@ else:
     if worker_ip != host_ip:
         check("replay_worker_denied", lambda: curl(f"http://{worker_ip}/"))
     check("ownership_and_cache", owner)
+    check("tmp_and_tmux", tmp_and_tmux)
+    check("multicore_blas", multicore_blas)
+    check("ml_py311_full_imports", ml_full_imports)
     check("gcc", compiler)
     check("bash_process_substitution", lambda: run("bash", "-c", "diff <(echo a) <(echo a)"))
     check("localhost", localhost)
@@ -258,6 +296,37 @@ else:
     check("rsi_cli_replay", rsi_cli)
     check("pi_version", lambda: run("pi", "--version"))
 sys.exit(0 if all(row["ok"] for row in rows) else 1)
+"""
+
+VLLM_CHECK_SCRIPT = r"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+expected_uid, expected_gid = int(sys.argv[1]), int(sys.argv[2])
+assert (os.getuid(), os.getgid()) == (expected_uid, expected_gid), (os.getuid(), os.getgid())
+p_tmp = Path("/tmp/gen2-vllm-tmp.txt")
+p_vtmp = Path("/var/tmp/gen2-vllm-vartmp.txt")
+p_tmp.write_text("vllm-ok")
+p_vtmp.write_text("vllm-vok")
+assert p_tmp.read_text() == "vllm-ok" and p_vtmp.read_text() == "vllm-vok"
+p_tmp.unlink()
+p_vtmp.unlink()
+import vllm, torch
+tmux_v = subprocess.check_output(["tmux", "-V"], text=True).strip()
+subprocess.run(["tmux", "new-session", "-d", "-s", "vllmprobe", "sleep 2"], check=True)
+subprocess.run(["tmux", "kill-session", "-t", "vllmprobe"], check=True)
+rsi_help = subprocess.check_output(["rsi", "--help"], text=True).splitlines()[0]
+print(json.dumps({
+    "ok": True,
+    "uid_gid": f"{os.getuid()}:{os.getgid()}",
+    "python": sys.version.split()[0],
+    "vllm": getattr(vllm, "__version__", "ok"),
+    "torch": torch.__version__,
+    "cuda_ver": torch.version.cuda,
+    "tmux": tmux_v,
+    "rsi": rsi_help,
+    "openblas": os.environ.get("OPENBLAS_NUM_THREADS"),
+}))
 """
 
 
@@ -341,7 +410,19 @@ def box_probe(roots, image, use_cuda, *, worker="gpu16"):
                             Assets(host_private, worker, {}), run_until, 1, live=(mode == "live"))
             host_sock = state_root / "host.sock"
             egress_sock = state_root / "egress.sock"
-            egress_svc = serve(EgressGate(egress_sock, ["pypi.org", "archive.ubuntu.com"])) if mode == "live" else nullcontext()
+            egress_audit = host_private / f"egress-audit-{worker}.jsonl"
+            egress_audit.unlink(missing_ok=True)
+            egress_svc = (
+                serve(EgressGate(
+                    egress_sock,
+                    domains=None,
+                    blocked_domains=("blocked.example.com",),
+                    direct_domains=DEFAULT_DIRECT_DOMAINS,
+                    audit_log=egress_audit,
+                ))
+                if mode == "live"
+                else nullcontext()
+            )
             with serve(HostSocket(host_sock, host_obj)), egress_svc, tempfile.TemporaryFile() as log:
                 with thin_box_sockets(state_root, worker) as (worker_sockets, tunnel_up):
                     remote_socket_dir = worker_sockets if worker != "gpu16" else None
@@ -368,6 +449,30 @@ def box_probe(roots, image, use_cuda, *, worker="gpu16"):
                         if not output.strip() or not any(row["name"] == ("public_https_via_17891" if mode == "live"
                                                                           else "pi_version") for row in checks):
                             checks.append({"name": mode + "_box_entry", "ok": False, "detail": output[-1200:]})
+                        if mode == "live" and egress_audit.is_file():
+                            audit_rows = [json.loads(ln) for ln in egress_audit.read_text().splitlines() if ln.strip()]
+                            by_host = {}
+                            for arow in audit_rows:
+                                by_host.setdefault(arow["host"], []).append(arow)
+                            tuna_ok = any(r["route"] == "direct" and r["status"] == 200
+                                          for r in by_host.get("pypi.tuna.tsinghua.edu.cn", ()))
+                            hf_ok = any(r["route"] == "proxy_17891" and r["status"] == 200
+                                        for r in by_host.get("huggingface.co", ()))
+                            gh_ok = any(r["route"] == "proxy_17891" and r["status"] == 200
+                                        for r in by_host.get("github.com", ()))
+                            denied_ok = any(r["route"] == "denied" and r["status"] == 403
+                                            for r in by_host.get("blocked.example.com", ()))
+                            checks.append({
+                                "name": "smart_split_routing_audit_receipt",
+                                "ok": bool(tuna_ok and hf_ok and gh_ok and denied_ok),
+                                "detail": {
+                                    "pypi.tuna.tsinghua.edu.cn": by_host.get("pypi.tuna.tsinghua.edu.cn", [])[:2],
+                                    "huggingface.co": by_host.get("huggingface.co", [])[:2],
+                                    "github.com": by_host.get("github.com", [])[:2],
+                                    "blocked.example.com": by_host.get("blocked.example.com", [])[:2],
+                                    "total_audit_rows": len(audit_rows),
+                                },
+                            })
                         if mode == "replay":
                             receipt = work_path / "owner-receipt"
                             assert receipt.is_file() and (receipt.stat().st_uid, receipt.stat().st_gid) == (gpu16_uid, gpu16_gid)
@@ -481,6 +586,58 @@ def subscription_probe(root):
              "detail": {"requests": events, "reserved_values_usd": [row["reserved"] for row in budget_history]}}]
 
 
+def vllm_probe(roots, vllm_image, *, worker="gpu16"):
+    ssh = () if worker == "gpu16" else SITES[worker].ssh
+    docker = Docker(vllm_image, ssh=ssh, image_profile="vllm")
+    worker_uid, worker_gid = docker.worker_user()
+    started = time.monotonic()
+    work_ctx = tempfile.TemporaryDirectory(prefix="gen2-vllm-work-", dir=DISK4)
+    work_path = Path(work_ctx.name)
+    state_root = roots / "vllm-sockets"
+    state_root.mkdir(mode=0o700, exist_ok=True)
+    scratch = None
+    try:
+        (work_path / "vllm_probe.py").write_text(VLLM_CHECK_SCRIPT)
+        name = "gen2-vllm-probe-" + uuid4().hex[:12]
+        scratch = docker.stage_scratch(name)
+        with tempfile.TemporaryFile() as log, thin_box_sockets(state_root, worker) as (worker_sockets, tunnel_up):
+            assert tunnel_up(), "vllm control tunnel down"
+            container = name
+            try:
+                container = docker.create(
+                    name,
+                    ["timeout", "--kill-after=4s", "60s", "python", "/work/vllm_probe.py",
+                     str(worker_uid), str(worker_gid)],
+                    work=work_path, scratch=scratch, sockets=worker_sockets, public={}, assets={},
+                    limits=Limits(4, 16, 2), lease=None,
+                )
+                rc = docker.attach(container, log).wait(timeout=70)
+                log.seek(0)
+                output = log.read().decode(errors="replace").strip()
+                parsed = None
+                for line in reversed(output.splitlines()):
+                    try:
+                        parsed = json.loads(line)
+                        break
+                    except ValueError:
+                        continue
+                ok = rc == 0 and isinstance(parsed, dict) and parsed.get("ok") is True
+                return [{"name": f"vllm_overlay_smoke_{worker}", "ok": ok,
+                         "seconds": round(time.monotonic() - started, 3),
+                         "detail": parsed if ok else output[-1200:]}]
+            finally:
+                inspected = docker.stop(container)
+                if inspected in {"not_running", "removed"}:
+                    docker.remove(container)
+    except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError) as error:
+        return [{"name": f"vllm_overlay_smoke_{worker}", "ok": False,
+                 "seconds": round(time.monotonic() - started, 3), "detail": str(error)}]
+    finally:
+        if scratch is not None:
+            docker.remove_scratch(scratch)
+        work_ctx.cleanup()
+
+
 def traffic_probe(root, image):
     run = root / "traffic"
     state = root / "authority"
@@ -491,14 +648,61 @@ def traffic_probe(root, image):
                              "--delivery-timeout", "60", "--cpus", "4", "--memory-gib", "16", "--shm-gib", "2"],
                             capture_output=True, text=True, timeout=210)
     detail = json.loads(result.stdout) if result.returncode == 0 else result.stderr.strip()
-    return [{"name": "native_pi_traffic_arm_b_rsi_cli_and_blackout", "ok": result.returncode == 0,
-             "seconds": round(time.monotonic() - started, 3), "detail": detail}]
+    checks = [{"name": "native_pi_traffic_arm_b_rsi_cli_and_blackout", "ok": result.returncode == 0,
+               "seconds": round(time.monotonic() - started, 3), "detail": detail}]
+    if result.returncode == 0:
+        # Verify LIVE_PROGRESS.log, --watch, durable trajectory archive, and retention protection
+        try:
+            live_log = run / "LIVE_PROGRESS.log"
+            live_status = run / "LIVE_STATUS.json"
+            assert live_log.is_file() and live_log.stat().st_size > 0, "LIVE_PROGRESS.log missing/empty"
+            assert live_status.is_file(), "LIVE_STATUS.json missing"
+            watch_res = subprocess.run(
+                [sys.executable, "-B", str(REPO / "scripts/gen2_run.py"),
+                 "--watch", str(run), "--state-root", str(state), "--no-follow"],
+                capture_output=True, text=True, timeout=15, check=True,
+            )
+            assert "Gen2 Watch:" in watch_res.stdout and "[EVAL]" in watch_res.stdout, watch_res.stdout
+            traj = run / "trajectory"
+            required = ("TRAJECTORY.md", "manifest.json", "pi-session.jsonl", "pi-events.jsonl",
+                        "LIVE_PROGRESS.log", "eval-ledger.jsonl", "model-relay-summary.jsonl",
+                        "NOTES.md", "FINAL_SELECTION_RECEIPT.json", "BOARD_SUMMARY.json")
+            missing = [f for f in required if not (traj / f).is_file()]
+            assert not missing, f"missing trajectory files: {missing}"
+            assert (traj / "candidate_diffs").is_dir(), "candidate_diffs dir missing"
+            manifest = read_object(traj / "manifest.json", "trajectory manifest")
+            assert manifest["file_count"] >= len(required) - 1
+            # Verify retention refuses to delete trajectory/ and clean() preserves it
+            refused = False
+            try:
+                assert_not_trajectory(traj, run_path=run)
+            except ValueError:
+                refused = True
+            assert refused, "assert_not_trajectory did not refuse trajectory/"
+            clean_res = retention_clean(run.name, state, top_k=1)
+            assert clean_res["trajectory_preserved"] == str(traj) and (traj / "TRAJECTORY.md").is_file()
+            checks.append({
+                "name": "live_progress_watch_trajectory_and_retention_protection",
+                "ok": True,
+                "detail": {
+                    "live_progress_bytes": live_log.stat().st_size,
+                    "watch_first_line": watch_res.stdout.splitlines()[0],
+                    "trajectory_dir": str(traj),
+                    "trajectory_files": manifest["file_count"],
+                    "candidate_diffs": sorted(p.name for p in (traj / "candidate_diffs").iterdir()),
+                    "retention_trajectory_preserved": clean_res["trajectory_preserved"],
+                },
+            })
+        except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as err:
+            checks.append({"name": "live_progress_watch_trajectory_and_retention_protection", "ok": False, "detail": str(err)})
+    return checks
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", choices=tuple(SITES), default="gpu16")
     parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--vllm-image", default=None)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
@@ -509,17 +713,19 @@ def main():
     persistent.mkdir(mode=0o700, exist_ok=True)
     ssh = () if args.worker == "gpu16" else SITES[args.worker].ssh
     # Unix socket paths stay short. Frozen Traffic receipts stay readable after the probe.
-    with tempfile.TemporaryDirectory(prefix="g2p-", dir="/tmp") as directory, ThreadPoolExecutor(3) as pool:
+    with tempfile.TemporaryDirectory(prefix="g2p-", dir="/tmp") as directory, ThreadPoolExecutor(4) as pool:
         root = Path(directory)
         fixture_root = root / "fixtures"
         fixture_root.mkdir()
         boxes = pool.submit(box_probe, root, args.image, not args.cpu, worker=args.worker)
         extra = []
+        if args.vllm_image:
+            extra.append(("vllm_overlay", pool.submit(vllm_probe, root, args.vllm_image, worker=args.worker)))
         if args.worker == "gpu16":
-            extra = [
+            extra.extend([
                 ("subscription_fixture", pool.submit(subscription_probe, fixture_root)),
                 ("traffic_fixture", pool.submit(traffic_probe, persistent, args.image)),
-            ]
+            ])
         checks, cuda = boxes.result()
         for name, future in extra:
             try:

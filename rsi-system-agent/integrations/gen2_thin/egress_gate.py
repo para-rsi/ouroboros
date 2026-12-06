@@ -1,6 +1,7 @@
-"""GPU16 public egress through the Yunti download listener."""
+"""GPU16 public egress with unconditional LAN/host wall and Direct/17891 split routing."""
 
 from contextlib import suppress
+from dataclasses import dataclass
 from http.client import parse_headers
 import io
 import ipaddress
@@ -10,13 +11,37 @@ import re
 import socket
 from socketserver import BaseRequestHandler, ThreadingUnixStreamServer
 import subprocess
+from threading import Lock
+import time
 from urllib.parse import urlsplit
 
-from .egress_shim import relay
+from .egress_shim import STREAM_TIMEOUT, relay
 
 UPSTREAM = ("127.0.0.1", 17891)
+FORBIDDEN_PORTS = frozenset({17890, 17891, 7890})
 MAX_HEADER = 32768
 DOMAIN = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", re.ASCII)
+INTERNAL_SUFFIXES = ("localhost", ".local", ".internal", ".4pd.io", ".lan", ".home.arpa")
+DEFAULT_DIRECT_DOMAINS = (
+    "*.cn",
+    "mirrors.tuna.tsinghua.edu.cn",
+    "pypi.tuna.tsinghua.edu.cn",
+    "mirrors.aliyun.com",
+    "mirrors.ustc.edu.cn",
+    "hf-mirror.com",
+    "*.aliyuncs.com",
+    "*.tencent.com",
+    "*.baidu.com",
+    "*.huaweicloud.com",
+    "*.volces.com",
+)
+
+
+@dataclass(frozen=True)
+class Route:
+    mode: str  # "direct" | "proxy_17891" | "proxy_17891_fallback"
+    host: str
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
 
 
 def host_addresses():
@@ -51,81 +76,271 @@ def target(method, raw):
     return url.hostname, port, path + ("?" + url.query if url.query else "")
 
 
-def approved_address(host, port, domains, ports, denied, resolve=socket.getaddrinfo):
-    if port not in ports or port in {17890, 17891, 7890}:
+def domain_matches(host, patterns):
+    host = host.casefold().rstrip(".")
+    for raw in patterns:
+        pattern = raw.casefold().rstrip(".")
+        if not pattern:
+            continue
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            if host.endswith(suffix):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
+def is_internal_host(host):
+    host = host.casefold().rstrip(".")
+    for suffix in INTERNAL_SUFFIXES:
+        bare = suffix.lstrip(".")
+        if host == bare or host.endswith("." + bare):
+            return True
+    return False
+
+
+def _is_disallowed_ip(ip, denied):
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or bool(getattr(ip, "ipv4_mapped", None))
+        or ip in denied
+    )
+
+
+def _parse_literal_ip(host):
+    try:
+        return ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return None
+
+
+def resolve_route(
+    host,
+    port,
+    *,
+    allowed_domains=None,
+    blocked_domains=(),
+    direct_domains=DEFAULT_DIRECT_DOMAINS,
+    ports=(80, 443),
+    denied=frozenset(),
+    resolve=socket.getaddrinfo,
+):
+    """Apply Step A security wall, then Step B Direct vs 17891 split routing."""
+    if port not in ports or port in FORBIDDEN_PORTS:
         raise PermissionError("destination port refused")
-    if not DOMAIN.fullmatch(host) or not any(
-            host == domain or (domain.startswith("*.") and host.endswith(domain[1:])) for domain in domains):
+    normalized = host.casefold().rstrip(".")
+    literal = _parse_literal_ip(normalized)
+    if literal is not None:
+        if _is_disallowed_ip(literal, denied):
+            raise PermissionError("destination address refused")
+        if blocked_domains and domain_matches(str(literal), blocked_domains):
+            raise PermissionError("destination host blocked")
+        if allowed_domains and not domain_matches(str(literal), allowed_domains):
+            raise PermissionError("destination host refused")
+        mode = "direct" if (direct_domains and domain_matches(str(literal), direct_domains)) else "proxy_17891"
+        return Route(mode, str(literal), literal)
+
+    if not DOMAIN.fullmatch(normalized) or "." not in normalized:
         raise PermissionError("destination host refused")
-    answers = list(dict.fromkeys(ipaddress.ip_address(row[4][0])
-                                for row in resolve(host, port, type=socket.SOCK_STREAM)))
-    if not answers or any(not ip.is_global or ip.is_multicast or ip in denied
-                          or getattr(ip, "ipv4_mapped", None) for ip in answers):
+    if is_internal_host(normalized):
+        raise PermissionError("internal host refused")
+    if blocked_domains and domain_matches(normalized, blocked_domains):
+        raise PermissionError("destination host blocked")
+    if allowed_domains and not domain_matches(normalized, allowed_domains):
+        raise PermissionError("destination host refused")
+
+    # Guard against host/LAN rebinding via local DNS without failing overseas domains on DNS errors.
+    answers = []
+    try:
+        answers = list(dict.fromkeys(
+            ipaddress.ip_address(row[4][0])
+            for row in resolve(normalized, port, type=socket.SOCK_STREAM)
+        ))
+    except OSError:
+        answers = []
+    if any(_is_disallowed_ip(ip, denied) for ip in answers):
         raise PermissionError("destination address refused")
-    # DNS is resolved once. A literal CONNECT prevents the upstream proxy from resolving it again.
+
+    if direct_domains and domain_matches(normalized, direct_domains):
+        ip = next((addr for addr in answers if addr.version == 4), answers[0] if answers else None)
+        if ip is not None:
+            return Route("direct", normalized, ip)
+        return Route("proxy_17891_fallback", normalized, None)
+    return Route("proxy_17891", normalized, None)
+
+
+def approved_address(host, port, domains, ports, denied, resolve=socket.getaddrinfo):
+    """Legacy allowlist + single-IP resolver preserved for existing unit callers."""
+    if port not in ports or port in FORBIDDEN_PORTS:
+        raise PermissionError("destination port refused")
+    normalized = host.casefold().rstrip(".")
+    if not DOMAIN.fullmatch(normalized) or is_internal_host(normalized) or not domain_matches(normalized, domains):
+        raise PermissionError("destination host refused")
+    answers = list(dict.fromkeys(
+        ipaddress.ip_address(row[4][0])
+        for row in resolve(normalized, port, type=socket.SOCK_STREAM)
+    ))
+    if not answers or any(_is_disallowed_ip(ip, denied) for ip in answers):
+        raise PermissionError("destination address refused")
     return next((ip for ip in answers if ip.version == 4), answers[0])
+
+
+def _open_via_17891(host, port, upstream_addr=UPSTREAM):
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    sock = socket.create_connection(upstream_addr, timeout=15)
+    try:
+        sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+        line, _ = read_head(sock)
+        if line.split(" ", 2)[1] != "200":
+            raise ConnectionError(f"upstream proxy returned {line}")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _send_origin_request(upstream, method, host, port, path, headers):
+    name = host if port == 80 else f"{host}:{port}"
+    keep = {"accept", "accept-encoding", "if-modified-since", "if-none-match", "range", "user-agent"}
+    request = f"{method} {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n"
+    request += "".join(
+        f"{key}: {value}\r\n"
+        for key, value in headers.items()
+        if key.lower() in keep and "\r" not in value and "\n" not in value
+    )
+    upstream.sendall((request + "\r\n").encode("latin-1"))
 
 
 class EgressRequest(BaseRequestHandler):
     def handle(self):
         self.request.settimeout(15)
         code = 403
+        method, host, port = "", "", 0
+        used_route = "denied"
+        fallback = False
+        err_note = None
         try:
             line, raw_headers = read_head(self.request)
             method, raw, protocol = line.split(" ")
             if method not in {"CONNECT", "GET", "HEAD"} or protocol not in {"HTTP/1.0", "HTTP/1.1"}:
-                raise PermissionError
+                raise PermissionError("method refused")
             host, port, path = target(method, raw)
             headers = parse_headers(io.BytesIO(raw_headers))
             if (headers.get("Transfer-Encoding") or headers.get_all("Content-Length", []) not in ([], ["0"])
                     or headers.defects):
-                raise ValueError
-            ip = approved_address(host, port, self.server.domains, self.server.ports,
-                                  self.server.denied, self.server.resolve)
-            authority = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+                raise ValueError("invalid headers")
+            route = resolve_route(
+                host,
+                port,
+                allowed_domains=self.server.domains,
+                blocked_domains=self.server.blocked_domains,
+                direct_domains=self.server.direct_domains,
+                ports=self.server.ports,
+                denied=self.server.denied,
+                resolve=self.server.resolve,
+            )
             code = 502
-            with socket.create_connection(UPSTREAM, timeout=15) as upstream:
-                upstream.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
-                line, _ = read_head(upstream)
-                if line.split(" ", 2)[1] != "200":
-                    raise ConnectionError
+            upstream = None
+            if route.mode == "direct" and route.ip is not None:
+                try:
+                    upstream = socket.create_connection((str(route.ip), port), timeout=15)
+                    used_route = "direct"
+                except OSError:
+                    fallback = True
+                    used_route = "proxy_17891_fallback"
+                    upstream = _open_via_17891(route.host, port, self.server.upstream)
+            else:
+                fallback = route.mode == "proxy_17891_fallback"
+                used_route = route.mode
+                upstream = _open_via_17891(route.host, port, self.server.upstream)
+
+            with upstream:
                 if method == "CONNECT":
                     self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 else:
-                    # Forward one bodyless origin request. The client opens a new checked connection for redirects.
-                    name = host if port == 80 else f"{host}:{port}"
-                    keep = {"accept", "accept-encoding", "if-modified-since", "if-none-match",
-                            "range", "user-agent"}
-                    request = f"{method} {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n"
-                    request += "".join(f"{key}: {value}\r\n" for key, value in headers.items()
-                                       if key.lower() in keep and "\r" not in value and "\n" not in value)
-                    upstream.sendall((request + "\r\n").encode("latin-1"))
+                    _send_origin_request(upstream, method, route.host, port, path, headers)
                 code = None
-                self.request.settimeout(180)
-                upstream.settimeout(180)
+                self.request.settimeout(self.server.stream_timeout)
+                upstream.settimeout(self.server.stream_timeout)
                 if method == "CONNECT":
-                    relay(self.request, upstream)
+                    relay(self.request, upstream, timeout=self.server.stream_timeout)
                 else:
                     while data := upstream.recv(65536):
                         self.request.sendall(data)
-        except (OSError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError) as exc:
+            err_note = str(exc) or type(exc).__name__
             if code:
                 with suppress(OSError):
-                    self.request.sendall(f"HTTP/1.1 {code} Proxy Refused\r\nConnection: close\r\n"
-                                         "Content-Length: 0\r\n\r\n".encode("ascii"))
+                    self.request.sendall(
+                        f"HTTP/1.1 {code} Proxy Refused\r\nConnection: close\r\n"
+                        "Content-Length: 0\r\n\r\n".encode("ascii")
+                    )
+        finally:
+            self.server.record_audit({
+                "timestamp": round(time.time(), 3),
+                "method": method,
+                "host": host.casefold() if host else "",
+                "port": port,
+                "route": used_route,
+                "status": 200 if code is None else code,
+                "fallback": fallback,
+                "error": err_note,
+            })
+
+
+def _validate_domain_list(items, label):
+    normalized = tuple(item.casefold().rstrip(".") for item in items)
+    if any(not DOMAIN.fullmatch(item.removeprefix("*.")) for item in normalized):
+        raise ValueError(f"invalid {label} pattern")
+    return normalized
 
 
 class EgressGate(ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, domains, *, ports=(80, 443), resolve=socket.getaddrinfo, denied=None):
-        self.domains = tuple(domain.casefold() for domain in domains)
-        if not self.domains or any(not DOMAIN.fullmatch(domain.removeprefix("*.")) for domain in self.domains):
-            raise ValueError("live egress requires a frozen public domain allowlist")
+    def __init__(
+        self,
+        path,
+        domains=None,
+        *,
+        blocked_domains=(),
+        direct_domains=DEFAULT_DIRECT_DOMAINS,
+        ports=(80, 443),
+        resolve=socket.getaddrinfo,
+        denied=None,
+        audit_log=None,
+        upstream=UPSTREAM,
+        stream_timeout=STREAM_TIMEOUT,
+    ):
+        self.domains = _validate_domain_list(domains, "allowed domain") if domains else ()
+        self.blocked_domains = _validate_domain_list(blocked_domains, "blocked domain") if blocked_domains else ()
+        self.direct_domains = _validate_domain_list(direct_domains, "direct domain") if direct_domains else ()
         self.ports = frozenset(ports)
-        if self.ports & {17890, 17891, 7890} or not all(type(p) is int and 0 < p < 65536 for p in self.ports):
+        if self.ports & FORBIDDEN_PORTS or not all(type(p) is int and 0 < p < 65536 for p in self.ports):
             raise ValueError("invalid egress ports")
         self.resolve = resolve
         self.denied = host_addresses() if denied is None else denied
+        self.audit_log = Path(audit_log) if audit_log is not None else None
+        self.upstream = upstream
+        self.stream_timeout = stream_timeout
+        self._audit_lock = Lock()
+        self.audit_records = []
         super().__init__(str(path), EgressRequest)
         Path(path).chmod(0o600)
+
+    def record_audit(self, row):
+        with self._audit_lock:
+            self.audit_records.append(row)
+            if len(self.audit_records) > 2000:
+                del self.audit_records[:500]
+            if self.audit_log is not None:
+                with suppress(OSError):
+                    self.audit_log.parent.mkdir(parents=True, exist_ok=True)
+                    with self.audit_log.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")

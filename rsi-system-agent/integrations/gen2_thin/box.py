@@ -10,9 +10,11 @@ import subprocess
 
 from gen2_harness.gpu_switch import Card
 
-from .boundary import CATALOG, CUDA, PI, PYTHON_ENV, SHARED_CUDA, mount_arg
+from .boundary import CATALOG, CUDA, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
 
-DEFAULT_IMAGE = "gen2-dev:batch2-jammy"
+DEFAULT_IMAGE = "gen2-dev:full"
+VLLM_IMAGE = "gen2-dev:vllm"
+IMAGE_PROFILES = {"full": DEFAULT_IMAGE, "vllm": VLLM_IMAGE}
 FULL_ID = re.compile(r"[0-9a-f]{64}")
 
 
@@ -29,10 +31,37 @@ class Limits:
 
 
 class Docker:
-    def __init__(self, image, *, ssh=(), cuda_source=None):
+    def __init__(self, image, *, ssh=(), cuda_source=None, python_env=None, image_profile="full"):
+        if image_profile not in IMAGE_PROFILES:
+            raise ValueError(f"unsupported image profile: {image_profile}")
         self.image, self.ssh = image, tuple(ssh)
         self.cuda_source = cuda_source
+        self.python_env = Path(python_env) if python_env is not None else None
+        self.image_profile = image_profile
         self._user = None
+        self._resolved_python_env = None
+
+    def resolve_python_env(self):
+        if self.python_env is not None:
+            return self.python_env
+        if self._resolved_python_env is not None:
+            return self._resolved_python_env
+        full_py = PYTHON_ENV_FULL / "bin/python"
+        has_full = full_py.is_file() if not self.ssh else (self.read(("test", "-x", str(full_py))).returncode == 0)
+        self._resolved_python_env = PYTHON_ENV_FULL if has_full else PYTHON_ENV
+        return self._resolved_python_env
+
+    def ensure_scratch_tmp(self, scratch):
+        scratch = Path(scratch)
+        tmp_dir, var_tmp = scratch / "tmp", scratch / "var-tmp"
+        if not self.ssh:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            var_tmp.mkdir(parents=True, exist_ok=True)
+        else:
+            result = self.read(("mkdir", "-p", str(tmp_dir), str(var_tmp)))
+            if result.returncode:
+                raise RuntimeError("failed to prepare writable /tmp and /var/tmp in worker scratch")
+        return tmp_dir, var_tmp
 
     def worker_user(self):
         if self._user is not None:
@@ -67,12 +96,18 @@ class Docker:
         return self.call("image", "inspect", "--format", "{{.Id}}", self.image)
 
     def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None):
-        binds = [(work, "/work", False), (scratch, "/scratch", False), (sockets, "/run/rsi", True),
-                 (PYTHON_ENV, "/python-env", True), (PI, str(PI), True),
+        tmp_dir, var_tmp = self.ensure_scratch_tmp(scratch)
+        binds = [(work, "/work", False), (scratch, "/scratch", False),
+                 (tmp_dir, "/tmp", False), (var_tmp, "/var/tmp", False),
+                 (sockets, "/run/rsi", True),
+                 (PI, str(PI), True),
                  (CATALOG, "/catalog/ASSET_CATALOG.json", True),
                  (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True)]
+        if self.image_profile != "vllm":
+            binds.append((self.resolve_python_env(), "/python-env", True))
         binds.extend((src, target, True) for target, src in {**public, **assets}.items())
         uid, gid = self.worker_user()
+        blas_threads = str(min(limits.cpus, 8))
         args = ["create", "--pull=never", "--name", name, "--label", "rsi.gen2.thin=1",
                 "--network=none", f"--user={uid}:{gid}", "--cap-drop=ALL",
                 "--security-opt=no-new-privileges:true", "--pids-limit", str(limits.pids),
@@ -80,15 +115,18 @@ class Docker:
                 "--cpus", str(limits.cpus), "--log-driver=json-file", "--log-opt", "max-size=50m",
                 "--log-opt", "max-file=3", "--read-only", "--init",
                 "-e", "USER=agent", "-e", "LOGNAME=agent",
-                "-e", f"OMP_NUM_THREADS={limits.cpus}", "-e", "OPENBLAS_NUM_THREADS=1",
-                "-e", "MKL_NUM_THREADS=1"]
+                "-e", f"GEN2_IMAGE_PROFILE={self.image_profile}",
+                "-e", f"OMP_NUM_THREADS={limits.cpus}",
+                "-e", f"OPENBLAS_NUM_THREADS={blas_threads}",
+                "-e", f"MKL_NUM_THREADS={blas_threads}"]
         if lease:
-            source = self.cuda_source
-            if source is None:
-                source = CUDA if self.read(("test", "-x", str(CUDA / "bin/nvcc"))).returncode == 0 else SHARED_CUDA
-            if self.read(("test", "-x", str(source / "bin/nvcc"))).returncode:
-                raise RuntimeError("CUDA 12.9 devel is unavailable on the worker")
-            binds.append((source, str(CUDA), True))
+            if self.image_profile != "vllm":
+                source = self.cuda_source
+                if source is None:
+                    source = CUDA if self.read(("test", "-x", str(CUDA / "bin/nvcc"))).returncode == 0 else SHARED_CUDA
+                if self.read(("test", "-x", str(source / "bin/nvcc"))).returncode:
+                    raise RuntimeError("CUDA 12.9 devel is unavailable on the worker")
+                binds.append((source, str(CUDA), True))
             args.extend(("--runtime=nvidia", "--gpus", f"device={lease['gpu_uuid']}",
                          "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"))
         for source, target, read_only in binds:
@@ -97,6 +135,33 @@ class Docker:
         if not FULL_ID.fullmatch(container):
             raise RuntimeError("Docker returned an invalid container ID")
         return container
+
+    def active_jobs(self, container):
+        """Detect live tmux sessions or long-running training/worker processes inside the box."""
+        if not container:
+            return []
+        probe = (
+            "jobs=''; "
+            "if command -v tmux >/dev/null 2>&1; then "
+            "  ts=$(tmux list-sessions -F 'tmux:#{session_name}' 2>/dev/null || true); "
+            "  [ -n \"$ts\" ] && jobs=\"$jobs$ts\\n\"; "
+            "fi; "
+            "for p in /proc/[0-9]*/cmdline; do "
+            "  [ -r \"$p\" ] || continue; "
+            "  cmd=$(tr '\\0' ' ' < \"$p\" 2>/dev/null || true); "
+            "  case \"$cmd\" in "
+            "    *train*|*torchrun*|*accelerate*|*deepspeed*|*vllm*) jobs=\"$jobs$cmd\\n\" ;; "
+            "  esac; "
+            "done; "
+            "printf '%b' \"$jobs\""
+        )
+        try:
+            res = self.read(("docker", "exec", container, "sh", "-c", probe), timeout=6)
+            if res.returncode != 0:
+                return []
+            return [line.strip()[:160] for line in res.stdout.splitlines() if line.strip()]
+        except (OSError, subprocess.SubprocessError):
+            return []
 
     def attach(self, container, log):
         return subprocess.Popen(self.command(("docker", "start", "-a", container)),
@@ -163,3 +228,22 @@ class Docker:
     def gpu_busy(self, uuid):
         rows = self.read(("nvidia-smi", "-i", uuid, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"), 5)
         return rows.returncode == 0 and int(rows.stdout) > 0
+
+    def gpu_stats(self, uuid, *, gpu_index=None):
+        rows = self.read(
+            ("nvidia-smi", "-i", uuid, "--query-gpu=utilization.gpu,memory.used,memory.total",
+             "--format=csv,noheader,nounits"),
+            5,
+        )
+        if rows.returncode != 0 or not rows.stdout.strip():
+            return None
+        parts = [p.strip() for p in rows.stdout.splitlines()[0].split(",")]
+        if len(parts) != 3 or not all(p.isdecimal() for p in parts):
+            return None
+        return {
+            "gpu_uuid": uuid,
+            "gpu_index": gpu_index,
+            "util_pct": int(parts[0]),
+            "used_mib": int(parts[1]),
+            "total_mib": int(parts[2]),
+        }

@@ -26,6 +26,7 @@ class Host:
         self.lease = self.container = self.last_error = None
         self.actions = {}
         self.mounted_assets = set()
+        self.active_workload_check = None
         self.lock = Lock()
         self.help = private / "help"
         self.help.mkdir(mode=0o700, exist_ok=True)
@@ -143,13 +144,32 @@ class Host:
         if op == "asset.request":
             if not self.live:
                 raise PermissionError("asset mounts are disabled for replay")
+            apply_mode = data.get("apply", "next")
+            if apply_mode not in ("next", "now"):
+                raise ValueError("asset apply mode must be 'next' or 'now'")
+            reattach = bool(data.get("reattach", False))
             result = self.assets.request(data.get("asset_id"))
             with self.lock:
                 if result["path"] in self.mounted_assets:
                     result["state"] = "mounted"
+                    result["apply"] = apply_mode
+                elif apply_mode == "next":
+                    result["state"] = "queued_for_next_start"
+                    result["apply"] = "next"
                 else:
-                    result["state"] = "reattach_pending"
-                    self.actions["asset"] = True
+                    active_jobs = self.active_workload_check() if self.active_workload_check else []
+                    if active_jobs and not reattach:
+                        result["state"] = "deferred_active_jobs"
+                        result["apply"] = "next"
+                        result["active_jobs"] = active_jobs
+                        result["warning"] = (
+                            "active background/tmux jobs detected; re-run with --apply now --reattach "
+                            "after checkpointing, or wait for next container start"
+                        )
+                    else:
+                        result["state"] = "reattach_pending"
+                        result["apply"] = "now"
+                        self.actions["asset"] = True
             return result
         if op == "search" and self.live and self.search:
             return self.search(data.get("provider"), data.get("query"))

@@ -9,6 +9,9 @@ from uuid import uuid4
 
 from integrations.gen2_ops._host import read_object, write_object
 
+from .progress import ProgressTracker
+from .trajectory import assemble_trajectory
+
 
 
 def select(host, t0, task):
@@ -47,12 +50,36 @@ class Runner:
         self.scratch = Path(self.state["scratch"]) if self.state.get("scratch") else None
         self.idle = None
         self.log_offset = 0
+        self.started_at = time.time()
+        self.last_gpu_stats = None
+        self.progress = ProgressTracker(host.run, host.private, started_at=self.started_at, direction=host.direction)
+        self.host.active_workload_check = lambda: self.docker.active_jobs(self.host.container)
+
+    def _poll_progress(self, *, force_summary=False):
+        with suppress(OSError, ValueError, RuntimeError):
+            self.progress.poll(
+                self.host.status(),
+                eval_rows=self.host.evals.rows(),
+                gpu_stats=self.last_gpu_stats,
+                force_summary=force_summary,
+            )
+
+    def _archive_trajectory(self, reason):
+        self._poll_progress(force_summary=True)
+        with suppress(OSError, ValueError, RuntimeError):
+            assemble_trajectory(
+                self.host.run,
+                self.host.private,
+                research_stop=reason,
+                task=self.task,
+                started_at=self.started_at,
+            )
 
     def persist(self, **fields):
         self.state.update(fields)
         write_object(self.path, self.state)
 
-    def stop(self, reason):
+    def stop(self, reason, *, before_remove=None):
         container = self.host.container or self.name
         if not container:
             return True
@@ -68,10 +95,14 @@ class Runner:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.terminate()
+        if before_remove is not None:
+            with suppress(Exception):
+                before_remove()
         with suppress(OSError, RuntimeError):
             self.docker.remove(container)
         self.host.container = self.host.lease = self.name = self.lease = self.proc = None
         self.host.mounted_assets = set()
+        self.last_gpu_stats = None
         self.persist(box_stopped=True, container_id=None, container_name=None, lease=None)
         return True
 
@@ -169,7 +200,9 @@ class Runner:
             if now >= heartbeat:
                 if self.lease and self.host.activity != "cpu":
                     try:
-                        busy = self.docker.gpu_busy(self.lease["gpu_uuid"])
+                        stats = self.docker.gpu_stats(self.lease["gpu_uuid"], gpu_index=self.lease.get("gpu_index"))
+                        self.last_gpu_stats = stats
+                        busy = stats["util_pct"] > 0 if stats is not None else self.docker.gpu_busy(self.lease["gpu_uuid"])
                         self.idle = None if busy else self.idle or now
                         if self.idle and now - self.idle >= 120:
                             self.host.degrade("leased_gpu_idle")
@@ -177,9 +210,12 @@ class Runner:
                         self.host.degrade("gpu_telemetry_unavailable")
                 else:
                     self.idle = None
+                    self.last_gpu_stats = None
                 self.host.heartbeat()
+                self._poll_progress()
                 heartbeat = now + 5
             time.sleep(.5)
+        self._poll_progress()
         return "research_deadline", {}
 
     def run(self, t0):
@@ -221,15 +257,20 @@ class Runner:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             reason = "box_start_or_watch_" + type(error).__name__
         finally:
-            self.stop(reason)
+            if self.host.container or self.name:
+                self.stop(reason, before_remove=lambda: self._archive_trajectory(reason))
+            else:
+                self._archive_trajectory(reason)
         if self.name:
             self.host.phase = "fault"
             self.host.heartbeat()
+            self._archive_trajectory(reason)
             raise RuntimeError("container stop is unverified")
         if reason == "native_finished":
             # Let already admitted jobs finish without holding the container or GPU.
             while time.time() < self.host.deadline and self.host.evals.events:
                 self.host.heartbeat()
+                self._poll_progress()
                 time.sleep(.5)
         self.host.evals.close()
         self.host.last_error = None if reason in ("native_finished", "research_deadline") else reason
@@ -237,4 +278,5 @@ class Runner:
         self.host.phase = "sealed"
         self.persist(phase="sealed", writer_exited_at=None, research_stop=reason)
         self.host.heartbeat()
+        self._archive_trajectory(reason)
         return result

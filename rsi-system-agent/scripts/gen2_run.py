@@ -30,12 +30,13 @@ from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TO
 from integrations.gen2_thin.assets import Assets, record_public_asset
 from integrations.gen2_thin.boundary import DISK4, STATE, disjoint, local_private, private_directory, run_paths, writer
 from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
-from integrations.gen2_thin.box import DEFAULT_IMAGE, Docker, Limits
-from integrations.gen2_thin.egress_gate import EgressGate
+from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Limits
+from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
 from integrations.gen2_thin.eval_queue import EvalQueue
 from integrations.gen2_thin.executor import ENDPOINT, Pi, opening
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, kaggle_platform
+from integrations.gen2_thin.progress import list_runs, watch_run
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import Host, HostSocket
 from integrations.gen2_thin import traffic
@@ -199,12 +200,64 @@ def seed_work(source, work):
     return target.name
 
 
-def frozen_policy(args, private, *, resume):
-    domains = read_object(private_file(args.egress_policy), "egress policy") if args.mode == "live" else {}
+def stage_skills(skill_paths, run_dir):
+    """Copy vetted SKILL.md files/directories read-only into run_dir/public-skills and return container paths."""
+    if not skill_paths:
+        return None, ()
+    skills_root = run_dir / "public-skills"
+    skills_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    container_paths = []
+    for idx, raw in enumerate(skill_paths):
+        src = Path(raw).resolve(strict=True)
+        if src.is_dir():
+            if not (src / "SKILL.md").is_file():
+                raise ValueError(f"skill directory missing SKILL.md: {src}")
+            dest_name = f"{idx:02d}-{identifier(src.name)}"
+            dest = skills_root / dest_name
+            if not dest.exists():
+                shutil.copytree(src, dest, symlinks=False)
+                for item in (dest, *dest.rglob("*")):
+                    item.chmod(0o555 if item.is_dir() else 0o444)
+            container_paths.append(f"/inputs/skills/{dest_name}/SKILL.md")
+        elif src.is_file():
+            if src.name != "SKILL.md" and src.suffix.lower() != ".md":
+                raise ValueError(f"skill file must be a Markdown SKILL.md file: {src}")
+            dest_name = f"{idx:02d}-{identifier(src.parent.name if src.name == 'SKILL.md' else src.stem)}"
+            dest_dir = skills_root / dest_name
+            dest_dir.mkdir(mode=0o755, exist_ok=True)
+            dest_file = dest_dir / src.name
+            if not dest_file.exists():
+                shutil.copy2(src, dest_file)
+                dest_file.chmod(0o444)
+                dest_dir.chmod(0o555)
+            container_paths.append(f"/inputs/skills/{dest_name}/{src.name}")
+        else:
+            raise ValueError(f"invalid skill path: {src}")
+    return skills_root, tuple(container_paths)
+
+
+def resolve_vision(args, model, binding):
+    if args.vision is not None:
+        return bool(args.vision)
+    if binding is not None:
+        return bool(binding.task.vision_input or (args.mode == "live" and model.get("image_tokens_upper", 0) > 0))
+    return bool(args.mode == "live" and model.get("image_tokens_upper", 0) > 0)
+
+
+def frozen_policy(args, private, *, resume, resolved_vision):
+    if args.mode == "live":
+        domains = (read_object(private_file(args.egress_policy), "egress policy")
+                   if args.egress_policy else {"domains": None, "blocked_domains": [], "ports": [80, 443]})
+    else:
+        domains = {}
     assets = read_object(private_file(args.asset_policy), "frozen assets") if args.asset_policy else {}
     policy = {"worker": args.worker, "mode": args.mode, "auth_mode": args.auth_mode, "pi_api": args.pi_api,
-              "vision": args.vision, "auth_header": args.auth_header, "quota_policy": args.quota_policy,
+              "vision": resolved_vision, "auth_header": args.auth_header, "quota_policy": args.quota_policy,
               "quota_limit": args.quota_limit, "egress": domains, "assets": assets,
+              "preload_assets": list(args.preload_asset or ()),
+              "skills": [str(Path(p).resolve()) for p in (args.skill or ())],
+              "image_profile": args.image_profile,
+              "python_env": str(args.python_env.resolve()) if args.python_env else None,
               "platform": args.enable_platform, "gpu": args.gpu, "gpu_index": args.gpu_index,
               "crash_limit": args.crash_limit, "score_timeout": args.score_timeout,
               "delivery_timeout": args.delivery_timeout, "eval_concurrency": args.eval_concurrency,
@@ -256,7 +309,13 @@ def reconcile_platform(run_id, args):
 def run(args):
     gpu16_only()
     run, work, private = run_paths(args.run_dir, args.state_root)
-    docker = Docker(args.image, ssh=() if args.worker == "gpu16" else SITES[args.worker].ssh)
+    image_name = args.image or IMAGE_PROFILES[args.image_profile]
+    docker = Docker(
+        image_name,
+        ssh=() if args.worker == "gpu16" else SITES[args.worker].ssh,
+        python_env=args.python_env,
+        image_profile=args.image_profile,
+    )
     image_id = docker.verify_image()
     expected = read_object(args.image_manifest, "image manifest")["image_id"] if args.image_manifest else None
     if (args.worker != "gpu16" and not expected) or (expected and image_id != expected):
@@ -285,15 +344,19 @@ def run(args):
             write_object(private / "JUDGE.json", config)
         if time.time() >= research_end and not existing:
             raise ValueError("research deadline already passed")
-        policy = frozen_policy(args, private, resume=args.resume)
-        public = run / "public-config"
-        public.mkdir(mode=0o700, exist_ok=True)
-        mounts["/inputs/gen2"] = public
         model = budget_config["pricing"]
         if binding and (model["model"] != binding.task.model or model["context_window"] != binding.task.context_window):
             raise ValueError("Kaggle Pi and model budget bindings differ")
+        resolved_vision = resolve_vision(args, model, binding)
+        policy = frozen_policy(args, private, resume=args.resume, resolved_vision=resolved_vision)
+        public = run / "public-config"
+        public.mkdir(mode=0o700, exist_ok=True)
+        mounts["/inputs/gen2"] = public
+        skills_dir, container_skills = stage_skills(args.skill, run)
+        if skills_dir is not None:
+            mounts["/inputs/skills"] = skills_dir
         pi = Pi(model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
-                binding.task.vision_input if binding else args.vision)
+                resolved_vision, skills=container_skills)
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
         if not existing:
@@ -327,6 +390,8 @@ def run(args):
         fixture = fixtures(stack, work) if args.dry_run else None
         budget, transport, subscription, fallback = budget_route(args, run.name, research_end, budget_config, fixture=fixture)
         assets = Assets(private, args.worker, policy["assets"])
+        for asset_id in policy.get("preload_assets", ()):
+            assets.request(asset_id)
         search = (WebSearch(args.search_env_file).search if args.search_env_file and args.mode == "live"
                   and binding and "web_search" in binding.task.online_tools else None)
         host = Host(run, private, evals, submissions, assets, research_end, direction,
@@ -337,9 +402,15 @@ def run(args):
                                              budget=budget, subscription=subscription, fallback=fallback,
                                              endpoint=ENDPOINT[pi.api], session=session)))
         if args.mode == "live":
-            domains = policy["egress"]
-            stack.enter_context(serve(EgressGate(sockets / "egress.sock", domains["domains"],
-                                                 ports=domains.get("ports", [80, 443]))))
+            egress_cfg = policy["egress"]
+            stack.enter_context(serve(EgressGate(
+                sockets / "egress.sock",
+                egress_cfg.get("domains"),
+                blocked_domains=egress_cfg.get("blocked_domains", ()),
+                direct_domains=egress_cfg.get("direct_domains", DEFAULT_DIRECT_DOMAINS),
+                ports=egress_cfg.get("ports", [80, 443]),
+                audit_log=private / "egress-audit.jsonl",
+            )))
         args.owner_pid = os.getpid()
         args.limits = Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)
         args.gpu = args.gpu or bool(binding)
@@ -396,7 +467,9 @@ def main():
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--state-root", type=Path, default=STATE)
     parser.add_argument("--worker", choices=tuple(SITES), default="gpu16")
-    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--image", default=None)
+    parser.add_argument("--image-profile", choices=tuple(IMAGE_PROFILES), default="full")
+    parser.add_argument("--python-env", type=Path)
     parser.add_argument("--image-manifest", type=Path)
     parser.add_argument("--judge-case", type=Path, default=traffic.JUDGE_CASE)
     parser.add_argument("--traffic-dev-public", type=Path)
@@ -423,7 +496,13 @@ def main():
     parser.add_argument("--quota-policy", choices=("pause", "fallback_gateway"), default="pause")
     parser.add_argument("--quota-limit", type=float, default=95)
     parser.add_argument("--pi-api", choices=tuple(ENDPOINT))
-    parser.add_argument("--vision", action="store_true")
+    parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--skill", type=Path, action="append", default=[])
+    parser.add_argument("--preload-asset", action="append", default=[])
+    parser.add_argument("--watch", metavar="RUN_DIR_OR_ID")
+    parser.add_argument("--no-follow", action="store_true")
+    parser.add_argument("--tail", type=int, default=40)
+    parser.add_argument("--list-runs", action="store_true")
     parser.add_argument("--model-budget", type=Path)
     parser.add_argument("--egress-policy", type=Path)
     parser.add_argument("--asset-policy", type=Path)
@@ -445,6 +524,10 @@ def main():
         if args.judge_job:
             private, cid, stage = args.judge_job
             judge_job(Path(private), cid, stage)
+        elif args.list_runs:
+            print(json.dumps(list_runs(state_root=args.state_root), indent=2, ensure_ascii=False))
+        elif args.watch:
+            watch_run(args.watch, state_root=args.state_root, follow=not args.no_follow, tail=args.tail)
         elif args.record_asset:
             gpu16_only()
             name, kind, source, license_id, path = args.record_asset
@@ -465,8 +548,6 @@ def main():
             if args.dry_run and (args.gpu or args.worker != "gpu16" or args.enable_platform or args.task != "traffic"
                                  or args.resume):
                 raise ValueError("fixture is local, fresh, CPU-only and has no platform writes")
-            if args.mode == "live" and not args.egress_policy:
-                raise ValueError("live mode requires a frozen egress policy")
             if not args.dry_run and args.task == "traffic" and not args.model_budget:
                 raise ValueError("Traffic needs a model budget")
             print(json.dumps(run(args), indent=2, allow_nan=False))

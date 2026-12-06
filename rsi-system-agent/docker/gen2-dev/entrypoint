@@ -1,21 +1,28 @@
 #!/bin/sh
 set -eu
-mkdir -p /scratch/home "$TMPDIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$PIP_CACHE_DIR"
-if [ ! -f /scratch/venv/.gen2-ready ]; then
-    /python-env/bin/python -m venv /scratch/venv
-    site=$(/scratch/venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-    printf '%s\n' /python-env/lib/python3.11/site-packages > "$site/gen2-runtime.pth"
-    touch /scratch/venv/.gen2-ready
+mkdir -p /scratch/home /tmp /var/tmp "$TMPDIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$PIP_CACHE_DIR"
+if [ "${GEN2_IMAGE_PROFILE:-full}" = "vllm" ]; then
+    if [ ! -f /scratch/venv/.gen2-ready ]; then
+        /usr/bin/python3 -m venv --system-site-packages --without-pip /scratch/venv
+        touch /scratch/venv/.gen2-ready
+    fi
+else
+    if [ ! -f /scratch/venv/.gen2-ready ]; then
+        /python-env/bin/python -m venv /scratch/venv
+        site=$(/scratch/venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        printf '%s\n' /python-env/lib/python3.11/site-packages > "$site/gen2-runtime.pth"
+        touch /scratch/venv/.gen2-ready
+    fi
+    if [ -d /usr/local/cuda-12.9 ]; then
+        export CUDA_HOME=/usr/local/cuda-12.9
+        export PATH="$CUDA_HOME/bin:$PATH"
+    fi
 fi
 export PATH="/scratch/venv/bin:/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
 export VIRTUAL_ENV=/scratch/venv
 if [ -f /inputs/gen2/models.json ]; then
     mkdir -p /scratch/pi
     cp /inputs/gen2/models.json /scratch/pi/models.json
-fi
-if [ -d /usr/local/cuda-12.9 ]; then
-    export CUDA_HOME=/usr/local/cuda-12.9
-    export PATH="$CUDA_HOME/bin:$PATH"
 fi
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
 if [ -S /run/rsi/egress.sock ]; then

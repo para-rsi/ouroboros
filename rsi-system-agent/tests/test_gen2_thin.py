@@ -364,3 +364,247 @@ def test_docker_worker_user_uses_remote_uid_gid_and_rejects_root(tmp_path):
         FakeDocker("bad\n").worker_user()
     with pytest.raises(ValueError, match="invalid worker scratch path"):
         remote.remove_scratch(Path("/tmp/not-scratch"))
+
+
+def test_egress_smart_split_routing_and_security_wall(tmp_path):
+    from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate, resolve_route
+
+    denied = {ipaddress.ip_address("172.28.4.16"), ipaddress.ip_address("93.184.216.34")}
+    global_resolve = lambda host, port, **kw: [(None, None, None, None, ("101.6.15.130", 0))]
+    poisoned_resolve = lambda host, port, **kw: [(None, None, None, None, ("2a03:2880:f126:83:face:b00c:0:25de", 0))]
+    failing_resolve = lambda host, port, **kw: (_ for _ in ()).throw(OSError("dns timeout"))
+    rebinding_resolve = lambda host, port, **kw: [(None, None, None, None, ("172.28.4.52", 0))]
+
+    # Domestic direct domains connect direct via verified global IP
+    r_tuna = resolve_route("pypi.tuna.tsinghua.edu.cn", 443, denied=denied, resolve=global_resolve)
+    assert r_tuna.mode == "direct" and str(r_tuna.ip) == "101.6.15.130"
+    r_cn = resolve_route("mirror.example.cn", 443, denied=denied, resolve=global_resolve)
+    assert r_cn.mode == "direct"
+    # Direct domain with local DNS failure falls back cleanly to 17891
+    r_fb = resolve_route("mirrors.tuna.tsinghua.edu.cn", 443, denied=denied, resolve=failing_resolve)
+    assert r_fb.mode == "proxy_17891_fallback" and r_fb.host == "mirrors.tuna.tsinghua.edu.cn" and r_fb.ip is None
+
+    # Overseas domains always send original hostname to 17891 (never poisoned literal IP!)
+    for host in ("huggingface.co", "github.com", "pypi.org", "cas-bridge.xethub.hf.co"):
+        r_overseas = resolve_route(host, 443, denied=denied, resolve=poisoned_resolve)
+        assert r_overseas.mode == "proxy_17891" and r_overseas.host == host and r_overseas.ip is None
+        r_overseas_nodns = resolve_route(host, 443, denied=denied, resolve=failing_resolve)
+        assert r_overseas_nodns.mode == "proxy_17891" and r_overseas_nodns.host == host
+
+    # Security wall: internal suffixes, bare hostnames, private/host IPs, blocked domains, forbidden ports, DNS rebinding
+    for bad_host in ("localhost", "api.4pd.io", "harbor-contest.4pd.io", "box.local", "svc.internal",
+                     "printer.lan", "router.home.arpa", "gpu52", "127.0.0.1", "::1", "172.28.4.52",
+                     "169.254.169.254", "172.28.4.16", "93.184.216.34", "::ffff:1.1.1.1"):
+        with pytest.raises(PermissionError):
+            resolve_route(bad_host, 443, denied=denied, resolve=global_resolve)
+
+    with pytest.raises(PermissionError):
+        resolve_route("evil-rebind.example.com", 443, denied=denied, resolve=rebinding_resolve)
+    with pytest.raises(PermissionError):
+        resolve_route("nist.gov", 443, blocked_domains=("nist.gov", "*.nist.gov"), denied=denied, resolve=global_resolve)
+    with pytest.raises(PermissionError):
+        resolve_route("webbook.nist.gov", 443, blocked_domains=("*.nist.gov",), denied=denied, resolve=global_resolve)
+    with pytest.raises(PermissionError):
+        resolve_route("example.com", 443, allowed_domains=("pypi.org",), denied=denied, resolve=global_resolve)
+    for bad_port in (17890, 17891, 7890):
+        with pytest.raises(PermissionError):
+            resolve_route("pypi.org", bad_port, ports=(80, 443, bad_port), denied=denied, resolve=global_resolve)
+    with pytest.raises(PermissionError):
+        resolve_route("pypi.org", 22, ports=(80, 443), denied=denied, resolve=global_resolve)
+
+    # Audit log records denied attempts cleanly on EgressGate
+    import socket as sock_mod
+    audit_path = tmp_path / "egress-audit.jsonl"
+    with TemporaryDirectory(prefix="g2e-", dir="/tmp") as sock_dir:
+        sock_path = Path(sock_dir) / "e.sock"
+        with serve(EgressGate(sock_path, blocked_domains=("blocked.test",), direct_domains=DEFAULT_DIRECT_DOMAINS,
+                              denied=denied, resolve=global_resolve, audit_log=audit_path)):
+            with sock_mod.socket(sock_mod.AF_UNIX) as client_sock:
+                client_sock.connect(str(sock_path))
+                client_sock.sendall(b"CONNECT blocked.test:443 HTTP/1.1\r\nHost: blocked.test:443\r\n\r\n")
+                assert client_sock.recv(256).startswith(b"HTTP/1.1 403")
+    rows = [json.loads(line) for line in audit_path.read_text().splitlines() if line.strip()]
+    assert rows and rows[0]["host"] == "blocked.test" and rows[0]["route"] == "denied" and rows[0]["status"] == 403
+
+
+def test_docker_tmp_mounts_multicore_blas_and_vllm_profile(tmp_path):
+    from integrations.gen2_thin.box import Docker, Limits
+
+    seen = []
+
+    class FakeDocker(Docker):
+        def read(self, args, timeout=15):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def call(self, *args, timeout=20):
+            seen.append(args)
+            return "b" * 64
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    full_box = FakeDocker("gen2-dev:full", python_env=tmp_path / "ml-py311-full", image_profile="full")
+    full_box.create("box-full", ["true"], work=tmp_path, scratch=scratch, sockets=tmp_path,
+                    public={}, assets={}, limits=Limits(16, 32, 4))
+    assert (scratch / "tmp").is_dir() and (scratch / "var-tmp").is_dir()
+    args_full = seen[-1]
+    assert "OPENBLAS_NUM_THREADS=8" in args_full and "MKL_NUM_THREADS=8" in args_full
+    assert any("target=/tmp" in a and "readonly" not in a for a in args_full)
+    assert any("target=/var/tmp" in a and "readonly" not in a for a in args_full)
+    assert any("target=/python-env" in a for a in args_full)
+    assert "GEN2_IMAGE_PROFILE=full" in args_full
+
+    vllm_box = FakeDocker("gen2-dev:vllm", image_profile="vllm")
+    vllm_box.create("box-vllm", ["true"], work=tmp_path, scratch=scratch, sockets=tmp_path,
+                    public={}, assets={}, limits=Limits(4, 16, 2), lease={"gpu_uuid": "GPU-0"})
+    args_vllm = seen[-1]
+    assert "OPENBLAS_NUM_THREADS=4" in args_vllm and "MKL_NUM_THREADS=4" in args_vllm
+    assert "GEN2_IMAGE_PROFILE=vllm" in args_vllm
+    assert not any("target=/python-env" in a for a in args_vllm)
+    assert not any("target=/usr/local/cuda-12.9" in a for a in args_vllm)
+    assert "--runtime=nvidia" in args_vllm
+
+
+def test_asset_request_non_disruptive_default_and_active_job_guard(tmp_path):
+    run, private = tmp_path / "run", tmp_path / "private"
+    (run / "work").mkdir(parents=True)
+    private.mkdir()
+    catalog = tmp_path / "catalog.json"
+    asset = "dataset:demo"
+    source = "/mnt/data/public/demo"
+    write_object(catalog, {"models": [], "datasets": [{"id": asset, "name": "demo", "complete": True,
+                                                       "host_paths": {"gpu16": source}}]})
+    policy = {"licenses": ["MIT"], "approved": {asset: {"license": "MIT", "league_eligible": True,
+              "provenance": "public", "paths": {"gpu16": source}}}}
+    evals = SimpleNamespace(rows=lambda: [])
+    sub = SimpleNamespace(bridge=None, status=lambda: {"jobs": []})
+    host = Host(run, private, evals, sub, Assets(private, "gpu16", policy, catalog), time.time() + 60, 1, live=True)
+
+    # Default apply='next' queues mount without interrupting running container
+    r1 = host.dispatch("asset.request", {"asset_id": asset})
+    assert r1["state"] == "queued_for_next_start" and not host.action()
+
+    # apply='now' with active tmux job refuses silent restart unless --reattach is passed
+    host.active_workload_check = lambda: ["tmux:train"]
+    r2 = host.dispatch("asset.request", {"asset_id": asset, "apply": "now"})
+    assert r2["state"] == "deferred_active_jobs" and "tmux:train" in r2["active_jobs"] and not host.action()
+
+    # Explicit --reattach proceeds
+    r3 = host.dispatch("asset.request", {"asset_id": asset, "apply": "now", "reattach": True})
+    assert r3["state"] == "reattach_pending" and host.action().get("asset") is True
+
+
+def test_pi_skills_and_vision_defaults(tmp_path):
+    from scripts.gen2_run import resolve_vision, stage_skills
+
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("# Demo Skill\n")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    staged_root, container_paths = stage_skills([skill_dir / "SKILL.md"], run_dir)
+    assert staged_root is not None and len(container_paths) == 1 and container_paths[0].startswith("/inputs/skills/")
+
+    pi_with = Pi("model", "openai-responses", 200000, 12000, True, skills=container_paths)
+    argv_with = pi_with.argv("sess-1")
+    assert "--no-skills" not in argv_with and "--skill" in argv_with and container_paths[0] in argv_with
+
+    pi_without = Pi("model", "openai-responses", 200000, 12000, False)
+    assert "--no-skills" in pi_without.argv("sess-1")
+
+    live_args = SimpleNamespace(mode="live", vision=None)
+    replay_args = SimpleNamespace(mode="replay", vision=None)
+    assert resolve_vision(live_args, {"image_tokens_upper": 1200}, None) is True
+    assert resolve_vision(replay_args, {"image_tokens_upper": 1200}, None) is False
+    assert resolve_vision(SimpleNamespace(mode="live", vision=False), {"image_tokens_upper": 1200}, None) is False
+
+
+def test_progress_tracker_watch_and_trajectory_archive_protected_by_retention(tmp_path):
+    import io
+    from integrations.gen2_thin.progress import ProgressTracker, list_runs, watch_run
+    from integrations.gen2_thin.retention import assert_not_trajectory, clean
+    from integrations.gen2_thin.trajectory import assemble_trajectory
+
+    run_dir = tmp_path / "run-demo"
+    work = run_dir / "work"
+    (work / ".pi/sessions").mkdir(parents=True)
+    private = tmp_path / "state" / "run-demo"
+    host_dir = private / "host"
+    for sub in ("promoted/t0", "promoted/cand1", "evidence", "eval", "blobs"):
+        (host_dir / sub).mkdir(parents=True, mode=0o700)
+    (private / "submit-intents").mkdir(mode=0o700)
+    private.chmod(0o700)
+
+    (host_dir / "promoted/t0/replay.py").write_text("print('t0')\n")
+    (host_dir / "promoted/cand1/replay.py").write_text("print('cand1 improved')\n")
+    (work / "NOTES.md").write_text("# Research Log\n## Exp 1\nImproved score.\n")
+    (work / ".pi/sessions/sess.jsonl").write_text('{"role":"assistant","text":"using sk-supersecret1234567890"}\n')
+    write_object(private / "RUN.json", {
+        "run_id": "run-demo", "run_path": str(run_dir), "host": "gpu16", "image_id": "sha256:abc",
+        "session_id": "s1", "phase": "sealed", "writer_exited_at": time.time(), "box_stopped": True,
+        "direction": 1, "t0": {"id": "t0"}, "research_end": time.time() + 300,
+    })
+    write_object(host_dir / "eval/cand1.json", {
+        "id": "cand1", "state": "scored", "dev_score": 0.9123, "proxy_score": 0.88,
+        "delivery": {"delivery_ready": True}, "queued_at": time.time() - 5, "finished_at": time.time(),
+        "note": "improved baseline",
+    })
+    write_object(host_dir / "FINAL_SELECTION_RECEIPT.json", {
+        "refs": ["cand1"], "reason": "best_delivery_checked_development", "dev_score": 0.9123,
+        "official_delivery": "pending", "sealed_at": time.time(), "task": "traffic",
+    })
+    (private / "model-relay.jsonl").write_text(json.dumps({
+        "timestamp": time.time(), "method": "POST", "path": "/v1/responses", "status": 200,
+        "elapsed_ms": 250, "usage": {"input_tokens": 100, "output_tokens": 50, "cached_input_tokens": 20},
+        "authorization": "Bearer sk-should-not-appear-ever",
+    }) + "\n")
+    (private / "pi.log").write_text("\n".join([
+        json.dumps({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "python train.py --key sk-supersecret1234567890"}}),
+        json.dumps({"type": "tool_execution_end", "toolName": "bash", "isError": False, "result": {"details": {"exitCode": 0}, "content": [{"type": "text", "text": "done 0.9123"}]}}),
+        json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Finished experiment 1."}]}}),
+    ]) + "\n")
+
+    tracker = ProgressTracker(run_dir, private, direction=1, summary_interval_sec=0.0)
+    status = {
+        "run_id": "run-demo", "phase": "research", "remaining_sec": 290,
+        "eval_queue": {"scored": 1}, "budget": {"spent": 0.0123, "reserved": 0.0},
+        "dev_champion": {"id": "cand1", "dev_score": 0.9123},
+    }
+    eval_rows = [read_object(host_dir / "eval/cand1.json", "eval")]
+    lines = tracker.poll(status, eval_rows=eval_rows, gpu_stats={"gpu_index": 0, "used_mib": 1200, "total_mib": 81920, "util_pct": 42})
+    assert any("[PHASE]" in ln for ln in lines)
+    assert any("[TOOL]" in ln and "bash:" in ln for ln in lines)
+    assert any("[EVAL]" in ln and "cand1" in ln and "PASS" in ln for ln in lines)
+    assert any("[SUMMARY]" in ln and "gpu0 1200/81920MiB 42%" in ln for ln in lines)
+    live_text = (run_dir / "LIVE_PROGRESS.log").read_text()
+    assert "sk-supersecret1234567890" not in live_text and "[REDACTED]" in live_text
+    assert (run_dir / "LIVE_STATUS.json").is_file()
+
+    # Watch & list_runs
+    buf = io.StringIO()
+    watch_run("run-demo", state_root=tmp_path / "state", follow=False, stream=buf)
+    assert "Gen2 Watch: run-demo" in buf.getvalue()
+    runs = list_runs(state_root=tmp_path / "state")
+    assert runs and runs[0]["run_id"] == "run-demo"
+
+    # Durable trajectory assembly
+    res = assemble_trajectory(run_dir, private, research_stop="native_finished", task="traffic", started_at=time.time() - 10)
+    traj = Path(res["trajectory_dir"])
+    for expected in ("TRAJECTORY.md", "manifest.json", "pi-session.jsonl", "pi-events.jsonl",
+                     "LIVE_PROGRESS.log", "eval-ledger.jsonl", "model-relay-summary.jsonl",
+                     "NOTES.md", "FINAL_SELECTION_RECEIPT.json", "candidate_diffs/cand1.diff"):
+        assert (traj / expected).is_file(), expected
+    assert "sk-supersecret1234567890" not in (traj / "pi-events.jsonl").read_text()
+    assert "sk-supersecret1234567890" not in (traj / "pi-session.jsonl").read_text()
+    assert "sk-should-not-appear-ever" not in (traj / "model-relay-summary.jsonl").read_text()
+    assert "+print('cand1 improved')" in (traj / "candidate_diffs/cand1.diff").read_text()
+    manifest = read_object(traj / "manifest.json", "manifest")
+    assert manifest["file_count"] >= 9
+
+    # Retention hard-protects trajectory/
+    with pytest.raises(ValueError, match="protected trajectory"):
+        assert_not_trajectory(traj, run_path=run_dir)
+    with pytest.raises(ValueError, match="protected trajectory"):
+        assert_not_trajectory(traj / "TRAJECTORY.md", run_path=run_dir)
+    report = clean("run-demo", tmp_path / "state", top_k=1)
+    assert report["trajectory_preserved"] == str(traj)
+    assert (traj / "TRAJECTORY.md").is_file() and (traj / "manifest.json").is_file()

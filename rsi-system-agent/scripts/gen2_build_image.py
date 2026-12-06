@@ -130,7 +130,13 @@ def build(tag, output, *, build_only=False):
                    "--build-arg", f"BASE={BASE_TAG}"]
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
                     "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
-            command.extend(("--build-arg", f"{key}={PROXY if key.lower() in ('http_proxy', 'https_proxy') else ''}"))
+            if key.lower() in ("http_proxy", "https_proxy"):
+                val = PROXY
+            elif key.lower() == "no_proxy":
+                val = "mirrors.aliyun.com,mirrors.tuna.tsinghua.edu.cn"
+            else:
+                val = ""
+            command.extend(("--build-arg", f"{key}={val}"))
         subprocess.run([*command, str(context)], env={**os.environ, "DOCKER_BUILDKIT": "0"}, check=True)
     record = image(tag)
     if not 0 < record["Size"] <= 3 * 1024**3:
@@ -163,13 +169,70 @@ def build(tag, output, *, build_only=False):
     return {**manifest, "manifest": str(receipt)}
 
 
+def build_vllm(tag, base_image, *, proxy=PROXY):
+    """Build a thin (~0.5 GB delta) Gen2 overlay locally on top of an existing cached vLLM image."""
+    base = image(base_image)
+    if not base:
+        raise ValueError(f"cached vLLM base image not found locally: {base_image}")
+    with tempfile.TemporaryDirectory(prefix="gen2-vllm-") as temp:
+        context = Path(temp) / "context"
+        context.mkdir()
+        for path in (REPO / "docker/gen2-dev").iterdir():
+            shutil.copy2(path, context / path.name)
+        for name in ("cli.py", "egress_shim.py"):
+            shutil.copy2(REPO / "integrations/gen2_thin" / name, context / name)
+        node = context / "runtime" / NODE.relative_to("/mnt/zt")
+        node.parent.mkdir(parents=True)
+        shutil.copy2(NODE, node)
+        command = [
+            "docker", "build", "--pull=false", "--network=host",
+            "-f", str(context / "Dockerfile.vllm"),
+            "--tag", tag, "--build-arg", f"BASE={base_image}",
+        ]
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+                    "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+            if proxy and key.lower() in ("http_proxy", "https_proxy"):
+                val = proxy
+            elif key.lower() == "no_proxy":
+                val = "mirrors.aliyun.com,mirrors.tuna.tsinghua.edu.cn"
+            else:
+                val = ""
+            command.extend(("--build-arg", f"{key}={val}"))
+        subprocess.run([*command, str(context)], env={**os.environ, "DOCKER_BUILDKIT": "0"}, check=True)
+    record = image(tag)
+    delta = record["Size"] - base["Size"]
+    if delta > 2 * 1024**3:
+        raise ValueError(f"vLLM overlay delta exceeded 2 GiB cap ({delta} bytes)")
+    return {
+        "tag": tag,
+        "profile": "vllm",
+        "image_id": record["Id"],
+        "base_image": base_image,
+        "base_id": base["Id"],
+        "base_size_bytes": base["Size"],
+        "size_bytes": record["Size"],
+        "delta_bytes": delta,
+        "node": str(NODE),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="gen2-dev:batch2-jammy")
+    parser.add_argument("--profile", choices=("full", "vllm"), default="full")
+    parser.add_argument("--tag", default=None)
+    parser.add_argument("--base", default=None, help="Cached base image for --profile vllm")
+    parser.add_argument("--proxy", default=PROXY, help="Build proxy (empty string for direct domestic mirror)")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(build(args.tag, args.output, build_only=args.build_only), indent=2))
+    if args.profile == "vllm":
+        if not args.base:
+            parser.error("--profile vllm requires --base <cached_vllm_image>")
+        tag = args.tag or "gen2-dev:vllm"
+        print(json.dumps(build_vllm(tag, args.base, proxy=args.proxy), indent=2))
+    else:
+        tag = args.tag or "gen2-dev:full"
+        print(json.dumps(build(tag, args.output, build_only=args.build_only), indent=2))
 
 
 if __name__ == "__main__":

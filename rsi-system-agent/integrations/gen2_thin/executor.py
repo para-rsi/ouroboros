@@ -17,12 +17,14 @@ class Pi:
     context_window: int
     max_output_tokens: int
     vision_input: bool = False
+    skills: tuple[str, ...] = ()
 
     def __post_init__(self):
         if (not self.model or self.api not in ENDPOINT or type(self.context_window) is not int
                 or type(self.max_output_tokens) is not int or not 0 < self.max_output_tokens <= self.context_window
-                or type(self.vision_input) is not bool):
-            raise ValueError("invalid Pi context, output or vision contract")
+                or type(self.vision_input) is not bool
+                or not isinstance(self.skills, tuple) or not all(isinstance(s, str) and s for s in self.skills)):
+            raise ValueError("invalid Pi context, output, vision or skills contract")
 
     def configure(self, public, prompt):
         model = {"id": self.model, "name": self.model, "contextWindow": self.context_window,
@@ -37,11 +39,19 @@ class Pi:
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
 
     def argv(self, session, *, resume=False):
-        return ["pi", "--offline", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files",
-                "--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json",
-                "--agent-dir", "/scratch/pi", "--session-dir", "/work/.pi/sessions", "--session-id", session,
-                "--provider", "gen2", "--model", self.model, "--tools", "read,bash,edit,write,find,grep,ls",
-                RESUME if resume else "@/inputs/gen2/OPENING.md"]
+        cmd = ["pi", "--offline", "--no-mcp", "--no-extensions"]
+        if self.skills:
+            for skill_path in self.skills:
+                cmd.extend(("--skill", skill_path))
+        else:
+            cmd.append("--no-skills")
+        cmd.extend([
+            "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json",
+            "--agent-dir", "/scratch/pi", "--session-dir", "/work/.pi/sessions", "--session-id", session,
+            "--provider", "gen2", "--model", self.model, "--tools", "read,bash,edit,write,find,grep,ls",
+            RESUME if resume else "@/inputs/gen2/OPENING.md",
+        ])
+        return cmd
 
 
 def opening(*, rules, deadline, has_tree, has_platform, artifact, entry):
