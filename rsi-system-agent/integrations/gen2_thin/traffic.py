@@ -15,9 +15,34 @@ from .boundary import DISK4, LOCAL, local_private, private_directory
 from .progress import sanitize_line
 
 CASE = DISK4 / "rsi-replay-eval-20261205/traffic-flow"
+DEFAULT_DEV_BRIEF = CASE / "gen2-runs/20261205T1604Z-gpu52-g2-pi-sol-stream/briefs/DEV_BRIEF.md"
 JUDGE_CASE = LOCAL / "gen2-traffic-frozen"
 RULER = ("S_state", "2030-11-public-dev", 0)
 _PRIVATE_PATH_RE = re.compile(r"(/mnt/zt/local/[^\s'\",;]+|/home/[^\s'\",;]+/\.local/state/[^\s'\",;]+)")
+
+# Factual inventory of the sealed GPU16 Traffic judge Python environment (/usr/bin/python3.10 + /traffic-runtime)
+JUDGE_RUNTIME_FACTS = (
+    "Python 3.10.12, CPU-only (CUDA_VISIBLE_DEVICES='', no GPU, no network, OMP_NUM_THREADS=4 for state / 1 for queue); "
+    "preinstalled ML/scientific packages in /traffic-runtime: numpy==2.2.6, pandas==2.3.3, pyarrow==25.0.1, "
+    "scipy==1.15.3, scikit-learn==1.7.2, lightgbm==4.7.0, joblib==1.6.0, cloudpickle==3.1.2. "
+    "NOT installed in the isolated judge: torch, xgboost, catboost, onnxruntime."
+)
+
+
+def stage_dev_brief(case: Path, dest_dir: Path, *, source_brief: Path | None = None) -> Path | None:
+    """Stage read-only legal-public-history DEV_BRIEF.md into dest_dir (zero hidden-truth leakage)."""
+    dest = Path(dest_dir) / "DEV_BRIEF.md"
+    if dest.is_file():
+        dest.chmod(0o444)
+        return dest
+    candidates = [p for p in (source_brief, Path(case) / "DEV_BRIEF.md", DEFAULT_DEV_BRIEF) if p is not None]
+    for src in candidates:
+        src_path = Path(src)
+        if src_path.is_file() and not src_path.is_symlink():
+            shutil.copy2(src_path, dest)
+            dest.chmod(0o444)
+            return dest
+    return None
 
 
 def task_briefing(case: Path) -> str:
@@ -31,17 +56,23 @@ def task_briefing(case: Path) -> str:
         "- **What `rsi eval` Evaluates**:\n"
         "  1. **Score stage**: runs `/work/candidate/replay.py state` in an isolated offline judge namespace on the "
         "fixed public dev split (`2030-11-public-dev`) and returns `dev_score` (`S_state`) plus `telemetry` "
-        "(`eval_wall_sec`, `sample_count`, `ms_per_sample`, `peak_vram_mb`).\n"
+        "(`eval_wall_sec`, `sample_count`, `ms_per_sample`, `peak_vram_mb`, and aggregate non-leaky `error_slices`: "
+        "`by_regime`, `by_corridor`, and `worst_slices` with `S_state`, `S_speed`, `S_flow`, `speed_rmse_kmh`, "
+        "`flow_rmse_vph_per_lane`, `n`).\n"
         "  2. **Delivery probe stage**: runs the fast dev delivery & Task-2 queue prefix-invariance probe "
         "(`probe_ok`, `delivery_probe_ok`, `queue_prefix_invariant`, `blackout_rows_checked`, "
         "`queue_cells_checked`, `official_rows`). Full 5-fold official holdout delivery is **deferred until after "
         "the session seals** (`official_5fold_delivery: \"deferred_to_post_run_seal\"`).\n"
-        "- **Workspace & Runtime Layout**:\n"
+        "- **Workspace & Hardware / Judge Runtime Boundary (Factual)**:\n"
         "  - Writable candidate bundle: `/work/candidate/` (entry point `/work/candidate/replay.py`).\n"
         "  - Fixed public development data (read-only): `/development` (`key.parquet` and `corridors/<panel>/...`).\n"
         "  - Fast local scratch & temp: `/scratch` (`/tmp` and `/var/tmp` are backed by `/scratch`).\n"
-        "  - Python & GPU: `/scratch/venv` is pre-linked to `ml-py311-full` (PyTorch/CUDA, LightGBM, scikit-learn, "
-        "SciPy, pandas, pyarrow); check `nvidia-smi` / `rsi gpu` for the attached GPU.\n"
+        "  - **Dev Box (training / EDA / weight export)**: attached GPU (check `nvidia-smi` / `rsi gpu`) + "
+        "`/scratch/venv` pre-linked to `ml-py311-full` (Python 3.11: PyTorch/CUDA, LightGBM, XGBoost, CatBoost, "
+        "scikit-learn, SciPy, pandas, pyarrow, ONNX, etc.).\n"
+        f"  - **Isolated Judge (`replay.py` execution)**: {JUDGE_RUNTIME_FACTS} "
+        "Any model trained with GPU libraries in the dev box (e.g., PyTorch/XGBoost/CatBoost) must export lightweight "
+        "weights/inference code runnable with NumPy/SciPy, scikit-learn, or LightGBM inside `/work/candidate/replay.py`.\n"
     )
     return f"{header}\n{contract_text}\n"
 
@@ -165,7 +196,10 @@ def judge_job(config, row, artifact, stage, scratch):
             scored = judge._worker("development", Path(folder), artifact, case / "development")
         if not 0 <= scored["score"] <= 1 or not scored["rows"]:
             raise ValueError("invalid Traffic development receipt")
-        return {"dev_score": scored["score"], "proxy_score": None, "sample_count": int(scored["rows"])}
+        out = {"dev_score": scored["score"], "proxy_score": None, "sample_count": int(scored["rows"])}
+        if isinstance(scored.get("error_slices"), dict):
+            out["error_slices"] = scored["error_slices"]
+        return out
     try:
         receipt = judge.run(artifact, row["identity"], "probe", scratch)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:

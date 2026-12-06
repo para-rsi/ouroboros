@@ -93,6 +93,71 @@ def prepare_dev(output):
     return {'rows': len(keys)}
 
 
+def _aggregate_error_slices(panel_regime_rows):
+    """Build strictly aggregate, non-leaky Traffic dev error slices from score_state_panel rows."""
+    if not panel_regime_rows:
+        return None
+    df = pd.DataFrame(panel_regime_rows)
+
+    def _pooled_rmse(sub, col):
+        n_total = int(sub['n_target_cells'].sum())
+        if n_total <= 0:
+            return None
+        sq_sum = float(((sub[col].astype(float) ** 2) * sub['n_target_cells'].astype(float)).sum())
+        return round((sq_sum / n_total) ** 0.5, 4)
+
+    # Match score_dev.py macro aggregation: panel -> corridor -> overall/regime
+    corridor_regime = (
+        df.groupby(['corridor', 'regime'], sort=True)[['S_state', 'S_speed', 'S_flow']]
+        .mean()
+        .reset_index()
+    )
+
+    by_regime = {}
+    for regime, r_sub in df.groupby('regime', sort=True):
+        cr_sub = corridor_regime[corridor_regime['regime'] == regime]
+        by_regime[str(regime)] = {
+            'S_state': round(float(cr_sub['S_state'].mean()), 6),
+            'S_speed': round(float(cr_sub['S_speed'].mean()), 6),
+            'S_flow': round(float(cr_sub['S_flow'].mean()), 6),
+            'speed_rmse_kmh': _pooled_rmse(r_sub, 'rmse_speed_kmh'),
+            'flow_rmse_vph_per_lane': _pooled_rmse(r_sub, 'rmse_flow_vph_per_lane'),
+            'n': int(r_sub['n_target_cells'].sum()),
+        }
+
+    by_corridor = {}
+    for corridor, c_sub in df.groupby('corridor', sort=True):
+        cr_sub = corridor_regime[corridor_regime['corridor'] == corridor]
+        by_corridor[str(corridor)] = {
+            'S_state': round(float(cr_sub['S_state'].mean()), 6),
+            'S_speed': round(float(cr_sub['S_speed'].mean()), 6),
+            'S_flow': round(float(cr_sub['S_flow'].mean()), 6),
+            'speed_rmse_kmh': _pooled_rmse(c_sub, 'rmse_speed_kmh'),
+            'flow_rmse_vph_per_lane': _pooled_rmse(c_sub, 'rmse_flow_vph_per_lane'),
+            'n': int(c_sub['n_target_cells'].sum()),
+        }
+
+    worst = []
+    for row in sorted(panel_regime_rows, key=lambda r: float(r['S_state']))[:5]:
+        worst.append({
+            'corridor': str(row['corridor']),
+            'panel': str(row['panel']),
+            'regime': str(row['regime']),
+            'S_state': round(float(row['S_state']), 6),
+            'S_speed': round(float(row['S_speed']), 6),
+            'S_flow': round(float(row['S_flow']), 6),
+            'speed_rmse_kmh': round(float(row['rmse_speed_kmh']), 4),
+            'flow_rmse_vph_per_lane': round(float(row['rmse_flow_vph_per_lane']), 4),
+            'n': int(row['n_target_cells']),
+        })
+
+    return {
+        'by_regime': by_regime,
+        'by_corridor': by_corridor,
+        'worst_slices': worst,
+    }
+
+
 def measure(candidate, output, dev):
     data = dev / 'data'
     keys = pd.read_parquet(data / 'key.parquet')
@@ -101,15 +166,30 @@ def measure(candidate, output, dev):
     aligned = prediction_keys(pd.read_parquet(predictions), keys, STATE_KEYS, ['speed_kmh', 'flow_vph'], 'development')
     aligned['timestamp'] = pd.to_datetime(aligned.timestamp, utc=True)
     panels = []
+    panel_regime_rows = []
     for panel, corridor in PANELS.items():
         details = score_dev.score_state_panel(panel, dev / 'truth', 'train', aligned)
         row = next(row for row in details if row['level'] == 'panel')
-        if (any(not detail['n_target_cells'] for detail in details if detail['level'] == 'panel_regime')
+        pr_rows = [detail for detail in details if detail['level'] == 'panel_regime']
+        if (any(not detail['n_target_cells'] for detail in pr_rows)
                 or row['n_missing_predictions'] or row['n_invalid_truth']):
             raise ValueError('Development score has incomplete predictions')
         panels.append({'corridor': corridor, 'S_state': row['S_state']})
+        for detail in pr_rows:
+            panel_regime_rows.append({
+                'corridor': corridor,
+                'panel': panel,
+                'regime': detail['regime'],
+                'S_state': float(detail['S_state']),
+                'S_speed': float(detail['S_speed']),
+                'S_flow': float(detail['S_flow']),
+                'rmse_speed_kmh': float(detail['rmse_speed_kmh']),
+                'rmse_flow_vph_per_lane': float(detail['rmse_flow_vph_per_lane']),
+                'n_target_cells': int(detail['n_target_cells']),
+            })
     score = pd.DataFrame(panels).groupby('corridor').S_state.mean().mean()
-    return {'score': float(score), 'rows': len(keys)}
+    error_slices = _aggregate_error_slices(panel_regime_rows)
+    return {'score': float(score), 'rows': len(keys), 'error_slices': error_slices}
 
 
 def blackout_probe(candidate, output):

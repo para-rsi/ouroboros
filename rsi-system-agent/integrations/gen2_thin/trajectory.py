@@ -30,6 +30,7 @@ SAFE_RELAY_FIELDS = (
     "attempts",
     "error",
     "upstream_mode",
+    "requested_model",
     "upstream_model",
     "upstream_response_id",
     "stream_complete",
@@ -80,7 +81,14 @@ def _collect_pi_sessions(work_dir: Path, dest: Path) -> int:
 
 
 def _collect_relay_summary(source: Path, dest: Path) -> dict:
-    totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "errors": 0}
+    totals = {
+        "requests": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_input_tokens": 0,
+        "errors": 0,
+        "by_model": {},
+    }
     if not source.is_file():
         dest.write_text("", encoding="utf-8")
         return totals
@@ -96,15 +104,28 @@ def _collect_relay_summary(source: Path, dest: Path) -> dict:
             if not isinstance(row, dict):
                 continue
             safe = {k: row.get(k) for k in SAFE_RELAY_FIELDS if k in row}
+            model_key = str(safe.get("upstream_model") or safe.get("requested_model") or "unknown")
+            bucket = totals["by_model"].setdefault(
+                model_key,
+                {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "errors": 0},
+            )
             if safe.get("error"):
                 safe["error"] = sanitize_line(str(safe["error"]), max_len=120)
                 totals["errors"] += 1
+                bucket["errors"] += 1
             totals["requests"] += 1
+            bucket["requests"] += 1
             usage = safe.get("usage")
             if isinstance(usage, dict):
-                totals["input_tokens"] += int(usage.get("input_tokens") or 0)
-                totals["output_tokens"] += int(usage.get("output_tokens") or 0)
-                totals["cached_input_tokens"] += int(usage.get("cached_input_tokens") or 0)
+                in_t = int(usage.get("input_tokens") or 0)
+                out_t = int(usage.get("output_tokens") or 0)
+                cached_t = int(usage.get("cached_input_tokens") or 0)
+                totals["input_tokens"] += in_t
+                totals["output_tokens"] += out_t
+                totals["cached_input_tokens"] += cached_t
+                bucket["input_tokens"] += in_t
+                bucket["output_tokens"] += out_t
+                bucket["cached_input_tokens"] += cached_t
             dst.write(json.dumps(safe, ensure_ascii=False) + "\n")
     return totals
 
@@ -340,12 +361,20 @@ def assemble_trajectory(
         f"- **Tokens**: input=`{relay_totals['input_tokens']}`, cached=`{relay_totals['cached_input_tokens']}`, output=`{relay_totals['output_tokens']}`",
         f"- **Cost USD**: spent=`${spent:.6f}`, reserved=`${reserved:.6f}`",
         f"- **Pi Records**: session_lines=`{session_lines}`, pi_event_lines=`{pi_event_lines}`",
+    ])
+    if relay_totals.get("by_model"):
+        for m_name, m_stats in sorted(relay_totals["by_model"].items()):
+            md.append(
+                f"  - `{m_name}`: req=`{m_stats['requests']}` (err=`{m_stats['errors']}`), "
+                f"in=`{m_stats['input_tokens']}`, cached=`{m_stats['cached_input_tokens']}`, out=`{m_stats['output_tokens']}`"
+            )
+    md.extend([
         "",
         "## Evaluated Candidates",
     ])
     if eval_rows:
-        md.append("| Candidate | State | Dev Score | Proxy Score | Delivery | Diff vs T0 | Note |")
-        md.append("| --- | --- | --- | --- | --- | --- | --- |")
+        md.append("| Candidate | State | Dev Score | Proxy Score | Delivery | Slices | Diff vs T0 | Note |")
+        md.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for row in eval_rows:
             cid = str(row.get("id") or "")
             dev = f"{row['dev_score']:.6g}" if isinstance(row.get("dev_score"), (int, float)) else "-"
@@ -353,7 +382,19 @@ def assemble_trajectory(
             deliv = _delivery_label(row)
             diff_label = diff_summaries.get(cid, "-")
             note = sanitize_line(str(row.get("note") or ""), max_len=60).replace("|", "/")
-            md.append(f"| `{cid[:14]}` | `{row.get('state', '-')}` | `{dev}` | `{proxy}` | `{deliv}` | `{diff_label}` | {note} |")
+            slice_cell = "-"
+            telem = row.get("telemetry") if isinstance(row.get("telemetry"), dict) else {}
+            es = telem.get("error_slices") if isinstance(telem.get("error_slices"), dict) else {}
+            by_reg = es.get("by_regime") if isinstance(es.get("by_regime"), dict) else {}
+            if by_reg:
+                bits = [
+                    f"{k}:{float(v['S_state']):.4f}"
+                    for k, v in sorted(by_reg.items())
+                    if isinstance(v, dict) and isinstance(v.get("S_state"), (int, float))
+                ]
+                if bits:
+                    slice_cell = " ".join(bits)
+            md.append(f"| `{cid[:14]}` | `{row.get('state', '-')}` | `{dev}` | `{proxy}` | `{deliv}` | `{slice_cell}` | `{diff_label}` | {note} |")
     else:
         md.append("_No evaluated candidates recorded._")
 

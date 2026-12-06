@@ -154,6 +154,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         used_subscription = self.server.subscription is not None
         rate_headers: dict[str, str] = {}
         settled_usd = 0.0
+        requested_model = None
         try:
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
@@ -164,6 +165,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             if len(body) != length:
                 raise RelayError("incomplete_model_request")
+            with suppress(ValueError, TypeError):
+                parsed_req = json.loads(body)
+                if isinstance(parsed_req, dict) and isinstance(parsed_req.get("model"), str):
+                    requested_model = parsed_req["model"]
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
                 route, account, subscription = self.server.route()
@@ -173,6 +178,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                     raise RelayError("route_mismatch", 409, terminal=True)
                 safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
                                                                           uncapped_provider=subscription)
+                accepted_upstream = (
+                    {requested_model, *pricing.accepted_models}
+                    if requested_model
+                    else set(pricing.allowed_upstream_models)
+                )
                 ticket = self.server.budget.reserve(maximum, account)
                 actual = None
                 try:
@@ -201,7 +211,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("route_mismatch" if status in (200, 404, 405, 301, 302, 307, 308)
                                              else "gateway_rejected", 502,
                                              terminal=status in (200, 404, 405, 301, 302, 307, 308))
-                        prefix = self.read_route(response, observed, pricing)
+                        prefix = self.read_route(response, observed, pricing, accepted_models=accepted_upstream)
                         started = True
                         self.send_response_only(200)
                         self.send_header("Content-Type", "text/event-stream")
@@ -214,7 +224,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         with guard:
                             while data := response.read1(65536):
                                 observed.feed(data)
-                                if observed.model not in {pricing.model, *pricing.accepted_models}:
+                                if observed.model not in accepted_upstream:
                                     raise RelayError("route_mismatch", 409, terminal=True)
                                 self.wfile.write(data)
                                 wire_bytes += len(data)
@@ -253,7 +263,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 dict(timestamp=time.time(), request_started_at=start, method="POST", path=endpoint,
                      status=status, elapsed_ms=round(1000 * (time.time() - start)),
                      request_bytes=len(body), response_bytes=wire_bytes, attempts=attempts,
-                     upstream_mode=mode, usd_cost=round(settled_usd, 6),
+                     upstream_mode=mode, requested_model=requested_model, usd_cost=round(settled_usd, 6),
                      error=error.code if error else None, **observed.receipt(False)),
                 rate_headers=rate_headers,
             )
@@ -273,9 +283,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         return True
 
     @staticmethod
-    def read_route(response, observed, pricing):
+    def read_route(response, observed, pricing, *, accepted_models=None):
         prefix = bytearray()
-        accepted = {pricing.model, *pricing.accepted_models}
+        accepted = set(accepted_models) if accepted_models is not None else set(pricing.allowed_upstream_models)
         while len(prefix) < MAX_ROUTE_PREFIX:
             data = response.read1(65536)
             if not data:
@@ -308,6 +318,7 @@ class ModelRelay(ThreadingUnixStreamServer):
             "run_id": budget.run_id,
             "upstream_mode": self.upstream_mode,
             "model": budget.pricing.model,
+            "allowed_models": sorted(budget.pricing.allowed_request_models),
             "requests": 0,
             "errors": 0,
             "input_tokens": 0,
@@ -316,6 +327,7 @@ class ModelRelay(ThreadingUnixStreamServer):
             "cache_write_tokens": 0,
             "usd_spent": 0.0,
             "usd_budget": round(budget.max_cost / 1_000_000, 6),
+            "by_model": {},
             "rate_limit_headers": {},
             "updated_at": round(time.time(), 3),
         }
@@ -328,7 +340,12 @@ class ModelRelay(ThreadingUnixStreamServer):
 
     def cost_summary(self):
         with self.lock:
-            return {**self._cost_state, "rate_limit_headers": dict(self._cost_state["rate_limit_headers"])}
+            return {
+                **self._cost_state,
+                "allowed_models": list(self._cost_state["allowed_models"]),
+                "by_model": {k: dict(v) for k, v in self._cost_state["by_model"].items()},
+                "rate_limit_headers": dict(self._cost_state["rate_limit_headers"]),
+            }
 
     def route(self):
         if self.gateway:
@@ -340,7 +357,7 @@ class ModelRelay(ThreadingUnixStreamServer):
         raise RelayError("subscription_quota_paused", 429)
 
     def log(self, row, *, rate_headers=None):
-        for name in ("upstream_model", "upstream_response_id"):
+        for name in ("requested_model", "upstream_model", "upstream_response_id"):
             value = row.get(name)
             if value and not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", value):
                 row[name] = None
@@ -349,19 +366,43 @@ class ModelRelay(ThreadingUnixStreamServer):
         with self.lock:
             with self.audit_log.open("a") as stream:
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
+            model_key = row.get("upstream_model") or row.get("requested_model") or self._cost_state["model"]
+            bucket = self._cost_state["by_model"].setdefault(
+                model_key,
+                {
+                    "requests": 0,
+                    "errors": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "usd_spent": 0.0,
+                },
+            )
             self._cost_state["requests"] += 1
+            bucket["requests"] += 1
             if row.get("error"):
                 self._cost_state["errors"] += 1
+                bucket["errors"] += 1
             if row.get("upstream_mode"):
                 self._cost_state["upstream_mode"] = row["upstream_mode"]
             usage = row.get("usage")
             if isinstance(usage, dict):
-                self._cost_state["input_tokens"] += int(usage.get("input_tokens") or 0)
-                self._cost_state["output_tokens"] += int(usage.get("output_tokens") or 0)
-                self._cost_state["cached_tokens"] += int(usage.get("cached_input_tokens") or 0)
-                self._cost_state["cache_write_tokens"] += int(usage.get("cache_write_input_tokens") or 0)
+                in_t = int(usage.get("input_tokens") or 0)
+                out_t = int(usage.get("output_tokens") or 0)
+                cached_t = int(usage.get("cached_input_tokens") or 0)
+                write_t = int(usage.get("cache_write_input_tokens") or 0)
+                self._cost_state["input_tokens"] += in_t
+                self._cost_state["output_tokens"] += out_t
+                self._cost_state["cached_tokens"] += cached_t
+                self._cost_state["cache_write_tokens"] += write_t
+                bucket["input_tokens"] += in_t
+                bucket["output_tokens"] += out_t
+                bucket["cached_tokens"] += cached_t
+                bucket["cache_write_tokens"] += write_t
             usd_cost = float(row.get("usd_cost") or 0.0)
             self._cost_state["usd_spent"] = round(self._cost_state["usd_spent"] + usd_cost, 6)
+            bucket["usd_spent"] = round(bucket["usd_spent"] + usd_cost, 6)
             if rate_headers:
                 self._cost_state["rate_limit_headers"].update(rate_headers)
             self._cost_state["updated_at"] = round(time.time(), 3)

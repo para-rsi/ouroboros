@@ -17,7 +17,69 @@ from integrations.gen2_ops._host import identifier, read_object, write_object
 from .artifacts import Artifacts
 
 ACTIVE = {"queued", "running"}
-SENSITIVE_RESIDUAL_KEYS = frozenset({"y_true", "target", "targets", "label", "labels", "ground_truth", "truth"})
+SENSITIVE_RESIDUAL_KEYS = frozenset({
+    "y_true", "target", "targets", "label", "labels", "ground_truth", "truth",
+    "row_id", "row_ids", "sample_id", "sample_ids", "station_id", "link_id", "timestamp",
+    "per_sample_errors", "residuals", "worst_residuals", "y_pred",
+})
+ALLOWED_SLICE_METRICS = frozenset({
+    "S_state", "S_speed", "S_flow",
+    "speed_rmse_kmh", "flow_rmse_vph_per_lane",
+    "speed_mae", "flow_mae", "mae", "rmse", "score", "n",
+})
+ALLOWED_SLICE_LABELS = frozenset({"corridor", "panel", "regime", "group", "slice"})
+
+
+def sanitize_error_slices(raw_slices) -> dict | None:
+    """Keep strictly aggregate non-leaky slice metrics; never expose row-level targets or IDs."""
+    if not isinstance(raw_slices, dict):
+        return None
+
+    def _clean_entry(entry) -> dict | None:
+        if not isinstance(entry, dict):
+            return None
+        cleaned = {}
+        for k, v in entry.items():
+            if not isinstance(k, str) or k.lower() in SENSITIVE_RESIDUAL_KEYS:
+                continue
+            if k in ALLOWED_SLICE_LABELS and isinstance(v, str) and len(v) <= 64:
+                cleaned[k] = v
+            elif k in ALLOWED_SLICE_METRICS:
+                if v is None:
+                    cleaned[k] = None
+                elif isinstance(v, bool):
+                    continue
+                elif isinstance(v, int):
+                    cleaned[k] = int(v)
+                elif isinstance(v, float) and isfinite(v):
+                    cleaned[k] = round(float(v), 6)
+        return cleaned or None
+
+    out = {}
+    for bucket in ("by_regime", "by_corridor"):
+        section = raw_slices.get(bucket)
+        if isinstance(section, dict):
+            clean_section = {}
+            for name, entry in sorted(section.items()):
+                if not isinstance(name, str) or len(name) > 64:
+                    continue
+                cleaned = _clean_entry(entry)
+                if cleaned:
+                    clean_section[name] = cleaned
+            if clean_section:
+                out[bucket] = clean_section
+
+    worst = raw_slices.get("worst_slices")
+    if isinstance(worst, list):
+        clean_worst = []
+        for entry in worst[:10]:
+            cleaned = _clean_entry(entry)
+            if cleaned:
+                clean_worst.append(cleaned)
+        if clean_worst:
+            out["worst_slices"] = clean_worst
+
+    return out or None
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -153,6 +215,9 @@ def build_eval_telemetry(
     residual_summary = summarize_residuals(raw_errors, expose_val_residuals=expose)
     if residual_summary is not None:
         telemetry.update(residual_summary)
+    error_slices = sanitize_error_slices(result.get("error_slices"))
+    if error_slices is not None:
+        telemetry["error_slices"] = error_slices
     return telemetry
 
 

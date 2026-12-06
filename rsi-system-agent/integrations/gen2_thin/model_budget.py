@@ -50,9 +50,19 @@ class Pricing:
     per_item_overhead_tokens: int = 32
     max_body_bytes: int = 16 * 1024 * 1024
     accepted_models: tuple = ()
+    allowed_models: tuple = ()
     service_tier: str = "default"
 
     def __post_init__(self):
+        if isinstance(self.accepted_models, list):
+            object.__setattr__(self, "accepted_models", tuple(self.accepted_models))
+        if isinstance(self.allowed_models, list):
+            object.__setattr__(self, "allowed_models", tuple(self.allowed_models))
+        if (not isinstance(self.accepted_models, tuple)
+                or not all(isinstance(m, str) and m for m in self.accepted_models)
+                or not isinstance(self.allowed_models, tuple)
+                or not all(isinstance(m, str) and m for m in self.allowed_models)):
+            raise ValueError("accepted_models and allowed_models must be non-empty model strings")
         if not self.model or self.service_tier not in {"default", "priority"}:
             raise ValueError("model and explicit pricing tier required")
         for number in (self.context_window, self.max_output_tokens, self.max_body_bytes,
@@ -63,6 +73,14 @@ class Pricing:
             raise ValueError("invalid model context/output bounds")
         for rate in self.rates:
             decimal(rate)
+
+    @property
+    def allowed_request_models(self) -> frozenset[str]:
+        return frozenset((self.model, *self.allowed_models))
+
+    @property
+    def allowed_upstream_models(self) -> frozenset[str]:
+        return frozenset((self.model, *self.allowed_models, *self.accepted_models))
 
     @property
     def rates(self):
@@ -80,7 +98,8 @@ class Pricing:
     def prepare(self, body, endpoint, *, uncapped_provider=False):
         try:
             request = json.loads(body)
-            if request["model"] != self.model:
+            requested_model = request.get("model")
+            if not isinstance(requested_model, str) or requested_model not in self.allowed_request_models:
                 raise RelayError("route_mismatch", 409, terminal=True)
             if (request.get("stream") is not True or request.get("n", 1) != 1
                     or request.get("best_of", 1) != 1 or request.get("previous_response_id")
@@ -161,9 +180,26 @@ class Pricing:
 class RequestBudget:
     def __init__(self, path, run_id, deadline, *, max_requests, max_cost_usd, account,
                  account_max_cost_usd, account_max_in_flight, max_in_flight, pricing,
-                 fallback_account=None, fallback_account_max_cost_usd=None):
+                 fallback_account=None, fallback_account_max_cost_usd=None,
+                 allowed_models=None, subagent_model=None):
         self.path, self.run_id, self.deadline = path, run_id, deadline
-        self.pricing = Pricing(**pricing)
+        pricing_doc = dict(pricing)
+        extra_allowed = list(pricing_doc.get("allowed_models") or ())
+        if allowed_models:
+            if not isinstance(allowed_models, (list, tuple)):
+                raise ValueError("allowed_models must be a list of model IDs")
+            extra_allowed.extend(allowed_models)
+        if subagent_model:
+            if not isinstance(subagent_model, str):
+                raise ValueError("subagent_model must be a string")
+            extra_allowed.append(subagent_model)
+        if extra_allowed:
+            deduped = []
+            for m in extra_allowed:
+                if m not in deduped:
+                    deduped.append(m)
+            pricing_doc["allowed_models"] = tuple(deduped)
+        self.pricing = Pricing(**pricing_doc)
         self.max_requests, self.max_in_flight = max_requests, max_in_flight
         self.max_cost = micro(max_cost_usd)
         self.account_limit = {account: micro(account_max_cost_usd)}

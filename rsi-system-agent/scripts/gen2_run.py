@@ -34,7 +34,7 @@ from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Li
 from integrations.gen2_thin.deep_research import DEFAULT_WEB_RESEARCH_BIN, DeepResearchManager, ensure_dr_dir
 from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
 from integrations.gen2_thin.eval_queue import EvalQueue
-from integrations.gen2_thin.executor import ENDPOINT, Pi, opening
+from integrations.gen2_thin.executor import ENDPOINT, SUBAGENT_EXTENSION, THINKING_LEVELS, Pi, opening
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, kaggle_platform
@@ -210,6 +210,57 @@ def seed_work(source, work):
     return target.name
 
 
+DEFAULT_SKILLS_DIR = DISK4 / "runtimes/rsi-skills-1.0.0/skills"
+DEFAULT_CORE_SKILLS = (
+    "entry/rsi-using-skills",
+    "atomic/rsi-error-analysis",
+    "atomic/rsi-experiment-review",
+    "atomic/rsi-tabular-modeling",
+    "atomic/rsi-validation-design",
+    "atomic/rsi-artifact-check",
+    "composite/rsi-improve-solution",
+)
+
+
+def resolve_skill_paths(explicit_skills, *, default_skills_dir=DEFAULT_SKILLS_DIR, use_default_skills=True):
+    """Combine default core methodology skills (when present) with explicit --skill paths, deduplicated in order."""
+    resolved = []
+    seen = set()
+    if use_default_skills and default_skills_dir is not None:
+        root = Path(default_skills_dir)
+        if root.is_dir():
+            for rel in DEFAULT_CORE_SKILLS:
+                cand = root / rel
+                if (cand / "SKILL.md").is_file():
+                    canon = cand.resolve()
+                    if canon not in seen:
+                        seen.add(canon)
+                        resolved.append(canon)
+    for raw in explicit_skills or ():
+        canon = Path(raw).resolve(strict=True)
+        if canon not in seen:
+            seen.add(canon)
+            resolved.append(canon)
+    return tuple(resolved)
+
+
+def resolve_subagent_config(args, budget_config):
+    """Resolve optional Pi subagent model & extension (pure runtime wiring, zero steering)."""
+    if getattr(args, "no_subagent", False):
+        return None, None, (), ()
+    sub_model = getattr(args, "subagent_model", None) or (
+        budget_config.get("subagent_model") if isinstance(budget_config, dict) else None
+    )
+    if not sub_model:
+        return None, None, (), ()
+    sub_thinking = getattr(args, "subagent_thinking", None) or getattr(args, "thinking", "high")
+    sub_name = getattr(args, "subagent_name", None) or "sol-worker"
+    ext_path = Path(SUBAGENT_EXTENSION)
+    extensions = (str(ext_path),) if ext_path.is_file() else ()
+    extra_models = (sub_model,)
+    return sub_model, sub_thinking, extra_models, extensions
+
+
 def stage_skills(skill_paths, run_dir):
     """Copy vetted SKILL.md files/directories read-only into run_dir/public-skills and return container paths."""
     if not skill_paths:
@@ -254,7 +305,7 @@ def resolve_vision(args, model, binding):
     return bool(args.mode == "live" and model.get("image_tokens_upper", 0) > 0)
 
 
-def frozen_policy(args, private, *, resume, resolved_vision):
+def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(), subagent_model=None, subagent_thinking=None, extensions=()):
     if args.mode == "live":
         domains = (read_object(private_file(args.egress_policy), "egress policy")
                    if args.egress_policy else {"domains": None, "blocked_domains": [], "ports": [80, 443]})
@@ -262,10 +313,15 @@ def frozen_policy(args, private, *, resume, resolved_vision):
         domains = {}
     assets = read_object(private_file(args.asset_policy), "frozen assets") if args.asset_policy else {}
     policy = {"worker": args.worker, "mode": args.mode, "auth_mode": args.auth_mode, "pi_api": args.pi_api,
-              "vision": resolved_vision, "auth_header": args.auth_header, "quota_policy": args.quota_policy,
+              "vision": resolved_vision, "thinking": args.thinking,
+              "subagent_model": subagent_model, "subagent_thinking": subagent_thinking,
+              "subagent_name": args.subagent_name if subagent_model else None,
+              "extensions": list(extensions),
+              "auth_header": args.auth_header, "quota_policy": args.quota_policy,
               "quota_limit": args.quota_limit, "egress": domains, "assets": assets,
               "preload_assets": list(args.preload_asset or ()),
-              "skills": [str(Path(p).resolve()) for p in (args.skill or ())],
+              "skills": [str(Path(p).resolve()) for p in resolved_skills],
+              "default_skills": not bool(args.no_default_skills),
               "image_profile": args.image_profile,
               "python_env": str(args.python_env.resolve()) if args.python_env else None,
               "platform": args.enable_platform, "gpu": args.gpu, "gpu_index": args.gpu_index,
@@ -359,7 +415,20 @@ def run(args):
         if binding and (model["model"] != binding.task.model or model["context_window"] != binding.task.context_window):
             raise ValueError("Kaggle Pi and model budget bindings differ")
         resolved_vision = resolve_vision(args, model, binding)
-        policy = frozen_policy(args, private, resume=args.resume, resolved_vision=resolved_vision)
+        resolved_skills = resolve_skill_paths(
+            args.skill,
+            default_skills_dir=args.default_skills_dir,
+            use_default_skills=not args.no_default_skills,
+        )
+        subagent_model, subagent_thinking, extra_models, extensions = resolve_subagent_config(args, budget_config)
+        if subagent_model:
+            budget_config = dict(budget_config)
+            budget_config["subagent_model"] = subagent_model
+        policy = frozen_policy(
+            args, private, resume=args.resume, resolved_vision=resolved_vision,
+            resolved_skills=resolved_skills, subagent_model=subagent_model,
+            subagent_thinking=subagent_thinking, extensions=extensions,
+        )
         public = run / "public-config"
         public.mkdir(mode=0o755, exist_ok=True)
         (public / "inbox").mkdir(mode=0o755, exist_ok=True)
@@ -369,24 +438,45 @@ def run(args):
         mounts["/inputs/gen2"] = public
         mounts["/inputs/gen2/inbox"] = inbox_dir
         mounts["/inputs/gen2/dr"] = dr_dir
+        has_dev_brief = False
         if args.task == "traffic":
             contract_copy = public / "CANDIDATE_CONTRACT.md"
             if not contract_copy.exists():
                 shutil.copy2(Path(config["case"]) / "CANDIDATE_CONTRACT.md", contract_copy)
                 contract_copy.chmod(0o444)
             mounts["/inputs/CANDIDATE_CONTRACT.md"] = contract_copy
-        skills_dir, container_skills = stage_skills(args.skill, run)
+            staged_brief = traffic.stage_dev_brief(Path(config["case"]), public, source_brief=args.dev_brief)
+            has_dev_brief = staged_brief is not None
+        elif args.dev_brief and Path(args.dev_brief).is_file():
+            brief_dest = public / "DEV_BRIEF.md"
+            if not brief_dest.exists():
+                shutil.copy2(args.dev_brief, brief_dest)
+                brief_dest.chmod(0o444)
+            has_dev_brief = True
+        skills_dir, container_skills = stage_skills(resolved_skills, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
-        pi = Pi(model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
-                resolved_vision, skills=container_skills)
+        pi = Pi(
+            model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
+            resolved_vision, skills=container_skills, thinking=args.thinking,
+            extra_models=extra_models, extensions=extensions,
+            subagent_model=subagent_model, subagent_thinking=subagent_thinking,
+            subagent_name=args.subagent_name,
+        )
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
         if not existing:
             if args.tree:
                 shutil.copy2(args.tree, public / "TREE.md")
-            pi.configure(public, opening(rules=rules, deadline=research_end, has_tree=bool(args.tree),
-                                        has_platform=bool(binding), artifact=seed, entry=entry))
+            pi.configure(
+                public,
+                opening(
+                    rules=rules, deadline=research_end, has_tree=bool(args.tree),
+                    has_platform=bool(binding), artifact=seed, entry=entry,
+                    has_gm_memo=True, has_dev_brief=has_dev_brief,
+                    subagent_info=(args.subagent_name, subagent_model) if (subagent_model and extensions) else None,
+                ),
+            )
         session = existing["session_id"] if existing else str(uuid4())
         sockets = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gen2-thin-", dir="/tmp")))
         stages = [(stage, limit, (lambda row, _, stage=stage:
@@ -408,6 +498,16 @@ def run(args):
             "worker": args.worker,
             "image": image_name,
             "image_id": image_id,
+            "model": model["model"],
+            "thinking_level": args.thinking,
+            "subagent_model": subagent_model,
+            "subagent_thinking": subagent_thinking,
+            "subagent_name": args.subagent_name if subagent_model else None,
+            "allowed_models": list(pi.configured_models()),
+            "extensions": list(extensions),
+            "skills": list(container_skills),
+            "has_gm_memo": True,
+            "has_dev_brief": has_dev_brief,
             "gpus": args.gpus,
             "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
             "competition_deadline_utc": comp_deadline_utc,
@@ -595,8 +695,24 @@ def main():
     parser.add_argument("--quota-policy", choices=("pause", "fallback_gateway"), default="pause")
     parser.add_argument("--quota-limit", type=float, default=95)
     parser.add_argument("--pi-api", choices=tuple(ENDPOINT))
+    parser.add_argument("--thinking", choices=THINKING_LEVELS, default="high",
+                        help="Pi reasoning/thinking level (default: high)")
+    parser.add_argument("--subagent-model", default=None,
+                        help="Optional secondary model ID for Pi's curated subagent extension (e.g. gpt-6.2-sol)")
+    parser.add_argument("--subagent-thinking", choices=THINKING_LEVELS, default=None,
+                        help="Thinking level for preconfigured subagent worker (defaults to --thinking)")
+    parser.add_argument("--subagent-name", default="sol-worker",
+                        help="Preconfigured Pi subagent profile name (default: sol-worker)")
+    parser.add_argument("--no-subagent", action="store_true",
+                        help="Disable Pi subagent extension even if model_budget specifies subagent_model")
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--skill", type=Path, action="append", default=[])
+    parser.add_argument("--no-default-skills", action="store_true",
+                        help="Disable auto-loading default rsi-skills-1.0.0 core methodology skills")
+    parser.add_argument("--default-skills-dir", type=Path, default=DEFAULT_SKILLS_DIR,
+                        help="Override directory for default core methodology skills")
+    parser.add_argument("--dev-brief", type=Path, default=None,
+                        help="Optional read-only DEV_BRIEF.md path to mount at /inputs/gen2/DEV_BRIEF.md")
     parser.add_argument("--preload-asset", action="append", default=[])
     parser.add_argument("--watch", metavar="RUN_DIR_OR_ID")
     parser.add_argument("--no-follow", action="store_true")

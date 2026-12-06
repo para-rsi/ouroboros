@@ -141,6 +141,31 @@ def _delivery_label(row: dict) -> str:
     return "PASS"
 
 
+def _format_slice_summary(telem: dict) -> str:
+    slices = telem.get("error_slices")
+    if not isinstance(slices, dict):
+        return ""
+    parts = []
+    by_regime = slices.get("by_regime")
+    if isinstance(by_regime, dict) and by_regime:
+        reg_bits = []
+        for k in sorted(by_regime):
+            v = by_regime[k]
+            if isinstance(v, dict) and isinstance(v.get("S_state"), (int, float)):
+                reg_bits.append(f"{k}={float(v['S_state']):.4f}")
+        if reg_bits:
+            parts.append(",".join(reg_bits))
+    worst = slices.get("worst_slices")
+    if isinstance(worst, list) and worst and isinstance(worst[0], dict):
+        w = worst[0]
+        label = w.get("panel") or w.get("corridor") or "slice"
+        reg = w.get("regime")
+        s_val = w.get("S_state")
+        if isinstance(s_val, (int, float)):
+            parts.append(f"worst={label}/{reg}:{float(s_val):.4f}" if reg else f"worst={label}:{float(s_val):.4f}")
+    return f" slices({'; '.join(parts)})" if parts else ""
+
+
 class ProgressTracker:
     """Incrementally parses Pi JSON events + Host telemetry into LIVE_PROGRESS.log and LIVE_STATUS.json."""
 
@@ -279,6 +304,7 @@ class ProgressTracker:
             telem = row.get("telemetry") if isinstance(row.get("telemetry"), dict) else {}
             wall_sec = telem.get("eval_wall_sec")
             wall_suffix = f" wall={float(wall_sec):.1f}s" if isinstance(wall_sec, (int, float)) else ""
+            slice_suffix = _format_slice_summary(telem)
             if isinstance(score, (int, float)):
                 if self._best_score is None:
                     delta_str = "baseline"
@@ -289,7 +315,7 @@ class ProgressTracker:
                     delta_str = f"{raw_delta:+.6g}" + (" (NEW BEST)" if improved else "")
                     if improved:
                         self._best_score = float(score)
-                msg = f"{cid[:14]} state={state} dev={score:.6g} delta={delta_str} {deliv_field}{wall_suffix}{reason_suffix}"
+                msg = f"{cid[:14]} state={state} dev={score:.6g} delta={delta_str} {deliv_field}{wall_suffix}{slice_suffix}{reason_suffix}"
             else:
                 err = row.get("error") or state
                 msg = f"{cid[:14]} state={state} {deliv_field}{wall_suffix} err={err}{reason_suffix}"

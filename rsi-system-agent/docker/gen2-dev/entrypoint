@@ -20,9 +20,15 @@ else
 fi
 export PATH="/scratch/venv/bin:/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
 export VIRTUAL_ENV=/scratch/venv
+export PI_CODING_AGENT_DIR=/scratch/pi
+export PI_OFFLINE=1
 if [ -f /inputs/gen2/models.json ]; then
     mkdir -p /scratch/pi
     cp /inputs/gen2/models.json /scratch/pi/models.json
+fi
+if [ -d /inputs/gen2/agents ]; then
+    mkdir -p /scratch/pi/agents
+    cp -f /inputs/gen2/agents/*.md /scratch/pi/agents/ 2>/dev/null || true
 fi
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
 if [ -S /run/rsi/egress.sock ]; then

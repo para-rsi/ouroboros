@@ -1,13 +1,28 @@
 """Native Pi 1.8.0 configuration shared by the Docker box and Host relay."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
-from integrations.gen2_ops._host import write_object
+from integrations.gen2_ops._host import identifier, write_object
+
+from .boundary import PI
 
 ENDPOINT = {"anthropic-messages": "/v1/messages", "openai-responses": "/v1/responses",
             "openai-completions": "/v1/chat/completions"}
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+SUBAGENT_EXTENSION = str(PI / "curated-extensions/subagent/index.ts")
 RESUME = ("Continue the unfinished work in this saved session. Read /work/NOTES.md and use the existing "
           "evaluation receipts and checkpoints.")
+
+GM_MEMO_TEXT = """# Research Discipline Memo (Read-Only Reference)
+
+Concise empirical practices from competitive ML and multi-competition reviews:
+
+1. **Diagnose before editing**: Inspect the data contract, baseline residuals, and slice error breakdown (`by_corridor` / `by_regime` or domain groups) to identify the largest denominator error before proposing changes.
+2. **Mechanism over micro-tuning**: Prioritize genuinely distinct mechanisms (new spatio-temporal features, loss/target formulation, GPU-trained neural models or heterogeneous model families such as LightGBM / MLP / Conv / U-Net, domain physics/structure) over 3+ consecutive narrow hyperparameter tweaks of the same model.
+3. **Respect runtime & inference cost**: Keep inference fast and within delivery/judge runtime constraints; verify what libraries and hardware the isolated judge actually supports before training or exporting weights.
+4. **Metric-aligned post-processing & low-correlation diversity**: Before the research deadline, consider combining genuinely different model families (not near-duplicate seeds/hyperparams) and metric-aligned post-processing/calibration, verified strictly on the same validation split without leakage.
+"""
 
 
 @dataclass(frozen=True)
@@ -18,28 +33,93 @@ class Pi:
     max_output_tokens: int
     vision_input: bool = False
     skills: tuple[str, ...] = ()
+    thinking: str = "high"
+    extra_models: tuple[str, ...] = ()
+    extensions: tuple[str, ...] = ()
+    subagent_model: str | None = None
+    subagent_thinking: str | None = None
+    subagent_name: str = "sol-worker"
 
     def __post_init__(self):
         if (not self.model or self.api not in ENDPOINT or type(self.context_window) is not int
                 or type(self.max_output_tokens) is not int or not 0 < self.max_output_tokens <= self.context_window
                 or type(self.vision_input) is not bool
-                or not isinstance(self.skills, tuple) or not all(isinstance(s, str) and s for s in self.skills)):
-            raise ValueError("invalid Pi context, output, vision or skills contract")
+                or not isinstance(self.skills, tuple) or not all(isinstance(s, str) and s for s in self.skills)
+                or self.thinking not in THINKING_LEVELS
+                or not isinstance(self.extra_models, tuple)
+                or not all(isinstance(m, str) and m for m in self.extra_models)
+                or not isinstance(self.extensions, tuple)
+                or not all(isinstance(e, str) and e for e in self.extensions)
+                or (self.subagent_model is not None and (not isinstance(self.subagent_model, str) or not self.subagent_model))
+                or (self.subagent_thinking is not None and self.subagent_thinking not in THINKING_LEVELS)):
+            raise ValueError("invalid Pi context, output, vision, thinking, skills or subagent contract")
+        if self.subagent_model is not None:
+            identifier(self.subagent_name)
 
-    def configure(self, public, prompt):
-        model = {"id": self.model, "name": self.model, "contextWindow": self.context_window,
-                 "maxTokens": self.max_output_tokens, "input": ["text", "image"] if self.vision_input else ["text"],
-                 "reasoning": self.api != "anthropic-messages",
-                 "cost": dict(input=0, output=0, cacheRead=0, cacheWrite=0)}
+    def _model_entry(self, model_id: str) -> dict:
+        entry = {
+            "id": model_id,
+            "name": model_id,
+            "contextWindow": self.context_window,
+            "maxTokens": self.max_output_tokens,
+            "input": ["text", "image"] if self.vision_input else ["text"],
+            "reasoning": self.api != "anthropic-messages",
+            "cost": dict(input=0, output=0, cacheRead=0, cacheWrite=0),
+        }
         if self.api == "openai-responses":
-            model["compat"] = {"supportsMaxOutputTokens": True}
+            entry["compat"] = {"supportsMaxOutputTokens": True}
+        return entry
+
+    def configured_models(self) -> tuple[str, ...]:
+        ordered: list[str] = [self.model]
+        for mid in (*self.extra_models, *([self.subagent_model] if self.subagent_model else ())):
+            if mid not in ordered:
+                ordered.append(mid)
+        return tuple(ordered)
+
+    def configure(self, public, prompt, *, write_gm_memo: bool = True):
+        public = Path(public)
+        models = [self._model_entry(mid) for mid in self.configured_models()]
         base = "http://127.0.0.1:17889" + ("" if self.api == "anthropic-messages" else "/v1")
         write_object(public / "models.json", {"providers": {"gen2": {
-            "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": [model]}}})
+            "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": models}}})
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
+        if write_gm_memo:
+            memo_path = public / "GM_MEMO.md"
+            if memo_path.exists():
+                memo_path.chmod(0o644)
+            memo_path.write_text(GM_MEMO_TEXT, encoding="utf-8")
+            memo_path.chmod(0o444)
+        if self.subagent_model:
+            agents_dir = public / "agents"
+            agents_dir.mkdir(mode=0o755, exist_ok=True)
+            sub_think = self.subagent_thinking or self.thinking
+            model_spec = f"gen2/{self.subagent_model}"
+            if self.api != "anthropic-messages" and sub_think and sub_think != "off":
+                model_spec = f"{model_spec}:{sub_think}"
+            profile = (
+                "---\n"
+                f"name: {self.subagent_name}\n"
+                f"description: General-purpose coding, EDA, and experiment worker pinned to {self.subagent_model} "
+                "sharing /work, /scratch, GPU, and Host CLI\n"
+                "tools: read, bash, edit, write, find, grep, ls\n"
+                f"model: {model_spec}\n"
+                "---\n\n"
+                "You are a focused research engineering worker operating inside the same container workspace "
+                "(`/work`, `/scratch`, `/inputs`, `/development`) with access to the same GPU and Host CLI (`rsi`).\n\n"
+                "Work autonomously to complete the delegated task. Verify your changes or measurements with real "
+                "command outputs, and report exact file paths, commands run, and measured numbers concisely.\n"
+            )
+            agent_file = agents_dir / f"{self.subagent_name}.md"
+            if agent_file.exists():
+                agent_file.chmod(0o644)
+            agent_file.write_text(profile, encoding="utf-8")
+            agent_file.chmod(0o444)
 
     def argv(self, session, *, resume=False, session_file=None, prompt=None):
         cmd = ["pi", "--offline", "--no-mcp", "--no-extensions"]
+        for ext_path in self.extensions:
+            cmd.extend(("--extension", ext_path))
         if self.skills:
             for skill_path in self.skills:
                 cmd.extend(("--skill", skill_path))
@@ -47,21 +127,36 @@ class Pi:
             cmd.append("--no-skills")
         cmd.extend([
             "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json",
+            "--thinking", self.thinking,
             "--agent-dir", "/scratch/pi", "--session-dir", "/work/.pi/sessions",
         ])
         if resume and session_file:
             cmd.extend(["--session", str(session_file)])
         else:
             cmd.extend(["--session-id", session])
+        tools = ["read", "bash", "edit", "write", "find", "grep", "ls"]
+        if any("subagent" in Path(ext).parts or "subagent" in ext for ext in self.extensions):
+            tools.append("subagent")
         message = prompt if prompt is not None else (RESUME if resume else "@/inputs/gen2/OPENING.md")
         cmd.extend([
-            "--provider", "gen2", "--model", self.model, "--tools", "read,bash,edit,write,find,grep,ls",
+            "--provider", "gen2", "--model", self.model, "--tools", ",".join(tools),
             message,
         ])
         return cmd
 
 
-def opening(*, rules, deadline, has_tree, has_platform, artifact, entry):
+def opening(
+    *,
+    rules,
+    deadline,
+    has_tree,
+    has_platform,
+    artifact,
+    entry,
+    has_gm_memo=False,
+    has_dev_brief=False,
+    subagent_info=None,
+):
     instructions = (
         f"{rules}\n\n"
         "## Autonomous Session Contract\n"
@@ -72,14 +167,24 @@ def opening(*, rules, deadline, has_tree, has_platform, artifact, entry):
         f"- Editable start point: `/work/{artifact}` (entry: `{entry}`).\n"
         "- Maintain `/work/NOTES.md` with hypotheses, measured outcomes, candidate IDs, failure causes, and current best checkpoint.\n"
     )
+    if has_gm_memo:
+        instructions += "- Read `/inputs/gen2/GM_MEMO.md` for general research methodology notes.\n"
+    if has_dev_brief:
+        instructions += "- Read `/inputs/gen2/DEV_BRIEF.md` for the public development data contract and baseline slice error profile.\n"
     if has_tree:
         instructions += "- Read `/inputs/gen2/TREE.md` for prior results.\n"
+    if subagent_info:
+        sub_name, sub_model = subagent_info
+        instructions += (
+            f"- Pi's `subagent` tool is available with preconfigured worker `{sub_name}` (`gen2/{sub_model}`) "
+            "sharing `/work`, `/scratch`, GPU, and `rsi` if you want to delegate coding, EDA, or parallel experiments.\n"
+        )
     instructions += (
         "\n## Host CLI (`rsi`) Quick Reference\n"
         "- `rsi status` — run phase, remaining time, eval queue, best dev score, GPU lease, unread owner notes\n"
         f"- `rsi eval submit --artifact {artifact} --entry {entry} [--oof <path>] [--test-pred <path>] [--note \"...\"]` "
         "— freeze and asynchronously evaluate a candidate\n"
-        "- `rsi eval status <eval_id>` — inspect score, delivery probe receipt, failure reason (if any), and timing/VRAM telemetry\n"
+        "- `rsi eval status <eval_id>` — inspect score, delivery probe receipt, failure reason (if any), and timing/VRAM/slice telemetry\n"
         "- `rsi eval wait <eval_id>` — wait for an eval to finish (if a bash call times out before eval finishes, poll with `rsi eval status <eval_id>`)\n"
         "- `rsi eval cancel <eval_id>` — cancel a queued or running evaluation\n"
         "- `rsi inbox [--all] [--ack <note_id> | --ack-all]` — read/acknowledge owner notes (`/inputs/gen2/inbox/INBOX.md`)\n"

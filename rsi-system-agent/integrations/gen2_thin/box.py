@@ -153,6 +153,8 @@ class Docker:
                 "--cpus", str(limits.cpus), "--log-driver=json-file", "--log-opt", "max-size=50m",
                 "--log-opt", "max-file=3", "--read-only", "--init",
                 "-e", "USER=agent", "-e", "LOGNAME=agent",
+                "-e", "PI_CODING_AGENT_DIR=/scratch/pi",
+                "-e", "PI_OFFLINE=1",
                 "-e", f"GEN2_IMAGE_PROFILE={self.image_profile}",
                 "-e", f"OMP_NUM_THREADS={limits.cpus}",
                 "-e", f"OPENBLAS_NUM_THREADS={blas_threads}",
