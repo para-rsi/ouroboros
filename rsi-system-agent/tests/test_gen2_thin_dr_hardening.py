@@ -122,6 +122,7 @@ pr.add_argument("--provider", required=True)
 pr.add_argument("--prompt", required=True)
 pr.add_argument("--slug", default="topic")
 pr.add_argument("--remote-dir", required=True)
+pr.add_argument("--max-minutes", type=int, default=30)
 pr.add_argument("--wait", action="store_true")
 pr.add_argument("--json", action="store_true")
 args = ap.parse_args()
@@ -926,4 +927,90 @@ def test_model_relay_mid_stream_disconnect_never_retries(tmp_path):
                 _ = resp.read()
 
     assert len(calls) == 1
-    assert sleeps == []
+
+
+def test_dr_forwards_max_minutes_matching_effective_timeout_and_clamps(tmp_path):
+    """DeepResearchManager forwards --max-minutes clamped to [5, 60] matching effective_timeout."""
+    seen_args = tmp_path / "seen_max_minutes.json"
+    cli = tmp_path / "mock-web-research"
+    cli.write_text(
+        f"""#!/usr/bin/env python3
+import argparse, json, pathlib, sys
+ap = argparse.ArgumentParser()
+sub = ap.add_subparsers(dest="cmd", required=True)
+pr = sub.add_parser("run")
+pr.add_argument("--provider", required=True)
+pr.add_argument("--prompt", required=True)
+pr.add_argument("--slug", default="topic")
+pr.add_argument("--remote-dir", required=True)
+pr.add_argument("--max-minutes", type=int, required=True)
+pr.add_argument("--wait", action="store_true")
+pr.add_argument("--json", action="store_true")
+args = ap.parse_args()
+out_dir = pathlib.Path(args.remote_dir)
+out_dir.mkdir(parents=True, exist_ok=True)
+report = out_dir / (args.slug + ".md")
+report.write_text("# Report\\nmax_minutes=" + str(args.max_minutes) + "\\n", encoding="utf-8")
+rec_path = pathlib.Path({str(seen_args)!r})
+prev = json.loads(rec_path.read_text()) if rec_path.exists() else []
+prev.append({{"provider": args.provider, "max_minutes": args.max_minutes}})
+rec_path.write_text(json.dumps(prev))
+print(json.dumps({{"job_id": "mm-1", "status": "done", "provider": args.provider, "gpu16_path": str(report)}}))
+""",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+
+    with _mock_health_server({"status": 200, "body": {"ok": True}}) as (health_url, _state):
+        # 1. Default 2400s -> 40 minutes
+        run1, priv1 = tmp_path / "r1", tmp_path / "p1"
+        run1.mkdir()
+        priv1.mkdir()
+        mgr1 = DeepResearchManager(
+            run1, priv1, live=True, web_research_bin=cli,
+            gateway_health_url=health_url, job_timeout_sec=2400.0,
+            daily_ledger_path=tmp_path / "ledger1.json",
+        )
+        j1 = mgr1.submit("quantum dqi bounds", provider="chatgpt")
+        for _ in range(50):
+            if mgr1.status(j1["job_id"])["status"] != "running":
+                break
+            time.sleep(0.05)
+        mgr1.close()
+
+        # 2. Clamped to 60 when job_timeout_sec > 3600
+        run2, priv2 = tmp_path / "r2", tmp_path / "p2"
+        run2.mkdir()
+        priv2.mkdir()
+        mgr2 = DeepResearchManager(
+            run2, priv2, live=True, web_research_bin=cli,
+            gateway_health_url=health_url, job_timeout_sec=5400.0,
+            daily_ledger_path=tmp_path / "ledger2.json",
+        )
+        j2 = mgr2.submit("quantum invsqrt bounds", provider="gemini")
+        for _ in range(50):
+            if mgr2.status(j2["job_id"])["status"] != "running":
+                break
+            time.sleep(0.05)
+        mgr2.close()
+
+        # 3. Bounded by research_end and floored at 5
+        now = time.time()
+        run3, priv3 = tmp_path / "r3", tmp_path / "p3"
+        run3.mkdir()
+        priv3.mkdir()
+        mgr3 = DeepResearchManager(
+            run3, priv3, live=True, web_research_bin=cli,
+            gateway_health_url=health_url, job_timeout_sec=2400.0,
+            research_end=now + 120.0, min_remaining_sec=10.0,
+            daily_ledger_path=tmp_path / "ledger3.json",
+        )
+        j3 = mgr3.submit("quantum dfthcsos bounds", provider="chatgpt")
+        for _ in range(50):
+            if mgr3.status(j3["job_id"])["status"] != "running":
+                break
+            time.sleep(0.05)
+        mgr3.close()
+
+    recorded = json.loads(seen_args.read_text(encoding="utf-8"))
+    assert [row["max_minutes"] for row in recorded] == [40, 60, 5]

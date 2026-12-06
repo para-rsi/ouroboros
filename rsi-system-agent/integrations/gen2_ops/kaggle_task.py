@@ -182,6 +182,7 @@ class KaggleTask:
     full_test_scale: float | None = None
     inference_budget_sec: float | None = None
     direct_zip: dict | None = None
+    t0_dev_score: float | None = None
 
     def __post_init__(self):
         identifier(self.competition)
@@ -199,6 +200,11 @@ class KaggleTask:
                 'invalid explicit live tools')
         require(bool(self.type_c) == (self.type == 'type_c'), 'Type C requires a staged smoke contract')
         require(bool(self.direct_zip) == (self.type == 'direct_zip'), 'Direct ZIP requires a direct_zip contract')
+        if self.t0_dev_score is not None:
+            require(type(self.t0_dev_score) in (int, float) and isfinite(self.t0_dev_score), 'invalid t0_dev_score')
+        if isinstance(self.direct_zip, dict) and self.direct_zip.get('t0_dev_score') is not None:
+            raw_t0 = self.direct_zip['t0_dev_score']
+            require(type(raw_t0) in (int, float) and isfinite(raw_t0), 'invalid direct_zip t0_dev_score')
         if self.type != 'direct_zip':
             require(isinstance(self.fixed_split, str) and bool(self.fixed_split.strip()),
                     'fixed split is required for csv and type_c tasks')
@@ -208,6 +214,15 @@ class KaggleTask:
     @property
     def accounts(self):
         return AccountPolicy(**self.account_policy)
+
+    @property
+    def verified_t0_dev_score(self) -> float | None:
+        val = self.t0_dev_score
+        if val is None and isinstance(self.direct_zip, dict):
+            val = self.direct_zip.get('t0_dev_score')
+        if val is None:
+            return None
+        return float(val)
 
     @property
     def gpu_contract(self):
@@ -271,6 +286,8 @@ class KaggleTask:
             }
             if doc.get('salts', cfg.get('salts')) is not None:
                 norm_doc['salts'] = doc.get('salts', cfg.get('salts'))
+            if self.verified_t0_dev_score is not None:
+                norm_doc['t0_dev_score'] = self.verified_t0_dev_score
             schema = DirectZipSchema(
                 path=split_path,
                 document=norm_doc,

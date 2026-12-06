@@ -54,7 +54,7 @@ from integrations.gen2_thin.executor import (
 )
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
-from integrations.gen2_thin.platform import Submissions, check_deployment_parity, kaggle_platform
+from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
 from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import Host, HostSocket
@@ -420,7 +420,14 @@ def reconcile_platform(run_id, args):
         if config["task"] != "kaggle" or not read_object(private / "LAUNCH_POLICY.json", "launch policy")["platform"]:
             raise ValueError("no platform consumer belongs to this run")
         binding = KaggleTask(**config["kaggle"]).binding(validate_private=private_directory)
-        bridge = KaggleBridge(private, binding, kaggle_platform(private, config["platform"]))
+        bridge = KaggleBridge(
+            private, binding, kaggle_platform(private, config["platform"]),
+            approvals=config["platform"].get("approvals"),
+            account_state=private_directory(args.state_root / "_kaggle-accounts"),
+            allow_test_account_final=bool(config["platform"].get("allow_test_account_final", False)),
+            research_end=state.get("research_end"),
+            submission_end=state.get("submission_end"),
+        )
         bridge.reconcile_only()
         scores = bridge.public_results()
         verified = [{"candidate_id": cid, **row["public_lb_verified"]} for cid, row in scores.items()
@@ -618,9 +625,10 @@ def run(args):
                           concurrency=args.eval_concurrency, telemetry_config=telemetry_cfg,
                           submission_end=submission_end, eval_intake_margin=args.eval_intake_margin)
         stack.callback(evals.close)
+        t0_dev_score = binding.task.verified_t0_dev_score if binding else None
         if not existing:
             t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
-            t0.update(dev_score=None, delivery={"baseline": "frozen_t0", "prior_delivery": args.task == "traffic"})
+            t0.update(dev_score=t0_dev_score, delivery={"baseline": "frozen_t0", "prior_delivery": args.task == "traffic"})
             write_object(state_path, dict(run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
                                           session_id=session, research_end=research_end, submission_end=submission_end,
                                           direction=direction, box_stopped=True, phase="starting", t0=t0,
@@ -628,12 +636,22 @@ def run(args):
                                           competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta))
         else:
             t0 = existing["t0"]
+            if t0.get("dev_score") is None and t0_dev_score is not None:
+                t0 = {**t0, "dev_score": t0_dev_score}
         bridge = None
+        allow_test_account_final = False
         if binding and args.enable_platform:
             platform = kaggle_platform(private, config["platform"])
             platform.preflight(binding.task.accounts.selected_account)
-            bridge = KaggleBridge(private, binding, platform, approvals=config["platform"].get("approvals"),
-                                  account_state=private_directory(args.state_root / "_kaggle-accounts"))
+            allow_test_account_final = bool(config["platform"].get("allow_test_account_final", False))
+            bridge = KaggleBridge(
+                private, binding, platform,
+                approvals=config["platform"].get("approvals"),
+                account_state=private_directory(args.state_root / "_kaggle-accounts"),
+                allow_test_account_final=allow_test_account_final,
+                research_end=research_end,
+                submission_end=submission_end,
+            )
         submissions = Submissions(private, evals, research_end, submission_end, bridge=bridge,
                                   fixture=args.dry_run, tree=args.tree_writeback)
         fixture = fixtures(stack, work) if args.dry_run else None
@@ -660,6 +678,7 @@ def run(args):
         host = Host(run, private, evals, submissions, assets, research_end, direction,
                     live=args.mode == "live", search=search, budget=budget, submission_end=submission_end,
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta)
+        host.task_type = binding.task.type if binding else args.task
         host_ref["host"] = host
         dr_manager.on_error = host.record_tool_error
         dr_manager.on_log = host._append_live_log
@@ -695,24 +714,37 @@ def run(args):
                 runner = Runner(host, docker, args.task, pi, worker_sockets, tunnel, args, mounts, ledger=ledger,
                                 gpu_contract=contract)
                 result = runner.run(t0)
+            closeout = None
             if bridge:
-                host.phase = "platform_followup"
-                while time.time() < submission_end:
-                    host.heartbeat()
-                    items = bridge.submission_status().get("items", [])
-                    intents = [row for row in submissions.status().get("jobs", []) if row.get("phase") == "queued"]
-                    if not intents and not any(item.get("phase") not in ("scored", "failed") for item in items):
-                        break
-                    time.sleep(min(10, max(0, submission_end - time.time())))
-                host.phase = "sealed"
-                host.heartbeat()
+                result, closeout = closeout_platform(
+                    host,
+                    bridge,
+                    submissions,
+                    t0,
+                    args.task,
+                    final_slots=args.final_slots,
+                    submission_end=submission_end,
+                    allow_test_account_final=allow_test_account_final,
+                )
             if args.dry_run and result["reason"].startswith("t0_fallback"):
                 raise RuntimeError("Traffic Docker fixture did not deliver a candidate")
-            return {"run": str(run), "private_state": str(private), "session_id": session,
-                    "image_id": image_id, "seal": result, "status": host.status()}
+            summary = {"run": str(run), "private_state": str(private), "session_id": session,
+                       "image_id": image_id, "seal": result, "status": host.status()}
+            if closeout is not None:
+                summary["closeout"] = closeout
+            return summary
         finally:
+            if bridge is not None:
+                submit_limit = (
+                    getattr(bridge.platform, "direct_zip_submit_timeout", 300.0)
+                    if bridge.task.type == "direct_zip"
+                    else getattr(bridge.platform, "csv_submit_timeout", 120.0)
+                )
+                join_timeout = max(60.0, float(submit_limit) + 30.0)
+            else:
+                join_timeout = 30.0
             submissions.stopped.set()
-            consumer.join(timeout=30)
+            consumer.join(timeout=join_timeout)
             if not consumer.is_alive():
                 state = read_object(state_path, "thin run state")
                 write_object(state_path, {**state, "writer_exited_at": time.time()})

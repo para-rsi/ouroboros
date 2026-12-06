@@ -21,10 +21,27 @@ from .proxy_guard import download_environment
 
 
 class KaggleProcess:
-    def __init__(self, python, research_host, accounts_file, *, outbox, selection_evidence=None, runner=subprocess.run):
+    def __init__(self, python, research_host, accounts_file, *, outbox, selection_evidence=None,
+                 runner=subprocess.run, direct_zip_submit_timeout=300, csv_submit_timeout=120,
+                 default_timeout=45):
         self.python, self.research_host = Path(python), Path(research_host).resolve()
         self.accounts_file, self.outbox = Path(accounts_file), Path(outbox)
         self.selection_evidence, self.runner = selection_evidence, runner
+        self.direct_zip_submit_timeout = float(direct_zip_submit_timeout)
+        self.csv_submit_timeout = float(csv_submit_timeout)
+        self.default_timeout = float(default_timeout)
+
+    def _timeout_for(self, operation, row):
+        if operation in ('create_dataset', 'stage'):
+            return 900.0
+        if operation == 'submit':
+            kind = row.get('type') if isinstance(row, dict) else None
+            base = self.direct_zip_submit_timeout if kind == 'direct_zip' else self.csv_submit_timeout
+            override = row.get('_submit_timeout_sec') if isinstance(row, dict) else None
+            if type(override) in (int, float) and isfinite(override) and override > 0:
+                base = min(base, max(5.0, float(override)))
+            return base
+        return self.default_timeout
 
     def credentials(self, account):
         gpu16_only()
@@ -60,10 +77,11 @@ class KaggleProcess:
                          'sys.path[:0] = [sys.argv[2], str(Path(sys.argv[3]) / "integrations"), sys.argv[3]]; '
                          'runpy.run_module("integrations.gen2_ops.kaggle_account", run_name="__main__")')
             command = [str(self.python), '-I', '-B', '-c', bootstrap, operation, str(self.research_host / 'src'), str(root)]
+            payload_row = {k: v for k, v in row.items() if not str(k).startswith('_')} if isinstance(row, dict) else row
             try:
-                result = self.runner(command, input=json.dumps(row, allow_nan=False), env=env,
+                result = self.runner(command, input=json.dumps(payload_row, allow_nan=False), env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                     timeout=900 if operation in ('create_dataset', 'stage') else 45)
+                                     timeout=self._timeout_for(operation, row))
             except (OSError, subprocess.TimeoutExpired):
                 raise PlatformUnavailable('kaggle_subprocess_unavailable') from None
             try:
@@ -290,7 +308,20 @@ def _sdk(operation, row):
         else:
             result = api.competition_submit(file_name=row['artifact_path'], message=row['message'],
                                             competition=competition, quiet=True)
-        return {'ref': _field(result, 'ref') or reconcile()}
+        ref = _field(result, 'ref')
+        if not ref:
+            upload_failed_msg = getattr(api, 'COMPETITION_SUBMIT_UPLOAD_FAILED_MESSAGE',
+                                        'Could not submit to competition')
+            msg = str(_field(result, 'message', default='') or '')
+            if msg and msg == upload_failed_msg:
+                return {
+                    'status': 'failed_pre_create',
+                    'pre_create_failed': True,
+                    'reason': 'kaggle_upload_failed_before_create',
+                    'detail': msg,
+                }
+            ref = reconcile()
+        return {'ref': ref}
     successes, selected = [], []
     observed_selection_field = False
     for submission in _submissions(api, competition):

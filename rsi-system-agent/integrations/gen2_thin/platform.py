@@ -75,8 +75,237 @@ def check_deployment_parity(binding):
 
 
 def kaggle_platform(private, config):
-    return KaggleProcess(config["platform_python"], config["research_host"], config["accounts_file"],
-                         outbox=private / "kaggle-outbox", selection_evidence=config.get("selection_evidence"))
+    kwargs = dict(
+        outbox=private / "kaggle-outbox",
+        selection_evidence=config.get("selection_evidence"),
+    )
+    submit_timeout = config.get("submit_timeout_sec")
+    if type(submit_timeout) in (int, float) and isfinite(submit_timeout) and submit_timeout > 0:
+        kwargs["direct_zip_submit_timeout"] = float(submit_timeout)
+    csv_timeout = config.get("csv_submit_timeout_sec")
+    if type(csv_timeout) in (int, float) and isfinite(csv_timeout) and csv_timeout > 0:
+        kwargs["csv_submit_timeout"] = float(csv_timeout)
+    return KaggleProcess(config["platform_python"], config["research_host"], config["accounts_file"], **kwargs)
+
+
+def has_pending_platform_work(submissions, bridge, *, action_filter: str | None = None) -> bool:
+    """Inspect intents BEFORE outbox items (with one transition re-check) to eliminate dropped-intent races."""
+    intents_before = submissions.status().get("jobs", []) if submissions is not None else []
+    if any(
+        row.get("phase") == "queued"
+        and (action_filter is None or row.get("action") == action_filter)
+        for row in intents_before
+    ):
+        return True
+    items = bridge.submission_status().get("items", []) if bridge is not None else []
+    if any(
+        item.get("phase") not in ("scored", "failed")
+        and (action_filter is None or item.get("action") == action_filter)
+        for item in items
+    ):
+        return True
+    if submissions is not None:
+        intents_after = submissions.status().get("jobs", [])
+        if any(
+            row.get("phase") == "queued"
+            and (action_filter is None or row.get("action") == action_filter)
+            for row in intents_after
+        ):
+            return True
+        before_phases = {row.get("id"): row.get("phase") for row in intents_before}
+        if any(before_phases.get(row.get("id")) != row.get("phase") for row in intents_after):
+            items_after = bridge.submission_status().get("items", []) if bridge is not None else []
+            if any(
+                item.get("phase") not in ("scored", "failed")
+                and (action_filter is None or item.get("action") == action_filter)
+                for item in items_after
+            ):
+                return True
+    return False
+
+
+def _selection_confirmation_summary(bridge, selected_account: str) -> dict:
+    """Read PLATFORM_FINAL_CONFIRMATION.json honestly without ever fabricating confirmation."""
+    conf_path = bridge.host / "PLATFORM_FINAL_CONFIRMATION.json"
+    record = None
+    if conf_path.is_file():
+        try:
+            doc = read_object(conf_path, "platform confirmation")
+            for acct in doc.get("accounts", []):
+                if isinstance(acct, dict) and acct.get("account") == selected_account:
+                    record = acct
+                    break
+        except (OSError, ValueError):
+            record = None
+    confirmed_refs = list(record.get("confirmed_refs") or []) if isinstance(record, dict) else []
+    unconfirmed_seats = list(record.get("unconfirmed_seats") or []) if isinstance(record, dict) else []
+    status = str(record.get("status") or "unconfirmed") if isinstance(record, dict) else "unconfirmed"
+    confirmed = (status == "confirmed" and bool(confirmed_refs) and not unconfirmed_seats)
+    out = {
+        "account": selected_account,
+        "status": "confirmed" if confirmed else "unconfirmed",
+        "confirmed": confirmed,
+        "confirmed_refs": confirmed_refs,
+        "unconfirmed_seats": unconfirmed_seats,
+        "manual_selection_required": not confirmed,
+    }
+    if not confirmed:
+        out["warning"] = (
+            "manual_selection_required: Kaggle API ApiSubmission does not expose a final-selection field "
+            "and no verified operator selection_evidence confirmed all seats; manually confirm final "
+            "submission selection on Kaggle before the competition deadline."
+        )
+    return out
+
+
+def closeout_platform(
+    host,
+    bridge,
+    submissions,
+    t0,
+    task,
+    *,
+    final_slots: int,
+    submission_end: float,
+    allow_test_account_final: bool = False,
+    mid_readback_budget_sec: float = 180.0,
+    poll_interval: float = 10.0,
+    clock=time.time,
+    sleep=time.sleep,
+    on_poll=None,
+) -> tuple[dict, dict]:
+    """Run bounded MID readback, freeze seal, optionally auto-enqueue authorized test-account FINAL, and wait."""
+    from .runner import _candidate_artifact_sha256, select
+
+    host.phase = "platform_followup"
+    selected_account = bridge.policy.selected_account
+    account_role = bridge.policy.accounts.get(selected_account)
+
+    # Step 1: Bounded MID readback pass BEFORE freezing FINAL seal/eligibility.
+    now = clock()
+    remaining_for_mid = max(0.0, float(submission_end) - now)
+    if remaining_for_mid > 360.0:
+        mid_window = min(float(mid_readback_budget_sec), remaining_for_mid - 300.0)
+    else:
+        mid_window = min(float(mid_readback_budget_sec), remaining_for_mid * 0.5)
+    mid_deadline = now + max(0.0, mid_window)
+    while clock() < mid_deadline:
+        if on_poll is not None:
+            on_poll()
+        host.heartbeat()
+        if not has_pending_platform_work(submissions, bridge, action_filter="mid"):
+            break
+        wait_s = min(float(poll_interval), max(0.0, mid_deadline - clock()))
+        if wait_s > 0:
+            sleep(wait_s)
+
+    # Step 2: Re-freeze local seal with any freshly scored MID Public LB scores.
+    seal = select(host, t0, task, top_k=final_slots)
+    winner_id = seal["refs"][0] if seal.get("refs") else None
+    is_t0_fallback = bool(seal.get("is_t0_fallback")) or (winner_id == t0.get("id"))
+    beats_t0 = bool(seal.get("beats_t0")) and not is_t0_fallback
+    if beats_t0 and t0.get("dev_score") is not None and seal.get("dev_score") is not None:
+        beats_t0 = (host.direction * float(seal["dev_score"]) > host.direction * float(t0["dev_score"]))
+
+    final_action = "skipped"
+    final_enqueue_result = None
+    final_error = None
+
+    # Step 3: Authorized test-account FINAL closeout (strictly never auto-submits main accounts).
+    if is_t0_fallback or not beats_t0:
+        final_action = "skipped_t0_fallback"
+    elif account_role != "test" or not allow_test_account_final:
+        final_action = "skipped_approval_required"
+    elif clock() >= submission_end:
+        final_action = "skipped_submission_window_closed"
+    else:
+        winner_row = next((row for row in host.evals.rows() if row.get("id") == winner_id), None)
+        if winner_row is None:
+            final_action = "skipped_winner_row_missing"
+        else:
+            winner_sha = _candidate_artifact_sha256(host, winner_row)
+            existing = bridge.find_same_account_attempt(selected_account, winner_sha) if winner_sha else None
+            if existing is not None:
+                final_action = "reused_existing_submission"
+                final_enqueue_result = {
+                    "status": "reused_existing",
+                    "id": existing["id"],
+                    "candidate_id": existing["candidate_id"],
+                    "artifact_sha": existing["artifact_sha"],
+                    "existing_action": existing["action"],
+                    "phase": existing["phase"],
+                    "ref": existing.get("ref"),
+                    "reused_existing": True,
+                }
+            else:
+                try:
+                    enq = bridge.enqueue(winner_row["id"], "final", winner_row["identity"], winner_row.get("test_pred"))
+                    final_enqueue_result = enq
+                    final_action = "reused_existing_submission" if enq.get("reused_existing") else "enqueued_final"
+                except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+                    final_action = "enqueue_failed"
+                    final_error = f"{type(exc).__name__}: {exc}"
+
+    # Step 4: Followup wait loop (intents BEFORE outbox items) until all submissions settle or round cutoff.
+    while clock() < submission_end:
+        if on_poll is not None:
+            on_poll()
+        host.heartbeat()
+        if not has_pending_platform_work(submissions, bridge):
+            break
+        wait_s = min(float(poll_interval), max(0.0, float(submission_end) - clock()))
+        if wait_s > 0:
+            sleep(wait_s)
+
+    # Step 5: Re-freeze seal AFTER followup so all MID/FINAL Public LB scores are reflected.
+    seal = select(host, t0, task, top_k=final_slots)
+    bridge.confirm_final()
+    selection_confirmation = _selection_confirmation_summary(bridge, selected_account)
+    all_items = bridge.submission_status().get("items", [])
+
+    closeout = {
+        "schema": "gen2-final-closeout-v1",
+        "competition": bridge.task.competition,
+        "account": selected_account,
+        "account_role": account_role,
+        "allow_test_account_final": bool(allow_test_account_final),
+        "winner_id": seal["refs"][0] if seal.get("refs") else None,
+        "is_t0_fallback": bool(seal.get("is_t0_fallback")),
+        "beats_t0": bool(seal.get("beats_t0")),
+        "t0_dev_score": seal.get("t0_dev_score"),
+        "winner_dev_score": seal.get("dev_score"),
+        "winner_public_lb": seal.get("public_lb"),
+        "seal_reason": seal.get("reason"),
+        "final_action": final_action,
+        "final_submit_enqueued": final_action == "enqueued_final",
+        "t0_fallback_skipped_submit": final_action == "skipped_t0_fallback",
+        "final_enqueue_result": final_enqueue_result,
+        "final_error": final_error,
+        "submissions": all_items,
+        "selection_confirmation": selection_confirmation,
+        "manual_selection_required": selection_confirmation["manual_selection_required"],
+        "closed_at": clock(),
+    }
+    if selection_confirmation.get("warning"):
+        closeout["selection_warning"] = selection_confirmation["warning"]
+
+    delivery_doc = {
+        "schema": "gen2-delivery-v1",
+        "seal": seal,
+        "closeout": closeout,
+    }
+    for target_dir in (host.private / "host", getattr(host, "run", None)):
+        if target_dir is None:
+            continue
+        tpath = Path(target_dir)
+        if tpath.is_dir():
+            write_object(tpath / "SEAL.json", seal)
+            write_object(tpath / "FINAL_CLOSEOUT.json", closeout)
+            write_object(tpath / "DELIVERY.json", delivery_doc)
+
+    host.phase = "sealed"
+    host.heartbeat()
+    return seal, closeout
 
 
 class Submissions:

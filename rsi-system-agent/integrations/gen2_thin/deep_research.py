@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -551,6 +552,9 @@ class DeepResearchManager:
         attempt_num: int,
     ) -> dict:
         target_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        started = float(self.clock())
+        effective_timeout = self._effective_timeout()
+        max_minutes = max(5, min(60, int(math.ceil(effective_timeout / 60.0))))
         cmd = [
             str(self.web_research_bin),
             "run",
@@ -562,11 +566,11 @@ class DeepResearchManager:
             slug,
             "--remote-dir",
             str(target_dir),
+            "--max-minutes",
+            str(max_minutes),
             "--wait",
             "--json",
         ]
-        started = float(self.clock())
-        effective_timeout = self._effective_timeout()
         exit_code: int | None = None
         stdout_text = ""
         stderr_text = ""

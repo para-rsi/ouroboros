@@ -14,12 +14,18 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from gen2_harness.contracts import artifact_hash, digest
-from integrations.gen2_ops._host import write_object
-from integrations.gen2_ops.kaggle_account import _sdk, _submissions
+from integrations.gen2_ops._host import read_object, write_object
+from integrations.gen2_ops.kaggle_account import KaggleProcess, _sdk, _submissions
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge, PlatformUnavailable
 from integrations.gen2_ops.kaggle_task import DirectZipSchema, KaggleTask
 from integrations.gen2_thin.eval_queue import build_eval_telemetry
-from integrations.gen2_thin.platform import check_deployment_parity
+from integrations.gen2_thin.platform import (
+    Submissions,
+    check_deployment_parity,
+    closeout_platform,
+    has_pending_platform_work,
+)
+from integrations.gen2_thin.runner import select
 from scripts import gen2_run
 
 
@@ -463,4 +469,552 @@ def test_gen2_run_setup_direct_zip_live_caps_round_window(tmp_path, monkeypatch)
     assert 14300 <= (submission_end - datetime.now(timezone.utc).timestamp()) <= 14450
     assert out_binding.task.model == "gpt-6.2-astra"
     assert budget["subagent_model"] == "gpt-6.2-sol"
+
+
+def _make_promoted_zip(private: Path, cid: str, members: dict[str, bytes], *, extra_files: dict[str, str] | None = None):
+    promote = private / "host" / "promoted" / cid
+    promote.mkdir(parents=True, exist_ok=True)
+    zip_path = make_zip(promote / "submission.zip", members)
+    for rel, content in (extra_files or {}).items():
+        (promote / rel).write_text(content, encoding="utf-8")
+    identity = {
+        "kind": "directory",
+        "entry": "submission.zip",
+        "sha256": artifact_hash(promote),
+        "entry_sha256": digest(zip_path),
+    }
+    return promote, zip_path, identity
+
+
+def test_fix1_authorized_test_account_final_closeout_and_main_guard(tmp_path):
+    now = datetime.now(timezone.utc).timestamp()
+
+    # Case A: Test account with allow_test_account_final=True and winner beating T0 -> auto FINAL submit + honest manual warning
+    binding = fixture_direct_zip_binding(tmp_path / "case_a", account="aodiwang")
+    priv = tmp_path / "case_a" / "priv"
+    run_dir = tmp_path / "case_a" / "run"
+    (priv / "host").mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    _, _, ident_win = _make_promoted_zip(priv, "cand_win", {"invsqrt.kmb": b"better", "dqi.kmb": b"better"})
+    _, _, ident_t0 = _make_promoted_zip(priv, "t0", {"invsqrt.kmb": b"abc", "dqi.kmb": b"def"})
+    t0 = {"id": "t0", "identity": ident_t0, "dev_score": 33.60937542722001, "delivery": {"baseline": "frozen_t0"}}
+    rows = [{"id": "cand_win", "state": "scored", "dev_score": 33.75, "identity": ident_win, "test_pred": None,
+             "delivery": {"delivery_ready": True, "delivery_valid": True}}]
+
+    platform = MockDirectZipPlatform(quota=1, disconnect=False)
+    bridge = KaggleBridge(
+        priv, binding, platform,
+        allow_test_account_final=True,
+        research_end=now + 60,
+        submission_end=now + 600,
+    )
+    evals = SimpleNamespace(rows=lambda: rows, status=lambda cid: next(r for r in rows if r["id"] == cid))
+    submissions = Submissions(priv, evals, now + 60, now + 600, bridge=bridge)
+    host = SimpleNamespace(
+        run=run_dir, private=priv, direction=1, task_type="direct_zip", phase="sealed",
+        evals=evals, public_scores=bridge.public_results, heartbeat=lambda: None,
+    )
+    seal, closeout = closeout_platform(
+        host, bridge, submissions, t0, "kaggle",
+        final_slots=2, submission_end=now + 600,
+        allow_test_account_final=True,
+        mid_readback_budget_sec=0.0, poll_interval=0.0,
+        on_poll=submissions.tick,
+        sleep=lambda _s: None,
+    )
+    assert seal["refs"][0] == "cand_win"
+    assert seal["beats_t0"] is True
+    assert closeout["final_action"] == "enqueued_final"
+    assert closeout["final_submit_enqueued"] is True
+    assert closeout["manual_selection_required"] is True
+    assert "manual_selection_required" in closeout["selection_warning"]
+    assert len([op for op, _ in platform.calls if op == "submit"]) == 1
+    assert seal["public_lb"]["public_lb_verified"]["score"] == pytest.approx(33.777)
+    assert (run_dir / "SEAL.json").is_file()
+    assert (run_dir / "FINAL_CLOSEOUT.json").is_file()
+    assert (run_dir / "DELIVERY.json").is_file()
+
+    # Case B: Test account with allow_test_account_final=True but NO candidate beats T0 -> 0 submits, honest fallback
+    binding_b = fixture_direct_zip_binding(tmp_path / "case_b", account="aodiwang")
+    priv_b = tmp_path / "case_b" / "priv"
+    run_b = tmp_path / "case_b" / "run"
+    (priv_b / "host").mkdir(parents=True)
+    run_b.mkdir(parents=True)
+    _, _, ident_worse = _make_promoted_zip(priv_b, "cand_worse", {"invsqrt.kmb": b"worse", "dqi.kmb": b"worse"})
+    _, _, ident_t0_b = _make_promoted_zip(priv_b, "t0", {"invsqrt.kmb": b"abc", "dqi.kmb": b"def"})
+    t0_b = {"id": "t0", "identity": ident_t0_b, "dev_score": 33.60937542722001, "delivery": {"baseline": "frozen_t0"}}
+    rows_b = [{"id": "cand_worse", "state": "scored", "dev_score": 33.50, "identity": ident_worse, "test_pred": None,
+               "delivery": {"delivery_ready": True, "delivery_valid": True}}]
+    platform_b = MockDirectZipPlatform(quota=5, disconnect=False)
+    bridge_b = KaggleBridge(priv_b, binding_b, platform_b, allow_test_account_final=True,
+                            research_end=now + 60, submission_end=now + 600)
+    evals_b = SimpleNamespace(rows=lambda: rows_b, status=lambda cid: next(r for r in rows_b if r["id"] == cid))
+    subs_b = Submissions(priv_b, evals_b, now + 60, now + 600, bridge=bridge_b)
+    host_b = SimpleNamespace(
+        run=run_b, private=priv_b, direction=1, task_type="direct_zip", phase="sealed",
+        evals=evals_b, public_scores=bridge_b.public_results, heartbeat=lambda: None,
+    )
+    seal_b, closeout_b = closeout_platform(
+        host_b, bridge_b, subs_b, t0_b, "kaggle",
+        final_slots=2, submission_end=now + 600,
+        allow_test_account_final=True,
+        mid_readback_budget_sec=0.0, poll_interval=0.0,
+        on_poll=subs_b.tick,
+        sleep=lambda _s: None,
+    )
+    assert seal_b["refs"] == ["t0"]
+    assert seal_b["is_t0_fallback"] is True
+    assert seal_b["reason"] == "t0_fallback_no_candidate_beat_t0"
+    assert closeout_b["final_action"] == "skipped_t0_fallback"
+    assert closeout_b["t0_fallback_skipped_submit"] is True
+    assert len([op for op, _ in platform_b.calls if op == "submit"]) == 0
+
+    # Case C: Main account (zhitaoz) NEVER auto-submits FINAL even if allow_test_account_final=True
+    binding_c = fixture_direct_zip_binding(tmp_path / "case_c", account="zhitaoz")
+    priv_c = tmp_path / "case_c" / "priv"
+    run_c = tmp_path / "case_c" / "run"
+    (priv_c / "host").mkdir(parents=True)
+    run_c.mkdir(parents=True)
+    _, _, ident_main = _make_promoted_zip(priv_c, "cand_main", {"invsqrt.kmb": b"main", "dqi.kmb": b"main"})
+    _, _, ident_t0_c = _make_promoted_zip(priv_c, "t0", {"invsqrt.kmb": b"abc", "dqi.kmb": b"def"})
+    t0_c = {"id": "t0", "identity": ident_t0_c, "dev_score": 33.60937542722001, "delivery": {"baseline": "frozen_t0"}}
+    rows_c = [{"id": "cand_main", "state": "scored", "dev_score": 34.0, "identity": ident_main, "test_pred": None,
+               "delivery": {"delivery_ready": True, "delivery_valid": True}}]
+    platform_c = MockDirectZipPlatform(quota=5, disconnect=False)
+    bridge_c = KaggleBridge(priv_c, binding_c, platform_c, allow_test_account_final=True,
+                            research_end=now + 60, submission_end=now + 600)
+    evals_c = SimpleNamespace(rows=lambda: rows_c, status=lambda cid: next(r for r in rows_c if r["id"] == cid))
+    subs_c = Submissions(priv_c, evals_c, now + 60, now + 600, bridge=bridge_c)
+    host_c = SimpleNamespace(
+        run=run_c, private=priv_c, direction=1, task_type="direct_zip", phase="sealed",
+        evals=evals_c, public_scores=bridge_c.public_results, heartbeat=lambda: None,
+    )
+    seal_c, closeout_c = closeout_platform(
+        host_c, bridge_c, subs_c, t0_c, "kaggle",
+        final_slots=2, submission_end=now + 600,
+        allow_test_account_final=True,
+        mid_readback_budget_sec=0.0, poll_interval=0.0,
+        on_poll=subs_c.tick,
+        sleep=lambda _s: None,
+    )
+    assert closeout_c["final_action"] == "skipped_approval_required"
+    assert len([op for op, _ in platform_c.calls if op == "submit"]) == 0
+    # Even direct manual enqueue on zhitaoz still blocks on round_approval_required
+    bridge_c.enqueue("cand_main", "final", ident_main)
+    bridge_c.tick()
+    bridge_c.tick()
+    assert bridge_c.submission_status()["items"][0]["blocked_reason"] == "round_approval_required"
+    assert len([op for op, _ in platform_c.calls if op == "submit"]) == 0
+
+
+def test_fix2_t0_dev_score_regression_guard_and_bounded_mid_readback(tmp_path):
+    # Maximize: regression (33.50) and exact tie (33.60937542722001) cannot displace T0
+    priv = tmp_path / "reg_max" / "priv"
+    run_dir = tmp_path / "reg_max" / "run"
+    (priv / "host").mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    t0 = {"id": "t0", "dev_score": 33.60937542722001, "identity": {"entry": "submission.zip", "sha256": "t0d", "entry_sha256": "t0z"}}
+    rows = [
+        {"id": "cand_reg", "state": "scored", "dev_score": 33.50, "identity": {"entry": "submission.zip", "sha256": "r1", "entry_sha256": "z1"},
+         "delivery": {"delivery_ready": True}},
+        {"id": "cand_tie", "state": "scored", "dev_score": 33.60937542722001, "identity": {"entry": "submission.zip", "sha256": "r2", "entry_sha256": "z2"},
+         "delivery": {"delivery_ready": True}},
+    ]
+    host_max = SimpleNamespace(run=run_dir, private=priv, direction=1, task_type="direct_zip",
+                               evals=SimpleNamespace(rows=lambda: rows),
+                               public_scores=lambda: {"cand_reg": {"public_lb_verified": {"score": 33.50}, "public_lb_pending": []}})
+    seal_max = select(host_max, t0, "kaggle", top_k=2)
+    assert seal_max["refs"] == ["t0"]
+    assert seal_max["reason"] == "t0_fallback_no_candidate_beat_t0"
+    assert seal_max["beats_t0"] is False
+
+    # Minimize: higher score (0.80) cannot displace lower T0 (0.50), lower score (0.40) wins
+    t0_min = {"id": "t0", "dev_score": 0.50, "identity": {"sha256": "t0m"}}
+    rows_min = [{"id": "worse_min", "state": "scored", "dev_score": 0.80, "identity": {"sha256": "wm"}, "delivery": {"delivery_ready": True}}]
+    host_min = SimpleNamespace(run=run_dir, private=priv, direction=-1, evals=SimpleNamespace(rows=lambda: rows_min), public_scores=lambda: {})
+    assert select(host_min, t0_min, "kaggle")["refs"] == ["t0"]
+    rows_min.append({"id": "better_min", "state": "scored", "dev_score": 0.40, "identity": {"sha256": "bm"}, "delivery": {"delivery_ready": True}})
+    assert select(host_min, t0_min, "kaggle")["refs"][0] == "better_min"
+
+    # Bounded MID readback promotes a pending MID candidate before freezing FINAL and avoids duplicate upload
+    now = datetime.now(timezone.utc).timestamp()
+    binding = fixture_direct_zip_binding(tmp_path / "mid_rb", account="aodiwang")
+    priv_rb = tmp_path / "mid_rb" / "priv"
+    run_rb = tmp_path / "mid_rb" / "run"
+    (priv_rb / "host").mkdir(parents=True)
+    run_rb.mkdir(parents=True)
+    _, _, ident_a = _make_promoted_zip(priv_rb, "cand_a", {"invsqrt.kmb": b"aaa", "dqi.kmb": b"aaa"})
+    _, _, ident_b = _make_promoted_zip(priv_rb, "cand_b", {"invsqrt.kmb": b"bbb", "dqi.kmb": b"bbb"})
+    _, _, ident_t0 = _make_promoted_zip(priv_rb, "t0", {"invsqrt.kmb": b"abc", "dqi.kmb": b"def"})
+    t0_rb = {"id": "t0", "identity": ident_t0, "dev_score": 33.60937542722001, "delivery": {"baseline": "frozen_t0"}}
+    rows_rb = [
+        {"id": "cand_a", "state": "scored", "dev_score": 33.70, "identity": ident_a, "test_pred": None, "delivery": {"delivery_ready": True}},
+        {"id": "cand_b", "state": "scored", "dev_score": 33.65, "identity": ident_b, "test_pred": None, "delivery": {"delivery_ready": True}},
+    ]
+
+    class PendingMidPlatform(MockDirectZipPlatform):
+        def __init__(self):
+            super().__init__(quota=3, disconnect=False)
+            self.score_polls = 0
+
+        def call(self, operation, row):
+            if operation == "score":
+                self.calls.append((operation, row.get("id")))
+                self.score_polls += 1
+                if self.score_polls < 2:
+                    return {"ref": row["ref"], "status": "pending", "public_score": None}
+                return {"ref": row["ref"], "status": "scored", "public_score": 33.888}
+            return super().call(operation, row)
+
+    plat_rb = PendingMidPlatform()
+    bridge_rb = KaggleBridge(priv_rb, binding, plat_rb, allow_test_account_final=True,
+                             research_end=now + 60, submission_end=now + 1200)
+    # cand_b has an in-flight MID in score_wait before closeout starts
+    bridge_rb.enqueue("cand_b", "mid", ident_b)
+    bridge_rb.tick()  # queued -> submit
+    bridge_rb.tick()  # submit -> score_wait
+    assert bridge_rb.submission_status()["items"][0]["phase"] == "score_wait"
+
+    evals_rb = SimpleNamespace(rows=lambda: rows_rb, status=lambda cid: next(r for r in rows_rb if r["id"] == cid))
+    subs_rb = Submissions(priv_rb, evals_rb, now + 60, now + 1200, bridge=bridge_rb)
+    host_rb = SimpleNamespace(
+        run=run_rb, private=priv_rb, direction=1, task_type="direct_zip", phase="sealed",
+        evals=evals_rb, public_scores=bridge_rb.public_results, heartbeat=lambda: None,
+    )
+    seal_rb, closeout_rb = closeout_platform(
+        host_rb, bridge_rb, subs_rb, t0_rb, "kaggle",
+        final_slots=2, submission_end=now + 1200,
+        allow_test_account_final=True,
+        mid_readback_budget_sec=180.0, poll_interval=0.0,
+        on_poll=subs_rb.tick,
+        sleep=lambda _s: None,
+    )
+    # Bounded MID readback let cand_b's Public LB (33.888) land BEFORE freezing FINAL -> cand_b promoted to #1 and reused!
+    assert seal_rb["refs"] == ["cand_b", "cand_a"]
+    assert seal_rb["reason"] == "highest_verified_public_lb"
+    assert seal_rb["public_lb"]["public_lb_verified"]["score"] == pytest.approx(33.888)
+    assert closeout_rb["final_action"] == "reused_existing_submission"
+    assert len([op for op, _ in plat_rb.calls if op == "submit"]) == 1
+
+
+def test_fix3_direct_zip_entry_sha256_seat_dedup_and_cross_kind_dedup(tmp_path):
+    # 1. Direct-ZIP seat dedup keys by identity.entry_sha256 (companion README edit cannot take both seats)
+    priv = tmp_path / "dedup_seats" / "priv"
+    run_dir = tmp_path / "dedup_seats" / "run"
+    (priv / "host").mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    _, _, ident1 = _make_promoted_zip(priv, "c1", {"invsqrt.kmb": b"same", "dqi.kmb": b"same"}, extra_files={"README.md": "v1"})
+    _, _, ident2 = _make_promoted_zip(priv, "c2", {"invsqrt.kmb": b"same", "dqi.kmb": b"same"}, extra_files={"README.md": "v2"})
+    _, _, ident3 = _make_promoted_zip(priv, "c3", {"invsqrt.kmb": b"diff", "dqi.kmb": b"diff"}, extra_files={"README.md": "v3"})
+    assert ident1["sha256"] != ident2["sha256"]
+    assert ident1["entry_sha256"] == ident2["entry_sha256"]
+    rows = [
+        {"id": "c1", "state": "scored", "dev_score": 33.9, "identity": ident1, "delivery": {"delivery_ready": True}},
+        {"id": "c2", "state": "scored", "dev_score": 33.8, "identity": ident2, "delivery": {"delivery_ready": True}},
+        {"id": "c3", "state": "scored", "dev_score": 33.7, "identity": ident3, "delivery": {"delivery_ready": True}},
+    ]
+    host = SimpleNamespace(run=run_dir, private=priv, direction=1, task_type="direct_zip",
+                           evals=SimpleNamespace(rows=lambda: rows), public_scores=lambda: {})
+    seal = select(host, {"id": "t0", "dev_score": 33.6, "identity": {"entry": "submission.zip", "sha256": "t0", "entry_sha256": "t0z"}}, "kaggle", top_k=2)
+    assert seal["refs"] == ["c1", "c3"]
+    assert len(seal["deduplicated_candidates"]) == 1
+    assert seal["deduplicated_candidates"][0]["candidate_id"] == "c2"
+    assert seal["deduplicated_candidates"][0]["artifact_sha256"] == ident1["entry_sha256"]
+
+    # 2. Cross-kind dedup: MID in score_wait -> FINAL enqueue reuses existing ref/attempt with 0 duplicate uploads
+    binding = fixture_direct_zip_binding(tmp_path / "cross_kind", account="aodiwang")
+    run_ck = tmp_path / "cross_kind" / "run"
+    _, _, ident_ck = _make_promoted_zip(run_ck, "cand1", {"invsqrt.kmb": b"samezip", "dqi.kmb": b"samezip"})
+    platform = MockDirectZipPlatform(quota=5, disconnect=False)
+    bridge = KaggleBridge(run_ck, binding, platform, allow_test_account_final=True)
+    mid_q = bridge.enqueue("cand1", "mid", ident_ck)
+    bridge.tick()  # queued -> submit
+    bridge.tick()  # submit -> score_wait
+    assert bridge.submission_status()["items"][0]["phase"] == "score_wait"
+
+    write_object(run_ck / "host" / "FINAL_SELECTION_RECEIPT.json", {"refs": ["cand1"], "seats": {"cand1": ident_ck}})
+    fin_q = bridge.enqueue("cand1", "final", ident_ck)
+    assert fin_q["status"] == "reused_existing"
+    assert fin_q["reused_existing"] is True
+    assert fin_q["id"] == mid_q["id"]
+    assert fin_q["ref"] == "ref-q-901"
+    assert len(bridge.submission_status()["items"]) == 1
+    assert len([op for op, _ in platform.calls if op == "submit"]) == 1
+
+    # 3. Defense-in-depth in _submit(): even if a second final outbox file exists on disk while MID is score_wait, never double-upload
+    dup_final_row = dict(read_object(bridge.jobs / f"{mid_q['id']}.json", "mid item"))
+    dup_final_row.update(id="manualfinal1234567890abcdef1234", action="final", phase="submit", message="gen2-manualfinal")
+    dup_final_row.pop("submit_attempted", None)
+    dup_final_row.pop("ref", None)
+    write_object(bridge.jobs / f"{dup_final_row['id']}.json", dup_final_row)
+    bridge.tick()
+    items_by_id = {item["id"]: item for item in bridge.submission_status()["items"]}
+    assert items_by_id[dup_final_row["id"]]["reused_ref"] is True
+    assert items_by_id[dup_final_row["id"]]["ref"] == "ref-q-901"
+    assert len([op for op, _ in platform.calls if op == "submit"]) == 1
+
+
+def test_fix4_followup_intent_before_outbox_ordering_and_round_cutoffs(tmp_path):
+    # 1. Intent-before-outbox ordering catches an intent transitioning queued -> forwarded between reads
+    calls = []
+
+    class RacingSubmissions:
+        def __init__(self):
+            self.n = 0
+
+        def status(self):
+            self.n += 1
+            calls.append(("intents", self.n))
+            if self.n == 1:
+                return {"jobs": [{"id": "j1", "action": "mid", "phase": "queued"}]}
+            return {"jobs": [{"id": "j1", "action": "mid", "phase": "forwarded"}]}
+
+    class RacingBridge:
+        def submission_status(self):
+            calls.append(("outbox", 1))
+            return {"items": []}
+
+    assert has_pending_platform_work(RacingSubmissions(), RacingBridge()) is True
+    assert calls[0][0] == "intents"
+
+    # Also test transition between first read (already empty) -> second read (new forwarded item appears in outbox)
+    state = {"step": 0}
+
+    class TransitionSubmissions:
+        def status(self):
+            state["step"] += 1
+            if state["step"] == 1:
+                return {"jobs": [{"id": "j2", "action": "final", "phase": "preparing"}]}
+            return {"jobs": [{"id": "j2", "action": "final", "phase": "forwarded"}]}
+
+    class TransitionBridge:
+        def __init__(self):
+            self.reads = 0
+
+        def submission_status(self):
+            self.reads += 1
+            if self.reads == 1:
+                return {"items": []}
+            return {"items": [{"id": "d2", "action": "final", "phase": "queued"}]}
+
+    assert has_pending_platform_work(TransitionSubmissions(), TransitionBridge()) is True
+
+    # 2. Effective round cutoffs override distant contract deadline (2027-01-20)
+    binding = fixture_direct_zip_binding(tmp_path / "cutoffs", account="aodiwang")
+    run_cut = tmp_path / "cutoffs" / "run"
+    _, _, ident = _make_promoted_zip(run_cut, "cand1", {"invsqrt.kmb": b"cut", "dqi.kmb": b"cut"})
+    base_now = datetime.now(timezone.utc).timestamp()
+    now = [base_now]
+    platform = MockDirectZipPlatform(quota=5, disconnect=False)
+    bridge = KaggleBridge(
+        run_cut, binding, platform,
+        clock=lambda: now[0],
+        allow_test_account_final=True,
+        research_end=base_now + 100.0,
+        submission_end=base_now + 200.0,
+    )
+    # Past research_end -> mid rejected even though contract research_deadline is hours/months away
+    now[0] = base_now + 120.0
+    with pytest.raises(PermissionError, match="submission window closed"):
+        bridge.enqueue("cand1", "mid", ident)
+    # Still before submission_end -> final allowed to enqueue
+    write_object(run_cut / "host" / "FINAL_SELECTION_RECEIPT.json", {"refs": ["cand1"], "seats": {"cand1": ident}})
+    q = bridge.enqueue("cand1", "final", ident)
+    bridge.tick()  # queued -> submit
+    # Past effective submission_end -> _submit blocked with submission_deadline_elapsed
+    now[0] = base_now + 250.0
+    bridge.tick()
+    item = bridge.submission_status()["items"][0]
+    assert item["id"] == q["id"]
+    assert item["blocked_reason"] == "submission_deadline_elapsed"
+    assert len([op for op, _ in platform.calls if op == "submit"]) == 0
+
+
+def test_fix5_realistic_zip_upload_timeout_and_pre_create_claim_release(tmp_path, monkeypatch):
+    # 1. Timeout table on KaggleProcess
+    proc = KaggleProcess(Path(sys.executable), tmp_path, tmp_path / "acct.json", outbox=tmp_path / "outbox")
+    assert proc._timeout_for("submit", {"type": "direct_zip"}) == 300.0
+    assert proc._timeout_for("submit", {"type": "direct_zip", "_submit_timeout_sec": 95.0}) == 95.0
+    assert proc._timeout_for("submit", {"type": "csv"}) == 120.0
+    assert proc._timeout_for("quota", {"type": "direct_zip"}) == 45.0
+    assert proc._timeout_for("reconcile", {"type": "direct_zip"}) == 45.0
+    assert proc._timeout_for("create_dataset", {}) == 900.0
+
+    # 2. _sdk('submit', ...) detects definite SDK pre-create upload rejection
+    fixture_host = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
+    monkeypatch.syspath_prepend(str(fixture_host / "src"))
+    fake_api = SimpleNamespace(
+        CONFIG_NAME_USER="username",
+        COMPETITION_SUBMIT_UPLOAD_FAILED_MESSAGE="Could not submit to competition",
+        get_config_value=lambda _k: "aodiwang",
+        competition_submit=lambda **_kw: SimpleNamespace(ref=None, message="Could not submit to competition"),
+        competition_submissions=lambda *_a, **_kw: [],
+    )
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=fake_api))
+    sdk_res = _sdk("submit", {
+        "account": "aodiwang", "competition": "comp", "type": "direct_zip",
+        "artifact_path": "/tmp/fake.zip", "message": "gen2-x",
+    })
+    assert sdk_res["status"] == "failed_pre_create"
+    assert sdk_res["pre_create_failed"] is True
+
+    # 3. KaggleBridge releases daily quota claim on failed_pre_create, but holds claim on ambiguous disconnect
+    binding = fixture_direct_zip_binding(tmp_path / "precreate", account="aodiwang")
+    run_pc = tmp_path / "precreate" / "run"
+    _, _, ident1 = _make_promoted_zip(run_pc, "cand1", {"invsqrt.kmb": b"fail1", "dqi.kmb": b"fail1"})
+    _, _, ident2 = _make_promoted_zip(run_pc, "cand2", {"invsqrt.kmb": b"ok2", "dqi.kmb": b"ok2"})
+
+    class PreCreateThenOkPlatform(MockDirectZipPlatform):
+        def __init__(self):
+            super().__init__(quota=2, disconnect=False)
+            self.fail_first_pre_create = True
+            self.seen_timeouts = []
+
+        def call(self, operation, row):
+            if operation == "submit":
+                self.calls.append((operation, row.get("id")))
+                self.seen_timeouts.append(row.get("_submit_timeout_sec"))
+                if self.fail_first_pre_create:
+                    self.fail_first_pre_create = False
+                    return {
+                        "status": "failed_pre_create",
+                        "pre_create_failed": True,
+                        "reason": "kaggle_upload_failed_before_create",
+                    }
+                self.sent[row["message"]] = "ref-ok-2"
+                return {"ref": "ref-ok-2"}
+            return super().call(operation, row)
+
+    plat_pc = PreCreateThenOkPlatform()
+    bridge_pc = KaggleBridge(run_pc, binding, plat_pc)
+    q1 = bridge_pc.enqueue("cand1", "mid", ident1)
+    bridge_pc.tick()  # queued -> submit
+    bridge_pc.tick()  # submit -> failed_pre_create (releases claim!)
+    item1 = bridge_pc.submission_status("cand1")["items"][0]
+    assert item1["phase"] == "failed"
+    assert item1["failed_pre_create"] is True
+    assert plat_pc.seen_timeouts[0] is not None and plat_pc.seen_timeouts[0] > 0
+
+    # Daily claims file MUST be empty (claim cleanly released), allowing cand2 with quota=2 & reserve_final=1 to submit!
+    day = datetime.now(timezone.utc).date().isoformat()
+    claims_file = bridge_pc.account_state / binding.task.competition / "aodiwang" / f"{day}.json"
+    assert read_object(claims_file, "claims") == {}
+
+    bridge_pc.enqueue("cand2", "mid", ident2)
+    bridge_pc.tick()  # queued -> submit
+    bridge_pc.tick()  # submit -> score_wait (would have been blocked if q1 stranded its claim!)
+    item2 = bridge_pc.submission_status("cand2")["items"][0]
+    assert item2["phase"] == "score_wait"
+    assert item2["ref"] == "ref-ok-2"
+
+    # Ambiguous disconnect keeps claim held and reconciles cleanly without double upload
+    binding_amb = fixture_direct_zip_binding(tmp_path / "ambig", account="aodiwang")
+    run_amb = tmp_path / "ambig" / "run"
+    _, _, ident_amb = _make_promoted_zip(run_amb, "cand_amb", {"invsqrt.kmb": b"amb", "dqi.kmb": b"amb"})
+    plat_amb = MockDirectZipPlatform(quota=2, disconnect=True)
+    bridge_amb = KaggleBridge(run_amb, binding_amb, plat_amb)
+    q_amb = bridge_amb.enqueue("cand_amb", "mid", ident_amb)
+    bridge_amb.tick()
+    bridge_amb.tick()  # raises PlatformUnavailable after writing claim & submit_attempted
+    claims_amb = bridge_amb.account_state / binding_amb.task.competition / "aodiwang" / f"{day}.json"
+    assert q_amb["id"] in read_object(claims_amb, "claims")
+    bridge_amb.tick()  # reconciles safely without double submit
+    assert bridge_amb.submission_status("cand_amb")["items"][0]["phase"] == "score_wait"
+    assert len([op for op, _ in plat_amb.calls if op == "submit"]) == 1
+
+
+def test_fix6_quantum_replay_and_score_dev_reject_nonzero_dqi_phase_errors(tmp_path):
+    import importlib.util
+    import subprocess
+
+    qroot = Path.home() / ".local/state/gen2-tasks/quantum-r12"
+    replay_path = qroot / "t0" / "replay.py"
+    if not replay_path.is_file():
+        pytest.skip("quantum-r12 local private validation root not present on this host")
+
+    # Copy replay.py into tmp_path BEFORE importing so Python never creates __pycache__ inside frozen t0/!
+    t0_copy = tmp_path / "t0"
+    t0_copy.mkdir()
+    replay_copy = t0_copy / "replay.py"
+    replay_copy.write_text(replay_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location("quantum_r12_replay", replay_copy)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ref_keys = ("invsqrt", "dqi", "dfthcsos")
+    good_row = {
+        "invsqrt": {"status": "PASS", "score": 60109.76},
+        "dqi": {"status": "PASS", "score": 3.05e11, "phase_errors": 0, "value_errors": 8},
+        "dfthcsos": {"status": "PASS", "score": 1.2e8},
+    }
+    assert mod.evaluate_salt_validity(good_row, ref_keys) == (True, None)
+
+    bad_phase_row = {
+        **good_row,
+        "dqi": {"status": "PASS", "score": 3.05e11, "phase_errors": 1, "value_errors": 0},
+    }
+    assert mod.evaluate_salt_validity(bad_phase_row, ref_keys) == (False, "dqi_phase_errors_nonzero")
+
+    missing_phase_row = {
+        **good_row,
+        "dqi": {"status": "PASS", "score": 3.05e11},
+    }
+    assert mod.evaluate_salt_validity(missing_phase_row, ref_keys) == (False, "dqi_phase_errors_nonzero")
+
+    # Subprocess end-to-end test of replay.py with a synthetic mock bundle returning PASS + phase_errors=1 vs 0
+    bundle = tmp_path / "mock_bundle"
+    for sub in ("kickmix", "kickmix13", "verifiers/invsqrt", "verifiers/dqi", "verifiers/dfthcsos"):
+        (bundle / sub).mkdir(parents=True)
+    (bundle / "kickmix" / "kickmix.py").write_text(
+        "class Circuit:\n    @staticmethod\n    def from_file(p, format='kmb'): return str(p)\n",
+        encoding="utf-8",
+    )
+    (bundle / "verifiers/invsqrt/verify_submission_invsqrt.py").write_text(
+        "class ProblemSpecInvSqrt:\n    @staticmethod\n    def for_n_p(n): return n\n"
+        "def verify(c, spec, max_workers=1, salt='2'): return {'status': 'PASS', 'score': 60000.0}\n",
+        encoding="utf-8",
+    )
+    (bundle / "verifiers/dfthcsos/__init__.py").write_text("", encoding="utf-8")
+    (bundle / "verifiers/dfthcsos/verify.py").write_text(
+        "def verify(path, shots_per_address=64, salt='2'): return {'status': 'PASS', 'score': 1.0e8}\n",
+        encoding="utf-8",
+    )
+    (bundle / "verifiers/dqi/verify_submission_dqi.py").write_text(
+        "import os\nclass ProblemSpecDQI:\n    @staticmethod\n    def benchmark_instance(): return 1\n"
+        "def verify(c, spec, max_workers=1, salt='2'):\n"
+        "    return {'status': 'PASS', 'score': 3.0e11, 'phase_errors': int(os.environ.get('TEST_PHASE_ERRORS', '0'))}\n",
+        encoding="utf-8",
+    )
+    write_object(t0_copy / "runtime.json", {
+        "official_bundle": str(bundle),
+        "reference": {"invsqrt": 2076774.23, "dqi": 2.44e13, "dfthcsos": 3.35e9},
+        "development_salts": ["2"],
+    })
+    archive = make_zip(tmp_path / "cand.zip", {
+        "invsqrt.kmb": b"x", "dqi.kmb": b"y", "dfthcsos/submission.npz": b"z",
+    })
+    out_bad = tmp_path / "out_bad.json"
+    env_bad = {**__import__("os").environ, "TEST_PHASE_ERRORS": "2"}
+    rc_bad = subprocess.run(
+        [sys.executable, "-B", str(t0_copy / "replay.py"), "--archive", str(archive), "--output", str(out_bad)],
+        env=env_bad, capture_output=True, text=True,
+    ).returncode
+    assert rc_bad == 1
+    bad_doc = read_object(out_bad, "replay bad output")
+    assert bad_doc["valid"] is False
+    assert bad_doc["dev_score"] is None
+    assert bad_doc["reason"] == "dqi_phase_errors_nonzero"
+
+    out_ok = tmp_path / "out_ok.json"
+    env_ok = {**__import__("os").environ, "TEST_PHASE_ERRORS": "0"}
+    rc_ok = subprocess.run(
+        [sys.executable, "-B", str(t0_copy / "replay.py"), "--archive", str(archive), "--output", str(out_ok)],
+        env=env_ok, capture_output=True, text=True,
+    ).returncode
+    assert rc_ok == 0
+    ok_doc = read_object(out_ok, "replay ok output")
+    assert ok_doc["valid"] is True
+    assert ok_doc["dev_score"] > 0
+
 

@@ -3,6 +3,7 @@
 from contextlib import suppress
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import subprocess
 import time
@@ -29,8 +30,16 @@ def _candidate_artifact_sha256(host, row) -> str | None:
                     h.update(chunk)
             return h.hexdigest()
     ident = row.get("identity")
-    if isinstance(ident, dict) and ident.get("sha256"):
-        return str(ident["sha256"])
+    if isinstance(ident, dict):
+        entry_sha = ident.get("entry_sha256")
+        entry_name = str(ident.get("entry") or "").lower()
+        task_type = getattr(host, "task_type", None)
+        if entry_sha and (task_type in ("direct_zip", "csv") or entry_name.endswith((".zip", ".csv"))):
+            return str(entry_sha)
+        if ident.get("sha256"):
+            return str(ident["sha256"])
+        if entry_sha:
+            return str(entry_sha)
     return None
 
 
@@ -38,15 +47,27 @@ def select(host, t0, task, *, top_k=1):
     rows = [row for row in host.evals.rows() if row["state"] == "scored" and delivery_passed(row.get("delivery"))]
     public = host.public_scores()
     max_slots = max(1, int(top_k))
+    t0_raw = t0.get("dev_score") if isinstance(t0, dict) else None
+    t0_dev_score = float(t0_raw) if (type(t0_raw) in (int, float) and isfinite(t0_raw)) else None
 
     def ranked(row):
         lb = public.get(row["id"], {}).get("public_lb_verified")
         return (bool(lb), host.direction * lb["score"] if lb else 0, host.direction * row["dev_score"])
 
+    if t0_dev_score is not None:
+        eligible = [
+            row for row in rows
+            if type(row.get("dev_score")) in (int, float)
+            and isfinite(row["dev_score"])
+            and host.direction * float(row["dev_score"]) > host.direction * t0_dev_score
+        ]
+    else:
+        eligible = rows
+
     deduplicated = []
     artifact_sha256s = {}
-    if rows:
-        ordered = sorted(rows, key=ranked, reverse=True)
+    if eligible:
+        ordered = sorted(eligible, key=ranked, reverse=True)
         chosen = []
         seen_shas: dict[str, str] = {}
         for row in ordered:
@@ -66,18 +87,31 @@ def select(host, t0, task, *, top_k=1):
                 chosen.append((row, sha))
                 if sha:
                     artifact_sha256s[cid] = sha
+        if len(chosen) < max_slots and t0_dev_score is not None and isinstance(t0, dict) and t0.get("id") and t0.get("identity"):
+            t0_sha = _candidate_artifact_sha256(host, t0)
+            if not (t0_sha and t0_sha in seen_shas):
+                chosen.append((t0, t0_sha))
+                if t0_sha:
+                    artifact_sha256s[t0["id"]] = t0_sha
         selected = chosen[0][0]
         reason = "highest_verified_public_lb" if ranked(selected)[0] else "best_delivery_checked_development"
         refs = [row["id"] for row, _ in chosen]
         seats = {row["id"]: row["identity"] for row, _ in chosen}
+        beats_t0 = True
     else:
-        selected, reason = t0, "t0_fallback_no_candidate_passed_delivery"
+        selected = t0
+        reason = (
+            "t0_fallback_no_candidate_beat_t0"
+            if (rows and t0_dev_score is not None)
+            else "t0_fallback_no_candidate_passed_delivery"
+        )
         cid = selected["id"]
         refs = [cid]
         seats = {cid: selected["identity"]}
         sha = _candidate_artifact_sha256(host, selected)
         if sha:
             artifact_sha256s[cid] = sha
+        beats_t0 = False
 
     cid = selected["id"]
     receipt = {
@@ -87,6 +121,9 @@ def select(host, t0, task, *, top_k=1):
         "deduplicated_candidates": deduplicated,
         "reason": reason,
         "dev_score": selected.get("dev_score"),
+        "t0_dev_score": t0_dev_score,
+        "beats_t0": beats_t0,
+        "is_t0_fallback": selected is t0,
         "proxy_score": selected.get("proxy_score"),
         "delivery": selected.get("delivery"),
         "public_lb": public.get(cid),
