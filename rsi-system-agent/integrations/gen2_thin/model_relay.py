@@ -1,6 +1,7 @@
 """GPU16 model relay with reserved spend and verified streamed routes."""
 
 from contextlib import closing, contextmanager, nullcontext, suppress
+from dataclasses import dataclass, replace as dc_replace
 from http import client
 from http.server import BaseHTTPRequestHandler
 import json
@@ -18,7 +19,7 @@ from gen2_harness.relay_stream import StreamUsage
 from integrations.gen2_ops.subscription_auth import SubscriptionAuthError
 
 from .boundary import atomic_line
-from .model_budget import OUTPUT_FIELDS, RelayError, RequestBudget
+from .model_budget import OUTPUT_FIELDS, Pricing, RelayError, RequestBudget, default_accepted_upstream_models
 
 MAX_ROUTE_PREFIX = 1024 * 1024
 DEFAULT_RETRY_BACKOFFS = (2.0, 6.0, 15.0)
@@ -108,6 +109,15 @@ class GatewayTransport:
             raise
 
 
+@dataclass(frozen=True)
+class ModelGatewayRoute:
+    """Explicit gateway upstream route for a specific requested model ID."""
+    transport: object
+    pricing: Pricing | None = None
+    account: str | None = None
+    endpoint: str | None = None
+
+
 @contextmanager
 def serve(server):
     with server:
@@ -144,7 +154,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         start = time.time()
         endpoint = "/v1/responses" if self.path == "/v1/codex/responses" else self.path
-        if endpoint not in OUTPUT_FIELDS or (self.server.endpoint and endpoint != self.server.endpoint):
+        if endpoint not in OUTPUT_FIELDS or (self.server.allowed_endpoints and endpoint not in self.server.allowed_endpoints):
             self.failure(RelayError("route_mismatch", 409, terminal=True))
             self.server.budget.terminal("route_mismatch")
             return
@@ -162,7 +172,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
                 raise RelayError("invalid_model_framing")
             length = int(sizes[0])
-            if not 0 < length <= self.server.budget.pricing.max_body_bytes:
+            if not 0 < length <= self.server.max_body_bytes:
                 raise RelayError("request_too_large", 413)
             body = self.rfile.read(length)
             if len(body) != length:
@@ -171,17 +181,18 @@ class RelayHandler(BaseHTTPRequestHandler):
                 parsed_req = json.loads(body)
                 if isinstance(parsed_req, dict) and isinstance(parsed_req.get("model"), str):
                     requested_model = parsed_req["model"]
+            if requested_model and requested_model in self.server.model_gateways:
+                used_subscription = False
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
-                route, account, subscription = self.server.route()
+                route, account, subscription, pricing, route_endpoint = self.server.route(requested_model)
                 used_subscription = bool(subscription)
-                pricing = self.server.budget.pricing
-                if subscription and endpoint != "/v1/responses":
+                if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
                     raise RelayError("route_mismatch", 409, terminal=True)
                 safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
                                                                           uncapped_provider=subscription)
                 accepted_upstream = (
-                    {requested_model, *pricing.accepted_models}
+                    {requested_model, *pricing.accepted_models, *default_accepted_upstream_models(requested_model)}
                     if requested_model
                     else set(pricing.allowed_upstream_models)
                 )
@@ -321,13 +332,48 @@ class RelayHandler(BaseHTTPRequestHandler):
 class ModelRelay(ThreadingUnixStreamServer):
     daemon_threads = True
 
+    @staticmethod
+    def _coerce_gateway_route(model_id, spec, budget):
+        if not isinstance(model_id, str) or not model_id:
+            raise ValueError("routed gateway model ID must be a non-empty string")
+        if isinstance(spec, ModelGatewayRoute):
+            transport, pricing, account, route_endpoint = spec.transport, spec.pricing, spec.account, spec.endpoint
+        elif isinstance(spec, tuple) and 1 <= len(spec) <= 4:
+            padded = (*spec, None, None, None)[:4]
+            transport, pricing, account, route_endpoint = padded
+        else:
+            raise ValueError("model_gateways values must be ModelGatewayRoute or (transport[, pricing[, account[, endpoint]]])")
+        if transport is None:
+            raise ValueError("routed gateway model requires a transport")
+        if isinstance(pricing, dict):
+            pricing = Pricing(**pricing)
+        elif pricing is not None and not isinstance(pricing, Pricing):
+            raise ValueError("routed gateway pricing must be a Pricing instance or mapping")
+        if pricing is None:
+            if model_id in budget.pricing.allowed_request_models:
+                pricing = budget.pricing
+            else:
+                pricing = dc_replace(budget.pricing, allowed_models=(*budget.pricing.allowed_models, model_id))
+        elif model_id not in pricing.allowed_request_models:
+            raise ValueError(f"routed gateway pricing does not allow model {model_id!r}")
+        resolved_account = account or budget.subagent_account or budget.account
+        if resolved_account not in budget.account_limit:
+            raise ValueError(f"routed gateway account {resolved_account!r} is not registered in budget")
+        if route_endpoint is not None and route_endpoint not in OUTPUT_FIELDS:
+            raise ValueError(f"unsupported routed gateway endpoint: {route_endpoint!r}")
+        return ModelGatewayRoute(transport=transport, pricing=pricing, account=resolved_account, endpoint=route_endpoint)
+
     def __init__(self, path, gateway, audit_log, *, budget, subscription=None, fallback=None,
                  endpoint=None, retries=3, retry_backoffs=DEFAULT_RETRY_BACKOFFS,
-                 sleep=time.sleep, session="gen2", cost_summary_path=None):
+                 sleep=time.sleep, session="gen2", cost_summary_path=None,
+                 model_gateways=None, subagent_gateway=None, subagent_models=(),
+                 subagent_pricing=None, subagent_account=None, subagent_endpoint=None):
         if (gateway is None) == (subscription is None) or not 0 <= retries <= 5:
             raise ValueError("expected exactly one main upstream and a bounded retry count")
         if fallback and (not subscription or subscription.policy != "fallback_gateway" or not budget.fallback_account):
             raise ValueError("fallback requires an explicit gateway and budget account")
+        if endpoint is not None and endpoint not in OUTPUT_FIELDS:
+            raise ValueError("unsupported relay endpoint")
         parsed_backoffs = tuple(float(b) for b in (retry_backoffs or ()))
         if any(b < 0 or b != b for b in parsed_backoffs):
             raise ValueError("retry_backoffs must be nonnegative numbers")
@@ -335,15 +381,53 @@ class ModelRelay(ThreadingUnixStreamServer):
         self.budget, self.endpoint, self.retries, self.session = budget, endpoint, retries, session
         self.retry_backoffs = parsed_backoffs
         self.sleep = sleep
+        routes: dict[str, ModelGatewayRoute] = {}
+        if model_gateways:
+            if not isinstance(model_gateways, dict):
+                raise ValueError("model_gateways must be a dict mapping model ID to route")
+            for mid, spec in model_gateways.items():
+                routes[mid] = self._coerce_gateway_route(mid, spec, budget)
+        if subagent_gateway is not None:
+            models = (subagent_models,) if isinstance(subagent_models, str) else tuple(subagent_models or ())
+            if not models:
+                raise ValueError("subagent_gateway requires at least one model in subagent_models")
+            for mid in models:
+                routes[mid] = self._coerce_gateway_route(
+                    mid,
+                    ModelGatewayRoute(
+                        transport=subagent_gateway,
+                        pricing=subagent_pricing,
+                        account=subagent_account,
+                        endpoint=subagent_endpoint,
+                    ),
+                    budget,
+                )
+        self.model_gateways = routes
+        if self.endpoint is None:
+            self.allowed_endpoints = None
+        else:
+            self.allowed_endpoints = frozenset(
+                {self.endpoint, *(gw.endpoint for gw in self.model_gateways.values() if gw.endpoint)}
+            )
+        self.max_body_bytes = max(
+            [budget.pricing.max_body_bytes]
+            + [gw.pricing.max_body_bytes for gw in self.model_gateways.values() if gw.pricing]
+        )
         self.audit_log, self.lock = Path(audit_log), Lock()
         self.cost_summary_path = Path(cost_summary_path) if cost_summary_path is not None else None
-        self.upstream_mode = "subscription" if subscription is not None else "gateway"
+        if subscription is not None and self.model_gateways:
+            self.upstream_mode = "hybrid"
+        elif subscription is not None:
+            self.upstream_mode = "subscription"
+        else:
+            self.upstream_mode = "gateway"
+        allowed_models = sorted(set(budget.pricing.allowed_request_models) | set(self.model_gateways.keys()))
         self._cost_state = {
             "schema": "gen2-cost-summary-v1",
             "run_id": budget.run_id,
             "upstream_mode": self.upstream_mode,
             "model": budget.pricing.model,
-            "allowed_models": sorted(budget.pricing.allowed_request_models),
+            "allowed_models": allowed_models,
             "requests": 0,
             "errors": 0,
             "input_tokens": 0,
@@ -363,6 +447,13 @@ class ModelRelay(ThreadingUnixStreamServer):
         super().__init__(str(path), RelayHandler)
         Path(path).chmod(0o600)
 
+    def _secret_keys(self) -> tuple[str, ...]:
+        transports = [self.gateway, self.fallback, *(gw.transport for gw in self.model_gateways.values())]
+        return tuple(dict.fromkeys(
+            transport.key for transport in transports
+            if transport is not None and getattr(transport, "key", None)
+        ))
+
     def cost_summary(self):
         with self.lock:
             return {
@@ -372,29 +463,35 @@ class ModelRelay(ThreadingUnixStreamServer):
                 "rate_limit_headers": dict(self._cost_state["rate_limit_headers"]),
             }
 
-    def route(self):
+    def route(self, requested_model=None):
+        if requested_model and requested_model in self.model_gateways:
+            gw = self.model_gateways[requested_model]
+            return gw.transport, gw.account, False, gw.pricing, gw.endpoint or self.endpoint
         if self.gateway:
-            return self.gateway, self.budget.account, False
+            return self.gateway, self.budget.account, False, self.budget.pricing, self.endpoint
         if not self.subscription.quota()["low"]:
-            return self.subscription, self.budget.account, True
+            return self.subscription, self.budget.account, True, self.budget.pricing, self.endpoint
         if self.fallback:
-            return self.fallback, self.budget.fallback_account, False
+            return self.fallback, self.budget.fallback_account, False, self.budget.pricing, self.endpoint
         raise RelayError("subscription_quota_paused", 429)
 
     def log(self, row, *, rate_headers=None):
+        secret_keys = self._secret_keys()
         for name in ("requested_model", "upstream_model", "upstream_response_id"):
             value = row.get(name)
             if value and not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", value):
                 row[name] = None
-            if value and any(transport.key in value for transport in (self.gateway, self.fallback) if transport and transport.key):
+            elif value and any(key in value for key in secret_keys):
                 row[name] = None
         with self.lock:
             with self.audit_log.open("a") as stream:
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
-            model_key = row.get("upstream_model") or row.get("requested_model") or self._cost_state["model"]
+            model_key = row.get("requested_model") or row.get("upstream_model") or self._cost_state["model"]
+            row_mode = row.get("upstream_mode") or self.upstream_mode
             bucket = self._cost_state["by_model"].setdefault(
                 model_key,
                 {
+                    "upstream_mode": row_mode,
                     "requests": 0,
                     "errors": 0,
                     "input_tokens": 0,
@@ -404,13 +501,15 @@ class ModelRelay(ThreadingUnixStreamServer):
                     "usd_spent": 0.0,
                 },
             )
+            if row.get("upstream_mode"):
+                bucket["upstream_mode"] = row["upstream_mode"]
+                if self.upstream_mode != "hybrid":
+                    self._cost_state["upstream_mode"] = row["upstream_mode"]
             self._cost_state["requests"] += 1
             bucket["requests"] += 1
             if row.get("error"):
                 self._cost_state["errors"] += 1
                 bucket["errors"] += 1
-            if row.get("upstream_mode"):
-                self._cost_state["upstream_mode"] = row["upstream_mode"]
             usage = row.get("usage")
             if isinstance(usage, dict):
                 in_t = int(usage.get("input_tokens") or 0)
@@ -429,7 +528,12 @@ class ModelRelay(ThreadingUnixStreamServer):
             self._cost_state["usd_spent"] = round(self._cost_state["usd_spent"] + usd_cost, 6)
             bucket["usd_spent"] = round(bucket["usd_spent"] + usd_cost, 6)
             if rate_headers:
-                self._cost_state["rate_limit_headers"].update(rate_headers)
+                clean_headers = {
+                    k: v for k, v in rate_headers.items()
+                    if not any(key in v for key in secret_keys)
+                }
+                if clean_headers:
+                    self._cost_state["rate_limit_headers"].update(clean_headers)
             self._cost_state["updated_at"] = round(time.time(), 3)
             if self.cost_summary_path is not None:
                 with suppress(OSError):

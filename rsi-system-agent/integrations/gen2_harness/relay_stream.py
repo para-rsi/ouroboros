@@ -90,6 +90,7 @@ class StreamUsage:
             source, target = ('prompt', 'completion') if chat else ('input', 'output')
             self.usage.update(_counts(usage, {'input_tokens': f'{source}_tokens', 'output_tokens': f'{target}_tokens'},
                                       {'cached_input_tokens': (f'{source}_tokens_details', 'cached_tokens'),
+                                       'cache_write_input_tokens': (f'{source}_tokens_details', 'cache_write_tokens'),
                                        'reasoning_output_tokens': (f'{target}_tokens_details', 'reasoning_tokens')}))
 
     def _anthropic(self, usage):

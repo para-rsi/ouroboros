@@ -62,6 +62,9 @@ class Pi:
     subagent_model: str | None = None
     subagent_thinking: str | None = None
     subagent_name: str = "sol-worker"
+    subagent_api: str | None = None
+    subagent_context_window: int | None = None
+    subagent_max_output_tokens: int | None = None
     compaction_reserve_tokens: int | None = None
     compaction_keep_recent_tokens: int | None = None
 
@@ -77,6 +80,11 @@ class Pi:
                 or not all(isinstance(e, str) and e for e in self.extensions)
                 or (self.subagent_model is not None and (not isinstance(self.subagent_model, str) or not self.subagent_model))
                 or (self.subagent_thinking is not None and self.subagent_thinking not in THINKING_LEVELS)
+                or (self.subagent_api is not None and self.subagent_api not in ENDPOINT)
+                or (self.subagent_context_window is not None and (
+                    type(self.subagent_context_window) is not int or self.subagent_context_window <= 0))
+                or (self.subagent_max_output_tokens is not None and (
+                    type(self.subagent_max_output_tokens) is not int or self.subagent_max_output_tokens <= 0))
                 or (self.compaction_reserve_tokens is not None and (
                     type(self.compaction_reserve_tokens) is not int
                     or not 0 < self.compaction_reserve_tokens < self.context_window))
@@ -86,6 +94,10 @@ class Pi:
             raise ValueError("invalid Pi context, output, vision, thinking, skills or subagent contract")
         if self.subagent_model is not None:
             identifier(self.subagent_name)
+        sub_ctx = self.subagent_context_window or self.context_window
+        sub_out = self.subagent_max_output_tokens or self.max_output_tokens
+        if not 0 < sub_out <= sub_ctx:
+            raise ValueError("invalid Pi subagent context/output bounds")
 
     def compaction_settings(self) -> dict:
         if self.compaction_reserve_tokens is not None:
@@ -105,18 +117,32 @@ class Pi:
             "keepRecentTokens": int(keep_recent),
         }
 
+    def model_api(self, model_id: str) -> str:
+        if self.subagent_model and model_id == self.subagent_model and self.subagent_api:
+            return self.subagent_api
+        return self.api
+
     def _model_entry(self, model_id: str) -> dict:
+        api = self.model_api(model_id)
+        is_sub = bool(self.subagent_model and model_id == self.subagent_model)
+        ctx_win = self.subagent_context_window if (is_sub and self.subagent_context_window) else self.context_window
+        max_out = self.subagent_max_output_tokens if (is_sub and self.subagent_max_output_tokens) else self.max_output_tokens
         entry = {
             "id": model_id,
             "name": model_id,
-            "contextWindow": self.context_window,
-            "maxTokens": self.max_output_tokens,
+            "contextWindow": ctx_win,
+            "maxTokens": max_out,
             "input": ["text", "image"] if self.vision_input else ["text"],
-            "reasoning": self.api != "anthropic-messages",
+            "reasoning": api != "anthropic-messages",
             "cost": dict(input=0, output=0, cacheRead=0, cacheWrite=0),
         }
-        if self.api == "openai-responses":
+        if api != self.api:
+            entry["api"] = api
+            entry["baseUrl"] = "http://127.0.0.1:17889" + ("" if api == "anthropic-messages" else "/v1")
+        if api == "openai-responses":
             entry["compat"] = {"supportsMaxOutputTokens": True}
+        elif api == "openai-completions" and api != self.api:
+            entry["compat"] = {"supportsUsageInStreaming": True, "maxTokensField": "max_completion_tokens"}
         return entry
 
     def configured_models(self) -> tuple[str, ...]:
@@ -143,9 +169,10 @@ class Pi:
         if self.subagent_model:
             agents_dir = public / "agents"
             agents_dir.mkdir(mode=0o755, exist_ok=True)
+            sub_api = self.model_api(self.subagent_model)
             sub_think = self.subagent_thinking or self.thinking
             model_spec = f"gen2/{self.subagent_model}"
-            if self.api != "anthropic-messages" and sub_think and sub_think != "off":
+            if sub_api != "anthropic-messages" and sub_think and sub_think != "off":
                 model_spec = f"{model_spec}:{sub_think}"
             profile = (
                 "---\n"

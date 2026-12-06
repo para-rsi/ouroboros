@@ -4,6 +4,7 @@
 from contextlib import ExitStack
 from dataclasses import asdict
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -53,7 +54,15 @@ from integrations.gen2_thin.executor import (
     opening,
 )
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
-from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
+from integrations.gen2_thin.model_budget import Pricing, decimal, default_accepted_upstream_models
+from integrations.gen2_thin.model_relay import (
+    GatewayTransport,
+    ModelGatewayRoute,
+    ModelRelay,
+    RequestBudget,
+    SocketTransport,
+    serve,
+)
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
 from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
@@ -207,10 +216,10 @@ def setup(args, run, private, box):
             round_submission_end, rules, task.model_budget, binding)
 
 
-def budget_route(args, run_id, until, config, *, fixture=None):
+def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=None):
     account = private_directory(args.state_root / "_model-accounts")
     budget = RequestBudget(account / "budget.sqlite", run_id, until, **config)
-    subscription, fallback = None, None
+    subscription, fallback, model_gateways = None, None, None
     if fixture:
         transport = fixture
     elif args.auth_mode == "subscription":
@@ -224,7 +233,17 @@ def budget_route(args, run_id, until, config, *, fixture=None):
             fallback = gateway(args.fallback_gateway_env, args.auth_header)
     else:
         transport = gateway(args.gateway_env_file, args.auth_header)
-    return budget, transport, subscription, fallback
+    if subagent_route is not None:
+        sub_transport = gateway(subagent_route["gateway_env"], subagent_route["auth_header"])
+        model_gateways = {
+            subagent_route["model"]: ModelGatewayRoute(
+                transport=sub_transport,
+                pricing=subagent_route["pricing"],
+                account=subagent_route["account"],
+                endpoint=subagent_route["endpoint"],
+            )
+        }
+    return budget, transport, subscription, fallback, model_gateways
 
 
 def seed_work(source, work):
@@ -269,6 +288,20 @@ def resolve_skill_paths(explicit_skills, *, default_skills_dir=DEFAULT_SKILLS_DI
     return tuple(resolved)
 
 
+SUBAGENT_API_STYLES = {
+    "auto": "openai-responses",
+    "responses": "openai-responses",
+    "completions": "openai-completions",
+}
+DEFAULT_SUBAGENT_MAX_COST_USD = "25"
+DEFAULT_SUBAGENT_GATEWAY_PRICING = {
+    "input_per_million": "2.50",
+    "output_per_million": "15.00",
+    "cached_input_per_million": "0.25",
+    "cache_write_per_million": "2.50",
+}
+
+
 def resolve_subagent_config(args, budget_config):
     """Resolve optional Pi subagent model & async extension (pure runtime wiring, zero steering)."""
     if getattr(args, "no_subagent", False):
@@ -283,6 +316,114 @@ def resolve_subagent_config(args, budget_config):
     extensions = (str(ext_path),) if ext_path.is_file() else ()
     extra_models = (sub_model,)
     return sub_model, sub_thinking, extra_models, extensions
+
+
+def resolve_subagent_upstream(args, budget_config, *, primary_model, subagent_model, run_id=None):
+    """Resolve optional dedicated gateway upstream for the subagent model (hybrid mode)."""
+    upstream = getattr(args, "subagent_upstream", "inherit") or "inherit"
+    if upstream not in ("inherit", "gateway"):
+        raise ValueError(f"unsupported --subagent-upstream: {upstream!r}")
+    gateway_env = getattr(args, "subagent_gateway_env", None)
+    explicit_cap = getattr(args, "subagent_max_cost_usd", None)
+    if upstream == "inherit":
+        if gateway_env is not None:
+            raise ValueError("--subagent-gateway-env requires --subagent-upstream gateway")
+        if explicit_cap is not None:
+            raise ValueError("--subagent-max-cost-usd requires --subagent-upstream gateway")
+        return None
+    if getattr(args, "no_subagent", False):
+        raise ValueError("--subagent-upstream gateway cannot be combined with --no-subagent")
+    if not subagent_model:
+        raise ValueError("--subagent-upstream gateway requires --subagent-model")
+    if subagent_model == primary_model:
+        raise ValueError("--subagent-upstream gateway requires --subagent-model to differ from the primary model")
+    if gateway_env is None:
+        raise ValueError("--subagent-upstream gateway requires --subagent-gateway-env")
+    auth_header = getattr(args, "subagent_auth_header", "bearer") or "bearer"
+    if auth_header not in ("bearer", "x-api-key"):
+        raise ValueError(f"unsupported --subagent-auth-header: {auth_header!r}")
+    api_style = getattr(args, "subagent_api_style", "auto") or "auto"
+    if api_style not in SUBAGENT_API_STYLES:
+        raise ValueError(f"unsupported --subagent-api-style: {api_style!r}")
+    sub_api = SUBAGENT_API_STYLES[api_style]
+    sub_endpoint = ENDPOINT[sub_api]
+
+    if explicit_cap is not None:
+        if not isinstance(explicit_cap, (int, float)) or isinstance(explicit_cap, bool) or not math.isfinite(explicit_cap) or explicit_cap <= 0:
+            raise ValueError("--subagent-max-cost-usd must be a positive finite number")
+        sub_max_cost = decimal(str(explicit_cap))
+    elif isinstance(budget_config, dict) and budget_config.get("subagent_max_cost_usd") is not None:
+        sub_max_cost = decimal(budget_config["subagent_max_cost_usd"])
+        if sub_max_cost <= 0:
+            raise ValueError("subagent_max_cost_usd must be positive")
+    elif isinstance(budget_config, dict) and decimal(budget_config.get("max_cost_usd", "0")) > 0:
+        sub_max_cost = decimal(budget_config["max_cost_usd"])
+    else:
+        sub_max_cost = decimal(DEFAULT_SUBAGENT_MAX_COST_USD)
+
+    primary_pricing = dict(budget_config["pricing"])
+    explicit_pricing = budget_config.get("subagent_pricing") if isinstance(budget_config, dict) else None
+    if isinstance(explicit_pricing, dict):
+        pricing_doc = dict(explicit_pricing)
+        pricing_doc.setdefault("model", subagent_model)
+        if pricing_doc["model"] != subagent_model:
+            raise ValueError("subagent_pricing.model must match --subagent-model")
+        accepted = list(pricing_doc.get("accepted_models") or ())
+        for alias in default_accepted_upstream_models(subagent_model):
+            if alias not in accepted:
+                accepted.append(alias)
+        if accepted:
+            pricing_doc["accepted_models"] = tuple(accepted)
+    else:
+        pricing_doc = {
+            "model": subagent_model,
+            "context_window": primary_pricing["context_window"],
+            "max_output_tokens": primary_pricing["max_output_tokens"],
+            "input_per_million": primary_pricing["input_per_million"],
+            "output_per_million": primary_pricing["output_per_million"],
+            "cached_input_per_million": primary_pricing.get("cached_input_per_million"),
+            "cache_write_per_million": primary_pricing.get("cache_write_per_million"),
+            "image_tokens_upper": primary_pricing.get("image_tokens_upper", 0),
+            "max_body_bytes": primary_pricing.get("max_body_bytes", 16 * 1024 * 1024),
+            "service_tier": primary_pricing.get("service_tier", "default"),
+            "accepted_models": default_accepted_upstream_models(subagent_model),
+        }
+        if decimal(pricing_doc["input_per_million"]) == 0 and decimal(pricing_doc["output_per_million"]) == 0:
+            pricing_doc.update(DEFAULT_SUBAGENT_GATEWAY_PRICING)
+    sub_pricing = Pricing(**pricing_doc)
+
+    if isinstance(budget_config, dict) and budget_config.get("subagent_account"):
+        sub_account = str(budget_config["subagent_account"])
+        sub_account_cap = str(budget_config.get("subagent_account_max_cost_usd", sub_max_cost))
+    else:
+        sub_account = f"subagent-gw:{run_id or 'run'}"
+        sub_account_cap = str(sub_max_cost)
+
+    return {
+        "upstream": "gateway",
+        "model": subagent_model,
+        "gateway_env": Path(gateway_env).expanduser(),
+        "auth_header": auth_header,
+        "api_style": api_style,
+        "api": sub_api,
+        "endpoint": sub_endpoint,
+        "pricing": sub_pricing,
+        "max_cost_usd": str(sub_max_cost),
+        "account": sub_account,
+        "account_max_cost_usd": sub_account_cap,
+    }
+
+
+def prepare_hybrid_budget_config(budget_config, subagent_route):
+    """Strip non-RequestBudget helper keys and register the subagent gateway account when hybrid routing is active."""
+    clean = {k: v for k, v in budget_config.items() if k not in ("subagent_pricing", "subagent_max_cost_usd")}
+    if subagent_route is None:
+        return clean
+    clean["subagent_account"] = subagent_route["account"]
+    clean["subagent_account_max_cost_usd"] = subagent_route["account_max_cost_usd"]
+    if decimal(clean.get("max_cost_usd", "0")) == 0:
+        clean["max_cost_usd"] = subagent_route["max_cost_usd"]
+    return clean
 
 
 def resolve_runtime_extensions():
@@ -372,7 +513,7 @@ def resolve_vision(args, model, binding, *, subagent_model=None):
     return False
 
 
-def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(), subagent_model=None, subagent_thinking=None, extensions=()):
+def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(), subagent_model=None, subagent_thinking=None, extensions=(), subagent_route=None):
     if args.mode == "live":
         domains = (read_object(private_file(args.egress_policy), "egress policy")
                    if args.egress_policy else {"domains": None, "blocked_domains": [], "ports": [80, 443]})
@@ -400,6 +541,12 @@ def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(),
     for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
         path = getattr(args, name)
         policy[name] = str(path.resolve()) if path else None
+    if subagent_route is not None:
+        policy["subagent_upstream"] = subagent_route["upstream"]
+        policy["subagent_gateway_env"] = str(subagent_route["gateway_env"].resolve())
+        policy["subagent_auth_header"] = subagent_route["auth_header"]
+        policy["subagent_api_style"] = subagent_route["api_style"]
+        policy["subagent_max_cost_usd"] = subagent_route["max_cost_usd"]
     receipt = private / "LAUNCH_POLICY.json"
     if resume:
         if policy != read_object(receipt, "frozen launch policy"):
@@ -489,6 +636,8 @@ def run(args):
         model = budget_config["pricing"]
         if binding and (model["model"] != binding.task.model or model["context_window"] != binding.task.context_window):
             raise ValueError("Kaggle Pi and model budget bindings differ")
+        if getattr(args, "model", None) and args.model != model["model"]:
+            raise ValueError("CLI --model differs from the frozen contract/budget model")
         subagent_model, subagent_thinking, extra_models, subagent_extensions = resolve_subagent_config(args, budget_config)
         resolved_vision = resolve_vision(args, model, binding, subagent_model=subagent_model)
         if subagent_model or (resolved_vision and model.get("image_tokens_upper", 0) <= 0):
@@ -500,6 +649,10 @@ def run(args):
                 pricing_copy["image_tokens_upper"] = 2048
                 budget_config["pricing"] = pricing_copy
                 model = pricing_copy
+        subagent_route = resolve_subagent_upstream(
+            args, budget_config, primary_model=model["model"], subagent_model=subagent_model, run_id=run.name,
+        )
+        budget_config = prepare_hybrid_budget_config(budget_config, subagent_route)
         resolved_skills = resolve_skill_paths(
             args.skill,
             default_skills_dir=args.default_skills_dir,
@@ -512,6 +665,7 @@ def run(args):
             args, private, resume=args.resume, resolved_vision=resolved_vision,
             resolved_skills=resolved_skills, subagent_model=subagent_model,
             subagent_thinking=subagent_thinking, extensions=extensions,
+            subagent_route=subagent_route,
         )
         public = run / "public-config"
         public.mkdir(mode=0o755, exist_ok=True)
@@ -548,6 +702,9 @@ def run(args):
             extra_models=extra_models, extensions=extensions,
             subagent_model=subagent_model, subagent_thinking=subagent_thinking,
             subagent_name=args.subagent_name,
+            subagent_api=subagent_route["api"] if subagent_route else None,
+            subagent_context_window=subagent_route["pricing"].context_window if subagent_route else None,
+            subagent_max_output_tokens=subagent_route["pricing"].max_output_tokens if subagent_route else None,
         )
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
@@ -590,6 +747,8 @@ def run(args):
             "subagent_model": subagent_model,
             "subagent_thinking": subagent_thinking,
             "subagent_name": args.subagent_name if subagent_model else None,
+            "subagent_upstream": subagent_route["upstream"] if subagent_route else "inherit",
+            "subagent_api": subagent_route["api"] if subagent_route else None,
             "allowed_models": list(pi.configured_models()),
             "extensions": list(extensions),
             "skills": list(container_skills),
@@ -655,7 +814,9 @@ def run(args):
         submissions = Submissions(private, evals, research_end, submission_end, bridge=bridge,
                                   fixture=args.dry_run, tree=args.tree_writeback)
         fixture = fixtures(stack, work) if args.dry_run else None
-        budget, transport, subscription, fallback = budget_route(args, run.name, research_end, budget_config, fixture=fixture)
+        budget, transport, subscription, fallback, model_gateways = budget_route(
+            args, run.name, research_end, budget_config, fixture=fixture, subagent_route=subagent_route,
+        )
         assets = Assets(private, args.worker, policy["assets"])
         for asset_id in policy.get("preload_assets", ()):
             assets.request(asset_id)
@@ -687,7 +848,8 @@ def run(args):
         relay = ModelRelay(sockets / "model.sock", transport, private / "model-relay.jsonl",
                            budget=budget, subscription=subscription, fallback=fallback,
                            endpoint=ENDPOINT[pi.api], session=session,
-                           cost_summary_path=run / "COST_SUMMARY.json")
+                           cost_summary_path=run / "COST_SUMMARY.json",
+                           model_gateways=model_gateways)
         host.cost_relay = relay
         stack.enter_context(serve(HostSocket(sockets / "host.sock", host)))
         stack.enter_context(serve(relay))
@@ -769,7 +931,7 @@ def relay_only(args):
             path.unlink(missing_ok=True)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=("traffic", "kaggle"), default="traffic")
     parser.add_argument("--mode", choices=("live", "replay"), default="replay")
@@ -828,10 +990,22 @@ def main():
     parser.add_argument("--quota-policy", choices=("pause", "fallback_gateway"), default="pause")
     parser.add_argument("--quota-limit", type=float, default=95)
     parser.add_argument("--pi-api", choices=tuple(ENDPOINT))
+    parser.add_argument("--model", default=None,
+                        help="Optional primary Director model ID verification (defaults to model_budget/contract)")
     parser.add_argument("--thinking", choices=THINKING_LEVELS, default="high",
                         help="Pi reasoning/thinking level (default: high)")
     parser.add_argument("--subagent-model", default=None,
-                        help="Optional secondary model ID for Pi's curated subagent extension (e.g. gpt-6.2-sol)")
+                        help="Optional secondary model ID for Pi's curated subagent extension (e.g. phanrouter-PR-O-6.2-sol)")
+    parser.add_argument("--subagent-upstream", choices=("inherit", "gateway"), default="inherit",
+                        help="Subagent upstream routing: 'inherit' uses primary upstream, 'gateway' routes subagent calls to a dedicated API gateway")
+    parser.add_argument("--subagent-gateway-env", type=Path, default=None,
+                        help="Protected dotenv file (RSI_MODEL_BASE_URL + KAGGLE_PHANROUTER_API_KEY) required when --subagent-upstream gateway")
+    parser.add_argument("--subagent-auth-header", choices=("bearer", "x-api-key"), default="bearer",
+                        help="Auth header style for --subagent-gateway-env (default: bearer -> Authorization: Bearer)")
+    parser.add_argument("--subagent-max-cost-usd", type=float, default=None,
+                        help="Optional USD spend cap for gateway-routed subagent API calls")
+    parser.add_argument("--subagent-api-style", choices=tuple(SUBAGENT_API_STYLES), default="auto",
+                        help="Streaming API style for gateway-routed subagent model (default: auto -> openai-responses)")
     parser.add_argument("--subagent-thinking", choices=THINKING_LEVELS, default=None,
                         help="Thinking level for preconfigured subagent worker (defaults to --thinking)")
     parser.add_argument("--subagent-name", default="sol-worker",
@@ -866,7 +1040,12 @@ def main():
     parser.add_argument("--relay-id")
     parser.add_argument("--judge-job", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--record-asset", nargs=5, metavar=("NAME", "KIND", "SOURCE", "LICENSE", "PATH"))
-    args = parser.parse_args()
+    return parser
+
+
+def parse_and_validate_args(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.gpu_indices is not None:
         raw_parts = [p.strip() for p in str(args.gpu_indices).split(",") if p.strip()]
         if not raw_parts or not all(p.isdecimal() for p in raw_parts):
@@ -884,6 +1063,25 @@ def main():
         parser.error("--dr-timeout must be positive")
     if args.dr_min_remaining < 0:
         parser.error("--dr-min-remaining must be nonnegative")
+    if args.subagent_upstream == "gateway":
+        if args.no_subagent:
+            parser.error("--subagent-upstream gateway cannot be combined with --no-subagent")
+        if args.subagent_gateway_env is None:
+            parser.error("--subagent-upstream gateway requires --subagent-gateway-env")
+    else:
+        if args.subagent_gateway_env is not None:
+            parser.error("--subagent-gateway-env requires --subagent-upstream gateway")
+        if args.subagent_max_cost_usd is not None:
+            parser.error("--subagent-max-cost-usd requires --subagent-upstream gateway")
+    if args.subagent_max_cost_usd is not None and (
+        not math.isfinite(args.subagent_max_cost_usd) or args.subagent_max_cost_usd <= 0
+    ):
+        parser.error("--subagent-max-cost-usd must be a positive finite number")
+    return parser, args
+
+
+def main():
+    parser, args = parse_and_validate_args()
     os.umask(0o077)
     try:
         if args.judge_job:

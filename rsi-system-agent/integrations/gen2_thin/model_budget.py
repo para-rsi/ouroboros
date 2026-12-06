@@ -4,12 +4,24 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import json
+import re
 import sqlite3
 import time
 
 MILLION = Decimal(1_000_000)
 OUTPUT_FIELDS = {"/v1/responses": "max_output_tokens", "/v1/messages": "max_tokens",
                  "/v1/chat/completions": "max_completion_tokens"}
+
+
+def default_accepted_upstream_models(model_id: str) -> tuple[str, ...]:
+    """Return known canonical upstream model IDs emitted by routers for a requested alias."""
+    if not isinstance(model_id, str) or not model_id:
+        return ()
+    # PhanRouter routes like `phanrouter-PR-O-6.2-sol` emit `response.model="gpt-6.2-sol"` on /v1/responses.
+    match = re.fullmatch(r"phanrouter-PR-O-([0-9][A-Za-z0-9._-]*)", model_id)
+    if match:
+        return (f"gpt-{match.group(1)}",)
+    return ()
 
 
 class RelayError(ValueError):
@@ -181,6 +193,7 @@ class RequestBudget:
     def __init__(self, path, run_id, deadline, *, max_requests, max_cost_usd, account,
                  account_max_cost_usd, account_max_in_flight, max_in_flight, pricing,
                  fallback_account=None, fallback_account_max_cost_usd=None,
+                 subagent_account=None, subagent_account_max_cost_usd=None,
                  allowed_models=None, subagent_model=None):
         self.path, self.run_id, self.deadline = path, run_id, deadline
         pricing_doc = dict(pricing)
@@ -205,7 +218,9 @@ class RequestBudget:
         self.account_limit = {account: micro(account_max_cost_usd)}
         if fallback_account:
             self.account_limit[fallback_account] = micro(fallback_account_max_cost_usd)
-        self.account, self.fallback_account = account, fallback_account
+        if subagent_account:
+            self.account_limit[subagent_account] = micro(subagent_account_max_cost_usd)
+        self.account, self.fallback_account, self.subagent_account = account, fallback_account, subagent_account
         self.account_in_flight = account_max_in_flight
         if not all(type(n) is int and n > 0 for n in (max_requests, max_in_flight, account_max_in_flight)):
             raise ValueError("request and in-flight limits must be positive integers")
