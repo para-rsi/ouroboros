@@ -514,8 +514,10 @@ def test_pi_skills_and_vision_defaults(tmp_path):
     live_args = SimpleNamespace(mode="live", vision=None)
     replay_args = SimpleNamespace(mode="replay", vision=None)
     assert resolve_vision(live_args, {"image_tokens_upper": 1200}, None) is True
-    assert resolve_vision(replay_args, {"image_tokens_upper": 1200}, None) is False
+    assert resolve_vision(replay_args, {"image_tokens_upper": 1200}, None) is True
+    assert resolve_vision(replay_args, {"model": "gen2-fixture", "image_tokens_upper": 0}, None) is False
     assert resolve_vision(SimpleNamespace(mode="live", vision=False), {"image_tokens_upper": 1200}, None) is False
+    assert resolve_vision(SimpleNamespace(mode="replay", vision=False), {"model": "gpt-6.2-astra", "image_tokens_upper": 1200}, None) is False
 
 
 def test_progress_tracker_watch_and_trajectory_archive_protected_by_retention(tmp_path):

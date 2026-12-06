@@ -486,9 +486,18 @@ class Runner:
             self.host.heartbeat()
             self._archive_trajectory(reason)
             raise RuntimeError("container stop is unverified")
-        if reason in ("native_finished", "agent_finished", "repeated_idle_exit"):
-            # Let already admitted jobs finish without holding the container or GPU.
-            while time.time() < self.host.deadline and self.host.evals.events:
+        if reason in ("research_deadline", "native_finished", "agent_finished", "repeated_idle_exit"):
+            # Stop accepting new evaluations and let already admitted in-flight evaluations finish
+            # cleanly inside the seal_buffer window (up to submission_end - 30s) without holding GPU.
+            if hasattr(self.host.evals, "stop_intake"):
+                self.host.evals.stop_intake()
+            drain_until = getattr(self.host.evals, "drain_deadline", None)
+            if drain_until is None:
+                if self.host.submission_end is not None:
+                    drain_until = max(self.host.deadline, float(self.host.submission_end) - 30.0)
+                else:
+                    drain_until = self.host.deadline
+            while time.time() < drain_until and self.host.evals.events:
                 self.host.heartbeat()
                 self._poll_progress()
                 time.sleep(.5)

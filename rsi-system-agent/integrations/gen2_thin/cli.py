@@ -101,6 +101,7 @@ def main():
         submit.add_argument("--" + name, required=name in ("artifact", "entry"))
     for name in ("status", "wait", "cancel"):
         ev.add_parser(name).add_argument("id")
+    ev.add_parser("list")
     submission = sub.add_parser("submit")
     submission.add_argument("--candidate", required=True)
     submission.add_argument("--kind", required=True, choices=("mid", "final"))

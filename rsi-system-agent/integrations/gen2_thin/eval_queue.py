@@ -222,15 +222,43 @@ def build_eval_telemetry(
 
 
 class EvalQueue:
-    def __init__(self, host, work, ruler, deadline, stages, *, concurrency=2, queue_limit=32, telemetry_config=None):
-        if not stages or not all(type(limit) in (int, float) and isfinite(limit) and limit > 0
-                                 for _, limit, _ in stages) or not 1 <= concurrency <= queue_limit:
+    def __init__(
+        self,
+        host,
+        work,
+        ruler,
+        deadline,
+        stages,
+        *,
+        concurrency=2,
+        queue_limit=32,
+        telemetry_config=None,
+        submission_end=None,
+        eval_intake_margin=30.0,
+    ):
+        if (not stages or not all(type(limit) in (int, float) and isfinite(limit) and limit > 0
+                                  for _, limit, _ in stages)
+                or not 1 <= concurrency <= queue_limit
+                or type(eval_intake_margin) not in (int, float)
+                or not isfinite(eval_intake_margin)
+                or eval_intake_margin < 0):
             raise ValueError("invalid evaluation stage policy")
         self.host, self.work, self.artifacts = host, work, Artifacts(host)
         self.ruler, self.deadline, self.stages, self.limit = ruler, deadline, stages, queue_limit
+        self.research_end = float(deadline)
+        self.eval_intake_margin = float(eval_intake_margin)
         self.telemetry_config = dict(telemetry_config or {})
         self.vram_sampler = self.telemetry_config.get("vram_sampler")
-        self.latest_start = deadline - sum(limit for _, limit, _ in stages)
+        if submission_end is not None:
+            self.submission_end = float(submission_end)
+            self.latest_start = min(self.research_end - self.eval_intake_margin, self.submission_end - 90.0)
+            self.drain_deadline = max(self.latest_start, self.submission_end - 30.0)
+        else:
+            # Backward-compatible default when caller only supplies research_end (e.g., short unit tests).
+            total_stage_limit = sum(limit for _, limit, _ in stages)
+            self.submission_end = self.research_end
+            self.latest_start = self.research_end - min(self.eval_intake_margin, total_stage_limit)
+            self.drain_deadline = self.research_end
         self.jobs = host / "eval"
         self.jobs.mkdir(mode=0o700, exist_ok=True)
         self.lock = Lock()
@@ -240,6 +268,21 @@ class EvalQueue:
         for row in self.rows():
             if row["state"] in ACTIVE:
                 self._start(row)
+
+    def intake_status(self, now: float | None = None) -> dict:
+        ts = time.time() if now is None else float(now)
+        closes_at = float(self.latest_start)
+        closes_in = max(0, int(round(closes_at - ts)))
+        is_open = (not self.closed) and (ts < closes_at)
+        return {
+            "eval_intake_open": is_open,
+            "eval_intake_closes_at": closes_at,
+            "eval_intake_closes_in_sec": closes_in,
+        }
+
+    def stop_intake(self) -> None:
+        with self.lock:
+            self.closed = True
 
     def _path(self, cid):
         return self.jobs / f"{identifier(cid)}.json"
@@ -291,7 +334,7 @@ class EvalQueue:
         try:
             if event.is_set():
                 row["state"] = "cancelled"
-            elif time.time() >= self.latest_start:
+            elif time.time() >= self.drain_deadline:
                 row.update(state="timeout", error="latest_start_passed")
             else:
                 row.update(state="running", started_at=time.time(), dev_score=None, proxy_score=None, delivery=None)
@@ -363,7 +406,7 @@ class EvalQueue:
                 write_object(path, row)
 
     def _run_stage(self, command, event, limit, log):
-        deadline = time.monotonic() + min(limit, self.deadline - time.time())
+        deadline = time.monotonic() + min(limit, max(0.0, self.drain_deadline - time.time()))
         receipt = log.with_suffix(".receipt")
         receipt.unlink(missing_ok=True)
         with log.open("wb") as errors, receipt.open("wb") as output:
@@ -385,7 +428,17 @@ class EvalQueue:
                     raise ValueError("judge stage rejected the candidate")
         return read_object(receipt, "judge stage receipt")
 
-    def close(self):
+    def close(self, *, wait_until: float | None = None, on_tick=None):
+        with self.lock:
+            self.closed = True
+        if wait_until is not None:
+            while time.time() < wait_until:
+                with self.lock:
+                    if not self.events:
+                        break
+                if on_tick is not None:
+                    on_tick()
+                time.sleep(0.25)
         with self.lock:
             self.closed = True
             for event in self.events.values():

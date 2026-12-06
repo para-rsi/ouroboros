@@ -216,7 +216,7 @@ def test_thinking_flag_and_pi_subagent_profile_provisioning(tmp_path):
     assert "--no-extensions" in argv
     assert "--extension" in argv and SUBAGENT_EXTENSION in argv
     tools_val = argv[argv.index("--tools") + 1]
-    assert "subagent" in tools_val.split(",")
+    assert {"subagent_start", "subagent_status", "subagent_send", "subagent_stop"}.issubset(set(tools_val.split(",")))
 
     public = tmp_path / "public"
     public.mkdir()

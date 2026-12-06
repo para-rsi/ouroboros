@@ -136,6 +136,29 @@ class Host:
                 return read_object(path, "cost summary")
         return None
 
+    def _eval_intake_status(self, now: float) -> dict:
+        if hasattr(self.evals, "intake_status"):
+            return self.evals.intake_status(now)
+        closes_at = float(getattr(self.evals, "latest_start", self.deadline))
+        is_closed = bool(getattr(self.evals, "closed", False))
+        return {
+            "eval_intake_open": (not is_closed) and (now < closes_at),
+            "eval_intake_closes_at": closes_at,
+            "eval_intake_closes_in_sec": max(0, int(round(closes_at - now))),
+        }
+
+    def _public_eval_row(self, row: dict) -> dict:
+        # Return judge receipts + sanitized telemetry, never internal paths, scorer stderr, or hidden labels.
+        public = {
+            k: row[k]
+            for k in (
+                "id", "state", "stage", "dev_score", "proxy_score",
+                "delivery", "error", "telemetry", "queued_at", "finished_at", "note",
+            )
+            if k in row
+        }
+        return {**public, **self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))}
+
     def status(self):
         now = self.clock()
         rows = self.evals.rows()
@@ -157,11 +180,15 @@ class Host:
             private_dir=Path(self.private),
             now=now,
         )
+        intake = self._eval_intake_status(now)
         out = {
             "run_id": self.run.name, "phase": self.phase, "heartbeat": now,
             "direction": self.direction,
             "research_end": self.deadline, "submission_end": self.submission_end,
             "remaining_sec": max(0, round(self.deadline - now)),
+            "eval_intake_open": intake["eval_intake_open"],
+            "eval_intake_closes_at": intake["eval_intake_closes_at"],
+            "eval_intake_closes_in_sec": intake["eval_intake_closes_in_sec"],
             "budget": self.budget.status() if self.budget else None,
             "cost_summary": self._cost_summary(),
             "subscription_quota": self.subscription.quota() if self.subscription else None,
@@ -241,11 +268,13 @@ class Host:
             return self.evals.cancel(data.get("id"))
         if op == "eval.status":
             row = self.evals.status(data.get("id"))
-            # Return judge receipts + sanitized telemetry, never internal paths, scorer stderr, or hidden labels.
-            public = {k: row[k] for k in ("id", "state", "stage", "dev_score", "proxy_score",
-                                          "delivery", "error", "telemetry")
-                      if k in row}
-            return {**public, **self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))}
+            return self._public_eval_row(row)
+        if op == "eval.list":
+            rows = sorted(
+                self.evals.rows(),
+                key=lambda r: float(r.get("queued_at") or r.get("finished_at") or 0.0),
+            )
+            return {"ok": True, "evals": [self._public_eval_row(r) for r in rows]}
         if op == "submit":
             try:
                 return self.submit.request(data.get("candidate"), data.get("kind"))
@@ -362,6 +391,8 @@ class Host:
         try:
             if method == "GET" and path == "/v1/status":
                 return 200, self.status()
+            if method == "GET" and path == "/v1/eval/list":
+                return 200, self.dispatch("eval.list", {})
             if method == "GET" and path == "/v1/inbox":
                 include_all = (query.get("all") or ["0"])[0].lower() in {"1", "true", "yes"}
                 return 200, self.inbox.list_notes(include_all=include_all)

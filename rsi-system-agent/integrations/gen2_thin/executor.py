@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 from integrations.gen2_ops._host import identifier, write_object
 
@@ -10,7 +11,29 @@ from .boundary import PI
 ENDPOINT = {"anthropic-messages": "/v1/messages", "openai-responses": "/v1/responses",
             "openai-completions": "/v1/chat/completions"}
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-SUBAGENT_EXTENSION = str(PI / "curated-extensions/subagent/index.ts")
+PI_EXTENSIONS_DIR = Path(__file__).resolve().parent / "pi_extensions"
+ASYNC_SUBAGENT_EXTENSION = str(PI_EXTENSIONS_DIR / "async-subagent.ts")
+ASYNC_RUNTIME_EXTENSION = str(PI_EXTENSIONS_DIR / "async-runtime.ts")
+OUTPUT_TRUNCATION_EXTENSION = str(PI_EXTENSIONS_DIR / "output-truncation.ts")
+HEADLESS_COMPACTION_EXTENSION = str(PI_EXTENSIONS_DIR / "headless-compaction.ts")
+LEGACY_SUBAGENT_EXTENSION = str(PI / "curated-extensions/subagent/index.ts")
+SUBAGENT_EXTENSION = ASYNC_SUBAGENT_EXTENSION
+DEFAULT_RUNTIME_EXTENSIONS = (
+    ASYNC_RUNTIME_EXTENSION,
+    OUTPUT_TRUNCATION_EXTENSION,
+    HEADLESS_COMPACTION_EXTENSION,
+)
+VISION_MODEL_RE = re.compile(
+    r"(?:^|[/:\-_])(?:gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|gpt-6|o1|o3|o4|claude|gemini|"
+    r"qwen\d*(?:\.\d+)?-vl|pixtral|llava|glm-4v|kimi-k2\.5|vision)(?:$|[^a-z0-9]|[0-9.\-_])",
+    re.IGNORECASE,
+)
+
+
+def is_vision_capable_model(model_id: str | None) -> bool:
+    if not isinstance(model_id, str) or not model_id.strip():
+        return False
+    return bool(VISION_MODEL_RE.search(model_id.strip()))
 RESUME = ("Continue the unfinished work in this saved session. Read /work/NOTES.md and use the existing "
           "evaluation receipts and checkpoints.")
 
@@ -135,8 +158,18 @@ class Pi:
         else:
             cmd.extend(["--session-id", session])
         tools = ["read", "bash", "edit", "write", "find", "grep", "ls"]
-        if any("subagent" in Path(ext).parts or "subagent" in ext for ext in self.extensions):
-            tools.append("subagent")
+        extra_tools: list[str] = []
+        for ext in self.extensions:
+            ext_name = Path(ext).name
+            if "async-subagent" in ext_name:
+                extra_tools.extend(("subagent_start", "subagent_status", "subagent_send", "subagent_stop"))
+            elif "subagent" in Path(ext).parts or "subagent" in ext_name:
+                extra_tools.append("subagent")
+            if "async-runtime" in ext_name:
+                extra_tools.extend(("bg_start", "bg_status", "bg_stop"))
+        for tool_name in extra_tools:
+            if tool_name not in tools:
+                tools.append(tool_name)
         message = prompt if prompt is not None else (RESUME if resume else "@/inputs/gen2/OPENING.md")
         cmd.extend([
             "--provider", "gen2", "--model", self.model, "--tools", ",".join(tools),
@@ -156,6 +189,7 @@ def opening(
     has_gm_memo=False,
     has_dev_brief=False,
     subagent_info=None,
+    has_async_runtime=True,
 ):
     instructions = (
         f"{rules}\n\n"
@@ -176,8 +210,15 @@ def opening(
     if subagent_info:
         sub_name, sub_model = subagent_info
         instructions += (
-            f"- Pi's `subagent` tool is available with preconfigured worker `{sub_name}` (`gen2/{sub_model}`) "
-            "sharing `/work`, `/scratch`, GPU, and `rsi` if you want to delegate coding, EDA, or parallel experiments.\n"
+            f"- Non-blocking subagent tools (`subagent_start`, `subagent_status`, `subagent_send`, `subagent_stop`) "
+            f"are available with preconfigured worker `{sub_name}` (`gen2/{sub_model}`): starts return immediately, "
+            "wake you automatically on finish, and support optional `workdir` / `isolate_workdir` and `gpu` pinning.\n"
+        )
+    if has_async_runtime:
+        instructions += (
+            "- Non-blocking background shell tools (`bg_start`, `bg_status`, `bg_stop`) return immediately and wake you "
+            "automatically on exit; `rsi eval` / `rsi dr` completions and live owner notes are also pushed automatically "
+            "(no `sleep` polling required).\n"
         )
     instructions += (
         "\n## Host CLI (`rsi`) Quick Reference\n"

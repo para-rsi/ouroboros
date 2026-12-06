@@ -1,0 +1,862 @@
+/**
+ * Gen 2 Async Subagent Extension for Pi 1.8.0 (Headless-Safe)
+ *
+ * Provides non-blocking subagent execution with automatic followUp wakeup on
+ * completion, optional workdir / isolated workdir, optional CUDA_VISIBLE_DEVICES
+ * pinning for multi-GPU runs, session resumption via subagent_send, and strict
+ * process-group cleanup on shutdown so zero orphan GPU processes survive.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+interface AgentProfile {
+	name: string;
+	description: string;
+	tools?: string[];
+	model?: string;
+	systemPrompt: string;
+	source: string;
+	filePath: string;
+}
+
+type AgentFrontmatter = {
+	name?: unknown;
+	description?: unknown;
+	tools?: unknown;
+	model?: unknown;
+};
+
+type SubagentState = "running" | "completed" | "failed" | "timeout" | "stopped";
+
+interface SubagentJob {
+	jobId: string;
+	agent: string;
+	model?: string;
+	tools?: string[];
+	systemPromptPath?: string;
+	workdir: string;
+	gpu?: string;
+	jobDir: string;
+	sessionPath: string;
+	logPath: string;
+	stderrPath: string;
+	inboxPath: string;
+	metaPath: string;
+	summaryPath: string;
+	status: SubagentState;
+	pid: number | null;
+	startedAt: number;
+	finishedAt: number | null;
+	exitCode: number | null;
+	turns: number;
+	round: number;
+	lastTool: string | null;
+	finalOutput: string;
+	errorMessage: string | null;
+	child: ChildProcess | null;
+	timeoutTimer: ReturnType<typeof setTimeout> | null;
+	stopRequested: boolean;
+}
+
+const DEFAULT_SUBAGENT_TIMEOUT_SEC = 1800;
+const KILL_GRACE_MS = 3000;
+
+function resolveSubagentsRoot(): string {
+	const preferred = process.env.GEN2_SUBAGENTS_DIR || "/scratch/subagents";
+	try {
+		fs.mkdirSync(preferred, { recursive: true });
+		fs.accessSync(preferred, fs.constants.W_OK);
+		return preferred;
+	} catch {
+		const fallback = path.join(os.tmpdir(), "gen2-subagents");
+		fs.mkdirSync(fallback, { recursive: true });
+		return fallback;
+	}
+}
+
+function parseToolList(value: unknown): string[] | undefined {
+	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+	const tools = raw
+		.filter((t): t is string => typeof t === "string")
+		.map((t) => t.trim())
+		.filter(Boolean);
+	return tools.length > 0 ? tools : undefined;
+}
+
+function loadAgentsFromDir(dir: string, source: string): AgentProfile[] {
+	const out: AgentProfile[] = [];
+	if (!fs.existsSync(dir)) return out;
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return out;
+	}
+	for (const entry of entries) {
+		if (!entry.name.endsWith(".md")) continue;
+		if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+		const filePath = path.join(dir, entry.name);
+		let raw: string;
+		try {
+			raw = fs.readFileSync(filePath, "utf-8");
+		} catch {
+			continue;
+		}
+		try {
+			const { frontmatter, body } = parseFrontmatter<AgentFrontmatter>(raw);
+			if (typeof frontmatter.name !== "string" || !frontmatter.name.trim()) continue;
+			out.push({
+				name: frontmatter.name.trim(),
+				description: typeof frontmatter.description === "string" ? frontmatter.description.trim() : "",
+				tools: parseToolList(frontmatter.tools),
+				model: typeof frontmatter.model === "string" && frontmatter.model.trim() ? frontmatter.model.trim() : undefined,
+				systemPrompt: body.trim(),
+				source,
+				filePath,
+			});
+		} catch {
+			continue;
+		}
+	}
+	return out;
+}
+
+function findProjectAgentsDir(cwd: string): string | null {
+	let current = cwd;
+	while (true) {
+		const cand = path.join(current, CONFIG_DIR_NAME, "agents");
+		try {
+			if (fs.statSync(cand).isDirectory()) return cand;
+		} catch {
+			// continue walking up
+		}
+		const parent = path.dirname(current);
+		if (parent === current) return null;
+		current = parent;
+	}
+}
+
+function discoverProfiles(cwd: string): Map<string, AgentProfile> {
+	const map = new Map<string, AgentProfile>();
+	const searchDirs: Array<{ dir: string; source: string }> = [
+		{ dir: "/inputs/gen2/agents", source: "inputs" },
+		{ dir: path.join(getAgentDir(), "agents"), source: "user" },
+	];
+	const projDir = findProjectAgentsDir(cwd);
+	if (projDir) searchDirs.push({ dir: projDir, source: "project" });
+	for (const { dir, source } of searchDirs) {
+		for (const prof of loadAgentsFromDir(dir, source)) {
+			map.set(prof.name, prof);
+		}
+	}
+	return map;
+}
+
+function getPiInvocation(args: string[]): { command: string; args: string[] } {
+	const currentScript = process.argv[1];
+	const isBunVirtual =
+		currentScript !== undefined &&
+		(currentScript.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(currentScript));
+	if (currentScript && !isBunVirtual && fs.existsSync(currentScript)) {
+		return { command: process.execPath, args: [currentScript, ...args] };
+	}
+	const piBin = "/mnt/zt/disk4/runtimes/pi-1.8.0/bin/pi";
+	if (fs.existsSync(piBin)) {
+		return { command: piBin, args };
+	}
+	return { command: "pi", args };
+}
+
+function extractTextFromMessage(msg: any): string {
+	if (!msg || typeof msg !== "object") return "";
+	const content = msg.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((part: any) => part && part.type === "text" && typeof part.text === "string")
+		.map((part: any) => part.text)
+		.join("\n")
+		.trim();
+}
+
+function readTailLines(filePath: string, maxLines: number): string[] {
+	try {
+		if (!fs.existsSync(filePath)) return [];
+		const stat = fs.statSync(filePath);
+		const readBytes = Math.min(stat.size, 64 * 1024);
+		const fd = fs.openSync(filePath, "r");
+		const buf = Buffer.alloc(readBytes);
+		try {
+			fs.readSync(fd, buf, 0, readBytes, Math.max(0, stat.size - readBytes));
+		} finally {
+			fs.closeSync(fd);
+		}
+		const lines = buf.toString("utf-8").split(/\r?\n/).filter((l) => l.length > 0);
+		return lines.slice(-Math.max(1, maxLines));
+	} catch {
+		return [];
+	}
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+	try {
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+		fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf-8");
+		fs.renameSync(tmp, filePath);
+	} catch {
+		// best-effort metadata persistence
+	}
+}
+
+function killProcessGroup(pid: number | null, immediate = false): void {
+	if (!pid || pid <= 0) return;
+	try {
+		process.kill(-pid, immediate ? "SIGKILL" : "SIGTERM");
+	} catch {
+		try {
+			process.kill(pid, immediate ? "SIGKILL" : "SIGTERM");
+		} catch {
+			return;
+		}
+	}
+	if (!immediate) {
+		const timer = setTimeout(() => {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {
+					// already exited
+				}
+			}
+		}, KILL_GRACE_MS);
+		timer.unref();
+	}
+}
+
+function serializeMeta(job: SubagentJob): Record<string, unknown> {
+	const nowSec = Date.now() / 1000;
+	const endSec = job.finishedAt ?? nowSec;
+	return {
+		job_id: job.jobId,
+		agent: job.agent,
+		model: job.model ?? null,
+		status: job.status,
+		pid: job.pid,
+		workdir: job.workdir,
+		gpu: job.gpu ?? null,
+		round: job.round,
+		turns: job.turns,
+		last_tool: job.lastTool,
+		exit_code: job.exitCode,
+		started_at: Number(job.startedAt.toFixed(3)),
+		finished_at: job.finishedAt !== null ? Number(job.finishedAt.toFixed(3)) : null,
+		elapsed_sec: Number(Math.max(0, endSec - job.startedAt).toFixed(2)),
+		log_path: job.logPath,
+		stderr_path: job.stderrPath,
+		session_path: job.sessionPath,
+		inbox_path: job.inboxPath,
+		error_message: job.errorMessage,
+		final_output_preview: job.finalOutput.slice(0, 4000),
+	};
+}
+
+function resolveWorkdir(
+	requested: string | undefined,
+	isolate: boolean | undefined,
+	jobDir: string,
+	baseCwd: string,
+): string {
+	if (requested && requested.trim()) {
+		const resolved = path.resolve(baseCwd, requested.trim());
+		if (fs.existsSync(resolved)) {
+			if (!fs.statSync(resolved).isDirectory()) {
+				throw new Error(`workdir exists but is not a directory: ${resolved}`);
+			}
+			return resolved;
+		}
+		const allowedCreateRoots = ["/work", "/scratch", os.tmpdir()];
+		const canCreate = allowedCreateRoots.some(
+			(root) => resolved === root || resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep),
+		);
+		if (!canCreate) {
+			throw new Error(`workdir does not exist and cannot be created outside /work or /scratch: ${resolved}`);
+		}
+		fs.mkdirSync(resolved, { recursive: true });
+		return resolved;
+	}
+	if (isolate) {
+		const iso = path.join(jobDir, "work");
+		fs.mkdirSync(iso, { recursive: true });
+		return iso;
+	}
+	return baseCwd;
+}
+
+const StartParams = Type.Object({
+	agent: Type.String({ description: "Subagent profile name from /scratch/pi/agents/<agent>.md (e.g. sol-worker)" }),
+	task: Type.String({ description: "Clear task description for the subagent" }),
+	workdir: Type.Optional(Type.String({ description: "Working directory (created automatically if under /work or /scratch)" })),
+	isolate_workdir: Type.Optional(
+		Type.Boolean({ description: "If true and workdir is omitted, create an isolated /scratch/subagents/<job_id>/work directory" }),
+	),
+	gpu: Type.Optional(Type.String({ description: "Optional CUDA_VISIBLE_DEVICES value (e.g. '0' or '1') for multi-GPU isolation" })),
+	timeout_sec: Type.Optional(Type.Number({ description: "Optional hard timeout in seconds (default: 1800)" })),
+});
+
+const StatusParams = Type.Object({
+	job_id: Type.Optional(Type.String({ description: "Specific subagent job_id; omit to list all subagents" })),
+	tail_lines: Type.Optional(Type.Number({ description: "Number of recent log lines to include (default: 20)" })),
+});
+
+const SendParams = Type.Object({
+	job_id: Type.String({ description: "Existing subagent job_id" }),
+	message: Type.String({ description: "Follow-up instruction (resumes session asynchronously if idle, or writes INBOX.md if running)" }),
+	timeout_sec: Type.Optional(Type.Number({ description: "Optional timeout in seconds when resuming an idle subagent" })),
+});
+
+const StopParams = Type.Object({
+	job_id: Type.String({ description: "Subagent job_id to stop" }),
+});
+
+export default function (pi: ExtensionAPI) {
+	const jobs = new Map<string, SubagentJob>();
+	let shuttingDown = false;
+	let finishRequested = false;
+
+	pi.events.on("gen2:finish_requested", () => {
+		finishRequested = true;
+	});
+
+	const hasRunningJobs = () => {
+		for (const job of jobs.values()) {
+			if (job.status === "running") return true;
+		}
+		return false;
+	};
+
+	const notifyWakeup = (source: string, jobId: string) => {
+		try {
+			pi.events.emit("gen2:wakeup", { source, job_id: jobId });
+		} catch {
+			// ignore event bus errors during shutdown
+		}
+	};
+
+	const launchChild = (job: SubagentJob, promptText: string, timeoutSec: number) => {
+		const args: string[] = [
+			"--offline",
+			"--no-mcp",
+			"--no-extensions",
+			"--no-skills",
+			"--no-context-files",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-approve",
+			"--mode",
+			"json",
+			"-p",
+			"--agent-dir",
+			getAgentDir(),
+			"--session",
+			job.sessionPath,
+		];
+		if (job.model) {
+			args.push("--model", job.model);
+		}
+		if (job.tools && job.tools.length > 0) {
+			args.push("--tools", job.tools.join(","));
+		}
+		if (job.systemPromptPath && fs.existsSync(job.systemPromptPath)) {
+			args.push("--append-system-prompt", job.systemPromptPath);
+		}
+		args.push(promptText);
+
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_CODING_AGENT_DIR: getAgentDir(),
+			PI_OFFLINE: "1",
+			GEN2_SUBAGENT_JOB_ID: job.jobId,
+			GEN2_SUBAGENT_INBOX: job.inboxPath,
+		};
+		if (job.gpu !== undefined && job.gpu !== "") {
+			env.CUDA_VISIBLE_DEVICES = job.gpu;
+		}
+
+		const invocation = getPiInvocation(args);
+		const child = spawn(invocation.command, invocation.args, {
+			cwd: job.workdir,
+			env,
+			detached: true,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		job.child = child;
+		job.pid = child.pid ?? null;
+		job.status = "running";
+		job.finishedAt = null;
+		job.exitCode = null;
+		job.errorMessage = null;
+		job.stopRequested = false;
+		writeJsonAtomic(job.metaPath, serializeMeta(job));
+
+		const logStream = fs.createWriteStream(job.logPath, { flags: "a" });
+		const stderrStream = fs.createWriteStream(job.stderrPath, { flags: "a" });
+		let stdoutBuf = "";
+		let stderrTail = "";
+		let settled = false;
+
+		const parseEventLine = (line: string) => {
+			if (!line.trim()) return;
+			try {
+				const ev = JSON.parse(line);
+				if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
+					job.lastTool = ev.toolName;
+					writeJsonAtomic(job.metaPath, serializeMeta(job));
+				} else if (ev?.type === "message_end" && ev?.message?.role === "assistant") {
+					job.turns += 1;
+					const txt = extractTextFromMessage(ev.message);
+					if (txt) job.finalOutput = txt;
+					if (ev.message.stopReason === "error" && ev.message.errorMessage) {
+						job.errorMessage = String(ev.message.errorMessage);
+					}
+					writeJsonAtomic(job.metaPath, serializeMeta(job));
+				}
+			} catch {
+				// ignore non-JSON lines
+			}
+		};
+
+		child.stdout?.on("data", (chunk: Buffer) => {
+			logStream.write(chunk);
+			stdoutBuf += chunk.toString("utf-8");
+			let nl = stdoutBuf.indexOf("\n");
+			while (nl !== -1) {
+				const line = stdoutBuf.slice(0, nl);
+				stdoutBuf = stdoutBuf.slice(nl + 1);
+				parseEventLine(line);
+				nl = stdoutBuf.indexOf("\n");
+			}
+		});
+
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderrStream.write(chunk);
+			stderrTail = (stderrTail + chunk.toString("utf-8")).slice(-4000);
+		});
+
+		const finalize = (state: SubagentState, code: number | null, errMsg: string | null) => {
+			if (settled) return;
+			settled = true;
+			if (job.timeoutTimer) {
+				clearTimeout(job.timeoutTimer);
+				job.timeoutTimer = null;
+			}
+			if (stdoutBuf.trim()) {
+				parseEventLine(stdoutBuf);
+				stdoutBuf = "";
+			}
+			logStream.end();
+			stderrStream.end();
+
+			job.child = null;
+			job.status = job.stopRequested ? "stopped" : state;
+			job.exitCode = code;
+			job.finishedAt = Date.now() / 1000;
+			if (errMsg && !job.errorMessage) job.errorMessage = errMsg;
+			if (job.status === "failed" && !job.errorMessage && stderrTail.trim()) {
+				job.errorMessage = stderrTail.trim().slice(-600);
+			}
+
+			const meta = serializeMeta(job);
+			writeJsonAtomic(job.metaPath, meta);
+			writeJsonAtomic(job.summaryPath, meta);
+
+			if (!shuttingDown && !job.stopRequested) {
+				const preview = (job.finalOutput || job.errorMessage || "(no assistant text output)").slice(0, 2500);
+				const content =
+					`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=${job.status} ` +
+					`exit_code=${job.exitCode ?? "null"} turns=${job.turns} elapsed=${meta.elapsed_sec}s ` +
+					`workdir=${job.workdir}${job.gpu ? ` gpu=${job.gpu}` : ""}\n` +
+					`session=${job.sessionPath} log=${job.logPath}\n` +
+					`--- final output ---\n${preview}`;
+				try {
+					pi.sendMessage(
+						{
+							customType: "subagent_done",
+							content,
+							display: true,
+							details: meta,
+						},
+						{ triggerTurn: true, deliverAs: "followUp" },
+					);
+				} catch {
+					// session may already be disposed
+				}
+			}
+			notifyWakeup("subagent", job.jobId);
+		};
+
+		if (timeoutSec > 0 && Number.isFinite(timeoutSec)) {
+			job.timeoutTimer = setTimeout(() => {
+				if (job.status === "running") {
+					job.errorMessage = `subagent timed out after ${timeoutSec}s`;
+					killProcessGroup(job.pid, false);
+					finalize("timeout", 124, job.errorMessage);
+				}
+			}, timeoutSec * 1000);
+			job.timeoutTimer.unref();
+		}
+
+		child.on("error", (err) => {
+			finalize("failed", 1, err.message);
+		});
+
+		child.on("close", (code, sig) => {
+			if (job.stopRequested) {
+				finalize("stopped", code, null);
+				return;
+			}
+			if (code === 0 && !job.errorMessage) {
+				finalize("completed", 0, null);
+			} else {
+				const msg = job.errorMessage || (sig ? `terminated by signal ${sig}` : `exited with code ${code}`);
+				finalize("failed", code ?? 1, msg);
+			}
+		});
+	};
+
+	const cleanupAll = (immediate = false) => {
+		shuttingDown = true;
+		for (const job of jobs.values()) {
+			if (job.timeoutTimer) {
+				clearTimeout(job.timeoutTimer);
+				job.timeoutTimer = null;
+			}
+			if (job.status === "running") {
+				job.stopRequested = true;
+				killProcessGroup(job.pid, immediate);
+				job.status = "stopped";
+				job.finishedAt = Date.now() / 1000;
+				writeJsonAtomic(job.metaPath, serializeMeta(job));
+			}
+		}
+	};
+
+	pi.on("session_shutdown", () => {
+		cleanupAll(false);
+	});
+
+	process.on("exit", () => {
+		cleanupAll(true);
+	});
+
+	// In headless print/json mode, keep the session alive if the parent pauses while
+	// background subagents are actively running, waking immediately on completion/event.
+	pi.on("agent_before_settle", async (_event, ctx: ExtensionContext) => {
+		if (shuttingDown || finishRequested || ctx.signal?.aborted || ctx.hasPendingMessages() || !hasRunningJobs()) {
+			return;
+		}
+		await new Promise<void>((resolve) => {
+			let done = false;
+			const finish = () => {
+				if (done) return;
+				done = true;
+				clearInterval(poll);
+				unsubWake();
+				unsubFinish();
+				ctx.signal?.removeEventListener("abort", finish);
+				resolve();
+			};
+			const unsubWake = pi.events.on("gen2:wakeup", () => finish());
+			const unsubFinish = pi.events.on("gen2:finish_requested", () => finish());
+			ctx.signal?.addEventListener("abort", finish, { once: true });
+			const poll = setInterval(() => {
+				if (shuttingDown || finishRequested || ctx.signal?.aborted || ctx.hasPendingMessages() || !hasRunningJobs()) {
+					finish();
+				}
+			}, 250);
+			poll.unref();
+		});
+	});
+
+	pi.registerTool({
+		name: "subagent_start",
+		label: "Subagent Start",
+		description:
+			"Spawn a background Pi subagent asynchronously and return immediately. " +
+			"The parent receives an automatic followUp notification when the subagent completes. " +
+			"Supports optional workdir / isolate_workdir and optional gpu (CUDA_VISIBLE_DEVICES) pinning.",
+		parameters: StartParams,
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const profiles = discoverProfiles(ctx.cwd);
+			const profile = profiles.get(params.agent);
+			if (!profile) {
+				const avail = Array.from(profiles.keys()).join(", ") || "none";
+				return {
+					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown agent '${params.agent}'. Available: ${avail}` }) }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+
+			const root = resolveSubagentsRoot();
+			const jobId = `sub-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+			const jobDir = path.join(root, jobId);
+			fs.mkdirSync(jobDir, { recursive: true });
+
+			let workdir: string;
+			try {
+				workdir = resolveWorkdir(params.workdir, params.isolate_workdir, jobDir, ctx.cwd);
+			} catch (err) {
+				return {
+					content: [{ type: "text", text: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+
+			let systemPromptPath: string | undefined;
+			if (profile.systemPrompt) {
+				systemPromptPath = path.join(jobDir, "system-prompt.md");
+				const extraInboxNote =
+					`\n\nIf the parent sends mid-run steering notes, they are appended to \`${path.join(jobDir, "INBOX.md")}\`.`;
+				fs.writeFileSync(systemPromptPath, profile.systemPrompt + extraInboxNote + "\n", "utf-8");
+			}
+
+			const job: SubagentJob = {
+				jobId,
+				agent: profile.name,
+				model: profile.model,
+				tools: profile.tools,
+				systemPromptPath,
+				workdir,
+				gpu: params.gpu?.trim() || undefined,
+				jobDir,
+				sessionPath: path.join(jobDir, "session.jsonl"),
+				logPath: path.join(jobDir, "events.jsonl"),
+				stderrPath: path.join(jobDir, "stderr.log"),
+				inboxPath: path.join(jobDir, "INBOX.md"),
+				metaPath: path.join(jobDir, "meta.json"),
+				summaryPath: path.join(jobDir, "summary.json"),
+				status: "running",
+				pid: null,
+				startedAt: Date.now() / 1000,
+				finishedAt: null,
+				exitCode: null,
+				turns: 0,
+				round: 1,
+				lastTool: null,
+				finalOutput: "",
+				errorMessage: null,
+				child: null,
+				timeoutTimer: null,
+				stopRequested: false,
+			};
+			jobs.set(jobId, job);
+
+			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
+			launchChild(job, `Task: ${params.task}`, timeoutSec);
+
+			const payload = {
+				ok: true,
+				job_id: job.jobId,
+				agent: job.agent,
+				model: job.model ?? null,
+				status: job.status,
+				pid: job.pid,
+				workdir: job.workdir,
+				gpu: job.gpu ?? null,
+				log_path: job.logPath,
+				session_path: job.sessionPath,
+				inbox_path: job.inboxPath,
+			};
+			return {
+				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				details: payload,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_status",
+		label: "Subagent Status",
+		description: "List all background subagents or inspect one subagent's live status, recent log lines, and output.",
+		parameters: StatusParams,
+		async execute(_toolCallId, params) {
+			const tailLines = Math.max(1, Math.min(200, Math.floor(params.tail_lines ?? 20)));
+			if (params.job_id) {
+				const job = jobs.get(params.job_id);
+				if (job) {
+					const meta = serializeMeta(job);
+					const payload = {
+						ok: true,
+						...meta,
+						final_output: job.finalOutput.slice(0, 8000),
+						recent_log_lines: readTailLines(job.logPath, tailLines),
+						recent_stderr_lines: readTailLines(job.stderrPath, 10),
+					};
+					return {
+						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						details: payload,
+					};
+				}
+				// Check persisted metadata on disk (e.g., from before a container restart)
+				const diskMetaPath = path.join(resolveSubagentsRoot(), params.job_id, "meta.json");
+				if (fs.existsSync(diskMetaPath)) {
+					try {
+						const diskMeta = JSON.parse(fs.readFileSync(diskMetaPath, "utf-8"));
+						const logPath = typeof diskMeta.log_path === "string" ? diskMeta.log_path : "";
+						const payload = {
+							ok: true,
+							...diskMeta,
+							recent_log_lines: logPath ? readTailLines(logPath, tailLines) : [],
+						};
+						return {
+							content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+							details: payload,
+						};
+					} catch {
+						// fall through to not found
+					}
+				}
+				return {
+					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown subagent job_id: ${params.job_id}` }) }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+
+			const list: Record<string, unknown>[] = [];
+			const seen = new Set<string>();
+			for (const job of jobs.values()) {
+				seen.add(job.jobId);
+				list.push(serializeMeta(job));
+			}
+			const root = resolveSubagentsRoot();
+			try {
+				for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+					if (!entry.isDirectory() || seen.has(entry.name)) continue;
+					const mpath = path.join(root, entry.name, "meta.json");
+					if (!fs.existsSync(mpath)) continue;
+					try {
+						list.push(JSON.parse(fs.readFileSync(mpath, "utf-8")));
+					} catch {
+						// ignore corrupt meta
+					}
+				}
+			} catch {
+				// ignore read errors
+			}
+			const payload = { ok: true, count: list.length, subagents: list };
+			return {
+				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				details: payload,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_send",
+		label: "Subagent Send",
+		description:
+			"Send a follow-up message to an existing subagent. Resumes its saved session asynchronously if idle, " +
+			"or appends a steering note to its INBOX.md if currently running.",
+		parameters: SendParams,
+		async execute(_toolCallId, params) {
+			const job = jobs.get(params.job_id);
+			if (!job) {
+				return {
+					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown subagent job_id: ${params.job_id}` }) }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+
+			if (job.status === "running") {
+				const stamp = new Date().toISOString();
+				fs.appendFileSync(job.inboxPath, `\n## Parent note (${stamp})\n\n${params.message.trim()}\n`, "utf-8");
+				const payload = {
+					ok: true,
+					job_id: job.jobId,
+					status: "running",
+					delivery: "inbox_written",
+					inbox_path: job.inboxPath,
+					note: "Subagent is currently running; wrote steering note to INBOX.md. Re-send once idle to resume its Pi session directly.",
+				};
+				return {
+					content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+					details: payload,
+				};
+			}
+
+			job.round += 1;
+			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
+			launchChild(job, params.message, timeoutSec);
+			const payload = {
+				ok: true,
+				job_id: job.jobId,
+				status: "running",
+				delivery: "session_resumed",
+				round: job.round,
+				pid: job.pid,
+				session_path: job.sessionPath,
+				log_path: job.logPath,
+			};
+			return {
+				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				details: payload,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_stop",
+		label: "Subagent Stop",
+		description: "Terminate a running background subagent process group cleanly (SIGTERM -> SIGKILL after 3s).",
+		parameters: StopParams,
+		async execute(_toolCallId, params) {
+			const job = jobs.get(params.job_id);
+			if (!job) {
+				return {
+					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown subagent job_id: ${params.job_id}` }) }],
+					details: { ok: false },
+					isError: true,
+				};
+			}
+			const wasRunning = job.status === "running";
+			if (job.timeoutTimer) {
+				clearTimeout(job.timeoutTimer);
+				job.timeoutTimer = null;
+			}
+			if (wasRunning) {
+				job.stopRequested = true;
+				killProcessGroup(job.pid, false);
+				job.status = "stopped";
+				job.finishedAt = Date.now() / 1000;
+				const meta = serializeMeta(job);
+				writeJsonAtomic(job.metaPath, meta);
+				writeJsonAtomic(job.summaryPath, meta);
+				notifyWakeup("subagent_stop", job.jobId);
+			}
+			const payload = {
+				ok: true,
+				job_id: job.jobId,
+				was_running: wasRunning,
+				status: job.status,
+			};
+			return {
+				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				details: payload,
+			};
+		},
+	});
+}

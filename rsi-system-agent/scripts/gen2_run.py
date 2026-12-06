@@ -34,7 +34,15 @@ from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Li
 from integrations.gen2_thin.deep_research import DEFAULT_WEB_RESEARCH_BIN, DeepResearchManager, ensure_dr_dir
 from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
 from integrations.gen2_thin.eval_queue import EvalQueue
-from integrations.gen2_thin.executor import ENDPOINT, SUBAGENT_EXTENSION, THINKING_LEVELS, Pi, opening
+from integrations.gen2_thin.executor import (
+    DEFAULT_RUNTIME_EXTENSIONS,
+    ENDPOINT,
+    SUBAGENT_EXTENSION,
+    THINKING_LEVELS,
+    Pi,
+    is_vision_capable_model,
+    opening,
+)
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, SocketTransport, serve
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, kaggle_platform
@@ -245,7 +253,7 @@ def resolve_skill_paths(explicit_skills, *, default_skills_dir=DEFAULT_SKILLS_DI
 
 
 def resolve_subagent_config(args, budget_config):
-    """Resolve optional Pi subagent model & extension (pure runtime wiring, zero steering)."""
+    """Resolve optional Pi subagent model & async extension (pure runtime wiring, zero steering)."""
     if getattr(args, "no_subagent", False):
         return None, None, (), ()
     sub_model = getattr(args, "subagent_model", None) or (
@@ -254,11 +262,47 @@ def resolve_subagent_config(args, budget_config):
     if not sub_model:
         return None, None, (), ()
     sub_thinking = getattr(args, "subagent_thinking", None) or getattr(args, "thinking", "high")
-    sub_name = getattr(args, "subagent_name", None) or "sol-worker"
     ext_path = Path(SUBAGENT_EXTENSION)
     extensions = (str(ext_path),) if ext_path.is_file() else ()
     extra_models = (sub_model,)
     return sub_model, sub_thinking, extra_models, extensions
+
+
+def resolve_runtime_extensions():
+    """Return built-in repo-local headless Pi runtime extensions (async-runtime, truncation, compaction)."""
+    return tuple(str(Path(p)) for p in DEFAULT_RUNTIME_EXTENSIONS if Path(p).is_file())
+
+
+def stage_extensions(extension_paths, run_dir):
+    """Stage repo-local TypeScript extensions read-only into run_dir/public-extensions and return container paths."""
+    if not extension_paths:
+        return None, ()
+    ext_root = None
+    container_paths = []
+    seen_names = set()
+    for raw in extension_paths:
+        src = Path(raw).resolve(strict=True)
+        if not src.is_file():
+            raise ValueError(f"Pi extension file not found: {src}")
+        # Frozen extensions already inside shared disk4 Pi runtime can be referenced directly.
+        if src.is_relative_to(DISK4 / "runtimes"):
+            container_paths.append(str(src))
+            continue
+        if ext_root is None:
+            ext_root = Path(run_dir) / "public-extensions"
+            ext_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        dest_name = src.name
+        if dest_name in seen_names:
+            dest_name = f"{len(seen_names):02d}-{src.name}"
+        seen_names.add(dest_name)
+        dest = ext_root / dest_name
+        if not dest.exists():
+            shutil.copy2(src, dest)
+            dest.chmod(0o444)
+        container_paths.append(f"/inputs/pi-extensions/{dest_name}")
+    if ext_root is not None:
+        ext_root.chmod(0o555)
+    return ext_root, tuple(container_paths)
 
 
 def stage_skills(skill_paths, run_dir):
@@ -297,12 +341,18 @@ def stage_skills(skill_paths, run_dir):
     return skills_root, tuple(container_paths)
 
 
-def resolve_vision(args, model, binding):
+def resolve_vision(args, model, binding, *, subagent_model=None):
     if args.vision is not None:
         return bool(args.vision)
-    if binding is not None:
-        return bool(binding.task.vision_input or (args.mode == "live" and model.get("image_tokens_upper", 0) > 0))
-    return bool(args.mode == "live" and model.get("image_tokens_upper", 0) > 0)
+    if binding is not None and binding.task.vision_input:
+        return True
+    if isinstance(model, dict) and model.get("image_tokens_upper", 0) > 0:
+        return True
+    if isinstance(model, dict) and is_vision_capable_model(model.get("model")):
+        return True
+    if subagent_model and is_vision_capable_model(subagent_model):
+        return True
+    return False
 
 
 def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(), subagent_model=None, subagent_thinking=None, extensions=()):
@@ -328,6 +378,7 @@ def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(),
               "gpus": args.gpus, "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
               "crash_limit": args.crash_limit, "score_timeout": args.score_timeout,
               "delivery_timeout": args.delivery_timeout, "eval_concurrency": args.eval_concurrency,
+              "eval_intake_margin": getattr(args, "eval_intake_margin", 30.0),
               "limits": asdict(Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids))}
     for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
         path = getattr(args, name)
@@ -414,16 +465,25 @@ def run(args):
         model = budget_config["pricing"]
         if binding and (model["model"] != binding.task.model or model["context_window"] != binding.task.context_window):
             raise ValueError("Kaggle Pi and model budget bindings differ")
-        resolved_vision = resolve_vision(args, model, binding)
+        subagent_model, subagent_thinking, extra_models, subagent_extensions = resolve_subagent_config(args, budget_config)
+        resolved_vision = resolve_vision(args, model, binding, subagent_model=subagent_model)
+        if subagent_model or (resolved_vision and model.get("image_tokens_upper", 0) <= 0):
+            budget_config = dict(budget_config)
+            if subagent_model:
+                budget_config["subagent_model"] = subagent_model
+            if resolved_vision and model.get("image_tokens_upper", 0) <= 0:
+                pricing_copy = dict(model)
+                pricing_copy["image_tokens_upper"] = 2048
+                budget_config["pricing"] = pricing_copy
+                model = pricing_copy
         resolved_skills = resolve_skill_paths(
             args.skill,
             default_skills_dir=args.default_skills_dir,
             use_default_skills=not args.no_default_skills,
         )
-        subagent_model, subagent_thinking, extra_models, extensions = resolve_subagent_config(args, budget_config)
-        if subagent_model:
-            budget_config = dict(budget_config)
-            budget_config["subagent_model"] = subagent_model
+        runtime_extensions = resolve_runtime_extensions()
+        all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
+        ext_dir, extensions = stage_extensions(all_ext_sources, run)
         policy = frozen_policy(
             args, private, resume=args.resume, resolved_vision=resolved_vision,
             resolved_skills=resolved_skills, subagent_model=subagent_model,
@@ -456,6 +516,8 @@ def run(args):
         skills_dir, container_skills = stage_skills(resolved_skills, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
+        if ext_dir is not None:
+            mounts["/inputs/pi-extensions"] = ext_dir
         pi = Pi(
             model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
             resolved_vision, skills=container_skills, thinking=args.thinking,
@@ -474,7 +536,8 @@ def run(args):
                     rules=rules, deadline=research_end, has_tree=bool(args.tree),
                     has_platform=bool(binding), artifact=seed, entry=entry,
                     has_gm_memo=True, has_dev_brief=has_dev_brief,
-                    subagent_info=(args.subagent_name, subagent_model) if (subagent_model and extensions) else None,
+                    subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
+                    has_async_runtime=bool(runtime_extensions),
                 ),
             )
         session = existing["session_id"] if existing else str(uuid4())
@@ -535,7 +598,8 @@ def run(args):
             "vram_sampler": _vram_sampler,
         }
         evals = EvalQueue(private / "host", work, ruler, research_end, stages,
-                          concurrency=args.eval_concurrency, telemetry_config=telemetry_cfg)
+                          concurrency=args.eval_concurrency, telemetry_config=telemetry_cfg,
+                          submission_end=submission_end, eval_intake_margin=args.eval_intake_margin)
         stack.callback(evals.close)
         if not existing:
             t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
@@ -664,6 +728,8 @@ def main():
     parser.add_argument("--seal-buffer", type=int, default=600)
     parser.add_argument("--score-timeout", type=int, default=600)
     parser.add_argument("--delivery-timeout", type=int, default=240)
+    parser.add_argument("--eval-intake-margin", type=float, default=30.0,
+                        help="Seconds before research_end when new eval intake closes (default: 30.0)")
     parser.add_argument("--eval-concurrency", type=int, default=2)
     parser.add_argument("--crash-limit", type=int, default=2)
     parser.add_argument("--cpus", type=int, default=16)
@@ -745,6 +811,8 @@ def main():
             parser.error("--gpu-indices count must match --gpus")
     if args.gpus < 1 or args.gpus > 8:
         parser.error("--gpus must be between 1 and 8")
+    if args.eval_intake_margin < 0:
+        parser.error("--eval-intake-margin must be nonnegative")
     os.umask(0o077)
     try:
         if args.judge_job:
