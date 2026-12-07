@@ -41,6 +41,23 @@ class Docker:
         self._user = None
         self._resolved_python_env = None
         self._resolved_cuda_source = None
+        self._supports_bind_recursive = None
+
+    def supports_bind_recursive(self):
+        """Docker >=25 supports bind-recursive=readonly; older daemons (e.g. 24.0.4 on gpu224) reject it."""
+        if self._supports_bind_recursive is not None:
+            return self._supports_bind_recursive
+        if not self.ssh:
+            self._supports_bind_recursive = True
+            return True
+        res = self.read(("docker", "version", "--format", "{{.Server.Version}}"), timeout=8)
+        if res.returncode == 0 and res.stdout.strip():
+            major_s = res.stdout.strip().split(".", 1)[0]
+            if major_s.isdecimal():
+                self._supports_bind_recursive = int(major_s) >= 25
+                return self._supports_bind_recursive
+        self._supports_bind_recursive = True
+        return True
 
     def resolve_cuda_source(self):
         if self.cuda_source is not None:
@@ -130,6 +147,13 @@ class Docker:
     def verify_image(self):
         return self.call("image", "inspect", "--format", "{{.Id}}", self.image)
 
+    def image_rootfs_layers(self):
+        raw = self.call("image", "inspect", "--format", "{{json .RootFS.Layers}}", self.image)
+        layers = json.loads(raw)
+        if not isinstance(layers, list) or not all(isinstance(layer, str) and layer for layer in layers):
+            raise RuntimeError("Docker image RootFS layers are unavailable")
+        return tuple(layers)
+
     @staticmethod
     def gpu_device_arg(lease):
         uuids = list(lease.get("gpu_uuids") or ())
@@ -200,8 +224,9 @@ class Docker:
                 binds.append((source, str(CUDA), True))
             args.extend(("--runtime=nvidia", "--gpus", self.gpu_device_arg(lease),
                          "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"))
+        recursive_ro = self.supports_bind_recursive()
         for source, target, read_only in binds:
-            args.extend(("--mount", mount_arg(source, target, read_only)))
+            args.extend(("--mount", mount_arg(source, target, read_only, recursive_readonly=recursive_ro)))
         container = self.call(*args, self.image, *command)
         if not FULL_ID.fullmatch(container):
             raise RuntimeError("Docker returned an invalid container ID")

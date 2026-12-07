@@ -71,15 +71,19 @@ class TargetBusy(ValueError):
 
 
 class GpuSwitch:
-    def __init__(self, index, hostname, *, leases=None, scheduler=None, claim_idle=False):
+    def __init__(self, index, hostname, *, leases=None, scheduler=None, claim_idle=False, min_free_mib=MIN_FREE_MIB):
         self.index, self.hostname = index, hostname
         self.leases = leases if leases is not None else Path(os.getenv('RSI_GPU_LEASES_DIR') or LEASES)
         self.scheduler = scheduler if scheduler is not None else Path(os.getenv('GPU_SCHED_STATE') or SCHEDULER)
         self.mutex = Lock()
         self.current = self.pending = None
         self.claim_idle = claim_idle
+        self.min_free_mib = int(min_free_mib)
         allow = os.getenv('RSI_GPU_ALLOWED_INDICES')
         self.allowed = {int(index) for index in allow.split(',')} if allow else None
+
+    def _required_free_mib(self, card):
+        return min(self.min_free_mib, max(0, card.total_mib - IDLE_MIB))
 
     def _lock(self, index):
         path = self.leases / f'{self.hostname}_gpu{index}.lock'
@@ -119,7 +123,7 @@ class GpuSwitch:
             os.close(self.current)
 
     def _unreserved(self, card, rows):
-        return ((self.allowed is None or card.index in self.allowed) and card.free_mib >= MIN_FREE_MIB
+        return ((self.allowed is None or card.index in self.allowed) and card.free_mib >= self._required_free_mib(card)
                 and card.foreign_mib < IDLE_MIB and not any(
                     row.get('active') and row.get('host') == self.hostname and
                     (row.get('index') == card.index or row.get('uuid') == card.uuid) for row in rows))
@@ -161,7 +165,7 @@ class GpuSwitch:
             return dict(gpu_index=self.index, gpu_foreign_used_mib=card.foreign_mib if card else None,
                         gpu_free_mib=card.free_mib if card else None,
                         gpu_contention=bool(card and (card.foreign_mib > CONTENDED_MIB or
-                                                      card.free_mib < MIN_FREE_MIB)),
+                                                      card.free_mib < self._required_free_mib(card))),
                         available_free_gpus=self._available(cards) if card else [])
 
     def request(self, reason, root_pid=None):

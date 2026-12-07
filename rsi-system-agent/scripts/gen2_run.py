@@ -18,8 +18,15 @@ import argparse
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
+from gen2_harness.cluster_probe import COCKPIT
 from gen2_harness.contracts import copy_artifact, stored_path
-from gen2_harness.host_handoff import SITES
+from gen2_harness.host_handoff import (
+    SITES,
+    choose_worker_site,
+    cockpit_probe,
+    site_matches_gpu_contract,
+    site_probe,
+)
 from gen2_harness.resources import ResourceLimits
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
@@ -596,9 +603,85 @@ def reconcile_platform(run_id, args):
         return summary
 
 
+def verify_worker_image(docker, expected_manifest, *, worker, local_docker=None):
+    """Verify worker image against a frozen manifest, handling Docker 29 OCI vs Docker 24 config IDs."""
+    image_id = docker.verify_image()
+    expected = expected_manifest["image_id"] if expected_manifest else None
+    if worker != "gpu16" and not expected:
+        raise ValueError("worker image does not match the frozen image receipt")
+    if not expected or image_id == expected:
+        return image_id
+    config_id = expected_manifest.get("config_id")
+    if config_id and image_id == config_id:
+        return image_id
+    if worker != "gpu16" and hasattr(docker, "image_rootfs_layers"):
+        ref = local_docker if local_docker is not None else Docker(docker.image, ssh=(), image_profile=docker.image_profile)
+        try:
+            if ref.verify_image() == expected:
+                remote_layers = docker.image_rootfs_layers()
+                local_layers = ref.image_rootfs_layers()
+                if remote_layers and remote_layers == local_layers:
+                    return image_id
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
+    raise ValueError("worker image does not match the frozen image receipt")
+
+
+def resolve_worker(worker, *, contract, gpu, ledger=None, probe=None):
+    """Validate an explicit worker against the GPU tier contract or auto-select an eligible host."""
+    if worker != "auto":
+        site = SITES[worker]
+        if gpu and not site_matches_gpu_contract(
+            site,
+            min_free_gib=contract.min_free_gib,
+            gpu_model_allowlist=contract.gpu_model_allowlist,
+            gpu_count=contract.gpu_count,
+        ):
+            raise ValueError(
+                f"worker {site.hostname} ({site.gpu_count}x {site.gpu_model} {site.vram_gib} GiB, "
+                f"tier={site.vram_tier}) does not satisfy GPU contract "
+                f"(min_free_gib={contract.min_free_gib}, gpu_count={contract.gpu_count})"
+            )
+        return worker
+    if probe is not None:
+        inventory = probe()
+    else:
+        try:
+            inventory = cockpit_probe(COCKPIT)
+        except (OSError, ValueError):
+            inventory = dict(site_probe(None))
+    reservations = ()
+    if ledger is not None:
+        try:
+            reservations = tuple(ledger._load()["reservations"].values())
+        except (OSError, ValueError):
+            reservations = ()
+    chosen = choose_worker_site(
+        inventory,
+        min_free_gib=contract.min_free_gib,
+        gpu_count=contract.gpu_count,
+        gpu_model_allowlist=contract.gpu_model_allowlist,
+        reservations=reservations,
+        gpu=gpu,
+    )
+    if not chosen:
+        raise ValueError(
+            f"no eligible worker available for GPU contract "
+            f"(min_free_gib={contract.min_free_gib}, gpu_count={contract.gpu_count})"
+        )
+    return chosen
+
+
 def run(args):
     gpu16_only()
     run, work, private = run_paths(args.run_dir, args.state_root)
+    pre_gpu = bool(args.gpu or args.task == "kaggle" or args.gpus > 1 or args.gpu_indices)
+    if args.task == "kaggle" and getattr(args, "kaggle_contract", None):
+        pre_contract = KaggleTask(**load_contract(private_file(args.kaggle_contract))).gpu_contract
+    else:
+        pre_contract = GpuContract(args.min_free_gib, gpu_count=args.gpus)
+    ledger = GpuLedger()
+    args.worker = resolve_worker(args.worker, contract=pre_contract, gpu=pre_gpu, ledger=ledger)
     image_name = args.image or IMAGE_PROFILES[args.image_profile]
     docker = Docker(
         image_name,
@@ -606,10 +689,8 @@ def run(args):
         python_env=args.python_env,
         image_profile=args.image_profile,
     )
-    image_id = docker.verify_image()
-    expected = read_object(args.image_manifest, "image manifest")["image_id"] if args.image_manifest else None
-    if (args.worker != "gpu16" and not expected) or (expected and image_id != expected):
-        raise ValueError("worker image does not match the frozen image receipt")
+    expected_manifest = read_object(args.image_manifest, "image manifest") if args.image_manifest else None
+    image_id = verify_worker_image(docker, expected_manifest, worker=args.worker)
     if args.worker != "gpu16" and not run.is_relative_to(DISK4):
         raise ValueError("remote workspaces must be on shared disk4")
     with writer(private), ExitStack() as stack:
@@ -872,8 +953,8 @@ def run(args):
         args.limits = Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)
         args.gpu = args.gpu or bool(binding) or args.gpus > 1 or bool(args.gpu_indices)
         args.final_slots = args.final_slots if args.final_slots is not None else (2 if args.task == "kaggle" else 1)
-        ledger = GpuLedger()
         contract = binding.task.gpu_contract if binding else GpuContract(args.min_free_gib, gpu_count=args.gpus)
+        resolve_worker(args.worker, contract=contract, gpu=args.gpu, ledger=ledger)
         consumer = submissions.start()
         try:
             with thin_box_sockets(sockets, args.worker) as (worker_sockets, tunnel):
@@ -943,7 +1024,7 @@ def build_parser():
     parser.add_argument("--mode", choices=("live", "replay"), default="replay")
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--state-root", type=Path, default=STATE)
-    parser.add_argument("--worker", choices=tuple(SITES), default="gpu16")
+    parser.add_argument("--worker", choices=(*SITES, "auto"), default="gpu16")
     parser.add_argument("--image", default=None)
     parser.add_argument("--image-profile", choices=tuple(IMAGE_PROFILES), default="full")
     parser.add_argument("--python-env", type=Path)

@@ -40,8 +40,13 @@ EXTENSION_TOOLS = {
 }
 
 
+HOST_ALIASES = {'m7-model-gpu16': 'gpu224'}
+
+
 def current_host():
     hostname = socket.gethostname().split('.')[0].lower()
+    if hostname in HOST_ALIASES:
+        return HOST_ALIASES[hostname]
     match = re.search(r'(?:^|-)gpu-?0*(\d+)$', hostname)
     return f'gpu{int(match[1]):02d}' if match else hostname
 

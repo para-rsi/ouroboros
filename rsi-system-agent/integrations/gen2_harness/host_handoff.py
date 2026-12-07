@@ -22,6 +22,11 @@ class Site:
     ip: str
     cuda: str
     python_env: Path = Path('/mnt/zt/local/runtimes/ml-py311')
+    gpu_model: str = 'NVIDIA A100-SXM4-80GB'
+    gpu_count: int = 8
+    vram_gib: int = 80
+    vram_tier: str = '80g'
+    shared_cuda_root: Path = DISK4 / 'runtimes/gen2-cuda-12.9-devel'
 
     @property
     def cuda_root(self):
@@ -32,9 +37,80 @@ class Site:
         return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4', f'zengzhitao@{self.ip}']
 
 
-SITES = {name: Site(name, f'172.28.4.{number}', cuda) for name, number, cuda in (
-    ('gpu52', 52, '13.2'), ('gpu16', 16, '12.9'), ('gpu03', 3, '13.2'), ('gpu81', 81, '13.2'),
-)}
+# Default priority preserves H100 (gpu52) -> A100 (gpu16/gpu03/gpu81) before 24G RTX 3090 (gpu224).
+SITES = {
+    'gpu52': Site('gpu52', '172.28.4.52', '13.2', gpu_model='NVIDIA H100', gpu_count=6, vram_gib=80, vram_tier='80g'),
+    'gpu16': Site('gpu16', '172.28.4.16', '12.9', gpu_model='NVIDIA A100-SXM4-80GB', gpu_count=7, vram_gib=80, vram_tier='80g'),
+    'gpu03': Site('gpu03', '172.28.4.3', '13.2', gpu_model='NVIDIA A100-SXM4-80GB', gpu_count=8, vram_gib=80, vram_tier='80g'),
+    'gpu81': Site('gpu81', '172.28.4.81', '13.2', gpu_model='NVIDIA A100-SXM4-80GB', gpu_count=8, vram_gib=80, vram_tier='80g'),
+    'gpu224': Site('gpu224', '172.27.128.224', '12.4', gpu_model='NVIDIA GeForce RTX 3090', gpu_count=6, vram_gib=24, vram_tier='24g'),
+}
+DEFAULT_WORKER_ORDER = ('gpu52', 'gpu81', 'gpu16', 'gpu03', 'gpu224')
+
+
+def site_matches_gpu_contract(site, *, min_free_gib=0, gpu_model_allowlist=(), gpu_count=1):
+    """Return True if the static site tier/model/count can satisfy the requested GPU contract."""
+    if min_free_gib and site.vram_gib < float(min_free_gib):
+        return False
+    if gpu_count and site.gpu_count < int(gpu_count):
+        return False
+    if gpu_model_allowlist and not any(
+        model.casefold() in site.gpu_model.casefold() for model in gpu_model_allowlist
+    ):
+        return False
+    return True
+
+
+def select_worker_sites(*, min_free_gib=0, gpu_model_allowlist=(), gpu_count=1,
+                        preferred_order=DEFAULT_WORKER_ORDER):
+    """List registered sites eligible for a GPU contract in default H100 -> A100 -> 24G order."""
+    ordered = []
+    seen = set()
+    for name in (*preferred_order, *SITES):
+        if name in seen or name not in SITES:
+            continue
+        seen.add(name)
+        site = SITES[name]
+        if site_matches_gpu_contract(site, min_free_gib=min_free_gib,
+                                     gpu_model_allowlist=gpu_model_allowlist, gpu_count=gpu_count):
+            ordered.append(site)
+    return ordered
+
+
+def choose_worker_site(inventory, *, min_free_gib=16, gpu_count=1, gpu_model_allowlist=(),
+                       reservations=(), preferred_order=DEFAULT_WORKER_ORDER, gpu=True):
+    """Pick the highest-priority eligible worker with enough idle unreserved GPUs (or online for CPU)."""
+    candidates = select_worker_sites(
+        min_free_gib=min_free_gib if gpu else 0,
+        gpu_model_allowlist=gpu_model_allowlist if gpu else (),
+        gpu_count=gpu_count if gpu else 0,
+        preferred_order=preferred_order,
+    )
+    if not gpu:
+        for site in candidates:
+            if site.hostname in inventory:
+                return site.hostname
+        return candidates[0].hostname if candidates else None
+
+    min_mib = int(float(min_free_gib) * 1024)
+    for site in candidates:
+        rows = inventory.get(site.hostname, ())
+        free_cards = []
+        for row in sorted(rows, key=lambda r: r.get('index', -1)):
+            index, used, free = (row.get(key) for key in ('index', 'used_mib', 'free_mib'))
+            model = str(row.get('model') or site.gpu_model)
+            if (row.get('reserved') or not all(type(value) is int and value >= 0 for value in (index, used, free))
+                    or used >= IDLE_MIB or free < min_mib):
+                continue
+            if gpu_model_allowlist and not any(m.casefold() in model.casefold() for m in gpu_model_allowlist):
+                continue
+            if any(item.get('active') and item.get('host') == site.hostname and item.get('index') == index
+                   for item in reservations):
+                continue
+            free_cards.append(index)
+        if len(free_cards) >= gpu_count:
+            return site.hostname
+    return None
 
 
 def cockpit_probe(url):
@@ -82,11 +158,12 @@ def site_probe(source):
         if name == source:
             continue
         if name == local:
-            if not (site.python_env / 'bin/python').is_file() or not site.cuda_root.is_dir():
+            if not (site.python_env / 'bin/python').is_file() or not (site.cuda_root.is_dir() or site.shared_cuda_root.is_dir()):
                 continue
             command = smi
         else:
-            command = [*site.ssh, f'test -x {site.python_env}/bin/python && test -d {site.cuda_root} && ' + ' '.join(smi)]
+            cuda_check = f'(test -d {site.cuda_root} || test -d {site.shared_cuda_root})'
+            command = [*site.ssh, f'test -x {site.python_env}/bin/python && {cuda_check} && ' + ' '.join(smi)]
         try:
             result = subprocess.check_output(command, text=True, timeout=5, stdin=subprocess.DEVNULL,
                                              stderr=subprocess.DEVNULL)
@@ -97,12 +174,15 @@ def site_probe(source):
 
 
 class HostHandoff:
-    def __init__(self, run_dir, hostname, gpu_index, *, probe=None, url=COCKPIT, shared_root=DISK4, supervised=False):
+    def __init__(self, run_dir, hostname, gpu_index, *, probe=None, url=COCKPIT, shared_root=DISK4, supervised=False,
+                 min_free_gib=None, gpu_model_allowlist=()):
         self.root = Path(run_dir).resolve()
         self.path = self.root / 'host/HANDOFF_REQUEST.json'
         self.hostname, self.index = hostname, gpu_index
         self.probe = probe if probe is not None else lambda: self._probe(url, supervised)
         self.enabled = hostname in SITES and gpu_index is not None and self.root.is_relative_to(shared_root.resolve())
+        self.min_free_gib = min_free_gib
+        self.gpu_model_allowlist = tuple(gpu_model_allowlist)
         self.pending = None
 
     def _probe(self, url, supervised):
@@ -119,22 +199,36 @@ class HostHandoff:
         if self.pending is None and self.enabled:
             cards = self.probe()
             targets = []
+            source_vram = SITES[self.hostname].vram_gib
+            required_tier_gib = self.min_free_gib if self.min_free_gib is not None else source_vram
             for name, site in SITES.items():
                 if name == self.hostname:
+                    continue
+                if not site_matches_gpu_contract(site, min_free_gib=required_tier_gib,
+                                                 gpu_model_allowlist=self.gpu_model_allowlist):
                     continue
                 gpu = GpuSwitch(None, name)
                 reservations = gpu._reservations()
                 if reservations is None:
                     continue
+                required_free_mib = (
+                    int(float(self.min_free_gib) * 1024)
+                    if self.min_free_gib is not None
+                    else min(MIN_FREE_MIB, max(0, site.vram_gib * 1024 - IDLE_MIB))
+                )
                 for row in sorted(cards.get(name, ()), key=lambda row: row.get('index', -1)):
                     index, used, free = (row.get(key) for key in ('index', 'used_mib', 'free_mib'))
+                    model = str(row.get('model') or site.gpu_model)
                     if (row.get('reserved') or not all(type(value) is int and value >= 0 for value in (index, used, free))
-                            or used >= IDLE_MIB or free < MIN_FREE_MIB or any(
+                            or used >= IDLE_MIB or free < required_free_mib
+                            or (self.gpu_model_allowlist and not any(
+                                m.casefold() in model.casefold() for m in self.gpu_model_allowlist))
+                            or any(
                                 item.get('active') and item.get('host') == name and item.get('index') == index
                                 for item in reservations)):
                         continue
                     targets.append(dict(target_host=name, target_gpu_index=index, gpu_model=row.get('model'),
-                                        cuda=site.cuda))
+                                        cuda=site.cuda, vram_tier=site.vram_tier))
             if targets:
                 self.pending = {**targets[0], 'alternatives': targets[1:], 'reason': reason}
         if self.pending is None:

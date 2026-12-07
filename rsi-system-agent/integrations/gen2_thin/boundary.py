@@ -78,11 +78,14 @@ def run_paths(run, state_base):
     return run, work, private
 
 
-def mount_arg(source, target, read_only=True):
+def mount_arg(source, target, read_only=True, *, recursive_readonly=True):
     source = str(source)
     if not source.startswith("/") or "," in source or "\n" in source:
         raise ValueError("invalid bind source")
-    return f"type=bind,source={source},target={target}" + (",readonly,bind-propagation=rprivate,bind-recursive=readonly" if read_only else "")
+    if not read_only:
+        return f"type=bind,source={source},target={target}"
+    ro_opts = ",readonly,bind-propagation=rprivate" + (",bind-recursive=readonly" if recursive_readonly else "")
+    return f"type=bind,source={source},target={target}{ro_opts}"
 
 
 def notes_health(work, now):
