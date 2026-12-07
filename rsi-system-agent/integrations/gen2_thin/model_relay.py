@@ -24,6 +24,9 @@ from .telemetry_export import PiTelemetryExporter
 
 MAX_ROUTE_PREFIX = 1024 * 1024
 DEFAULT_RETRY_BACKOFFS = (2.0, 6.0, 15.0)
+DEFAULT_AUTH_RETRIES = 2
+DEFAULT_AUTH_RETRY_BACKOFFS = (1.0, 3.0)
+HYBRID_PRIMARY_TERMINAL_STREAK = 2
 TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 SAFE_RATE_LIMIT_HEADERS = (
     "x-ratelimit-limit-requests",
@@ -51,6 +54,45 @@ def _extract_safe_rate_headers(response) -> dict[str, str]:
             if clean and len(clean) <= 120 and re.fullmatch(r"[A-Za-z0-9._:/ -]+", clean):
                 out[name] = clean
     return out
+
+
+def _extract_safe_error_summary(response, secret_keys: tuple[str, ...] = (), *, max_chars: int = 240) -> str | None:
+    if response is None:
+        return None
+    raw = b""
+    reader = getattr(response, "read", None) or getattr(response, "read1", None)
+    if callable(reader):
+        with suppress(Exception):
+            chunk = reader(2048)
+            if isinstance(chunk, (bytes, bytearray)):
+                raw = bytes(chunk)
+            elif isinstance(chunk, str):
+                raw = chunk.encode("utf-8", errors="replace")
+    if not raw:
+        return None
+    text = " ".join(raw.decode("utf-8", errors="replace").split())
+    for key in secret_keys:
+        if key:
+            text = text.replace(key, "[REDACTED]")
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", text)
+    text = re.sub(r"\b(?:sk-|eyJ)[A-Za-z0-9._-]{8,}", "[REDACTED]", text)
+    text = text.strip()
+    if not text:
+        return None
+    return text[:max_chars]
+
+
+def _reload_route_credentials(route) -> None:
+    reload_fn = getattr(route, "reload_credentials", None)
+    if callable(reload_fn):
+        with suppress(SubscriptionAuthError, OSError):
+            reload_fn()
+        return
+    store = getattr(route, "store", None)
+    creds_fn = getattr(store, "credentials", None)
+    if callable(creds_fn):
+        with suppress(SubscriptionAuthError, OSError):
+            creds_fn()
 
 
 class UnixHTTPConnection(client.HTTPConnection):
@@ -168,6 +210,11 @@ class RelayHandler(BaseHTTPRequestHandler):
         rate_headers: dict[str, str] = {}
         settled_usd = 0.0
         requested_model = None
+        upstream_error_detail: str | None = None
+        upstream_status: int | None = None
+        auth_failures = 0
+        max_auth_retries = min(self.server.auth_retries, self.server.retries)
+        is_subagent_gateway = False
         try:
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
@@ -184,10 +231,16 @@ class RelayHandler(BaseHTTPRequestHandler):
                     requested_model = parsed_req["model"]
             if requested_model and requested_model in self.server.model_gateways:
                 used_subscription = False
+                is_subagent_gateway = True
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
                 route, account, subscription, pricing, route_endpoint = self.server.route(requested_model)
                 used_subscription = bool(subscription)
+                route_key = (
+                    f"gateway:{requested_model}"
+                    if is_subagent_gateway
+                    else ("subscription" if subscription else "gateway")
+                )
                 if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
                     raise RelayError("route_mismatch", 409, terminal=True)
                 safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
@@ -212,7 +265,24 @@ class RelayHandler(BaseHTTPRequestHandler):
                             rate_headers.update(hdrs)
                         if status in (401, 403):
                             actual = 0
-                            raise RelayError("auth_hard_error", status, terminal=True)
+                            upstream_status = status
+                            summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            upstream_error_detail = f"http_{status}: {summary}" if summary else f"http_{status}"
+                            can_retry_auth = bool(
+                                subscription or callable(getattr(route, "reload_credentials", None))
+                            )
+                            if can_retry_auth:
+                                auth_failures += 1
+                                if (auth_failures <= max_auth_retries
+                                        and attempt < self.server.retries
+                                        and self.retry_auth(route, auth_failures)):
+                                    observed = StreamUsage(endpoint)
+                                    continue
+                            should_terminal = self.server.record_auth_exhausted(
+                                route_key,
+                                is_subagent_gateway=is_subagent_gateway,
+                            )
+                            raise RelayError("auth_hard_error", status, terminal=should_terminal)
                         if status == 429:
                             actual = 0
                             if attempt < self.server.retries and self.retry(response, subscription, attempt=attempt, transient=False):
@@ -229,10 +299,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                         ct = (response.getheader("Content-Type") or "").lower()
                         sse_ok = ("text/event-stream" in ct) or (subscription and not ct)
                         if status != 200 or not sse_ok:
+                            upstream_status = status
+                            summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            if summary:
+                                upstream_error_detail = f"http_{status}: {summary}"
                             raise RelayError("route_mismatch" if status in (200, 404, 405, 301, 302, 307, 308)
                                              else "gateway_rejected", 502,
                                              terminal=status in (200, 404, 405, 301, 302, 307, 308))
                         prefix = self.read_route(response, observed, pricing, accepted_models=accepted_upstream)
+                        self.server.record_auth_success(route_key)
                         started = True
                         self.send_response_only(200)
                         self.send_header("Content-Type", "text/event-stream")
@@ -262,9 +337,22 @@ class RelayHandler(BaseHTTPRequestHandler):
                             actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
                             settled_usd = 0.0 if subscription else (actual / 1_000_000)
                         return
-                except SubscriptionAuthError:
+                except SubscriptionAuthError as auth_exc:
                     actual = 0
-                    raise RelayError("auth_hard_error", 401, terminal=True) from None
+                    upstream_status = 401
+                    msg = " ".join(str(auth_exc).split())[:200]
+                    upstream_error_detail = f"SubscriptionAuthError: {msg}" if msg else "SubscriptionAuthError"
+                    auth_failures += 1
+                    if (auth_failures <= max_auth_retries
+                            and attempt < self.server.retries
+                            and self.retry_auth(route, auth_failures)):
+                        observed = StreamUsage(endpoint)
+                        continue
+                    should_terminal = self.server.record_auth_exhausted(
+                        route_key,
+                        is_subagent_gateway=is_subagent_gateway,
+                    )
+                    raise RelayError("auth_hard_error", 401, terminal=should_terminal) from None
                 except (OSError, client.HTTPException):
                     if not started:
                         actual = 0
@@ -282,14 +370,26 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self.failure(error)
         finally:
             mode = "subscription" if used_subscription else "gateway"
-            self.server.log(
-                dict(timestamp=time.time(), request_started_at=start, method="POST", path=endpoint,
-                     status=status, elapsed_ms=round(1000 * (time.time() - start)),
-                     request_bytes=len(body), response_bytes=wire_bytes, attempts=attempts,
-                     upstream_mode=mode, requested_model=requested_model, usd_cost=round(settled_usd, 6),
-                     error=error.code if error else None, **observed.receipt(False)),
-                rate_headers=rate_headers,
-            )
+            log_row = dict(timestamp=time.time(), request_started_at=start, method="POST", path=endpoint,
+                           status=status, elapsed_ms=round(1000 * (time.time() - start)),
+                           request_bytes=len(body), response_bytes=wire_bytes, attempts=attempts,
+                           upstream_mode=mode, requested_model=requested_model, usd_cost=round(settled_usd, 6),
+                           error=error.code if error else None, **observed.receipt(False))
+            if upstream_status is not None and error is not None:
+                log_row["upstream_status"] = upstream_status
+            if upstream_error_detail is not None and error is not None:
+                log_row["upstream_error_detail"] = upstream_error_detail
+            self.server.log(log_row, rate_headers=rate_headers)
+
+    def retry_auth(self, route, auth_failure_count: int) -> bool:
+        backoffs = self.server.auth_retry_backoffs
+        delay = float(backoffs[min(auth_failure_count - 1, len(backoffs) - 1)]) if backoffs else 0.0
+        if time.time() + delay >= self.server.budget.deadline:
+            return False
+        if delay > 0:
+            self.server.sleep(delay)
+        _reload_route_credentials(route)
+        return True
 
     def retry(self, response, subscription, *, attempt=0, transient=False):
         if transient:
@@ -366,12 +466,16 @@ class ModelRelay(ThreadingUnixStreamServer):
 
     def __init__(self, path, gateway, audit_log, *, budget, subscription=None, fallback=None,
                  endpoint=None, retries=3, retry_backoffs=DEFAULT_RETRY_BACKOFFS,
+                 auth_retries=DEFAULT_AUTH_RETRIES, auth_retry_backoffs=DEFAULT_AUTH_RETRY_BACKOFFS,
+                 hybrid_terminal_auth_streak=HYBRID_PRIMARY_TERMINAL_STREAK,
                  sleep=time.sleep, session="gen2", cost_summary_path=None,
                  model_gateways=None, subagent_gateway=None, subagent_models=(),
                  subagent_pricing=None, subagent_account=None, subagent_endpoint=None,
                  telemetry_export_dir=None, run_id=None, run_dir=None):
         if (gateway is None) == (subscription is None) or not 0 <= retries <= 5:
             raise ValueError("expected exactly one main upstream and a bounded retry count")
+        if not 0 <= auth_retries <= 5 or hybrid_terminal_auth_streak < 1:
+            raise ValueError("auth_retries must be in 0..5 and hybrid_terminal_auth_streak >= 1")
         if fallback and (not subscription or subscription.policy != "fallback_gateway" or not budget.fallback_account):
             raise ValueError("fallback requires an explicit gateway and budget account")
         if endpoint is not None and endpoint not in OUTPUT_FIELDS:
@@ -379,9 +483,16 @@ class ModelRelay(ThreadingUnixStreamServer):
         parsed_backoffs = tuple(float(b) for b in (retry_backoffs or ()))
         if any(b < 0 or b != b for b in parsed_backoffs):
             raise ValueError("retry_backoffs must be nonnegative numbers")
+        parsed_auth_backoffs = tuple(float(b) for b in (auth_retry_backoffs or ()))
+        if any(b < 0 or b != b for b in parsed_auth_backoffs):
+            raise ValueError("auth_retry_backoffs must be nonnegative numbers")
         self.gateway, self.subscription, self.fallback = gateway, subscription, fallback
         self.budget, self.endpoint, self.retries, self.session = budget, endpoint, retries, session
         self.retry_backoffs = parsed_backoffs
+        self.auth_retries = int(auth_retries)
+        self.auth_retry_backoffs = parsed_auth_backoffs
+        self.hybrid_terminal_auth_streak = int(hybrid_terminal_auth_streak)
+        self._auth_failure_streaks: dict[str, int] = {}
         self.sleep = sleep
         routes: dict[str, ModelGatewayRoute] = {}
         if model_gateways:
@@ -457,6 +568,20 @@ class ModelRelay(ThreadingUnixStreamServer):
                 atomic_line(self.cost_summary_path, self._cost_state)
         super().__init__(str(path), RelayHandler)
         Path(path).chmod(0o600)
+
+    def record_auth_success(self, route_key: str) -> None:
+        with self.lock:
+            self._auth_failure_streaks[route_key] = 0
+
+    def record_auth_exhausted(self, route_key: str, *, is_subagent_gateway: bool = False) -> bool:
+        with self.lock:
+            streak = self._auth_failure_streaks.get(route_key, 0) + 1
+            self._auth_failure_streaks[route_key] = streak
+        if self.upstream_mode == "hybrid":
+            if is_subagent_gateway:
+                return False
+            return streak >= self.hybrid_terminal_auth_streak
+        return True
 
     def _secret_keys(self) -> tuple[str, ...]:
         transports = [self.gateway, self.fallback, *(gw.transport for gw in self.model_gateways.values())]

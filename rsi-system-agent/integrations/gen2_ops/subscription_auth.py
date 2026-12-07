@@ -63,11 +63,11 @@ class TokenStore:
         row = self._read()
         return account_id(row["access"])
 
-    def credentials(self):
+    def credentials(self, *, force_refresh=False):
         with locked(self.path.with_suffix(".lock")):
             row = self._read()
             now = self.clock()
-            if row["expires"] <= (now + 60) * 1000:
+            if force_refresh or row["expires"] <= (now + 60) * 1000:
                 row = self._refresh(row, now)
             return row["access"], account_id(row["access"])
 
@@ -125,6 +125,10 @@ class Subscription:
                 except ValueError:
                     delay = 60
                 self.until = max(now + delay, self.until)
+
+    def reload_credentials(self, *, force_refresh=False):
+        """Force re-reading credentials from disk (and refresh if expired or forced)."""
+        return self.store.credentials(force_refresh=force_refresh)
 
     def request(self, method, payload, session, timeout):
         if method != "/v1/responses":

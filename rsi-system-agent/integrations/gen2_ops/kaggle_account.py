@@ -1,4 +1,5 @@
 """Kaggle SDK calls in a fresh process with one GPU16-held account token."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import json
@@ -22,6 +23,9 @@ from .kaggle_task import utc_epoch
 from .proxy_guard import download_environment
 
 _RETRY_BACKOFF_SECONDS = (1.0, 3.0)
+_VISIBILITY_MAX_WORKERS = 8
+_VISIBILITY_TIMEOUT_SECONDS = 180.0
+_PUSH_KERNEL_TIMEOUT_SECONDS = 180.0
 _TRANSIENT_EXC_NAMES = frozenset({
     'SSLError', 'SSLEOFError', 'SSLZeroReturnError', 'SSLWantReadError',
     'ConnectionError', 'ConnectionResetError', 'ConnectionAbortedError', 'BrokenPipeError',
@@ -70,6 +74,10 @@ class KaggleProcess:
     def _timeout_for(self, operation, row):
         if operation in ('create_dataset', 'stage'):
             return 900.0
+        if operation == 'visibility':
+            return max(_VISIBILITY_TIMEOUT_SECONDS, self.default_timeout)
+        if operation == 'push_kernel':
+            return max(_PUSH_KERNEL_TIMEOUT_SECONDS, self.default_timeout)
         if operation == 'submit':
             kind = row.get('type') if isinstance(row, dict) else None
             base = self.direct_zip_submit_timeout if kind == 'direct_zip' else self.csv_submit_timeout
@@ -348,23 +356,57 @@ def _sdk(operation, row):
     if operation == 'dataset_status':
         return {'status': _state(api.dataset_status(row['dataset_ref']))}
     if operation == 'visibility':
-        try:
-            sources = row['sources']
-            for ref in sources['dataset_sources']:
-                if not _field(api.dataset_list_files(ref, page_size=1), 'dataset_files', 'files'):
-                    return {'rejection': 'external_source_inaccessible'}
-            for ref in sources['model_sources']:
+        sources = row['sources']
+        tasks = [
+            ('dataset', ref) for ref in dict.fromkeys(sources.get('dataset_sources') or ())
+        ] + [
+            ('model', ref) for ref in dict.fromkeys(sources.get('model_sources') or ())
+        ] + [
+            ('kernel', ref) for ref in dict.fromkeys(sources.get('kernel_sources') or ())
+        ]
+        if not tasks:
+            return {'status': 'ready'}
+
+        def _check_one(kind, ref):
+            if kind == 'dataset':
+                return bool(_field(_call_with_transient_retry(
+                    lambda: api.dataset_list_files(ref, page_size=1)
+                ), 'dataset_files', 'files'))
+            if kind == 'model':
                 if len(ref.split('/')) >= 5:
-                    files = api.model_instance_version_files(ref, page_size=1)
+                    files = _call_with_transient_retry(
+                        lambda: api.model_instance_version_files(ref, page_size=1)
+                    )
                 else:
-                    files = api.model_instance_files(ref, page_size=1)
-                if not _field(files, 'files'):
+                    files = _call_with_transient_retry(
+                        lambda: api.model_instance_files(ref, page_size=1)
+                    )
+                return bool(_field(files, 'files'))
+            return bool(_call_with_transient_retry(
+                lambda: _visible_kernel_source(api, ref, _fetch_owner_kernel_metadata)
+            ))
+
+        workers = min(_VISIBILITY_MAX_WORKERS, len(tasks))
+        try:
+            if workers == 1:
+                kind, ref = tasks[0]
+                if not _check_one(kind, ref):
                     return {'rejection': 'external_source_inaccessible'}
-            for ref in sources['kernel_sources']:
-                if not _visible_kernel_source(api, ref, _fetch_owner_kernel_metadata):
-                    return {'rejection': 'external_source_inaccessible'}
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {pool.submit(_check_one, kind, ref): (kind, ref) for kind, ref in tasks}
+                    for fut in as_completed(futures):
+                        if not fut.result():
+                            return {'rejection': 'external_source_inaccessible'}
         except (ValueError, PermissionError):
             return {'rejection': 'external_source_inaccessible'}
+        except Exception as exc:
+            if _is_transient_transport_error(exc):
+                return {'unavailable': f'kaggle_visibility_transport_unavailable:{type(exc).__name__}'}
+            status_code = getattr(exc, 'status', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+            if status_code in (401, 403, 404):
+                return {'rejection': 'external_source_inaccessible'}
+            raise
         return {'status': 'ready'}
     if operation == 'push_kernel':
         result = api.kernels_push(row['kernel_dir'], timeout='120')

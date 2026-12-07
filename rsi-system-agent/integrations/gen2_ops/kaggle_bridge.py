@@ -231,12 +231,21 @@ class KaggleBridge:
         if (digest(artifact) if row['type'] in ('csv', 'direct_zip') else artifact_hash(artifact)) != row['artifact_sha']:
             raise PlatformRejected('frozen_delivery_changed')
         for name in ('dataset_dir', 'kernel_dir'):
-            if row.get(name) and artifact_hash(Path(row[name])) != row[name + '_sha']:
-                raise PlatformRejected('staged_delivery_changed')
+            if row.get(name):
+                expected_sha = row.get(name + '_sha')
+                if not expected_sha:
+                    if row.get('phase') == 'queued':
+                        continue
+                    raise PlatformRejected('staged_delivery_sha_missing')
+                if artifact_hash(Path(row[name])) != expected_sha:
+                    raise PlatformRejected('staged_delivery_changed')
 
     def _phase(self, row, phase, **fields):
         row.update(phase=phase, phase_started_at=self.clock(), **fields)
         row.pop('blocked_reason', None)
+        if phase != 'failed':
+            row.pop('last_poll_error', None)
+            row.pop('last_poll_error_detail', None)
         if phase != 'stalled_timeout':
             row.pop('reconcile_phase', None)
         if phase in ('score_wait', 'scored', 'failed'):
@@ -269,13 +278,20 @@ class KaggleBridge:
             else:
                 self._approval(row)
                 self._verify_frozen(row)
-                staged = self.platform.stage(row, self.binding)
-                row.update(staged)
+                needs_stage = (
+                    not row.get('kernel_dir')
+                    or not row.get('kernel_dir_sha')
+                    or not row.get('sources')
+                    or (row.get('dataset_dir') and not row.get('dataset_dir_sha'))
+                )
+                if needs_stage:
+                    staged = dict(self.platform.stage(row, self.binding))
+                    for name in ('dataset_dir', 'kernel_dir'):
+                        if staged.get(name):
+                            staged[name + '_sha'] = artifact_hash(Path(staged[name]))
+                    row.update(staged)
                 if self.platform.call('visibility', row).get('status') != 'ready':
                     raise PlatformRejected('external_source_inaccessible')
-                for name in ('dataset_dir', 'kernel_dir'):
-                    if row.get(name):
-                        row[name + '_sha'] = artifact_hash(Path(row[name]))
                 self._phase(row, 'dataset_wait' if row.get('dataset_ref') else 'kernel_wait')
         elif phase == 'dataset_wait':
             if not row.get('create_dataset_attempted') and not stalled:
@@ -388,11 +404,14 @@ class KaggleBridge:
                 except PermissionError as error:
                     row['blocked_reason'] = str(error)
                 except PlatformRejected as error:
-                    self._phase(row, 'failed', failure=str(error))
-                except (PlatformUnavailable, OSError, TimeoutError):
+                    self._phase(row, 'failed', failure=str(error),
+                                failure_detail=f'{type(error).__name__}: {error}')
+                except (PlatformUnavailable, OSError, TimeoutError) as error:
                     row['last_poll_error'] = 'platform_or_storage_unavailable'
-                except (KeyError, TypeError, ValueError):
-                    self._phase(row, 'failed', failure='invalid_delivery_or_platform_response')
+                    row['last_poll_error_detail'] = f'{type(error).__name__}: {error}'
+                except (KeyError, TypeError, ValueError) as error:
+                    self._phase(row, 'failed', failure='invalid_delivery_or_platform_response',
+                                failure_detail=f'{type(error).__name__}: {error}')
                 if row != before:
                     write_object(path, row)
         write_object(self.host / 'PUBLIC_LB.json', self.public_results())
@@ -412,9 +431,11 @@ class KaggleBridge:
                     if row.get('ref'):
                         self._score(row)
                 except PlatformRejected as error:
-                    self._phase(row, 'failed', failure=str(error))
-                except (PlatformUnavailable, OSError, TimeoutError):
+                    self._phase(row, 'failed', failure=str(error),
+                                failure_detail=f'{type(error).__name__}: {error}')
+                except (PlatformUnavailable, OSError, TimeoutError) as error:
                     row['last_poll_error'] = 'platform_or_storage_unavailable'
+                    row['last_poll_error_detail'] = f'{type(error).__name__}: {error}'
                 if before != row:
                     write_object(path, row)
         write_object(self.host / 'PUBLIC_LB.json', self.public_results())
@@ -423,7 +444,8 @@ class KaggleBridge:
     def submission_status(self, candidate_id=None):
         rows = self._rows()
         fields = ('id', 'candidate_id', 'account', 'action', 'artifact_sha', 'phase', 'phase_started_at',
-                  'ref', 'public_score', 'scored_at', 'blocked_reason', 'failure', 'reconcile_phase',
+                  'ref', 'public_score', 'scored_at', 'blocked_reason', 'failure', 'failure_detail',
+                  'last_poll_error', 'last_poll_error_detail', 'reconcile_phase',
                   'kernel_version', 'reused_ref', 'reused_from_id', 'failed_pre_create', 'reconcile_pending')
         return {'items': [{key: row[key] for key in fields if key in row} for row in rows
                           if candidate_id is None or row['candidate_id'] == candidate_id]}
