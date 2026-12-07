@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import suppress
 from datetime import datetime, timezone
 import json
+from math import isfinite
 from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 from threading import Lock
@@ -19,11 +20,34 @@ from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
 from .deep_research import DeepResearchError, DeepResearchManager
 from .inbox import InboxStore
-from .progress import sanitize_line
+from .progress import delivery_passed, sanitize_line
+
+EARLY_FINISH_MODES = ("allow", "deny")
 
 
 def _utc_log_stamp(ts: float | None = None) -> str:
     return datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _row_artifact_sha(row: dict, *, task_type: str | None = None) -> str | None:
+    pred_sha = row.get("prediction_sha")
+    if isinstance(pred_sha, dict) and pred_sha.get("test_pred"):
+        return str(pred_sha["test_pred"])
+    ident = row.get("identity")
+    if isinstance(ident, dict):
+        entry_sha = ident.get("entry_sha256")
+        entry_name = str(ident.get("entry") or "").lower()
+        if entry_sha and (task_type in ("direct_zip", "csv") or entry_name.endswith((".zip", ".csv"))):
+            return str(entry_sha)
+        if ident.get("sha256"):
+            return str(ident["sha256"])
+        if entry_sha:
+            return str(entry_sha)
+    return None
 
 
 def _structured_error(error_code: str, message: str, *, http_status: int = 400, retryable: bool | None = None) -> dict:
@@ -43,10 +67,15 @@ def _structured_error(error_code: str, message: str, *, http_status: int = 400, 
 class Host:
     def __init__(self, run, private, evals, submit, assets, deadline, direction, *, live=False,
                  search=None, budget=None, submission_end=None, clock=time.time,
-                 dr=None, competition_deadline_utc=None, host_snapshot=None):
+                 dr=None, competition_deadline_utc=None, host_snapshot=None,
+                 early_finish="allow", started_at=None):
+        if early_finish not in EARLY_FINISH_MODES:
+            raise ValueError(f"early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
         self.deadline, self.submission_end, self.direction = deadline, submission_end, direction
         self.live, self.search, self.budget, self.clock = live, search, budget, clock
+        self.early_finish = early_finish
+        self.started_at = float(clock()) if started_at is None else float(started_at)
         self.phase = "starting"
         self.activity = self.subscription = None
         self.cost_relay = None
@@ -70,14 +99,114 @@ class Host:
         self.competition_deadline_utc = competition_deadline_utc
         self.host_snapshot = host_snapshot
         self.agent_requested_finish = None
+        self.finish_anchor = None
+        self.finish_denied_count = 0
+        self.first_finish_denied_at = None
+        run_json = Path(private) / "RUN.json"
+        if run_json.is_file():
+            with suppress(OSError, ValueError):
+                saved = read_object(run_json, "run state")
+                if isinstance(saved.get("finish_anchor"), dict):
+                    self.finish_anchor = saved["finish_anchor"]
+                if isinstance(saved.get("finish_denied_count"), int) and saved["finish_denied_count"] > 0:
+                    self.finish_denied_count = saved["finish_denied_count"]
+                if saved.get("first_finish_denied_at") is not None:
+                    self.first_finish_denied_at = saved["first_finish_denied_at"]
 
     @property
     def finish_requested(self) -> bool:
         return self.agent_requested_finish is not None
 
+    def _build_finish_anchor(self, now: float, clean_reason: str) -> dict:
+        rows = []
+        with suppress(OSError, ValueError, RuntimeError):
+            rows = list(self.evals.rows())
+        candidates = [
+            row for row in rows
+            if type(row.get("dev_score")) in (int, float) and isfinite(row["dev_score"])
+        ]
+        champion = max(candidates, key=lambda row: self.direction * row["dev_score"], default=None)
+        best_dev_candidate = None
+        if champion is not None:
+            best_dev_candidate = {
+                "eval_id": champion.get("id"),
+                "dev_score": champion.get("dev_score"),
+                "artifact_sha": _row_artifact_sha(champion, task_type=getattr(self, "task_type", None)),
+                "delivery_ready": bool(delivery_passed(champion.get("delivery"))),
+            }
+        best_lb = None
+        with suppress(OSError, ValueError, RuntimeError):
+            scores = self.public_scores()
+            lb = [
+                {"candidate_id": cid, **row["public_lb_verified"]}
+                for cid, row in scores.items()
+                if isinstance(row, dict) and row.get("public_lb_verified")
+            ]
+            best_lb = max(lb, default=None, key=lambda row: self.direction * row["score"])
+        cost_snapshot = None
+        with suppress(OSError, ValueError, RuntimeError):
+            cost_snapshot = self._cost_summary()
+        pi_log_path = Path(self.private) / "pi.log"
+        pi_log_offset = 0
+        with suppress(OSError):
+            if pi_log_path.is_file():
+                pi_log_offset = int(pi_log_path.stat().st_size)
+        return {
+            "requested_at": _utc_iso(now),
+            "requested_at_epoch": round(now, 3),
+            "reason": clean_reason,
+            "elapsed_sec": round(max(0.0, now - self.started_at), 3),
+            "remaining_sec": round(max(0.0, self.deadline - now), 3),
+            "best_dev_candidate": best_dev_candidate,
+            "public_lb_verified": best_lb,
+            "eval_counts": dict(Counter(row.get("state", "unknown") for row in rows)),
+            "cost_summary_snapshot": cost_snapshot,
+            "pi_log_offset": pi_log_offset,
+        }
+
+    def _persist_finish_state_locked(self, *, write_anchor_file: bool = False) -> None:
+        if write_anchor_file and self.finish_anchor is not None:
+            with suppress(OSError):
+                write_object(Path(self.run) / "FINISH_ANCHOR.json", self.finish_anchor)
+        run_json = Path(self.private) / "RUN.json"
+        if run_json.is_file():
+            with suppress(OSError, ValueError):
+                state = read_object(run_json, "run state")
+                state["early_finish"] = self.early_finish
+                state["finish_anchor"] = self.finish_anchor
+                state["finish_denied_count"] = self.finish_denied_count
+                state["first_finish_denied_at"] = self.first_finish_denied_at
+                write_object(run_json, state)
+
     def request_finish(self, reason: str = "") -> dict:
         now = self.clock()
         clean_reason = redact_text(str(reason or "").strip(), max_len=1000) or "unspecified"
+        if self.early_finish == "deny":
+            with self.lock:
+                first_call = self.finish_anchor is None
+                if first_call:
+                    self.finish_anchor = self._build_finish_anchor(now, clean_reason)
+                    self.first_finish_denied_at = self.finish_anchor["requested_at"]
+                self.finish_denied_count += 1
+                denied_count = self.finish_denied_count
+                first_denied_at = self.first_finish_denied_at
+                anchor_copy = dict(self.finish_anchor) if isinstance(self.finish_anchor, dict) else None
+                self._persist_finish_state_locked(write_anchor_file=first_call)
+            remaining = max(0, int(round(self.deadline - now)))
+            self._append_live_log(
+                "FINISH_DENIED",
+                f"count={denied_count} remaining={remaining}s reason={clean_reason}",
+            )
+            return {
+                "ok": True,
+                "finish_status": "ignored",
+                "finish_requested": False,
+                "early_finish": "deny",
+                "reason": clean_reason,
+                "first_denied_at": first_denied_at,
+                "denied_count": denied_count,
+                "anchor": anchor_copy,
+            }
         record = {
             "ts_utc": _utc_log_stamp(now),
             "ts": round(now, 3),
@@ -206,7 +335,11 @@ class Host:
             "competition_deadline_utc": fs_info["competition_deadline_utc"],
             "hours_to_competition_deadline": fs_info["hours_to_deadline"],
             "host_snapshot": self.host_snapshot,
+            "early_finish": self.early_finish,
             "agent_requested_finish": self.agent_requested_finish,
+            "finish_denied_count": self.finish_denied_count,
+            "first_finish_denied_at": self.first_finish_denied_at,
+            "finish_anchor": self.finish_anchor,
             "last_error": self.last_error,
             "diagnostics": sorted(self.diagnostics),
         }

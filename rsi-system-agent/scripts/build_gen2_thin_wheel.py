@@ -55,6 +55,21 @@ def _read_version(src_dir: Path) -> str:
     raise ValueError(f"Could not determine __version__ from {init_py}")
 
 
+def _read_pyproject_version(repo_root: Path) -> str | None:
+    pyproject = repo_root / "packaging" / "gen2_thin" / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    for line in pyproject.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("version"):
+            _, sep, rhs = stripped.partition("=")
+            if sep:
+                ver = rhs.strip().strip("\"'")
+                if ver:
+                    return ver
+    return None
+
+
 def _git_head(repo_root: Path) -> str:
     try:
         return subprocess.check_output(
@@ -106,8 +121,10 @@ import gen2_thin
 from gen2_thin._gpu import SITES, GpuContract, GpuLedger
 from gen2_thin._host import redact_text, identifier
 from gen2_thin._errors import SubmitCircuitBreakerError, SubscriptionAuthError, SearchTransportError
+from gen2_thin.service import EARLY_FINISH_MODES
 from gen2_thin.telemetry_export import extract_pi_usage
 assert "gpu224" in SITES and SITES["gpu224"].vram_tier == "24g"
+assert EARLY_FINISH_MODES == ("allow", "deny")
 assert redact_text("Bearer sk-1234567890abcdef12345") == "Bearer [REDACTED]"
 assert identifier("smoke-01") == "smoke-01"
 assert extract_pi_usage({{"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20}})["input"] == 60
@@ -139,6 +156,13 @@ def build_release(
 ) -> dict:
     """Build deterministic PEP 427 wheel + MANIFEST.json and verify offline import purity."""
     ver = version or _read_version(src_dir)
+    if version is None:
+        pyproject_ver = _read_pyproject_version(repo_root)
+        if pyproject_ver is not None and pyproject_ver != ver:
+            raise ValueError(
+                f"Version mismatch between {src_dir / '__init__.py'} ({ver}) "
+                f"and packaging/gen2_thin/pyproject.toml ({pyproject_ver})"
+            )
     dist_info = f"{PACKAGE_NAME}-{ver}.dist-info"
     wheel_name = f"{PACKAGE_NAME}-{ver}-py3-none-any.whl"
     output_dir = Path(output_dir).resolve()

@@ -1,6 +1,7 @@
 """Native Pi 1.8.0 configuration shared by the Docker box and Host relay."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import re
 
@@ -34,6 +35,23 @@ def is_vision_capable_model(model_id: str | None) -> bool:
     if not isinstance(model_id, str) or not model_id.strip():
         return False
     return bool(VISION_MODEL_RE.search(model_id.strip()))
+
+
+def pi_extensions_sha256(extension_paths=(), *, staged_dir: Path | None = None) -> dict[str, str]:
+    """Return {filename: sha256_hex} for loaded Pi extension files (pure read-only metadata)."""
+    targets = tuple(extension_paths) if extension_paths else DEFAULT_RUNTIME_EXTENSIONS
+    hashes: dict[str, str] = {}
+    for raw in targets:
+        p = Path(raw)
+        candidate = p
+        if not candidate.is_file():
+            if staged_dir is not None and (Path(staged_dir) / p.name).is_file():
+                candidate = Path(staged_dir) / p.name
+            elif (PI_EXTENSIONS_DIR / p.name).is_file():
+                candidate = PI_EXTENSIONS_DIR / p.name
+        if candidate.is_file():
+            hashes[p.name] = sha256(candidate.read_bytes()).hexdigest()
+    return hashes
 RESUME = ("Continue the unfinished work in this saved session. Read /work/NOTES.md and use the existing "
           "evaluation receipts and checkpoints.")
 
@@ -244,14 +262,40 @@ def opening(
     has_dev_brief=False,
     subagent_info=None,
     has_async_runtime=True,
+    early_finish="allow",
 ):
+    if early_finish not in ("allow", "deny"):
+        raise ValueError(f"early_finish must be 'allow' or 'deny', got {early_finish!r}")
+    if early_finish == "deny":
+        exit_clause = (
+            "- You are running autonomously in a headless session until the research deadline. Early exit is disabled "
+            "for this run (`early_finish=deny`); `rsi finish` is ignored and will not end the session — termination "
+            "is governed strictly by the research deadline, model budget exhaustion, or hard infrastructure faults. "
+            "Do not stop to send a conversational progress reply after one step.\n"
+        )
+    else:
+        exit_clause = (
+            "- You are running autonomously in a headless session until the research deadline. Do not stop to send a "
+            "conversational progress reply after one step — keep using tools to iterate until the deadline "
+            "(`rsi finish` is only for terminating early when explicitly warranted by the run contract).\n"
+        )
     instructions = (
         f"{rules}\n\n"
         "## Autonomous Session Contract\n"
         f"- Research stops at Unix time {deadline:.0f} UTC (`rsi status` reports exact remaining seconds).\n"
-        "- You are running autonomously in a headless session until the research deadline. Do not stop to send a "
-        "conversational progress reply after one step — keep using tools to iterate until the deadline, or explicitly "
-        "run `rsi finish --reason \"...\"` if you intentionally want to end the run early.\n"
+        f"{exit_clause}"
+        "- **Submission quota and research time are independent resources**: External submission slots (such as MID "
+        "submission quota) and the remaining research time window are separate budgets. Having no new candidate "
+        "currently worth spending a submission slot does NOT mean you should stop researching. Unused research time "
+        "cannot be banked or recovered — preserve your best verified candidate and use the remaining window to carry "
+        "a falsifiable structural or architectural hypothesis through to full verifiable evaluation; whenever "
+        "recording a negative result, document its coverage scope and verification boundary.\n"
+        "- **Concurrency slots & local 429 handling**: When launching parallel subagents, avoid exceeding available "
+        "concurrency slots in a single wave (keep concurrent gateway subagents at `<= 6` arms to reserve headroom "
+        "for the main controller and retries). If a subagent dies early with zero tool calls due to local "
+        "`429 budget_in_flight`, that is an infrastructure concurrency rejection — NOT a scientific negative result; "
+        "wait for slots to free, perform a bounded re-dispatch, and separate infrastructure 429 failures from true "
+        "negative results in `/work/NOTES.md`.\n"
         f"- Editable start point: `/work/{artifact}` (entry: `{entry}`).\n"
         "- Maintain `/work/NOTES.md` with hypotheses, measured outcomes, candidate IDs, failure causes, and current best checkpoint.\n"
     )
@@ -286,8 +330,9 @@ def opening(
         "- `rsi gpu [--stage cpu|gpu] [--switch <UUID|auto|cpu>]` — check/update GPU lease or mark CPU-only stage\n"
         "- `rsi env freeze` — freeze extra packages installed in `/scratch/venv` to `/work/.gen2/extra-requirements.txt`\n"
         "- `rsi help --reason \"...\" [--blocking]` — send a help request to Host/owner (use only when genuinely blocked)\n"
-        "- `rsi finish [--reason \"...\"]` — explicitly end this autonomous session early\n"
     )
+    if early_finish == "allow":
+        instructions += "- `rsi finish [--reason \"...\"]` — end this autonomous session before the deadline (only when `early_finish=allow`)\n"
     if has_platform:
         instructions += "- `rsi submit --candidate <eval_id> --kind mid` — request asynchronous platform feedback\n"
     return instructions

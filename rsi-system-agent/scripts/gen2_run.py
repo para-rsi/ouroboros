@@ -35,6 +35,7 @@ from integrations.gen2_ops.kaggle_bridge import KaggleBridge
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
 from integrations.gen2_ops.research_tools import WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
+from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
 from integrations.gen2_thin.assets import Assets, record_public_asset
 from integrations.gen2_thin.boundary import DISK4, STATE, disjoint, local_private, private_directory, run_paths, writer
 from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
@@ -59,6 +60,7 @@ from integrations.gen2_thin.executor import (
     Pi,
     is_vision_capable_model,
     opening,
+    pi_extensions_sha256,
 )
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_budget import Pricing, decimal, default_accepted_upstream_models
@@ -74,7 +76,7 @@ from integrations.gen2_thin.telemetry_export import default_telemetry_dir
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
 from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
-from integrations.gen2_thin.service import Host, HostSocket
+from integrations.gen2_thin.service import EARLY_FINISH_MODES, Host, HostSocket
 from integrations.gen2_thin.snapshot import create_host_snapshot, snapshot_env
 from integrations.gen2_thin import traffic
 from scripts.gen2_cluster_supervisor import thin_box_sockets
@@ -241,6 +243,8 @@ def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=No
             fallback = gateway(args.fallback_gateway_env, args.auth_header)
     else:
         transport = gateway(args.gateway_env_file, args.auth_header)
+    if getattr(args, "early_finish", "allow") != "allow":
+        policy["early_finish"] = args.early_finish
     if subagent_route is not None:
         sub_transport = gateway(subagent_route["gateway_env"], subagent_route["auth_header"])
         model_gateways = {
@@ -549,6 +553,8 @@ def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(),
     for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
         path = getattr(args, name)
         policy[name] = str(path.resolve()) if path else None
+    if getattr(args, "early_finish", "allow") != "allow":
+        policy["early_finish"] = args.early_finish
     if subagent_route is not None:
         policy["subagent_upstream"] = subagent_route["upstream"]
         policy["subagent_gateway_env"] = str(subagent_route["gateway_env"].resolve())
@@ -743,6 +749,7 @@ def run(args):
         runtime_extensions = resolve_runtime_extensions()
         all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
         ext_dir, extensions = stage_extensions(all_ext_sources, run)
+        ext_hashes = pi_extensions_sha256(all_ext_sources)
         policy = frozen_policy(
             args, private, resume=args.resume, resolved_vision=resolved_vision,
             resolved_skills=resolved_skills, subagent_model=subagent_model,
@@ -801,6 +808,7 @@ def run(args):
                     has_gm_memo=True, has_dev_brief=has_dev_brief,
                     subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
                     has_async_runtime=bool(runtime_extensions),
+                    early_finish=args.early_finish,
                 ),
             )
         session = existing["session_id"] if existing else str(uuid4())
@@ -833,6 +841,9 @@ def run(args):
             "subagent_api": subagent_route["api"] if subagent_route else None,
             "allowed_models": list(pi.configured_models()),
             "extensions": list(extensions),
+            "gen2_thin_version": GEN2_THIN_VERSION,
+            "early_finish": args.early_finish,
+            "pi_extensions_sha256": ext_hashes,
             "skills": list(container_skills),
             "has_gm_memo": True,
             "has_dev_brief": has_dev_brief,
@@ -874,6 +885,9 @@ def run(args):
                                           session_id=session, research_end=research_end, submission_end=submission_end,
                                           direction=direction, box_stopped=True, phase="starting", t0=t0,
                                           baseline_source=str(source.resolve()),
+                                          gen2_thin_version=GEN2_THIN_VERSION,
+                                          early_finish=args.early_finish,
+                                          pi_extensions_sha256=ext_hashes,
                                           competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta))
         else:
             t0 = existing["t0"]
@@ -920,7 +934,8 @@ def run(args):
         stack.callback(dr_manager.close)
         host = Host(run, private, evals, submissions, assets, research_end, direction,
                     live=args.mode == "live", search=search, budget=budget, submission_end=submission_end,
-                    dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta)
+                    dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta,
+                    early_finish=args.early_finish)
         host.task_type = binding.task.type if binding else args.task
         host_ref["host"] = host
         dr_manager.on_error = host.record_tool_error
@@ -1040,6 +1055,8 @@ def build_parser():
                         help="Seconds before research_end when new eval intake closes (default: 30.0)")
     parser.add_argument("--eval-concurrency", type=int, default=2)
     parser.add_argument("--crash-limit", type=int, default=2)
+    parser.add_argument("--early-finish", choices=EARLY_FINISH_MODES, default="allow",
+                        help="Session early-finish contract: 'allow' (default) or 'deny' (ignore rsi finish and record finish_anchor)")
     parser.add_argument("--cpus", type=int, default=16)
     parser.add_argument("--memory-gib", type=int, default=64)
     parser.add_argument("--shm-gib", type=int, default=16)

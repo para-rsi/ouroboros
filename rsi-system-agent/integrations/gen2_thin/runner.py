@@ -10,9 +10,11 @@ import subprocess
 import time
 from uuid import uuid4
 
+from . import __version__
 from ._host import read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
+from .executor import pi_extensions_sha256
 from .progress import ProgressTracker, delivery_passed
 from .trajectory import assemble_trajectory
 
@@ -153,9 +155,16 @@ class Runner:
         self.scratch = Path(self.state["scratch"]) if self.state.get("scratch") else None
         self.idle = None
         self.log_offset = 0
-        self.started_at = time.time()
+        self.started_at = getattr(host, "started_at", time.time())
         self.last_gpu_stats = None
         self._last_restore_mtime = 0.0
+        self.state["gen2_thin_version"] = __version__
+        self.state["early_finish"] = getattr(host, "early_finish", self.state.get("early_finish", "allow"))
+        if not self.state.get("pi_extensions_sha256"):
+            self.state["pi_extensions_sha256"] = pi_extensions_sha256(
+                getattr(pi, "extensions", ()),
+                staged_dir=Path(host.run) / "public-extensions",
+            )
         self.progress = ProgressTracker(host.run, host.private, started_at=self.started_at, direction=host.direction)
         self.host.active_workload_check = lambda: self.docker.active_jobs(self.host.container)
 
@@ -227,9 +236,27 @@ class Runner:
                 started_at=self.started_at,
             )
 
+    def _sync_host_finish_state(self):
+        if getattr(self.host, "finish_anchor", None) is not None:
+            self.state["finish_anchor"] = self.host.finish_anchor
+        denied = getattr(self.host, "finish_denied_count", 0)
+        if isinstance(denied, int) and denied > 0:
+            self.state["finish_denied_count"] = denied
+        first_at = getattr(self.host, "first_finish_denied_at", None)
+        if first_at is not None:
+            self.state["first_finish_denied_at"] = first_at
+
     def persist(self, **fields):
-        self.state.update(fields)
-        write_object(self.path, self.state)
+        lock = getattr(self.host, "lock", None)
+        if lock is not None:
+            with lock:
+                self._sync_host_finish_state()
+                self.state.update(fields)
+                write_object(self.path, self.state)
+        else:
+            self._sync_host_finish_state()
+            self.state.update(fields)
+            write_object(self.path, self.state)
 
     def stop(self, reason, *, before_remove=None):
         container = self.host.container or self.name
@@ -322,6 +349,14 @@ class Runner:
             else "none"
         )
         scored = int((status.get("eval_queue") or {}).get("scored", 0))
+        if getattr(self.host, "early_finish", "allow") == "deny":
+            return (
+                f"Your session paused with {mins}m remaining before the research deadline "
+                f"(best dev score: {best}; scored evals: {scored}). "
+                f"early_finish=deny is active for this run (remaining {mins} min); do not stop early — "
+                "preserve your best verified candidate and use the remaining research window to pursue a "
+                "falsifiable structural or architectural hypothesis to full verifiable evaluation."
+            )
         return (
             f"Your session paused with {mins}m remaining before the research deadline "
             f"(best dev score: {best}; scored evals: {scored}). "
@@ -509,6 +544,8 @@ class Runner:
                         self.persist(consecutive_empty_exits=consecutive_empty_exits)
                         if consecutive_empty_exits >= 3:
                             reason = "repeated_idle_exit"
+                            if getattr(self.host, "finish_denied_count", 0) > 0:
+                                self.persist(denied_then_idle_exit=True)
                             if hasattr(self.host, "degrade"):
                                 self.host.degrade("repeated_idle_exit")
                             break
