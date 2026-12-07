@@ -30,7 +30,7 @@ from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import EARLY_FINISH_MODES, Host, HostSocket
 from integrations.gen2_thin.traffic import format_probe_delivery
-from scripts.gen2_run import frozen_policy, parse_and_validate_args
+from scripts.gen2_run import budget_route, frozen_policy, parse_and_validate_args
 
 V010_ASYNC_RUNTIME_SHA256 = "779560536c250fd3efa20fe1d30c784daadfbf06306d9acb63963958e8900002"
 
@@ -584,3 +584,45 @@ def test_version_and_async_runtime_hash_match_v010_baseline():
         by_path = {row["path"]: row["sha256"] for row in doc["files"]}
         assert by_path["gen2_thin/pi_extensions/async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
         assert hashes["async-runtime.ts"] == by_path["gen2_thin/pi_extensions/async-runtime.ts"]
+
+
+def test_budget_route_with_early_finish_deny(tmp_path):
+    """Regression: budget_route() must not reference undefined `policy` when --early-finish deny is set."""
+    args = SimpleNamespace(
+        state_root=tmp_path / "state",
+        auth_mode="subscription",
+        auth_header="bearer",
+        early_finish="deny",
+        quota_policy="pause",
+        quota_limit=95.0,
+        gateway_env_file=None,
+        fallback_gateway_env=None,
+    )
+    pricing = dict(
+        model="gpt-6.2-astra",
+        context_window=272000,
+        max_output_tokens=32768,
+        input_per_million="0",
+        output_per_million="0",
+        cached_input_per_million="0",
+        cache_write_per_million="0",
+        image_tokens_upper=2048,
+    )
+    config = dict(
+        account="test-acct",
+        max_requests=100,
+        max_cost_usd="0",
+        account_max_cost_usd="0",
+        max_in_flight=4,
+        account_max_in_flight=8,
+        pricing=pricing,
+    )
+    fixture = object()
+    budget, transport, subscription, fallback, model_gateways = budget_route(
+        args, "run-deny-test", time.time() + 3600, config, fixture=fixture,
+    )
+    assert transport is fixture
+    assert subscription is None
+    assert fallback is None
+    assert model_gateways is None
+    assert budget.run_id == "run-deny-test"

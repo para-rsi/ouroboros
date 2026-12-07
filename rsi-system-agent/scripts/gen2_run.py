@@ -243,8 +243,6 @@ def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=No
             fallback = gateway(args.fallback_gateway_env, args.auth_header)
     else:
         transport = gateway(args.gateway_env_file, args.auth_header)
-    if getattr(args, "early_finish", "allow") != "allow":
-        policy["early_finish"] = args.early_finish
     if subagent_route is not None:
         sub_transport = gateway(subagent_route["gateway_env"], subagent_route["auth_header"])
         model_gateways = {
