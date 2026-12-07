@@ -568,6 +568,32 @@ def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(),
     return policy
 
 
+def platform_consumer_join_timeout(bridge, *, now=None) -> float:
+    """Compute bounded join timeout covering in-flight CSV, direct-ZIP, or Type C operations."""
+    if bridge is None:
+        return 30.0
+    now_ts = time.time() if now is None else float(now)
+    active_deadline = getattr(bridge, "active_op_deadline", None)
+    if type(active_deadline) in (int, float) and math.isfinite(active_deadline):
+        return max(60.0, max(0.0, float(active_deadline) - now_ts) + 30.0)
+    task_type = getattr(getattr(bridge, "task", None), "type", None)
+    plat = getattr(bridge, "platform", None)
+    if task_type == "direct_zip":
+        op_limit = float(getattr(plat, "direct_zip_submit_timeout", 300.0))
+    elif task_type == "type_c":
+        op_limit = max(
+            float(getattr(plat, "create_dataset_timeout", 900.0)),
+            float(getattr(plat, "push_kernel_timeout", 180.0)),
+            float(getattr(plat, "csv_submit_timeout", 120.0)),
+        )
+        submission_end = getattr(bridge, "submission_end", None)
+        if type(submission_end) in (int, float) and math.isfinite(submission_end) and now_ts < float(submission_end):
+            op_limit = min(op_limit, max(5.0, float(submission_end) - now_ts) + 30.0)
+    else:
+        op_limit = float(getattr(plat, "csv_submit_timeout", 120.0))
+    return max(60.0, op_limit + 30.0)
+
+
 def reconcile_platform(run_id, args):
     gpu16_only()
     private = private_directory(args.state_root / identifier(run_id))
@@ -996,15 +1022,7 @@ def run(args):
                 summary["closeout"] = closeout
             return summary
         finally:
-            if bridge is not None:
-                submit_limit = (
-                    getattr(bridge.platform, "direct_zip_submit_timeout", 300.0)
-                    if bridge.task.type == "direct_zip"
-                    else getattr(bridge.platform, "csv_submit_timeout", 120.0)
-                )
-                join_timeout = max(60.0, float(submit_limit) + 30.0)
-            else:
-                join_timeout = 30.0
+            join_timeout = platform_consumer_join_timeout(bridge)
             submissions.stopped.set()
             consumer.join(timeout=join_timeout)
             if not consumer.is_alive():

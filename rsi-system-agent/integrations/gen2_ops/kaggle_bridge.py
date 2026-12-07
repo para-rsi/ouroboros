@@ -15,6 +15,10 @@ from .kaggle_task import DIRECTIONS, utc_epoch
 
 STAGES = {'queued': 3600, 'dataset_wait': 7200, 'kernel_wait': 39600, 'submit': 3600, 'score_wait': 21600}
 TERMINAL = {'scored', 'failed'}
+MAX_PUSH_KERNEL_ATTEMPTS = 3
+PUSH_KERNEL_RETRY_BASE_SEC = 30.0
+MAX_CREATE_DATASET_ATTEMPTS = 3
+CREATE_DATASET_RETRY_BASE_SEC = 30.0
 
 
 class PlatformRejected(ValueError):
@@ -59,14 +63,21 @@ def normalize_quota(raw, competition, account, reserve_final):
     return view
 
 
+class _StageTimedOut(Exception):
+    """Internal signal that the current stage exceeded its timeout before a write started."""
+
+
 class KaggleBridge:
     def __init__(self, run, binding, platform, *, approvals=None, account_state=None, clock=time.time,
-                 allow_test_account_final=False, research_end=None, submission_end=None):
+                 allow_test_account_final=False, research_end=None, submission_end=None,
+                 write_blocked=None):
         self.run = Path(run).resolve()
         self.host = self.run / 'host'
         self.binding, self.task, self.platform = binding, binding.task, platform
         self.policy, self.clock = self.task.accounts, clock
         self.allow_test_account_final = bool(allow_test_account_final)
+        self.write_blocked = write_blocked
+        self.active_op_deadline = None
         self.research_end = (
             min(self.task.research_end, float(research_end))
             if research_end is not None else self.task.research_end
@@ -106,7 +117,7 @@ class KaggleBridge:
         return source, digest(source)
 
     def find_same_account_attempt(self, account, artifact_sha, *, exclude_id=None):
-        """Find an existing non-failed same-account submission (mid or final) for identical content bytes."""
+        """Find an existing active or submitted same-account attempt (mid or final) for identical content bytes."""
         acct = str(account).lower()
         matches = [
             other for other in self._rows()
@@ -115,6 +126,11 @@ class KaggleBridge:
             and other['competition'] == self.task.competition
             and other['artifact_sha'] == artifact_sha
             and other['phase'] != 'failed'
+            and not (
+                other['phase'] == 'stalled_timeout'
+                and not other.get('submit_attempted')
+                and not other.get('ref')
+            )
         ]
         if not matches:
             return None
@@ -132,7 +148,12 @@ class KaggleBridge:
         matches.sort(key=lambda r: (rank.get(r['phase'], 9), r.get('created_at', 0.0)))
         return matches[0]
 
+    def _ensure_writes_allowed(self):
+        if callable(self.write_blocked) and self.write_blocked():
+            raise PermissionError('submit_circuit_breaker_open')
+
     def enqueue(self, candidate_id, submission_kind, identity, prediction_ref=None, *, account=None):
+        self._ensure_writes_allowed()
         candidate = identifier(candidate_id)
         account = (account or self.policy.selected_account).lower()
         if account not in self.policy.accounts or submission_kind not in ('mid', 'final'):
@@ -163,7 +184,18 @@ class KaggleBridge:
                     'reused_existing': not same_kind,
                 }
             if path.exists():
-                return {'status': 'already_queued', 'id': delivery_id, 'candidate_id': candidate, 'artifact_sha': sha}
+                prior = read_object(path, 'Kaggle outbox item')
+                reply = {
+                    'status': 'already_queued',
+                    'id': delivery_id,
+                    'candidate_id': prior.get('candidate_id', candidate),
+                    'artifact_sha': sha,
+                    'phase': prior.get('phase'),
+                    'ref': prior.get('ref'),
+                }
+                if prior.get('failure'):
+                    reply['failure'] = prior['failure']
+                return reply
             if self.task.type in ('csv', 'direct_zip'):
                 target = self.outbox / delivery_id / self.task.submission_filename
                 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -213,6 +245,7 @@ class KaggleBridge:
         return normalize_quota(raw, self.task.competition, name, self.policy.reserve_final)
 
     def _check_write(self, row, *, pending=0):
+        self._ensure_writes_allowed()
         if self.clock() >= self.submission_end:
             raise PermissionError('submission_deadline_elapsed')
         self._approval(row)
@@ -243,6 +276,8 @@ class KaggleBridge:
     def _phase(self, row, phase, **fields):
         row.update(phase=phase, phase_started_at=self.clock(), **fields)
         row.pop('blocked_reason', None)
+        row.pop('create_dataset_next_retry_at', None)
+        row.pop('push_kernel_next_retry_at', None)
         if phase != 'failed':
             row.pop('last_poll_error', None)
             row.pop('last_poll_error_detail', None)
@@ -251,28 +286,405 @@ class KaggleBridge:
         if phase in ('score_wait', 'scored', 'failed'):
             row.pop('reconcile_pending', None)
 
-    def _mutate(self, path, row, operation):
+    @staticmethod
+    def _attempt_count(row, count_key, marker_key):
+        raw = row.get(count_key)
+        if type(raw) is int and raw >= 0:
+            return raw
+        return 1 if row.get(marker_key) else 0
+
+    @staticmethod
+    def _retry_delay(attempts, base_sec):
+        return float(base_sec) * (2 ** max(0, attempts - 1))
+
+    def _stage_timed_out(self, row, stage):
+        return self.clock() - row['phase_started_at'] >= self.timeouts[stage]
+
+    def _write_payload(self, row, operation):
+        remaining = max(5.0, self.submission_end - self.clock())
+        payload = {**row, '_write_timeout_sec': remaining}
+        if operation == 'submit':
+            payload['_submit_timeout_sec'] = remaining
+        return payload
+
+    def _call_tracked(self, operation, payload):
+        timeout_fn = getattr(self.platform, '_timeout_for', None)
+        if callable(timeout_fn):
+            est = float(timeout_fn(operation, payload))
+            self.active_op_deadline = self.clock() + est
+        try:
+            return self.platform.call(operation, payload)
+        finally:
+            self.active_op_deadline = None
+
+    def _stage_tracked(self, row):
+        payload = self._write_payload(row, 'stage')
+        timeout_fn = getattr(self.platform, '_timeout_for', None)
+        if callable(timeout_fn):
+            est = float(timeout_fn('stage', payload))
+            self.active_op_deadline = self.clock() + est
+        try:
+            return dict(self.platform.stage(payload, self.binding))
+        finally:
+            self.active_op_deadline = None
+
+    def _record_write_failure(self, row, *, attempts, max_attempts, base_sec, error_key, retry_key,
+                              error_text, poll_error=True):
+        row[error_key] = error_text
+        if poll_error:
+            row['last_poll_error'] = 'platform_or_storage_unavailable'
+            row['last_poll_error_detail'] = error_text
+        else:
+            row.pop('last_poll_error', None)
+            row.pop('last_poll_error_detail', None)
+        if attempts < max_attempts:
+            row[retry_key] = self.clock() + self._retry_delay(attempts, base_sec)
+        else:
+            # Keep a confirmation grace floor so post-timeout invisibility does not fail prematurely.
+            row[retry_key] = self.clock() + float(base_sec)
+
+    def _mutate(self, path, row, operation, *, max_attempts=1, base_sec=None, stage=None):
         marker = operation + '_attempted'
-        if row.get(marker):
+        count_key = operation + '_attempts'
+        attempts = self._attempt_count(row, count_key, marker)
+        if attempts >= max_attempts:
             raise RuntimeError('platform write already attempted')
         self._check_write(row)
-        row[marker] = self.clock()
+        if self.clock() >= self.submission_end:
+            raise PermissionError('submission_deadline_elapsed')
+        if stage and self._stage_timed_out(row, stage):
+            self._phase(row, 'stalled_timeout', reconcile_phase=stage)
+            raise _StageTimedOut
+        now = self.clock()
+        next_attempt = attempts + 1
+        row[marker] = now
+        row[count_key] = next_attempt
+        if base_sec is not None:
+            delay = self._retry_delay(next_attempt, base_sec) if next_attempt < max_attempts else float(base_sec)
+            row[operation + '_next_retry_at'] = now + delay
+        else:
+            row.pop(operation + '_next_retry_at', None)
+        row.pop('blocked_reason', None)
         write_object(path, row)
-        return self.platform.call(operation, row)
+        return self._call_tracked(operation, self._write_payload(row, operation))
 
-    def _tick(self, path, row):
+    def _handle_dataset_wait(self, path, row, *, stalled, readonly=False):
+        attempts = self._attempt_count(row, 'create_dataset_attempts', 'create_dataset_attempted')
+        just_created = False
+        if attempts == 0:
+            if stalled:
+                self._phase(row, 'failed', failure='dataset_wait_stalled_before_create')
+                return
+            if readonly:
+                return
+            try:
+                create_res = self._mutate(
+                    path,
+                    row,
+                    'create_dataset',
+                    max_attempts=MAX_CREATE_DATASET_ATTEMPTS,
+                    base_sec=CREATE_DATASET_RETRY_BASE_SEC,
+                    stage='dataset_wait',
+                )
+            except _StageTimedOut:
+                return
+            except PermissionError:
+                raise
+            except (PlatformUnavailable, OSError, TimeoutError) as error:
+                self._record_write_failure(
+                    row,
+                    attempts=1,
+                    max_attempts=MAX_CREATE_DATASET_ATTEMPTS,
+                    base_sec=CREATE_DATASET_RETRY_BASE_SEC,
+                    error_key='last_create_dataset_error',
+                    retry_key='create_dataset_next_retry_at',
+                    error_text=f'{type(error).__name__}: {error}',
+                )
+                return
+            attempts = 1
+            just_created = True
+            row['dataset_confirmed'] = self.clock()
+            if isinstance(create_res, dict) and create_res.get('dataset_id'):
+                row['dataset_id'] = create_res['dataset_id']
+            row.pop('last_create_dataset_error', None)
+            row.pop('create_dataset_next_retry_at', None)
+            write_object(path, row)
+
+        result = self.platform.call('dataset_status', row)
+        status = result['status']
+        if isinstance(result, dict) and result.get('dataset_id'):
+            row['dataset_id'] = result['dataset_id']
+        if status == 'failed':
+            raise PlatformRejected('dataset_failed')
+        if status == 'ready':
+            row['dataset_confirmed'] = row.get('dataset_confirmed') or self.clock()
+            row.pop('last_create_dataset_error', None)
+            row.pop('create_dataset_next_retry_at', None)
+            if stalled:
+                self._phase(row, 'failed', failure='dataset_wait_stalled_before_kernel_push')
+                return
+            self._phase(row, 'kernel_wait')
+            return
+        if status == 'pending':
+            if not row.get('dataset_confirmed'):
+                row['dataset_confirmed'] = self.clock()
+            row.pop('last_create_dataset_error', None)
+            row.pop('create_dataset_next_retry_at', None)
+            row.pop('last_poll_error', None)
+            row.pop('last_poll_error_detail', None)
+            write_object(path, row)
+            return
+        if status != 'absent':
+            return
+        if row.get('dataset_confirmed'):
+            # Positive evidence already confirmed creation; do not overwrite with negative probe or recreate.
+            return
+
+        row.pop('last_poll_error', None)
+        row.pop('last_poll_error_detail', None)
+        probe_reason = str(result.get('reason') or 'dataset_not_found')
+        if stalled:
+            last_err = row.get('last_create_dataset_error') or probe_reason
+            self._phase(
+                row,
+                'failed',
+                failure='dataset_wait_stalled_absent',
+                failure_detail=f'attempts={attempts}; remote={probe_reason}; last_error={last_err}',
+            )
+            return
+        if just_created:
+            row['last_create_dataset_error'] = probe_reason
+            if attempts < MAX_CREATE_DATASET_ATTEMPTS:
+                row['create_dataset_next_retry_at'] = self.clock() + self._retry_delay(
+                    attempts, CREATE_DATASET_RETRY_BASE_SEC
+                )
+            return
+        next_retry_at = row.get('create_dataset_next_retry_at')
+        if attempts >= MAX_CREATE_DATASET_ATTEMPTS:
+            if type(next_retry_at) in (int, float) and self.clock() < next_retry_at:
+                row['last_create_dataset_error'] = row.get('last_create_dataset_error') or probe_reason
+                return
+            last_err = row.get('last_create_dataset_error') or probe_reason
+            self._phase(
+                row,
+                'failed',
+                failure='dataset_create_exhausted',
+                failure_detail=f'attempts={attempts}; remote={probe_reason}; last_error={last_err}',
+            )
+            return
+        if readonly:
+            return
+        if type(next_retry_at) in (int, float) and self.clock() < next_retry_at:
+            row['last_create_dataset_error'] = row.get('last_create_dataset_error') or probe_reason
+            return
+        try:
+            create_res = self._mutate(
+                path,
+                row,
+                'create_dataset',
+                max_attempts=MAX_CREATE_DATASET_ATTEMPTS,
+                base_sec=CREATE_DATASET_RETRY_BASE_SEC,
+                stage='dataset_wait',
+            )
+        except _StageTimedOut:
+            return
+        except PermissionError:
+            raise
+        except (PlatformUnavailable, OSError, TimeoutError) as error:
+            self._record_write_failure(
+                row,
+                attempts=attempts + 1,
+                max_attempts=MAX_CREATE_DATASET_ATTEMPTS,
+                base_sec=CREATE_DATASET_RETRY_BASE_SEC,
+                error_key='last_create_dataset_error',
+                retry_key='create_dataset_next_retry_at',
+                error_text=f'{type(error).__name__}: {error}',
+            )
+            return
+        row['dataset_confirmed'] = self.clock()
+        if isinstance(create_res, dict) and create_res.get('dataset_id'):
+            row['dataset_id'] = create_res['dataset_id']
+        row.pop('last_create_dataset_error', None)
+        row.pop('create_dataset_next_retry_at', None)
+        write_object(path, row)
+
+    def _handle_kernel_wait(self, path, row, *, stalled, readonly=False):
+        attempts = self._attempt_count(row, 'push_kernel_attempts', 'push_kernel_attempted')
+        if attempts == 0:
+            if stalled:
+                self._phase(row, 'failed', failure='kernel_wait_stalled_before_push')
+                return
+            if readonly:
+                return
+            try:
+                result = self._mutate(
+                    path,
+                    row,
+                    'push_kernel',
+                    max_attempts=MAX_PUSH_KERNEL_ATTEMPTS,
+                    base_sec=PUSH_KERNEL_RETRY_BASE_SEC,
+                    stage='kernel_wait',
+                )
+            except _StageTimedOut:
+                return
+            except PermissionError:
+                raise
+            except (PlatformUnavailable, OSError, TimeoutError) as error:
+                self._record_write_failure(
+                    row,
+                    attempts=1,
+                    max_attempts=MAX_PUSH_KERNEL_ATTEMPTS,
+                    base_sec=PUSH_KERNEL_RETRY_BASE_SEC,
+                    error_key='last_push_error',
+                    retry_key='push_kernel_next_retry_at',
+                    error_text=f'{type(error).__name__}: {error}',
+                )
+                return
+            if isinstance(result, dict) and result.get('kernel_id'):
+                row['kernel_id'] = result['kernel_id']
+            pushed_version = result.get('version') if isinstance(result, dict) else None
+            if type(pushed_version) is int and pushed_version > 0:
+                row['kernel_version'] = pushed_version
+                row.pop('last_push_error', None)
+                row.pop('push_kernel_next_retry_at', None)
+                write_object(path, row)
+            else:
+                self._record_write_failure(
+                    row,
+                    attempts=1,
+                    max_attempts=MAX_PUSH_KERNEL_ATTEMPTS,
+                    base_sec=PUSH_KERNEL_RETRY_BASE_SEC,
+                    error_key='last_push_error',
+                    retry_key='push_kernel_next_retry_at',
+                    error_text='push_kernel_returned_no_version',
+                    poll_error=False,
+                )
+                return
+            attempts = 1
+
+        result = self.platform.call('kernel_status', row)
+        if isinstance(result, dict) and result.get('kernel_id'):
+            row['kernel_id'] = result['kernel_id']
+        status = result.get('status')
+        version = result.get('version')
+        if type(version) is int and version > 0:
+            if row.setdefault('kernel_version', version) != version:
+                raise PlatformRejected('platform_kernel_version_changed')
+            row.pop('last_push_error', None)
+            row.pop('push_kernel_next_retry_at', None)
+            row.pop('last_poll_error', None)
+            row.pop('last_poll_error_detail', None)
+            write_object(path, row)
+            if status == 'failed':
+                raise PlatformRejected('kernel_failed')
+            if status == 'ready' and result.get('filename') == row['filename']:
+                if stalled:
+                    self._phase(row, 'failed', failure='kernel_wait_stalled_before_submit')
+                    return
+                self._phase(row, 'submit')
+            return
+
+        if status not in ('absent', 'unversioned'):
+            return
+        if row.get('kernel_version'):
+            return
+
+        row.pop('last_poll_error', None)
+        row.pop('last_poll_error_detail', None)
+        probe_reason = str(result.get('reason') or (
+            'kernel_draft_no_version' if status == 'unversioned' else 'kernel_not_found'
+        ))
+        if stalled:
+            last_err = row.get('last_push_error') or probe_reason
+            self._phase(
+                row,
+                'failed',
+                failure='kernel_wait_stalled_no_version',
+                failure_detail=f'attempts={attempts}; remote={probe_reason}; last_error={last_err}',
+            )
+            return
+        next_retry_at = row.get('push_kernel_next_retry_at')
+        if attempts >= MAX_PUSH_KERNEL_ATTEMPTS:
+            if status == 'absent' and type(next_retry_at) in (int, float) and self.clock() < next_retry_at:
+                row['last_push_error'] = row.get('last_push_error') or probe_reason
+                return
+            last_err = row.get('last_push_error') or probe_reason
+            self._phase(
+                row,
+                'failed',
+                failure='kernel_push_exhausted_no_version',
+                failure_detail=f'attempts={attempts}; remote={probe_reason}; last_error={last_err}',
+            )
+            return
+        if readonly:
+            return
+        if type(next_retry_at) in (int, float) and self.clock() < next_retry_at:
+            row['last_push_error'] = row.get('last_push_error') or probe_reason
+            return
+
+        try:
+            push_result = self._mutate(
+                path,
+                row,
+                'push_kernel',
+                max_attempts=MAX_PUSH_KERNEL_ATTEMPTS,
+                base_sec=PUSH_KERNEL_RETRY_BASE_SEC,
+                stage='kernel_wait',
+            )
+        except _StageTimedOut:
+            return
+        except PermissionError:
+            raise
+        except (PlatformUnavailable, OSError, TimeoutError) as error:
+            self._record_write_failure(
+                row,
+                attempts=attempts + 1,
+                max_attempts=MAX_PUSH_KERNEL_ATTEMPTS,
+                base_sec=PUSH_KERNEL_RETRY_BASE_SEC,
+                error_key='last_push_error',
+                retry_key='push_kernel_next_retry_at',
+                error_text=f'{type(error).__name__}: {error}',
+            )
+            return
+        if isinstance(push_result, dict) and push_result.get('kernel_id'):
+            row['kernel_id'] = push_result['kernel_id']
+        pushed_version = push_result.get('version') if isinstance(push_result, dict) else None
+        if type(pushed_version) is int and pushed_version > 0:
+            row['kernel_version'] = pushed_version
+            row.pop('last_push_error', None)
+            row.pop('push_kernel_next_retry_at', None)
+            row.pop('last_poll_error', None)
+            row.pop('last_poll_error_detail', None)
+            write_object(path, row)
+        else:
+            self._record_write_failure(
+                row,
+                attempts=attempts + 1,
+                max_attempts=MAX_PUSH_KERNEL_ATTEMPTS,
+                base_sec=PUSH_KERNEL_RETRY_BASE_SEC,
+                error_key='last_push_error',
+                retry_key='push_kernel_next_retry_at',
+                error_text='push_kernel_returned_no_version',
+                poll_error=False,
+            )
+
+    def _tick(self, path, row, *, readonly=False):
         phase = row['phase']
         if phase in TERMINAL:
             return
         stalled = phase == 'stalled_timeout'
-        if not stalled and self.clock() - row['phase_started_at'] >= self.timeouts[phase]:
+        if not stalled and self._stage_timed_out(row, phase):
             self._phase(row, 'stalled_timeout', reconcile_phase=phase)
             return
         if stalled:
             phase = row['reconcile_phase']
         if phase == 'queued':
-            if stalled or self.clock() >= self.submission_end:
+            if stalled:
+                self._phase(row, 'failed', failure='queued_stalled_before_upload')
                 return
+            if readonly or self.clock() >= self.submission_end:
+                return
+            self._ensure_writes_allowed()
             if row['type'] in ('csv', 'direct_zip'):
                 self._phase(row, 'submit')
             else:
@@ -285,50 +697,34 @@ class KaggleBridge:
                     or (row.get('dataset_dir') and not row.get('dataset_dir_sha'))
                 )
                 if needs_stage:
-                    staged = dict(self.platform.stage(row, self.binding))
+                    staged = self._stage_tracked(row)
                     for name in ('dataset_dir', 'kernel_dir'):
                         if staged.get(name):
                             staged[name + '_sha'] = artifact_hash(Path(staged[name]))
                     row.update(staged)
-                if self.platform.call('visibility', row).get('status') != 'ready':
+                if self._call_tracked('visibility', self._write_payload(row, 'visibility')).get('status') != 'ready':
                     raise PlatformRejected('external_source_inaccessible')
+                if self._stage_timed_out(row, 'queued'):
+                    self._phase(row, 'stalled_timeout', reconcile_phase='queued')
+                    return
                 self._phase(row, 'dataset_wait' if row.get('dataset_ref') else 'kernel_wait')
         elif phase == 'dataset_wait':
-            if not row.get('create_dataset_attempted') and not stalled:
-                self._mutate(path, row, 'create_dataset')
-            if row.get('create_dataset_attempted'):
-                result = self.platform.call('dataset_status', row)
-                if result['status'] == 'failed':
-                    raise PlatformRejected('dataset_failed')
-                if result['status'] == 'ready':
-                    self._phase(row, 'kernel_wait')
+            self._handle_dataset_wait(path, row, stalled=stalled, readonly=readonly)
         elif phase == 'kernel_wait':
-            if not row.get('push_kernel_attempted') and not stalled:
-                result = self._mutate(path, row, 'push_kernel')
-                if type(result.get('version')) is int and result['version'] > 0:
-                    row['kernel_version'] = result['version']
-                    write_object(path, row)
-            if row.get('push_kernel_attempted'):
-                result = self.platform.call('kernel_status', row)
-                version = result.get('version')
-                if type(version) is not int or version <= 0:
-                    return
-                if row.setdefault('kernel_version', version) != version:
-                    raise PlatformRejected('platform_kernel_version_changed')
-                if result['status'] == 'failed':
-                    raise PlatformRejected('kernel_failed')
-                if result['status'] == 'ready' and result.get('filename') == row['filename']:
-                    self._phase(row, 'submit')
+            self._handle_kernel_wait(path, row, stalled=stalled, readonly=readonly)
         elif phase == 'submit':
-            self._submit(path, row, readonly=stalled)
+            self._submit(path, row, readonly=stalled or readonly, stalled=stalled)
         elif phase == 'score_wait':
             self._score(row)
 
-    def _submit(self, path, row, *, readonly=False):
+    def _submit(self, path, row, *, readonly=False, stalled=False):
         if row.get('submit_attempted'):
             existing = self.platform.call('reconcile', row)
             if existing.get('ref'):
                 self._phase(row, 'score_wait', ref=str(existing['ref']))
+            return
+        if stalled:
+            self._phase(row, 'failed', failure='submit_stalled_before_attempt')
             return
         if readonly:
             return
@@ -354,18 +750,29 @@ class KaggleBridge:
             self._check_write(row, pending=len(claims.keys() - {row['id']}))
             if row['type'] == 'type_c':
                 result = self.platform.call('kernel_status', row)
-                if (result.get('version'), result.get('status'), result.get('filename')) != (
-                        row['kernel_version'], 'ready', row['filename']):
-                    raise PlatformRejected('specific_kernel_output_unavailable')
+                version = result.get('version')
+                status = result.get('status')
+                if type(version) is int and version > 0 and version != row['kernel_version']:
+                    raise PlatformRejected('platform_kernel_version_changed')
+                if status == 'failed':
+                    raise PlatformRejected('kernel_failed')
+                if status == 'ready':
+                    if result.get('filename') != row['filename']:
+                        raise PlatformRejected('specific_kernel_output_unavailable')
+                else:
+                    raise PlatformUnavailable('kernel_output_not_ready_for_submit')
             self._approval(row)
             if self.clock() >= self.submission_end:
                 raise PermissionError('submission_deadline_elapsed')
+            if self._stage_timed_out(row, 'submit'):
+                self._phase(row, 'stalled_timeout', reconcile_phase='submit')
+                return
             claims[row['id']] = row['message']
             write_object(account_file, claims)
             row['submit_attempted'] = self.clock()
             write_object(path, row)
-            submit_payload = {**row, '_submit_timeout_sec': max(5.0, self.submission_end - self.clock())}
-            result = self.platform.call('submit', submit_payload)
+            submit_payload = self._write_payload(row, 'submit')
+            result = self._call_tracked('submit', submit_payload)
             if result.get('status') == 'failed_pre_create' or result.get('pre_create_failed') is True:
                 claims.pop(row['id'], None)
                 write_object(account_file, claims)
@@ -394,13 +801,14 @@ class KaggleBridge:
                 raise PlatformRejected('platform_score_not_finite')
             self._phase(row, 'scored', public_score=score, scored_at=self.clock())
 
-    def tick(self):
+    def tick(self, *, readonly=False):
+        effective_readonly = bool(readonly) or (callable(self.write_blocked) and bool(self.write_blocked()))
         for path in sorted(self.jobs.glob('*.json')):
             with locked(path.with_suffix('.lock')):
                 row = read_object(path, 'Kaggle outbox item')
                 before = row.copy()
                 try:
-                    self._tick(path, row)
+                    self._tick(path, row, readonly=effective_readonly)
                 except PermissionError as error:
                     row['blocked_reason'] = str(error)
                 except PlatformRejected as error:
@@ -446,7 +854,10 @@ class KaggleBridge:
         fields = ('id', 'candidate_id', 'account', 'action', 'artifact_sha', 'phase', 'phase_started_at',
                   'ref', 'public_score', 'scored_at', 'blocked_reason', 'failure', 'failure_detail',
                   'last_poll_error', 'last_poll_error_detail', 'reconcile_phase',
-                  'kernel_version', 'reused_ref', 'reused_from_id', 'failed_pre_create', 'reconcile_pending')
+                  'kernel_version', 'kernel_id', 'dataset_id', 'dataset_confirmed',
+                  'push_kernel_attempts', 'last_push_error', 'push_kernel_next_retry_at',
+                  'create_dataset_attempts', 'last_create_dataset_error', 'create_dataset_next_retry_at',
+                  'submit_attempted', 'reused_ref', 'reused_from_id', 'failed_pre_create', 'reconcile_pending')
         return {'items': [{key: row[key] for key in fields if key in row} for row in rows
                           if candidate_id is None or row['candidate_id'] == candidate_id]}
 

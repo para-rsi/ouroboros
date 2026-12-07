@@ -80,6 +80,20 @@ def kaggle_platform(private, config):
     return KaggleProcess(config["platform_python"], config["research_host"], config["accounts_file"], **kwargs)
 
 
+def _is_pending_outbox_item(item: dict) -> bool:
+    phase = item.get("phase")
+    if phase in ("scored", "failed"):
+        return False
+    if phase == "stalled_timeout":
+        if (
+            item.get("reconcile_phase") not in ("submit", "score_wait")
+            and not item.get("ref")
+            and not item.get("submit_attempted")
+        ):
+            return False
+    return True
+
+
 def has_pending_platform_work(submissions, bridge, *, action_filter: str | None = None) -> bool:
     """Inspect intents BEFORE outbox items (with one transition re-check) to eliminate dropped-intent races."""
     intents_before = submissions.status().get("jobs", []) if submissions is not None else []
@@ -91,7 +105,7 @@ def has_pending_platform_work(submissions, bridge, *, action_filter: str | None 
         return True
     items = bridge.submission_status().get("items", []) if bridge is not None else []
     if any(
-        item.get("phase") not in ("scored", "failed")
+        _is_pending_outbox_item(item)
         and (action_filter is None or item.get("action") == action_filter)
         for item in items
     ):
@@ -108,7 +122,7 @@ def has_pending_platform_work(submissions, bridge, *, action_filter: str | None 
         if any(before_phases.get(row.get("id")) != row.get("phase") for row in intents_after):
             items_after = bridge.submission_status().get("items", []) if bridge is not None else []
             if any(
-                item.get("phase") not in ("scored", "failed")
+                _is_pending_outbox_item(item)
                 and (action_filter is None or item.get("action") == action_filter)
                 for item in items_after
             ):
@@ -204,10 +218,14 @@ def closeout_platform(
     final_error = None
 
     # Step 3: Authorized test-account FINAL closeout (strictly never auto-submits main accounts).
+    breaker = submissions.circuit_breaker() if submissions is not None and hasattr(submissions, "circuit_breaker") else {}
     if is_t0_fallback or not beats_t0:
         final_action = "skipped_t0_fallback"
     elif account_role != "test" or not allow_test_account_final:
         final_action = "skipped_approval_required"
+    elif breaker.get("open") is True:
+        final_action = "skipped_circuit_breaker_open"
+        final_error = breaker.get("reason") or "submit_circuit_breaker_open"
     elif clock() >= submission_end:
         final_action = "skipped_submission_window_closed"
     else:
@@ -233,7 +251,17 @@ def closeout_platform(
                 try:
                     enq = bridge.enqueue(winner_row["id"], "final", winner_row["identity"], winner_row.get("test_pred"))
                     final_enqueue_result = enq
-                    final_action = "reused_existing_submission" if enq.get("reused_existing") else "enqueued_final"
+                    if enq.get("reused_existing"):
+                        final_action = "reused_existing_submission"
+                    elif enq.get("status") == "queued":
+                        final_action = "enqueued_final"
+                    elif enq.get("status") == "already_queued" and enq.get("phase") == "failed":
+                        final_action = "existing_final_failed"
+                        final_error = str(enq.get("failure") or "existing_final_failed")
+                    elif enq.get("status") == "already_queued":
+                        final_action = "already_queued_final"
+                    else:
+                        final_action = str(enq.get("status") or "enqueue_unknown")
                 except (PermissionError, ValueError, RuntimeError, OSError) as exc:
                     final_action = "enqueue_failed"
                     final_error = f"{type(exc).__name__}: {exc}"
@@ -312,6 +340,8 @@ class Submissions:
         self.breaker_path = private / "SUBMIT_CIRCUIT_BREAKER.json"
         self.stopped = Event()
         self.error = None
+        if self.bridge is not None and getattr(self.bridge, "write_blocked", None) is None:
+            self.bridge.write_blocked = lambda: self.circuit_breaker().get("open") is True
 
     def circuit_breaker(self) -> dict:
         if self.breaker_path.is_file():
@@ -420,8 +450,14 @@ class Submissions:
             else:
                 write_object(path, {**job, "phase": "forwarded", "platform_job_id": result["id"]})
         if self.bridge:
+            breaker = self.circuit_breaker()
+            readonly_tick = breaker.get("open") is True
             try:
-                self.bridge.tick()
+                try:
+                    self.bridge.tick(readonly=readonly_tick)
+                except TypeError:
+                    if not readonly_tick:
+                        self.bridge.tick()
             except (OSError, ValueError, RuntimeError) as exc:
                 self.inspect_platform_response(exc)
                 raise
@@ -466,6 +502,22 @@ class Submissions:
                     phase = "accepted"
                 row.update(ref=receipt.get("ref"), stage=receipt["phase"], phase=phase,
                            public_score=receipt.get("public_score"), blocked_reason=receipt.get("blocked_reason"))
+                for extra in (
+                    "failure",
+                    "failure_detail",
+                    "last_poll_error",
+                    "last_poll_error_detail",
+                    "reconcile_phase",
+                    "kernel_version",
+                    "push_kernel_attempts",
+                    "last_push_error",
+                    "push_kernel_next_retry_at",
+                    "create_dataset_attempts",
+                    "last_create_dataset_error",
+                    "create_dataset_next_retry_at",
+                ):
+                    if extra in receipt:
+                        row[extra] = receipt[extra]
         if self.bridge and not confirmations and (seal := self.bridge.host / "FINAL_SELECTION_RECEIPT.json").is_file():
             confirmations = [{"account": self.bridge.policy.selected_account, "confirmed_refs": [],
                               "status": "unconfirmed", "remediation_deadline": self.submission_end,

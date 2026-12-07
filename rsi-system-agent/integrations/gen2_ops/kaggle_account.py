@@ -26,6 +26,9 @@ _RETRY_BACKOFF_SECONDS = (1.0, 3.0)
 _VISIBILITY_MAX_WORKERS = 8
 _VISIBILITY_TIMEOUT_SECONDS = 180.0
 _PUSH_KERNEL_TIMEOUT_SECONDS = 180.0
+_CREATE_DATASET_TIMEOUT_SECONDS = 900.0
+_MAX_LIST_PAGES = 20
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _TRANSIENT_EXC_NAMES = frozenset({
     'SSLError', 'SSLEOFError', 'SSLZeroReturnError', 'SSLWantReadError',
     'ConnectionError', 'ConnectionResetError', 'ConnectionAbortedError', 'BrokenPipeError',
@@ -33,6 +36,67 @@ _TRANSIENT_EXC_NAMES = frozenset({
     'ConnectTimeoutError', 'ReadTimeoutError', 'MaxRetryError',
     'ProtocolError', 'RemoteDisconnected', 'ChunkedEncodingError', 'ProxyError',
 })
+
+
+def _resp_json_error(resp) -> tuple[int | None, str]:
+    if resp is None:
+        return None, ''
+    data = None
+    json_fn = getattr(resp, 'json', None)
+    if callable(json_fn):
+        try:
+            data = json_fn()
+        except Exception:
+            data = None
+    if data is None:
+        text = getattr(resp, 'text', None)
+        if isinstance(text, str) and text.lstrip().startswith('{'):
+            try:
+                data = json.loads(text)
+            except ValueError:
+                data = None
+    if not isinstance(data, dict):
+        return None, ''
+    code = data.get('code')
+    if type(code) is int and code >= 400:
+        msg = str(data.get('message') or data.get('error') or '').strip()
+        return code, msg
+    return None, ''
+
+
+def _exc_http_error_info(exc: BaseException) -> tuple[int | None, str]:
+    seen = set()
+    queue = [exc]
+    for _ in range(16):
+        if not queue:
+            break
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        resp = getattr(cur, 'response', None)
+        json_code, json_msg = _resp_json_error(resp)
+        if json_code is not None:
+            return json_code, json_msg
+        for candidate in (
+            getattr(cur, 'status', None),
+            getattr(cur, 'status_code', None),
+            getattr(cur, 'code', None),
+            getattr(resp, 'status', None),
+            getattr(resp, 'status_code', None),
+        ):
+            if type(candidate) is int and candidate >= 400:
+                return candidate, ''
+        for attr in ('__cause__', '__context__', 'reason'):
+            nxt = getattr(cur, attr, None)
+            if isinstance(nxt, BaseException):
+                queue.append(nxt)
+    return None, ''
+
+
+def _exc_http_status(exc: BaseException) -> int | None:
+    code, _msg = _exc_http_error_info(exc)
+    return code
 
 
 def _is_transient_transport_error(exc: BaseException) -> bool:
@@ -50,12 +114,28 @@ def _is_transient_transport_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_transient_platform_error(exc: BaseException) -> bool:
+    if _is_transient_transport_error(exc):
+        return True
+    code = _exc_http_status(exc)
+    return code in _TRANSIENT_HTTP_STATUSES
+
+
+def _unavailable_detail(prefix: str, exc: BaseException) -> str:
+    code, json_msg = _exc_http_error_info(exc)
+    suffix = f'status_{code}' if code is not None else type(exc).__name__
+    if json_msg:
+        clean = ' '.join(json_msg.split())[:120]
+        return f'{prefix}:{suffix}:{clean}'
+    return f'{prefix}:{suffix}'
+
+
 def _call_with_transient_retry(fn):
     for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
         try:
             return fn()
         except Exception as exc:
-            if not _is_transient_transport_error(exc) or attempt >= len(_RETRY_BACKOFF_SECONDS):
+            if not _is_transient_platform_error(exc) or attempt >= len(_RETRY_BACKOFF_SECONDS):
                 raise
             time.sleep(_RETRY_BACKOFF_SECONDS[attempt])
 
@@ -63,28 +143,38 @@ def _call_with_transient_retry(fn):
 class KaggleProcess:
     def __init__(self, python, research_host, accounts_file, *, outbox, selection_evidence=None,
                  runner=subprocess.run, direct_zip_submit_timeout=300, csv_submit_timeout=120,
+                 create_dataset_timeout=_CREATE_DATASET_TIMEOUT_SECONDS,
+                 push_kernel_timeout=_PUSH_KERNEL_TIMEOUT_SECONDS,
                  default_timeout=45):
         self.python, self.research_host = Path(python), Path(research_host).resolve()
         self.accounts_file, self.outbox = Path(accounts_file), Path(outbox)
         self.selection_evidence, self.runner = selection_evidence, runner
         self.direct_zip_submit_timeout = float(direct_zip_submit_timeout)
         self.csv_submit_timeout = float(csv_submit_timeout)
+        self.create_dataset_timeout = float(create_dataset_timeout)
+        self.push_kernel_timeout = float(push_kernel_timeout)
         self.default_timeout = float(default_timeout)
+
+    @staticmethod
+    def _cap_timeout(base, row, *keys):
+        if isinstance(row, dict):
+            for key in keys:
+                override = row.get(key)
+                if type(override) in (int, float) and isfinite(override) and override > 0:
+                    base = min(base, max(5.0, float(override)))
+        return base
 
     def _timeout_for(self, operation, row):
         if operation in ('create_dataset', 'stage'):
-            return 900.0
+            return self._cap_timeout(self.create_dataset_timeout, row, '_write_timeout_sec')
         if operation == 'visibility':
-            return max(_VISIBILITY_TIMEOUT_SECONDS, self.default_timeout)
+            return self._cap_timeout(max(_VISIBILITY_TIMEOUT_SECONDS, self.default_timeout), row, '_write_timeout_sec')
         if operation == 'push_kernel':
-            return max(_PUSH_KERNEL_TIMEOUT_SECONDS, self.default_timeout)
+            return self._cap_timeout(max(self.push_kernel_timeout, self.default_timeout), row, '_write_timeout_sec')
         if operation == 'submit':
             kind = row.get('type') if isinstance(row, dict) else None
             base = self.direct_zip_submit_timeout if kind == 'direct_zip' else self.csv_submit_timeout
-            override = row.get('_submit_timeout_sec') if isinstance(row, dict) else None
-            if type(override) in (int, float) and isfinite(override) and override > 0:
-                base = min(base, max(5.0, float(override)))
-            return base
+            return self._cap_timeout(base, row, '_submit_timeout_sec', '_write_timeout_sec')
         return self.default_timeout
 
     def credentials(self, account):
@@ -126,7 +216,9 @@ class KaggleProcess:
                 result = self.runner(command, input=json.dumps(payload_row, allow_nan=False), env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                      timeout=self._timeout_for(operation, row))
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
+                raise PlatformUnavailable(f'kaggle_subprocess_timeout:{operation}') from None
+            except OSError:
                 raise PlatformUnavailable('kaggle_subprocess_unavailable') from None
             try:
                 reply = json.loads(result.stdout)
@@ -199,7 +291,10 @@ class KaggleProcess:
                 argv.extend(('--assets', '/assets'))
             sandbox = Sandbox(SandboxConfig(work, scratch / 'state', mounts, home_allowlist=tuple(allowlist)))
             try:
-                result = sandbox.run(argv, timeout=float(config.get('smoke_timeout_seconds', 90)))
+                smoke_timeout = self._cap_timeout(
+                    float(config.get('smoke_timeout_seconds', 90)), row, '_write_timeout_sec'
+                )
+                result = sandbox.run(argv, timeout=smoke_timeout)
                 if result.returncode:
                     raise ValueError
                 output = local_path(work, row['filename'])
@@ -287,8 +382,9 @@ def _submissions(api, competition):
 
 
 def _state(value):
-    raw = str(value).upper()
-    if any(name in raw for name in ('ERROR', 'FAIL', 'CANCEL')):
+    raw_name = getattr(value, 'name', value)
+    raw = str(raw_name).upper()
+    if any(name in raw for name in ('ERROR', 'FAIL', 'CANCEL', 'DELET')):
         return 'failed'
     if any(name in raw for name in ('COMPLET', 'READY', 'SUCCESS')):
         return 'ready'
@@ -349,12 +445,9 @@ def _sdk(operation, row):
         return {key: result[key] for key in ('competition', 'source', 'status', 'remaining_today', 'used_today',
                 'daily_limit', 'max_mid', 'is_kernels_only', 'submissions_disabled') if key in result}
     if operation == 'create_dataset':
-        upload = api.dataset_create_new(row['dataset_dir'], public=False, quiet=True, convert_to_csv=False, dir_mode='zip')
-        if _field(upload, 'error'):
-            raise RuntimeError
-        return {}
+        return _create_dataset_once(api, row, _field)
     if operation == 'dataset_status':
-        return {'status': _state(api.dataset_status(row['dataset_ref']))}
+        return _dataset_status(api, row, _field)
     if operation == 'visibility':
         sources = row['sources']
         tasks = [
@@ -409,10 +502,27 @@ def _sdk(operation, row):
             raise
         return {'status': 'ready'}
     if operation == 'push_kernel':
-        result = api.kernels_push(row['kernel_dir'], timeout='120')
-        if _field(result, 'error'):
-            raise RuntimeError
-        return {'version': int(_field(result, 'version_number', 'versionNumber', default=0))}
+        push_kwargs = {}
+        remote_timeout = row.get('session_timeout_seconds')
+        if type(remote_timeout) is int and remote_timeout > 0:
+            push_kwargs['timeout'] = str(remote_timeout)
+        try:
+            result = api.kernels_push(row['kernel_dir'], **push_kwargs)
+        except Exception as exc:
+            code = _exc_http_status(exc)
+            if _is_transient_platform_error(exc):
+                return {'unavailable': _unavailable_detail('kaggle_push_kernel_transport_unavailable', exc)}
+            if code is not None:
+                return {'unavailable': _unavailable_detail('kaggle_push_kernel_http_error', exc)}
+            raise
+        err = _field(result, 'error')
+        if err:
+            return {'unavailable': f'kaggle_push_kernel_error:{str(err)[:200]}'}
+        reply = {'version': _extract_kernel_version(result, _field)}
+        kernel_id = _extract_positive_int(result, 'kernel_id', 'kernelId')
+        if kernel_id:
+            reply['kernel_id'] = kernel_id
+        return reply
     if operation == 'kernel_status':
         return _kernel_status(api, row, _field, _fetch_owner_kernel_metadata, _verify_owner_kernel_private)
     if operation == 'reconcile':
@@ -493,38 +603,379 @@ def _visible_kernel_source(api, ref, get_metadata):
         return client.kernels.kernels_api_client.get_kernel(request).metadata is not None
 
 
-def _kernel_status(api, row, field, get_metadata, verify_private):
-    from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+class _CreateDatasetPrecheckError(RuntimeError):
+    def __init__(self, cause: BaseException):
+        super().__init__(str(cause))
+        self.cause = cause
 
+
+def _restore_attr(obj, name, had_instance_attr, original):
+    if original is None:
+        return
+    if had_instance_attr:
+        setattr(obj, name, original)
+    else:
+        try:
+            delattr(obj, name)
+        except AttributeError:
+            pass
+
+
+def _create_dataset_once(api, row, field):
+    """Preserve resumable uploads while enforcing single-shot CreateDataset RPC and strict 404-only precheck."""
+    obj_dict = getattr(api, '__dict__', {})
+    had_retry = 'with_retry' in obj_dict
+    orig_with_retry = getattr(api, 'with_retry', None)
+    had_status = 'dataset_status' in obj_dict
+    orig_status = getattr(api, 'dataset_status', None)
+
+    if callable(orig_with_retry):
+        def _single_create_with_retry(func, *args, **kwargs):
+            if getattr(func, '__name__', '') == 'create_dataset':
+                return func
+            return orig_with_retry(func, *args, **kwargs)
+        api.with_retry = _single_create_with_retry
+
+    if callable(orig_status):
+        def _strict_precheck_status(ref, *args, **kwargs):
+            try:
+                return orig_status(ref, *args, **kwargs)
+            except Exception as exc:
+                code = _exc_http_status(exc)
+                if code == 404:
+                    raise
+                raise _CreateDatasetPrecheckError(exc) from exc
+        api.dataset_status = _strict_precheck_status
+
+    try:
+        upload = api.dataset_create_new(
+            row['dataset_dir'], public=False, quiet=True, convert_to_csv=False, dir_mode='zip'
+        )
+    except _CreateDatasetPrecheckError as precheck_err:
+        return {'unavailable': _unavailable_detail('kaggle_create_dataset_precheck_unavailable', precheck_err.cause)}
+    except Exception as exc:
+        code = _exc_http_status(exc)
+        if _is_transient_platform_error(exc):
+            return {'unavailable': _unavailable_detail('kaggle_create_dataset_transport_unavailable', exc)}
+        if code is not None:
+            return {'unavailable': _unavailable_detail('kaggle_create_dataset_http_error', exc)}
+        raise
+    finally:
+        _restore_attr(api, 'with_retry', had_retry, orig_with_retry)
+        _restore_attr(api, 'dataset_status', had_status, orig_status)
+
+    err = field(upload, 'error')
+    if err:
+        return {'unavailable': f'kaggle_create_dataset_error:{str(err)[:200]}'}
+    reply = {'created': True}
+    dataset_id = _extract_positive_int(upload, 'id', 'dataset_id', 'datasetId')
+    if dataset_id:
+        reply['dataset_id'] = dataset_id
+    return reply
+
+
+def _extract_positive_int(obj, *names) -> int:
+    for name in names:
+        raw = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
+def _nonempty_str(obj, *names) -> str:
+    for name in names:
+        raw = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ''
+
+
+def _is_anonymous_private_entry(entry) -> bool:
+    ref_val = _nonempty_str(entry, 'ref')
+    slug_val = _nonempty_str(entry, 'slug')
+    if not ref_val and not slug_val:
+        return True
+    title = _nonempty_str(entry, 'title').lower()
+    if title.startswith('[private'):
+        return True
+    return False
+
+
+def _entry_matches_ref(entry, owner: str, slug: str, *, bound_id: int | None = None) -> bool:
+    if bound_id:
+        entry_id = _extract_positive_int(entry, 'id', 'kernel_id', 'dataset_id')
+        if entry_id == bound_id:
+            return True
+    target = f'{owner}/{slug}'.lower()
+    owner_low = owner.lower()
+    slug_low = slug.lower()
+    owner_hint = _nonempty_str(entry, 'owner_ref', 'ownerRef', 'author', 'creator_url', 'creatorUrl').lower()
+    for candidate in (_nonempty_str(entry, 'ref'), _nonempty_str(entry, 'slug')):
+        if not candidate:
+            continue
+        cand_low = candidate.lower()
+        if cand_low == target:
+            return True
+        if '/' not in cand_low and cand_low == slug_low:
+            if not owner_hint or owner_hint == owner_low or owner_hint.endswith('/' + owner_low):
+                return True
+    return False
+
+
+def _extract_kernel_version(metadata, field) -> int:
+    raw = field(
+        metadata,
+        'currentVersionNumber',
+        'current_version_number',
+        'versionNumber',
+        'version_number',
+        default=0,
+    )
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def _probe_paginated_list(fetch_page, items_attr: str, owner: str, slug: str, *, bound_id: int | None = None):
+    token = None
+    seen_tokens = set()
+    saw_anonymous = False
+    for _ in range(_MAX_LIST_PAGES):
+        resp = _call_with_transient_retry(lambda t=token: fetch_page(t))
+        if resp is None:
+            return ('ambiguous', None) if saw_anonymous else ('absent', None)
+        if isinstance(resp, dict):
+            rows = resp.get(items_attr) or []
+            next_token = resp.get('next_page_token') or resp.get('nextPageToken') or ''
+        else:
+            rows = getattr(resp, items_attr, None) or []
+            next_token = getattr(resp, 'next_page_token', None) or getattr(resp, 'nextPageToken', None) or ''
+        for entry in rows:
+            if entry is None:
+                continue
+            if _entry_matches_ref(entry, owner, slug, bound_id=bound_id):
+                return 'found', entry
+            if _is_anonymous_private_entry(entry):
+                saw_anonymous = True
+        if not next_token:
+            return ('ambiguous', None) if saw_anonymous else ('absent', None)
+        if next_token in seen_tokens:
+            return 'ambiguous', None
+        seen_tokens.add(next_token)
+        token = next_token
+    return 'ambiguous', None
+
+
+def _probe_owner_kernel_via_list(api, ref, field, *, bound_id: int | None = None):
+    owner, _, slug = str(ref or '').partition('/')
+    if not owner or not slug:
+        return 'unsupported', None
+    if callable(getattr(api, 'kernels_list_with_response', None)):
+        return _probe_paginated_list(
+            lambda token: api.kernels_list_with_response(mine=True, search=slug, page_size=50, page_token=token),
+            'kernels',
+            owner,
+            slug,
+            bound_id=bound_id,
+        )
+    if callable(getattr(api, 'kernels_list', None)):
+        rows = _call_with_transient_retry(lambda: api.kernels_list(mine=True, search=slug, page_size=50)) or []
+        saw_anonymous = False
+        for entry in rows:
+            if entry is None:
+                continue
+            if _entry_matches_ref(entry, owner, slug, bound_id=bound_id):
+                return 'found', entry
+            if _is_anonymous_private_entry(entry):
+                saw_anonymous = True
+        if saw_anonymous or len(rows) >= 50:
+            return 'ambiguous', None
+        return 'absent', None
+    return 'unsupported', None
+
+
+def _probe_owner_dataset_via_list(api, ref, field, *, bound_id: int | None = None):
+    owner, _, slug = str(ref or '').partition('/')
+    if not owner or not slug:
+        return 'unsupported', None
+    if callable(getattr(api, 'dataset_list_with_response', None)):
+        return _probe_paginated_list(
+            lambda token: api.dataset_list_with_response(mine=True, search=slug, page_size=50, page_token=token),
+            'datasets',
+            owner,
+            slug,
+            bound_id=bound_id,
+        )
+    if callable(getattr(api, 'dataset_list', None)):
+        rows = _call_with_transient_retry(lambda: api.dataset_list(mine=True, search=slug)) or []
+        saw_anonymous = False
+        for entry in rows:
+            if entry is None:
+                continue
+            if _entry_matches_ref(entry, owner, slug, bound_id=bound_id):
+                return 'found', entry
+            if _is_anonymous_private_entry(entry):
+                saw_anonymous = True
+        if saw_anonymous or len(rows) >= 20:
+            return 'ambiguous', None
+        return 'absent', None
+    return 'unsupported', None
+
+
+def _dataset_status(api, row, field):
+    ref = row['dataset_ref']
+    try:
+        raw = _call_with_transient_retry(lambda: api.dataset_status(ref))
+        return {'status': _state(raw)}
+    except Exception as exc:
+        code = _exc_http_status(exc)
+        if _is_transient_platform_error(exc):
+            return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc)}
+        if code not in (403, 404):
+            raise
+        try:
+            outcome, entry = _probe_owner_dataset_via_list(api, ref, field, bound_id=row.get('dataset_id'))
+        except Exception as list_exc:
+            if _is_transient_platform_error(list_exc):
+                return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', list_exc)}
+            list_code = _exc_http_status(list_exc)
+            if list_code is not None:
+                return {'unavailable': _unavailable_detail('kaggle_dataset_list_http_error', list_exc)}
+            raise
+        if outcome == 'found':
+            reply = {'status': 'pending'}
+            dataset_id = _extract_positive_int(entry, 'id', 'dataset_id')
+            if dataset_id:
+                reply['dataset_id'] = dataset_id
+            return reply
+        if outcome == 'ambiguous':
+            return {'unavailable': 'kaggle_dataset_probe_ambiguous'}
+        if code == 403:
+            return {'unavailable': 'kaggle_dataset_probe_ambiguous:status_403'}
+        return {'status': 'absent', 'exists': False, 'reason': 'dataset_not_found'}
+
+
+def _kernel_status(api, row, field, get_metadata, verify_private):
     ref = row['kernel_ref']
-    metadata = get_metadata(api, ref)
-    if not metadata:
-        return {'status': 'pending'}
-    version = int(field(metadata, 'currentVersionNumber', 'current_version_number', 'versionNumber', 'version_number', default=0))
+    already_bound = bool(row.get('kernel_version'))
+    metadata = None
+    get_error_code = None
+    try:
+        metadata = _call_with_transient_retry(lambda: get_metadata(api, ref))
+    except Exception as exc:
+        get_error_code = _exc_http_status(exc)
+        if _is_transient_platform_error(exc):
+            return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc)}
+        if get_error_code not in (403, 404):
+            raise
+
+    if metadata is None:
+        try:
+            outcome, entry = _probe_owner_kernel_via_list(api, ref, field, bound_id=row.get('kernel_id'))
+        except Exception as list_exc:
+            if _is_transient_platform_error(list_exc):
+                return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', list_exc)}
+            list_code = _exc_http_status(list_exc)
+            if list_code is not None:
+                return {'unavailable': _unavailable_detail('kaggle_kernel_list_http_error', list_exc)}
+            raise
+        if outcome == 'found':
+            version = _extract_kernel_version(entry, field)
+            kernel_id = _extract_positive_int(entry, 'id', 'kernel_id')
+            if version > 0:
+                if row.get('kernel_version', version) != version:
+                    return {'rejection': 'platform_kernel_version_changed'}
+                reply = {'status': 'pending', 'version': version}
+                if kernel_id:
+                    reply['kernel_id'] = kernel_id
+                return reply
+            reply = {'status': 'unversioned', 'version': 0, 'exists': True, 'reason': 'kernel_draft_no_version'}
+            if kernel_id:
+                reply['kernel_id'] = kernel_id
+            return reply
+        if outcome == 'ambiguous':
+            return {'unavailable': 'kaggle_kernel_probe_ambiguous'}
+        if get_error_code == 403:
+            return {'unavailable': 'kaggle_kernel_probe_ambiguous:status_403'}
+        return {'status': 'absent', 'version': 0, 'exists': False, 'reason': 'kernel_not_found'}
+
+    version = _extract_kernel_version(metadata, field)
+    kernel_id = _extract_positive_int(metadata, 'id', 'kernel_id')
     if not version:
-        return {'status': 'pending'}
+        reply = {'status': 'unversioned', 'version': 0, 'exists': True, 'reason': 'kernel_draft_no_version'}
+        if kernel_id:
+            reply['kernel_id'] = kernel_id
+        return reply
     if row.get('kernel_version', version) != version:
         return {'rejection': 'platform_kernel_version_changed'}
-    verify_private(api, ref, version)
-    raw = api.kernels_status(ref)
+
+    def _bound_pending(warning: str):
+        reply = {'status': 'pending', 'version': version, 'probe_warning': warning}
+        if kernel_id:
+            reply['kernel_id'] = kernel_id
+        return reply
+
+    try:
+        verify_private(api, ref, version)
+    except Exception as exc:
+        if _is_transient_platform_error(exc):
+            detail = _unavailable_detail('kaggle_transport_unavailable', exc)
+            return _bound_pending(detail) if not already_bound else {'unavailable': detail}
+        raise
+    try:
+        raw = _call_with_transient_retry(lambda: api.kernels_status(ref))
+    except Exception as exc:
+        if _is_transient_platform_error(exc):
+            detail = _unavailable_detail('kaggle_transport_unavailable', exc)
+            return _bound_pending(detail) if not already_bound else {'unavailable': detail}
+        if isinstance(exc, ValueError) or _exc_http_status(exc) in (401, 403, 404):
+            detail = 'kaggle_kernel_session_status_unavailable'
+            return _bound_pending(detail) if not already_bound else {'unavailable': detail}
+        raise
     status = _state(field(raw, 'status', default=''))
     result = dict(status=status, version=version)
+    if kernel_id:
+        result['kernel_id'] = kernel_id
     if status != 'ready':
         return result
+    from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+
     owner, slug = ref.split('/', 1)
     request = ApiListKernelSessionOutputRequest()
     request.user_name, request.kernel_slug = owner, slug
-    with api.build_kaggle_client() as client:
-        endpoint = client.kernels.kernels_api_client
-        while True:
-            output = endpoint.list_kernel_session_output(request)
-            if any(file.file_name == row['filename'] for file in (output.files or [])):
-                result['filename'] = row['filename']
-                break
-            if not output.next_page_token:
-                break
-            request.page_token = output.next_page_token
-    verify_private(api, ref, version)
+
+    def _find_output():
+        with api.build_kaggle_client() as client:
+            endpoint = client.kernels.kernels_api_client
+            request.page_token = None
+            while True:
+                output = endpoint.list_kernel_session_output(request)
+                if any(file.file_name == row['filename'] for file in (output.files or [])):
+                    return row['filename']
+                if not output.next_page_token:
+                    return None
+                request.page_token = output.next_page_token
+
+    try:
+        matched_filename = _call_with_transient_retry(_find_output)
+        if matched_filename:
+            result['filename'] = matched_filename
+        verify_private(api, ref, version)
+    except Exception as exc:
+        if _is_transient_platform_error(exc):
+            detail = _unavailable_detail('kaggle_transport_unavailable', exc)
+            return _bound_pending(detail) if not already_bound else {'unavailable': detail}
+        raise
     return result
 
 
