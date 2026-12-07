@@ -11,16 +11,14 @@ import time
 import urllib.parse
 from uuid import uuid4
 
-from integrations.gen2_ops._host import identifier, read_object, write_object
-from integrations.gen2_ops.help_bridge import redact_text
-from integrations.gen2_ops.proxy_guard import SearchTransportError
+from ._errors import SearchTransportError, SubmitCircuitBreakerError, is_search_transport_error
+from ._host import identifier, read_object, redact_text, write_object
 
 from .board import publish_board
 from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
 from .deep_research import DeepResearchError, DeepResearchManager
 from .inbox import InboxStore
-from .platform import SubmitCircuitBreakerError
 from .progress import sanitize_line
 
 
@@ -365,14 +363,19 @@ class Host:
                 return _structured_error("search_unavailable", "search is unavailable in this run", http_status=403)
             try:
                 res = self.search(data.get("provider"), data.get("query"))
-            except SearchTransportError as exc:
-                self.record_tool_error("search", exc.error_code, exc.message, http_status=exc.http_status or 502)
-                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status or 502)
-            except (OSError, RuntimeError, ValueError) as exc:
-                code = "search_timeout" if isinstance(exc, TimeoutError) else "search_upstream_error"
-                http_code = 504 if isinstance(exc, TimeoutError) else 502
-                self.record_tool_error("search", code, str(exc), http_status=http_code)
-                return _structured_error(code, str(exc), http_status=http_code)
+            except Exception as exc:
+                if is_search_transport_error(exc):
+                    code = str(getattr(exc, "error_code", None) or "search_transport_error")
+                    msg = str(getattr(exc, "message", None) or exc)
+                    http_code = getattr(exc, "http_status", None) or 502
+                    self.record_tool_error("search", code, msg, http_status=http_code)
+                    return _structured_error(code, msg, http_status=http_code)
+                if isinstance(exc, (OSError, RuntimeError, ValueError)):
+                    code = "search_timeout" if isinstance(exc, TimeoutError) else "search_upstream_error"
+                    http_code = 504 if isinstance(exc, TimeoutError) else 502
+                    self.record_tool_error("search", code, str(exc), http_status=http_code)
+                    return _structured_error(code, str(exc), http_status=http_code)
+                raise
             if isinstance(res, dict) and res.get("ok") is False:
                 self.record_tool_error(
                     "search",

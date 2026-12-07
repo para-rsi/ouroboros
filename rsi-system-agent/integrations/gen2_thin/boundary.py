@@ -9,7 +9,7 @@ import stat
 import subprocess
 import tempfile
 
-from integrations.gen2_ops._host import identifier
+from ._host import identifier
 
 STATE = Path.home() / ".local/state/gen2-host"
 LOCAL = Path("/mnt/zt/local")

@@ -13,20 +13,12 @@ from gen2_harness.contracts import local_path
 from integrations.gen2_ops._host import identifier, locked, read_object, write_object
 from integrations.gen2_ops.kaggle_account import KaggleProcess
 
+from ._errors import SubmitCircuitBreakerError
+
 REVOCATION_RE = re.compile(
     r"(?i)(submissions_disabled|account_suspended|submission_revoked|revoked|invalidated|"
     r"disqualified|banned|http[_\s-]*403|403\s+forbidden)"
 )
-
-
-class SubmitCircuitBreakerError(PermissionError):
-    def __init__(self, reason: str, *, submission_id: str | None = None):
-        super().__init__(f"submit_circuit_breaker_open: {reason}")
-        self.error_code = "submit_circuit_breaker_open"
-        self.http_status = 403
-        self.retryable = False
-        self.reason = reason
-        self.submission_id = submission_id
 
 
 def _utc_iso(ts: float | None = None) -> str:

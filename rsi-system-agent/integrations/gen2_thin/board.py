@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from integrations.gen2_ops._host import identifier, locked, read_object
+from ._host import identifier, locked, read_object
 
 from .boundary import atomic_line
 

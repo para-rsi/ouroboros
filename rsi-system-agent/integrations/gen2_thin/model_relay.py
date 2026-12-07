@@ -13,10 +13,8 @@ from threading import Lock, Thread
 import time
 from urllib.parse import urlsplit
 
-from gen2_harness.model_relay import cancel_on_disconnect
-from gen2_harness.relay_stream import StreamUsage
-
-from integrations.gen2_ops.subscription_auth import SubscriptionAuthError
+from ._errors import SubscriptionAuthError, is_subscription_auth_error
+from ._relay_support import StreamUsage, cancel_on_disconnect
 
 from .boundary import atomic_line
 from .model_budget import OUTPUT_FIELDS, Pricing, RelayError, RequestBudget, default_accepted_upstream_models
@@ -85,14 +83,20 @@ def _extract_safe_error_summary(response, secret_keys: tuple[str, ...] = (), *, 
 def _reload_route_credentials(route) -> None:
     reload_fn = getattr(route, "reload_credentials", None)
     if callable(reload_fn):
-        with suppress(SubscriptionAuthError, OSError):
+        try:
             reload_fn()
+        except Exception as exc:
+            if not (isinstance(exc, OSError) or is_subscription_auth_error(exc)):
+                raise
         return
     store = getattr(route, "store", None)
     creds_fn = getattr(store, "credentials", None)
     if callable(creds_fn):
-        with suppress(SubscriptionAuthError, OSError):
+        try:
             creds_fn()
+        except Exception as exc:
+            if not (isinstance(exc, OSError) or is_subscription_auth_error(exc)):
+                raise
 
 
 class UnixHTTPConnection(client.HTTPConnection):
@@ -337,7 +341,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                             actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
                             settled_usd = 0.0 if subscription else (actual / 1_000_000)
                         return
-                except SubscriptionAuthError as auth_exc:
+                except ValueError as auth_exc:
+                    if not is_subscription_auth_error(auth_exc):
+                        raise
                     actual = 0
                     upstream_status = 401
                     msg = " ".join(str(auth_exc).split())[:200]

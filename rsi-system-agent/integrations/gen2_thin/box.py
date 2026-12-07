@@ -8,7 +8,7 @@ import re
 import shlex
 import subprocess
 
-from gen2_harness.gpu_switch import Card
+from ._gpu import Card
 
 from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
 

@@ -10,7 +10,7 @@ import subprocess
 import time
 from uuid import uuid4
 
-from integrations.gen2_ops._host import read_object, write_object
+from ._host import read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
 from .progress import ProgressTracker, delivery_passed

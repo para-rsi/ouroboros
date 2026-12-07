@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from integrations.gen2_ops._host import locked, read_object, write_object
+from ._host import locked, read_object, write_object
 
 from .progress import sanitize_line
 

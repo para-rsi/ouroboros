@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import time
 
-from integrations.gen2_ops._host import read_object, write_object
+from ._host import read_object, write_object
 
 from .progress import SECRET_RE, _delivery_label, sanitize_line
 

@@ -20,10 +20,10 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from gen2_harness.contracts import digest, stored_path, verify_delivery
-from integrations.gen2_ops._host import identifier, locked, read_object, write_object
-from integrations.gen2_ops.control_plane import auth_preflight
-from integrations.gen2_ops.subscription_auth import Subscription, TOKEN_STORE, TokenStore
+from ._contracts import digest, stored_path, verify_delivery
+from ._control_plane import auth_preflight
+from ._host import identifier, locked, read_object, write_object
+from ._subscription_auth import Subscription, TOKEN_STORE, TokenStore
 
 from .boundary import STATE, local_private, private_directory, writer
 from .box import DEFAULT_IMAGE, Docker, Limits
@@ -34,6 +34,7 @@ from .telemetry_export import default_telemetry_dir
 from .progress import SECRET_RE, sanitize_line
 
 SUPPORTED_PRODUCER_KINDS = frozenset({"direct_zip", "csv", "type_c"})
+SUPPORTED_GENERIC_TASKS = frozenset({"local", "darvin", "research"})
 ALLOWED_SCRATCH_FILES = frozenset({
     "tree_narrative.md",
     "dev_brief_advice.md",
@@ -314,6 +315,8 @@ def _collect_authoritative_lb(
     private: Path,
     competition: str,
     seat_shas: dict[str, str],
+    *,
+    scan_outbox: bool = True,
 ) -> tuple[dict[str, list[VerifiedLBRecord]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Read verified and pending Public LB strictly from Host protected private state."""
     verified_by_cid: dict[str, list[VerifiedLBRecord]] = {}
@@ -349,9 +352,9 @@ def _collect_authoritative_lb(
         by_acct_ref[key] = rec
         verified_by_cid.setdefault(rec.candidate_id, []).append(rec)
 
-    # 1. Host kaggle-outbox items (upload-time ref-to-bytes binding).
+    # 1. Host kaggle-outbox items (upload-time ref-to-bytes binding, Kaggle runs only).
     outbox_dir = private / "kaggle-outbox/items"
-    if outbox_dir.is_dir():
+    if scan_outbox and outbox_dir.is_dir():
         for path in sorted(outbox_dir.glob("*.json")):
             if path.is_symlink():
                 continue
@@ -1691,13 +1694,18 @@ def run_outer_u(
             return _publish_blocked(out_dir, run_id=resolved_run_id, mode=mode, reason="run_path_mismatch", gates=gates, started_at=started_at)
 
         # P1-3: Producer kind contract check (fail-closed unsupported_kind).
-        if judge_cfg.get("task") != "kaggle":
+        task_kind = str(judge_cfg.get("task") or "")
+        if task_kind == "kaggle":
+            task_cfg = judge_cfg.get("kaggle") or {}
+            producer_kind = str(task_cfg.get("type") or "")
+            if producer_kind not in SUPPORTED_PRODUCER_KINDS:
+                gates["producer_kind"] = {"ok": False, "detail": f"unsupported_kind:{producer_kind}"}
+                return _publish_blocked(out_dir, run_id=resolved_run_id, mode=mode, reason="unsupported_kind", gates=gates, started_at=started_at)
+        elif task_kind in SUPPORTED_GENERIC_TASKS:
+            task_cfg = judge_cfg.get(task_kind) or judge_cfg.get("local") or {}
+            producer_kind = str(task_cfg.get("type") or task_kind)
+        else:
             gates["producer_kind"] = {"ok": False, "detail": f"unsupported_kind:{judge_cfg.get('task')}"}
-            return _publish_blocked(out_dir, run_id=resolved_run_id, mode=mode, reason="unsupported_kind", gates=gates, started_at=started_at)
-        kaggle_cfg = judge_cfg.get("kaggle") or {}
-        producer_kind = str(kaggle_cfg.get("type") or "")
-        if producer_kind not in SUPPORTED_PRODUCER_KINDS:
-            gates["producer_kind"] = {"ok": False, "detail": f"unsupported_kind:{producer_kind}"}
             return _publish_blocked(out_dir, run_id=resolved_run_id, mode=mode, reason="unsupported_kind", gates=gates, started_at=started_at)
         gates["producer_kind"] = {"ok": True, "kind": producer_kind}
 
@@ -1725,8 +1733,8 @@ def run_outer_u(
             return _publish_blocked(out_dir, run_id=resolved_run_id, mode=mode, reason="closeout_integrity_mismatch", gates=gates, started_at=started_at)
         gates["closeout_integrity"] = {"ok": True, "verified_files": ["SEAL.json", "FINAL_CLOSEOUT.json", "DELIVERY.json"]}
 
-        competition = str(kaggle_cfg.get("competition") or closeout.get("competition") or "unknown")
-        metric = str(kaggle_cfg.get("metric") or "score")
+        competition = str(task_cfg.get("competition") or task_cfg.get("task_id") or closeout.get("competition") or "unknown")
+        metric = str(task_cfg.get("metric") or "score")
         direction = int(run_state.get("direction", 1))
         if direction not in (1, -1):
             gates["direction"] = {"ok": False, "detail": f"invalid_direction:{direction}"}
@@ -1807,10 +1815,12 @@ def run_outer_u(
             return _publish_blocked(out_dir, run_id=resolved_run_id, mode=mode, reason="artifact_integrity_failure", gates=gates, started_at=started_at)
 
         # Collect authoritative Public LB records (strictly private Host state).
-        lb_by_cid, pending_lb_actions, lb_conflicts = _collect_authoritative_lb(private, competition, seat_canonical_shas)
+        lb_by_cid, pending_lb_actions, lb_conflicts = _collect_authoritative_lb(
+            private, competition, seat_canonical_shas, scan_outbox=(task_kind == "kaggle"),
+        )
 
         # Resolve epsilon_dev (floor = task min_effect > 0) and optional lb_subscore_consistency.
-        min_effect_dec = _parse_decimal(kaggle_cfg.get("min_effect", "1e-6"), field="min_effect")
+        min_effect_dec = _parse_decimal(task_cfg.get("min_effect", "1e-6"), field="min_effect")
         if min_effect_dec is None or min_effect_dec <= 0:
             min_effect_dec = Decimal("1e-6")
         if epsilon_dev is not None:
@@ -2161,7 +2171,9 @@ def run_outer_u(
                             known_shas.add(_sha256_bytes(cb))
                             corpus_text += "\n" + cb.decode("utf-8", errors="replace")
 
-        resolved_model = model or str(kaggle_cfg.get("model") or "gpt-6.2-astra")
+        resolved_model = model or str(task_cfg.get("model") or ("gpt-6.2-astra" if task_kind == "kaggle" else ""))
+        if not no_pi and not resolved_model:
+            raise ValueError("explicit model is required for Outer-U Pi synthesis")
 
     # 4. Run CPU-only Pi synthesis (outside run writer lock — run snapshot is frozen in .host-staging).
     pi_meta: dict[str, Any] = {

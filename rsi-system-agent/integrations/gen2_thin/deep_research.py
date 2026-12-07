@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
-from integrations.gen2_ops._host import identifier, locked, read_object, write_object
+from ._host import identifier, locked, read_object, write_object
 
 from .progress import sanitize_line
 

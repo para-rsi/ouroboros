@@ -11,8 +11,8 @@ import subprocess
 from threading import Event, Lock, Thread
 import time
 
-from gen2_harness.contracts import stored_path
-from integrations.gen2_ops._host import identifier, read_object, write_object
+from ._contracts import stored_path
+from ._host import identifier, read_object, write_object
 
 from .artifacts import Artifacts
 

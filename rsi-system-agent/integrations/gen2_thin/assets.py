@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 import time
 
-from integrations.gen2_ops._host import identifier, locked, read_object, write_object
+from ._host import identifier, locked, read_object, write_object
 
 from .boundary import CATALOG
 

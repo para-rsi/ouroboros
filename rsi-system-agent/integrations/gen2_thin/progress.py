@@ -11,8 +11,7 @@ import re
 import sys
 import time
 
-from integrations.gen2_ops._host import identifier, read_object
-from integrations.gen2_ops.help_bridge import redact_text
+from ._host import identifier, read_object, redact_text
 
 from .boundary import STATE, atomic_line
 

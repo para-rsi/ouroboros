@@ -7,8 +7,8 @@ from pathlib import Path
 import tempfile
 import time
 
-from gen2_harness.contracts import artifact_hash, artifact_items, copy_live_artifact, digest, local_path
-from integrations.gen2_ops._host import locked
+from ._contracts import artifact_hash, artifact_items, copy_live_artifact, digest, local_path
+from ._host import locked
 
 
 def relative(value):

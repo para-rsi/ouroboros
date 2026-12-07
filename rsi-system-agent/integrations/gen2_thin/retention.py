@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import shutil
 
-from integrations.gen2_ops._host import identifier, locked, read_object
+from ._host import identifier, locked, read_object
 
 from .boundary import STATE, private_directory, writer
 

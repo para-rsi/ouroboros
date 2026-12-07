@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from integrations.gen2_ops._host import identifier, write_object
+from ._host import identifier, write_object
 
 from .boundary import PI
 
