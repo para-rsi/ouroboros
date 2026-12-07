@@ -30,6 +30,7 @@ from .box import DEFAULT_IMAGE, Docker, Limits
 from .executor import ENDPOINT, Pi
 from .model_budget import Pricing, RequestBudget, default_accepted_upstream_models
 from .model_relay import GatewayTransport, ModelRelay, SocketTransport, serve
+from .telemetry_export import default_telemetry_dir
 from .progress import SECRET_RE, sanitize_line
 
 SUPPORTED_PRODUCER_KINDS = frozenset({"direct_zip", "csv", "type_c"})
@@ -1526,6 +1527,9 @@ def _run_pi_synthesis(
             endpoint=ENDPOINT[pi_api],
             session=session_id,
             cost_summary_path=cost_summary_path,
+            telemetry_export_dir=None if fixture_transport is not None else default_telemetry_dir(),
+            run_id=out_dir.name,
+            run_dir=out_dir,
         )
         stack.enter_context(serve(relay))
         cmd = pi.argv(

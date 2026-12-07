@@ -63,6 +63,7 @@ from integrations.gen2_thin.model_relay import (
     SocketTransport,
     serve,
 )
+from integrations.gen2_thin.telemetry_export import default_telemetry_dir
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
 from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
@@ -849,7 +850,10 @@ def run(args):
                            budget=budget, subscription=subscription, fallback=fallback,
                            endpoint=ENDPOINT[pi.api], session=session,
                            cost_summary_path=run / "COST_SUMMARY.json",
-                           model_gateways=model_gateways)
+                           model_gateways=model_gateways,
+                           telemetry_export_dir=None if args.dry_run else default_telemetry_dir(),
+                           run_id=run.name,
+                           run_dir=run)
         host.cost_relay = relay
         stack.enter_context(serve(HostSocket(sockets / "host.sock", host)))
         stack.enter_context(serve(relay))
@@ -923,7 +927,9 @@ def relay_only(args):
     config = read_object(private_file(args.model_budget), "model budget")
     budget = RequestBudget(account / "budget.sqlite", identifier(args.relay_id), end, **config)
     with serve(ModelRelay(path, gateway(args.gateway_env_file, args.auth_header), path.with_suffix(".relay.jsonl"),
-                          budget=budget, endpoint=ENDPOINT[args.pi_api or "openai-responses"])):
+                          budget=budget, endpoint=ENDPOINT[args.pi_api or "openai-responses"],
+                          telemetry_export_dir=default_telemetry_dir(),
+                          run_id=args.relay_id)):
         try:
             while time.time() < end and not budget.status()["terminal"]:
                 time.sleep(.5)

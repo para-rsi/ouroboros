@@ -20,6 +20,7 @@ from integrations.gen2_ops.subscription_auth import SubscriptionAuthError
 
 from .boundary import atomic_line
 from .model_budget import OUTPUT_FIELDS, Pricing, RelayError, RequestBudget, default_accepted_upstream_models
+from .telemetry_export import PiTelemetryExporter
 
 MAX_ROUTE_PREFIX = 1024 * 1024
 DEFAULT_RETRY_BACKOFFS = (2.0, 6.0, 15.0)
@@ -367,7 +368,8 @@ class ModelRelay(ThreadingUnixStreamServer):
                  endpoint=None, retries=3, retry_backoffs=DEFAULT_RETRY_BACKOFFS,
                  sleep=time.sleep, session="gen2", cost_summary_path=None,
                  model_gateways=None, subagent_gateway=None, subagent_models=(),
-                 subagent_pricing=None, subagent_account=None, subagent_endpoint=None):
+                 subagent_pricing=None, subagent_account=None, subagent_endpoint=None,
+                 telemetry_export_dir=None, run_id=None, run_dir=None):
         if (gateway is None) == (subscription is None) or not 0 <= retries <= 5:
             raise ValueError("expected exactly one main upstream and a bounded retry count")
         if fallback and (not subscription or subscription.policy != "fallback_gateway" or not budget.fallback_account):
@@ -415,6 +417,15 @@ class ModelRelay(ThreadingUnixStreamServer):
         )
         self.audit_log, self.lock = Path(audit_log), Lock()
         self.cost_summary_path = Path(cost_summary_path) if cost_summary_path is not None else None
+        self._telemetry_exporter = (
+            PiTelemetryExporter(
+                run_id or budget.run_id,
+                run_dir=run_dir,
+                export_dir=telemetry_export_dir,
+            )
+            if telemetry_export_dir is not None
+            else None
+        )
         if subscription is not None and self.model_gateways:
             self.upstream_mode = "hybrid"
         elif subscription is not None:
@@ -538,3 +549,5 @@ class ModelRelay(ThreadingUnixStreamServer):
             if self.cost_summary_path is not None:
                 with suppress(OSError):
                     atomic_line(self.cost_summary_path, self._cost_state)
+            if self._telemetry_exporter is not None and isinstance(usage, dict):
+                self._telemetry_exporter.record(row)
