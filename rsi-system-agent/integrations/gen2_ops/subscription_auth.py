@@ -4,6 +4,7 @@ import base64
 from contextlib import closing
 from http.client import HTTPSConnection
 import json
+import math
 import os
 from pathlib import Path
 from threading import Lock
@@ -92,20 +93,43 @@ class TokenStore:
 
 
 class Subscription:
-    def __init__(self, store, *, policy="pause", used_percent_limit=95, connect=https):
-        if policy not in ("pause", "fallback_gateway") or not 0 < used_percent_limit <= 100:
+    def __init__(self, store, *, policy="pause", used_percent_limit=95, connect=https, clock=time.time):
+        if policy not in ("pause", "fallback_gateway"):
+            raise ValueError("invalid subscription quota policy")
+        if used_percent_limit is None or (
+            not isinstance(used_percent_limit, bool)
+            and isinstance(used_percent_limit, (int, float))
+            and used_percent_limit == 0
+        ):
+            normalized_limit = None
+        elif (
+            not isinstance(used_percent_limit, bool)
+            and isinstance(used_percent_limit, (int, float))
+            and math.isfinite(used_percent_limit)
+            and 0 < used_percent_limit <= 100
+        ):
+            normalized_limit = used_percent_limit
+        else:
             raise ValueError("invalid subscription quota policy")
         self.store, self.connect, self.policy = store, connect, policy
-        self.limit, self.until, self.used = used_percent_limit, 0, None
+        self.limit, self.until, self.used = normalized_limit, 0, None
+        self.clock = clock
         self.lock = Lock()
 
     def quota(self):
         with self.lock:
-            return dict(policy=self.policy, used_percent=self.used, pause_until=self.until or None,
-                        low=time.time() < self.until)
+            now = self.clock()
+            low = now < self.until
+            return dict(
+                policy=self.policy,
+                used_percent=self.used,
+                quota_limit=0 if self.limit is None else self.limit,
+                pause_until=(self.until if low else None),
+                low=low,
+            )
 
     def observe_quota(self, response):
-        now = time.time()
+        now = self.clock()
         windows = []
         for window in ("primary", "secondary"):
             try:
@@ -118,12 +142,22 @@ class Subscription:
         with self.lock:
             if windows:
                 self.used = max(percent for percent, _ in windows)
-                self.until = max((until for percent, until in windows if percent >= self.limit), default=0)
+                if self.limit is not None:
+                    self.until = max((until for percent, until in windows if percent >= self.limit), default=0)
+                else:
+                    self.until = 0
+            elif self.limit is None and response.status != 429:
+                self.until = 0
             if response.status == 429:
+                raw_retry = response.getheader("Retry-After")
                 try:
-                    delay = max(1, min(86400, float(response.getheader("Retry-After") or 60)))
-                except ValueError:
-                    delay = 60
+                    parsed = float(raw_retry) if raw_retry not in (None, "") else 60.0
+                    if not math.isfinite(parsed):
+                        parsed = 60.0
+                    max_delay = 3600.0 if self.limit is None else 86400.0
+                    delay = max(1.0, min(max_delay, parsed))
+                except (TypeError, ValueError):
+                    delay = 60.0
                 self.until = max(now + delay, self.until)
 
     def reload_credentials(self, *, force_refresh=False):

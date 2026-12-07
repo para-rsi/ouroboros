@@ -841,6 +841,7 @@ def run(args):
             "extensions": list(extensions),
             "gen2_thin_version": GEN2_THIN_VERSION,
             "early_finish": args.early_finish,
+            "quota_limit": args.quota_limit,
             "pi_extensions_sha256": ext_hashes,
             "skills": list(container_skills),
             "has_gm_memo": True,
@@ -885,6 +886,7 @@ def run(args):
                                           baseline_source=str(source.resolve()),
                                           gen2_thin_version=GEN2_THIN_VERSION,
                                           early_finish=args.early_finish,
+                                          quota_limit=args.quota_limit,
                                           pi_extensions_sha256=ext_hashes,
                                           competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta))
         else:
@@ -1090,7 +1092,8 @@ def build_parser():
     parser.add_argument("--gateway-env-file", type=Path)
     parser.add_argument("--fallback-gateway-env", type=Path)
     parser.add_argument("--quota-policy", choices=("pause", "fallback_gateway"), default="pause")
-    parser.add_argument("--quota-limit", type=float, default=95)
+    parser.add_argument("--quota-limit", type=float, default=95,
+                        help="Preemptive subscription used-percent brake in (0, 100], or 0 to disable percentage brake (429-only)")
     parser.add_argument("--pi-api", choices=tuple(ENDPOINT))
     parser.add_argument("--model", default=None,
                         help="Optional primary Director model ID verification (defaults to model_budget/contract)")
@@ -1159,6 +1162,8 @@ def parse_and_validate_args(argv=None):
             parser.error("--gpu-indices count must match --gpus")
     if args.gpus < 1 or args.gpus > 8:
         parser.error("--gpus must be between 1 and 8")
+    if not math.isfinite(args.quota_limit) or not (0 <= args.quota_limit <= 100):
+        parser.error("--quota-limit must be 0 (disable percentage brake) or in (0, 100]")
     if args.eval_intake_margin < 0:
         parser.error("--eval-intake-margin must be nonnegative")
     if args.dr_timeout <= 0:

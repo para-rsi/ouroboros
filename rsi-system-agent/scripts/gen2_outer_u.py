@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -55,7 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gateway-env-file", type=Path, default=None)
     parser.add_argument("--fallback-gateway-env", type=Path, default=None)
     parser.add_argument("--quota-policy", choices=("pause", "fallback_gateway"), default="pause")
-    parser.add_argument("--quota-limit", type=float, default=95.0)
+    parser.add_argument("--quota-limit", type=float, default=95.0,
+                        help="Preemptive subscription used-percent brake in (0, 100], or 0 to disable percentage brake (429-only)")
     parser.add_argument("--pi-api", choices=tuple(ENDPOINT), default="openai-responses")
     parser.add_argument("--model", default=None, help="Pi model ID (default from run JUDGE.json or gpt-6.2-astra)")
     parser.add_argument("--thinking", choices=THINKING_LEVELS, default="high")
@@ -75,6 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not math.isfinite(args.quota_limit) or not (0 <= args.quota_limit <= 100):
+        parser.error("--quota-limit must be 0 (disable percentage brake) or in (0, 100]")
     os.umask(0o077)
 
     # P1-7: Fail-closed immediately on unsupported mode BEFORE opening inputs or model routes.
