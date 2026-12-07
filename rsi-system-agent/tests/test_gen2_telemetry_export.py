@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 
 import pytest
@@ -260,7 +261,6 @@ def test_live_dual_write_and_idempotent_backfill_zero_double_count(tmp_path):
 
 def test_model_relay_log_dual_writes_and_fails_open(tmp_path):
     """ModelRelay.log() dual-writes to telemetry_export_dir when configured and stays fail-open."""
-    sock_path = tmp_path / "model.sock"
     audit_log = tmp_path / "model-relay.jsonl"
     cost_path = tmp_path / "COST_SUMMARY.json"
     export_dir = tmp_path / "pi-sessions"
@@ -286,21 +286,22 @@ def test_model_relay_log_dual_writes_and_fails_open(tmp_path):
     class _DummyTransport:
         key = None
 
-    relay = ModelRelay(
-        sock_path,
-        _DummyTransport(),
-        audit_log,
-        budget=budget,
-        cost_summary_path=cost_path,
-        telemetry_export_dir=export_dir,
-        run_id="gen2-relay-test-run",
-        run_dir=tmp_path / "run",
-    )
-    try:
-        for row in _sample_rows():
-            relay.log(dict(row))
-    finally:
-        relay.server_close()
+    with tempfile.TemporaryDirectory(prefix="g2r-", dir="/tmp") as sock_dir:
+        relay = ModelRelay(
+            Path(sock_dir) / "m.sock",
+            _DummyTransport(),
+            audit_log,
+            budget=budget,
+            cost_summary_path=cost_path,
+            telemetry_export_dir=export_dir,
+            run_id="gen2-relay-test-run",
+            run_dir=tmp_path / "run",
+        )
+        try:
+            for row in _sample_rows():
+                relay.log(dict(row))
+        finally:
+            relay.server_close()
 
     exported = export_dir / "gen2-relay-test-run.jsonl"
     assert exported.is_file()
@@ -357,3 +358,234 @@ def test_tokscale_binary_exact_numeric_parity(tmp_path):
     by_model = {e["model"]: e for e in data["entries"]}
     assert by_model["gpt-6.2-astra"]["provider"] == "openai-codex"
     assert by_model["gpt-6.2-sol"]["provider"] == "phanrouter"
+
+
+def test_model_relay_calls_telemetry_outside_lock_with_snapshot(tmp_path):
+    """Must-Fix #1a: ModelRelay.log() must release self.lock before calling telemetry_exporter.record()."""
+    audit_log = tmp_path / "model-relay.jsonl"
+    export_dir = tmp_path / "pi-sessions"
+    budget = RequestBudget(
+        tmp_path / "budget.sqlite",
+        "gen2-lock-check",
+        time.time() + 3600,
+        max_requests=100,
+        max_cost_usd="10",
+        account="test-acct",
+        account_max_cost_usd="10",
+        account_max_in_flight=4,
+        max_in_flight=4,
+        pricing={
+            "model": "gpt-6.2-astra",
+            "context_window": 272000,
+            "max_output_tokens": 16384,
+            "input_per_million": "0",
+            "output_per_million": "0",
+        },
+    )
+
+    class _DummyTransport:
+        key = None
+
+    observed = {}
+    row = dict(_sample_rows()[0])
+    row["usage"] = dict(row["usage"])
+    with tempfile.TemporaryDirectory(prefix="g2r-", dir="/tmp") as sock_dir:
+        relay = ModelRelay(
+            Path(sock_dir) / "m.sock",
+            _DummyTransport(),
+            audit_log,
+            budget=budget,
+            telemetry_export_dir=export_dir,
+            run_id="gen2-lock-check",
+            run_dir=tmp_path / "run",
+        )
+        orig_record = relay._telemetry_exporter.record
+
+        def spy_record(snapshot):
+            acquired = relay.lock.acquire(blocking=False)
+            if acquired:
+                relay.lock.release()
+            observed["lock_was_free"] = acquired
+            observed["snapshot"] = snapshot
+            return orig_record(snapshot)
+
+        relay._telemetry_exporter.record = spy_record  # type: ignore[method-assign]
+        try:
+            relay.log(row)
+        finally:
+            relay.server_close()
+
+    assert observed["lock_was_free"] is True
+    assert observed["snapshot"] is not row
+    assert observed["snapshot"]["usage"] is not row["usage"]
+
+
+def test_live_exporter_nonblocking_flock_skips_when_contended(tmp_path):
+    """Must-Fix #1b: live record() uses LOCK_EX | LOCK_NB and never blocks on an external flock."""
+    import fcntl
+
+    export_dir = tmp_path / ".telemetry" / "pi-sessions"
+    run_id = "gen2-contended-lock"
+    lock_path = export_dir / ".locks" / f"{run_id}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    exporter = PiTelemetryExporter(run_id, run_dir=tmp_path, export_dir=export_dir)
+    rows = _sample_rows()
+
+    with lock_path.open("a+", encoding="utf-8") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        wrote = exporter.record(rows[0])
+        elapsed = time.monotonic() - t0
+        fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    assert wrote is False
+    assert elapsed < 0.2
+    # Once unlocked, sync reconciles the skipped row cleanly.
+    res = sync_relay_rows_to_pi_session(run_id, [rows[0]], run_dir=tmp_path, export_dir=export_dir)
+    assert res["action"] == "created"
+    assert res["written"] == 1
+
+
+def test_live_exporter_reloads_on_external_sync_prevents_dup_and_stale_parent(tmp_path):
+    """Must-Fix #2: external timer sync advances disk state; live writer reloads seen_ids & parentId."""
+    export_dir = tmp_path / "pi-sessions"
+    run_id = "gen2-race-check"
+    rows = _sample_rows()
+    row0 = rows[0]
+    row1 = rows[1]
+    row2 = {**rows[1], "timestamp": 1796585600.0, "request_started_at": 1796585595.0}
+
+    exporter = PiTelemetryExporter(run_id, run_dir=tmp_path, export_dir=export_dir)
+    assert exporter.record(row0) is True
+
+    # Simulate external timer sync writing row1 while exporter is still alive.
+    sync_res = sync_relay_rows_to_pi_session(run_id, [row0, row1], run_dir=tmp_path, export_dir=export_dir)
+    assert sync_res["action"] == "appended"
+    assert sync_res["written"] == 1
+
+    # Live exporter sees row1 again -> must reload from disk and NOT duplicate it.
+    assert exporter.record(row1) is False
+    # Live exporter writes row2 -> parentId must point to row1's ID (not stale row0).
+    assert exporter.record(row2) is True
+
+    out = export_dir / f"{run_id}.jsonl"
+    recs = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines()]
+    assert len(recs) == 4  # header + row0 + row1 + row2
+    ids = [r["id"] for r in recs[1:]]
+    assert len(ids) == len(set(ids)) == 3
+    assert ids == [
+        deterministic_entry_id(run_id, row0),
+        deterministic_entry_id(run_id, row1),
+        deterministic_entry_id(run_id, row2),
+    ]
+    assert recs[2]["parentId"] == ids[0]
+    assert recs[3]["parentId"] == ids[1]
+
+
+def test_clipped_and_no_trailing_newline_tails_repaired_safely(tmp_path):
+    """Must-Fix #3: valid JSON tail without \\n is committed with \\n; partial JSON tail is truncated."""
+    export_dir = tmp_path / "pi-sessions"
+    rows = _sample_rows()
+    row0, row1 = rows[0], rows[1]
+
+    # Case A: valid JSON record missing trailing newline
+    run_a = "gen2-no-newline"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    path_a = export_dir / f"{run_a}.jsonl"
+    header = {"type": "session", "version": 3, "id": run_a, "timestamp": "2026-12-07T00:00:00.000Z", "cwd": str(tmp_path)}
+    rec0 = relay_row_to_pi_record(run_a, row0)
+    assert rec0 is not None
+    path_a.write_text(json.dumps(header) + "\n" + json.dumps(rec0), encoding="utf-8")  # intentionally no trailing \n
+
+    # dry-run treats only newline-terminated lines as committed
+    dry = sync_relay_rows_to_pi_session(run_a, [row0], run_dir=tmp_path, export_dir=export_dir, dry_run=True)
+    assert dry["existing"] == 0
+
+    # live writer repairs valid tail with \n, recognizes rec0 ID (no duplicate!), and appends row1 cleanly
+    exporter_a = PiTelemetryExporter(run_a, run_dir=tmp_path, export_dir=export_dir)
+    assert exporter_a.record(row0) is False
+    assert exporter_a.record(row1) is True
+    lines_a = path_a.read_text(encoding="utf-8").splitlines()
+    assert path_a.read_bytes().endswith(b"\n")
+    parsed_a = [json.loads(ln) for ln in lines_a]
+    assert len(parsed_a) == 3
+    assert parsed_a[1]["id"] == rec0["id"]
+    assert parsed_a[2]["parentId"] == rec0["id"]
+
+    # Case B: corrupted/truncated partial JSON tail -> truncated back to last \n before append
+    run_b = "gen2-truncated-tail"
+    path_b = export_dir / f"{run_b}.jsonl"
+    header_b = {**header, "id": run_b}
+    rec0_b = relay_row_to_pi_record(run_b, row0)
+    assert rec0_b is not None
+    path_b.write_text(
+        json.dumps(header_b) + "\n" + json.dumps(rec0_b) + "\n" + '{"type":"message","id":"g2-corrupt',
+        encoding="utf-8",
+    )
+    sync_b = sync_relay_rows_to_pi_session(run_b, [row0, row1], run_dir=tmp_path, export_dir=export_dir)
+    assert sync_b["action"] == "appended"
+    assert sync_b["written"] == 1
+    parsed_b = [json.loads(ln) for ln in path_b.read_text(encoding="utf-8").splitlines()]
+    assert len(parsed_b) == 3
+    assert parsed_b[1]["id"] == rec0_b["id"]
+    assert parsed_b[2]["id"] == deterministic_entry_id(run_b, row1)
+    assert parsed_b[2]["parentId"] == rec0_b["id"]
+
+
+def test_partial_and_rejected_streams_and_api_labels():
+    """Must-Fix #4 & Moderate #7: skip rejected/unbilled rows, tag partial errors, label chat completions."""
+    base = _sample_rows()[0]
+    # Rejected HTTP 429/500/409 even if usage dict is present -> skipped
+    assert relay_row_to_pi_record("run-x", {**base, "status": 429, "error": "upstream_rate_limited"}) is None
+    assert relay_row_to_pi_record("run-x", {**base, "status": 200, "error": "route_mismatch"}) is None
+    assert relay_row_to_pi_record("run-x", {**base, "status": None, "stream_complete": False, "error": "failed"}) is None
+
+    # Metered delivered partial/errored stream (status=200) -> stopReason="error"
+    partial = relay_row_to_pi_record("run-x", {**base, "status": 200, "stream_complete": False, "error": "upstream_disconnected"})
+    assert partial is not None
+    assert partial["message"]["stopReason"] == "error"
+
+    incomplete_no_err = relay_row_to_pi_record("run-x", {**base, "status": 200, "stream_complete": False, "error": None})
+    assert incomplete_no_err is not None
+    assert incomplete_no_err["message"]["stopReason"] == "error"
+
+    # Normal completed stream -> stopReason="stop"
+    ok = relay_row_to_pi_record("run-x", base)
+    assert ok is not None and ok["message"]["stopReason"] == "stop"
+    assert ok["message"]["api"] == "openai-responses"
+
+    # Moderate #7: /v1/chat/completions -> openai-completions, /v1/messages -> anthropic-messages
+    chat = relay_row_to_pi_record("run-x", {**base, "path": "/v1/chat/completions"})
+    assert chat is not None and chat["message"]["api"] == "openai-completions"
+    anth = relay_row_to_pi_record("run-x", {**base, "path": "/v1/messages"})
+    assert anth is not None and anth["message"]["api"] == "anthropic-messages"
+
+
+def test_private_0700_and_0600_permissions_and_run_path_fallback(tmp_path):
+    """Must-Fix #5 & Moderate #6: 0700 dirs, 0600 files, and RUN.json run_path fallback."""
+    telemetry_parent = tmp_path / ".telemetry"
+    export_dir = telemetry_parent / "pi-sessions"
+    rows = _sample_rows()
+
+    exporter = PiTelemetryExporter("gen2-perm-live", run_dir=tmp_path, export_dir=export_dir)
+    assert exporter.record(rows[0]) is True
+    assert (telemetry_parent.stat().st_mode & 0o777) == 0o700
+    assert (export_dir.stat().st_mode & 0o777) == 0o700
+    assert ((export_dir / ".locks").stat().st_mode & 0o777) == 0o700
+    assert ((export_dir / "gen2-perm-live.jsonl").stat().st_mode & 0o777) == 0o600
+    assert ((export_dir / ".locks" / "gen2-perm-live.lock").stat().st_mode & 0o777) == 0o600
+
+    # Sync path also enforces 0600 on newly created files
+    res = sync_relay_rows_to_pi_session("gen2-perm-sync", [rows[1]], run_dir=tmp_path, export_dir=export_dir)
+    assert res["action"] == "created"
+    assert ((export_dir / "gen2-perm-sync.jsonl").stat().st_mode & 0o777) == 0o600
+
+    # Moderate #6: RUN.json run_path fallback
+    state_root = tmp_path / "state"
+    priv = state_root / "gen2-custom-loc"
+    priv.mkdir(parents=True)
+    custom_run = tmp_path / "outside-fixed-roots" / "gen2-custom-loc"
+    (priv / "RUN.json").write_text(json.dumps({"run_path": str(custom_run)}), encoding="utf-8")
+    (priv / "model-relay.jsonl").write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+    discovered = discover_gen2_relay_sources(disk4_roots=[], state_root=state_root)
+    assert discovered["gen2-custom-loc"]["run_dir"] == custom_run

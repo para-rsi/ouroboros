@@ -61,8 +61,11 @@ def _resolve_private_run_dir(private_run_dir: Path, run_id: str, disk4_roots: li
     if run_json.is_file():
         with suppress(OSError, ValueError):
             data = json.loads(run_json.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("run"), str) and data["run"].strip():
-                return Path(data["run"].strip())
+            if isinstance(data, dict):
+                for key in ("run", "run_path"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return Path(val.strip())
     for root in disk4_roots:
         for sub in ("rsi-competition-20261126", "rsi-replay-eval-20261205/traffic-flow/gen2-runs"):
             cand = root / sub / run_id

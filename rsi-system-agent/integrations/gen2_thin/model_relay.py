@@ -494,6 +494,7 @@ class ModelRelay(ThreadingUnixStreamServer):
                 row[name] = None
             elif value and any(key in value for key in secret_keys):
                 row[name] = None
+        telemetry_snapshot = None
         with self.lock:
             with self.audit_log.open("a") as stream:
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
@@ -550,4 +551,6 @@ class ModelRelay(ThreadingUnixStreamServer):
                 with suppress(OSError):
                     atomic_line(self.cost_summary_path, self._cost_state)
             if self._telemetry_exporter is not None and isinstance(usage, dict):
-                self._telemetry_exporter.record(row)
+                telemetry_snapshot = {**row, "usage": dict(usage)}
+        if telemetry_snapshot is not None:
+            self._telemetry_exporter.record(telemetry_snapshot)

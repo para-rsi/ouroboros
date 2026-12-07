@@ -167,6 +167,14 @@ def build_session_header(run_id: str, *, run_dir: Path | str | None = None, time
     }
 
 
+def _resolve_api_label(path: Any) -> str:
+    if path == "/v1/messages":
+        return "anthropic-messages"
+    if path == "/v1/chat/completions":
+        return "openai-completions"
+    return "openai-responses"
+
+
 def relay_row_to_pi_record(
     run_id: str,
     row: dict[str, Any],
@@ -175,9 +183,22 @@ def relay_row_to_pi_record(
 ) -> dict[str, Any] | None:
     """Convert one ModelRelay audit row into a Pi assistant-message JSONL record.
 
-    Returns None for failed/unmetered/0-token/fixture requests.
+    Returns None for rejected/unbilled/unmetered/0-token/fixture requests.
+    Metered partial or errored streams that were delivered to the client are
+    tagged with `stopReason = "error"`.
     """
     if not isinstance(row, dict):
+        return None
+    status = row.get("status")
+    error = row.get("error")
+    stream_complete = row.get("stream_complete")
+    # Skip rejected / unbilled requests (HTTP >= 400, route_mismatch cap/model rejection,
+    # or non-200 errored partial streams).
+    if isinstance(status, int) and status >= 400:
+        return None
+    if error == "route_mismatch":
+        return None
+    if error and stream_complete is False and status != 200:
         return None
     pi_usage = extract_pi_usage(row.get("usage"))
     if pi_usage is None:
@@ -188,7 +209,8 @@ def relay_row_to_pi_record(
     provider = resolve_provider(row)
     ts = row.get("timestamp") or row.get("request_started_at")
     entry_id = deterministic_entry_id(run_id, row)
-    api = "anthropic-messages" if row.get("path") == "/v1/messages" else "openai-responses"
+    api = _resolve_api_label(row.get("path"))
+    stop_reason = "error" if (bool(error) or stream_complete is False) else "stop"
     message: dict[str, Any] = {
         "role": "assistant",
         "content": [],
@@ -196,7 +218,7 @@ def relay_row_to_pi_record(
         "provider": provider,
         "model": model,
         "usage": pi_usage,
-        "stopReason": "stop",
+        "stopReason": stop_reason,
         "timestamp": _epoch_ms(ts),
     }
     resp_id = row.get("upstream_response_id")
@@ -214,44 +236,133 @@ def relay_row_to_pi_record(
     }
 
 
-@contextmanager
-def _advisory_lock(lock_path: Path):
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+", encoding="utf-8")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
+def _ensure_private_dir(path: Path) -> None:
+    """Create directory (and any parent `.telemetry` dir) with mode 0700."""
+    path.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(path, 0o700)
+    if path.parent.name == ".telemetry":
         with suppress(OSError):
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            os.chmod(path.parent, 0o700)
+
+
+def _open_private_fd(path: Path, flags: int) -> int:
+    """Open/create a file with mode 0600 and enforce 0600 permissions."""
+    fd = os.open(path, flags, 0o600)
+    with suppress(OSError):
+        os.fchmod(fd, 0o600)
+    return fd
+
+
+@contextmanager
+def _advisory_lock(lock_path: Path, *, nonblocking: bool = False):
+    _ensure_private_dir(lock_path.parent)
+    fd = _open_private_fd(lock_path, os.O_CREAT | os.O_RDWR)
+    fh = os.fdopen(fd, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        lock_flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(fh.fileno(), lock_flags)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            with suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         fh.close()
 
 
-def _read_existing_ids(path: Path) -> tuple[set[str], str | None]:
-    """Read existing Pi message entry IDs and last ID from a JSONL file."""
+def _parse_message_id(raw_line: bytes) -> str | None:
+    text = raw_line.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and obj.get("type") == "message":
+        eid = obj.get("id")
+        if isinstance(eid, str) and eid:
+            return eid
+    return None
+
+
+def _inspect_and_repair_jsonl_tail(path: Path, *, repair: bool) -> tuple[set[str], str | None, bool]:
+    """Read committed newline-terminated Pi message IDs and optionally repair an unterminated tail.
+
+    When `repair=True` (must be called under the file lock):
+    - If the file does not end with `\\n`:
+      - If the trailing fragment parses as a valid JSON object, append `\\n` to commit it
+        and include its message ID in the returned set.
+      - Otherwise (truncated/corrupted partial JSON or bare whitespace), truncate back to
+        the last `\\n` boundary so subsequent appends never glue onto corrupted bytes.
+    When `repair=False` (e.g. dry-run): only newline-terminated lines count as committed.
+
+    Returns `(ids, last_id, has_committed_content)`.
+    """
     ids: set[str] = set()
     last_id: str | None = None
     if not path.is_file():
-        return ids, last_id
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(obj, dict) and obj.get("type") == "message":
-                eid = obj.get("id")
-                if isinstance(eid, str) and eid:
-                    ids.add(eid)
-                    last_id = eid
+        return ids, last_id, False
+
+    mode = "r+b" if repair else "rb"
+    with path.open(mode) as fh:
+        raw = fh.read()
+        if not raw:
+            return ids, last_id, False
+        if raw.endswith(b"\n"):
+            committed = raw
+            tail = b""
+        else:
+            last_nl = raw.rfind(b"\n")
+            committed = raw[: last_nl + 1] if last_nl >= 0 else b""
+            tail = raw[last_nl + 1 :]
+
+        for line in committed.splitlines():
+            eid = _parse_message_id(line)
+            if eid is not None:
+                ids.add(eid)
+                last_id = eid
+
+        final_size = len(committed)
+        if tail:
+            tail_text = tail.decode("utf-8", errors="replace").strip()
+            valid_tail_obj: dict[str, Any] | None = None
+            if tail_text:
+                with suppress(ValueError):
+                    parsed = json.loads(tail_text)
+                    if isinstance(parsed, dict):
+                        valid_tail_obj = parsed
+            if repair:
+                if valid_tail_obj is not None:
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(b"\n")
+                    fh.flush()
+                    final_size = len(raw) + 1
+                    if valid_tail_obj.get("type") == "message":
+                        eid = valid_tail_obj.get("id")
+                        if isinstance(eid, str) and eid:
+                            ids.add(eid)
+                            last_id = eid
+                else:
+                    fh.seek(len(committed))
+                    fh.truncate(len(committed))
+                    fh.flush()
+                    final_size = len(committed)
+    return ids, last_id, final_size > 0
+
+
+def _read_existing_ids(path: Path) -> tuple[set[str], str | None]:
+    """Read committed newline-terminated Pi message entry IDs and last ID."""
+    ids, last_id, _ = _inspect_and_repair_jsonl_tail(path, repair=False)
     return ids, last_id
 
 
 class PiTelemetryExporter:
-    """Thread-safe, fail-open live dual-writer for Host ModelRelay -> canonical Pi JSONL."""
+    """Thread-safe, non-blocking, fail-open live dual-writer for Host ModelRelay -> Pi JSONL."""
 
     def __init__(
         self,
@@ -273,34 +384,65 @@ class PiTelemetryExporter:
         self._thread_lock = Lock()
         self._seen_ids: set[str] = set()
         self._last_id: str | None = None
+        self._last_stat: tuple[int, int] | None = None
         self._initialized = False
 
-    def _ensure_loaded(self) -> None:
-        if self._initialized or self.session_path is None:
-            return
-        if self.session_path.is_file():
-            self._seen_ids, self._last_id = _read_existing_ids(self.session_path)
-        self._initialized = True
+    def _current_stat(self) -> tuple[int, int] | None:
+        if self.session_path is None:
+            return None
+        try:
+            st = self.session_path.stat()
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def _refresh_from_disk_if_needed(self) -> bool:
+        """Reload seen_ids/last_id (and repair clipped tail) if uninitialized or changed externally.
+
+        Returns True if the session file currently has committed content.
+        """
+        if self.session_path is None:
+            return False
+        cur_stat = self._current_stat()
+        if not self._initialized or cur_stat != self._last_stat:
+            if cur_stat is None:
+                self._seen_ids = set()
+                self._last_id = None
+                self._last_stat = None
+                self._initialized = True
+                return False
+            self._seen_ids, self._last_id, has_content = _inspect_and_repair_jsonl_tail(
+                self.session_path, repair=True
+            )
+            self._last_stat = self._current_stat()
+            self._initialized = True
+            return has_content
+        return cur_stat is not None and cur_stat[0] > 0
 
     def record(self, row: dict[str, Any]) -> bool:
-        """Append one ModelRelay row as a Pi JSONL message (fail-open: never raises)."""
+        """Append one ModelRelay row as a Pi JSONL message (non-blocking & fail-open: never raises)."""
         if self.export_dir is None or self.session_path is None or self._lock_path is None:
+            return False
+        # Fast pre-check before touching filesystem/locks for non-exportable rows
+        if relay_row_to_pi_record(self.run_id, row) is None:
             return False
         try:
             with self._thread_lock:
-                self.export_dir.mkdir(parents=True, exist_ok=True)
-                with _advisory_lock(self._lock_path):
-                    self._ensure_loaded()
+                _ensure_private_dir(self.export_dir)
+                with _advisory_lock(self._lock_path, nonblocking=True) as acquired:
+                    if not acquired:
+                        # Contended with background sync timer: skip immediately so relay never stalls;
+                        # the 2-minute sync or next write reconciles cleanly.
+                        return False
+                    has_content = self._refresh_from_disk_if_needed()
                     candidate = relay_row_to_pi_record(self.run_id, row, parent_id=self._last_id)
                     if candidate is None:
                         return False
                     entry_id = candidate["id"]
                     if entry_id in self._seen_ids:
                         return False
-                    # Re-check disk only if file grew externally since last write (e.g. concurrent sync)
-                    needs_header = (not self.session_path.is_file()) or (self.session_path.stat().st_size == 0)
                     lines: list[str] = []
-                    if needs_header:
+                    if not has_content:
                         header = build_session_header(
                             self.run_id,
                             run_dir=self.run_dir,
@@ -308,11 +450,13 @@ class PiTelemetryExporter:
                         )
                         lines.append(json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n")
                     lines.append(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    with self.session_path.open("a", encoding="utf-8") as fh:
+                    fd = _open_private_fd(self.session_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND)
+                    with os.fdopen(fd, "a", encoding="utf-8") as fh:
                         fh.writelines(lines)
                         fh.flush()
                     self._seen_ids.add(entry_id)
                     self._last_id = entry_id
+                    self._last_stat = self._current_stat()
                     return True
         except Exception:
             return False
@@ -330,7 +474,8 @@ def sync_relay_rows_to_pi_session(
 
     - Never duplicates existing entry IDs (safe alongside live ModelRelay dual-write).
     - Leaves unchanged files untouched (preserves mtime for downstream watchers).
-    - Uses atomic temp+replace for initial creation and clean line append for incremental growth.
+    - Repairs clipped/unterminated tails under lock before appending.
+    - Enforces 0700 directory and 0600 file permissions.
     """
     rid = safe_run_id(run_id)
     resolved_dir = Path(export_dir) if export_dir is not None else default_telemetry_dir()
@@ -377,12 +522,19 @@ def sync_relay_rows_to_pi_session(
             "action": "would_create" if not target.is_file() else ("would_append" if missing else "unchanged"),
         }
 
-    resolved_dir.mkdir(parents=True, exist_ok=True)
-    with _advisory_lock(lock_path):
-        file_exists = target.is_file() and target.stat().st_size > 0
-        existing_ids, last_id = _read_existing_ids(target) if file_exists else (set(), None)
+    _ensure_private_dir(resolved_dir)
+    with _advisory_lock(lock_path, nonblocking=False):
+        existing_ids, last_id, has_content = (
+            _inspect_and_repair_jsonl_tail(target, repair=True)
+            if target.is_file()
+            else (set(), None, False)
+        )
         missing = [r for r in dedup_records if r["id"] not in existing_ids]
         if not missing:
+            if has_content:
+                with suppress(OSError):
+                    if (target.stat().st_mode & 0o777) != 0o600:
+                        os.chmod(target, 0o600)
             return {
                 "run_id": rid,
                 "target": str(target),
@@ -400,23 +552,27 @@ def sync_relay_rows_to_pi_session(
             prev = rec_copy["id"]
             serialized_missing.append(json.dumps(rec_copy, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-        if not file_exists:
+        if not has_content:
             header = build_session_header(rid, run_dir=run_dir, timestamp=first_ts)
             tmp_path = resolved_dir / f".{rid}.{os.getpid()}.tmp"
             try:
-                with tmp_path.open("w", encoding="utf-8") as fh:
+                fd = _open_private_fd(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n")
                     fh.writelines(serialized_missing)
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp_path, target)
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
             finally:
                 with suppress(OSError):
                     if tmp_path.exists():
                         tmp_path.unlink()
             action = "created"
         else:
-            with target.open("a", encoding="utf-8") as fh:
+            fd = _open_private_fd(target, os.O_CREAT | os.O_WRONLY | os.O_APPEND)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.writelines(serialized_missing)
                 fh.flush()
             action = "appended"
