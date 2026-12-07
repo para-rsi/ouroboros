@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+import sqlite3
 import subprocess
 import time
 from uuid import uuid4
@@ -365,6 +366,23 @@ class Runner:
         self.proc = self.docker.attach(self.host.container, log)
         self.host.mounted_assets = set(assets)
 
+    def _safe_heartbeat(self):
+        try:
+            self.host.heartbeat()
+        except sqlite3.OperationalError as exc:
+            if hasattr(self.host, "_append_live_log"):
+                self.host._append_live_log("WARN", f"transient sqlite heartbeat error: {exc}")
+
+    def _safe_budget_terminal(self):
+        if not self.host.budget:
+            return None
+        try:
+            return self.host.budget.status()["terminal"]
+        except sqlite3.OperationalError as exc:
+            if hasattr(self.host, "_append_live_log"):
+                self.host._append_live_log("WARN", f"transient sqlite budget status error: {exc}")
+            return None
+
     def pause(self, help_action):
         rid, until = help_action
         self.host.phase = "waiting_for_help"
@@ -372,7 +390,7 @@ class Runner:
         while time.time() < until and self.tunnel_up():
             if (self.host.help / f"{rid}.reply.json").is_file():
                 break
-            self.host.heartbeat()
+            self._safe_heartbeat()
             time.sleep(1)
         self.persist(blocking_help=None)
         self.host.phase = "research"
@@ -399,7 +417,7 @@ class Runner:
             now = time.time()
             if not self.tunnel_up():
                 return "control_tunnel_lost", {}
-            terminal = self.host.budget.status()["terminal"] if self.host.budget else None
+            terminal = self._safe_budget_terminal()
             if terminal:
                 return terminal, {}
             quota = self.host.subscription.quota() if self.host.subscription else {}
@@ -429,7 +447,7 @@ class Runner:
                 else:
                     self.idle = None
                     self.last_gpu_stats = None
-                self.host.heartbeat()
+                self._safe_heartbeat()
                 self._poll_progress()
                 heartbeat = now + 5
             time.sleep(.5)
@@ -469,7 +487,7 @@ class Runner:
                     elif reason == "subscription_pause":
                         self.host.phase = "waiting_for_quota"
                         while time.time() < min(self.host.deadline, actions["quota"]) and self.tunnel_up():
-                            self.host.heartbeat()
+                            self._safe_heartbeat()
                             time.sleep(min(5, max(0, min(self.host.deadline, actions["quota"]) - time.time())))
                         self.host.phase = "research"
                     elif reason == "native_finished":

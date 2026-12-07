@@ -4,11 +4,27 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import json
+import random
 import re
 import sqlite3
 import time
 
 MILLION = Decimal(1_000_000)
+SQLITE_TIMEOUT_SEC = 30.0
+SQLITE_BUSY_TIMEOUT_MS = 30_000
+SQLITE_LOCK_MAX_RETRIES = 8
+SQLITE_LOCK_BASE_DELAY_SEC = 0.05
+SQLITE_LOCK_MAX_DELAY_SEC = 2.5
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _lock_retry_delay(attempt: int) -> float:
+    base = min(SQLITE_LOCK_MAX_DELAY_SEC, SQLITE_LOCK_BASE_DELAY_SEC * (2 ** attempt))
+    return base + random.uniform(0.0, min(0.05, base))
 OUTPUT_FIELDS = {"/v1/responses": "max_output_tokens", "/v1/messages": "max_tokens",
                  "/v1/chat/completions": "max_completion_tokens"}
 
@@ -226,6 +242,7 @@ class RequestBudget:
             raise ValueError("request and in-flight limits must be positive integers")
         binding = json.dumps([deadline, max_requests, max_in_flight, self.max_cost, self.account_limit,
                               account_max_in_flight, asdict(self.pricing)], sort_keys=True)
+        self._ensure_wal()
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS run_budget (run TEXT PRIMARY KEY, binding TEXT, terminal TEXT)")
             db.execute("""CREATE TABLE IF NOT EXISTS reservation (
@@ -235,20 +252,78 @@ class RequestBudget:
             db.execute("CREATE TABLE IF NOT EXISTS account_budget (name TEXT PRIMARY KEY, max_cost INTEGER, max_in_flight INTEGER)")
             for name, cost in self.account_limit.items():
                 db.execute("INSERT OR IGNORE INTO account_budget VALUES (?, ?, ?)", (name, cost, account_max_in_flight))
-                if db.execute("SELECT max_cost,max_in_flight FROM account_budget WHERE name=?", (name,)).fetchone() != (
-                        cost, account_max_in_flight):
+                persisted_cost, persisted_in_flight = db.execute(
+                    "SELECT max_cost,max_in_flight FROM account_budget WHERE name=?", (name,)
+                ).fetchone()
+                if persisted_cost != cost:
                     raise ValueError("account budget differs from the persisted account limit")
+                if account_max_in_flight > persisted_in_flight:
+                    db.execute("UPDATE account_budget SET max_in_flight=? WHERE name=?", (account_max_in_flight, name))
             db.execute("INSERT OR IGNORE INTO run_budget VALUES (?, ?, NULL)", (run_id, binding))
             if db.execute("SELECT binding FROM run_budget WHERE run=?", (run_id,)).fetchone()[0] != binding:
                 raise ValueError("run model budget differs from the persisted contract")
 
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SEC, isolation_level=None)
+        try:
+            db.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA temp_store=MEMORY")
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def _ensure_wal(self):
+        for attempt in range(SQLITE_LOCK_MAX_RETRIES + 1):
+            db = self._connect()
+            try:
+                mode = db.execute("PRAGMA journal_mode").fetchone()
+                if not mode or str(mode[0]).lower() != "wal":
+                    db.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_lock_error(exc) or attempt >= SQLITE_LOCK_MAX_RETRIES:
+                    raise
+                time.sleep(_lock_retry_delay(attempt))
+            finally:
+                db.close()
+
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=5)
+        db = None
+        for attempt in range(SQLITE_LOCK_MAX_RETRIES + 1):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                db = conn
+                break
+            except sqlite3.OperationalError as exc:
+                conn.close()
+                if not _is_sqlite_lock_error(exc) or attempt >= SQLITE_LOCK_MAX_RETRIES:
+                    raise
+                time.sleep(_lock_retry_delay(attempt))
+            except Exception:
+                conn.close()
+                raise
         try:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                yield db
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            try:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+    @contextmanager
+    def read_connection(self):
+        db = self._connect()
+        try:
+            yield db
         finally:
             db.close()
 
@@ -286,11 +361,17 @@ class RequestBudget:
             db.execute("UPDATE run_budget SET terminal=coalesce(terminal,?) WHERE run=?", (code, self.run_id))
 
     def status(self):
-        with self.transaction() as db:
-            rows = dict(db.execute("SELECT phase, sum(value) FROM reservation WHERE run=? GROUP BY phase",
-                                   (self.run_id,)))
-            count = db.execute("SELECT count(*) FROM reservation WHERE run=?", (self.run_id,)).fetchone()[0]
-            terminal = db.execute("SELECT terminal FROM run_budget WHERE run=?", (self.run_id,)).fetchone()[0]
-        return {**{key: rows.get(key, 0) / 1_000_000 for key in ("spent", "reserved", "unknown")},
-                "remaining": (self.max_cost - sum(rows.values())) / 1_000_000,
-                "requests": count, "max_requests": self.max_requests, "terminal": terminal}
+        for attempt in range(SQLITE_LOCK_MAX_RETRIES + 1):
+            try:
+                with self.read_connection() as db:
+                    rows = dict(db.execute("SELECT phase, sum(value) FROM reservation WHERE run=? GROUP BY phase",
+                                           (self.run_id,)))
+                    count = db.execute("SELECT count(*) FROM reservation WHERE run=?", (self.run_id,)).fetchone()[0]
+                    terminal = db.execute("SELECT terminal FROM run_budget WHERE run=?", (self.run_id,)).fetchone()[0]
+                return {**{key: rows.get(key, 0) / 1_000_000 for key in ("spent", "reserved", "unknown")},
+                        "remaining": (self.max_cost - sum(rows.values())) / 1_000_000,
+                        "requests": count, "max_requests": self.max_requests, "terminal": terminal}
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_lock_error(exc) or attempt >= SQLITE_LOCK_MAX_RETRIES:
+                    raise
+                time.sleep(_lock_retry_delay(attempt))

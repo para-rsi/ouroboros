@@ -184,10 +184,12 @@ class KaggleProcess:
             mounts = {'bundle': kernel, 'smoke': script, 'sample': sample}
             argv = ['/usr/bin/python3', '-I', '-B', '/smoke', '--bundle', '/bundle', '--sample', '/sample',
                     '--output', '/work/' + row['filename']]
+            allowlist = [kernel]
             if dataset:
                 mounts['assets'] = dataset
+                allowlist.append(dataset)
                 argv.extend(('--assets', '/assets'))
-            sandbox = Sandbox(SandboxConfig(work, scratch / 'state', mounts))
+            sandbox = Sandbox(SandboxConfig(work, scratch / 'state', mounts, home_allowlist=tuple(allowlist)))
             try:
                 result = sandbox.run(argv, timeout=float(config.get('smoke_timeout_seconds', 90)))
                 if result.returncode:
