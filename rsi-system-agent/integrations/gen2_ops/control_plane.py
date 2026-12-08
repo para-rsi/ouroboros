@@ -1,13 +1,11 @@
 """GPU16 owns credentials, platform services, and the upstream model relay."""
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-import re
 import shlex
-import subprocess
 from urllib.parse import urlsplit, urlunsplit
 
+from integrations.gen2_thin._control_plane import reverse_sockets as reverse_sockets
 from integrations.gen2_thin.boundary import local_private
 from gen2_harness.presets import current_host
 
@@ -67,56 +65,3 @@ def auth_preflight(mode, path=None, *, origin_var='RSI_MODEL_BASE_URL', key_var=
     except (OSError, ValueError, KeyError):
         raise PreflightBlocked('gateway_configuration_unavailable') from None
     return Gateway(urlunsplit((url.scheme, url.netloc, '', '', '')), settings[key_var], header)
-
-
-@contextmanager
-def reverse_sockets(local_directory, ssh):
-    """Keep one GPU16-originated streamlocal tunnel alive for a Docker worker."""
-    import time
-
-    if not ssh:
-        yield local_directory, lambda: True
-        return
-
-    base, destination = ssh[:-1], ssh[-1]
-    command = [*base, '-o', 'SendEnv=-*', destination]
-    folder = Path(subprocess.check_output(
-        [*command, 'umask 077 && mktemp -d /tmp/gen2-box.XXXXXXXX'],
-        stdin=subprocess.DEVNULL, timeout=15, text=True).strip())
-    if not re.fullmatch(r'/tmp/gen2-box\.[A-Za-z0-9]{8}', str(folder)):
-        raise RuntimeError('invalid box socket directory')
-    sockets = sorted(local_directory.glob('*.sock'))
-    forwards = []
-    for path in sockets:
-        forwards.extend(('-R', f'{folder / path.name}:{path}'))
-    tunnel = None
-    try:
-        if not sockets:
-            yield folder, lambda: True
-            return
-        tunnel = subprocess.Popen([*base, '-o', 'SendEnv=-*', '-o', 'ExitOnForwardFailure=yes',
-                                   '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-                                   *forwards, '-N', destination], stdin=subprocess.DEVNULL)
-        until = time.monotonic() + 12
-        ready = ' && '.join(f'test -S {shlex.quote(str(folder / path.name))}' for path in sockets)
-        while tunnel.poll() is None and time.monotonic() < until:
-            if subprocess.run([*command, ready], stdin=subprocess.DEVNULL, timeout=6).returncode == 0:
-                break
-            time.sleep(.25)
-        else:
-            raise RuntimeError('box control tunnel failed')
-        yield folder, lambda: tunnel.poll() is None
-    finally:
-        if tunnel and tunnel.poll() is None:
-            tunnel.terminate()
-            try:
-                tunnel.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                tunnel.kill()
-                tunnel.wait()
-        cleanup = shlex.join(['rm', '-rf', '--', str(folder)])
-        try:
-            subprocess.run([*command, cleanup], stdin=subprocess.DEVNULL, timeout=8,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError):
-            pass

@@ -9,6 +9,7 @@ import shlex
 import subprocess
 
 from ._gpu import Card
+from ._host import redact_text
 
 from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
 
@@ -16,6 +17,16 @@ DEFAULT_IMAGE = "gen2-dev:full"
 VLLM_IMAGE = "gen2-dev:vllm"
 IMAGE_PROFILES = {"full": DEFAULT_IMAGE, "vllm": VLLM_IMAGE}
 FULL_ID = re.compile(r"[0-9a-f]{64}")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_docker_output(value: object, *, max_len: int = 400) -> str:
+    if value is None:
+        return ""
+    text = value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else str(value)
+    text = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", text))
+    return redact_text(text, max_len=max_len)
 
 
 @dataclass(frozen=True)
@@ -141,7 +152,11 @@ class Docker:
     def call(self, *args, timeout=20):
         result = self.read(("docker", *args), timeout)
         if result.returncode:
-            raise RuntimeError("Docker " + args[0] + " failed")
+            detail = _sanitize_docker_output(getattr(result, "stderr", None), max_len=400)
+            if not detail:
+                detail = _sanitize_docker_output(getattr(result, "stdout", None), max_len=400)
+            prefix = "Docker " + args[0] + " failed"
+            raise RuntimeError(f"{prefix}: {detail}" if detail else prefix)
         return result.stdout.strip()
 
     def verify_image(self):

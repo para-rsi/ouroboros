@@ -94,68 +94,64 @@ def auth_preflight(
     return Gateway(urlunsplit((url.scheme, url.netloc, "", "", "")), raw_key, header)
 
 
-@contextmanager
-def reverse_sockets(local_directory: Path, ssh):
-    """Keep one GPU16-originated streamlocal tunnel alive for a Docker worker."""
-    if not ssh:
-        yield local_directory, lambda: True
-        return
+_REMOTE_SOCKET_DIR_RE = re.compile(r"/tmp/gen2-box\.[A-Za-z0-9]{8}")
 
-    base, destination = ssh[:-1], ssh[-1]
-    command = [*base, "-o", "SendEnv=-*", destination]
-    folder = Path(
-        subprocess.check_output(
-            [*command, "umask 077 && mktemp -d /tmp/gen2-box.XXXXXXXX"],
-            stdin=subprocess.DEVNULL,
-            timeout=15,
-            text=True,
-        ).strip()
-    )
-    if not re.fullmatch(r"/tmp/gen2-box\.[A-Za-z0-9]{8}", str(folder)):
-        raise RuntimeError("invalid box socket directory")
-    sockets = sorted(Path(local_directory).glob("*.sock"))
-    forwards: list[str] = []
-    for path in sockets:
-        forwards.extend(("-R", f"{folder / path.name}:{path}"))
-    tunnel = None
-    try:
-        if not sockets:
-            yield folder, lambda: True
-            return
-        tunnel = subprocess.Popen(
-            [
-                *base,
-                "-o", "SendEnv=-*",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=5",
-                "-o", "ServerAliveCountMax=2",
-                *forwards,
-                "-N",
-                destination,
-            ],
-            stdin=subprocess.DEVNULL,
-        )
-        until = time.monotonic() + 12
-        ready = " && ".join(f"test -S {shlex.quote(str(folder / path.name))}" for path in sockets)
-        while tunnel.poll() is None and time.monotonic() < until:
-            if subprocess.run([*command, ready], stdin=subprocess.DEVNULL, timeout=6).returncode == 0:
-                break
-            time.sleep(0.25)
+
+class _ReverseSocketTunnel:
+    """Callable streamlocal tunnel handle with safe teardown and rebuild."""
+
+    def __init__(self, local_directory: Path, ssh):
+        self.local_directory = Path(local_directory)
+        self.ssh = tuple(ssh) if ssh else ()
+        if self.ssh:
+            self._base = list(self.ssh[:-1])
+            self._destination = self.ssh[-1]
+            self._command = [*self._base, "-o", "SendEnv=-*", self._destination]
         else:
-            raise RuntimeError("box control tunnel failed")
-        yield folder, lambda: tunnel.poll() is None
-    finally:
-        if tunnel and tunnel.poll() is None:
-            tunnel.terminate()
+            self._base = []
+            self._destination = ""
+            self._command = []
+        self.folder: Path = self.local_directory
+        self.socket_names: tuple[str, ...] = ()
+        self._tunnel = None
+        self._open = False
+
+    def __call__(self) -> bool:
+        if not self.ssh:
+            return True
+        if not self._open:
+            return False
+        if not self.socket_names:
+            return True
+        return self._tunnel is not None and self._tunnel.poll() is None
+
+    @staticmethod
+    def _terminate_tunnel(proc) -> None:
+        if proc is None:
+            return
+        if proc.poll() is None:
             try:
-                tunnel.wait(timeout=5)
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                tunnel.kill()
-                tunnel.wait()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+
+    def _remove_remote_folder(self, folder: Path | None) -> None:
+        if not self.ssh or folder is None:
+            return
+        if not _REMOTE_SOCKET_DIR_RE.fullmatch(str(folder)):
+            return
         cleanup = shlex.join(["rm", "-rf", "--", str(folder)])
         try:
             subprocess.run(
-                [*command, cleanup],
+                [*self._command, cleanup],
                 stdin=subprocess.DEVNULL,
                 timeout=8,
                 stdout=subprocess.DEVNULL,
@@ -163,6 +159,102 @@ def reverse_sockets(local_directory: Path, ssh):
             )
         except (OSError, subprocess.SubprocessError):
             pass
+
+    def _open_fresh(self) -> Path:
+        if not self.ssh:
+            self.folder = self.local_directory
+            self.socket_names = tuple(p.name for p in sorted(self.local_directory.glob("*.sock")))
+            self._tunnel = None
+            self._open = True
+            return self.folder
+
+        folder = Path(
+            subprocess.check_output(
+                [*self._command, "umask 077 && mktemp -d /tmp/gen2-box.XXXXXXXX"],
+                stdin=subprocess.DEVNULL,
+                timeout=15,
+                text=True,
+            ).strip()
+        )
+        if not _REMOTE_SOCKET_DIR_RE.fullmatch(str(folder)):
+            raise RuntimeError("invalid box socket directory")
+        sockets = sorted(self.local_directory.glob("*.sock"))
+        names = tuple(p.name for p in sockets)
+        if not sockets:
+            if self.socket_names:
+                self._remove_remote_folder(folder)
+                raise RuntimeError("local control sockets disappeared before tunnel rebuild")
+            self.folder = folder
+            self.socket_names = ()
+            self._tunnel = None
+            self._open = True
+            return folder
+
+        forwards: list[str] = []
+        for path in sockets:
+            forwards.extend(("-R", f"{folder / path.name}:{path}"))
+        tunnel = None
+        try:
+            tunnel = subprocess.Popen(
+                [
+                    *self._base,
+                    "-o", "SendEnv=-*",
+                    "-o", "ExitOnForwardFailure=yes",
+                    "-o", "ServerAliveInterval=5",
+                    "-o", "ServerAliveCountMax=2",
+                    *forwards,
+                    "-N",
+                    self._destination,
+                ],
+                stdin=subprocess.DEVNULL,
+            )
+            until = time.monotonic() + 12
+            ready = " && ".join(f"test -S {shlex.quote(str(folder / path.name))}" for path in sockets)
+            while tunnel.poll() is None and time.monotonic() < until:
+                if subprocess.run([*self._command, ready], stdin=subprocess.DEVNULL, timeout=6).returncode == 0:
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("box control tunnel failed")
+        except BaseException:
+            try:
+                self._terminate_tunnel(tunnel)
+            finally:
+                self._remove_remote_folder(folder)
+            raise
+
+        self.folder = folder
+        self.socket_names = names
+        self._tunnel = tunnel
+        self._open = True
+        return folder
+
+    def close(self) -> None:
+        proc = self._tunnel
+        folder = self.folder if self.ssh and self._open else None
+        self._tunnel = None
+        self._open = False
+        try:
+            self._terminate_tunnel(proc)
+        finally:
+            self._remove_remote_folder(folder)
+
+    def rebuild(self) -> Path:
+        if not self.ssh:
+            return self._open_fresh()
+        self.close()
+        return self._open_fresh()
+
+
+@contextmanager
+def reverse_sockets(local_directory: Path, ssh):
+    """Keep one GPU16-originated streamlocal tunnel alive for a Docker worker."""
+    state = _ReverseSocketTunnel(Path(local_directory), ssh)
+    folder = state._open_fresh()
+    try:
+        yield folder, state
+    finally:
+        state.close()
 
 
 def thin_box_sockets(directory: Path, hostname: str):
