@@ -1,6 +1,7 @@
 """Kaggle SDK calls in a fresh process with one GPU16-held account token."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import redirect_stdout
+import csv
 from datetime import datetime, timezone
 import json
 from math import isfinite
@@ -130,46 +131,204 @@ def _unavailable_detail(prefix: str, exc: BaseException) -> str:
     return f'{prefix}:{suffix}'
 
 
-def _sanitize_rejection_detail(raw: object, *, private_roots=(), max_len: int = 240) -> str:
-    """Single-line, path-redacted, credential-safe summary for PlatformRejected details."""
-    text = '' if raw is None else str(raw)
-    if not text.strip():
-        return ''
-    roots: set[str] = set()
-    for root in private_roots or ():
-        if not root:
-            continue
-        raw_root = str(root).rstrip('/')
-        if raw_root and raw_root != '/':
-            roots.add(raw_root)
-        try:
-            resolved = str(Path(root).resolve()).rstrip('/')
-            if resolved and resolved != '/':
-                roots.add(resolved)
-        except OSError:
-            pass
-    for root in sorted(roots, key=len, reverse=True):
-        text = re.sub(re.escape(root) + r'(?:/[^\s\'",;:\])}]+)?', '[host-path]', text)
-    text = re.sub(r'/(?:home|mnt|tmp|var|etc|root)/[^\s\'",;:\])}]+', '[host-path]', text)
-    text = re.sub(r'\bKGAT_[A-Za-z0-9_-]{8,}\b', '[REDACTED]', text)
-    text = ' '.join(text.split())
-    if len(text) > max_len:
-        text = text[: max(0, max_len - 3)].rstrip() + '...'
+_VALID_SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+_SLUG_PAT = r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}'
+_SLUG_OR_INVALID_PAT = rf'(?:{_SLUG_PAT}|\[invalid-slug\])'
+_UNAPPROVED_GROUP_PAT = (
+    rf'(?:dataset_sources|model_sources|kernel_sources)='
+    rf'\[{_SLUG_OR_INVALID_PAT}(?:, {_SLUG_OR_INVALID_PAT}){{0,4}}\]'
+    rf'(?: \(\+[1-9][0-9]* more\))?'
+)
+_PUBLIC_DELIVERY_DIAGNOSTIC_RE = re.compile(
+    r'^(?:'
+    r'type_c_not_private'
+    r'|type_c_gpu_required'
+    r'|type_c_missing_metadata'
+    r'|type_c_missing_code_file'
+    r'|type_c_syntax_error'
+    r'|type_c_missing_baseline_sources'
+    r'|type_c_internet_must_be_disabled'
+    r'|type_c_empty_file'
+    r'|type_c_broken_symlink'
+    r'|type_c_smoke_not_frozen'
+    r'|type_c_bundle_rejected'
+    r'|type_c_forbidden_pattern(?:: rule#[1-9][0-9]{0,4})?'
+    r'|type_c_source_too_large: [0-9]{1,12} > [0-9]{1,12}'
+    rf'|type_c_unapproved_source: {_UNAPPROVED_GROUP_PAT}(?:; {_UNAPPROVED_GROUP_PAT}){{0,2}}'
+    r'|type_c_staged_smoke_failed(?:: (?:rc=-?[0-9]{1,6}|timeout|schema_invalid))?'
+    r'|direct_zip_delivery_rejected'
+    r'|csv_schema_invalid'
+    r'|delivery_rejected'
+    r')$'
+)
+_FORBID_TEXT_EXTS = frozenset({
+    '.py', '.ipynb', '.json', '.sh', '.yaml', '.yml', '.toml',
+    '.cfg', '.ini', '.txt', '.csv', '.tsv', '.md',
+})
+_FORBID_EXCLUDED_NAMES = frozenset({
+    '.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+    '.agent-home', '.agents', '.claude', '.codex', '.engine',
+    'artifacts', 'control', 'RETURN.json', 'TASK.json', '.mcp.json',
+    'MID.json', 'MID_FEEDBACK.json', 'SAVE.json',
+    'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json',
+})
+_MAX_COMPANION_FORBID_SCAN_BYTES = 8 * 1024 * 1024
+
+
+def _validate_public_detail(raw: object, *, max_len: int = 240) -> str | None:
+    """Accept ONLY strictly allowlisted structured public delivery diagnostics."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > max_len:
+        return None
+    if _PUBLIC_DELIVERY_DIAGNOSTIC_RE.fullmatch(text) is None:
+        return None
     return text
 
 
-def _summarize_smoke_failure(result) -> str:
-    for stream in (getattr(result, 'stderr', None), getattr(result, 'stdout', None)):
-        if isinstance(stream, bytes):
-            text = stream.decode('utf-8', errors='replace')
-        elif isinstance(stream, str):
-            text = stream
-        else:
+def _format_unapproved_sources_detail(unapproved: dict[str, list[str]]) -> str:
+    parts = []
+    for kind in ('dataset_sources', 'model_sources', 'kernel_sources'):
+        refs = unapproved.get(kind) or []
+        if not refs:
             continue
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        if lines:
-            return f'rc={result.returncode}: {lines[-1]}'
-    return f'rc={result.returncode}'
+        safe_refs = [
+            ref if (isinstance(ref, str) and _VALID_SLUG_RE.fullmatch(ref) and '..' not in ref) else '[invalid-slug]'
+            for ref in refs
+        ]
+        suffix = f' (+{len(safe_refs) - 5} more)' if len(safe_refs) > 5 else ''
+        parts.append(f'{kind}=[{", ".join(safe_refs[:5])}]{suffix}')
+    if not parts:
+        return 'type_c_bundle_rejected'
+    return _validate_public_detail(f"type_c_unapproved_source: {'; '.join(parts)}") or 'type_c_bundle_rejected'
+
+
+def _check_sources_approved(
+    meta: dict,
+    allowed_raw: object,
+    *,
+    companion_dataset_ref: str | None = None,
+) -> tuple[dict[str, list[str]], str | None]:
+    allowed = allowed_raw if isinstance(allowed_raw, dict) else {}
+    sources: dict[str, list[str]] = {}
+    unapproved: dict[str, list[str]] = {}
+    for kind in ('dataset_sources', 'model_sources', 'kernel_sources'):
+        raw_refs = meta.get(kind)
+        if raw_refs is None:
+            raw_refs = []
+        if not isinstance(raw_refs, list) or not all(isinstance(x, str) for x in raw_refs):
+            return {}, 'type_c_missing_metadata'
+        # Companion dataset_ref exemption applies strictly to dataset_sources only.
+        refs = [
+            ref.strip()
+            for ref in raw_refs
+            if ref.strip() and not (kind == 'dataset_sources' and companion_dataset_ref and ref.strip() == companion_dataset_ref)
+        ]
+        sources[kind] = refs
+        allowed_kind = allowed.get(kind)
+        allowed_set = (
+            {x.strip() for x in allowed_kind if isinstance(x, str) and x.strip()}
+            if isinstance(allowed_kind, (list, tuple, set, frozenset))
+            else set()
+        )
+        bad = sorted({ref for ref in refs if ref not in allowed_set})
+        if bad:
+            unapproved[kind] = bad
+    if unapproved:
+        return sources, _format_unapproved_sources_detail(unapproved)
+    return sources, None
+
+
+def _scan_forbidden_patterns_in_dir(
+    root: Path,
+    forbid_patterns: object,
+    *,
+    max_bytes: int = _MAX_COMPANION_FORBID_SCAN_BYTES,
+    force_rel: str | None = None,
+) -> int | None:
+    """Scan plain-text bundle and companion assets for forbid_patterns; return 1-based rule index."""
+    if not forbid_patterns or not isinstance(forbid_patterns, (list, tuple)):
+        return None
+    compiled = [
+        (idx, re.compile(str(pat), re.I))
+        for idx, pat in enumerate(forbid_patterns, start=1)
+        if isinstance(pat, str) and pat
+    ]
+    if not compiled or not root.is_dir():
+        return None
+    resolved_root = root.resolve()
+    for p in sorted(root.rglob('*')):
+        rel_parts = p.relative_to(root).parts
+        if any(part in _FORBID_EXCLUDED_NAMES for part in rel_parts):
+            continue
+        if p.is_symlink():
+            if not p.exists() or not p.resolve(strict=False).is_relative_to(resolved_root):
+                continue
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        is_forced = bool(force_rel and rel == force_rel)
+        if not is_forced:
+            if p.suffix.lower() not in _FORBID_TEXT_EXTS:
+                continue
+            try:
+                if p.stat().st_size > max_bytes:
+                    continue
+            except OSError:
+                continue
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        if not is_forced and b'\x00' in data[:8192]:
+            continue
+        text = data.decode('utf-8', errors='replace')
+        for idx, pat in compiled:
+            if pat.search(text):
+                return idx
+    return None
+
+
+def _map_validator_error_to_public_code(raw_error: object) -> str:
+    """Map validator/staging exceptions strictly to allowlisted fixed short codes."""
+    text = str(raw_error or '')
+    if not text:
+        return 'type_c_bundle_rejected'
+    if 'dropped required SOTA' in text:
+        return 'type_c_missing_baseline_sources'
+    if 'enable_gpu=true' in text:
+        return 'type_c_gpu_required'
+    if 'enable_internet=false' in text:
+        return 'type_c_internet_must_be_disabled'
+    if 'Forbidden pattern' in text:
+        return 'type_c_forbidden_pattern'
+    if 'Declared code_file missing' in text or 'missing code_file' in text or 'Empty or unreadable code_file' in text or 'Unsupported code_file extension' in text or 'code_file is missing' in text or 'code_file escapes' in text:
+        return 'type_c_missing_code_file'
+    if 'lacks kernel-metadata.json' in text or 'kernel-metadata.json must be a JSON object' in text or 'kernel-metadata.json field' in text:
+        return 'type_c_missing_metadata'
+    if 'SyntaxError:' in text or 'IndentationError:' in text or 'Notebook missing cells list' in text or 'JSONDecodeError:' in text:
+        return 'type_c_syntax_error'
+    if 'Empty file inside bundle' in text:
+        return 'type_c_empty_file'
+    if 'Broken symlink inside bundle' in text:
+        return 'type_c_broken_symlink'
+    return 'type_c_bundle_rejected'
+
+
+def _read_bundle_metadata(root: Path) -> tuple[dict | None, str]:
+    for prefix in ('', 'notebook/'):
+        meta_path = root / f'{prefix}kernel-metadata.json'
+        if meta_path.is_file():
+            return read_object(meta_path, 'Type C metadata'), prefix
+    return None, ''
+
+
+def _read_baseline_enable_gpu(baseline: Path | None) -> bool:
+    if baseline is None or not baseline.exists():
+        return False
+    meta, _ = _read_bundle_metadata(baseline)
+    return bool(meta.get('enable_gpu', False)) if isinstance(meta, dict) else False
 
 
 def _call_with_transient_retry(fn):
@@ -340,9 +499,8 @@ class KaggleProcess:
                                               'type_c_bundle_rejected', 'platform_kernel_version_changed',
                                               'kaggle_sdk_or_research_host_unavailable',
                                               'main_account_requires_explicit_ack'):
-                    detail = _sanitize_rejection_detail(reply.get('detail'))
-                    msg = f"{reply['rejection']}: {detail}" if detail else reply['rejection']
-                    raise PlatformRejected(msg)
+                    public_detail = _validate_public_detail(reply.get('public_detail'))
+                    raise PlatformRejected(reply['rejection'], public_detail=public_detail)
                 if reply.get('unavailable'):
                     raise PlatformUnavailable(
                         str(reply['unavailable']),
@@ -386,10 +544,13 @@ class KaggleProcess:
         task, config = binding.task, binding.task.type_c
         for key in ('smoke_entrypoint', 'smoke_sample'):
             if config[key] not in dict(binding.lock.files):
-                raise PlatformRejected('type_c_smoke_not_frozen')
+                raise PlatformRejected('type_c_smoke_not_frozen', public_detail='type_c_smoke_not_frozen')
         binding.lock.verify()
+        stage_settings = dict(config)
+        if 'require_baseline_sources' in row:
+            stage_settings['require_baseline_sources'] = bool(row['require_baseline_sources'])
         prepared = self._invoke('stage', {**row, 'outbox': str(self.outbox), 'baseline': str(binding.t0),
-                                'settings': config}, authenticated=False)
+                                'settings': stage_settings}, authenticated=False)
         kernel = Path(prepared['kernel_dir'])
         dataset = Path(prepared['dataset_dir']) if prepared.get('dataset_dir') else None
         with tempfile.TemporaryDirectory(prefix='gen2-type-c-smoke-') as directory:
@@ -413,18 +574,29 @@ class KaggleProcess:
                     float(config.get('smoke_timeout_seconds', 90)), row, '_write_timeout_sec'
                 )
                 result = sandbox.run(argv, timeout=smoke_timeout)
-                if result.returncode:
-                    raise ValueError(_summarize_smoke_failure(result))
-                output = local_path(work, row['filename'])
-                binding.schema.check(output, development=False, expected=sample, limit=5, submission=True)
             except subprocess.TimeoutExpired:
                 raise PlatformRejected(
-                    f'type_c_staged_smoke_failed: timeout after {int(smoke_timeout)}s'
+                    'type_c_staged_smoke_failed',
+                    public_detail='type_c_staged_smoke_failed: timeout',
                 ) from None
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                detail = _sanitize_rejection_detail(str(exc), private_roots=(binding.root, self.outbox, scratch))
-                msg = f'type_c_staged_smoke_failed: {detail}' if detail else 'type_c_staged_smoke_failed'
-                raise PlatformRejected(msg) from None
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise PlatformRejected(
+                    'type_c_staged_smoke_failed',
+                    public_detail='type_c_staged_smoke_failed',
+                ) from None
+            if result.returncode:
+                raise PlatformRejected(
+                    'type_c_staged_smoke_failed',
+                    public_detail=f'type_c_staged_smoke_failed: rc={int(result.returncode)}',
+                )
+            try:
+                output = local_path(work, row['filename'])
+                binding.schema.check(output, development=False, expected=sample, limit=5, submission=True)
+            except (OSError, ValueError, csv.Error, UnicodeDecodeError):
+                raise PlatformRejected(
+                    'type_c_staged_smoke_failed',
+                    public_detail='type_c_staged_smoke_failed: schema_invalid',
+                ) from None
         return prepared
 
 
@@ -432,74 +604,125 @@ def _stage(payload):
     from rsi_ml.mid_delivery import _check_kernel_source_size, _stage_dataset_and_kernel
     from rsi_ml.type_c_validator import validate_type_c_bundle
 
-    config = payload['settings']
+    config = payload['settings'] if isinstance(payload.get('settings'), dict) else {}
     source = Path(payload['artifact_path'])
     baseline = Path(payload['baseline']) if payload.get('baseline') else None
+    try:
+        baseline_enable_gpu = _read_baseline_enable_gpu(baseline)
+    except ValueError:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_bundle_rejected'}
+    effective_require_gpu = bool(config.get('require_gpu', False) or baseline_enable_gpu)
     require_sources_from = baseline if config.get('require_baseline_sources') else None
-    options = dict(forbid_patterns=config.get('forbid_patterns'),
+    forbid_patterns = config.get('forbid_patterns')
+    options = dict(forbid_patterns=forbid_patterns,
                    require_sources_from=require_sources_from,
-                   require_gpu=config.get('require_gpu', False))
+                   require_gpu=effective_require_gpu)
+
+    # Pre-staging metadata, privacy, and source allowlist checks (fail before staging unauthorized sources).
+    try:
+        source_meta, source_prefix = _read_bundle_metadata(source)
+    except ValueError:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
+    if source_meta is None:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
+    if source_meta.get('is_private') is not True:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_not_private'}
+    _, pre_source_err = _check_sources_approved(source_meta, config.get('approved_sources'))
+    if pre_source_err is not None:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': pre_source_err}
+
+    code_file_name = source_meta.get('code_file')
+    force_rel = f"{source_prefix}{code_file_name.strip()}" if isinstance(code_file_name, str) and code_file_name.strip() else None
+    forbid_rule_idx = _scan_forbidden_patterns_in_dir(source, forbid_patterns, force_rel=force_rel)
+    if forbid_rule_idx is not None:
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'public_detail': f'type_c_forbidden_pattern: rule#{forbid_rule_idx}',
+        }
+
     source_check = validate_type_c_bundle(source, **options)
     if not source_check['valid']:
         return {
             'rejection': 'type_c_bundle_rejected',
-            'detail': _sanitize_rejection_detail(source_check.get('error'), private_roots=(source, baseline)),
+            'public_detail': _map_validator_error_to_public_code(source_check.get('error')),
         }
-    for meta_rel in ('kernel-metadata.json', 'notebook/kernel-metadata.json'):
-        source_meta_path = source / meta_rel
-        if source_meta_path.is_file():
-            source_meta = read_object(source_meta_path, 'source Type C metadata')
-            if source_meta.get('is_private') is not True:
-                return {
-                    'rejection': 'type_c_bundle_rejected',
-                    'detail': 'kernel-metadata.json must set is_private=true',
-                }
-            break
+
     staging = Path(payload['outbox']) / payload['id']
     staging.mkdir(mode=0o700, parents=True, exist_ok=True)
     item = dict(key=payload['id'], run_item_id=payload['id'], bundle_dir=str(source),
                 bundle_fingerprint=payload['artifact_sha'])
+    max_source_bytes = int(config.get('max_kernel_source_bytes', 950_000) or 0)
     settings = dict(competition=payload['competition'], prefix='gen2',
-                    max_kernel_source_bytes=config.get('max_kernel_source_bytes', 950_000))
-    upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
+                    max_kernel_source_bytes=max_source_bytes)
+    try:
+        upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, SyntaxError) as exc:
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'public_detail': _map_validator_error_to_public_code(f'{type(exc).__name__}: {exc}'),
+        }
+
+    # Scan both staged kernel and companion upload directory for forbid_patterns on plain-text assets.
+    for scan_dir, scan_force in (
+        (kernel, code_file_name.strip() if isinstance(code_file_name, str) and code_file_name.strip() else None),
+        (upload, None),
+    ):
+        if scan_dir is None:
+            continue
+        matched_rule = _scan_forbidden_patterns_in_dir(scan_dir, forbid_patterns, force_rel=scan_force)
+        if matched_rule is not None:
+            return {
+                'rejection': 'type_c_bundle_rejected',
+                'public_detail': f'type_c_forbidden_pattern: rule#{matched_rule}',
+            }
+
     checked = validate_type_c_bundle(kernel, **options)
     if not checked['valid']:
         return {
             'rejection': 'type_c_bundle_rejected',
-            'detail': _sanitize_rejection_detail(checked.get('error'), private_roots=(source, baseline, staging)),
+            'public_detail': _map_validator_error_to_public_code(checked.get('error')),
         }
+
+    try:
+        meta = read_object(kernel / 'kernel-metadata.json', 'staged Type C metadata')
+    except ValueError:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
+
+    staged_code_file = str(meta.get('code_file') or '').strip()
+    if max_source_bytes > 0 and staged_code_file:
+        staged_code_path = kernel / staged_code_file
+        if staged_code_path.is_file():
+            staged_size = staged_code_path.stat().st_size
+            if staged_size > max_source_bytes:
+                return {
+                    'rejection': 'type_c_bundle_rejected',
+                    'public_detail': f'type_c_source_too_large: {staged_size} > {max_source_bytes}',
+                }
     try:
         _check_kernel_source_size(kernel, settings)
         artifact_items(kernel)
         if upload:
             artifact_items(upload)
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError):
         return {
             'rejection': 'type_c_bundle_rejected',
-            'detail': _sanitize_rejection_detail(str(exc), private_roots=(source, baseline, staging)),
+            'public_detail': 'type_c_bundle_rejected',
         }
-    meta = read_object(kernel / 'kernel-metadata.json', 'staged Type C metadata')
-    sources = {kind: [ref for ref in meta.get(kind, []) if ref != dataset_ref]
-               for kind in ('dataset_sources', 'model_sources', 'kernel_sources')}
-    allowed = config.get('approved_sources', {})
+
     if meta.get('is_private') is not True:
         return {
             'rejection': 'type_c_bundle_rejected',
-            'detail': 'kernel-metadata.json must set is_private=true',
+            'public_detail': 'type_c_not_private',
         }
-    unapproved = {
-        kind: sorted(set(refs) - set(allowed.get(kind, ())))
-        for kind, refs in sources.items()
-        if set(refs) - set(allowed.get(kind, ()))
-    }
-    if unapproved:
-        parts = [
-            f"{kind}={refs[:5]}" + (f" (+{len(refs) - 5} more)" if len(refs) > 5 else '')
-            for kind, refs in unapproved.items()
-        ]
+    sources, post_source_err = _check_sources_approved(
+        meta,
+        config.get('approved_sources'),
+        companion_dataset_ref=dataset_ref,
+    )
+    if post_source_err is not None:
         return {
             'rejection': 'type_c_bundle_rejected',
-            'detail': _sanitize_rejection_detail(f"unapproved_sources: {'; '.join(parts)}"),
+            'public_detail': post_source_err,
         }
     return {'kernel_ref': kernel_ref, 'kernel_dir': str(kernel), 'sources': sources,
             'dataset_ref': dataset_ref, 'dataset_dir': str(upload) if upload else None}

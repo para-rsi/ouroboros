@@ -19,6 +19,7 @@ from .board import publish_board
 from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
 from .deep_research import DeepResearchError, DeepResearchManager
+from .eval_queue import parse_public_delivery_diagnostic
 from .gpu_runner import GpuJobRunner
 from .inbox import InboxStore
 from .progress import delivery_passed, sanitize_line
@@ -313,6 +314,11 @@ class Host:
             )
             if k in row
         }
+        if "delivery_error" in public:
+            safe_diag = parse_public_delivery_diagnostic(public.get("delivery_error")) or "delivery_rejected"
+            public["delivery_error"] = safe_diag
+            if isinstance(public.get("error"), str) and public["error"].startswith("delivery_failed"):
+                public["error"] = f"delivery_failed: {safe_diag}"
         worst = self._top_worst_slices(row, limit=3)
         if worst:
             public["worst_slices"] = worst

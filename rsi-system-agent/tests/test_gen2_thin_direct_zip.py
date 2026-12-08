@@ -275,8 +275,10 @@ def test_direct_zip_contract_score_delivery_and_judge_job(tmp_path, monkeypatch,
         "entry_sha256": digest(bad_file),
     }
     write_object(private / "host" / "eval" / f"{bad_cid}.json", {"id": bad_cid, "identity": bad_ident, "oof": None, "test_pred": None})
-    with pytest.raises(ValueError, match="missing required members"):
+    # Failing delivery validator must raise fixed short code without leaking raw private validator text
+    with pytest.raises(ValueError, match="direct_zip_delivery_rejected") as exc_info:
         gen2_run.judge_job(private, bad_cid, "delivery")
+    assert "missing required members" not in str(exc_info.value)
 
 
 def test_direct_zip_bridge_submit_dedup_and_reserve_final(tmp_path):

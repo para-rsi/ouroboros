@@ -2,6 +2,7 @@
 """Run the Gen 2 Docker Pi arm with GPU16-only judging and platform state."""
 
 from contextlib import ExitStack, suppress
+import csv
 from dataclasses import asdict
 import json
 import math
@@ -1024,14 +1025,21 @@ def judge_job(private, cid, stage):
         elif task.type == "direct_zip":
             result = binding.validate_direct_zip_delivery(artifact, row["identity"].get("entry"))
         elif task.type == "csv":
-            binding.schema.check(private / "host" / row["test_pred"], development=False, submission=True)
+            try:
+                binding.schema.check(private / "host" / row["test_pred"], development=False, submission=True)
+            except (ValueError, OSError, csv.Error, UnicodeDecodeError):
+                from integrations.gen2_ops.kaggle_bridge import PlatformRejected
+                raise PlatformRejected("csv_schema_invalid", public_detail="csv_schema_invalid") from None
             result = {"delivery_ready": True, "csv_schema_passed": True}
         else:
             check_deployment_parity(binding)
             platform = kaggle_platform(private, config["platform"])
+            lp_path = private / "LAUNCH_POLICY.json"
+            lp_doc = read_object(lp_path, "launch policy") if lp_path.is_file() else None
+            eff_req_baseline = _resolve_type_c_require_baseline_sources(task.type_c, frozen_policy=lp_doc)
             platform.stage({"id": cid, "artifact_path": str(artifact), "artifact_sha": row["identity"]["sha256"],
                             "account": task.accounts.selected_account, "filename": task.submission_filename,
-                            "competition": task.competition}, binding)
+                            "competition": task.competition, "require_baseline_sources": eff_req_baseline}, binding)
             result = {"delivery_ready": True, "type_c_static_and_staged_smoke": True}
     print(json.dumps(result, allow_nan=False))
 
@@ -1272,6 +1280,16 @@ def setup(args, run, private, box):
     frozen_policy_doc = None
     if getattr(args, "resume", False) and (private / "LAUNCH_POLICY.json").is_file():
         frozen_policy_doc = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy")
+    if task.type == "type_c":
+        if frozen_policy_doc is not None and "type_c_require_baseline_sources" not in frozen_policy_doc:
+            if isinstance(task.type_c, dict) and "require_baseline_sources" in task.type_c:
+                args._type_c_require_baseline_sources = bool(task.type_c["require_baseline_sources"])
+            else:
+                args._type_c_require_baseline_sources = True
+        else:
+            args._type_c_require_baseline_sources = bool((task.type_c or {}).get("require_baseline_sources", False))
+    else:
+        args._type_c_require_baseline_sources = None
     raw_readonly, excluded_carryover = _resolve_kaggle_readonly_mounts(
         task.readonly or {},
         controls_pre["startpoint"],
@@ -1794,6 +1812,24 @@ def resolve_vision(args, model, binding, *, subagent_model=None):
     return False
 
 
+def _resolve_type_c_require_baseline_sources(type_c_cfg: dict | None, *, frozen_policy: dict | None = None) -> bool:
+    """Resolve effective Type C baseline-source lock: False by default for new runs, True for legacy resumes lacking the frozen field."""
+    cfg = type_c_cfg if isinstance(type_c_cfg, dict) else {}
+    if frozen_policy is not None:
+        if "type_c_require_baseline_sources" in frozen_policy:
+            return bool(frozen_policy["type_c_require_baseline_sources"])
+        return True
+    return bool(cfg.get("require_baseline_sources", False))
+
+
+def _compare_resume_launch_policy(frozen_lp: dict, candidate_policy: dict) -> None:
+    """Compare frozen and candidate launch policies, treating legacy runs missing type_c_require_baseline_sources as strict True."""
+    frozen_for_cmp = frozen_lp
+    if "type_c_require_baseline_sources" in candidate_policy and "type_c_require_baseline_sources" not in frozen_lp:
+        frozen_for_cmp = {**frozen_lp, "type_c_require_baseline_sources": True}
+    validate_resume_policy(frozen_for_cmp, candidate_policy)
+
+
 def build_launch_policy(
     args,
     *,
@@ -1890,6 +1926,8 @@ def build_launch_policy(
     for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
         path = getattr(args, name, None)
         policy[name] = str(path.resolve()) if path else None
+    if getattr(args, "_type_c_require_baseline_sources", None) is not None:
+        policy["type_c_require_baseline_sources"] = bool(args._type_c_require_baseline_sources)
     if getattr(args, "early_finish", "allow") != "allow":
         policy["early_finish"] = args.early_finish
     if subagent_route is not None:
@@ -1926,7 +1964,7 @@ def frozen_policy(
     )
     receipt = private / "LAUNCH_POLICY.json"
     if resume:
-        validate_resume_policy(read_object(receipt, "frozen launch policy"), policy)
+        _compare_resume_launch_policy(read_object(receipt, "frozen launch policy"), policy)
     else:
         write_object(receipt, policy)
     return policy
@@ -2254,7 +2292,7 @@ def _run_impl(args, *, stop_event: Event):
                 subagent_route=subagent_route,
                 controls=controls,
             )
-            validate_resume_policy(frozen_lp, candidate_policy)
+            _compare_resume_launch_policy(frozen_lp, candidate_policy)
         if not existing:
             work.mkdir(mode=0o700, parents=True)
             seed = seed_work(source, work)
@@ -3117,6 +3155,17 @@ def preflight_only(args, *, clock=time.time) -> dict:
             "kind": "pi_extension",
         })
 
+    if task is not None and task.type == "type_c":
+        if is_resume and frozen_doc is not None and "type_c_require_baseline_sources" not in frozen_doc:
+            if isinstance(task.type_c, dict) and "require_baseline_sources" in task.type_c:
+                args._type_c_require_baseline_sources = bool(task.type_c["require_baseline_sources"])
+            else:
+                args._type_c_require_baseline_sources = True
+        else:
+            args._type_c_require_baseline_sources = bool((task.type_c or {}).get("require_baseline_sources", False))
+    else:
+        args._type_c_require_baseline_sources = None
+
     resolved_policy = build_launch_policy(
         args,
         resolved_vision=resolved_vision,
@@ -3149,7 +3198,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 resolved_policy["gpu_borrow_share_scope"] = str(frozen_doc["gpu_borrow_share_scope"])
         try:
             compare_policy = {k: v for k, v in resolved_policy.items() if k not in ("excluded_carryover_mounts", "timing_budget")}
-            validate_resume_policy(frozen_doc, compare_policy)
+            _compare_resume_launch_policy(frozen_doc, compare_policy)
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
 
@@ -3545,12 +3594,22 @@ def main():
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         # Never print a provider body, account file, or subprocess command containing credentials.
         from integrations.gen2_ops.kaggle_bridge import PlatformRejected
-        from integrations.gen2_thin._host import redact_text
+        from integrations.gen2_thin.eval_queue import DELIVERY_DIAGNOSTIC_PREFIX, parse_public_delivery_diagnostic
 
-        if type(error) is ValueError or isinstance(error, PlatformRejected):
-            detail = redact_text(str(error), max_len=300)
-            parser.exit(1, f"Gen2 failed: {detail or type(error).__name__}\n")
-        parser.exit(1, f"Gen2 failed: {type(error).__name__}\n")
+        is_delivery_job = bool(
+            locals().get("args") is not None
+            and getattr(args, "judge_job", None)
+            and len(args.judge_job) == 3
+            and args.judge_job[2] == "delivery"
+        )
+        if is_delivery_job:
+            if isinstance(error, PlatformRejected):
+                safe_diag = parse_public_delivery_diagnostic(getattr(error, "public_detail", None) or str(error))
+                parser.exit(1, f"{DELIVERY_DIAGNOSTIC_PREFIX}{safe_diag or 'delivery_rejected'}\nGen2 failed: {error}\n")
+            parser.exit(1, f"{DELIVERY_DIAGNOSTIC_PREFIX}delivery_rejected\nGen2 failed: {type(error).__name__}\n")
+        if isinstance(error, PlatformRejected):
+            parser.exit(1, f"Gen2 failed: {error}\n")
+        parser.exit(1, f"Gen2 failed: {error if type(error) is ValueError else type(error).__name__}\n")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 from threading import Event, Lock, Thread
 import time
@@ -224,22 +225,110 @@ def build_eval_telemetry(
     return telemetry
 
 
-def _read_sanitized_delivery_error(log_path: Path, *, private_roots=(), max_len: int = 240) -> str | None:
-    """Read a single-line, redacted summary from a failed delivery stage log (never scorer logs or raw tracebacks)."""
+DELIVERY_DIAGNOSTIC_PREFIX = "DELIVERY_DIAGNOSTIC: "
+_DELIVERY_SLUG_PAT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+_DELIVERY_SLUG_OR_INVALID_PAT = rf"(?:{_DELIVERY_SLUG_PAT}|\[invalid-slug\])"
+_DELIVERY_UNAPPROVED_GROUP_PAT = (
+    rf"(?:dataset_sources|model_sources|kernel_sources)="
+    rf"\[{_DELIVERY_SLUG_OR_INVALID_PAT}(?:, {_DELIVERY_SLUG_OR_INVALID_PAT}){{0,4}}\]"
+    rf"(?: \(\+[1-9][0-9]* more\))?"
+)
+_PUBLIC_DELIVERY_DIAGNOSTIC_RE = re.compile(
+    r"^(?:"
+    r"type_c_not_private"
+    r"|type_c_gpu_required"
+    r"|type_c_missing_metadata"
+    r"|type_c_missing_code_file"
+    r"|type_c_syntax_error"
+    r"|type_c_missing_baseline_sources"
+    r"|type_c_internet_must_be_disabled"
+    r"|type_c_empty_file"
+    r"|type_c_broken_symlink"
+    r"|type_c_smoke_not_frozen"
+    r"|type_c_bundle_rejected"
+    r"|type_c_forbidden_pattern(?:: rule#[1-9][0-9]{0,4})?"
+    r"|type_c_source_too_large: [0-9]{1,12} > [0-9]{1,12}"
+    rf"|type_c_unapproved_source: {_DELIVERY_UNAPPROVED_GROUP_PAT}(?:; {_DELIVERY_UNAPPROVED_GROUP_PAT}){{0,2}}"
+    r"|type_c_staged_smoke_failed(?:: (?:rc=-?[0-9]{1,6}|timeout|schema_invalid))?"
+    r"|direct_zip_delivery_rejected"
+    r"|csv_schema_invalid"
+    r"|delivery_rejected"
+    r")$"
+)
+
+
+def parse_public_delivery_diagnostic(raw: object, *, max_len: int = 240) -> str | None:
+    """Validate a single-line delivery diagnostic against the strict public allowlist."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > max_len or "\n" in text or "\r" in text:
+        return None
+    if _PUBLIC_DELIVERY_DIAGNOSTIC_RE.fullmatch(text) is None:
+        return None
+    return text
+
+
+def _read_sanitized_delivery_error(
+    log_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    private_roots=(),
+    max_bytes: int = 16384,
+    max_len: int = 240,
+) -> str:
+    """Read only an allowlisted structured diagnostic from the bounded tail of a controlled delivery log."""
+    _ = private_roots  # Retained only for signature compatibility; strict allowlist forbids free text.
+    target = Path(log_path)
     try:
-        raw = log_path.read_bytes()[:16384].decode("utf-8", errors="replace")
+        if target.is_symlink():
+            return "delivery_rejected"
+        if allowed_root is not None:
+            root_resolved = Path(allowed_root).resolve(strict=True)
+            parent_resolved = target.parent.resolve(strict=True)
+            if not parent_resolved.is_relative_to(root_resolved):
+                return "delivery_rejected"
+            rel_parent = parent_resolved.relative_to(root_resolved)
+            cursor = root_resolved
+            for part in rel_parent.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    return "delivery_rejected"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags)
     except OSError:
-        return None
+        return "delivery_rejected"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "delivery_rejected"
+        start = max(0, int(st.st_size) - max(1, int(max_bytes)))
+        if start > 0:
+            os.lseek(fd, start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = max(1, int(max_bytes))
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return "delivery_rejected"
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+    data = b"".join(chunks)
+    if start > 0 and b"\n" in data:
+        data = data.split(b"\n", 1)[1]
+    raw = data.decode("utf-8", errors="replace")
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
-    if not lines:
-        return None
-    chosen = next((line for line in reversed(lines) if line.startswith("Gen2 failed:")), lines[-1])
-    if chosen.startswith("Gen2 failed:"):
-        chosen = chosen[len("Gen2 failed:"):].strip()
-    cleaned = mask_sensitive_paths(chosen, private_roots=private_roots)
-    cleaned = re.sub(r"/(?:home|mnt|tmp|var|etc|root)/[^\s'\",;:\])}]+", "[host-path]", cleaned)
-    cleaned = redact_text(cleaned, max_len=max_len)
-    return cleaned or None
+    for line in reversed(lines):
+        if line.startswith("DELIVERY_DIAGNOSTIC:"):
+            candidate = line[len("DELIVERY_DIAGNOSTIC:"):].strip()
+            parsed = parse_public_delivery_diagnostic(candidate, max_len=max_len)
+            return parsed or "delivery_rejected"
+    return "delivery_rejected"
 
 
 class EvalQueue:
@@ -424,11 +513,10 @@ class EvalQueue:
             if failed_stage == "delivery":
                 detail = _read_sanitized_delivery_error(
                     self.host / f"{row['id']}-delivery.log",
-                    private_roots=(self.host, self.host.parent),
+                    allowed_root=self.host,
                 )
-                if detail:
-                    update["delivery_error"] = detail
-                    update["error"] = f"delivery_failed: {detail}"
+                update["delivery_error"] = detail
+                update["error"] = f"delivery_failed: {detail}"
             row.update(update)
         finally:
             row["finished_at"] = time.time()

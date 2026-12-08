@@ -489,8 +489,8 @@ class TaskBinding:
             doc = read_object(out_json, 'direct_zip delivery output') if out_json.is_file() else {}
         valid = (done.returncode == 0 and doc.get('valid') is not False and doc.get('delivery_valid') not in (0, False))
         if not valid:
-            reason = doc.get('error') or doc.get('reason') or f'direct_zip delivery validator failed (rc={done.returncode})'
-            raise ValueError(str(reason))
+            from .kaggle_bridge import PlatformRejected
+            raise PlatformRejected('direct_zip_delivery_rejected', public_detail='direct_zip_delivery_rejected')
         result = {'delivery_ready': True, 'delivery_valid': True}
         for key in DIRECT_ZIP_DELIVERY_FIELDS:
             if key in doc:

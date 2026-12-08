@@ -24,6 +24,12 @@ CREATE_DATASET_RETRY_BASE_SEC = 30.0
 class PlatformRejected(ValueError):
     """A platform or trusted delivery check returned a definitive rejection."""
 
+    def __init__(self, code: str, *, public_detail: str | None = None):
+        stable = str(code)
+        super().__init__(stable)
+        self.code = stable
+        self.public_detail = str(public_detail) if public_detail else None
+
 
 class PlatformUnavailable(RuntimeError):
     """An operation did not complete with an authoritative result."""
@@ -343,6 +349,13 @@ class KaggleBridge:
 
     def _stage_tracked(self, row):
         payload = self._write_payload(row, 'stage')
+        lp_path = self.run / 'LAUNCH_POLICY.json'
+        if lp_path.is_file():
+            try:
+                lp_doc = read_object(lp_path, 'launch policy')
+            except ValueError:
+                lp_doc = {}
+            payload['require_baseline_sources'] = bool(lp_doc.get('type_c_require_baseline_sources', True))
         timeout_fn = getattr(self.platform, '_timeout_for', None)
         if callable(timeout_fn):
             est = float(timeout_fn('stage', payload))

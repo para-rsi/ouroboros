@@ -19,6 +19,14 @@ REVOCATION_RE = re.compile(
     r"(?i)(submissions_disabled|account_suspended|submission_revoked|revoked|invalidated|"
     r"disqualified|banned|http[_\s-]*403|403\s+forbidden)"
 )
+LOCAL_DELIVERY_REJECTION_CODES = frozenset({
+    "type_c_bundle_rejected",
+    "type_c_staged_smoke_failed",
+    "type_c_smoke_not_frozen",
+    "direct_zip_delivery_rejected",
+    "csv_schema_invalid",
+    "delivery_rejected",
+})
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -464,10 +472,21 @@ class Submissions:
         """Inspect a platform exception or status dict for revocation/ban signals; trip breaker if detected."""
         candidates = []
         if isinstance(payload, BaseException):
+            has_403 = getattr(payload, "http_status", None) == 403 or getattr(payload, "status", None) == 403
+            if str(payload) in LOCAL_DELIVERY_REJECTION_CODES and not has_403:
+                return None
             candidates.append(str(payload))
-            if getattr(payload, "http_status", None) == 403 or getattr(payload, "status", None) == 403:
+            if has_403:
                 candidates.append("http_403")
         elif isinstance(payload, dict):
+            has_explicit_flag = (
+                payload.get("submissions_disabled") is True
+                or payload.get("account_suspended") is True
+                or payload.get("http_status") == 403
+                or payload.get("status_code") == 403
+            )
+            if str(payload.get("failure") or "") in LOCAL_DELIVERY_REJECTION_CODES and not has_explicit_flag:
+                return None
             for key in ("blocked_reason", "error", "failure", "status", "phase", "message", "detail"):
                 val = payload.get(key)
                 if val:
