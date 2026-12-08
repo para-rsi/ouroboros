@@ -18,7 +18,7 @@ from gen2_harness.sandbox import Sandbox, SandboxConfig
 
 from ._host import read_object
 from .control_plane import gpu16_only, private_file
-from .kaggle_bridge import PlatformRejected, PlatformUnavailable
+from .kaggle_bridge import PlatformRejected, PlatformUnavailable, dataset_upload_not_started
 from .kaggle_task import utc_epoch
 from .proxy_guard import download_environment
 
@@ -300,7 +300,10 @@ class KaggleProcess:
                                               'main_account_requires_explicit_ack'):
                     raise PlatformRejected(reply['rejection'])
                 if reply.get('unavailable'):
-                    raise PlatformUnavailable(str(reply['unavailable']))
+                    raise PlatformUnavailable(
+                        str(reply['unavailable']),
+                        precheck_only=bool(reply.get('precheck_only')),
+                    )
                 if result.returncode:
                     raise ValueError
                 return reply
@@ -679,19 +682,11 @@ def _visible_kernel_source(api, ref, get_metadata):
 
 
 class _CreateDatasetPrecheckError(RuntimeError):
-    def __init__(self, cause: BaseException, detail: str | None = None):
-        super().__init__(detail or str(cause))
+    def __init__(self, cause: BaseException, *, exists: bool = False, dataset_id: int = 0):
+        super().__init__(str(cause))
         self.cause = cause
-        self.detail = detail
-
-
-def _dataset_upload_not_started(row) -> bool:
-    if row.get('dataset_confirmed'):
-        return False
-    if not row.get('create_dataset_attempted') and not row.get('create_dataset_attempts'):
-        return True
-    last_err = str(row.get('last_create_dataset_error') or '')
-    return 'kaggle_create_dataset_precheck_unavailable' in last_err
+        self.exists = bool(exists)
+        self.dataset_id = int(dataset_id) if dataset_id else 0
 
 
 def _restore_attr(obj, name, had_instance_attr, original):
@@ -714,6 +709,10 @@ def _create_dataset_once(api, row, field):
     had_status = 'dataset_status' in obj_dict
     orig_status = getattr(api, 'dataset_status', None)
     expected_owner = str(row.get('expected_owner') or row.get('account') or '').strip().lower()
+    if 'allow_precheck_403_absent' in row:
+        allow_403_absent = bool(row['allow_precheck_403_absent']) and not row.get('dataset_confirmed')
+    else:
+        allow_403_absent = dataset_upload_not_started(row)
 
     if callable(orig_with_retry):
         def _single_create_with_retry(func, *args, **kwargs):
@@ -724,26 +723,30 @@ def _create_dataset_once(api, row, field):
 
     if callable(orig_status):
         def _strict_precheck_status(ref, *args, **kwargs):
+            status_exc = None
             try:
                 return orig_status(ref, *args, **kwargs)
             except Exception as exc:
-                code = _exc_http_status(exc)
-                if code == 404:
-                    raise
-                if code == 403:
-                    try:
-                        outcome, _entry = _probe_owner_dataset_via_list(
-                            api, ref, field, bound_id=row.get('dataset_id'), expected_owner=expected_owner
-                        )
-                    except Exception as list_exc:
-                        raise _CreateDatasetPrecheckError(list_exc) from list_exc
-                    if outcome == 'absent':
-                        raise
-                    if outcome == 'found':
-                        raise _CreateDatasetPrecheckError(
-                            exc, detail='kaggle_create_dataset_precheck_exists'
-                        ) from exc
-                raise _CreateDatasetPrecheckError(exc) from exc
+                status_exc = exc
+            code = _exc_http_status(status_exc)
+            if code == 404:
+                raise status_exc
+            if code == 403:
+                try:
+                    outcome, entry = _probe_owner_dataset_via_list(
+                        api, ref, field, bound_id=row.get('dataset_id'), expected_owner=expected_owner
+                    )
+                except Exception as list_exc:
+                    raise _CreateDatasetPrecheckError(list_exc) from None
+                if outcome == 'found':
+                    raise _CreateDatasetPrecheckError(
+                        status_exc,
+                        exists=True,
+                        dataset_id=_extract_positive_int(entry, 'id', 'dataset_id'),
+                    ) from None
+                if outcome == 'absent' and allow_403_absent:
+                    raise status_exc
+            raise _CreateDatasetPrecheckError(status_exc) from None
         api.dataset_status = _strict_precheck_status
 
     try:
@@ -751,9 +754,15 @@ def _create_dataset_once(api, row, field):
             row['dataset_dir'], public=False, quiet=True, convert_to_csv=False, dir_mode='zip'
         )
     except _CreateDatasetPrecheckError as precheck_err:
-        if precheck_err.detail:
-            return {'unavailable': precheck_err.detail}
-        return {'unavailable': _unavailable_detail('kaggle_create_dataset_precheck_unavailable', precheck_err.cause)}
+        if precheck_err.exists:
+            reply = {'created': False, 'exists': True, 'dataset_confirmed': True}
+            if precheck_err.dataset_id:
+                reply['dataset_id'] = precheck_err.dataset_id
+            return reply
+        return {
+            'unavailable': _unavailable_detail('kaggle_create_dataset_precheck_unavailable', precheck_err.cause),
+            'precheck_only': True,
+        }
     except Exception as exc:
         code = _exc_http_status(exc)
         if _is_transient_platform_error(exc):
@@ -938,37 +947,39 @@ def _probe_owner_dataset_via_list(api, ref, field, *, bound_id: int | None = Non
 def _dataset_status(api, row, field):
     ref = row['dataset_ref']
     expected_owner = str(row.get('expected_owner') or row.get('account') or '').strip().lower()
+    status_exc = None
     try:
         raw = _call_with_transient_retry(lambda: api.dataset_status(ref))
         return {'status': _state(raw)}
     except Exception as exc:
-        code = _exc_http_status(exc)
-        if _is_transient_platform_error(exc):
-            return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc)}
-        if code not in (403, 404):
-            raise
-        try:
-            outcome, entry = _probe_owner_dataset_via_list(
-                api, ref, field, bound_id=row.get('dataset_id'), expected_owner=expected_owner
-            )
-        except Exception as list_exc:
-            if _is_transient_platform_error(list_exc):
-                return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', list_exc)}
-            list_code = _exc_http_status(list_exc)
-            if list_code is not None:
-                return {'unavailable': _unavailable_detail('kaggle_dataset_list_http_error', list_exc)}
-            raise
-        if outcome == 'found':
-            reply = {'status': 'pending'}
-            dataset_id = _extract_positive_int(entry, 'id', 'dataset_id')
-            if dataset_id:
-                reply['dataset_id'] = dataset_id
-            return reply
-        if outcome == 'ambiguous':
-            return {'unavailable': 'kaggle_dataset_probe_ambiguous'}
-        if code == 403 and (outcome != 'absent' or not _dataset_upload_not_started(row)):
-            return {'unavailable': 'kaggle_dataset_probe_ambiguous:status_403'}
-        return {'status': 'absent', 'exists': False, 'reason': 'dataset_not_found'}
+        status_exc = exc
+    code = _exc_http_status(status_exc)
+    if _is_transient_platform_error(status_exc):
+        return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', status_exc)}
+    if code not in (403, 404):
+        raise status_exc
+    try:
+        outcome, entry = _probe_owner_dataset_via_list(
+            api, ref, field, bound_id=row.get('dataset_id'), expected_owner=expected_owner
+        )
+    except Exception as list_exc:
+        if _is_transient_platform_error(list_exc):
+            return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', list_exc)}
+        list_code = _exc_http_status(list_exc)
+        if list_code is not None:
+            return {'unavailable': _unavailable_detail('kaggle_dataset_list_http_error', list_exc)}
+        raise
+    if outcome == 'found':
+        reply = {'status': 'pending'}
+        dataset_id = _extract_positive_int(entry, 'id', 'dataset_id')
+        if dataset_id:
+            reply['dataset_id'] = dataset_id
+        return reply
+    if outcome == 'ambiguous':
+        return {'unavailable': 'kaggle_dataset_probe_ambiguous'}
+    if code == 403 and (outcome != 'absent' or not dataset_upload_not_started(row)):
+        return {'unavailable': 'kaggle_dataset_probe_ambiguous:status_403'}
+    return {'status': 'absent', 'exists': False, 'reason': 'dataset_not_found'}
 
 
 def _kernel_status(api, row, field, get_metadata, verify_private):

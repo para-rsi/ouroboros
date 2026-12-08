@@ -892,7 +892,7 @@ def test_codex_review_c2_create_dataset_single_rpc_no_hidden_sdk_retry_and_stric
 
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=Precheck503Api()))
     res503 = _sdk("create_dataset", {"account": "lilac1996", "competition": "c", "dataset_dir": "/tmp/ds"})
-    assert res503 == {"unavailable": "kaggle_create_dataset_precheck_unavailable:status_503"}
+    assert res503 == {"unavailable": "kaggle_create_dataset_precheck_unavailable:status_503", "precheck_only": True}
     assert counts["create_dataset"] == 0
 
 
@@ -1380,7 +1380,7 @@ def test_codex_review_c7_c8_and_general_items(tmp_path, monkeypatch):
 
 
 def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existing(monkeypatch):
-    from requests.exceptions import HTTPError
+    from requests.exceptions import HTTPError, ReadTimeout
 
     if RESEARCH_HOST.is_dir():
         monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
@@ -1418,9 +1418,10 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
             except HTTPError:
                 found = False
             if found:
-                return SimpleNamespace(error="already exists", id=0)
+                return SimpleNamespace(error="already exists")
             self.create_calls += 1
-            return SimpleNamespace(error=None, id=90123)
+            # Real kagglesdk 0.1.38 ApiCreateDatasetResponse has ref/url/status/error/invalid_tags (no id/dataset_id).
+            return SimpleNamespace(ref=self.ref, url="", status="ok", error=None, invalid_tags=[])
 
     row = {"account": "lilac1996", "competition": "name-that-llm", "dataset_dir": "/tmp/ds"}
 
@@ -1429,23 +1430,39 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
         list_fn=lambda **kw: SimpleNamespace(datasets=[], next_page_token=""),
     )
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_ok))
-    assert _sdk("create_dataset", row) == {"created": True, "dataset_id": 90123}
+    assert _sdk("create_dataset", row) == {"created": True}
     assert api_ok.create_calls == 1
 
-    # 2) dataset_status 403 + owner list fails with 401/403/500/TimeoutError -> fail-closed, ZERO create!
-    for list_exc, expected_suffix in (
-        (_FakeHTTPError(401, "unauthorized"), "status_401"),
-        (_FakeHTTPError(403, "forbidden"), "status_403"),
-        (_FakeHTTPError(500, "server error"), "status_500"),
-        (TimeoutError("list timed out"), "TimeoutError"),
+    # 2) dataset_status 403 + owner list directly raises 401/403/500/TimeoutError/ReadTimeout ->
+    #    fail-closed with precheck_only=True, preserving the list error (NEVER swallowed into outer status_403)!
+    def _raise_http(code, msg):
+        def _fn(**kw):
+            raise _FakeHTTPError(code, msg)
+        return _fn
+
+    def _raise_timeout(**kw):
+        raise TimeoutError("list timed out")
+
+    def _raise_read_timeout(**kw):
+        raise ReadTimeout("read timed out")
+
+    for list_fn, expected_suffix in (
+        (_raise_http(401, "unauthorized"), "status_401"),
+        (_raise_http(403, "forbidden"), "status_403"),
+        (_raise_http(500, "server error"), "status_500"),
+        (_raise_timeout, "TimeoutError"),
+        (_raise_read_timeout, "ReadTimeout"),
     ):
-        api_err = _Base403CreateApi(list_fn=lambda e=list_exc, **kw: (_ for _ in ()).throw(e))
+        api_err = _Base403CreateApi(list_fn=list_fn)
         monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_err))
         res = _sdk("create_dataset", row)
-        assert res == {"unavailable": f"kaggle_create_dataset_precheck_unavailable:{expected_suffix}"}
+        assert res == {
+            "unavailable": f"kaggle_create_dataset_precheck_unavailable:{expected_suffix}",
+            "precheck_only": True,
+        }
         assert api_err.create_calls == 0
 
-    # 3) dataset_status 403 + owner list confirms slug already exists -> blocked, ZERO overwrite!
+    # 3) dataset_status 403 + owner list confirms slug already exists -> returns positive confirmation + dataset_id, ZERO overwrite!
     api_exists = _Base403CreateApi(
         list_fn=lambda **kw: SimpleNamespace(
             datasets=[SimpleNamespace(ref="lilac1996/gen2-new-private-assets", id=888)],
@@ -1453,10 +1470,15 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
         ),
     )
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_exists))
-    assert _sdk("create_dataset", row) == {"unavailable": "kaggle_create_dataset_precheck_exists"}
+    assert _sdk("create_dataset", row) == {
+        "created": False,
+        "exists": True,
+        "dataset_confirmed": True,
+        "dataset_id": 888,
+    }
     assert api_exists.create_calls == 0
 
-    # 4) dataset_status 403 + anonymous private entry or foreign owner -> fail-closed, ZERO create!
+    # 4) dataset_status 403 + anonymous private entry / foreign owner / prior unknown write -> fail-closed, ZERO create!
     api_anon = _Base403CreateApi(
         list_fn=lambda **kw: SimpleNamespace(
             datasets=[SimpleNamespace(ref="", slug="", title="[Private Dataset]")],
@@ -1464,7 +1486,10 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
         ),
     )
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_anon))
-    assert _sdk("create_dataset", row) == {"unavailable": "kaggle_create_dataset_precheck_unavailable:status_403"}
+    assert _sdk("create_dataset", row) == {
+        "unavailable": "kaggle_create_dataset_precheck_unavailable:status_403",
+        "precheck_only": True,
+    }
     assert api_anon.create_calls == 0
 
     api_foreign = _Base403CreateApi(
@@ -1472,8 +1497,26 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
         list_fn=lambda **kw: (_ for _ in ()).throw(AssertionError("should not probe mine=True for foreign owner")),
     )
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_foreign))
-    assert _sdk("create_dataset", row) == {"unavailable": "kaggle_create_dataset_precheck_unavailable:status_403"}
+    assert _sdk("create_dataset", row) == {
+        "unavailable": "kaggle_create_dataset_precheck_unavailable:status_403",
+        "precheck_only": True,
+    }
     assert api_foreign.create_calls == 0
+
+    api_prior_write = _Base403CreateApi(
+        list_fn=lambda **kw: SimpleNamespace(datasets=[], next_page_token=""),
+    )
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_prior_write))
+    assert _sdk("create_dataset", {**row, "create_dataset_write_unknown": True}) == {
+        "unavailable": "kaggle_create_dataset_precheck_unavailable:status_403",
+        "precheck_only": True,
+    }
+    assert api_prior_write.create_calls == 0
+    assert _sdk("create_dataset", {**row, "allow_precheck_403_absent": False}) == {
+        "unavailable": "kaggle_create_dataset_precheck_unavailable:status_403",
+        "precheck_only": True,
+    }
+    assert api_prior_write.create_calls == 0
 
 
 def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_path, monkeypatch):
@@ -1513,9 +1556,12 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
             if operation == "create_dataset":
                 self.create_calls += 1
                 if self.create_calls == 1:
-                    raise PlatformUnavailable("kaggle_create_dataset_precheck_unavailable:status_403")
+                    raise PlatformUnavailable(
+                        "kaggle_create_dataset_precheck_unavailable:status_403",
+                        precheck_only=True,
+                    )
                 self.remote_state = "indexing_403"
-                return {"created": True, "dataset_id": 424242}
+                return {"created": True}
             if operation == "dataset_status":
                 return self._sdk_dataset_status(row)
             return super().call(operation, row)
@@ -1523,10 +1569,11 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
     plat = _RealSdkStatusDatasetPlatform()
     bridge, run, queued, clock = _setup_type_c_bridge(tmp_path / "ds_403_recover", monkeypatch, plat)
     bridge.tick()  # queued -> dataset_wait
-    bridge.tick()  # attempt 1 fails with precheck_unavailable:status_403
+    bridge.tick()  # attempt 1 fails in precheck (precheck_only=True -> create_dataset_write_unknown=False)
     item = bridge.submission_status()["items"][0]
     assert item["phase"] == "dataset_wait"
     assert item["create_dataset_attempts"] == 1
+    assert item["create_dataset_write_unknown"] is False
     assert "kaggle_create_dataset_precheck_unavailable:status_403" in item["last_create_dataset_error"]
     assert "dataset_confirmed" not in item
 
@@ -1544,7 +1591,6 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
     assert plat.create_calls == 2
     assert item["create_dataset_attempts"] == 2
     assert item["dataset_confirmed"] is not None
-    assert item["dataset_id"] == 424242
     assert "last_create_dataset_error" not in item
 
     # Post-create brief 403 indexing lag: dataset_status MUST treat 403+empty as ambiguous & NEVER duplicate-create!
@@ -1562,13 +1608,16 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
     assert plat.create_calls == 2
     assert item["phase"] == "kernel_wait"
 
-    # Also verify SIGKILL / timeout mid-upload after a prior precheck failure clears stale precheck error and stays fail-closed on 403!
+    # Also verify SIGKILL / timeout mid-upload after a prior precheck failure persists write_unknown=True and stays fail-closed!
     class _CrashOnSecondCreatePlatform(_RealSdkStatusDatasetPlatform):
         def call(self, operation, row):
             if operation == "create_dataset":
                 self.create_calls += 1
                 if self.create_calls == 1:
-                    raise PlatformUnavailable("kaggle_create_dataset_precheck_unavailable:status_403")
+                    raise PlatformUnavailable(
+                        "kaggle_create_dataset_precheck_unavailable:status_403",
+                        precheck_only=True,
+                    )
                 raise BaseException("simulated_sigkill_mid_upload")
             return super().call(operation, row)
 
@@ -1578,9 +1627,10 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
     bridge_c.tick()  # attempt 1 fails in precheck
     clock_c[0] += CREATE_DATASET_RETRY_BASE_SEC + 1.0
     with pytest.raises(BaseException, match="simulated_sigkill_mid_upload"):
-        bridge_c.tick()  # attempt 2 clears stale precheck error on disk before crashing mid-upload
+        bridge_c.tick()  # attempt 2 sets create_dataset_write_unknown=True on disk before crashing mid-upload
     persisted = read_object(run_c / "kaggle-outbox/items" / f"{queued_c['id']}.json", "item")
     assert persisted["create_dataset_attempts"] == 2
+    assert persisted["create_dataset_write_unknown"] is True
     assert "last_create_dataset_error" not in persisted
 
     # Restart after mid-upload crash: 403 + empty list MUST fail-closed as ambiguous (NO 3rd blind create!)
@@ -1591,3 +1641,331 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
     crashed_item = restarted.submission_status()["items"][0]
     assert crashed_item["phase"] == "dataset_wait"
     assert "kaggle_dataset_probe_ambiguous:status_403" in crashed_item["last_poll_error_detail"]
+
+
+def test_codex_review_item144_cross_attempt_unknown_write_and_precheck_exists_persistence(tmp_path, monkeypatch):
+    from requests.exceptions import HTTPError
+
+    if RESEARCH_HOST.is_dir():
+        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
+
+    def _http_err(code):
+        err = HTTPError(f"{code} Client Error")
+        err.response = SimpleNamespace(status_code=code, text="")
+        return err
+
+    class _ReplayPlatform(MockKaggle):
+        def __init__(self, *, create_modes, status_modes):
+            super().__init__()
+            self.create_modes = list(create_modes)
+            self.status_modes = list(status_modes)
+            self.post_count = 0
+
+        def _make_api(self, row, mode):
+            ref = row["dataset_ref"]
+            account = row["account"]
+            parent = self
+
+            class _Api:
+                CONFIG_NAME_USER = "username"
+
+                def get_config_value(self, _k):
+                    return account
+
+                def dataset_status(self, _ref):
+                    if mode == "ready":
+                        return "ready"
+                    if mode.startswith("404"):
+                        raise _http_err(404)
+                    raise _http_err(403)
+
+                def dataset_list_with_response(self, **kw):
+                    if mode.endswith("list_500"):
+                        raise _http_err(500)
+                    if mode.endswith("found_888"):
+                        return SimpleNamespace(datasets=[SimpleNamespace(ref=ref, id=888)], next_page_token="")
+                    return SimpleNamespace(datasets=[], next_page_token="")
+
+                def dataset_create_new(self, folder, **_kw):
+                    found = True
+                    try:
+                        self.dataset_status(ref)
+                    except HTTPError:
+                        found = False
+                    if found:
+                        return SimpleNamespace(error="already exists")
+                    parent.post_count += 1
+                    if mode.endswith("post_timeout"):
+                        raise TimeoutError("CreateDataset POST timed out")
+                    return SimpleNamespace(ref=ref, url="", status="ok", error=None, invalid_tags=[])
+
+            return _Api()
+
+        def call(self, operation, row):
+            self.calls.append((operation, row.get("id")))
+            if operation == "create_dataset":
+                mode = self.create_modes.pop(0) if len(self.create_modes) > 1 else self.create_modes[0]
+                monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=self._make_api(row, mode)))
+                res = _sdk("create_dataset", {**row, "expected_owner": row["account"]})
+                if res.get("unavailable"):
+                    raise PlatformUnavailable(res["unavailable"], precheck_only=bool(res.get("precheck_only")))
+                return res
+            if operation == "dataset_status":
+                mode = self.status_modes.pop(0) if len(self.status_modes) > 1 else self.status_modes[0]
+                monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=self._make_api(row, mode)))
+                res = _sdk("dataset_status", {**row, "expected_owner": row["account"]})
+                if res.get("unavailable"):
+                    raise PlatformUnavailable(res["unavailable"])
+                return res
+            return super().call(operation, row)
+
+    # Critical #1 Path A: Attempt 1 POST times out -> poll 404 empty -> Attempt 2 precheck 403 empty => MUST NOT send 2nd POST!
+    plat_a = _ReplayPlatform(
+        create_modes=["403_empty_post_timeout", "403_empty"],
+        status_modes=["404_empty"],
+    )
+    bridge_a, _run_a, _q_a, clock_a = _setup_type_c_bridge(tmp_path / "crit1_a", monkeypatch, plat_a)
+    bridge_a.tick()  # queued -> dataset_wait
+    bridge_a.tick()  # attempt 1: 403+empty passes precheck -> POST #1 times out -> write_unknown=True
+    assert plat_a.post_count == 1
+    item_a = bridge_a.submission_status()["items"][0]
+    assert item_a["create_dataset_write_unknown"] is True
+
+    clock_a[0] += CREATE_DATASET_RETRY_BASE_SEC + 1.0
+    bridge_a.tick()  # poll 404+empty -> triggers attempt 2 -> allow_precheck_403_absent=False -> 403+empty BLOCKED!
+    assert plat_a.post_count == 1  # Strictly NO 2nd CreateDataset POST!
+    item_a = bridge_a.submission_status()["items"][0]
+    assert item_a["create_dataset_attempts"] == 2
+    assert item_a["create_dataset_write_unknown"] is True
+    assert "kaggle_create_dataset_precheck_unavailable:status_403" in item_a["last_create_dataset_error"]
+
+    # Critical #1 Path B: Attempt 1 POST times out -> poll 404 empty -> Attempt 2 precheck list 500 ->
+    #                     Attempt 3 poll 403 empty => MUST STAY blocked (create_dataset_write_unknown remains True)!
+    plat_b = _ReplayPlatform(
+        create_modes=["403_empty_post_timeout", "403_list_500", "403_empty"],
+        status_modes=["404_empty", "403_empty"],
+    )
+    bridge_b, _run_b, _q_b, clock_b = _setup_type_c_bridge(tmp_path / "crit1_b", monkeypatch, plat_b)
+    bridge_b.tick()  # queued -> dataset_wait
+    bridge_b.tick()  # attempt 1: POST #1 times out
+    assert plat_b.post_count == 1
+
+    clock_b[0] += CREATE_DATASET_RETRY_BASE_SEC + 1.0
+    bridge_b.tick()  # poll 404+empty -> attempt 2 fails in precheck with list 500 (overwrites last_create_dataset_error!)
+    assert plat_b.post_count == 1
+    item_b = bridge_b.submission_status()["items"][0]
+    assert item_b["create_dataset_attempts"] == 2
+    assert item_b["create_dataset_write_unknown"] is True
+    assert "kaggle_create_dataset_precheck_unavailable:status_500" in item_b["last_create_dataset_error"]
+
+    clock_b[0] += CREATE_DATASET_RETRY_BASE_SEC * 2 + 1.0
+    bridge_b.tick()  # poll 403+empty -> MUST stay ambiguous, NEVER issue attempt 3 / 2nd POST!
+    assert plat_b.post_count == 1
+    item_b = bridge_b.submission_status()["items"][0]
+    assert item_b["create_dataset_attempts"] == 2
+    assert "kaggle_dataset_probe_ambiguous:status_403" in item_b["last_poll_error_detail"]
+
+    # Critical #2: Attempt 1 precheck 403 + owner list found (id=888) -> persists dataset_confirmed & dataset_id ->
+    #              subsequent 404 + empty list NEVER issues CreateDataset, then ready advances to kernel_wait!
+    plat_c = _ReplayPlatform(
+        create_modes=["403_found_888"],
+        status_modes=["404_empty", "404_empty", "ready"],
+    )
+    bridge_c, run_c, q_c, clock_c = _setup_type_c_bridge(tmp_path / "crit2_exists", monkeypatch, plat_c)
+    bridge_c.tick()  # queued -> dataset_wait
+    bridge_c.tick()  # attempt 1 precheck finds ref + id=888 -> persists dataset_confirmed & dataset_id, 0 POST!
+    assert plat_c.post_count == 0
+    item_c = bridge_c.submission_status()["items"][0]
+    assert item_c["phase"] == "dataset_wait"
+    assert item_c["dataset_confirmed"] is not None
+    assert item_c["dataset_id"] == 888
+
+    # Subsequent 404 + empty list well past backoff MUST NOT trigger CreateDataset!
+    clock_c[0] += 300.0
+    bridge_c.tick()
+    assert plat_c.post_count == 0
+    assert bridge_c.submission_status()["items"][0]["phase"] == "dataset_wait"
+
+    # Once status turns ready -> advances cleanly to kernel_wait with ZERO CreateDataset POSTs!
+    bridge_c.tick()
+    assert plat_c.post_count == 0
+    assert bridge_c.submission_status()["items"][0]["phase"] == "kernel_wait"
+
+
+def test_real_kaggle_sdk_subprocess_json_replay_403_precheck(tmp_path, monkeypatch):
+    """Offline replay through real KaggleProcess._invoke JSON pipe and real KaggleApi.dataset_create_new."""
+    venv_py = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
+    sdk_python = venv_py if venv_py.is_file() else Path(sys.executable)
+    probe = subprocess.run(
+        [str(sdk_python), "-c", "import kaggle, kagglesdk"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("kaggle/kagglesdk not installed in available Python")
+
+    # Prepare valid minimal dataset folder for real KaggleApi.dataset_create_new
+    ds_dir = tmp_path / "dataset"
+    ds_dir.mkdir()
+    (ds_dir / "dataset-metadata.json").write_text(
+        json.dumps(
+            {
+                "id": "lilac1996/gen2-real-sdk-replay-assets",
+                "title": "gen2-real-sdk-replay-assets",
+                "licenses": [{"name": "CC0-1.0"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ds_dir / "weights.bin").write_bytes(b"ok")
+
+    # Build a fake account file + token under tmp_path (bypassing private_file root check for TMPDIR portability)
+    token_file = tmp_path / "lilac1996.token"
+    token_file.write_text("KGAT_offline_replay_dummy\n", encoding="utf-8")
+    token_file.chmod(0o600)
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text(
+        json.dumps({"accounts": {"lilac1996": {"owner": "lilac1996", "token_file": str(token_file)}}}),
+        encoding="utf-8",
+    )
+    accounts_file.chmod(0o600)
+
+    monkeypatch.setattr(kaggle_account, "gpu16_only", lambda: None)
+    monkeypatch.setattr(kaggle_account, "private_file", lambda p: Path(p))
+
+    # Offline harness wrapper that executes the exact KaggleProcess._invoke command inside sdk_python,
+    # patching only network calls on real KaggleApi (ZERO real HTTP / Session.send!).
+    counter_file = tmp_path / "rpc_count.txt"
+    scenario_file = tmp_path / "scenario.txt"
+    harness_snippet = f"""
+import contextlib, json, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import requests
+from requests.exceptions import HTTPError, ReadTimeout
+
+# Hard block any real network traffic BEFORE importing kaggle (which auto-calls authenticate())
+def _forbid_network(*a, **kw):
+    raise AssertionError("real network call forbidden in offline replay")
+requests.Session.send = _forbid_network
+time.sleep = lambda _s: None
+
+with contextlib.redirect_stdout(sys.stderr):
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.datasets.types.dataset_api_service import (
+        ApiCreateDatasetResponse,
+        ApiDataset,
+        ApiListDatasetsResponse,
+    )
+    import kaggle
+
+scenario = Path({str(scenario_file)!r}).read_text().strip()
+counter = Path({str(counter_file)!r})
+
+class _OfflineClient:
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    @property
+    def datasets(self):
+        return self
+    @property
+    def dataset_api_client(self):
+        return self
+    def get_dataset_status(self, req):
+        err = HTTPError("403 Client Error: Forbidden")
+        err.response = SimpleNamespace(
+            status_code=403,
+            text='{{"error":{{"code":403,"message":"Permission denied","status":"PERMISSION_DENIED"}}}}',
+        )
+        raise err
+    def list_datasets(self, req):
+        if scenario == "list_timeout":
+            raise ReadTimeout("simulated list timeout")
+        resp = ApiListDatasetsResponse()
+        if scenario == "list_found":
+            ds = ApiDataset()
+            ds.ref = "lilac1996/gen2-real-sdk-replay-assets"
+            ds.id = 888
+            resp.datasets = [ds]
+        else:
+            resp.datasets = []
+        resp.next_page_token = ""
+        return resp
+    def create_dataset(self, req):
+        n = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(n + 1))
+        resp = ApiCreateDatasetResponse()
+        resp.ref = "lilac1996/gen2-real-sdk-replay-assets"
+        resp.status = "ok"
+        resp.error = ""
+        return resp
+
+api_obj = KaggleApi()
+api_obj.config_values[api_obj.CONFIG_NAME_USER] = "lilac1996"
+api_obj.build_kaggle_client = lambda: _OfflineClient()
+api_obj.upload_files = lambda *a, **kw: None
+kaggle.api = api_obj
+"""
+
+    def offline_runner(cmd, **kwargs):
+        # Inject offline KaggleApi stub right before runpy.run_module in the exact _invoke bootstrap
+        patched = list(cmd)
+        assert patched[3] == "-c"
+        bootstrap = patched[4]
+        inject_at = '; runpy.run_module("integrations.gen2_ops.kaggle_account", run_name="__main__")'
+        assert inject_at in bootstrap
+        patched[4] = bootstrap.replace(
+            inject_at,
+            "\n" + harness_snippet + '\nrunpy.run_module("integrations.gen2_ops.kaggle_account", run_name="__main__")',
+        )
+        return subprocess.run(patched, **kwargs)
+
+    proc = KaggleProcess(
+        python=sdk_python,
+        research_host=RESEARCH_HOST,
+        accounts_file=accounts_file,
+        outbox=tmp_path / "outbox",
+        runner=offline_runner,
+    )
+    base_row = {
+        "account": "lilac1996",
+        "competition": "name-that-llm",
+        "dataset_dir": str(ds_dir),
+        "dataset_ref": "lilac1996/gen2-real-sdk-replay-assets",
+    }
+
+    # 1) 403 + empty owner list (first attempt) -> real KaggleApi.dataset_create_new creates once -> {"created": True}
+    counter_file.write_text("0")
+    scenario_file.write_text("list_empty")
+    res_ok = proc.call("create_dataset", {**base_row, "allow_precheck_403_absent": True})
+    assert res_ok == {"created": True}
+    assert int(counter_file.read_text()) == 1
+
+    # 2) 403 + real list ReadTimeout -> preserves ReadTimeout (NOT status_403!), precheck_only=True, 0 RPC
+    counter_file.write_text("0")
+    scenario_file.write_text("list_timeout")
+    with pytest.raises(PlatformUnavailable) as exc_info:
+        proc.call("create_dataset", {**base_row, "allow_precheck_403_absent": True})
+    assert str(exc_info.value) == "kaggle_create_dataset_precheck_unavailable:ReadTimeout"
+    assert exc_info.value.precheck_only is True
+    assert int(counter_file.read_text()) == 0
+
+    # 3) 403 + owner list found (id=888) -> returns positive confirmation + dataset_id=888, 0 RPC
+    counter_file.write_text("0")
+    scenario_file.write_text("list_found")
+    res_found = proc.call("create_dataset", {**base_row, "allow_precheck_403_absent": True})
+    assert res_found == {"created": False, "exists": True, "dataset_confirmed": True, "dataset_id": 888}
+    assert int(counter_file.read_text()) == 0
+
+    # 4) 403 + empty owner list when allow_precheck_403_absent=False -> fail-closed, precheck_only=True, 0 RPC
+    counter_file.write_text("0")
+    scenario_file.write_text("list_empty")
+    with pytest.raises(PlatformUnavailable) as exc_blocked:
+        proc.call("create_dataset", {**base_row, "allow_precheck_403_absent": False})
+    assert str(exc_blocked.value) == "kaggle_create_dataset_precheck_unavailable:status_403"
+    assert exc_blocked.value.precheck_only is True
+    assert int(counter_file.read_text()) == 0

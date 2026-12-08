@@ -28,6 +28,30 @@ class PlatformRejected(ValueError):
 class PlatformUnavailable(RuntimeError):
     """An operation did not complete with an authoritative result."""
 
+    def __init__(self, *args, precheck_only: bool = False):
+        super().__init__(*args)
+        self.precheck_only = bool(precheck_only)
+
+
+def dataset_upload_not_started(row) -> bool:
+    """Return True only when no prior create_dataset attempt could have issued an upload/POST."""
+    if row.get('dataset_confirmed'):
+        return False
+    write_unknown = row.get('create_dataset_write_unknown')
+    if type(write_unknown) is bool:
+        return not write_unknown
+    raw_attempts = row.get('create_dataset_attempts')
+    attempts = raw_attempts if (type(raw_attempts) is int and raw_attempts >= 0) else (
+        1 if row.get('create_dataset_attempted') else 0
+    )
+    if attempts == 0:
+        return True
+    if attempts == 1 and 'kaggle_create_dataset_precheck_unavailable' in str(
+        row.get('last_create_dataset_error') or ''
+    ):
+        return True
+    return False
+
 
 def normalize_quota(raw, competition, account, reserve_final):
     account = account.lower()
@@ -355,6 +379,7 @@ class KaggleBridge:
         if stage and self._stage_timed_out(row, stage):
             self._phase(row, 'stalled_timeout', reconcile_phase=stage)
             raise _StageTimedOut
+        prior_write_unknown = (not dataset_upload_not_started(row)) if operation == 'create_dataset' else False
         now = self.clock()
         next_attempt = attempts + 1
         row[marker] = now
@@ -367,8 +392,17 @@ class KaggleBridge:
         row.pop('blocked_reason', None)
         if operation == 'create_dataset':
             row.pop('last_create_dataset_error', None)
+            row['create_dataset_write_unknown'] = True
         write_object(path, row)
-        return self._call_tracked(operation, self._write_payload(row, operation))
+        payload = self._write_payload(row, operation)
+        if operation == 'create_dataset':
+            payload['allow_precheck_403_absent'] = not prior_write_unknown
+        try:
+            return self._call_tracked(operation, payload)
+        except PlatformUnavailable as error:
+            if operation == 'create_dataset' and getattr(error, 'precheck_only', False) and not prior_write_unknown:
+                row['create_dataset_write_unknown'] = False
+            raise
 
     def _handle_dataset_wait(self, path, row, *, stalled, readonly=False):
         attempts = self._attempt_count(row, 'create_dataset_attempts', 'create_dataset_attempted')
@@ -406,6 +440,7 @@ class KaggleBridge:
             attempts = 1
             just_created = True
             row['dataset_confirmed'] = self.clock()
+            row.pop('create_dataset_write_unknown', None)
             if isinstance(create_res, dict) and create_res.get('dataset_id'):
                 row['dataset_id'] = create_res['dataset_id']
             row.pop('last_create_dataset_error', None)
@@ -420,6 +455,7 @@ class KaggleBridge:
             raise PlatformRejected('dataset_failed')
         if status == 'ready':
             row['dataset_confirmed'] = row.get('dataset_confirmed') or self.clock()
+            row.pop('create_dataset_write_unknown', None)
             row.pop('last_create_dataset_error', None)
             row.pop('create_dataset_next_retry_at', None)
             if stalled:
@@ -430,6 +466,7 @@ class KaggleBridge:
         if status == 'pending':
             if not row.get('dataset_confirmed'):
                 row['dataset_confirmed'] = self.clock()
+            row.pop('create_dataset_write_unknown', None)
             row.pop('last_create_dataset_error', None)
             row.pop('create_dataset_next_retry_at', None)
             row.pop('last_poll_error', None)
@@ -504,6 +541,7 @@ class KaggleBridge:
             )
             return
         row['dataset_confirmed'] = self.clock()
+        row.pop('create_dataset_write_unknown', None)
         if isinstance(create_res, dict) and create_res.get('dataset_id'):
             row['dataset_id'] = create_res['dataset_id']
         row.pop('last_create_dataset_error', None)
@@ -859,6 +897,7 @@ class KaggleBridge:
                   'kernel_version', 'kernel_id', 'dataset_id', 'dataset_confirmed',
                   'push_kernel_attempts', 'last_push_error', 'push_kernel_next_retry_at',
                   'create_dataset_attempts', 'last_create_dataset_error', 'create_dataset_next_retry_at',
+                  'create_dataset_write_unknown',
                   'submit_attempted', 'reused_ref', 'reused_from_id', 'failed_pre_create', 'reconcile_pending')
         return {'items': [{key: row[key] for key in fields if key in row} for row in rows
                           if candidate_id is None or row['candidate_id'] == candidate_id]}
