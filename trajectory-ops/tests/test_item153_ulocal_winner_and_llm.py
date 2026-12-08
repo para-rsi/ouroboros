@@ -746,7 +746,7 @@ def test_item153_crit4_cross_candidate_cert_blocked_and_zero_dangling_certs_json
     rej_codes = [r["reason_code"] for r in tm["rejected_diagnostics"]]
     assert "p03_metric_claim_candidate_mismatch" in rej_codes
 
-    # Verify 100% of cert-pi-* in TECH_MEMORY.json AND DEV_BRIEF_NEXT.md exist in CERTS.jsonl (0 dangling)!
+    # Verify 100% of cert-pi-* in TECH_MEMORY.json AND TREE_NEXT.md exist in CERTS.jsonl (0 dangling, 0 duplication in DEV_BRIEF_NEXT.md)!
     certs_rows = [
         json.loads(line)
         for line in (out_dir / "CERTS.jsonl").read_text(encoding="utf-8").splitlines()
@@ -760,10 +760,12 @@ def test_item153_crit4_cross_candidate_cert_blocked_and_zero_dangling_certs_json
     }
     assert len(tm_cert_ids) == 1
     assert tm_cert_ids.issubset(certs_by_id.keys())
+    tree_text = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    tree_pi_certs = set(re.findall(r"\bcert-pi-[0-9a-f]{8,32}\b", tree_text))
+    assert tree_pi_certs == tm_cert_ids
+    assert tree_pi_certs.issubset(certs_by_id.keys())
     brief_text = (out_dir / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    brief_pi_certs = set(re.findall(r"\bcert-pi-[0-9a-f]{8,32}\b", brief_text))
-    assert brief_pi_certs == tm_cert_ids
-    assert brief_pi_certs.issubset(certs_by_id.keys())
+    assert not re.findall(r"\bcert-pi-[0-9a-f]{8,32}\b", brief_text)
 
 
 def test_item153_crit5_g5_blocks_scientific_notation_and_strategy_phrases_in_fenced_json(tmp_path: Path) -> None:

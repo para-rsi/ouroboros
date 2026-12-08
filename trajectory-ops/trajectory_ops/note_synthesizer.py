@@ -174,7 +174,7 @@ SCHEME_A_G5_STRATEGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("zh_yinggai_youxian", re.compile(r"应该优先")),
     ("zh_jianyi_xiayibu", re.compile(r"建议下一步")),
     ("zh_youxian_changshi", re.compile(r"优先尝试")),
-    ("zh_shouxuan_fangan", re.compile(r"首选方案")),
+    ("zh_shouxuan_fangan", re.compile(r"(?:首选|次选)\s*[:：]|首选(?:方案|方向|路线|候选|策略)")),
     ("zh_jianyi_caiyong", re.compile(r"建议采用")),
     ("zh_qianglie_jianyi", re.compile(r"强烈建议")),
     ("zh_tuijian_xianshi", re.compile(r"推荐先试")),
@@ -227,7 +227,7 @@ SCHEME_A_G5_STRATEGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "en_rank_priority",
         re.compile(
-            r"(?i)\b(?:top[- ]ranked|highest[- ]ranked|rank(?:ed)?\s*(?:#\s*[123]|first|highest)|first\s+choice|most\s+promising)\b"
+            r"(?i)\b(?:top[- ]ranked|highest[- ]ranked|rank(?:ed)?\s*(?:#\s*[123]|first|highest)|(?:first|second|third|top|primary|preferred)\s+choice|most\s+promising)\b"
         ),
     ),
     (
@@ -287,8 +287,8 @@ _MARKER_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<!--\s*HOST_OVERRIDE", re.IGNORECASE),
 )
 
-_EVAL_FULL_RE = re.compile(r"\be-[0-9a-f]{64}\b")
-_EVAL_SHORT_RE = re.compile(r"\be-[0-9a-f]{10,64}\b")
+_EVAL_FULL_RE = re.compile(r"(?<![A-Za-z0-9_-])e-[0-9a-f]{64}(?![A-Za-z0-9_])")
+_EVAL_SHORT_RE = re.compile(r"(?<![A-Za-z0-9_-])e-[0-9a-f]{10,64}(?![A-Za-z0-9_])")
 _DIFF_HEADER_RE = re.compile(r"^(?:---|\+\+\+)\s+(?:[ab]/|t0/|e-[0-9a-f]+/)?([^\t\n]+)")
 _SAFE_REL_MODULE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,48}(?:/[A-Za-z0-9_.-]{1,48}){0,6}$")
 _SAFE_ANCHOR_RE = re.compile(
@@ -307,22 +307,27 @@ _UNIT_NUM_RE = re.compile(
 )
 
 _PENDING_OR_EXEC_FAILURE_RE = re.compile(
-    r"(?i)\b(?:pending[_ -]?test|unverified|untested|"
+    r"(?i)\b(?:pending[_ -]?(?:test|retest)|awaiting[_ -]?retest|waiting[_ -]+for[_ -]+retest|unverified|untested|"
     r"not\s+(?:yet\s+)?(?:tested|verified|evaluated|scored)|"
+    r"rate[_ -]?limited(?:[_ -]?retryable)?|budget[_ -]?in[_ -]?flight|max[_ -]?concurrent[_ -]?subagents(?:[_ -]?reached)?|"
+    r"http\s*429|429\s+budget[_ -]?in[_ -]?flight|too\s+many\s+requests|"
     r"execution[_ -]+fail(?:ed|ure)?|runtime[_ -]+error|traceback|"
     r"timed?[_ -]*out|timeout|oom|out[_ -]+of[_ -]+memory|"
-    r"infra(?:structure)?[_ -]+(?:abort(?:ed)?|error|fail(?:ed|ure)?)|"
+    r"infra(?:structure)?[_ -]+(?:abort(?:ed)?|error|fault|fail(?:ed|ure)?|rate[_ -]?limit|interruption)|"
     r"crashed?|killed|segfault|sigkill|sigterm|cuda\s+error|"
     r"aborted|cancelled|canceled|"
-    r"status\s*[:=]\s*(?:pending|unverified|untested|error|failed_exec|timeout|oom|traceback|aborted|cancelled|incomplete))\b|"
-    r"待测|待验证|未验证|未测试|未完成测试|尚未验证|尚未测试|执行失败|运行失败|运行错误|运行时错误|超时|显存溢出|内存溢出|环境故障|基础设施中断|中断未测"
+    r"status\s*[:=]\s*(?:pending|unverified|untested|error|failed_exec|timeout|oom|traceback|aborted|cancelled|incomplete|rate_limited_retryable))\b|"
+    r"待测|待验证|未验证|未测试|未完成测试|尚未验证|尚未测试|等待复测|待复测|等待重测|待重测|"
+    r"执行失败|运行失败|运行错误|运行时错误|超时|显存溢出|内存溢出|环境故障|基础设施故障|基建故障|基础设施中断|中断未测|并发限流|限流重试|零工具早退"
 )
 
 _PENDING_STATUS_VALUE_RE = re.compile(
-    r"(?i)\b(?:pending(?:[_ -]?test)?|unverified|untested|todo|tbd|"
+    r"(?i)\b(?:pending(?:[_ -]?(?:test|retest))?|awaiting[_ -]?retest|unverified|untested|todo|tbd|"
+    r"rate[_ -]?limited(?:[_ -]?retryable)?|budget[_ -]?in[_ -]?flight|"
+    r"infra(?:structure)?[_ -]+(?:fault|failure|error|rate[_ -]?limit|interruption)|"
     r"error|failed_exec|exec(?:ution)?[_ -]?fail(?:ed|ure)?|runtime[_ -]?error|"
-    r"timeout|timed?[_ -]?out|oom|traceback|crash(?:ed)?|aborted|cancelled|canceled|incomplete)\b|"
-    r"待测|待验证|未验证|未测试|执行失败|运行失败|运行错误|超时|显存溢出|内存溢出|中断"
+    r"timeout|timed?[_ -]*out|oom|traceback|crash(?:ed)?|aborted|cancelled|canceled|incomplete)\b|"
+    r"待测|待验证|未验证|未测试|等待复测|待复测|等待重测|待重测|执行失败|运行失败|运行错误|超时|显存溢出|内存溢出|基础设施故障|基建故障|并发限流|限流重试|中断"
 )
 
 _DEAD_END_HINT_RE = re.compile(
@@ -338,7 +343,8 @@ _CANDIDATE_LABEL_RE = re.compile(r"^(?:[A-Z]\d+[A-Za-z0-9_-]{0,8}|[A-Z][a-z]{1,8
 _POSITIVE_SECTION_HEADING_RE = re.compile(
     r"(?i)(?:\bearly\s+finish\b|\bfinal\s+selection\b|\bhost\s+result(?:\s+and\s+mid)?\b|"
     r"\bpromotion\b|\bbaseline\s+and\s+boundaries\b|\bchampion\b|\bhandoff\b|"
-    r"\bresume\s+check\b|\bintake\s+record\b|\bfixed\s+contract\s+and\s+rollback\b)"
+    r"\bresume\s+check\b|\bintake\s+record\b|\bfixed\s+contract\s+and\s+rollback\b)|"
+    r"冠军|当前最佳|最终选择|提前结束|基线与边界|交接摘要|晋升记录|回滚与契约"
 )
 
 _NON_DEAD_END_LINE_RE = re.compile(
@@ -347,13 +353,15 @@ _NON_DEAD_END_LINE_RE = re.compile(
     r"falsifiable\s+capacity\s+test\s*:|local\s+test_[a-z0-9_]+\.py\b)|"
     r"\bpre-[A-Z]\d+\b[^\n.]{0,80}\b(?:rejected|failed|regressed)\b|"
     r"\brsi\s+inbox\b[^\n.]{0,60}\bfailed\b|\bsubcommand\s+absent\b|"
-    r"\bverify\s+winning\b|\bvalidates\s+checksum\b|\bexisting\s+legacy\s+agent\s+first\b)"
+    r"\bverify\s+winning\b|\bvalidates\s+checksum\b|\bexisting\s+legacy\s+agent\s+first\b)|"
+    r"^\s*(?:当前冠军|当前最佳|最终选择|保留\s*[A-Z]\d+)"
 )
 
 _POSITIVE_DEAD_END_PROSE_RE = re.compile(
     r"(?i)^\s*(?:keep\s+[A-Z]\d+\b|final\s+selection\b|resume\s+check\s*:|"
     r"falsifiable\s+capacity\s+test\s*:|reran\s+successful\b|"
-    r"recovery\s+note\b|local\s+test_[a-z0-9_]+\.py\b)"
+    r"recovery\s+note\b|local\s+test_[a-z0-9_]+\.py\b)|"
+    r"^\s*(?:当前冠军|当前最佳|最终选择|保留\s*[A-Z]\d+)"
 )
 
 _SAFE_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,48}$")
@@ -1509,6 +1517,9 @@ def _clean_deterministic_prose(text: str, *, max_len: int = 200) -> str:
         " ",
         s,
     )
+    # Preserve readable token for local 429 rate-limit before stripping bare numbers
+    s = re.sub(r"(?i)(?:http\s*)?429\s+budget_in_flight", "rate_limited_retryable budget_in_flight", s)
+    s = re.sub(r"(?i)(?:http\s*)?429\b", "rate_limited_retryable", s)
     # Glue domain labels like "bank 7" -> "bank7", "fold 0" -> "fold0"
     s = re.sub(r"\b(bank|fold|stage|phase|pass|layer|head|tier|arm|seat|case|slide)\s+(\d+)\b", r"\1\2", s, flags=re.IGNORECASE)
     # MF #9: Strip ALL remaining standalone AND unit-suffixed numeric literals (`31s`, `5.5ms`, `128MB`, `2.5x`, `50%`, `.35`)!
@@ -1524,7 +1535,11 @@ def _clean_deterministic_prose(text: str, *, max_len: int = 200) -> str:
     s = re.sub(r":\s*,", ":", s)
     s = re.sub(r"\s+", " ", s).strip(" ,;:-—–./")
     if len(s) > max_len:
-        s = s[: max_len - 3].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+        cut = s[: max_len - 3]
+        ws = cut.rfind(" ")
+        if ws >= (max_len - 3) // 2:
+            cut = cut[:ws]
+        s = cut.rstrip(" ,;:-") + "..."
     return s
 
 
@@ -1621,7 +1636,7 @@ def _extract_pipe_kv_parts(raw_line: str) -> dict[str, str]:
     if m_tag:
         status_tag = m_tag.group(1).strip()
         text = m_tag.group(2).strip()
-    parts = [p.strip() for p in re.split(r"\s*\|\s*", text) if p.strip()]
+    parts = [p.strip() for p in re.split(r"\s*[|｜]\s*", text) if p.strip()]
     out: dict[str, str] = {}
     if status_tag:
         out["status"] = status_tag
@@ -1857,8 +1872,8 @@ def _parse_falsified_markdown(
             st = raw_line.strip()
             if not st:
                 continue
-            if st.startswith("|") and st.endswith("|"):
-                cells = [c.strip() for c in st.strip("|").split("|")]
+            if st.startswith(("|", "｜")) and st.endswith(("|", "｜")):
+                cells = [c.strip() for c in re.split(r"[|｜]", st.strip("|｜"))]
                 if all(re.fullmatch(r"[-:\s]+", c) for c in cells if c):
                     saw_table = True
                     continue
@@ -1919,7 +1934,7 @@ def _parse_falsified_markdown(
         sec_is_container = bool(not heading_raw or _CONTAINER_HEADING_RE.fullmatch(heading_raw))
         sec_is_pending = bool(_PENDING_OR_EXEC_FAILURE_RE.search(heading_raw))
         has_md_table = any(
-            ln.strip().startswith("|") and ln.strip().endswith("|") for _, ln in lines
+            ln.strip().startswith(("|", "｜")) and ln.strip().endswith(("|", "｜")) for _, ln in lines
         )
 
         if sec_is_container or has_md_table:
@@ -3897,7 +3912,7 @@ def render_unverified_hypotheses_markdown_section(unverified_hypotheses: list[di
     """Render Skills 2.0 Section 3: strictly unordered, non-directive pending-test hypotheses sorted by opaque ID."""
     lines: list[str] = [
         "",
-        "## Unverified / Pending-Test Hypotheses (Unordered, Non-Directive)",
+        "## 待测 / 未验证假设（无序客观清单）",
         "- ordering_policy: `unordered_factual_list_sorted_by_opaque_id_no_ranking_no_directive`",
     ]
     ordered = sorted(
@@ -3909,9 +3924,8 @@ def render_unverified_hypotheses_markdown_section(unverified_hypotheses: list[di
             cf_tag = "carried_forward" if uh.get("carried_forward") else "current_round"
             lines.append(
                 f"- `{uh['hypothesis_id']}` [`{cf_tag}`, status=`{uh['status']}`, "
-                f"provenance=`{uh['provenance_run_id']}`, evidence=`{uh['evidence_ref']}`]: "
-                f"Hypothesis: {uh['hypothesis']} Conditions: {uh['applicable_conditions']} "
-                f"Reason: {uh['unverified_reason']}"
+                f"provenance=`{uh['provenance_run_id']}`, evidence=`{uh['evidence_ref']}`]："
+                f"假设：{uh['hypothesis']}；适用条件：{uh['applicable_conditions']}；原因：{uh['unverified_reason']}"
             )
     else:
         lines.append("- none")
@@ -3922,7 +3936,7 @@ def render_tech_memory_markdown_sections(tech_memory_doc: dict[str, Any]) -> lis
     """Render concise Objective Technical Changes, Cumulative Falsified Dead Ends, & Unverified/Pending-Test sections."""
     lines: list[str] = [
         "",
-        "## Objective Technical Changes",
+        "## 客观技术改动",
     ]
     mechs = tech_memory_doc.get("mechanism_changes") or []
     if mechs:
@@ -3939,20 +3953,20 @@ def render_tech_memory_markdown_sections(tech_memory_doc: dict[str, Any]) -> lis
                 claim_str = f" | verified_metrics: {', '.join(parts)}"
             lines.append(
                 f"- `{mc['entry_id']}` (candidate=`{mc['candidate_ref']}`, anchor=`{mc['note_anchor']}`, "
-                f"modules={mods}): {mc['summary_objective']} Repro: {mc['reproduction_hint']}{claim_str}"
+                f"modules={mods})：{mc['summary_objective']} 复现：{mc['reproduction_hint']}{claim_str}"
             )
     else:
         lines.append("- none")
 
-    lines.extend(["", "## Cumulative Falsified Dead Ends"])
+    lines.extend(["", "## 累计已证伪死路"])
     des = tech_memory_doc.get("falsified_dead_ends") or []
     if des:
         for de in des:
             cf_tag = "carried_forward" if de.get("carried_forward") else "current_round"
             lines.append(
                 f"- `{de['dead_end_id']}` [`{cf_tag}`, provenance=`{de['provenance_run_id']}`, "
-                f"evidence=`{de['evidence_ref']}`]: Hypothesis: {de['hypothesis_tried']} "
-                f"Failure: {de['objective_failure_reason']} Reopen: {de['reopen_condition']}"
+                f"evidence=`{de['evidence_ref']}`]：假设：{de['hypothesis_tried']}；"
+                f"失败原因：{de['objective_failure_reason']}；重开条件：{de['reopen_condition']}"
             )
     else:
         lines.append("- none")

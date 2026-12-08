@@ -254,8 +254,8 @@ def test_scheme_a_g5_blocks_cn_and_en_strategy_directives_and_legacy_wording(tmp
     for forbidden in ("Suggested starting point", "preferable to", "建议优先", "主攻", "推荐先试", "Priority 1", "Next round should"):
         assert forbidden not in brief_txt
         assert forbidden not in tree_txt
-    assert "mc-good-obj" in brief_txt and "de-good-obj" in brief_txt
     assert "mc-good-obj" in tree_txt and "de-good-obj" in tree_txt
+    assert "mc-good-obj" not in brief_txt and "de-good-obj" not in brief_txt
 
 
 def test_scheme_a_p03_rejects_ungrounded_numbers_and_accepts_host_recomputed_claims(tmp_path: Path) -> None:
@@ -482,4 +482,5 @@ def test_scheme_a_multi_round_dead_end_inheritance_dedup_and_cli(tmp_path: Path)
     ids_r3 = [d["dead_end_id"] for d in tm_r3["falsified_dead_ends"]]
     assert len(ids_r3) == len(set(ids_r3))
     assert r1_de_ids.issubset(set(ids_r3))
-    assert "carried_forward" in (out_r3 / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert "carried_forward" in (out_r3 / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert "carried_forward" not in (out_r3 / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")

@@ -2265,9 +2265,9 @@ def run_u_local(
     }
 
     brief_lines: list[str] = [
-        "# DEV_BRIEF_NEXT (Host-Rendered Objective Facts)",
+        "# DEV_BRIEF_NEXT（宿主客观事实简报）",
         "",
-        "## Anchor & Ruler Identity",
+        "## 锚点与标尺身份",
         f"- run_id: `{run_id}`",
         f"- lane: `{lane}`",
         f"- task: `{task}`",
@@ -2281,7 +2281,7 @@ def run_u_local(
         f"- t0_entry_sha256: `{t0_entry_sha or 'none'}`",
         f"- t0_dev_score: `{expected_bindings['t0_dev_score']}`",
         "",
-        "## Verified Evaluation Lineage",
+        "## 已验证评测谱系",
         f"- total_eval_rows: `{summary_counts['total_eval_rows']}`",
         f"- scored_eligible_count: `{summary_counts['scored_eligible_count']}`",
         f"- delivery_passed_count: `{summary_counts['delivery_passed_count']}`",
@@ -2302,7 +2302,7 @@ def run_u_local(
         prov_str = str(erow.get("provenance_run_id") or "unverified")
         brief_lines.append(f"| `{eid}` | `{st}` | {dstr} | {delt_str} | `{deliv_str}` | `{prov_str}` |")
 
-    brief_lines.extend(["", "## Delivery & Closeout Status"])
+    brief_lines.extend(["", "## 交付与封箱状态"])
     if task == "kaggle":
         wlb_str = _format_num(kaggle_verified_winner_lb) if kaggle_verified_winner_lb is not None else "unverified_pending"
         expected_bindings["winner_public_lb_score"] = wlb_str
@@ -2349,7 +2349,7 @@ def run_u_local(
     brief_lines.extend(
         [
             "",
-            "## Falsified Facts (Bound to CERTS)",
+            "## 宿主已证伪事实（绑定 CERTS）",
             f"- falsified_fact_count: `{len(falsified_certs)}`",
         ]
     )
@@ -2366,7 +2366,7 @@ def run_u_local(
     else:
         brief_lines.append("- none")
 
-    brief_lines.extend(["", "## Pending Actions"])
+    brief_lines.extend(["", "## 待处理事项"])
     if pending_actions:
         for pa in pending_actions:
             brief_lines.append(f"- `{pa}`")
@@ -2376,7 +2376,7 @@ def run_u_local(
     brief_lines.extend(
         [
             "",
-            "## Objective Constraints",
+            "## 客观约束",
             f"- t0_promotion_action: `{promotion_action}`",
             f"- t0_promotion_reason: `{promotion_reason}`",
             "- lane_isolation: `strict_physical_separation`",
@@ -2384,16 +2384,16 @@ def run_u_local(
     )
     host_only_brief_lines = list(brief_lines)
 
-    # Step 8: Build Host-only `TREE_NEXT.md` lines
+    # Step 8: Build Host-only `TREE_NEXT.md` lines (canonical home for cumulative technical memory)
     host_only_tree_lines: list[str] = [
-        f"# TREE_NEXT ({run_id})",
+        f"# TREE_NEXT（{run_id}）",
         "",
-        f"- Lane: `{lane}`",
-        f"- Task: `{task}`",
-        f"- Ruler: `{current_ruler_id}`",
-        f"- Root T0: `{t0_id}` (dev_score=`{_format_num(t0_dev_score) if t0_dev_score is not None else 'none'}`)",
+        f"- lane: `{lane}`",
+        f"- task: `{task}`",
+        f"- ruler: `{current_ruler_id}`",
+        f"- root_t0: `{t0_id}` (dev_score=`{_format_num(t0_dev_score) if t0_dev_score is not None else 'none'}`)",
         "",
-        "## Verified Nodes",
+        "## 已验证节点",
     ]
     for erow in scored_rows_sorted:
         eid = str(erow["eval_id"])
@@ -2404,21 +2404,27 @@ def run_u_local(
             f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
         )
     if not scored_rows_sorted:
-        host_only_tree_lines.append("- (no verified scored candidates)")
+        host_only_tree_lines.append("- （无已验证评分候选）")
 
     tree_allowed_numbers = [*allowed_numbers, *list(scored_ranking.values())]
 
     def _render_and_verify_docs(active_tm: dict[str, Any] | None, active_idents: list[str]) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
         b_lines = list(host_only_brief_lines)
         t_lines = list(host_only_tree_lines)
+        # Render technical memory ONCE into TREE_NEXT.md (never duplicate the same payload into DEV_BRIEF_NEXT.md)
         if active_tm is not None:
             tm_md = render_tech_memory_markdown_sections(active_tm)
-            b_lines.extend(tm_md)
             t_lines.extend(tm_md)
         else:
             uh_md = render_unverified_hypotheses_markdown_section(host_unverified_hypotheses)
-            b_lines.extend(uh_md)
             t_lines.extend(uh_md)
+        b_lines.extend(
+            [
+                "",
+                "## 技术记忆索引",
+                "- 客观技术改动、累计已证伪死路与待测假设统一汇总于 `TREE_NEXT.md`（不在此重复渲染）。",
+            ]
+        )
         b_txt = "\n".join(b_lines) + "\n"
         t_txt = "\n".join(t_lines) + "\n"
         g5_b = verify_brief_g5(b_txt, allowed_numbers, allowed_identifiers=active_idents, expected_field_bindings=expected_bindings)

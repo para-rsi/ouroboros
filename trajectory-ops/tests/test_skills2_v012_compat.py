@@ -326,22 +326,24 @@ def test_task2_host_execution_failures_pending_test_not_falsified_and_mode_off(t
         assert validate_unverified_hypothesis(u) == []
         assert u["status"] == "pending_test"
 
-    brief_txt = (out_det / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    assert "## Unverified / Pending-Test Hypotheses (Unordered, Non-Directive)" in brief_txt
-    assert "unordered_factual_list_sorted_by_opaque_id_no_ranking_no_directive" in brief_txt
-    # Rendered order in DEV_BRIEF_NEXT.md matches opaque hash ID sort order
-    positions = [brief_txt.index(hid) for hid in uh_ids]
+    tree_txt = (out_det / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert "## 待测 / 未验证假设（无序客观清单）" in tree_txt
+    assert "unordered_factual_list_sorted_by_opaque_id_no_ranking_no_directive" in tree_txt
+    # Rendered order in TREE_NEXT.md matches opaque hash ID sort order
+    positions = [tree_txt.index(hid) for hid in uh_ids]
     assert positions == sorted(positions)
+    brief_txt = (out_det / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert "## 待测 / 未验证假设（无序客观清单）" not in brief_txt
 
-    # Also verify tech_memory_mode="off" still emits Host-observed unverified section cleanly!
+    # Also verify tech_memory_mode="off" still emits Host-observed unverified section cleanly in TREE_NEXT.md!
     out_off = tmp_path / "out_off"
     rep_off = run_u_local(rid, output_dir=out_off, state_root=sr, tech_memory_mode="off")
     assert rep_off["status"] == "ok"
     assert rep_off["unverified_hypothesis_count"] == 4
-    brief_off = (out_off / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    assert "## Unverified / Pending-Test Hypotheses (Unordered, Non-Directive)" in brief_off
+    tree_off = (out_off / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert "## 待测 / 未验证假设（无序客观清单）" in tree_off
     for exec_eid in (eid_oom, eid_timeout, eid_cancel, eid_running):
-        assert exec_eid in brief_off
+        assert exec_eid in tree_off
 
 
 def test_task2_g5_rejects_priority_ranking_directives_and_enforces_opaque_id_sort(tmp_path: Path) -> None:
@@ -827,8 +829,8 @@ def test_codex_mf1_host_truth_arbitration_rejects_winner_and_prioritizes_host_ce
     assert "below_t0" in falsified_matches[0]["hypothesis_tried"]
     assert "worse than T0 baseline" in falsified_matches[0]["objective_failure_reason"]
 
-    brief_txt = (out_dir / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    dead_end_section = brief_txt.split("## Cumulative Falsified Dead Ends", 1)[1].split("## Unverified / Pending-Test", 1)[0]
+    tree_txt = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    dead_end_section = tree_txt.split("## 累计已证伪死路", 1)[1].split("## 待测 / 未验证假设", 1)[0]
     assert best_eid not in dead_end_section
     assert unscored_eid not in dead_end_section
     assert falsified_eid in dead_end_section
