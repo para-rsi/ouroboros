@@ -199,15 +199,25 @@ def test_severe1_and_2_shared_overhead_no_upward_clamp_and_strict_reserve_floors
     bad = classify_card(_card("gpu16", 2, "GPU-bad", free_mib=81153), need_gb=1)
     assert bad["eligible"] is False and bad["status"] == "excluded_bad_card"
 
-    # Tier 2 (H3 idle serving): deducts 4 GiB reserve + 1.5 GiB non-allocator overhead -> 35,996 MiB net usable
+    # Tier 3 (H3 other/unknown owner serving): deducts 6 GiB reserve + 1.5 GiB non-allocator overhead -> 33,948 MiB net usable
     h3 = GpuProcess(pid=937490, process_name="sgl_diffusion::scheduler_TP0", used_mib=39512, container_name="h3-sglang-tp4")
     c_h3 = _card("gpu81", 1, "GPU-h3", used_mib=39525, free_mib=41628, util_pct=0, processes=(h3,))
     r_h3 = classify_card(c_h3, need_gb=10, allow_idle_serving=True)
-    assert r_h3["tier"] == TIER_IDLE_SERVING
-    assert r_h3["reserve_mib"] == 4 * 1024
+    assert r_h3["tier"] == TIER_ACTIVE_SHARED  # Tier 3 other_shared (fail-closed unknown owner)
+    assert r_h3["reserve_mib"] == 6 * 1024
     assert r_h3["non_allocator_overhead_mib"] == NON_ALLOCATOR_OVERHEAD_MIB
-    assert r_h3["usable_mib"] == 41628 - 4096 - 1536
+    assert r_h3["usable_mib"] == 41628 - 6144 - 1536
     assert r_h3["eligible"] is True
+
+    # Tier 2 (self-owned zengzhitao card): deducts 4 GiB reserve + 1.5 GiB non-allocator overhead -> 35,996 MiB net usable
+    self_p = GpuProcess(pid=937491, process_name="python3", used_mib=39512, user="zengzhitao")
+    c_self = _card("gpu81", 2, "GPU-self", used_mib=39525, free_mib=41628, util_pct=20, processes=(self_p,))
+    r_self = classify_card(c_self, need_gb=10, allow_idle_serving=True)
+    assert r_self["tier"] == TIER_IDLE_SERVING  # Tier 2 self_shared
+    assert r_self["reserve_mib"] == 4 * 1024
+    assert r_self["non_allocator_overhead_mib"] == NON_ALLOCATOR_OVERHEAD_MIB
+    assert r_self["usable_mib"] == 41628 - 4096 - 1536
+    assert r_self["eligible"] is True
 
     # No upward clamping to 0.01 (819.2 MiB) or 256 MiB!
     budget_256, frac_256 = compute_budget_and_fraction(256, 81920)
@@ -314,21 +324,28 @@ def test_severe3_telemetry_unknown_strict_serving_and_strict_bools() -> None:
     cls_na = classify_card(cards_na[0], need_gb=10)
     assert cls_na["eligible"] is False and cls_na["status"] == "telemetry_unknown"
 
-    # 3. Training script whose --model path contains "sglang" is NOT a serving process!
+    # 3. Training script whose --model path contains "sglang" is NOT a serving process,
+    #    falls fail-closed into Tier 3 (other_shared), and is denied when shared borrowing is off or util>=65%!
     train_with_sglang_arg = GpuProcess(
         pid=42, process_name="/usr/bin/python3", used_mib=30000,
         argv=("/usr/bin/python3", "train.py", "--model", "/mnt/data/sglang/qwen", "--secret", "tok123"),
     )
     assert train_with_sglang_arg.is_serving() is False
-    cls_tr = classify_card(
+    cls_tr_off = classify_card(
         _card("gpu81", 0, "GPU-tr", used_mib=30000, free_mib=50000, util_pct=0, processes=(train_with_sglang_arg,)),
+        need_gb=10, allow_idle_serving=False,
+    )
+    assert cls_tr_off["tier"] == TIER_ACTIVE_SHARED
+    assert cls_tr_off["eligible"] is False
+    # Verify NO raw argv/secrets in probe output (Severe #8)
+    assert "tok123" not in json.dumps(cls_tr_off)
+    assert "cmdline" not in json.dumps(cls_tr_off)
+    # High-util training card (util=65%) is ALWAYS hard-rejected even when allow_idle_serving=True
+    cls_tr_busy = classify_card(
+        _card("gpu81", 0, "GPU-tr-busy", used_mib=30000, free_mib=50000, util_pct=65, processes=(train_with_sglang_arg,)),
         need_gb=10, allow_idle_serving=True,
     )
-    assert cls_tr["tier"] == TIER_ACTIVE_SHARED
-    assert cls_tr["eligible"] is False
-    # Verify NO raw argv/secrets in probe output (Severe #8)
-    assert "tok123" not in json.dumps(cls_tr)
-    assert "cmdline" not in json.dumps(cls_tr)
+    assert cls_tr_busy["eligible"] is False and cls_tr_busy["reason"] == "high_util"
 
     # True python -m sglang.launch_server IS recognized as serving
     srv_py = GpuProcess(

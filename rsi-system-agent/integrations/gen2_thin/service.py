@@ -482,12 +482,16 @@ class Host:
                 msg = "gpu.probe is disabled in offline/replay mode or when GPU borrowing is disabled"
                 self.record_tool_error("gpu", "gpu_probe_disabled_offline", msg, http_status=403)
                 return _structured_error("gpu_probe_disabled_offline", msg, http_status=403, retryable=False)
+            if "self_user" in data and data.get("self_user") is not None:
+                raise ValueError("self_user is host-managed and cannot be overridden by request")
             return self.gpu_runner.probe(
                 need_gb=data.get("need_gb", 0.0),
                 reserve_gb=data.get("reserve_gb"),
                 max_gb=data.get("max_gb"),
                 allow_idle_serving=data.get("allow_idle_serving"),
                 allow_active_share=data.get("allow_active_share", False),
+                allow_self_share=data.get("allow_self_share"),
+                allow_other_share=data.get("allow_other_share"),
                 hosts=data.get("hosts"),
                 exclude_gpus=data.get("exclude_gpus"),
             )

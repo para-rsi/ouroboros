@@ -1746,6 +1746,10 @@ def build_launch_policy(
         "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
         "gpu_borrow_mode": str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated"),
         "gpu_borrow_allow_idle_serving": bool(getattr(args, "gpu_borrow_allow_idle_serving", False)),
+        "gpu_borrow_share_scope": str(
+            getattr(args, "_gpu_borrow_share_scope", None)
+            or ("wide_tier" if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)) else "empty_only")
+        ),
         "crash_limit": args.crash_limit,
         "score_timeout": args.score_timeout,
         "delivery_timeout": args.delivery_timeout,
@@ -2109,6 +2113,12 @@ def _run_impl(args, *, stop_event: Event):
             for raw in all_ext_sources
         )
         if args.resume:
+            frozen_lp = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy")
+            if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)):
+                if "gpu_borrow_share_scope" not in frozen_lp and bool(frozen_lp.get("gpu_borrow_allow_idle_serving", False)):
+                    args._gpu_borrow_share_scope = "idle_serving_only"
+                elif "gpu_borrow_share_scope" in frozen_lp:
+                    args._gpu_borrow_share_scope = str(frozen_lp["gpu_borrow_share_scope"])
             candidate_policy = build_launch_policy(
                 args,
                 resolved_vision=resolved_vision,
@@ -2119,7 +2129,7 @@ def _run_impl(args, *, stop_event: Event):
                 subagent_route=subagent_route,
                 controls=controls,
             )
-            validate_resume_policy(read_object(private / "LAUNCH_POLICY.json", "frozen launch policy"), candidate_policy)
+            validate_resume_policy(frozen_lp, candidate_policy)
         if not existing:
             work.mkdir(mode=0o700, parents=True)
             seed = seed_work(source, work)
@@ -2466,6 +2476,8 @@ def _run_impl(args, *, stop_event: Event):
         host.gpu_runner.configure_runtime(
             enabled=has_gpu_borrow,
             default_allow_idle_serving=gpu_borrow_allow_idle,
+            min_free_gib=float(args.min_free_gib) if is_cpu_dynamic_borrow else None,
+            legacy_idle_serving_only=(policy.get("gpu_borrow_share_scope") == "idle_serving_only"),
             image=image_name,
             image_profile=args.image_profile,
             public_mounts=mounts,
@@ -3000,6 +3012,11 @@ def preflight_only(args, *, clock=time.time) -> dict:
 
     # On resume preflight, verify LAUNCH_POLICY.json drift read-only
     if is_resume and frozen_doc is not None:
+        if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)):
+            if "gpu_borrow_share_scope" not in frozen_doc and bool(frozen_doc.get("gpu_borrow_allow_idle_serving", False)):
+                resolved_policy["gpu_borrow_share_scope"] = "idle_serving_only"
+            elif "gpu_borrow_share_scope" in frozen_doc:
+                resolved_policy["gpu_borrow_share_scope"] = str(frozen_doc["gpu_borrow_share_scope"])
         try:
             compare_policy = {k: v for k, v in resolved_policy.items() if k not in ("excluded_carryover_mounts", "timing_budget")}
             validate_resume_policy(frozen_doc, compare_policy)
@@ -3110,7 +3127,7 @@ def build_parser():
     parser.add_argument("--gpu-borrow-mode", choices=GPU_BORROW_MODES, default="dedicated",
                         help="GPU allocation mode: 'dedicated' (whole-GPU lease) or 'cpu_dynamic_borrow' (CPU-only main container + cross-host rsi gpu run)")
     parser.add_argument("--gpu-borrow-allow-idle-serving", action=argparse.BooleanOptionalAction, default=False,
-                        help="Default allow_idle_serving policy for host GpuJobRunner / rsi gpu run (default: False)")
+                        help="Default shared-borrow policy for host GpuJobRunner / rsi gpu run (False: Tier 1 empty only; True: wide-tier Tier 2 self_shared + Tier 3 other_shared under all guardrails)")
     parser.add_argument("--frozen-snapshot", action=argparse.BooleanOptionalAction, default=None,
                         help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
     parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")

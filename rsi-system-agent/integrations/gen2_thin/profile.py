@@ -704,7 +704,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
                     gpus = len(gpu_indices)
                 else:
                     raise ValueError("resources.gpu_indices length must match resources.gpus")
-    min_free_gib = _require_float(raw_res.get("min_free_gib", 16.0), "resources.min_free_gib", min_val=0.0)
+    default_min_free_gib = 12.0 if gpu_borrow_mode == "cpu_dynamic_borrow" else 16.0
+    min_free_floor = 8.0 if gpu_borrow_mode == "cpu_dynamic_borrow" else 0.0
+    min_free_gib = _require_float(raw_res.get("min_free_gib", default_min_free_gib), "resources.min_free_gib", min_val=min_free_floor)
     cpus = _require_int(raw_res.get("cpus", 16 if line == "kaggle-live" else 4), "resources.cpus", min_val=1)
     memory_gib = _require_int(raw_res.get("memory_gib", 64 if line == "kaggle-live" else 16), "resources.memory_gib", min_val=1)
     shm_gib = _require_int(raw_res.get("shm_gib", 16 if line == "kaggle-live" else 4), "resources.shm_gib", min_val=1)
@@ -1266,6 +1268,10 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
     copy = json.loads(json.dumps(policy))
     copy.setdefault("gpu_borrow_mode", "dedicated")
     copy.setdefault("gpu_borrow_allow_idle_serving", False)
+    if "gpu_borrow_share_scope" not in copy:
+        copy["gpu_borrow_share_scope"] = (
+            "idle_serving_only" if bool(copy.get("gpu_borrow_allow_idle_serving", False)) else "empty_only"
+        )
     adapters = copy.get("adapters")
     if isinstance(adapters, dict) and "gpu_borrow" not in adapters:
         adapters = dict(adapters)

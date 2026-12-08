@@ -24,16 +24,41 @@ from .progress import sanitize_line
 POOL_80G_HOSTS: tuple[str, ...] = ("gpu52", "gpu81", "gpu16", "gpu03")
 BAD_CARDS: dict[str, frozenset[int]] = {"gpu16": frozenset({2})}
 
+DEFAULT_SELF_USER = "zengzhitao"
+LARGE_GPU_THRESHOLD_MIB = 40 * 1024        # >= 40.0 GiB large GPU (aligns with machines.py)
+SHARE_MAX_UTIL_PCT = 65                    # strict util < 65% (aligns with machines.py)
+SHARE_MIN_FREE_LARGE_MIB = 12 * 1024       # 12.0 GiB min free on >= 40 GiB cards
+SHARE_MIN_FREE_SMALL_MIB = 8 * 1024        # 8.0 GiB min free on < 40 GiB cards
+MAX_SHARE_PROCESSES = 3                    # > 3 active compute processes (>= 4) rejected as crowded_processes
+
 EMPTY_USED_THRESHOLD_MIB = 2 * 1024
 IDLE_UTIL_THRESHOLD_PCT = 5
 NON_ALLOCATOR_OVERHEAD_MIB = 1536  # 1.5 GiB CUDA context / non-PyTorch allocator cushion on shared cards
 
 TIER_EMPTY = 1
-TIER_IDLE_SERVING = 2
-TIER_ACTIVE_SHARED = 3
-TIER_NAMES = {TIER_EMPTY: "empty", TIER_IDLE_SERVING: "idle_serving", TIER_ACTIVE_SHARED: "active_shared"}
-DEFAULT_RESERVE_GIB = {TIER_EMPTY: 2.0, TIER_IDLE_SERVING: 4.0, TIER_ACTIVE_SHARED: 6.0}
-MIN_RESERVE_GIB = {TIER_EMPTY: 2.0, TIER_IDLE_SERVING: 4.0, TIER_ACTIVE_SHARED: 6.0}
+TIER_SELF_SHARED = 2
+TIER_OTHER_SHARED = 3
+# Backward-compatible aliases for legacy imports
+TIER_IDLE_SERVING = TIER_SELF_SHARED
+TIER_ACTIVE_SHARED = TIER_OTHER_SHARED
+
+TIER_NAMES = {
+    TIER_EMPTY: "empty",
+    TIER_SELF_SHARED: "self_shared",
+    TIER_OTHER_SHARED: "other_shared",
+}
+DEFAULT_RESERVE_GIB = {
+    TIER_EMPTY: 2.0,
+    TIER_SELF_SHARED: 4.0,
+    TIER_OTHER_SHARED: 6.0,
+}
+MIN_RESERVE_GIB = {
+    TIER_EMPTY: 2.0,
+    TIER_SELF_SHARED: 4.0,
+    TIER_OTHER_SHARED: 6.0,
+}
+
+_UNKNOWN_OWNER_TOKENS = frozenset({"", "?", "unknown", "none", "null", "-"})
 
 MAX_FRACTION = 0.98
 DEFAULT_TIMEOUT_SEC = 1800
@@ -82,10 +107,12 @@ else
   echo "APPS_ERR"
 fi
 echo "===PROC==="
+echo "PROC_V2"
 pids=$(printf '%s\n' "${apps:-}" | awk -F',' 'NF>=2{gsub(/^[ \t]+|[ \t]+$/,"",$2); if($2~/^[0-9]+$/) print $2}' | sort -u)
 if [ -n "$pids" ]; then
-  dmap=$(docker ps --no-trunc --format "{{.ID}}\t{{.Names}}\t{{.Image}}" 2>/dev/null || true)
+  dmap=$(docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Image}}' 2>/dev/null || true)
   for p in $pids; do
+    puser=$(ps -o user:32= -p "$p" 2>/dev/null | tr -d ' \t\r\n' || true)
     cmd=$(tr '\0' '\037' < "/proc/$p/cmdline" 2>/dev/null || true)
     cg=$(grep -m1 -oE '[0-9a-f]{64}' "/proc/$p/cgroup" 2>/dev/null || true)
     cname=""; cimg=""
@@ -94,7 +121,7 @@ if [ -n "$pids" ]; then
       cname=$(printf '%s' "$line" | cut -f1)
       cimg=$(printf '%s' "$line" | cut -f2)
     fi
-    printf '%s\t%s\t%s\t%s\n' "$p" "$cname" "$cimg" "$cmd"
+    printf '%s\t%s\t\t%s\t%s\t%s\n' "$p" "$puser" "$cname" "$cimg" "$cmd"
   done
 fi
 """.strip()
@@ -129,6 +156,19 @@ def _parse_strict_int(val: str) -> int | None:
     return int(cleaned)
 
 
+def _normalize_self_users(self_user: str | None) -> frozenset[str]:
+    raw = DEFAULT_SELF_USER if self_user is None else str(self_user)
+    users = {u.strip().lower() for u in raw.split(",") if u.strip()}
+    return frozenset(users) if users else frozenset({DEFAULT_SELF_USER})
+
+
+def _clean_owner_token(raw: str) -> str:
+    tok = str(raw or "").strip()
+    if tok.lower() in _UNKNOWN_OWNER_TOKENS:
+        return ""
+    return tok
+
+
 @dataclass(frozen=True)
 class GpuProcess:
     pid: int
@@ -137,6 +177,23 @@ class GpuProcess:
     argv: tuple[str, ...] = ()
     container_name: str = ""
     container_image: str = ""
+    user: str = ""
+    container_owner: str = ""
+
+    def effective_owner(self) -> str:
+        """Resolve process owner strictly from host OS username (`ps`); untrusted container labels are never trusted."""
+        u = _clean_owner_token(self.user)
+        # Only a non-root, non-numeric host OS username is accepted as a verified user identity.
+        if u and u.lower() != "root" and not u.isdecimal():
+            return u
+        if u.lower() == "root":
+            return "root"
+        return ""
+
+    def is_self_owner(self, self_users: frozenset[str]) -> bool:
+        """Return True iff owner is positively identified and in self_users (fail-closed on unknown/root)."""
+        owner = self.effective_owner().lower()
+        return bool(owner) and owner in self_users
 
     def service_tag(self) -> str | None:
         """Identify serving process strictly from container metadata, executable basename, or python -m entrypoint."""
@@ -295,39 +352,61 @@ def parse_probe_output(host: str, stdout: str) -> list[RawGpuCard]:
     apps_lines = [ln.strip() for ln in apps_sec.splitlines() if ln.strip()]
     apps_known = bool(sep_apps and apps_lines and apps_lines[0] == "APPS_OK")
 
-    proc_meta: dict[int, tuple[str, str, tuple[str, ...]]] = {}
-    for line in proc_sec.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t", 3)
-        if parts and parts[0].strip().isdecimal():
-            pid = int(parts[0].strip())
-            cname = parts[1].strip() if len(parts) >= 2 else ""
-            cimg = parts[2].strip() if len(parts) >= 3 else ""
-            raw_cmd = parts[3] if len(parts) >= 4 else ""
-            argv = tuple(tok for tok in raw_cmd.split("\x1f") if tok) if "\x1f" in raw_cmd else tuple(raw_cmd.split())
-            proc_meta[pid] = (cname, cimg, argv)
+    proc_lines = [ln for ln in proc_sec.splitlines() if ln.strip()]
+    is_proc_v2 = bool(proc_lines and proc_lines[0].strip() == "PROC_V2")
+    if is_proc_v2:
+        proc_lines = proc_lines[1:]
+
+    proc_meta: dict[int, tuple[str, str, str, str, tuple[str, ...]]] = {}
+    for line in proc_lines:
+        if is_proc_v2:
+            parts = line.split("\t", 5)
+            if parts and parts[0].strip().isdecimal():
+                pid = int(parts[0].strip())
+                puser = parts[1].strip() if len(parts) >= 2 else ""
+                cowner = parts[2].strip() if len(parts) >= 3 else ""
+                cname = parts[3].strip() if len(parts) >= 4 else ""
+                cimg = parts[4].strip() if len(parts) >= 5 else ""
+                raw_cmd = parts[5] if len(parts) >= 6 else ""
+                argv = tuple(tok for tok in raw_cmd.split("\x1f") if tok) if "\x1f" in raw_cmd else tuple(raw_cmd.split())
+                proc_meta[pid] = (puser, cowner, cname, cimg, argv)
+        else:
+            parts = line.split("\t", 3)
+            if parts and parts[0].strip().isdecimal():
+                pid = int(parts[0].strip())
+                cname = parts[1].strip() if len(parts) >= 2 else ""
+                cimg = parts[2].strip() if len(parts) >= 3 else ""
+                raw_cmd = parts[3] if len(parts) >= 4 else ""
+                argv = tuple(tok for tok in raw_cmd.split("\x1f") if tok) if "\x1f" in raw_cmd else tuple(raw_cmd.split())
+                proc_meta[pid] = ("", "", cname, cimg, argv)
 
     apps_by_uuid: dict[str, list[GpuProcess]] = {}
     if apps_known:
         for line in apps_lines[1:]:
+            # Fail-closed: any malformed, truncated, or [N/A]/error compute-apps line invalidates apps_known
+            # so cards are marked telemetry_unknown instead of silently falling back to 0-process Tier 1 empty.
             if "," not in line or line.startswith("["):
-                continue
+                apps_known = False
+                break
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 4:
-                continue
+            if len(parts) < 4 or not parts[0] or parts[0].startswith("["):
+                apps_known = False
+                break
             pid = _parse_strict_int(parts[1])
             if pid is None:
-                continue
-            cname, cimg, argv = proc_meta.get(pid, ("", "", ()))
+                apps_known = False
+                break
+            puser, _cowner, cname, cimg, argv = proc_meta.get(pid, ("", "", "", "", ()))
+            proc_name = ", ".join(parts[2:-1]) if len(parts) > 4 else parts[2]
             apps_by_uuid.setdefault(parts[0], []).append(
                 GpuProcess(
                     pid=pid,
-                    process_name=parts[2],
-                    used_mib=_parse_strict_int(parts[3]),
+                    process_name=proc_name,
+                    used_mib=_parse_strict_int(parts[-1]),
                     argv=argv,
                     container_name=cname,
                     container_image=cimg,
+                    user=puser,
                 )
             )
 
@@ -385,11 +464,27 @@ def probe_host_gpus(
     return {"host": host, "ok": True, "error": None, "cards": cards}
 
 
-def _summarize_processes(processes: tuple[GpuProcess, ...]) -> dict:
+def _opt_strict_bool(value, name: str) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{name} must be a boolean")
+
+
+def _summarize_processes(
+    processes: tuple[GpuProcess, ...],
+    *,
+    self_users: frozenset[str] = frozenset({DEFAULT_SELF_USER}),
+) -> dict:
     """Sanitized process summary for container-visible probe output (zero raw argv/cmdline)."""
     tags: set[str] = set()
+    owners: set[str] = set()
     serving_count = 0
     other_count = 0
+    self_count = 0
+    non_self_count = 0
+    unknown_owner_count = 0
     used_mib = 0
     for p in processes:
         tag = p.service_tag()
@@ -399,18 +494,39 @@ def _summarize_processes(processes: tuple[GpuProcess, ...]) -> dict:
         else:
             other_count += 1
             tags.add("other")
+        owner = p.effective_owner()
+        if owner:
+            owners.add(owner)
+        else:
+            unknown_owner_count += 1
+            owners.add("unknown")
+        if p.is_self_owner(self_users):
+            self_count += 1
+        else:
+            non_self_count += 1
         if p.used_mib is not None:
             used_mib += p.used_mib
     return {
         "pid_count": len(processes),
         "serving_count": serving_count,
         "other_count": other_count,
+        "self_count": self_count,
+        "non_self_count": non_self_count,
+        "unknown_owner_count": unknown_owner_count,
+        "owners": sorted(owners),
         "used_mib": used_mib,
         "service_tags": sorted(tags),
     }
 
 
-def _zero_card_row(base: dict, tier_name: str, reason: str) -> dict:
+def _zero_card_row(
+    base: dict,
+    tier_name: str,
+    reason: str,
+    *,
+    borrowed_unallocated_mib: int = 0,
+    effective_free_mib: int = 0,
+) -> dict:
     return {
         **base,
         "tier": None,
@@ -418,8 +534,8 @@ def _zero_card_row(base: dict, tier_name: str, reason: str) -> dict:
         "status": reason,
         "reserve_mib": 0,
         "non_allocator_overhead_mib": 0,
-        "borrowed_unallocated_mib": 0,
-        "effective_free_mib": 0,
+        "borrowed_unallocated_mib": borrowed_unallocated_mib,
+        "effective_free_mib": effective_free_mib,
         "usable_mib": 0,
         "budget_mib": 0,
         "fraction": 0.0,
@@ -436,6 +552,14 @@ def classify_card(
     max_gb: float | None = None,
     allow_idle_serving: bool = True,
     allow_active_share: bool = False,
+    allow_self_share: bool | None = None,
+    allow_other_share: bool | None = None,
+    legacy_idle_serving_only: bool = False,
+    self_user: str = DEFAULT_SELF_USER,
+    max_share_util_pct: int | float = SHARE_MAX_UTIL_PCT,
+    min_share_free_large_mib: int = SHARE_MIN_FREE_LARGE_MIB,
+    min_share_free_small_mib: int = SHARE_MIN_FREE_SMALL_MIB,
+    max_share_processes: int = MAX_SHARE_PROCESSES,
     excluded_hi: set[tuple[str, int]] = frozenset(),
     excluded_uuids: set[str] = frozenset(),
     leased_hi: set[tuple[str, int]] = frozenset(),
@@ -443,6 +567,7 @@ def classify_card(
     borrow_slots: list[dict] = (),
 ) -> dict:
     host_l = card.host.lower()
+    self_users = _normalize_self_users(self_user)
     base = {
         "host": host_l,
         "gpu_index": card.index,
@@ -452,7 +577,7 @@ def classify_card(
         "used_mib": card.used_mib,
         "free_mib": card.free_mib,
         "util_pct": card.util_pct,
-        "processes_summary": _summarize_processes(card.processes),
+        "processes_summary": _summarize_processes(card.processes, self_users=self_users),
     }
     if is_bad_card(host_l, card.index):
         return _zero_card_row(base, "excluded_bad_card", "excluded_bad_card")
@@ -466,15 +591,9 @@ def classify_card(
         or card.used_mib is None
         or card.free_mib is None
         or card.util_pct is None
+        or card.total_mib <= 0
     ):
         return _zero_card_row(base, "telemetry_unknown", "telemetry_unknown")
-
-    if card.used_mib < EMPTY_USED_THRESHOLD_MIB and not card.processes and card.util_pct < IDLE_UTIL_THRESHOLD_PCT:
-        tier = TIER_EMPTY
-    elif card.processes and all(p.is_serving() for p in card.processes) and card.util_pct < IDLE_UTIL_THRESHOLD_PCT:
-        tier = TIER_IDLE_SERVING
-    else:
-        tier = TIER_ACTIVE_SHARED
 
     proc_used_by_container: dict[str, int] = {}
     for p in card.processes:
@@ -483,20 +602,76 @@ def classify_card(
     borrowed_unallocated_mib = GpuLedger.unallocated_borrow_mib(
         list(borrow_slots), host_l, card.index, card.uuid, proc_used_by_container=proc_used_by_container,
     )
+    effective_free_mib = max(0, card.free_mib - borrowed_unallocated_mib)
+
+    if not card.processes:
+        # 0 processes: either pure empty (Tier 1) or explicit hard-rejected orphan card
+        if card.used_mib >= EMPTY_USED_THRESHOLD_MIB:
+            return _zero_card_row(
+                base, "orphan_vram", "orphan_vram",
+                borrowed_unallocated_mib=borrowed_unallocated_mib, effective_free_mib=effective_free_mib,
+            )
+        if card.util_pct >= max_share_util_pct:
+            return _zero_card_row(
+                base, "high_util", "high_util",
+                borrowed_unallocated_mib=borrowed_unallocated_mib, effective_free_mib=effective_free_mib,
+            )
+        if card.util_pct >= IDLE_UTIL_THRESHOLD_PCT:
+            return _zero_card_row(
+                base, "orphan_util", "orphan_util",
+                borrowed_unallocated_mib=borrowed_unallocated_mib, effective_free_mib=effective_free_mib,
+            )
+        tier = TIER_EMPTY
+    else:
+        # Non-empty card: enforce wide-tier hard guardrails before ownership tiering
+        if card.util_pct >= max_share_util_pct:
+            return _zero_card_row(
+                base, "high_util", "high_util",
+                borrowed_unallocated_mib=borrowed_unallocated_mib, effective_free_mib=effective_free_mib,
+            )
+        if len(card.processes) > max_share_processes:
+            return _zero_card_row(
+                base, "crowded_processes", "crowded_processes",
+                borrowed_unallocated_mib=borrowed_unallocated_mib, effective_free_mib=effective_free_mib,
+            )
+        min_share_free_mib = min_share_free_large_mib if card.total_mib >= LARGE_GPU_THRESHOLD_MIB else min_share_free_small_mib
+        if effective_free_mib < min_share_free_mib:
+            return _zero_card_row(
+                base, "below_share_free_floor", "below_share_free_floor",
+                borrowed_unallocated_mib=borrowed_unallocated_mib, effective_free_mib=effective_free_mib,
+            )
+        # Ownership check is fail-closed: any non-self or unknown-owner process falls into Tier 3 (other_shared)
+        all_self = all(p.is_self_owner(self_users) for p in card.processes)
+        tier = TIER_SELF_SHARED if all_self else TIER_OTHER_SHARED
+
+    legacy_allow_shared = bool(allow_idle_serving or allow_active_share)
+    eff_allow_self = legacy_allow_shared if allow_self_share is None else bool(allow_self_share)
+    eff_allow_other = legacy_allow_shared if allow_other_share is None else bool(allow_other_share)
+    enforce_legacy_idle_scope = bool(
+        legacy_idle_serving_only
+        and not allow_active_share
+        and allow_self_share is None
+        and allow_other_share is None
+    )
 
     reserve_mib = compute_reserve_mib(tier, reserve_gb)
     overhead_mib = 0 if tier == TIER_EMPTY else NON_ALLOCATOR_OVERHEAD_MIB
-    effective_free_mib = max(0, card.free_mib - borrowed_unallocated_mib)
     usable_mib = max(0, effective_free_mib - reserve_mib - overhead_mib)
     need_mib = int(math.ceil(max(0.0, float(need_gb)) * 1024))
     budget_mib, fraction = compute_budget_and_fraction(usable_mib, card.total_mib, max_gb=max_gb)
     effective_cap_mib = int(math.floor(fraction * card.total_mib)) if fraction > 0 else 0
 
     eligible, reason = True, "eligible"
-    if tier == TIER_IDLE_SERVING and not allow_idle_serving:
-        eligible, reason = False, "idle_serving_disabled"
-    elif tier == TIER_ACTIVE_SHARED and not allow_active_share:
-        eligible, reason = False, "active_share_disabled"
+    if tier == TIER_SELF_SHARED and not eff_allow_self:
+        eligible, reason = False, "self_shared_disabled"
+    elif tier == TIER_OTHER_SHARED and not eff_allow_other:
+        eligible, reason = False, "other_shared_disabled"
+    elif (
+        tier in (TIER_SELF_SHARED, TIER_OTHER_SHARED)
+        and enforce_legacy_idle_scope
+        and not (all(p.is_serving() for p in card.processes) and card.util_pct < IDLE_UTIL_THRESHOLD_PCT)
+    ):
+        eligible, reason = False, "legacy_idle_serving_only"
     elif usable_mib <= 0 or usable_mib < need_mib:
         eligible, reason = False, f"insufficient_vram:usable={usable_mib}MiB<need={need_mib}MiB"
     elif budget_mib <= 0 or fraction <= 0.0 or effective_cap_mib < need_mib:
@@ -513,6 +688,7 @@ def classify_card(
         "effective_free_mib": effective_free_mib,
         "usable_mib": usable_mib,
         "budget_mib": budget_mib,
+        "effective_cap_mib": effective_cap_mib,
         "fraction": fraction,
         "eligible": eligible,
         "reason": reason,
@@ -524,9 +700,15 @@ def rank_eligible_cards(
     *,
     host_order: tuple[str, ...] = POOL_80G_HOSTS,
     min_preferred_usable_mib: int | None = None,
+    max_tier: int | None = None,
 ) -> list[dict]:
     host_rank = {h: i for i, h in enumerate(host_order)}
-    eligible = [c for c in cards if c.get("eligible")]
+    eligible = [
+        c for c in cards
+        if c.get("eligible")
+        and c.get("tier") is not None
+        and (max_tier is None or int(c["tier"]) <= int(max_tier))
+    ]
 
     def sort_key(c: dict):
         strictly_bigger = 0 if (min_preferred_usable_mib is None or int(c["usable_mib"]) > int(min_preferred_usable_mib)) else 1
@@ -622,6 +804,9 @@ class GpuJobRunner:
         *,
         enabled: bool = True,
         default_allow_idle_serving: bool = False,
+        self_user: str = DEFAULT_SELF_USER,
+        min_free_gib: float | None = None,
+        legacy_idle_serving_only: bool = False,
         max_concurrent_jobs: int = DEFAULT_MAX_CONCURRENT_JOBS,
         image: str = DEFAULT_IMAGE,
         image_profile: str = "full",
@@ -641,6 +826,9 @@ class GpuJobRunner:
         self.private_dir = Path(private_dir)
         self.enabled = bool(enabled)
         self.default_allow_idle_serving = bool(default_allow_idle_serving)
+        self.self_user = str(self_user or DEFAULT_SELF_USER).strip() or DEFAULT_SELF_USER
+        self.min_free_gib: float | None = float(min_free_gib) if (min_free_gib is not None and float(min_free_gib) > 0) else None
+        self.legacy_idle_serving_only = bool(legacy_idle_serving_only)
         self.max_concurrent_jobs = max(1, int(max_concurrent_jobs))
         self.image = image
         self.image_profile = image_profile
@@ -667,6 +855,9 @@ class GpuJobRunner:
         *,
         enabled: bool | None = None,
         default_allow_idle_serving: bool | None = None,
+        self_user: str | None = None,
+        min_free_gib: float | None = None,
+        legacy_idle_serving_only: bool | None = None,
         image: str | None = None,
         image_profile: str | None = None,
         public_mounts: dict[str, Path] | None = None,
@@ -680,6 +871,13 @@ class GpuJobRunner:
                 self.enabled = bool(enabled)
             if default_allow_idle_serving is not None:
                 self.default_allow_idle_serving = bool(default_allow_idle_serving)
+            if self_user is not None and str(self_user).strip():
+                self.self_user = str(self_user).strip()
+            if min_free_gib is not None:
+                mf = float(min_free_gib)
+                self.min_free_gib = mf if (math.isfinite(mf) and mf > 0) else None
+            if legacy_idle_serving_only is not None:
+                self.legacy_idle_serving_only = bool(legacy_idle_serving_only)
             if image:
                 self.image = image
             if image_profile:
@@ -776,6 +974,11 @@ class GpuJobRunner:
                 leased_uuids.add(uuid)
         return leased_hi, leased_uuids, borrow_slots
 
+    def _effective_share_free_floors_mib(self) -> tuple[int, int]:
+        """Compute per-card-size shareable free-VRAM floors (never looser than wide-tier 12G / 8G)."""
+        req_mib = int(round(float(self.min_free_gib) * 1024)) if (self.min_free_gib is not None and self.min_free_gib > 0) else 0
+        return max(SHARE_MIN_FREE_LARGE_MIB, req_mib), max(SHARE_MIN_FREE_SMALL_MIB, req_mib)
+
     def probe(
         self,
         *,
@@ -784,15 +987,26 @@ class GpuJobRunner:
         max_gb: float | None = None,
         allow_idle_serving: bool | None = None,
         allow_active_share: bool | None = False,
+        allow_self_share: bool | None = None,
+        allow_other_share: bool | None = None,
+        self_user: str | None = None,
+        legacy_idle_serving_only: bool | None = None,
         hosts: list[str] | tuple[str, ...] | None = None,
         exclude_gpus: list[str] | tuple[str, ...] | None = None,
         blacklist_uuids: set[str] | None = None,
         min_preferred_usable_mib: int | None = None,
         enforce_shared: bool = True,
     ) -> dict:
+        if self_user is not None:
+            raise ValueError("self_user is host-managed and cannot be overridden by request")
         allow_idle = strict_bool(allow_idle_serving, "allow_idle_serving", default=self.default_allow_idle_serving)
         allow_active = strict_bool(allow_active_share, "allow_active_share", default=False)
+        opt_self = _opt_strict_bool(allow_self_share, "allow_self_share")
+        opt_other = _opt_strict_bool(allow_other_share, "allow_other_share")
+        eff_legacy_idle = self.legacy_idle_serving_only if legacy_idle_serving_only is None else bool(legacy_idle_serving_only)
+        eff_self_user = self.self_user
         need_val, reserve_gb, max_gb = _validate_vram_args(need_gb, reserve_gb, max_gb, require_positive_need=False)
+        large_floor_mib, small_floor_mib = self._effective_share_free_floors_mib()
 
         target_hosts = self._resolve_hosts(hosts, enforce_shared=enforce_shared)
         excluded_hi, excluded_uuids = parse_exclude_spec(exclude_gpus)
@@ -823,6 +1037,12 @@ class GpuJobRunner:
                         max_gb=max_gb,
                         allow_idle_serving=allow_idle,
                         allow_active_share=allow_active,
+                        allow_self_share=opt_self,
+                        allow_other_share=opt_other,
+                        legacy_idle_serving_only=eff_legacy_idle,
+                        self_user=eff_self_user,
+                        min_share_free_large_mib=large_floor_mib,
+                        min_share_free_small_mib=small_floor_mib,
                         excluded_hi=excluded_hi,
                         excluded_uuids=excluded_uuids,
                         leased_hi=leased_hi,
@@ -831,7 +1051,16 @@ class GpuJobRunner:
                     )
                 )
 
-        ranked = rank_eligible_cards(classified, host_order=target_hosts, min_preferred_usable_mib=min_preferred_usable_mib)
+        legacy_shared = bool(allow_idle or allow_active)
+        eff_allow_self = legacy_shared if opt_self is None else opt_self
+        eff_allow_other = legacy_shared if opt_other is None else opt_other
+        max_tier = TIER_OTHER_SHARED if eff_allow_other else (TIER_SELF_SHARED if eff_allow_self else TIER_EMPTY)
+        ranked = rank_eligible_cards(
+            classified,
+            host_order=target_hosts,
+            min_preferred_usable_mib=min_preferred_usable_mib,
+            max_tier=max_tier,
+        )
         host_summary = [
             {"host": h["host"], "ok": bool(h.get("ok")), "error": h.get("error"), "card_count": len(h.get("cards", ()))}
             for h in host_results
@@ -846,6 +1075,12 @@ class GpuJobRunner:
             "max_gb": max_gb,
             "allow_idle_serving": allow_idle,
             "allow_active_share": allow_active,
+            "allow_self_share": eff_allow_self,
+            "allow_other_share": eff_allow_other,
+            "legacy_idle_serving_only": eff_legacy_idle,
+            "min_share_free_large_mib": large_floor_mib,
+            "min_share_free_small_mib": small_floor_mib,
+            "self_user": eff_self_user,
             "hosts": host_summary,
             "cards": classified,
             "eligible_count": len(ranked),
@@ -900,8 +1135,13 @@ class GpuJobRunner:
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or not 0 <= max_retries <= 8:
             raise ValueError("max_retries must be an integer between 0 and 8")
 
+        if "self_user" in params and params.get("self_user") is not None:
+            raise ValueError("self_user is host-managed and cannot be overridden by request")
         allow_idle = strict_bool(params.get("allow_idle_serving"), "allow_idle_serving", default=self.default_allow_idle_serving)
         allow_active = strict_bool(params.get("allow_active_share"), "allow_active_share", default=False)
+        allow_self = _opt_strict_bool(params.get("allow_self_share"), "allow_self_share")
+        allow_other = _opt_strict_bool(params.get("allow_other_share"), "allow_other_share")
+        eff_legacy_idle = self.legacy_idle_serving_only
         hosts = list(self._resolve_hosts(params.get("hosts"), enforce_shared=True))
         exclude_gpus = list(params.get("exclude_gpus") or ())
         cmd = self._normalize_cmd(params.get("cmd"))
@@ -943,6 +1183,9 @@ class GpuJobRunner:
                     "max_retries": max_retries,
                     "allow_idle_serving": allow_idle,
                     "allow_active_share": allow_active,
+                    "allow_self_share": allow_self,
+                    "allow_other_share": allow_other,
+                    "legacy_idle_serving_only": eff_legacy_idle,
                     "hosts": hosts,
                     "exclude_gpus": exclude_gpus,
                     "cmd": cmd,
@@ -1178,6 +1421,7 @@ class GpuJobRunner:
         raw = next((c for c in fresh_probe.get("cards", ()) if c.uuid == chosen["gpu_uuid"]), None)
         if raw is None:
             raise TargetBusy(f"selected GPU {chosen['gpu_uuid']} disappeared on {host}")
+        large_floor_mib, small_floor_mib = self._effective_share_free_floors_mib()
         fresh_cls = classify_card(
             raw,
             need_gb=spec["need_gb"],
@@ -1185,6 +1429,12 @@ class GpuJobRunner:
             max_gb=spec["max_gb"],
             allow_idle_serving=spec["allow_idle_serving"],
             allow_active_share=spec["allow_active_share"],
+            allow_self_share=spec.get("allow_self_share"),
+            allow_other_share=spec.get("allow_other_share"),
+            legacy_idle_serving_only=bool(spec.get("legacy_idle_serving_only", self.legacy_idle_serving_only)),
+            self_user=self.self_user,
+            min_share_free_large_mib=large_floor_mib,
+            min_share_free_small_mib=small_floor_mib,
             borrow_slots=(),  # Ledger lock will deduct existing borrow slots atomically below.
         )
         if not fresh_cls["eligible"]:
@@ -1208,17 +1458,25 @@ class GpuJobRunner:
             expires_at=expires_at,
             proc_used_by_container=proc_used,
         )
+        effective_usable = min(adjusted_usable, admitted_budget)
         final_budget, final_frac = compute_budget_and_fraction(
-            adjusted_usable, fresh_cls["total_mib"], max_gb=spec["max_gb"],
+            effective_usable, fresh_cls["total_mib"], max_gb=spec["max_gb"],
         )
-        final_budget = min(final_budget, admitted_budget)
-        if final_budget < need_mib or final_frac <= 0.0:
+        effective_cap_mib = int(math.floor(final_frac * fresh_cls["total_mib"])) if final_frac > 0 else 0
+        if fresh_cls["tier"] in (TIER_SELF_SHARED, TIER_OTHER_SHARED):
+            min_floor = large_floor_mib if fresh_cls["total_mib"] >= LARGE_GPU_THRESHOLD_MIB else small_floor_mib
+            adjusted_eff_free = adjusted_usable + fresh_cls["reserve_mib"] + fresh_cls["non_allocator_overhead_mib"]
+            if adjusted_eff_free < min_floor:
+                self.ledger.release_borrow_slot(slot_id)
+                raise TargetBusy(f"below_share_free_floor: adjusted_effective_free={adjusted_eff_free}MiB < {min_floor}MiB")
+        if final_budget < need_mib or final_frac <= 0.0 or effective_cap_mib < need_mib:
             self.ledger.release_borrow_slot(slot_id)
-            raise TargetBusy(f"final allocator budget below need ({final_budget}MiB < {need_mib}MiB)")
+            raise TargetBusy(f"final allocator cap below need (cap={effective_cap_mib}MiB < need={need_mib}MiB)")
         admitted_card = {
             **fresh_cls,
             "usable_mib": adjusted_usable,
             "budget_mib": final_budget,
+            "effective_cap_mib": effective_cap_mib,
             "fraction": final_frac,
         }
         return slot_id, admitted_card
@@ -1479,6 +1737,9 @@ class GpuJobRunner:
                     max_gb=spec["max_gb"],
                     allow_idle_serving=spec["allow_idle_serving"],
                     allow_active_share=spec["allow_active_share"],
+                    allow_self_share=spec.get("allow_self_share"),
+                    allow_other_share=spec.get("allow_other_share"),
+                    legacy_idle_serving_only=bool(spec.get("legacy_idle_serving_only", self.legacy_idle_serving_only)),
                     hosts=spec["hosts"],
                     exclude_gpus=spec["exclude_gpus"],
                     blacklist_uuids=blacklist_uuids,

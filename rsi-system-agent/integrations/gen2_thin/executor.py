@@ -558,11 +558,14 @@ def opening(
         allow_idle_str = "true" if gpu_borrow_allow_idle_serving else "false"
         instructions += (
             "- `rsi gpu probe [--mem-gib <N>] [--table]` — query cross-host borrowable GPU VRAM table across the 4-host 80 GiB pool "
-            "(2 GiB reserve on empty cards; 4 GiB + 1.5 GiB CUDA context buffer on idle serving cards; known bad cards excluded)\n"
-            "- `rsi gpu run --mem-gib <N> [--allow-idle-serving|--no-allow-idle-serving] [--max-gb <M>] -- <cmd>` "
+            "using unified wide-tier priority: Tier 1 `empty` (0 procs, used <2 GiB, util <5%, 2 GiB reserve, 0 overhead) -> "
+            "Tier 2 `self_shared` (all procs owned by `zengzhitao`, util <65%, <=3 procs, >=12 GiB free on >=40 GiB / >=8 GiB on <40 GiB, >=4 GiB + 1.5 GiB buffer) -> "
+            "Tier 3 `other_shared` (other/unknown owner incl. idle serving & low-util cards, same util/proc/free guardrails, >=6 GiB + 1.5 GiB buffer; never touch others' processes/containers); "
+            "hard-rejects bad cards, exclusive leases, `orphan_vram` (0 procs & used >=2 GiB), `high_util` (>=65%), `crowded_processes` (>=4 procs), and `below_share_free_floor`\n"
+            "- `rsi gpu run --mem-gib <N> [--allow-idle-serving|--no-allow-idle-serving] [--allow-self-share|--no-allow-self-share] [--allow-other-share|--no-allow-other-share] [--max-gb <M>] -- <cmd>` "
             "(also accepts `--need-gb <N>`) — cross-host dynamic GPU borrow with native `PYTORCH_ALLOC_CONF` "
             "`per_process_memory_fraction` VRAM cap (scope: single-process PyTorch allocator) and automatic OOM failover; "
-            f"run default `allow_idle_serving={allow_idle_str}`\n"
+            f"run default `allow_idle_serving={allow_idle_str}` (true enables wide-tier Tier 2+3 sharing under all guardrails; false restricts to Tier 1 empty cards)\n"
         )
     if has_search:
         instructions += "- `rsi search --provider tavily|serper --query \"...\"` — host-mediated web search (L1 research)\n"
