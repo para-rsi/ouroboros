@@ -130,6 +130,48 @@ def _unavailable_detail(prefix: str, exc: BaseException) -> str:
     return f'{prefix}:{suffix}'
 
 
+def _sanitize_rejection_detail(raw: object, *, private_roots=(), max_len: int = 240) -> str:
+    """Single-line, path-redacted, credential-safe summary for PlatformRejected details."""
+    text = '' if raw is None else str(raw)
+    if not text.strip():
+        return ''
+    roots: set[str] = set()
+    for root in private_roots or ():
+        if not root:
+            continue
+        raw_root = str(root).rstrip('/')
+        if raw_root and raw_root != '/':
+            roots.add(raw_root)
+        try:
+            resolved = str(Path(root).resolve()).rstrip('/')
+            if resolved and resolved != '/':
+                roots.add(resolved)
+        except OSError:
+            pass
+    for root in sorted(roots, key=len, reverse=True):
+        text = re.sub(re.escape(root) + r'(?:/[^\s\'",;:\])}]+)?', '[host-path]', text)
+    text = re.sub(r'/(?:home|mnt|tmp|var|etc|root)/[^\s\'",;:\])}]+', '[host-path]', text)
+    text = re.sub(r'\bKGAT_[A-Za-z0-9_-]{8,}\b', '[REDACTED]', text)
+    text = ' '.join(text.split())
+    if len(text) > max_len:
+        text = text[: max(0, max_len - 3)].rstrip() + '...'
+    return text
+
+
+def _summarize_smoke_failure(result) -> str:
+    for stream in (getattr(result, 'stderr', None), getattr(result, 'stdout', None)):
+        if isinstance(stream, bytes):
+            text = stream.decode('utf-8', errors='replace')
+        elif isinstance(stream, str):
+            text = stream
+        else:
+            continue
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if lines:
+            return f'rc={result.returncode}: {lines[-1]}'
+    return f'rc={result.returncode}'
+
+
 def _call_with_transient_retry(fn):
     for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
         try:
@@ -298,7 +340,9 @@ class KaggleProcess:
                                               'type_c_bundle_rejected', 'platform_kernel_version_changed',
                                               'kaggle_sdk_or_research_host_unavailable',
                                               'main_account_requires_explicit_ack'):
-                    raise PlatformRejected(reply['rejection'])
+                    detail = _sanitize_rejection_detail(reply.get('detail'))
+                    msg = f"{reply['rejection']}: {detail}" if detail else reply['rejection']
+                    raise PlatformRejected(msg)
                 if reply.get('unavailable'):
                     raise PlatformUnavailable(
                         str(reply['unavailable']),
@@ -370,11 +414,17 @@ class KaggleProcess:
                 )
                 result = sandbox.run(argv, timeout=smoke_timeout)
                 if result.returncode:
-                    raise ValueError
+                    raise ValueError(_summarize_smoke_failure(result))
                 output = local_path(work, row['filename'])
                 binding.schema.check(output, development=False, expected=sample, limit=5, submission=True)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                raise PlatformRejected('type_c_staged_smoke_failed') from None
+            except subprocess.TimeoutExpired:
+                raise PlatformRejected(
+                    f'type_c_staged_smoke_failed: timeout after {int(smoke_timeout)}s'
+                ) from None
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                detail = _sanitize_rejection_detail(str(exc), private_roots=(binding.root, self.outbox, scratch))
+                msg = f'type_c_staged_smoke_failed: {detail}' if detail else 'type_c_staged_smoke_failed'
+                raise PlatformRejected(msg) from None
         return prepared
 
 
@@ -384,11 +434,27 @@ def _stage(payload):
 
     config = payload['settings']
     source = Path(payload['artifact_path'])
-    baseline = Path(payload['baseline'])
-    options = dict(forbid_patterns=config.get('forbid_patterns'), require_sources_from=baseline,
+    baseline = Path(payload['baseline']) if payload.get('baseline') else None
+    require_sources_from = baseline if config.get('require_baseline_sources') else None
+    options = dict(forbid_patterns=config.get('forbid_patterns'),
+                   require_sources_from=require_sources_from,
                    require_gpu=config.get('require_gpu', False))
-    if not validate_type_c_bundle(source, **options)['valid']:
-        return {'rejection': 'type_c_bundle_rejected'}
+    source_check = validate_type_c_bundle(source, **options)
+    if not source_check['valid']:
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'detail': _sanitize_rejection_detail(source_check.get('error'), private_roots=(source, baseline)),
+        }
+    for meta_rel in ('kernel-metadata.json', 'notebook/kernel-metadata.json'):
+        source_meta_path = source / meta_rel
+        if source_meta_path.is_file():
+            source_meta = read_object(source_meta_path, 'source Type C metadata')
+            if source_meta.get('is_private') is not True:
+                return {
+                    'rejection': 'type_c_bundle_rejected',
+                    'detail': 'kernel-metadata.json must set is_private=true',
+                }
+            break
     staging = Path(payload['outbox']) / payload['id']
     staging.mkdir(mode=0o700, parents=True, exist_ok=True)
     item = dict(key=payload['id'], run_item_id=payload['id'], bundle_dir=str(source),
@@ -398,17 +464,43 @@ def _stage(payload):
     upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
     checked = validate_type_c_bundle(kernel, **options)
     if not checked['valid']:
-        return {'rejection': 'type_c_bundle_rejected'}
-    _check_kernel_source_size(kernel, settings)
-    artifact_items(kernel)
-    if upload:
-        artifact_items(upload)
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'detail': _sanitize_rejection_detail(checked.get('error'), private_roots=(source, baseline, staging)),
+        }
+    try:
+        _check_kernel_source_size(kernel, settings)
+        artifact_items(kernel)
+        if upload:
+            artifact_items(upload)
+    except (RuntimeError, ValueError) as exc:
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'detail': _sanitize_rejection_detail(str(exc), private_roots=(source, baseline, staging)),
+        }
     meta = read_object(kernel / 'kernel-metadata.json', 'staged Type C metadata')
     sources = {kind: [ref for ref in meta.get(kind, []) if ref != dataset_ref]
                for kind in ('dataset_sources', 'model_sources', 'kernel_sources')}
     allowed = config.get('approved_sources', {})
-    if meta.get('is_private') is not True or any(set(refs) - set(allowed.get(kind, ())) for kind, refs in sources.items()):
-        return {'rejection': 'type_c_bundle_rejected'}
+    if meta.get('is_private') is not True:
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'detail': 'kernel-metadata.json must set is_private=true',
+        }
+    unapproved = {
+        kind: sorted(set(refs) - set(allowed.get(kind, ())))
+        for kind, refs in sources.items()
+        if set(refs) - set(allowed.get(kind, ()))
+    }
+    if unapproved:
+        parts = [
+            f"{kind}={refs[:5]}" + (f" (+{len(refs) - 5} more)" if len(refs) > 5 else '')
+            for kind, refs in unapproved.items()
+        ]
+        return {
+            'rejection': 'type_c_bundle_rejected',
+            'detail': _sanitize_rejection_detail(f"unapproved_sources: {'; '.join(parts)}"),
+        }
     return {'kernel_ref': kernel_ref, 'kernel_dir': str(kernel), 'sources': sources,
             'dataset_ref': dataset_ref, 'dataset_dir': str(upload) if upload else None}
 

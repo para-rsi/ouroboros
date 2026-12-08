@@ -3544,7 +3544,13 @@ def main():
             print(json.dumps(run(args), indent=2, allow_nan=False))
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         # Never print a provider body, account file, or subprocess command containing credentials.
-        parser.exit(1, f"Gen2 failed: {error if type(error) is ValueError else type(error).__name__}\n")
+        from integrations.gen2_ops.kaggle_bridge import PlatformRejected
+        from integrations.gen2_thin._host import redact_text
+
+        if type(error) is ValueError or isinstance(error, PlatformRejected):
+            detail = redact_text(str(error), max_len=300)
+            parser.exit(1, f"Gen2 failed: {detail or type(error).__name__}\n")
+        parser.exit(1, f"Gen2 failed: {type(error).__name__}\n")
 
 
 if __name__ == "__main__":

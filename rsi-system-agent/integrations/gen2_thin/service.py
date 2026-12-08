@@ -309,7 +309,7 @@ class Host:
             k: row[k]
             for k in (
                 "id", "state", "stage", "dev_score", "proxy_score",
-                "delivery", "error", "telemetry", "queued_at", "finished_at", "note",
+                "delivery", "delivery_error", "error", "telemetry", "queued_at", "finished_at", "note",
             )
             if k in row
         }

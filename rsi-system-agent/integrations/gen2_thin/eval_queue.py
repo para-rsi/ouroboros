@@ -6,13 +6,14 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 from threading import Event, Lock, Thread
 import time
 
 from ._contracts import stored_path
-from ._host import identifier, read_object, write_object
+from ._host import identifier, mask_sensitive_paths, read_object, redact_text, write_object
 
 from .artifacts import Artifacts
 
@@ -223,6 +224,24 @@ def build_eval_telemetry(
     return telemetry
 
 
+def _read_sanitized_delivery_error(log_path: Path, *, private_roots=(), max_len: int = 240) -> str | None:
+    """Read a single-line, redacted summary from a failed delivery stage log (never scorer logs or raw tracebacks)."""
+    try:
+        raw = log_path.read_bytes()[:16384].decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not lines:
+        return None
+    chosen = next((line for line in reversed(lines) if line.startswith("Gen2 failed:")), lines[-1])
+    if chosen.startswith("Gen2 failed:"):
+        chosen = chosen[len("Gen2 failed:"):].strip()
+    cleaned = mask_sensitive_paths(chosen, private_roots=private_roots)
+    cleaned = re.sub(r"/(?:home|mnt|tmp|var|etc|root)/[^\s'\",;:\])}]+", "[host-path]", cleaned)
+    cleaned = redact_text(cleaned, max_len=max_len)
+    return cleaned or None
+
+
 class EvalQueue:
     def __init__(
         self,
@@ -400,7 +419,17 @@ class EvalQueue:
         except TimeoutError:
             row.update(state="timeout", error="stage_timeout")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            row.update(state="error", error=f"{row.get('stage', 'eval')}_failed")
+            failed_stage = row.get("stage", "eval")
+            update = {"state": "error", "error": f"{failed_stage}_failed"}
+            if failed_stage == "delivery":
+                detail = _read_sanitized_delivery_error(
+                    self.host / f"{row['id']}-delivery.log",
+                    private_roots=(self.host, self.host.parent),
+                )
+                if detail:
+                    update["delivery_error"] = detail
+                    update["error"] = f"delivery_failed: {detail}"
+            row.update(update)
         finally:
             row["finished_at"] = time.time()
             with self.lock:
