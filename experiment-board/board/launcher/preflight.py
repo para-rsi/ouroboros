@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from board.launcher.hooks import populate_resume_original_tree_path, resolve_effective_kaggle_tree_path
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_PREFLIGHT_KEYS,
@@ -165,6 +166,10 @@ class LauncherPreflightMixin:
         for k in ("tree_enabled", "tree_writeback_enabled", "isolate_cache"):
             if k in sp_lp:
                 locks[k] = bool(sp_lp[k])
+        populate_resume_original_tree_path(
+            resume_target=resume_target, orig_profile=orig_profile, lp=lp, judge_json=judge_json,
+            locks=locks, line=line, kaggle_memory_dir=self.kaggle_memory_dir,
+        )
         sub_lp = lp.get("submission") if isinstance(lp.get("submission"), dict) else {}
         if "effective_enabled" in sub_lp:
             locks["enable_platform"] = bool(sub_lp["effective_enabled"])
@@ -921,12 +926,13 @@ class LauncherPreflightMixin:
             },
         }
 
-        resolved_tree_path_norm: Optional[str] = None
-        if launch_profile["startpoint"].get("tree_path"):
-            resolved_tree_path_norm = str(Path(str(launch_profile["startpoint"]["tree_path"])).resolve())
-        elif target.get("tree_path"):
-            resolved_tree_path_norm = str(Path(str(target["tree_path"])).resolve())
-        tree_writeback_reserved = bool(launch_profile["startpoint"].get("tree_writeback_enabled") and resolved_tree_path_norm is not None)
+        tree_src = (
+            launch_profile["startpoint"].get("tree_path")
+            or (resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target) else None)
+            or target.get("tree_path")
+        )
+        resolved_tree_path_norm = str(Path(str(tree_src)).resolve()) if tree_src else None
+        tree_writeback_reserved = bool(launch_profile["startpoint"].get("tree_writeback_enabled"))
         snap_dir_exec: Optional[str] = None
         snap_script_exec: Optional[str] = None
         if line == "kaggle" and start_mode == "resume" and resume_target is not None and resume_target.get("snapshot_script"):
@@ -1067,19 +1073,14 @@ class LauncherPreflightMixin:
         start_mode = str(resolved.get("start_mode") or "warm")
         sp_kind = str(startpoint.get("startpoint_kind") or "history_carryover")
 
-        # Tree path ONLY set when tree_enabled=True AND file exists (keeps greenfield purity exact!)
         tree_enabled = bool(resolved.get("tree_enabled", False))
-        raw_tree = target.get("tree_path")
-        tree_path_str: Optional[str] = None
-        if tree_enabled and raw_tree:
-            tp_cand = Path(raw_tree)
-            if tp_cand.is_file():
-                tree_path_str = str(tp_cand.resolve())
-        tree_writeback_enabled = bool(
-            tree_enabled
-            and resolved.get("tree_writeback_enabled", False)
-            and not tree_writeback_auto_downgraded
+        raw_tree = (
+            resume_target.get("original_tree_path")
+            if (start_mode == "resume" and resume_target is not None and resume_target.get("original_tree_path"))
+            else target.get("tree_path")
         )
+        tree_path_str = str(Path(str(raw_tree)).resolve()) if (tree_enabled and raw_tree and Path(str(raw_tree)).is_file()) else None
+        tree_writeback_enabled = bool(tree_enabled and resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
 
         brief_next_str: Optional[str] = None
         if brief_obj is not None and Path(brief_obj["path"]).name == "DEV_BRIEF_NEXT.md":
@@ -1738,8 +1739,12 @@ class LauncherPreflightMixin:
             else:
                 _add_check(checks, "image_receipt", "容器镜像回执校验", "fail", f"镜像档位 {img_prof} 缺失本地构建回执或有效 image_id（fail-closed）。")
 
-            if resolved.get("tree_enabled") and target.get("tree_path"):
-                tp = _safe_resolve_under(Path(target["tree_path"]), [self.kaggle_memory_dir], expect="file")
+            if resolved.get("tree_enabled"):
+                tp = resolve_effective_kaggle_tree_path(
+                    start_mode=str(resolved.get("start_mode") or "warm"), resume_target=resume_target,
+                    target_tree_path=target.get("tree_path"), kaggle_output_root=self.kaggle_output_root,
+                    kaggle_memory_dir=self.kaggle_memory_dir,
+                )
                 if tp is not None:
                     track_fp(tp)
                     ctx["tree_path"] = tp

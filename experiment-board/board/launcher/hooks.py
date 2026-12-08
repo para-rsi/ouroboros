@@ -7,6 +7,12 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from board.tree_handoff import (
+    discover_latest_published_tree_next,
+    populate_resume_original_tree_path,
+    resolve_effective_kaggle_tree_path,
+)
+
 
 def _systemd_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -184,15 +190,9 @@ def main() -> int:
             status = "failed"
 
         u_local_info = {{
-            "attempted": False,
-            "engine": "trajectory_ops_scheme_a",
-            "status": "skipped",
-            "u_local_dir": None,
-            "dev_brief_next_path": None,
-            "published_brief_path": None,
-            "prior_u_local_dir": None,
-            "tree_next_path": None,
-            "tree_apply_status": "skipped",
+            "attempted": False, "engine": "trajectory_ops_scheme_a", "status": "skipped",
+            "u_local_dir": None, "dev_brief_next_path": None, "published_brief_path": None,
+            "prior_u_local_dir": None, "tree_next_path": None, "tree_apply_status": "skipped",
         }}
         if status == "completed" and CFG.get("auto_u_local") and run_dir.is_dir():
             tops_dir = Path(CFG["trajectory_ops_dir"])
@@ -206,7 +206,7 @@ def main() -> int:
                 pub_lock_file = run_dir / ".u-local.publish.lock"
 
                 def _clear_published_briefs() -> None:
-                    for stale in (pub_dir / "DEV_BRIEF_NEXT.md", pub_brief):
+                    for stale in (pub_dir / "DEV_BRIEF_NEXT.md", pub_dir / "TREE_NEXT.md", pub_brief):
                         if stale.exists() or stale.is_symlink():
                             try:
                                 stale.unlink()
@@ -215,27 +215,13 @@ def main() -> int:
 
                 output_root = Path(CFG["output_root"])
                 prior_dir = _find_latest_prior_u_local(
-                    output_root,
-                    run_dir,
-                    str(CFG["run_id"]),
-                    list(CFG.get("competition_tokens") or ()),
+                    output_root, run_dir, str(CFG["run_id"]), list(CFG.get("competition_tokens") or ()),
                 )
                 cmd = [
-                    str(py_bin),
-                    "-B",
-                    "-m",
-                    "trajectory_ops.cli",
-                    "u-local",
-                    "--run-id",
-                    str(CFG["run_id"]),
-                    "--output-dir",
-                    str(stage_out),
-                    "--state-root",
-                    str(CFG["state_root"]),
-                    "--lane",
-                    "live",
-                    "--tech-memory-mode",
-                    "deterministic",
+                    str(py_bin), "-B", "-m", "trajectory_ops.cli", "u-local",
+                    "--run-id", str(CFG["run_id"]), "--output-dir", str(stage_out),
+                    "--state-root", str(CFG["state_root"]), "--lane", "live",
+                    "--tech-memory-mode", "deterministic",
                 ]
                 if prior_dir is not None:
                     cmd.extend(["--prior-u-local-dir", str(prior_dir), "--allowed-prior-root", str(output_root.resolve())])
@@ -278,14 +264,23 @@ def main() -> int:
                     try:
                         fcntl.flock(lfd, fcntl.LOCK_EX)
                         if proc.returncode == 0 and report_matches_run and brief_nonempty:
-                            # Write strict identity metadata into staged dir before atomic swap
+                            judge_meta = {{}}
+                            jp = Path(CFG["state_root"]) / CFG["run_id"] / "JUDGE.json"
+                            try:
+                                raw_jm = json.loads(jp.read_text(encoding="utf-8")) if (jp.is_file() and not jp.is_symlink()) else {{}}
+                                judge_meta = raw_jm if isinstance(raw_jm, dict) else {{}}
+                            except Exception:
+                                pass
+                            k_meta = judge_meta.get("kaggle") if isinstance(judge_meta.get("kaggle"), dict) else {{}}
+                            d_meta = judge_meta.get("darvin") if isinstance(judge_meta.get("darvin"), dict) else {{}}
+                            st_tn = stage_out / "TREE_NEXT.md"
                             pub_meta = {{
-                                "schema": "u-local-publish-meta-v1",
-                                "run_id": CFG["run_id"],
-                                "line": CFG["line"],
-                                "target_id": CFG["target_id"],
-                                "target_slug": CFG["target_slug"],
-                                "competition": CFG["target_slug"],
+                                "schema": "u-local-publish-meta-v1", "run_id": CFG["run_id"], "line": CFG["line"],
+                                "target_id": CFG["target_id"], "target_slug": CFG["target_slug"], "competition": CFG["target_slug"],
+                                "sealed": bool(phase == "sealed" or status == "completed"), "phase": phase,
+                                "metric": k_meta.get("metric") or d_meta.get("metric"), "competition_type": k_meta.get("type"),
+                                "round_id": k_meta.get("round_id"), "fixed_split": k_meta.get("fixed_split"),
+                                "tree_next_present": bool(st_tn.is_file() and not st_tn.is_symlink() and st_tn.stat().st_size > 0),
                                 "published_at": round(time.time(), 3),
                             }}
                             _atomic_write(stage_out / "PUBLISH_META.json", pub_meta)
@@ -312,22 +307,20 @@ def main() -> int:
                             u_local_info["dev_brief_next_path"] = str(pub_dir / "DEV_BRIEF_NEXT.md")
                             u_local_info["published_brief_path"] = str(pub_brief)
                             tree_next = pub_dir / "TREE_NEXT.md"
-                            if tree_next.is_file():
+                            if tree_next.is_file() and not tree_next.is_symlink() and tree_next.stat().st_size > 0:
                                 u_local_info["tree_next_path"] = str(tree_next)
 
-                            # Scheme A trajectory-ops emits TREE_NEXT.md without mutating legacy TREE.md directly;
-                            # when uncontested writeback is reserved, record structured handoff without concurrent double-write!
                             if CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved"):
                                 handoff = {{
-                                    "schema": "scheme-a-tree-next-handoff-v1",
-                                    "run_id": CFG["run_id"],
-                                    "line": CFG["line"],
-                                    "target_id": CFG["target_id"],
-                                    "legacy_tree_path": CFG.get("tree_path"),
-                                    "tree_next_path": str(tree_next) if tree_next.is_file() else None,
+                                    "schema": "scheme-a-tree-next-handoff-v1", "run_id": CFG["run_id"], "line": CFG["line"],
+                                    "target_id": CFG["target_id"], "target_slug": CFG["target_slug"],
+                                    "sealed": bool(phase == "sealed" or status == "completed"),
+                                    "metric": pub_meta.get("metric"), "competition_type": pub_meta.get("competition_type"),
+                                    "round_id": pub_meta.get("round_id"), "legacy_tree_path": CFG.get("tree_path"),
+                                    "tree_next_path": str(tree_next) if u_local_info.get("tree_next_path") else None,
                                     "t0_promotion_path": str(pub_dir / "T0_PROMOTION.json") if (pub_dir / "T0_PROMOTION.json").is_file() else None,
                                     "u_report_path": str(pub_dir / "U_REPORT.json"),
-                                    "note": "Scheme A trajectory-ops preserves legacy TREE.md read-only and stages verified TREE_NEXT.md.",
+                                    "note": "Scheme A preserves legacy TREE.md read-only and stages verified TREE_NEXT.md for next warm start.",
                                     "recorded_at": round(time.time(), 3),
                                 }}
                                 _atomic_write(meta_dir / "tree_next_handoff.json", handoff)

@@ -30,34 +30,8 @@ _DEFAULT_WEB_RESEARCH_BIN = Path.home() / ".local/bin/web-research"
 _RESERVED_PROXY_PORTS = frozenset({17890})
 _PROFILE_SCHEMA_VERSION = "gen2-profile/v1"
 _LOCKED_DR_PROVIDER = "chatgpt"
-_RULES_WRITE_BAN_PATTERNS = (
-    "platform submission disabled",
-    "do not attempt platform writes",
-    "auto-submission is disabled",
-    "禁止线上提交",
-)
-
-
-def _contract_forbids_platform_submission(
-    contract_doc: Optional[Dict[str, Any]],
-    rules_path: Optional[Path] = None,
-) -> Optional[str]:
-    """Return a non-empty reason when contract JSON or rules.md disables online platform submissions."""
-    if isinstance(contract_doc, dict):
-        if contract_doc.get("platform_submissions_disabled") is True or contract_doc.get("online_submit_allowed") is False:
-            reason = str(contract_doc.get("platform_submissions_disabled_reason") or "").strip()
-            return reason or "契约声明 platform_submissions_disabled=true / online_submit_allowed=false"
-    if rules_path is not None:
-        try:
-            rp = Path(rules_path)
-            if rp.is_file() and not rp.is_symlink():
-                low = rp.read_text(encoding="utf-8", errors="ignore").lower()
-                for pat in _RULES_WRITE_BAN_PATTERNS:
-                    if pat in low:
-                        return f"rules.md 声明禁写线上提交 ({pat})"
-        except OSError:
-            pass
-    return None
+from board.tree_handoff import RULES_WRITE_BAN_PATTERNS as _RULES_WRITE_BAN_PATTERNS
+from board.tree_handoff import contract_forbids_platform_submission as _contract_forbids_platform_submission
 
 
 def _compute_gen2_artifact_hash(path: Path) -> Optional[str]:

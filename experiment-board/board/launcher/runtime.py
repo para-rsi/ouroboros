@@ -516,7 +516,9 @@ class LauncherRuntimeMixin:
             # Verify no concurrent active/pending ledger reservation for same run_dir, unit_name, or resume run_id
             # AND atomic TREE.md anti-dual-write reservation check under the global start lock!
             req_tree_norm = str(Path(str(ex["tree_path"])).resolve()) if ex.get("tree_path") else None
-            req_tree_wb = bool(ex.get("tree_writeback_reserved") and req_tree_norm)
+            req_tree_wb = bool(ex.get("tree_writeback_reserved"))
+            req_target_id = str(ex.get("target_id") or "")
+            req_target_slug = str(ex.get("target_slug") or "").lower()
             active_unit_names = [
                 str(j.get("unit_name") or "")
                 for j in self._jobs
@@ -539,7 +541,9 @@ class LauncherRuntimeMixin:
                 if req_tree_wb and str(existing.get("run_id") or "") != run_id:
                     ex_tree_raw = existing.get("tree_path")
                     ex_tree_norm = str(Path(str(ex_tree_raw)).resolve()) if ex_tree_raw else None
-                    if ex_tree_norm != req_tree_norm:
+                    same_tree = bool(req_tree_norm and ex_tree_norm and ex_tree_norm == req_tree_norm)
+                    same_target = bool(req_target_id and str(existing.get("target_id") or "") == req_target_id)
+                    if not (same_tree or same_target):
                         continue
                     # Determine whether this existing job still holds active/pending/uncertain writeback
                     if existing.get("status") == "launched":
@@ -566,7 +570,9 @@ class LauncherRuntimeMixin:
                     if isinstance(lp_other, dict):
                         sp_o = lp_other.get("startpoint") if isinstance(lp_other.get("startpoint"), dict) else {}
                         tp_o = sp_o.get("tree_path")
-                        if tp_o and str(Path(str(tp_o)).resolve()) == req_tree_norm and bool(sp_o.get("tree_writeback_enabled", True)):
+                        same_tree_o = bool(req_tree_norm and tp_o and str(Path(str(tp_o)).resolve()) == req_tree_norm)
+                        same_comp_o = bool(req_target_slug and str(r.get("competition") or "").lower() == req_target_slug)
+                        if (same_tree_o or same_comp_o) and bool(sp_o.get("tree_writeback_enabled", True)):
                             contested_holders.append(rid_other)
 
             if contested_holders:

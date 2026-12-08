@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from board.launcher.hooks import discover_latest_published_tree_next
 from board.launcher.schema import (
     _BORROW_LARGE_GPU_THRESHOLD_GB,
     _BORROW_MAX_UTIL_PCT,
@@ -785,7 +786,14 @@ class LauncherRegistryMixin:
 
             briefs = self._discover_readonly_briefs(comp, gen2_runs=gen2_runs)
             resumable = self._discover_resumable_runs("kaggle", comp, gen2_runs=gen2_runs, sd_states=sd_states)
-            tree_path = _safe_resolve_under(self.kaggle_memory_dir / comp / "TREE.md", [self.kaggle_memory_dir], expect="file")
+            published_tree_next = discover_latest_published_tree_next(
+                competition=comp, comp_tokens=self._competition_tokens(comp), output_root=self.kaggle_output_root,
+                gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs, line="kaggle",
+                expected_metric=latest_doc.get("metric"), expected_competition_type=latest_doc.get("type"),
+                expected_fixed_split=latest_doc.get("fixed_split"),
+            )
+            tree_path = published_tree_next["path"] if published_tree_next is not None else None
+            tree_source = "u_local_tree_next" if published_tree_next is not None else "none"
             mb = latest_doc.get("model_budget") if isinstance(latest_doc.get("model_budget"), dict) else {}
             gpu_cfg = latest_doc.get("gpu") if isinstance(latest_doc.get("gpu"), dict) else {}
             default_sub_model = str(mb.get("subagent_model") or "phanrouter-PR-O-6.2-sol")
@@ -921,6 +929,8 @@ class LauncherRegistryMixin:
                 "image_receipts": image_receipts,
                 "image_profile_options": kaggle_img_opts,
                 "tree_path": tree_path,
+                "tree_source": tree_source,
+                "tree_next_meta": published_tree_next,
                 "startpoints": startpoints,
                 "briefs": briefs,
                 "resumable_runs": resumable,
@@ -1917,6 +1927,8 @@ class LauncherRegistryMixin:
                     "account_pool": list(t.get("account_pool") or ()),
                     "online_submit_enabled": t.get("online_submit_enabled"),
                     "runner_kind": t["runner_kind"],
+                    "tree_source": t.get("tree_source"),
+                    "tree_available": bool(t.get("tree_path")),
                     "capabilities": dict(t.get("capabilities") or {}),
                     "defaults": dict(t["defaults"]),
                     "supported_params": list(t["supported_params"]),
