@@ -4,8 +4,6 @@ Host 固定输入、裁判、预算和交付制品。研究角色自行安排调
 
 ```bash
 PYTHONPATH="$PWD:$PWD/integrations" python -m gen2_harness.selfcheck /path/to/workspace RETURN.json
-python scripts/gen2_traffic_precheck.py --hostname gpu16 --mount-alias /mnt/disk4/zengzhitao
-python scripts/gen2_traffic_precheck.py --arm-a-command-json /path/to/outer-u-argv.json
 python scripts/gen2_traffic_run.py --dry-run
 ```
 

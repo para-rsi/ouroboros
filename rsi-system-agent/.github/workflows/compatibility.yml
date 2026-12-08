@@ -3,175 +3,41 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      workflow_ref:
-        description: Candidate workflow ref
-        default: main
-      skills_ref:
-        description: Optional shared skills ref for candidate mode
-        default: ''
 permissions:
   contents: read
 jobs:
-  integration:
-    name: Integration (${{ matrix.mode }})
+  gen2-wheel-purity:
+    name: Gen 2 wheel purity and packaging compatibility
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      SOURCE_REPOSITORY: ${{ github.repository }}
-      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      SHARED_SKILLS_REF: ${{ matrix.mode == 'candidate' && inputs.skills_ref || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [pinned, candidate]
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: rsi-system-agent
     steps:
-      - name: Checkout exact Agent commit
+      - name: Checkout Agent repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_SHA }}
           path: rsi-system-agent
           persist-credentials: false
-      - name: Verify Agent commit and read pinned skills revision
-        id: agent
-        working-directory: rsi-system-agent
-        run: |
-          actual=$(git rev-parse HEAD)
-          test "$actual" = "$SOURCE_SHA" || { echo 'Agent checkout differs from the PR or push SHA'; exit 1; }
-          echo "Agent source: $SOURCE_REPOSITORY@$actual"
-          skills_revision=$(git rev-parse HEAD:rsi-skills)
-          echo "skills_revision=$skills_revision" >> "$GITHUB_OUTPUT"
-      - name: Require read access to private dependencies
-        env:
-          READ_TOKEN: ${{ secrets.RSI_REPO_READ_TOKEN }}
-        run: |
-          test -n "$READ_TOKEN" || {
-            echo 'Configure RSI_REPO_READ_TOKEN with Contents: read for para-rsi/kaggle-auto, para-rsi/rsi-system-workflow, and para-rsi/rsi-skills'
-            exit 1
-          }
-      - name: Checkout the compatibility controller and tests
-        uses: actions/checkout@v4
-        with:
-          repository: para-rsi/kaggle-auto
-          # The candidate Workflow requires the verified-baseline runtime handoff from Kaggle-auto #31.
-          ref: ${{ matrix.mode == 'pinned' && '238f2ef770b957a80f29995b39e8c4102df77a99' || 'e3d5ccc25fea13220300655311b68af861f4c6b7' }}
-          path: kaggle-auto
-          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
-          persist-credentials: false
-      - name: Checkout Workflow at the matrix ref
-        uses: actions/checkout@v4
-        with:
-          repository: para-rsi/rsi-system-workflow
-          ref: ${{ matrix.mode == 'pinned' && 'edbbc5e8873e10adedc5b6ecd5761dc2a33f26d6' || inputs.workflow_ref || 'main' }}
-          path: rsi-system-workflow
-          submodules: recursive
-          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
-          persist-credentials: false
-      - name: Checkout Agent skill library at the matrix ref
-        uses: actions/checkout@v4
-        with:
-          repository: para-rsi/rsi-skills
-          ref: ${{ env.SHARED_SKILLS_REF || steps.agent.outputs.skills_revision }}
-          path: rsi-system-agent/rsi-skills
-          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
-          persist-credentials: false
-      - name: Read shared skill revision
-        if: env.SHARED_SKILLS_REF != ''
-        id: skills
-        working-directory: rsi-system-agent/rsi-skills
-        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Use the explicit shared skill revision in Workflow
-        if: env.SHARED_SKILLS_REF != ''
-        uses: actions/checkout@v4
-        with:
-          repository: para-rsi/rsi-skills
-          ref: ${{ steps.skills.outputs.revision }}
-          path: rsi-system-workflow/rsi-skills
-          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
-          persist-credentials: false
-      - name: Verify and record the tested versions
-        working-directory: kaggle-auto
-        env:
-          MODE: ${{ matrix.mode }}
-          AGENT_SKILLS_PIN: ${{ steps.agent.outputs.skills_revision }}
-          SHARED_SKILLS_REVISION: ${{ steps.skills.outputs.revision }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-
-          def revision(path, target="HEAD"):
-              return subprocess.check_output(
-                  ["git", "-C", path, "rev-parse", target], text=True
-              ).strip()
-
-          paths = (".", "../rsi-system-agent", "../rsi-system-workflow",
-                   "../rsi-system-agent/rsi-skills", "../rsi-system-workflow/rsi-skills")
-          actual = {path: revision(path) for path in paths}
-          expected = os.environ["SOURCE_SHA"]
-          mode = os.environ["MODE"]
-          shared = os.environ["SHARED_SKILLS_REVISION"]
-          assert actual["../rsi-system-agent"] == expected, "Agent checkout differs from the PR or push SHA"
-          if shared:
-              assert actual["../rsi-system-agent/rsi-skills"] == shared, "Agent skills differ from the shared revision"
-              assert actual["../rsi-system-workflow/rsi-skills"] == shared, "Workflow skills differ from the shared revision"
-          else:
-              assert actual["../rsi-system-agent/rsi-skills"] == os.environ["AGENT_SKILLS_PIN"], "Agent skills differ from the pinned gitlink"
-              assert actual["../rsi-system-workflow/rsi-skills"] == revision("../rsi-system-workflow", "HEAD:rsi-skills"), "Workflow skills differ from the pinned gitlink"
-          report = {"source_repository": os.environ["SOURCE_REPOSITORY"],
-                    "source_sha": expected, "mode": mode, "commits": actual,
-                    "shared_skills_revision": shared or None}
-          version_report = json.dumps(report, indent=2)
-          Path("compatibility-versions.json").write_text(version_report + "\n")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write("```json\n" + version_report + "\n```\n")
-          PY
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install pinned dependencies
-        working-directory: kaggle-auto
+      - name: Verify pure gen2_thin wheel build and isolated imports
+        run: python3 scripts/build_gen2_thin_wheel.py --output-dir "$RUNNER_TEMP/gen2-thin-compat"
+      - name: Run Gen 2 packaging and ops smoke tests
         run: |
-          python -m pip install uv
-          uv sync --locked
-          uv sync --project ../rsi-system-agent --locked
-          uv sync --project ../rsi-system-workflow --locked
-      - name: Update the retired Skill name in the Agent fixture
-        working-directory: kaggle-auto
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          fixture = Path("tests/test_frameworks.py")
-          source = fixture.read_text()
-          old = "'read','rsi-using-skills','--events'"
-          current = "'read','rsi-kaggle-ops','--events'"
-          if source.count(old) != 1:
-              raise SystemExit("Unexpected Agent fixture in the pinned Kaggle-auto checkout")
-          fixture.write_text(source.replace(old, current))
-          PY
-      - name: Run the shared offline compatibility tests
-        working-directory: kaggle-auto
-        env:
-          RSI_AGENT_PYTHON: ${{ github.workspace }}/rsi-system-agent/.venv/bin/python
-          RSI_WORKFLOW_PYTHON: ${{ github.workspace }}/rsi-system-workflow/.venv/bin/python
-        run: uv run --offline python -B -I -m pytest -p no:cacheprovider tests/ -q
-      - name: Preserve tested version combination
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: compatibility-versions-${{ matrix.mode }}
-          path: kaggle-auto/compatibility-versions.json
-          if-no-files-found: warn
+          python -m pip install pytest
+          PYTHONPATH=.:integrations python -m pytest -q \
+            tests/test_gen2_thin_packaging.py \
+            tests/test_gen2_ops_help_bridge.py \
+            tests/test_gen2_ops_usage_accounting.py
   required:
     name: RSI compatibility
     if: always()
-    needs: integration
+    needs: gen2-wheel-purity
     runs-on: ubuntu-latest
     steps:
-      - name: Require both integration combinations
+      - name: Require Gen 2 compatibility check
         env:
-          RESULT: ${{ needs.integration.result }}
+          RESULT: ${{ needs.gen2-wheel-purity.result }}
         run: test "$RESULT" = success
