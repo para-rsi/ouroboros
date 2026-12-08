@@ -185,6 +185,7 @@ class KaggleTask:
     t0_dev_score: float | None = None
     platform_submissions_disabled: bool = False
     online_submit_allowed: bool | None = None
+    enable_platform: bool | None = None
     platform_submissions_disabled_reason: str | None = None
 
     def __post_init__(self):
@@ -206,6 +207,8 @@ class KaggleTask:
         require(type(self.platform_submissions_disabled) is bool, 'platform_submissions_disabled must be a boolean')
         if self.online_submit_allowed is not None:
             require(type(self.online_submit_allowed) is bool, 'online_submit_allowed must be a boolean or null')
+        if self.enable_platform is not None:
+            require(type(self.enable_platform) is bool, 'enable_platform must be a boolean or null')
         if self.platform_submissions_disabled_reason is not None:
             require(isinstance(self.platform_submissions_disabled_reason, str), 'platform_submissions_disabled_reason must be a string')
         if self.t0_dev_score is not None:

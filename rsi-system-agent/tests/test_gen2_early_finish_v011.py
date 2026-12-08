@@ -412,16 +412,10 @@ def test_opening_and_continuation_prompt_decoupling_and_concurrency_guidance(tmp
         early_finish="deny",
     )
     assert "early_finish=deny" in prompt_deny
-    assert "ignored" in prompt_deny
-    assert "- `rsi finish" not in prompt_deny
-    assert "Submission quota and research time are independent resources" in prompt_deny
-    assert "MID" in prompt_deny
-    assert "falsifiable structural or architectural hypothesis" in prompt_deny
-    assert "coverage scope and verification boundary" in prompt_deny
-    assert "<= 6" in prompt_deny
-    assert "429 budget_in_flight" in prompt_deny
-    assert "NOT a scientific negative result" in prompt_deny
-    assert "bounded re-dispatch" in prompt_deny
+    assert "rsi finish" not in prompt_deny
+    assert "falsifiable structural or architectural hypothesis" not in prompt_deny
+    assert "429 budget_in_flight" not in prompt_deny
+    assert "请用中文撰写 `/work/NOTES.md`" in prompt_deny
 
     prompt_allow = opening(
         rules="# Competition Rules",
@@ -432,16 +426,15 @@ def test_opening_and_continuation_prompt_decoupling_and_concurrency_guidance(tmp
         entry="run.py",
         early_finish="allow",
     )
-    assert "Submission quota and research time are independent resources" in prompt_allow
-    assert "<= 6" in prompt_allow
-    assert "429 budget_in_flight" in prompt_allow
     assert "rsi finish" in prompt_allow
+    assert "falsifiable structural or architectural hypothesis" not in prompt_allow
     assert "if you intentionally want to end the run early" not in prompt_allow
 
     runner_deny, *_ = _make_runner_env(tmp_path / "c-deny", [], early_finish="deny")
     cont_deny = runner_deny._continuation_prompt(1800.0)
     assert "rsi finish" not in cont_deny
-    assert "early_finish=deny is active for this run (remaining 30 min)" in cont_deny
+    assert "early_finish=deny" in cont_deny
+    assert "30 分钟" in cont_deny
     assert "/work/NOTES.md" in cont_deny and "/work/FALSIFIED.md" in cont_deny
     assert "falsifiable structural or architectural hypothesis" not in cont_deny
 
@@ -469,7 +462,7 @@ def test_deny_then_3_empty_exits_marks_denied_then_idle_exit_in_run_json(tmp_pat
     assert len(docker.commands) == 4
     # Turn 2 continuation prompt must not offer rsi finish
     assert "rsi finish" not in docker.commands[1][-1]
-    assert "early_finish=deny is active" in docker.commands[1][-1]
+    assert "early_finish=deny" in docker.commands[1][-1]
 
     state = read_object(private / "RUN.json", "run state")
     assert state["research_stop"] == "repeated_idle_exit"

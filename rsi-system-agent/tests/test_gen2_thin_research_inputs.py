@@ -12,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from integrations.gen2_thin.eval_queue import build_eval_telemetry, sanitize_error_slices
-from integrations.gen2_thin.executor import GM_MEMO_TEXT, SUBAGENT_EXTENSION, Pi, opening
+from integrations.gen2_thin.executor import SUBAGENT_EXTENSION, Pi, opening
 from integrations.gen2_thin.model_budget import Pricing, RelayError, RequestBudget
 from integrations.gen2_thin.model_relay import ModelRelay, SocketTransport, UnixHTTPConnection, serve
 from integrations.gen2_thin.progress import ProgressTracker
@@ -112,10 +112,8 @@ def test_default_skills_gm_memo_dev_brief_and_runtime_facts(tmp_path):
         subagent_info=("sol-worker", "gpt-6.2-sol"),
     )
     pi.configure(public, prompt)
-    assert (public / "GM_MEMO.md").is_file()
-    assert (public / "GM_MEMO.md").read_text(encoding="utf-8") == GM_MEMO_TEXT
-    assert ((public / "GM_MEMO.md").stat().st_mode & 0o222) == 0
-    assert "/inputs/gen2/GM_MEMO.md" in prompt
+    assert not (public / "GM_MEMO.md").exists()
+    assert "/inputs/gen2/GM_MEMO.md" not in prompt
     assert "/inputs/gen2/DEV_BRIEF.md" in prompt
     assert "sol-worker" in prompt and "gen2/gpt-6.2-sol" in prompt
 

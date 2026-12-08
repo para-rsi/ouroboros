@@ -35,7 +35,7 @@ type AgentFrontmatter = {
 	caller_scope?: unknown;
 };
 
-type SubagentState = "running" | "completed" | "failed" | "timeout" | "stopped";
+type SubagentState = "running" | "completed" | "failed" | "timeout" | "stopped" | "rate_limited_retryable";
 
 interface SubagentJob {
 	jobId: string;
@@ -59,19 +59,41 @@ interface SubagentJob {
 	finishedAt: number | null;
 	exitCode: number | null;
 	turns: number;
+	toolCalls: number;
 	round: number;
 	lastTool: string | null;
 	finalOutput: string;
 	errorMessage: string | null;
+	retryable: boolean;
+	failureKind: "infrastructure_rate_limit" | null;
 	child: ChildProcess | null;
 	timeoutTimer: ReturnType<typeof setTimeout> | null;
 	stopRequested: boolean;
 }
 
 const DEFAULT_SUBAGENT_TIMEOUT_SEC = 1800;
+const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
 const KILL_GRACE_MS = 3000;
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
+const TERMINAL_BUDGET_RE = /\bbudget_exhausted\b/i;
+const RATE_LIMIT_ERROR_RE =
+	/\bbudget_in_flight\b|\bmax_concurrent_subagents_reached\b|\b429\b|\btoo many requests\b|\brate[_ -]?limit/i;
+
+function resolveMaxConcurrentSubagents(): number {
+	const raw = (process.env.GEN2_MAX_CONCURRENT_SUBAGENTS || "").trim();
+	if (!raw) return DEFAULT_MAX_CONCURRENT_SUBAGENTS;
+	const parsed = Number.parseInt(raw, 10);
+	if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MAX_CONCURRENT_SUBAGENTS;
+	return parsed;
+}
+
+function isRateLimitedRetryableError(errMsg: string | null, stderrTail: string, toolCalls: number): boolean {
+	const combined = `${errMsg || ""}\n${stderrTail || ""}`;
+	if (!combined.trim() || TERMINAL_BUDGET_RE.test(combined)) return false;
+	if (/\bbudget_in_flight\b/i.test(combined)) return true;
+	return toolCalls === 0 && RATE_LIMIT_ERROR_RE.test(combined);
+}
 
 function readDiskMeta(jobId: string): Record<string, unknown> | null {
 	const diskMetaPath = path.join(resolveSubagentsRoot(), jobId, "meta.json");
@@ -287,8 +309,11 @@ function serializeMeta(job: SubagentJob): Record<string, unknown> {
 		gpu: job.gpu ?? null,
 		round: job.round,
 		turns: job.turns,
+		tool_calls: job.toolCalls,
 		last_tool: job.lastTool,
 		exit_code: job.exitCode,
+		retryable: job.retryable,
+		failure_kind: job.failureKind,
 		started_at: Number(job.startedAt.toFixed(3)),
 		finished_at: job.finishedAt !== null ? Number(job.finishedAt.toFixed(3)) : null,
 		elapsed_sec: Number(Math.max(0, endSec - job.startedAt).toFixed(2)),
@@ -450,11 +475,38 @@ export default function (pi: ExtensionAPI) {
 		finishRequested = true;
 	});
 
-	const hasRunningJobs = () => {
+	const getRunningJobs = () => {
+		const running: SubagentJob[] = [];
 		for (const job of jobs.values()) {
-			if (job.status === "running") return true;
+			if (job.status === "running") running.push(job);
 		}
-		return false;
+		return running;
+	};
+
+	const hasRunningJobs = () => getRunningJobs().length > 0;
+
+	const checkConcurrencyLimit = () => {
+		const maxConcurrent = resolveMaxConcurrentSubagents();
+		const running = getRunningJobs();
+		if (running.length < maxConcurrent) return null;
+		const payload = {
+			ok: false,
+			status: "rate_limited_retryable" as const,
+			retryable: true,
+			failure_kind: "infrastructure_rate_limit" as const,
+			error_code: "max_concurrent_subagents_reached",
+			active_subagents: running.length,
+			max_concurrent_subagents: maxConcurrent,
+			active_job_ids: running.map((j) => j.jobId),
+			error:
+				`Concurrent subagent limit reached (${running.length}/${maxConcurrent} active). ` +
+				`Wait for a running subagent to finish before retrying (not a scientific failure).`,
+		};
+		return {
+			content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+			details: payload,
+			isError: true,
+		};
 	};
 
 	const notifyWakeup = (source: string, jobId: string) => {
@@ -528,6 +580,8 @@ export default function (pi: ExtensionAPI) {
 		job.finishedAt = null;
 		job.exitCode = null;
 		job.errorMessage = null;
+		job.retryable = false;
+		job.failureKind = null;
 		job.stopRequested = false;
 		writeJsonAtomic(job.metaPath, serializeMeta(job));
 
@@ -542,6 +596,7 @@ export default function (pi: ExtensionAPI) {
 			try {
 				const ev = JSON.parse(line);
 				if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
+					job.toolCalls += 1;
 					job.lastTool = ev.toolName;
 					writeJsonAtomic(job.metaPath, serializeMeta(job));
 				} else if (ev?.type === "message_end" && ev?.message?.role === "assistant") {
@@ -590,12 +645,24 @@ export default function (pi: ExtensionAPI) {
 			stderrStream.end();
 
 			job.child = null;
-			job.status = job.stopRequested ? "stopped" : state;
 			job.exitCode = code;
 			job.finishedAt = Date.now() / 1000;
 			if (errMsg && !job.errorMessage) job.errorMessage = errMsg;
-			if (job.status === "failed" && !job.errorMessage && stderrTail.trim()) {
+			if (state === "failed" && !job.errorMessage && stderrTail.trim()) {
 				job.errorMessage = stderrTail.trim().slice(-600);
+			}
+			if (job.stopRequested) {
+				job.status = "stopped";
+				job.retryable = false;
+				job.failureKind = null;
+			} else if (state === "failed" && isRateLimitedRetryableError(job.errorMessage, stderrTail, job.toolCalls)) {
+				job.status = "rate_limited_retryable";
+				job.retryable = true;
+				job.failureKind = "infrastructure_rate_limit";
+			} else {
+				job.status = state;
+				job.retryable = false;
+				job.failureKind = null;
 			}
 
 			const meta = serializeMeta(job);
@@ -604,9 +671,10 @@ export default function (pi: ExtensionAPI) {
 
 			if (!shuttingDown && !job.stopRequested) {
 				const preview = (job.finalOutput || job.errorMessage || "(no assistant text output)").slice(0, 2500);
+				const retryTag = job.retryable ? " retryable=true failure_kind=infrastructure_rate_limit" : "";
 				const content =
-					`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=${job.status} ` +
-					`exit_code=${job.exitCode ?? "null"} turns=${job.turns} elapsed=${meta.elapsed_sec}s ` +
+					`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=${job.status}${retryTag} ` +
+					`exit_code=${job.exitCode ?? "null"} turns=${job.turns} tool_calls=${job.toolCalls} elapsed=${meta.elapsed_sec}s ` +
 					`workdir=${job.workdir}${job.gpu ? ` gpu=${job.gpu}` : ""}\n` +
 					`session=${job.sessionPath} log=${job.logPath}\n` +
 					`--- final output ---\n${preview}`;
@@ -746,6 +814,9 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			const rateLimited = checkConcurrencyLimit();
+			if (rateLimited) return rateLimited;
+
 			const root = resolveSubagentsRoot();
 			const jobId = `sub-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
 			const jobDir = path.join(root, jobId);
@@ -792,10 +863,13 @@ export default function (pi: ExtensionAPI) {
 				finishedAt: null,
 				exitCode: null,
 				turns: 0,
+				toolCalls: 0,
 				round: 1,
 				lastTool: null,
 				finalOutput: "",
 				errorMessage: null,
+				retryable: false,
+				failureKind: null,
 				child: null,
 				timeoutTimer: null,
 				stopRequested: false,
@@ -943,6 +1017,9 @@ export default function (pi: ExtensionAPI) {
 					details: payload,
 				};
 			}
+
+			const rateLimited = checkConcurrencyLimit();
+			if (rateLimited) return rateLimited;
 
 			job.round += 1;
 			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;

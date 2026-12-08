@@ -19,8 +19,8 @@ import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
-const MAX_NOTES_BYTES = 6144;
-const MAX_FALSIFIED_BYTES = 4096;
+const MAX_NOTES_CHARS = 6144;
+const MAX_FALSIFIED_CHARS = 4096;
 
 function getHostSockPath(): string {
 	return process.env.GEN2_HOST_SOCK || "/run/rsi/host.sock";
@@ -65,24 +65,24 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 	});
 }
 
-function readTailBytes(filePath: string, maxBytes: number): string {
+function readTailChars(filePath: string, maxChars: number): string {
 	try {
 		if (!fs.existsSync(filePath)) return "";
-		const raw = fs.readFileSync(filePath, "utf-8");
-		if (Buffer.byteLength(raw, "utf-8") <= maxBytes) return raw.trim();
-		const buf = Buffer.from(raw, "utf-8");
-		return "...(truncated head)...\n" + buf.subarray(buf.length - maxBytes).toString("utf-8").replace(/^\uFFFD/, "").trim();
+		const raw = fs.readFileSync(filePath, "utf-8").trim();
+		const chars = Array.from(raw);
+		if (chars.length <= maxChars) return raw;
+		return "...(truncated head)...\n" + chars.slice(chars.length - maxChars).join("").trim();
 	} catch {
 		return "";
 	}
 }
 
 function readFalsifiedLedger(falsifiedPath = "/work/FALSIFIED.md"): string {
-	return readTailBytes(falsifiedPath, MAX_FALSIFIED_BYTES);
+	return readTailChars(falsifiedPath, MAX_FALSIFIED_CHARS);
 }
 
 function readNotesTail(notesPath = "/work/NOTES.md"): string {
-	return readTailBytes(notesPath, MAX_NOTES_BYTES);
+	return readTailChars(notesPath, MAX_NOTES_CHARS);
 }
 
 async function buildPreservedStateBlock(): Promise<string> {

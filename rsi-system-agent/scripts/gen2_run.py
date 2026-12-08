@@ -110,6 +110,7 @@ from integrations.gen2_thin.profile import (
     DEFAULT_ALT_WORKER_MODEL,
     DEFAULT_ALT_WORKER_ORIGIN,
     DEFAULT_ALT_WORKER_QUOTA_URL,
+    DEFAULT_MAX_CONCURRENT_SUBAGENTS,
     GPU_BORROW_MODES,
     LOCKED_DR_PROVIDER,
     SCHEMA_VERSION as PROFILE_SCHEMA_VERSION,
@@ -162,15 +163,64 @@ _RULES_WRITE_BAN_PATTERNS = (
     "do not attempt platform writes",
     "auto-submission is disabled",
     "禁止线上提交",
+    "禁止平台提交",
+    "禁用平台提交",
 )
 
 
-def _contract_forbids_platform_submission(task, *, rules_path: Path | str | None = None, rules_text: str | None = None) -> str | None:
-    """Return a non-empty reason when contract or rules.md forbids online Kaggle platform submissions."""
+def _extract_mapping_or_attr(obj, name: str, default=None):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _contract_forbids_platform_submission(
+    task,
+    *,
+    profile: dict | None = None,
+    rules_path: Path | str | None = None,
+    rules_text: str | None = None,
+) -> str | None:
+    """Return a non-empty reason when contract/profile JSON flags (or legacy rules.md) forbid online submissions."""
+    # 1. Structured JSON boolean switches in contract / task take first priority.
     if task is not None:
-        if getattr(task, "platform_submissions_disabled", False) is True or getattr(task, "online_submit_allowed", None) is False:
-            reason = str(getattr(task, "platform_submissions_disabled_reason", "") or "").strip()
-            return reason or "contract marks platform_submissions_disabled=true / online_submit_allowed=false"
+        if (
+            _extract_mapping_or_attr(task, "platform_submissions_disabled", False) is True
+            or _extract_mapping_or_attr(task, "online_submit_allowed", None) is False
+            or _extract_mapping_or_attr(task, "enable_platform", None) is False
+        ):
+            reason = str(_extract_mapping_or_attr(task, "platform_submissions_disabled_reason", "") or "").strip()
+            return reason or "contract marks platform_submissions_disabled=true / enable_platform=false"
+        sub_block = _extract_mapping_or_attr(task, "submission", None)
+        if isinstance(sub_block, dict) and (
+            sub_block.get("platform_submissions_disabled") is True
+            or sub_block.get("online_submit_allowed") is False
+            or sub_block.get("enable_platform") is False
+        ):
+            reason = str(sub_block.get("platform_submissions_disabled_reason") or "").strip()
+            return reason or "contract submission block disables platform submissions"
+
+    # 2. Structured JSON boolean switches in declarative launch profile.
+    if isinstance(profile, dict):
+        if (
+            profile.get("platform_submissions_disabled") is True
+            or profile.get("online_submit_allowed") is False
+            or profile.get("enable_platform") is False
+        ):
+            reason = str(profile.get("platform_submissions_disabled_reason") or "").strip()
+            return reason or "profile marks platform_submissions_disabled=true / enable_platform=false"
+        prof_sub = profile.get("submission")
+        if isinstance(prof_sub, dict) and (
+            prof_sub.get("platform_submissions_disabled") is True
+            or prof_sub.get("online_submit_allowed") is False
+            or prof_sub.get("enable_platform") is False
+        ):
+            reason = str(prof_sub.get("platform_submissions_disabled_reason") or "").strip()
+            return reason or "profile submission block disables platform submissions"
+
+    # 3. Read-only fallback compatibility for legacy task packages whose write ban lives only in rules.md.
     text = rules_text
     if text is None and rules_path:
         try:
@@ -427,6 +477,7 @@ def render_run_opening(
     has_assets=False,
     has_prior_art=False,
     has_dr=False,
+    dr_providers=(LOCKED_DR_PROVIDER,),
     has_egress=False,
     egress_allow_public=False,
     goal_text=None,
@@ -434,6 +485,8 @@ def render_run_opening(
     has_gpu_borrow=False,
     gpu_borrow_mode="dedicated",
     gpu_borrow_allow_idle_serving=False,
+    eval_needs_oof=False,
+    eval_needs_test_pred=False,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
     return opening(
@@ -454,6 +507,7 @@ def render_run_opening(
         has_assets=has_assets,
         has_prior_art=has_prior_art,
         has_dr=has_dr,
+        dr_providers=dr_providers,
         has_egress=has_egress,
         egress_allow_public=egress_allow_public,
         goal_text=goal_text,
@@ -461,6 +515,8 @@ def render_run_opening(
         has_gpu_borrow=has_gpu_borrow,
         gpu_borrow_mode=gpu_borrow_mode,
         gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle_serving,
+        eval_needs_oof=eval_needs_oof,
+        eval_needs_test_pred=eval_needs_test_pred,
     )
 
 
@@ -585,6 +641,7 @@ def apply_profile_to_args(args, profile: dict):
     args.subagent_api_style = mr["subagent_api_style"]
     args.subagent_thinking = mr.get("subagent_thinking")
     args.subagent_name = mr["subagent_name"]
+    args.max_concurrent_subagents = int(mr.get("max_concurrent_subagents") or DEFAULT_MAX_CONCURRENT_SUBAGENTS)
     args.quota_policy = mr["quota_policy"]
     args.quota_limit = float(mr["quota_limit"])
     args.vision = mr.get("vision")
@@ -893,7 +950,9 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             allow_main_account_explicit_ack=bool(getattr(args, "allow_main_account_explicit_ack", False)),
             line="kaggle-live",
         )
-    sub_ban_reason = _contract_forbids_platform_submission(eff_task, rules_path=getattr(args, "rules", None))
+    sub_ban_reason = _contract_forbids_platform_submission(
+        eff_task, profile=profile, rules_path=getattr(args, "rules", None)
+    )
     if sub_ban_reason is not None:
         if sub_resolved.get("effective_enabled") or sub_resolved.get("enabled"):
             raise ValueError(f"platform_submissions_disabled_by_contract: {sub_ban_reason}")
@@ -1301,7 +1360,9 @@ def setup(args, run, private, box):
     rules = Path(private_file(args.rules)).read_text() if args.rules else ""
     if not rules:
         raise ValueError("Kaggle requires frozen competition rules")
-    ban_reason = _contract_forbids_platform_submission(task, rules_path=args.rules, rules_text=rules)
+    ban_reason = _contract_forbids_platform_submission(
+        task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
+    )
     if ban_reason is not None and (controls_pre["submission"]["effective_enabled"] or getattr(args, "enable_platform", False)):
         raise ValueError(f"platform_submissions_disabled_by_contract: {ban_reason}")
     platform_cfg_out = dict(judge_config)
@@ -1871,6 +1932,7 @@ def build_launch_policy(
         "subagent_model": subagent_model,
         "subagent_thinking": subagent_thinking,
         "subagent_name": args.subagent_name if subagent_model else None,
+        "max_concurrent_subagents": int(getattr(args, "max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS) or DEFAULT_MAX_CONCURRENT_SUBAGENTS),
         "extensions": list(extensions),
         "auth_header": args.auth_header,
         "quota_policy": args.quota_policy,
@@ -2238,6 +2300,13 @@ def _run_impl(args, *, stop_event: Event):
         has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
         public_research_allowed = bool(controls.get("public_research_allowed", False))
         has_platform = bool(binding and sub_ctrl["effective_enabled"])
+        if has_platform and _contract_forbids_platform_submission(
+            binding.task if binding else None,
+            profile=getattr(args, "_profile", None),
+            rules_path=getattr(args, "rules", None),
+            rules_text=rules,
+        ) is not None:
+            has_platform = False
         alt_worker_warnings: list[str] = []
         alt_worker_route = resolve_alt_worker_route(controls, run_id=run.name, warnings=alt_worker_warnings)
         if alt_worker_route is None and (controls.get("alt_worker") or {}).get("enabled"):
@@ -2261,7 +2330,7 @@ def _run_impl(args, *, stop_event: Event):
             include_public_research=public_research_allowed,
         )
         using_skills_v2 = is_using_skills_v2(resolved_skills)
-        write_gm_memo = not using_skills_v2
+        write_gm_memo = False
         goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
         has_prior_art = bool(public_research_allowed and eff_prior_art_dir.is_dir())
         if alt_worker_route is not None and not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
@@ -2369,6 +2438,9 @@ def _run_impl(args, *, stop_event: Event):
             if alt_worker_route is not None
             else None
         )
+        eval_needs_oof = bool(binding is not None and binding.task.type in ("csv", "type_c"))
+        eval_needs_test_pred = bool(binding is not None and binding.task.type in ("csv", "type_c"))
+        dr_providers = (_normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider")),)
         if not existing:
             if has_tree:
                 shutil.copy2(args.tree, public / "TREE.md")
@@ -2388,6 +2460,7 @@ def _run_impl(args, *, stop_event: Event):
                     has_assets=has_assets,
                     has_prior_art=has_prior_art,
                     has_dr=has_dr,
+                    dr_providers=dr_providers,
                     has_egress=has_egress,
                     egress_allow_public=egress_allow_public,
                     goal_text=goal_text,
@@ -2395,6 +2468,8 @@ def _run_impl(args, *, stop_event: Event):
                     has_gpu_borrow=has_gpu_borrow,
                     gpu_borrow_mode=gpu_borrow_mode,
                     gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
+                    eval_needs_oof=eval_needs_oof,
+                    eval_needs_test_pred=eval_needs_test_pred,
                 ),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
@@ -2426,6 +2501,7 @@ def _run_impl(args, *, stop_event: Event):
             "subagent_model": subagent_model,
             "subagent_thinking": subagent_thinking,
             "subagent_name": args.subagent_name if subagent_model else None,
+            "max_concurrent_subagents": int(getattr(args, "max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS) or DEFAULT_MAX_CONCURRENT_SUBAGENTS),
             "subagent_upstream": subagent_route["upstream"] if subagent_route else "inherit",
             "subagent_api": subagent_route["api"] if subagent_route else None,
             "allowed_models": list(pi.configured_models()),
@@ -2530,7 +2606,12 @@ def _run_impl(args, *, stop_event: Event):
                 t0 = {**t0, "dev_score": t0_dev_score}
         bridge = None
         allow_test_account_final = False
-        sub_ban_reason = _contract_forbids_platform_submission(binding.task if binding else None, rules_path=getattr(args, "rules", None), rules_text=rules)
+        sub_ban_reason = _contract_forbids_platform_submission(
+            binding.task if binding else None,
+            profile=getattr(args, "_profile", None),
+            rules_path=getattr(args, "rules", None),
+            rules_text=rules,
+        )
         if sub_ban_reason is not None and (sub_ctrl["effective_enabled"] or getattr(args, "enable_platform", False)):
             raise ValueError(f"platform_submissions_disabled_by_contract: {sub_ban_reason}")
         ordered_accounts = list(sub_ctrl["accounts"]) if (sub_ctrl["effective_enabled"] and sub_ban_reason is None) else []
@@ -2706,7 +2787,10 @@ def _run_impl(args, *, stop_event: Event):
         contract = _resolve_gpu_contract(binding.task.gpu_contract if binding else None, args)
         resolve_worker(args.worker, contract=contract, gpu=args.gpu, ledger=ledger)
         consumer = submissions.start()
-        director_extra_env = {"GEN2_ALT_WORKER_TOKEN": alt_worker_token} if alt_worker_token else None
+        max_conc_subagents = int(getattr(args, "max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS) or DEFAULT_MAX_CONCURRENT_SUBAGENTS)
+        director_extra_env = {"GEN2_MAX_CONCURRENT_SUBAGENTS": str(max_conc_subagents)}
+        if alt_worker_token:
+            director_extra_env["GEN2_ALT_WORKER_TOKEN"] = alt_worker_token
         runner = None
         try:
             with thin_box_sockets(sockets, args.worker) as (worker_sockets, tunnel):
@@ -2890,7 +2974,9 @@ def preflight_only(args, *, clock=time.time) -> dict:
         errors.append(f"worker/gpu check failed: {exc}")
 
     if task is not None:
-        sub_ban_reason = _contract_forbids_platform_submission(task, rules_path=args.rules, rules_text=rules)
+        sub_ban_reason = _contract_forbids_platform_submission(
+            task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
+        )
         if sub_ban_reason is not None and (sub_ctrl["effective_enabled"] or sub_ctrl.get("enabled") or getattr(args, "enable_platform", False)):
             errors.append(f"platform_submissions_disabled_by_contract: {sub_ban_reason}")
         ordered_accounts = list(sub_ctrl["accounts"]) if (sub_ctrl["effective_enabled"] and sub_ban_reason is None) else []
@@ -3089,7 +3175,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
         errors.append(f"skills invalid: {exc}")
         resolved_skills = ()
     using_skills_v2 = is_using_skills_v2(resolved_skills)
-    write_gm_memo = not using_skills_v2
+    write_gm_memo = False
     goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
     has_prior_art = bool(public_research_allowed and eff_prior_art_dir.is_dir())
     runtime_extensions = resolve_runtime_extensions()
@@ -3108,7 +3194,13 @@ def preflight_only(args, *, clock=time.time) -> dict:
     has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
     has_assets = bool(args.mode == "live")
     has_gpu_borrow = bool(args.mode == "live" and not getattr(args, "dry_run", False))
-    has_platform = bool((binding is not None or task is not None) and sub_ctrl["effective_enabled"])
+    preflight_sub_ban = _contract_forbids_platform_submission(
+        task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
+    )
+    has_platform = bool((binding is not None or task is not None) and sub_ctrl["effective_enabled"] and preflight_sub_ban is None)
+    eval_needs_oof = bool(task is not None and task.type in ("csv", "type_c"))
+    eval_needs_test_pred = bool(task is not None and task.type in ("csv", "type_c"))
+    dr_providers = (_normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider")),)
     alt_worker_info = (
         (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
         if alt_worker_route is not None
@@ -3223,6 +3315,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             has_assets=has_assets,
             has_prior_art=has_prior_art,
             has_dr=has_dr,
+            dr_providers=dr_providers,
             has_egress=has_egress,
             egress_allow_public=egress_allow_public,
             goal_text=goal_text,
@@ -3230,6 +3323,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
             has_gpu_borrow=has_gpu_borrow,
             gpu_borrow_mode=gpu_borrow_mode,
             gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
+            eval_needs_oof=eval_needs_oof,
+            eval_needs_test_pred=eval_needs_test_pred,
         )
 
     return redact_policy_for_output({
@@ -3361,6 +3456,8 @@ def build_parser():
                         help="Thinking level for preconfigured subagent worker (defaults to --thinking)")
     parser.add_argument("--subagent-name", default="sol-worker",
                         help="Preconfigured Pi subagent profile name (default: sol-worker)")
+    parser.add_argument("--max-concurrent-subagents", type=int, default=DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+                        help=f"Maximum concurrent Pi subagents allowed by async-subagent extension (default: {DEFAULT_MAX_CONCURRENT_SUBAGENTS})")
     parser.add_argument("--no-subagent", action="store_true",
                         help="Disable Pi subagent extension even if model_budget specifies subagent_model")
     parser.add_argument("--alt-worker", action=argparse.BooleanOptionalAction, default=None,
@@ -3477,6 +3574,8 @@ def parse_and_validate_args(argv=None):
         parser.error("--dr-timeout must be positive")
     if args.dr_min_remaining < 0:
         parser.error("--dr-min-remaining must be nonnegative")
+    if args.max_concurrent_subagents is None or args.max_concurrent_subagents <= 0 or args.max_concurrent_subagents > 64:
+        parser.error("--max-concurrent-subagents must be an integer between 1 and 64")
     if args.subagent_upstream == "gateway":
         if args.no_subagent:
             parser.error("--subagent-upstream gateway cannot be combined with --no-subagent")

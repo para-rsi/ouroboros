@@ -220,7 +220,7 @@ def test_sol_worker_short_card_and_alt_worker_profile(tmp_path):
     sol_md = (pub / "agents/sol-worker.md").read_text(encoding="utf-8")
     body = sol_md.split("---", 2)[2].strip()
     # Short card section itself is strictly <= 400 chars
-    card_body = body.split("\n\nWorkspace:")[0].strip()
+    card_body = body.split("\n\n工作区：")[0].strip()
     assert len(card_body) <= 400
     assert "Zero NIST" in card_body
 
@@ -693,10 +693,10 @@ def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
         has_gm_memo=True,
         has_search=True,
     )
-    assert opening_v2.startswith("# GOAL")
+    assert opening_v2.startswith("# 目标")
     assert "/inputs/gen2/GM_MEMO.md" not in opening_v2
-    assert "/inputs/gen2/GM_MEMO.md" in opening_v1
-    assert not opening_v1.startswith("# GOAL")
+    assert "/inputs/gen2/GM_MEMO.md" not in opening_v1
+    assert not opening_v1.startswith("# 目标")
     for tool_marker in ("rsi search", "rsi fetch", "rsi paper", "rsi asset search", "prior_art_search.py", "rsi dr submit", "alt-worker"):
         assert tool_marker in opening_v2
 
@@ -728,14 +728,14 @@ def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
     pi = Pi("gpt-6.2-astra", "openai-responses", 272000, 16384, subagent_model="gpt-6.2-sol")
     pi.configure(pub, opening_v2, write_gm_memo=False, goal_text=DEFAULT_GOAL_TEXT, rules_summary="Zero NIST; offline inference only.")
     sol_text = (pub / "agents/sol-worker.md").read_text(encoding="utf-8")
-    short_card = sol_text.split("---", 2)[2].strip().split("\n\nWorkspace:")[0].strip()
+    short_card = sol_text.split("---", 2)[2].strip().split("\n\n工作区：")[0].strip()
     assert 80 <= len(short_card) <= 400
     assert "Zero NIST" in short_card
 
-    # Case 4: Compaction FALSIFIED.md (4096 B) + NOTES.md (6144 B) + async-subagent director_only
+    # Case 4: Compaction FALSIFIED.md (4096 chars) + NOTES.md (6144 chars) + async-subagent director_only
     compaction_ts = (REPO / "integrations/gen2_thin/pi_extensions/headless-compaction.ts").read_text(encoding="utf-8")
-    assert "MAX_NOTES_BYTES = 6144" in compaction_ts
-    assert "MAX_FALSIFIED_BYTES = 4096" in compaction_ts
+    assert "MAX_NOTES_CHARS = 6144" in compaction_ts
+    assert "MAX_FALSIFIED_CHARS = 4096" in compaction_ts
     assert "/work/FALSIFIED.md" in compaction_ts
     assert "### /work/FALSIFIED.md (Preserved Falsified Ledger)" in compaction_ts
 

@@ -400,7 +400,7 @@ def test_extensions_staged_readonly_and_wired_in_pi_argv_and_opening(tmp_path):
         has_async_runtime=True,
     )
     assert "subagent_start" in prompt and "subagent_send" in prompt and "isolate_workdir" in prompt
-    assert "bg_start" in prompt and "pushed automatically" in prompt
+    assert "bg_start" in prompt and "自动推送" in prompt
 
 
 def test_headless_compaction_static_contract_settings_json_and_subagent_restart_msg(tmp_path):

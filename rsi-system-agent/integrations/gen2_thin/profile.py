@@ -44,6 +44,7 @@ DEFAULT_ALT_WORKER_QUOTA_URL = "http://127.0.0.1:8789/v1/quota"
 DEFAULT_ALT_WORKER_MAX_CALLS = 3
 DEFAULT_ALT_WORKER_MAX_CONCURRENT = 1
 DEFAULT_ALT_WORKER_MIN_CREDITS = 3000
+DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6
 LOCKED_DR_PROVIDER = "chatgpt"
 ALLOWED_ALT_WORKER_KEY_DIRS = (
     "~/.config/phanthy-local-api",
@@ -202,6 +203,7 @@ _MODEL_ROUTING_KEYS = frozenset({
     "subagent_api_style",
     "subagent_thinking",
     "subagent_name",
+    "max_concurrent_subagents",
     "quota_policy",
     "quota_limit",
     "vision",
@@ -269,6 +271,9 @@ _SUBMISSION_KEYS = frozenset({
     "enabled",
     "accounts",
     "allow_main_account_explicit_ack",
+    "platform_submissions_disabled",
+    "platform_submissions_disabled_reason",
+    "enable_platform",
 })
 _POST_RUN_KEYS = frozenset({
     "auto_u_local",
@@ -843,6 +848,12 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     if subagent_thinking is not None and subagent_thinking not in THINKING_LEVELS:
         raise ValueError(f"model_routing.subagent_thinking must be one of {THINKING_LEVELS}, got {subagent_thinking!r}")
     subagent_name = _opt_str(raw_mr.get("subagent_name"), "model_routing.subagent_name") or "sol-worker"
+    max_concurrent_subagents = _require_int(
+        raw_mr.get("max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS),
+        "model_routing.max_concurrent_subagents",
+        min_val=1,
+        max_val=64,
+    )
     if subagent_enabled and not subagent_model:
         raise ValueError("model_routing.subagent_model is required when subagent_enabled=true")
     if subagent_upstream == "gateway":
@@ -880,6 +891,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "subagent_api_style": subagent_api_style,
         "subagent_thinking": subagent_thinking if subagent_enabled else None,
         "subagent_name": subagent_name,
+        "max_concurrent_subagents": max_concurrent_subagents,
         "quota_policy": quota_policy,
         "quota_limit": quota_limit,
         "vision": vision,
@@ -1180,6 +1192,19 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     raw_sub = _require_dict(doc["submission"], "submission")
     _reject_unknown_keys(raw_sub, _SUBMISSION_KEYS, "submission")
     sub_enabled = _require_bool(raw_sub.get("enabled", False), "submission.enabled")
+    sub_disabled = _require_bool(
+        raw_sub.get("platform_submissions_disabled", False),
+        "submission.platform_submissions_disabled",
+    )
+    sub_enable_platform = _opt_bool(raw_sub.get("enable_platform"), "submission.enable_platform")
+    sub_disabled_reason = _opt_str(
+        raw_sub.get("platform_submissions_disabled_reason"),
+        "submission.platform_submissions_disabled_reason",
+    )
+    if sub_disabled or sub_enable_platform is False:
+        reason = sub_disabled_reason or "profile marks submission.platform_submissions_disabled=true / enable_platform=false"
+        if sub_enabled:
+            raise ValueError(f"platform_submissions_disabled_by_contract: {reason}")
     sub_ack = _require_bool(
         raw_sub.get("allow_main_account_explicit_ack", False),
         "submission.allow_main_account_explicit_ack",
@@ -1190,6 +1215,14 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         allow_main_account_explicit_ack=sub_ack,
         line=line,
     )
+    if sub_disabled or sub_enable_platform is False:
+        submission["effective_enabled"] = False
+        submission["enabled"] = False
+        submission["accounts"] = []
+        submission["platform_submissions_disabled"] = True
+        submission["platform_submissions_disabled_reason"] = (
+            sub_disabled_reason or "profile marks submission.platform_submissions_disabled=true / enable_platform=false"
+        )
     if line == "kaggle-live" and submission["effective_enabled"] and not target["platform_config_path"]:
         raise ValueError("target.platform_config_path is required when submission.enabled=true and accounts is non-empty")
 
@@ -1268,6 +1301,7 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
     copy = json.loads(json.dumps(policy))
     copy.setdefault("gpu_borrow_mode", "dedicated")
     copy.setdefault("gpu_borrow_allow_idle_serving", False)
+    copy.setdefault("max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS)
     if "gpu_borrow_share_scope" not in copy:
         copy["gpu_borrow_share_scope"] = (
             "idle_serving_only" if bool(copy.get("gpu_borrow_allow_idle_serving", False)) else "empty_only"

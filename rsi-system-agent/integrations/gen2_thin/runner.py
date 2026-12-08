@@ -477,21 +477,17 @@ class Runner:
         best = (
             f"{champ['dev_score']:.6g}"
             if isinstance(champ, dict) and isinstance(champ.get("dev_score"), (int, float))
-            else "none"
+            else "无"
         )
         scored = int((status.get("eval_queue") or {}).get("scored", 0))
         if getattr(self.host, "early_finish", "allow") == "deny":
             return (
-                f"Status update: {mins}m remaining before the research deadline "
-                f"(best dev: {best}; scored evals: {scored}). "
-                f"early_finish=deny is active for this run (remaining {mins} min). "
-                "Continue from /work/NOTES.md and /work/FALSIFIED.md."
+                f"进度更新：距研究截止还剩 {mins} 分钟（当前最佳 dev：{best}；已评分 eval：{scored}）。"
+                f"本场 `early_finish=deny`（剩余 {mins} 分钟），请从 `/work/NOTES.md` 与 `/work/FALSIFIED.md` 继续迭代。"
             )
         return (
-            f"Status update: {mins}m remaining before the research deadline "
-            f"(best dev: {best}; scored evals: {scored}). "
-            "Continue from /work/NOTES.md and /work/FALSIFIED.md, "
-            "or run `rsi finish --reason '...'` to stop early."
+            f"进度更新：距研究截止还剩 {mins} 分钟（当前最佳 dev：{best}；已评分 eval：{scored}）。"
+            "请从 `/work/NOTES.md` 与 `/work/FALSIFIED.md` 继续迭代，或执行 `rsi finish --reason '...'` 提前结束。"
         )
 
     def _is_cpu_dynamic_borrow(self) -> bool:

@@ -77,7 +77,7 @@ def test_traffic_opening_includes_contract_metric_and_rsi_cli_reference(tmp_path
     assert "rsi env freeze" in prompt
     assert "rsi finish" in prompt
     assert "IEEE TrafficFlowBench Contract" in prompt
-    assert "headless session" in prompt
+    assert "## 会话契约" in prompt
 
 
 # ==============================================================================
@@ -380,7 +380,7 @@ def test_headless_resume_on_same_session_file_then_agent_finish(tmp_path):
 
     # Continuation prompt must be strictly neutral clock/score + rsi finish escape hatch (ZERO research hints)
     cont_prompt = cmd2[-1]
-    assert "remaining before the research deadline" in cont_prompt
+    assert "距研究截止还剩" in cont_prompt
     assert "0.9312" in cont_prompt
     assert "rsi finish" in cont_prompt
 

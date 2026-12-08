@@ -260,13 +260,11 @@ def test_opening_md_objective_gpu_borrow_docs_and_resume_policy_drift(tmp_path: 
         gpu_borrow_mode="cpu_dynamic_borrow",
         gpu_borrow_allow_idle_serving=True,
     )
-    assert "CPU-only" in text_cpu_true
+    assert "纯 CPU" in text_cpu_true
     assert "rsi gpu probe" in text_cpu_true
     assert "rsi gpu run --mem-gib <N>" in text_cpu_true
-    assert "--allow-idle-serving|--no-allow-idle-serving" in text_cpu_true
-    assert "PYTORCH_ALLOC_CONF" in text_cpu_true
-    assert "per_process_memory_fraction" in text_cpu_true
-    assert "single-process PyTorch allocator" in text_cpu_true
+    assert "rsi gpu --switch" not in text_cpu_true
+    assert "--switch <UUID|auto|cpu>" not in text_cpu_true
     assert "allow_idle_serving=true" in text_cpu_true
 
     text_ded_false = opening(
@@ -280,7 +278,8 @@ def test_opening_md_objective_gpu_borrow_docs_and_resume_policy_drift(tmp_path: 
         gpu_borrow_mode="dedicated",
         gpu_borrow_allow_idle_serving=False,
     )
-    assert "Main container starts CPU-only" not in text_ded_false
+    assert "主容器纯 CPU" not in text_ded_false
+    assert "--switch <UUID|auto|cpu>" in text_ded_false
     assert "allow_idle_serving=false" in text_ded_false
 
     text_replay = opening(
@@ -425,9 +424,10 @@ def test_kaggle_preflight_only_cpu_dynamic_borrow_passes_without_whole_gpu_and_d
     assert out_cpu["resolved_policy"]["gpus"] == 0
     assert out_cpu["resolved_policy"]["gpu_borrow_mode"] == "cpu_dynamic_borrow"
     assert out_cpu["resolved_policy"]["gpu_borrow_allow_idle_serving"] is True
-    assert "Main container starts CPU-only" in out_cpu["opening_md_preview"]
+    assert "主容器纯 CPU" in out_cpu["opening_md_preview"]
     assert "rsi gpu probe" in out_cpu["opening_md_preview"]
     assert "rsi gpu run --mem-gib <N>" in out_cpu["opening_md_preview"]
+    assert "--switch <UUID|auto|cpu>" not in out_cpu["opening_md_preview"]
     assert "allow_idle_serving=true" in out_cpu["opening_md_preview"]
 
     # 2. Dedicated mode on gpu224 against 60G contract STILL fails (0 regression!)

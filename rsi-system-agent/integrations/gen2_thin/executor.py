@@ -52,26 +52,26 @@ def pi_extensions_sha256(extension_paths=(), *, staged_dir: Path | None = None) 
         if candidate.is_file():
             hashes[p.name] = sha256(candidate.read_bytes()).hexdigest()
     return hashes
-RESUME = ("Continue the unfinished work in this saved session. Read /work/NOTES.md and use the existing "
-          "evaluation receipts and checkpoints.")
-
-GM_MEMO_TEXT = """# Research Discipline Memo (Read-Only Reference)
-
-Concise empirical practices from competitive ML and multi-competition reviews:
-
-1. **Diagnose before editing**: Inspect the data contract, baseline residuals, and slice error breakdown (`by_corridor` / `by_regime` or domain groups) to identify the largest denominator error before proposing changes.
-2. **Mechanism over micro-tuning**: Prioritize genuinely distinct mechanisms (new spatio-temporal features, loss/target formulation, GPU-trained neural models or heterogeneous model families such as LightGBM / MLP / Conv / U-Net, domain physics/structure) over 3+ consecutive narrow hyperparameter tweaks of the same model.
-3. **Respect runtime & inference cost**: Keep inference fast and within delivery/judge runtime constraints; verify what libraries and hardware the isolated judge actually supports before training or exporting weights.
-4. **Metric-aligned post-processing & low-correlation diversity**: Before the research deadline, consider combining genuinely different model families (not near-duplicate seeds/hyperparams) and metric-aligned post-processing/calibration, verified strictly on the same validation split without leakage.
-"""
+RESUME = "继续当前已保存会话的未完成工作。先读 `/work/NOTES.md` 与 `/work/FALSIFIED.md`，复用已有评测回执与检查点。"
 
 DEFAULT_GOAL_TEXT = (
-    "# GOAL\n\n"
+    "# 目标\n\n"
     "在赛规、时间与预算内，争取最大的真实评分提升，并在未见任务上复现。"
     "始终保留已验证最佳版本的交付产物与复验方法。冷启动时尽早验证最简保底。"
     "研究路线由你决定，可重建、嫁接或引入获准的新模型与依赖。接近上限时，可靠的小幅收益也值得保留。"
     "你负责核查数据来源、代码与模型许可、评测隔离、提交授权和交付形式，宿主检查只作最后保障。\n"
 )
+
+
+def _normalize_goal_heading(goal_text: str | None) -> str:
+    if not isinstance(goal_text, str) or not goal_text.strip():
+        return ""
+    stripped = goal_text.strip()
+    if stripped == "# GOAL":
+        return "# 目标"
+    if stripped.startswith("# GOAL\n"):
+        return "# 目标" + stripped[len("# GOAL"):]
+    return stripped
 
 
 def _first_goal_sentence(goal_text: str | None) -> str:
@@ -86,14 +86,22 @@ def _first_goal_sentence(goal_text: str | None) -> str:
 
 
 _REDLINE_RULE_RE = re.compile(
-    r"(?:zero\s+nist|strictly\s+forbidden|forbidden|prohibited|must\s+not|do\s+not\s+use|"
-    r"严禁|禁止|不得|红线|硬性)",
+    r"(?:zero\s+nist|no\s+nist|strictly\s+forbidden|forbidden|prohibited|must\s+not|do\s+not\s+(?:use|rely|attempt)|"
+    r"never\s+(?:use|leak|touch|submit)|no\s+leakage|zero\s+phase\s+errors?|"
+    r"严禁|禁止|不得|红线|硬性|零\s*nist|禁泄露)",
     re.IGNORECASE,
 )
 _SECONDARY_RULE_RE = re.compile(
-    r"(?:enable_internet\s*[:=]\s*false|offline\s+only|deadline|cutoff|交付|mrr@|submission)",
+    r"(?:enable_internet\s*[:=]\s*false|offline\s+(?:only|kaggle\s+notebook|inference)|"
+    r"status\s*==\s*[\"']pass[\"']|reproducible\s+python|required\s+members|submission\.zip|"
+    r"direct\s+upload|cutoff|交付|mrr@|submission)",
     re.IGNORECASE,
 )
+_METADATA_LINE_RE = re.compile(
+    r"^(?:competition|比赛|赛题|baseline\s+anchor|基线锚点|objective|目标)\s*(?:\([^)]*\))?\s*[:：]",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；])|(?<=[.!?;])\s+")
 
 
 def _clean_rule_line(raw: str) -> str:
@@ -106,7 +114,38 @@ def _clean_rule_line(raw: str) -> str:
     return clean
 
 
-def _compact_rules_summary(rules_text: str | None, max_chars: int = 96) -> str:
+def _split_rule_clauses(clean: str) -> list[str]:
+    if not clean:
+        return []
+    parts = [p.strip(" -:：;；") for p in _SENTENCE_SPLIT_RE.split(clean) if p and p.strip(" -:：;；")]
+    return parts or [clean]
+
+
+def _trim_at_boundary(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…"[:limit]
+    cut = text[: limit - 1]
+    # Prefer cutting on natural word/clause boundary so we never chop an English/ASCII word in half
+    min_keep = max(12, int((limit - 1) * 0.55))
+    boundary = -1
+    for sep in ("；", "。", "，", ";", ",", " ", "、", "：", ":"):
+        pos = cut.rfind(sep)
+        if pos >= min_keep and pos > boundary:
+            boundary = pos
+    if boundary >= min_keep:
+        cut = cut[:boundary]
+    else:
+        # Avoid splitting an ASCII alphanumeric token mid-word when next char continues the word
+        if cut and text[len(cut) : len(cut) + 1].isascii() and text[len(cut) : len(cut) + 1].isalnum():
+            ws = cut.rfind(" ")
+            if ws >= 8:
+                cut = cut[:ws]
+    return cut.rstrip("；;，,。.:：- (（") + "…"
+
+
+def _compact_rules_summary(rules_text: str | None, max_chars: int = 240) -> str:
     if not rules_text or not str(rules_text).strip():
         return "严守赛规、数据/模型许可与评测隔离，禁泄露测试集或改写只读输入。"
     tier1: list[str] = []
@@ -115,39 +154,49 @@ def _compact_rules_summary(rules_text: str | None, max_chars: int = 96) -> str:
     seen: set[str] = set()
     for raw in str(rules_text).splitlines():
         clean = _clean_rule_line(raw)
-        if not clean or clean in seen:
+        if not clean:
             continue
-        seen.add(clean)
-        if _REDLINE_RULE_RE.search(clean):
-            tier1.append(clean)
-        elif _SECONDARY_RULE_RE.search(clean):
-            tier2.append(clean)
-        else:
-            fallback.append(clean)
+        is_meta = bool(_METADATA_LINE_RE.match(clean))
+        clauses = [clean] if is_meta else _split_rule_clauses(clean)
+        for clause in clauses:
+            if not clause or clause in seen:
+                continue
+            seen.add(clause)
+            if _REDLINE_RULE_RE.search(clause):
+                tier1.append(clause)
+            elif not is_meta and _SECONDARY_RULE_RE.search(clause):
+                tier2.append(clause)
+            else:
+                fallback.append(clause)
     ordered = tier1 + tier2 + fallback
     if not ordered:
-        # Fallback if rules file consisted solely of headings
         for raw in str(rules_text).splitlines():
             clean = re.sub(r"^[#>*\-\d.\s]+", "", raw).strip().replace("**", "").replace("`", "")
             if clean:
                 ordered.append(clean)
     lines: list[str] = []
     for item in ordered:
-        candidate = "；".join([*lines, item])
         if not lines:
-            lines.append(item)
-            if len(item) >= max_chars:
+            if len(item) <= max_chars:
+                lines.append(item)
+            else:
+                lines.append(_trim_at_boundary(item, max_chars))
                 break
-        elif len(candidate) <= max_chars:
-            lines.append(item)
         else:
-            remaining = max_chars - len("；".join(lines)) - 1
-            if remaining >= 24 and _REDLINE_RULE_RE.search(item):
-                lines.append(item[: remaining - 1].rstrip("；;，, ") + "…")
-            break
+            candidate = "；".join([*lines, item])
+            if len(candidate) <= max_chars:
+                lines.append(item)
+            else:
+                remaining = max_chars - len("；".join(lines)) - 1
+                if remaining >= 24 and _REDLINE_RULE_RE.search(item):
+                    lines.append(_trim_at_boundary(item, remaining))
+                elif not _REDLINE_RULE_RE.search(item):
+                    continue
+                if max_chars - len("；".join(lines)) < 24:
+                    break
     joined = "；".join(lines)
     if len(joined) > max_chars:
-        joined = joined[: max_chars - 1].rstrip("；;，, ") + "…"
+        joined = _trim_at_boundary(joined, max_chars)
     return joined
 
 
@@ -160,23 +209,16 @@ def build_subagent_short_card(
 ) -> str:
     """Build a self-contained <=400-char discipline card for subagents launched with --no-skills."""
     goal_first = _first_goal_sentence(goal_text)
-    redlines = _compact_rules_summary(rules_summary, max_chars=96)
-    card = (
-        f"目标：{goal_first}\n"
-        f"核心红线：{redlines}\n"
-        "比较与验证口径：在同一起点与同等评测口径下配对验证，改动必须附真实命令输出、精确文件路径与实测指标，未实测不得宣称。\n"
-        f"派工边界：仅完成主控委派子任务，严禁自行调用外部提交或递归调用 {alt_worker_name}；受阻时如实回报证据与边界。"
-    )
+    verify_line = "比较与验证口径：同起点同口径配对验证，以真实命令输出、文件路径与实测指标为准，未测不宣称。"
+    bound_line = f"派工边界：仅执行主控委派任务，禁外部提交或调用 {alt_worker_name}；受阻时如实回报证据。"
+    fixed_len = len(f"目标：{goal_first}\n核心红线：\n{verify_line}\n{bound_line}")
+    rule_budget = max(64, max_chars - fixed_len)
+    redlines = _compact_rules_summary(rules_summary, max_chars=rule_budget)
+    card = f"目标：{goal_first}\n核心红线：{redlines}\n{verify_line}\n{bound_line}"
     if len(card) > max_chars:
-        overflow = len(card) - max_chars
-        shorter_limit = max(24, len(redlines) - overflow - 4)
+        shorter_limit = max(24, rule_budget - (len(card) - max_chars) - 2)
         redlines = _compact_rules_summary(rules_summary, max_chars=shorter_limit)
-        card = (
-            f"目标：{goal_first}\n"
-            f"核心红线：{redlines}\n"
-            "比较与验证口径：同起点同口径配对验证，以真实命令输出、文件路径与实测指标为准，未测不宣称。\n"
-            f"派工边界：仅执行主控委派任务，禁外部提交或调用 {alt_worker_name}；受阻时回报证据。"
-        )
+        card = f"目标：{goal_first}\n核心红线：{redlines}\n{verify_line}\n{bound_line}"
     return card[:max_chars]
 
 
@@ -323,7 +365,8 @@ class Pi:
                 ordered.append(mid)
         return tuple(ordered)
 
-    def configure(self, public, prompt, *, write_gm_memo: bool = True, goal_text: str | None = None, rules_summary: str | None = None):
+    def configure(self, public, prompt, *, write_gm_memo: bool = False, goal_text: str | None = None, rules_summary: str | None = None):
+        del write_gm_memo  # Retired in v3: superseded by Chinese Skills 2.0
         public = Path(public)
         models = [self._model_entry(mid) for mid in self.configured_models()]
         base = "http://127.0.0.1:17889" + ("" if self.api == "anthropic-messages" else "/v1")
@@ -331,12 +374,6 @@ class Pi:
             "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": models}}})
         write_object(public / "settings.json", {"compaction": self.compaction_settings()})
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
-        if write_gm_memo:
-            memo_path = public / "GM_MEMO.md"
-            if memo_path.exists():
-                memo_path.chmod(0o644)
-            memo_path.write_text(GM_MEMO_TEXT, encoding="utf-8")
-            memo_path.chmod(0o444)
         if self.subagent_model or self.alt_worker_model:
             agents_dir = public / "agents"
             agents_dir.mkdir(mode=0o755, exist_ok=True)
@@ -354,13 +391,12 @@ class Pi:
             profile = (
                 "---\n"
                 f"name: {self.subagent_name}\n"
-                f"description: General-purpose coding, EDA, and experiment worker pinned to {self.subagent_model} "
-                "sharing /work, /scratch, GPU, and Host CLI\n"
+                f"description: 通用编码、EDA 与实验执行子代理（绑定 {self.subagent_model}，共享 /work、/scratch、GPU 与 Host CLI）\n"
                 "tools: read, bash, edit, write, find, grep, ls\n"
                 f"model: {model_spec}\n"
                 "---\n\n"
                 f"{short_card}\n\n"
-                "Workspace: `/work`, `/scratch`, `/inputs`, `/development` (Host CLI: `rsi`).\n"
+                "工作区：`/work`、`/scratch`、`/inputs`、`/development`（Host CLI：`rsi`）。\n"
             )
             agent_file = agents_dir / f"{self.subagent_name}.md"
             if agent_file.exists():
@@ -377,8 +413,7 @@ class Pi:
             alt_profile = (
                 "---\n"
                 f"name: {self.alt_worker_name}\n"
-                f"description: Director-only heterogeneous expert advisor pinned to {self.alt_worker_model} "
-                f"(strict cap {cap_note} calls/run; direction selection, breakthrough ideation, or critical critique ONLY)\n"
+                f"description: Director 专属异构专家顾问（绑定 {self.alt_worker_model}，单场硬上限 {cap_note} 次；仅限选方向、破局构想或关键挑刺）\n"
                 "caller_scope: director_only\n"
                 "tools: read, find, grep, ls\n"
                 f"model: {alt_spec}\n"
@@ -386,6 +421,7 @@ class Pi:
                 f"你是 Director 专属限次异构智囊（`{self.alt_worker_model}`，单场硬上限 {cap_note} 次，仅主控可调用）。\n"
                 "适用范围：**仅用于「选方向、破局构想或关键挑刺」**；严禁用于高频写代码、批量调参或常规工程执行。\n"
                 "输出要求：直接基于 `/work/NOTES.md`、`/work/FALSIFIED.md`、数据与日志给出可证伪的高杠杆判断、盲区质疑或机制级替代方案，附具体证据路径与验证判据。\n"
+                "工作区：`/work`、`/scratch`、`/inputs`、`/development`（只读）。\n"
             )
             alt_file = agents_dir / f"{self.alt_worker_name}.md"
             if alt_file.exists():
@@ -432,6 +468,22 @@ class Pi:
         return cmd
 
 
+def _normalize_dr_providers(dr_providers) -> tuple[str, ...]:
+    if dr_providers is None:
+        return ("chatgpt",)
+    if isinstance(dr_providers, str):
+        raw = [p.strip().lower() for p in dr_providers.replace("|", ",").split(",") if p.strip()]
+    else:
+        raw = [str(p).strip().lower() for p in dr_providers if str(p).strip()]
+    seen: list[str] = []
+    for p in raw:
+        if p == "chatgpt_dr":
+            p = "chatgpt"
+        if p and p not in seen:
+            seen.append(p)
+    return tuple(seen) or ("chatgpt",)
+
+
 def opening(
     *,
     rules,
@@ -451,6 +503,7 @@ def opening(
     has_assets=False,
     has_prior_art=False,
     has_dr=False,
+    dr_providers=("chatgpt",),
     has_egress=False,
     egress_allow_public=False,
     goal_text=None,
@@ -458,137 +511,96 @@ def opening(
     has_gpu_borrow=False,
     gpu_borrow_mode="dedicated",
     gpu_borrow_allow_idle_serving=False,
+    eval_needs_oof=False,
+    eval_needs_test_pred=False,
 ):
+    del has_gm_memo  # Retired in v3: superseded by Chinese Skills 2.0
     if early_finish not in ("allow", "deny"):
         raise ValueError(f"early_finish must be 'allow' or 'deny', got {early_finish!r}")
     if gpu_borrow_mode not in ("dedicated", "cpu_dynamic_borrow"):
         raise ValueError(f"gpu_borrow_mode must be 'dedicated' or 'cpu_dynamic_borrow', got {gpu_borrow_mode!r}")
     if early_finish == "deny":
-        exit_clause = (
-            "- You are running autonomously in a headless session until the research deadline. Early exit is disabled "
-            "for this run (`early_finish=deny`); `rsi finish` is ignored and will not end the session — termination "
-            "is governed strictly by the research deadline, model budget exhaustion, or hard infrastructure faults. "
-            "Do not stop to send a conversational progress reply after one step.\n"
-        )
+        exit_clause = "- 自主迭代至截止（`early_finish=deny`），勿停。\n"
     else:
-        exit_clause = (
-            "- You are running autonomously in a headless session until the research deadline. Do not stop to send a "
-            "conversational progress reply after one step — keep using tools to iterate until the deadline "
-            "(`rsi finish` is only for terminating early when explicitly warranted by the run contract).\n"
-        )
-    goal_prefix = f"{goal_text.strip()}\n\n" if (isinstance(goal_text, str) and goal_text.strip()) else ""
+        exit_clause = "- 自主迭代至截止，勿停。\n"
+    norm_goal = _normalize_goal_heading(goal_text)
+    goal_prefix = f"{norm_goal}\n\n" if norm_goal else ""
     instructions = (
         f"{goal_prefix}"
         f"{rules}\n\n"
-        "## Autonomous Session Contract\n"
-        f"- Research stops at Unix time {deadline:.0f} UTC (`rsi status` reports exact remaining seconds).\n"
+        "## 会话契约\n"
+        f"- 截止：Unix `{deadline:.0f}` UTC（`rsi status` 查剩余）。\n"
         f"{exit_clause}"
-        "- **Submission quota and research time are independent resources**: External submission slots (such as MID "
-        "submission quota) and the remaining research time window are separate budgets. Having no new candidate "
-        "currently worth spending a submission slot does NOT mean you should stop researching. Unused research time "
-        "cannot be banked or recovered — preserve your best verified candidate and use the remaining window to carry "
-        "a falsifiable structural or architectural hypothesis through to full verifiable evaluation; whenever "
-        "recording a negative result, document its coverage scope and verification boundary.\n"
-        "- **Concurrency slots & local 429 handling**: When launching parallel subagents, avoid exceeding available "
-        "concurrency slots in a single wave (keep concurrent gateway subagents at `<= 6` arms to reserve headroom "
-        "for the main controller and retries). If a subagent dies early with zero tool calls due to local "
-        "`429 budget_in_flight`, that is an infrastructure concurrency rejection — NOT a scientific negative result; "
-        "wait for slots to free, perform a bounded re-dispatch, and separate infrastructure 429 failures from true "
-        "negative results in `/work/NOTES.md`.\n"
-        f"- Editable start point: `/work/{artifact}` (entry: `{entry}`).\n"
-        "- Maintain `/work/NOTES.md` with hypotheses, measured outcomes, candidate IDs, failure causes, and current best checkpoint; record falsified hypotheses in `/work/FALSIFIED.md` (preserved across context compaction).\n"
+        f"- 起点：`/work/{artifact}`（`{entry}`）；维护 `/work/NOTES.md`、`/work/FALSIFIED.md`。\n"
+        "- 请用中文撰写 `/work/NOTES.md`、`/work/FALSIFIED.md`、候选 `--note`、实验总结与求助说明（代码、路径、CLI、eval ID 与表格 ASCII `|` 保持原样，eval ID 前后留空格）。\n"
     )
-    if has_gm_memo:
-        instructions += "- Read `/inputs/gen2/GM_MEMO.md` for general research methodology notes.\n"
     if has_dev_brief:
-        instructions += "- Read `/inputs/gen2/DEV_BRIEF.md` for the public development data contract and baseline slice error profile.\n"
+        instructions += "- 契约：`/inputs/gen2/DEV_BRIEF.md`。\n"
     if has_tree:
-        instructions += "- Read `/inputs/gen2/TREE.md` for prior results.\n"
+        instructions += "- 历史：`/inputs/gen2/TREE.md`。\n"
     if has_gpu_borrow and gpu_borrow_mode == "cpu_dynamic_borrow":
-        instructions += (
-            "- Main container starts CPU-only (no exclusive whole-GPU lease held). "
-            "When GPU compute is needed, query cross-host availability with `rsi gpu probe` and run GPU jobs via `rsi gpu run`.\n"
-        )
+        instructions += "- 主容器纯 CPU，需卡用 `rsi gpu probe` / `rsi gpu run`。\n"
     if has_egress:
         if egress_allow_public:
-            instructions += (
-                "- Container outbound proxy is enabled via the Host public egress gate "
-                "(`HTTP_PROXY`/`HTTPS_PROXY` via `127.0.0.1:17888`; private/LAN/loopback IPs and telemetry blocklist remain fail-closed).\n"
-            )
+            instructions += "- 代理：`127.0.0.1:17888`（公共出口门，拦内网/遥测）。\n"
         else:
-            instructions += (
-                "- Container outbound proxy is enabled via the Host allowlisted egress gate "
-                "(`HTTP_PROXY`/`HTTPS_PROXY` via `127.0.0.1:17888`; private/non-allowlisted destinations are refused).\n"
-            )
+            instructions += "- 代理：`127.0.0.1:17888`（白名单出口门）。\n"
     if subagent_info:
         sub_name, sub_model = subagent_info
         instructions += (
-            f"- Non-blocking subagent tools (`subagent_start`, `subagent_status`, `subagent_send`, `subagent_stop`) "
-            f"are available with preconfigured worker `{sub_name}` (`gen2/{sub_model}`): starts return immediately, "
-            "wake you automatically on finish, and support optional `workdir` / `isolate_workdir` and `gpu` pinning.\n"
-        )
-    if alt_worker_info:
-        alt_name, alt_model, alt_max_calls = alt_worker_info
-        instructions += (
-            f"- Director-only heterogeneous advisor `{alt_name}` (`gen2/{alt_model}`, hard limit `{alt_max_calls}` calls/run) "
-            f"is available via `subagent_start(agent=\"{alt_name}\", ...)` strictly for direction selection, "
-            "breakthrough ideation, or critical critique (never frequent coding/tuning; subagents cannot invoke it).\n"
+            f"- 子代理：`{sub_name}`（`gen2/{sub_model}`），`subagent_start`/`subagent_status`/`subagent_send`/`subagent_stop`（`workdir`/`isolate_workdir`/`gpu`），结束唤醒。\n"
         )
     if has_async_runtime:
-        async_events = "`rsi eval` / `rsi dr` completions" if has_dr else "`rsi eval` completions"
+        async_events = "`rsi eval`/`rsi dr`" if has_dr else "`rsi eval`"
         instructions += (
-            "- Non-blocking background shell tools (`bg_start`, `bg_status`, `bg_stop`) return immediately and wake you "
-            f"automatically on exit; {async_events} and live owner notes are also pushed automatically "
-            "(no `sleep` polling required).\n"
+            f"- 后台：`bg_start`/`bg_status`/`bg_stop`；{async_events} 与留言自动推送，免 `sleep`。\n"
         )
+
+    eval_cmd = f"rsi eval submit --artifact {artifact} --entry {entry}"
+    if eval_needs_oof:
+        eval_cmd += " --oof <path>"
+    if eval_needs_test_pred:
+        eval_cmd += " --test-pred <path>"
+    eval_cmd += ' [--note "..."]'
+
     instructions += (
-        "\n## Host CLI (`rsi`) Quick Reference\n"
-        "- `rsi status` — run phase, remaining time, eval queue, best dev/proxy score & worst slices, GPU lease, unread owner notes\n"
-        f"- `rsi eval submit --artifact {artifact} --entry {entry} [--oof <path>] [--test-pred <path>] [--note \"...\"]` "
-        "— freeze and asynchronously evaluate a candidate\n"
-        "- `rsi eval status <eval_id>` — inspect dev/proxy score, worst slices, delivery probe receipt, failure reason (if any), and timing/VRAM telemetry\n"
-        "- `rsi eval wait <eval_id>` — wait for an eval to finish (if a bash call times out before eval finishes, poll with `rsi eval status <eval_id>`)\n"
-        "- `rsi eval cancel <eval_id>` — cancel a queued or running evaluation\n"
-        "- `rsi inbox [--all] [--ack <note_id> | --ack-all]` — read/acknowledge owner notes (`/inputs/gen2/inbox/INBOX.md`)\n"
-        "- `rsi gpu [--stage cpu|gpu] [--switch <UUID|auto|cpu>]` — check/update GPU lease or mark CPU-only stage\n"
-        "- `rsi env freeze` — freeze extra packages installed in `/scratch/venv` to `/work/.gen2/extra-requirements.txt`\n"
-        "- `rsi help --reason \"...\" [--blocking]` — send a help request to Host/owner (use only when genuinely blocked)\n"
+        "\n## Host CLI (`rsi`)\n"
+        "- `rsi status` — 进度、队列、最佳/切片、GPU、留言\n"
+        f"- `{eval_cmd}` — 提交评测\n"
+        "- `rsi eval status <eval_id>` / `wait` / `cancel` — 查/等/取消\n"
+        "- `rsi inbox [--all] [--ack <id>|--ack-all]` — 主人留言\n"
     )
+    if gpu_borrow_mode != "cpu_dynamic_borrow":
+        instructions += "- `rsi gpu [--stage cpu|gpu] [--switch <UUID|auto|cpu>]` — GPU 租约\n"
     if has_gpu_borrow:
         allow_idle_str = "true" if gpu_borrow_allow_idle_serving else "false"
         instructions += (
-            "- `rsi gpu probe [--mem-gib <N>] [--table]` — query cross-host borrowable GPU VRAM table across the 4-host 80 GiB pool "
-            "using unified wide-tier priority: Tier 1 `empty` (0 procs, used <2 GiB, util <5%, 2 GiB reserve, 0 overhead) -> "
-            "Tier 2 `self_shared` (all procs owned by `zengzhitao`, util <65%, <=3 procs, >=12 GiB free on >=40 GiB / >=8 GiB on <40 GiB, >=4 GiB + 1.5 GiB buffer) -> "
-            "Tier 3 `other_shared` (other/unknown owner incl. idle serving & low-util cards, same util/proc/free guardrails, >=6 GiB + 1.5 GiB buffer; never touch others' processes/containers); "
-            "hard-rejects bad cards, exclusive leases, `orphan_vram` (0 procs & used >=2 GiB), `high_util` (>=65%), `crowded_processes` (>=4 procs), and `below_share_free_floor`\n"
-            "- `rsi gpu run --mem-gib <N> [--allow-idle-serving|--no-allow-idle-serving] [--allow-self-share|--no-allow-self-share] [--allow-other-share|--no-allow-other-share] [--max-gb <M>] -- <cmd>` "
-            "(also accepts `--need-gb <N>`) — cross-host dynamic GPU borrow with native `PYTORCH_ALLOC_CONF` "
-            "`per_process_memory_fraction` VRAM cap (scope: single-process PyTorch allocator) and automatic OOM failover; "
-            f"run default `allow_idle_serving={allow_idle_str}` (true enables wide-tier Tier 2+3 sharing under all guardrails; false restricts to Tier 1 empty cards)\n"
+            "- `rsi gpu probe [--mem-gib <N>] [--table]` — 查可借显存\n"
+            f"- `rsi gpu run --mem-gib <N> -- <cmd>` — 动态借卡（显存护栏+OOM 重试，`allow_idle_serving={allow_idle_str}`）\n"
         )
+    instructions += (
+        "- `rsi env freeze` — 冻结 `/scratch/venv` 依赖\n"
+        '- `rsi help --reason "..." [--blocking]` — 求助\n'
+    )
     if has_search:
-        instructions += "- `rsi search --provider tavily|serper --query \"...\"` — host-mediated web search (L1 research)\n"
+        instructions += '- `rsi search --provider tavily|serper --query "..."` — 搜索\n'
     if has_fetch:
-        instructions += "- `rsi fetch <url> [--max-chars 12000]` — host-mediated read-only primary-source fetcher (web page / arXiv PDF / GitHub raw / HF card / license)\n"
+        instructions += "- `rsi fetch <url> [--max-chars 12000]` — 抓原文\n"
     if has_paper:
-        instructions += "- `rsi paper --query \"<q>\" [--citations-of <id>] [--limit 8]` — host-mediated arXiv + OpenAlex paper & citation search\n"
+        instructions += '- `rsi paper --query "<q>" [--citations-of <id>] [--limit 8]` — 论文\n'
     if has_assets:
-        instructions += "- `rsi asset search <query>` / `rsi asset request <asset_id>` — search & mount approved public open weights/datasets\n"
+        instructions += "- `rsi asset search <query>` / `request <id>` — 公开资产\n"
     if has_prior_art:
-        instructions += "- `python3 /inputs/tools/prior-art/prior_art_search.py --query \"...\" --json` — offline 71+724 precedent corpus search (read-only)\n"
+        instructions += '- `python3 /inputs/tools/prior-art/prior_art_search.py --query "..." --json` — 先例库\n'
     if has_dr:
-        instructions += (
-            "- `rsi dr submit \"<topic>\" [--provider auto|chatgpt|gemini|both]` / `rsi dr status <job_id>` / `rsi dr list` "
-            "— asynchronous Deep Research (L3 research; outputs in `/inputs/gen2/dr/`)\n"
-        )
+        dr_prov_list = _normalize_dr_providers(dr_providers)
+        dr_flag = f"[--provider {dr_prov_list[0]}]" if len(dr_prov_list) == 1 else f"[--provider auto|{'|'.join(dr_prov_list)}]"
+        instructions += f'- `rsi dr submit "<topic>" {dr_flag}` / `status <id>` / `list` — 深度调研（`/inputs/gen2/dr/`）\n'
     if alt_worker_info:
         alt_name, alt_model, alt_max_calls = alt_worker_info
-        instructions += (
-            f"- `subagent_start(agent=\"{alt_name}\", task=\"...\")` — Director-only heterogeneous advisor (`{alt_model}`, max {alt_max_calls}/run; direction/breakthrough/critique only)\n"
-        )
+        instructions += f'- `subagent_start(agent="{alt_name}", task="...")` — 异构顾问（`{alt_model}`，限 {alt_max_calls} 次，详 `agents/{alt_name}.md`）\n'
     if early_finish == "allow":
-        instructions += "- `rsi finish [--reason \"...\"]` — end this autonomous session before the deadline (only when `early_finish=allow`)\n"
+        instructions += '- `rsi finish [--reason "..."]` — 提前结束\n'
     if has_platform:
-        instructions += "- `rsi submit --candidate <eval_id> --kind mid` — request asynchronous platform feedback\n"
+        instructions += "- `rsi submit --candidate <eval_id> --kind mid` — 平台提交\n"
     return instructions

@@ -327,15 +327,15 @@ def test_dedicated_mode_unchanged_and_legacy_policy_and_cli_compat(tmp_path: Pat
         srv.shutdown()
         srv.server_close()
 
-    # 5. OPENING.md accurately documents wide-tier 3-priority policy and buffers
+    # 5. OPENING.md keeps GPU borrow CLI concise (2 lines) while backend enforces wide-tier policy
     txt = opening(
         rules="# R", deadline=time.time() + 3600, has_tree=False, has_platform=False,
         artifact="candidate.py", entry="candidate.py",
         has_gpu_borrow=True, gpu_borrow_mode="cpu_dynamic_borrow", gpu_borrow_allow_idle_serving=True,
     )
-    assert "self_shared" in txt and "other_shared" in txt
-    assert "orphan_vram" in txt and "crowded_processes" in txt and "below_share_free_floor" in txt
-    assert ">=4 GiB + 1.5 GiB" in txt and ">=6 GiB + 1.5 GiB" in txt
+    assert "rsi gpu probe" in txt and "rsi gpu run --mem-gib <N> -- <cmd>" in txt
+    assert "allow_idle_serving=true" in txt
+    assert "--switch <UUID|auto|cpu>" not in txt
 
 
 def test_codex_finding1_rejects_caller_self_user_override_and_docker_label_spoof(tmp_path: Path) -> None:
