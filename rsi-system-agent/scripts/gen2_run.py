@@ -37,7 +37,7 @@ from gen2_harness.resources import ResourceLimits
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
-from integrations.gen2_ops.kaggle_public_fetch import resolve_kaggle_read_token_file
+from integrations.gen2_ops.kaggle_public_fetch import DEFAULT_KAGGLE_POOL_PATH, resolve_kaggle_read_token_file
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
@@ -1425,6 +1425,47 @@ def resolve_skill_paths(
     return tuple(resolved)
 
 
+def infer_frozen_default_skills_dir(frozen_policy_doc: dict | None) -> Path | None:
+    """Infer the frozen default skills directory from LAUNCH_POLICY.json for --resume compatibility."""
+    if not isinstance(frozen_policy_doc, dict):
+        return None
+    if frozen_policy_doc.get("default_skills") is False:
+        return None
+    raw_skills = frozen_policy_doc.get("skills")
+    if not isinstance(raw_skills, list) or not raw_skills:
+        return None
+    for raw in raw_skills:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        p = Path(raw)
+        if p.name in DEFAULT_CORE_SKILLS_2_0 and p.parent.is_dir():
+            return p.parent
+        rel_two = f"{p.parent.name}/{p.name}"
+        if rel_two in DEFAULT_CORE_SKILLS_1_0 and p.parent.parent.is_dir():
+            return p.parent.parent
+    return None
+
+
+def resolve_effective_default_skills_dir(args, frozen_policy_doc: dict | None = None) -> Path:
+    """Resolve default skills dir: explicit CLI override > frozen resume binding > DEFAULT_SKILLS_DIR."""
+    explicit_dir = getattr(args, "default_skills_dir", None)
+    if explicit_dir is not None:
+        return Path(explicit_dir)
+    if not getattr(args, "no_default_skills", False) and frozen_policy_doc is not None:
+        inferred = infer_frozen_default_skills_dir(frozen_policy_doc)
+        if inferred is not None:
+            return inferred
+    return DEFAULT_SKILLS_DIR
+
+
+def _skills_runtime_assets(default_skills_dir: Path) -> tuple[Path, Path]:
+    """Return (goal_path, prior_art_dir) aligned with the active skills runtime when present."""
+    root = default_skills_dir.parent if default_skills_dir.name == "skills" else DEFAULT_SKILLS_2_0_ROOT
+    goal_path = (root / "GOAL.md") if (root / "GOAL.md").is_file() else DEFAULT_GOAL_PATH
+    prior_art_dir = (root / "tools/prior-art") if (root / "tools/prior-art").is_dir() else DEFAULT_PRIOR_ART_DIR
+    return goal_path, prior_art_dir
+
+
 def is_using_skills_v2(resolved_skills) -> bool:
     for p in resolved_skills or ():
         path = Path(p)
@@ -2172,16 +2213,19 @@ def _run_impl(args, *, stop_event: Event):
         budget_config = prepare_hybrid_budget_config(
             budget_config, subagent_route, alt_worker_route=alt_worker_route,
         )
+        frozen_lp = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy") if args.resume else None
+        eff_default_skills_dir = resolve_effective_default_skills_dir(args, frozen_lp)
+        eff_goal_path, eff_prior_art_dir = _skills_runtime_assets(eff_default_skills_dir)
         resolved_skills = resolve_skill_paths(
             args.skill,
-            default_skills_dir=args.default_skills_dir,
+            default_skills_dir=eff_default_skills_dir,
             use_default_skills=not args.no_default_skills,
             include_public_research=public_research_allowed,
         )
         using_skills_v2 = is_using_skills_v2(resolved_skills)
         write_gm_memo = not using_skills_v2
-        goal_text = load_goal_text(using_skills_v2)
-        has_prior_art = bool(public_research_allowed and DEFAULT_PRIOR_ART_DIR.is_dir())
+        goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
+        has_prior_art = bool(public_research_allowed and eff_prior_art_dir.is_dir())
         if alt_worker_route is not None and not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
             subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
         runtime_extensions = resolve_runtime_extensions()
@@ -2194,7 +2238,7 @@ def _run_impl(args, *, stop_event: Event):
             for raw in all_ext_sources
         )
         if args.resume:
-            frozen_lp = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy")
+            assert frozen_lp is not None
             if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)):
                 if "gpu_borrow_share_scope" not in frozen_lp and bool(frozen_lp.get("gpu_borrow_allow_idle_serving", False)):
                     args._gpu_borrow_share_scope = "idle_serving_only"
@@ -2255,7 +2299,7 @@ def _run_impl(args, *, stop_event: Event):
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
         if has_prior_art:
-            mounts["/inputs/tools/prior-art"] = DEFAULT_PRIOR_ART_DIR
+            mounts["/inputs/tools/prior-art"] = eff_prior_art_dir
         if ext_dir is not None:
             mounts["/inputs/pi-extensions"] = ext_dir
         pi = Pi(
@@ -2507,22 +2551,29 @@ def _run_impl(args, *, stop_event: Event):
             else None
         )
         research_audit_log = private / "research-audit.jsonl"
-        kaggle_read_token_file = (
-            resolve_kaggle_read_token_file()
-            if (args.mode == "live" and has_fetch)
-            else None
-        )
-        fetch_handler = (
+        platform_cfg = config.get("platform") if isinstance(config.get("platform"), dict) else {}
+        kaggle_accounts_file = platform_cfg.get("accounts_file") or None
+        kaggle_main_accounts = {locked_main}
+        if binding is not None and getattr(binding.task, "accounts", None) is not None:
+            for acct_name, acct_role in (getattr(binding.task.accounts, "accounts", None) or {}).items():
+                if str(acct_role or "").strip().lower() == "main":
+                    kaggle_main_accounts.add(str(acct_name).strip().lower())
+        web_fetch = (
             WebFetch(
                 max_bytes=int((nr_ctrl.get("fetch") or {}).get("max_bytes", 2 * 1024 * 1024)),
                 timeout=float((nr_ctrl.get("fetch") or {}).get("timeout_sec", 25.0)),
                 audit_log=research_audit_log,
                 max_calls_per_run=int((nr_ctrl.get("fetch") or {}).get("max_calls_per_run", 60)),
-                kaggle_read_token_file=kaggle_read_token_file,
-            ).fetch
+                kaggle_pool_path=DEFAULT_KAGGLE_POOL_PATH if args.mode == "live" else None,
+                kaggle_accounts_file=kaggle_accounts_file if args.mode == "live" else None,
+                kaggle_main_accounts=kaggle_main_accounts if args.mode == "live" else None,
+            )
             if has_fetch
             else None
         )
+        if web_fetch is not None:
+            stack.callback(web_fetch.close)
+        fetch_handler = web_fetch.fetch if web_fetch is not None else None
         paper_handler = (
             PaperSearch(
                 timeout=float((nr_ctrl.get("paper") or {}).get("timeout_sec", 25.0)),
@@ -2987,10 +3038,12 @@ def preflight_only(args, *, clock=time.time) -> dict:
     if alt_worker_route is not None:
         if not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
             subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
+    eff_default_skills_dir = resolve_effective_default_skills_dir(args, frozen_doc if is_resume else None)
+    eff_goal_path, eff_prior_art_dir = _skills_runtime_assets(eff_default_skills_dir)
     try:
         resolved_skills = resolve_skill_paths(
             args.skill,
-            default_skills_dir=args.default_skills_dir,
+            default_skills_dir=eff_default_skills_dir,
             use_default_skills=not args.no_default_skills,
             include_public_research=public_research_allowed,
         )
@@ -2999,8 +3052,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
         resolved_skills = ()
     using_skills_v2 = is_using_skills_v2(resolved_skills)
     write_gm_memo = not using_skills_v2
-    goal_text = load_goal_text(using_skills_v2)
-    has_prior_art = bool(public_research_allowed and DEFAULT_PRIOR_ART_DIR.is_dir())
+    goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
+    has_prior_art = bool(public_research_allowed and eff_prior_art_dir.is_dir())
     runtime_extensions = resolve_runtime_extensions()
     all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
     ext_container_paths = tuple(
@@ -3048,7 +3101,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
     if has_prior_art:
         mounted_readonly.append({
             "container_path": "/inputs/tools/prior-art",
-            "host_path": str(DEFAULT_PRIOR_ART_DIR.resolve()),
+            "host_path": str(eff_prior_art_dir.resolve()),
             "kind": "prior_art",
         })
     for idx, sk in enumerate(resolved_skills):
@@ -3271,8 +3324,8 @@ def build_parser():
     parser.add_argument("--skill", type=Path, action="append", default=[])
     parser.add_argument("--no-default-skills", action="store_true",
                         help="Disable auto-loading default rsi-skills-2.0.1 core methodology skills")
-    parser.add_argument("--default-skills-dir", type=Path, default=DEFAULT_SKILLS_DIR,
-                        help="Override directory for default core methodology skills (e.g. rsi-skills-1.0.0/skills for rollback)")
+    parser.add_argument("--default-skills-dir", type=Path, default=None,
+                        help="Override directory for default core methodology skills (defaults to rsi-skills-2.0.1/skills for new runs, or frozen skills dir on --resume)")
     parser.add_argument("--dev-brief", type=Path, default=None,
                         help="Optional read-only DEV_BRIEF.md path to mount at /inputs/gen2/DEV_BRIEF.md")
     parser.add_argument("--preload-asset", action="append", default=[])

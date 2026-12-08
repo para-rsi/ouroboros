@@ -18,7 +18,13 @@ from urllib.parse import urlsplit, urlunsplit
 from . import academic as _academic_module
 from .control_plane import env_file, gpu16_only
 from .help_bridge import redact_text
-from .kaggle_public_fetch import KagglePublicFetcher, parse_kaggle_public_url, redact_multiline_text
+from .kaggle_public_fetch import (
+    DEFAULT_KAGGLE_POOL_PATH,
+    KaggleCredentialUnavailable,
+    KagglePublicFetcher,
+    parse_kaggle_public_url,
+    redact_multiline_text,
+)
 from .proxy_guard import (
     DEFAULT_FETCH_MAX_BYTES,
     DEFAULT_FETCH_TIMEOUT,
@@ -302,18 +308,65 @@ class WebFetch:
         audit_log=None,
         max_calls_per_run=None,
         kaggle_read_token_file=None,
+        kaggle_pool_path=None,
+        kaggle_accounts_file=None,
+        kaggle_main_accounts=None,
         kaggle_fetcher=None,
     ):
         self.proxy = proxy
+        self.max_bytes = int(max_bytes)
         self.timeout = float(timeout)
         self.transport = transport or ProxyFetchTransport(proxy=proxy, max_bytes=max_bytes, timeout=timeout)
         self.audit_log = Path(audit_log) if audit_log is not None else None
         self.max_calls_per_run = int(max_calls_per_run) if max_calls_per_run is not None else None
         self.kaggle_read_token_file = Path(kaggle_read_token_file) if kaggle_read_token_file is not None else None
+        self.kaggle_pool_path = Path(kaggle_pool_path) if kaggle_pool_path is not None else None
+        self.kaggle_accounts_file = Path(kaggle_accounts_file) if kaggle_accounts_file is not None else None
+        self.kaggle_main_accounts = (
+            frozenset(str(x).strip().lower() for x in kaggle_main_accounts if str(x).strip())
+            if kaggle_main_accounts is not None
+            else None
+        )
         self.kaggle_fetcher = kaggle_fetcher
+        self._managed_kaggle_fetcher = None
+        self._closed = False
         self._lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self.calls = 0
+
+    def close(self) -> None:
+        """Close owned/attached Kaggle public fetchers and reap any in-flight subprocesses."""
+        with self._lock:
+            self._closed = True
+            fetchers = []
+            for f in (self.kaggle_fetcher, self._managed_kaggle_fetcher):
+                if f is not None and f not in fetchers:
+                    fetchers.append(f)
+        for f in fetchers:
+            close_fn = getattr(f, 'close', None)
+            if callable(close_fn):
+                close_fn()
+
+    def _get_kaggle_fetcher(self):
+        if self.kaggle_fetcher is not None:
+            return self.kaggle_fetcher
+        if self.kaggle_pool_path is None and self.kaggle_read_token_file is None:
+            return None
+        with self._lock:
+            if self._closed:
+                raise SearchTransportError('fetch_closed', 'WebFetch is closed', http_status=503)
+            if self._managed_kaggle_fetcher is None:
+                self._managed_kaggle_fetcher = KagglePublicFetcher(
+                    token_file=self.kaggle_read_token_file,
+                    pool_path=self.kaggle_pool_path or DEFAULT_KAGGLE_POOL_PATH,
+                    accounts_file=self.kaggle_accounts_file,
+                    main_accounts=self.kaggle_main_accounts,
+                    require_pool_membership=(self.kaggle_pool_path is not None),
+                    proxy=self.proxy,
+                    timeout=self.timeout,
+                    max_bytes=self.max_bytes,
+                )
+            return self._managed_kaggle_fetcher
 
     def fetch(self, url, *, max_chars=DEFAULT_FETCH_MAX_CHARS):
         if not isinstance(url, str) or not url.strip() or len(url) > 2048:
@@ -345,13 +398,15 @@ class WebFetch:
         try:
             clean_url = url.strip()
             kaggle_target = parse_kaggle_public_url(clean_url)
-            if kaggle_target is not None and (self.kaggle_fetcher is not None or self.kaggle_read_token_file is not None):
-                fetcher = self.kaggle_fetcher or KagglePublicFetcher(
-                    token_file=self.kaggle_read_token_file,
-                    proxy=self.proxy,
-                    timeout=self.timeout,
-                )
-                kres = fetcher.fetch(clean_url, target=kaggle_target, max_chars=max_chars)
+            kres = None
+            if kaggle_target is not None:
+                fetcher = self._get_kaggle_fetcher()
+                if fetcher is not None:
+                    try:
+                        kres = fetcher.fetch(clean_url, target=kaggle_target, max_chars=max_chars)
+                    except KaggleCredentialUnavailable:
+                        kres = None
+            if kres is not None:
                 text = redact_multiline_text(str(kres.get('text') or ''))
                 char_truncated = bool(kres.get('truncated')) or len(text) > max_chars
                 if len(text) > max_chars:

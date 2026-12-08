@@ -3,11 +3,12 @@ from http.client import HTTPConnection, HTTPSConnection
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import socket
 import ssl
 import subprocess
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from .control_plane import gpu16_only
 
@@ -24,6 +25,63 @@ _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 DEFAULT_FETCH_TIMEOUT = 25.0
 DEFAULT_FETCH_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_FETCH_MAX_REDIRECTS = 5
+KAGGLE_DOMAIN = 'kaggle.com'
+KAGGLE_API_HOST = 'api.kaggle.com'
+KAGGLE_FORBIDDEN_FIRST_SEGMENTS = frozenset({
+    'submissions', 'account', 'settings', 'me', 'notifications', 'messages', 'api',
+})
+KAGGLE_FORBIDDEN_SUBSEGMENTS = frozenset({
+    'submissions', 'settings', 'edit', 'collaborators', 'delete',
+})
+
+
+def is_kaggle_host(hostname: str) -> bool:
+    norm = (hostname or '').strip().casefold().rstrip('.')
+    return norm == KAGGLE_DOMAIN or norm.endswith('.' + KAGGLE_DOMAIN)
+
+
+def check_kaggle_forbidden_url(parsed, *, allow_kaggle_api: bool = False) -> None:
+    """Fail-closed check blocking private/account/submission/API paths on kaggle.com and all *.kaggle.com subdomains."""
+    hostname = (parsed.hostname or '').strip().casefold().rstrip('.')
+    if not is_kaggle_host(hostname):
+        return
+    scheme = (parsed.scheme or '').lower()
+    if scheme != 'https':
+        raise PermissionError('kaggle_https_required: only https://kaggle.com URLs are allowed')
+    if hostname == KAGGLE_API_HOST or hostname.endswith('.' + KAGGLE_API_HOST):
+        if allow_kaggle_api:
+            return
+        raise PermissionError('kaggle_private_path_forbidden: Kaggle API host is forbidden for direct web fetch')
+
+    raw_path = parsed.path or '/'
+    decoded_once = unquote(raw_path)
+    decoded_twice = unquote(decoded_once)
+    for variant in (raw_path, decoded_once, decoded_twice):
+        if '\\' in variant or '\x00' in variant:
+            raise PermissionError('kaggle_path_traversal_forbidden: path traversal in Kaggle URL is forbidden')
+
+    for candidate in (raw_path, decoded_once, decoded_twice):
+        norm_path = posixpath.normpath('/' + candidate.lstrip('/'))
+        segments = [seg.lower() for seg in norm_path.split('/') if seg and seg != '.']
+        if not segments:
+            continue
+        first = segments[0]
+        if first in KAGGLE_FORBIDDEN_FIRST_SEGMENTS:
+            raise PermissionError(f'kaggle_private_path_forbidden: Kaggle path /{first} is forbidden')
+        if first in ('competitions', 'c') and len(segments) >= 3 and segments[2] in KAGGLE_FORBIDDEN_SUBSEGMENTS:
+            raise PermissionError(
+                f'kaggle_private_path_forbidden: Kaggle competition path /{segments[2]} is forbidden'
+            )
+        if first in ('code', 'kernels', 'datasets') and len(segments) >= 4 and segments[3] in KAGGLE_FORBIDDEN_SUBSEGMENTS:
+            raise PermissionError(
+                f'kaggle_private_path_forbidden: Kaggle resource path /{segments[3]} is forbidden'
+            )
+        if 'submissions' in segments:
+            raise PermissionError('kaggle_private_path_forbidden: Kaggle submissions path is forbidden')
+
+    for variant in (raw_path, decoded_once, decoded_twice):
+        if any(seg == '..' for seg in variant.split('/')):
+            raise PermissionError('kaggle_path_traversal_forbidden: path traversal in Kaggle URL is forbidden')
 
 
 def enforce_proxy(proxy):
@@ -156,6 +214,7 @@ def validate_public_fetch_url(
     blocked_domains=DEFAULT_BLOCKED_HOSTS,
     denied=None,
     resolve=socket.getaddrinfo,
+    allow_kaggle_api=False,
 ):
     """Fail-closed validation for a single HTTP/HTTPS URL hop (blocks private/loopback/host IPs and internal names)."""
     if not isinstance(url, str) or not url.strip() or len(url) > 2048:
@@ -203,6 +262,7 @@ def validate_public_fetch_url(
         raise PermissionError('destination host blocked')
     if allowed_domains is not None and not _host_matches(hostname, allowed_domains):
         raise PermissionError('destination host outside allowed domains')
+    check_kaggle_forbidden_url(parsed, allow_kaggle_api=allow_kaggle_api)
 
     try:
         answers = list(dict.fromkeys(

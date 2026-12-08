@@ -1,60 +1,79 @@
 """Host-side read-only Kaggle public resource fetcher (notebooks, competition code lists, dataset cards).
 
-Runs the Kaggle SDK inside a short-lived isolated subprocess with a non-main test-pool token
-and GPU16's explicit 17891 proxy, enforcing fail-closed public-only gates and token redaction.
+Runs a stdlib-only HTTPS Kaggle API v1 client inside a short-lived isolated subprocess over GPU16's
+explicit 17891 proxy, enforcing:
+- Fail-closed public-only visibility verification on raw JSON (prior to reading notebook/file bodies)
+- Zero redirect following (allow_redirects=False) + public-IP DNS verification on fixed api.kaggle.com
+- Exact caller max_bytes streaming cap (HTTP 413 on overflow, never silently truncating JSON) and timeout
+- Dynamic per-fetch non-main pool credential verification & cross-file main-account isolation
+- Process-group cancellation & reaping on close() and timeout, plus full token redaction
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
-import importlib.util
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from typing import Iterable
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import help_protocol as _help_protocol
 from .control_plane import gpu16_only
 from .help_bridge import redact_text
-from .proxy_guard import DIRECT, DOWNLOAD_PROXY, SearchTransportError, enforce_proxy
+from .proxy_guard import (
+    DEFAULT_FETCH_MAX_BYTES,
+    DIRECT,
+    DOWNLOAD_PROXY,
+    KAGGLE_API_HOST,
+    KAGGLE_FORBIDDEN_FIRST_SEGMENTS,
+    KAGGLE_FORBIDDEN_SUBSEGMENTS,
+    SearchTransportError,
+    check_kaggle_forbidden_url,
+    enforce_proxy,
+    is_kaggle_host,
+    validate_public_fetch_url,
+)
 
 KAGGLE_HOSTS = frozenset({'kaggle.com', 'www.kaggle.com'})
-FORBIDDEN_FIRST_SEGMENTS = frozenset({
-    'submissions', 'account', 'settings', 'me', 'notifications', 'messages', 'api',
-})
-FORBIDDEN_SUBSEGMENTS = frozenset({'submissions', 'settings', 'edit', 'collaborators', 'delete'})
+KAGGLE_API_BASE = f'https://{KAGGLE_API_HOST}'
+FORBIDDEN_FIRST_SEGMENTS = KAGGLE_FORBIDDEN_FIRST_SEGMENTS
+FORBIDDEN_SUBSEGMENTS = KAGGLE_FORBIDDEN_SUBSEGMENTS
 NOTEBOOK_ALLOWED_TABS = frozenset({'code', 'notebook', 'comments'})
 ALLOWED_KERNEL_SORTS = frozenset({'dateRun', 'voteCount', 'scoreDescending', 'hotness'})
 DEFAULT_KERNEL_SORT = 'dateRun'
 MAX_SEARCH_LEN = 120
 MAX_DATASET_FILES = 50
-MAX_NOTEBOOK_SOURCE_BYTES = 8 * 1024 * 1024
-DEFAULT_KAGGLE_FETCH_TIMEOUT = 45.0
+MAX_DATASET_LIST_PAGES = 5
+MAX_NOTEBOOK_SOURCE_BYTES = DEFAULT_FETCH_MAX_BYTES
+DEFAULT_KAGGLE_FETCH_TIMEOUT = 25.0
 DEFAULT_KAGGLE_POOL_PATH = Path.home() / '.config' / 'kaggle-pool' / 'pool.json'
-DEFAULT_REPO_VENV_PYTHON = Path('/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python')
 LOCKED_MAIN_ACCOUNT = 'zhitaoz'
 
 
+class KaggleCredentialUnavailable(RuntimeError):
+    """Raised when no enabled non-main Kaggle pool credential is currently available."""
+
+
 def _resolve_kaggle_python(python_exe: str | Path | None = None) -> str:
-    """Return a Python interpreter that can import `kaggle` (preferring sys.executable, then repo .venv)."""
+    """Return the Python interpreter for the stdlib-only Kaggle fetch worker subprocess."""
     if python_exe is not None:
         return str(python_exe)
-    if importlib.util.find_spec('kaggle') is not None:
-        return sys.executable
-    candidates = (
-        Path(__file__).resolve().parents[2] / '.venv' / 'bin' / 'python',
-        DEFAULT_REPO_VENV_PYTHON,
-    )
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
     return sys.executable
+
 
 _SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 _DATA_IMAGE_URI_RE = re.compile(
-    r'data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{32,}',
+    r'data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}',
     re.IGNORECASE,
 )
 _MD_DATA_IMAGE_RE = re.compile(
@@ -65,6 +84,7 @@ _HTML_IMG_DATA_RE = re.compile(
     r'<img\b[^>]*\bsrc\s*=\s*["\']\s*data:image/[a-zA-Z0-9.+-]+;base64,[^"\']+["\'][^>]*>',
     re.IGNORECASE,
 )
+_IDENTITY_KEYS = ('name', 'owner', 'username', 'kaggle_username', 'account', 'alias', 'kaggle_account')
 
 
 @dataclass(frozen=True)
@@ -82,19 +102,6 @@ class KagglePublicTarget:
         return f'{self.owner}/{self.slug}' if (self.owner and self.slug) else self.competition
 
 
-def _has_path_traversal(raw_path: str) -> bool:
-    if '\\' in raw_path or '\x00' in raw_path:
-        return True
-    decoded_once = unquote(raw_path)
-    decoded_twice = unquote(decoded_once)
-    for variant in (raw_path, decoded_once, decoded_twice):
-        if '\\' in variant or '\x00' in variant:
-            return True
-        if any(seg == '..' for seg in variant.split('/')):
-            return True
-    return False
-
-
 def _validate_slug(value: str, label: str) -> str:
     if not _SLUG_RE.fullmatch(value):
         raise ValueError(f'invalid Kaggle {label}: {value!r}')
@@ -110,12 +117,9 @@ def parse_kaggle_public_url(url: str) -> KagglePublicTarget | None:
         raise ValueError('fetch URL contains whitespace or control characters')
     parsed = urlsplit(raw)
     hostname = (parsed.hostname or '').strip().casefold().rstrip('.')
-    if hostname not in KAGGLE_HOSTS:
+    if not is_kaggle_host(hostname):
         return None
 
-    scheme = (parsed.scheme or '').lower()
-    if scheme != 'https':
-        raise PermissionError('kaggle_https_required: only https://kaggle.com URLs are allowed')
     if parsed.username is not None or parsed.password is not None:
         raise PermissionError('kaggle_userinfo_forbidden: embedded URL credentials are forbidden')
     try:
@@ -125,24 +129,21 @@ def parse_kaggle_public_url(url: str) -> KagglePublicTarget | None:
     if port not in (None, 443):
         raise PermissionError(f'kaggle_nonstandard_port_forbidden: port {port} is forbidden')
 
-    raw_path = parsed.path or '/'
-    if _has_path_traversal(raw_path):
-        raise PermissionError('kaggle_path_traversal_forbidden: path traversal in Kaggle URL is forbidden')
+    # Unified fail-closed Kaggle path/subdomain/HTTPS/traversal guard (covers kaggle.com & *.kaggle.com)
+    check_kaggle_forbidden_url(parsed, allow_kaggle_api=False)
 
-    segments = [unquote(seg) for seg in raw_path.split('/') if seg]
+    if hostname not in KAGGLE_HOSTS:
+        return None
+
+    norm_path = posixpath.normpath('/' + unquote(parsed.path or '/').lstrip('/'))
+    segments = [seg for seg in norm_path.split('/') if seg and seg != '.']
     if not segments:
         return None
 
     first = segments[0].lower()
-    if first in FORBIDDEN_FIRST_SEGMENTS:
-        raise PermissionError(f'kaggle_private_path_forbidden: Kaggle path /{first} is forbidden')
 
-    # Competition routes: /competitions/<comp>/... or /c/<comp>/...
+    # Competition routes: /competitions/<comp>/code or /c/<comp>/code
     if first in ('competitions', 'c'):
-        if len(segments) >= 3 and segments[2].lower() in FORBIDDEN_SUBSEGMENTS:
-            raise PermissionError(
-                f'kaggle_private_path_forbidden: Kaggle competition path /{segments[2].lower()} is forbidden'
-            )
         if len(segments) == 3 and segments[2].lower() == 'code':
             comp = _validate_slug(segments[1], 'competition')
             qs = parse_qs(parsed.query, keep_blank_values=False)
@@ -167,10 +168,6 @@ def parse_kaggle_public_url(url: str) -> KagglePublicTarget | None:
 
     # Notebook routes: /code/<owner>/<slug>[/<tab>] or /kernels/<owner>/<slug>[/<tab>]
     if first in ('code', 'kernels'):
-        if len(segments) >= 4 and segments[3].lower() in FORBIDDEN_SUBSEGMENTS:
-            raise PermissionError(
-                f'kaggle_private_path_forbidden: Kaggle notebook path /{segments[3].lower()} is forbidden'
-            )
         if len(segments) == 3 or (len(segments) == 4 and segments[3].lower() in NOTEBOOK_ALLOWED_TABS):
             owner = _validate_slug(segments[1], 'notebook owner')
             slug = _validate_slug(segments[2], 'notebook slug')
@@ -184,10 +181,6 @@ def parse_kaggle_public_url(url: str) -> KagglePublicTarget | None:
 
     # Dataset routes: /datasets/<owner>/<slug>
     if first == 'datasets':
-        if len(segments) >= 4 and segments[3].lower() in FORBIDDEN_SUBSEGMENTS:
-            raise PermissionError(
-                f'kaggle_private_path_forbidden: Kaggle dataset path /{segments[3].lower()} is forbidden'
-            )
         if len(segments) == 3:
             owner = _validate_slug(segments[1], 'dataset owner')
             slug = _validate_slug(segments[2], 'dataset slug')
@@ -222,32 +215,126 @@ def _iter_pool_accounts(pool_data: object) -> list[dict]:
     return []
 
 
-def _entry_is_main_account(entry: dict) -> bool:
-    role = str(entry.get('role') or '').strip().lower()
-    if role == 'main':
-        return True
-    for key in ('name', 'owner', 'username', 'kaggle_username', 'account'):
+def _entry_identities(entry: dict) -> set[str]:
+    ids: set[str] = set()
+    for key in _IDENTITY_KEYS:
         val = entry.get(key)
-        if isinstance(val, str) and val.strip().lower() == LOCKED_MAIN_ACCOUNT:
-            return True
-    token_file = str(entry.get('token_file') or '').strip()
-    if token_file and _path_looks_like_main_account(Path(token_file)):
-        return True
-    return False
+        if isinstance(val, str) and val.strip():
+            ids.add(val.strip().lower())
+    return ids
 
 
-def _path_looks_like_main_account(path: Path) -> bool:
+def _path_looks_like_main_account(path: Path, *, main_names: Iterable[str] = (LOCKED_MAIN_ACCOUNT,)) -> bool:
     name_low = path.name.lower()
     stem_low = path.stem.lower()
     parts_low = [p.lower() for p in path.parts]
-    if stem_low == LOCKED_MAIN_ACCOUNT or LOCKED_MAIN_ACCOUNT in name_low:
-        return True
-    if LOCKED_MAIN_ACCOUNT in parts_low:
-        return True
+    for main_name in main_names:
+        mn = str(main_name or '').strip().lower()
+        if not mn:
+            continue
+        if stem_low == mn or mn in name_low or mn in parts_low:
+            return True
     # Reject default ~/.kaggle/kaggle.json which commonly stores main account credentials.
     if name_low == 'kaggle.json' and '.kaggle' in parts_low:
         return True
     return False
+
+
+def _entry_token_paths(entry: dict) -> set[Path]:
+    raw_tf = entry.get('token_file')
+    if not isinstance(raw_tf, str) or not raw_tf.strip():
+        return set()
+    tf = Path(raw_tf.strip()).expanduser()
+    paths = {tf}
+    with suppress(OSError):
+        paths.add(tf.resolve())
+    return paths
+
+
+def _load_accounts_doc_optional(path: str | Path | None) -> list[dict]:
+    if not path:
+        return []
+    try:
+        p = Path(path).expanduser()
+        if p.is_symlink() or not p.is_file():
+            return []
+        return _iter_pool_accounts(json.loads(p.read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _collect_main_account_markers(
+    *,
+    pool_path: str | Path | None = DEFAULT_KAGGLE_POOL_PATH,
+    accounts_file: str | Path | None = None,
+    main_accounts: Iterable[str] | None = None,
+) -> tuple[set[str], set[Path], set[str]]:
+    """Collect all main-account names/aliases/token paths transitively across pool.json, accounts.json, and args."""
+    main_names: set[str] = {LOCKED_MAIN_ACCOUNT}
+    for raw in main_accounts or ():
+        s = str(raw or '').strip().lower()
+        if s:
+            main_names.add(s)
+    main_token_paths: set[Path] = set()
+    all_owners: set[str] = set(main_names)
+
+    all_entries: list[dict] = []
+    for src in (pool_path, accounts_file):
+        all_entries.extend(_load_accounts_doc_optional(src))
+
+    for entry in all_entries:
+        all_owners.update(_entry_identities(entry))
+
+    # Fixed-point propagation so cross-file aliases sharing any identity or token_file with a main entry are caught.
+    changed = True
+    while changed:
+        changed = False
+        for entry in all_entries:
+            role = str(entry.get('role') or '').strip().lower()
+            ids = _entry_identities(entry)
+            tpaths = _entry_token_paths(entry)
+            is_main = (
+                role == 'main'
+                or bool(ids & main_names)
+                or bool(tpaths & main_token_paths)
+                or any(_path_looks_like_main_account(tp, main_names=main_names) for tp in tpaths)
+            )
+            if is_main:
+                if not ids.issubset(main_names):
+                    main_names.update(ids)
+                    changed = True
+                if not tpaths.issubset(main_token_paths):
+                    main_token_paths.update(tpaths)
+                    changed = True
+
+    return main_names, main_token_paths, all_owners
+
+
+def _entry_is_main_account(
+    entry: dict,
+    *,
+    main_names: set[str] | None = None,
+    main_token_paths: set[Path] | None = None,
+) -> bool:
+    names = main_names if main_names is not None else {LOCKED_MAIN_ACCOUNT}
+    tpaths_forbidden = main_token_paths if main_token_paths is not None else set()
+    role = str(entry.get('role') or '').strip().lower()
+    if role == 'main':
+        return True
+    ids = _entry_identities(entry)
+    if ids & names:
+        return True
+    tpaths = _entry_token_paths(entry)
+    if tpaths & tpaths_forbidden:
+        return True
+    if any(_path_looks_like_main_account(tp, main_names=names) for tp in tpaths):
+        return True
+    return False
+
+
+def _entry_is_enabled(entry: dict) -> bool:
+    raw = entry.get('enabled', True)
+    return type(raw) is bool and raw is True
 
 
 def _check_regular_token_file(path: Path) -> Path:
@@ -263,8 +350,7 @@ def _check_regular_token_file(path: Path) -> Path:
     return path
 
 
-def resolve_kaggle_read_token_file(pool_path: str | Path = DEFAULT_KAGGLE_POOL_PATH) -> Path | None:
-    """Select an enabled, non-main Kaggle test-pool token file for read-only public fetches, or return None."""
+def _load_private_pool_entries(pool_path: str | Path) -> list[dict] | None:
     try:
         pp = Path(pool_path).expanduser()
         if pp.is_symlink() or not pp.is_file():
@@ -275,18 +361,40 @@ def resolve_kaggle_read_token_file(pool_path: str | Path = DEFAULT_KAGGLE_POOL_P
         pool_data = json.loads(pp.read_text(encoding='utf-8'))
     except (OSError, ValueError, TypeError):
         return None
+    return _iter_pool_accounts(pool_data)
 
-    for entry in _iter_pool_accounts(pool_data):
-        if entry.get('enabled') is False:
+
+def resolve_kaggle_read_token_file(
+    pool_path: str | Path = DEFAULT_KAGGLE_POOL_PATH,
+    *,
+    accounts_file: str | Path | None = None,
+    main_accounts: Iterable[str] | None = None,
+) -> Path | None:
+    """Select an enabled, non-main Kaggle test-pool token file for read-only public fetches, or return None."""
+    entries = _load_private_pool_entries(pool_path)
+    if not entries:
+        return None
+    main_names, main_token_paths, _ = _collect_main_account_markers(
+        pool_path=pool_path,
+        accounts_file=accounts_file,
+        main_accounts=main_accounts,
+    )
+    for entry in entries:
+        if not _entry_is_enabled(entry):
             continue
-        if _entry_is_main_account(entry):
+        if _entry_is_main_account(entry, main_names=main_names, main_token_paths=main_token_paths):
             continue
         raw_tf = entry.get('token_file')
         if not isinstance(raw_tf, str) or not raw_tf.strip():
             continue
         tf = Path(raw_tf.strip()).expanduser()
+        if _path_looks_like_main_account(tf, main_names=main_names) or tf in main_token_paths:
+            continue
         try:
             checked = _check_regular_token_file(tf)
+            resolved = checked.resolve()
+            if _path_looks_like_main_account(resolved, main_names=main_names) or resolved in main_token_paths:
+                continue
             token = checked.read_text(encoding='utf-8').strip()
             if token and token.isascii() and token.isprintable() and not any(ch.isspace() for ch in token):
                 return checked
@@ -299,43 +407,48 @@ def validate_and_load_read_token(
     token_file: str | Path,
     *,
     pool_path: str | Path = DEFAULT_KAGGLE_POOL_PATH,
+    accounts_file: str | Path | None = None,
+    main_accounts: Iterable[str] | None = None,
+    require_pool_membership: bool = False,
 ) -> str:
-    """Validate token_file is a safe non-main account token and return the raw token string."""
+    """Validate token_file is a safe, enabled non-main account token and return the raw token string."""
     if not token_file:
         raise PermissionError('kaggle_token_file_unavailable: missing token_file')
+    main_names, main_token_paths, _ = _collect_main_account_markers(
+        pool_path=pool_path,
+        accounts_file=accounts_file,
+        main_accounts=main_accounts,
+    )
     tf = Path(token_file).expanduser()
-    if _path_looks_like_main_account(tf):
+    if _path_looks_like_main_account(tf, main_names=main_names) or tf in main_token_paths:
         raise PermissionError(
-            'kaggle_main_account_forbidden: main account zhitaoz credentials are strictly forbidden for public fetch'
+            'kaggle_main_account_forbidden: main account credentials are strictly forbidden for public fetch'
         )
     checked = _check_regular_token_file(tf)
     resolved_tf = checked.resolve()
-    if _path_looks_like_main_account(resolved_tf):
+    if _path_looks_like_main_account(resolved_tf, main_names=main_names) or resolved_tf in main_token_paths:
         raise PermissionError(
-            'kaggle_main_account_forbidden: main account zhitaoz credentials are strictly forbidden for public fetch'
+            'kaggle_main_account_forbidden: main account credentials are strictly forbidden for public fetch'
         )
 
-    # Cross-check against pool.json if available to block aliases bound to role=="main" or zhitaoz.
-    try:
-        pp = Path(pool_path).expanduser()
-        if pp.is_file() and not pp.is_symlink():
-            pool_data = json.loads(pp.read_text(encoding='utf-8'))
-            for entry in _iter_pool_accounts(pool_data):
-                entry_tf = entry.get('token_file')
-                if not isinstance(entry_tf, str) or not entry_tf.strip():
-                    continue
-                try:
-                    entry_resolved = Path(entry_tf.strip()).expanduser().resolve()
-                except OSError:
-                    continue
-                if entry_resolved == resolved_tf and _entry_is_main_account(entry):
-                    raise PermissionError(
-                        'kaggle_main_account_forbidden: token belongs to main account / zhitaoz'
-                    )
-    except PermissionError:
-        raise
-    except (OSError, ValueError, TypeError):
-        pass
+    # Cross-check against pool.json to block main aliases and disabled/removed pool members.
+    entries = _load_private_pool_entries(pool_path)
+    if entries is not None:
+        matched_entries = []
+        for entry in entries:
+            if resolved_tf in _entry_token_paths(entry) or tf in _entry_token_paths(entry):
+                matched_entries.append(entry)
+        for entry in matched_entries:
+            if _entry_is_main_account(entry, main_names=main_names, main_token_paths=main_token_paths):
+                raise PermissionError(
+                    'kaggle_main_account_forbidden: token belongs to main account / zhitaoz'
+                )
+        if matched_entries and not any(_entry_is_enabled(e) for e in matched_entries):
+            raise PermissionError('kaggle_account_disabled: pool member is disabled')
+        if require_pool_membership and not any(_entry_is_enabled(e) for e in matched_entries):
+            raise PermissionError('kaggle_account_not_in_pool: token is not an enabled member of current pool')
+    elif require_pool_membership:
+        raise PermissionError('kaggle_pool_unavailable: pool configuration unavailable')
 
     try:
         token = checked.read_text(encoding='utf-8').strip()
@@ -346,6 +459,86 @@ def validate_and_load_read_token(
     return token
 
 
+def resolve_dynamic_read_credential(
+    *,
+    pool_path: str | Path = DEFAULT_KAGGLE_POOL_PATH,
+    token_file: str | Path | None = None,
+    accounts_file: str | Path | None = None,
+    main_accounts: Iterable[str] | None = None,
+    require_pool_membership: bool = False,
+) -> tuple[str, set[str]]:
+    """Dynamically re-validate current enabled non-main pool credentials on every fetch.
+
+    Returns (token, local_owners). Raises PermissionError on explicit main-account violations or
+    insecure token files, and KaggleCredentialUnavailable when no active non-main credential is
+    available (allowing WebFetch to fall back cleanly to unauthenticated ProxyFetchTransport).
+    """
+    main_names, main_token_paths, all_owners = _collect_main_account_markers(
+        pool_path=pool_path,
+        accounts_file=accounts_file,
+        main_accounts=main_accounts,
+    )
+    local_owners = set(all_owners) | set(main_names)
+
+    if token_file is not None:
+        tf = Path(token_file).expanduser()
+        if _path_looks_like_main_account(tf, main_names=main_names) or tf in main_token_paths:
+            raise PermissionError(
+                'kaggle_main_account_forbidden: main account credentials are strictly forbidden for public fetch'
+            )
+        if not tf.is_symlink() and not tf.exists():
+            raise KaggleCredentialUnavailable('kaggle_token_file_unavailable: configured token file no longer exists')
+        try:
+            token = validate_and_load_read_token(
+                tf,
+                pool_path=pool_path,
+                accounts_file=accounts_file,
+                main_accounts=main_accounts,
+                require_pool_membership=require_pool_membership,
+            )
+            return token, local_owners
+        except PermissionError as exc:
+            msg = str(exc)
+            if (
+                'kaggle_account_disabled' in msg
+                or 'kaggle_account_not_in_pool' in msg
+                or 'kaggle_pool_unavailable' in msg
+                or 'kaggle_token_file_unavailable' in msg
+            ):
+                raise KaggleCredentialUnavailable(msg) from None
+            raise
+
+    # Dynamic pool mode: re-read pool.json on every fetch and pick the first currently enabled, non-main member.
+    entries = _load_private_pool_entries(pool_path)
+    if not entries:
+        raise KaggleCredentialUnavailable('kaggle_pool_unavailable: no readable private pool.json entries')
+
+    for entry in entries:
+        if not _entry_is_enabled(entry):
+            continue
+        if _entry_is_main_account(entry, main_names=main_names, main_token_paths=main_token_paths):
+            continue
+        raw_tf = entry.get('token_file')
+        if not isinstance(raw_tf, str) or not raw_tf.strip():
+            continue
+        tf = Path(raw_tf.strip()).expanduser()
+        if _path_looks_like_main_account(tf, main_names=main_names) or tf in main_token_paths:
+            continue
+        try:
+            checked = _check_regular_token_file(tf)
+            resolved = checked.resolve()
+            if _path_looks_like_main_account(resolved, main_names=main_names) or resolved in main_token_paths:
+                continue
+            token = checked.read_text(encoding='utf-8').strip()
+            if token and token.isascii() and token.isprintable() and not any(ch.isspace() for ch in token):
+                local_owners.update(_entry_identities(entry))
+                return token, local_owners
+        except (OSError, PermissionError):
+            continue
+
+    raise KaggleCredentialUnavailable('kaggle_no_enabled_pool_credential: no enabled non-main pool credential available')
+
+
 def _scrub_token(text: str, token: str | None) -> str:
     cleaned = str(text or '')
     if token:
@@ -354,18 +547,12 @@ def _scrub_token(text: str, token: str | None) -> str:
 
 
 def redact_multiline_text(text: str, *, token: str | None = None) -> str:
-    """Redact literal token and credential shapes via redact_text while preserving newlines and code indentation."""
-    scrubbed = _scrub_token(text, token)
-    out_lines = []
-    for line in scrubbed.splitlines():
-        if not line.strip():
-            out_lines.append('')
-            continue
-        indent_len = len(line) - len(line.lstrip(' \t'))
-        prefix = line[:indent_len]
-        body = redact_text(line[indent_len:])
-        out_lines.append(prefix + body)
-    return '\n'.join(out_lines).strip()
+    """Redact literal token and credential shapes while preserving newlines, indentation, and internal code spacing."""
+    cleaned = _scrub_token(text, token)
+    for pattern, repl in _help_protocol._CREDENTIAL_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    cleaned = re.sub(r'\[REDACTED\]\]+', '[REDACTED]', cleaned)
+    return cleaned.strip()
 
 
 def strip_base64_images(text: str) -> str:
@@ -379,13 +566,13 @@ def strip_base64_images(text: str) -> str:
 
 
 def _format_notebook_header(meta: dict, owner: str, slug: str) -> str:
-    ref = str(meta.get('id') or f'{owner}/{slug}')
+    ref = str(meta.get('id') or meta.get('ref') or f'{owner}/{slug}')
     title = str(meta.get('title') or ref)
     language = str(meta.get('language') or 'unknown')
-    kernel_type = str(meta.get('kernel_type') or 'unknown')
-    ds = [str(x) for x in (meta.get('dataset_sources') or ()) if x]
-    ks = [str(x) for x in (meta.get('kernel_sources') or ()) if x]
-    cs = [str(x) for x in (meta.get('competition_sources') or ()) if x]
+    kernel_type = str(meta.get('kernel_type') or meta.get('kernelType') or 'unknown')
+    ds = [str(x) for x in (meta.get('dataset_sources') or meta.get('datasetDataSources') or ()) if x]
+    ks = [str(x) for x in (meta.get('kernel_sources') or meta.get('kernelDataSources') or ()) if x]
+    cs = [str(x) for x in (meta.get('competition_sources') or meta.get('competitionDataSources') or ()) if x]
     lines = [
         f'# Kaggle Notebook: {title}',
         f'ref: {ref}',
@@ -478,6 +665,7 @@ def format_dataset_card_text(meta: dict, files: list[dict]) -> str:
     ref = str(meta.get('ref') or '').strip()
     title = str(meta.get('title') or ref).strip()
     subtitle = str(meta.get('subtitle') or '').strip()
+    description = strip_base64_images(str(meta.get('description') or '')).strip()
     owner = str(meta.get('owner_name') or meta.get('creator_name') or '').strip()
     license_name = str(meta.get('license_name') or 'unknown').strip()
     total_bytes = meta.get('total_bytes')
@@ -497,6 +685,10 @@ def format_dataset_card_text(meta: dict, files: list[dict]) -> str:
     )
     if last_updated or downloads is not None or votes is not None:
         lines.append(f'last_updated: {last_updated} | downloads: {downloads} | votes: {votes}')
+    if description:
+        lines.append('')
+        lines.append('## Description')
+        lines.append(description[:4000])
     lines.append('')
     lines.append(f'## Files (showing up to {MAX_DATASET_FILES}, metadata only — no data downloaded)')
     if not files:
@@ -512,260 +704,629 @@ def format_dataset_card_text(meta: dict, files: list[dict]) -> str:
 
 
 _KAGGLE_WORKER_SCRIPT = r"""
+from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import sys
 import time
+from urllib.parse import urlsplit
 
-TRANSIENT_NAMES = {
-    'SSLError', 'SSLEOFError', 'SSLZeroReturnError', 'SSLWantReadError',
-    'ConnectionError', 'ConnectionResetError', 'ConnectionAbortedError', 'BrokenPipeError',
-    'TimeoutError', 'Timeout', 'ConnectTimeout', 'ReadTimeout',
-    'ConnectTimeoutError', 'ReadTimeoutError', 'MaxRetryError',
-    'ProtocolError', 'RemoteDisconnected', 'ChunkedEncodingError', 'ProxyError',
+ALLOWED_PATHS = frozenset({
+    '/v1/kernels.KernelsApiService/GetKernel',
+    '/v1/kernels.KernelsApiService/ListKernels',
+    '/v1/datasets.DatasetApiService/GetDataset',
+    '/v1/datasets.DatasetApiService/ListDatasets',
+    '/v1/datasets.DatasetApiService/ListDatasetFiles',
+})
+
+SORT_MAP = {
+    'dateRun': 'DATE_RUN',
+    'voteCount': 'VOTE_COUNT',
+    'scoreDescending': 'SCORE_DESCENDING',
+    'hotness': 'HOTNESS',
 }
 
-
-def exc_http_status(exc):
-    seen = set()
-    queue = [exc]
-    for _ in range(16):
-        if not queue:
-            break
-        cur = queue.pop(0)
-        if cur is None or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        resp = getattr(cur, 'response', None)
-        for cand in (
-            getattr(cur, 'status', None),
-            getattr(cur, 'status_code', None),
-            getattr(cur, 'code', None),
-            getattr(resp, 'status', None),
-            getattr(resp, 'status_code', None),
-        ):
-            if type(cand) is int and cand >= 400:
-                return cand
-        for attr in ('__cause__', '__context__', 'reason'):
-            nxt = getattr(cur, attr, None)
-            if isinstance(nxt, BaseException):
-                queue.append(nxt)
-    return None
+CHUNK_SIZE = 16384
 
 
-def is_transient(exc):
-    seen = set()
-    cur = exc
-    for _ in range(8):
-        if cur is None or id(cur) in seen:
-            break
-        seen.add(id(cur))
-        if isinstance(cur, (ssl.SSLError, ConnectionError, TimeoutError)):
-            return True
-        if any(cls.__name__ in TRANSIENT_NAMES for cls in type(cur).__mro__):
-            return True
-        cur = cur.__cause__ or cur.__context__
-    code = exc_http_status(exc)
-    return code in (408, 429, 500, 502, 503, 504)
+class RedirectForbiddenError(PermissionError):
+    def __init__(self, status):
+        super().__init__(f'Kaggle API returned redirect HTTP {status}; redirects are strictly forbidden')
+        self.http_status = 403
 
 
-def with_retry(fn):
-    for attempt in range(3):
-        try:
-            return fn()
-        except Exception as exc:
-            if not is_transient(exc) or attempt >= 2:
-                raise
-            time.sleep(0.6 * (attempt + 1))
+class ResponseTooLargeError(RuntimeError):
+    def __init__(self, max_bytes):
+        super().__init__(f'Kaggle API response exceeded max_bytes ({max_bytes})')
+        self.http_status = 413
+
+
+class HttpStatusError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.http_status = status
 
 
 def write_result(result_file, payload):
     Path(result_file).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding='utf-8')
 
 
+def is_strict_false_bool(value):
+    return type(value) is bool and value is False
+
+
+def extract_raw_is_private(obj):
+    if 'isPrivate' in obj:
+        return True, obj['isPrivate']
+    if 'is_private' in obj:
+        return True, obj['is_private']
+    return False, None
+
+
+class FixedKaggleClient:
+    def __init__(self, *, api_base, proxy_url, token, max_bytes, timeout_sec, use_proxy):
+        parsed_base = urlsplit(api_base)
+        self.scheme = (parsed_base.scheme or '').lower()
+        self.host = parsed_base.hostname
+        self.port = parsed_base.port or (443 if self.scheme == 'https' else 80)
+        self.base_path = (parsed_base.path or '').rstrip('/')
+        self.use_proxy = bool(use_proxy)
+        parsed_proxy = urlsplit(proxy_url) if proxy_url else None
+        self.proxy_host = parsed_proxy.hostname if parsed_proxy else None
+        self.proxy_port = parsed_proxy.port if parsed_proxy else None
+        self.token = token or ''
+        self.max_bytes = int(max_bytes)
+        self.timeout_sec = float(timeout_sec)
+        self.deadline = time.monotonic() + self.timeout_sec
+
+    def _remaining(self):
+        rem = self.deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f'Kaggle public fetch timed out after {self.timeout_sec:.1f}s')
+        return rem
+
+    def post_json(self, path, payload, *, auth=False):
+        if path not in ALLOWED_PATHS:
+            raise PermissionError(f'disallowed Kaggle API path: {path}')
+        body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        host_header = (
+            self.host
+            if (self.scheme == 'https' and self.port == 443) or (self.scheme == 'http' and self.port == 80)
+            else f'{self.host}:{self.port}'
+        )
+        headers = {
+            'Host': host_header,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Accept-Encoding': 'identity',
+            'Connection': 'close',
+            'User-Agent': 'kaggle-api/v1.7.0',
+            'Content-Length': str(len(body_bytes)),
+        }
+        if auth and self.token:
+            headers['Authorization'] = f'Bearer {self.token}'
+
+        full_path = self.base_path + path
+        last_exc = None
+        for attempt in range(3):
+            tls_retry = False
+            while True:
+                rem = self._remaining()
+                conn = None
+                try:
+                    if self.use_proxy and self.scheme == 'https':
+                        ctx = ssl.create_default_context()
+                        ctx.options |= getattr(ssl, 'OP_IGNORE_UNEXPECTED_EOF', 0)
+                        if tls_retry:
+                            ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                        conn = HTTPSConnection(self.proxy_host, self.proxy_port, timeout=rem, context=ctx)
+                        conn.set_tunnel(self.host, self.port)
+                        req_target = full_path
+                    elif self.use_proxy and self.scheme == 'http':
+                        conn = HTTPConnection(self.proxy_host, self.proxy_port, timeout=rem)
+                        req_target = f'http://{host_header}{full_path}'
+                    elif self.scheme == 'https':
+                        ctx = ssl.create_default_context()
+                        ctx.options |= getattr(ssl, 'OP_IGNORE_UNEXPECTED_EOF', 0)
+                        if tls_retry:
+                            ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                        conn = HTTPSConnection(self.host, self.port, timeout=rem, context=ctx)
+                        req_target = full_path
+                    else:
+                        conn = HTTPConnection(self.host, self.port, timeout=rem)
+                        req_target = full_path
+
+                    conn.request('POST', req_target, body=body_bytes, headers=headers)
+                    resp = conn.getresponse()
+                    status = int(resp.status)
+
+                    # Strictly refuse ALL 3xx redirects before reading or following Location (zero cross-origin token leak).
+                    if 300 <= status < 400:
+                        raise RedirectForbiddenError(status)
+
+                    # Stream response body with exact max_bytes cap and remaining deadline check.
+                    chunks = []
+                    total = 0
+                    while True:
+                        rem_chunk = self._remaining()
+                        if conn.sock is not None:
+                            try:
+                                conn.sock.settimeout(rem_chunk)
+                            except OSError:
+                                pass
+                        to_read = min(CHUNK_SIZE, self.max_bytes - total + 1)
+                        chunk = resp.read(to_read)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > self.max_bytes:
+                            raise ResponseTooLargeError(self.max_bytes)
+                        chunks.append(chunk)
+                    raw = b''.join(chunks)
+
+                    if status >= 400:
+                        err_msg = f'Kaggle API returned HTTP {status}'
+                        try:
+                            jerr = json.loads(raw.decode('utf-8', errors='replace'))
+                            if isinstance(jerr, dict):
+                                eobj = jerr.get('error') if isinstance(jerr.get('error'), dict) else jerr
+                                if isinstance(eobj, dict) and eobj.get('message'):
+                                    err_msg = str(eobj['message'])[:240]
+                        except ValueError:
+                            pass
+                        raise HttpStatusError(status, err_msg)
+
+                    try:
+                        parsed = json.loads(raw.decode('utf-8'))
+                    except ValueError as exc:
+                        raise RuntimeError(f'invalid JSON from Kaggle API: {exc}') from None
+                    if not isinstance(parsed, dict):
+                        raise RuntimeError('Kaggle API returned non-object JSON payload')
+                    # Handle embedded error envelopes with HTTP 200 if present.
+                    if 'code' in parsed and isinstance(parsed.get('code'), int) and parsed['code'] >= 400:
+                        raise HttpStatusError(int(parsed['code']), str(parsed.get('message') or 'Kaggle API error')[:240])
+                    return parsed, len(raw)
+
+                except (RedirectForbiddenError, ResponseTooLargeError):
+                    raise
+                except HttpStatusError as exc:
+                    if exc.http_status in (408, 429, 500, 502, 503, 504) and attempt < 2:
+                        last_exc = exc
+                        break
+                    raise
+                except ssl.SSLError as exc:
+                    if self.scheme == 'https' and not tls_retry:
+                        tls_retry = True
+                        continue
+                    last_exc = exc
+                    break
+                except (TimeoutError, socket.timeout):
+                    raise TimeoutError(f'Kaggle public fetch timed out after {self.timeout_sec:.1f}s') from None
+                except OSError as exc:
+                    last_exc = exc
+                    break
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            # Retry backoff bounded by remaining deadline
+            if attempt >= 2:
+                if last_exc is not None:
+                    raise last_exc
+                raise RuntimeError('Kaggle API request failed')
+            sleep_sec = min(0.4 * (attempt + 1), max(0.0, self.deadline - time.monotonic() - 0.1))
+            if sleep_sec <= 0:
+                if last_exc is not None:
+                    raise last_exc
+                raise TimeoutError(f'Kaggle public fetch timed out after {self.timeout_sec:.1f}s')
+            time.sleep(sleep_sec)
+
+
+def normalize_dataset_meta(raw, owner, slug):
+    return {
+        'ref': str(raw.get('ref') or f'{owner}/{slug}'),
+        'title': str(raw.get('title') or ''),
+        'subtitle': str(raw.get('subtitle') or ''),
+        'description': str(raw.get('description') or ''),
+        'owner_name': str(raw.get('ownerName') or raw.get('owner_name') or raw.get('creatorName') or raw.get('creator_name') or owner),
+        'license_name': str(raw.get('licenseName') or raw.get('license_name') or ''),
+        'total_bytes': raw.get('totalBytes') if 'totalBytes' in raw else raw.get('total_bytes'),
+        'last_updated': str(raw.get('lastUpdated') or raw.get('last_updated') or ''),
+        'current_version_number': raw.get('currentVersionNumber') if 'currentVersionNumber' in raw else raw.get('current_version_number'),
+        'download_count': raw.get('downloadCount') if 'downloadCount' in raw else raw.get('download_count'),
+        'vote_count': raw.get('voteCount') if 'voteCount' in raw else raw.get('vote_count'),
+        'usability_rating': raw.get('usabilityRating') if 'usabilityRating' in raw else raw.get('usability_rating'),
+    }
+
+
 def main():
     req = json.loads(sys.stdin.read())
     result_file = req['result_file']
     action = req['action']
-    locked_main = str(req.get('locked_main_account') or 'zhitaoz').strip().lower()
-    max_source_bytes = int(req.get('max_source_bytes') or 8 * 1024 * 1024)
+    max_bytes = int(req['max_bytes'])
+    timeout_sec = float(req['timeout_sec'])
     max_files = int(req.get('max_files') or 50)
+    max_list_pages = int(req.get('max_list_pages') or 5)
+    local_owners = {str(x).strip().lower() for x in (req.get('local_owners') or ()) if str(x).strip()}
+    token = os.environ.get('KAGGLE_API_TOKEN', '')
+    api_base = req['api_base']
+    proxy_url = req.get('proxy_url') or ''
+    use_proxy = bool(req.get('use_proxy', True))
+
+    client = FixedKaggleClient(
+        api_base=api_base,
+        proxy_url=proxy_url,
+        token=token,
+        max_bytes=max_bytes,
+        timeout_sec=timeout_sec,
+        use_proxy=use_proxy,
+    )
 
     try:
-        from kaggle import api
-        with_retry(api.authenticate)
-        user = str(api.get_config_value(api.CONFIG_NAME_USER) or '').strip()
-        if user.lower() == locked_main:
-            write_result(result_file, {
-                'ok': False,
-                'error_type': 'permission',
-                'error_code': 'kaggle_main_account_forbidden',
-                'http_status': 403,
-                'message': 'main account zhitaoz is forbidden for read-only public fetch',
-            })
-            return
-
         if action == 'kaggle_notebook':
-            ref = f"{req['owner']}/{req['slug']}"
-            pull_dir = Path(req['pull_dir'])
-            pull_dir.mkdir(parents=True, exist_ok=True)
-            with_retry(lambda: api.kernels_pull(ref, path=str(pull_dir), metadata=True, quiet=True))
-            meta_path = pull_dir / 'kernel-metadata.json'
-            if meta_path.is_symlink() or not meta_path.is_file():
+            owner = req['owner']
+            slug = req['slug']
+            expected_ref = f'{owner}/{slug}'.lower()
+            payload = {'userName': owner, 'kernelSlug': slug}
+
+            # Try unauthenticated GetKernel first (private notebooks immediately return 403 without sending body or token);
+            # fall back to Bearer auth ONLY if the endpoint requires authentication (HTTP 401).
+            try:
+                data, resp_bytes = client.post_json('/v1/kernels.KernelsApiService/GetKernel', payload, auth=False)
+            except HttpStatusError as exc:
+                if exc.http_status == 401 and token:
+                    data, resp_bytes = client.post_json('/v1/kernels.KernelsApiService/GetKernel', payload, auth=True)
+                else:
+                    raise
+
+            meta = data.get('metadata')
+            if not isinstance(meta, dict):
                 write_result(result_file, {
                     'ok': False,
                     'error_type': 'permission',
                     'error_code': 'kaggle_private_resource_forbidden',
                     'http_status': 403,
-                    'message': 'kernel-metadata.json missing; fail-closed private gate',
-                })
-                return
-            meta = json.loads(meta_path.read_text(encoding='utf-8'))
-            if not isinstance(meta, dict) or meta.get('is_private') is not False:
-                write_result(result_file, {
-                    'ok': False,
-                    'error_type': 'permission',
-                    'error_code': 'kaggle_private_resource_forbidden',
-                    'http_status': 403,
-                    'message': 'Kaggle notebook is private or missing explicit is_private=false metadata',
+                    'message': 'Kaggle notebook metadata missing; fail-closed refused',
                 })
                 return
 
-            pull_root = pull_dir.resolve()
-            code_path = None
-            raw_code_file = meta.get('code_file')
-            if isinstance(raw_code_file, str) and raw_code_file.strip():
-                cand = (pull_root / raw_code_file.strip())
-                if not cand.is_symlink() and cand.is_file():
-                    resolved = cand.resolve()
-                    if resolved.is_relative_to(pull_root):
-                        code_path = resolved
-            if code_path is None:
-                for p in sorted(pull_root.iterdir()):
-                    if p.name == 'kernel-metadata.json' or p.is_symlink() or not p.is_file():
-                        continue
-                    if p.suffix.lower() in ('.ipynb', '.py', '.r', '.rmd'):
-                        code_path = p.resolve()
-                        break
-            if code_path is None:
+            has_flag, raw_is_private = extract_raw_is_private(meta)
+            if not has_flag or not is_strict_false_bool(raw_is_private):
+                write_result(result_file, {
+                    'ok': False,
+                    'error_type': 'permission',
+                    'error_code': 'kaggle_private_resource_forbidden',
+                    'http_status': 403,
+                    'message': 'Kaggle notebook is private or missing explicit boolean isPrivate=false',
+                })
+                return
+
+            raw_ref = meta.get('ref')
+            if not isinstance(raw_ref, str) or raw_ref.strip().lower() != expected_ref:
+                write_result(result_file, {
+                    'ok': False,
+                    'error_type': 'permission',
+                    'error_code': 'kaggle_private_resource_forbidden',
+                    'http_status': 403,
+                    'message': 'Kaggle notebook canonical ref mismatch; fail-closed refused',
+                })
+                return
+
+            blob = data.get('blob')
+            source = blob.get('source') if isinstance(blob, dict) else None
+            if not isinstance(source, str) or not source:
                 write_result(result_file, {
                     'ok': False,
                     'error_type': 'transport',
                     'error_code': 'kaggle_notebook_source_missing',
                     'http_status': 502,
-                    'message': 'pulled public Kaggle notebook contained no readable source file',
+                    'message': 'public Kaggle notebook response contained no readable source',
                 })
                 return
-            raw_bytes = code_path.read_bytes()
-            if len(raw_bytes) > max_source_bytes:
-                raw_bytes = raw_bytes[:max_source_bytes]
+
+            source_bytes = len(source.encode('utf-8'))
+            if source_bytes > max_bytes:
+                raise ResponseTooLargeError(max_bytes)
+
+            kernel_type = str(meta.get('kernelType') or (blob.get('kernelType') if isinstance(blob, dict) else '') or '').strip().lower()
+            language = str(meta.get('language') or (blob.get('language') if isinstance(blob, dict) else '') or 'unknown').strip()
+            norm_meta = {
+                'id': raw_ref.strip(),
+                'ref': raw_ref.strip(),
+                'title': str(meta.get('title') or raw_ref.strip()),
+                'language': language,
+                'kernel_type': kernel_type or 'unknown',
+                'is_private': False,
+                'dataset_sources': list(meta.get('datasetDataSources') or ()),
+                'kernel_sources': list(meta.get('kernelDataSources') or ()),
+                'competition_sources': list(meta.get('competitionDataSources') or ()),
+            }
+            code_ext = '.ipynb' if kernel_type == 'notebook' else ('.py' if language.lower() == 'python' else '.txt')
             write_result(result_file, {
                 'ok': True,
                 'action': action,
-                'meta': meta,
-                'code_filename': code_path.name,
-                'code_ext': code_path.suffix.lower(),
-                'raw_text': raw_bytes.decode('utf-8', errors='replace'),
-                'raw_bytes': len(raw_bytes),
+                'meta': norm_meta,
+                'code_filename': f'{slug}{code_ext}',
+                'code_ext': code_ext,
+                'raw_text': source,
+                'raw_bytes': resp_bytes,
             })
             return
 
         if action == 'kaggle_competition_kernels':
-            kwargs = {
+            sort_key = str(req.get('sort_by') or 'dateRun')
+            sort_enum = SORT_MAP.get(sort_key, 'DATE_RUN')
+            payload = {
                 'competition': req['competition'],
-                'sort_by': req.get('sort_by') or 'dateRun',
-                'mine': False,
-                'page_size': 25,
+                'group': 'EVERYONE',
+                'sortBy': sort_enum,
+                'pageSize': 25,
             }
             if req.get('search'):
-                kwargs['search'] = req['search']
-            rows = with_retry(lambda: api.kernels_list(**kwargs)) or []
+                payload['search'] = req['search']
+            data, resp_bytes = client.post_json('/v1/kernels.KernelsApiService/ListKernels', payload, auth=True)
+            rows = data.get('kernels') if isinstance(data.get('kernels'), list) else []
+            any_explicit_flag = any(
+                isinstance(r, dict) and ('isPrivate' in r or 'is_private' in r)
+                for r in rows
+            )
             items = []
             for row in rows:
-                if row is None:
+                if not isinstance(row, dict):
                     continue
-                if getattr(row, 'is_private', None) is True:
+                ref = str(row.get('ref') or '').strip()
+                if '/' not in ref:
                     continue
+                has_flag, raw_is_private = extract_raw_is_private(row)
+                if has_flag:
+                    if not is_strict_false_bool(raw_is_private):
+                        continue
+                else:
+                    # If server populated isPrivate on other rows, drop unknown-visibility rows fail-closed.
+                    if any_explicit_flag:
+                        continue
+                    # Real Kaggle ListKernels(group=EVERYONE) omits isPrivate on list summaries;
+                    # verify any row owned by a local pool/main account via unauthenticated GetKernel before keeping.
+                    row_owner, row_slug = ref.split('/', 1)
+                    if row_owner.strip().lower() in local_owners:
+                        try:
+                            chk, _ = client.post_json(
+                                '/v1/kernels.KernelsApiService/GetKernel',
+                                {'userName': row_owner.strip(), 'kernelSlug': row_slug.strip()},
+                                auth=False,
+                            )
+                            cmeta = chk.get('metadata') if isinstance(chk, dict) else None
+                            if not isinstance(cmeta, dict):
+                                continue
+                            chf, cflag = extract_raw_is_private(cmeta)
+                            cref = str(cmeta.get('ref') or '').strip().lower()
+                            if not chf or not is_strict_false_bool(cflag) or cref != ref.lower():
+                                continue
+                        except Exception:
+                            continue
                 items.append({
-                    'ref': str(getattr(row, 'ref', '') or ''),
-                    'title': str(getattr(row, 'title', '') or ''),
-                    'author': str(getattr(row, 'author', '') or ''),
-                    'total_votes': getattr(row, 'total_votes', None),
-                    'last_run_time': str(getattr(row, 'last_run_time', '') or ''),
+                    'ref': ref,
+                    'title': str(row.get('title') or ''),
+                    'author': str(row.get('author') or ''),
+                    'total_votes': row.get('totalVotes') if 'totalVotes' in row else row.get('total_votes'),
+                    'last_run_time': str(row.get('lastRunTime') or row.get('last_run_time') or ''),
                 })
             write_result(result_file, {
                 'ok': True,
                 'action': action,
                 'items': items,
+                'raw_bytes': resp_bytes,
             })
             return
 
         if action == 'kaggle_dataset':
             owner = req['owner']
             slug = req['slug']
-            target_ref = f'{owner}/{slug}'.lower()
-            matched = None
-            if hasattr(api, 'dataset_list_with_response'):
-                resp = with_retry(lambda: api.dataset_list_with_response(
-                    user=owner, search=slug, mine=False, page_size=50,
-                ))
-                ds_list = getattr(resp, 'datasets', None) or []
-            else:
-                ds_list = with_retry(lambda: api.dataset_list(
-                    user=owner, search=slug, mine=False,
-                )) or []
-            for ds in ds_list:
-                if ds is None:
-                    continue
-                ref = str(getattr(ds, 'ref', '') or '').strip()
-                if ref.lower() == target_ref:
-                    matched = ds
-                    break
-            if matched is None or getattr(matched, 'is_private', None) is not False:
-                write_result(result_file, {
-                    'ok': False,
-                    'error_type': 'permission',
-                    'error_code': 'kaggle_private_resource_forbidden',
-                    'http_status': 403,
-                    'message': 'Kaggle dataset is private or not publicly listed; fail-closed refused',
-                })
-                return
+            expected_ref = f'{owner}/{slug}'.lower()
+            verified_raw = None
+            need_list_fallback = False
 
-            files_resp = with_retry(lambda: api.dataset_list_files(f'{owner}/{slug}', page_size=max_files))
+            # Step A: Exact single-dataset lookup via unauthenticated GetDataset first.
+            # Unauthenticated 200 proves public readability server-side with zero pagination gap.
+            try:
+                ds_raw, _ = client.post_json(
+                    '/v1/datasets.DatasetApiService/GetDataset',
+                    {'ownerSlug': owner, 'datasetSlug': slug},
+                    auth=False,
+                )
+                raw_ref = ds_raw.get('ref')
+                if not isinstance(raw_ref, str) or raw_ref.strip().lower() != expected_ref:
+                    write_result(result_file, {
+                        'ok': False,
+                        'error_type': 'permission',
+                        'error_code': 'kaggle_private_resource_forbidden',
+                        'http_status': 403,
+                        'message': 'Kaggle dataset canonical ref mismatch; fail-closed refused',
+                    })
+                    return
+                has_flag, raw_is_private = extract_raw_is_private(ds_raw)
+                if has_flag and not is_strict_false_bool(raw_is_private):
+                    write_result(result_file, {
+                        'ok': False,
+                        'error_type': 'permission',
+                        'error_code': 'kaggle_private_resource_forbidden',
+                        'http_status': 403,
+                        'message': 'Kaggle dataset is private or has non-false isPrivate metadata',
+                    })
+                    return
+                verified_raw = ds_raw
+            except HttpStatusError as exc:
+                if exc.http_status == 403:
+                    write_result(result_file, {
+                        'ok': False,
+                        'error_type': 'permission',
+                        'error_code': 'kaggle_private_resource_forbidden',
+                        'http_status': 403,
+                        'message': 'Kaggle dataset is private or forbidden (HTTP 403)',
+                    })
+                    return
+                if exc.http_status == 404:
+                    write_result(result_file, {
+                        'ok': False,
+                        'error_type': 'transport',
+                        'error_code': 'kaggle_not_found',
+                        'http_status': 404,
+                        'message': 'Kaggle public dataset not found (HTTP 404)',
+                    })
+                    return
+                if exc.http_status == 401 and token:
+                    # Endpoint demanded auth: try authenticated GetDataset and require explicit boolean isPrivate=false.
+                    auth_raw, _ = client.post_json(
+                        '/v1/datasets.DatasetApiService/GetDataset',
+                        {'ownerSlug': owner, 'datasetSlug': slug},
+                        auth=True,
+                    )
+                    raw_ref = auth_raw.get('ref')
+                    if not isinstance(raw_ref, str) or raw_ref.strip().lower() != expected_ref:
+                        write_result(result_file, {
+                            'ok': False,
+                            'error_type': 'permission',
+                            'error_code': 'kaggle_private_resource_forbidden',
+                            'http_status': 403,
+                            'message': 'Kaggle dataset canonical ref mismatch; fail-closed refused',
+                        })
+                        return
+                    has_flag, raw_is_private = extract_raw_is_private(auth_raw)
+                    if has_flag:
+                        if is_strict_false_bool(raw_is_private):
+                            verified_raw = auth_raw
+                        else:
+                            write_result(result_file, {
+                                'ok': False,
+                                'error_type': 'permission',
+                                'error_code': 'kaggle_private_resource_forbidden',
+                                'http_status': 403,
+                                'message': 'Kaggle dataset is private or has non-false isPrivate metadata',
+                            })
+                            return
+                    else:
+                        # Authenticated response omitted isPrivate; do NOT trust it alone—verify via bounded public list.
+                        need_list_fallback = True
+                elif exc.http_status in (405, 501):
+                    need_list_fallback = True
+                else:
+                    raise
+
+            # Step B: Bounded public ListDatasets pagination (up to max_list_pages via nextPageToken).
+            if verified_raw is None and need_list_fallback:
+                page_token = ''
+                exhausted = False
+                for _page in range(max_list_pages):
+                    list_payload = {
+                        'group': 'DATASET_SELECTION_GROUP_PUBLIC',
+                        'user': owner,
+                        'search': slug,
+                        'pageSize': 50,
+                    }
+                    if page_token:
+                        list_payload['pageToken'] = page_token
+                    used_auth = False
+                    try:
+                        list_resp, _ = client.post_json('/v1/datasets.DatasetApiService/ListDatasets', list_payload, auth=False)
+                    except HttpStatusError as exc:
+                        if exc.http_status == 401 and token:
+                            used_auth = True
+                            list_resp, _ = client.post_json('/v1/datasets.DatasetApiService/ListDatasets', list_payload, auth=True)
+                        else:
+                            raise
+                    ds_rows = list_resp.get('datasets') if isinstance(list_resp.get('datasets'), list) else []
+                    for ds in ds_rows:
+                        if not isinstance(ds, dict):
+                            continue
+                        ds_ref = str(ds.get('ref') or '').strip().lower()
+                        if ds_ref != expected_ref:
+                            continue
+                        has_flag, raw_is_private = extract_raw_is_private(ds)
+                        if used_auth:
+                            # Authenticated list response MUST carry explicit boolean isPrivate=false.
+                            if not has_flag or not is_strict_false_bool(raw_is_private):
+                                write_result(result_file, {
+                                    'ok': False,
+                                    'error_type': 'permission',
+                                    'error_code': 'kaggle_private_resource_forbidden',
+                                    'http_status': 403,
+                                    'message': 'Kaggle dataset missing explicit boolean isPrivate=false in authenticated listing',
+                                })
+                                return
+                        else:
+                            if has_flag and not is_strict_false_bool(raw_is_private):
+                                write_result(result_file, {
+                                    'ok': False,
+                                    'error_type': 'permission',
+                                    'error_code': 'kaggle_private_resource_forbidden',
+                                    'http_status': 403,
+                                    'message': 'Kaggle dataset has non-false isPrivate metadata',
+                                })
+                                return
+                        verified_raw = ds
+                        break
+                    if verified_raw is not None:
+                        break
+                    next_tok = str(list_resp.get('nextPageToken') or list_resp.get('next_page_token') or '').strip()
+                    if not next_tok:
+                        exhausted = True
+                        break
+                    page_token = next_tok
+
+                if verified_raw is None:
+                    if exhausted:
+                        write_result(result_file, {
+                            'ok': False,
+                            'error_type': 'permission',
+                            'error_code': 'kaggle_private_resource_forbidden',
+                            'http_status': 403,
+                            'message': 'Kaggle dataset is private or not publicly listed; fail-closed refused',
+                        })
+                    else:
+                        write_result(result_file, {
+                            'ok': False,
+                            'error_type': 'transport',
+                            'error_code': 'kaggle_visibility_unverified',
+                            'http_status': 502,
+                            'message': f'Kaggle dataset visibility unverified after {max_list_pages} pagination pages',
+                        })
+                    return
+
+            # Step C: Only AFTER public visibility is verified, read dataset file list metadata.
+            files_payload = {'ownerSlug': owner, 'datasetSlug': slug, 'pageSize': max_files}
+            try:
+                files_resp, files_bytes = client.post_json('/v1/datasets.DatasetApiService/ListDatasetFiles', files_payload, auth=False)
+            except HttpStatusError as exc:
+                if exc.http_status == 401 and token:
+                    files_resp, files_bytes = client.post_json('/v1/datasets.DatasetApiService/ListDatasetFiles', files_payload, auth=True)
+                else:
+                    raise
             raw_files = (
-                getattr(files_resp, 'dataset_files', None)
-                or getattr(files_resp, 'files', None)
-                or []
+                files_resp.get('datasetFiles')
+                if isinstance(files_resp.get('datasetFiles'), list)
+                else (files_resp.get('files') if isinstance(files_resp.get('files'), list) else [])
             )
             files_out = []
-            for f in list(raw_files)[:max_files]:
-                if f is None:
+            for f in raw_files[:max_files]:
+                if not isinstance(f, dict):
                     continue
                 files_out.append({
-                    'name': str(getattr(f, 'name', '') or getattr(f, 'ref', '') or ''),
-                    'total_bytes': getattr(f, 'total_bytes', None),
-                    'creation_date': str(getattr(f, 'creation_date', '') or ''),
+                    'name': str(f.get('name') or f.get('ref') or ''),
+                    'total_bytes': f.get('totalBytes') if 'totalBytes' in f else f.get('total_bytes'),
+                    'creation_date': str(f.get('creationDate') or f.get('creation_date') or ''),
                 })
-            meta = {
-                'ref': str(getattr(matched, 'ref', '') or f'{owner}/{slug}'),
-                'title': str(getattr(matched, 'title', '') or ''),
-                'subtitle': str(getattr(matched, 'subtitle', '') or ''),
-                'owner_name': str(getattr(matched, 'owner_name', '') or getattr(matched, 'creator_name', '') or owner),
-                'license_name': str(getattr(matched, 'license_name', '') or ''),
-                'total_bytes': getattr(matched, 'total_bytes', None),
-                'last_updated': str(getattr(matched, 'last_updated', '') or ''),
-                'current_version_number': getattr(matched, 'current_version_number', None),
-                'download_count': getattr(matched, 'download_count', None),
-                'vote_count': getattr(matched, 'vote_count', None),
-                'usability_rating': getattr(matched, 'usability_rating', None),
-            }
             write_result(result_file, {
                 'ok': True,
                 'action': action,
-                'meta': meta,
+                'meta': normalize_dataset_meta(verified_raw, owner, slug),
                 'files': files_out,
+                'raw_bytes': files_bytes,
             })
             return
 
@@ -776,8 +1337,32 @@ def main():
             'http_status': 400,
             'message': f'unsupported action: {action}',
         })
-    except Exception as exc:
-        code = exc_http_status(exc)
+    except RedirectForbiddenError as exc:
+        write_result(result_file, {
+            'ok': False,
+            'error_type': 'permission',
+            'error_code': 'kaggle_redirect_forbidden',
+            'http_status': 403,
+            'message': str(exc)[:240],
+        })
+    except ResponseTooLargeError as exc:
+        write_result(result_file, {
+            'ok': False,
+            'error_type': 'transport',
+            'error_code': 'kaggle_response_too_large',
+            'http_status': 413,
+            'message': str(exc)[:240],
+        })
+    except TimeoutError as exc:
+        write_result(result_file, {
+            'ok': False,
+            'error_type': 'transport',
+            'error_code': 'kaggle_fetch_timeout',
+            'http_status': 504,
+            'message': str(exc)[:240],
+        })
+    except HttpStatusError as exc:
+        code = exc.http_status
         if code in (401, 403):
             write_result(result_file, {
                 'ok': False,
@@ -808,13 +1393,52 @@ def main():
                 'error_type': 'transport',
                 'error_code': 'kaggle_transport_error',
                 'http_status': code if (code and code >= 400) else 502,
-                'message': f'{type(exc).__name__}: {str(exc)[:240]}',
+                'message': f'HTTP {code}: {str(exc)[:220]}',
             })
+    except PermissionError as exc:
+        write_result(result_file, {
+            'ok': False,
+            'error_type': 'permission',
+            'error_code': 'kaggle_permission_error',
+            'http_status': 403,
+            'message': str(exc)[:240],
+        })
+    except Exception as exc:
+        write_result(result_file, {
+            'ok': False,
+            'error_type': 'transport',
+            'error_code': 'kaggle_transport_error',
+            'http_status': 502,
+            'message': f'{type(exc).__name__}: {str(exc)[:220]}',
+        })
 
 
 if __name__ == '__main__':
     main()
 """
+
+
+def _terminate_and_reap(proc: subprocess.Popen, *, grace_sec: float = 0.6) -> None:
+    """Send SIGTERM to proc's process group, wait briefly, then SIGKILL and reap completely."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        with suppress(OSError):
+            proc.terminate()
+    try:
+        proc.wait(timeout=max(0.05, float(grace_sec)))
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        with suppress(OSError):
+            proc.kill()
+    with suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=2.0)
 
 
 class KagglePublicFetcher:
@@ -823,19 +1447,116 @@ class KagglePublicFetcher:
     def __init__(
         self,
         *,
-        token_file: str | Path,
+        token_file: str | Path | None = None,
         proxy: str = DOWNLOAD_PROXY,
         timeout: float = DEFAULT_KAGGLE_FETCH_TIMEOUT,
+        max_bytes: int = DEFAULT_FETCH_MAX_BYTES,
         python_exe: str | Path | None = None,
         pool_path: str | Path = DEFAULT_KAGGLE_POOL_PATH,
-        runner=subprocess.run,
+        accounts_file: str | Path | None = None,
+        main_accounts: Iterable[str] | None = None,
+        require_pool_membership: bool = False,
+        runner=None,
+        _test_api_base: str | None = None,
+        _resolve=socket.getaddrinfo,
+        _denied=None,
     ):
-        self.token_file = Path(token_file)
+        eff_timeout = float(timeout)
+        if eff_timeout <= 0:
+            raise ValueError('timeout must be positive')
+        eff_max_bytes = int(max_bytes)
+        if eff_max_bytes <= 0:
+            raise ValueError('max_bytes must be positive')
+        self.token_file = Path(token_file) if token_file is not None else None
         self.proxy = enforce_proxy(proxy)
-        self.timeout = max(5.0, float(timeout))
+        self.timeout = eff_timeout
+        self.max_bytes = eff_max_bytes
         self.python_exe = _resolve_kaggle_python(python_exe)
         self.pool_path = Path(pool_path)
+        self.accounts_file = Path(accounts_file) if accounts_file is not None else None
+        self.main_accounts = frozenset(str(x).strip().lower() for x in (main_accounts or ()) if str(x).strip())
+        self.require_pool_membership = bool(require_pool_membership)
         self.runner = runner
+        self._test_api_base = _test_api_base
+        self._resolve = _resolve
+        self._denied = _denied
+        self._proc_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen] = set()
+        self._closed = False
+
+    def close(self) -> None:
+        """Cancel and reap all in-flight Kaggle fetch subprocesses (safe to call from Host shutdown)."""
+        with self._proc_lock:
+            self._closed = True
+            procs = list(self._active_procs)
+        if not procs:
+            return
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    with suppress(OSError):
+                        proc.terminate()
+        deadline = time.monotonic() + 0.6
+        for proc in procs:
+            if proc.poll() is not None:
+                continue
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    with suppress(OSError):
+                        proc.kill()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+        with self._proc_lock:
+            for proc in procs:
+                if proc.poll() is not None:
+                    self._active_procs.discard(proc)
+
+    def _run_managed_subprocess(
+        self,
+        cmd: list[str],
+        *,
+        input_text: str,
+        env: dict[str, str],
+        timeout: float,
+    ):
+        with self._proc_lock:
+            if self._closed:
+                raise SearchTransportError('kaggle_fetch_closed', 'Kaggle public fetcher is closed', http_status=503)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        with self._proc_lock:
+            if self._closed:
+                _terminate_and_reap(proc)
+                raise SearchTransportError('kaggle_fetch_closed', 'Kaggle public fetcher is closed', http_status=503)
+            self._active_procs.add(proc)
+        try:
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            _terminate_and_reap(proc)
+            raise
+        except BaseException:
+            _terminate_and_reap(proc)
+            raise
+        finally:
+            with self._proc_lock:
+                self._active_procs.discard(proc)
+            if proc.poll() is None:
+                _terminate_and_reap(proc)
 
     def fetch(
         self,
@@ -843,17 +1564,49 @@ class KagglePublicFetcher:
         *,
         target: KagglePublicTarget | None = None,
         max_chars: int = 12000,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> dict:
         gpu16_only()
+        with self._proc_lock:
+            if self._closed:
+                raise SearchTransportError('kaggle_fetch_closed', 'Kaggle public fetcher is closed', http_status=503)
+
         parsed_target = target if target is not None else parse_kaggle_public_url(url)
         if parsed_target is None:
             raise ValueError('URL is not a supported Kaggle public fetch target')
 
-        token = validate_and_load_read_token(self.token_file, pool_path=self.pool_path)
+        eff_timeout = float(self.timeout if timeout is None else timeout)
+        if eff_timeout <= 0:
+            raise ValueError('timeout must be positive')
+        eff_max_bytes = int(self.max_bytes if max_bytes is None else max_bytes)
+        if eff_max_bytes <= 0:
+            raise ValueError('max_bytes must be positive')
+
+        # Dynamically verify current enabled non-main pool credentials on every call.
+        token, local_owners = resolve_dynamic_read_credential(
+            pool_path=self.pool_path,
+            token_file=self.token_file,
+            accounts_file=self.accounts_file,
+            main_accounts=self.main_accounts,
+            require_pool_membership=self.require_pool_membership,
+        )
+
+        # Validate fixed Kaggle API host resolves strictly to public IP before launching worker (production path).
+        api_base = self._test_api_base if self._test_api_base is not None else KAGGLE_API_BASE
+        use_proxy = self._test_api_base is None
+        if self._test_api_base is None and self.runner is None:
+            validate_public_fetch_url(
+                f'{KAGGLE_API_BASE}/v1/kernels.KernelsApiService/GetKernel',
+                allowed_domains=(KAGGLE_API_HOST,),
+                denied=self._denied,
+                resolve=self._resolve,
+                allow_kaggle_api=True,
+            )
+
         with tempfile.TemporaryDirectory(prefix='gen2-kaggle-pub-') as tmpdir:
             tmp_path = Path(tmpdir)
             result_file = tmp_path / 'result.json'
-            pull_dir = tmp_path / 'pull'
             clean_env = {
                 'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                 'LANG': 'C.UTF-8',
@@ -876,27 +1629,41 @@ class KagglePublicFetcher:
                 'competition': parsed_target.competition,
                 'sort_by': parsed_target.sort_by,
                 'search': parsed_target.search,
-                'pull_dir': str(pull_dir),
                 'result_file': str(result_file),
-                'locked_main_account': LOCKED_MAIN_ACCOUNT,
-                'max_source_bytes': MAX_NOTEBOOK_SOURCE_BYTES,
+                'api_base': api_base,
+                'proxy_url': self.proxy if use_proxy else '',
+                'use_proxy': use_proxy,
+                'max_bytes': eff_max_bytes,
+                'timeout_sec': eff_timeout,
                 'max_files': MAX_DATASET_FILES,
+                'max_list_pages': MAX_DATASET_LIST_PAGES,
+                'local_owners': sorted(local_owners),
             }
+            cmd = [self.python_exe, '-c', _KAGGLE_WORKER_SCRIPT]
+            input_json = json.dumps(payload, allow_nan=False)
             try:
-                proc = self.runner(
-                    [self.python_exe, '-c', _KAGGLE_WORKER_SCRIPT],
-                    input=json.dumps(payload, allow_nan=False),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=self.timeout,
-                    env=clean_env,
-                    check=False,
-                )
+                if self.runner is not None:
+                    proc = self.runner(
+                        cmd,
+                        input=input_json,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=eff_timeout,
+                        env=clean_env,
+                        check=False,
+                    )
+                else:
+                    proc = self._run_managed_subprocess(
+                        cmd,
+                        input_text=input_json,
+                        env=clean_env,
+                        timeout=eff_timeout,
+                    )
             except subprocess.TimeoutExpired:
                 raise SearchTransportError(
                     'kaggle_fetch_timeout',
-                    f'Kaggle public fetch timed out after {self.timeout:.1f}s',
+                    f'Kaggle public fetch timed out after {eff_timeout:.1f}s',
                     http_status=504,
                 ) from None
             except OSError as exc:
@@ -908,6 +1675,10 @@ class KagglePublicFetcher:
                 ) from None
 
             if not result_file.is_file():
+                with self._proc_lock:
+                    was_closed = self._closed
+                if was_closed:
+                    raise SearchTransportError('kaggle_fetch_closed', 'Kaggle public fetch cancelled on shutdown', http_status=503)
                 stderr_clean = redact_text(_scrub_token(proc.stderr or '', token), max_len=240)
                 raise SearchTransportError(
                     'kaggle_fetch_subprocess_error',
@@ -944,13 +1715,31 @@ class KagglePublicFetcher:
                     raise ValueError(f'{err_code}: {safe_msg}')
                 raise SearchTransportError(err_code, safe_msg, http_status=http_status)
 
-            raw_bytes = 0
+            raw_bytes = int(data.get('raw_bytes') or 0)
+            if raw_bytes > eff_max_bytes:
+                raise SearchTransportError(
+                    'kaggle_response_too_large',
+                    f'Kaggle API response exceeded max_bytes ({eff_max_bytes})',
+                    http_status=413,
+                )
+
             if parsed_target.kind == 'kaggle_notebook':
                 meta = data.get('meta') or {}
-                if not isinstance(meta, dict) or meta.get('is_private') is not False:
+                raw_is_priv = meta.get('is_private') if isinstance(meta, dict) else None
+                if not isinstance(meta, dict) or type(raw_is_priv) is not bool or raw_is_priv is not False:
                     raise PermissionError('kaggle_private_resource_forbidden: notebook is private or unverified')
+                raw_ref = str(meta.get('ref') or meta.get('id') or '').strip().lower()
+                if raw_ref != parsed_target.ref.lower():
+                    raise PermissionError('kaggle_private_resource_forbidden: notebook canonical ref mismatch')
                 raw_text = str(data.get('raw_text') or '')
-                raw_bytes = int(data.get('raw_bytes') or len(raw_text.encode('utf-8')))
+                if not raw_bytes:
+                    raw_bytes = len(raw_text.encode('utf-8'))
+                if raw_bytes > eff_max_bytes:
+                    raise SearchTransportError(
+                        'kaggle_response_too_large',
+                        f'Kaggle notebook source exceeded max_bytes ({eff_max_bytes})',
+                        http_status=413,
+                    )
                 code_ext = str(data.get('code_ext') or '').lower()
                 if code_ext == '.ipynb' or str(data.get('code_filename') or '').lower().endswith('.ipynb'):
                     extracted = extract_notebook_text(raw_text, meta, parsed_target.owner, parsed_target.slug)
@@ -961,12 +1750,14 @@ class KagglePublicFetcher:
                 extracted = format_competition_kernels_text(
                     parsed_target.competition, parsed_target.sort_by, parsed_target.search, items
                 )
-                raw_bytes = len(extracted.encode('utf-8'))
+                if not raw_bytes:
+                    raw_bytes = len(extracted.encode('utf-8'))
             elif parsed_target.kind == 'kaggle_dataset':
                 meta = data.get('meta') or {}
                 files = [row for row in (data.get('files') or []) if isinstance(row, dict)][:MAX_DATASET_FILES]
                 extracted = format_dataset_card_text(meta, files)
-                raw_bytes = len(extracted.encode('utf-8'))
+                if not raw_bytes:
+                    raw_bytes = len(extracted.encode('utf-8'))
             else:
                 raise ValueError(f'unsupported Kaggle target kind: {parsed_target.kind}')
 
