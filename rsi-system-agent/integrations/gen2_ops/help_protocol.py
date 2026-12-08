@@ -490,22 +490,6 @@ def _append_lines_atomic(path: Path, lines: list[str]) -> None:
     _atomic_write_text(path, new_text)
 
 
-def append_help_request(run_root: str | Path, record: dict) -> tuple[dict, bool]:
-    """Idempotently append an open help request to control/HELP_REQUESTS.jsonl atomically."""
-    path = _help_file_path(run_root)
-    with _help_lock(path):
-        existing: list[dict] = []
-        try:
-            existing = load_help_requests(path, strict=False)
-        except (OSError, UnicodeError, ValueError):
-            existing = []
-        for row in existing:
-            if row.get('request_id') == record.get('request_id') and row.get('status') == 'open':
-                return row, False
-        _append_lines_atomic(path, [json.dumps(record, ensure_ascii=False)])
-    return record, True
-
-
 def append_scoped_help_request(run_root: Path, record: dict, blocker: list) -> tuple[dict, bool]:
     """Replace the current blocker and its approval atomically when its full content changes."""
     path = scoped_help_path(run_root)

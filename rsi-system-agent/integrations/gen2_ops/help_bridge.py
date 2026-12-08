@@ -93,9 +93,6 @@ class HelpBridge:
     def mark_resumed(self, request_id):
         _protocol().mark_help_resumed(self.run_root, _safe_identifier(request_id))
 
-    def _records_path(self):
-        return _protocol().scoped_help_path(self.run_root)
-
     def _records(self):
         protocol = _protocol()
         try:

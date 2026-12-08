@@ -272,7 +272,7 @@ class Docker:
             result = self.read(("docker", "container", "inspect", "--format", "{{json .State}}", container),
                                timeout=8)
             if result.returncode:
-                if re.search(r"No such (?:container|object):", result.stderr):
+                if result.returncode != 255 and re.search(r"No such (?:container|object):", result.stderr):
                     return "removed"
                 return "unknown"
             state = json.loads(result.stdout)

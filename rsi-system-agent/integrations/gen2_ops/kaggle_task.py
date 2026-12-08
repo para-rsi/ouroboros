@@ -220,10 +220,6 @@ class KaggleTask:
         self.gpu_contract
 
     @property
-    def platform_submissions_allowed(self) -> bool:
-        return (not bool(self.platform_submissions_disabled)) and (self.online_submit_allowed is not False)
-
-    @property
     def accounts(self):
         return AccountPolicy(**self.account_policy)
 

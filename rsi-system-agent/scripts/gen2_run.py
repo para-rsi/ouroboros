@@ -7,7 +7,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -270,26 +272,71 @@ def _enforce_locked_alt_worker_cfg(cfg: dict, *, check_key_dir: bool = True) -> 
     return out
 
 
+_DOCKER_NOT_FOUND_RE = re.compile(r"No such (?:container|object)\b", re.IGNORECASE)
+
+
+def _docker_cmd(docker, *args: str) -> list[str]:
+    command_fn = getattr(docker, "command", None)
+    if callable(command_fn):
+        return list(command_fn(args))
+    ssh = tuple(getattr(docker, "ssh", ()))
+    return [*ssh, shlex.join(args)] if ssh else list(args)
+
+
+def _probe_container_removed(docker, container_name: str) -> str:
+    """Return 'removed', 'exists', or 'unknown' (fail-closed on SSH 255, timeout, or daemon error)."""
+    cmd = _docker_cmd(docker, "docker", "inspect", container_name)
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if res.returncode == 0:
+        return "exists"
+    if res.returncode == 255:
+        return "unknown"
+    if _DOCKER_NOT_FOUND_RE.search(res.stderr or ""):
+        return "removed"
+    return "unknown"
+
+
 def _verify_container_stopped_and_removed(docker, container_name: str | None) -> bool:
-    """Verify container is stopped & removed on teardown (never silently leave lingering containers)."""
+    """Verify container is stopped & removed on teardown (fail-closed on SSH 255 / timeout / unknown)."""
     if not container_name:
         return True
     try:
         docker.stop(container_name)
     except Exception:
         pass
-    cmd = [*getattr(docker, "ssh", ()), "docker", "inspect", container_name]
+    state = _probe_container_removed(docker, container_name)
+    if state == "removed":
+        return True
+    if state == "unknown":
+        return False
+    # Confirmed still exists — force remove and re-verify fail-closed
+    rm_cmd = _docker_cmd(docker, "docker", "rm", "-f", container_name)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-        if res.returncode != 0:
-            return True
-    except Exception:
-        pass
-    # Still exists — force remove and re-verify
-    rm_cmd = [*getattr(docker, "ssh", ()), "docker", "rm", "-f", container_name]
-    subprocess.run(rm_cmd, capture_output=True, text=True, timeout=30, check=False)
-    check = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-    return check.returncode != 0
+        rm_res = subprocess.run(
+            rm_cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if rm_res.returncode == 255:
+        return False
+    if rm_res.returncode != 0 and not _DOCKER_NOT_FOUND_RE.search(rm_res.stderr or ""):
+        return False
+    return _probe_container_removed(docker, container_name) == "removed"
 
 
 def render_run_opening(
@@ -2440,19 +2487,22 @@ def _run_impl(args, *, stop_event: Event):
             submissions.stopped.set()
             consumer.join(timeout=join_timeout)
             cname = getattr(runner, "name", None) or getattr(host, "container", None)
-            if not cname and state_path.is_file():
+            saved_state = {}
+            if state_path.is_file():
                 with suppress(Exception):
-                    cname = read_object(state_path, "thin run state").get("container_name")
-            cleaned = _verify_container_stopped_and_removed(docker, cname)
+                    saved_state = read_object(state_path, "thin run state")
+            target_container = cname or saved_state.get("container_name") or saved_state.get("container_id")
+            cleaned = _verify_container_stopped_and_removed(docker, target_container)
             if not consumer.is_alive() and state_path.is_file():
                 state = read_object(state_path, "thin run state")
+                box_stopped = bool(cleaned) if target_container else bool(state.get("box_stopped", True))
                 write_object(
                     state_path,
                     {
                         **state,
-                        "box_stopped": bool(cleaned),
-                        "container_name": None if cleaned else cname,
-                        "container_id": None if cleaned else state.get("container_id"),
+                        "box_stopped": box_stopped,
+                        "container_name": None if box_stopped else (cname or state.get("container_name")),
+                        "container_id": None if box_stopped else state.get("container_id"),
                         "writer_exited_at": time.time(),
                     },
                 )
