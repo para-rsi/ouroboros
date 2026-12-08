@@ -176,6 +176,22 @@ def _extract_mapping_or_attr(obj, name: str, default=None):
     return getattr(obj, name, default)
 
 
+def _is_published_tree_next_path(path: Path | str | None) -> bool:
+    """Return True when path refers to a Scheme A published TREE_NEXT.md (strictly read-only input)."""
+    if not path:
+        return False
+    return Path(path).name == "TREE_NEXT.md"
+
+
+def _normalize_judge_config_for_resume(doc: dict) -> dict:
+    """Normalize optional None aliases (such as KaggleTask.enable_platform=None) for legacy JUDGE.json parity."""
+    out = json.loads(json.dumps(doc))
+    kag = out.get("kaggle")
+    if isinstance(kag, dict) and kag.get("enable_platform") is None:
+        kag.pop("enable_platform", None)
+    return out
+
+
 def _contract_forbids_platform_submission(
     task,
     *,
@@ -183,8 +199,9 @@ def _contract_forbids_platform_submission(
     rules_path: Path | str | None = None,
     rules_text: str | None = None,
 ) -> str | None:
-    """Return a non-empty reason when contract/profile JSON flags (or legacy rules.md) forbid online submissions."""
-    # 1. Structured JSON boolean switches in contract / task take first priority.
+    """Return a non-empty reason when canonical contract/profile JSON flags (or legacy rules.md) forbid online submissions."""
+    # 1. Canonical top-level Kaggle contract fields (accepted by KaggleTask):
+    #    platform_submissions_disabled, online_submit_allowed, enable_platform, platform_submissions_disabled_reason
     if task is not None:
         if (
             _extract_mapping_or_attr(task, "platform_submissions_disabled", False) is True
@@ -193,28 +210,13 @@ def _contract_forbids_platform_submission(
         ):
             reason = str(_extract_mapping_or_attr(task, "platform_submissions_disabled_reason", "") or "").strip()
             return reason or "contract marks platform_submissions_disabled=true / enable_platform=false"
-        sub_block = _extract_mapping_or_attr(task, "submission", None)
-        if isinstance(sub_block, dict) and (
-            sub_block.get("platform_submissions_disabled") is True
-            or sub_block.get("online_submit_allowed") is False
-            or sub_block.get("enable_platform") is False
-        ):
-            reason = str(sub_block.get("platform_submissions_disabled_reason") or "").strip()
-            return reason or "contract submission block disables platform submissions"
 
-    # 2. Structured JSON boolean switches in declarative launch profile.
+    # 2. Canonical profile submission block fields (accepted by profile.py _SUBMISSION_KEYS):
+    #    submission.platform_submissions_disabled, submission.enable_platform, submission.platform_submissions_disabled_reason
     if isinstance(profile, dict):
-        if (
-            profile.get("platform_submissions_disabled") is True
-            or profile.get("online_submit_allowed") is False
-            or profile.get("enable_platform") is False
-        ):
-            reason = str(profile.get("platform_submissions_disabled_reason") or "").strip()
-            return reason or "profile marks platform_submissions_disabled=true / enable_platform=false"
         prof_sub = profile.get("submission")
         if isinstance(prof_sub, dict) and (
             prof_sub.get("platform_submissions_disabled") is True
-            or prof_sub.get("online_submit_allowed") is False
             or prof_sub.get("enable_platform") is False
         ):
             reason = str(prof_sub.get("platform_submissions_disabled_reason") or "").strip()
@@ -684,14 +686,15 @@ def resolve_launch_controls(args, *, binding=None, task=None):
     profile = getattr(args, "_profile", None)
     eff_task = task or (binding.task if binding is not None else None)
 
-    # 1. Startpoint & TREE writeback
+    # 1. Startpoint & TREE writeback (S1: published TREE_NEXT.md is strictly read-only mount input, NEVER mutated!)
     no_writeback_flag = bool(getattr(args, "no_tree_writeback", False))
     if profile is not None:
         sp = dict(profile["startpoint"])
         sp["tree_writeback_enabled"] = bool(sp["tree_writeback_enabled"]) and not no_writeback_flag
+        raw_tree_wb = sp.get("tree_path") if sp["tree_writeback_enabled"] else None
         effective_tree_writeback = (
-            Path(sp["tree_path"]).resolve()
-            if (sp["tree_writeback_enabled"] and sp.get("tree_path"))
+            Path(raw_tree_wb).resolve()
+            if (raw_tree_wb and not _is_published_tree_next_path(raw_tree_wb))
             else None
         )
     else:
@@ -711,7 +714,11 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             "isolate_cache": False,
             "purity_tag": "resume" if sp_mode == "resume" else "warm_carryover",
         }
-        effective_tree_writeback = Path(wb_path).resolve() if wb_path else None
+        effective_tree_writeback = (
+            Path(wb_path).resolve()
+            if (wb_path and not _is_published_tree_next_path(wb_path))
+            else None
+        )
 
     # 2. L1 search
     if profile is not None:
@@ -1369,7 +1376,10 @@ def setup(args, run, private, box):
     platform_cfg_out["allow_main_account_explicit_ack"] = bool(
         controls_pre["submission"].get("allow_main_account_explicit_ack", False)
     )
-    config.update(kaggle=asdict(task), platform=platform_cfg_out)
+    kaggle_dict = asdict(task)
+    if kaggle_dict.get("enable_platform") is None:
+        kaggle_dict.pop("enable_platform", None)
+    config.update(kaggle=kaggle_dict, platform=platform_cfg_out)
     ruler = (task.metric, binding.schema.document["fold"], binding.schema.document["seed"])
     round_submission_end = min(task.submission_end, now + args.seconds)
     effective_seal = max(args.seal_buffer, task.seal_buffer_sec)
@@ -2111,7 +2121,7 @@ def reconcile_platform(run_id, args):
                                               key=lambda row: state["direction"] * row["score"]))
         publish_board(private / "BOARD_SUMMARY.json", summary)
         publish_board(Path(state["run_path"]) / "BOARD_SUMMARY.json", summary)
-        if args.tree_writeback:
+        if args.tree_writeback and not _is_published_tree_next_path(args.tree_writeback):
             sp_pol = launch_policy.get("startpoint") if isinstance(launch_policy.get("startpoint"), dict) else {}
             if sp_pol and sp_pol.get("tree_writeback_enabled") is False:
                 raise PermissionError("tree_writeback_forbidden_by_launch_policy")
@@ -2259,7 +2269,9 @@ def _run_impl(args, *, stop_event: Event):
             args, run, private, docker)
         if existing:
             research_end, submission_end = existing["research_end"], existing["submission_end"]
-            if config != read_object(private / "JUDGE.json", "judge policy"):
+            if _normalize_judge_config_for_resume(config) != _normalize_judge_config_for_resume(
+                read_object(private / "JUDGE.json", "judge policy")
+            ):
                 raise ValueError("resume judge policy differs from the frozen launch")
         else:
             if run.exists() and any(child.name != "_host_snapshot" for child in run.iterdir()):

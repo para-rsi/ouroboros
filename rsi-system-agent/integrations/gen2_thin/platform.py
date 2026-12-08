@@ -700,7 +700,7 @@ class Submissions:
                 raise
             for item in (self.bridge.submission_status() or {}).get("items", []):
                 self.inspect_platform_response(item)
-            if self.tree:
+            if self.tree and Path(self.tree).name != "TREE_NEXT.md":
                 from .board import write_late_scores
                 write_late_scores(self.tree, self.private.name, self.bridge.public_results(), self.bridge.task.metric)
 

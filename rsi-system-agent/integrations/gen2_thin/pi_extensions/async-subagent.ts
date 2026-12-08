@@ -60,7 +60,12 @@ interface SubagentJob {
 	exitCode: number | null;
 	turns: number;
 	toolCalls: number;
+	roundToolCalls: number;
 	round: number;
+	generation: number;
+	slotHeld: boolean;
+	terminating: boolean;
+	timeoutTriggered: boolean;
 	lastTool: string | null;
 	finalOutput: string;
 	errorMessage: string | null;
@@ -76,9 +81,12 @@ const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
 const KILL_GRACE_MS = 3000;
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
-const TERMINAL_BUDGET_RE = /\bbudget_exhausted\b/i;
-const RATE_LIMIT_ERROR_RE =
-	/\bbudget_in_flight\b|\bmax_concurrent_subagents_reached\b|\b429\b|\btoo many requests\b|\brate[_ -]?limit/i;
+const PERMANENT_NON_RETRYABLE_RE =
+	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch)\b/i;
+const RETRYABLE_RELAY_CODE_RE =
+	/\b(?:budget_in_flight|max_concurrent_subagents_reached|alt_worker_concurrency_limit)\b/i;
+const EXPLICIT_HTTP_429_RE =
+	/(?:(?:\bhttp(?:\/1\.[01]|\/2)?\s*|\bstatus(?:\s+code)?\s*[:=]?\s*|\berror\s*[:=]?\s*)429\b|\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b|\brate[_ -]?limit(?:ed|ing)?\b)/i;
 
 function resolveMaxConcurrentSubagents(): number {
 	const raw = (process.env.GEN2_MAX_CONCURRENT_SUBAGENTS || "").trim();
@@ -88,11 +96,11 @@ function resolveMaxConcurrentSubagents(): number {
 	return parsed;
 }
 
-function isRateLimitedRetryableError(errMsg: string | null, stderrTail: string, toolCalls: number): boolean {
+function isRateLimitedRetryableError(errMsg: string | null, stderrTail: string, roundToolCalls: number): boolean {
 	const combined = `${errMsg || ""}\n${stderrTail || ""}`;
-	if (!combined.trim() || TERMINAL_BUDGET_RE.test(combined)) return false;
-	if (/\bbudget_in_flight\b/i.test(combined)) return true;
-	return toolCalls === 0 && RATE_LIMIT_ERROR_RE.test(combined);
+	if (!combined.trim() || PERMANENT_NON_RETRYABLE_RE.test(combined)) return false;
+	if (RETRYABLE_RELAY_CODE_RE.test(combined)) return true;
+	return roundToolCalls === 0 && EXPLICIT_HTTP_429_RE.test(combined);
 }
 
 function readDiskMeta(jobId: string): Record<string, unknown> | null {
@@ -310,6 +318,9 @@ function serializeMeta(job: SubagentJob): Record<string, unknown> {
 		round: job.round,
 		turns: job.turns,
 		tool_calls: job.toolCalls,
+		round_tool_calls: job.roundToolCalls,
+		slot_held: job.slotHeld,
+		terminating: job.terminating,
 		last_tool: job.lastTool,
 		exit_code: job.exitCode,
 		retryable: job.retryable,
@@ -476,11 +487,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	const getRunningJobs = () => {
-		const running: SubagentJob[] = [];
+		const active: SubagentJob[] = [];
 		for (const job of jobs.values()) {
-			if (job.status === "running") running.push(job);
+			if (job.slotHeld || job.status === "running" || job.terminating) active.push(job);
 		}
-		return running;
+		return active;
 	};
 
 	const hasRunningJobs = () => getRunningJobs().length > 0;
@@ -523,6 +534,13 @@ export default function (pi: ExtensionAPI) {
 		timeoutSec: number,
 		directorOnlyModelIds: Set<string> = new Set<string>(),
 	) => {
+		const myGen = job.generation + 1;
+		job.generation = myGen;
+		job.slotHeld = true;
+		job.terminating = false;
+		job.timeoutTriggered = false;
+		job.roundToolCalls = 0;
+
 		const childAgentDir = prepareChildAgentDir(getAgentDir(), job, directorOnlyModelIds);
 		const args: string[] = [
 			"--offline",
@@ -592,11 +610,12 @@ export default function (pi: ExtensionAPI) {
 		let settled = false;
 
 		const parseEventLine = (line: string) => {
-			if (!line.trim()) return;
+			if (!line.trim() || job.generation !== myGen) return;
 			try {
 				const ev = JSON.parse(line);
 				if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
 					job.toolCalls += 1;
+					job.roundToolCalls += 1;
 					job.lastTool = ev.toolName;
 					writeJsonAtomic(job.metaPath, serializeMeta(job));
 				} else if (ev?.type === "message_end" && ev?.message?.role === "assistant") {
@@ -614,6 +633,7 @@ export default function (pi: ExtensionAPI) {
 		};
 
 		child.stdout?.on("data", (chunk: Buffer) => {
+			if (job.generation !== myGen) return;
 			logStream.write(chunk);
 			stdoutBuf += chunk.toString("utf-8");
 			let nl = stdoutBuf.indexOf("\n");
@@ -626,12 +646,13 @@ export default function (pi: ExtensionAPI) {
 		});
 
 		child.stderr?.on("data", (chunk: Buffer) => {
+			if (job.generation !== myGen) return;
 			stderrStream.write(chunk);
 			stderrTail = (stderrTail + chunk.toString("utf-8")).slice(-4000);
 		});
 
 		const finalize = (state: SubagentState, code: number | null, errMsg: string | null) => {
-			if (settled) return;
+			if (settled || job.generation !== myGen) return;
 			settled = true;
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
@@ -645,6 +666,8 @@ export default function (pi: ExtensionAPI) {
 			stderrStream.end();
 
 			job.child = null;
+			job.slotHeld = false;
+			job.terminating = false;
 			job.exitCode = code;
 			job.finishedAt = Date.now() / 1000;
 			if (errMsg && !job.errorMessage) job.errorMessage = errMsg;
@@ -655,7 +678,12 @@ export default function (pi: ExtensionAPI) {
 				job.status = "stopped";
 				job.retryable = false;
 				job.failureKind = null;
-			} else if (state === "failed" && isRateLimitedRetryableError(job.errorMessage, stderrTail, job.toolCalls)) {
+			} else if (job.timeoutTriggered || state === "timeout") {
+				job.status = "timeout";
+				job.exitCode = code ?? 124;
+				job.retryable = false;
+				job.failureKind = null;
+			} else if (state === "failed" && isRateLimitedRetryableError(job.errorMessage, stderrTail, job.roundToolCalls)) {
 				job.status = "rate_limited_retryable";
 				job.retryable = true;
 				job.failureKind = "infrastructure_rate_limit";
@@ -674,7 +702,7 @@ export default function (pi: ExtensionAPI) {
 				const retryTag = job.retryable ? " retryable=true failure_kind=infrastructure_rate_limit" : "";
 				const content =
 					`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=${job.status}${retryTag} ` +
-					`exit_code=${job.exitCode ?? "null"} turns=${job.turns} tool_calls=${job.toolCalls} elapsed=${meta.elapsed_sec}s ` +
+					`exit_code=${job.exitCode ?? "null"} turns=${job.turns} tool_calls=${job.toolCalls} round_tool_calls=${job.roundToolCalls} elapsed=${meta.elapsed_sec}s ` +
 					`workdir=${job.workdir}${job.gpu ? ` gpu=${job.gpu}` : ""}\n` +
 					`session=${job.sessionPath} log=${job.logPath}\n` +
 					`--- final output ---\n${preview}`;
@@ -697,10 +725,12 @@ export default function (pi: ExtensionAPI) {
 
 		if (timeoutSec > 0 && Number.isFinite(timeoutSec)) {
 			job.timeoutTimer = setTimeout(() => {
-				if (job.status === "running") {
+				if (job.generation === myGen && job.slotHeld && !job.terminating) {
+					job.timeoutTriggered = true;
+					job.terminating = true;
 					job.errorMessage = `subagent timed out after ${timeoutSec}s`;
+					writeJsonAtomic(job.metaPath, serializeMeta(job));
 					killProcessGroup(job.pid, false);
-					finalize("timeout", 124, job.errorMessage);
 				}
 			}, timeoutSec * 1000);
 			job.timeoutTimer.unref();
@@ -713,6 +743,10 @@ export default function (pi: ExtensionAPI) {
 		child.on("close", (code, sig) => {
 			if (job.stopRequested) {
 				finalize("stopped", code, null);
+				return;
+			}
+			if (job.timeoutTriggered) {
+				finalize("timeout", code ?? 124, job.errorMessage);
 				return;
 			}
 			if (code === 0 && !job.errorMessage) {
@@ -731,9 +765,11 @@ export default function (pi: ExtensionAPI) {
 				clearTimeout(job.timeoutTimer);
 				job.timeoutTimer = null;
 			}
-			if (job.status === "running") {
+			if (job.slotHeld || job.status === "running" || job.terminating) {
 				job.stopRequested = true;
 				killProcessGroup(job.pid, immediate);
+				job.slotHeld = false;
+				job.terminating = false;
 				job.status = "stopped";
 				job.finishedAt = Date.now() / 1000;
 				writeJsonAtomic(job.metaPath, serializeMeta(job));
@@ -864,7 +900,12 @@ export default function (pi: ExtensionAPI) {
 				exitCode: null,
 				turns: 0,
 				toolCalls: 0,
+				roundToolCalls: 0,
 				round: 1,
+				generation: 0,
+				slotHeld: false,
+				terminating: false,
+				timeoutTriggered: false,
 				lastTool: null,
 				finalOutput: "",
 				errorMessage: null,
@@ -878,7 +919,24 @@ export default function (pi: ExtensionAPI) {
 
 			const directorOnlyModelIds = collectDirectorOnlyModelIds(profiles);
 			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
-			launchChild(job, `Task: ${params.task}`, timeoutSec, directorOnlyModelIds);
+			try {
+				launchChild(job, `Task: ${params.task}`, timeoutSec, directorOnlyModelIds);
+			} catch (err) {
+				const errMsg = err instanceof Error ? err.message : String(err);
+				job.slotHeld = false;
+				job.terminating = false;
+				job.child = null;
+				job.status = "failed";
+				job.finishedAt = Date.now() / 1000;
+				job.errorMessage = errMsg;
+				writeJsonAtomic(job.metaPath, serializeMeta(job));
+				const errPayload = { ok: false, job_id: job.jobId, status: "failed", slot_held: false, error: errMsg };
+				return {
+					content: [{ type: "text", text: JSON.stringify(errPayload, null, 2) }],
+					details: errPayload,
+					isError: true,
+				};
+			}
 
 			const payload = {
 				ok: true,
@@ -1001,6 +1059,22 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			if (job.terminating || (job.slotHeld && job.status !== "running")) {
+				const payload = {
+					ok: false,
+					job_id: job.jobId,
+					status: "rate_limited_retryable",
+					retryable: true,
+					error_code: "subagent_terminating_wait_close",
+					error: "Subagent process from the previous round is still exiting; wait for close before resuming.",
+				};
+				return {
+					content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+					details: payload,
+					isError: true,
+				};
+			}
+
 			if (job.status === "running") {
 				const stamp = new Date().toISOString();
 				fs.appendFileSync(job.inboxPath, `\n## Parent note (${stamp})\n\n${params.message.trim()}\n`, "utf-8");
@@ -1021,10 +1095,29 @@ export default function (pi: ExtensionAPI) {
 			const rateLimited = checkConcurrencyLimit();
 			if (rateLimited) return rateLimited;
 
+			const prevStatus = job.status;
+			const prevRound = job.round;
 			job.round += 1;
 			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
 			const directorOnlyModelIds = collectDirectorOnlyModelIds(discoverProfiles(ctx.cwd));
-			launchChild(job, params.message, timeoutSec, directorOnlyModelIds);
+			try {
+				launchChild(job, params.message, timeoutSec, directorOnlyModelIds);
+			} catch (err) {
+				const errMsg = err instanceof Error ? err.message : String(err);
+				job.round = prevRound;
+				job.slotHeld = false;
+				job.terminating = false;
+				job.child = null;
+				job.status = prevStatus === "running" ? "failed" : prevStatus;
+				job.errorMessage = errMsg;
+				writeJsonAtomic(job.metaPath, serializeMeta(job));
+				const errPayload = { ok: false, job_id: job.jobId, status: job.status, error: errMsg };
+				return {
+					content: [{ type: "text", text: JSON.stringify(errPayload, null, 2) }],
+					details: errPayload,
+					isError: true,
+				};
+			}
 			const payload = {
 				ok: true,
 				job_id: job.jobId,
@@ -1079,26 +1172,35 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			const wasRunning = job.status === "running";
+			const wasRunning = job.slotHeld || job.status === "running";
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
 				job.timeoutTimer = null;
 			}
 			if (wasRunning) {
 				job.stopRequested = true;
-				killProcessGroup(job.pid, false);
-				job.status = "stopped";
-				job.finishedAt = Date.now() / 1000;
-				const meta = serializeMeta(job);
-				writeJsonAtomic(job.metaPath, meta);
-				writeJsonAtomic(job.summaryPath, meta);
-				notifyWakeup("subagent_stop", job.jobId);
+				if (job.child !== null) {
+					job.terminating = true;
+					writeJsonAtomic(job.metaPath, serializeMeta(job));
+					killProcessGroup(job.pid, false);
+				} else {
+					job.slotHeld = false;
+					job.terminating = false;
+					job.status = "stopped";
+					job.finishedAt = Date.now() / 1000;
+					const meta = serializeMeta(job);
+					writeJsonAtomic(job.metaPath, meta);
+					writeJsonAtomic(job.summaryPath, meta);
+					notifyWakeup("subagent_stop", job.jobId);
+				}
 			}
 			const payload = {
 				ok: true,
 				job_id: job.jobId,
 				was_running: wasRunning,
 				status: job.status,
+				terminating: job.terminating,
+				slot_held: job.slotHeld,
 			};
 			return {
 				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],

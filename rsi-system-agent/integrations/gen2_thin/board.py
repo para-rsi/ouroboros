@@ -24,6 +24,9 @@ def publish_board(path, state):
 
 
 def write_late_scores(tree, run_id, results, metric):
+    tree = Path(tree)
+    if tree.name == "TREE_NEXT.md":
+        return 0
     run_id = identifier(run_id)
     updated = 0
     with locked(tree.with_name(tree.name + ".gen2.lock")):

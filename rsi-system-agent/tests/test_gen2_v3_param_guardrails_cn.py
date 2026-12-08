@@ -53,18 +53,22 @@ def _sample_task(**overrides) -> KaggleTask:
 
 
 def test_platform_submission_json_switches_take_priority_with_legacy_fallback(tmp_path):
-    # 1. Contract JSON boolean switches (KaggleTask and raw dict)
+    # 1. Canonical contract top-level JSON boolean switches (accepted by KaggleTask)
     assert gen2_run._contract_forbids_platform_submission(_sample_task(platform_submissions_disabled=True))
     assert gen2_run._contract_forbids_platform_submission(_sample_task(online_submit_allowed=False))
     assert gen2_run._contract_forbids_platform_submission(_sample_task(enable_platform=False))
     assert gen2_run._contract_forbids_platform_submission({"enable_platform": False})
-    assert gen2_run._contract_forbids_platform_submission({"submission": {"platform_submissions_disabled": True}})
+    # G1: Non-canonical nested contract["submission"] is NOT accepted by KaggleTask and NOT silently probed
+    assert gen2_run._contract_forbids_platform_submission({"submission": {"platform_submissions_disabled": True}}) is None
 
-    # 2. Profile JSON switches
+    # 2. Canonical profile["submission"] JSON switches (accepted by profile.py)
     assert gen2_run._contract_forbids_platform_submission(
         None, profile={"submission": {"platform_submissions_disabled": True, "platform_submissions_disabled_reason": "offline only"}}
     ) == "offline only"
     assert gen2_run._contract_forbids_platform_submission(None, profile={"submission": {"enable_platform": False}})
+    # G1: Non-canonical top-level profile["enable_platform"] or submission["online_submit_allowed"] are NOT silently probed
+    assert gen2_run._contract_forbids_platform_submission(None, profile={"enable_platform": False}) is None
+    assert gen2_run._contract_forbids_platform_submission(None, profile={"submission": {"online_submit_allowed": False}}) is None
 
     # 3. Clean Chinese rules without write-ban phrase does NOT trigger ban when JSON switches allow
     cn_rules = "# 赛题规则\n- 仅限本地评测或获准账号提交。\n"
@@ -79,12 +83,21 @@ def test_platform_submission_json_switches_take_priority_with_legacy_fallback(tm
     legacy_cn.write_text("# 规则\n- 本轮禁止线上提交。\n", encoding="utf-8")
     assert gen2_run._contract_forbids_platform_submission(None, rules_path=legacy_cn) is not None
 
-    # 5. When has_platform=False, OPENING.md never prints `rsi submit`
+    # 5. G2: When has_platform=False, OPENING.md strips online `rsi submit` instructions from rules body too
     p_no_plat = opening(
-        rules="# 规则", deadline=1800000000.0, has_tree=False, has_platform=False,
+        rules=(
+            "# 规则\n"
+            "- Keep `oof.csv` clean.\n"
+            "- Before `rsi eval submit` / `rsi submit`, verify GPU memory.\n"
+            "- Request live Kaggle Public LB feedback via `rsi submit --candidate <eval_id> --kind mid`.\n"
+        ),
+        deadline=1800000000.0, has_tree=False, has_platform=False,
         artifact="candidate", entry="run.py",
     )
     assert "rsi submit" not in p_no_plat
+    assert "Keep `oof.csv` clean." in p_no_plat
+    assert "verify GPU memory" in p_no_plat
+    assert "本场禁止线上平台提交" in p_no_plat
 
 
 def test_dynamic_chinese_opening_contract_rendering_and_skeleton_size():
@@ -248,11 +261,14 @@ def test_async_subagent_and_headless_compaction_ts_contracts_and_cn_char_truncat
     assert "retryable: true" in sub_src
     assert "max_concurrent_subagents_reached" in sub_src
     assert "isRateLimitedRetryableError" in sub_src
-    assert "TERMINAL_BUDGET_RE" in sub_src
+    assert "PERMANENT_NON_RETRYABLE_RE" in sub_src
+    assert "slotHeld" in sub_src
+    assert "roundToolCalls" in sub_src
 
     hc_src = Path(HEADLESS_COMPACTION_EXTENSION).read_text(encoding="utf-8")
     assert "MAX_NOTES_CHARS = 6144" in hc_src
     assert "MAX_FALSIFIED_CHARS = 4096" in hc_src
+    assert "computeCompactionBudget" in hc_src
     assert "readTailChars" in hc_src
     assert "Array.from(raw)" in hc_src
 
@@ -289,3 +305,464 @@ console.log(JSON.stringify({
         data = json.loads(res.stdout)
         assert data["len5000"] == 5000 and data["trunc5000"] is False and data["hasFffd5000"] is False
         assert data["trunc7000"] is True and data["tailLen7000"] == 4096 and data["hasFffd7000"] is False
+
+
+# ---------------------------------------------------------------------------
+# S1: Never mutate published TREE_NEXT.md from current-round platform receipts
+# ---------------------------------------------------------------------------
+
+def test_s1_tree_next_is_strictly_readonly_mount_never_written_back(tmp_path):
+    from integrations.gen2_thin.board import write_late_scores
+    from integrations.gen2_thin.platform import Submissions
+
+    tree_next = tmp_path / "TREE_NEXT.md"
+    original_bytes = "# 历史技术记忆\n\n- 上轮已封箱发布树。\n".encode("utf-8")
+    tree_next.write_bytes(original_bytes)
+
+    # 1. Direct write_late_scores must be a strict no-op on TREE_NEXT.md
+    written = write_late_scores(
+        tree_next,
+        "run-1",
+        {"e1": {"public_lb_verified": {"ref": "r1", "score": 0.912}}},
+        "auc",
+    )
+    assert written == 0
+    assert tree_next.read_bytes() == original_bytes
+
+    # 2. Submissions.tick() must not mutate TREE_NEXT.md even when a submission completes
+    private_dir = tmp_path / "run-1"
+    private_dir.mkdir()
+    class _FakeBridge:
+        task = SimpleNamespace(metric="auc")
+        write_blocked = None
+        def tick(self, readonly=False):
+            return None
+        def submission_status(self):
+            return {"items": [{"id": "s1", "status": "complete", "public_score": 0.915}]}
+        def public_results(self):
+            return {"e1": {"public_lb_verified": {"ref": "r1", "score": 0.915}}}
+
+    subs = Submissions(
+        private_dir,
+        SimpleNamespace(),
+        time.time() + 1800,
+        time.time() + 3600,
+        bridge=_FakeBridge(),
+        tree=tree_next,
+    )
+    subs.tick()
+    assert tree_next.read_bytes() == original_bytes
+
+    # 3. resolve_launch_controls disables effective_tree_writeback for TREE_NEXT.md
+    args = SimpleNamespace(
+        tree=str(tree_next),
+        tree_writeback=str(tree_next),
+        no_tree_writeback=False,
+        resume=False,
+        run_dir=None,
+        dev_brief=None,
+        mode="live",
+        enable_platform=False,
+        search_env=None,
+        max_web_searches=0,
+        l2_enabled=False,
+        l3_enabled=False,
+        submit_accounts=[],
+        allow_main_account_explicit_ack=False,
+    )
+    controls = gen2_run.resolve_launch_controls(args)
+    assert controls["startpoint"]["tree_path"] == str(tree_next.resolve())
+    assert controls["effective_tree_writeback"] is None
+
+
+# ---------------------------------------------------------------------------
+# S5: Legacy JUDGE.json without enable_platform resumes cleanly when default None
+# ---------------------------------------------------------------------------
+
+def test_s5_legacy_judge_json_resume_compat_for_enable_platform_none():
+    cur_none = {"task": "kaggle", "kaggle": {"competition": "q", "enable_platform": None, "metric": "m"}}
+    legacy_missing = {"task": "kaggle", "kaggle": {"competition": "q", "metric": "m"}}
+    assert gen2_run._normalize_judge_config_for_resume(cur_none) == gen2_run._normalize_judge_config_for_resume(legacy_missing)
+
+    # Explicit False / True are preserved and never collapsed to None/missing
+    explicit_false = {"task": "kaggle", "kaggle": {"competition": "q", "enable_platform": False, "metric": "m"}}
+    explicit_true = {"task": "kaggle", "kaggle": {"competition": "q", "enable_platform": True, "metric": "m"}}
+    assert gen2_run._normalize_judge_config_for_resume(explicit_false) != gen2_run._normalize_judge_config_for_resume(legacy_missing)
+    assert gen2_run._normalize_judge_config_for_resume(explicit_false) != gen2_run._normalize_judge_config_for_resume(explicit_true)
+
+
+# ---------------------------------------------------------------------------
+# S10 & G2 & G6: Real frozen packages redlines, disabled-platform scrub, dynamic alt_max_calls
+# ---------------------------------------------------------------------------
+
+def test_s10_g2_real_frozen_rules_redlines_and_disabled_platform_scrub():
+    cn_enveda = (
+        "# 规则\n"
+        "- 一般要求：不要在工作目录中存放超大临时缓存文件，也不要把临时中间产物打包进最终交付压缩包里，"
+        "保持脚本可复现且在单卡显存和时限内稳定完成全部推理步骤，不要依赖外网下载额外权重。\n"
+        "- 严格遵守 Zero NIST 红线，禁止使用任何 NIST 数据集或衍生表。\n"
+        "- 也禁止使用 零 NIST 之外的未授权闭源库。\n"
+    )
+    cn_card = build_subagent_short_card(goal_text="优化 Enveda 分子识别。", rules_summary=cn_enveda)
+    assert len(cn_card) <= 400
+    assert "Zero NIST" in cn_card and "零 NIST" in cn_card
+
+    tasks_root = Path("/home/zengzhitao/.local/state/gen2-tasks")
+    ntl_rules_file = tasks_root / "ntl-sota730-r1" / "rules.md"
+    enveda_rules_file = tasks_root / "enveda-mqc-10p-v2" / "rules.md"
+    quantum_rules_file = tasks_root / "quantum-r17" / "rules.md"
+
+    if ntl_rules_file.is_file():
+        ntl_rules = ntl_rules_file.read_text(encoding="utf-8")
+        ntl_card = build_subagent_short_card(goal_text=ntl_rules, rules_summary=ntl_rules)
+        assert len(ntl_card) <= 400
+        assert "leakage" in ntl_card.lower()
+        assert "single-passage" in ntl_card.lower()
+        assert "hidden truth" in ntl_card.lower()
+        ntl_open = opening(
+            rules=ntl_rules, deadline=1800000000.0, has_tree=True, has_platform=False,
+            artifact="candidate", entry="run.ipynb", eval_needs_oof=True, eval_needs_test_pred=True,
+        )
+        assert "rsi submit" not in ntl_open
+        assert "本场禁止线上平台提交" in ntl_open
+
+    if enveda_rules_file.is_file():
+        env_rules = enveda_rules_file.read_text(encoding="utf-8")
+        env_card = build_subagent_short_card(goal_text=env_rules, rules_summary=env_rules)
+        assert len(env_card) <= 400
+        assert "zero-nist" in env_card.lower()
+        assert "hidden evaluation truth" in env_card.lower()
+
+    if quantum_rules_file.is_file():
+        q_rules = quantum_rules_file.read_text(encoding="utf-8")
+        q_card = build_subagent_short_card(goal_text=q_rules, rules_summary=q_rules)
+        assert len(q_card) <= 400
+        assert "PASS" in q_card and "zero phase errors" in q_card
+        q_open = opening(
+            rules=q_rules, deadline=1800000000.0, has_tree=True, has_platform=False,
+            artifact="candidate", entry="submission.zip", eval_needs_oof=False, eval_needs_test_pred=False,
+        )
+        assert "rsi submit" not in q_open
+        assert "本场禁止线上平台提交" in q_open
+
+
+def test_g6_alt_worker_max_calls_rendered_dynamically(tmp_path):
+    op = opening(
+        rules="# 规则", deadline=1800000000.0, has_tree=False, has_platform=False,
+        artifact="candidate", entry="run.py",
+        alt_worker_info=("alt-worker", "claude-fable-5-2", 5),
+    )
+    assert "限 5 次" in op and "限 3 次" not in op
+
+    pi = Pi(
+        model="gpt-6.2-astra", api="openai-responses", context_window=272000, max_output_tokens=16384,
+        subagent_model="phanrouter-PR-O-6.2-sol",
+        alt_worker_model="claude-fable-5-2", alt_worker_api="anthropic-messages", alt_worker_max_calls=5,
+    )
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    pi.configure(pub, op, goal_text=DEFAULT_GOAL_TEXT, rules_summary="Zero NIST.")
+    alt_md = (pub / "agents/alt-worker.md").read_text(encoding="utf-8")
+    assert "单场硬上限 5 次" in alt_md and "单场硬上限 3 次" not in alt_md
+
+
+# ---------------------------------------------------------------------------
+# S6, S7, G3: Real Pi 1.8.0 jiti execution tests (async-subagent & headless-compaction)
+# ---------------------------------------------------------------------------
+
+_PI_NODE_24 = Path("/mnt/zt/disk4/runtimes/node-v24.21.0/bin/node")
+_PI_ROOT = Path("/mnt/zt/disk4/runtimes/pi-1.8.0")
+
+
+@pytest.mark.skipif(not (_PI_NODE_24.is_file() and (_PI_ROOT / "node_modules/jiti").is_dir()), reason="Pi 1.8.0 runtime not installed")
+def test_s6_s7_real_jiti_async_subagent_slot_lifecycle_and_error_classification(tmp_path):
+    scenario_file = tmp_path / "scenario.txt"
+    pid_log = tmp_path / "pids.jsonl"
+
+    # Set up minimal Pi agent/work dirs
+    agent_dir = tmp_path / "agent"
+    (agent_dir / "agents").mkdir(parents=True)
+    (agent_dir / "agents" / "sol-worker.md").write_text(
+        "---\nname: sol-worker\ndescription: worker\nmodel: sol-model\n---\nWork.\n",
+        encoding="utf-8",
+    )
+    valid_models = json.dumps({
+        "providers": {
+            "gen2": {
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "apiKey": "k",
+                "models": [{"id": "sol-model", "api": "openai-responses"}],
+            }
+        }
+    })
+    (agent_dir / "models.json").write_text(valid_models, encoding="utf-8")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    # Single self-contained driver: when invoked by async-subagent.ts via process.argv[1] with `--mode`,
+    # acts as the controlled fake Pi child process; otherwise runs the parent extension assertions.
+    driver = tmp_path / "driver.cjs"
+    driver.write_text(
+        f"""
+const fs = require("node:fs");
+if (process.argv.includes("--mode")) {{
+  const scenario = fs.readFileSync({json.dumps(str(scenario_file))}, "utf-8").trim();
+  fs.appendFileSync({json.dumps(str(pid_log))}, JSON.stringify({{ pid: process.pid, scenario, event: "start", ts: Date.now() }}) + "\\n");
+  if (scenario === "slow_grace") {{
+    process.on("SIGTERM", () => {{
+      setTimeout(() => {{
+        fs.appendFileSync({json.dumps(str(pid_log))}, JSON.stringify({{ pid: process.pid, scenario, event: "exit_after_term", ts: Date.now() }}) + "\\n");
+        process.exit(143);
+      }}, 350);
+    }});
+    setInterval(() => {{}}, 1000);
+  }} else if (scenario === "ok_one_tool") {{
+    console.log(JSON.stringify({{ type: "tool_execution_start", toolName: "bash" }}));
+    console.log(JSON.stringify({{ type: "message_end", message: {{ role: "assistant", content: [{{ type: "text", text: "round 1 done" }}] }} }}));
+    process.exit(0);
+  }} else if (scenario === "syntax_line_429") {{
+    console.error("SyntaxError: invalid syntax at train.py line 429");
+    process.exit(1);
+  }} else if (scenario === "alt_cap_reached") {{
+    console.error("HTTP 429 alt_worker_call_cap_reached: permanent cap exceeded");
+    process.exit(1);
+  }} else if (scenario === "budget_in_flight_after_tool") {{
+    console.log(JSON.stringify({{ type: "tool_execution_start", toolName: "bash" }}));
+    console.error("HTTP 429 budget_in_flight: retry later");
+    process.exit(1);
+  }} else if (scenario === "alt_concurrency_limit") {{
+    console.error("HTTP 429 alt_worker_concurrency_limit: busy");
+    process.exit(1);
+  }} else if (scenario === "upstream_http_429_zero_tools") {{
+    console.error("HTTP 429 Too Many Requests: upstream rate limit");
+    process.exit(1);
+  }} else {{
+    console.log(JSON.stringify({{ type: "message_end", message: {{ role: "assistant", content: [{{ type: "text", text: "ok" }}] }} }}));
+    process.exit(0);
+  }}
+  return;
+}}
+
+const {{ createJiti }} = require({json.dumps(str(_PI_ROOT / "node_modules/jiti"))});
+const jiti = createJiti({json.dumps(str(_PI_ROOT / "package.json"))}, {{
+  interopDefault: true,
+  alias: {{
+    "@earendil-works/pi-coding-agent": {json.dumps(str(_PI_ROOT / "node_modules/@earendil-works/pi-coding-agent/dist/index.js"))},
+    "@earendil-works/pi-ai": {json.dumps(str(_PI_ROOT / "node_modules/@earendil-works/pi-ai/dist/index.js"))},
+    "typebox": {json.dumps(str(_PI_ROOT / "node_modules/typebox/build/index.mjs"))},
+  }},
+}});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitTerminal(statusTool, jobId, ctx, maxMs = 4000) {{
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {{
+    const res = await statusTool.execute("s", {{ job_id: jobId }}, null, null, ctx);
+    const d = res.details;
+    if (!d.slot_held && d.status !== "running" && !d.terminating) return d;
+    await sleep(30);
+  }}
+  throw new Error("Timed out waiting for job " + jobId);
+}}
+
+(async () => {{
+  const mod = await jiti.import({json.dumps(str(ASYNC_SUBAGENT_EXTENSION))});
+  const fn = mod.default || mod;
+  const tools = {{}};
+  const api = {{
+    registerTool: (t) => {{ tools[t.name] = t; }},
+    on: () => {{}},
+    events: {{ on: () => {{}}, emit: () => {{}} }},
+    sendMessage: () => {{}},
+  }};
+  fn(api);
+  const ctx = {{ cwd: {json.dumps(str(work_dir))} }};
+  const setScenario = (s) => fs.writeFileSync({json.dumps(str(scenario_file))}, s, "utf-8");
+
+  // 1a. S6: stop while child is in SIGTERM grace period -> slot MUST remain held until child closes
+  setScenario("slow_grace");
+  const r1 = await tools.subagent_start.execute("c1", {{ agent: "sol-worker", task: "hold" }}, null, null, ctx);
+  const j1 = r1.details.job_id;
+  await sleep(120);
+  const stopRes = await tools.subagent_stop.execute("c2", {{ job_id: j1 }}, null, null, ctx);
+  const overlapRes = await tools.subagent_start.execute("c3", {{ agent: "sol-worker", task: "overlap" }}, null, null, ctx);
+  const j1Final = await waitTerminal(tools.subagent_status, j1, ctx);
+  setScenario("ok");
+  const afterCloseRes = await tools.subagent_start.execute("c4", {{ agent: "sol-worker", task: "after" }}, null, null, ctx);
+  const jAfter = await waitTerminal(tools.subagent_status, afterCloseRes.details.job_id, ctx);
+
+  // 1b. S6: timeout while child is in SIGTERM grace period -> slot MUST remain held until child closes
+  setScenario("slow_grace");
+  const rTo = await tools.subagent_start.execute("c4b", {{ agent: "sol-worker", task: "to", timeout_sec: 0.25 }}, null, null, ctx);
+  await sleep(320); // timer fired, child still inside 350ms grace window
+  const toOverlap = await tools.subagent_start.execute("c4c", {{ agent: "sol-worker", task: "to-overlap" }}, null, null, ctx);
+  const jToFinal = await waitTerminal(tools.subagent_status, rTo.details.job_id, ctx);
+
+  // 2. S6: sync launch failure (corrupted models.json) must roll back slotHeld=false
+  fs.writeFileSync({json.dumps(str(agent_dir / "models.json"))}, "{{bad json", "utf-8");
+  const badRes = await tools.subagent_start.execute("c5", {{ agent: "sol-worker", task: "bad" }}, null, null, ctx);
+  fs.writeFileSync({json.dumps(str(agent_dir / "models.json"))}, {json.dumps(valid_models)}, "utf-8");
+  setScenario("ok");
+  const afterBadRes = await tools.subagent_start.execute("c6", {{ agent: "sol-worker", task: "recover" }}, null, null, ctx);
+  const jRecover = await waitTerminal(tools.subagent_status, afterBadRes.details.job_id, ctx);
+
+  // 3. S7: SyntaxError line 429 -> failed (NOT rate_limited_retryable)
+  setScenario("syntax_line_429");
+  const s429 = await tools.subagent_start.execute("c7", {{ agent: "sol-worker", task: "s429" }}, null, null, ctx);
+  const d429 = await waitTerminal(tools.subagent_status, s429.details.job_id, ctx);
+
+  // 4. S7: alt_worker_call_cap_reached -> failed (NOT rate_limited_retryable)
+  setScenario("alt_cap_reached");
+  const capStart = await tools.subagent_start.execute("c8", {{ agent: "sol-worker", task: "cap" }}, null, null, ctx);
+  const dCap = await waitTerminal(tools.subagent_status, capStart.details.job_id, ctx);
+
+  // 5. S7: budget_in_flight (even after tool calls) & alt_worker_concurrency_limit -> rate_limited_retryable
+  setScenario("budget_in_flight_after_tool");
+  const bifStart = await tools.subagent_start.execute("c9", {{ agent: "sol-worker", task: "bif" }}, null, null, ctx);
+  const dBif = await waitTerminal(tools.subagent_status, bifStart.details.job_id, ctx);
+
+  setScenario("alt_concurrency_limit");
+  const aclStart = await tools.subagent_start.execute("c10", {{ agent: "sol-worker", task: "acl" }}, null, null, ctx);
+  const dAcl = await waitTerminal(tools.subagent_status, aclStart.details.job_id, ctx);
+
+  // 6. S7: Multi-round resume resets round_tool_calls=0 while preserving cumulative tool_calls=1
+  setScenario("ok_one_tool");
+  const mr1 = await tools.subagent_start.execute("c11", {{ agent: "sol-worker", task: "r1" }}, null, null, ctx);
+  const dMr1 = await waitTerminal(tools.subagent_status, mr1.details.job_id, ctx);
+  setScenario("upstream_http_429_zero_tools");
+  const mr2 = await tools.subagent_send.execute("c12", {{ job_id: mr1.details.job_id, message: "r2" }}, null, null, ctx);
+  const dMr2 = await waitTerminal(tools.subagent_status, mr1.details.job_id, ctx);
+
+  console.log(JSON.stringify({{
+    stopSlotHeld: stopRes.details.slot_held,
+    stopTerminating: stopRes.details.terminating,
+    overlapStatus: overlapRes.details.status,
+    overlapErrorCode: overlapRes.details.error_code,
+    j1FinalStatus: j1Final.status,
+    afterCloseStatus: jAfter.status,
+    toOverlapStatus: toOverlap.details.status,
+    jToFinalStatus: jToFinal.status,
+    badStatus: badRes.details.status,
+    badSlotHeld: badRes.details.slot_held,
+    afterBadStatus: jRecover.status,
+    d429Status: d429.status,
+    dCapStatus: dCap.status,
+    dBifStatus: dBif.status,
+    dAclStatus: dAcl.status,
+    dMr1ToolCalls: dMr1.tool_calls,
+    dMr2Status: dMr2.status,
+    dMr2ToolCalls: dMr2.tool_calls,
+    dMr2RoundToolCalls: dMr2.round_tool_calls,
+  }}));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+""",
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PI_CODING_AGENT_DIR": str(agent_dir),
+        "GEN2_SUBAGENT_STATE_DIR": str(tmp_path / "sub_state"),
+        "GEN2_MAX_CONCURRENT_SUBAGENTS": "1",
+    }
+    res = subprocess.run([str(_PI_NODE_24), str(driver)], env=env, capture_output=True, text=True, check=True, timeout=20)
+    out = json.loads(res.stdout)
+    assert out["stopSlotHeld"] is True
+    assert out["stopTerminating"] is True
+    assert out["overlapStatus"] == "rate_limited_retryable"
+    assert out["overlapErrorCode"] == "max_concurrent_subagents_reached"
+    assert out["j1FinalStatus"] == "stopped"
+    assert out["afterCloseStatus"] == "completed"
+    assert out["toOverlapStatus"] == "rate_limited_retryable"
+    assert out["jToFinalStatus"] == "timeout"
+    assert out["badStatus"] == "failed" and out["badSlotHeld"] is False
+    assert out["afterBadStatus"] == "completed"
+    assert out["d429Status"] == "failed"
+    assert out["dCapStatus"] == "failed"
+    assert out["dBifStatus"] == "rate_limited_retryable"
+    assert out["dAclStatus"] == "rate_limited_retryable"
+    assert out["dMr1ToolCalls"] == 1
+    assert out["dMr2Status"] == "rate_limited_retryable"
+    assert out["dMr2ToolCalls"] == 1
+    assert out["dMr2RoundToolCalls"] == 0
+
+
+@pytest.mark.skipif(not (_PI_NODE_24.is_file() and (_PI_ROOT / "node_modules/jiti").is_dir()), reason="Pi 1.8.0 runtime not installed")
+def test_g3_real_jiti_headless_compaction_scales_for_low_context_window(tmp_path):
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    (agent_dir / "settings.json").write_text(
+        json.dumps({"compaction": {"enabled": True, "reserveTokens": 1024, "keepRecentTokens": 1024}}),
+        encoding="utf-8",
+    )
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "NOTES.md").write_text(("实验记录🚀测试内容" * 1200), encoding="utf-8")
+    (work_dir / "FALSIFIED.md").write_text(("已证伪方向❌复测失败" * 900), encoding="utf-8")
+
+    driver = tmp_path / "hc_driver.cjs"
+    driver.write_text(
+        f"""
+const {{ createJiti }} = require({json.dumps(str(_PI_ROOT / "node_modules/jiti"))});
+const jiti = createJiti({json.dumps(str(_PI_ROOT / "package.json"))}, {{
+  interopDefault: true,
+  alias: {{
+    "@earendil-works/pi-coding-agent": {json.dumps(str(_PI_ROOT / "node_modules/@earendil-works/pi-coding-agent/dist/index.js"))},
+    "@earendil-works/pi-ai": {json.dumps(str(_PI_ROOT / "node_modules/@earendil-works/pi-ai/dist/index.js"))},
+    "typebox": {json.dumps(str(_PI_ROOT / "node_modules/typebox/build/index.mjs"))},
+  }},
+}});
+
+(async () => {{
+  const mod = await jiti.import({json.dumps(str(HEADLESS_COMPACTION_EXTENSION))});
+  const fn = mod.default || mod;
+  let handler = null;
+  const api = {{
+    on: (ev, cb) => {{ if (ev === "session_before_compact") handler = cb; }},
+  }};
+  fn(api);
+  const event = {{
+    preparation: {{
+      firstKeptEntryId: "entry-1",
+      tokensBefore: 3500,
+      messagesToSummarize: [{{ role: "user", content: "hello" }}],
+      turnPrefixMessages: [],
+      fileOps: {{ read: new Set(), written: new Set(), edited: new Set() }},
+    }},
+    signal: new AbortController().signal,
+  }};
+  const mkCtx = (contextWindow) => ({{
+    cwd: {json.dumps(str(work_dir))},
+    model: {{ id: "test-m", contextWindow, maxTokens: 4096 }},
+    modelRegistry: {{ getApiKeyAndHeaders: async () => ({{ ok: false }}) }},
+  }});
+  const lowRes = await handler(event, mkCtx(4096));
+  const highRes = await handler(event, mkCtx(272000));
+  const lowText = lowRes.compaction.summary;
+  const highText = highRes.compaction.summary;
+  const hasLoneSurrogate = (s) => /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?:^|[^\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/.test(s);
+  console.log(JSON.stringify({{
+    lowChars: Array.from(lowText).length,
+    lowBytes: Buffer.byteLength(lowText, "utf-8"),
+    lowEstTokens: Math.ceil(lowText.length / 4),
+    lowFffd: lowText.includes("\\uFFFD"),
+    lowLoneSurrogate: hasLoneSurrogate(lowText),
+    highChars: Array.from(highText).length,
+    highFffd: highText.includes("\\uFFFD"),
+    highLoneSurrogate: hasLoneSurrogate(highText),
+  }}));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+""",
+        encoding="utf-8",
+    )
+
+    env = {"PI_CODING_AGENT_DIR": str(agent_dir), "GEN2_WORK_DIR": str(work_dir)}
+    res = subprocess.run([str(_PI_NODE_24), str(driver)], env=env, capture_output=True, text=True, check=True, timeout=15)
+    out = json.loads(res.stdout)
+    # Available budget on 4096 window with reserve=1024, keepRecent=1024 is 2048 tokens; snapshot must stay well inside it!
+    assert out["lowEstTokens"] <= 1600
+    assert out["lowChars"] < 2600
+    assert out["lowFffd"] is False and out["lowLoneSurrogate"] is False
+    # 272k window retains full 6144 + 4096 tails
+    assert out["highChars"] > 10000
+    assert out["highFffd"] is False and out["highLoneSurrogate"] is False

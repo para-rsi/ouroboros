@@ -15,12 +15,70 @@
 
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as path from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
 const MAX_NOTES_CHARS = 6144;
 const MAX_FALSIFIED_CHARS = 4096;
+const MIN_SNAPSHOT_CHARS = 256;
+
+interface CompactionBudget {
+	notesChars: number;
+	falsifiedChars: number;
+	totalSnapshotChars: number;
+	summaryMaxTokens: number;
+}
+
+function readCompactionSettings(contextWindow: number): { reserveTokens: number; keepRecentTokens: number } {
+	const fallbackReserve = Math.max(1024, Math.min(Math.floor((contextWindow * 18) / 100), Math.floor(contextWindow / 2)));
+	const usable = Math.max(1024, contextWindow - fallbackReserve);
+	const fallbackKeep = Math.min(20000, Math.max(1024, Math.floor(usable / 4)));
+	const agentDir = process.env.PI_CODING_AGENT_DIR || "/scratch/pi";
+	try {
+		const settingsPath = path.join(agentDir, "settings.json");
+		if (fs.existsSync(settingsPath)) {
+			const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
+			const c = parsed?.compaction;
+			if (c && typeof c === "object") {
+				const reserve = typeof c.reserveTokens === "number" && c.reserveTokens > 0 ? c.reserveTokens : fallbackReserve;
+				const keep = typeof c.keepRecentTokens === "number" && c.keepRecentTokens > 0 ? c.keepRecentTokens : fallbackKeep;
+				return { reserveTokens: reserve, keepRecentTokens: keep };
+			}
+		}
+	} catch {
+		// fall back to model defaults
+	}
+	return { reserveTokens: fallbackReserve, keepRecentTokens: fallbackKeep };
+}
+
+function computeCompactionBudget(model: any): CompactionBudget {
+	const ctxWin = typeof model?.contextWindow === "number" && model.contextWindow > 0 ? model.contextWindow : 200000;
+	const modelMaxOut = typeof model?.maxTokens === "number" && model.maxTokens > 0 ? model.maxTokens : 4096;
+	const { reserveTokens, keepRecentTokens } = readCompactionSettings(ctxWin);
+	const remainingTokens = Math.max(512, ctxWin - reserveTokens - keepRecentTokens);
+	// Reserve ~35% of post-compaction free window for preserved snapshot and ~35% for LLM summary body
+	const snapshotTokenCap = Math.max(192, Math.floor(remainingTokens * 0.35));
+	// Conservative ~1 char ~= 1 token for CJK/mixed markdown so low-window models never overflow
+	const maxDefaultTotal = MAX_NOTES_CHARS + MAX_FALSIFIED_CHARS + 1024;
+	const totalSnapshotChars = Math.min(maxDefaultTotal, Math.max(MIN_SNAPSHOT_CHARS, snapshotTokenCap));
+	const bodyBudget = Math.max(0, totalSnapshotChars - 220);
+	const falsifiedChars = Math.min(MAX_FALSIFIED_CHARS, Math.floor(bodyBudget * 0.4));
+	const notesChars = Math.min(MAX_NOTES_CHARS, Math.max(0, bodyBudget - falsifiedChars));
+	const summaryMaxTokens = Math.max(256, Math.min(4096, modelMaxOut, Math.floor(remainingTokens * 0.35)));
+	return { notesChars, falsifiedChars, totalSnapshotChars, summaryMaxTokens };
+}
+
+function truncateTailCodePoints(text: string, maxChars: number): string {
+	if (maxChars <= 0) return "";
+	const trimmed = text.trim();
+	const chars = Array.from(trimmed);
+	if (chars.length <= maxChars) return trimmed;
+	const prefix = "...(truncated head)...\n";
+	const keep = Math.max(1, maxChars - Array.from(prefix).length);
+	return prefix + chars.slice(chars.length - keep).join("").trim();
+}
 
 function getHostSockPath(): string {
 	return process.env.GEN2_HOST_SOCK || "/run/rsi/host.sock";
@@ -67,7 +125,7 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 
 function readTailChars(filePath: string, maxChars: number): string {
 	try {
-		if (!fs.existsSync(filePath)) return "";
+		if (maxChars <= 0 || !fs.existsSync(filePath)) return "";
 		const raw = fs.readFileSync(filePath, "utf-8").trim();
 		const chars = Array.from(raw);
 		if (chars.length <= maxChars) return raw;
@@ -77,15 +135,17 @@ function readTailChars(filePath: string, maxChars: number): string {
 	}
 }
 
-function readFalsifiedLedger(falsifiedPath = "/work/FALSIFIED.md"): string {
-	return readTailChars(falsifiedPath, MAX_FALSIFIED_CHARS);
+function readFalsifiedLedger(falsifiedPath = "/work/FALSIFIED.md", maxChars = MAX_FALSIFIED_CHARS): string {
+	return readTailChars(falsifiedPath, maxChars);
 }
 
-function readNotesTail(notesPath = "/work/NOTES.md"): string {
-	return readTailChars(notesPath, MAX_NOTES_CHARS);
+function readNotesTail(notesPath = "/work/NOTES.md", maxChars = MAX_NOTES_CHARS): string {
+	return readTailChars(notesPath, maxChars);
 }
 
-async function buildPreservedStateBlock(): Promise<string> {
+async function buildPreservedStateBlock(budget?: CompactionBudget): Promise<string> {
+	const falsifiedLimit = budget ? budget.falsifiedChars : MAX_FALSIFIED_CHARS;
+	const notesLimit = budget ? budget.notesChars : MAX_NOTES_CHARS;
 	const lines: string[] = ["## Preserved Run State Snapshot"];
 	const status = await hostSocketCall("status");
 	if (status && typeof status === "object") {
@@ -113,16 +173,21 @@ async function buildPreservedStateBlock(): Promise<string> {
 		}
 	}
 
-	const falsifiedLedger = readFalsifiedLedger();
+	const workDir = process.env.GEN2_WORK_DIR || "/work";
+	const falsifiedLedger = readFalsifiedLedger(path.join(workDir, "FALSIFIED.md"), falsifiedLimit);
 	if (falsifiedLedger) {
 		lines.push("", "### /work/FALSIFIED.md (Preserved Falsified Ledger)", "```markdown", falsifiedLedger, "```");
 	}
 
-	const notesTail = readNotesTail();
+	const notesTail = readNotesTail(path.join(workDir, "NOTES.md"), notesLimit);
 	if (notesTail) {
 		lines.push("", "### /work/NOTES.md (Latest Excerpt)", "```markdown", notesTail, "```");
 	}
-	return lines.join("\n");
+	const rendered = lines.join("\n");
+	if (budget && Array.from(rendered).length > budget.totalSnapshotChars) {
+		return truncateTailCodePoints(rendered, budget.totalSnapshotChars);
+	}
+	return rendered;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -140,7 +205,8 @@ export default function (pi: ExtensionAPI) {
 		const allMessages = [...messagesToSummarize, ...turnPrefixMessages];
 		if (allMessages.length === 0) return;
 
-		const preservedSnapshot = await buildPreservedStateBlock();
+		const budget = computeCompactionBudget(model);
+		const preservedSnapshot = await buildPreservedStateBlock(budget);
 		const conversationText = serializeConversation(convertToLlm(allMessages));
 		const previousContext = previousSummary ? `\n\nPrevious session summary:\n${previousSummary}` : "";
 
@@ -169,7 +235,7 @@ export default function (pi: ExtensionAPI) {
 				model,
 				{ messages: summaryMessages },
 				{
-					maxTokens: Math.min(4096, model.maxTokens || 4096),
+					maxTokens: budget.summaryMaxTokens,
 					signal,
 					cacheRetention: "none",
 					sessionId: uuidv7(),

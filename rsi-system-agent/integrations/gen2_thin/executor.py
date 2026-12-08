@@ -74,25 +74,61 @@ def _normalize_goal_heading(goal_text: str | None) -> str:
     return stripped
 
 
-def _first_goal_sentence(goal_text: str | None) -> str:
+def _first_goal_sentence(goal_text: str | None, max_chars: int = 72) -> str:
     raw = (goal_text or DEFAULT_GOAL_TEXT).strip()
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     body = " ".join(lines).strip()
+    sentence = body
     for sep in ("。", ".", "\n"):
         idx = body.find(sep)
         if idx != -1:
-            return body[: idx + 1].strip()
-    return body[:80].strip() or "在赛规、时间与预算内，争取最大的真实评分提升，并在未见任务上复现。"
+            sentence = body[: idx + 1].strip()
+            break
+    sentence = re.sub(r"^[>*\-\d.\s]+", "", sentence).replace("**", "").replace("`", "").strip()
+    if len(sentence) > max_chars:
+        sentence = _trim_at_boundary(sentence, max_chars)
+    return sentence or "在赛规、时间与预算内，争取最大的真实评分提升，并在未见任务上复现。"
 
 
+_CRITICAL_REDLINE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "nist",
+        re.compile(r"(?:zero[- ]?nist|no[- ]?nist|零\s*nist|nist\s*(?:14|17|20|23|24)|gnps[- ]?nist|extlib_nist_clean)", re.IGNORECASE),
+    ),
+    (
+        "leakage",
+        re.compile(r"(?:zero\s+in[- ]?sample|full[- ]?train\s+leakage|no\s+leakage|in[- ]?sample\s*/\s*full[- ]?train|leakage|零泄露|禁泄露|严禁泄露)", re.IGNORECASE),
+    ),
+    (
+        "truth_isolation",
+        re.compile(r"(?:hidden\s+(?:evaluation\s+)?truth|ground_truth|host_truth|strictly\s+off[- ]?limits|private\s+state|off[- ]?limits|隐藏真值|严禁访问)", re.IGNORECASE),
+    ),
+    (
+        "single_passage_or_validity",
+        re.compile(r"(?:pure\s+single[- ]?passage|single[- ]?passage|zero\s+phase\s+errors?|status\s*==\s*[\"']pass[\"'])", re.IGNORECASE),
+    ),
+    (
+        "forbidden",
+        re.compile(r"(?:strictly\s+forbidden|forbidden|prohibited|must\s+(?:not|never)|never\s+(?:use|leak|touch|submit|reference|inspect|access))", re.IGNORECASE),
+    ),
+)
+_CRITICAL_REDLINE_RE = re.compile(
+    r"(?:zero[- ]?nist|no[- ]?nist|零\s*nist|nist\s*(?:14|17|20|23|24)|gnps[- ]?nist|extlib_nist_clean|"
+    r"zero\s+in[- ]?sample|full[- ]?train\s+leakage|no\s+leakage|leakage|"
+    r"pure\s+single[- ]?passage|single[- ]?passage|"
+    r"hidden\s+(?:evaluation\s+)?truth|ground_truth|host_truth|strictly\s+off[- ]?limits|private\s+state|off[- ]?limits|"
+    r"zero\s+phase\s+errors?|strictly\s+forbidden|forbidden|prohibited|"
+    r"禁泄露|严禁泄露|严禁访问|隐藏真值|零泄露)",
+    re.IGNORECASE,
+)
 _REDLINE_RULE_RE = re.compile(
-    r"(?:zero\s+nist|no\s+nist|strictly\s+forbidden|forbidden|prohibited|must\s+not|do\s+not\s+(?:use|rely|attempt)|"
-    r"never\s+(?:use|leak|touch|submit)|no\s+leakage|zero\s+phase\s+errors?|"
-    r"严禁|禁止|不得|红线|硬性|零\s*nist|禁泄露)",
+    r"(?:must\s+(?:not|never)|do\s+not\s+(?:use|rely|attempt|evaluate|stuff|inspect|overwrite|reference|access|mix|submit)|"
+    r"never\s+(?:use|leak|touch|submit|reference|inspect|access|overwrite|re-subtract)|"
+    r"严禁|禁止|不得|红线|硬性)",
     re.IGNORECASE,
 )
 _SECONDARY_RULE_RE = re.compile(
-    r"(?:enable_internet\s*[:=]\s*false|offline\s+(?:only|kaggle\s+notebook|inference)|"
+    r"(?:enable_internet\s*[:=]\s*false|offline\s+(?:only|kaggle\s+notebook|inference|gpu)|"
     r"status\s*==\s*[\"']pass[\"']|reproducible\s+python|required\s+members|submission\.zip|"
     r"direct\s+upload|cutoff|交付|mrr@|submission)",
     re.IGNORECASE,
@@ -102,6 +138,14 @@ _METADATA_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；])|(?<=[.!?;])\s+")
+
+
+def _is_section_header_line(raw: str) -> bool:
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        return True
+    cleaned = re.sub(r"^[>*\-\d.\s]+", "", stripped).replace("**", "").replace("__", "").replace("`", "").strip()
+    return cleaned.endswith(":") or cleaned.endswith("：")
 
 
 def _clean_rule_line(raw: str) -> str:
@@ -118,7 +162,44 @@ def _split_rule_clauses(clean: str) -> list[str]:
     if not clean:
         return []
     parts = [p.strip(" -:：;；") for p in _SENTENCE_SPLIT_RE.split(clean) if p and p.strip(" -:：;；")]
-    return parts or [clean]
+    expanded: list[str] = []
+    for part in parts or [clean]:
+        # Split compound "X with zero in-sample / full-train leakage and ..." clauses so each redline fits cleanly
+        if len(part) > 100 and re.search(r"\bwith\s+zero\s+", part, re.IGNORECASE):
+            m = re.search(r"\s+with\s+(zero\s+[^.;]+)", part, re.IGNORECASE)
+            if m:
+                head = part[: m.start()].strip(" ,;:-")
+                tail = m.group(1).strip(" ,;:-")
+                if head:
+                    expanded.append(head)
+                if tail:
+                    expanded.append(tail)
+                continue
+        expanded.append(part)
+    return expanded
+
+
+def _condense_rule_clause(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    # Strip parenthetical citations/examples only when they don't carry the critical redline itself
+    condensed = re.sub(r"\s*\((?![^)]*(?:zero[- ]?nist|nist|leak|single[- ]?passage|pass|truth|off[- ]?limits|禁止|严禁))[^)]{1,140}\)", "", text, flags=re.IGNORECASE)
+    condensed = re.sub(r"\s*（(?![^）]*(?:nist|泄露|真值|禁止|严禁))[^）]{1,140}）", "", condensed, flags=re.IGNORECASE)
+    condensed = re.sub(r"\s+", " ", condensed).strip(" -:：;；")
+    if len(condensed) <= limit:
+        return condensed
+    # If a critical redline match appears beyond the prefix window, center on the clause containing the match
+    m = _CRITICAL_REDLINE_RE.search(condensed) or _REDLINE_RULE_RE.search(condensed)
+    if m and m.end() > limit - 4:
+        start = 0
+        for sep in (";", "；", ",", "，", ":", "："):
+            pos = condensed.rfind(sep, 0, m.start())
+            if pos != -1 and pos + 1 > start:
+                start = pos + 1
+        focused = condensed[start:].strip(" -:：;；,，")
+        if focused:
+            condensed = focused
+    return _trim_at_boundary(condensed, limit)
 
 
 def _trim_at_boundary(text: str, limit: int) -> str:
@@ -127,7 +208,6 @@ def _trim_at_boundary(text: str, limit: int) -> str:
     if limit <= 1:
         return "…"[:limit]
     cut = text[: limit - 1]
-    # Prefer cutting on natural word/clause boundary so we never chop an English/ASCII word in half
     min_keep = max(12, int((limit - 1) * 0.55))
     boundary = -1
     for sep in ("；", "。", "，", ";", ",", " ", "、", "：", ":"):
@@ -137,7 +217,6 @@ def _trim_at_boundary(text: str, limit: int) -> str:
     if boundary >= min_keep:
         cut = cut[:boundary]
     else:
-        # Avoid splitting an ASCII alphanumeric token mid-word when next char continues the word
         if cut and text[len(cut) : len(cut) + 1].isascii() and text[len(cut) : len(cut) + 1].isalnum():
             ws = cut.rfind(" ")
             if ws >= 8:
@@ -148,11 +227,14 @@ def _trim_at_boundary(text: str, limit: int) -> str:
 def _compact_rules_summary(rules_text: str | None, max_chars: int = 240) -> str:
     if not rules_text or not str(rules_text).strip():
         return "严守赛规、数据/模型许可与评测隔离，禁泄露测试集或改写只读输入。"
+    bucket_hits: dict[str, list[str]] = {name: [] for name, _ in _CRITICAL_REDLINE_BUCKETS}
     tier1: list[str] = []
     tier2: list[str] = []
     fallback: list[str] = []
     seen: set[str] = set()
     for raw in str(rules_text).splitlines():
+        if _is_section_header_line(raw):
+            continue
         clean = _clean_rule_line(raw)
         if not clean:
             continue
@@ -162,38 +244,74 @@ def _compact_rules_summary(rules_text: str | None, max_chars: int = 240) -> str:
             if not clause or clause in seen:
                 continue
             seen.add(clause)
-            if _REDLINE_RULE_RE.search(clause):
+            matched_bucket = None
+            for bname, bre in _CRITICAL_REDLINE_BUCKETS:
+                if bre.search(clause):
+                    matched_bucket = bname
+                    break
+            if matched_bucket is not None:
+                bucket_hits[matched_bucket].append(clause)
+            elif _REDLINE_RULE_RE.search(clause):
                 tier1.append(clause)
             elif not is_meta and _SECONDARY_RULE_RE.search(clause):
                 tier2.append(clause)
             else:
                 fallback.append(clause)
-    ordered = tier1 + tier2 + fallback
+
+    # Prefer explicit prohibitions / concise clauses within each critical bucket, and interleave one per bucket first
+    # so every distinct redline category (e.g. Zero-NIST, leakage, hidden truth, single-passage) gets space!
+    tier0_primary: list[str] = []
+    tier0_rest: list[str] = []
+    _ZERO_NIST_RE = re.compile(r"(?:zero[- ]?nist|no[- ]?nist|零\s*nist)", re.IGNORECASE)
+    for bname, items in bucket_hits.items():
+        if not items:
+            continue
+        items_sorted = sorted(
+            items,
+            key=lambda c: (
+                0 if (bname == "nist" and _ZERO_NIST_RE.search(c) and (_REDLINE_RULE_RE.search(c) or re.search(r"(?:strictly\s+forbidden|forbidden|prohibited)", c, re.IGNORECASE))) else 1,
+                0 if (_REDLINE_RULE_RE.search(c) or re.search(r"(?:strictly\s+forbidden|forbidden|prohibited)", c, re.IGNORECASE)) else 1,
+                len(c),
+            ),
+        )
+        tier0_primary.append(items_sorted[0])
+        tier0_rest.extend(items_sorted[1:])
+
+    ordered = tier0_primary + tier1 + tier0_rest + tier2 + fallback
     if not ordered:
         for raw in str(rules_text).splitlines():
             clean = re.sub(r"^[#>*\-\d.\s]+", "", raw).strip().replace("**", "").replace("`", "")
             if clean:
                 ordered.append(clean)
+
+    # Anti-starvation per-item cap when multiple distinct redlines exist so one verbose line never eats the whole budget
+    distinct_redlines = len(tier0_primary) + (1 if tier1 and not tier0_primary else 0)
+    redline_count = max(distinct_redlines, len(tier0_primary) + len(tier1))
+    per_item_cap = (
+        max(48, min(95, max_chars // max(2, min(distinct_redlines or redline_count, 4))))
+        if redline_count >= 2
+        else max_chars
+    )
+
     lines: list[str] = []
     for item in ordered:
-        if not lines:
-            if len(item) <= max_chars:
-                lines.append(item)
-            else:
-                lines.append(_trim_at_boundary(item, max_chars))
-                break
-        else:
-            candidate = "；".join([*lines, item])
-            if len(candidate) <= max_chars:
-                lines.append(item)
-            else:
-                remaining = max_chars - len("；".join(lines)) - 1
-                if remaining >= 24 and _REDLINE_RULE_RE.search(item):
-                    lines.append(_trim_at_boundary(item, remaining))
-                elif not _REDLINE_RULE_RE.search(item):
-                    continue
-                if max_chars - len("；".join(lines)) < 24:
-                    break
+        used = len("；".join(lines)) + (1 if lines else 0)
+        remaining = max_chars - used
+        if remaining < 20:
+            break
+        is_redline = bool(_CRITICAL_REDLINE_RE.search(item) or _REDLINE_RULE_RE.search(item))
+        item_budget = min(remaining, per_item_cap) if is_redline else remaining
+        fitted = _condense_rule_clause(item, item_budget) if len(item) > item_budget else item
+        if not fitted:
+            continue
+        candidate = "；".join([*lines, fitted])
+        if len(candidate) <= max_chars:
+            lines.append(fitted)
+        elif not lines:
+            lines.append(_condense_rule_clause(item, max_chars))
+            break
+        elif is_redline and remaining >= 24:
+            lines.append(_condense_rule_clause(item, remaining))
     joined = "；".join(lines)
     if len(joined) > max_chars:
         joined = _trim_at_boundary(joined, max_chars)
@@ -468,6 +586,25 @@ class Pi:
         return cmd
 
 
+_ONLINE_SUBMIT_RULE_LINE_RE = re.compile(
+    r"(?i)(?:request\s+live\s+kaggle\b.*?\brsi\s+submit\b|\brsi\s+submit\s+--candidate\b)"
+)
+_INLINE_RSI_SUBMIT_MENTION_RE = re.compile(r"(?i)\s*/\s*`?rsi\s+submit`?")
+
+
+def _sanitize_rules_for_disabled_platform(rules_text: str) -> str:
+    """Remove online `rsi submit` instructions from rules body when platform submissions are disabled."""
+    if not isinstance(rules_text, str) or not rules_text:
+        return rules_text
+    kept: list[str] = []
+    for line in rules_text.splitlines():
+        if _ONLINE_SUBMIT_RULE_LINE_RE.search(line):
+            continue
+        cleaned = _INLINE_RSI_SUBMIT_MENTION_RE.sub("", line)
+        kept.append(cleaned)
+    return "\n".join(kept)
+
+
 def _normalize_dr_providers(dr_providers) -> tuple[str, ...]:
     if dr_providers is None:
         return ("chatgpt",)
@@ -525,15 +662,18 @@ def opening(
         exit_clause = "- 自主迭代至截止，勿停。\n"
     norm_goal = _normalize_goal_heading(goal_text)
     goal_prefix = f"{norm_goal}\n\n" if norm_goal else ""
+    rendered_rules = rules if has_platform else _sanitize_rules_for_disabled_platform(rules)
     instructions = (
         f"{goal_prefix}"
-        f"{rules}\n\n"
+        f"{rendered_rules}\n\n"
         "## 会话契约\n"
         f"- 截止：Unix `{deadline:.0f}` UTC（`rsi status` 查剩余）。\n"
         f"{exit_clause}"
         f"- 起点：`/work/{artifact}`（`{entry}`）；维护 `/work/NOTES.md`、`/work/FALSIFIED.md`。\n"
         "- 请用中文撰写 `/work/NOTES.md`、`/work/FALSIFIED.md`、候选 `--note`、实验总结与求助说明（代码、路径、CLI、eval ID 与表格 ASCII `|` 保持原样，eval ID 前后留空格）。\n"
     )
+    if not has_platform:
+        instructions += "- 平台提交：本场禁止线上平台提交，仅执行本地评测。\n"
     if has_dev_brief:
         instructions += "- 契约：`/inputs/gen2/DEV_BRIEF.md`。\n"
     if has_tree:
