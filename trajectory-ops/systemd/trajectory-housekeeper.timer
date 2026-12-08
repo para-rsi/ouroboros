@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic Trigger for Trajectory-Ops Auto-Housekeeper (Every 15 Minutes, Low Priority)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+Persistent=true
+Unit=trajectory-housekeeper.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Trajectory-Ops Low-Priority Auto-Housekeeper (Live Lane: Rescue + Scheme A U-Local + 7-Day Dry-Run Cleanup)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+# Install script writes Environment=PYTHONPATH=<repo_root> via drop-in or installed unit copy.
+# Default: safe --cleanup-dry-run (NEVER deletes source /mnt/zt/local/gen2-* without explicit review & approval).
+ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode deterministic --cleanup-dry-run
+# After 1 round of review & explicit owner approval, replace --cleanup-dry-run with --execute-cleanup:
+# ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode deterministic --execute-cleanup --cleanup-min-age-days 7
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=1800
