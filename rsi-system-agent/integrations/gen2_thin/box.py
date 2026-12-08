@@ -284,6 +284,15 @@ class Docker:
             pass
         return "unknown"
 
+    def inspect_oom_killed(self, container) -> bool:
+        try:
+            result = self.read(("docker", "container", "inspect", "--format", "{{json .State}}", container), timeout=8)
+            if result.returncode == 0 and result.stdout.strip():
+                return json.loads(result.stdout).get("OOMKilled") is True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return False
+
     def stop(self, container):
         try:
             if self.inspect(container) == "running":

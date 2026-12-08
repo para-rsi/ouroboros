@@ -5,6 +5,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 import re
+import signal
 import socket
 import sys
 import sysconfig
@@ -92,7 +93,162 @@ def _local_env_freeze():
     return {"ok": True, "path": str(dest), "count": len(lines), "packages": lines}
 
 
-def main():
+def _split_csv_list(items):
+    out = []
+    for raw in items or ():
+        for part in str(raw).split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def _send_cancel_with_retry(job_id, sock_path, *, attempts=3, backoff=0.2):
+    for i in range(attempts):
+        try:
+            call("gpu.cancel", {"job_id": job_id}, path=sock_path, raise_on_error=False)
+            return True
+        except OSError:
+            if i + 1 < attempts:
+                time.sleep(backoff)
+    return False
+
+
+def _run_and_wait_gpu_job(args, sock_path, *, detach=False, poll_interval=0.4):
+    cancel_requested = [False]
+    cancel_acked = [False]
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_signal(_signum, _frame):
+        cancel_requested[0] = True
+
+    installed = False
+    try:
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGTERM, _on_signal)
+        installed = True
+    except ValueError:
+        pass
+
+    job_id = None
+    offset = 0
+    last_char = "\n"
+    result = None
+    try:
+        try:
+            submitted = call("gpu.run", args, path=sock_path, raise_on_error=False)
+        except KeyboardInterrupt:
+            cancel_requested[0] = True
+            print(json.dumps({"ok": False, "error_code": "cancelled", "message": "interrupted during submit"}, ensure_ascii=False))
+            return 130
+        except OSError as error:
+            print(json.dumps({"ok": False, "error_code": "host_socket_error", "message": str(error)}, ensure_ascii=False))
+            return 130 if cancel_requested[0] else 1
+
+        if submitted.get("ok") is False or "error" in submitted:
+            print(json.dumps(submitted, ensure_ascii=False))
+            return 130 if cancel_requested[0] else 1
+
+        job_id = submitted["job_id"]
+        if cancel_requested[0]:
+            cancel_acked[0] = _send_cancel_with_retry(job_id, sock_path)
+            if detach:
+                print(json.dumps({"ok": False, "job_id": job_id, "state": "cancelled", "error_code": "cancelled"}, ensure_ascii=False))
+                return 130
+        elif detach:
+            print(json.dumps(submitted, ensure_ascii=False))
+            return 0
+
+        while True:
+            if cancel_requested[0] and not cancel_acked[0]:
+                cancel_acked[0] = _send_cancel_with_retry(job_id, sock_path)
+            try:
+                result = call(
+                    "gpu.status",
+                    {"job_id": job_id, "log_offset": offset, "log_max_bytes": 65536},
+                    path=sock_path,
+                    raise_on_error=False,
+                )
+            except KeyboardInterrupt:
+                cancel_requested[0] = True
+                continue
+            except OSError as error:
+                print(json.dumps({"ok": False, "error_code": "host_socket_error", "message": str(error)}, ensure_ascii=False))
+                return 130 if cancel_requested[0] else 1
+            if "state" not in result:
+                print(json.dumps(result, ensure_ascii=False))
+                return 130 if cancel_requested[0] else 1
+            chunk = result.get("log_chunk") or ""
+            next_off = int(result.get("next_log_offset", offset))
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                last_char = chunk[-1]
+                offset = next_off
+            state = result.get("state")
+            if state not in ("queued", "running"):
+                # Drain any remaining log chunks via RPC until log_eof (works for >64 KiB outputs too).
+                drain_iters = 0
+                while not result.get("log_eof", True) and drain_iters < 256:
+                    drain_iters += 1
+                    try:
+                        more = call(
+                            "gpu.status",
+                            {"job_id": job_id, "log_offset": offset, "log_max_bytes": 65536},
+                            path=sock_path,
+                            raise_on_error=False,
+                        )
+                    except OSError:
+                        break
+                    tail = more.get("log_chunk") or ""
+                    if not tail:
+                        break
+                    sys.stdout.write(tail)
+                    sys.stdout.flush()
+                    last_char = tail[-1]
+                    offset = int(more.get("next_log_offset", offset + len(tail)))
+                    result = more
+                break
+            time.sleep(poll_interval)
+    finally:
+        if installed:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if last_char != "\n":
+        sys.stdout.write("\n")
+    cleanup_ok = result.get("cleanup_verified", True) is True
+    state = result.get("state")
+    summary = {
+        "ok": (state == "succeeded") and cleanup_ok and (not cancel_requested[0]),
+        "job_id": result.get("job_id"),
+        "state": state,
+        "exit_code": result.get("exit_code"),
+        "error_code": result.get("error_code"),
+        "message": result.get("message"),
+        "cleanup_verified": cleanup_ok,
+        "cleanup_warnings": result.get("cleanup_warnings") or [],
+        "attempts": result.get("attempts") or [],
+    }
+    if result.get("latest_pool_snapshot") is not None:
+        summary["latest_pool_snapshot"] = result["latest_pool_snapshot"]
+    print(json.dumps(summary, ensure_ascii=False))
+    if not cleanup_ok:
+        return 1
+    if cancel_requested[0] or state == "cancelled":
+        return 130
+    if state == "succeeded":
+        return 0
+    if state == "timeout":
+        return 124
+    ec = result.get("exit_code")
+    if isinstance(ec, int) and ec > 0:
+        return ec
+    return 1
+
+
+def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     ev = sub.add_parser("eval").add_subparsers(dest="action", required=True)
@@ -121,6 +277,34 @@ def main():
     gpu = sub.add_parser("gpu")
     gpu.add_argument("--switch", metavar="UUID_OR_CPU")
     gpu.add_argument("--stage", choices=("cpu", "gpu"))
+    gpu_sub = gpu.add_subparsers(dest="action", required=False)
+    gpu_probe = gpu_sub.add_parser("probe")
+    gpu_probe.add_argument("--need-gb", type=float, default=0.0)
+    gpu_probe.add_argument("--reserve-gb", type=float, default=None)
+    gpu_probe.add_argument("--max-gb", type=float, default=None)
+    gpu_probe.add_argument("--allow-active-share", action="store_true")
+    gpu_probe.add_argument("--allow-idle-serving", action="store_true", default=True)
+    gpu_probe.add_argument("--no-allow-idle-serving", action="store_false", dest="allow_idle_serving")
+    gpu_probe.add_argument("--hosts", action="append", default=None)
+    gpu_probe.add_argument("--exclude-gpu", action="append", dest="exclude_gpus", default=None)
+    gpu_probe.add_argument("--table", action="store_true")
+    gpu_run = gpu_sub.add_parser("run")
+    gpu_run.add_argument("--need-gb", type=float, required=True)
+    gpu_run.add_argument("--reserve-gb", type=float, default=None)
+    gpu_run.add_argument("--max-gb", type=float, default=None)
+    gpu_run.add_argument("--timeout-sec", type=int, default=1800)
+    gpu_run.add_argument("--max-retries", type=int, default=2)
+    gpu_run.add_argument("--allow-active-share", action="store_true")
+    gpu_run.add_argument("--allow-idle-serving", action="store_true", default=False)
+    gpu_run.add_argument("--no-allow-idle-serving", action="store_false", dest="allow_idle_serving")
+    gpu_run.add_argument("--hosts", action="append", default=None)
+    gpu_run.add_argument("--exclude-gpu", action="append", dest="exclude_gpus", default=None)
+    gpu_run.add_argument("--resume-cmd", default=None)
+    gpu_run.add_argument("--detach", action="store_true")
+    gpu_run.add_argument("cmd", nargs=argparse.REMAINDER)
+    gpu_sub.add_parser("status").add_argument("job_id")
+    gpu_sub.add_parser("cancel").add_argument("job_id")
+    gpu_sub.add_parser("list")
     help_request = sub.add_parser("help")
     help_request.add_argument("--reason", required=True)
     help_request.add_argument("--blocking", action="store_true")
@@ -145,13 +329,45 @@ def main():
     asset_req.add_argument("asset_id")
     asset_req.add_argument("--apply", choices=("next", "now"), default="next")
     asset_req.add_argument("--reattach", action="store_true")
-    args = vars(parser.parse_args())
+    args = vars(parser.parse_args(argv))
     command = args.pop("command")
     action = args.pop("action", None)
     if command == "env" and action == "freeze":
         result = _local_env_freeze()
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    if command == "gpu" and action in ("probe", "run", "status", "cancel", "list"):
+        args.pop("switch", None)
+        args.pop("stage", None)
+        if action in ("probe", "run"):
+            if args.get("hosts") is not None:
+                args["hosts"] = _split_csv_list(args["hosts"])
+            if args.get("exclude_gpus") is not None:
+                args["exclude_gpus"] = _split_csv_list(args["exclude_gpus"])
+        if action == "run":
+            cmd = list(args.get("cmd") or ())
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if not cmd:
+                err_doc = {"ok": False, "error_code": "missing_command", "message": "rsi gpu run requires a command after --"}
+                print(json.dumps(err_doc, ensure_ascii=False))
+                return 2
+            args["cmd"] = cmd
+            detach = bool(args.pop("detach", False))
+            return _run_and_wait_gpu_job(args, sock_path, detach=detach)
+        table_only = bool(args.pop("table", False)) if action == "probe" else False
+        try:
+            result = call(f"gpu.{action}", args, path=sock_path, raise_on_error=False)
+        except OSError as error:
+            print(json.dumps({"ok": False, "error_code": "host_socket_error", "message": str(error)}, ensure_ascii=False))
+            return 1
+        if table_only and result.get("ok") is not False and "table" in result:
+            print(result["table"])
+            return 0
+        print(json.dumps(result, ensure_ascii=False))
+        if result.get("ok") is False or "error" in result:
+            return 1
+        return int(result.get("state") in ("error", "failed", "timeout", "cancelled"))
     if command == "inbox":
         if args.get("note_id") or args.get("ack_all"):
             operation = "inbox.ack"
@@ -162,14 +378,14 @@ def main():
     try:
         if operation == "eval.wait":
             while True:
-                result = call("eval.status", args, raise_on_error=False)
+                result = call("eval.status", args, path=sock_path, raise_on_error=False)
                 if result.get("ok") is False or "error" in result:
                     break
                 if result["state"] not in ("queued", "running"):
                     break
                 time.sleep(0.5)
         else:
-            result = call(operation, args, raise_on_error=False)
+            result = call(operation, args, path=sock_path, raise_on_error=False)
     except OSError as error:
         err_doc = {"ok": False, "error_code": "host_socket_error", "message": str(error)}
         print(json.dumps(err_doc, ensure_ascii=False))

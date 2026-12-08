@@ -141,20 +141,34 @@ class GpuLedger:
         self.clock = clock
 
     def _load(self) -> dict:
-        state = read_object(self.path, "global GPU scheduler state") if self.path.exists() else {"reservations": {}}
+        if not self.path.exists():
+            return {"reservations": {}, "borrow_slots": {}}
+        state = read_object(self.path, "global GPU scheduler state")
         if not isinstance(state.get("reservations"), dict) or any(
             not isinstance(row, dict) for row in state["reservations"].values()
         ):
             raise ValueError("invalid global GPU reservations")
+        borrow = state.get("borrow_slots")
+        if borrow is None:
+            state["borrow_slots"] = {}
+        elif not isinstance(borrow, dict) or any(not isinstance(row, dict) for row in borrow.values()):
+            raise ValueError("invalid global GPU borrow slots")
         return state
 
     @staticmethod
     def _taken(state: dict, host: str, card: Card) -> bool:
-        return any(
+        host_l = str(host).lower()
+        if any(
             row.get("active")
-            and row.get("host") == host
+            and str(row.get("host") or "").lower() == host_l
             and (row.get("index") == card.index or row.get("uuid") == card.uuid)
             for row in state["reservations"].values()
+        ):
+            return True
+        return any(
+            str(row.get("host") or "").lower() == host_l
+            and (row.get("gpu_index") == card.index or row.get("gpu_uuid") == card.uuid)
+            for row in state.get("borrow_slots", {}).values()
         )
 
     def available(self, host: str, cards, contract: GpuContract) -> list[Card]:
@@ -328,3 +342,152 @@ class GpuLedger:
         )
         lease.update(active=False, status="released")
         return True
+
+    def snapshot(self) -> tuple[list[dict], list[dict]]:
+        """Return (active_reservations, borrow_slots) under exclusive lock; fail-closed on corrupt state."""
+        with locked(self.path.with_suffix(".lock")):
+            state = self._load()
+            active_res = [r.copy() for r in state["reservations"].values() if r.get("active")]
+            slots = [r.copy() for r in state["borrow_slots"].values()]
+            return active_res, slots
+
+    @staticmethod
+    def unallocated_borrow_mib(
+        slots: list[dict],
+        host: str,
+        gpu_index: int,
+        gpu_uuid: str,
+        *,
+        proc_used_by_container: dict[str, int] | None = None,
+    ) -> int:
+        host_l = str(host).lower()
+        used_map = proc_used_by_container or {}
+        total = 0
+        for slot in slots:
+            if str(slot.get("host") or "").lower() != host_l:
+                continue
+            if slot.get("gpu_uuid") != gpu_uuid and slot.get("gpu_index") != gpu_index:
+                continue
+            cname = str(slot.get("container_name") or "")
+            already = int(used_map.get(cname, 0)) if cname else 0
+            total += max(0, int(slot.get("budget_mib") or 0) - already)
+        return total
+
+    def reserve_borrow_slot(
+        self,
+        *,
+        host: str,
+        gpu_index: int,
+        gpu_uuid: str,
+        job_id: str,
+        run_id: str,
+        container_name: str,
+        fresh_usable_mib: int,
+        requested_budget_mib: int,
+        need_mib: int,
+        expires_at: float,
+        proc_used_by_container: dict[str, int] | None = None,
+    ) -> tuple[str, int, int]:
+        """Atomically verify whole-GPU exclusivity + borrow headroom and reserve a slot under GpuLedger lock."""
+        host_l = str(host).lower()
+        slot_id = "g2b-" + uuid4().hex[:16]
+        with locked(self.path.with_suffix(".lock")):
+            state = self._load()
+            now = float(self.clock())
+            if now >= float(expires_at):
+                raise TargetBusy("GPU borrow deadline expired")
+            if any(
+                row.get("active")
+                and row.get("exclusive", True) is not False
+                and str(row.get("host") or "").lower() == host_l
+                and (row.get("index") == gpu_index or row.get("gpu_index") == gpu_index or row.get("uuid") == gpu_uuid or row.get("gpu_uuid") == gpu_uuid)
+                for row in state["reservations"].values()
+            ):
+                raise TargetBusy(f"GPU {host_l}:{gpu_index} is exclusively leased")
+            existing = list(state["borrow_slots"].values())
+            unallocated = self.unallocated_borrow_mib(
+                existing, host_l, gpu_index, gpu_uuid, proc_used_by_container=proc_used_by_container,
+            )
+            adjusted_usable = max(0, int(fresh_usable_mib) - unallocated)
+            admitted_budget = min(int(requested_budget_mib), adjusted_usable)
+            if adjusted_usable <= 0 or admitted_budget <= 0 or admitted_budget < int(need_mib):
+                raise TargetBusy(
+                    f"GPU {host_l}:{gpu_index} borrow capacity exhausted "
+                    f"(adjusted_usable={adjusted_usable}MiB, need={need_mib}MiB)"
+                )
+            state["borrow_slots"][slot_id] = {
+                "slot_id": slot_id,
+                "job_id": job_id,
+                "run_id": run_id,
+                "host": host_l,
+                "gpu_index": int(gpu_index),
+                "gpu_uuid": gpu_uuid,
+                "container_name": container_name,
+                "budget_mib": int(admitted_budget),
+                "status": "active",
+                "created_at": now,
+                "expires_at": float(expires_at),
+            }
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            write_object(self.path, state)
+            return slot_id, int(admitted_budget), int(adjusted_usable)
+
+    def release_borrow_slot(self, slot_id: str) -> None:
+        if not slot_id:
+            return
+        with locked(self.path.with_suffix(".lock")):
+            state = self._load()
+            if slot_id in state["borrow_slots"]:
+                state["borrow_slots"].pop(slot_id, None)
+                write_object(self.path, state)
+
+    def mark_borrow_slot_unverified(
+        self, slot_id: str, warning: str, *, scratch_path: str | None = None
+    ) -> None:
+        if not slot_id:
+            return
+        with locked(self.path.with_suffix(".lock")):
+            state = self._load()
+            row = state["borrow_slots"].get(slot_id)
+            if isinstance(row, dict):
+                row["status"] = "cleanup_unverified"
+                row["warning"] = str(warning)[:200]
+                if scratch_path:
+                    row["scratch_path"] = str(scratch_path)
+                write_object(self.path, state)
+
+    def reap_stale_borrow_slots(self, reaper, *, budget_sec: float = 5.0) -> int:
+        """Bounded-time fail-closed stale slot reaper; releases only when reaper confirms container removed."""
+        now = float(self.clock())
+        deadline = time.monotonic() + max(0.1, float(budget_sec))
+        with locked(self.path.with_suffix(".lock")):
+            state = self._load()
+            candidates = [
+                (sid, row.copy())
+                for sid, row in state["borrow_slots"].items()
+                if row.get("status") == "cleanup_unverified" or now > float(row.get("expires_at") or 0) + 60.0
+            ]
+        removed_ids = []
+        for sid, row in candidates:
+            if time.monotonic() >= deadline:
+                break
+            host, cname = row.get("host"), row.get("container_name")
+            if not host or not cname:
+                continue
+            try:
+                if reaper(host, cname) is True:
+                    removed_ids.append(sid)
+            except Exception:
+                continue
+        if not removed_ids:
+            return 0
+        with locked(self.path.with_suffix(".lock")):
+            state = self._load()
+            changed = False
+            for sid in removed_ids:
+                if sid in state["borrow_slots"]:
+                    state["borrow_slots"].pop(sid, None)
+                    changed = True
+            if changed:
+                write_object(self.path, state)
+        return len(removed_ids)

@@ -176,6 +176,16 @@ class Runner:
             )
         self.progress = ProgressTracker(host.run, host.private, started_at=self.started_at, direction=host.direction)
         self.host.active_workload_check = lambda: self.docker.active_jobs(self.host.container)
+        if getattr(host, "gpu_runner", None) is not None and hasattr(host.gpu_runner, "configure_runtime"):
+            host.gpu_runner.configure_runtime(
+                image=getattr(docker, "image", None),
+                image_profile=getattr(docker, "image_profile", None),
+                public_mounts=mounts,
+                assets=getattr(host, "assets", None),
+                limits=getattr(args, "limits", None),
+                ledger=ledger,
+                deadline=getattr(host, "deadline", None),
+            )
 
     def _update_reproduce_shell(self, *, best_candidate=None):
         with suppress(OSError, ValueError, RuntimeError):
@@ -663,6 +673,9 @@ class Runner:
             else:
                 self._archive_trajectory(reason)
         if self.name:
+            if getattr(self.host, "gpu_runner", None) is not None and hasattr(self.host.gpu_runner, "close"):
+                with suppress(Exception):
+                    self.host.gpu_runner.close()
             if getattr(self.host, "dr", None) is not None and hasattr(self.host.dr, "close"):
                 with suppress(Exception):
                     self.host.dr.close()
@@ -688,6 +701,9 @@ class Runner:
                 self._poll_progress()
                 time.sleep(.5)
         self.host.evals.close()
+        if getattr(self.host, "gpu_runner", None) is not None and hasattr(self.host.gpu_runner, "close"):
+            with suppress(Exception):
+                self.host.gpu_runner.close()
         if getattr(self.host, "dr", None) is not None and hasattr(self.host.dr, "close"):
             with suppress(Exception):
                 self.host.dr.close()

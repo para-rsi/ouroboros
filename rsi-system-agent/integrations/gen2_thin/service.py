@@ -19,6 +19,7 @@ from .board import publish_board
 from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
 from .deep_research import DeepResearchError, DeepResearchManager
+from .gpu_runner import GpuJobRunner
 from .inbox import InboxStore
 from .progress import delivery_passed, sanitize_line
 
@@ -68,7 +69,7 @@ class Host:
     def __init__(self, run, private, evals, submit, assets, deadline, direction, *, live=False,
                  search=None, fetch=None, paper=None, budget=None, submission_end=None, clock=time.time,
                  dr=None, competition_deadline_utc=None, host_snapshot=None,
-                 early_finish="allow", started_at=None):
+                 early_finish="allow", started_at=None, gpu_runner=None):
         if early_finish not in EARLY_FINISH_MODES:
             raise ValueError(f"early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
@@ -96,6 +97,10 @@ class Host:
             Path(run), Path(private), live=live, clock=clock,
             research_end=deadline,
             on_error=self.record_tool_error, on_log=self._append_live_log,
+        )
+        self.gpu_runner = gpu_runner if gpu_runner is not None else GpuJobRunner(
+            Path(run), Path(private), enabled=bool(live), assets=assets,
+            deadline=deadline, clock=clock, on_log=self._append_live_log,
         )
         self.competition_deadline_utc = competition_deadline_utc
         self.host_snapshot = host_snapshot
@@ -462,6 +467,28 @@ class Host:
                 with self.lock:
                     self.actions["gpu"] = desired
             return {"lease": self.lease, "requested": desired}
+        if op == "gpu.probe":
+            return self.gpu_runner.probe(
+                need_gb=data.get("need_gb", 0.0),
+                reserve_gb=data.get("reserve_gb"),
+                max_gb=data.get("max_gb"),
+                allow_idle_serving=data.get("allow_idle_serving", True),
+                allow_active_share=data.get("allow_active_share", False),
+                hosts=data.get("hosts"),
+                exclude_gpus=data.get("exclude_gpus"),
+            )
+        if op == "gpu.run":
+            return self.gpu_runner.submit(data)
+        if op == "gpu.status":
+            return self.gpu_runner.status(
+                data.get("job_id"),
+                log_offset=data.get("log_offset"),
+                log_max_bytes=data.get("log_max_bytes", 65536),
+            )
+        if op == "gpu.cancel":
+            return self.gpu_runner.cancel(data.get("job_id"))
+        if op == "gpu.list":
+            return self.gpu_runner.list_jobs()
         if op == "help":
             reason = redact_text(data.get("reason") or "", max_len=2000)
             limit = data.get("timeout_sec")
@@ -653,6 +680,17 @@ class Host:
                 res = self.dispatch("dr.status", {"job_id": job_id})
                 code = 200 if res.get("ok") or res.get("status") in {"failed", "infra_failed"} else int(res.get("http_status") or 400)
                 return code, res
+            if method == "GET" and path == "/v1/gpu/probe":
+                return 200, self.dispatch("gpu.probe", {})
+            if method == "POST" and path == "/v1/gpu/run":
+                return 200, self.dispatch("gpu.run", payload)
+            if method == "GET" and path == "/v1/gpu/list":
+                return 200, self.dispatch("gpu.list", {})
+            if method == "GET" and path.startswith("/v1/gpu/status/"):
+                job_id = urllib.parse.unquote(path[len("/v1/gpu/status/"):])
+                return 200, self.dispatch("gpu.status", {"job_id": job_id})
+            if method == "POST" and path == "/v1/gpu/cancel":
+                return 200, self.dispatch("gpu.cancel", payload)
             return 404, _structured_error("not_found", f"unknown endpoint {method} {path}", http_status=404)
         except ValueError as exc:
             return 400, _structured_error("bad_request", str(exc), http_status=400)

@@ -23,6 +23,7 @@ DIST_NAME = "gen2-thin"
 EXCLUDED_MODULES = frozenset({"platform.py", "traffic.py"})
 FORBIDDEN_IMPORTS = (
     "integrations",
+    "gen2_ops",
     "gen2_harness",
     "kaggle",
     "kagglesdk",

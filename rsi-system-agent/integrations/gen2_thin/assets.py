@@ -59,6 +59,37 @@ class Assets:
     def mounts(self):
         return read_object(self.receipt, "asset mounts") if self.receipt.is_file() else {}
 
+    def resolve_for_host(self, target_host: str) -> dict[str, Path]:
+        """Resolve approved mounted assets strictly under target_host's frozen policy binding."""
+        current = self.mounts()
+        if not current:
+            return {}
+        if target_host == self.host:
+            return {slot: Path(row["path"]) for slot, row in current.items() if isinstance(row, dict) and row.get("path")}
+        try:
+            catalog_by_id = {row["id"]: row for row in self.rows() if isinstance(row, dict) and row.get("id")}
+        except (OSError, ValueError):
+            return {}
+        allowed = (Path("/mnt/data"), Path("/mnt/contest_ceph"), Path("/mnt/zt/disk4/approved-public-assets"))
+        resolved: dict[str, Path] = {}
+        for slot, row in current.items():
+            aid = row.get("asset_id") if isinstance(row, dict) else None
+            if not aid or aid in self.policy.get("denied", ()):
+                continue
+            approved = self.policy.get("approved", {}).get(aid)
+            cat_row = catalog_by_id.get(aid)
+            if not approved or not cat_row or cat_row.get("complete") is not True:
+                continue
+            src = cat_row.get("host_paths", {}).get(target_host)
+            if not src and cat_row.get("host") == target_host:
+                src = cat_row.get("asset_path")
+            if not src or src != approved.get("paths", {}).get(target_host):
+                continue
+            path = Path(src)
+            if any(path != root and path.is_relative_to(root) for root in allowed) and ".." not in path.parts:
+                resolved[slot] = path
+        return resolved
+
 
 def record_public_asset(directory, *, name, kind, source, license_id, path):
     """Write a local intake receipt that the catalog owner can review after a run."""

@@ -2415,6 +2415,8 @@ def _run_impl(args, *, stop_event: Event):
                     budget=budget, submission_end=submission_end,
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta,
                     early_finish=args.early_finish)
+        host.gpu_runner.configure_runtime(enabled=(args.mode == "live" and not args.dry_run))
+        stack.callback(host.gpu_runner.close)
         host.task_type = binding.task.type if binding else args.task
         host_ref["host"] = host
         dr_manager.on_error = host.record_tool_error
