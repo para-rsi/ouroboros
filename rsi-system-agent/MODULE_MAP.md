@@ -6,7 +6,7 @@
 
 ```text
 scripts/gen2_run.py (Kaggle Live / Traffic Gen 2 主入口)
- ├── integrations/gen2_thin/     纯水电底座（可独立打包 wheel，零依赖 gen2_ops/gen2_harness）
+ ├── integrations/gen2_thin/     纯水电底座源码目录（打包纯 wheel 时排除 platform.py/traffic.py，纯包零依赖 gen2_ops/gen2_harness）
  ├── integrations/gen2_ops/      Kaggle 平台桥、代理/SSRF 护栏、GPU 租约账本、研究工具与审批桥
  └── integrations/gen2_harness/  Traffic 闭环、命名空间沙箱、集群探测与宿主工具服务
 
@@ -18,7 +18,7 @@ scripts/{adversarial_split_check,pre_deadline_selection_audit,check_help_request
 
 | 层级 | 核心模块 | 职责 |
 | --- | --- | --- |
-| `integrations/gen2_thin/` | `runner.py`, `box.py`, `host.py`, `model_relay.py`, `model_budget.py`, `profile.py`, `egress_gate.py`, `eval_queue.py`, `platform.py`, `deep_research.py`, `snapshot.py`, `retention.py`, `_gpu.py` | 独立纯执行底座：容器启停、模型中继与预算、Profile 解析与续跑锁、L2 出口网关、异步评测与封箱交付 |
+| `integrations/gen2_thin/` | `runner.py`, `box.py`, `host.py`, `model_relay.py`, `model_budget.py`, `profile.py`, `egress_gate.py`, `eval_queue.py`, `deep_research.py`, `snapshot.py`, `retention.py`, `_gpu.py`（源码目录另含 `platform.py`/`traffic.py` 桥接文件，纯 wheel 构建时排除） | 独立纯执行底座：容器启停、模型中继与预算、Profile 解析与续跑锁、L2 出口网关、异步评测与封箱交付 |
 | `integrations/gen2_ops/` | `kaggle_bridge.py`, `kaggle_account.py`, `kaggle_task.py`, `proxy_guard.py`, `gpu_ledger.py`, `control_plane.py`, `research_tools.py`, `academic.py`, `subscription_auth.py`, `help_bridge.py`, `help_protocol.py`, `live_quota_and_submit.py`, `usage_accounting.py`, `isolated_env.py`, `asset_catalog.py`, `heterogeneous_critic.py` | 平台提交状态机与对账、17891 显式代理与 SSRF 防护、宿主机控制面、研究检索、审批与额度核算 |
 | `integrations/gen2_harness/` | `contracts.py`, `gates.py`, `sandbox.py`, `executor.py`, `host_loop.py`, `host_tools_server.py`, `ops_wiring.py`, `host_handoff.py`, `cluster_probe.py`, `gpu_switch.py`, `model_relay.py`, `resources.py`, `run_state.py`, `presets.py`, `briefs.py`, `budget.py`, `ledger.py`, `hooks.py`, `predictions.py`, `selfcheck.py` | **Traffic 现役依赖**（`gen2_traffic_run/judge/worker`、`gen2_cluster_supervisor`、`gen2_box_probe` 及 `gen2_run.py` 共享的站点/资源契约） |
 
@@ -37,7 +37,7 @@ scripts/{adversarial_split_check,pre_deadline_selection_audit,check_help_request
    - `integrations/gen2_ops/proxy_guard.py:263`（`ProxyFetchTransport.get()`：HTTP 30x 重定向每一跳重新执行 `validate_public_fetch_url()`，防重定向绕过）
 4. **续跑策略冻结锁 & 远端清理 fail-closed 核验**
    - `integrations/gen2_thin/profile.py:1225`（`validate_resume_policy()`：严格比对冻结 `LAUNCH_POLICY.json` 与当前配置，阻止 `--resume` 漂移安全/预算/提交策略）
-   - `scripts/gen2_run.py:286,309`（`_probe_container_removed()` / `_verify_container_stopped_and_removed()`）与 `integrations/gen2_thin/box.py:274`（`Docker.inspect()`）：SSH `rc=255`、超时或守护进程异常一律 fail-closed 判未知，绝不误标 `box_stopped=True` 导致 `--resume` 跳过旧容器核验。
+   - `scripts/gen2_run.py:286,309`（`_probe_container_removed()` / `_verify_container_stopped_and_removed()`）、`integrations/gen2_thin/box.py:274,295`（`Docker.inspect()` / `Docker.remove()`）与 `integrations/gen2_thin/runner.py:270`（`Runner.stop()`）：SSH `rc=255`、超时或守护进程异常一律 fail-closed 判未确认，保留容器标识并绝不误标 `box_stopped=True` 导致 `--resume` 跳过旧容器核验。
 
 ## 三、已冻结只读边界（严禁修改）
 

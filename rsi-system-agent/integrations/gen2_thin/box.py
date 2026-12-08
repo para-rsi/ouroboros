@@ -293,8 +293,20 @@ class Docker:
         return self.inspect(container)
 
     def remove(self, container):
-        if self.inspect(container) == "not_running":
-            self.call("rm", container)
+        state = self.inspect(container)
+        if state == "removed":
+            return True
+        if state != "not_running":
+            return False
+        try:
+            res = self.read(("docker", "rm", container), timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if res.returncode == 255:
+            return False
+        if res.returncode != 0 and not re.search(r"No such (?:container|object):", res.stderr):
+            return False
+        return self.inspect(container) == "removed"
 
     def stage_scratch(self, run_id):
         result = self.read(("mktemp", "-d", f"/mnt/zt/local/gen2-{run_id}.XXXXXXXX"))

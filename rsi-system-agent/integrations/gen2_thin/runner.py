@@ -274,13 +274,17 @@ class Runner:
         if self.host.container:
             with suppress(Exception):
                 freeze_in_container(self.docker, self.host.container)
-        stopped = self.docker.stop(container) in {"not_running", "removed"}
+        stop_state = self.docker.stop(container)
+        stopped = stop_state in {"not_running", "removed"}
         if self.lease:
             stopped = self.ledger.release_container(self.lease, self.docker.inspect, reason=reason)
         if not stopped:
             self.host.last_error = "docker_stop_unverified"
             self.persist(box_stopped=False, last_error=self.host.last_error)
             return False
+        if self.lease:
+            self.host.lease = self.lease = None
+            self.persist(lease=None)
         if self.proc:
             try:
                 self.proc.wait(timeout=5)
@@ -289,8 +293,28 @@ class Runner:
         if before_remove is not None:
             with suppress(Exception):
                 before_remove()
-        with suppress(OSError, RuntimeError):
-            self.docker.remove(container)
+        removed = stop_state == "removed"
+        if not removed:
+            try:
+                rm_res = self.docker.remove(container)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                rm_res = False
+            if rm_res is False:
+                removed = False
+            elif rm_res is True:
+                removed = True
+            else:
+                inspect_fn = getattr(self.docker, "inspect", None)
+                removed = (inspect_fn(container) == "removed") if callable(inspect_fn) else True
+        if not removed:
+            self.host.last_error = "docker_remove_unverified"
+            self.persist(
+                box_stopped=False,
+                container_id=self.host.container or self.state.get("container_id"),
+                container_name=self.name or self.state.get("container_name"),
+                last_error=self.host.last_error,
+            )
+            return False
         self.host.container = self.host.lease = self.name = self.lease = self.proc = None
         self.host.mounted_assets = set()
         self.last_gpu_stats = None
