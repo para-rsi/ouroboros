@@ -825,7 +825,7 @@ def test_codex_mf1_host_truth_arbitration_rejects_winner_and_prioritizes_host_ce
     falsified_matches = [d for d in tm["falsified_dead_ends"] if d["evidence_ref"] == f"ev:eval/{falsified_eid}"]
     assert len(falsified_matches) == 1
     assert "below_t0" in falsified_matches[0]["hypothesis_tried"]
-    assert "fell below T0 baseline" in falsified_matches[0]["objective_failure_reason"]
+    assert "worse than T0 baseline" in falsified_matches[0]["objective_failure_reason"]
 
     brief_txt = (out_dir / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
     dead_end_section = brief_txt.split("## Cumulative Falsified Dead Ends", 1)[1].split("## Unverified / Pending-Test", 1)[0]

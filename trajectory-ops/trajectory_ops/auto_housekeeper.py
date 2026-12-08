@@ -56,6 +56,7 @@ from .common import (
     validate_single_segment,
     verify_run_sealed_exit,
 )
+from .note_synthesizer import resolve_llm_runtime_config
 from .pipeline import build_stage_b_pipeline
 from .receipts import resolve_resumed_from_chain
 from .redactor import (
@@ -1524,8 +1525,11 @@ def run_housekeeper_tick(
                     continue
 
                 try:
-                    eff_llm_endpoint = llm_endpoint or os.environ.get("TRAJECTORY_OPS_LLM_ENDPOINT", "").strip() or None
-                    eff_llm_model = llm_model or os.environ.get("TRAJECTORY_OPS_LLM_MODEL", "").strip() or None
+                    eff_llm_endpoint, eff_llm_model, eff_llm_timeout = resolve_llm_runtime_config(
+                        llm_endpoint=llm_endpoint,
+                        llm_model=llm_model,
+                        llm_timeout_sec=llm_timeout_sec,
+                    )
                     urep = run_u_local(
                         rec.run_id,
                         output_dir=target_u_dir,
@@ -1534,7 +1538,7 @@ def run_housekeeper_tick(
                         tech_memory_mode=tech_memory_mode,
                         llm_endpoint=eff_llm_endpoint,
                         llm_model=eff_llm_model,
-                        llm_timeout_sec=llm_timeout_sec,
+                        llm_timeout_sec=eff_llm_timeout,
                         prior_u_local_dir=prior_dir,
                         allowed_prior_roots=(eff_u_local_root,),
                     )

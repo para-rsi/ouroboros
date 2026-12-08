@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import shlex
 import sys
@@ -31,7 +30,11 @@ from .common import (
     strict_json_loads,
 )
 from .legacy_pool import DEFAULT_ALLOWED_LEGACY_ROOTS, extract_legacy_disk3_pool
-from .note_synthesizer import VALID_TECH_MEMORY_MODES
+from .note_synthesizer import (
+    VALID_TECH_MEMORY_MODES,
+    resolve_llm_runtime_config,
+    resolve_tech_memory_mode,
+)
 from .pipeline import build_stage_b_pipeline
 from .receipts import inspect_run_receipts
 from .rulers import backtrack_run_eval_rulers
@@ -116,15 +119,11 @@ def _cmd_u_local(args: argparse.Namespace) -> int:
     arm_gate = _build_research_gate_from_args(args)
     llm_cmd_hook = shlex.split(args.llm_cmd) if args.llm_cmd else None
     allowed_priors = [Path(p) for p in args.allowed_prior_root] if args.allowed_prior_root else None
-    eff_llm_endpoint = args.llm_endpoint or os.environ.get("TRAJECTORY_OPS_LLM_ENDPOINT", "").strip() or None
-    eff_llm_model = args.llm_model or os.environ.get("TRAJECTORY_OPS_LLM_MODEL", "").strip() or None
-    eff_llm_timeout = args.llm_timeout_sec
-    if eff_llm_timeout is None:
-        raw_to = os.environ.get("TRAJECTORY_OPS_LLM_TIMEOUT_SEC", "").strip()
-        try:
-            eff_llm_timeout = float(raw_to) if raw_to else 180.0
-        except ValueError:
-            eff_llm_timeout = 180.0
+    eff_llm_endpoint, eff_llm_model, eff_llm_timeout = resolve_llm_runtime_config(
+        llm_endpoint=args.llm_endpoint,
+        llm_model=args.llm_model,
+        llm_timeout_sec=args.llm_timeout_sec,
+    )
     report = run_u_local(
         args.run_id,
         output_dir=args.output_dir,
@@ -215,16 +214,16 @@ def _cmd_housekeep(args: argparse.Namespace) -> int:
         return 2
     hosts = tuple(args.worker_host) if args.worker_host else DEFAULT_WORKER_HOSTS
     execute_cleanup = bool(args.execute_cleanup and not args.cleanup_dry_run and not args.dry_run)
-    eff_tech_mode = args.tech_memory_mode
-    eff_llm_endpoint = args.llm_endpoint or os.environ.get("TRAJECTORY_OPS_LLM_ENDPOINT", "").strip() or None
-    eff_llm_model = args.llm_model or os.environ.get("TRAJECTORY_OPS_LLM_MODEL", "").strip() or None
-    eff_llm_timeout = args.llm_timeout_sec
-    if eff_llm_timeout is None:
-        raw_to = os.environ.get("TRAJECTORY_OPS_LLM_TIMEOUT_SEC", "").strip()
-        try:
-            eff_llm_timeout = float(raw_to) if raw_to else 180.0
-        except ValueError:
-            eff_llm_timeout = 180.0
+    try:
+        eff_tech_mode = resolve_tech_memory_mode(args.tech_memory_mode)
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
+    eff_llm_endpoint, eff_llm_model, eff_llm_timeout = resolve_llm_runtime_config(
+        llm_endpoint=args.llm_endpoint,
+        llm_model=args.llm_model,
+        llm_timeout_sec=args.llm_timeout_sec,
+    )
     status = run_housekeeper_tick(
         lane=args.lane,
         state_root=args.state_root,
@@ -372,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument(
         "--tech-memory-mode",
         choices=sorted(VALID_TECH_MEMORY_MODES),
-        default=os.environ.get("TRAJECTORY_OPS_TECH_MEMORY_MODE", "deterministic"),
+        default=None,
     )
     p_hk.add_argument("--llm-endpoint", default=None)
     p_hk.add_argument("--llm-model", default=None)

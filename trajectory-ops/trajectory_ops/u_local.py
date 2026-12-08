@@ -529,15 +529,17 @@ def validate_research_arm_gate(
 
 
 _G5_NUMERIC_TOKEN_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
-    r"(?:%|(?:ms|us|ns|s|sec|secs|min|mins|h|hr|hrs|d|days|kb|mb|gb|tb|kib|mib|gib|b|x|k|m|hz|mhz|ghz|px|pt|dpi|tok|tokens|calls|steps|ep|epochs|iter|iters|shots|q)\b)?"
+    r"(?i)(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"(?:%|"
+    r"(?:ms|us|ns|s|sec|secs|min|mins|h|hr|hrs|d|days|kb|mb|gb|tb|kib|mib|gib|b|x|k|m|hz|mhz|ghz|px|pt|dpi|tok|tokens|calls|steps|ep|epochs|iter|iters|shots|q)\b|"
+    r"\s+(?:ms|us|ns|sec|secs|min|mins|hr|hrs|days|kb|mb|gb|tb|kib|mib|gib|hz|mhz|ghz|px|pt|dpi|tok|tokens|calls|steps|ep|epochs|iter|iters|shots)\b)?"
     r"(?![A-Za-z0-9_])"
 )
-_UNIT_SUFFIX_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(%|[A-Za-z]+)?$")
+_UNIT_SUFFIX_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|[A-Za-z]+)?$")
 
 
 def _extract_numeric_tokens(text: str, *, allowed_identifiers: Iterable[str] = ()) -> list[str]:
-    """Extract all numeric literals incl. leading-dot decimals (`.35`) & unit-suffixed numbers (`31s`, `128MB`, `2.5x`, `50%`)."""
+    """Extract all numeric literals incl. leading-dot decimals (`.35`), scientific notation (`1e3 ms`, `1.5e-4`), & unit-suffixed numbers."""
     masked = text
     for ident in sorted({str(x) for x in allowed_identifiers if x}, key=len, reverse=True):
         masked = masked.replace(ident, " [ID] ")
@@ -551,7 +553,7 @@ def _extract_numeric_tokens(text: str, *, allowed_identifiers: Iterable[str] = (
     masked = re.sub(r"\bev:[a-z0-9/_.-]+\b", " [EVREF] ", masked)
     masked = re.sub(r"\b[A-Za-z_][A-Za-z0-9_-]*[A-Za-z_][0-9]+[A-Za-z0-9_-]*\b", " [IDENT] ", masked)
 
-    # MF #6 & #9: Match bare numbers (`0.35`, `42`), leading-dot decimals (`.35`), percentages (`+3%`), & unit-suffixed (`31s`, `128MB`, `2.5x`)!
+    # MF #6 & #9: Match bare numbers (`0.35`, `42`), leading-dot decimals (`.35`), scientific notation (`1e3 ms`, `1.5e-4`), percentages (`+3%`), & unit-suffixed (`31s`, `128MB`, `2.5x`)!
     return _G5_NUMERIC_TOKEN_RE.findall(masked)
 
 
@@ -562,7 +564,7 @@ def _parse_numeric_token(tok: str) -> tuple[str, bool, int | float]:
         raise ValueError(f"Not a numeric token: {tok!r}")
     num_part = m.group(1)
     unit = (m.group(2) or "").lower()
-    if "." in num_part:
+    if "." in num_part or "e" in num_part.lower():
         return unit, False, float(num_part)
     return unit, True, int(num_part)
 
@@ -1932,33 +1934,62 @@ def run_u_local(
         )
         return list(g5_res["unverified_numbers"])
 
+    host_falsified_eval_ids: set[str] = set()
+    for fc in falsified_certs:
+        ent_f = fc.get("entity_id")
+        if isinstance(ent_f, str) and ent_f.strip():
+            host_falsified_eval_ids.add(ent_f.strip())
+        evr_f = fc.get("ev_ref")
+        if isinstance(evr_f, str) and evr_f.strip().startswith("ev:eval/"):
+            host_falsified_eval_ids.add(evr_f.strip()[len("ev:eval/") :])
+
+    def _is_verified_candidate_for_protection(cid: str) -> bool:
+        er = eval_rows_by_id.get(cid)
+        if not isinstance(er, dict):
+            return False
+        return bool(
+            er.get("eval_id_verified")
+            and er.get("state") == "scored"
+            and er.get("score_finite")
+            and er.get("delivery_passed")
+            and er.get("ruler_id") == current_ruler_id
+            and cid not in host_falsified_eval_ids
+        )
+
     protected_winner_ids: set[str] = set()
-    if t0_id in eval_rows_by_id:
+    if t0_id in eval_rows_by_id and t0_id not in host_falsified_eval_ids:
         protected_winner_ids.add(t0_id)
     if task == "kaggle":
-        w_id = receipt.get("winner_id")
-        if isinstance(w_id, str) and w_id.strip():
-            protected_winner_ids.add(w_id.strip())
+        # Critical 3: Protect Kaggle winner_id ONLY when receipt is authoritative AND winner SHA is verified!
+        if receipt.get("authoritative_ok") is True and receipt.get("winner_sha_verified") is True:
+            w_id = receipt.get("winner_id")
+            if isinstance(w_id, str) and w_id.strip() and _is_verified_candidate_for_protection(w_id.strip()):
+                protected_winner_ids.add(w_id.strip())
     elif task == "darvin":
-        for sr in receipt.get("seal_refs") or []:
-            if isinstance(sr, str) and sr.strip():
-                protected_winner_ids.add(sr.strip())
-        ov_id = receipt.get("online_verified_candidate_id")
-        if isinstance(ov_id, str) and ov_id.strip():
-            protected_winner_ids.add(ov_id.strip())
+        # Critical 3: Protect Darvin seal/online candidates ONLY when local_authority_ok=True AND candidate is Host-verified!
+        if receipt.get("local_authority_ok") is True:
+            for sr in receipt.get("seal_refs") or []:
+                if isinstance(sr, str) and sr.strip() and _is_verified_candidate_for_protection(sr.strip()):
+                    protected_winner_ids.add(sr.strip())
+            if receipt.get("online_score_verified") is True:
+                ov_id = receipt.get("online_verified_candidate_id")
+                if isinstance(ov_id, str) and ov_id.strip() and _is_verified_candidate_for_protection(ov_id.strip()):
+                    protected_winner_ids.add(ov_id.strip())
     elif task == "rsi_research":
-        sp_id = receipt.get("seal_primary_ref")
-        if isinstance(sp_id, str) and sp_id.strip():
-            protected_winner_ids.add(sp_id.strip())
+        if receipt.get("status") == "verified_matched" and receipt.get("seal_disk_verified") is True:
+            sp_id = receipt.get("seal_primary_ref")
+            if isinstance(sp_id, str) and sp_id.strip() and _is_verified_candidate_for_protection(sp_id.strip()):
+                protected_winner_ids.add(sp_id.strip())
     if scored_rows_sorted:
         top_row = scored_rows_sorted[0]
         top_eid = str(top_row["eval_id"])
-        if t0_dev_score is None:
-            protected_winner_ids.add(top_eid)
-        else:
-            top_gain = (float(top_row["dev_score"]) - t0_dev_score) * (1.0 if direction >= 0 else -1.0)
-            if top_gain >= -1e-12:
+        if top_eid not in host_falsified_eval_ids:
+            if t0_dev_score is None:
                 protected_winner_ids.add(top_eid)
+            else:
+                top_gain = (float(top_row["dev_score"]) - t0_dev_score) * (1.0 if direction >= 0 else -1.0)
+                if top_gain >= -1e-12:
+                    protected_winner_ids.add(top_eid)
 
     try:
         tech_mem_bundle = synthesize_tech_memory(
@@ -1986,7 +2017,6 @@ def run_u_local(
             t0_id=t0_id,
             t0_dev_score=t0_dev_score,
             direction=direction,
-            effective_threshold=effective_threshold,
             protected_winner_ids=protected_winner_ids,
         )
     except Exception:
@@ -2007,6 +2037,7 @@ def run_u_local(
             "tech_memory_doc": None,
             "redacted_inputs": None,
             "context": fallback_ctx,
+            "accepted_metric_certs": [],
         }
     tech_memory_doc: dict[str, Any] | None = tech_mem_bundle["tech_memory_doc"]
     if tech_mem_bundle["fallback_used"] and tech_mem_bundle["fallback_reason_code"]:
@@ -2020,7 +2051,16 @@ def run_u_local(
                     allowed_numbers.append(float(cl["verified_value"]))
 
     degraded_reason = ";".join(degraded_reasons) if degraded_reasons else None
-    all_certs = [*host_certs, *pi_accepted_certs]
+    base_certs = [*host_certs, *pi_accepted_certs]
+    seen_cert_ids = {str(c.get("cert_id") or "") for c in base_certs}
+    tech_mem_accepted_certs: list[dict[str, Any]] = []
+    if tech_memory_doc is not None:
+        for tm_cert in tech_mem_bundle.get("accepted_metric_certs") or []:
+            cid_s = str(tm_cert.get("cert_id") or "")
+            if cid_s and cid_s not in seen_cert_ids:
+                seen_cert_ids.add(cid_s)
+                tech_mem_accepted_certs.append(tm_cert)
+    all_certs = [*base_certs, *tech_mem_accepted_certs]
 
     # Step 5: Authoritative T0 Promotion Decision (Must-Fix #1, #3, #7)
     examiner_diagnostic: dict[str, Any] | None = None
@@ -2670,6 +2710,8 @@ def run_u_local(
                     a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
                 ]
                 b_fb, t_fb, g5_b_fb, g5_t_fb, g2_fb = _render_and_verify_docs(None, base_allowed_identifiers)
+                atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
+                u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
                 atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
                 atomic_write_text(staging_dir / "TREE_NEXT.md", t_fb, mode=0o600, confined_root=staging_dir)
                 u_report_doc["g5_verification"] = _sanitize_g5_report_for_output(g5_b_fb)
@@ -2707,6 +2749,8 @@ def run_u_local(
                 a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
             ]
             b_fb, t_fb, g5_b_fb, g5_t_fb, _ = _render_and_verify_docs(None, base_allowed_identifiers)
+            atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
+            u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
             atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
             atomic_write_text(staging_dir / "TREE_NEXT.md", t_fb, mode=0o600, confined_root=staging_dir)
             u_report_doc["g5_verification"] = _sanitize_g5_report_for_output(g5_b_fb)
