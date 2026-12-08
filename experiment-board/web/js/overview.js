@@ -1,4 +1,4 @@
-import { renderArcGauge, renderSparkline } from "./charts.js?v=20261208d";
+import { renderArcGauge, renderSparkline } from "./charts.js?v=20261208e";
 import {
   compColor,
   compMonogram,
@@ -29,13 +29,13 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208d";
+} from "./format.js?v=20261208e";
 import {
   renderDarvinLineView,
   renderDeliveryGuardStrip,
   renderGen2RunsSection,
   renderRsiResearchLineView,
-} from "./gen2_ui.js?v=20261208d";
+} from "./gen2_ui.js?v=20261208e";
 
 const ACTIVE_SET = new Set(["running", "closeout", "crashed"]);
 
@@ -3389,6 +3389,14 @@ export function renderOverview(container, data, uiState, handlers) {
       e.stopPropagation();
       const rid = btn.getAttribute("data-open-gen2-notes");
       if (rid && handlers.openGen2Notes) handlers.openGen2Notes(rid);
+    });
+  });
+
+  container.querySelectorAll("[data-open-gen2-bundle]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rid = btn.getAttribute("data-open-gen2-bundle");
+      if (rid && handlers.openGen2Bundle) handlers.openGen2Bundle(rid);
     });
   });
 

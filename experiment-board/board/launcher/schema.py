@@ -1,0 +1,894 @@
+"""Launcher parameter schema, constants, and pure validation helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import re
+import stat
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]{0,32}$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,160}$")
+_SAFE_PLAN_ID_RE = re.compile(r"^lplan-[0-9a-f]{16}$")
+_SAFE_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_SAFE_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:\*\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$", re.ASCII)
+_GPU_INDICES_RE = re.compile(r"^\d+(?:,\d+)*$")
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+
+_KAGGLE_MAIN_ACCOUNT = "zhitaoz"
+_DEFAULT_PROXY_URL = "http://127.0.0.1:17891"
+_DEFAULT_NO_PROXY = "localhost,127.0.0.1,oneapi.4pd.io,nexus.4pd.io,gitlab.4pd.io,contest.4pd.io,10.*,172.*,::1"
+_DEFAULT_DR_HEALTH_URL = "http://127.0.0.1:18795/health"
+_DEFAULT_WEB_RESEARCH_BIN = Path.home() / ".local/bin/web-research"
+_RESERVED_PROXY_PORTS = frozenset({17890})
+_PROFILE_SCHEMA_VERSION = "gen2-profile/v1"
+_LOCKED_DR_PROVIDER = "chatgpt"
+_RULES_WRITE_BAN_PATTERNS = (
+    "platform submission disabled",
+    "do not attempt platform writes",
+    "auto-submission is disabled",
+    "禁止线上提交",
+)
+
+
+def _contract_forbids_platform_submission(
+    contract_doc: Optional[Dict[str, Any]],
+    rules_path: Optional[Path] = None,
+) -> Optional[str]:
+    """Return a non-empty reason when contract JSON or rules.md disables online platform submissions."""
+    if isinstance(contract_doc, dict):
+        if contract_doc.get("platform_submissions_disabled") is True or contract_doc.get("online_submit_allowed") is False:
+            reason = str(contract_doc.get("platform_submissions_disabled_reason") or "").strip()
+            return reason or "契约声明 platform_submissions_disabled=true / online_submit_allowed=false"
+    if rules_path is not None:
+        try:
+            rp = Path(rules_path)
+            if rp.is_file() and not rp.is_symlink():
+                low = rp.read_text(encoding="utf-8", errors="ignore").lower()
+                for pat in _RULES_WRITE_BAN_PATTERNS:
+                    if pat in low:
+                        return f"rules.md 声明禁写线上提交 ({pat})"
+        except OSError:
+            pass
+    return None
+
+
+def _compute_gen2_artifact_hash(path: Path) -> Optional[str]:
+    """Compute exact gen2_thin._contracts.artifact_hash for a regular-file/directory tree (rejects symlinks)."""
+    try:
+        root = Path(path)
+        if root.is_symlink() or not root.exists():
+            return None
+        items: List[Path] = []
+        pending = [root]
+        while pending:
+            cur = pending.pop()
+            info = cur.lstat()
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if not is_dir and not stat.S_ISREG(info.st_mode):
+                return None
+            items.append(cur)
+            if is_dir:
+                with os.scandir(cur) as it:
+                    for child in it:
+                        pending.append(Path(child.path))
+        items.sort()
+        if not any(p.is_file() for p in items):
+            return None
+
+        def _kind(p: Path) -> str:
+            return "directory" if p.is_dir() else "file"
+
+        def _sha_file(p: Path) -> str:
+            h = hashlib.sha256()
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        inventory = [
+            (
+                item.relative_to(root).as_posix(),
+                _kind(item),
+                item.stat().st_mode & 0o777,
+                _sha_file(item) if item.is_file() else None,
+            )
+            for item in items
+        ]
+        payload = _kind(root).encode("utf-8") + b"\0" + json.dumps(inventory, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+    except OSError:
+        return None
+_CARRYOVER_MOUNT_TOKENS = (
+    "carryover",
+    "pre-pause",
+    "prior",
+    "history",
+    "prev-round",
+    "archive",
+    "checkpoint",
+)
+
+# Task-level empirically measured timeouts aligned with Phase 1 Host profile.py & darvin_gen2_runner.py
+_TASK_TIMEOUT_TABLE: Dict[str, Dict[str, int]] = {
+    "google-verifiable-quantum-circuit-compilation": {"score_timeout": 1200, "delivery_timeout": 120},
+    "quantum": {"score_timeout": 1200, "delivery_timeout": 120},
+    "enveda-casmi26-molecule-id-mass-spectra": {"score_timeout": 900, "delivery_timeout": 300},
+    "enveda": {"score_timeout": 900, "delivery_timeout": 300},
+    "name-that-llm": {"score_timeout": 900, "delivery_timeout": 300},
+    "ntl": {"score_timeout": 900, "delivery_timeout": 300},
+    "obstacle270": {"score_timeout": 60, "delivery_timeout": 30},
+    "action314": {"score_timeout": 120, "delivery_timeout": 60},
+    "vop294": {"score_timeout": 120, "delivery_timeout": 60},
+    "face255": {"score_timeout": 120, "delivery_timeout": 60},
+    "asr277": {"score_timeout": 120, "delivery_timeout": 60},
+}
+
+_L2_PROXY_PRESETS = [
+    {"value": "", "label": "不指定上游代理 (直连出口受白名单约束)"},
+    {"value": "http://127.0.0.1:17891", "label": "GPU16 Yunti 代理 (http://127.0.0.1:17891)"},
+]
+
+_PLAN_TTL_SECONDS = 900.0
+_ACTIVE_PHASES = {"init", "starting", "research", "waiting_for_help", "waiting_for_quota", "platform_followup"}
+_TERMINAL_PHASES = {"sealed", "fault", "exited", "expired", "stopped"}
+
+_ALLOWED_PREFLIGHT_KEYS = {"line", "target_id", "mode", "values", "overrides", "visible_keys"}
+_ALLOWED_START_KEYS = {
+    "plan_id",
+    "plan_hash",
+    "allow_warnings",
+    "allow_main_account_explicit_ack",
+    "main_account_confirm_text",
+    "line",
+    "target_id",
+    "mode",
+    "values",
+    "overrides",
+    "visible_keys",
+}
+
+_INT_PARAM_KEYS = {
+    "seconds",
+    "seal_buffer",
+    "max_requests",
+    "score_timeout",
+    "delivery_timeout",
+    "eval_concurrency",
+    "crash_limit",
+    "gpus",
+    "cpus",
+    "memory_gib",
+    "shm_gib",
+    "pids",
+    "l1_max_calls_per_run",
+    "dr_max_per_run",
+    "dr_max_per_day",
+    "dr_timeout",
+    "dr_min_remaining",
+    "alt_worker_max_calls",
+    "final_slots",
+}
+
+_FLOAT_PARAM_KEYS = {
+    "max_cost_usd",
+    "subagent_max_cost_usd",
+    "min_free_gib",
+    "quota_limit",
+}
+
+_SECRET_FIELD_SUBSTRINGS = (
+    "api_key",
+    "secret",
+    "token",
+    "password",
+    "authorization",
+    "credential",
+)
+
+_VISION_CAPABLE_TOKENS = ("gpt-6.2", "gpt-5", "gpt-4o", "claude", "gemini", "sol", "astra")
+
+_PARAM_GROUPS = [
+    {"id": "task_start", "label": "任务与起点", "order": 1},
+    {"id": "time_budget", "label": "时间与预算", "order": 2},
+    {"id": "compute_gpu", "label": "机器与显卡", "order": 3},
+    {"id": "model_routing", "label": "模型与路由", "order": 4},
+    {"id": "tools_compliance", "label": "外挂能力与合规", "order": 5},
+]
+
+_KNOWN_MODELS = [
+    {"value": "gpt-6.2-astra", "label": "gpt-6.2-astra (主控推荐)"},
+    {"value": "phanrouter-PR-O-6.2-sol", "label": "phanrouter-PR-O-6.2-sol (Gateway Sol)"},
+    {"value": "gpt-6.2-sol", "label": "gpt-6.2-sol"},
+    {"value": "phanrouter-deepseek-v4.1-flash-1017", "label": "phanrouter-deepseek-v4.1-flash-1017 (轻量副手)"},
+    {"value": "deepseek-v4-1-flash-261017", "label": "deepseek-v4-1-flash-261017"},
+]
+
+_THINKING_OPTIONS = [
+    {"value": "minimal", "label": "minimal"},
+    {"value": "low", "label": "low"},
+    {"value": "medium", "label": "medium"},
+    {"value": "high", "label": "high"},
+]
+
+_WORKER_OPTIONS = [
+    {"value": "auto", "label": "auto (自动选卡)"},
+    {"value": "gpu16", "label": "GPU16 (A100 80G)"},
+    {"value": "gpu52", "label": "GPU52 (H100 80G)"},
+    {"value": "gpu03", "label": "GPU03 (A100 80G)"},
+    {"value": "gpu81", "label": "GPU81 (A100 80G)"},
+    {"value": "gpu224", "label": "GPU224 (RTX 3090 24G)"},
+]
+
+
+def _is_vision_capable_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    if not low or "deepseek" in low:
+        return False
+    return any(tok in low for tok in _VISION_CAPABLE_TOKENS)
+
+
+def _resolve_task_timeouts(slug: str, line: str = "kaggle") -> Dict[str, int]:
+    key = str(slug or "").strip().lower()
+    if key in _TASK_TIMEOUT_TABLE:
+        return dict(_TASK_TIMEOUT_TABLE[key])
+    for known, vals in _TASK_TIMEOUT_TABLE.items():
+        if known in key:
+            return dict(vals)
+    if line == "darvin":
+        return {"score_timeout": 60, "delivery_timeout": 30}
+    return {"score_timeout": 600, "delivery_timeout": 240}
+
+
+def _validate_proxy_url(raw: str) -> str:
+    """Strictly validate http(s)://host:port proxy URL without credentials, whitespace, control chars, or port 17890."""
+    if not isinstance(raw, str):
+        raise ValueError("invalid_proxy_url:not_string")
+    text = raw.strip()
+    if not text:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in text):
+        raise ValueError("invalid_proxy_url:whitespace_or_control_char")
+    parsed = urllib.parse.urlsplit(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("invalid_proxy_url:scheme_must_be_http_or_https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("invalid_proxy_url:credentials_forbidden")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("invalid_proxy_url:path_query_fragment_forbidden")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("invalid_proxy_url:missing_host")
+    literal = None
+    try:
+        literal = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        literal = None
+    if literal is None and host != "localhost" and not _SAFE_DOMAIN_RE.fullmatch(host):
+        raise ValueError("invalid_proxy_url:invalid_host")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid_proxy_url:invalid_port") from None
+    if port is None or type(port) is not int or not (0 < port < 65536):
+        raise ValueError("invalid_proxy_url:explicit_port_required")
+    if port in _RESERVED_PROXY_PORTS:
+        raise ValueError(f"invalid_proxy_url:reserved_port_{port}")
+    norm_host = f"[{literal}]" if isinstance(literal, ipaddress.IPv6Address) else (str(literal) if literal is not None else host)
+    return f"{scheme}://{norm_host}:{port}"
+
+
+def _parse_domain_list(raw: Any) -> List[str]:
+    """Parse comma/newline/space separated domains and validate each entry."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        tokens = [str(x).strip().lower() for x in raw if str(x).strip()]
+    elif isinstance(raw, str):
+        tokens = [tok.strip().lower() for tok in re.split(r"[\s,;]+", raw) if tok.strip()]
+    else:
+        raise ValueError("invalid_allowed_domains")
+    out: List[str] = []
+    seen: set[str] = set()
+    for d in tokens:
+        if not _SAFE_DOMAIN_RE.fullmatch(d):
+            raise ValueError(f"invalid_domain:{d}")
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _compute_purity_tag(
+    *,
+    mode: str,
+    tree_enabled: bool,
+    tree_path: Optional[str],
+    dev_brief_next_path: Optional[str],
+    startpoint_id: Optional[str],
+    startpoint_kind: Optional[str],
+    isolate_cache: bool,
+) -> Tuple[str, List[str]]:
+    """Mirror Phase 1 Host profile.py purity_tag logic identically."""
+    warnings: List[str] = []
+    if mode == "resume":
+        return "resume", warnings
+    has_tree = bool(tree_enabled or tree_path)
+    has_brief_next = bool(dev_brief_next_path)
+    has_hist_sp = bool(startpoint_id and startpoint_kind != "clean_skeleton")
+    if mode == "greenfield":
+        tainted: List[str] = []
+        if has_tree:
+            tainted.append("tree_attached")
+        if has_brief_next:
+            tainted.append("dev_brief_next_attached")
+        if has_hist_sp:
+            tainted.append("historical_startpoint_attached")
+        if not isolate_cache:
+            tainted.append("isolate_cache=false")
+        if not tainted:
+            return "greenfield_pure", warnings
+        warnings.append(
+            "绿地模式包含历史继承项，已降级标记为 custom_hybrid：" + ", ".join(tainted)
+        )
+        return "custom_hybrid", warnings
+    # warm
+    if not has_tree and not has_brief_next and not has_hist_sp and isolate_cache:
+        warnings.append("热继承模式已剥离全部历史继承项且开启缓存隔离，标记为 warm_stripped_clean")
+        return "warm_stripped_clean", warnings
+    return "warm_carryover", warnings
+
+
+def _redact_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            is_path_ref = kl.endswith(("_file", "_path", "_dir", "_var", "_url"))
+            if not is_path_ref and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = _redact_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_secrets(x) for x in obj]
+    return obj
+
+
+def _stop_semantics_for_line(line: str) -> Dict[str, str]:
+    if line == "kaggle":
+        return {
+            "stop_mode": "graceful_seal",
+            "stop_signal": "SIGTERM",
+            "stop_mode_label": "优雅停止并封存",
+            "stop_mode_detail": "发送 SIGTERM 通知 Host 退出观测循环、停止容器、释放 GPU 租约、归档轨迹并执行终选封存 (sealed)。",
+        }
+    return {
+        "stop_mode": "graceful_seal",
+        "stop_signal": "SIGTERM",
+        "stop_mode_label": "优雅停止并封存",
+        "stop_mode_detail": "发送 SIGTERM 通知 Host 退出观测循环、停止容器、释放 GPU 租约、归档轨迹并执行终选封存 (sealed，gen2_thin v0.1.2)。",
+    }
+
+
+def _param(
+    key: str,
+    label: str,
+    group: str,
+    ptype: str,
+    default: Any,
+    lines: List[str],
+    cli_flag: str,
+    tier: str,
+    help_text: str,
+    risk_hint: str = "",
+    *,
+    options: Optional[List[Dict[str, Any]]] = None,
+    unit: str = "",
+    min_val: Any = None,
+    max_val: Any = None,
+    step: Any = None,
+) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "key": key,
+        "label": label,
+        "group": group,
+        "type": ptype,
+        "default": default,
+        "lines": lines,
+        "cli_flag": cli_flag,
+        "tier": tier,
+        "options": options,
+        "unit": unit,
+        "help": help_text,
+        "risk_hint": risk_hint,
+    }
+    if min_val is not None:
+        entry["min"] = min_val
+    if max_val is not None:
+        entry["max"] = max_val
+    if step is not None:
+        entry["step"] = step
+    return entry
+
+
+def build_param_schema() -> List[Dict[str, Any]]:
+    """Full parameter schema for both Kaggle and Darvin Gen 2 lines."""
+    return [
+        _param(
+            'start_mode', '起点模式预设', 'task_start', 'select', 'warm', ['kaggle', 'darvin'],
+            'startpoint.mode', 'essential', '切换 warm / greenfield 自动联动起点包、TREE、简报与缓存隔离；手动覆写单项可实时查看 purity_tag 纯净度变化。', 'resume 严格锁定原 Run 的 LAUNCH_POLICY.json；PPT #322 为新建延续目录。', options=[{'value': 'warm', 'label': '热继承新开 (warm · 继承经验树与起点)'}, {'value': 'greenfield', 'label': '干净绿地种子 (greenfield · 零历史污染)'}, {'value': 'resume', 'label': '原地续跑 / 延续目录 (resume · 锁定原策略)'}],
+        ),
+        _param(
+            'startpoint_id', '起点包 / 历史候选', 'task_start', 'select', '', ['kaggle', 'darvin'],
+            'startpoint.startpoint_id', 'essential', '可选择干净绿地种子（clean_skeleton）或历史轮次继承契约/候选（history_carryover）。', options=[],
+        ),
+        _param(
+            'resume_run_id', '续跑 / 延续目标 Run', 'task_start', 'select', '', ['kaggle', 'darvin'],
+            'startpoint.resume_run_dir', 'essential', '仅列出未封存、writer 已明确退出且策略完整的合格历史 Run。', options=[],
+        ),
+        _param(
+            'dev_brief_id', '只读 U-Local 续跑简报', 'task_start', 'select', 'none', ['kaggle', 'darvin'],
+            'startpoint.dev_brief_next_path', 'essential', '仅允许不挂载（none）或从历史 U-Local 产出的只读 DEV_BRIEF_NEXT.md 白名单原样直传。', '安全红线：始终拒绝契约 DEV_BRIEF.md，也不支持前端手填策略文本。', options=[],
+        ),
+        _param(
+            'tree_enabled', '挂载 TREE.md 经验树', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
+            'startpoint.tree_enabled', 'essential', '只读挂载赛题 TREE.md 经验树；绿地模式默认关闭，可手动拆改。', options=[],
+        ),
+        _param(
+            'tree_writeback_enabled', '允许产出生效 TREE_NEXT 交接', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
+            'startpoint.tree_writeback_enabled', 'standard', '方案 A 下旧 TREE.md 保持只读，完赛无冲突时产出已校验 TREE_NEXT.md 与 tree_next_handoff.json；若同赛题已有在跑轮次持有交接权则自动降级为 False。', options=[],
+        ),
+        _param(
+            'isolate_cache', '绿地缓存与历史挂载隔离', 'task_start', 'boolean', False, ['kaggle', 'darvin'],
+            'startpoint.isolate_cache', 'standard', '开启后在绿地模式下自动剥离 pre-pause / prior / carryover 等历史只读挂载并隔离缓存。', options=[],
+        ),
+        _param(
+            'run_label', '自定义轮次后缀', 'task_start', 'string', '', ['kaggle', 'darvin'],
+            'run_id / run_dir', 'standard', '可选短标识（字母/数字/_/-，最多32字符），拼入规范输出目录名。', options=[],
+        ),
+        _param(
+            'image_profile', '容器镜像档位', 'task_start', 'select', 'full', ['kaggle', 'darvin'],
+            'resources.image_profile', 'advanced', '仅暴露运行器实际支持且本地存在校验回执 (receipt) 的镜像档位。', options=[],
+        ),
+        _param(
+            'seconds', '运行时长', 'time_budget', 'number', 21600, ['kaggle', 'darvin'],
+            '--seconds', 'essential', '整轮总墙钟时间（如 3600=1h，21600=6h，28800=8h）。', '长跑（≥1800s）建议保持冻结代码快照开启。', options=[], unit='s', min_val=300, max_val=86400, step=600,
+        ),
+        _param(
+            'seal_buffer', '封存缓冲期', 'time_budget', 'number', 1800, ['kaggle', 'darvin'],
+            '--seal-buffer', 'standard', '截止前预留用于排空评测、收尾与安全封存的秒数。', '必须严格小于运行时长。', options=[], unit='s', min_val=30, max_val=7200, step=60,
+        ),
+        _param(
+            'early_finish', '提前结束策略', 'time_budget', 'select', 'deny', ['kaggle', 'darvin'],
+            '--early-finish', 'essential', '实盘默认 deny，防止模型过早调用 rsi finish 浪费窗口。', options=[{'value': 'deny', 'label': 'deny (禁止早退，跑满窗口)'}, {'value': 'allow', 'label': 'allow (允许 Agent 主动 finish)'}],
+        ),
+        _param(
+            'max_cost_usd', '主通道费用上限', 'time_budget', 'number', 30.0, ['darvin'],
+            '--max-cost-usd', 'standard', 'Darvin 网关模式下单轮 API 预算硬上限（订阅通道下运行器固定为 0）。', options=[], unit='USD', min_val=0.5, max_val=5000.0, step=1.0,
+        ),
+        _param(
+            'subagent_max_cost_usd', '副手网关费用上限', 'time_budget', 'number', 250.0, ['kaggle', 'darvin'],
+            '--subagent-max-cost-usd', 'standard', '混合路由副手走独立网关时的 USD 预算上限。', options=[], unit='USD', min_val=1.0, max_val=20000.0, step=10.0,
+        ),
+        _param(
+            'max_requests', '最大请求次数', 'time_budget', 'number', 1200, ['darvin'],
+            '--max-requests', 'advanced', 'Darvin 单轮最大模型请求数。', options=[], unit='req', min_val=5, max_val=50000, step=50,
+        ),
+        _param(
+            'score_timeout', '评测打分超时', 'time_budget', 'number', 2400, ['kaggle', 'darvin'],
+            '--score-timeout', 'standard', '宿主机单次候选本地打分硬超时。', options=[], unit='s', min_val=30, max_val=14400, step=60,
+        ),
+        _param(
+            'delivery_timeout', '交付校验超时', 'time_budget', 'number', 300, ['kaggle', 'darvin'],
+            '--delivery-timeout', 'advanced', '宿主机交付结构 / Type C 冒烟校验超时。', options=[], unit='s', min_val=15, max_val=3600, step=30,
+        ),
+        _param(
+            'eval_concurrency', '评测并发度', 'time_budget', 'number', 1, ['kaggle'],
+            '--eval-concurrency', 'advanced', '宿主机并行评测队列并发数（单卡训练建议 1）。', options=[], min_val=1, max_val=4, step=1,
+        ),
+        _param(
+            'crash_limit', '崩溃自动重启次数', 'time_budget', 'number', 2, ['kaggle'],
+            '--crash-limit', 'advanced', '容器异常退出后允许自动恢复重启的最大次数。', options=[], unit='次', min_val=0, max_val=10, step=1,
+        ),
+        _param(
+            'worker', '目标计算节点', 'compute_gpu', 'select', 'auto', ['kaggle', 'darvin'],
+            '--worker', 'essential', '选择 auto 自动选机，或直接指定 GPU16/GPU52/GPU03/GPU81/GPU224。', options=_WORKER_OPTIONS,
+        ),
+        _param(
+            'gpu_borrow_mode', '选卡与借卡模式', 'compute_gpu', 'select', 'dedicated', ['kaggle'],
+            'resources.gpu_borrow_mode', 'essential',
+            '整卡独占模式为主容器申请整张 GPU 租约；纯 CPU + 跨机动态借卡以纯 CPU 启动主容器，按需通过 rsi gpu probe / rsi gpu run 跨机借卡（不锁整张卡）。',
+            options=[
+                {'value': 'dedicated', 'label': '整卡独占模式 · 锁整张 GPU'},
+                {'value': 'cpu_dynamic_borrow', 'label': '纯 CPU + 跨机动态借卡 · 不锁整张卡'},
+            ],
+        ),
+        _param(
+            'gpu_borrow_allow_idle_serving', '允许借用闲时推理卡（如 GPU81 H3，留 4G+1.5G 缓冲）', 'compute_gpu', 'boolean', False, ['kaggle'],
+            'resources.gpu_borrow_allow_idle_serving', 'essential',
+            '安全默认关闭（仅借全空卡）；开启后 rsi gpu run 默认放开借用闲时推理卡（留 4 GiB + 1.5 GiB CUDA context 缓冲，单进程 PyTorch allocator 限额，容器内仍可传 --no-allow-idle-serving 单次关闭）。',
+            options=[],
+        ),
+        _param(
+            'gpu_enabled', '启用 GPU', 'compute_gpu', 'boolean', True, ['kaggle', 'darvin'],
+            '--gpu', 'essential', 'Kaggle 整卡独占模式由契约强制启用 GPU（纯 CPU 动态借卡模式自动归一化为 False）；Darvin 离线/PPT 支持按需开关；Word 固定 CPU。', options=[],
+        ),
+        _param(
+            'gpus', '租用 GPU 卡数', 'compute_gpu', 'number', 1, ['kaggle'],
+            '--gpus', 'standard', '单节点原子租用的整卡数量，须与指定卡号数量严格一致。', options=[], unit='卡', min_val=1, max_val=4, step=1,
+        ),
+        _param(
+            'gpu_indices', '指定显卡编号', 'compute_gpu', 'string', '', ['kaggle', 'darvin'],
+            '--gpu-index / --gpu-indices', 'essential', '留空自动挑卡；Kaggle 支持多卡（如 0,1 且须等于卡数），Darvin 仅支持单卡号。', '指定卡号时目标节点不能为 auto。', options=[],
+        ),
+        _param(
+            'min_free_gib', '最低空闲显存门槛', 'compute_gpu', 'number', 16, ['kaggle', 'darvin'],
+            '--min-free-gib', 'standard', '自动/手动选卡时的最小剩余显存要求（Kaggle 不得低于契约门槛）。', options=[], unit='GiB', min_val=4, max_val=80, step=4,
+        ),
+        _param(
+            'cpus', 'CPU 核数上限', 'compute_gpu', 'number', 16, ['kaggle', 'darvin'],
+            '--cpus', 'advanced', '容器可用 CPU 核数。', options=[], unit='核', min_val=2, max_val=64, step=2,
+        ),
+        _param(
+            'memory_gib', '容器内存上限', 'compute_gpu', 'number', 64, ['kaggle', 'darvin'],
+            '--memory-gib', 'advanced', '容器 RAM 限制。', options=[], unit='GiB', min_val=4, max_val=256, step=4,
+        ),
+        _param(
+            'shm_gib', '共享内存 /dev/shm', 'compute_gpu', 'number', 32, ['kaggle', 'darvin'],
+            '--shm-gib', 'advanced', 'PyTorch DataLoader 多进程共享内存大小（须 ≤ 容器内存上限）。', options=[], unit='GiB', min_val=2, max_val=128, step=2,
+        ),
+        _param(
+            'pids', '容器最大进程数', 'compute_gpu', 'number', 1024, ['kaggle', 'darvin'],
+            '--pids', 'advanced', 'Docker PIDs limit。', options=[], min_val=128, max_val=4096, step=128,
+        ),
+        _param(
+            'auth_mode', '主通道鉴权路由', 'model_routing', 'select', 'subscription', ['kaggle', 'darvin'],
+            '--auth-mode / --upstream-mode', 'essential', 'Kaggle 按所选契约锁定鉴权路由；Darvin 网关/文档线通常用 gateway。', options=[{'value': 'subscription', 'label': 'subscription (ChatGPT 订阅通道)'}, {'value': 'gateway', 'label': 'gateway (独立 API 网关)'}],
+        ),
+        _param(
+            'model', '主控模型', 'model_routing', 'select', 'gpt-6.2-astra', ['kaggle', 'darvin'],
+            '--model', 'essential', 'Kaggle 需与冻结契约中声明的模型保持一致；Darvin 可显式选定主模型。', options=[{'value': 'gpt-6.2-astra', 'label': 'gpt-6.2-astra (主控推荐)'}, {'value': 'phanrouter-PR-O-6.2-sol', 'label': 'phanrouter-PR-O-6.2-sol (Gateway Sol)'}, {'value': 'gpt-6.2-sol', 'label': 'gpt-6.2-sol'}, {'value': 'phanrouter-deepseek-v4.1-flash-1017', 'label': 'phanrouter-deepseek-v4.1-flash-1017 (轻量副手)'}, {'value': 'deepseek-v4-1-flash-261017', 'label': 'deepseek-v4-1-flash-261017'}],
+        ),
+        _param(
+            'thinking', '主控思考深度', 'model_routing', 'select', 'high', ['kaggle', 'darvin'],
+            '--thinking', 'standard', 'Pi 主控推理强度。', options=_THINKING_OPTIONS,
+        ),
+        _param(
+            'gateway_profile', '主网关密钥 Profile', 'model_routing', 'select', '', ['kaggle', 'darvin'],
+            '--gateway-env-file', 'standard', '当主通道为 gateway（或订阅备用网关）时所需的脱敏密钥 Profile ID。', options=[],
+        ),
+        _param(
+            'subagent_enabled', '启用异步副手 (Subagent)', 'model_routing', 'boolean', True, ['kaggle', 'darvin'],
+            '--subagent-model / --no-subagent', 'essential', '开启混合双模型路由；关闭时 Word 运行器显式传空模型禁用付费副手。', options=[],
+        ),
+        _param(
+            'subagent_model', '副手模型', 'model_routing', 'select', 'phanrouter-PR-O-6.2-sol', ['kaggle', 'darvin'],
+            '--subagent-model', 'standard', '异步子代理使用的模型 ID。', options=[{'value': 'gpt-6.2-astra', 'label': 'gpt-6.2-astra (主控推荐)'}, {'value': 'phanrouter-PR-O-6.2-sol', 'label': 'phanrouter-PR-O-6.2-sol (Gateway Sol)'}, {'value': 'gpt-6.2-sol', 'label': 'gpt-6.2-sol'}, {'value': 'phanrouter-deepseek-v4.1-flash-1017', 'label': 'phanrouter-deepseek-v4.1-flash-1017 (轻量副手)'}, {'value': 'deepseek-v4-1-flash-261017', 'label': 'deepseek-v4-1-flash-261017'}],
+        ),
+        _param(
+            'subagent_upstream', '副手上游路由', 'model_routing', 'select', 'gateway', ['kaggle'],
+            '--subagent-upstream', 'standard', '独立网关可避免副手消耗主订阅配额。', options=[{'value': 'gateway', 'label': 'gateway (独立 API 网关)'}, {'value': 'inherit', 'label': 'inherit (复用主通道)'}],
+        ),
+        _param(
+            'subagent_gateway_profile', '副手网关密钥 Profile', 'model_routing', 'select', 'rsi-lab-kaggle-provider', ['kaggle', 'darvin'],
+            '--subagent-gateway-env', 'standard', '副手走独立网关时使用的脱敏密钥 Profile ID。', options=[],
+        ),
+        _param(
+            'subagent_thinking', '副手思考深度', 'model_routing', 'select', 'high', ['kaggle', 'darvin'],
+            '--subagent-thinking', 'advanced', '异步副手推理深度。', options=_THINKING_OPTIONS,
+        ),
+        _param(
+            'quota_policy', '订阅配额刹车策略', 'model_routing', 'select', 'pause', ['kaggle'],
+            '--quota-policy', 'advanced', '订阅配额接近阈值时的处理策略。', options=[{'value': 'pause', 'label': 'pause (触顶自动暂停等待)'}, {'value': 'fallback_gateway', 'label': 'fallback_gateway (自动切备用网关)'}],
+        ),
+        _param(
+            'quota_limit', '订阅配额刹车阈值', 'model_routing', 'number', 0, ['kaggle', 'darvin'],
+            'model_routing.quota_limit', 'standard', '默认 0（仅真实 429 停，不做预防性百分比刹车）；设 (0, 100] 则按百分比提前刹车。', options=[], unit='%', min_val=0, max_val=100, step=5,
+        ),
+        _param(
+            'vision', '视觉图像输入', 'model_routing', 'select', 'auto', ['kaggle', 'darvin'],
+            '--vision / --no-vision', 'advanced', '控制 Pi 是否启用图像输入能力；Darvin 运行器无 --no-vision，视觉模型自动开启。', options=[{'value': 'auto', 'label': 'auto (按契约/模型自动)'}, {'value': 'on', 'label': 'on (强制开启)'}, {'value': 'off', 'label': 'off (强制关闭，仅 Kaggle 支持)'}],
+        ),
+        _param(
+            'enable_platform', '开启 Kaggle 线上提交', 'tools_compliance', 'boolean', False, ['kaggle'],
+            'submission.enabled', 'essential', '开启后按所选账号列表顺序自动切号提交（测试小号优先；勾选主号 zhitaoz 必须走强二次确认）。', options=[],
+        ),
+        _param(
+            'submission_accounts', '提交账号列表（有序）', 'tools_compliance', 'string_list', [], ['kaggle'],
+            'submission.accounts', 'essential', '支持多选测试小号自动切号，也可显式勾选主号 zhitaoz（主号发车前强制红框二次确认）。', '包含主号 zhitaoz 时必须显式勾选确认声明并输入 zhitaoz。', options=[],
+        ),
+        _param(
+            'allow_main_account_explicit_ack', '主号 zhitaoz 显式授权确认', 'tools_compliance', 'boolean', False, ['kaggle'],
+            'submission.allow_main_account_explicit_ack', 'advanced', '仅当包含主号 zhitaoz 且通过前端红框二次确认时置为 true（模板保存时强制归零）。', '无显式 ack 时服务端与 Host 双重 fail-closed 拦截。', options=[],
+        ),
+        _param(
+            'l1_search_enabled', 'L1 快搜（Host Web Search）', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'network_research.l1_search.enabled', 'essential', 'Kaggle 实盘默认开启宿主机代理快搜；容器仍保持网络隔离。', options=[],
+        ),
+        _param(
+            'l1_max_calls_per_run', 'L1 单轮快搜调用上限', 'tools_compliance', 'number', 50, ['kaggle', 'darvin'],
+            'network_research.l1_search.max_calls_per_run', 'standard', '单次实验允许触发的 L1 快搜最大调用次数。', options=[], unit='次', min_val=0, max_val=500, step=10,
+        ),
+        _param(
+            'search_profile', 'L1 快搜密钥 Profile', 'tools_compliance', 'select', 'none', ['kaggle', 'darvin'],
+            'network_research.l1_search.search_env_file', 'standard', '选择宿主机脱敏搜索密钥 Profile（仅列含搜索密钥的 Profile；未配置时 L1 快搜保持待命）。', options=[],
+        ),
+        _param(
+            'fetch_enabled', '宿主机网页抓读 (rsi fetch)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'network_research.fetch.enabled', 'standard', '开启宿主机代理只读网页/PDF 正文抓读（强制逐跳私网/回环/本机 IP SSRF fail-closed）。', options=[],
+        ),
+        _param(
+            'paper_enabled', '宿主机论文检索 (rsi paper)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'network_research.paper.enabled', 'standard', '开启宿主机代理学术论文与前向引文检索（arXiv + OpenAlex）。', options=[],
+        ),
+        _param(
+            'l2_egress_enabled', 'L2 容器受控出网代理', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'network_research.l2_egress.enabled', 'essential', '实盘默认开启（泛公网经 17891 出网，强制保持内网/私网 IP 与遥测黑名单 fail-closed）；断网/研究线强制关闭。', '关闭泛公网开关时必须填写非空域名白名单（fail-closed），严禁使用 Codex 保留端口 17890。', options=[],
+        ),
+        _param(
+            'l2_allow_public', 'L2 允许泛公网（免静态白名单）', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'network_research.l2_egress.allow_public', 'standard', '实盘默认开启：放行合规公网访问，同时强制保留私网/回环/本机 IP fail-closed 与 mobile.events.data.microsoft.com 遥测黑名单。', '设为 False 时退回严格域名白名单模式。', options=[],
+        ),
+        _param(
+            'l2_proxy_url', 'L2 上游代理地址', 'tools_compliance', 'string', 'http://127.0.0.1:17891', ['kaggle', 'darvin'],
+            'network_research.l2_egress.proxy_url', 'standard', '默认走 GPU16 Yunti 17891 代理，支持下拉预设或手动输入自定义 http(s)://host:port。', '仅允许 http/https + 合法 host:port，拒绝空白、控制字符、内嵌凭据与端口 17890。', options=[{'value': '', 'label': '不指定上游代理 (直连出口受白名单约束)'}, {'value': 'http://127.0.0.1:17891', 'label': 'GPU16 Yunti 代理 (http://127.0.0.1:17891)'}],
+        ),
+        _param(
+            'l2_allowed_domains', 'L2 允许域名白名单', 'tools_compliance', 'string', '', ['kaggle', 'darvin'],
+            'network_research.l2_egress.allowed_domains', 'standard', '逗号或换行分隔的域名列表（仅当关闭 l2_allow_public 泛公网模式时必填）。', 'l2_allow_public=False 且 L2 开启时必填。', options=[],
+        ),
+        _param(
+            'enable_dr', 'L3 Deep Research 深度调研', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'network_research.l3_dr.enabled', 'essential', '实盘默认开启（单路 chatgpt，每场限 2 次，失败降级不阻塞）；关闭时使用 DisabledDRAdapter 不探测 18795。', '网关不可达时自动降级，不阻塞主跑轮。', options=[],
+        ),
+        _param(
+            'dr_default_provider', 'L3 默认调研通道', 'tools_compliance', 'select', 'chatgpt', ['kaggle', 'darvin'],
+            'network_research.l3_dr.default_provider', 'standard', 'L3 DR 严格锁定单路 chatgpt（拒绝 both / gemini 或任意其他通道）。', options=[{'value': 'chatgpt', 'label': 'chatgpt (锁定单路)'}],
+        ),
+        _param(
+            'dr_max_per_run', 'L3 单轮 DR 上限', 'tools_compliance', 'number', 2, ['kaggle', 'darvin'],
+            'network_research.l3_dr.max_per_run', 'standard', '单次实验最多允许触发的 Deep Research 任务数（默认 2，0 表示禁用）。', options=[], unit='次', min_val=0, max_val=30, step=1,
+        ),
+        _param(
+            'alt_worker_enabled', 'Director 专属异构智囊 (alt-worker · claude-fable-5-2)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'alt_worker.enabled', 'essential', '实盘默认开启，直连 GPU16 8789 Phanthy Code API，仅 Director 可调，专用于选方向/破局构想/关键挑刺。', '宿主强制 director_only、每场次数上限与 /v1/quota 3000 积分底线，遇 402 自动降级不中断主跑轮。', options=[],
+        ),
+        _param(
+            'alt_worker_max_calls', '异构智囊单场硬调用上限', 'tools_compliance', 'number', 3, ['kaggle', 'darvin'],
+            'alt_worker.max_calls_per_run', 'standard', '单场实盘允许调用 alt-worker (claude-fable-5-2) 的硬上限（默认 3 次）。', options=[], unit='次', min_val=1, max_val=10, step=1,
+        ),
+        _param(
+            'dr_max_per_day', 'L3 全站每日 DR 限额', 'tools_compliance', 'number', 50, ['kaggle', 'darvin'],
+            'network_research.l3_dr.max_per_day', 'advanced', '跨所有运行的 UTC 每日 Deep Research 总配额。', options=[], unit='次', min_val=1, max_val=100, step=5,
+        ),
+        _param(
+            'dr_timeout', 'L3 单次 DR 超时', 'tools_compliance', 'number', 2400, ['kaggle', 'darvin'],
+            'network_research.l3_dr.timeout_sec', 'advanced', '单个 Deep Research 子任务硬超时。', options=[], unit='s', min_val=300, max_val=7200, step=300,
+        ),
+        _param(
+            'dr_min_remaining', 'L3 最小剩余窗口门槛', 'tools_compliance', 'number', 600, ['kaggle', 'darvin'],
+            'network_research.l3_dr.min_remaining_sec', 'advanced', '距离研究截止不足该秒数时拒绝新开 DR。', options=[], unit='s', min_val=0, max_val=3600, step=60,
+        ),
+        _param(
+            'post_run_auto_u_local', '完赛自动触发 U-Local 产出续跑简报', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'post_run.auto_u_local', 'essential', '默认开启：通过 systemd ExecStopPost 受控钩子产出下一轮只读 DEV_BRIEF_NEXT.md（绝不自动提交线上榜单）。', '方案 A 保留旧 TREE.md 只读；仅当 tree_writeback_enabled=True 且无并发冲突时暂存 TREE_NEXT.md 与交接回执。', options=[],
+        ),
+        _param(
+            'post_run_notify', '完赛与异常告警提醒', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'post_run.notify_on_complete', 'essential', '默认开启：完赛或异常退出写入 completion_event.json 与告警流，并在 24020 看板顶部提醒。', options=[],
+        ),
+        _param(
+            'frozen_snapshot', '宿主机代码冻结快照', 'tools_compliance', 'select', 'auto', ['kaggle'],
+            'resources.frozen_snapshot', 'standard', '防止运行期间主仓库代码变动污染正在跑的 Host 进程。', '长跑关闭快照会有中途热改代码风险。', options=[{'value': 'auto', 'label': 'auto (≥1800s 自动开启)'}, {'value': 'on', 'label': 'on (强制冻结快照)'}, {'value': 'off', 'label': 'off (不冻结，不建议长跑)'}],
+        ),
+        _param(
+            'default_skills', '加载核心方法论 Skills', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'resources.default_skills / --no-default-skills', 'advanced', '自动挂载 rsi-skills-2.0.0 核心竞赛方法论技能包（含 GOAL.md 与实盘离线先例 tools/prior-art）。', options=[],
+        ),
+        _param(
+            'final_slots', '终选槽位数', 'tools_compliance', 'number', 2, ['kaggle'],
+            'target.final_slots', 'advanced', '封存时去重保留的异质终选候选槽位数（Kaggle 默认 2）。', options=[], unit='槽', min_val=1, max_val=3, step=1,
+        ),
+    ]
+
+
+_PARAM_SCHEMA_LIST = build_param_schema()
+_PARAM_BY_KEY: Dict[str, Dict[str, Any]] = {p["key"]: p for p in _PARAM_SCHEMA_LIST}
+
+
+def _coerce_param(meta: Dict[str, Any], raw: Any) -> Any:
+    ptype = meta["type"]
+    key = meta["key"]
+    if ptype == "boolean":
+        if isinstance(raw, bool):
+            return raw
+        raise ValueError(f"invalid_boolean:{key}")
+    if ptype == "number":
+        if isinstance(raw, bool):
+            raise ValueError(f"invalid_number:{key}")
+        if key in _INT_PARAM_KEYS:
+            if isinstance(raw, int):
+                val_i = raw
+            elif isinstance(raw, float):
+                raise ValueError(f"invalid_integer:{key}")
+            elif isinstance(raw, str) and _INT_STR_RE.match(raw.strip()):
+                val_i = int(raw.strip())
+            else:
+                raise ValueError(f"invalid_integer:{key}")
+            if "min" in meta and val_i < int(meta["min"]):
+                raise ValueError(f"number_below_min:{key}")
+            if "max" in meta and val_i > int(meta["max"]):
+                raise ValueError(f"number_above_max:{key}")
+            return val_i
+        # Float field
+        if isinstance(raw, (int, float)):
+            val_f = float(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                val_f = float(raw.strip())
+            except ValueError as exc:
+                raise ValueError(f"invalid_number:{key}") from exc
+        else:
+            raise ValueError(f"invalid_number:{key}")
+        if not math.isfinite(val_f):
+            raise ValueError(f"non_finite_number:{key}")
+        if "min" in meta and val_f < float(meta["min"]):
+            raise ValueError(f"number_below_min:{key}")
+        if "max" in meta and val_f > float(meta["max"]):
+            raise ValueError(f"number_above_max:{key}")
+        return round(val_f, 4)
+    if ptype == "string_list":
+        if raw is None:
+            items_raw: List[str] = []
+        elif isinstance(raw, list):
+            if not all(isinstance(x, str) for x in raw):
+                raise ValueError(f"invalid_string_list:{key}")
+            items_raw = [x.strip() for x in raw if x.strip()]
+        elif isinstance(raw, str):
+            items_raw = [x.strip() for x in raw.split(",") if x.strip()]
+        else:
+            raise ValueError(f"invalid_string_list:{key}")
+        out_list: List[str] = []
+        seen_items: set[str] = set()
+        for it in items_raw:
+            clean_it = it.lower() if key == "submission_accounts" else it
+            if key == "submission_accounts" and not _SAFE_ACCOUNT_RE.match(clean_it):
+                raise ValueError(f"invalid_account_name:{it}")
+            if clean_it not in seen_items:
+                seen_items.add(clean_it)
+                out_list.append(clean_it)
+        return out_list
+    if ptype == "select":
+        if raw is None:
+            s = ""
+        elif isinstance(raw, str):
+            s = raw.strip()
+        else:
+            raise ValueError(f"invalid_select:{key}")
+        static_opts = [o["value"] for o in (meta.get("options") or ())]
+        if static_opts and s not in static_opts:
+            raise ValueError(f"invalid_option:{key}")
+        return s
+    # string
+    if raw is None:
+        s = ""
+    elif isinstance(raw, str):
+        s = raw.strip()
+    else:
+        raise ValueError(f"invalid_string:{key}")
+    if key == "run_label":
+        if not _SAFE_LABEL_RE.match(s):
+            raise ValueError("invalid_run_label")
+    elif key == "gpu_indices":
+        if s:
+            if not _GPU_INDICES_RE.match(s):
+                raise ValueError("invalid_gpu_indices")
+            parts = [int(x) for x in s.split(",")]
+            if len(set(parts)) != len(parts):
+                raise ValueError("duplicate_gpu_indices")
+            s = ",".join(str(x) for x in parts)
+    elif key == "l2_proxy_url":
+        if s:
+            s = _validate_proxy_url(s)
+    elif key == "l2_allowed_domains":
+        if s:
+            s = ", ".join(_parse_domain_list(s))
+    return s
+
+
+def _compute_inactive_param_keys(
+    target: Dict[str, Any],
+    resolved: Dict[str, Any],
+    startpoint: Dict[str, Any],
+) -> set[str]:
+    """Identify supported keys that do not take effect under current selections so confirm table stays 100% truthful."""
+    inactive: set[str] = set()
+    line = target["line"]
+    rk = target["runner_kind"]
+    if resolved.get("start_mode") != "resume":
+        inactive.add("resume_run_id")
+    if resolved.get("gpu_enabled") is False or resolved.get("gpu_borrow_mode") == "cpu_dynamic_borrow":
+        inactive.update({"gpus", "gpu_indices", "min_free_gib"})
+    if not resolved.get("subagent_enabled", True):
+        inactive.update({"subagent_model", "subagent_upstream", "subagent_gateway_profile", "subagent_thinking", "subagent_max_cost_usd"})
+    elif line == "kaggle" and resolved.get("subagent_upstream") != "gateway":
+        inactive.update({"subagent_gateway_profile", "subagent_max_cost_usd"})
+    if resolved.get("auth_mode") == "subscription":
+        if line == "kaggle" and resolved.get("quota_policy") != "fallback_gateway":
+            inactive.add("gateway_profile")
+        if line == "darvin":
+            inactive.update({"gateway_profile", "max_cost_usd"})
+    elif line == "kaggle":
+        inactive.update({"quota_policy", "quota_limit"})
+    if not resolved.get("l1_search_enabled", False):
+        inactive.update({"l1_max_calls_per_run", "search_profile"})
+    if not resolved.get("l2_egress_enabled", False):
+        inactive.update({"l2_allow_public", "l2_proxy_url", "l2_allowed_domains"})
+    elif resolved.get("l2_allow_public", False):
+        inactive.add("l2_allowed_domains")
+    if not resolved.get("enable_dr", False) or int(resolved.get("dr_max_per_run", 0)) == 0:
+        inactive.update({"dr_default_provider", "dr_max_per_day", "dr_timeout", "dr_min_remaining"})
+    if not resolved.get("alt_worker_enabled", False):
+        inactive.add("alt_worker_max_calls")
+    if line == "kaggle":
+        if not resolved.get("enable_platform", False):
+            inactive.update({"submission_accounts", "allow_main_account_explicit_ack"})
+        else:
+            accts = resolved.get("submission_accounts") or []
+            if _KAGGLE_MAIN_ACCOUNT not in accts:
+                inactive.add("allow_main_account_explicit_ack")
+    if rk == "darvin_word_delivery_gen2":
+        inactive.update({"auth_mode", "worker", "gpu_enabled", "gpus", "gpu_indices", "min_free_gib"})
+    return inactive
+
+
+_BORROW_POOL_80G_HOSTS = frozenset({"gpu52", "gpu81", "gpu16", "gpu03"})
+_BORROW_BAD_CARDS: Dict[str, frozenset] = {"gpu16": frozenset({2})}
+
+
+def _summarize_4016_borrow_pool(machines: Sequence[Dict[str, Any]]) -> str:
+    """Read-only summary of Cockpit 4016 80G borrow pool (excludes out-of-pool hosts, bad gpu16 #2, and busy cards)."""
+    online_hosts = empty_cards = shared_cards = busy_cards = total_cards = 0
+    for m in machines:
+        if not isinstance(m, dict) or str(m.get("status") or "").lower() != "online":
+            continue
+        mid, name = str(m.get("machine_id") or "").lower(), str(m.get("name") or "").lower()
+        h_name = "gpu16" if (mid == "local" or name == "gpu16") else (name or mid)
+        if h_name not in _BORROW_POOL_80G_HOSTS:
+            continue
+        online_hosts += 1
+        bad_set = _BORROW_BAD_CARDS.get(h_name, frozenset())
+        for pos, g in enumerate(m.get("gpus") or ()):
+            if not isinstance(g, dict):
+                continue
+            raw_idx = g.get("index")
+            g_idx = int(raw_idx) if isinstance(raw_idx, int) or (isinstance(raw_idx, str) and raw_idx.isdecimal()) else pos
+            tot_mb, used_mb = float(g.get("memory_total_mb") or 0.0), float(g.get("memory_used_mb") or 0.0)
+            if g_idx in bad_set or tot_mb <= 0.0:
+                continue
+            total_cards += 1
+            util_pct = float(g.get("utilization_pct") if g.get("utilization_pct") is not None else (g.get("util_pct") or 0.0))
+            active_compute = util_pct > 5.0
+            low_vram_busy = bool(g.get("busy")) and used_mb < 2048.0
+            free_gb, used_gb = max(0.0, (tot_mb - used_mb) / 1024.0), used_mb / 1024.0
+            if not active_compute and not low_vram_busy and not (g.get("processes") or ()) and used_gb < 2.0 and free_gb >= 16.0:
+                empty_cards += 1
+            elif not active_compute and free_gb >= 16.0:
+                shared_cards += 1
+            else:
+                busy_cards += 1
+    return (
+        f"4016 集群概况：{online_hosts} 机在线（80G 借卡池 {total_cards} 卡有效，已剔除故障卡与池外节点），"
+        f"全空卡 {empty_cards} 张、低算力高余量闲时候选 {shared_cards} 张、忙/低余量卡 {busy_cards} 张"
+    )
+
+

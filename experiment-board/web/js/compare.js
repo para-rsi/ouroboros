@@ -1,5 +1,5 @@
-import { renderCompareCharts } from "./charts.js?v=20261208d";
-import { renderDeliveryGuardStrip } from "./gen2_ui.js?v=20261208d";
+import { renderCompareCharts } from "./charts.js?v=20261208e";
+import { renderDeliveryGuardStrip } from "./gen2_ui.js?v=20261208e";
 import {
   compColor,
   compMonogram,
@@ -28,8 +28,8 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208d";
-import { renderSummaryBody } from "./overview.js?v=20261208d";
+} from "./format.js?v=20261208e";
+import { renderSummaryBody } from "./overview.js?v=20261208e";
 
 export function renderCompare(container, data, uiState, handlers) {
   const comps = (data.competitions || []).slice().sort((a, b) => {

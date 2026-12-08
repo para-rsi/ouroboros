@@ -1,0 +1,2094 @@
+"""Target catalog discovery, declarative Darvin manifest loader, and clean seed helpers."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from board.launcher.schema import (
+    _DEFAULT_PROXY_URL,
+    _KAGGLE_MAIN_ACCOUNT,
+    _KNOWN_MODELS,
+    _L2_PROXY_PRESETS,
+    _PARAM_GROUPS,
+    _PARAM_SCHEMA_LIST,
+    _SAFE_ACCOUNT_RE,
+    _compute_gen2_artifact_hash,
+    _contract_forbids_platform_submission,
+    _resolve_task_timeouts,
+    _stop_semantics_for_line,
+)
+from board.launcher.store import (
+    _GW_KEY_VARS,
+    _SEARCH_KEY_VARS,
+    _atomic_write_json,
+    _natural_sort_key,
+    _probe_python_binary,
+    _read_json_safe,
+    _read_yaml_safe,
+    _safe_resolve_under,
+    _telemetry_freshness,
+)
+
+_LOGGER = logging.getLogger(__name__)
+_DARVIN_MANIFEST_SCHEMA_VERSION = "darvin-launcher-targets/v1"
+_DISALLOWED_PATH_CHARS = ("\x00", "\n", "\r")
+_PY_BASENAME_RE = re.compile(r"^python3?(?:\.\d+)*$")
+_PY3_BASENAME_RE = re.compile(r"^python3(?:\.\d+)*$")
+_ALLOWED_GPU_POLICIES = frozenset({"disabled", "optional", "required"})
+_ALLOWED_AUTH_LOCKS = frozenset({"gateway", "subscription"})
+_ALLOWED_GW_KEYS = frozenset({"darvin", "word"})
+
+
+def _has_unsafe_path_syntax(raw: str) -> bool:
+    if not raw or any(ch in raw for ch in _DISALLOWED_PATH_CHARS):
+        return True
+    return ".." in Path(raw).parts
+
+
+class LauncherRegistryMixin:
+    """Discovers Kaggle/Darvin targets, accounts, env profiles, image receipts, briefs, and resumable runs."""
+
+
+    def _discover_kaggle_accounts(
+        self,
+        *,
+        competition: Optional[str] = None,
+        task_accounts_file: Optional[Path] = None,
+        daily_limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Aggregate sanitized Kaggle account pool metadata + today's remaining quota (NEVER reads tokens)."""
+        today_utc = datetime.fromtimestamp(self._clock(), tz=timezone.utc).strftime("%Y-%m-%d")
+        entries: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Read pool.json (test accounts)
+        pool_state_doc: Dict[str, Any] = {}
+        if self.kaggle_pool_path is not None and self.kaggle_pool_path.is_file():
+            pool_doc = _read_json_safe(self.kaggle_pool_path) or {}
+            st_file = self.kaggle_pool_path.parent / "pool_state.json"
+            if st_file.is_file():
+                pool_state_doc = _read_json_safe(st_file) or {}
+            for item in (pool_doc.get("accounts") or ()):
+                if not isinstance(item, dict):
+                    continue
+                owner = str(item.get("owner") or item.get("name") or "").strip().lower()
+                if not owner or not _SAFE_ACCOUNT_RE.match(owner):
+                    continue
+                alias = str(item.get("name") or owner).strip()
+                excluded_comps = [str(c).lower() for c in (item.get("exclude_competitions") or ()) if isinstance(c, str)]
+                is_excluded = bool(competition and competition.lower() in excluded_comps)
+                entries[owner] = {
+                    "account": owner,
+                    "alias": alias,
+                    "role": "main" if owner == _KAGGLE_MAIN_ACCOUNT else "test",
+                    "is_main": owner == _KAGGLE_MAIN_ACCOUNT,
+                    "enabled": bool(item.get("enabled", True)) and not is_excluded,
+                    "priority": int(item.get("priority") or 50),
+                    "reserve_final": int(item.get("reserve_final") or 0),
+                    "excluded_for_competition": is_excluded,
+                    "in_task_accounts_file": False,
+                }
+
+        # 2. Merge task-level accounts.json (if present)
+        task_accts_set: set[str] = set()
+        if task_accounts_file is not None and task_accounts_file.is_file():
+            tdoc = _read_json_safe(task_accounts_file) or {}
+            for acct_key, info in (tdoc.get("accounts") or {}).items():
+                owner = str(acct_key).strip().lower()
+                if not owner or not _SAFE_ACCOUNT_RE.match(owner):
+                    continue
+                task_accts_set.add(owner)
+                if owner not in entries:
+                    entries[owner] = {
+                        "account": owner,
+                        "alias": str((info or {}).get("pool_alias") or owner) if isinstance(info, dict) else owner,
+                        "role": "main" if owner == _KAGGLE_MAIN_ACCOUNT else str((info or {}).get("role") or "test"),
+                        "is_main": owner == _KAGGLE_MAIN_ACCOUNT,
+                        "enabled": True,
+                        "priority": 10 if owner != _KAGGLE_MAIN_ACCOUNT else 99,
+                        "reserve_final": 1 if owner == _KAGGLE_MAIN_ACCOUNT else 0,
+                        "excluded_for_competition": False,
+                        "in_task_accounts_file": True,
+                    }
+                else:
+                    entries[owner]["in_task_accounts_file"] = True
+
+        # 3. Always include main account `zhitaoz` explicitly at the end so owner can view quota & explicitly select
+        if _KAGGLE_MAIN_ACCOUNT not in entries:
+            entries[_KAGGLE_MAIN_ACCOUNT] = {
+                "account": _KAGGLE_MAIN_ACCOUNT,
+                "alias": "main",
+                "role": "main",
+                "is_main": True,
+                "enabled": True,
+                "priority": 999,
+                "reserve_final": 1,
+                "excluded_for_competition": False,
+                "in_task_accounts_file": _KAGGLE_MAIN_ACCOUNT in task_accts_set,
+            }
+
+        # 4. Compute today's used/remaining & inflight counts per account for this competition
+        days_map = pool_state_doc.get("days") if isinstance(pool_state_doc.get("days"), dict) else {}
+        today_comp_map = {}
+        if competition and isinstance(days_map.get(today_utc), dict):
+            comp_day = days_map[today_utc].get(competition)
+            if isinstance(comp_day, dict):
+                today_comp_map = comp_day
+        inflight_root = pool_state_doc.get("type_c_inflight") if isinstance(pool_state_doc.get("type_c_inflight"), dict) else {}
+        inflight_comp = inflight_root.get(competition) if (competition and isinstance(inflight_root.get(competition), dict)) else {}
+
+        result: List[Dict[str, Any]] = []
+        for owner, row in sorted(entries.items(), key=lambda kv: (1 if kv[1]["is_main"] else 0, kv[1]["priority"], kv[0])):
+            used_today = 0
+            if competition:
+                acct_day_file = self.gen2_state_dir / "_kaggle-accounts" / competition / owner / f"{today_utc}.json"
+                if acct_day_file.is_file():
+                    day_doc = _read_json_safe(acct_day_file)
+                    if isinstance(day_doc, dict):
+                        used_today = max(used_today, len(day_doc))
+            alias = row["alias"]
+            ps_entry = today_comp_map.get(alias) or today_comp_map.get(owner) or {}
+            exhausted = bool(ps_entry.get("exhausted")) if isinstance(ps_entry, dict) else False
+            ineligible = bool(ps_entry.get("ineligible")) if isinstance(ps_entry, dict) else False
+            claims = ps_entry.get("claims") if isinstance(ps_entry, dict) and isinstance(ps_entry.get("claims"), dict) else {}
+            used_today = max(used_today, len(claims))
+
+            inf_entry = inflight_comp.get(alias) or inflight_comp.get(owner) or {}
+            inflight_count = len(inf_entry) if isinstance(inf_entry, dict) else 0
+
+            eff_limit = max(1, int(daily_limit or 5))
+            remaining = 0 if exhausted else max(0, eff_limit - used_today)
+            if row["excluded_for_competition"] or ineligible or not row["enabled"]:
+                status = "ineligible"
+            elif exhausted or remaining <= 0:
+                status = "exhausted"
+            elif inflight_count > 0:
+                status = "inflight"
+            else:
+                status = "ready"
+
+            result.append(
+                {
+                    "account": owner,
+                    "alias": alias,
+                    "role": row["role"],
+                    "is_main": row["is_main"],
+                    "enabled": row["enabled"],
+                    "priority": row["priority"],
+                    "daily_limit": eff_limit,
+                    "used_today": used_today,
+                    "remaining_today": remaining,
+                    "inflight_count": inflight_count,
+                    "status": status,
+                    "in_task_accounts_file": bool(row["in_task_accounts_file"]),
+                }
+            )
+        return result
+
+    # ── Service, Image & Python Probing ──────────────────────────────────────
+
+    def _probe_python(self, py_path: Path) -> Dict[str, Any]:
+        key = str(py_path)
+        now = self._clock()
+        with self._lock:
+            cached = self._python_probe_cache.get(key)
+            if cached and (now - cached[0]) < 120.0:
+                return dict(cached[1])
+        res = _probe_python_binary(py_path, self._runner)
+        with self._lock:
+            self._python_probe_cache[key] = (now, res)
+        return dict(res)
+
+    def _probe_systemd_user(self) -> Dict[str, Any]:
+        try:
+            proc = self._runner(["systemctl", "--user", "is-system-running"], timeout=3.0)
+            lines = [ln.strip() for ln in (proc.stdout or proc.stderr or "").splitlines() if ln.strip()]
+            label = lines[0] if lines else "unknown"
+            ok = label in {"running", "degraded", "starting"}
+            return {"ok": ok, "state": label}
+        except Exception as exc:
+            return {"ok": False, "state": "unavailable", "error": str(exc)[:120]}
+
+    @staticmethod
+    def _inspect_env_var_names(path: Path) -> set[str]:
+        """Read ONLY variable names (left of '=') from a `.env` file; never store or return values."""
+        names: set[str] = set()
+        try:
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                if "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                k = k.strip()
+                v_clean = v.strip().strip('"').strip("'").strip()
+                if k and v_clean:
+                    names.add(k)
+        except OSError:
+            pass
+        return names
+
+    def _discover_env_profiles(self) -> Dict[str, Dict[str, Any]]:
+        """Discover whitelisted `.env` profiles by safe ID and variable-name role (never reads/returns secret values)."""
+        profiles: Dict[str, Dict[str, Any]] = {}
+        for root, group in ((self.secrets_dir, "rsi-secrets"), (self.ppt_secrets_dir, "ppt-darvin")):
+            if not root.is_dir():
+                continue
+            for p in sorted(root.glob("*.env")):
+                resolved = _safe_resolve_under(p, [root], expect="file")
+                if resolved is None:
+                    continue
+                pid = p.stem if group == "rsi-secrets" else f"{group}-{p.stem}"
+                var_names = self._inspect_env_var_names(resolved)
+                has_model_gateway = bool("RSI_MODEL_BASE_URL" in var_names and (var_names & _GW_KEY_VARS))
+                has_search_keys = bool(var_names & _SEARCH_KEY_VARS)
+                roles: List[str] = []
+                if has_model_gateway:
+                    roles.append("gateway")
+                if has_search_keys:
+                    roles.append("search")
+                if "PPT_AGENT_BASE_URL" in var_names:
+                    roles.append("service")
+                role_tag = "+".join(roles) if roles else group
+                profiles[pid] = {
+                    "id": pid,
+                    "label": f"{pid} ({role_tag})",
+                    "group": group,
+                    "roles": roles,
+                    "has_model_gateway": has_model_gateway,
+                    "has_search_keys": has_search_keys,
+                    "path": resolved,
+                    "exists": True,
+                }
+        return profiles
+
+    def _discover_image_receipts(self) -> Dict[str, Dict[str, Any]]:
+        """Discover verified image receipts distinctly for `full`, `vllm`, and `office`."""
+        receipts: Dict[str, Dict[str, Any]] = {}
+        if not self.gen2_images_dir.is_dir():
+            return receipts
+
+        # 1. full: gen2-dev-full-*.json
+        full_cands = [
+            p
+            for p in self.gen2_images_dir.glob("gen2-dev-full-*.json")
+            if _safe_resolve_under(p, [self.gen2_images_dir], expect="file") is not None
+        ]
+        if full_cands:
+            newest = max(full_cands, key=lambda p: p.stat().st_mtime).resolve()
+            doc = _read_json_safe(newest) or {}
+            receipts["full"] = {
+                "profile": "full",
+                "label": "full (gen2-dev:full 标准全量镜像)",
+                "tag": str(doc.get("tag") or "gen2-dev:full"),
+                "image_id": str(doc.get("image_id") or ""),
+                "receipt_path": newest,
+            }
+
+        # 2. vllm: gen2-dev-vllm-*.json (only if receipt exists)
+        vllm_cands = [
+            p
+            for p in self.gen2_images_dir.glob("gen2-dev-vllm-*.json")
+            if _safe_resolve_under(p, [self.gen2_images_dir], expect="file") is not None
+        ]
+        if vllm_cands:
+            newest = max(vllm_cands, key=lambda p: p.stat().st_mtime).resolve()
+            doc = _read_json_safe(newest) or {}
+            receipts["vllm"] = {
+                "profile": "vllm",
+                "label": "vllm (gen2-dev:vllm 推理镜像)",
+                "tag": str(doc.get("tag") or "gen2-dev:vllm"),
+                "image_id": str(doc.get("image_id") or ""),
+                "receipt_path": newest,
+            }
+
+        # 3. office: gen2-dev-office/BUILD_RECEIPT.json
+        office_receipt = self.gen2_images_dir / "gen2-dev-office" / "BUILD_RECEIPT.json"
+        resolved_office = _safe_resolve_under(office_receipt, [self.gen2_images_dir], expect="file")
+        if resolved_office is not None:
+            doc = _read_json_safe(resolved_office) or {}
+            img_meta = doc.get("image") if isinstance(doc.get("image"), dict) else {}
+            receipts["office"] = {
+                "profile": "office",
+                "label": "office (gen2-dev:office 文档/PPT专用)",
+                "tag": str(img_meta.get("tag") or doc.get("tag") or "gen2-dev:office"),
+                "image_id": str(img_meta.get("image_id") or doc.get("image_id") or ""),
+                "receipt_path": resolved_office,
+            }
+
+        return receipts
+
+    def _discover_readonly_briefs(
+        self,
+        competition: str,
+        gen2_runs: Sequence[Dict[str, Any]] = (),
+        *,
+        line: str = "kaggle",
+    ) -> List[Dict[str, Any]]:
+        """Discover strictly read-only published U-Local `DEV_BRIEF_NEXT.md` files (NEVER contract DEV_BRIEF.md or work/ drafts).
+
+        Strictly whitelists ONLY `<output_root>/<run_id>/u-local/DEV_BRIEF_NEXT.md` (Scheme A) and
+        `<output_root>/<run_id>/DEV_BRIEF_NEXT.md`, acquires shared `LOCK_SH` on `.u-local.publish.lock`
+        when present, and strictly matches `(run_id, competition/target)` to prevent cross-competition bleed.
+        """
+        briefs: List[Dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        seen_run_digest: set[Tuple[str, str]] = set()
+        comp_tokens = self._competition_tokens(competition)
+        comp_low = (competition or "").strip().lower()
+
+        output_root = self.darvin_output_root if line == "darvin" else self.kaggle_output_root
+        candidates: List[Tuple[Path, Path, bool]] = []  # (file_path, owning_root, is_scheme_a)
+
+        if output_root.is_dir():
+            for p in output_root.glob("*/u-local/DEV_BRIEF_NEXT.md"):
+                candidates.append((p, output_root, True))
+            for p in output_root.glob("*/DEV_BRIEF_NEXT.md"):
+                candidates.append((p, output_root, False))
+
+        # Check discovered historical Gen 2 runs that belong to this line's output root
+        for r in gen2_runs:
+            if not isinstance(r, dict):
+                continue
+            rdir_raw = str(r.get("run_dir") or "").strip()
+            if not rdir_raw:
+                continue
+            rdir = _safe_resolve_under(Path(rdir_raw), [output_root], expect="dir")
+            if rdir is not None and rdir.parent == output_root.resolve():
+                cand_a = rdir / "u-local" / "DEV_BRIEF_NEXT.md"
+                if cand_a.is_file():
+                    candidates.append((cand_a, output_root, True))
+                cand = rdir / "DEV_BRIEF_NEXT.md"
+                if cand.is_file():
+                    candidates.append((cand, output_root, False))
+
+        valid_files: List[Tuple[Path, Path, bool]] = []
+        for cand, owner_root, is_scheme_a in candidates:
+            if cand.name != "DEV_BRIEF_NEXT.md":
+                continue
+            resolved = _safe_resolve_under(cand, [owner_root], expect="file")
+            if resolved is None:
+                continue
+            root_res = owner_root.resolve()
+            rel_parts = resolved.relative_to(root_res).parts
+            # Strictly whitelist published paths only: (<run_id>, "u-local", "DEV_BRIEF_NEXT.md") or (<run_id>, "DEV_BRIEF_NEXT.md")
+            # Explicitly reject any work/ drafts or staging directories!
+            if "work" in rel_parts or any(part.startswith(".") for part in rel_parts):
+                continue
+            if len(rel_parts) == 3:
+                if rel_parts[1] != "u-local" or rel_parts[2] != "DEV_BRIEF_NEXT.md":
+                    continue
+                is_scheme_a = True
+            elif len(rel_parts) == 2:
+                if rel_parts[1] != "DEV_BRIEF_NEXT.md":
+                    continue
+                is_scheme_a = False
+            else:
+                continue
+            valid_files.append((resolved, root_res, is_scheme_a))
+
+        # Deduplicate exact paths & sort newest-first (with Scheme A preferred over identical top-level copy)
+        uniq: Dict[str, Tuple[Path, Path, bool]] = {}
+        for fp, root, is_scheme_a in valid_files:
+            key = str(fp)
+            if key not in uniq or is_scheme_a:
+                uniq[key] = (fp, root, is_scheme_a)
+
+        ordered = sorted(
+            uniq.items(),
+            key=lambda kv: (kv[1][0].stat().st_mtime, 1 if kv[1][2] else 0),
+            reverse=True,
+        )
+
+        def _matches_target_value(val: str) -> bool:
+            s = (val or "").strip().lower()
+            if not s:
+                return False
+            if s == comp_low or s == f"{line}:{comp_low}":
+                return True
+            if ":" in s:
+                s_slug = s.split(":", 1)[1]
+                if s_slug == comp_low:
+                    return True
+            return any(tok in s for tok in comp_tokens)
+
+        for rp, (fp, root, is_scheme_a) in ordered:
+            if rp in seen_paths:
+                continue
+            rel_parts = fp.relative_to(root).parts
+            run_id_name = rel_parts[0]
+            run_dir_p = root / run_id_name
+            lock_p = run_dir_p / ".u-local.publish.lock"
+            lock_fd: Optional[int] = None
+            try:
+                if lock_p.is_file() and not lock_p.is_symlink():
+                    lock_fd = os.open(str(lock_p), os.O_RDONLY)
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+
+                # Structured identity check first: exact (run_id, competition/target) match prevents cross-competition bleed
+                meta_matched: Optional[bool] = None
+                pub_meta_p = run_dir_p / "u-local" / "PUBLISH_META.json"
+                if pub_meta_p.is_file() and not pub_meta_p.is_symlink():
+                    pmeta = _read_json_safe(pub_meta_p) or {}
+                    p_rid = str(pmeta.get("run_id") or "").strip()
+                    if p_rid and p_rid != run_id_name:
+                        continue
+                    p_targets = [
+                        str(pmeta.get("competition") or ""),
+                        str(pmeta.get("target_slug") or ""),
+                        str(pmeta.get("target_id") or ""),
+                    ]
+                    if any(x.strip() for x in p_targets):
+                        meta_matched = any(_matches_target_value(x) for x in p_targets)
+
+                if meta_matched is None:
+                    urep_p = run_dir_p / "u-local" / "U_REPORT.json"
+                    if urep_p.is_file() and not urep_p.is_symlink():
+                        udoc = _read_json_safe(urep_p) or {}
+                        u_rid = str(udoc.get("run_id") or "").strip()
+                        if u_rid and u_rid != run_id_name:
+                            continue
+                        if udoc.get("status") not in (None, "ok", "degraded"):
+                            continue
+                        u_comp = str(udoc.get("competition") or udoc.get("task") or "").strip()
+                        if u_comp and u_comp.lower() not in ("kaggle", "darvin"):
+                            meta_matched = _matches_target_value(u_comp)
+
+                if meta_matched is None:
+                    judge_p = self.gen2_state_dir / run_id_name / "JUDGE.json"
+                    if judge_p.is_file() and not judge_p.is_symlink():
+                        jdoc = _read_json_safe(judge_p) or {}
+                        j_comp = str(
+                            ((jdoc.get("kaggle") or {}).get("competition") if isinstance(jdoc.get("kaggle"), dict) else "")
+                            or ((jdoc.get("darvin") or {}).get("slug") if isinstance(jdoc.get("darvin"), dict) else "")
+                            or ((jdoc.get("word") or {}).get("slug") if isinstance(jdoc.get("word"), dict) else "")
+                        ).strip()
+                        if j_comp:
+                            meta_matched = _matches_target_value(j_comp)
+
+                if meta_matched is False:
+                    continue
+                if meta_matched is None:
+                    # Fallback strictly on run_id directory name (NEVER loose body text matching!)
+                    if not _matches_target_value(run_id_name):
+                        continue
+
+                content_bytes = fp.read_bytes()
+                if not content_bytes.strip():
+                    continue
+                content_digest = hashlib.sha256(content_bytes).hexdigest()[:16]
+                st = fp.stat()
+            except OSError:
+                continue
+            finally:
+                if lock_fd is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+
+            run_bucket = run_id_name
+            if content_digest and (run_bucket, content_digest) in seen_run_digest:
+                continue
+            if content_digest:
+                seen_run_digest.add((run_bucket, content_digest))
+            seen_paths.add(rp)
+            rel = str(fp.relative_to(root))
+            bid = "u-brief:" + hashlib.sha1(rel.encode("utf-8")).hexdigest()[:10]
+            prefix = "Scheme A U-Local 续跑简报" if is_scheme_a else "U-Local 续跑简报"
+            briefs.append(
+                {
+                    "id": bid,
+                    "label": f"{prefix} · {rel} ({st.st_size} B)",
+                    "kind": "u_local_scheme_a" if is_scheme_a else "u_local_next",
+                    "source_label": rel,
+                    "path": fp,
+                    "owner_root": root,
+                    "mtime": st.st_mtime,
+                    "size_bytes": st.st_size,
+                }
+            )
+        return briefs
+
+    @staticmethod
+    def _competition_tokens(competition: str) -> List[str]:
+        low = (competition or "").strip().lower()
+        tokens = [low]
+        if "quantum" in low:
+            tokens.extend(["quantum", "google-verifiable-quantum-circuit-compilation"])
+        if "name-that-llm" in low or "ntl" in low:
+            tokens.extend(["ntl", "name-that-llm"])
+        if "enveda" in low or "casmi" in low:
+            tokens.extend(["enveda", "casmi"])
+        if "word" in low:
+            tokens.extend(["word_delivery", "word-delivery", "word-docx-dev", "word-dr"])
+        if "ppt" in low or "322" in low:
+            tokens.extend(["ppt322", "ppt-322"])
+        for slug in ("obstacle270", "action314", "vop294", "face255", "asr277"):
+            if slug in low:
+                tokens.append(slug)
+        return list(dict.fromkeys(t for t in tokens if t))
+
+
+    def _discover_resumable_runs(
+        self,
+        line: str,
+        competition_or_slug: str,
+        *,
+        gen2_runs: Sequence[Dict[str, Any]] = (),
+        sd_states: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Discover strictly eligible non-sealed, writer-exited runs with intact frozen policy."""
+        out: List[Dict[str, Any]] = []
+        if not self.gen2_state_dir.is_dir():
+            return out
+        low_target = competition_or_slug.lower()
+        gen2_by_id = {str(r.get("run_id") or ""): r for r in gen2_runs if isinstance(r, dict)}
+
+        for child in sorted(self.gen2_state_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if child.is_symlink() or not child.is_dir() or child.name.startswith("_") or child.name.startswith("."):
+                continue
+            run_doc = _read_json_safe(child / "RUN.json")
+            if not run_doc:
+                continue
+            judge_doc = _read_json_safe(child / "JUDGE.json") or {}
+            task_kind = str(judge_doc.get("task") or "").lower()
+            if line == "kaggle":
+                if task_kind != "kaggle":
+                    continue
+                k_comp = str(((judge_doc.get("kaggle") or {}).get("competition")) or "").lower()
+                if k_comp != low_target:
+                    continue
+            elif line == "darvin":
+                if task_kind != "darvin":
+                    continue
+                d_slug = str(((judge_doc.get("darvin") or {}).get("slug")) or "").lower()
+                if d_slug != low_target and low_target not in child.name.lower():
+                    continue
+            else:
+                continue
+
+            assessed = self._assess_run_state(
+                child.name,
+                gen2_run=gen2_by_id.get(child.name),
+                sd_states=sd_states,
+            )
+            if assessed is None or not assessed["can_resume"]:
+                continue
+
+            launch_policy = _read_json_safe(child / "LAUNCH_POLICY.json")
+            host_snapshot = run_doc.get("host_snapshot") if isinstance(run_doc.get("host_snapshot"), dict) else None
+            snap_script: Optional[Path] = None
+            if host_snapshot and host_snapshot.get("snapshot_path"):
+                cand_snap = Path(str(host_snapshot["snapshot_path"])) / "scripts/gen2_run.py"
+                resolved_snap = _safe_resolve_under(cand_snap, [Path(assessed["run_dir"])], expect="file")
+                if resolved_snap is None:
+                    # Frozen snapshot referenced in RUN.json is missing/drifted -> exclude from resumable
+                    continue
+                snap_script = resolved_snap
+
+            kind_label = "基于此轮新建延续目录 (New Continuation)" if assessed["resume_kind"] == "new_continuation" else "原地续跑"
+            out.append(
+                {
+                    "run_id": child.name,
+                    "run_dir": assessed["run_dir"],
+                    "private_dir": str(child.resolve()),
+                    "phase": assessed["phase"],
+                    "worker": run_doc.get("host"),
+                    "session_id": run_doc.get("session_id"),
+                    "resumable": True,
+                    "resume_kind": assessed["resume_kind"],
+                    "launch_policy": launch_policy,
+                    "judge_doc": judge_doc,
+                    "snapshot_script": str(snap_script) if snap_script else None,
+                    "label": f"{child.name} ({assessed['phase']}, {run_doc.get('host') or '?'} · {kind_label})",
+                }
+            )
+        return out[:20]
+
+    # ── Target Discovery (Internal Rich Registry) ────────────────────────────
+
+    def _build_internal_registry(
+        self,
+        *,
+        gen2_runs: Sequence[Dict[str, Any]] = (),
+        sd_states: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        env_profiles = self._discover_env_profiles()
+        image_receipts = self._discover_image_receipts()
+        kaggle_py = self.kaggle_repo_dir / ".venv/bin/python"
+        kaggle_script = self.kaggle_repo_dir / "scripts/gen2_run.py"
+        darvin_py = self.darvin_repo_dir / ".venv/bin/python"
+        darvin_script = self.darvin_repo_dir / "darvin_gen2_runner.py"
+
+        # Pre-batch systemd states for all ledger jobs if caller didn't supply them
+        if sd_states is None:
+            with self._lock:
+                unit_names = [
+                    str(j.get("unit_name") or "")
+                    for j in self._jobs[:60]
+                    if j.get("action") == "start" and j.get("unit_name")
+                ]
+            sd_states = self._query_systemd_units_batch(unit_names)
+
+        targets: Dict[str, Dict[str, Any]] = {}
+
+        # Kaggle valid image profiles: intersection of gen2_run IMAGE_PROFILES={"full","vllm"} & discovered receipts
+        kaggle_img_opts = [
+            {"value": k, "label": image_receipts[k]["label"]}
+            for k in ("full", "vllm")
+            if k in image_receipts
+        ] or [{"value": "full", "label": "full (gen2-dev:full · 缺少本地回执)"}]
+
+        # ── 1. Kaggle Gen 2 Targets from ~/.local/state/gen2-tasks/* ─────────
+        by_comp: Dict[str, List[Tuple[Path, Dict[str, Any]]]] = {}
+        if self.kaggle_tasks_dir.is_dir():
+            for td in sorted(self.kaggle_tasks_dir.iterdir()):
+                resolved_td = _safe_resolve_under(td, [self.kaggle_tasks_dir], expect="dir")
+                if resolved_td is None:
+                    continue
+                contract_p = _safe_resolve_under(resolved_td / "kaggle_contract.json", [resolved_td], expect="file")
+                if contract_p is None:
+                    continue
+                doc = _read_json_safe(contract_p)
+                if not doc or not doc.get("competition"):
+                    continue
+                comp = str(doc["competition"]).strip()
+                by_comp.setdefault(comp, []).append((resolved_td, doc))
+
+        for comp, items in sorted(by_comp.items()):
+            items_sorted = sorted(
+                items,
+                key=lambda x: (x[0].stat().st_mtime, _natural_sort_key(x[0].name)),
+                reverse=True,
+            )
+            latest_dir, latest_doc = items_sorted[0]
+            tid = f"kaggle:{comp}"
+
+            plat_doc = _read_json_safe(latest_dir / "platform_config.json") or {}
+            acct_policy = latest_doc.get("account_policy") if isinstance(latest_doc.get("account_policy"), dict) else {}
+            selected_acct = str(acct_policy.get("selected_account") or "").strip().lower()
+            allowed_accts = [str(x).strip().lower() for x in (plat_doc.get("allowed_accounts") or []) if str(x).strip()]
+            main_account_conflict = (
+                selected_acct == _KAGGLE_MAIN_ACCOUNT
+                or _KAGGLE_MAIN_ACCOUNT in allowed_accts
+            )
+            task_accts_file = Path(str(plat_doc["accounts_file"])) if plat_doc.get("accounts_file") else None
+            daily_limit = int(acct_policy.get("daily_limit") or 5)
+            account_pool = self._discover_kaggle_accounts(
+                competition=comp,
+                task_accounts_file=task_accts_file,
+                daily_limit=daily_limit,
+            )
+
+            startpoints: List[Dict[str, Any]] = []
+            for idx, (td, doc) in enumerate(items_sorted):
+                t0_score = doc.get("t0_dev_score")
+                score_note = f" · T0={t0_score:.5g}" if isinstance(t0_score, (int, float)) else ""
+                gpu_doc = doc.get("gpu") if isinstance(doc.get("gpu"), dict) else {}
+                mb_doc = doc.get("model_budget") if isinstance(doc.get("model_budget"), dict) else {}
+                pricing_doc = mb_doc.get("pricing") if isinstance(mb_doc.get("pricing"), dict) else {}
+                eff_model = str(pricing_doc.get("model") or doc.get("model") or "gpt-6.2-astra")
+                online_tools = [str(x) for x in (doc.get("online_tools") or []) if isinstance(x, str)]
+                ban_reason = _contract_forbids_platform_submission(doc, td / "rules.md")
+                startpoints.append(
+                    {
+                        "id": f"task:{td.name}",
+                        "label": f"{td.name}{' (最新热继承契约)' if idx == 0 else ''}{score_note}",
+                        "kind": "kaggle_task_contract",
+                        "startpoint_kind": "history_carryover",
+                        "task_dir": str(td),
+                        "contract_path": str(td / "kaggle_contract.json"),
+                        "platform_config_path": str(td / "platform_config.json"),
+                        "rules_path": str(td / "rules.md"),
+                        "t0_dev_score": t0_score,
+                        "round_id": doc.get("round_id") or td.name,
+                        "auth_mode": str(doc.get("auth_mode") or "subscription"),
+                        "pi_api": str(doc.get("pi_api") or "openai-responses"),
+                        "model": eff_model,
+                        "submission_deadline": doc.get("submission_deadline"),
+                        "min_free_gib": float(gpu_doc.get("min_free_gib") or 16),
+                        "gpu_count": int(gpu_doc.get("gpu_count") or 1),
+                        "online_tools": online_tools,
+                        "platform_submissions_disabled": ban_reason is not None,
+                        "platform_submissions_disabled_reason": ban_reason,
+                        "has_valid_seed": True,
+                    }
+                )
+            # Clean greenfield seed entry: bind a REAL independent read-only skeleton dir + structured public data allowlist
+            warm_sp_id = startpoints[0]["id"]
+            clean_sp_id = f"clean:{latest_dir.name}"
+            latest_sp = startpoints[0]
+            t0_entry_name = str(latest_doc.get("t0_entry") or "candidate.py").strip() or "candidate.py"
+            clean_seed_dir = self._ensure_kaggle_clean_seed(comp, t0_entry_name)
+            carryover_toks = (
+                "carryover", "pre-pause", "prior", "history", "prev-round",
+                "archive", "checkpoint", "warm", "resume", "solution", "baseline",
+            )
+            raw_ro = latest_doc.get("readonly") if isinstance(latest_doc.get("readonly"), dict) else {}
+            clean_public_allowlist = sorted(
+                str(k)
+                for k, v in raw_ro.items()
+                if not any(tok in f"{k} {Path(str(v)).name}".lower() for tok in carryover_toks)
+            )
+            startpoints.append(
+                {
+                    "id": clean_sp_id,
+                    "label": (
+                        f"干净绿地种子 · {comp} (clean_skeleton · 物理隔离骨架)"
+                        if clean_seed_dir is not None
+                        else f"缺少独立绿地骨架 · {latest_dir.name} (绿地模式不可发车 · fail-closed)"
+                    ),
+                    "kind": "kaggle_clean_seed",
+                    "startpoint_kind": "clean_skeleton" if clean_seed_dir is not None else "missing_clean_skeleton",
+                    "startpoint_path": str(clean_seed_dir) if clean_seed_dir is not None else None,
+                    "has_valid_seed": clean_seed_dir is not None,
+                    "public_data_allowlist": clean_public_allowlist,
+                    "task_dir": latest_sp["task_dir"],
+                    "contract_path": latest_sp["contract_path"],
+                    "platform_config_path": latest_sp["platform_config_path"],
+                    "rules_path": latest_sp["rules_path"],
+                    "t0_dev_score": None,
+                    "round_id": f"{latest_dir.name}-clean",
+                    "auth_mode": latest_sp["auth_mode"],
+                    "pi_api": latest_sp["pi_api"],
+                    "model": latest_sp["model"],
+                    "submission_deadline": latest_sp["submission_deadline"],
+                    "min_free_gib": latest_sp["min_free_gib"],
+                    "gpu_count": latest_sp["gpu_count"],
+                    "online_tools": list(latest_sp["online_tools"]),
+                    "platform_submissions_disabled": bool(latest_sp["platform_submissions_disabled"]),
+                    "platform_submissions_disabled_reason": latest_sp["platform_submissions_disabled_reason"],
+                }
+            )
+
+            briefs = self._discover_readonly_briefs(comp, gen2_runs=gen2_runs)
+            resumable = self._discover_resumable_runs("kaggle", comp, gen2_runs=gen2_runs, sd_states=sd_states)
+            tree_path = _safe_resolve_under(self.kaggle_memory_dir / comp / "TREE.md", [self.kaggle_memory_dir], expect="file")
+            mb = latest_doc.get("model_budget") if isinstance(latest_doc.get("model_budget"), dict) else {}
+            gpu_cfg = latest_doc.get("gpu") if isinstance(latest_doc.get("gpu"), dict) else {}
+            default_sub_model = str(mb.get("subagent_model") or "phanrouter-PR-O-6.2-sol")
+            default_sub_cost = float(mb.get("subagent_max_cost_usd") or 250.0)
+            default_sub_prof = "rsi-lab-kaggle-provider" if "rsi-lab-kaggle-provider" in env_profiles else (next(iter(env_profiles), ""))
+            comp_type = str(latest_doc.get("type") or "type_c")
+            task_timeouts = _resolve_task_timeouts(comp, "kaggle")
+            default_score_timeout = task_timeouts["score_timeout"]
+            default_delivery_timeout = task_timeouts["delivery_timeout"]
+            non_main_test_accts = [
+                a for a in ([selected_acct] if selected_acct else []) + allowed_accts
+                if a and a != _KAGGLE_MAIN_ACCOUNT
+            ]
+            default_test_accounts: List[str] = []
+            for a in non_main_test_accts:
+                if a not in default_test_accounts:
+                    default_test_accounts.append(a)
+            latest_ban_reason = latest_sp.get("platform_submissions_disabled_reason")
+            platform_disabled_latest = bool(latest_sp.get("platform_submissions_disabled"))
+            default_enable_platform = (
+                bool(default_test_accounts)
+                and (not main_account_conflict)
+                and (not platform_disabled_latest)
+                and ("enveda" not in comp.lower())
+            )
+            contract_min_free = float(gpu_cfg.get("min_free_gib") or 16)
+            contract_auth_mode = str(latest_doc.get("auth_mode") or "subscription")
+            online_tools_latest = [str(x) for x in (latest_doc.get("online_tools") or []) if isinstance(x, str)]
+            web_search_auth_latest = "web_search" in online_tools_latest
+            default_search_prof = (
+                "rsi-lab-provider"
+                if (web_search_auth_latest and "rsi-lab-provider" in env_profiles and env_profiles["rsi-lab-provider"].get("has_search_keys"))
+                else next(
+                    (pid for pid, p in env_profiles.items() if web_search_auth_latest and p.get("has_search_keys")),
+                    "none",
+                )
+            )
+            default_sub_prof = (
+                "rsi-lab-kaggle-provider"
+                if ("rsi-lab-kaggle-provider" in env_profiles and env_profiles["rsi-lab-kaggle-provider"].get("has_model_gateway"))
+                else next(
+                    (pid for pid, p in env_profiles.items() if p.get("has_model_gateway")),
+                    "",
+                )
+            )
+
+            defaults: Dict[str, Any] = {
+                "start_mode": "warm",
+                "startpoint_id": warm_sp_id,
+                "resume_run_id": resumable[0]["run_id"] if resumable else "",
+                "dev_brief_id": "none",
+                "tree_enabled": tree_path is not None,
+                "tree_writeback_enabled": tree_path is not None,
+                "isolate_cache": False,
+                "run_label": "",
+                "image_profile": kaggle_img_opts[0]["value"],
+                "seconds": 21600,
+                "seal_buffer": int(latest_doc.get("seal_buffer_sec") or 1800),
+                "early_finish": "deny",
+                "subagent_max_cost_usd": default_sub_cost,
+                "score_timeout": default_score_timeout,
+                "delivery_timeout": default_delivery_timeout,
+                "eval_concurrency": 1,
+                "crash_limit": 2,
+                "worker": "auto",
+                "gpu_borrow_mode": "dedicated",
+                "gpu_borrow_allow_idle_serving": False,
+                "gpu_enabled": True,
+                "gpus": int(gpu_cfg.get("gpu_count") or 1),
+                "gpu_indices": "",
+                "min_free_gib": int(contract_min_free) if contract_min_free.is_integer() else contract_min_free,
+                "cpus": 16,
+                "memory_gib": 64,
+                "shm_gib": 32 if "enveda" not in comp.lower() else 16,
+                "pids": 1024,
+                "auth_mode": contract_auth_mode,
+                "model": latest_sp["model"],
+                "thinking": "high",
+                "gateway_profile": default_sub_prof,
+                "subagent_enabled": bool(default_sub_model),
+                "subagent_model": default_sub_model,
+                "subagent_upstream": "gateway",
+                "subagent_gateway_profile": default_sub_prof,
+                "subagent_thinking": "high",
+                "quota_policy": "pause",
+                "quota_limit": 0,
+                "vision": "auto",
+                "enable_platform": default_enable_platform,
+                "submission_accounts": list(default_test_accounts) if default_enable_platform else [],
+                "allow_main_account_explicit_ack": False,
+                "l1_search_enabled": web_search_auth_latest,
+                "l1_max_calls_per_run": 50,
+                "search_profile": default_search_prof,
+                "fetch_enabled": True,
+                "paper_enabled": True,
+                "l2_egress_enabled": True,
+                "l2_allow_public": True,
+                "l2_proxy_url": _DEFAULT_PROXY_URL,
+                "l2_allowed_domains": "",
+                "enable_dr": True,
+                "dr_default_provider": "chatgpt",
+                "dr_max_per_run": 2,
+                "dr_max_per_day": 50,
+                "dr_timeout": 2400,
+                "dr_min_remaining": 600,
+                "alt_worker_enabled": True,
+                "alt_worker_max_calls": 3,
+                "post_run_auto_u_local": True,
+                "post_run_notify": True,
+                "frozen_snapshot": "auto",
+                "default_skills": True,
+                "final_slots": 2,
+            }
+
+            supported_keys = [p["key"] for p in _PARAM_SCHEMA_LIST if "kaggle" in p["lines"]]
+            stop_sem = _stop_semantics_for_line("kaggle")
+            targets[tid] = {
+                "id": tid,
+                "line": "kaggle",
+                "name": comp,
+                "slug": comp,
+                "metric": latest_doc.get("metric"),
+                "competition_type": comp_type,
+                "competition_deadline_utc": latest_doc.get("submission_deadline"),
+                "test_account": selected_acct or (allowed_accts[0] if allowed_accts else None),
+                "main_account_locked": _KAGGLE_MAIN_ACCOUNT,
+                "account_pool": account_pool,
+                "runner_kind": "kaggle_gen2_run",
+                "python_path": kaggle_py,
+                "script_path": kaggle_script,
+                "workdir": self.kaggle_repo_dir,
+                "output_root": self.kaggle_output_root,
+                "image_receipts": image_receipts,
+                "image_profile_options": kaggle_img_opts,
+                "tree_path": tree_path,
+                "startpoints": startpoints,
+                "briefs": briefs,
+                "resumable_runs": resumable,
+                "defaults": defaults,
+                "supported_params": supported_keys,
+                "capabilities": {
+                    "gpu_policy": "required",
+                    "multi_gpu": True,
+                    "max_gpus": 4,
+                    "min_free_gib_floor": contract_min_free,
+                    "supports_dynamic_gpu_borrow": True,
+                    "dynamic_gpu_borrow_reason": None,
+                    "auth_mode_locked": contract_auth_mode,
+                    "web_search_authorized": web_search_auth_latest,
+                    "platform_submissions_disabled": platform_disabled_latest,
+                    "platform_submissions_disabled_reason": latest_ban_reason,
+                    "tree_locked": False,
+                    "vision_can_disable": True,
+                    "supports_host_profile": True,
+                    "supports_greenfield": True,
+                    "supports_resume": True,
+                    "preflight_mode": "host_profile",
+                    "clean_startpoint_id": clean_sp_id,
+                    "warm_startpoint_id": warm_sp_id,
+                    "resume_mode_label": "原地续跑 (--resume · 锁定原策略)",
+                    **stop_sem,
+                },
+            }
+
+        # ── 2. Darvin Gen 2 Targets ──────────────────────────────────────────
+        darvin_manifests: Dict[str, Dict[str, Any]] = {}
+        comp_dir = self.darvin_repo_dir / "competitions"
+        if comp_dir.is_dir():
+            for mf in sorted(comp_dir.glob("*/MANIFEST.yaml")):
+                doc = _read_yaml_safe(mf)
+                if doc:
+                    darvin_manifests[str(doc.get("slug") or mf.parent.name)] = doc
+
+        builtin_darvin_tasks = [
+            {
+                "slug": "obstacle270",
+                "subnet_id": 270,
+                "title": "Darvin Obstacle Distance (#270)",
+                "metric": "dev_obstacle_f1_1m",
+                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-obstacle270-sota4-r01/input/dev"),
+                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-obstacle270-sota4-r01/host-only/DEV_TRUTH.json"),
+                "tree_path": self.darvin_repo_dir / "memory/competitions/obstacle270/TREE.md",
+                "gpu": True,
+            },
+            {
+                "slug": "action314",
+                "subnet_id": 314,
+                "title": "Darvin Action Recognition (#314)",
+                "metric": "dev_stream_macro_f1",
+                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-action314-sota68-jp6-r01/startpoint/dev"),
+                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-action314-sota68-jp6-r01/host-only/DEV_TRUTH.json"),
+                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
+                "gpu": True,
+            },
+            {
+                "slug": "vop294",
+                "subnet_id": 294,
+                "title": "Darvin Open-Vocab Detection (#294)",
+                "metric": "dev_vop_macro_f1",
+                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-vop294-sota51-r01/input"),
+                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-vop294-sota51-r01/host-only/DEV_TRUTH.json"),
+                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
+                "gpu": True,
+            },
+            {
+                "slug": "face255",
+                "subnet_id": 255,
+                "title": "Darvin Face Recognition v2 (#255)",
+                "metric": "dev_face_v2_known_f1",
+                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-face255-v2-r01/input"),
+                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-face255-v2-r01/host-only/DEV_TRUTH.json"),
+                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
+                "gpu": True,
+            },
+            {
+                "slug": "asr277",
+                "subnet_id": 277,
+                "title": "Darvin Multilingual ASR (#277)",
+                "metric": "dev_asr_known238_score",
+                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-asr277-sota35-r01/input"),
+                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-asr277-sota35-r01/host-only/DEV_TRUTH.json"),
+                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
+                "gpu": True,
+            },
+        ]
+
+        gw_candidates = [pid for pid, p in env_profiles.items() if p.get("has_model_gateway")]
+        default_darvin_gw = (
+            "rsi-research-provider"
+            if "rsi-research-provider" in gw_candidates
+            else (
+                "rsi-lab-kaggle-provider"
+                if "rsi-lab-kaggle-provider" in gw_candidates
+                else (gw_candidates[0] if gw_candidates else next(iter(env_profiles), ""))
+            )
+        )
+        default_word_gw = (
+            "rsi-research-provider"
+            if "rsi-research-provider" in gw_candidates
+            else default_darvin_gw
+        )
+        search_candidates = [pid for pid, p in env_profiles.items() if p.get("has_search_keys")]
+        default_darvin_search = (
+            "rsi-lab-provider"
+            if "rsi-lab-provider" in search_candidates
+            else (search_candidates[0] if search_candidates else "none")
+        )
+        darvin_stop_sem = _stop_semantics_for_line("darvin")
+        darvin_local_img_opts = (
+            [{"value": "full", "label": image_receipts["full"]["label"]}]
+            if "full" in image_receipts
+            else [{"value": "full", "label": "full (gen2-dev:full 标准全量镜像)"}]
+        )
+        darvin_office_img_opts = (
+            [{"value": "office", "label": image_receipts["office"]["label"]}]
+            if "office" in image_receipts
+            else [{"value": "office", "label": "office (gen2-dev:office · 缺少本地回执)"}]
+        )
+
+        darvin_v012_toolbox_params = [
+            "default_skills",
+            "l1_search_enabled",
+            "l1_max_calls_per_run",
+            "search_profile",
+            "fetch_enabled",
+            "paper_enabled",
+            "l2_egress_enabled",
+            "l2_allow_public",
+            "l2_proxy_url",
+            "l2_allowed_domains",
+            "enable_dr",
+            "dr_default_provider",
+            "dr_max_per_run",
+            "dr_max_per_day",
+            "dr_timeout",
+            "dr_min_remaining",
+            "alt_worker_enabled",
+            "alt_worker_max_calls",
+            "post_run_auto_u_local",
+        ]
+        darvin_v012_toolbox_defaults: Dict[str, Any] = {
+            "default_skills": True,
+            "l1_search_enabled": default_darvin_search != "none",
+            "l1_max_calls_per_run": 50,
+            "search_profile": default_darvin_search,
+            "fetch_enabled": True,
+            "paper_enabled": True,
+            "l2_egress_enabled": True,
+            "l2_allow_public": True,
+            "l2_proxy_url": _DEFAULT_PROXY_URL,
+            "l2_allowed_domains": "",
+            "enable_dr": True,
+            "dr_default_provider": "chatgpt",
+            "dr_max_per_run": 2,
+            "dr_max_per_day": 50,
+            "dr_timeout": 2400,
+            "dr_min_remaining": 600,
+            "alt_worker_enabled": True,
+            "alt_worker_max_calls": 3,
+            "post_run_auto_u_local": True,
+        }
+
+        darvin_basic_supported = list(
+            dict.fromkeys(
+                [
+                    "start_mode",
+                    "startpoint_id",
+                    "resume_run_id",
+                    "dev_brief_id",
+                    "tree_enabled",
+                    "tree_writeback_enabled",
+                    "isolate_cache",
+                    "run_label",
+                    "image_profile",
+                    "seconds",
+                    "seal_buffer",
+                    "early_finish",
+                    "max_cost_usd",
+                    "max_requests",
+                    "score_timeout",
+                    "delivery_timeout",
+                    "worker",
+                    "gpu_enabled",
+                    "gpu_indices",
+                    "min_free_gib",
+                    "cpus",
+                    "memory_gib",
+                    "shm_gib",
+                    "pids",
+                    "auth_mode",
+                    "model",
+                    "thinking",
+                    "gateway_profile",
+                    "quota_limit",
+                    "vision",
+                    *darvin_v012_toolbox_params,
+                    "post_run_notify",
+                ]
+            )
+        )
+
+        if darvin_script.is_file():
+            for cfg in builtin_darvin_tasks:
+                slug = cfg["slug"]
+                tid = f"darvin:{slug}"
+                mf = darvin_manifests.get(slug) or {}
+                title = str(mf.get("title") or cfg["title"])
+                task_to = _resolve_task_timeouts(slug, "darvin")
+                warm_sp_id = f"darvin-default:{slug}"
+                clean_sp_id = f"darvin-clean:{slug}"
+                dev_dir_p = Path(cfg["dev_dir"])
+                # Resolve real verified startpoint for generic Darvin tasks (never silently emit null or unverified dirs)
+                verified_seed: Optional[Path] = None
+                if slug == "obstacle270" and dev_dir_p.is_dir():
+                    verified_seed = self._ensure_darvin_clean_seed(slug, dev_dir_p)
+                else:
+                    for cand_rel in ("predictions.json", "startpoint/predictions.json", "baseline/predictions.json"):
+                        cand_p = dev_dir_p / cand_rel
+                        if cand_p.is_file() and not cand_p.is_symlink():
+                            verified_seed = cand_p.parent.resolve() if cand_p.parent != dev_dir_p else cand_p.resolve()
+                            break
+                has_seed = verified_seed is not None
+                sp_list = [
+                    {
+                        "id": warm_sp_id,
+                        "label": (
+                            f"{slug} 默认离线开发集起点 (热继承)"
+                            if has_seed
+                            else f"{slug} · 缺少已验证起点，暂不可发车（fail-closed）"
+                        ),
+                        "kind": "darvin_default",
+                        "startpoint_kind": "history_carryover",
+                        "startpoint_path": str(verified_seed) if verified_seed is not None else None,
+                        "has_valid_seed": has_seed,
+                        "dev_dir": str(cfg["dev_dir"]),
+                        "truth_path": str(cfg["truth_path"]),
+                    },
+                    {
+                        "id": clean_sp_id,
+                        "label": (
+                            f"{slug} 干净绿地种子 (clean_skeleton)"
+                            if has_seed
+                            else f"{slug} · 缺少已验证绿地骨架，暂不可发车（fail-closed）"
+                        ),
+                        "kind": "darvin_clean_seed",
+                        "startpoint_kind": "clean_skeleton" if has_seed else "missing_clean_skeleton",
+                        "startpoint_path": str(verified_seed) if verified_seed is not None else None,
+                        "has_valid_seed": has_seed,
+                        "dev_dir": str(cfg["dev_dir"]),
+                        "truth_path": str(cfg["truth_path"]),
+                    },
+                ]
+                d_briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
+                d_resumable = self._discover_resumable_runs("darvin", slug, gen2_runs=gen2_runs, sd_states=sd_states)
+                defaults = {
+                    "start_mode": "warm",
+                    "startpoint_id": warm_sp_id,
+                    "resume_run_id": d_resumable[0]["run_id"] if d_resumable else "",
+                    "dev_brief_id": "none",
+                    "tree_enabled": True,
+                    "tree_writeback_enabled": True,
+                    "isolate_cache": False,
+                    "run_label": "",
+                    "image_profile": "full",
+                    "seconds": 3600,
+                    "seal_buffer": 300,
+                    "early_finish": "deny",
+                    "max_cost_usd": 15.0,
+                    "max_requests": 400,
+                    "score_timeout": task_to["score_timeout"],
+                    "delivery_timeout": task_to["delivery_timeout"],
+                    "worker": "auto",
+                    "gpu_enabled": bool(cfg["gpu"]),
+                    "gpu_indices": "",
+                    "min_free_gib": 16,
+                    "cpus": 8,
+                    "memory_gib": 32,
+                    "shm_gib": 8,
+                    "pids": 512,
+                    "auth_mode": "gateway",
+                    "model": "phanrouter-PR-O-6.2-sol",
+                    "thinking": "medium",
+                    "gateway_profile": default_darvin_gw,
+                    "quota_limit": 0,
+                    "vision": "auto",
+                    **darvin_v012_toolbox_defaults,
+                    "post_run_notify": True,
+                }
+                targets[tid] = {
+                    "id": tid,
+                    "line": "darvin",
+                    "name": title,
+                    "slug": slug,
+                    "subnet_id": cfg["subnet_id"],
+                    "metric": cfg["metric"],
+                    "online_submit_enabled": False,
+                    "runner_kind": "darvin_gen2_local",
+                    "python_path": darvin_py,
+                    "script_path": darvin_script,
+                    "workdir": self.darvin_repo_dir,
+                    "lock_file": self.darvin_repo_dir / "gen2_thin.lock.json",
+                    "output_root": self.darvin_output_root,
+                    "dev_dir": cfg["dev_dir"],
+                    "truth_path": cfg["truth_path"],
+                    "tree_path": cfg["tree_path"],
+                    "image_receipts": image_receipts,
+                    "image_profile_options": darvin_local_img_opts,
+                    "startpoints": sp_list,
+                    "briefs": d_briefs,
+                    "resumable_runs": d_resumable,
+                    "defaults": defaults,
+                    "supported_params": darvin_basic_supported,
+                    "capabilities": {
+                        "gpu_policy": "optional",
+                        "multi_gpu": False,
+                        "max_gpus": 1,
+                        "min_free_gib_floor": 4,
+                        "supports_dynamic_gpu_borrow": False,
+                        "dynamic_gpu_borrow_reason": "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）",
+                        "auth_mode_locked": None,
+                        "early_finish_locked": None,
+                        "web_search_authorized": True,
+                        "supports_l1_search": True,
+                        "supports_fetch": True,
+                        "supports_paper": True,
+                        "supports_l2_egress": True,
+                        "supports_l3_dr": True,
+                        "supports_alt_worker": True,
+                        "supports_default_skills": True,
+                        "supports_auto_u_local": True,
+                        "tree_locked": False,
+                        "vision_can_disable": True,
+                        "supports_host_profile": True,
+                        "supports_greenfield": True,
+                        "supports_resume": True,
+                        "preflight_mode": "host_profile",
+                        "clean_startpoint_id": clean_sp_id,
+                        "warm_startpoint_id": warm_sp_id,
+                        "resume_mode_label": "原地续跑 (--resume · 锁定原策略)",
+                        **darvin_stop_sem,
+                    },
+                }
+
+
+        # 2b/2c. Specialized Darvin targets loaded declaratively from darvin-rsi/boards/launcher_targets.yaml
+        self._register_specialized_darvin_targets(
+            targets=targets,
+            darvin_py=darvin_py,
+            default_darvin_gw=default_darvin_gw,
+            default_word_gw=default_word_gw,
+            image_receipts=image_receipts,
+            darvin_office_img_opts=darvin_office_img_opts,
+            darvin_v012_toolbox_params=darvin_v012_toolbox_params,
+            darvin_v012_toolbox_defaults=darvin_v012_toolbox_defaults,
+            darvin_stop_sem=darvin_stop_sem,
+            gen2_runs=gen2_runs,
+            sd_states=sd_states,
+        )
+
+        return {
+            "targets": targets,
+            "env_profiles": env_profiles,
+            "image_receipts": image_receipts,
+            "gen2_runs": list(gen2_runs),
+            "sd_states": sd_states,
+        }
+
+    # ── Declarative Darvin Specialized Targets Manifest ──────────────────────
+
+    def _darvin_manifest_allowed_roots(self) -> List[Path]:
+        return [self.darvin_workspace_root, self.darvin_repo_dir]
+
+    def _resolve_manifest_path(
+        self,
+        raw: Any,
+        *,
+        base_dir: Path,
+        allowed_roots: Sequence[Path],
+        expect: Optional[str] = None,
+    ) -> Optional[Path]:
+        if not isinstance(raw, str):
+            return None
+        s = raw.strip()
+        if not s or _has_unsafe_path_syntax(s):
+            return None
+        cand = Path(s)
+        if not cand.is_absolute():
+            cand = base_dir / cand
+        return _safe_resolve_under(cand, allowed_roots, expect=expect, allow_dot_segments=False)
+
+    def _trusted_python_runtime_roots(self) -> Tuple[Path, ...]:
+        home = Path.home()
+        return (
+            Path("/usr/bin"), Path("/usr/local/bin"), Path("/home/zengzhitao/miniconda3"),
+            home / "miniconda3", home / "anaconda3", home / ".local/share/uv/python",
+            Path("/opt"), Path("/mnt/zt/local/runtimes/python-toolchains"),
+        )
+
+    def _resolve_manifest_venv_python(self, raw: Any) -> Tuple[str, Optional[Path]]:
+        """Validate venv python under allowed Darvin workspace roots (returns status: ok/missing/invalid)."""
+        if not isinstance(raw, str) or not raw.strip() or _has_unsafe_path_syntax(raw.strip()):
+            return "invalid", None
+        s = raw.strip()
+        cand = Path(s) if Path(s).is_absolute() else (self.darvin_workspace_root / s)
+        if not cand.exists() and not cand.is_symlink():
+            return "missing", None
+        if not _PY_BASENAME_RE.match(cand.name) or cand.parent.name != "bin":
+            return "invalid", None
+        parts = cand.parts
+        allowed_roots = self._darvin_manifest_allowed_roots()
+        dot_idx = next((i for i, p in enumerate(parts) if p.startswith(".") and p not in (".", "..")), None)
+        if dot_idx is not None and dot_idx > 0:
+            workdir_cand = Path(*parts[:dot_idx])
+            if _safe_resolve_under(workdir_cand, allowed_roots, expect="dir", allow_dot_segments=False) is None:
+                return "invalid", None
+            cur = workdir_cand
+            for seg in parts[dot_idx:-1]:
+                cur = cur / seg
+                if cur.is_symlink() or not cur.is_dir():
+                    return "invalid", None
+            venv_dir = cand.parent.parent.resolve()
+        else:
+            parent_ok = _safe_resolve_under(cand.parent, allowed_roots, expect="dir", allow_dot_segments=False)
+            if parent_ok is None:
+                return "invalid", None
+            venv_dir = parent_ok.parent.resolve()
+        try:
+            target_real = cand.resolve(strict=True)
+        except OSError:
+            return "invalid", None
+        if not target_real.is_file() or not os.access(target_real, os.X_OK):
+            return "invalid", None
+        if target_real.is_relative_to(venv_dir):
+            return ("ok", cand) if _PY_BASENAME_RE.match(target_real.name) else ("invalid", None)
+        if not _PY3_BASENAME_RE.match(target_real.name):
+            return "invalid", None
+        for root in self._trusted_python_runtime_roots():
+            try:
+                r_root = root.resolve()
+            except OSError:
+                continue
+            if root in (Path("/usr/bin"), Path("/usr/local/bin")):
+                if target_real.parent == r_root:
+                    return "ok", cand
+            elif target_real.is_relative_to(r_root):
+                return "ok", cand
+        return "invalid", None
+
+    def _resolve_manifest_dev_dir(self, raw: Any) -> Tuple[bool, Optional[Path]]:
+        """Validate optional external dev_dir (rejecting traversal/escaping symlinks; allowing unmounted disk3 in tests)."""
+        if raw is None or raw == "":
+            return True, None
+        if not isinstance(raw, str):
+            return False, None
+        s = raw.strip()
+        if _has_unsafe_path_syntax(s):
+            return False, None
+        allowed = [
+            self.darvin_workspace_root,
+            self.darvin_repo_dir,
+            self.darvin_output_root,
+            Path("/mnt/disk3/zengzhitao/darvin-rsi"),
+        ]
+        cand = Path(s) if Path(s).is_absolute() else (self.darvin_workspace_root / s)
+        if cand.exists() or cand.is_symlink():
+            resolved = _safe_resolve_under(cand, allowed, expect="dir", allow_dot_segments=False)
+            return (resolved is not None), resolved
+        # Path does not exist on this host (e.g. unit-test fixture without /mnt/disk3): verify lexical containment
+        norm_cand = Path(os.path.normpath(str(cand)))
+        for root in allowed:
+            try:
+                norm_cand.relative_to(Path(os.path.normpath(str(root))))
+                return True, norm_cand
+            except ValueError:
+                continue
+        return False, None
+
+    def _load_darvin_targets_manifest(self) -> List[Dict[str, Any]]:
+        """Load declarative specialized Darvin target entries from launcher_targets.yaml (fail-closed per entry)."""
+        manifest_path = self.darvin_targets_manifest or (self.darvin_repo_dir / "boards" / "launcher_targets.yaml")
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return []
+        doc = _read_yaml_safe(manifest_path)
+        if not isinstance(doc, dict) or doc.get("schema_version") != _DARVIN_MANIFEST_SCHEMA_VERSION:
+            return []
+        entries = doc.get("targets")
+        if not isinstance(entries, list):
+            return []
+        return [e for e in entries if isinstance(e, dict)]
+
+    def _discover_word_sealed_champions(
+        self,
+        *,
+        glob_pattern: str,
+        required_files: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        """Discover sealed Word Delivery champions attested by private RUN.json + Host receipt + artifact SHA."""
+        out: List[Dict[str, Any]] = []
+        if not self.darvin_output_root.is_dir():
+            return out
+        try:
+            word_runs = sorted(
+                [p for p in self.darvin_output_root.glob(glob_pattern) if p.is_dir() and not p.is_symlink()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return out
+        seen_champ_shas: set[str] = set()
+        for wr in word_runs:
+            try:
+                priv_run_p = _safe_resolve_under(
+                    self.gen2_state_dir / wr.name / "RUN.json",
+                    [self.gen2_state_dir],
+                    expect="file",
+                    allow_dot_segments=False,
+                )
+                if priv_run_p is None:
+                    continue
+                run_doc = _read_json_safe(priv_run_p) or {}
+                if run_doc.get("phase") != "sealed" or not run_doc.get("writer_exited_at"):
+                    continue
+                host_rec_p = _safe_resolve_under(
+                    self.gen2_state_dir / wr.name / "host" / "FINAL_SELECTION_RECEIPT.json",
+                    [self.gen2_state_dir],
+                    expect="file",
+                    allow_dot_segments=False,
+                )
+                if host_rec_p is None:
+                    continue
+                pub_rec_p = _safe_resolve_under(wr / "FINAL_SELECTION_RECEIPT.json", [self.darvin_output_root], expect="file")
+                hdoc = _read_json_safe(host_rec_p) or {}
+                pdoc = (_read_json_safe(pub_rec_p) or {}) if pub_rec_p is not None else {}
+                refs = hdoc.get("refs") if isinstance(hdoc.get("refs"), list) else []
+                seats = hdoc.get("seats") if isinstance(hdoc.get("seats"), dict) else {}
+                art_shas = hdoc.get("artifact_sha256s") if isinstance(hdoc.get("artifact_sha256s"), dict) else {}
+                cid = str(refs[0]).strip() if refs else ""
+                if not cid or "/" in cid or "\\" in cid or ".." in cid:
+                    continue
+                seat = seats.get(cid) if isinstance(seats.get(cid), dict) else {}
+                exp_sha = str(seat.get("sha256") or art_shas.get(cid) or "").strip().lower()
+                if not exp_sha or exp_sha in seen_champ_shas:
+                    continue
+                if pdoc:
+                    p_refs = pdoc.get("refs") if isinstance(pdoc.get("refs"), list) else []
+                    p_seats = pdoc.get("seats") if isinstance(pdoc.get("seats"), dict) else {}
+                    p_art_shas = pdoc.get("artifact_sha256s") if isinstance(pdoc.get("artifact_sha256s"), dict) else {}
+                    p_cid = str(p_refs[0]).strip() if p_refs else ""
+                    p_seat_raw = p_seats.get(p_cid)
+                    p_seat = p_seat_raw if isinstance(p_seat_raw, dict) else {}
+                    p_sha = str(p_seat.get("sha256") or p_art_shas.get(p_cid) or "").strip().lower()
+                    if p_cid != cid or p_sha != exp_sha:
+                        continue
+                resolved_prom = _safe_resolve_under(
+                    self.gen2_state_dir / wr.name / "host" / "promoted" / cid,
+                    [self.gen2_state_dir],
+                    expect="dir",
+                    allow_dot_segments=False,
+                )
+                if resolved_prom is None:
+                    continue
+                if any(
+                    _safe_resolve_under(resolved_prom / rel_f, [resolved_prom], expect="file", allow_dot_segments=False) is None
+                    for rel_f in required_files
+                ):
+                    continue
+                if _compute_gen2_artifact_hash(resolved_prom) != exp_sha:
+                    continue
+                seen_champ_shas.add(exp_sha)
+                dscore = hdoc.get("dev_score")
+                deliv = hdoc.get("delivery") if isinstance(hdoc.get("delivery"), dict) else {}
+                hard_p = deliv.get("cases_hard_passed")
+                tot_c = deliv.get("cases_total")
+                score_lbl = f"dev={float(dscore):.6f}" if isinstance(dscore, (int, float)) and not isinstance(dscore, bool) else "dev=?"
+                hard_lbl = f" · {hard_p}/{tot_c} 硬通过" if (hard_p is not None and tot_c is not None) else ""
+                out.append(
+                    {
+                        "id": f"word-champ:{wr.name}:{cid[:14]}",
+                        "label": f"封存冠军 · {cid[:14]} ({score_lbl}{hard_lbl} · {wr.name})",
+                        "kind": "darvin_sealed_champion",
+                        "startpoint_kind": "history_carryover",
+                        "candidate_id": cid,
+                        "startpoint_path": str(resolved_prom),
+                        "expected_sha256": exp_sha,
+                        "receipt_path": str(host_rec_p),
+                        "public_receipt_path": str(pub_rec_p) if pub_rec_p is not None else None,
+                        "sealed_run_json_path": str(priv_run_p),
+                        "t0_dev_score": float(dscore) if isinstance(dscore, (int, float)) and not isinstance(dscore, bool) else None,
+                        "round_id": wr.name,
+                        "has_valid_seed": True,
+                    }
+                )
+            except Exception as exc:
+                _LOGGER.warning("Skipping malformed Word champion candidate %s: %s", wr.name, exc)
+                continue
+        return out
+
+    @staticmethod
+    def _validate_manifest_spec_types(spec: Dict[str, Any], seen_ids: set[str]) -> Optional[Tuple[str, str, str]]:
+        """Validate manifest entry scalar/collection/enum types & unique id; return (tid, slug, rk) or None."""
+        tid, slug, rk = spec.get("id"), spec.get("slug"), spec.get("runner_kind")
+        if not (isinstance(tid, str) and tid.strip() and isinstance(slug, str) and slug.strip() and isinstance(rk, str)):
+            return None
+        tid, slug, rk = tid.strip(), slug.strip(), rk.strip()
+        if tid in seen_ids or rk not in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"}:
+            return None
+        str_keys = (
+            "name", "metric", "workdir", "runner_script", "fallback_workdir", "fallback_runner_script",
+            "python_venv", "lock_file", "tree_path", "sealed_baselines_dir", "baseline_manifest_file",
+            "default_t0_dir", "dev_dir", "fixed_worker", "resume_mode_label", "gateway_profile_key",
+            "auth_mode_locked", "gpu_policy",
+        )
+        bool_keys = ("tree_locked", "vision_can_disable", "supports_greenfield", "supports_resume", "supports_dr_when_primary_workdir")
+        if any(spec.get(k) is not None and not isinstance(spec.get(k), str) for k in str_keys):
+            return None
+        if any(spec.get(k) is not None and not isinstance(spec.get(k), bool) for k in bool_keys):
+            return None
+        for ik in ("subnet_id", "max_gpus", "min_free_gib_floor"):
+            v = spec.get(ik)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or (ik != "subnet_id" and v < 0)):
+                return None
+        if spec.get("gpu_policy") is not None and spec["gpu_policy"].strip() not in _ALLOWED_GPU_POLICIES:
+            return None
+        if spec.get("auth_mode_locked") is not None and spec["auth_mode_locked"].strip() not in _ALLOWED_AUTH_LOCKS:
+            return None
+        if spec.get("gateway_profile_key") is not None and spec["gateway_profile_key"].strip() not in _ALLOWED_GW_KEYS:
+            return None
+        fb_venvs = spec.get("fallback_python_venvs")
+        if fb_venvs is not None and not (isinstance(fb_venvs, list) and all(isinstance(x, str) and x.strip() for x in fb_venvs)):
+            return None
+        if any(spec.get(dk) is not None and not isinstance(spec.get(dk), dict) for dk in ("defaults", "default_startpoint", "champion_discovery")):
+            return None
+        def_sp = spec.get("default_startpoint") or {}
+        if "t0_dev_score" in def_sp and def_sp["t0_dev_score"] is not None:
+            sc = def_sp["t0_dev_score"]
+            if isinstance(sc, bool) or not isinstance(sc, (int, float)):
+                return None
+        if any(def_sp.get(sk) is not None and not isinstance(def_sp.get(sk), str) for sk in ("id", "label", "kind", "startpoint_kind", "candidate_id")):
+            return None
+        champ_cfg = spec.get("champion_discovery") or {}
+        if "glob" in champ_cfg and champ_cfg["glob"] is not None:
+            cg = champ_cfg["glob"]
+            if not isinstance(cg, str) or not cg.strip() or any(c in cg for c in ("/", "\\", "..", "\x00")):
+                return None
+        if "required_files" in champ_cfg and champ_cfg["required_files"] is not None:
+            rf = champ_cfg["required_files"]
+            if not isinstance(rf, list) or not rf:
+                return None
+            for item in rf:
+                if not isinstance(item, str) or not item.strip() or item.startswith("/") or "\\" in item or _has_unsafe_path_syntax(item) or any(seg.startswith(".") for seg in Path(item).parts):
+                    return None
+        return tid, slug, rk
+
+    def _register_specialized_darvin_targets(
+        self,
+        *,
+        targets: Dict[str, Dict[str, Any]],
+        darvin_py: Path,
+        default_darvin_gw: str,
+        default_word_gw: str,
+        image_receipts: Dict[str, Dict[str, Any]],
+        darvin_office_img_opts: List[Dict[str, Any]],
+        darvin_v012_toolbox_params: Sequence[str],
+        darvin_v012_toolbox_defaults: Dict[str, Any],
+        darvin_stop_sem: Dict[str, Any],
+        gen2_runs: Sequence[Dict[str, Any]],
+        sd_states: Dict[str, Dict[str, str]],
+    ) -> None:
+        """Register specialized Darvin runners declared in launcher_targets.yaml (strict per-entry isolation)."""
+        allowed_roots = self._darvin_manifest_allowed_roots()
+        seen_ids: set[str] = set(targets.keys())
+        for idx, spec in enumerate(self._load_darvin_targets_manifest()):
+            try:
+                validated = self._validate_manifest_spec_types(spec, seen_ids)
+                if validated is None:
+                    _LOGGER.warning("Skipping invalid or duplicate Darvin manifest entry #%d (%r)", idx, spec.get("id"))
+                    continue
+                tid, slug, rk = validated
+
+                raw_path_fields = [
+                    spec.get(k) for k in (
+                        "workdir", "runner_script", "fallback_workdir", "fallback_runner_script",
+                        "python_venv", "lock_file", "tree_path", "sealed_baselines_dir",
+                        "baseline_manifest_file", "default_t0_dir", "dev_dir",
+                    )
+                ] + list(spec.get("fallback_python_venvs") or ())
+                if any(isinstance(v, str) and v.strip() and _has_unsafe_path_syntax(v.strip()) for v in raw_path_fields):
+                    continue
+
+                # Resolve primary or fallback (workdir, runner_script) strictly inside allowed_roots
+                primary_workdir = self._resolve_manifest_path(spec.get("workdir"), base_dir=self.darvin_workspace_root, allowed_roots=allowed_roots, expect="dir")
+                primary_script = self._resolve_manifest_path(spec.get("runner_script"), base_dir=primary_workdir, allowed_roots=allowed_roots, expect="file") if primary_workdir is not None else None
+                used_primary = primary_script is not None
+                workdir, script_path = primary_workdir, primary_script
+                if script_path is None and spec.get("fallback_workdir"):
+                    fb_workdir = self._resolve_manifest_path(spec.get("fallback_workdir"), base_dir=self.darvin_workspace_root, allowed_roots=allowed_roots, expect="dir")
+                    fb_script = self._resolve_manifest_path(spec.get("fallback_runner_script") or spec.get("runner_script"), base_dir=fb_workdir, allowed_roots=allowed_roots, expect="file") if fb_workdir is not None else None
+                    if fb_script is not None:
+                        workdir, script_path = fb_workdir, fb_script
+                if workdir is None or script_path is None:
+                    continue
+
+                # Resolve python interpreter strictly: missing falls through; invalid fails closed
+                resolved_py: Optional[Path] = None
+                py_rejected = False
+                for cand_py in [spec.get("python_venv")] + list(spec.get("fallback_python_venvs") or ()):
+                    if not cand_py:
+                        continue
+                    py_status, py_path = self._resolve_manifest_venv_python(cand_py)
+                    if py_status == "invalid":
+                        py_rejected = True
+                        break
+                    if py_status == "ok" and py_path is not None:
+                        resolved_py = py_path
+                        break
+                if py_rejected:
+                    _LOGGER.warning("Rejected untrusted python_venv for manifest target %s", tid)
+                    continue
+                target_py = resolved_py if resolved_py is not None else darvin_py
+
+                # Lock file MUST resolve strictly under allowed_roots (fail-closed)
+                lock_raw = str(spec.get("lock_file") or "gen2_thin.lock.json").strip()
+                lock_file = self._resolve_manifest_path(lock_raw, base_dir=workdir, allowed_roots=allowed_roots, expect="file")
+                if lock_file is None:
+                    _LOGGER.warning("Rejected missing/escaping lock_file %r for target %s", lock_raw, tid)
+                    continue
+
+                dev_ok, dev_dir_resolved = self._resolve_manifest_dev_dir(spec.get("dev_dir"))
+                if not dev_ok:
+                    continue
+
+                # Optional tree_path MUST resolve strictly under allowed_roots when declared (fail-closed)
+                tree_path: Optional[Path] = None
+                if spec.get("tree_path") is not None and str(spec["tree_path"]).strip():
+                    raw_tp = str(spec["tree_path"]).strip()
+                    tree_path = self._resolve_manifest_path(raw_tp, base_dir=workdir, allowed_roots=allowed_roots, expect="file")
+                    if tree_path is None:
+                        _LOGGER.warning("Rejected missing/escaping tree_path %r for target %s", raw_tp, tid)
+                        continue
+
+                # Discover startpoints
+                startpoints: List[Dict[str, Any]] = []
+                def_sp = spec.get("default_startpoint") or {}
+                if rk == "darvin_ppt322_gen2":
+                    sealed_dir = (
+                        self._resolve_manifest_path(
+                            spec.get("sealed_baselines_dir"), base_dir=workdir, allowed_roots=allowed_roots, expect="dir"
+                        )
+                        if spec.get("sealed_baselines_dir")
+                        else None
+                    )
+                    manifest_fname = str(spec.get("baseline_manifest_file") or "H4_BASELINE_MANIFEST.json").strip()
+                    h4_manifest = (
+                        _safe_resolve_under(sealed_dir / manifest_fname, [sealed_dir], expect="file")
+                        if sealed_dir is not None and manifest_fname and not _has_unsafe_path_syntax(manifest_fname)
+                        else None
+                    )
+                    h4_doc = _read_json_safe(h4_manifest) if h4_manifest is not None else None
+                    h4_valid = (
+                        isinstance(h4_doc, dict)
+                        and isinstance(h4_doc.get("gen2_artifact_sha256"), str)
+                        and bool(str(h4_doc.get("gen2_artifact_sha256") or "").strip())
+                    )
+                    h4_expected_name = (
+                        Path(str(h4_doc["sealed_dir"])).name
+                        if (h4_valid and isinstance(h4_doc.get("sealed_dir"), str) and h4_doc["sealed_dir"].strip())
+                        else None
+                    )
+                    if sealed_dir is not None and h4_manifest is not None and h4_valid:
+                        for child in sorted(sealed_dir.iterdir()):
+                            resolved_sp = _safe_resolve_under(child, [sealed_dir], expect="dir")
+                            if resolved_sp is None:
+                                continue
+                            if h4_expected_name and resolved_sp.name != h4_expected_name:
+                                continue
+                            startpoints.append(
+                                {
+                                    "id": f"ppt-sealed:{resolved_sp.name}",
+                                    "label": f"封存基线 · {resolved_sp.name[:32]}",
+                                    "kind": "darvin_sealed_baseline",
+                                    "startpoint_kind": "history_carryover",
+                                    "startpoint_path": str(resolved_sp),
+                                    "baseline_dir": str(resolved_sp),
+                                    "baseline_manifest": str(h4_manifest),
+                                }
+                            )
+                    startpoints.append(
+                        {
+                            "id": str(def_sp.get("id") or "ppt-default"),
+                            "label": str(def_sp.get("label") or "PPT #322 默认冷启动基线 (clean_skeleton)"),
+                            "kind": str(def_sp.get("kind") or "darvin_default"),
+                            "startpoint_kind": str(def_sp.get("startpoint_kind") or "clean_skeleton"),
+                            "startpoint_path": None,
+                            "baseline_dir": "",
+                            "baseline_manifest": "",
+                        }
+                    )
+                    resumable = self._discover_resumable_runs("darvin", slug, gen2_runs=gen2_runs, sd_states=sd_states)
+                    supported = list(
+                        dict.fromkeys(
+                            [
+                                "start_mode", "startpoint_id", "resume_run_id", "dev_brief_id", "run_label",
+                                "tree_enabled", "isolate_cache", "image_profile", "seconds", "seal_buffer",
+                                "early_finish", "max_cost_usd", "subagent_max_cost_usd", "max_requests",
+                                "score_timeout", "delivery_timeout", "worker", "gpu_enabled", "gpu_indices",
+                                "min_free_gib", "cpus", "memory_gib", "shm_gib", "pids", "auth_mode",
+                                "model", "thinking", "gateway_profile", "subagent_enabled", "subagent_model",
+                                "subagent_gateway_profile", "subagent_thinking", "vision",
+                                *darvin_v012_toolbox_params,
+                                "post_run_notify",
+                            ]
+                        )
+                    )
+                else:
+                    champ_cfg = spec.get("champion_discovery") or {}
+                    champ_glob = str(champ_cfg.get("glob") or "darvin-word-*")
+                    champ_req = tuple(
+                        str(x)
+                        for x in (
+                            champ_cfg.get("required_files")
+                            or ("DARVIN_DELIVERY.json", "VALUES.yaml", "service/Dockerfile", "service/main.py")
+                        )
+                    )
+                    startpoints.extend(self._discover_word_sealed_champions(glob_pattern=champ_glob, required_files=champ_req))
+                    default_t0 = (
+                        self._resolve_manifest_path(
+                            spec.get("default_t0_dir"), base_dir=self.darvin_workspace_root, allowed_roots=allowed_roots, expect="dir"
+                        )
+                        if spec.get("default_t0_dir")
+                        else None
+                    )
+                    startpoints.append(
+                        {
+                            "id": str(def_sp.get("id") or "word-default"),
+                            "label": str(def_sp.get("label") or "Word Delivery 原始 T0 基线 (word-docx-dev T0 · 0.428571)"),
+                            "kind": str(def_sp.get("kind") or "darvin_default"),
+                            "startpoint_kind": str(def_sp.get("startpoint_kind") or "history_carryover"),
+                            "candidate_id": str(def_sp.get("candidate_id") or "word-t0"),
+                            "startpoint_path": str(default_t0) if default_t0 is not None else None,
+                            "t0_dev_score": float(def_sp.get("t0_dev_score", 0.428571)),
+                        }
+                    )
+                    resumable = []
+                    supported = list(
+                        dict.fromkeys(
+                            [
+                                "start_mode", "startpoint_id", "dev_brief_id", "isolate_cache", "run_label",
+                                "image_profile", "seconds", "seal_buffer", "early_finish", "max_cost_usd",
+                                "subagent_max_cost_usd", "max_requests", "score_timeout", "delivery_timeout",
+                                "cpus", "memory_gib", "shm_gib", "pids", "model", "thinking",
+                                "gateway_profile", "subagent_enabled", "subagent_model", "subagent_thinking",
+                                "vision",
+                                *darvin_v012_toolbox_params,
+                                "post_run_notify",
+                            ]
+                        )
+                    )
+
+                briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
+                gw_key = str(spec.get("gateway_profile_key") or ("word" if rk == "darvin_word_delivery_gen2" else "darvin"))
+                gw_default = default_word_gw if gw_key == "word" else default_darvin_gw
+
+                raw_defaults = dict(spec.get("defaults") or {})
+                defaults: Dict[str, Any] = {
+                    **raw_defaults,
+                    **darvin_v012_toolbox_defaults,
+                    "startpoint_id": startpoints[0]["id"],
+                    "gateway_profile": gw_default,
+                }
+                if rk == "darvin_ppt322_gen2":
+                    defaults["resume_run_id"] = resumable[0]["run_id"] if resumable else ""
+                    defaults["subagent_gateway_profile"] = gw_default
+                if "post_run_notify" not in defaults:
+                    defaults["post_run_notify"] = True
+
+                caps: Dict[str, Any] = {
+                    "gpu_policy": str(spec.get("gpu_policy") or "optional"),
+                    "multi_gpu": False,
+                    "max_gpus": int(spec.get("max_gpus") if spec.get("max_gpus") is not None else (1 if rk == "darvin_ppt322_gen2" else 0)),
+                    "min_free_gib_floor": int(spec.get("min_free_gib_floor") if spec.get("min_free_gib_floor") is not None else (4 if rk == "darvin_ppt322_gen2" else 0)),
+                    "supports_dynamic_gpu_borrow": False,
+                    "dynamic_gpu_borrow_reason": "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）",
+                    "auth_mode_locked": spec.get("auth_mode_locked"),
+                    "early_finish_locked": None,
+                    "web_search_authorized": True,
+                    "supports_l1_search": True,
+                    "supports_fetch": True,
+                    "supports_paper": True,
+                    "supports_l2_egress": True,
+                    "supports_l3_dr": True,
+                    "supports_alt_worker": True,
+                    "supports_default_skills": True,
+                    "tree_locked": bool(spec.get("tree_locked", False)),
+                    "vision_can_disable": bool(spec.get("vision_can_disable", False)),
+                    "supports_host_profile": True,
+                    "supports_greenfield": bool(spec.get("supports_greenfield", False)),
+                    "supports_resume": bool(spec.get("supports_resume", rk == "darvin_ppt322_gen2")),
+                    "supports_auto_u_local": True,
+                    "preflight_mode": "host_profile",
+                    "clean_startpoint_id": None,
+                    "warm_startpoint_id": startpoints[0]["id"],
+                    "resume_mode_label": spec.get("resume_mode_label"),
+                    **darvin_stop_sem,
+                }
+                if spec.get("fixed_worker"):
+                    caps["fixed_worker"] = str(spec["fixed_worker"])
+
+                entry: Dict[str, Any] = {
+                    "id": tid,
+                    "line": "darvin",
+                    "name": str(spec.get("name") or tid),
+                    "slug": slug,
+                    "subnet_id": spec.get("subnet_id"),
+                    "metric": str(spec.get("metric") or "case_mean_score"),
+                    "online_submit_enabled": False,
+                    "runner_kind": rk,
+                    "python_path": target_py,
+                    "script_path": script_path,
+                    "workdir": workdir,
+                    "lock_file": lock_file,
+                    "output_root": self.darvin_output_root,
+                    "image_receipts": image_receipts,
+                    "image_profile_options": darvin_office_img_opts,
+                    "startpoints": startpoints,
+                    "briefs": briefs,
+                    "resumable_runs": resumable,
+                    "defaults": defaults,
+                    "supported_params": supported,
+                    "capabilities": caps,
+                }
+                if dev_dir_resolved is not None:
+                    entry["dev_dir"] = dev_dir_resolved
+                if tree_path is not None:
+                    entry["tree_path"] = tree_path
+                if rk == "darvin_word_delivery_gen2":
+                    entry["supports_dr"] = bool(spec.get("supports_dr_when_primary_workdir", True)) and used_primary
+                targets[tid] = entry
+                seen_ids.add(tid)
+            except Exception as exc:
+                _LOGGER.warning("Skipping malformed Darvin manifest entry #%d (%r): %s", idx, spec.get("id"), exc)
+                continue
+
+
+    # ── Public API: GET /api/launcher/catalog ────────────────────────────────
+
+    def get_catalog(
+        self,
+        *,
+        machines: Sequence[Dict[str, Any]] = (),
+        cockpit_available: bool = False,
+        gen2_runs: Sequence[Dict[str, Any]] = (),
+        probe_dr: bool = False,
+    ) -> Dict[str, Any]:
+        reg = self._build_internal_registry(gen2_runs=gen2_runs)
+        env_profiles = reg["env_profiles"]
+        profile_list = [
+            {
+                "id": p["id"],
+                "label": p["label"],
+                "group": p["group"],
+                "roles": list(p.get("roles") or ()),
+                "has_model_gateway": bool(p.get("has_model_gateway")),
+                "has_search_keys": bool(p.get("has_search_keys")),
+                "exists": True,
+            }
+            for p in env_profiles.values()
+        ]
+        gw_profile_list = [p for p in profile_list if p["has_model_gateway"]]
+        search_profile_list = [p for p in profile_list if p["has_search_keys"]]
+
+        public_targets: List[Dict[str, Any]] = []
+        for t in reg["targets"].values():
+            public_targets.append(
+                {
+                    "id": t["id"],
+                    "line": t["line"],
+                    "name": t["name"],
+                    "slug": t["slug"],
+                    "subnet_id": t.get("subnet_id"),
+                    "metric": t.get("metric"),
+                    "competition_type": t.get("competition_type"),
+                    "competition_deadline_utc": t.get("competition_deadline_utc"),
+                    "test_account": t.get("test_account"),
+                    "main_account_locked": t.get("main_account_locked"),
+                    "account_pool": list(t.get("account_pool") or ()),
+                    "online_submit_enabled": t.get("online_submit_enabled"),
+                    "runner_kind": t["runner_kind"],
+                    "capabilities": dict(t.get("capabilities") or {}),
+                    "defaults": dict(t["defaults"]),
+                    "supported_params": list(t["supported_params"]),
+                    "image_profile_options": list(t.get("image_profile_options") or ()),
+                    "startpoints": [
+                        {
+                            "id": sp["id"],
+                            "label": sp["label"],
+                            "kind": sp["kind"],
+                            "startpoint_kind": sp.get("startpoint_kind") or "history_carryover",
+                            "candidate_id": sp.get("candidate_id"),
+                            "expected_sha256": sp.get("expected_sha256"),
+                            "t0_dev_score": sp.get("t0_dev_score"),
+                            "round_id": sp.get("round_id"),
+                            "auth_mode": sp.get("auth_mode"),
+                            "min_free_gib": sp.get("min_free_gib"),
+                            "online_tools": sp.get("online_tools"),
+                            "submission_deadline": sp.get("submission_deadline"),
+                            "platform_submissions_disabled": bool(sp.get("platform_submissions_disabled", False)),
+                            "platform_submissions_disabled_reason": sp.get("platform_submissions_disabled_reason"),
+                            "has_valid_seed": sp.get("has_valid_seed", True),
+                        }
+                        for sp in t["startpoints"]
+                    ],
+                    "dev_briefs": [
+                        {
+                            "id": b["id"],
+                            "label": b["label"],
+                            "kind": b["kind"],
+                            "source_label": b["source_label"],
+                            "size_bytes": b["size_bytes"],
+                        }
+                        for b in t.get("briefs", ())
+                    ],
+                    "resumable_runs": [
+                        {
+                            "run_id": r["run_id"],
+                            "phase": r["phase"],
+                            "worker": r.get("worker"),
+                            "resume_kind": r.get("resume_kind"),
+                            "label": r["label"],
+                        }
+                        for r in t.get("resumable_runs", ())
+                    ],
+                    "profiles": {
+                        "models": list(_KNOWN_MODELS),
+                        "gateway_profiles": gw_profile_list,
+                        "search_profiles": [{"id": "none", "label": "关闭 (默认)"}] + search_profile_list,
+                    },
+                }
+            )
+
+        kaggle_py_probe = self._probe_python(self.kaggle_repo_dir / ".venv/bin/python")
+        darvin_py_probe = self._probe_python(self.darvin_repo_dir / ".venv/bin/python")
+        if probe_dr:
+            dr_health = self._dr_health_fetcher(self.dr_health_url, 2.0)
+        else:
+            dr_health = {
+                "ok": None,
+                "probed": False,
+                "url": self.dr_health_url,
+                "detail": "on_demand_probe_only",
+            }
+        systemd_health = self._probe_systemd_user()
+        global_kaggle_accounts = self._discover_kaggle_accounts()
+        alerts_doc = self.get_alerts()
+
+        return {
+            "generated_at": round(self._clock(), 3),
+            "lines": [
+                {"id": "kaggle", "label": "Kaggle 实盘", "enabled": True, "reserved": False},
+                {"id": "darvin", "label": "Darvin 实盘", "enabled": True, "reserved": False},
+                {
+                    "id": "research",
+                    "label": "RSI 研究",
+                    "enabled": False,
+                    "reserved": True,
+                    "note": "架构已预留扩展位，本阶段先做 Kaggle + Darvin 双线实盘",
+                },
+            ],
+            "targets": public_targets,
+            "kaggle_accounts": global_kaggle_accounts,
+            "l2_proxy_presets": list(_L2_PROXY_PRESETS),
+            "views": self.get_views(),
+            "templates": self.get_templates().get("templates", []),
+            "alerts_summary": {
+                "unread_count": alerts_doc["unread_count"],
+                "recent": alerts_doc["alerts"][:8],
+            },
+            "machines": {
+                "cockpit_available": bool(cockpit_available),
+                "items": list(machines),
+            },
+            "services": {
+                "deep_research": dr_health,
+                "cockpit": {"ok": bool(cockpit_available)},
+                "systemd_user": systemd_health,
+                "kaggle_python": kaggle_py_probe,
+                "darvin_python": darvin_py_probe,
+            },
+            "param_groups": list(_PARAM_GROUPS),
+            "param_schema": list(_PARAM_SCHEMA_LIST),
+            "view_presets": {
+                "essential": [p["key"] for p in _PARAM_SCHEMA_LIST if p["tier"] == "essential"],
+                "standard": [p["key"] for p in _PARAM_SCHEMA_LIST if p["tier"] in ("essential", "standard")],
+                "all": [p["key"] for p in _PARAM_SCHEMA_LIST],
+            },
+        }
+
+
+    def _ensure_kaggle_clean_seed(self, competition: str, t0_entry: str) -> Optional[Path]:
+        """Materialize a minimal read-only clean skeleton directory with zero historical solution code."""
+        import zipfile
+
+        base_dir = (self.plans_path.parent if self.plans_path is not None else self.jobs_path.parent) / "clean-seeds"
+        slug = re.sub(r"[^a-z0-9._-]+", "-", competition.lower()).strip("-") or "kaggle"
+        seed_dir = base_dir / f"kaggle-{slug}"
+        entry_rel = Path(t0_entry).name or "candidate.py"
+        entry_file = seed_dir / entry_rel
+        if seed_dir.is_dir() and entry_file.is_file():
+            return seed_dir.resolve()
+        try:
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            if seed_dir.exists():
+                seed_dir.chmod(0o755)
+            readme = seed_dir / "README.md"
+            if not readme.exists():
+                readme.write_text(
+                    f"# Clean Greenfield Skeleton ({competition})\n\n"
+                    f"This is an isolated clean startpoint containing zero prior-round solution code.\n"
+                    f"Implement your solution from scratch and produce `{entry_rel}`.\n",
+                    encoding="utf-8",
+                )
+            if not entry_file.exists():
+                suf = entry_file.suffix.lower()
+                if suf == ".ipynb":
+                    nb = {
+                        "cells": [],
+                        "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+                        "nbformat": 4,
+                        "nbformat_minor": 5,
+                    }
+                    entry_file.write_text(json.dumps(nb, indent=2) + "\n", encoding="utf-8")
+                elif suf == ".zip":
+                    with zipfile.ZipFile(entry_file, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        zf.writestr("README.txt", f"Clean greenfield skeleton placeholder for {competition}\n")
+                elif suf == ".py":
+                    entry_file.write_text(f"# Clean greenfield skeleton for {competition}\n", encoding="utf-8")
+                else:
+                    entry_file.write_text("", encoding="utf-8")
+            for p in (readme, entry_file):
+                if p.is_file():
+                    p.chmod(0o444)
+            seed_dir.chmod(0o555)
+            return seed_dir.resolve()
+        except OSError:
+            return None
+
+    def _ensure_darvin_clean_seed(self, slug: str, dev_dir: Path) -> Optional[Path]:
+        """Materialize a verified read-only clean baseline seed for Darvin obstacle270 from DEV_MANIFEST.json."""
+        manifest_path = dev_dir / "DEV_MANIFEST.json"
+        if not manifest_path.is_file():
+            return None
+        base_dir = (self.plans_path.parent if self.plans_path is not None else self.jobs_path.parent) / "clean-seeds"
+        seed_dir = base_dir / f"darvin-{slug}"
+        seed_file = seed_dir / "candidate.json"
+        if seed_file.is_file():
+            return seed_file.resolve()
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            rows = raw["cases"] if isinstance(raw, dict) and isinstance(raw.get("cases"), list) else raw
+            if not isinstance(rows, list):
+                return None
+            cases = [{"id": r["id"], "image": r["image"], "pred_distance": 3.0} for r in rows if isinstance(r, dict) and "id" in r and "image" in r]
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir.chmod(0o755)
+            seed_file.write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
+            seed_file.chmod(0o444)
+            seed_dir.chmod(0o555)
+            return seed_file.resolve()
+        except (OSError, ValueError, KeyError):
+            return None
+

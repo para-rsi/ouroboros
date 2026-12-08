@@ -653,6 +653,7 @@ class HarvestSubmitManager:
 
         just_scored = False
         transitioned = False
+        is_terminal = False
         now = self._clock()
         with self._lock:
             cur = self._jobs.get(job_id)
@@ -714,7 +715,11 @@ class HarvestSubmitManager:
                     cur["error"] = err_msg
                     transitioned = True
                 cur["updated_epoch"] = now
+            is_terminal = str(cur.get("phase") or "") in TERMINAL_JOB_PHASES
             self._save_jobs_locked()
+
+        if is_terminal:
+            self._cleanup_job_staging(job_id)
 
         if just_scored and self._on_job_scored is not None:
             try:
@@ -722,6 +727,17 @@ class HarvestSubmitManager:
             except Exception:
                 pass
         return transitioned
+
+    def _cleanup_job_staging(self, job_id: str) -> None:
+        if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id:
+            return
+        try:
+            root = self._staging_root.resolve()
+            target = (root / job_id).resolve()
+            if target != root and target.parent == root and target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+        except OSError:
+            pass
 
     def _loop(self) -> None:
         while not self._stop.is_set():

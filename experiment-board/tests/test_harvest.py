@@ -523,6 +523,66 @@ class HarvestStagingAndManagerTests(unittest.TestCase):
             self.assertTrue(staged_sent.is_file())
             self.assertEqual(seen_payloads[0]["settings"]["submission_filename"], "submission.zip")
 
+    def test_terminal_job_cleans_up_staging_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            csv_file = root / "submission.csv"
+            csv_file.write_text("id,y\n1,0.5\n", encoding="utf-8")
+
+            def fake_worker(**kwargs):
+                item = dict(kwargs["payload"]["item"])
+                item["phase"] = "scored"
+                item["public_score"] = 0.88
+                return {"ok": True, "item": item}
+
+            mgr = HarvestSubmitManager(
+                jobs_path=root / "harvest_jobs.json",
+                staging_root=root / "staging",
+                worker_runner=fake_worker,
+                clock=lambda: 1796541000.0,
+                start_background=False,
+            )
+            hq = {
+                "confirmed": [
+                    {
+                        "competition": "demo-comp",
+                        "run_id": "demo-r1",
+                        "run_name": "demo/r1",
+                        "candidate_id": "cand-1",
+                        "artifact_path": str(csv_file),
+                        "is_kernels_only": False,
+                        "direction": "max",
+                        "public_score": 0.88,
+                        "primary_public": 0.80,
+                    }
+                ],
+                "pending_verify": [],
+            }
+            bms = {
+                "demo-comp": {
+                    "ended": False,
+                    "kernels_only": False,
+                    "direction": "max",
+                    "primary_public": 0.80,
+                    "submission_quota": {"remaining_today": 5, "daily_limit": 5},
+                }
+            }
+            job, err, code = mgr.enqueue_from_harvest(
+                competition="demo-comp",
+                run_id="demo-r1",
+                candidate_id="cand-1",
+                harvest_queue=hq,
+                benchmarks=bms,
+            )
+            self.assertEqual(code, 202)
+            self.assertIsNone(err)
+            assert job is not None
+            job_staging = (root / "staging" / job["job_id"]).resolve()
+            self.assertTrue(job_staging.is_dir())
+
+            self.assertEqual(mgr.step_active_jobs_once(), 1)
+            self.assertFalse(job_staging.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

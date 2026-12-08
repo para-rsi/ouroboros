@@ -9,7 +9,7 @@ import {
   fmtTokens,
   renderMarkdownSafe,
   shortComp,
-} from "./format.js?v=20261208d";
+} from "./format.js?v=20261208e";
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -240,6 +240,7 @@ export function renderGen2RunsSection(
     const notesBtn = notes.exists
       ? `<button class="bs-btn ${isLive ? "is-primary" : ""}" type="button" data-open-gen2-notes="${escapeHtml(r.run_id)}">阅读 NOTES.md (${escapeHtml(String(notesLines))}L${notes.latest_heading ? ` · ${escapeHtml(String(notes.latest_heading).slice(0, 18))}` : ""})</button>`
       : `<span class="g2-dim mono">暂无 NOTES.md</span>`;
+    const bundleBtn = `<button class="bs-btn" type="button" data-open-gen2-bundle="${escapeHtml(r.run_id)}">资源包/调研</button>`;
 
     const rawLine = String(r.line || "").toLowerCase();
     const lowId = String(r.run_id || "").toLowerCase();
@@ -312,7 +313,7 @@ export function renderGen2RunsSection(
 
         <div class="g2-card-foot">
           <span class="g2-summary-txt mono">${escapeHtml(r.summary_text || "")}</span>
-          <div class="g2-actions">${quickLauncherBtns}${notesBtn}</div>
+          <div class="g2-actions">${quickLauncherBtns}${bundleBtn}${notesBtn}</div>
         </div>
       </article>`;
   };
@@ -636,4 +637,217 @@ export function renderNotesDrawer(container, notesState, handlers) {
   });
   container.querySelector("#notes-close")?.addEventListener("click", () => handlers.close());
   container.querySelector("#notes-refresh")?.addEventListener("click", () => handlers.refresh());
+}
+
+function fmtBundleBytes(n) {
+  const b = Number(n);
+  if (!Number.isFinite(b) || b < 0) return "";
+  if (b < 1024) return `${b} B`;
+  return `${(b / 1024).toFixed(1)} KB`;
+}
+
+function applyBundleDomFilter(container, rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  const secNodes = container.querySelectorAll(".bundle-section");
+  secNodes.forEach((secEl) => {
+    const itemNodes = secEl.querySelectorAll("[data-bundle-search]");
+    if (!itemNodes.length) {
+      secEl.style.display = q ? "none" : "";
+      return;
+    }
+    let visible = 0;
+    itemNodes.forEach((itEl) => {
+      const hay = String(itEl.getAttribute("data-bundle-search") || "").toLowerCase();
+      const hit = !q || hay.includes(q);
+      itEl.style.display = hit ? "" : "none";
+      if (hit) visible += 1;
+    });
+    secEl.style.display = !q || visible > 0 ? "" : "none";
+  });
+}
+
+export function renderBundleDrawer(container, bundleState, handlers) {
+  if (!container) return;
+  if (!bundleState || !bundleState.open) {
+    if (container.__lastHtml !== "") {
+      container.innerHTML = "";
+      container.__lastHtml = "";
+    }
+    return;
+  }
+
+  const data = bundleState.data || null;
+  const skills = Array.isArray(data && data.skills_detected) ? data.skills_detected : [];
+  const sections = Array.isArray(data && data.sections) ? data.sections : [];
+  const filterQ = String(bundleState.filter || "");
+
+  const skillBadgesHtml = data
+    ? skills.length
+      ? skills.map((s) => `<span class="bundle-skill-pill mono">Skill · ${escapeHtml(s)}</span>`).join("")
+      : `<span class="bundle-skill-pill is-off mono">未挂载 Skills</span>`
+    : "";
+
+  const metaBits = data
+    ? [
+        data.subtitle || "",
+        `${data.research_count || 0} 篇调研`,
+        `共 ${data.total_files || 0} 项`,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "正在加载资源清单…";
+
+  let sidebarHtml = `<div class="fc-empty mono">正在扫描资源包与调研目录…</div>`;
+  if (bundleState.error) {
+    sidebarHtml = `<div class="fc-empty mono" style="color:var(--rb-crit);">加载失败：${escapeHtml(bundleState.error)}</div>`;
+  } else if (data) {
+    sidebarHtml = sections
+      .map((sec) => {
+        const items = Array.isArray(sec.items) ? sec.items : [];
+        const itemsHtml = items.length
+          ? items
+              .map((it) => {
+                const searchStr = `${sec.label || ""} ${it.rel_path || ""} ${it.title || ""} ${(it.dir_children || []).join(" ")}`;
+                if (it.kind === "dir_summary") {
+                  const preview = (it.dir_children || [])
+                    .slice(0, 12)
+                    .map((c) => `<span class="bundle-child-chip mono">${escapeHtml(c)}</span>`)
+                    .join("");
+                  const extra = Number(it.child_count || 0) > 12 ? `<span class="bundle-child-chip mono">…+${Number(it.child_count) - 12}</span>` : "";
+                  return `
+                    <div class="bundle-dir-summary" data-bundle-search="${escapeHtml(searchStr)}">
+                      <div class="bundle-item-top mono">
+                        <span class="bundle-item-name">${escapeHtml(it.rel_path)}/</span>
+                        <span class="bundle-item-meta">${escapeHtml(String(it.child_count || 0))} 项</span>
+                      </div>
+                      ${preview ? `<div class="bundle-children-wrap">${preview}${extra}</div>` : ""}
+                    </div>`;
+                }
+                const isActive =
+                  bundleState.activeSection === sec.id && bundleState.activePath === it.rel_path;
+                const sizeTxt = fmtBundleBytes(it.size_bytes);
+                if (!it.readable) {
+                  return `
+                    <div class="bundle-item-static mono" data-bundle-search="${escapeHtml(searchStr)}">
+                      <span class="bundle-item-name">${escapeHtml(it.rel_path)}</span>
+                      <span class="bundle-item-meta">${escapeHtml(sizeTxt)} · 二进制</span>
+                    </div>`;
+                }
+                return `
+                  <button type="button"
+                    class="bundle-item-btn mono ${isActive ? "is-active" : ""}"
+                    data-bundle-sec="${escapeHtml(sec.id)}"
+                    data-bundle-path="${escapeHtml(it.rel_path)}"
+                    data-bundle-search="${escapeHtml(searchStr)}">
+                    <span class="bundle-item-top">
+                      <span class="bundle-item-name">${escapeHtml(it.rel_path)}</span>
+                      <span class="bundle-item-meta">${escapeHtml(sizeTxt)}</span>
+                    </span>
+                    ${it.title ? `<span class="bundle-item-title">${escapeHtml(it.title)}</span>` : ""}
+                  </button>`;
+              })
+              .join("")
+          : `<div class="bundle-sec-empty mono">${escapeHtml(sec.summary || "空")}</div>`;
+
+        return `
+          <div class="bundle-section ${sec.enabled ? "" : "is-disabled"}">
+            <div class="bundle-sec-head mono">
+              <strong>${escapeHtml(sec.label || sec.id)}</strong>
+              <span>${sec.enabled ? `${escapeHtml(String(items.length))} 项${sec.truncated ? "+" : ""}` : "未启用"}</span>
+            </div>
+            ${itemsHtml}
+          </div>`;
+      })
+      .join("");
+  }
+
+  let viewerHtml = `<div class="fc-empty mono">请在左侧选择文档或代码文件在线预览。</div>`;
+  if (bundleState.fileLoading) {
+    viewerHtml = `<div class="fc-empty mono">正在读取文件内容…</div>`;
+  } else if (bundleState.fileError) {
+    viewerHtml = `<div class="fc-empty mono" style="color:var(--rb-crit);">读取失败：${escapeHtml(bundleState.fileError)}</div>`;
+  } else if (bundleState.fileData) {
+    const fd = bundleState.fileData;
+    const fMeta = [
+      `${fd.section || ""} / ${fd.rel_path || ""}`,
+      `${fd.lines || 0} 行`,
+      fmtBundleBytes(fd.size_bytes),
+      fd.truncated ? "已截断至 256 KB" : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const renderedContent = fd.is_markdown
+      ? `<div class="notes-md-body">${renderMarkdownSafe(fd.content || "")}</div>`
+      : `<pre class="bundle-code-pre mono">${escapeHtml(fd.content || "")}</pre>`;
+    viewerHtml = `
+      <div class="bundle-viewer-head mono">
+        <strong>${escapeHtml(fd.name || fd.rel_path || "")}</strong>
+        <span>${escapeHtml(fMeta)}</span>
+      </div>
+      <div class="bundle-viewer-body">${renderedContent}</div>`;
+  }
+
+  const html = `
+    <div id="bundle-backdrop" class="fc-backdrop" role="dialog" aria-modal="true" aria-labelledby="bundle-title">
+      <div class="fc-drawer bundle-drawer">
+        <div class="fc-head">
+          <div class="fc-head-left">
+            <strong id="bundle-title" class="fc-title mono">${escapeHtml((data && data.title) || bundleState.title || "资源包与调研透视")}</strong>
+            <span class="fc-count mono">${escapeHtml(metaBits)}</span>
+            ${skillBadgesHtml ? `<div class="bundle-skills-row">${skillBadgesHtml}</div>` : ""}
+          </div>
+          <div class="fc-head-right">
+            <button id="bundle-refresh" class="fc-mini-btn mono" type="button">刷新</button>
+            <button id="bundle-close" class="fc-close-btn" type="button" aria-label="关闭资源包透视">×</button>
+          </div>
+        </div>
+        <div class="bundle-layout">
+          <div class="bundle-sidebar">
+            <div class="bundle-filter-bar">
+              <input id="bundle-filter-input" class="bundle-filter-input mono" type="search"
+                placeholder="筛选文件名、skill、调研标题…" value="${escapeHtml(filterQ)}" />
+            </div>
+            <div class="bundle-tree-scroll">${sidebarHtml}</div>
+          </div>
+          <div class="bundle-viewer">${viewerHtml}</div>
+        </div>
+      </div>
+    </div>`;
+
+  const prevInput = container.querySelector("#bundle-filter-input");
+  const hadFocus = prevInput && document.activeElement === prevInput;
+  const selStart = hadFocus ? prevInput.selectionStart : null;
+  const selEnd = hadFocus ? prevInput.selectionEnd : null;
+
+  container.innerHTML = html;
+  container.__lastHtml = html;
+
+  const filterEl = container.querySelector("#bundle-filter-input");
+  if (filterQ) {
+    applyBundleDomFilter(container, filterQ);
+  }
+  if (hadFocus && filterEl) {
+    filterEl.focus();
+    if (selStart !== null && selEnd !== null) {
+      filterEl.setSelectionRange(selStart, selEnd);
+    }
+  }
+
+  container.querySelector("#bundle-backdrop")?.addEventListener("click", (e) => {
+    if (e.target && e.target.id === "bundle-backdrop") handlers.close();
+  });
+  container.querySelector("#bundle-close")?.addEventListener("click", () => handlers.close());
+  container.querySelector("#bundle-refresh")?.addEventListener("click", () => handlers.refresh());
+  filterEl?.addEventListener("input", (e) => {
+    const val = e.target ? e.target.value : "";
+    if (handlers.setFilter) handlers.setFilter(val);
+    applyBundleDomFilter(container, val);
+  });
+  container.querySelectorAll("[data-bundle-sec][data-bundle-path]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sec = btn.getAttribute("data-bundle-sec");
+      const rpath = btn.getAttribute("data-bundle-path");
+      if (sec && rpath && handlers.selectFile) handlers.selectFile(sec, rpath);
+    });
+  });
 }

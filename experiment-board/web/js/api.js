@@ -93,6 +93,19 @@ export function getGen2Notes(runId) {
   return fetchJson(`/api/gen2/notes?run_id=${encodeURIComponent(runId)}`);
 }
 
+export function getGen2Bundle(runId) {
+  return fetchJson(`/api/gen2/bundle?run_id=${encodeURIComponent(runId)}`);
+}
+
+export function getGen2BundleFile(runId, section, relPath) {
+  const qs = new URLSearchParams({
+    run_id: String(runId || ""),
+    section: String(section || ""),
+    path: String(relPath || ""),
+  });
+  return fetchJson(`/api/gen2/bundle/file?${qs.toString()}`);
+}
+
 export function getMleBench() {
   return fetchJson("/api/mlebench");
 }
@@ -167,6 +180,36 @@ export function getLauncherCatalog(refresh = false) {
     refresh ? "/api/launcher/catalog?refresh=1" : "/api/launcher/catalog",
     operatorAuthHeaders()
   );
+}
+
+export function getLauncherBundle(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.target_id) qs.set("target_id", String(params.target_id));
+  if (params.startpoint_id) qs.set("startpoint_id", String(params.startpoint_id));
+  if (params.default_skills !== undefined && params.default_skills !== null) {
+    qs.set("default_skills", params.default_skills ? "1" : "0");
+  }
+  if (params.tree_enabled !== undefined && params.tree_enabled !== null) {
+    qs.set("tree_enabled", params.tree_enabled ? "1" : "0");
+  }
+  if (params.dev_brief_id) qs.set("dev_brief_id", String(params.dev_brief_id));
+  return fetchJson(`/api/launcher/bundle?${qs.toString()}`, operatorAuthHeaders());
+}
+
+export function getLauncherBundleFile(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.target_id) qs.set("target_id", String(params.target_id));
+  if (params.section) qs.set("section", String(params.section));
+  if (params.path) qs.set("path", String(params.path));
+  if (params.startpoint_id) qs.set("startpoint_id", String(params.startpoint_id));
+  if (params.default_skills !== undefined && params.default_skills !== null) {
+    qs.set("default_skills", params.default_skills ? "1" : "0");
+  }
+  if (params.tree_enabled !== undefined && params.tree_enabled !== null) {
+    qs.set("tree_enabled", String(params.tree_enabled ? "1" : "0"));
+  }
+  if (params.dev_brief_id) qs.set("dev_brief_id", String(params.dev_brief_id));
+  return fetchJson(`/api/launcher/bundle/file?${qs.toString()}`, operatorAuthHeaders());
 }
 
 export function getLauncherJobs() {

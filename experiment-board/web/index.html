@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>RSI Experiment Board</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000'/%3E%3Ctext x='5' y='23' font-family='Helvetica,Arial,sans-serif' font-weight='800' font-size='20' fill='%23fff'%3Er%3C/text%3E%3Crect x='20' y='19' width='5' height='5' fill='%23ff4d00'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/web/styles.css?v=20261208d" />
-  <link rel="stylesheet" href="/web/basement.css?v=20261208d" />
+  <link rel="stylesheet" href="/web/styles.css?v=20261208e" />
+  <link rel="stylesheet" href="/web/basement.css?v=20261208e" />
 </head>
 <body>
   <header class="topbar">
@@ -18,14 +18,36 @@
         </a>
         <nav class="nav-tabs" role="tablist" aria-label="主视图">
           <a id="tab-overview" class="nav-tab" href="#/">总览<sup class="nav-sup" id="sup-overview"></sup></a>
-          <a id="tab-strategy" class="nav-tab" href="#/strategy">战局<sup class="nav-sup" id="sup-strategy"></sup></a>
-          <a id="tab-quota" class="nav-tab" href="#/quota">提交<sup class="nav-sup" id="sup-quota"></sup></a>
-          <a id="tab-compare" class="nav-tab" href="#/compare">对比</a>
-          <a id="tab-evolution" class="nav-tab" href="#/evolution">进化</a>
-          <a id="tab-mlebench" class="nav-tab" href="#/mlebench" title="Bench 台账">Bench</a>
           <a id="tab-launcher" class="nav-tab" href="#/launcher" title="Kaggle + Darvin 实盘启动与控制台">启动</a>
+          <a id="tab-mlebench" class="nav-tab" href="#/mlebench" title="Bench 台账">Bench</a>
           <a id="tab-detail" class="nav-tab hidden" href="#/">详情</a>
         </nav>
+        <div class="nav-more-wrap" id="nav-more-wrap">
+          <button id="btn-nav-more" class="nav-more-btn mono" type="button" aria-expanded="false" aria-controls="nav-more-menu" title="提交配额与 Gen 1 归档视图">
+            <span id="nav-more-label">旧视图</span>
+            <sup class="nav-sup" id="sup-nav-more"></sup>
+            <span class="nav-more-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="nav-more-menu" class="nav-more-menu" role="menu" aria-label="配额与归档视图">
+            <a id="tab-quota" class="nav-more-item" href="#/quota" role="menuitem">
+              <span>提交配额<sup class="nav-sup" id="sup-quota"></sup></span>
+              <span class="nav-more-hint mono">Kaggle 配额 &amp; 交付防线</span>
+            </a>
+            <div class="nav-more-divider mono">Gen 1 归档</div>
+            <a id="tab-strategy" class="nav-more-item" href="#/strategy" role="menuitem">
+              <span>战局<sup class="nav-sup" id="sup-strategy"></sup></span>
+              <span class="nav-more-hint mono">旧版奖牌与截榜</span>
+            </a>
+            <a id="tab-compare" class="nav-more-item" href="#/compare" role="menuitem">
+              <span>对比</span>
+              <span class="nav-more-hint mono">Gen 1 同赛题多轮</span>
+            </a>
+            <a id="tab-evolution" class="nav-more-item" href="#/evolution" role="menuitem">
+              <span>进化</span>
+              <span class="nav-more-hint mono">Gen 1 P1-P3 算力账本</span>
+            </a>
+          </div>
+        </div>
       </div>
 
       <div class="topbar-right">
@@ -90,8 +112,9 @@
   </main>
   <div id="focus-drawer-root"></div>
   <div id="notes-drawer-root"></div>
+  <div id="bundle-drawer-root"></div>
 
-  <script type="module" src="/web/js/main.js?v=20261208d"></script>
+  <script type="module" src="/web/js/main.js?v=20261208e"></script>
   <!-- Trusted local loopback TM telemetry widget (same operator host 127.0.0.1:18920; board write APIs remain loopback/Host/Origin/operator-token gated) -->
   <script src="http://127.0.0.1:18920/widget.js" data-project="rsi-board" defer></script>
 </body>

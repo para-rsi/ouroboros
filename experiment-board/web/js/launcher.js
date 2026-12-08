@@ -1,4 +1,4 @@
-import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261208d";
+import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261208e";
 
 const VIEWS_STORAGE_KEY = "rsi-board-launcher-views-v2";
 
@@ -538,6 +538,24 @@ export function applyNamedTemplate(st, tpl) {
     st.toast = { kind: "warn", text: `模板「${tpl.name}」对应目标 ${tpl.target_id} 当前不可用` };
     return false;
   }
+  const caps = target.capabilities || {};
+  const tplVals = tpl.values || {};
+  const tplOvs = tpl.overrides || {};
+  const wantsDynamicBorrow =
+    tplVals.gpu_borrow_mode === "cpu_dynamic_borrow" ||
+    tplOvs.gpu_borrow_mode === "cpu_dynamic_borrow" ||
+    tplVals.gpu_borrow_allow_idle_serving === true ||
+    tplOvs.gpu_borrow_allow_idle_serving === true;
+  if (wantsDynamicBorrow && !caps.supports_dynamic_gpu_borrow) {
+    const reason =
+      caps.dynamic_gpu_borrow_reason || "当前目标不支持跨机动态借卡，需新版 gen2_thin wheel 后启用";
+    st.toast = {
+      kind: "crit",
+      text: `拒绝加载模板「${tpl.name}」：目标 ${target.id} 不支持跨机动态借卡（${reason}），当前表单未修改`,
+    };
+    return false;
+  }
+  st._savedDedicatedGpu = null;
   st.line = target.line;
   st.targetId = target.id;
   st.mode = tpl.mode === "manual" ? "manual" : "default";
@@ -599,6 +617,99 @@ function getDefaultValue(st, target, param) {
     : param.default;
 }
 
+function isCpuDynamicBorrowActive(st, target) {
+  const caps = (target && target.capabilities) || {};
+  if (!caps.supports_dynamic_gpu_borrow) return false;
+  const raw =
+    Object.prototype.hasOwnProperty.call(st.overrides, "gpu_borrow_mode")
+      ? st.overrides.gpu_borrow_mode
+      : st.mode === "manual" && Object.prototype.hasOwnProperty.call(st.values, "gpu_borrow_mode")
+        ? st.values.gpu_borrow_mode
+        : (target && target.defaults && target.defaults.gpu_borrow_mode) || "dedicated";
+  return String(raw || "dedicated") === "cpu_dynamic_borrow";
+}
+
+export function applyGpuBorrowMode(st, target, nextMode) {
+  if (!target) return false;
+  const caps = target.capabilities || {};
+  if (!caps.supports_dynamic_gpu_borrow) return false;
+  const modeVal = nextMode === "cpu_dynamic_borrow" ? "cpu_dynamic_borrow" : "dedicated";
+  const defVal = String((target.defaults && target.defaults.gpu_borrow_mode) || "dedicated");
+  if (modeVal === defVal) {
+    delete st.overrides.gpu_borrow_mode;
+    st.unlockedInDefault.delete("gpu_borrow_mode");
+  } else {
+    st.overrides.gpu_borrow_mode = modeVal;
+    st.unlockedInDefault.add("gpu_borrow_mode");
+  }
+  st.values.gpu_borrow_mode = modeVal;
+  if (modeVal === "cpu_dynamic_borrow") {
+    const alreadySaved = st._savedDedicatedGpu && st._savedDedicatedGpu.targetId === target.id;
+    if (!alreadySaved) {
+      st._savedDedicatedGpu = {
+        targetId: target.id,
+        hasOverrideGpuEnabled: Object.prototype.hasOwnProperty.call(st.overrides, "gpu_enabled"),
+        overrideGpuEnabled: st.overrides.gpu_enabled,
+        valueGpuEnabled: st.values.gpu_enabled,
+        hasOverrideGpus: Object.prototype.hasOwnProperty.call(st.overrides, "gpus"),
+        overrideGpus: st.overrides.gpus,
+        valueGpus: st.values.gpus,
+        hasOverrideGpuIndices: Object.prototype.hasOwnProperty.call(st.overrides, "gpu_indices"),
+        overrideGpuIndices: st.overrides.gpu_indices,
+        valueGpuIndices: st.values.gpu_indices,
+        unlockedGpus: st.unlockedInDefault.has("gpus"),
+        unlockedGpuIndices: st.unlockedInDefault.has("gpu_indices"),
+      };
+    }
+    delete st.overrides.gpu_enabled;
+    delete st.overrides.gpus;
+    delete st.overrides.gpu_indices;
+    st.values.gpu_enabled = false;
+    st.values.gpus = 0;
+    st.values.gpu_indices = "";
+  } else {
+    const saved = st._savedDedicatedGpu && st._savedDedicatedGpu.targetId === target.id ? st._savedDedicatedGpu : null;
+    st._savedDedicatedGpu = null;
+    const defGpuEnabled = Boolean((target.defaults && target.defaults.gpu_enabled) ?? true);
+    const defGpus = Number((target.defaults && target.defaults.gpus) || 1);
+    const defIndices = String((target.defaults && target.defaults.gpu_indices) || "");
+    if (saved) {
+      if (saved.hasOverrideGpuEnabled) st.overrides.gpu_enabled = saved.overrideGpuEnabled;
+      else delete st.overrides.gpu_enabled;
+      st.values.gpu_enabled = saved.valueGpuEnabled !== undefined ? saved.valueGpuEnabled : defGpuEnabled;
+
+      const restoredGpus = Number(saved.hasOverrideGpus ? saved.overrideGpus : saved.valueGpus);
+      if (saved.hasOverrideGpus && restoredGpus >= 1) {
+        st.overrides.gpus = restoredGpus;
+      } else {
+        delete st.overrides.gpus;
+      }
+      st.values.gpus = restoredGpus >= 1 ? restoredGpus : defGpus;
+
+      const restoredIdx = String((saved.hasOverrideGpuIndices ? saved.overrideGpuIndices : saved.valueGpuIndices) ?? "");
+      if (saved.hasOverrideGpuIndices && restoredIdx !== "") {
+        st.overrides.gpu_indices = restoredIdx;
+      } else {
+        delete st.overrides.gpu_indices;
+      }
+      st.values.gpu_indices = restoredIdx !== "" ? restoredIdx : defIndices;
+
+      if (saved.unlockedGpus) st.unlockedInDefault.add("gpus");
+      if (saved.unlockedGpuIndices) st.unlockedInDefault.add("gpu_indices");
+    } else {
+      delete st.overrides.gpu_enabled;
+      st.values.gpu_enabled = defGpuEnabled;
+      if (!Number(st.values.gpus) || Number(st.values.gpus) < 1) {
+        st.values.gpus = defGpus;
+      }
+      if (st.values.gpu_indices === undefined || st.values.gpu_indices === null) {
+        st.values.gpu_indices = defIndices;
+      }
+    }
+  }
+  return true;
+}
+
 function getEffectiveValue(st, target, param) {
   const sp = getSelectedStartpoint(st, target);
   const caps = (target && target.capabilities) || {};
@@ -606,6 +717,11 @@ function getEffectiveValue(st, target, param) {
   if (platformBanned) {
     if (param.key === "enable_platform" || param.key === "allow_main_account_explicit_ack") return false;
     if (param.key === "submission_accounts") return [];
+  }
+  if (isCpuDynamicBorrowActive(st, target)) {
+    if (param.key === "gpu_enabled") return false;
+    if (param.key === "gpus") return 0;
+    if (param.key === "gpu_indices") return "";
   }
   const defVal = getDefaultValue(st, target, param);
   if (st.mode === "manual") {
@@ -640,6 +756,15 @@ function isParamOverridden(st, target, param) {
 
 function isParamLocked(st, target, param) {
   const caps = (target && target.capabilities) || {};
+  const cpuBorrow = isCpuDynamicBorrowActive(st, target);
+  if (cpuBorrow) {
+    if (param.key === "gpu_enabled") {
+      return { locked: true, reason: "纯 CPU 动态借卡主容器无整卡" };
+    }
+    if (param.key === "gpu_indices" || param.key === "min_free_gib" || param.key === "gpus") {
+      return { locked: true, reason: "纯 CPU 动态借卡不锁整卡" };
+    }
+  }
   if (param.key === "gpu_enabled" && (caps.gpu_policy === "required" || caps.gpu_policy === "disabled")) {
     return { locked: true, reason: caps.gpu_policy === "required" ? "契约强制 GPU" : "固定 CPU" };
   }
@@ -702,10 +827,27 @@ export function buildPreflightPayload(st) {
   for (const [k, v] of Object.entries(st.overrides || {})) {
     if (supSet.has(k)) cleanOverrides[k] = v;
   }
+  const effStartMode = String(
+    cleanOverrides.start_mode ??
+      (st.mode === "manual" ? (st.values || {}).start_mode : undefined) ??
+      (target.defaults && target.defaults.start_mode) ??
+      "warm"
+  );
+  const paramByKey = new Map(getSupportedSchema(st, target).map((p) => [p.key, p]));
   const cleanValues = {};
   if (st.mode === "manual") {
     for (const [k, v] of Object.entries(st.values || {})) {
-      if (supSet.has(k)) cleanValues[k] = v;
+      if (!supSet.has(k)) continue;
+      if (effStartMode === "resume" && !Object.prototype.hasOwnProperty.call(cleanOverrides, k)) {
+        const param = paramByKey.get(k);
+        if (param) {
+          const defVal = getDefaultValue(st, target, param);
+          if (normCompareVal(v, param) === normCompareVal(defVal, param)) {
+            continue;
+          }
+        }
+      }
+      cleanValues[k] = v;
     }
   }
   return {
@@ -831,8 +973,65 @@ function renderServiceStrip(services) {
     </div>`;
 }
 
+function renderDynamicGpuBorrowBar(st, target) {
+  const caps = (target && target.capabilities) || {};
+  const supported = Boolean(caps.supports_dynamic_gpu_borrow);
+  const disabledReason =
+    caps.dynamic_gpu_borrow_reason || "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）";
+  const borrowMode = supported
+    ? String(getEffectiveValue(st, target, { key: "gpu_borrow_mode", default: "dedicated" }) || "dedicated")
+    : "dedicated";
+  const allowIdle = supported
+    ? Boolean(getEffectiveValue(st, target, { key: "gpu_borrow_allow_idle_serving", type: "boolean", default: false }))
+    : false;
+  const isCpuBorrow = supported && borrowMode === "cpu_dynamic_borrow";
+  const modeOverridden =
+    supported && isParamOverridden(st, target, { key: "gpu_borrow_mode", type: "select", default: "dedicated" });
+  const idleOverridden =
+    supported &&
+    isParamOverridden(st, target, { key: "gpu_borrow_allow_idle_serving", type: "boolean", default: false });
+
+  return `
+    <div class="ln-borrow-bar ${supported ? "" : "is-disabled"}">
+      <div class="ln-borrow-row">
+        <div class="ln-borrow-seg-wrap">
+          <span class="ln-borrow-lbl mono">选卡模式</span>
+          <div class="ln-mode-switch ln-borrow-seg" role="group" aria-label="选卡模式">
+            <button type="button" class="ln-mode-btn ${!isCpuBorrow ? "is-active" : ""}"
+              data-ln-borrow-mode="dedicated" ${supported ? "" : "disabled"}
+              title="${escapeHtml(supported ? "为主容器申请整张 GPU 租约" : disabledReason)}">
+              整卡独占模式（锁整张 GPU）
+            </button>
+            <button type="button" class="ln-mode-btn ${isCpuBorrow ? "is-active" : ""}"
+              data-ln-borrow-mode="cpu_dynamic_borrow" ${supported ? "" : "disabled"}
+              title="${escapeHtml(supported ? "主容器纯 CPU 启动，按需经 rsi gpu run 跨机动态借卡" : disabledReason)}">
+              纯 CPU + 跨机动态借卡（不锁整张卡）
+            </button>
+          </div>
+          ${modeOverridden ? `<span class="ln-badge is-override mono">已手动覆盖</span>` : ""}
+        </div>
+
+        <label class="ln-borrow-toggle mono ${supported ? "" : "is-disabled"}"
+          title="${escapeHtml(supported ? "安全默认关闭（仅借全空卡）；开启后 rsi gpu run 默认放开借用闲时推理卡（单进程 PyTorch allocator 限额）" : disabledReason)}">
+          <input type="checkbox" data-ln-borrow-idle="1" ${allowIdle ? "checked" : ""} ${supported ? "" : "disabled"} />
+          <span>允许借用闲时推理卡（如 GPU81 H3，留 4G+1.5G 缓冲）</span>
+          ${idleOverridden ? `<span class="ln-badge is-override">已手动覆盖</span>` : ""}
+        </label>
+      </div>
+      ${
+        !supported
+          ? `<div class="ln-borrow-disabled-note mono">
+              <span class="ln-badge is-def">未启用</span>
+              <span>${escapeHtml(disabledReason)}</span>
+            </div>`
+          : ""
+      }
+    </div>`;
+}
+
 function renderGpuPicker(st, target) {
   const caps = (target && target.capabilities) || {};
+  const borrowBarHtml = renderDynamicGpuBorrowBar(st, target);
   if (caps.gpu_policy === "disabled") {
     return `
       <section class="plate ln-gpu-panel">
@@ -842,6 +1041,7 @@ function renderGpuPicker(st, target) {
             <span class="ln-sub mono">当前目标 <strong>${escapeHtml(target.slug)}</strong> 为固定 CPU 模式（运行于 ${escapeHtml(caps.fixed_worker || "gpu16")}，不占用 GPU，已禁用选卡控件）</span>
           </div>
         </div>
+        ${borrowBarHtml}
       </section>`;
   }
 
@@ -851,6 +1051,8 @@ function renderGpuPicker(st, target) {
   const curIndices = String(getEffectiveValue(st, target, { key: "gpu_indices", default: "" }) || "").trim();
   const selectedSet = new Set(curIndices ? curIndices.split(",").map((x) => x.trim()) : []);
   const gpuEnabled = Boolean(getEffectiveValue(st, target, { key: "gpu_enabled", type: "boolean", default: caps.gpu_policy === "required" }));
+  const isCpuBorrow = isCpuDynamicBorrowActive(st, target);
+  const allowIdle = Boolean(getEffectiveValue(st, target, { key: "gpu_borrow_allow_idle_serving", type: "boolean", default: false }));
   const sp = getSelectedStartpoint(st, target);
   const minFreeThreshold = Number(
     getEffectiveValue(st, target, { key: "min_free_gib", type: "number", default: (sp && sp.min_free_gib) || caps.min_free_gib_floor || 16 })
@@ -862,6 +1064,48 @@ function renderGpuPicker(st, target) {
     if (mid === "local" || name === "gpu16") return "gpu16";
     return name || mid;
   };
+
+  if (isCpuBorrow) {
+    return `
+      <section class="plate ln-gpu-panel is-cpu-borrow">
+        <div class="ln-panel-head">
+          <div class="ln-panel-title-wrap">
+            <h3 class="ln-panel-title">算力节点与实时显卡选择</h3>
+            <span class="ln-sub mono">
+              当前：<strong>${escapeHtml(curWorker)}</strong> · 纯 CPU 起主容器 + 跨机动态借卡（不锁整张卡）· 闲时推理卡默认 <strong>${allowIdle ? "允许" : "关闭"}</strong>
+            </span>
+          </div>
+          <div class="ln-panel-actions">
+            <button type="button" class="ln-btn ${curWorker === "auto" ? "is-active" : ""}" data-ln-pick-host="auto">auto 自动选宿主机</button>
+            <button type="button" class="ln-btn" id="btn-ln-refresh-gpu">刷新 4016 显存</button>
+          </div>
+        </div>
+        ${borrowBarHtml}
+        <div class="ln-cpu-borrow-box mono">
+          <div class="ln-cpu-borrow-hint">
+            主容器纯 CPU 启动（不锁整张 GPU），按需通过 <code>rsi gpu probe</code> / <code>rsi gpu run</code> 跨机动态借卡（单进程 PyTorch allocator 限额，OOM 自动换卡）。下方仅用于选择主容器 CPU 宿主机：
+          </div>
+          <div class="ln-cpu-host-strip">
+            <button type="button" class="ln-btn ${curWorker === "auto" ? "is-active" : ""}" data-ln-pick-host="auto">auto (自动选宿主机)</button>
+            ${machines
+              .map((m) => {
+                const hostKey = normHost(m);
+                const online = String(m.status || "").toLowerCase() === "online";
+                const isHostSel = curWorker === hostKey;
+                const freeCnt = Math.max(0, Number(m.gpu_total || 0) - Number(m.gpu_busy || 0));
+                return `
+                  <button type="button" class="ln-btn ${isHostSel ? "is-active" : ""} ${online ? "" : "is-offline"}"
+                    data-ln-pick-host="${escapeHtml(hostKey)}"
+                    title="选择 ${escapeHtml(hostKey)} 作为主容器 CPU 宿主机（不锁卡）">
+                    <strong>${escapeHtml(m.name || hostKey.toUpperCase())}</strong>
+                    <span class="t-dim">${online ? `${escapeHtml(String(freeCnt))}/${escapeHtml(String(m.gpu_total ?? 0))} 卡闲` : "离线"}</span>
+                  </button>`;
+              })
+              .join("")}
+          </div>
+        </div>
+      </section>`;
+  }
 
   return `
     <section class="plate ln-gpu-panel">
@@ -883,6 +1127,7 @@ function renderGpuPicker(st, target) {
           <button type="button" class="ln-btn" id="btn-ln-refresh-gpu">刷新 4016 显存</button>
         </div>
       </div>
+      ${borrowBarHtml}
       ${
         !machines.length
           ? `<div class="ln-empty mono">Cockpit 4016 暂未返回节点信息，仍可选择 auto 或手填节点。</div>`
@@ -992,7 +1237,7 @@ function renderParamField(st, target, param) {
             .join("")}
         </div>
       </div>`;
-  } else if (!editable && param.key !== "start_mode" && param.key !== "l1_search_enabled" && param.key !== "l2_egress_enabled" && param.key !== "enable_dr" && param.key !== "enable_platform" && param.key !== "post_run_auto_u_local" && param.key !== "post_run_notify") {
+  } else if (!editable && param.key !== "start_mode" && param.key !== "gpu_borrow_mode" && param.key !== "gpu_borrow_allow_idle_serving" && param.key !== "l1_search_enabled" && param.key !== "l2_egress_enabled" && param.key !== "enable_dr" && param.key !== "enable_platform" && param.key !== "post_run_auto_u_local" && param.key !== "post_run_notify") {
     controlHtml = `
       <div class="ln-ro-row">
         <span class="ln-ro-val mono">${escapeHtml(fmtParamVal(st, eff, param, target))}</span>
@@ -1290,7 +1535,10 @@ function renderPreflightSection(st) {
       <div class="ln-pf-subblock">
         <div class="ln-pf-subhead mono">
           <strong>已挂载只读文件清单（mounted_readonly_files · 共 ${escapeHtml(String(mountedFiles.length))} 项）</strong>
-          <button type="button" class="ln-mini-btn mono" id="btn-ln-toggle-mounts">${st.mountedFilesOpen ? "收起清单" : "展开清单"}</button>
+          <span style="display:inline-flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="ln-mini-btn mono" data-ln-inspect-bundle="1">在线浏览内容</button>
+            <button type="button" class="ln-mini-btn mono" id="btn-ln-toggle-mounts">${st.mountedFilesOpen ? "收起清单" : "展开清单"}</button>
+          </span>
         </div>
         ${
           st.mountedFilesOpen
@@ -1427,15 +1675,15 @@ function renderConsoleSection(st, nowEpoch) {
                       return `
                         <div class="ln-run-item ${isLive ? "is-live" : ""}">
                           <div class="ln-run-top">
-                            <span class="g2-phase mono ${isLive ? "is-live" : ""}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
+                            <span class="g2-phase mono ${isLive ? "is-live" : r.effective_status === "crashed" ? "is-crit" : ""}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
                             <strong class="mono">${escapeHtml(r.run_id)}</strong>
                             <span class="ln-badge is-def mono">${escapeHtml(r.line || "")}</span>
-                            ${r.managed ? `<span class="ln-badge is-ok mono">面板托管</span>` : `<span class="ln-badge is-def mono">外部运行</span>`}
+                            ${r.managed ? `<span class="ln-badge is-ok mono">面板托管</span>` : `<span class="ln-badge is-def mono">外部启动</span>`}
                             ${r.worker ? `<span class="mono t-dim">${escapeHtml(r.worker)}</span>` : ""}
                             ${typeof r.dev_score === "number" ? `<span class="mono">DEV ${escapeHtml(fmtScore(r.dev_score))}</span>` : ""}
                             ${isLive && typeof r.remaining_sec === "number" ? `<span class="mono t-dim">剩 ${escapeHtml(fmtDuration(r.remaining_sec))}</span>` : ""}
                           </div>
-                          ${r.telemetry_note ? `<div class="ln-sub mono t-dim" style="margin-top:2px;">遥测提示：${escapeHtml(r.telemetry_note)}</div>` : ""}
+                          ${isLive && r.telemetry_note ? `<div class="ln-sub mono t-dim" style="margin-top:2px;">遥测提示：${escapeHtml(r.telemetry_note)}</div>` : ""}
                           <div class="ln-run-acts mono">
                             ${
                               r.can_note
@@ -1455,6 +1703,7 @@ function renderConsoleSection(st, nowEpoch) {
                                 : ""
                             }
                             <button type="button" class="ln-mini-btn" data-ln-prefill-run="${escapeHtml(r.run_id)}" data-ln-prefill-line="${escapeHtml(r.line || "")}" data-ln-prefill-comp="${escapeHtml(r.competition || "")}" data-ln-prefill-action="fresh">以此新开</button>
+                            <button type="button" class="ln-mini-btn" data-open-gen2-bundle="${escapeHtml(r.run_id)}">资源包</button>
                             <button type="button" class="ln-mini-btn" data-open-gen2-notes="${escapeHtml(r.run_id)}">NOTES</button>
                           </div>
                         </div>`;
@@ -1652,6 +1901,7 @@ function bindDelegatedLauncherEvents(container) {
       const tid = targetBtn.getAttribute("data-ln-target");
       const found = ((st.catalog && st.catalog.targets) || []).find((x) => x.id === tid);
       if (found && tid !== st.targetId) {
+        st._savedDedicatedGpu = null;
         st.targetId = tid;
         st.values = { ...(found.defaults || {}) };
         st.overrides = {};
@@ -1694,6 +1944,20 @@ function bindDelegatedLauncherEvents(container) {
     if (t.closest("#btn-ln-toast-close")) {
       st.toast = null;
       handlers.rerender();
+      return;
+    }
+
+    // Dynamic GPU borrow mode toggle (dedicated vs cpu_dynamic_borrow)
+    const borrowModeBtn = t.closest("[data-ln-borrow-mode]");
+    if (borrowModeBtn && target) {
+      if (borrowModeBtn.disabled) return;
+      const nextMode = borrowModeBtn.getAttribute("data-ln-borrow-mode");
+      if (nextMode && applyGpuBorrowMode(st, target, nextMode)) {
+        st.preflight = null;
+        st.allowWarnings = false;
+        st.formSeq = (st.formSeq || 0) + 1;
+        handlers.rerender();
+      }
       return;
     }
 
@@ -1779,10 +2043,14 @@ function bindDelegatedLauncherEvents(container) {
     if (resetBtn && target) {
       const k = resetBtn.getAttribute("data-ln-reset");
       if (k) {
-        delete st.overrides[k];
-        st.unlockedInDefault.delete(k);
-        const param = supported.find((p) => p.key === k);
-        if (param) st.values[k] = getDefaultValue(st, target, param);
+        if (k === "gpu_borrow_mode") {
+          applyGpuBorrowMode(st, target, String((target.defaults && target.defaults.gpu_borrow_mode) || "dedicated"));
+        } else {
+          delete st.overrides[k];
+          st.unlockedInDefault.delete(k);
+          const param = supported.find((p) => p.key === k);
+          if (param) st.values[k] = getDefaultValue(st, target, param);
+        }
         st.preflight = null;
         st.formSeq = (st.formSeq || 0) + 1;
         handlers.rerender();
@@ -1791,6 +2059,7 @@ function bindDelegatedLauncherEvents(container) {
     }
 
     if (t.closest("#btn-ln-reset-all") && target) {
+      st._savedDedicatedGpu = null;
       st.overrides = {};
       st.values = { ...(target.defaults || {}) };
       st.unlockedInDefault = new Set();
@@ -2060,7 +2329,45 @@ function bindDelegatedLauncherEvents(container) {
       return;
     }
 
-    // Preflight, copy, start, main-account red confirmation modal
+    // Preflight, bundle inspect, copy, start, main-account red confirmation modal
+    if ((t.closest("#btn-ln-inspect-bundle") || t.closest("[data-ln-inspect-bundle]")) && target) {
+      if (handlers.openLauncherBundle) {
+        const startpointId = String(
+          getEffectiveValue(st, target, {
+            key: "startpoint_id",
+            default: (target.defaults && target.defaults.startpoint_id) || "",
+          }) || ""
+        );
+        const defaultSkills = Boolean(
+          getEffectiveValue(st, target, {
+            key: "default_skills",
+            type: "boolean",
+            default: target.defaults && target.defaults.default_skills !== undefined ? target.defaults.default_skills : true,
+          })
+        );
+        const treeEnabled = Boolean(
+          getEffectiveValue(st, target, {
+            key: "tree_enabled",
+            type: "boolean",
+            default: target.defaults && target.defaults.tree_enabled !== undefined ? target.defaults.tree_enabled : true,
+          })
+        );
+        const devBriefId = String(
+          getEffectiveValue(st, target, {
+            key: "dev_brief_id",
+            default: (target.defaults && target.defaults.dev_brief_id) || "none",
+          }) || "none"
+        );
+        handlers.openLauncherBundle({
+          target_id: target.id,
+          startpoint_id: startpointId,
+          default_skills: defaultSkills,
+          tree_enabled: treeEnabled,
+          dev_brief_id: devBriefId,
+        });
+      }
+      return;
+    }
     if (t.closest("#btn-ln-preflight")) {
       if (st.preflightLoading) return;
       handlers.runPreflight();
@@ -2133,6 +2440,14 @@ function bindDelegatedLauncherEvents(container) {
       return;
     }
 
+    const bundleBtn = t.closest("[data-open-gen2-bundle]");
+    if (bundleBtn) {
+      e.stopPropagation();
+      const rid = bundleBtn.getAttribute("data-open-gen2-bundle");
+      if (rid && handlers.openGen2Bundle) handlers.openGen2Bundle(rid);
+      return;
+    }
+
     const notesBtn = t.closest("[data-open-gen2-notes]");
     if (notesBtn) {
       e.stopPropagation();
@@ -2190,6 +2505,27 @@ function bindDelegatedLauncherEvents(container) {
     const t = e.target;
     if (!(t instanceof Element)) return;
 
+    // Dynamic GPU borrow allow_idle_serving toggle in GPU panel
+    if (t.matches("[data-ln-borrow-idle]") && target) {
+      const caps = target.capabilities || {};
+      if (!caps.supports_dynamic_gpu_borrow || t.disabled) return;
+      const val = Boolean(t.checked);
+      const defVal = Boolean((target.defaults && target.defaults.gpu_borrow_allow_idle_serving) ?? false);
+      if (val === defVal) {
+        delete st.overrides.gpu_borrow_allow_idle_serving;
+        st.unlockedInDefault.delete("gpu_borrow_allow_idle_serving");
+      } else {
+        st.overrides.gpu_borrow_allow_idle_serving = val;
+        st.unlockedInDefault.add("gpu_borrow_allow_idle_serving");
+      }
+      st.values.gpu_borrow_allow_idle_serving = val;
+      st.preflight = null;
+      st.allowWarnings = false;
+      st.formSeq = (st.formSeq || 0) + 1;
+      handlers.rerender();
+      return;
+    }
+
     // Kaggle submission account checkbox toggle
     if (t.matches("[data-ln-toggle-acct]") && target) {
       const acct = String(t.getAttribute("data-ln-toggle-acct") || "").toLowerCase();
@@ -2244,6 +2580,14 @@ function bindDelegatedLauncherEvents(container) {
 
       if (key === "start_mode") {
         applyStartModePreset(st, target, String(val || "warm"));
+        st.preflight = null;
+        st.allowWarnings = false;
+        st.formSeq = (st.formSeq || 0) + 1;
+        handlers.rerender();
+        return;
+      }
+      if (key === "gpu_borrow_mode") {
+        applyGpuBorrowMode(st, target, String(val || "dedicated"));
         st.preflight = null;
         st.allowWarnings = false;
         st.formSeq = (st.formSeq || 0) + 1;
@@ -2626,6 +2970,7 @@ export function renderLauncher(container, st, handlers, nowEpoch) {
                   ? `<span id="ln-preflight-inline-status" class="ln-badge ${st.preflightNotice.kind === "crit" ? "is-crit" : st.preflightNotice.kind === "warn" ? "is-warn" : "is-ok"} mono">${escapeHtml(st.preflightNotice.text)}</span>`
                   : ""
               }
+              <button type="button" class="ln-btn mono" id="btn-ln-inspect-bundle">查看资源包 &amp; Skills</button>
               <button type="button" class="ln-btn is-primary mono" id="btn-ln-preflight" ${st.preflightLoading ? "disabled" : ""}>
                 ${st.preflightLoading ? "体检中…" : "发车体检与预览"}
               </button>

@@ -1,4 +1,4 @@
-import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261208d";
+import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261208e";
 import {
   compColor,
   escapeHtml,
@@ -20,7 +20,7 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208d";
+} from "./format.js?v=20261208e";
 
 const DT_MID_STEPS = [
   { key: "queued", label: "校验" },

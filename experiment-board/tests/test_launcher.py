@@ -136,6 +136,120 @@ def _build_fixture_env(
     (word_dr_repo / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.1"}), encoding="utf-8")
     _make_fake_venv_python(word_dr_repo / ".venv/bin/python")
 
+    # Declarative specialized Darvin targets manifest (Item #140)
+    (darvin_repo / "boards").mkdir(parents=True, exist_ok=True)
+    (darvin_repo / "boards" / "launcher_targets.yaml").write_text(
+        (
+            'schema_version: "darvin-launcher-targets/v1"\n'
+            "targets:\n"
+            '  - id: "darvin:ppt322"\n'
+            '    slug: "ppt322"\n'
+            '    name: "Darvin PPT Agent (#322 · Office Gen 2)"\n'
+            "    subnet_id: 322\n"
+            '    metric: "case_mean_score"\n'
+            '    runner_kind: "darvin_ppt322_gen2"\n'
+            '    workdir: "darvin-rsi-ppt322-office-k3ds-gen2-20261207"\n'
+            '    runner_script: "darvin_gen2_runner.py"\n'
+            '    python_venv: "darvin-rsi-ppt322-office-k3ds-gen2-20261207/.venv/bin/python"\n'
+            '    lock_file: "gen2_thin.lock.json"\n'
+            '    tree_path: "memory/INDEX.md"\n'
+            '    sealed_baselines_dir: "sealed_baselines"\n'
+            '    baseline_manifest_file: "H4_BASELINE_MANIFEST.json"\n'
+            '    gpu_policy: "optional"\n'
+            "    max_gpus: 1\n"
+            "    min_free_gib_floor: 4\n"
+            "    tree_locked: true\n"
+            "    vision_can_disable: false\n"
+            "    supports_greenfield: false\n"
+            "    supports_resume: true\n"
+            '    resume_mode_label: "基于此轮新建延续目录 (New Continuation)"\n'
+            '    gateway_profile_key: "darvin"\n'
+            "    defaults:\n"
+            '      start_mode: "warm"\n'
+            '      dev_brief_id: "none"\n'
+            '      run_label: ""\n'
+            "      tree_enabled: true\n"
+            "      isolate_cache: false\n"
+            '      image_profile: "office"\n'
+            "      seconds: 21600\n"
+            "      seal_buffer: 1800\n"
+            '      early_finish: "deny"\n'
+            "      max_cost_usd: 65.0\n"
+            "      subagent_max_cost_usd: 25.0\n"
+            "      max_requests: 4000\n"
+            "      score_timeout: 4800\n"
+            "      delivery_timeout: 180\n"
+            '      worker: "gpu16"\n'
+            "      gpu_enabled: false\n"
+            '      gpu_indices: ""\n'
+            "      min_free_gib: 16\n"
+            "      cpus: 4\n"
+            "      memory_gib: 16\n"
+            "      shm_gib: 4\n"
+            "      pids: 512\n"
+            '      auth_mode: "gateway"\n'
+            '      model: "phanrouter-PR-O-6.2-sol"\n'
+            '      thinking: "medium"\n'
+            "      subagent_enabled: true\n"
+            '      subagent_model: "phanrouter-deepseek-v4.1-flash-1017"\n'
+            '      subagent_thinking: "medium"\n'
+            '      vision: "on"\n'
+            "      post_run_notify: true\n"
+            '  - id: "darvin:word_delivery"\n'
+            '    slug: "word_delivery"\n'
+            '    name: "Darvin Word Delivery (Docx · Host DR)"\n'
+            "    subnet_id: null\n"
+            '    metric: "case_mean_score"\n'
+            '    runner_kind: "darvin_word_delivery_gen2"\n'
+            '    workdir: "darvin-rsi-word-dr-gen2-20261207"\n'
+            '    runner_script: "darvin_word_delivery_runner.py"\n'
+            '    fallback_workdir: "darvin-rsi-word-delivery-gen2-20261207"\n'
+            '    fallback_runner_script: "darvin_word_delivery_runner.py"\n'
+            '    python_venv: "darvin-rsi-word-dr-gen2-20261207/.venv/bin/python"\n'
+            "    fallback_python_venvs:\n"
+            '      - "darvin-rsi-word-delivery-gen2-20261207/.venv/bin/python"\n'
+            '    lock_file: "gen2_thin.lock.json"\n'
+            '    default_t0_dir: "darvin-rsi-word-delivery-gen2-20261207/competitions/word_docx_dev"\n'
+            '    gpu_policy: "disabled"\n'
+            "    max_gpus: 0\n"
+            "    min_free_gib_floor: 0\n"
+            '    fixed_worker: "gpu16"\n'
+            '    auth_mode_locked: "gateway"\n'
+            "    tree_locked: false\n"
+            "    vision_can_disable: false\n"
+            "    supports_dr_when_primary_workdir: true\n"
+            "    supports_greenfield: false\n"
+            "    supports_resume: false\n"
+            '    gateway_profile_key: "word"\n'
+            "    defaults:\n"
+            '      start_mode: "warm"\n'
+            '      dev_brief_id: "none"\n'
+            "      isolate_cache: false\n"
+            '      run_label: ""\n'
+            '      image_profile: "office"\n'
+            "      seconds: 21600\n"
+            "      seal_buffer: 1800\n"
+            '      early_finish: "deny"\n'
+            "      max_cost_usd: 66.5\n"
+            "      subagent_max_cost_usd: 22.0\n"
+            "      max_requests: 3200\n"
+            "      score_timeout: 3600\n"
+            "      delivery_timeout: 180\n"
+            "      cpus: 4\n"
+            "      memory_gib: 16\n"
+            "      shm_gib: 4\n"
+            "      pids: 512\n"
+            '      model: "phanrouter-PR-O-6.2-sol"\n'
+            '      thinking: "medium"\n'
+            "      subagent_enabled: true\n"
+            '      subagent_model: "phanrouter-deepseek-v4.1-flash-1017"\n'
+            '      subagent_thinking: "medium"\n'
+            '      vision: "on"\n'
+            "      post_run_notify: true\n"
+        ),
+        encoding="utf-8",
+    )
+
     # Fake Secrets (must NEVER leak content!)
     secrets_dir = tmp_path / "rsi-secrets"
     secrets_dir.mkdir(parents=True)
@@ -1661,4 +1775,95 @@ def test_review_item15_kaggle_default_search_profile_rsi_lab_provider(tmp_path: 
     opts_no = fx_no["mgr"].get_catalog(machines=fx_no["machines"], cockpit_available=True)
     by_id_no = {t["id"]: t for t in opts_no["targets"]}
     assert by_id_no["kaggle:name-that-llm"]["defaults"]["search_profile"] == "none"
+
+
+def test_finished_and_crashed_runs_suppress_stale_telemetry_and_starting_phase(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    mgr: LauncherManager = fx["mgr"]
+    now_ts = fx["clock_box"][0]
+    state_dir = tmp_path / "gen2-host"
+    darvin_out = tmp_path / "disk4" / "darvin-rsi"
+
+    # 1) Sealed run with old updated_at (>10 min stale) suppresses stale telemetry warning
+    sealed_dir = darvin_out / "darvin-word-delivery-gen2-20261208-040000-r4champ"
+    sealed_dir.mkdir(parents=True)
+    sealed_priv = state_dir / "darvin-word-delivery-gen2-20261208-040000-r4champ"
+    sealed_priv.mkdir(parents=True)
+    (sealed_priv / "RUN.json").write_text(
+        json.dumps(
+            {
+                "run_id": "darvin-word-delivery-gen2-20261208-040000-r4champ",
+                "run_path": str(sealed_dir),
+                "host": "gpu16",
+                "phase": "sealed",
+                "writer_exited_at": now_ts - 8600.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2) Stopped external run whose RUN.json still has stale "starting" phase while gen2_run reports crashed/exited
+    crashed_dir = darvin_out / "darvin-ppt322-office-k3ds-gen2-v011-20261207-r2"
+    crashed_dir.mkdir(parents=True)
+    crashed_priv = state_dir / "darvin-ppt322-office-k3ds-gen2-v011-20261207-r2"
+    crashed_priv.mkdir(parents=True)
+    (crashed_priv / "RUN.json").write_text(
+        json.dumps(
+            {
+                "run_id": "darvin-ppt322-office-k3ds-gen2-v011-20261207-r2",
+                "run_path": str(crashed_dir),
+                "host": "gpu16",
+                "phase": "starting",
+                "box_stopped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gen2_runs = list(fx["gen2_runs"]) + [
+        {
+            "run_id": "darvin-word-delivery-gen2-20261208-040000-r4champ",
+            "run_dir": str(sealed_dir),
+            "line": "darvin",
+            "competition": "darvin",
+            "phase": "sealed",
+            "effective_status": "completed",
+            "worker": "gpu16",
+            "updated_at": now_ts - 8606.0,
+        },
+        {
+            "run_id": "darvin-ppt322-office-k3ds-gen2-v011-20261207-r2",
+            "run_dir": str(crashed_dir),
+            "line": "darvin",
+            "competition": "ppt322",
+            "phase": "exited",
+            "effective_status": "crashed",
+            "worker": "gpu16",
+            "updated_at": now_ts - 62338.0,
+        },
+    ]
+
+    jobs_view = mgr.get_jobs(gen2_runs=gen2_runs)
+    by_id = {r["run_id"]: r for r in jobs_view["runs"]}
+
+    sealed_run = by_id["darvin-word-delivery-gen2-20261208-040000-r4champ"]
+    assert sealed_run["is_running"] is False
+    assert sealed_run["phase"] == "sealed"
+    assert sealed_run["telemetry_freshness"] == "ended"
+    assert sealed_run["telemetry_note"] is None
+
+    crashed_run = by_id["darvin-ppt322-office-k3ds-gen2-v011-20261207-r2"]
+    assert crashed_run["is_running"] is False
+    assert crashed_run["effective_status"] == "crashed"
+    assert crashed_run["phase"] == "exited"
+    assert crashed_run["telemetry_freshness"] == "ended"
+    assert crashed_run["telemetry_note"] is None
+
+    # 3) Active external run with 15-min stale heartbeat still emits stale telemetry_note
+    active_run = by_id["gen2-ntl-r6e-gpu03-20261207-1656"]
+    assert active_run["is_running"] is True
+    assert active_run["effective_status"] == "running"
+    assert active_run["telemetry_freshness"] == "stale"
+    assert active_run["telemetry_note"]
+
 

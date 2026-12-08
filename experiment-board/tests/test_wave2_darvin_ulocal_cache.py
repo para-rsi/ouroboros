@@ -396,7 +396,7 @@ def test_wave2_no_store_cache_headers_and_single_instance_module_graph(tmp_path:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         base = f"http://127.0.0.1:{srv.server_address[1]}"
-        for path in ("/web/index.html", "/web/js/launcher.js?v=20261208d", "/web/styles.css?v=20261208d", "/web/basement.css?v=20261208d"):
+        for path in ("/web/index.html", "/web/js/launcher.js?v=20261208e", "/web/styles.css?v=20261208e", "/web/basement.css?v=20261208e"):
             req = urllib.request.Request(f"{base}{path}", method="HEAD")
             with opener.open(req, timeout=5) as resp:
                 assert resp.status == 200
@@ -406,12 +406,12 @@ def test_wave2_no_store_cache_headers_and_single_instance_module_graph(tmp_path:
         srv.shutdown()
         srv.server_close()
 
-    # Static single-instance ES module graph audit: every relative JS import and index.html asset uses ?v=20261208d
+    # Static single-instance ES module graph audit: every relative JS import and index.html asset uses ?v=20261208e
     web_dir = Path(__file__).resolve().parent.parent / "web"
     idx_text = (web_dir / "index.html").read_text(encoding="utf-8")
-    assert 'href="/web/styles.css?v=20261208d"' in idx_text
-    assert 'href="/web/basement.css?v=20261208d"' in idx_text
-    assert 'src="/web/js/main.js?v=20261208d"' in idx_text
+    assert 'href="/web/styles.css?v=20261208e"' in idx_text
+    assert 'href="/web/basement.css?v=20261208e"' in idx_text
+    assert 'src="/web/js/main.js?v=20261208e"' in idx_text
 
     import_re = re.compile(r'from\s+["\'](\./[^"\']+)["\']')
     js_files = sorted((web_dir / "js").glob("*.js"))
@@ -420,7 +420,7 @@ def test_wave2_no_store_cache_headers_and_single_instance_module_graph(tmp_path:
         text = jf.read_text(encoding="utf-8")
         for m in import_re.finditer(text):
             spec = m.group(1)
-            assert spec.endswith("?v=20261208d"), f"Unversioned or mismatched import in {jf.name}: {spec}"
+            assert spec.endswith("?v=20261208e"), f"Unversioned or mismatched import in {jf.name}: {spec}"
 
     # Verify UX fixes in main.js + launcher.js (smooth scroll to preflight, stale formSeq warn, disabled greenfield/resume)
     main_js = (web_dir / "js" / "main.js").read_text(encoding="utf-8")

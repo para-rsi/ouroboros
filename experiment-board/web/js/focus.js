@@ -5,7 +5,7 @@ import {
   getRankPctInfo,
   isScoreStrictlyBetter,
   shortComp,
-} from "./format.js?v=20261208d";
+} from "./format.js?v=20261208e";
 
 const FOCUS_STORAGE_KEY = "rsi-board-focus-v1";
 const LEGACY_EXCLUDED_KEY = "rsi-board-excluded-comps";

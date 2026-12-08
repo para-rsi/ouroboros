@@ -6,10 +6,14 @@ import {
   getCompare,
   getCompetitionSummary,
   getEvolution,
+  getGen2Bundle,
+  getGen2BundleFile,
   getGen2Notes,
   getHarvestJobs,
   getLauncherAlerts,
   getLauncherAuth,
+  getLauncherBundle,
+  getLauncherBundleFile,
   getLauncherCatalog,
   getLauncherJobs,
   getMleBench,
@@ -27,19 +31,19 @@ import {
   setOperatorToken,
   submitHarvest,
   verifyLauncherAuth,
-} from "./api.js?v=20261208d";
-import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261208d";
-import { renderDetail, renderLogBox } from "./detail.js?v=20261208d";
-import { renderEvolution } from "./evolution.js?v=20261208d";
+} from "./api.js?v=20261208e";
+import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261208e";
+import { renderDetail, renderLogBox } from "./detail.js?v=20261208e";
+import { renderEvolution } from "./evolution.js?v=20261208e";
 import {
   buildUnifiedPool,
   loadFocusState,
   renderFocusDrawer,
   resolveActiveFocus,
   saveFocusState,
-} from "./focus.js?v=20261208d";
-import { escapeHtml, shortComp } from "./format.js?v=20261208d";
-import { renderNotesDrawer } from "./gen2_ui.js?v=20261208d";
+} from "./focus.js?v=20261208e";
+import { escapeHtml, shortComp } from "./format.js?v=20261208e";
+import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261208e";
 import {
   applyLauncherPrefill,
   buildPreflightPayload,
@@ -47,13 +51,13 @@ import {
   ensureLauncherSelection,
   renderLauncher,
   syncServerViewsToState,
-} from "./launcher.js?v=20261208d";
-import { renderMleBench } from "./mlebench.js?v=20261208d";
+} from "./launcher.js?v=20261208e";
+import { renderMleBench } from "./mlebench.js?v=20261208e";
 import {
   patchOverviewSummaryContent,
   patchOverviewSummaryToggle,
   renderOverview,
-} from "./overview.js?v=20261208d";
+} from "./overview.js?v=20261208e";
 
 const REFRESH_INTERVAL_SEC = 30;
 
@@ -79,10 +83,16 @@ const btnBsCta = document.getElementById("btn-bs-cta");
 const bsScrollLineEl = document.getElementById("bs-scroll-line");
 const supOverviewEl = document.getElementById("sup-overview");
 const supQuotaEl = document.getElementById("sup-quota");
+const navMoreWrapEl = document.getElementById("nav-more-wrap");
+const btnNavMore = document.getElementById("btn-nav-more");
+const navMoreMenuEl = document.getElementById("nav-more-menu");
+const navMoreLabelEl = document.getElementById("nav-more-label");
+const supNavMoreEl = document.getElementById("sup-nav-more");
 const btnFocusTrigger = document.getElementById("btn-focus-trigger");
 const focusTriggerLabelEl = document.getElementById("focus-trigger-label");
 const focusDrawerRootEl = document.getElementById("focus-drawer-root");
 const notesDrawerRootEl = document.getElementById("notes-drawer-root");
+const bundleDrawerRootEl = document.getElementById("bundle-drawer-root");
 const lineCtlEl = document.getElementById("line-ctl");
 const LINE_IDS = new Set(["all", "kaggle", "darvin", "research"]);
 const LINE_STORAGE_KEY = "rsi-board-line-v1";
@@ -252,6 +262,23 @@ const uiState = {
     loading: false,
     data: null,
     error: null,
+  },
+  bundleDrawer: {
+    open: false,
+    mode: null,
+    runId: null,
+    launcherParams: null,
+    title: null,
+    loading: false,
+    data: null,
+    error: null,
+    activeSection: null,
+    activePath: null,
+    fileLoading: false,
+    fileData: null,
+    fileError: null,
+    filter: "",
+    reqSeq: 0,
   },
   launcher: createInitialLauncherState(),
 };
@@ -477,6 +504,7 @@ function isUserReadingBusy() {
   if (uiState.harvestModal) return true;
   if (uiState.focusDrawer && uiState.focusDrawer.open) return true;
   if (uiState.notesDrawer && uiState.notesDrawer.open) return true;
+  if (uiState.bundleDrawer && uiState.bundleDrawer.open) return true;
   if (Date.now() - lastUserInteractAt < 3000) return true;
   try {
     const sel = window.getSelection && window.getSelection();
@@ -586,9 +614,23 @@ function closeSkinPopover() {
   if (btnBsSkin) btnBsSkin.setAttribute("aria-expanded", "false");
 }
 
+function closeNavMoreMenu() {
+  if (navMoreMenuEl) navMoreMenuEl.classList.remove("open");
+  if (btnNavMore) btnNavMore.setAttribute("aria-expanded", "false");
+}
+
+function toggleNavMoreMenu() {
+  if (!navMoreMenuEl || !btnNavMore) return;
+  const next = !navMoreMenuEl.classList.contains("open");
+  if (next) closeSkinPopover();
+  navMoreMenuEl.classList.toggle("open", next);
+  btnNavMore.setAttribute("aria-expanded", String(next));
+}
+
 function toggleSkinPopover() {
   if (!skinBarWrapEl || !btnBsSkin) return;
   const next = !skinBarWrapEl.classList.contains("is-open");
+  if (next) closeNavMoreMenu();
   skinBarWrapEl.classList.toggle("is-open", next);
   btnBsSkin.setAttribute("aria-expanded", String(next));
 }
@@ -768,6 +810,175 @@ function closeNotesDrawer() {
   syncNotesDrawer();
 }
 
+function pickDefaultBundleFile(data) {
+  const sections = Array.isArray(data && data.sections) ? data.sections : [];
+  for (const catSet of [new Set(["research", "skills", "tree"]), null]) {
+    for (const sec of sections) {
+      if (catSet && !catSet.has(sec.category)) continue;
+      const items = Array.isArray(sec.items) ? sec.items : [];
+      const firstReadable = items.find((it) => it && it.kind === "file" && it.readable);
+      if (firstReadable) {
+        return { section: sec.id, path: firstReadable.rel_path };
+      }
+    }
+  }
+  return null;
+}
+
+function syncBundleDrawer() {
+  renderBundleDrawer(bundleDrawerRootEl, uiState.bundleDrawer, {
+    close: closeBundleDrawer,
+    refresh: () => {
+      const b = uiState.bundleDrawer;
+      if (b.mode === "run" && b.runId) openGen2Bundle(b.runId);
+      else if (b.mode === "launcher" && b.launcherParams) openLauncherBundle(b.launcherParams);
+    },
+    setFilter: (q) => {
+      uiState.bundleDrawer.filter = String(q || "");
+    },
+    selectFile: (sec, relPath) => selectBundleFile(sec, relPath),
+  });
+}
+
+function closeBundleDrawer() {
+  if (!uiState.bundleDrawer.open) return;
+  uiState.bundleDrawer.open = false;
+  syncBundleDrawer();
+}
+
+async function selectBundleFile(section, relPath) {
+  const b = uiState.bundleDrawer;
+  if (!b.open || !section || !relPath) return;
+  const reqSeq = b.reqSeq;
+  b.activeSection = section;
+  b.activePath = relPath;
+  b.fileLoading = true;
+  b.fileData = null;
+  b.fileError = null;
+  syncBundleDrawer();
+  try {
+    const payload =
+      b.mode === "launcher"
+        ? await getLauncherBundleFile({
+            ...(b.launcherParams || {}),
+            section,
+            path: relPath,
+          })
+        : await getGen2BundleFile(b.runId, section, relPath);
+    if (
+      uiState.bundleDrawer.open &&
+      uiState.bundleDrawer.reqSeq === reqSeq &&
+      uiState.bundleDrawer.activeSection === section &&
+      uiState.bundleDrawer.activePath === relPath
+    ) {
+      uiState.bundleDrawer.fileLoading = false;
+      uiState.bundleDrawer.fileData = payload;
+      uiState.bundleDrawer.fileError = null;
+      syncBundleDrawer();
+    }
+  } catch (err) {
+    if (
+      uiState.bundleDrawer.open &&
+      uiState.bundleDrawer.reqSeq === reqSeq &&
+      uiState.bundleDrawer.activeSection === section &&
+      uiState.bundleDrawer.activePath === relPath
+    ) {
+      uiState.bundleDrawer.fileLoading = false;
+      uiState.bundleDrawer.fileData = null;
+      uiState.bundleDrawer.fileError = (err && err.message) || String(err);
+      syncBundleDrawer();
+    }
+  }
+}
+
+async function openGen2Bundle(runId) {
+  if (!runId) return;
+  closeSkinPopover();
+  closeFocusDrawer();
+  closeNotesDrawer();
+  const nextSeq = (uiState.bundleDrawer.reqSeq || 0) + 1;
+  uiState.bundleDrawer = {
+    open: true,
+    mode: "run",
+    runId,
+    launcherParams: null,
+    title: runId,
+    loading: true,
+    data: null,
+    error: null,
+    activeSection: null,
+    activePath: null,
+    fileLoading: false,
+    fileData: null,
+    fileError: null,
+    filter: "",
+    reqSeq: nextSeq,
+  };
+  syncBundleDrawer();
+  try {
+    const payload = await getGen2Bundle(runId);
+    if (uiState.bundleDrawer.open && uiState.bundleDrawer.reqSeq === nextSeq) {
+      uiState.bundleDrawer.loading = false;
+      uiState.bundleDrawer.data = payload;
+      uiState.bundleDrawer.error = null;
+      syncBundleDrawer();
+      const defFile = pickDefaultBundleFile(payload);
+      if (defFile) selectBundleFile(defFile.section, defFile.path);
+    }
+  } catch (err) {
+    if (uiState.bundleDrawer.open && uiState.bundleDrawer.reqSeq === nextSeq) {
+      uiState.bundleDrawer.loading = false;
+      uiState.bundleDrawer.data = null;
+      uiState.bundleDrawer.error = (err && err.message) || String(err);
+      syncBundleDrawer();
+    }
+  }
+}
+
+async function openLauncherBundle(params) {
+  if (!params || !params.target_id) return;
+  closeSkinPopover();
+  closeFocusDrawer();
+  closeNotesDrawer();
+  const nextSeq = (uiState.bundleDrawer.reqSeq || 0) + 1;
+  uiState.bundleDrawer = {
+    open: true,
+    mode: "launcher",
+    runId: null,
+    launcherParams: { ...params },
+    title: `${params.target_id} · 发车资源包预览`,
+    loading: true,
+    data: null,
+    error: null,
+    activeSection: null,
+    activePath: null,
+    fileLoading: false,
+    fileData: null,
+    fileError: null,
+    filter: "",
+    reqSeq: nextSeq,
+  };
+  syncBundleDrawer();
+  try {
+    const payload = await getLauncherBundle(params);
+    if (uiState.bundleDrawer.open && uiState.bundleDrawer.reqSeq === nextSeq) {
+      uiState.bundleDrawer.loading = false;
+      uiState.bundleDrawer.data = payload;
+      uiState.bundleDrawer.error = null;
+      syncBundleDrawer();
+      const defFile = pickDefaultBundleFile(payload);
+      if (defFile) selectBundleFile(defFile.section, defFile.path);
+    }
+  } catch (err) {
+    if (uiState.bundleDrawer.open && uiState.bundleDrawer.reqSeq === nextSeq) {
+      uiState.bundleDrawer.loading = false;
+      uiState.bundleDrawer.data = null;
+      uiState.bundleDrawer.error = (err && err.message) || String(err);
+      syncBundleDrawer();
+    }
+  }
+}
+
 async function openGen2Notes(runId) {
   if (!runId) return;
   closeSkinPopover();
@@ -868,8 +1079,12 @@ function updateBasementChrome(ov) {
     (h) => h && h.source !== "mid_public" && !h.already_on_any_account
   );
   const confirmed = allConfirmed.filter((h) => activeFocus.slugSet.has(h.competition));
+  const quotaBadgeTxt = confirmed.length > 0 ? `(${confirmed.length})` : "";
   if (supQuotaEl) {
-    supQuotaEl.textContent = confirmed.length > 0 ? `(${confirmed.length})` : "";
+    supQuotaEl.textContent = quotaBadgeTxt;
+  }
+  if (supNavMoreEl) {
+    supNavMoreEl.textContent = quotaBadgeTxt;
   }
   if (!btnBsCta) return;
   const topHarvest = confirmed[0] || null;
@@ -1049,10 +1264,29 @@ function initTheme() {
     });
   }
 
+  if (btnNavMore && navMoreMenuEl) {
+    btnNavMore.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleNavMoreMenu();
+    });
+    navMoreMenuEl.querySelectorAll("a").forEach((link) => {
+      link.addEventListener("click", () => {
+        closeNavMoreMenu();
+      });
+    });
+  }
+
   document.addEventListener("click", (e) => {
-    if (!skinBarWrapEl || !skinBarWrapEl.classList.contains("is-open")) return;
-    if (skinBarWrapEl.contains(e.target) || (btnBsSkin && btnBsSkin.contains(e.target))) return;
-    closeSkinPopover();
+    if (skinBarWrapEl && skinBarWrapEl.classList.contains("is-open")) {
+      if (!skinBarWrapEl.contains(e.target) && (!btnBsSkin || !btnBsSkin.contains(e.target))) {
+        closeSkinPopover();
+      }
+    }
+    if (navMoreMenuEl && navMoreMenuEl.classList.contains("open")) {
+      if (!navMoreWrapEl || !navMoreWrapEl.contains(e.target)) {
+        closeNavMoreMenu();
+      }
+    }
   });
 
   new MutationObserver(() => {
@@ -1105,6 +1339,15 @@ function updateNav(route) {
   if (tabEvolution) tabEvolution.classList.toggle("active", route.view === "evolution");
   if (tabMleBench) tabMleBench.classList.toggle("active", route.view === "mlebench");
   if (tabLauncher) tabLauncher.classList.toggle("active", route.view === "launcher");
+  const legacyNavLabels = {
+    quota: "提交配额",
+    strategy: "战局",
+    compare: "对比",
+    evolution: "进化",
+  };
+  const isLegacyView = Object.prototype.hasOwnProperty.call(legacyNavLabels, route.view);
+  if (btnNavMore) btnNavMore.classList.toggle("active", isLegacyView);
+  if (navMoreLabelEl) navMoreLabelEl.textContent = isLegacyView ? legacyNavLabels[route.view] : "旧视图";
   if (route.view === "detail" && route.runId) {
     if (uiState.lastRunId !== route.runId) {
       uiState.detailQuestionOpen = false;
@@ -1444,6 +1687,7 @@ function renderOverviewFromCache() {
     },
     setActiveLine,
     openGen2Notes,
+    openGen2Bundle,
     openLauncherAction,
     toggleDarvinSlug: (slug) => {
       uiState.darvinOpenSlug = uiState.darvinOpenSlug === slug ? null : slug;
@@ -1490,6 +1734,8 @@ function renderLauncherFromCache() {
     {
       applyHtml,
       openGen2Notes,
+      openGen2Bundle,
+      openLauncherBundle,
       rerender: () => {
         if (parseRoute().view === "launcher") renderLauncherFromCache();
       },
@@ -2092,6 +2338,7 @@ function renderEvolutionFromCache() {
       renderEvolutionFromCache();
     },
     openGen2Notes,
+    openGen2Bundle,
     openLauncherAction,
     setEvolutionResearchComp: (slug) => {
       uiState.evolutionResearchComp = slug || "";
@@ -2373,6 +2620,7 @@ btnPause?.addEventListener("click", () => {
 });
 
 window.addEventListener("hashchange", () => {
+  closeNavMoreMenu();
   uiState.harvestModal = null;
   stopHarvestPoll();
   refreshNow(true);
@@ -2381,8 +2629,10 @@ window.addEventListener("hashchange", () => {
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeSkinPopover();
+    closeNavMoreMenu();
     closeFocusDrawer();
     closeNotesDrawer();
+    closeBundleDrawer();
     if (uiState.launcher.drawerOpen || uiState.launcher.noteModal || uiState.launcher.stopModal) {
       uiState.launcher.drawerOpen = false;
       uiState.launcher.noteModal = null;
