@@ -58,20 +58,41 @@ def _extract_safe_rate_headers(response) -> dict[str, str]:
     return out
 
 
+def _redact_string(text: str, secret_keys: tuple[str, ...]) -> str:
+    for key in secret_keys:
+        if not key:
+            continue
+        escaped = json.dumps(key)[1:-1]
+        for variant in dict.fromkeys((key, escaped, escaped.replace("/", r"\/"))):
+            text = text.replace(variant, "[REDACTED]")
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", text)
+    text = re.sub(r"\b(?:sk-|eyJ)[A-Za-z0-9._-]{8,}", "[REDACTED]", text)
+    return text
+
+
+def _redact_json_value(value, secret_keys: tuple[str, ...]):
+    if isinstance(value, str):
+        return _redact_string(value, secret_keys)
+    if isinstance(value, list):
+        return [_redact_json_value(item, secret_keys) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_redact_string(k, secret_keys) if isinstance(k, str) else k): _redact_json_value(v, secret_keys)
+            for k, v in value.items()
+        }
+    return value
+
+
 def _sanitize_error_text(raw: bytes | bytearray | str, secret_keys: tuple[str, ...] = (), *, max_chars: int = 240) -> str | None:
     if not raw:
         return None
-    if isinstance(raw, (bytes, bytearray)):
-        text = bytes(raw).decode("utf-8", errors="replace")
-    else:
-        text = str(raw)
-    text = " ".join(text.split())
-    for key in secret_keys:
-        if key:
-            text = text.replace(key, "[REDACTED]")
-    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", text)
-    text = re.sub(r"\b(?:sk-|eyJ)[A-Za-z0-9._-]{8,}", "[REDACTED]", text)
-    text = text.strip()
+    raw_text = bytes(raw).decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    text = raw_text
+    if secret_keys:
+        with suppress(ValueError, RecursionError):
+            parsed = json.loads(raw_text)
+            text = json.dumps(_redact_json_value(parsed, secret_keys), separators=(",", ":"), ensure_ascii=False)
+    text = _redact_string(" ".join(text.split()), secret_keys).strip()
     if not text:
         return None
     return text[:max_chars]
@@ -92,43 +113,69 @@ def _extract_safe_error_summary(response, secret_keys: tuple[str, ...] = (), *, 
     return _sanitize_error_text(raw, secret_keys, max_chars=max_chars)
 
 
-def _extract_sse_error_detail(
-    prefix: bytes | bytearray,
+def _inspect_sse_frame(
+    frame_raw: bytes,
+    endpoint: str,
     secret_keys: tuple[str, ...] = (),
-    *,
-    complete_only: bool = True,
-) -> str | None:
-    if not prefix:
-        return None
-    normalized = bytes(prefix).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    frames = normalized.split(b"\n\n")
-    if complete_only:
-        frames = frames[:-1]
-    for frame in frames:
-        if not frame.strip():
+) -> tuple[str | None, str | None]:
+    """Return (redacted_sse_error_detail, model_id) for one SSE frame."""
+    if not frame_raw.strip():
+        return None, None
+    event_name = ""
+    data_lines: list[bytes] = []
+    for line in frame_raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+        if not line or line.startswith(b":"):
             continue
-        event_name = ""
-        data_lines: list[bytes] = []
-        for line in frame.split(b"\n"):
-            if not line or line.startswith(b":"):
-                continue
-            field, _, value = line.partition(b":")
-            if field == b"event":
-                event_name = value.strip().decode("utf-8", errors="replace").lower()
-            elif field == b"data":
-                data_lines.append(value.removeprefix(b" "))
-        data_bytes = b"\n".join(data_lines)
-        is_error = event_name in ("error", "response.failed")
-        if not is_error and data_bytes:
-            with suppress(ValueError, RecursionError):
-                doc = json.loads(data_bytes)
-                if isinstance(doc, dict):
-                    kind = str(doc.get("type") or "").lower()
-                    if kind in ("error", "response.failed") or isinstance(doc.get("error"), dict):
-                        is_error = True
-        if is_error:
-            summary = _sanitize_error_text(data_bytes or frame, secret_keys)
-            return f"sse_error: {summary}" if summary else "sse_error"
+        field, _, value = line.partition(b":")
+        if field == b"event":
+            event_name = value.strip().decode("utf-8", errors="replace").lower()
+        elif field == b"data":
+            data_lines.append(value.removeprefix(b" "))
+    data_bytes = b"\n".join(data_lines)
+    doc = None
+    if data_bytes and data_bytes != b"[DONE]":
+        with suppress(ValueError, RecursionError):
+            parsed = json.loads(data_bytes)
+            if isinstance(parsed, dict):
+                doc = parsed
+    model = None
+    is_error = event_name in ("error", "response.failed")
+    if doc is not None:
+        kind = str(doc.get("type") or event_name).lower()
+        if endpoint == "/v1/responses":
+            resp = doc.get("response")
+            if isinstance(resp, dict):
+                if isinstance(resp.get("model"), str) and resp["model"]:
+                    model = resp["model"]
+                if resp.get("status") == "failed" or isinstance(resp.get("error"), dict):
+                    is_error = True
+        elif endpoint == "/v1/chat/completions":
+            if isinstance(doc.get("model"), str) and doc["model"]:
+                model = doc["model"]
+        else:
+            msg = doc.get("message")
+            if kind == "message_start" and isinstance(msg, dict) and isinstance(msg.get("model"), str) and msg["model"]:
+                model = msg["model"]
+        if kind in ("error", "response.failed") or isinstance(doc.get("error"), dict):
+            is_error = True
+    if not is_error:
+        return None, model
+    summary = _sanitize_error_text(data_bytes or frame_raw, secret_keys)
+    return (f"sse_error: {summary}" if summary else "sse_error"), model
+
+
+def _settle_prestart_cost(observed, pricing, subscription, input_cap: int, output_cap: int) -> int | None:
+    """Return 0 only for verified 0-token failures; otherwise price observed usage or fall back to unknown (None)."""
+    if not any(observed.usage.values()):
+        return 0
+    if subscription:
+        return 0
+    if {"input_tokens", "output_tokens"} <= observed.usage.keys():
+        inputs, outputs = observed.usage["input_tokens"], observed.usage["output_tokens"]
+        cache = observed.usage.get("cached_input_tokens", 0)
+        writes = observed.usage.get("cache_write_input_tokens", 0)
+        if inputs <= input_cap and outputs <= output_cap and cache + writes <= inputs:
+            return pricing.price(inputs, outputs, cache, writes)
     return None
 
 
@@ -387,6 +434,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                 ticket = self.server.budget.reserve(maximum, account)
                 actual = None
                 charged_attempt = False
+
+                def settle_now(val=None):
+                    nonlocal ticket
+                    if ticket is not None:
+                        self.server.budget.settle(ticket, val)
+                        ticket = None
+
                 try:
                     left = self.server.budget.deadline - time.time()
                     if left <= 0:
@@ -422,11 +476,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                             )
                             if can_retry_auth:
                                 auth_failures += 1
-                                if (auth_failures <= max_auth_retries
-                                        and attempt < self.server.retries
-                                        and self.retry_auth(route, auth_failures)):
-                                    observed = StreamUsage(endpoint)
-                                    continue
+                                if auth_failures <= max_auth_retries and attempt < self.server.retries:
+                                    settle_now(actual)
+                                    if self.retry_auth(route, auth_failures):
+                                        observed = StreamUsage(endpoint)
+                                        continue
                             should_terminal = self.server.record_auth_exhausted(
                                 route_key,
                                 is_subagent_gateway=is_subagent_gateway,
@@ -434,9 +488,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("auth_hard_error", status, terminal=should_terminal)
                         if status == 429:
                             actual = 0
-                            if attempt < self.server.retries and self.retry(response, subscription, attempt=attempt, transient=False):
-                                observed = StreamUsage(endpoint)
-                                continue
+                            if attempt < self.server.retries and self.server.can_retry_route_attempt(requested_model, gw_route):
+                                settle_now(actual)
+                                if self.retry(response, subscription, attempt=attempt, transient=False):
+                                    observed = StreamUsage(endpoint)
+                                    continue
                             code = (
                                 "alt_worker_rate_limited" if non_terminal_route
                                 else ("subscription_quota_paused" if subscription else "upstream_rate_limited")
@@ -444,9 +500,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError(code, 429, terminal=False)
                         if status in TRANSIENT_HTTP_STATUSES:
                             actual = 0
-                            if attempt < self.server.retries and self.retry(response, subscription, attempt=attempt, transient=True):
-                                observed = StreamUsage(endpoint)
-                                continue
+                            if attempt < self.server.retries and self.server.can_retry_route_attempt(requested_model, gw_route):
+                                settle_now(actual)
+                                if self.retry(response, subscription, attempt=attempt, transient=True):
+                                    observed = StreamUsage(endpoint)
+                                    continue
                             raise RelayError(
                                 "alt_worker_unavailable" if non_terminal_route else "gateway_rejected",
                                 503 if non_terminal_route else 502,
@@ -477,7 +535,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                             )
                         except RelayError as route_err:
                             if route_err.code in ("alt_worker_unavailable", "upstream_disconnected"):
-                                actual = 0
+                                actual = _settle_prestart_cost(observed, pricing, subscription, input_cap, output_cap)
+                                if actual and not subscription:
+                                    settled_usd += actual / 1_000_000
                                 upstream_status = status
                                 if route_error_detail:
                                     upstream_error_detail = route_error_detail[0]
@@ -486,9 +546,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                                         and not any(observed.usage.values())):
                                     self.server.refund_transient_attempt(requested_model, gw_route)
                                     charged_attempt = False
-                                if attempt < self.server.retries and self.retry(None, subscription, attempt=attempt, transient=True):
-                                    observed = StreamUsage(endpoint)
-                                    continue
+                                if attempt < self.server.retries and self.server.can_retry_route_attempt(requested_model, gw_route):
+                                    settle_now(actual)
+                                    if self.retry(None, subscription, attempt=attempt, transient=True):
+                                        observed = StreamUsage(endpoint)
+                                        continue
                             raise
                         self.server.record_auth_success(route_key)
                         started = True
@@ -518,7 +580,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                             if inputs > input_cap or outputs > output_cap or cache + writes > inputs:
                                 raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
                             actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
-                            settled_usd = 0.0 if subscription else (actual / 1_000_000)
+                            settled_usd += 0.0 if subscription else (actual / 1_000_000)
                         return
                 except ValueError as auth_exc:
                     if not is_subscription_auth_error(auth_exc):
@@ -528,11 +590,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                     msg = " ".join(str(auth_exc).split())[:200]
                     upstream_error_detail = f"SubscriptionAuthError: {msg}" if msg else "SubscriptionAuthError"
                     auth_failures += 1
-                    if (auth_failures <= max_auth_retries
-                            and attempt < self.server.retries
-                            and self.retry_auth(route, auth_failures)):
-                        observed = StreamUsage(endpoint)
-                        continue
+                    if auth_failures <= max_auth_retries and attempt < self.server.retries:
+                        settle_now(actual)
+                        if self.retry_auth(route, auth_failures):
+                            observed = StreamUsage(endpoint)
+                            continue
                     should_terminal = self.server.record_auth_exhausted(
                         route_key,
                         is_subagent_gateway=is_subagent_gateway,
@@ -540,13 +602,23 @@ class RelayHandler(BaseHTTPRequestHandler):
                     raise RelayError("auth_hard_error", 401, terminal=should_terminal) from None
                 except (OSError, client.HTTPException):
                     if not started:
-                        actual = 0
+                        actual = _settle_prestart_cost(observed, pricing, subscription, input_cap, output_cap)
+                        if actual and not subscription:
+                            settled_usd += actual / 1_000_000
                         if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
                                 and requested_model and wire_bytes == 0
                                 and not any(observed.usage.values())):
                             self.server.refund_transient_attempt(requested_model, gw_route)
                             charged_attempt = False
-                    if started or attempt >= self.server.retries or not self.retry(None, subscription, attempt=attempt, transient=True):
+                    if (started or attempt >= self.server.retries
+                            or not self.server.can_retry_route_attempt(requested_model, gw_route)):
+                        raise RelayError(
+                            "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
+                            503 if non_terminal_route else 502,
+                            terminal=False,
+                        ) from None
+                    settle_now(actual)
+                    if not self.retry(None, subscription, attempt=attempt, transient=True):
                         raise RelayError(
                             "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
                             503 if non_terminal_route else 502,
@@ -554,7 +626,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         ) from None
                     observed = StreamUsage(endpoint)
                 finally:
-                    self.server.budget.settle(ticket, actual)
+                    settle_now(actual)
         except (ValueError, OSError, client.HTTPException) as failure:
             error = failure if isinstance(failure, RelayError) else RelayError("model_request_unavailable", 502)
             if gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker) and error.code != "budget_exhausted":
@@ -629,38 +701,43 @@ class RelayHandler(BaseHTTPRequestHandler):
         while len(prefix) < MAX_ROUTE_PREFIX:
             data = response.read1(65536)
             if not data:
-                if observed.tail or observed.data:
+                if scan_pos < len(prefix):
+                    tail_raw = bytes(prefix[scan_pos:])
+                    err_detail, frame_model = _inspect_sse_frame(tail_raw, observed.endpoint, secret_keys)
+                    observed.feed(tail_raw)
                     observed.feed(b"\n\n")
-                    if observed.model:
-                        if observed.model not in accepted:
-                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
-                        return bytes(prefix)
+                    if frame_model is not None and frame_model not in accepted:
+                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                    if err_detail is not None and sse_error is None:
+                        sse_error = err_detail
                 break
             prefix.extend(data)
-            observed.feed(data)
-            if observed.model:
-                if observed.model not in accepted:
-                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
-                return bytes(prefix)
-            last_end = None
+            confirmed = False
             for match in _SSE_FRAME_SEP.finditer(prefix, scan_pos):
-                last_end = match.end()
-            if last_end is not None:
-                sse_error = _extract_sse_error_detail(
-                    bytes(prefix[scan_pos:last_end]),
-                    secret_keys,
-                    complete_only=False,
-                )
-                scan_pos = last_end
-                if sse_error is not None:
+                frame_raw = bytes(prefix[scan_pos:match.end()])
+                scan_pos = match.end()
+                err_detail, frame_model = _inspect_sse_frame(frame_raw, observed.endpoint, secret_keys)
+                observed.feed(frame_raw)
+                if frame_model is not None and frame_model not in accepted:
+                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                if err_detail is not None and not confirmed:
+                    sse_error = err_detail
                     break
-        if sse_error is None and prefix:
-            sse_error = _extract_sse_error_detail(bytes(prefix[scan_pos:]), secret_keys, complete_only=False)
+                if frame_model is not None:
+                    confirmed = True
+            if sse_error is not None:
+                break
+            if confirmed:
+                if scan_pos < len(prefix):
+                    observed.feed(bytes(prefix[scan_pos:]))
+                return bytes(prefix)
         if error_detail is not None:
             if sse_error is not None:
                 error_detail.append(f"http_200_{sse_error}")
             elif not prefix:
                 error_detail.append("http_200_empty_sse")
+            elif observed.model:
+                error_detail.append("http_200_truncated_sse")
             else:
                 error_detail.append("http_200_no_model_in_sse")
         if non_terminal_route:
@@ -902,6 +979,12 @@ class ModelRelay(ThreadingUnixStreamServer):
                 raise RelayError("alt_worker_concurrency_limit", 429, terminal=False)
             self._route_in_flight[model_id] = in_flight + 1
 
+    def can_retry_route_attempt(self, model_id: str | None, gw: ModelGatewayRoute | None) -> bool:
+        if gw is None or not model_id or gw.max_calls_per_run is None:
+            return True
+        with self.lock:
+            return self._route_calls.get(model_id, 0) < int(gw.max_calls_per_run)
+
     def charge_upstream_attempt(self, model_id: str, gw: ModelGatewayRoute) -> bool:
         """Per-upstream-attempt /v1/quota probe + durable call cap charge (covers retries and Host resumes)."""
         if gw.min_remaining_total_credits is not None and gw.min_remaining_total_credits > 0:
@@ -924,8 +1007,14 @@ class ModelRelay(ThreadingUnixStreamServer):
             if gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
                 raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
             self._route_calls[model_id] = used_calls + 1
-            with suppress(OSError):
+            try:
                 self._persist_route_calls_locked()
+            except OSError:
+                if used_calls:
+                    self._route_calls[model_id] = used_calls
+                else:
+                    self._route_calls.pop(model_id, None)
+                raise RelayError("alt_worker_unavailable", 503, terminal=False) from None
             return True
 
     def refund_transient_attempt(self, model_id: str, gw: ModelGatewayRoute) -> bool:
@@ -946,8 +1035,15 @@ class ModelRelay(ThreadingUnixStreamServer):
                 return False
             self._route_calls[model_id] = used_calls - 1
             self._route_transient_refunds[model_id] = refunds_used + 1
-            with suppress(OSError):
+            try:
                 self._persist_route_calls_locked()
+            except OSError:
+                self._route_calls[model_id] = used_calls
+                if refunds_used:
+                    self._route_transient_refunds[model_id] = refunds_used
+                else:
+                    self._route_transient_refunds.pop(model_id, None)
+                return False
             return True
 
     def release_route_slot(self, model_id: str) -> None:
