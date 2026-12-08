@@ -27,6 +27,8 @@ DEFAULT_HEALTH_TIMEOUT_SEC = 3.0
 DEFAULT_JOB_TIMEOUT_SEC = 2400.0
 DEFAULT_MIN_REMAINING_SEC = 600.0
 DEFAULT_MAX_DR_PER_RUN = 10
+LIVE_DEFAULT_MAX_DR_PER_RUN = 2
+LIVE_DEFAULT_DR_PROVIDER = "chatgpt"
 DEFAULT_MAX_DR_PER_DAY = 50
 DEFAULT_TRANSIENT_BACKOFF_SEC = (5.0, 15.0)
 DEFAULT_TRANSIENT_MAX_ELAPSED_SEC = 60.0
@@ -174,6 +176,7 @@ class DeepResearchManager:
         max_per_run: int = DEFAULT_MAX_DR_PER_RUN,
         max_per_day: int = DEFAULT_MAX_DR_PER_DAY,
         max_concurrent: int = 1,
+        default_provider: str = "both",
         daily_ledger_path: Path | None = None,
         gateway_health_url: str | None = DEFAULT_GATEWAY_HEALTH_URL,
         health_timeout_sec: float = DEFAULT_HEALTH_TIMEOUT_SEC,
@@ -195,6 +198,10 @@ class DeepResearchManager:
         self.max_per_run = int(max_per_run)
         self.max_per_day = int(max_per_day)
         self.max_concurrent = int(max_concurrent)
+        dp = str(default_provider or "both").strip().lower()
+        if dp not in PROVIDER_MAP:
+            raise ValueError(f"unsupported default_provider: {default_provider!r}")
+        self.default_provider = dp
         self.daily_ledger_path = Path(daily_ledger_path) if daily_ledger_path else (self.private_dir.parent / "_dr-daily-ledger.json")
         self.gateway_health_url = str(gateway_health_url).strip() if gateway_health_url else None
         self.health_timeout_sec = max(0.1, float(health_timeout_sec))
@@ -443,7 +450,12 @@ class DeepResearchManager:
                 )
 
         health = self._check_gateway_health(record_on_fail=True)
-        selected_providers, exhausted_skipped, is_dual = self._select_providers(raw_provider, health)
+        effective_provider = (
+            self.default_provider
+            if (raw_provider == "auto" and self.default_provider != "both")
+            else raw_provider
+        )
+        selected_providers, exhausted_skipped, is_dual = self._select_providers(effective_provider, health)
         top_provider = "both" if len(selected_providers) > 1 else selected_providers[0]
 
         with self.lock:
@@ -971,9 +983,10 @@ class DeepResearchManager:
             provider_summaries[prov] = self._provider_summary(final_att, att_list)
             final_provider = prov
 
-            # Single automatic fallback from chatgpt_dr -> gemini_dr in auto mode on non-auth/non-quota/non-timeout failure
+            # Single automatic fallback from chatgpt_dr -> gemini_dr only when default_provider allows dual/auto routing
             if (
                 raw_provider == "auto"
+                and self.default_provider in ("auto", "both")
                 and prov == "chatgpt_dr"
                 and final_att["status"] != "done"
                 and not final_att["needs_login"]
@@ -1129,3 +1142,67 @@ class DeepResearchManager:
                 "max_concurrent": self.max_concurrent,
             },
         }
+
+
+class DisabledDRAdapter:
+    """Explicit fail-closed DR adapter when l3_dr.enabled=False or max_per_run<=0.
+
+    Never probes gateway /health, never spawns threads/subprocesses, and rejects all DR submits.
+    """
+
+    enabled = False
+
+    def __init__(
+        self,
+        run_dir: Path | None = None,
+        private_dir: Path | None = None,
+        *,
+        reason: str = "deep_research_disabled_by_policy",
+        on_error=None,
+        on_log=None,
+    ):
+        self.run_dir = Path(run_dir) if run_dir is not None else None
+        self.private_dir = Path(private_dir) if private_dir is not None else None
+        self.reason = str(reason or "deep_research_disabled_by_policy")
+        self.live = False
+        self.max_per_run = 0
+        self.max_per_day = 0
+        self.gateway_health_url = None
+        self.on_error = on_error
+        self.on_log = on_log
+
+    def submit(self, topic: str, *, provider: str = "auto") -> dict:
+        raise DeepResearchError(
+            "dr_disabled",
+            f"Deep Research is disabled for this run ({self.reason})",
+            http_status=403,
+        )
+
+    def status(self, job_id: str) -> dict:
+        raise DeepResearchError(
+            "dr_disabled",
+            f"Deep Research is disabled for this run ({self.reason})",
+            http_status=403,
+        )
+
+    def list_jobs(self) -> dict:
+        return {
+            "ok": True,
+            "enabled": False,
+            "reason": self.reason,
+            "jobs": [],
+            "quota": {
+                "run_used": 0,
+                "run_limit": 0,
+                "day_used": 0,
+                "day_limit": 0,
+                "active": 0,
+                "max_concurrent": 0,
+            },
+        }
+
+    def wait_all(self, timeout: float = 10.0) -> None:
+        return None
+
+    def close(self, timeout: float = 5.0) -> None:
+        return None

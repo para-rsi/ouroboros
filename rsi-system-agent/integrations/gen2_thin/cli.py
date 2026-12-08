@@ -15,7 +15,7 @@ BASE_SKIP_NAMES = frozenset({"pip", "setuptools", "wheel", "distribute", "pkg-re
 
 def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(60)
+        sock.settimeout(90)
         sock.connect(str(path))
         payload = json.dumps({"operation": operation, "data": data}).encode()
         sock.sendall(payload + b"\n")
@@ -130,6 +130,15 @@ def main():
     search = sub.add_parser("search")
     search.add_argument("--query", required=True)
     search.add_argument("--provider", choices=("tavily", "serper"), required=True)
+    fetch_cmd = sub.add_parser("fetch")
+    fetch_cmd.add_argument("url")
+    fetch_cmd.add_argument("--max-chars", type=int, default=12000)
+    paper_cmd = sub.add_parser("paper")
+    paper_cmd.add_argument("--query", default="")
+    paper_cmd.add_argument("--citations-of", dest="citations_of", default=None)
+    paper_cmd.add_argument("--limit", type=int, default=8)
+    paper_cmd.add_argument("--sort", choices=("relevance", "date", "citations"), default="relevance")
+    paper_cmd.add_argument("--year-from", dest="year_from", type=int, default=None)
     asset = sub.add_parser("asset").add_subparsers(dest="action", required=True)
     asset.add_parser("search").add_argument("query", nargs="?", default="")
     asset_req = asset.add_parser("request")

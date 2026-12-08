@@ -66,14 +66,15 @@ def _structured_error(error_code: str, message: str, *, http_status: int = 400, 
 
 class Host:
     def __init__(self, run, private, evals, submit, assets, deadline, direction, *, live=False,
-                 search=None, budget=None, submission_end=None, clock=time.time,
+                 search=None, fetch=None, paper=None, budget=None, submission_end=None, clock=time.time,
                  dr=None, competition_deadline_utc=None, host_snapshot=None,
                  early_finish="allow", started_at=None):
         if early_finish not in EARLY_FINISH_MODES:
             raise ValueError(f"early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
         self.deadline, self.submission_end, self.direction = deadline, submission_end, direction
-        self.live, self.search, self.budget, self.clock = live, search, budget, clock
+        self.live, self.search, self.fetch, self.paper = live, search, fetch, paper
+        self.budget, self.clock = budget, clock
         self.early_finish = early_finish
         self.started_at = float(clock()) if started_at is None else float(started_at)
         self.phase = "starting"
@@ -276,6 +277,23 @@ class Host:
             "eval_intake_closes_in_sec": max(0, int(round(closes_at - now))),
         }
 
+    @staticmethod
+    def _top_worst_slices(row: dict, limit: int = 3) -> list[dict]:
+        telem = row.get("telemetry")
+        if not isinstance(telem, dict):
+            return []
+        slices = telem.get("error_slices")
+        if not isinstance(slices, dict):
+            return []
+        worst = slices.get("worst_slices")
+        if not isinstance(worst, list):
+            return []
+        out = []
+        for item in worst[:limit]:
+            if isinstance(item, dict):
+                out.append(dict(item))
+        return out
+
     def _public_eval_row(self, row: dict) -> dict:
         # Return judge receipts + sanitized telemetry, never internal paths, scorer stderr, or hidden labels.
         public = {
@@ -286,6 +304,9 @@ class Host:
             )
             if k in row
         }
+        worst = self._top_worst_slices(row, limit=3)
+        if worst:
+            public["worst_slices"] = worst
         return {**public, **self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))}
 
     def status(self):
@@ -293,9 +314,13 @@ class Host:
         rows = self.evals.rows()
         scores = self.public_scores()
         candidates = [row for row in rows if row["dev_score"] is not None]
-        champion = max(candidates, key=lambda row: self.direction * row["dev_score"], default=None)
-        if champion:
-            champion = {key: champion[key] for key in ("id", "dev_score", "proxy_score", "state", "delivery")}
+        champion_row = max(candidates, key=lambda row: self.direction * row["dev_score"], default=None)
+        champion = None
+        if champion_row:
+            champion = {key: champion_row[key] for key in ("id", "dev_score", "proxy_score", "state", "delivery")}
+            worst = self._top_worst_slices(champion_row, limit=3)
+            if worst:
+                champion["worst_slices"] = worst
         lb = [{"candidate_id": cid, **row["public_lb_verified"]} for cid, row in scores.items()
               if row["public_lb_verified"]]
         unread = self.inbox.unread_count()
@@ -517,6 +542,81 @@ class Host:
                     http_status=res.get("http_status") or 502,
                 )
                 return {**res, "error": res.get("message") or res.get("error_code") or "search failed"}
+            return res
+        if op == "fetch":
+            if not (self.live and self.fetch):
+                self.record_tool_error("fetch", "fetch_unavailable", "fetch is unavailable in this run", http_status=403)
+                return _structured_error("fetch_unavailable", "fetch is unavailable in this run", http_status=403)
+            try:
+                max_chars = data.get("max_chars", 12000)
+                res = self.fetch(data.get("url"), max_chars=max_chars)
+            except PermissionError as exc:
+                self.record_tool_error("fetch", "fetch_forbidden", str(exc), http_status=403)
+                return _structured_error("fetch_forbidden", str(exc), http_status=403, retryable=False)
+            except ValueError as exc:
+                self.record_tool_error("fetch", "fetch_invalid_request", str(exc), http_status=400)
+                return _structured_error("fetch_invalid_request", str(exc), http_status=400, retryable=False)
+            except Exception as exc:
+                if is_search_transport_error(exc):
+                    code = str(getattr(exc, "error_code", None) or "fetch_transport_error")
+                    msg = str(getattr(exc, "message", None) or exc)
+                    http_code = getattr(exc, "http_status", None) or 502
+                    self.record_tool_error("fetch", code, msg, http_status=http_code)
+                    return _structured_error(code, msg, http_status=http_code)
+                if isinstance(exc, (OSError, RuntimeError)):
+                    code = "fetch_timeout" if isinstance(exc, TimeoutError) else "fetch_upstream_error"
+                    http_code = 504 if isinstance(exc, TimeoutError) else 502
+                    self.record_tool_error("fetch", code, str(exc), http_status=http_code)
+                    return _structured_error(code, str(exc), http_status=http_code)
+                raise
+            if isinstance(res, dict) and res.get("ok") is False:
+                self.record_tool_error(
+                    "fetch",
+                    str(res.get("error_code") or "fetch_error"),
+                    str(res.get("message") or res.get("status") or "fetch failed"),
+                    http_status=res.get("http_status") or 502,
+                )
+                return {**res, "error": res.get("message") or res.get("error_code") or "fetch failed"}
+            return res
+        if op == "paper":
+            if not (self.live and self.paper):
+                self.record_tool_error("paper", "paper_unavailable", "paper search is unavailable in this run", http_status=403)
+                return _structured_error("paper_unavailable", "paper search is unavailable in this run", http_status=403)
+            try:
+                res = self.paper(
+                    query=data.get("query", ""),
+                    citations_of=data.get("citations_of"),
+                    limit=data.get("limit", 8),
+                    sort=data.get("sort", "relevance"),
+                    year_from=data.get("year_from"),
+                )
+            except PermissionError as exc:
+                self.record_tool_error("paper", "paper_forbidden", str(exc), http_status=403)
+                return _structured_error("paper_forbidden", str(exc), http_status=403, retryable=False)
+            except ValueError as exc:
+                self.record_tool_error("paper", "paper_invalid_request", str(exc), http_status=400)
+                return _structured_error("paper_invalid_request", str(exc), http_status=400, retryable=False)
+            except Exception as exc:
+                if is_search_transport_error(exc):
+                    code = str(getattr(exc, "error_code", None) or "paper_transport_error")
+                    msg = str(getattr(exc, "message", None) or exc)
+                    http_code = getattr(exc, "http_status", None) or 502
+                    self.record_tool_error("paper", code, msg, http_status=http_code)
+                    return _structured_error(code, msg, http_status=http_code)
+                if isinstance(exc, (OSError, RuntimeError)):
+                    code = "paper_timeout" if isinstance(exc, TimeoutError) else "paper_upstream_error"
+                    http_code = 504 if isinstance(exc, TimeoutError) else 502
+                    self.record_tool_error("paper", code, str(exc), http_status=http_code)
+                    return _structured_error(code, str(exc), http_status=http_code)
+                raise
+            if isinstance(res, dict) and res.get("ok") is False:
+                self.record_tool_error(
+                    "paper",
+                    str(res.get("error_code") or "paper_error"),
+                    str(res.get("message") or res.get("status") or "paper search failed"),
+                    http_status=res.get("http_status") or 502,
+                )
+                return {**res, "error": res.get("message") or res.get("error_code") or "paper search failed"}
             return res
         raise ValueError("tool is unavailable in this run")
 

@@ -375,42 +375,64 @@ def test_egress_smart_split_routing_and_security_wall(tmp_path):
     failing_resolve = lambda host, port, **kw: (_ for _ in ()).throw(OSError("dns timeout"))
     rebinding_resolve = lambda host, port, **kw: [(None, None, None, None, ("172.28.4.52", 0))]
 
-    # Domestic direct domains connect direct via verified global IP
-    r_tuna = resolve_route("pypi.tuna.tsinghua.edu.cn", 443, denied=denied, resolve=global_resolve)
-    assert r_tuna.mode == "direct" and str(r_tuna.ip) == "101.6.15.130"
-    r_cn = resolve_route("mirror.example.cn", 443, denied=denied, resolve=global_resolve)
-    assert r_cn.mode == "direct"
-    # Direct domain with local DNS failure falls back cleanly to 17891
-    r_fb = resolve_route("mirrors.tuna.tsinghua.edu.cn", 443, denied=denied, resolve=failing_resolve)
-    assert r_fb.mode == "proxy_17891_fallback" and r_fb.host == "mirrors.tuna.tsinghua.edu.cn" and r_fb.ip is None
+    allow_all_tested = (
+        "pypi.tuna.tsinghua.edu.cn",
+        "*.cn",
+        "huggingface.co",
+        "github.com",
+        "pypi.org",
+        "cas-bridge.xethub.hf.co",
+        "evil-rebind.example.com",
+        "nist.gov",
+        "*.nist.gov",
+    )
 
-    # Overseas domains always send original hostname to 17891 (never poisoned literal IP!)
+    # Empty/omitted allowed_domains MUST fail closed
+    with pytest.raises(PermissionError):
+        resolve_route("pypi.org", 443, denied=denied, resolve=global_resolve)
+    with pytest.raises(PermissionError):
+        resolve_route("pypi.org", 443, allowed_domains=(), denied=denied, resolve=global_resolve)
+
+    # Domestic direct domains connect direct via verified global IP
+    r_tuna = resolve_route("pypi.tuna.tsinghua.edu.cn", 443, allowed_domains=allow_all_tested, denied=denied, resolve=global_resolve)
+    assert r_tuna.mode == "direct" and str(r_tuna.ip) == "101.6.15.130"
+    r_cn = resolve_route("mirror.example.cn", 443, allowed_domains=allow_all_tested, denied=denied, resolve=global_resolve)
+    assert r_cn.mode == "direct"
+    # DNS resolution OSError MUST fail closed (never skip private-IP verification)
+    with pytest.raises(PermissionError):
+        resolve_route("mirrors.tuna.tsinghua.edu.cn", 443, allowed_domains=allow_all_tested, denied=denied, resolve=failing_resolve)
+
+    # Overseas allowlisted domains pin the validated global IP for upstream proxy CONNECT (anti-DNS-rebinding)
     for host in ("huggingface.co", "github.com", "pypi.org", "cas-bridge.xethub.hf.co"):
-        r_overseas = resolve_route(host, 443, denied=denied, resolve=poisoned_resolve)
-        assert r_overseas.mode == "proxy_17891" and r_overseas.host == host and r_overseas.ip is None
-        r_overseas_nodns = resolve_route(host, 443, denied=denied, resolve=failing_resolve)
-        assert r_overseas_nodns.mode == "proxy_17891" and r_overseas_nodns.host == host
+        r_overseas = resolve_route(host, 443, allowed_domains=allow_all_tested, denied=denied, resolve=poisoned_resolve)
+        assert (
+            r_overseas.mode == "proxy_17891"
+            and r_overseas.host == host
+            and str(r_overseas.ip) == "2a03:2880:f126:83:face:b00c:0:25de"
+        )
+        with pytest.raises(PermissionError):
+            resolve_route(host, 443, allowed_domains=allow_all_tested, denied=denied, resolve=failing_resolve)
 
     # Security wall: internal suffixes, bare hostnames, private/host IPs, blocked domains, forbidden ports, DNS rebinding
     for bad_host in ("localhost", "api.4pd.io", "harbor-contest.4pd.io", "box.local", "svc.internal",
                      "printer.lan", "router.home.arpa", "gpu52", "127.0.0.1", "::1", "172.28.4.52",
                      "169.254.169.254", "172.28.4.16", "93.184.216.34", "::ffff:1.1.1.1"):
         with pytest.raises(PermissionError):
-            resolve_route(bad_host, 443, denied=denied, resolve=global_resolve)
+            resolve_route(bad_host, 443, allowed_domains=(bad_host,), denied=denied, resolve=global_resolve)
 
     with pytest.raises(PermissionError):
-        resolve_route("evil-rebind.example.com", 443, denied=denied, resolve=rebinding_resolve)
+        resolve_route("evil-rebind.example.com", 443, allowed_domains=allow_all_tested, denied=denied, resolve=rebinding_resolve)
     with pytest.raises(PermissionError):
-        resolve_route("nist.gov", 443, blocked_domains=("nist.gov", "*.nist.gov"), denied=denied, resolve=global_resolve)
+        resolve_route("nist.gov", 443, allowed_domains=allow_all_tested, blocked_domains=("nist.gov", "*.nist.gov"), denied=denied, resolve=global_resolve)
     with pytest.raises(PermissionError):
-        resolve_route("webbook.nist.gov", 443, blocked_domains=("*.nist.gov",), denied=denied, resolve=global_resolve)
+        resolve_route("webbook.nist.gov", 443, allowed_domains=allow_all_tested, blocked_domains=("*.nist.gov",), denied=denied, resolve=global_resolve)
     with pytest.raises(PermissionError):
         resolve_route("example.com", 443, allowed_domains=("pypi.org",), denied=denied, resolve=global_resolve)
     for bad_port in (17890, 17891, 7890):
         with pytest.raises(PermissionError):
-            resolve_route("pypi.org", bad_port, ports=(80, 443, bad_port), denied=denied, resolve=global_resolve)
+            resolve_route("pypi.org", bad_port, allowed_domains=allow_all_tested, ports=(80, 443, bad_port), denied=denied, resolve=global_resolve)
     with pytest.raises(PermissionError):
-        resolve_route("pypi.org", 22, ports=(80, 443), denied=denied, resolve=global_resolve)
+        resolve_route("pypi.org", 22, allowed_domains=allow_all_tested, ports=(80, 443), denied=denied, resolve=global_resolve)
 
     # Audit log records denied attempts cleanly on EgressGate
     import socket as sock_mod

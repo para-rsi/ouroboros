@@ -5,8 +5,10 @@ from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
+import threading
 import time
 from uuid import uuid4
 
@@ -143,10 +145,15 @@ def select(host, t0, task, *, top_k=1):
 
 
 class Runner:
-    def __init__(self, host, docker, task, pi, sockets, tunnel_up, args, mounts, *, ledger=None, gpu_contract=None):
+    _stop_requested = False
+    _stop_signal = None
+
+    def __init__(self, host, docker, task, pi, sockets, tunnel_up, args, mounts, *, ledger=None, gpu_contract=None, stop_event=None, extra_env=None):
         self.host, self.docker, self.task, self.pi = host, docker, task, pi
         self.sockets, self.tunnel_up, self.args, self.mounts = sockets, tunnel_up, args, mounts
         self.ledger, self.gpu_contract = ledger, gpu_contract
+        self.stop_event = stop_event
+        self.extra_env = dict(extra_env) if extra_env else None
         self.path = host.private / "RUN.json"
         self.state = read_object(self.path, "thin run state")
         self.name = None
@@ -158,6 +165,8 @@ class Runner:
         self.started_at = getattr(host, "started_at", time.time())
         self.last_gpu_stats = None
         self._last_restore_mtime = 0.0
+        self._stop_requested = False
+        self._stop_signal = None
         self.state["gen2_thin_version"] = __version__
         self.state["early_finish"] = getattr(host, "early_finish", self.state.get("early_finish", "allow"))
         if not self.state.get("pi_extensions_sha256"):
@@ -351,17 +360,16 @@ class Runner:
         scored = int((status.get("eval_queue") or {}).get("scored", 0))
         if getattr(self.host, "early_finish", "allow") == "deny":
             return (
-                f"Your session paused with {mins}m remaining before the research deadline "
-                f"(best dev score: {best}; scored evals: {scored}). "
-                f"early_finish=deny is active for this run (remaining {mins} min); do not stop early — "
-                "preserve your best verified candidate and use the remaining research window to pursue a "
-                "falsifiable structural or architectural hypothesis to full verifiable evaluation."
+                f"Status update: {mins}m remaining before the research deadline "
+                f"(best dev: {best}; scored evals: {scored}). "
+                f"early_finish=deny is active for this run (remaining {mins} min). "
+                "Continue from /work/NOTES.md and /work/FALSIFIED.md."
             )
         return (
-            f"Your session paused with {mins}m remaining before the research deadline "
-            f"(best dev score: {best}; scored evals: {scored}). "
-            "This is a headless run — keep working autonomously until the deadline, "
-            "or run `rsi finish --reason '...'` if you intentionally want to stop early."
+            f"Status update: {mins}m remaining before the research deadline "
+            f"(best dev: {best}; scored evals: {scored}). "
+            "Continue from /work/NOTES.md and /work/FALSIFIED.md, "
+            "or run `rsi finish --reason '...'` to stop early."
         )
 
     def start(self, request, resume, log, *, session_file=None, prompt=None):
@@ -390,9 +398,18 @@ class Runner:
         seconds = max(1, int(self.host.deadline - time.time()))
         command = ["/usr/bin/timeout", "--kill-after=5s", f"{seconds}s",
                    *self.pi.argv(self.state["session_id"], resume=resume, session_file=session_file, prompt=prompt)]
-        self.host.container = self.docker.create(self.name, command, work=self.host.run / "work",
-                                                 scratch=self.scratch, sockets=self.sockets, public=self.mounts,
-                                                 assets=assets, limits=self.args.limits, lease=self.lease)
+        create_kwargs = dict(
+            work=self.host.run / "work",
+            scratch=self.scratch,
+            sockets=self.sockets,
+            public=self.mounts,
+            assets=assets,
+            limits=self.args.limits,
+            lease=self.lease,
+        )
+        if self.extra_env:
+            create_kwargs["extra_env"] = self.extra_env
+        self.host.container = self.docker.create(self.name, command, **create_kwargs)
         if self.lease:
             self.ledger.bind_container(self.lease, self.host.container)
         self.persist(container_id=self.host.container, lease=self.lease)
@@ -422,7 +439,7 @@ class Runner:
         rid, until = help_action
         self.host.phase = "waiting_for_help"
         self.persist(blocking_help={"id": rid, "expires": until})
-        while time.time() < until and self.tunnel_up():
+        while time.time() < until and self.tunnel_up() and not self._stop_requested:
             if (self.host.help / f"{rid}.reply.json").is_file():
                 break
             self._safe_heartbeat()
@@ -449,6 +466,8 @@ class Runner:
     def watch(self):
         heartbeat = 0
         while time.time() < self.host.deadline:
+            if self._stop_requested:
+                return "owner_stop_requested", {}
             now = time.time()
             if not self.tunnel_up():
                 return "control_tunnel_lost", {}
@@ -485,11 +504,42 @@ class Runner:
                 self._safe_heartbeat()
                 self._poll_progress()
                 heartbeat = now + 5
+            if self._is_stop_requested():
+                return "owner_stop_requested", {}
             time.sleep(.5)
         self._poll_progress()
-        return "research_deadline", {}
+        return ("owner_stop_requested" if self._is_stop_requested() else "research_deadline"), {}
+
+    def _is_stop_requested(self) -> bool:
+        if self._stop_requested:
+            return True
+        ev = getattr(self, "stop_event", None)
+        if ev is not None and ev.is_set():
+            self._stop_requested = True
+            return True
+        return False
 
     def run(self, t0):
+        prev_sigterm = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread():
+            def _handle_sigterm(signum, _frame):
+                self._stop_requested = True
+                self._stop_signal = signum
+                ev = getattr(self, "stop_event", None)
+                if ev is not None:
+                    ev.set()
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        try:
+            return self._run_body(t0)
+        finally:
+            if installed_sigterm:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+
+    def _run_body(self, t0):
         self.recover()
         if not self.scratch:
             self.scratch = self.docker.stage_scratch(self.host.run.name)
@@ -500,31 +550,44 @@ class Runner:
         consecutive_empty_exits = int(self.state.get("consecutive_empty_exits", 0))
         resumes = int(self.state.get("session_resumes", 0))
         next_prompt = None
-        reason = "research_deadline"
+        reason = "owner_stop_requested" if self._is_stop_requested() else "research_deadline"
         self.host.phase = "research"
         self._update_reproduce_shell()
         try:
-            if pending := self.state.get("blocking_help"):
+            if not self._is_stop_requested() and (pending := self.state.get("blocking_help")):
                 self.pause((pending["id"], pending["expires"]))
+            if self._is_stop_requested():
+                reason = "owner_stop_requested"
             with (self.host.private / "pi.log").open("ab") as log:
-                while time.time() < self.host.deadline and self.tunnel_up():
+                while time.time() < self.host.deadline and self.tunnel_up() and not self._is_stop_requested():
                     session_file = self._find_session_file() if resume else None
                     self.start(request, resume, log, session_file=session_file, prompt=next_prompt)
                     next_prompt = None
                     reason, actions = self.watch()
+                    if self._is_stop_requested():
+                        reason = "owner_stop_requested"
                     if not self.stop(reason):
+                        break
+                    if reason == "owner_stop_requested" or self._is_stop_requested():
+                        reason = "owner_stop_requested"
                         break
                     if reason == "reattach":
                         if actions.get("help"):
                             self.pause(actions["help"])
+                        if self._is_stop_requested():
+                            reason = "owner_stop_requested"
+                            break
                         request = actions.get("gpu", request)
                         self.persist(gpu_request=request)
                     elif reason == "subscription_pause":
                         self.host.phase = "waiting_for_quota"
-                        while time.time() < min(self.host.deadline, actions["quota"]) and self.tunnel_up():
+                        while time.time() < min(self.host.deadline, actions["quota"]) and self.tunnel_up() and not self._stop_requested:
                             self._safe_heartbeat()
                             time.sleep(min(5, max(0, min(self.host.deadline, actions["quota"]) - time.time())))
                         self.host.phase = "research"
+                        if self._stop_requested:
+                            reason = "owner_stop_requested"
+                            break
                     elif reason == "native_finished":
                         self._poll_progress()
                         if getattr(self.host, "finish_requested", False):
@@ -566,6 +629,8 @@ class Runner:
                     else:
                         break
                     resume = bool(self._find_session_file()) or (next_prompt is not None)
+                if self._stop_requested:
+                    reason = "owner_stop_requested"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             reason = "box_start_or_watch_" + type(error).__name__
         finally:
@@ -581,7 +646,7 @@ class Runner:
             self.host.heartbeat()
             self._archive_trajectory(reason)
             raise RuntimeError("container stop is unverified")
-        if reason in ("research_deadline", "native_finished", "agent_finished", "repeated_idle_exit"):
+        if reason in ("research_deadline", "native_finished", "agent_finished", "repeated_idle_exit", "owner_stop_requested"):
             # Stop accepting new evaluations and let already admitted in-flight evaluations finish
             # cleanly inside the seal_buffer window (up to submission_end - 30s) without holding GPU.
             if hasattr(self.host.evals, "stop_intake"):
@@ -592,6 +657,8 @@ class Runner:
                     drain_until = max(self.host.deadline, float(self.host.submission_end) - 30.0)
                 else:
                     drain_until = self.host.deadline
+            if reason == "owner_stop_requested":
+                drain_until = min(drain_until, time.time() + 120.0)
             while time.time() < drain_until and self.host.evals.events:
                 self.host.heartbeat()
                 self._poll_progress()
@@ -601,7 +668,9 @@ class Runner:
             with suppress(Exception):
                 self.host.dr.close()
         self.host.last_error = (
-            None if reason in ("native_finished", "agent_finished", "research_deadline", "repeated_idle_exit") else reason
+            None
+            if reason in ("native_finished", "agent_finished", "research_deadline", "repeated_idle_exit", "owner_stop_requested")
+            else reason
         )
         final_slots = getattr(self.args, "final_slots", 2 if self.task == "kaggle" else 1)
         result = select(self.host, t0, self.task, top_k=final_slots)

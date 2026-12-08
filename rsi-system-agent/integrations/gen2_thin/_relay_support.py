@@ -31,6 +31,9 @@ class StreamUsage:
         self.skipping = self.completed = self.chat_finished = self.chat_usage = False
         self.event = self.response_id = self.model = None
         self.usage: dict[str, int] = {}
+        self._anthropic_raw_input: int | None = None
+        self._anthropic_cache_read: int = 0
+        self._anthropic_cache_write: int = 0
 
     def feed(self, chunk: bytes) -> None:
         *lines, self.tail = (self.tail + chunk).split(b"\n")
@@ -125,8 +128,19 @@ class StreamUsage:
                 {},
             )
             if "input_tokens" in counts:
-                counts["input_tokens"] += counts.get("cached_input_tokens", 0) + counts.get("cache_write_input_tokens", 0)
-            self.usage.update(counts)
+                self._anthropic_raw_input = counts["input_tokens"]
+            if "cached_input_tokens" in counts:
+                self._anthropic_cache_read = counts["cached_input_tokens"]
+                self.usage["cached_input_tokens"] = self._anthropic_cache_read
+            if "cache_write_input_tokens" in counts:
+                self._anthropic_cache_write = counts["cache_write_input_tokens"]
+                self.usage["cache_write_input_tokens"] = self._anthropic_cache_write
+            if "output_tokens" in counts:
+                self.usage["output_tokens"] = counts["output_tokens"]
+            if self._anthropic_raw_input is not None:
+                self.usage["input_tokens"] = (
+                    self._anthropic_raw_input + self._anthropic_cache_read + self._anthropic_cache_write
+                )
 
     def receipt(self, cancelled: bool) -> dict:
         if self.tail and not self.skipping:

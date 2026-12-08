@@ -66,7 +66,7 @@ def check_deployment_parity(binding):
         raise ValueError("Type C parity receipt uses the wrong output path")
 
 
-def kaggle_platform(private, config):
+def kaggle_platform(private, config, *, allow_main_account_explicit_ack=None, allowed_accounts=None):
     kwargs = dict(
         outbox=private / "kaggle-outbox",
         selection_evidence=config.get("selection_evidence"),
@@ -77,6 +77,15 @@ def kaggle_platform(private, config):
     csv_timeout = config.get("csv_submit_timeout_sec")
     if type(csv_timeout) in (int, float) and isfinite(csv_timeout) and csv_timeout > 0:
         kwargs["csv_submit_timeout"] = float(csv_timeout)
+    eff_allowed = allowed_accounts if allowed_accounts is not None else config.get("allowed_accounts")
+    if eff_allowed is not None:
+        kwargs["allowed_accounts"] = eff_allowed
+    if config.get("locked_main_account"):
+        kwargs["locked_main_account"] = str(config["locked_main_account"]).strip().lower()
+    if allow_main_account_explicit_ack is not None:
+        kwargs["allow_main_account_explicit_ack"] = bool(allow_main_account_explicit_ack)
+    else:
+        kwargs["allow_main_account_explicit_ack"] = bool(config.get("allow_main_account_explicit_ack", False))
     return KaggleProcess(config["platform_python"], config["research_host"], config["accounts_file"], **kwargs)
 
 
@@ -179,13 +188,27 @@ def closeout_platform(
     clock=time.time,
     sleep=time.sleep,
     on_poll=None,
+    stop_event=None,
 ) -> tuple[dict, dict]:
     """Run bounded MID readback, freeze seal, optionally auto-enqueue authorized test-account FINAL, and wait."""
     from .runner import _candidate_artifact_sha256, select
 
     host.phase = "platform_followup"
-    selected_account = bridge.policy.selected_account
+    explicit_main_ack = bool(getattr(submissions, "allow_main_account_explicit_ack", False))
+    raw_order = list(getattr(submissions, "account_order", None) or ())
+    if not raw_order:
+        raw_order = [bridge.policy.selected_account]
+    # Never auto-fallback to main account (`zhitaoz`) unless explicitly present in account_order AND acknowledged.
+    candidate_accounts = [
+        acct for acct in dict.fromkeys(str(a).strip().lower() for a in raw_order if str(a).strip())
+        if acct in bridge.policy.accounts
+        and (bridge.policy.accounts.get(acct) != "main" or explicit_main_ack)
+    ]
+    selected_account = candidate_accounts[0] if candidate_accounts else bridge.policy.selected_account
     account_role = bridge.policy.accounts.get(selected_account)
+
+    def _stopping() -> bool:
+        return stop_event is not None and stop_event.is_set()
 
     # Step 1: Bounded MID readback pass BEFORE freezing FINAL seal/eligibility.
     now = clock()
@@ -195,7 +218,7 @@ def closeout_platform(
     else:
         mid_window = min(float(mid_readback_budget_sec), remaining_for_mid * 0.5)
     mid_deadline = now + max(0.0, mid_window)
-    while clock() < mid_deadline:
+    while not _stopping() and clock() < mid_deadline:
         if on_poll is not None:
             on_poll()
         host.heartbeat()
@@ -203,7 +226,11 @@ def closeout_platform(
             break
         wait_s = min(float(poll_interval), max(0.0, mid_deadline - clock()))
         if wait_s > 0:
-            sleep(wait_s)
+            if stop_event is not None:
+                if stop_event.wait(wait_s):
+                    break
+            else:
+                sleep(wait_s)
 
     # Step 2: Re-freeze local seal with any freshly scored MID Public LB scores.
     seal = select(host, t0, task, top_k=final_slots)
@@ -219,9 +246,15 @@ def closeout_platform(
 
     # Step 3: Authorized test-account FINAL closeout (strictly never auto-submits main accounts).
     breaker = submissions.circuit_breaker() if submissions is not None and hasattr(submissions, "circuit_breaker") else {}
-    if is_t0_fallback or not beats_t0:
+    eligible_test_accounts = [
+        acct for acct in candidate_accounts
+        if bridge.policy.accounts.get(acct) == "test"
+    ]
+    if _stopping():
+        final_action = "skipped_owner_stop_requested"
+    elif is_t0_fallback or not beats_t0:
         final_action = "skipped_t0_fallback"
-    elif account_role != "test" or not allow_test_account_final:
+    elif not allow_test_account_final or not eligible_test_accounts:
         final_action = "skipped_approval_required"
     elif breaker.get("open") is True:
         final_action = "skipped_circuit_breaker_open"
@@ -234,8 +267,19 @@ def closeout_platform(
             final_action = "skipped_winner_row_missing"
         else:
             winner_sha = _candidate_artifact_sha256(host, winner_row)
-            existing = bridge.find_same_account_attempt(selected_account, winner_sha) if winner_sha else None
-            if existing is not None:
+            # Resolve effective test account dynamically: prefer existing same-content attempt, else first ready test account.
+            existing = None
+            effective_final_account = None
+            if winner_sha:
+                for acct in eligible_test_accounts:
+                    hit = bridge.find_same_account_attempt(acct, winner_sha)
+                    if hit is not None:
+                        existing = hit
+                        effective_final_account = acct
+                        break
+            if existing is not None and effective_final_account is not None:
+                selected_account = effective_final_account
+                account_role = bridge.policy.accounts.get(selected_account)
                 final_action = "reused_existing_submission"
                 final_enqueue_result = {
                     "status": "reused_existing",
@@ -248,26 +292,60 @@ def closeout_platform(
                     "reused_existing": True,
                 }
             else:
-                try:
-                    enq = bridge.enqueue(winner_row["id"], "final", winner_row["identity"], winner_row.get("test_pred"))
-                    final_enqueue_result = enq
-                    if enq.get("reused_existing"):
-                        final_action = "reused_existing_submission"
-                    elif enq.get("status") == "queued":
-                        final_action = "enqueued_final"
-                    elif enq.get("status") == "already_queued" and enq.get("phase") == "failed":
-                        final_action = "existing_final_failed"
-                        final_error = str(enq.get("failure") or "existing_final_failed")
-                    elif enq.get("status") == "already_queued":
-                        final_action = "already_queued_final"
-                    else:
-                        final_action = str(enq.get("status") or "enqueue_unknown")
-                except (PermissionError, ValueError, RuntimeError, OSError) as exc:
-                    final_action = "enqueue_failed"
-                    final_error = f"{type(exc).__name__}: {exc}"
+                skipped_final_accounts: list[dict] = []
+                for acct in eligible_test_accounts:
+                    if hasattr(bridge, "quota_status"):
+                        try:
+                            q = bridge.quota_status(acct)
+                        except (ValueError, PermissionError, RuntimeError, OSError) as exc:
+                            skipped_final_accounts.append({"account": acct, "reason": str(exc)[:160]})
+                            continue
+                        if not isinstance(q, dict) or q.get("submissions_disabled") is True:
+                            skipped_final_accounts.append({"account": acct, "reason": "submissions_disabled"})
+                            continue
+                        if q.get("status") != "ready":
+                            skipped_final_accounts.append({"account": acct, "reason": str(q.get("status") or "quota_unavailable")})
+                            continue
+                        rem = q.get("remaining_today")
+                        if type(rem) is not int or rem <= 0:
+                            skipped_final_accounts.append({"account": acct, "reason": f"daily_quota_exhausted(remaining={rem})"})
+                            continue
+                    effective_final_account = acct
+                    break
+                if effective_final_account is None:
+                    final_action = "skipped_all_accounts_quota_exhausted"
+                    final_error = "; ".join(f"{x['account']}:{x['reason']}" for x in skipped_final_accounts) or "no_ready_test_account"
+                else:
+                    selected_account = effective_final_account
+                    account_role = bridge.policy.accounts.get(selected_account)
+                    try:
+                        try:
+                            enq = bridge.enqueue(
+                                winner_row["id"], "final", winner_row["identity"], winner_row.get("test_pred"),
+                                account=selected_account,
+                            )
+                        except TypeError:
+                            enq = bridge.enqueue(
+                                winner_row["id"], "final", winner_row["identity"], winner_row.get("test_pred")
+                            )
+                        final_enqueue_result = enq
+                        if enq.get("reused_existing"):
+                            final_action = "reused_existing_submission"
+                        elif enq.get("status") == "queued":
+                            final_action = "enqueued_final"
+                        elif enq.get("status") == "already_queued" and enq.get("phase") == "failed":
+                            final_action = "existing_final_failed"
+                            final_error = str(enq.get("failure") or "existing_final_failed")
+                        elif enq.get("status") == "already_queued":
+                            final_action = "already_queued_final"
+                        else:
+                            final_action = str(enq.get("status") or "enqueue_unknown")
+                    except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+                        final_action = "enqueue_failed"
+                        final_error = f"{type(exc).__name__}: {exc}"
 
     # Step 4: Followup wait loop (intents BEFORE outbox items) until all submissions settle or round cutoff.
-    while clock() < submission_end:
+    while not _stopping() and clock() < submission_end:
         if on_poll is not None:
             on_poll()
         host.heartbeat()
@@ -275,7 +353,11 @@ def closeout_platform(
             break
         wait_s = min(float(poll_interval), max(0.0, float(submission_end) - clock()))
         if wait_s > 0:
-            sleep(wait_s)
+            if stop_event is not None:
+                if stop_event.wait(wait_s):
+                    break
+            else:
+                sleep(wait_s)
 
     # Step 5: Re-freeze seal AFTER followup so all MID/FINAL Public LB scores are reflected.
     seal = select(host, t0, task, top_k=final_slots)
@@ -330,11 +412,20 @@ def closeout_platform(
 
 class Submissions:
     def __init__(self, private, evals, research_end, submission_end, *, bridge=None, fixture=False, tree=None,
-                 on_circuit_breaker=None, clock=time.time):
+                 on_circuit_breaker=None, clock=time.time, account_order=None,
+                 allow_main_account_explicit_ack=False, locked_main_account="zhitaoz"):
         self.private, self.evals, self.bridge, self.fixture, self.tree = private, evals, bridge, fixture, tree
         self.research_end, self.submission_end = research_end, submission_end
         self.on_circuit_breaker = on_circuit_breaker
         self.clock = clock
+        self.allow_main_account_explicit_ack = bool(allow_main_account_explicit_ack)
+        self.locked_main_account = str(locked_main_account or "zhitaoz").strip().lower()
+        if account_order is not None:
+            self.account_order = tuple(dict.fromkeys(str(a).strip().lower() for a in account_order if str(a).strip()))
+        elif bridge is not None and hasattr(bridge, "policy") and getattr(bridge.policy, "selected_account", None):
+            self.account_order = (str(bridge.policy.selected_account).lower(),)
+        else:
+            self.account_order = ()
         self.intents = private / "submit-intents"
         self.intents.mkdir(mode=0o700, exist_ok=True)
         self.breaker_path = private / "SUBMIT_CIRCUIT_BREAKER.json"
@@ -439,16 +530,143 @@ class Submissions:
             if job["action"] == "final" and not (self.bridge.host / "FINAL_SELECTION_RECEIPT.json").is_file():
                 continue
             row = self.evals.status(job["candidate_id"])
-            try:
-                result = self.bridge.enqueue(row["id"], job["action"], row["identity"], row["test_pred"])
-            except (ValueError, PermissionError, RuntimeError) as exc:
-                tripped = self.inspect_platform_response(exc, submission_id=job["id"])
-                failure = "submit_circuit_breaker_open" if tripped else "candidate_not_eligible"
-                write_object(path, {**job, "phase": "failed", "failure": failure})
-                if tripped:
-                    breaker = tripped
+            # Crash-recovery dedup: never re-send an intent on another account if an active/submitted outbox row already exists.
+            existing_outbox = None
+            if hasattr(self.bridge, "submission_status"):
+                for item in (self.bridge.submission_status() or {}).get("items", []):
+                    if (
+                        item.get("candidate_id") == row["id"]
+                        and item.get("action") == job["action"]
+                        and item.get("phase") != "failed"
+                        and not (
+                            item.get("phase") == "stalled_timeout"
+                            and not item.get("submit_attempted")
+                            and not item.get("ref")
+                        )
+                    ):
+                        existing_outbox = item
+                        break
+            if existing_outbox is not None:
+                payload = {
+                    **job,
+                    "phase": "forwarded",
+                    "platform_job_id": existing_outbox["id"],
+                    "account": existing_outbox.get("account"),
+                    "adopted_existing_outbox": True,
+                }
+                write_object(path, payload)
+                continue
+
+            if len(self.account_order) > 1:
+                forwarded = False
+                skipped_accounts: list[dict] = []
+                reserve = (
+                    getattr(getattr(self.bridge, "policy", None), "reserve_final", 1)
+                    if job["action"] == "mid"
+                    else 0
+                )
+                policy_accounts = getattr(getattr(self.bridge, "policy", None), "accounts", {}) or {}
+                retryable_account_reasons = (
+                    "quota",
+                    "submissions_disabled",
+                    "account_suspended",
+                    "round_approval_required",
+                    "daily_quota_exhausted",
+                    "submission_quota_or_final_reserve",
+                    "account_outside_policy",
+                    "kaggle_account_not_allowed",
+                )
+                for acct in self.account_order:
+                    is_main_acct = (
+                        acct == self.locked_main_account
+                        or str(policy_accounts.get(acct) or "").lower() == "main"
+                    )
+                    if is_main_acct and not self.allow_main_account_explicit_ack:
+                        skipped_accounts.append({"account": acct, "reason": "main_account_requires_explicit_ack"})
+                        continue
+                    if hasattr(self.bridge, "quota_status"):
+                        try:
+                            quota = self.bridge.quota_status(acct)
+                        except (ValueError, PermissionError, RuntimeError, OSError) as exc:
+                            skipped_accounts.append({"account": acct, "reason": str(exc)[:160]})
+                            continue
+                        if not isinstance(quota, dict) or quota.get("submissions_disabled") is True:
+                            skipped_accounts.append({"account": acct, "reason": "submissions_disabled"})
+                            continue
+                        if quota.get("status") != "ready":
+                            skipped_accounts.append({"account": acct, "reason": str(quota.get("status") or "quota_unavailable")})
+                            continue
+                        remaining_today = quota.get("remaining_today")
+                        if type(remaining_today) is not int or remaining_today <= reserve:
+                            skipped_accounts.append({
+                                "account": acct,
+                                "reason": f"daily_quota_exhausted(remaining={remaining_today},reserve={reserve})",
+                            })
+                            continue
+                    try:
+                        result = self.bridge.enqueue(
+                            row["id"], job["action"], row["identity"], row["test_pred"], account=acct
+                        )
+                    except (ValueError, PermissionError, RuntimeError, OSError) as exc:
+                        tripped = self.inspect_platform_response(exc, submission_id=job["id"])
+                        if tripped:
+                            write_object(path, {
+                                **job,
+                                "phase": "failed",
+                                "failure": "submit_circuit_breaker_open",
+                                "account": acct,
+                                "account_fallback_attempts": skipped_accounts,
+                            })
+                            breaker = tripped
+                            forwarded = True
+                            break
+                        exc_msg = str(exc).lower()
+                        if any(tok in exc_msg for tok in retryable_account_reasons):
+                            skipped_accounts.append({"account": acct, "reason": str(exc)[:160]})
+                            continue
+                        # Non-account-specific rejection (e.g. candidate/schema/window/ambiguous): do NOT re-send on next account!
+                        write_object(path, {
+                            **job,
+                            "phase": "failed",
+                            "failure": str(exc)[:160] or "candidate_not_eligible",
+                            "account": acct,
+                            "account_fallback_attempts": skipped_accounts,
+                        })
+                        forwarded = True
+                        break
+                    payload = {
+                        **job,
+                        "phase": "forwarded",
+                        "platform_job_id": result["id"],
+                        "account": acct,
+                    }
+                    if skipped_accounts:
+                        payload["account_fallback_attempts"] = skipped_accounts
+                    write_object(path, payload)
+                    forwarded = True
+                    break
+                if not forwarded:
+                    write_object(path, {
+                        **job,
+                        "phase": "failed",
+                        "failure": "all_accounts_quota_exhausted_or_unavailable",
+                        "account_fallback_attempts": skipped_accounts,
+                    })
             else:
-                write_object(path, {**job, "phase": "forwarded", "platform_job_id": result["id"]})
+                try:
+                    result = self.bridge.enqueue(row["id"], job["action"], row["identity"], row["test_pred"])
+                except (ValueError, PermissionError, RuntimeError) as exc:
+                    tripped = self.inspect_platform_response(exc, submission_id=job["id"])
+                    failure = "submit_circuit_breaker_open" if tripped else "candidate_not_eligible"
+                    write_object(path, {**job, "phase": "failed", "failure": failure})
+                    if tripped:
+                        breaker = tripped
+                else:
+                    acct = self.account_order[0] if self.account_order else None
+                    payload = {**job, "phase": "forwarded", "platform_job_id": result["id"]}
+                    if acct:
+                        payload["account"] = acct
+                    write_object(path, payload)
         if self.bridge:
             breaker = self.circuit_breaker()
             readonly_tick = breaker.get("open") is True
@@ -502,6 +720,8 @@ class Submissions:
                     phase = "accepted"
                 row.update(ref=receipt.get("ref"), stage=receipt["phase"], phase=phase,
                            public_score=receipt.get("public_score"), blocked_reason=receipt.get("blocked_reason"))
+                if receipt.get("account"):
+                    row["account"] = receipt["account"]
                 for extra in (
                     "failure",
                     "failure_detail",
@@ -524,6 +744,7 @@ class Submissions:
                               "unconfirmed_seats": read_object(seal, "final seal")["refs"], "observations": []}]
         return {
             "jobs": rows,
+            "account_order": list(self.account_order),
             "final_confirmation": confirmations,
             "consumer_error": self.error,
             "circuit_breaker": self.circuit_breaker(),

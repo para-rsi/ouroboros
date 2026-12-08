@@ -868,10 +868,22 @@ def _stage_evidence_view(
     notes_path = run_dir / "trajectory/NOTES.md"
     if not notes_path.is_file():
         notes_path = run_dir / "work/NOTES.md"
+    falsified_path = run_dir / "trajectory/FALSIFIED.md"
+    if not falsified_path.is_file():
+        falsified_path = run_dir / "work/FALSIFIED.md"
+    notes_chunks: list[str] = []
+    if falsified_path.is_file() and not falsified_path.is_symlink():
+        f_txt = _sanitize_text(falsified_path.read_text(encoding="utf-8", errors="replace")).strip()
+        if f_txt:
+            notes_chunks.append("## FALSIFIED.md\n\n" + f_txt)
     if notes_path.is_file() and not notes_path.is_symlink():
+        n_txt = _sanitize_text(notes_path.read_text(encoding="utf-8", errors="replace")).strip()
+        if n_txt:
+            notes_chunks.append(n_txt)
+    if notes_chunks:
         optional_ordered.append((
             "NOTES_EXCERPT.md",
-            _sanitize_text(notes_path.read_text(encoding="utf-8", errors="replace")),
+            "\n\n---\n\n".join(notes_chunks) + "\n",
             24 * 1024,
         ))
 
@@ -1372,8 +1384,12 @@ def _pi_opening_prompt(
         "- `/inputs/outer-u/PRIOR_TREE.md`, `PRIOR_DEV_BRIEF.md`, `NOTES_EXCERPT.md`, `TRAJECTORY_EXCERPT.md`, `CANDIDATE_DIFFS_EXCERPT.md`, `EVENT_INDEX.jsonl`, `PRIOR_CERTS_EXCERPT.jsonl` (when present)\n"
         f"{verifier_line}\n"
         "## Required Outputs (Write ONLY these 4 flat files directly into `/work/`)\n"
-        "1. `/work/tree_narrative.md` (<= 11 KiB): concise next-round research synthesis covering verified lineage & deltas, champion residual map, exact negative lessons (including workspace regression & verifier contract citations if applicable), and prioritized next-round hypotheses with explicit uncertainty.\n"
-        "2. `/work/dev_brief_advice.md` (<= 10 KiB): concise non-binding research advice for the next round's agent, explicitly grounded in measured deltas, verifier contracts, and retained artifacts.\n"
+        "Use a **pure-fact 3-column structure** for both Markdown files — strictly **NO hypothesis ranking and NO next-step hyperparameter/micro-tuning recommendations** (不排序、不写下一步微调建议):\n"
+        "  - `### 1. 已验证最佳成绩、口径与产物位置` (Verified best score, exact evaluation metric/protocol, and retained artifact/SHA location)\n"
+        "  - `### 2. 已证伪假设、适用条件与证据` (Falsified hypotheses, applicability scope/boundary, and exact counterexample/evidence references including workspace regression & verifier contract citations if applicable)\n"
+        "  - `### 3. 未验证假设` (Unverified / untested hypotheses recorded neutrally without ranking or tuning prescriptions)\n"
+        "1. `/work/tree_narrative.md` (<= 11 KiB): pure-fact 3-column run synthesis following the exact 3 sections above.\n"
+        "2. `/work/dev_brief_advice.md` (<= 10 KiB): concise pure-fact 3-column handoff brief following the exact 3 sections above, grounded strictly in measured deltas, verifier contracts, and retained artifacts (no ranking, no micro-tuning prescriptions).\n"
         "3. `/work/certs_proposals.json` (<= 28 KiB JSON array): scoped facts & negative certificates, each object containing:\n"
         "   `{\"id\": \"...\", \"scope\": \"...\", \"contract_rev\": \"...\", \"evidence_sha\": \"<exact sha from evidence>\", \"outcome\": \"...\", \"reopen_condition\": \"...\", \"status\": \"closed|refuted|verified|diagnostic\"}`\n"
         "4. `/work/asset_refs.json` (<= 14 KiB JSON array): reusable asset references from `RETAINED_ASSETS_INDEX.json` (or read-only inputs), each object containing:\n"

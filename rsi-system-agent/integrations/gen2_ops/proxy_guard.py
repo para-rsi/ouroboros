@@ -1,8 +1,13 @@
 """Public downloads use GPU16's dedicated HTTPS CONNECT proxy."""
-from http.client import HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection
+import ipaddress
 import json
 import os
-from urllib.parse import urlsplit
+import re
+import socket
+import ssl
+import subprocess
+from urllib.parse import urljoin, urlsplit
 
 from .control_plane import gpu16_only
 
@@ -10,6 +15,15 @@ DOWNLOAD_PROXY = 'http://127.0.0.1:17891'
 PROXY_NAMES = ('http_proxy', 'https_proxy', 'all_proxy')
 DIRECT = 'localhost,127.0.0.1,::1,.phanthy.com'
 SEARCH_HOSTS = ('api.tavily.com', 'google.serper.dev')
+PAPER_HOSTS = ('export.arxiv.org', 'api.openalex.org', 'arxiv.org')
+FORBIDDEN_PORTS = frozenset({17890, 17891, 7890})
+INTERNAL_SUFFIXES = ('localhost', '.local', '.internal', '.4pd.io', '.lan', '.home.arpa')
+DEFAULT_BLOCKED_HOSTS = ('mobile.events.data.microsoft.com',)
+_DOMAIN_RE = re.compile(r'(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', re.ASCII)
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+DEFAULT_FETCH_TIMEOUT = 25.0
+DEFAULT_FETCH_MAX_BYTES = 2 * 1024 * 1024
+DEFAULT_FETCH_MAX_REDIRECTS = 5
 
 
 def enforce_proxy(proxy):
@@ -78,3 +92,250 @@ class SearchTransport:
         if len(raw) > 1024 * 1024:
             raise ValueError('search response is too large')
         return json.loads(raw)
+
+
+def _host_addresses():
+    try:
+        interfaces = json.loads(subprocess.check_output(['ip', '-j', 'address', 'show'], timeout=5))
+        addrs = frozenset(
+            ipaddress.ip_address(str(row['local']).split('%', 1)[0])
+            for device in interfaces
+            for row in device.get('addr_info', [])
+            if row.get('local')
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise PermissionError('host interface enumeration failed; fail-closed') from None
+    if not addrs:
+        raise PermissionError('host interface enumeration returned empty address set; fail-closed')
+    return addrs
+
+
+def _is_disallowed_ip(ip, denied=frozenset()):
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or bool(getattr(ip, 'ipv4_mapped', None))
+        or bool(getattr(ip, 'sixtofour', None))
+        or bool(getattr(ip, 'teredo', None))
+        or ip in denied
+    )
+
+
+def _is_internal_host(host):
+    normalized = host.casefold().rstrip('.')
+    for suffix in INTERNAL_SUFFIXES:
+        bare = suffix.lstrip('.')
+        if normalized == bare or normalized.endswith('.' + bare):
+            return True
+    return False
+
+
+def _host_matches(host, patterns):
+    normalized = host.casefold().rstrip('.')
+    for raw in patterns:
+        pat = raw.casefold().rstrip('.')
+        if not pat:
+            continue
+        if pat.startswith('*.'):
+            if normalized.endswith(pat[1:]):
+                return True
+        elif normalized == pat or normalized.endswith('.' + pat):
+            return True
+    return False
+
+
+def validate_public_fetch_url(
+    url,
+    *,
+    allowed_domains=None,
+    blocked_domains=DEFAULT_BLOCKED_HOSTS,
+    denied=None,
+    resolve=socket.getaddrinfo,
+):
+    """Fail-closed validation for a single HTTP/HTTPS URL hop (blocks private/loopback/host IPs and internal names)."""
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise ValueError('invalid fetch URL')
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError('fetch URL contains whitespace or control characters')
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or '').lower()
+    if scheme not in ('http', 'https'):
+        raise PermissionError('only http/https public URLs are allowed')
+    if parsed.username is not None or parsed.password is not None:
+        raise PermissionError('embedded URL credentials are forbidden')
+    hostname = (parsed.hostname or '').strip().casefold().rstrip('.')
+    if not hostname:
+        raise PermissionError('fetch URL missing hostname')
+    try:
+        port = parsed.port
+    except ValueError:
+        raise PermissionError('fetch URL contains invalid port') from None
+    effective_port = port if port is not None else (443 if scheme == 'https' else 80)
+    if effective_port not in (80, 443) or effective_port in FORBIDDEN_PORTS:
+        raise PermissionError(f'fetch destination port {effective_port} refused')
+
+    denied_ips = _host_addresses() if denied is None else denied
+    literal = None
+    try:
+        literal = ipaddress.ip_address(hostname.strip('[]'))
+    except ValueError:
+        literal = None
+
+    if literal is not None:
+        if _is_disallowed_ip(literal, denied_ips):
+            raise PermissionError('private, loopback, or host IP destination refused')
+        if blocked_domains and _host_matches(str(literal), blocked_domains):
+            raise PermissionError('destination host blocked')
+        if allowed_domains is not None and not _host_matches(str(literal), allowed_domains):
+            raise PermissionError('destination host outside allowed domains')
+        return parsed, effective_port
+
+    if not _DOMAIN_RE.fullmatch(hostname) or '.' not in hostname:
+        raise PermissionError('invalid or non-public destination hostname')
+    if _is_internal_host(hostname):
+        raise PermissionError('internal or loopback hostname refused')
+    if blocked_domains and _host_matches(hostname, blocked_domains):
+        raise PermissionError('destination host blocked')
+    if allowed_domains is not None and not _host_matches(hostname, allowed_domains):
+        raise PermissionError('destination host outside allowed domains')
+
+    try:
+        answers = list(dict.fromkeys(
+            ipaddress.ip_address(row[4][0])
+            for row in resolve(hostname, effective_port, type=socket.SOCK_STREAM)
+        ))
+    except OSError:
+        raise PermissionError('destination DNS verification failed; fail-closed') from None
+    if not answers or any(_is_disallowed_ip(ip, denied_ips) for ip in answers):
+        raise PermissionError('destination resolved to private, loopback, or host IP; refused')
+    return parsed, effective_port
+
+
+class ProxyFetchTransport:
+    """Strictly 17891-proxied read-only GET fetcher with per-hop private/host IP fail-closed checks."""
+
+    def __init__(
+        self,
+        proxy=DOWNLOAD_PROXY,
+        *,
+        allowed_domains=None,
+        blocked_domains=DEFAULT_BLOCKED_HOSTS,
+        max_bytes=DEFAULT_FETCH_MAX_BYTES,
+        timeout=DEFAULT_FETCH_TIMEOUT,
+        max_redirects=DEFAULT_FETCH_MAX_REDIRECTS,
+        http_connection=HTTPConnection,
+        https_connection=HTTPSConnection,
+        resolve=socket.getaddrinfo,
+        denied=None,
+    ):
+        self.proxy = urlsplit(enforce_proxy(proxy))
+        self.allowed_domains = tuple(allowed_domains) if allowed_domains is not None else None
+        self.blocked_domains = tuple(blocked_domains or ())
+        self.max_bytes = int(max_bytes)
+        self.timeout = float(timeout)
+        self.max_redirects = int(max_redirects)
+        self.http_connection = http_connection
+        self.https_connection = https_connection
+        self.resolve = resolve
+        self.denied = denied
+
+    def get(self, url, *, headers=None, timeout=None, max_bytes=None):
+        gpu16_only()
+        eff_timeout = float(self.timeout if timeout is None else timeout)
+        eff_max_bytes = int(self.max_bytes if max_bytes is None else max_bytes)
+        req_headers = {
+            'User-Agent': 'rsi-lab-fetch/1.0 (read-only research)',
+            'Accept': 'text/html,application/xhtml+xml,application/xml,application/pdf,text/plain,application/json;q=0.9,*/*;q=0.5',
+            'Accept-Encoding': 'identity',
+            'Connection': 'close',
+        }
+        if headers:
+            req_headers.update(headers)
+
+        current_url = url
+        hops = 0
+        while True:
+            parsed, port = validate_public_fetch_url(
+                current_url,
+                allowed_domains=self.allowed_domains,
+                blocked_domains=self.blocked_domains,
+                denied=self.denied,
+                resolve=self.resolve,
+            )
+            scheme = parsed.scheme.lower()
+            hostname = parsed.hostname
+            path_q = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
+            host_header = hostname if (port == 443 and scheme == 'https') or (port == 80 and scheme == 'http') else f'{hostname}:{port}'
+            if scheme == 'https':
+                req_target = path_q
+            else:
+                req_target = current_url
+            tls_retry = False
+            while True:
+                if scheme == 'https':
+                    if self.https_connection is HTTPSConnection:
+                        ctx = ssl.create_default_context()
+                        ctx.options |= getattr(ssl, 'OP_IGNORE_UNEXPECTED_EOF', 0)
+                        if tls_retry:
+                            ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                        conn = self.https_connection(self.proxy.hostname, self.proxy.port, timeout=eff_timeout, context=ctx)
+                    else:
+                        conn = self.https_connection(self.proxy.hostname, self.proxy.port, timeout=eff_timeout)
+                else:
+                    conn = self.http_connection(self.proxy.hostname, self.proxy.port, timeout=eff_timeout)
+                try:
+                    if scheme == 'https':
+                        conn.set_tunnel(hostname, port)
+                    conn.request('GET', req_target, headers={'Host': host_header, **req_headers})
+                    with conn.getresponse() as resp:
+                        status = int(resp.status)
+                        content_type = (resp.getheader('Content-Type') or '').strip()
+                        location = resp.getheader('Location')
+                        if status in _REDIRECT_CODES and location:
+                            if hops >= self.max_redirects:
+                                raise SearchTransportError(
+                                    'fetch_too_many_redirects',
+                                    f'fetch exceeded max redirects ({self.max_redirects})',
+                                    http_status=502,
+                                )
+                            current_url = urljoin(current_url, location.strip())
+                            hops += 1
+                            break
+                        raw = resp.read(eff_max_bytes + 1)
+                        truncated = len(raw) > eff_max_bytes
+                        if truncated:
+                            raw = raw[:eff_max_bytes]
+                        if status >= 400:
+                            raise SearchTransportError(
+                                f'fetch_http_{status}',
+                                f'fetch_http_{status}: upstream returned HTTP {status}',
+                                http_status=status,
+                            )
+                        return {
+                            'url': url,
+                            'final_url': current_url,
+                            'status': status,
+                            'content_type': content_type,
+                            'body': raw,
+                            'bytes': len(raw),
+                            'truncated': truncated,
+                            'redirects': hops,
+                        }
+                except (PermissionError, ValueError, SearchTransportError):
+                    raise
+                except ssl.SSLError as exc:
+                    if scheme == 'https' and not tls_retry and self.https_connection is HTTPSConnection:
+                        tls_retry = True
+                        continue
+                    raise SearchTransportError('fetch_transport_error', f'fetch TLS error: {exc}', http_status=502) from None
+                except TimeoutError as exc:
+                    raise SearchTransportError('fetch_timeout', f'fetch timed out: {exc}', http_status=504) from None
+                except OSError as exc:
+                    raise SearchTransportError('fetch_transport_error', f'fetch unreachable: {exc}', http_status=502) from None
+                finally:
+                    conn.close()

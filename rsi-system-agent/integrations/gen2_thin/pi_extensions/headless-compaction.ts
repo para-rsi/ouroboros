@@ -19,7 +19,8 @@ import { uuidv7 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 
-const MAX_NOTES_BYTES = 4096;
+const MAX_NOTES_BYTES = 6144;
+const MAX_FALSIFIED_BYTES = 4096;
 
 function getHostSockPath(): string {
 	return process.env.GEN2_HOST_SOCK || "/run/rsi/host.sock";
@@ -64,16 +65,24 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 	});
 }
 
-function readNotesTail(notesPath = "/work/NOTES.md"): string {
+function readTailBytes(filePath: string, maxBytes: number): string {
 	try {
-		if (!fs.existsSync(notesPath)) return "";
-		const raw = fs.readFileSync(notesPath, "utf-8");
-		if (Buffer.byteLength(raw, "utf-8") <= MAX_NOTES_BYTES) return raw.trim();
+		if (!fs.existsSync(filePath)) return "";
+		const raw = fs.readFileSync(filePath, "utf-8");
+		if (Buffer.byteLength(raw, "utf-8") <= maxBytes) return raw.trim();
 		const buf = Buffer.from(raw, "utf-8");
-		return "...(truncated head)...\n" + buf.subarray(buf.length - MAX_NOTES_BYTES).toString("utf-8").replace(/^\uFFFD/, "").trim();
+		return "...(truncated head)...\n" + buf.subarray(buf.length - maxBytes).toString("utf-8").replace(/^\uFFFD/, "").trim();
 	} catch {
 		return "";
 	}
+}
+
+function readFalsifiedLedger(falsifiedPath = "/work/FALSIFIED.md"): string {
+	return readTailBytes(falsifiedPath, MAX_FALSIFIED_BYTES);
+}
+
+function readNotesTail(notesPath = "/work/NOTES.md"): string {
+	return readTailBytes(notesPath, MAX_NOTES_BYTES);
 }
 
 async function buildPreservedStateBlock(): Promise<string> {
@@ -102,6 +111,11 @@ async function buildPreservedStateBlock(): Promise<string> {
 		if (scored.length > 0) {
 			lines.push(`- Scored candidates (${scored.length}): ${scored.join(", ")}`);
 		}
+	}
+
+	const falsifiedLedger = readFalsifiedLedger();
+	if (falsifiedLedger) {
+		lines.push("", "### /work/FALSIFIED.md (Preserved Falsified Ledger)", "```markdown", falsifiedLedger, "```");
 	}
 
 	const notesTail = readNotesTail();
@@ -140,7 +154,7 @@ export default function (pi: ExtensionAPI) {
 							`Summarize this autonomous ML research session concisely in structured Markdown so work can continue seamlessly.${previousContext}\n\n` +
 							`Must preserve:\n` +
 							`1. Current best candidate ID, dev score, delivery/probe status, and exact checkpoint/code paths\n` +
-							`2. Every evaluated experiment (hypothesis, measured score delta, failure reason if any)\n` +
+							`2. Every evaluated experiment and falsified hypothesis from /work/FALSIFIED.md (hypothesis, applicability scope, measured score delta, failure reason if any)\n` +
 							`3. Key data/contract findings and remaining work/next steps\n` +
 							`4. Any active background jobs or subagents\n\n` +
 							`<conversation>\n${conversationText}\n</conversation>`,
@@ -166,7 +180,15 @@ export default function (pi: ExtensionAPI) {
 				.map((c) => c.text)
 				.join("\n")
 				.trim();
-			if (!summaryBody) return;
+			if (!summaryBody) {
+				return {
+					compaction: {
+						summary: preservedSnapshot,
+						firstKeptEntryId,
+						tokensBefore,
+					},
+				};
+			}
 
 			const combinedSummary = `${summaryBody}\n\n${preservedSnapshot}`;
 			return {
@@ -178,8 +200,14 @@ export default function (pi: ExtensionAPI) {
 				},
 			};
 		} catch {
-			// Fall back cleanly to Pi's built-in default compaction on any error.
-			return;
+			// Deterministic fallback: still preserve run state, /work/FALSIFIED.md, and /work/NOTES.md.
+			return {
+				compaction: {
+					summary: preservedSnapshot,
+					firstKeptEntryId,
+					tokensBefore,
+				},
+			};
 		}
 	});
 }

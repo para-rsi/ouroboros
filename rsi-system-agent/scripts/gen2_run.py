@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Run the Gen 2 Docker Pi arm with GPU16-only judging and platform state."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict
 import json
 import math
 import os
 from pathlib import Path
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from threading import Event, Lock
 import time
 from uuid import uuid4
 import argparse
@@ -33,11 +37,20 @@ from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, priv
 from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
-from integrations.gen2_ops.research_tools import WebSearch
+from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
 from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
 from integrations.gen2_thin.assets import Assets, record_public_asset
-from integrations.gen2_thin.boundary import DISK4, STATE, disjoint, local_private, private_directory, run_paths, writer
+from integrations.gen2_thin.boundary import (
+    DISK4,
+    STATE,
+    disjoint,
+    local_private,
+    private_directory,
+    private_directory_readonly,
+    run_paths,
+    writer,
+)
 from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
 from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Limits
 from integrations.gen2_thin.deep_research import (
@@ -47,12 +60,23 @@ from integrations.gen2_thin.deep_research import (
     DEFAULT_MAX_DR_PER_RUN,
     DEFAULT_MIN_REMAINING_SEC,
     DEFAULT_WEB_RESEARCH_BIN,
+    LIVE_DEFAULT_DR_PROVIDER,
+    LIVE_DEFAULT_MAX_DR_PER_RUN,
     DeepResearchManager,
+    DisabledDRAdapter,
     ensure_dr_dir,
 )
-from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
+from integrations.gen2_thin.egress_gate import (
+    DEFAULT_BLOCKED_DOMAINS,
+    DEFAULT_DIRECT_DOMAINS,
+    DEFAULT_PROXY_URL,
+    EgressGate,
+    format_proxy_url,
+    parse_proxy_url,
+)
 from integrations.gen2_thin.eval_queue import EvalQueue
 from integrations.gen2_thin.executor import (
+    DEFAULT_GOAL_TEXT,
     DEFAULT_RUNTIME_EXTENSIONS,
     ENDPOINT,
     SUBAGENT_EXTENSION,
@@ -70,7 +94,27 @@ from integrations.gen2_thin.model_relay import (
     ModelRelay,
     RequestBudget,
     SocketTransport,
+    read_single_line_key_file,
     serve,
+)
+from integrations.gen2_thin.profile import (
+    DEFAULT_ALT_WORKER_KEY_FILE,
+    DEFAULT_ALT_WORKER_MAX_CALLS,
+    DEFAULT_ALT_WORKER_MAX_CONCURRENT,
+    DEFAULT_ALT_WORKER_MIN_CREDITS,
+    DEFAULT_ALT_WORKER_MODEL,
+    DEFAULT_ALT_WORKER_ORIGIN,
+    DEFAULT_ALT_WORKER_QUOTA_URL,
+    LOCKED_DR_PROVIDER,
+    SCHEMA_VERSION as PROFILE_SCHEMA_VERSION,
+    filter_greenfield_readonly,
+    load_profile,
+    redact_policy_for_output,
+    resolve_task_timeouts,
+    validate_alt_worker_key_file_path,
+    validate_dev_brief_next_path,
+    validate_resume_policy,
+    validate_submission_accounts,
 )
 from integrations.gen2_thin.telemetry_export import default_telemetry_dir
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
@@ -80,6 +124,741 @@ from integrations.gen2_thin.service import EARLY_FINISH_MODES, Host, HostSocket
 from integrations.gen2_thin.snapshot import create_host_snapshot, snapshot_env
 from integrations.gen2_thin import traffic
 from scripts.gen2_cluster_supervisor import thin_box_sockets
+
+
+class BoundedWebSearch:
+    """Thread-safe call-limited wrapper over Host WebSearch (L1 research)."""
+
+    def __init__(self, env_path, *, max_calls_per_run=None, fetch=None):
+        self._inner = WebSearch(env_path, fetch=fetch)
+        self.max_calls_per_run = int(max_calls_per_run) if max_calls_per_run is not None else None
+        self._lock = Lock()
+        self.calls = 0
+
+    def search(self, provider, query, limit=5):
+        with self._lock:
+            if self.max_calls_per_run is not None and self.calls >= self.max_calls_per_run:
+                return {
+                    "ok": False,
+                    "provider": provider,
+                    "status": "search_quota_exhausted",
+                    "error_code": "search_quota_exhausted",
+                    "http_status": 429,
+                    "message": f"L1 search call budget exhausted ({self.max_calls_per_run} calls/run)",
+                    "results": [],
+                }
+            self.calls += 1
+        return self._inner.search(provider, query, limit=limit)
+
+
+_RULES_WRITE_BAN_PATTERNS = (
+    "platform submission disabled",
+    "do not attempt platform writes",
+    "auto-submission is disabled",
+    "禁止线上提交",
+)
+
+
+def _contract_forbids_platform_submission(task, *, rules_path: Path | str | None = None, rules_text: str | None = None) -> str | None:
+    """Return a non-empty reason when contract or rules.md forbids online Kaggle platform submissions."""
+    if task is not None:
+        if getattr(task, "platform_submissions_disabled", False) is True or getattr(task, "online_submit_allowed", None) is False:
+            reason = str(getattr(task, "platform_submissions_disabled_reason", "") or "").strip()
+            return reason or "contract marks platform_submissions_disabled=true / online_submit_allowed=false"
+    text = rules_text
+    if text is None and rules_path:
+        try:
+            rp = Path(rules_path)
+            if rp.is_file() and not rp.is_symlink():
+                text = rp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = None
+    if isinstance(text, str) and text:
+        low = text.lower()
+        for pat in _RULES_WRITE_BAN_PATTERNS:
+            if pat in low:
+                return f"rules.md declares platform submission disabled ({pat})"
+    return None
+
+
+def _normalize_locked_dr_provider(raw: str | None) -> str:
+    """Strictly lock L3 DR provider to single-channel chatgpt (fail-closed on both/gemini/other)."""
+    val = str(raw or LOCKED_DR_PROVIDER).strip().lower()
+    if val in ("chatgpt", "chatgpt_dr"):
+        return LOCKED_DR_PROVIDER
+    raise ValueError(
+        f"dr_provider_locked_to_chatgpt: L3 DR strictly permits single-channel {LOCKED_DR_PROVIDER!r}, got {val!r}"
+    )
+
+
+class _SingleProviderChatGPTDRProxy:
+    """Host-layer proxy enforcing single-channel chatgpt on DeepResearchManager without mutating read-only wheels."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def submit(self, *args, **kwargs):
+        provider = kwargs.get("provider")
+        if provider is None and len(args) >= 2:
+            provider = args[1]
+        norm = str(provider or "auto").strip().lower()
+        if norm in ("", "auto", "chatgpt", "chatgpt_dr"):
+            if "provider" in kwargs or len(args) < 2:
+                kwargs["provider"] = LOCKED_DR_PROVIDER
+            else:
+                args = (args[0], LOCKED_DR_PROVIDER, *args[2:])
+            return self._inner.submit(*args, **kwargs)
+        raise ValueError(
+            f"dr_provider_locked_to_chatgpt: L3 DR strictly permits single-channel {LOCKED_DR_PROVIDER!r}, got {provider!r}"
+        )
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+    def __setattr__(self, name: str, value):
+        if name == "_inner":
+            super().__setattr__(name, value)
+        else:
+            setattr(self._inner, name, value)
+
+
+def _enforce_locked_alt_worker_cfg(cfg: dict, *, check_key_dir: bool = True) -> dict:
+    """Fail-closed enforcement of locked Phanthy 8789 + claude-fable-5-2 alt-worker configuration."""
+    out = dict(cfg or {})
+    origin = str(out.get("origin") or DEFAULT_ALT_WORKER_ORIGIN).strip()
+    if origin.rstrip("/") != DEFAULT_ALT_WORKER_ORIGIN.rstrip("/"):
+        raise ValueError(
+            f"alt_worker.origin is locked to controlled Phanthy 8789 gateway {DEFAULT_ALT_WORKER_ORIGIN!r}, got {origin!r}"
+        )
+    out["origin"] = DEFAULT_ALT_WORKER_ORIGIN
+    upstream = str(out.get("upstream") or "gateway").strip()
+    if upstream != "gateway":
+        raise ValueError(f"alt_worker.upstream must be 'gateway', got {upstream!r}")
+    out["upstream"] = "gateway"
+    endpoint = str(out.get("endpoint") or "/v1/messages").strip()
+    if endpoint != "/v1/messages":
+        raise ValueError(f"alt_worker.endpoint must be '/v1/messages', got {endpoint!r}")
+    out["endpoint"] = "/v1/messages"
+    pi_api = str(out.get("pi_api") or "anthropic-messages").strip()
+    if pi_api != "anthropic-messages":
+        raise ValueError(f"alt_worker.pi_api must be 'anthropic-messages', got {pi_api!r}")
+    out["pi_api"] = "anthropic-messages"
+    model = str(out.get("model") or DEFAULT_ALT_WORKER_MODEL).strip()
+    if model != DEFAULT_ALT_WORKER_MODEL:
+        raise ValueError(
+            f"alt_worker.model is locked to {DEFAULT_ALT_WORKER_MODEL!r} (never AGY/custom), got {model!r}"
+        )
+    out["model"] = DEFAULT_ALT_WORKER_MODEL
+    accepted = list(out.get("accepted_upstream_models") or [DEFAULT_ALT_WORKER_MODEL])
+    if any(str(m).strip() != DEFAULT_ALT_WORKER_MODEL for m in accepted):
+        raise ValueError(
+            f"alt_worker.accepted_upstream_models is locked to [{DEFAULT_ALT_WORKER_MODEL!r}], got {accepted!r}"
+        )
+    out["accepted_upstream_models"] = [DEFAULT_ALT_WORKER_MODEL]
+    quota_url = str(out.get("quota_probe_url") or DEFAULT_ALT_WORKER_QUOTA_URL).strip()
+    if quota_url.rstrip("/") != DEFAULT_ALT_WORKER_QUOTA_URL.rstrip("/"):
+        raise ValueError(
+            f"alt_worker.quota_probe_url is locked to {DEFAULT_ALT_WORKER_QUOTA_URL!r}, got {quota_url!r}"
+        )
+    out["quota_probe_url"] = DEFAULT_ALT_WORKER_QUOTA_URL
+    key_file = str(out.get("key_file") or DEFAULT_ALT_WORKER_KEY_FILE).strip()
+    if check_key_dir:
+        validate_alt_worker_key_file_path(key_file)
+    elif Path(key_file).expanduser().is_symlink():
+        raise ValueError(f"alt_worker.key_file must not be a symlink: {key_file}")
+    out["key_file"] = key_file
+    return out
+
+
+def _verify_container_stopped_and_removed(docker, container_name: str | None) -> bool:
+    """Verify container is stopped & removed on teardown (never silently leave lingering containers)."""
+    if not container_name:
+        return True
+    try:
+        docker.stop(container_name)
+    except Exception:
+        pass
+    cmd = [*getattr(docker, "ssh", ()), "docker", "inspect", container_name]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        if res.returncode != 0:
+            return True
+    except Exception:
+        pass
+    # Still exists — force remove and re-verify
+    rm_cmd = [*getattr(docker, "ssh", ()), "docker", "rm", "-f", container_name]
+    subprocess.run(rm_cmd, capture_output=True, text=True, timeout=30, check=False)
+    check = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    return check.returncode != 0
+
+
+def render_run_opening(
+    *,
+    rules,
+    deadline,
+    has_tree,
+    has_platform,
+    artifact,
+    entry,
+    has_gm_memo=False,
+    has_dev_brief=False,
+    subagent_info=None,
+    has_async_runtime=True,
+    early_finish="allow",
+    has_search=False,
+    has_fetch=False,
+    has_paper=False,
+    has_assets=False,
+    has_prior_art=False,
+    has_dr=False,
+    has_egress=False,
+    egress_allow_public=False,
+    goal_text=None,
+    alt_worker_info=None,
+):
+    """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
+    return opening(
+        rules=rules,
+        deadline=deadline,
+        has_tree=has_tree,
+        has_platform=has_platform,
+        artifact=artifact,
+        entry=entry,
+        has_gm_memo=has_gm_memo,
+        has_dev_brief=has_dev_brief,
+        subagent_info=subagent_info,
+        has_async_runtime=has_async_runtime,
+        early_finish=early_finish,
+        has_search=has_search,
+        has_fetch=has_fetch,
+        has_paper=has_paper,
+        has_assets=has_assets,
+        has_prior_art=has_prior_art,
+        has_dr=has_dr,
+        has_egress=has_egress,
+        egress_allow_public=egress_allow_public,
+        goal_text=goal_text,
+        alt_worker_info=alt_worker_info,
+    )
+
+
+def _parse_submit_accounts_arg(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    text = str(raw).strip()
+    if not text:
+        return []
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def apply_profile_to_args(args, profile: dict):
+    """Apply a validated gen2-profile/v1 dict onto parsed CLI args (profile is authoritative)."""
+    if profile["line"] != "kaggle-live":
+        raise ValueError(
+            f"gen2_run.py handles line='kaggle-live' only; got line={profile['line']!r} "
+            "(use darvin_gen2_runner.py for line='darvin')"
+        )
+    args._profile = profile
+    target = profile["target"]
+    sp = profile["startpoint"]
+    res = profile["resources"]
+    tb = profile["timing_budget"]
+    mr = profile["model_routing"]
+    nr = profile["network_research"]
+    sub = profile["submission"]
+
+    args.task = target["task"]
+    args.mode = target["mode"]
+    if target.get("contract_path"):
+        args.kaggle_contract = Path(target["contract_path"])
+    if target.get("platform_config_path"):
+        args.platform_config = Path(target["platform_config_path"])
+    if target.get("rules_path"):
+        args.rules = Path(target["rules_path"])
+    if target.get("competition_deadline_utc"):
+        args.competition_deadline_utc = target["competition_deadline_utc"]
+    if target.get("final_slots") is not None:
+        args.final_slots = target["final_slots"]
+
+    if profile.get("state_root") and args.state_root == STATE:
+        args.state_root = Path(profile["state_root"])
+    if sp["mode"] == "resume":
+        args.resume = True
+        if args.run_dir is None and sp.get("resume_run_dir"):
+            args.run_dir = Path(sp["resume_run_dir"])
+    elif args.run_dir is None and profile.get("run_dir"):
+        args.run_dir = Path(profile["run_dir"])
+
+    # Startpoint & TREE & DEV_BRIEF_NEXT isolation
+    args._startpoint_mode = sp["mode"]
+    args._purity_tag = sp["purity_tag"]
+    args._isolate_cache = bool(sp["isolate_cache"])
+    args._startpoint_path = sp.get("startpoint_path")
+    args._startpoint_id = sp.get("startpoint_id")
+    args._startpoint_kind = sp.get("startpoint_kind")
+    args._tree_enabled = bool(sp["tree_enabled"])
+    args._tree_writeback_enabled = bool(sp["tree_writeback_enabled"]) and not bool(getattr(args, "no_tree_writeback", False))
+    args.tree = Path(sp["tree_path"]) if (sp["tree_enabled"] and sp.get("tree_path")) else None
+    args.tree_writeback = Path(sp["tree_path"]) if (args._tree_writeback_enabled and sp.get("tree_path")) else None
+    args.dev_brief = Path(sp["dev_brief_next_path"]) if sp.get("dev_brief_next_path") else None
+
+    # Resources
+    args.worker = res["worker"]
+    args.gpu = bool(res["gpu_enabled"])
+    args.gpus = int(res["gpus"])
+    args.gpu_indices = tuple(res["gpu_indices"]) if res.get("gpu_indices") else None
+    args.gpu_index = args.gpu_indices[0] if (args.gpu_indices and len(args.gpu_indices) == 1) else None
+    args.min_free_gib = float(res["min_free_gib"])
+    args.cpus = int(res["cpus"])
+    args.memory_gib = int(res["memory_gib"])
+    args.shm_gib = int(res["shm_gib"])
+    args.pids = int(res["pids"])
+    args.image_profile = res["image_profile"]
+    if res.get("image"):
+        args.image = res["image"]
+    if res.get("image_manifest"):
+        args.image_manifest = Path(res["image_manifest"])
+    if res.get("python_env"):
+        args.python_env = Path(res["python_env"])
+    args.frozen_snapshot = res.get("frozen_snapshot")
+
+    # Timing & budget
+    args.seconds = int(tb["seconds"])
+    args.seal_buffer = int(tb["seal_buffer"])
+    args.early_finish = tb["early_finish"]
+    args.score_timeout = int(tb["score_timeout"])
+    args.delivery_timeout = int(tb["delivery_timeout"])
+    args.eval_concurrency = int(tb["eval_concurrency"])
+    args.eval_intake_margin = float(tb["eval_intake_margin"])
+    args.crash_limit = int(tb["crash_limit"])
+    args.subagent_max_cost_usd = tb.get("subagent_max_cost_usd")
+    args._profile_max_cost_usd = tb.get("max_cost_usd")
+    args._profile_account_max_cost_usd = tb.get("account_max_cost_usd")
+    args._profile_max_requests = tb.get("max_requests")
+
+    # Model routing
+    args.auth_mode = mr["auth_mode"]
+    args.model = mr["model"]
+    if mr.get("pi_api"):
+        args.pi_api = mr["pi_api"]
+    args.thinking = mr["thinking"]
+    args.gateway_env_file = Path(mr["gateway_env_file"]) if mr.get("gateway_env_file") else None
+    args.auth_header = mr["auth_header"]
+    args.fallback_gateway_env = Path(mr["fallback_gateway_env"]) if mr.get("fallback_gateway_env") else None
+    args.no_subagent = not bool(mr["subagent_enabled"])
+    args.subagent_model = mr.get("subagent_model") if mr["subagent_enabled"] else None
+    args.subagent_upstream = mr["subagent_upstream"] if mr["subagent_enabled"] else "inherit"
+    args.subagent_gateway_env = Path(mr["subagent_gateway_env"]) if (mr["subagent_enabled"] and mr.get("subagent_gateway_env")) else None
+    args.subagent_auth_header = mr["subagent_auth_header"]
+    args.subagent_api_style = mr["subagent_api_style"]
+    args.subagent_thinking = mr.get("subagent_thinking")
+    args.subagent_name = mr["subagent_name"]
+    args.quota_policy = mr["quota_policy"]
+    args.quota_limit = float(mr["quota_limit"])
+    args.vision = mr.get("vision")
+
+    # Network research (L1/L2/L3 + fetch/paper) & alt_worker
+    l1 = nr["l1_search"]
+    l2 = nr["l2_egress"]
+    l3 = nr["l3_dr"]
+    args._l1_search_cfg = dict(l1)
+    args.search_env_file = Path(l1["search_env_file"]) if l1.get("search_env_file") else None
+    args._l2_egress_cfg = dict(l2)
+    args.egress_proxy_url = l2.get("proxy_url")
+    args.egress_allow_public = bool(l2.get("allow_public", False))
+    args._l3_dr_cfg = dict(l3)
+    args.disable_dr = not bool(l3["effective_enabled"])
+    args.dr_default_provider = str(l3.get("default_provider") or LIVE_DEFAULT_DR_PROVIDER)
+    args.max_dr_per_run = int(l3["max_per_run"]) if l3["enabled"] else 0
+    args.max_dr_per_day = int(l3["max_per_day"])
+    args.dr_timeout = float(l3["timeout_sec"])
+    args.dr_min_remaining = float(l3["min_remaining_sec"])
+    args.dr_health_url = l3["health_url"]
+    if l3.get("web_research_bin"):
+        args.web_research_bin = Path(l3["web_research_bin"])
+    args._fetch_cfg = dict(nr.get("fetch") or {})
+    args._paper_cfg = dict(nr.get("paper") or {})
+    args._alt_worker_cfg = dict(profile.get("alt_worker") or {})
+    args.alt_worker = bool(args._alt_worker_cfg.get("enabled", False))
+    args.alt_worker_max_calls = int(args._alt_worker_cfg.get("max_calls_per_run", DEFAULT_ALT_WORKER_MAX_CALLS))
+
+    # Submission accounts & zhitaoz gate
+    args.enable_platform = bool(sub["effective_enabled"])
+    args.submit_accounts = list(sub["accounts"])
+    args.allow_main_account_explicit_ack = bool(sub["allow_main_account_explicit_ack"])
+    args._post_run = dict(profile["post_run"])
+    return args
+
+
+def resolve_launch_controls(args, *, binding=None, task=None):
+    """Resolve authoritative L1/L2/L3, startpoint, tree writeback, and submission account controls."""
+    profile = getattr(args, "_profile", None)
+    eff_task = task or (binding.task if binding is not None else None)
+
+    # 1. Startpoint & TREE writeback
+    no_writeback_flag = bool(getattr(args, "no_tree_writeback", False))
+    if profile is not None:
+        sp = dict(profile["startpoint"])
+        sp["tree_writeback_enabled"] = bool(sp["tree_writeback_enabled"]) and not no_writeback_flag
+        effective_tree_writeback = (
+            Path(sp["tree_path"]).resolve()
+            if (sp["tree_writeback_enabled"] and sp.get("tree_path"))
+            else None
+        )
+    else:
+        tree_enabled = bool(getattr(args, "tree", None))
+        wb_path = None if no_writeback_flag else getattr(args, "tree_writeback", None)
+        sp_mode = "resume" if getattr(args, "resume", False) else "warm"
+        sp = {
+            "mode": sp_mode,
+            "startpoint_id": None,
+            "startpoint_path": None,
+            "startpoint_kind": None,
+            "resume_run_dir": str(Path(args.run_dir).resolve()) if (sp_mode == "resume" and args.run_dir) else None,
+            "tree_enabled": tree_enabled,
+            "tree_path": str(Path(args.tree).resolve()) if getattr(args, "tree", None) else None,
+            "tree_writeback_enabled": bool(wb_path),
+            "dev_brief_next_path": str(Path(args.dev_brief).resolve()) if getattr(args, "dev_brief", None) else None,
+            "isolate_cache": False,
+            "purity_tag": "resume" if sp_mode == "resume" else "warm_carryover",
+        }
+        effective_tree_writeback = Path(wb_path).resolve() if wb_path else None
+
+    # 2. L1 search
+    if profile is not None:
+        l1 = dict(profile["network_research"]["l1_search"])
+        search_env = Path(l1["search_env_file"]).resolve() if l1.get("search_env_file") else None
+        contract_allows = True if eff_task is None else ("web_search" in (eff_task.online_tools or ()))
+        l1_effective = bool(
+            l1["enabled"]
+            and args.mode == "live"
+            and l1["max_calls_per_run"] > 0
+            and search_env is not None
+            and contract_allows
+        )
+        l1_resolved = {
+            "enabled": bool(l1["enabled"]),
+            "effective_enabled": l1_effective,
+            "contract_allows_web_search": contract_allows,
+            "max_calls_per_run": int(l1["max_calls_per_run"]),
+            "search_env_file": str(search_env) if search_env else None,
+        }
+    else:
+        search_env = Path(args.search_env_file).resolve() if getattr(args, "search_env_file", None) else None
+        contract_allows = bool(eff_task is not None and "web_search" in (eff_task.online_tools or ()))
+        l1_effective = bool(search_env is not None and args.mode == "live" and contract_allows)
+        l1_resolved = {
+            "enabled": l1_effective,
+            "effective_enabled": l1_effective,
+            "contract_allows_web_search": contract_allows,
+            "max_calls_per_run": None,
+            "search_env_file": str(search_env) if search_env else None,
+        }
+
+    # 3. L2 egress
+    if profile is not None:
+        l2 = dict(profile["network_research"]["l2_egress"])
+        l2_enabled = bool(l2["enabled"] and args.mode == "live")
+        l2_resolved = {
+            "enabled": l2_enabled,
+            "allow_public": bool(l2.get("allow_public", False)) if l2_enabled else False,
+            "socket_created": l2_enabled,
+            "proxy_url": l2.get("proxy_url"),
+            "allowed_domains": list(l2.get("allowed_domains") or ()),
+            "blocked_domains": list(l2.get("blocked_domains") or ()),
+            "effective_blocked_domains": list(l2.get("effective_blocked_domains") or DEFAULT_BLOCKED_DOMAINS),
+            "direct_domains": (
+                list(l2["direct_domains"])
+                if "direct_domains" in l2 and l2["direct_domains"] is not None
+                else list(DEFAULT_DIRECT_DOMAINS)
+            ),
+            "ports": list(l2.get("ports") or (80, 443)),
+        }
+    elif args.mode == "live" and getattr(args, "egress_allow_public", False):
+        proxy_url = getattr(args, "egress_proxy_url", None) or DEFAULT_PROXY_URL
+        scheme, host, port = parse_proxy_url(proxy_url)
+        proxy_url = format_proxy_url(scheme, host, port)
+        l2_resolved = {
+            "enabled": True,
+            "allow_public": True,
+            "socket_created": True,
+            "proxy_url": proxy_url,
+            "allowed_domains": [],
+            "blocked_domains": [],
+            "effective_blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
+            "direct_domains": list(DEFAULT_DIRECT_DOMAINS),
+            "ports": [80, 443],
+        }
+    elif args.mode == "live" and getattr(args, "egress_policy", None):
+        raw_egress = read_object(private_file(args.egress_policy), "egress policy")
+        raw_allow_public = bool(raw_egress.get("allow_public", False))
+        if "allowed_domains" in raw_egress:
+            raw_allowed = raw_egress["allowed_domains"]
+            if not isinstance(raw_allowed, list):
+                raise ValueError("egress policy allowed_domains must be a list")
+            allowed = list(raw_allowed)
+        else:
+            raw_domains = raw_egress.get("domains")
+            allowed = list(raw_domains) if isinstance(raw_domains, list) else []
+        if not raw_allow_public and not allowed:
+            raise ValueError("egress policy must specify a non-empty domains/allowed_domains allowlist (fail-closed)")
+        blocked = list(raw_egress.get("blocked_domains") or ())
+        effective_blocked = list(dict.fromkeys((*DEFAULT_BLOCKED_DOMAINS, *blocked)))
+        proxy_url = getattr(args, "egress_proxy_url", None) or raw_egress.get("proxy_url")
+        if proxy_url is not None:
+            scheme, host, port = parse_proxy_url(proxy_url)
+            proxy_url = format_proxy_url(scheme, host, port)
+        l2_resolved = {
+            "enabled": True,
+            "allow_public": raw_allow_public,
+            "socket_created": True,
+            "proxy_url": proxy_url,
+            "allowed_domains": allowed,
+            "blocked_domains": blocked,
+            "effective_blocked_domains": effective_blocked,
+            "direct_domains": (
+                list(raw_egress["direct_domains"])
+                if "direct_domains" in raw_egress and raw_egress["direct_domains"] is not None
+                else list(DEFAULT_DIRECT_DOMAINS)
+            ),
+            "ports": list(raw_egress.get("ports") or (80, 443)),
+        }
+    else:
+        l2_resolved = {
+            "enabled": False,
+            "allow_public": False,
+            "socket_created": False,
+            "proxy_url": None,
+            "allowed_domains": [],
+            "blocked_domains": [],
+            "effective_blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
+            "direct_domains": list(DEFAULT_DIRECT_DOMAINS),
+            "ports": [80, 443],
+        }
+
+    # 4. L3 Deep Research
+    if profile is not None:
+        l3 = dict(profile["network_research"]["l3_dr"])
+        l3_provider = _normalize_locked_dr_provider(l3.get("default_provider"))
+        l3_effective = bool(l3["enabled"] and args.mode == "live" and int(l3["max_per_run"]) > 0)
+        l3_resolved = {
+            "enabled": bool(l3["enabled"]),
+            "effective_enabled": l3_effective,
+            "adapter": "DeepResearchManager" if l3_effective else "DisabledDRAdapter",
+            "default_provider": l3_provider,
+            "max_per_run": int(l3["max_per_run"]) if l3["enabled"] else 0,
+            "max_per_day": int(l3["max_per_day"]),
+            "timeout_sec": float(l3["timeout_sec"]),
+            "min_remaining_sec": float(l3["min_remaining_sec"]),
+            "health_url": l3["health_url"] if l3_effective else None,
+        }
+    else:
+        disabled_flag = bool(getattr(args, "disable_dr", False))
+        max_dr_run = int(getattr(args, "max_dr_per_run", DEFAULT_MAX_DR_PER_RUN))
+        l3_provider = _normalize_locked_dr_provider(getattr(args, "dr_default_provider", LOCKED_DR_PROVIDER))
+        l3_effective = bool(args.mode == "live" and not disabled_flag and max_dr_run > 0)
+        l3_resolved = {
+            "enabled": l3_effective,
+            "effective_enabled": l3_effective,
+            "adapter": "DeepResearchManager" if l3_effective else "DisabledDRAdapter",
+            "default_provider": l3_provider,
+            "max_per_run": max_dr_run if l3_effective else 0,
+            "max_per_day": int(getattr(args, "max_dr_per_day", DEFAULT_MAX_DR_PER_DAY)),
+            "timeout_sec": float(getattr(args, "dr_timeout", DEFAULT_JOB_TIMEOUT_SEC)),
+            "min_remaining_sec": float(getattr(args, "dr_min_remaining", DEFAULT_MIN_REMAINING_SEC)),
+            "health_url": getattr(args, "dr_health_url", DEFAULT_GATEWAY_HEALTH_URL) if l3_effective else None,
+        }
+
+    # 4b. Host primary-source fetch & scholarly paper search
+    is_research_line = bool(
+        (profile is not None and profile.get("line") == "rsi-research")
+        or getattr(args, "task", "") == "research"
+    )
+    if profile is not None:
+        raw_fetch = dict(profile["network_research"].get("fetch") or {})
+        raw_paper = dict(profile["network_research"].get("paper") or {})
+        fetch_resolved = {
+            "enabled": bool(raw_fetch.get("enabled", False) and args.mode == "live" and not is_research_line),
+            "max_calls_per_run": int(raw_fetch.get("max_calls_per_run", 60)),
+            "max_bytes": int(raw_fetch.get("max_bytes", 2 * 1024 * 1024)),
+            "timeout_sec": float(raw_fetch.get("timeout_sec", 25.0)),
+        }
+        paper_resolved = {
+            "enabled": bool(raw_paper.get("enabled", False) and args.mode == "live" and not is_research_line),
+            "max_calls_per_run": int(raw_paper.get("max_calls_per_run", 40)),
+            "timeout_sec": float(raw_paper.get("timeout_sec", 25.0)),
+        }
+    else:
+        any_live_net = bool(
+            args.mode == "live"
+            and not is_research_line
+            and (l1_resolved["effective_enabled"] or l2_resolved["enabled"] or l3_resolved["effective_enabled"])
+        )
+        fetch_resolved = {"enabled": any_live_net, "max_calls_per_run": 60 if any_live_net else 0, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
+        paper_resolved = {"enabled": any_live_net, "max_calls_per_run": 40 if any_live_net else 0, "timeout_sec": 25.0}
+
+    # 4c. Director-only heterogeneous alt-worker (claude-fable-5-2, strictly locked to Phanthy 8789)
+    if profile is not None:
+        raw_alt = _enforce_locked_alt_worker_cfg(dict(profile.get("alt_worker") or {}), check_key_dir=True)
+        alt_resolved = {
+            **raw_alt,
+            "enabled": bool(raw_alt.get("enabled", False) and args.mode == "live" and not is_research_line),
+        }
+    else:
+        alt_flag = getattr(args, "alt_worker", None)
+        alt_key_file = validate_alt_worker_key_file_path(
+            str(getattr(args, "alt_worker_key_file", DEFAULT_ALT_WORKER_KEY_FILE) or DEFAULT_ALT_WORKER_KEY_FILE)
+        )
+        alt_enabled = bool(
+            args.mode == "live"
+            and not is_research_line
+            and (alt_flag is True or (alt_flag is None and Path(alt_key_file).expanduser().is_file()))
+        )
+        alt_resolved = _enforce_locked_alt_worker_cfg(
+            {
+                "enabled": alt_enabled,
+                "name": "alt-worker",
+                "caller_scope": "director_only",
+                "upstream": "gateway",
+                "origin": DEFAULT_ALT_WORKER_ORIGIN,
+                "endpoint": "/v1/messages",
+                "pi_api": "anthropic-messages",
+                "auth_header": "x-api-key",
+                "anthropic_version": "2023-06-01",
+                "key_file": alt_key_file,
+                "model": DEFAULT_ALT_WORKER_MODEL,
+                "accepted_upstream_models": [DEFAULT_ALT_WORKER_MODEL],
+                "context_window": 1000000,
+                "max_output_tokens": 16384,
+                "effort": "high",
+                "max_calls_per_run": int(getattr(args, "alt_worker_max_calls", DEFAULT_ALT_WORKER_MAX_CALLS)),
+                "max_concurrent_calls": DEFAULT_ALT_WORKER_MAX_CONCURRENT,
+                "min_remaining_total_credits": DEFAULT_ALT_WORKER_MIN_CREDITS,
+                "quota_probe_url": DEFAULT_ALT_WORKER_QUOTA_URL,
+                "forbidden_endpoints": ["/v1/messages/count_tokens"],
+            },
+            check_key_dir=True,
+        )
+
+    # 4d. Public research skill & offline prior-art mount gate
+    # Automatically hidden when mode != live, line == rsi-research, or L1+L2+L3 are all OFF.
+    public_research_allowed = bool(
+        args.mode == "live"
+        and not is_research_line
+        and (l1_resolved["effective_enabled"] or l2_resolved["enabled"] or l3_resolved["effective_enabled"])
+    )
+
+    # 5. Submission accounts & zhitaoz gate + contract write-ban fail-closed enforcement (P0)
+    if profile is not None:
+        sub_resolved = dict(profile["submission"])
+    else:
+        raw_accts = _parse_submit_accounts_arg(getattr(args, "submit_accounts", None))
+        if not raw_accts and getattr(args, "enable_platform", False) and eff_task is not None:
+            raw_accts = [eff_task.accounts.selected_account]
+        sub_resolved = validate_submission_accounts(
+            raw_accts,
+            enabled=bool(getattr(args, "enable_platform", False)),
+            allow_main_account_explicit_ack=bool(getattr(args, "allow_main_account_explicit_ack", False)),
+            line="kaggle-live",
+        )
+    sub_ban_reason = _contract_forbids_platform_submission(eff_task, rules_path=getattr(args, "rules", None))
+    if sub_ban_reason is not None:
+        if sub_resolved.get("effective_enabled") or sub_resolved.get("enabled"):
+            raise ValueError(f"platform_submissions_disabled_by_contract: {sub_ban_reason}")
+        sub_resolved["effective_enabled"] = False
+        sub_resolved["enabled"] = False
+        sub_resolved["accounts"] = []
+        sub_resolved["platform_submissions_disabled"] = True
+        sub_resolved["platform_submissions_disabled_reason"] = sub_ban_reason
+
+    post_run = (
+        dict(profile["post_run"])
+        if profile is not None
+        else {"auto_u_local": True, "update_tree_if_uncontested": True, "notify_on_complete": True}
+    )
+
+    return {
+        "startpoint": sp,
+        "effective_tree_writeback": effective_tree_writeback,
+        "network_research": {
+            "l1_search": l1_resolved,
+            "l2_egress": l2_resolved,
+            "l3_dr": l3_resolved,
+            "fetch": fetch_resolved,
+            "paper": paper_resolved,
+        },
+        "alt_worker": alt_resolved,
+        "public_research_allowed": public_research_allowed,
+        "submission": sub_resolved,
+        "post_run": post_run,
+    }
+
+
+def _apply_account_order_to_task_dict(
+    task_dict: dict,
+    ordered_accounts: list[str],
+    *,
+    judge_config: dict | None = None,
+    allow_main_account_explicit_ack: bool = False,
+) -> dict:
+    """Bind ordered_accounts onto a KaggleTask dict (preserving zhitaoz='main' & real-owner gate)."""
+    if not ordered_accounts:
+        return task_dict
+    updated = dict(task_dict)
+    ap = dict(updated.get("account_policy") or {})
+    accounts_map = {str(k).lower(): v for k, v in dict(ap.get("accounts") or {}).items()}
+    locked_main = str((judge_config or {}).get("locked_main_account") or "zhitaoz").strip().lower()
+    accounts_map.setdefault(locked_main, "main")
+    allowed_cfg = (judge_config or {}).get("allowed_accounts")
+    allowed_set = (
+        {str(a).strip().lower() for a in allowed_cfg if str(a).strip()}
+        if isinstance(allowed_cfg, (list, tuple, set, frozenset))
+        else None
+    )
+    configured_profiles: dict[str, dict] | None = None
+    if isinstance(judge_config, dict) and judge_config.get("accounts_file"):
+        acct_file = Path(judge_config["accounts_file"])
+        if acct_file.is_file():
+            try:
+                raw_accts = read_object(acct_file, "GPU16 Kaggle account profiles").get("accounts") or {}
+                configured_profiles = {
+                    str(k).strip().lower(): (v if isinstance(v, dict) else {})
+                    for k, v in raw_accts.items()
+                }
+            except (OSError, ValueError):
+                configured_profiles = None
+    for raw_acct in ordered_accounts:
+        acct = str(raw_acct).strip().lower()
+        if allowed_set is not None and acct not in allowed_set:
+            raise ValueError(f"kaggle_account_not_allowed:{acct}")
+        entry = configured_profiles.get(acct) if configured_profiles is not None else None
+        if configured_profiles is not None and entry is None and acct != locked_main:
+            raise ValueError(f"submission account {acct!r} is missing from accounts_file")
+        resolved_owner = acct
+        entry_role = None
+        if isinstance(entry, dict):
+            for key in ("owner", "username", "kaggle_username", "account"):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip():
+                    resolved_owner = val.strip().lower()
+                    break
+            if isinstance(entry.get("role"), str):
+                entry_role = entry["role"].strip().lower()
+        is_main = (acct == locked_main or resolved_owner == locked_main or entry_role == "main")
+        if is_main:
+            accounts_map[acct] = "main"
+            if not allow_main_account_explicit_ack:
+                raise ValueError(
+                    f"main_account_requires_explicit_ack: account {acct!r} resolves to main owner {locked_main!r}"
+                )
+        else:
+            accounts_map.setdefault(acct, "test")
+    ap["accounts"] = accounts_map
+    ap["selected_account"] = str(ordered_accounts[0]).strip().lower()
+    updated["account_policy"] = ap
+    return updated
 
 
 def gateway(path, header):
@@ -160,20 +939,130 @@ def fixture_budget():
                         "input_per_million": "2", "output_per_million": "10"}}
 
 
-def public_mounts(inputs, run, private, box):
-    mounts = {}
+def _apply_profile_budget_caps(budget_config: dict, args) -> dict:
+    """Enforce profile timing_budget caps (max_requests, max_cost_usd, account_max_cost_usd) without loosening contract."""
+    updated = dict(budget_config or {})
+    prof_reqs = getattr(args, "_profile_max_requests", None)
+    if prof_reqs is not None:
+        req_val = int(prof_reqs)
+        if req_val < 1:
+            raise ValueError("profile max_requests must be >= 1")
+        if updated.get("max_requests") is not None:
+            updated["max_requests"] = min(int(updated["max_requests"]), req_val)
+        else:
+            updated["max_requests"] = req_val
+    for attr_name, key_name in (
+        ("_profile_max_cost_usd", "max_cost_usd"),
+        ("_profile_account_max_cost_usd", "account_max_cost_usd"),
+    ):
+        raw_cap = getattr(args, attr_name, None)
+        if raw_cap is None:
+            continue
+        cap_dec = decimal(raw_cap)
+        if updated.get(key_name) is not None:
+            eff_dec = min(decimal(updated[key_name]), cap_dec)
+        else:
+            eff_dec = cap_dec
+        updated[key_name] = str(eff_dec)
+    return updated
+
+
+def _resolve_gpu_contract(base_contract: GpuContract | None, args) -> GpuContract:
+    """Merge contract GPU floor with profile/CLI min_free_gib & gpus (never looser than contract)."""
+    req_min_free = float(getattr(args, "min_free_gib", 16.0))
+    req_gpus = int(getattr(args, "gpus", 1))
+    if base_contract is None:
+        return GpuContract(req_min_free, gpu_count=req_gpus)
+    if req_gpus < int(base_contract.gpu_count):
+        raise ValueError(
+            f"requested gpus={req_gpus} is below frozen contract requirement gpu_count={base_contract.gpu_count}"
+        )
+    return GpuContract(
+        min_free_gib=max(float(base_contract.min_free_gib), req_min_free),
+        gpu_model_allowlist=base_contract.gpu_model_allowlist,
+        gpu_count=max(int(base_contract.gpu_count), req_gpus),
+    )
+
+
+def _resolve_kaggle_readonly_mounts(
+    raw_readonly: dict | None,
+    sp_ctrl: dict,
+    *,
+    frozen_policy_doc: dict | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Resolve Kaggle readonly mounts with greenfield isolation + resume preservation."""
+    source_map = dict(raw_readonly or {})
+    if sp_ctrl.get("mode") == "resume" and isinstance(frozen_policy_doc, dict):
+        frozen_mounts = frozen_policy_doc.get("readonly_mounts")
+        if isinstance(frozen_mounts, dict):
+            kept = {str(k): str(v) for k, v in frozen_mounts.items()}
+            excluded = [str(k) for k in source_map.keys() if str(k) not in kept]
+            return kept, excluded
+        frozen_sp = frozen_policy_doc.get("startpoint") if isinstance(frozen_policy_doc.get("startpoint"), dict) else {}
+        if frozen_sp.get("mode") == "greenfield" and bool(frozen_sp.get("isolate_cache", False)):
+            return filter_greenfield_readonly(
+                source_map,
+                public_data_allowlist=frozen_sp.get("public_data_allowlist"),
+            )
+    if sp_ctrl.get("mode") == "greenfield" and bool(sp_ctrl.get("isolate_cache", False)):
+        return filter_greenfield_readonly(
+            source_map,
+            public_data_allowlist=sp_ctrl.get("public_data_allowlist"),
+        )
+    return source_map, []
+
+
+def _enforce_kaggle_greenfield_seed(
+    sp_ctrl: dict,
+    binding,
+    *,
+    warnings: list[str] | None = None,
+) -> tuple[Path | None, bool]:
+    """Fail-closed verification that Kaggle greenfield binds an isolated clean seed (NEVER falls back to hot T0)."""
+    sp_mode = sp_ctrl.get("mode")
+    raw_sp_path = sp_ctrl.get("startpoint_path")
+    if raw_sp_path:
+        raw_p = Path(raw_sp_path)
+        if raw_p.is_symlink():
+            raise ValueError(f"kaggle_greenfield_symlink_startpoint_forbidden: {raw_sp_path}")
+        seed_path = raw_p.resolve(strict=True)
+        if sp_mode == "greenfield" and binding is not None:
+            t0_res = binding.t0.resolve()
+            root_res = binding.root.resolve()
+            if seed_path == t0_res or seed_path.is_relative_to(t0_res) or seed_path.is_relative_to(root_res):
+                raise ValueError(
+                    "kaggle_greenfield_startpoint_inside_hot_t0: greenfield startpoint_path must be isolated from hot contract T0"
+                )
+            return seed_path, True
+        return seed_path, False
+
+    if sp_mode == "greenfield":
+        raise ValueError(
+            "kaggle_greenfield_missing_independent_clean_seed: greenfield mode requires an isolated clean skeleton startpoint_path (silent fallback to hot contract T0 is forbidden)"
+        )
+    return (binding.t0 if binding is not None else None), False
+
+
+def _validate_public_mount_paths(inputs: dict[str, str], run: Path | None, private: Path | None, *, box=None) -> dict[str, Path]:
+    """Shared read-only validator for public disk4 mounts used by both --preflight-only and run()."""
+    mounts: dict[str, Path] = {}
     for target, source in inputs.items():
         identifier(target)
         path = Path(source).resolve(strict=True)
-        disjoint(run, private, path)
+        if run is not None and private is not None:
+            disjoint(run, private, path)
         if not path.is_relative_to(DISK4) or path == DISK4:
             raise ValueError("Kaggle inputs must name individual frozen public disk4 resources")
         if {"grader", "truth", "private", "host", "kaggle-outbox"} & set(path.parts):
             raise ValueError("a private path cannot be a public mount")
-        if box.read(("test", "-e", str(path))).returncode:
+        if box is not None and box.read(("test", "-e", str(path))).returncode:
             raise ValueError("public input is inaccessible on the selected worker")
         mounts["/inputs/" + target] = path
     return mounts
+
+
+def public_mounts(inputs, run, private, box):
+    return _validate_public_mount_paths(inputs, run, private, box=box)
 
 
 def setup(args, run, private, box):
@@ -202,34 +1091,73 @@ def setup(args, run, private, box):
 
     if args.dry_run or args.mode != "live":
         raise ValueError("Kaggle launch requires the explicit live contract")
-    task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
-    binding = task.binding(validate_private=private_directory)
-    check_deployment_parity(binding)
-    if args.pi_api != task.pi_api and args.pi_api is not None:
-        raise ValueError("Kaggle Pi API differs from the frozen contract")
-    args.pi_api, args.auth_mode = task.pi_api, task.auth_mode
-    mounts = public_mounts(task.readonly or {}, run, private, box)
-    rules = Path(private_file(args.rules)).read_text() if args.rules else ""
-    if not rules:
-        raise ValueError("Kaggle requires frozen competition rules")
-    judge_config = read_object(private_file(args.platform_config), "platform config")
+    raw_contract = load_contract(private_file(args.kaggle_contract))
+    judge_config = (
+        read_object(private_file(args.platform_config), "platform config")
+        if args.platform_config
+        else {}
+    )
     pts = ("accounts_file", "selection_evidence", "approvals")
     for name in pts:
         if judge_config.get(name):
             local_private(judge_config[name])
-    config.update(kaggle=asdict(task), platform=judge_config)
+    controls_pre = resolve_launch_controls(args, task=KaggleTask(**raw_contract))
+    ordered_accounts = controls_pre["submission"]["accounts"]
+    if controls_pre["submission"]["effective_enabled"] and not args.platform_config:
+        raise ValueError("platform_config is required when submission is enabled")
+    if ordered_accounts:
+        raw_contract = _apply_account_order_to_task_dict(
+            raw_contract,
+            ordered_accounts,
+            judge_config=judge_config,
+            allow_main_account_explicit_ack=bool(controls_pre["submission"].get("allow_main_account_explicit_ack", False)),
+        )
+    task = KaggleTask(**raw_contract)
+    binding = task.binding(validate_private=private_directory)
+    check_deployment_parity(binding)
+    if args.pi_api != task.pi_api and args.pi_api is not None:
+        raise ValueError("Kaggle Pi API differs from the frozen contract")
+    args.pi_api = task.pi_api
+    if args.auth_mode != task.auth_mode:
+        raise ValueError(
+            f"auth_mode mismatch: profile/CLI auth_mode={args.auth_mode!r} != contract auth_mode={task.auth_mode!r}"
+        )
+    frozen_policy_doc = None
+    if getattr(args, "resume", False) and (private / "LAUNCH_POLICY.json").is_file():
+        frozen_policy_doc = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy")
+    raw_readonly, excluded_carryover = _resolve_kaggle_readonly_mounts(
+        task.readonly or {},
+        controls_pre["startpoint"],
+        frozen_policy_doc=frozen_policy_doc,
+    )
+    args._excluded_carryover_mounts = excluded_carryover
+    args._effective_readonly_mounts = {k: str(Path(v).resolve()) for k, v in sorted(raw_readonly.items())}
+    mounts = public_mounts(raw_readonly, run, private, box)
+    rules = Path(private_file(args.rules)).read_text() if args.rules else ""
+    if not rules:
+        raise ValueError("Kaggle requires frozen competition rules")
+    ban_reason = _contract_forbids_platform_submission(task, rules_path=args.rules, rules_text=rules)
+    if ban_reason is not None and (controls_pre["submission"]["effective_enabled"] or getattr(args, "enable_platform", False)):
+        raise ValueError(f"platform_submissions_disabled_by_contract: {ban_reason}")
+    platform_cfg_out = dict(judge_config)
+    platform_cfg_out["allow_main_account_explicit_ack"] = bool(
+        controls_pre["submission"].get("allow_main_account_explicit_ack", False)
+    )
+    config.update(kaggle=asdict(task), platform=platform_cfg_out)
     ruler = (task.metric, binding.schema.document["fold"], binding.schema.document["seed"])
     round_submission_end = min(task.submission_end, now + args.seconds)
     effective_seal = max(args.seal_buffer, task.seal_buffer_sec)
     round_research_end = min(task.research_end, round_submission_end - effective_seal)
-    return (config, mounts, binding.t0, task.t0_entry, binding.lock.direction, ruler, round_research_end,
+    seed_source, isolated_clean_seed = _enforce_kaggle_greenfield_seed(controls_pre["startpoint"], binding)
+    args._isolated_clean_seed = isolated_clean_seed
+    return (config, mounts, seed_source, task.t0_entry, binding.lock.direction, ruler, round_research_end,
             round_submission_end, rules, task.model_budget, binding)
 
 
-def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=None):
+def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=None, alt_worker_route=None, alt_worker_token=None, warnings=None):
     account = private_directory(args.state_root / "_model-accounts")
     budget = RequestBudget(account / "budget.sqlite", run_id, until, **config)
-    subscription, fallback, model_gateways = None, None, None
+    subscription, fallback, model_gateways = None, None, {}
     if fixture:
         transport = fixture
     elif args.auth_mode == "subscription":
@@ -245,15 +1173,43 @@ def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=No
         transport = gateway(args.gateway_env_file, args.auth_header)
     if subagent_route is not None:
         sub_transport = gateway(subagent_route["gateway_env"], subagent_route["auth_header"])
-        model_gateways = {
-            subagent_route["model"]: ModelGatewayRoute(
-                transport=sub_transport,
-                pricing=subagent_route["pricing"],
-                account=subagent_route["account"],
-                endpoint=subagent_route["endpoint"],
+        model_gateways[subagent_route["model"]] = ModelGatewayRoute(
+            transport=sub_transport,
+            pricing=subagent_route["pricing"],
+            account=subagent_route["account"],
+            endpoint=subagent_route["endpoint"],
+        )
+    if alt_worker_route is not None:
+        try:
+            alt_key = read_single_line_key_file(alt_worker_route["key_file"])
+            alt_transport = GatewayTransport(
+                alt_worker_route["origin"],
+                alt_key,
+                auth_header=alt_worker_route["auth_header"],
             )
-        }
-    return budget, transport, subscription, fallback, model_gateways
+        except (OSError, ValueError) as exc:
+            msg = f"alt_worker disabled (invalid key/origin for {alt_worker_route.get('key_file')}): {exc}"
+            if isinstance(warnings, list):
+                warnings.append(msg)
+            else:
+                print(f"[WARN] {msg}", file=sys.stderr)
+        else:
+            model_gateways[alt_worker_route["model"]] = ModelGatewayRoute(
+                transport=alt_transport,
+                pricing=alt_worker_route["pricing"],
+                account=alt_worker_route["account"],
+                endpoint=alt_worker_route["endpoint"],
+                caller_scope=alt_worker_route["caller_scope"],
+                max_calls_per_run=alt_worker_route["max_calls_per_run"],
+                max_concurrent_calls=alt_worker_route["max_concurrent_calls"],
+                min_remaining_total_credits=alt_worker_route["min_remaining_total_credits"],
+                quota_probe_url=alt_worker_route["quota_probe_url"],
+                forbidden_endpoints=tuple(alt_worker_route["forbidden_endpoints"]),
+                non_terminal_on_failure=True,
+                is_alt_worker=True,
+                director_token=alt_worker_token,
+            )
+    return budget, transport, subscription, fallback, (model_gateways or None)
 
 
 def seed_work(source, work):
@@ -264,8 +1220,18 @@ def seed_work(source, work):
     return target.name
 
 
-DEFAULT_SKILLS_DIR = DISK4 / "runtimes/rsi-skills-1.0.0/skills"
-DEFAULT_CORE_SKILLS = (
+DEFAULT_SKILLS_2_0_ROOT = DISK4 / "runtimes/rsi-skills-2.0.0"
+DEFAULT_SKILLS_2_0_DIR = DEFAULT_SKILLS_2_0_ROOT / "skills"
+DEFAULT_SKILLS_1_0_DIR = DISK4 / "runtimes/rsi-skills-1.0.0/skills"
+DEFAULT_PRIOR_ART_DIR = DEFAULT_SKILLS_2_0_ROOT / "tools/prior-art"
+DEFAULT_GOAL_PATH = DEFAULT_SKILLS_2_0_ROOT / "GOAL.md"
+DEFAULT_SKILLS_DIR = DEFAULT_SKILLS_2_0_DIR
+DEFAULT_CORE_SKILLS_2_0 = (
+    "rsi-breakthrough",
+    "rsi-public-research",
+    "rsi-verify-deliver",
+)
+DEFAULT_CORE_SKILLS_1_0 = (
     "entry/rsi-using-skills",
     "atomic/rsi-error-analysis",
     "atomic/rsi-experiment-review",
@@ -274,16 +1240,27 @@ DEFAULT_CORE_SKILLS = (
     "atomic/rsi-artifact-check",
     "composite/rsi-improve-solution",
 )
+DEFAULT_CORE_SKILLS = DEFAULT_CORE_SKILLS_2_0
 
 
-def resolve_skill_paths(explicit_skills, *, default_skills_dir=DEFAULT_SKILLS_DIR, use_default_skills=True):
-    """Combine default core methodology skills (when present) with explicit --skill paths, deduplicated in order."""
+def resolve_skill_paths(
+    explicit_skills,
+    *,
+    default_skills_dir=DEFAULT_SKILLS_DIR,
+    use_default_skills=True,
+    include_public_research=True,
+):
+    """Combine default core methodology skills (v2.0 auto-detected, v1.0 rollback compatible) with explicit --skill paths."""
     resolved = []
     seen = set()
     if use_default_skills and default_skills_dir is not None:
         root = Path(default_skills_dir)
         if root.is_dir():
-            for rel in DEFAULT_CORE_SKILLS:
+            has_v2 = any((root / rel / "SKILL.md").is_file() for rel in DEFAULT_CORE_SKILLS_2_0)
+            core_list = DEFAULT_CORE_SKILLS_2_0 if has_v2 else DEFAULT_CORE_SKILLS_1_0
+            for rel in core_list:
+                if not include_public_research and Path(rel).name == "rsi-public-research":
+                    continue
                 cand = root / rel
                 if (cand / "SKILL.md").is_file():
                     canon = cand.resolve()
@@ -292,16 +1269,39 @@ def resolve_skill_paths(explicit_skills, *, default_skills_dir=DEFAULT_SKILLS_DI
                         resolved.append(canon)
     for raw in explicit_skills or ():
         canon = Path(raw).resolve(strict=True)
+        skill_name = canon.parent.name if canon.is_file() and canon.name == "SKILL.md" else canon.name
+        if not include_public_research and skill_name == "rsi-public-research":
+            continue
         if canon not in seen:
             seen.add(canon)
             resolved.append(canon)
     return tuple(resolved)
 
 
+def is_using_skills_v2(resolved_skills) -> bool:
+    for p in resolved_skills or ():
+        path = Path(p)
+        if "rsi-skills-2.0.0" in path.parts:
+            return True
+        name = path.parent.name if path.is_file() and path.name == "SKILL.md" else path.name
+        if name in DEFAULT_CORE_SKILLS_2_0:
+            return True
+    return False
+
+
+def load_goal_text(using_v2: bool, *, goal_path: Path = DEFAULT_GOAL_PATH) -> str | None:
+    if not using_v2:
+        return None
+    if goal_path.is_file():
+        return goal_path.read_text(encoding="utf-8").strip()
+    return DEFAULT_GOAL_TEXT.strip()
+
+
 SUBAGENT_API_STYLES = {
     "auto": "openai-responses",
     "responses": "openai-responses",
     "completions": "openai-completions",
+    "anthropic": "anthropic-messages",
 }
 DEFAULT_SUBAGENT_MAX_COST_USD = "25"
 DEFAULT_SUBAGENT_GATEWAY_PRICING = {
@@ -424,15 +1424,98 @@ def resolve_subagent_upstream(args, budget_config, *, primary_model, subagent_mo
     }
 
 
-def prepare_hybrid_budget_config(budget_config, subagent_route):
-    """Strip non-RequestBudget helper keys and register the subagent gateway account when hybrid routing is active."""
+def _load_or_create_alt_worker_state(private: Path) -> tuple[Path, str]:
+    """Persist per-run Director-only alt-worker token and call counters in 0600 private state."""
+    state_path = private / "alt-worker-state.json"
+    doc: dict = {}
+    if state_path.is_file():
+        with suppress(OSError, ValueError):
+            parsed = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                doc = parsed
+    token = doc.get("token")
+    if not isinstance(token, str) or len(token) < 32:
+        token = secrets.token_hex(24)
+        doc["token"] = token
+        if not isinstance(doc.get("calls"), dict):
+            doc["calls"] = {}
+        doc["updated_at"] = round(time.time(), 3)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        write_object(state_path, doc)
+        with suppress(OSError):
+            os.chmod(state_path, 0o600)
+    return state_path, token
+
+
+def resolve_alt_worker_route(controls, *, run_id=None, warnings=None):
+    """Resolve Director-only strictly rate-limited alt-worker route (Phanthy claude-fable-5-2).
+
+    Gracefully returns None (with a warning, never crashing the main run) if the local key file
+    is missing, empty, or malformed.
+    """
+    alt_cfg = (controls or {}).get("alt_worker") or {}
+    if not alt_cfg.get("enabled"):
+        return None
+    alt_cfg = _enforce_locked_alt_worker_cfg(alt_cfg, check_key_dir=False)
+    key_file = Path(str(alt_cfg.get("key_file") or DEFAULT_ALT_WORKER_KEY_FILE)).expanduser()
+    try:
+        read_single_line_key_file(key_file)
+    except (OSError, ValueError) as exc:
+        msg = f"alt_worker disabled gracefully: key_file unreadable or invalid ({key_file}): {exc}"
+        if isinstance(warnings, list):
+            warnings.append(msg)
+        else:
+            print(f"[WARN] {msg}", file=sys.stderr)
+        return None
+    model_id = DEFAULT_ALT_WORKER_MODEL
+    ctx_win = int(alt_cfg.get("context_window") or 1000000)
+    max_out = int(alt_cfg.get("max_output_tokens") or 16384)
+    accepted = (DEFAULT_ALT_WORKER_MODEL,)
+    pricing = Pricing(
+        model=model_id,
+        context_window=ctx_win,
+        max_output_tokens=max_out,
+        input_per_million="0",
+        output_per_million="0",
+        cached_input_per_million="0",
+        cache_write_per_million="0",
+        accepted_models=accepted,
+    )
+    return {
+        "enabled": True,
+        "name": str(alt_cfg.get("name") or "alt-worker"),
+        "caller_scope": "director_only",
+        "upstream": str(alt_cfg.get("upstream") or "gateway"),
+        "origin": str(alt_cfg.get("origin") or DEFAULT_ALT_WORKER_ORIGIN),
+        "endpoint": str(alt_cfg.get("endpoint") or "/v1/messages"),
+        "api": str(alt_cfg.get("pi_api") or "anthropic-messages"),
+        "auth_header": str(alt_cfg.get("auth_header") or "x-api-key"),
+        "key_file": key_file,
+        "model": model_id,
+        "effort": str(alt_cfg.get("effort") or "high"),
+        "pricing": pricing,
+        "account": f"alt-worker-gw:{run_id or 'run'}",
+        "account_max_cost_usd": "0",
+        "max_calls_per_run": int(alt_cfg.get("max_calls_per_run") or DEFAULT_ALT_WORKER_MAX_CALLS),
+        "max_concurrent_calls": int(alt_cfg.get("max_concurrent_calls") or DEFAULT_ALT_WORKER_MAX_CONCURRENT),
+        "min_remaining_total_credits": int(alt_cfg.get("min_remaining_total_credits", DEFAULT_ALT_WORKER_MIN_CREDITS)),
+        "quota_probe_url": str(alt_cfg.get("quota_probe_url") or DEFAULT_ALT_WORKER_QUOTA_URL),
+        "forbidden_endpoints": list(alt_cfg.get("forbidden_endpoints") or ("/v1/messages/count_tokens",)),
+    }
+
+
+def prepare_hybrid_budget_config(budget_config, subagent_route, *, alt_worker_route=None):
+    """Strip non-RequestBudget helper keys and register subagent / alt-worker gateway accounts."""
     clean = {k: v for k, v in budget_config.items() if k not in ("subagent_pricing", "subagent_max_cost_usd")}
-    if subagent_route is None:
-        return clean
-    clean["subagent_account"] = subagent_route["account"]
-    clean["subagent_account_max_cost_usd"] = subagent_route["account_max_cost_usd"]
-    if decimal(clean.get("max_cost_usd", "0")) == 0:
-        clean["max_cost_usd"] = subagent_route["max_cost_usd"]
+    if subagent_route is not None:
+        clean["subagent_account"] = subagent_route["account"]
+        clean["subagent_account_max_cost_usd"] = subagent_route["account_max_cost_usd"]
+        if decimal(clean.get("max_cost_usd", "0")) == 0:
+            clean["max_cost_usd"] = subagent_route["max_cost_usd"]
+    if alt_worker_route is not None:
+        clean["alt_worker_model"] = alt_worker_route["model"]
+        clean["alt_worker_account"] = alt_worker_route["account"]
+        clean["alt_worker_account_max_cost_usd"] = alt_worker_route["account_max_cost_usd"]
     return clean
 
 
@@ -523,33 +1606,94 @@ def resolve_vision(args, model, binding, *, subagent_model=None):
     return False
 
 
-def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(), subagent_model=None, subagent_thinking=None, extensions=(), subagent_route=None):
-    if args.mode == "live":
-        domains = (read_object(private_file(args.egress_policy), "egress policy")
-                   if args.egress_policy else {"domains": None, "blocked_domains": [], "ports": [80, 443]})
+def build_launch_policy(
+    args,
+    *,
+    resolved_vision,
+    resolved_skills=(),
+    subagent_model=None,
+    subagent_thinking=None,
+    extensions=(),
+    subagent_route=None,
+    controls=None,
+):
+    ctrl = controls if controls is not None else resolve_launch_controls(args)
+    nr = ctrl["network_research"]
+    l2 = nr["l2_egress"]
+    if l2["enabled"]:
+        domains = {
+            "enabled": True,
+            "allow_public": bool(l2.get("allow_public", False)),
+            "domains": list(l2["allowed_domains"]),
+            "allowed_domains": list(l2["allowed_domains"]),
+            "blocked_domains": list(l2["blocked_domains"]),
+            "effective_blocked_domains": list(l2["effective_blocked_domains"]),
+            "direct_domains": list(l2["direct_domains"]),
+            "ports": list(l2["ports"]),
+            "proxy_url": l2.get("proxy_url"),
+        }
     else:
         domains = {}
-    assets = read_object(private_file(args.asset_policy), "frozen assets") if args.asset_policy else {}
-    policy = {"worker": args.worker, "mode": args.mode, "auth_mode": args.auth_mode, "pi_api": args.pi_api,
-              "vision": resolved_vision, "thinking": args.thinking,
-              "subagent_model": subagent_model, "subagent_thinking": subagent_thinking,
-              "subagent_name": args.subagent_name if subagent_model else None,
-              "extensions": list(extensions),
-              "auth_header": args.auth_header, "quota_policy": args.quota_policy,
-              "quota_limit": args.quota_limit, "egress": domains, "assets": assets,
-              "preload_assets": list(args.preload_asset or ()),
-              "skills": [str(Path(p).resolve()) for p in resolved_skills],
-              "default_skills": not bool(args.no_default_skills),
-              "image_profile": args.image_profile,
-              "python_env": str(args.python_env.resolve()) if args.python_env else None,
-              "platform": args.enable_platform, "gpu": args.gpu, "gpu_index": args.gpu_index,
-              "gpus": args.gpus, "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
-              "crash_limit": args.crash_limit, "score_timeout": args.score_timeout,
-              "delivery_timeout": args.delivery_timeout, "eval_concurrency": args.eval_concurrency,
-              "eval_intake_margin": getattr(args, "eval_intake_margin", 30.0),
-              "limits": asdict(Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids))}
+    assets = read_object(private_file(args.asset_policy), "frozen assets") if getattr(args, "asset_policy", None) else {}
+    policy = {
+        "schema_version": PROFILE_SCHEMA_VERSION if getattr(args, "_profile", None) else "gen2-launch-policy/v1",
+        "line": "kaggle-live" if getattr(args, "_profile", None) else args.task,
+        "worker": args.worker,
+        "mode": args.mode,
+        "auth_mode": args.auth_mode,
+        "pi_api": args.pi_api,
+        "vision": resolved_vision,
+        "thinking": args.thinking,
+        "subagent_model": subagent_model,
+        "subagent_thinking": subagent_thinking,
+        "subagent_name": args.subagent_name if subagent_model else None,
+        "extensions": list(extensions),
+        "auth_header": args.auth_header,
+        "quota_policy": args.quota_policy,
+        "quota_limit": args.quota_limit,
+        "egress": domains,
+        "assets": assets,
+        "preload_assets": list(args.preload_asset or ()),
+        "skills": [str(Path(p).resolve()) for p in resolved_skills],
+        "default_skills": not bool(args.no_default_skills),
+        "image_profile": args.image_profile,
+        "python_env": str(args.python_env.resolve()) if args.python_env else None,
+        "platform": bool(ctrl["submission"]["effective_enabled"]),
+        "gpu": args.gpu,
+        "gpu_index": args.gpu_index,
+        "gpus": args.gpus,
+        "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
+        "crash_limit": args.crash_limit,
+        "score_timeout": args.score_timeout,
+        "delivery_timeout": args.delivery_timeout,
+        "final_slots": int(args.final_slots) if getattr(args, "final_slots", None) is not None else (2 if args.task == "kaggle" else 1),
+        "eval_concurrency": args.eval_concurrency,
+        "eval_intake_margin": getattr(args, "eval_intake_margin", 30.0),
+        "limits": asdict(Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)),
+        "startpoint": dict(ctrl["startpoint"]),
+        "readonly_mounts": dict(getattr(args, "_effective_readonly_mounts", {}) or {}),
+        "network_research": nr,
+        "alt_worker": dict(ctrl.get("alt_worker") or {}),
+        "public_research_allowed": bool(ctrl.get("public_research_allowed", False)),
+        "submission": dict(ctrl["submission"]),
+        "post_run": dict(ctrl["post_run"]),
+        "sockets": {
+            "host_sock": True,
+            "model_sock": True,
+            "egress_sock": bool(l2["socket_created"]),
+        },
+        "adapters": {
+            "l1_search": "BoundedWebSearch" if nr["l1_search"]["effective_enabled"] else "Disabled",
+            "l2_egress": "EgressGate" if l2["enabled"] else "Disabled",
+            "l3_dr": nr["l3_dr"]["adapter"],
+            "fetch": "WebFetch" if (nr.get("fetch") or {}).get("enabled") else "Disabled",
+            "paper": "PaperSearch" if (nr.get("paper") or {}).get("enabled") else "Disabled",
+            "alt_worker": "PhanthyFable52" if (ctrl.get("alt_worker") or {}).get("enabled") else "Disabled",
+            "submission": "KaggleBridge" if ctrl["submission"]["effective_enabled"] else "Disabled",
+        },
+    }
     for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
-        path = getattr(args, name)
+        path = getattr(args, name, None)
         policy[name] = str(path.resolve()) if path else None
     if getattr(args, "early_finish", "allow") != "allow":
         policy["early_finish"] = args.early_finish
@@ -559,10 +1703,35 @@ def frozen_policy(args, private, *, resume, resolved_vision, resolved_skills=(),
         policy["subagent_auth_header"] = subagent_route["auth_header"]
         policy["subagent_api_style"] = subagent_route["api_style"]
         policy["subagent_max_cost_usd"] = subagent_route["max_cost_usd"]
+    return redact_policy_for_output(policy)
+
+
+def frozen_policy(
+    args,
+    private,
+    *,
+    resume,
+    resolved_vision,
+    resolved_skills=(),
+    subagent_model=None,
+    subagent_thinking=None,
+    extensions=(),
+    subagent_route=None,
+    controls=None,
+):
+    policy = build_launch_policy(
+        args,
+        resolved_vision=resolved_vision,
+        resolved_skills=resolved_skills,
+        subagent_model=subagent_model,
+        subagent_thinking=subagent_thinking,
+        extensions=extensions,
+        subagent_route=subagent_route,
+        controls=controls,
+    )
     receipt = private / "LAUNCH_POLICY.json"
     if resume:
-        if policy != read_object(receipt, "frozen launch policy"):
-            raise ValueError("resume policy differs from the frozen launch")
+        validate_resume_policy(read_object(receipt, "frozen launch policy"), policy)
     else:
         write_object(receipt, policy)
     return policy
@@ -602,11 +1771,30 @@ def reconcile_platform(run_id, args):
         if state["phase"] != "sealed" or not state.get("writer_exited_at") or state.get("box_stopped") is not True:
             raise ValueError("late platform reconciliation requires a stopped, sealed run")
         config = read_object(private / "JUDGE.json", "judge policy")
-        if config["task"] != "kaggle" or not read_object(private / "LAUNCH_POLICY.json", "launch policy")["platform"]:
+        launch_policy = read_object(private / "LAUNCH_POLICY.json", "launch policy")
+        if config["task"] != "kaggle" or not launch_policy.get("platform"):
             raise ValueError("no platform consumer belongs to this run")
-        binding = KaggleTask(**config["kaggle"]).binding(validate_private=private_directory)
+        reconcile_task = KaggleTask(**config["kaggle"])
+        ban_reason = _contract_forbids_platform_submission(reconcile_task)
+        if ban_reason is not None:
+            raise ValueError(f"platform_submissions_disabled_by_contract: {ban_reason}")
+        binding = reconcile_task.binding(validate_private=private_directory)
+        sub_policy = launch_policy.get("submission") if isinstance(launch_policy.get("submission"), dict) else {}
+        allow_main_ack = bool(
+            getattr(args, "allow_main_account_explicit_ack", False)
+            or sub_policy.get("allow_main_account_explicit_ack", False)
+            or config["platform"].get("allow_main_account_explicit_ack", False)
+        )
+        plat = kaggle_platform(
+            private,
+            config["platform"],
+            allow_main_account_explicit_ack=allow_main_ack,
+        )
+        reconcile_accounts = list(sub_policy.get("accounts") or [binding.task.accounts.selected_account])
+        for acct in reconcile_accounts:
+            plat.resolved_owner(acct)
         bridge = KaggleBridge(
-            private, binding, kaggle_platform(private, config["platform"]),
+            private, binding, plat,
             approvals=config["platform"].get("approvals"),
             account_state=private_directory(args.state_root / "_kaggle-accounts"),
             allow_test_account_final=bool(config["platform"].get("allow_test_account_final", False)),
@@ -629,6 +1817,12 @@ def reconcile_platform(run_id, args):
         publish_board(private / "BOARD_SUMMARY.json", summary)
         publish_board(Path(state["run_path"]) / "BOARD_SUMMARY.json", summary)
         if args.tree_writeback:
+            sp_pol = launch_policy.get("startpoint") if isinstance(launch_policy.get("startpoint"), dict) else {}
+            if sp_pol and sp_pol.get("tree_writeback_enabled") is False:
+                raise PermissionError("tree_writeback_forbidden_by_launch_policy")
+            frozen_tree = sp_pol.get("tree_path") if isinstance(sp_pol, dict) else None
+            if frozen_tree and Path(args.tree_writeback).resolve() != Path(frozen_tree).resolve():
+                raise PermissionError("tree_writeback_path_mismatch_with_launch_policy")
             write_late_scores(args.tree_writeback, run_id, scores, binding.task.metric)
         return summary
 
@@ -704,12 +1898,31 @@ def resolve_worker(worker, *, contract, gpu, ledger=None, probe=None):
 
 def run(args):
     gpu16_only()
+    stop_event = Event()
+    prev_sigterm = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        def _handle_host_sigterm(_signum, _frame):
+            stop_event.set()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_host_sigterm)
+        installed_sigterm = True
+    try:
+        return _run_impl(args, stop_event=stop_event)
+    finally:
+        if installed_sigterm:
+            with suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+def _run_impl(args, *, stop_event: Event):
     run, work, private = run_paths(args.run_dir, args.state_root)
     pre_gpu = bool(args.gpu or args.task == "kaggle" or args.gpus > 1 or args.gpu_indices)
     if args.task == "kaggle" and getattr(args, "kaggle_contract", None):
-        pre_contract = KaggleTask(**load_contract(private_file(args.kaggle_contract))).gpu_contract
+        base_pre_contract = KaggleTask(**load_contract(private_file(args.kaggle_contract))).gpu_contract
+        pre_contract = _resolve_gpu_contract(base_pre_contract, args)
     else:
-        pre_contract = GpuContract(args.min_free_gib, gpu_count=args.gpus)
+        pre_contract = _resolve_gpu_contract(None, args)
     ledger = GpuLedger()
     args.worker = resolve_worker(args.worker, contract=pre_contract, gpu=pre_gpu, ledger=ledger)
     image_name = args.image or IMAGE_PROFILES[args.image_profile]
@@ -740,11 +1953,9 @@ def run(args):
         else:
             if run.exists() and any(child.name != "_host_snapshot" for child in run.iterdir()):
                 raise ValueError("run output directory already exists")
-            work.mkdir(mode=0o700, parents=True)
-            seed = seed_work(source, work)
-            write_object(private / "JUDGE.json", config)
         if time.time() >= research_end and not existing:
             raise ValueError("research deadline already passed")
+        budget_config = _apply_profile_budget_caps(budget_config, args)
         model = budget_config["pricing"]
         if binding and (model["model"] != binding.task.model or model["context_window"] != binding.task.context_window):
             raise ValueError("Kaggle Pi and model budget bindings differ")
@@ -764,31 +1975,89 @@ def run(args):
         subagent_route = resolve_subagent_upstream(
             args, budget_config, primary_model=model["model"], subagent_model=subagent_model, run_id=run.name,
         )
-        budget_config = prepare_hybrid_budget_config(budget_config, subagent_route)
+        controls = resolve_launch_controls(args, binding=binding)
+        sp_ctrl = controls["startpoint"]
+        if binding is not None:
+            _enforce_kaggle_greenfield_seed(sp_ctrl, binding)
+        nr_ctrl = controls["network_research"]
+        sub_ctrl = controls["submission"]
+        has_search = bool(nr_ctrl["l1_search"]["effective_enabled"])
+        has_egress = bool(nr_ctrl["l2_egress"]["enabled"])
+        egress_allow_public = bool(nr_ctrl["l2_egress"].get("allow_public", False))
+        has_dr = bool(nr_ctrl["l3_dr"]["effective_enabled"])
+        has_fetch = bool((nr_ctrl.get("fetch") or {}).get("enabled", False))
+        has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
+        public_research_allowed = bool(controls.get("public_research_allowed", False))
+        has_platform = bool(binding and sub_ctrl["effective_enabled"])
+        alt_worker_warnings: list[str] = []
+        alt_worker_route = resolve_alt_worker_route(controls, run_id=run.name, warnings=alt_worker_warnings)
+        if alt_worker_route is None and (controls.get("alt_worker") or {}).get("enabled"):
+            controls["alt_worker"] = {
+                **controls["alt_worker"],
+                "enabled": False,
+                "disabled_reason": alt_worker_warnings[0] if alt_worker_warnings else "alt_worker_key_invalid",
+            }
+            for w in alt_worker_warnings:
+                print(f"[WARN] {w}", file=sys.stderr)
+        budget_config = prepare_hybrid_budget_config(
+            budget_config, subagent_route, alt_worker_route=alt_worker_route,
+        )
         resolved_skills = resolve_skill_paths(
             args.skill,
             default_skills_dir=args.default_skills_dir,
             use_default_skills=not args.no_default_skills,
+            include_public_research=public_research_allowed,
         )
+        using_skills_v2 = is_using_skills_v2(resolved_skills)
+        write_gm_memo = not using_skills_v2
+        goal_text = load_goal_text(using_skills_v2)
+        has_prior_art = bool(public_research_allowed and DEFAULT_PRIOR_ART_DIR.is_dir())
+        if alt_worker_route is not None and not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
+            subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
         runtime_extensions = resolve_runtime_extensions()
         all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
+
+        # Compute deterministic container extension paths and verify resume drift BEFORE mutating disk!
+        preview_ext_paths = tuple(
+            str(Path(raw).resolve()) if Path(raw).resolve().is_relative_to(DISK4 / "runtimes")
+            else f"/inputs/pi-extensions/{Path(raw).name}"
+            for raw in all_ext_sources
+        )
+        if args.resume:
+            candidate_policy = build_launch_policy(
+                args,
+                resolved_vision=resolved_vision,
+                resolved_skills=resolved_skills,
+                subagent_model=subagent_model,
+                subagent_thinking=subagent_thinking,
+                extensions=preview_ext_paths,
+                subagent_route=subagent_route,
+                controls=controls,
+            )
+            validate_resume_policy(read_object(private / "LAUNCH_POLICY.json", "frozen launch policy"), candidate_policy)
+        if not existing:
+            work.mkdir(mode=0o700, parents=True)
+            seed = seed_work(source, work)
+            write_object(private / "JUDGE.json", config)
         ext_dir, extensions = stage_extensions(all_ext_sources, run)
         ext_hashes = pi_extensions_sha256(all_ext_sources)
+
         policy = frozen_policy(
             args, private, resume=args.resume, resolved_vision=resolved_vision,
             resolved_skills=resolved_skills, subagent_model=subagent_model,
             subagent_thinking=subagent_thinking, extensions=extensions,
-            subagent_route=subagent_route,
+            subagent_route=subagent_route, controls=controls,
         )
         public = run / "public-config"
         public.mkdir(mode=0o755, exist_ok=True)
         (public / "inbox").mkdir(mode=0o755, exist_ok=True)
-        (public / "dr").mkdir(mode=0o755, exist_ok=True)
         inbox_dir = ensure_inbox_dir(run)
-        dr_dir = ensure_dr_dir(run)
         mounts["/inputs/gen2"] = public
         mounts["/inputs/gen2/inbox"] = inbox_dir
-        mounts["/inputs/gen2/dr"] = dr_dir
+        if has_dr:
+            (public / "dr").mkdir(mode=0o755, exist_ok=True)
+            dr_dir = ensure_dr_dir(run)
+            mounts["/inputs/gen2/dr"] = dr_dir
         has_dev_brief = False
         if args.task == "traffic":
             contract_copy = public / "CANDIDATE_CONTRACT.md"
@@ -798,15 +2067,19 @@ def run(args):
             mounts["/inputs/CANDIDATE_CONTRACT.md"] = contract_copy
             staged_brief = traffic.stage_dev_brief(Path(config["case"]), public, source_brief=args.dev_brief)
             has_dev_brief = staged_brief is not None
-        elif args.dev_brief and Path(args.dev_brief).is_file():
-            brief_dest = public / "DEV_BRIEF.md"
-            if not brief_dest.exists():
-                shutil.copy2(args.dev_brief, brief_dest)
-                brief_dest.chmod(0o444)
-            has_dev_brief = True
+        elif args.dev_brief:
+            validated_brief = validate_dev_brief_next_path(args.dev_brief)
+            if validated_brief and Path(validated_brief).is_file():
+                brief_dest = public / "DEV_BRIEF.md"
+                if not brief_dest.exists():
+                    shutil.copy2(validated_brief, brief_dest)
+                    brief_dest.chmod(0o444)
+                has_dev_brief = True
         skills_dir, container_skills = stage_skills(resolved_skills, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
+        if has_prior_art:
+            mounts["/inputs/tools/prior-art"] = DEFAULT_PRIOR_ART_DIR
         if ext_dir is not None:
             mounts["/inputs/pi-extensions"] = ext_dir
         pi = Pi(
@@ -818,22 +2091,50 @@ def run(args):
             subagent_api=subagent_route["api"] if subagent_route else None,
             subagent_context_window=subagent_route["pricing"].context_window if subagent_route else None,
             subagent_max_output_tokens=subagent_route["pricing"].max_output_tokens if subagent_route else None,
+            alt_worker_model=alt_worker_route["model"] if alt_worker_route else None,
+            alt_worker_name=alt_worker_route["name"] if alt_worker_route else "alt-worker",
+            alt_worker_api=alt_worker_route["api"] if alt_worker_route else None,
+            alt_worker_context_window=alt_worker_route["pricing"].context_window if alt_worker_route else None,
+            alt_worker_max_output_tokens=alt_worker_route["pricing"].max_output_tokens if alt_worker_route else None,
+            alt_worker_thinking=alt_worker_route["effort"] if alt_worker_route else None,
+            alt_worker_max_calls=alt_worker_route["max_calls_per_run"] if alt_worker_route else None,
         )
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
+        has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and Path(args.tree).is_file())
+        has_assets = bool(args.mode == "live")
+        alt_worker_info = (
+            (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
+            if alt_worker_route is not None
+            else None
+        )
         if not existing:
-            if args.tree:
+            if has_tree:
                 shutil.copy2(args.tree, public / "TREE.md")
+                (public / "TREE.md").chmod(0o444)
             pi.configure(
                 public,
-                opening(
-                    rules=rules, deadline=research_end, has_tree=bool(args.tree),
-                    has_platform=bool(binding), artifact=seed, entry=entry,
-                    has_gm_memo=True, has_dev_brief=has_dev_brief,
+                render_run_opening(
+                    rules=rules, deadline=research_end, has_tree=has_tree,
+                    has_platform=has_platform, artifact=seed, entry=entry,
+                    has_gm_memo=write_gm_memo, has_dev_brief=has_dev_brief,
                     subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
                     has_async_runtime=bool(runtime_extensions),
                     early_finish=args.early_finish,
+                    has_search=has_search,
+                    has_fetch=has_fetch,
+                    has_paper=has_paper,
+                    has_assets=has_assets,
+                    has_prior_art=has_prior_art,
+                    has_dr=has_dr,
+                    has_egress=has_egress,
+                    egress_allow_public=egress_allow_public,
+                    goal_text=goal_text,
+                    alt_worker_info=alt_worker_info,
                 ),
+                write_gm_memo=write_gm_memo,
+                goal_text=goal_text,
+                rules_summary=rules,
             )
         session = existing["session_id"] if existing else str(uuid4())
         sockets = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gen2-thin-", dir="/tmp")))
@@ -870,8 +2171,26 @@ def run(args):
             "quota_limit": args.quota_limit,
             "pi_extensions_sha256": ext_hashes,
             "skills": list(container_skills),
-            "has_gm_memo": True,
+            "skills_v2": using_skills_v2,
+            "has_gm_memo": write_gm_memo,
+            "has_tree": has_tree,
             "has_dev_brief": has_dev_brief,
+            "has_search": has_search,
+            "has_fetch": has_fetch,
+            "has_paper": has_paper,
+            "has_prior_art": has_prior_art,
+            "has_dr": has_dr,
+            "has_egress": has_egress,
+            "egress_allow_public": egress_allow_public,
+            "alt_worker_enabled": bool(alt_worker_route),
+            "alt_worker_model": alt_worker_route["model"] if alt_worker_route else None,
+            "alt_worker_max_calls": alt_worker_route["max_calls_per_run"] if alt_worker_route else None,
+            "startpoint_mode": sp_ctrl["mode"],
+            "purity_tag": sp_ctrl["purity_tag"],
+            "isolate_cache": bool(sp_ctrl["isolate_cache"]),
+            "tree_writeback_enabled": bool(sp_ctrl["tree_writeback_enabled"]),
+            "excluded_carryover_mounts": list(getattr(args, "_excluded_carryover_mounts", [])),
+            "submission_accounts": list(sub_ctrl["accounts"]) if sub_ctrl["effective_enabled"] else [],
             "gpus": args.gpus,
             "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
             "competition_deadline_utc": comp_deadline_utc,
@@ -902,13 +2221,37 @@ def run(args):
                           concurrency=args.eval_concurrency, telemetry_config=telemetry_cfg,
                           submission_end=submission_end, eval_intake_margin=args.eval_intake_margin)
         stack.callback(evals.close)
-        t0_dev_score = binding.task.verified_t0_dev_score if binding else None
+        isolated_clean_seed = bool(getattr(args, "_isolated_clean_seed", False))
+        evaluation_anchor = (
+            {
+                "anchor_kind": "frozen_t0_reference",
+                "t0_source_path": str(binding.t0.resolve()),
+                "t0_entry": binding.task.t0_entry,
+                "t0_dev_score": binding.task.verified_t0_dev_score,
+                "work_startpoint_isolated": isolated_clean_seed,
+            }
+            if binding is not None
+            else None
+        )
+        t0_dev_score = (
+            None
+            if isolated_clean_seed
+            else (binding.task.verified_t0_dev_score if binding else None)
+        )
         if not existing:
             t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
-            t0.update(dev_score=t0_dev_score, delivery={"baseline": "frozen_t0", "prior_delivery": args.task == "traffic"})
+            t0.update(
+                dev_score=t0_dev_score,
+                delivery={"baseline": "clean_greenfield_skeleton" if isolated_clean_seed else "frozen_t0", "prior_delivery": args.task == "traffic"},
+                artifact_role="clean_greenfield_seed" if isolated_clean_seed else "frozen_t0_baseline",
+                is_clean_greenfield_seed=isolated_clean_seed,
+            )
+            if evaluation_anchor is not None:
+                t0["evaluation_anchor"] = evaluation_anchor
             write_object(state_path, dict(run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
                                           session_id=session, research_end=research_end, submission_end=submission_end,
                                           direction=direction, box_stopped=True, phase="starting", t0=t0,
+                                          evaluation_anchor=evaluation_anchor,
                                           baseline_source=str(source.resolve()),
                                           gen2_thin_version=GEN2_THIN_VERSION,
                                           early_finish=args.early_finish,
@@ -921,9 +2264,21 @@ def run(args):
                 t0 = {**t0, "dev_score": t0_dev_score}
         bridge = None
         allow_test_account_final = False
-        if binding and args.enable_platform:
-            platform = kaggle_platform(private, config["platform"])
-            platform.preflight(binding.task.accounts.selected_account)
+        sub_ban_reason = _contract_forbids_platform_submission(binding.task if binding else None, rules_path=getattr(args, "rules", None), rules_text=rules)
+        if sub_ban_reason is not None and (sub_ctrl["effective_enabled"] or getattr(args, "enable_platform", False)):
+            raise ValueError(f"platform_submissions_disabled_by_contract: {sub_ban_reason}")
+        ordered_accounts = list(sub_ctrl["accounts"]) if (sub_ctrl["effective_enabled"] and sub_ban_reason is None) else []
+        allow_main_ack = bool(sub_ctrl.get("allow_main_account_explicit_ack", False))
+        locked_main = str((config.get("platform") or {}).get("locked_main_account") or "zhitaoz").strip().lower()
+        if binding and sub_ctrl["effective_enabled"] and sub_ban_reason is None:
+            platform = kaggle_platform(
+                private,
+                config["platform"],
+                allow_main_account_explicit_ack=allow_main_ack,
+            )
+            for acct in (ordered_accounts or [binding.task.accounts.selected_account]):
+                platform.resolved_owner(acct)
+                platform.preflight(acct)
             allow_test_account_final = bool(config["platform"].get("allow_test_account_final", False))
             bridge = KaggleBridge(
                 private, binding, platform,
@@ -933,33 +2288,84 @@ def run(args):
                 research_end=research_end,
                 submission_end=submission_end,
             )
-        submissions = Submissions(private, evals, research_end, submission_end, bridge=bridge,
-                                  fixture=args.dry_run, tree=args.tree_writeback)
+        submissions = Submissions(
+            private,
+            evals,
+            research_end,
+            submission_end,
+            bridge=bridge,
+            fixture=args.dry_run,
+            tree=controls["effective_tree_writeback"],
+            account_order=ordered_accounts or None,
+            allow_main_account_explicit_ack=allow_main_ack,
+            locked_main_account=locked_main,
+        )
+        alt_worker_state_path = None
+        alt_worker_token = None
+        if alt_worker_route is not None:
+            alt_worker_state_path, alt_worker_token = _load_or_create_alt_worker_state(private)
         fixture = fixtures(stack, work) if args.dry_run else None
         budget, transport, subscription, fallback, model_gateways = budget_route(
-            args, run.name, research_end, budget_config, fixture=fixture, subagent_route=subagent_route,
+            args, run.name, research_end, budget_config, fixture=fixture,
+            subagent_route=subagent_route, alt_worker_route=alt_worker_route,
+            alt_worker_token=alt_worker_token,
+            warnings=alt_worker_warnings,
         )
         assets = Assets(private, args.worker, policy["assets"])
         for asset_id in policy.get("preload_assets", ()):
             assets.request(asset_id)
-        search = (WebSearch(args.search_env_file).search if args.search_env_file and args.mode == "live"
-                  and binding and "web_search" in binding.task.online_tools else None)
-        dr_manager = DeepResearchManager(
-            run,
-            private,
-            live=(args.mode == "live"),
-            web_research_bin=args.web_research_bin,
-            max_per_run=args.max_dr_per_run,
-            max_per_day=args.max_dr_per_day,
-            daily_ledger_path=args.state_root / "_dr-daily-ledger.json",
-            gateway_health_url=args.dr_health_url,
-            job_timeout_sec=args.dr_timeout,
-            research_end=research_end,
-            min_remaining_sec=args.dr_min_remaining,
+        search = (
+            BoundedWebSearch(
+                nr_ctrl["l1_search"]["search_env_file"],
+                max_calls_per_run=nr_ctrl["l1_search"]["max_calls_per_run"],
+            ).search
+            if has_search
+            else None
         )
+        research_audit_log = private / "research-audit.jsonl"
+        fetch_handler = (
+            WebFetch(
+                max_bytes=int((nr_ctrl.get("fetch") or {}).get("max_bytes", 2 * 1024 * 1024)),
+                timeout=float((nr_ctrl.get("fetch") or {}).get("timeout_sec", 25.0)),
+                audit_log=research_audit_log,
+                max_calls_per_run=int((nr_ctrl.get("fetch") or {}).get("max_calls_per_run", 60)),
+            ).fetch
+            if has_fetch
+            else None
+        )
+        paper_handler = (
+            PaperSearch(
+                timeout=float((nr_ctrl.get("paper") or {}).get("timeout_sec", 25.0)),
+                audit_log=research_audit_log,
+                max_calls_per_run=int((nr_ctrl.get("paper") or {}).get("max_calls_per_run", 40)),
+            ).search
+            if has_paper
+            else None
+        )
+        if has_dr:
+            locked_dr_provider = _normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider"))
+            dr_manager = _SingleProviderChatGPTDRProxy(
+                DeepResearchManager(
+                    run,
+                    private,
+                    live=(args.mode == "live"),
+                    web_research_bin=args.web_research_bin,
+                    max_per_run=nr_ctrl["l3_dr"]["max_per_run"],
+                    max_per_day=nr_ctrl["l3_dr"]["max_per_day"],
+                    default_provider=locked_dr_provider,
+                    daily_ledger_path=args.state_root / "_dr-daily-ledger.json",
+                    gateway_health_url=nr_ctrl["l3_dr"]["health_url"],
+                    job_timeout_sec=nr_ctrl["l3_dr"]["timeout_sec"],
+                    research_end=research_end,
+                    min_remaining_sec=nr_ctrl["l3_dr"]["min_remaining_sec"],
+                )
+            )
+        else:
+            dr_manager = DisabledDRAdapter(run, private, reason="l3_dr_disabled_by_launch_policy")
         stack.callback(dr_manager.close)
         host = Host(run, private, evals, submissions, assets, research_end, direction,
-                    live=args.mode == "live", search=search, budget=budget, submission_end=submission_end,
+                    live=args.mode == "live", search=search, fetch=fetch_handler, paper=paper_handler,
+                    budget=budget, submission_end=submission_end,
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta,
                     early_finish=args.early_finish)
         host.task_type = binding.task.type if binding else args.task
@@ -975,18 +2381,23 @@ def run(args):
                            model_gateways=model_gateways,
                            telemetry_export_dir=None if args.dry_run else default_telemetry_dir(),
                            run_id=run.name,
-                           run_dir=run)
+                           run_dir=run,
+                           route_state_path=alt_worker_state_path)
         host.cost_relay = relay
+        for w in alt_worker_warnings:
+            host._append_live_log("WARN", w)
         stack.enter_context(serve(HostSocket(sockets / "host.sock", host)))
         stack.enter_context(serve(relay))
-        if args.mode == "live":
+        if has_egress:
             egress_cfg = policy["egress"]
             stack.enter_context(serve(EgressGate(
                 sockets / "egress.sock",
-                egress_cfg.get("domains"),
+                egress_cfg.get("allowed_domains") or egress_cfg.get("domains"),
+                allow_public=bool(egress_cfg.get("allow_public", False)),
                 blocked_domains=egress_cfg.get("blocked_domains", ()),
                 direct_domains=egress_cfg.get("direct_domains", DEFAULT_DIRECT_DOMAINS),
                 ports=egress_cfg.get("ports", [80, 443]),
+                proxy_url=egress_cfg.get("proxy_url"),
                 audit_log=private / "egress-audit.jsonl",
                 on_error=host.record_tool_error,
             )))
@@ -994,13 +2405,15 @@ def run(args):
         args.limits = Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)
         args.gpu = args.gpu or bool(binding) or args.gpus > 1 or bool(args.gpu_indices)
         args.final_slots = args.final_slots if args.final_slots is not None else (2 if args.task == "kaggle" else 1)
-        contract = binding.task.gpu_contract if binding else GpuContract(args.min_free_gib, gpu_count=args.gpus)
+        contract = _resolve_gpu_contract(binding.task.gpu_contract if binding else None, args)
         resolve_worker(args.worker, contract=contract, gpu=args.gpu, ledger=ledger)
         consumer = submissions.start()
+        director_extra_env = {"GEN2_ALT_WORKER_TOKEN": alt_worker_token} if alt_worker_token else None
+        runner = None
         try:
             with thin_box_sockets(sockets, args.worker) as (worker_sockets, tunnel):
                 runner = Runner(host, docker, args.task, pi, worker_sockets, tunnel, args, mounts, ledger=ledger,
-                                gpu_contract=contract)
+                                gpu_contract=contract, stop_event=stop_event, extra_env=director_extra_env)
                 result = runner.run(t0)
             closeout = None
             if bridge:
@@ -1013,6 +2426,7 @@ def run(args):
                     final_slots=args.final_slots,
                     submission_end=submission_end,
                     allow_test_account_final=allow_test_account_final,
+                    stop_event=stop_event,
                 )
             if args.dry_run and result["reason"].startswith("t0_fallback"):
                 raise RuntimeError("Traffic Docker fixture did not deliver a candidate")
@@ -1022,12 +2436,485 @@ def run(args):
                 summary["closeout"] = closeout
             return summary
         finally:
-            join_timeout = platform_consumer_join_timeout(bridge)
+            join_timeout = 10.0 if stop_event.is_set() else platform_consumer_join_timeout(bridge)
             submissions.stopped.set()
             consumer.join(timeout=join_timeout)
-            if not consumer.is_alive():
+            cname = getattr(runner, "name", None) or getattr(host, "container", None)
+            if not cname and state_path.is_file():
+                with suppress(Exception):
+                    cname = read_object(state_path, "thin run state").get("container_name")
+            cleaned = _verify_container_stopped_and_removed(docker, cname)
+            if not consumer.is_alive() and state_path.is_file():
                 state = read_object(state_path, "thin run state")
-                write_object(state_path, {**state, "writer_exited_at": time.time()})
+                write_object(
+                    state_path,
+                    {
+                        **state,
+                        "box_stopped": bool(cleaned),
+                        "container_name": None if cleaned else cname,
+                        "container_id": None if cleaned else state.get("container_id"),
+                        "writer_exited_at": time.time(),
+                    },
+                )
+
+
+def preflight_only(args, *, clock=time.time) -> dict:
+    """Strictly read-only launch preflight (no Docker, no GPU lease, no disk state mutation, no secrets)."""
+    profile = getattr(args, "_profile", None)
+    errors: list[str] = []
+    warnings: list[str] = list(profile.get("warnings", ())) if isinstance(profile, dict) else []
+    now = float(clock())
+    schema_version = PROFILE_SCHEMA_VERSION if profile is not None else "gen2-launch-policy/v1"
+    line = profile["line"] if profile is not None else ("kaggle-live" if args.task == "kaggle" else args.task)
+
+    task = None
+    binding = None
+    judge_config: dict = {}
+    rules = ""
+    budget_config: dict = {}
+    seed_artifact = "candidate"
+    entry = ""
+    research_end = now + max(1, int(args.seconds) - int(args.seal_buffer))
+    submission_end = now + int(args.seconds)
+    mounted_readonly: list[dict] = []
+    excluded_carryover: list[str] = []
+
+    if args.task == "kaggle":
+        if args.mode != "live":
+            errors.append("Kaggle launch requires mode='live'")
+        if not args.kaggle_contract:
+            errors.append("missing kaggle_contract path")
+        else:
+            try:
+                raw_contract = load_contract(private_file(args.kaggle_contract))
+                task = KaggleTask(**raw_contract)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                errors.append(f"kaggle_contract invalid: {exc}")
+        if args.platform_config:
+            try:
+                judge_config = read_object(private_file(args.platform_config), "platform config")
+            except (OSError, ValueError, TypeError) as exc:
+                errors.append(f"platform_config invalid: {exc}")
+        if args.rules:
+            try:
+                rules = Path(private_file(args.rules)).read_text(encoding="utf-8")
+                if not rules.strip():
+                    errors.append("rules file is empty")
+            except (OSError, ValueError) as exc:
+                errors.append(f"rules invalid: {exc}")
+        else:
+            errors.append("Kaggle requires frozen competition rules")
+    else:
+        try:
+            case = args.judge_case.resolve(strict=True)
+            _lock, source, _ = traffic.contract(case)
+            seed_artifact = "candidate" if source.t0_artifact.is_dir() else source.t0_artifact.name
+            entry = source.t0_entry
+            rules = traffic.task_briefing(case)
+            mounted_readonly.append({
+                "container_path": "/development",
+                "host_path": str((case / "development/data").resolve()),
+                "kind": "public_data",
+            })
+            mounted_readonly.append({
+                "container_path": "/inputs/CANDIDATE_CONTRACT.md",
+                "host_path": str((case / "CANDIDATE_CONTRACT.md").resolve()),
+                "kind": "contract",
+            })
+            budget_config = fixture_budget() if args.dry_run else (
+                read_object(private_file(args.model_budget), "model budget") if args.model_budget else {}
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"traffic setup invalid: {exc}")
+
+    try:
+        controls = resolve_launch_controls(args, task=task)
+    except (OSError, ValueError, TypeError) as exc:
+        return redact_policy_for_output({
+            "ok": False,
+            "errors": [*errors, str(exc)],
+            "warnings": warnings,
+            "schema_version": schema_version,
+            "line": line,
+            "purity_tag": profile["purity_tag"] if profile is not None else None,
+            "resolved_policy": None,
+            "mounted_readonly_files": [],
+            "opening_md_preview": None,
+        })
+
+    sp_ctrl = controls["startpoint"]
+    nr_ctrl = controls["network_research"]
+    sub_ctrl = controls["submission"]
+    is_resume = bool(sp_ctrl["mode"] == "resume" or getattr(args, "resume", False))
+
+    frozen_doc: dict | None = None
+    frozen_run_state: dict | None = None
+    frozen_opening_text: str | None = None
+    if is_resume:
+        resume_dir = Path(sp_ctrl["resume_run_dir"]) if sp_ctrl.get("resume_run_dir") else args.run_dir
+        if resume_dir is None:
+            errors.append("resume requires run_dir or startpoint.resume_run_dir")
+        else:
+            resume_priv = Path(args.state_root) / identifier(Path(resume_dir).name)
+            priv_receipt = resume_priv / "LAUNCH_POLICY.json"
+            if not priv_receipt.is_file():
+                errors.append(f"resume LAUNCH_POLICY.json not found: {priv_receipt}")
+            else:
+                try:
+                    frozen_doc = read_object(priv_receipt, "frozen launch policy")
+                except (OSError, ValueError) as exc:
+                    errors.append(f"resume LAUNCH_POLICY.json invalid: {exc}")
+            run_json = resume_priv / "RUN.json"
+            if run_json.is_file():
+                try:
+                    frozen_run_state = read_object(run_json, "frozen run state")
+                    if frozen_run_state.get("phase") == "sealed":
+                        errors.append("resume target run is already sealed")
+                    if frozen_run_state.get("research_end") is not None:
+                        research_end = float(frozen_run_state["research_end"])
+                    if frozen_run_state.get("submission_end") is not None:
+                        submission_end = float(frozen_run_state["submission_end"])
+                except (OSError, ValueError, TypeError) as exc:
+                    errors.append(f"resume RUN.json invalid: {exc}")
+            frozen_opening_file = Path(resume_dir) / "public-config" / "OPENING.md"
+            if frozen_opening_file.is_file():
+                try:
+                    frozen_opening_text = frozen_opening_file.read_text(encoding="utf-8")
+                except OSError:
+                    frozen_opening_text = None
+
+    # Validate explicit worker against effective GPU contract (read-only, shared with run())
+    try:
+        pre_gpu = bool(args.gpu or args.task == "kaggle" or args.gpus > 1 or args.gpu_indices)
+        gpu_contract = _resolve_gpu_contract(task.gpu_contract if task is not None else None, args)
+        if args.worker != "auto":
+            resolve_worker(args.worker, contract=gpu_contract, gpu=pre_gpu)
+        if args.worker != "gpu16" and args.run_dir and not Path(args.run_dir).resolve().is_relative_to(DISK4):
+            errors.append("remote workspaces must be on shared disk4")
+    except (OSError, ValueError, KeyError) as exc:
+        errors.append(f"worker/gpu check failed: {exc}")
+
+    if task is not None:
+        sub_ban_reason = _contract_forbids_platform_submission(task, rules_path=args.rules, rules_text=rules)
+        if sub_ban_reason is not None and (sub_ctrl["effective_enabled"] or sub_ctrl.get("enabled") or getattr(args, "enable_platform", False)):
+            errors.append(f"platform_submissions_disabled_by_contract: {sub_ban_reason}")
+        ordered_accounts = list(sub_ctrl["accounts"]) if (sub_ctrl["effective_enabled"] and sub_ban_reason is None) else []
+        if sub_ctrl["effective_enabled"] and sub_ban_reason is None and not args.platform_config:
+            errors.append("platform_config is required when submission is enabled")
+        if ordered_accounts:
+            try:
+                updated_dict = _apply_account_order_to_task_dict(
+                    asdict(task),
+                    ordered_accounts,
+                    judge_config=judge_config,
+                    allow_main_account_explicit_ack=bool(sub_ctrl.get("allow_main_account_explicit_ack", False)),
+                )
+                task = KaggleTask(**updated_dict)
+            except (OSError, ValueError, TypeError) as exc:
+                errors.append(str(exc))
+        try:
+            # Strictly read-only private directory check (never calls mkdir!)
+            binding = task.binding(validate_private=private_directory_readonly)
+            check_deployment_parity(binding)
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append(f"task binding/parity failed: {exc}")
+        if args.pi_api is not None and args.pi_api != task.pi_api:
+            errors.append(f"pi_api mismatch: {args.pi_api!r} != contract {task.pi_api!r}")
+        else:
+            args.pi_api = task.pi_api
+        if args.auth_mode != task.auth_mode:
+            errors.append(f"auth_mode mismatch: profile/CLI auth_mode={args.auth_mode!r} != contract auth_mode={task.auth_mode!r}")
+        try:
+            budget_config = _apply_profile_budget_caps(dict(task.model_budget), args)
+        except (ValueError, TypeError) as exc:
+            errors.append(f"budget cap invalid: {exc}")
+            budget_config = dict(task.model_budget)
+        model_info = budget_config.get("pricing") or {}
+        if getattr(args, "model", None) and model_info.get("model") and args.model != model_info["model"]:
+            errors.append(f"model mismatch: {args.model!r} != contract/budget {model_info['model']!r}")
+        if frozen_run_state is None:
+            round_submission_end = min(task.submission_end, now + int(args.seconds))
+            effective_seal = max(int(args.seal_buffer), int(task.seal_buffer_sec))
+            research_end = min(task.research_end, round_submission_end - effective_seal)
+            submission_end = round_submission_end
+        if now >= research_end and not is_resume:
+            errors.append("research deadline already passed")
+        try:
+            t0_source, _isolated_clean = _enforce_kaggle_greenfield_seed(sp_ctrl, binding, warnings=warnings)
+        except (OSError, ValueError) as exc:
+            t0_source = None
+            errors.append(f"startpoint invalid: {exc}")
+        if t0_source is not None:
+            if not t0_source.exists():
+                errors.append(f"startpoint path not found: {t0_source}")
+            else:
+                seed_artifact = "candidate" if t0_source.is_dir() else t0_source.name
+        entry = task.t0_entry
+        raw_readonly, excluded_carryover = _resolve_kaggle_readonly_mounts(
+            task.readonly or {},
+            sp_ctrl,
+            frozen_policy_doc=frozen_doc,
+        )
+        args._effective_readonly_mounts = {
+            k: (str(Path(v).resolve()) if Path(v).exists() else str(v))
+            for k, v in sorted(raw_readonly.items())
+        }
+        try:
+            run_p = Path(args.run_dir).resolve() if args.run_dir else None
+            priv_p = (Path(args.state_root) / identifier(run_p.name)).resolve() if run_p is not None else None
+            _validate_public_mount_paths(raw_readonly, run_p, priv_p, box=None)
+        except (OSError, ValueError) as exc:
+            errors.append(f"readonly mount invalid: {exc}")
+        for key, src in sorted(raw_readonly.items()):
+            src_path = Path(src)
+            if not src_path.exists():
+                errors.append(f"readonly mount {key!r} does not exist: {src}")
+            mounted_readonly.append({
+                "container_path": f"/inputs/{key}",
+                "host_path": str(src_path.resolve()) if src_path.exists() else str(src),
+                "kind": "public_data",
+            })
+        if sub_ctrl["effective_enabled"] and judge_config.get("accounts_file"):
+            acct_file = Path(judge_config["accounts_file"])
+            if not acct_file.is_file():
+                errors.append(f"accounts_file not found: {acct_file}")
+            else:
+                try:
+                    acct_doc = read_object(private_file(acct_file), "GPU16 Kaggle account profiles")
+                    profiles_map = {str(k).lower(): v for k, v in (acct_doc.get("accounts") or {}).items()}
+                    for acct in ordered_accounts:
+                        if acct not in profiles_map:
+                            errors.append(f"account {acct!r} missing from accounts_file")
+                        else:
+                            tf = Path(profiles_map[acct].get("token_file") or "")
+                            if not tf.is_absolute() or not tf.is_file():
+                                errors.append(f"token_file missing for account {acct!r}")
+                except (OSError, ValueError, TypeError) as exc:
+                    errors.append(f"accounts_file check failed: {exc}")
+    else:
+        try:
+            budget_config = _apply_profile_budget_caps(budget_config, args)
+        except (ValueError, TypeError) as exc:
+            errors.append(f"budget cap invalid: {exc}")
+
+    # Validate L1 search env file existence & contract online_tools authorization (read-only, zero key values emitted)
+    l1_ctrl = nr_ctrl["l1_search"]
+    if l1_ctrl["enabled"]:
+        if l1_ctrl.get("contract_allows_web_search") is False:
+            warnings.append("l1_search.enabled=true but frozen contract online_tools does not authorize web_search; L1 search forced OFF")
+        elif not l1_ctrl.get("search_env_file"):
+            warnings.append("l1_search.enabled=true but search_env_file is not set; L1 search will be inactive")
+        elif not Path(l1_ctrl["search_env_file"]).is_file():
+            errors.append(f"search_env_file not found: {l1_ctrl['search_env_file']}")
+    # Validate gateway env files existence (read-only, zero key values emitted)
+    if args.auth_mode == "gateway" and not getattr(args, "dry_run", False):
+        if not args.gateway_env_file or not Path(args.gateway_env_file).is_file():
+            errors.append(f"gateway_env_file not found: {args.gateway_env_file}")
+    if args.subagent_upstream == "gateway":
+        if not args.subagent_gateway_env or not Path(args.subagent_gateway_env).is_file():
+            errors.append(f"subagent_gateway_env not found: {args.subagent_gateway_env}")
+
+    # Validate TREE & DEV_BRIEF_NEXT paths (including Traffic built-in DEV_BRIEF.md parity with run())
+    has_tree = False
+    if sp_ctrl["tree_enabled"]:
+        if not sp_ctrl.get("tree_path"):
+            warnings.append("startpoint.tree_enabled=true but tree_path is unset")
+        elif not Path(sp_ctrl["tree_path"]).is_file():
+            errors.append(f"tree_path not found: {sp_ctrl['tree_path']}")
+        else:
+            has_tree = True
+    has_dev_brief = False
+    dev_brief_host_path: str | None = None
+    if args.task == "traffic":
+        candidate_brief = args.dev_brief if args.dev_brief else (args.judge_case.resolve() / "DEV_BRIEF.md")
+        if candidate_brief and Path(candidate_brief).is_file():
+            has_dev_brief = True
+            dev_brief_host_path = str(Path(candidate_brief).resolve())
+    elif sp_ctrl.get("dev_brief_next_path"):
+        try:
+            validated_brief = validate_dev_brief_next_path(sp_ctrl["dev_brief_next_path"])
+            if validated_brief:
+                if not Path(validated_brief).is_file():
+                    errors.append(f"dev_brief_next_path not found: {validated_brief}")
+                else:
+                    has_dev_brief = True
+                    dev_brief_host_path = str(Path(validated_brief).resolve())
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    # Resolve model, vision, subagent, skills, extensions (read-only)
+    model_doc = budget_config.get("pricing") if isinstance(budget_config, dict) else {}
+    if not isinstance(model_doc, dict):
+        model_doc = {}
+    subagent_model, subagent_thinking, _extra_models, subagent_extensions = resolve_subagent_config(args, budget_config)
+    resolved_vision = resolve_vision(args, model_doc, binding, subagent_model=subagent_model)
+    subagent_route = None
+    if subagent_model and args.subagent_upstream == "gateway" and model_doc.get("model"):
+        try:
+            subagent_route = resolve_subagent_upstream(
+                args, budget_config, primary_model=model_doc["model"], subagent_model=subagent_model,
+                run_id=Path(args.run_dir).name if args.run_dir else "preflight",
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+    public_research_allowed = bool(controls.get("public_research_allowed", False))
+    alt_worker_route = resolve_alt_worker_route(
+        controls, run_id=Path(args.run_dir).name if args.run_dir else "preflight", warnings=warnings,
+    )
+    if alt_worker_route is None and (controls.get("alt_worker") or {}).get("enabled"):
+        controls["alt_worker"] = {
+            **controls["alt_worker"],
+            "enabled": False,
+            "disabled_reason": "alt_worker_key_invalid",
+        }
+    if alt_worker_route is not None:
+        if not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
+            subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
+    try:
+        resolved_skills = resolve_skill_paths(
+            args.skill,
+            default_skills_dir=args.default_skills_dir,
+            use_default_skills=not args.no_default_skills,
+            include_public_research=public_research_allowed,
+        )
+    except (OSError, ValueError) as exc:
+        errors.append(f"skills invalid: {exc}")
+        resolved_skills = ()
+    using_skills_v2 = is_using_skills_v2(resolved_skills)
+    write_gm_memo = not using_skills_v2
+    goal_text = load_goal_text(using_skills_v2)
+    has_prior_art = bool(public_research_allowed and DEFAULT_PRIOR_ART_DIR.is_dir())
+    runtime_extensions = resolve_runtime_extensions()
+    all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
+    ext_container_paths = tuple(
+        str(Path(raw).resolve()) if Path(raw).resolve().is_relative_to(DISK4 / "runtimes")
+        else f"/inputs/pi-extensions/{Path(raw).name}"
+        for raw in all_ext_sources
+    )
+
+    has_search = bool(l1_ctrl["effective_enabled"])
+    has_egress = bool(nr_ctrl["l2_egress"]["enabled"])
+    egress_allow_public = bool(nr_ctrl["l2_egress"].get("allow_public", False))
+    has_dr = bool(nr_ctrl["l3_dr"]["effective_enabled"])
+    has_fetch = bool((nr_ctrl.get("fetch") or {}).get("enabled", False))
+    has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
+    has_assets = bool(args.mode == "live")
+    has_platform = bool((binding is not None or task is not None) and sub_ctrl["effective_enabled"])
+    alt_worker_info = (
+        (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
+        if alt_worker_route is not None
+        else None
+    )
+
+    # Readonly files manifest
+    mounted_readonly.append({"container_path": "/inputs/gen2/OPENING.md", "host_path": "<generated>", "kind": "opening"})
+    if write_gm_memo:
+        mounted_readonly.append({"container_path": "/inputs/gen2/GM_MEMO.md", "host_path": "<generated>", "kind": "gm_memo"})
+    mounted_readonly.append({"container_path": "/inputs/gen2/models.json", "host_path": "<generated>", "kind": "pi_config"})
+    mounted_readonly.append({"container_path": "/inputs/gen2/settings.json", "host_path": "<generated>", "kind": "pi_config"})
+    if has_tree:
+        mounted_readonly.append({
+            "container_path": "/inputs/gen2/TREE.md",
+            "host_path": str(Path(sp_ctrl["tree_path"]).resolve()),
+            "kind": "tree",
+        })
+    if has_dev_brief and dev_brief_host_path:
+        mounted_readonly.append({
+            "container_path": "/inputs/gen2/DEV_BRIEF.md",
+            "host_path": dev_brief_host_path,
+            "kind": "dev_brief_next" if args.task == "kaggle" else "dev_brief",
+        })
+    mounted_readonly.append({"container_path": "/inputs/gen2/inbox", "host_path": "<run>/inbox", "kind": "inbox"})
+    if has_dr:
+        mounted_readonly.append({"container_path": "/inputs/gen2/dr", "host_path": "<run>/dr", "kind": "deep_research"})
+    if has_prior_art:
+        mounted_readonly.append({
+            "container_path": "/inputs/tools/prior-art",
+            "host_path": str(DEFAULT_PRIOR_ART_DIR.resolve()),
+            "kind": "prior_art",
+        })
+    for idx, sk in enumerate(resolved_skills):
+        mounted_readonly.append({
+            "container_path": f"/inputs/skills/{idx:02d}-{sk.name}/SKILL.md",
+            "host_path": str(sk),
+            "kind": "skill",
+        })
+    for src, cpath in zip(all_ext_sources, ext_container_paths):
+        mounted_readonly.append({
+            "container_path": cpath,
+            "host_path": str(Path(src).resolve()),
+            "kind": "pi_extension",
+        })
+
+    resolved_policy = build_launch_policy(
+        args,
+        resolved_vision=resolved_vision,
+        resolved_skills=resolved_skills,
+        subagent_model=subagent_model,
+        subagent_thinking=subagent_thinking,
+        extensions=ext_container_paths,
+        subagent_route=subagent_route,
+        controls=controls,
+    )
+    resolved_policy["excluded_carryover_mounts"] = excluded_carryover
+    resolved_policy["timing_budget"] = {
+        "seconds": int(args.seconds),
+        "seal_buffer": int(args.seal_buffer),
+        "score_timeout": int(args.score_timeout),
+        "delivery_timeout": int(args.delivery_timeout),
+        "final_slots": int(resolved_policy["final_slots"]),
+        "eval_concurrency": int(args.eval_concurrency),
+        "early_finish": args.early_finish,
+        "research_end": round(research_end, 3),
+        "submission_end": round(submission_end, 3),
+    }
+
+    # On resume preflight, verify LAUNCH_POLICY.json drift read-only
+    if is_resume and frozen_doc is not None:
+        try:
+            compare_policy = {k: v for k, v in resolved_policy.items() if k not in ("excluded_carryover_mounts", "timing_budget")}
+            validate_resume_policy(frozen_doc, compare_policy)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+
+    if is_resume and frozen_opening_text is not None:
+        opening_preview = frozen_opening_text
+    else:
+        opening_preview = render_run_opening(
+            rules=rules,
+            deadline=research_end,
+            has_tree=has_tree,
+            has_platform=has_platform,
+            artifact=seed_artifact,
+            entry=entry or "candidate",
+            has_gm_memo=write_gm_memo,
+            has_dev_brief=has_dev_brief,
+            subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
+            has_async_runtime=bool(runtime_extensions),
+            early_finish=args.early_finish,
+            has_search=has_search,
+            has_fetch=has_fetch,
+            has_paper=has_paper,
+            has_assets=has_assets,
+            has_prior_art=has_prior_art,
+            has_dr=has_dr,
+            has_egress=has_egress,
+            egress_allow_public=egress_allow_public,
+            goal_text=goal_text,
+            alt_worker_info=alt_worker_info,
+        )
+
+    return redact_policy_for_output({
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "schema_version": schema_version,
+        "line": line,
+        "purity_tag": sp_ctrl["purity_tag"],
+        "resolved_policy": resolved_policy,
+        "mounted_readonly_files": mounted_readonly,
+        "opening_md_preview": opening_preview,
+    })
 
 
 def relay_only(args):
@@ -1053,6 +2940,10 @@ def relay_only(args):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", type=Path, default=None,
+                        help="Path to declarative gen2-profile/v1 JSON launch profile")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="Run full read-only preflight validation and print sanitized JSON (no container/GPU/disk mutations)")
     parser.add_argument("--task", choices=("traffic", "kaggle"), default="traffic")
     parser.add_argument("--mode", choices=("live", "replay"), default="replay")
     parser.add_argument("--run-dir", type=Path)
@@ -1088,8 +2979,11 @@ def build_parser():
                         help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
     parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")
     parser.add_argument("--final-slots", type=int, default=None, help="Max distinct artifact final selection slots (default: 2 kaggle, 1 traffic)")
-    parser.add_argument("--dr-max-per-run", "--max-dr-per-run", dest="max_dr_per_run", type=int, default=DEFAULT_MAX_DR_PER_RUN,
-                        help="Max logical Deep Research jobs per run (default: 10)")
+    parser.add_argument("--dr-max-per-run", "--max-dr-per-run", dest="max_dr_per_run", type=int, default=LIVE_DEFAULT_MAX_DR_PER_RUN,
+                        help="Max logical Deep Research jobs per run (default: 2)")
+    parser.add_argument("--dr-default-provider", default=LIVE_DEFAULT_DR_PROVIDER,
+                        choices=("auto", "both", "chatgpt", "gemini", "chatgpt_dr", "gemini_dr", "chatgpt_pro"),
+                        help="Default Deep Research provider when agent uses --provider auto (default: chatgpt)")
     parser.add_argument("--dr-max-per-day", "--max-dr-per-day", dest="max_dr_per_day", type=int, default=DEFAULT_MAX_DR_PER_DAY,
                         help="Max logical Deep Research jobs per UTC day across runs (default: 50)")
     parser.add_argument("--dr-timeout", type=float, default=DEFAULT_JOB_TIMEOUT_SEC,
@@ -1098,6 +2992,8 @@ def build_parser():
                         help="Minimum seconds before research_end required to start Deep Research (default: 600.0)")
     parser.add_argument("--dr-health-url", default=DEFAULT_GATEWAY_HEALTH_URL,
                         help="Deep Research gateway /health endpoint URL (default: http://127.0.0.1:18795/health)")
+    parser.add_argument("--disable-dr", action="store_true",
+                        help="Explicitly disable L3 Deep Research (use DisabledDRAdapter without touching /health)")
     parser.add_argument("--web-research-bin", type=Path, default=DEFAULT_WEB_RESEARCH_BIN)
     parser.add_argument("--note", nargs="+", metavar="RUN_DIR_OR_ID [TEXT]",
                         help="Append a live steering owner note to a running Gen 2 box without restart")
@@ -1135,12 +3031,18 @@ def build_parser():
                         help="Preconfigured Pi subagent profile name (default: sol-worker)")
     parser.add_argument("--no-subagent", action="store_true",
                         help="Disable Pi subagent extension even if model_budget specifies subagent_model")
+    parser.add_argument("--alt-worker", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable/disable Director-only heterogeneous advisor alt-worker (claude-fable-5-2; default: on in live mode, off in replay/research)")
+    parser.add_argument("--alt-worker-max-calls", type=int, default=DEFAULT_ALT_WORKER_MAX_CALLS,
+                        help="Hard per-run call cap for alt-worker (default: 3)")
+    parser.add_argument("--alt-worker-key-file", default=DEFAULT_ALT_WORKER_KEY_FILE,
+                        help="Path to single-line Phanthy local API key file")
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--skill", type=Path, action="append", default=[])
     parser.add_argument("--no-default-skills", action="store_true",
-                        help="Disable auto-loading default rsi-skills-1.0.0 core methodology skills")
+                        help="Disable auto-loading default rsi-skills-2.0.0 core methodology skills")
     parser.add_argument("--default-skills-dir", type=Path, default=DEFAULT_SKILLS_DIR,
-                        help="Override directory for default core methodology skills")
+                        help="Override directory for default core methodology skills (e.g. rsi-skills-1.0.0/skills for rollback)")
     parser.add_argument("--dev-brief", type=Path, default=None,
                         help="Optional read-only DEV_BRIEF.md path to mount at /inputs/gen2/DEV_BRIEF.md")
     parser.add_argument("--preload-asset", action="append", default=[])
@@ -1150,14 +3052,24 @@ def build_parser():
     parser.add_argument("--list-runs", action="store_true")
     parser.add_argument("--model-budget", type=Path)
     parser.add_argument("--egress-policy", type=Path)
+    parser.add_argument("--egress-allow-public", action="store_true",
+                        help="Enable L2 public egress via 17891 with private/LAN/telemetry fail-closed wall (no static allowlist)")
+    parser.add_argument("--egress-proxy-url", default=None,
+                        help="Explicit upstream HTTP(S) proxy URL for L2 egress gate (e.g. http://127.0.0.1:17891)")
     parser.add_argument("--asset-policy", type=Path)
     parser.add_argument("--search-env-file", type=Path)
     parser.add_argument("--rules", type=Path)
     parser.add_argument("--tree", type=Path)
     parser.add_argument("--tree-writeback", type=Path)
+    parser.add_argument("--no-tree-writeback", action="store_true",
+                        help="Mount TREE.md read-only without writing back scores (prevents dual-write across parallel runs)")
     parser.add_argument("--kaggle-contract", type=Path)
     parser.add_argument("--platform-config", type=Path)
     parser.add_argument("--enable-platform", action="store_true")
+    parser.add_argument("--submit-accounts", default=None,
+                        help="Ordered comma-separated Kaggle submission accounts (e.g. maqiancheng93,aodiwang)")
+    parser.add_argument("--allow-main-account-explicit-ack", action="store_true",
+                        help="Explicitly acknowledge main Kaggle account (zhitaoz) usage when included in submission accounts")
     parser.add_argument("--reconcile-platform", metavar="RUN_ID")
     parser.add_argument("--relay-socket", type=Path)
     parser.add_argument("--relay-id")
@@ -1169,7 +3081,16 @@ def build_parser():
 def parse_and_validate_args(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.gpu_indices is not None:
+    if args.profile is not None:
+        try:
+            profile = load_profile(args.profile)
+            apply_profile_to_args(args, profile)
+        except (OSError, ValueError) as exc:
+            if args.preflight_only:
+                args._profile_load_error = str(exc)
+                return parser, args
+            parser.error(str(exc))
+    if args.gpu_indices is not None and not isinstance(args.gpu_indices, tuple):
         raw_parts = [p.strip() for p in str(args.gpu_indices).split(",") if p.strip()]
         if not raw_parts or not all(p.isdecimal() for p in raw_parts):
             parser.error("--gpu-indices must be a comma-separated list of nonnegative integers")
@@ -1178,6 +3099,16 @@ def parse_and_validate_args(argv=None):
             args.gpus = len(args.gpu_indices)
         elif len(args.gpu_indices) != args.gpus:
             parser.error("--gpu-indices count must match --gpus")
+    if args.egress_proxy_url is not None:
+        try:
+            parse_proxy_url(args.egress_proxy_url)
+        except ValueError as exc:
+            if args.preflight_only:
+                args._profile_load_error = str(exc)
+                return parser, args
+            parser.error(str(exc))
+    if args.no_tree_writeback:
+        args.tree_writeback = None
     if args.gpus < 1 or args.gpus > 8:
         parser.error("--gpus must be between 1 and 8")
     if not math.isfinite(args.quota_limit) or not (0 <= args.quota_limit <= 100):
@@ -1209,6 +3140,23 @@ def main():
     parser, args = parse_and_validate_args()
     os.umask(0o077)
     try:
+        if args.preflight_only:
+            if getattr(args, "_profile_load_error", None):
+                out = {
+                    "ok": False,
+                    "errors": [args._profile_load_error],
+                    "warnings": [],
+                    "schema_version": PROFILE_SCHEMA_VERSION,
+                    "line": None,
+                    "purity_tag": None,
+                    "resolved_policy": None,
+                    "mounted_readonly_files": [],
+                    "opening_md_preview": None,
+                }
+            else:
+                out = preflight_only(args)
+            print(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))
+            raise SystemExit(0 if out["ok"] else 1)
         if args.judge_job:
             private, cid, stage = args.judge_job
             judge_job(Path(private), cid, stage)
@@ -1254,12 +3202,36 @@ def main():
                 or (args.frozen_snapshot is None and args.seconds >= 1800 and not args.dry_run)
             )
             if use_snapshot and os.environ.get("GEN2_FROZEN_SNAPSHOT_ACTIVE") != "1":
-                meta = create_host_snapshot(REPO, args.run_dir)
-                snap_dir = Path(meta["snapshot_path"])
-                env = snapshot_env(snap_dir, meta)
-                snap_script = snap_dir / "scripts/gen2_run.py"
-                proc = subprocess.run([sys.executable, "-B", str(snap_script), *sys.argv[1:]], env=env, check=False)
-                raise SystemExit(proc.returncode)
+                run_dir_resolved = Path(args.run_dir).resolve()
+                snap_root = run_dir_resolved / "_host_snapshot"
+                this_script = Path(__file__).resolve()
+                if snap_root.exists() and this_script.is_relative_to(snap_root):
+                    # Already executing from inside target _host_snapshot: NEVER delete/overwrite own source!
+                    os.environ["GEN2_FROZEN_SNAPSHOT_ACTIVE"] = "1"
+                    meta_file = snap_root / "SNAPSHOT_META.json"
+                    if meta_file.is_file() and not os.environ.get("GEN2_FROZEN_SNAPSHOT_META"):
+                        os.environ["GEN2_FROZEN_SNAPSHOT_META"] = meta_file.read_text(encoding="utf-8")
+                elif args.resume and (snap_root / "scripts/gen2_run.py").is_file():
+                    # Resume directly from the original frozen snapshot without overwriting it.
+                    meta_file = snap_root / "SNAPSHOT_META.json"
+                    meta = (
+                        json.loads(meta_file.read_text(encoding="utf-8"))
+                        if meta_file.is_file()
+                        else {"snapshot_path": str(snap_root), "reused_existing_snapshot": True}
+                    )
+                    env = snapshot_env(snap_root, meta)
+                    snap_script = snap_root / "scripts/gen2_run.py"
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os.execve(sys.executable, [sys.executable, "-B", str(snap_script), *sys.argv[1:]], env)
+                else:
+                    meta = create_host_snapshot(REPO, args.run_dir)
+                    snap_dir = Path(meta["snapshot_path"])
+                    env = snapshot_env(snap_dir, meta)
+                    snap_script = snap_dir / "scripts/gen2_run.py"
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os.execve(sys.executable, [sys.executable, "-B", str(snap_script), *sys.argv[1:]], env)
             print(json.dumps(run(args), indent=2, allow_nan=False))
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         # Never print a provider body, account file, or subprocess command containing credentials.

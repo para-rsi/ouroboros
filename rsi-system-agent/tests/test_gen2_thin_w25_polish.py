@@ -690,6 +690,7 @@ def test_b2_revocation_circuit_breaker_cost_summary_and_honest_tool_errors(tmp_p
             esock = Path(sdir) / "eg.sock"
             with serve(EgressGate(
                 esock,
+                domains=("pypi.org",),
                 denied=frozenset(),
                 resolve=lambda h, p, **kw: [(None, None, None, None, ("1.1.1.1", 0))],
                 upstream=("127.0.0.1", proxy_port),

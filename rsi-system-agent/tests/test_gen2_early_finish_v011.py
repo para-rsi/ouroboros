@@ -263,7 +263,7 @@ def test_default_allow_preserves_short_smoke_and_offline_behavior(tmp_path):
     state = read_object(private / "RUN.json", "run state")
     assert state["research_stop"] == "agent_finished"
     assert state["early_finish"] == "allow"
-    assert state["gen2_thin_version"] == "0.1.1"
+    assert state["gen2_thin_version"] == "0.1.2"
     assert "denied_then_idle_exit" not in state
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
 
@@ -442,7 +442,8 @@ def test_opening_and_continuation_prompt_decoupling_and_concurrency_guidance(tmp
     cont_deny = runner_deny._continuation_prompt(1800.0)
     assert "rsi finish" not in cont_deny
     assert "early_finish=deny is active for this run (remaining 30 min)" in cont_deny
-    assert "falsifiable structural or architectural hypothesis" in cont_deny
+    assert "/work/NOTES.md" in cont_deny and "/work/FALSIFIED.md" in cont_deny
+    assert "falsifiable structural or architectural hypothesis" not in cont_deny
 
     runner_allow, *_ = _make_runner_env(tmp_path / "c-allow", [], early_finish="allow")
     cont_allow = runner_allow._continuation_prompt(1800.0)
@@ -475,7 +476,7 @@ def test_deny_then_3_empty_exits_marks_denied_then_idle_exit_in_run_json(tmp_pat
     assert state["denied_then_idle_exit"] is True
     assert state["finish_denied_count"] == 1
     assert state["finish_anchor"]["reason"] == "want to quit"
-    assert state["gen2_thin_version"] == "0.1.1"
+    assert state["gen2_thin_version"] == "0.1.2"
     assert state["early_finish"] == "deny"
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
     assert (run_dir / "FINISH_ANCHOR.json").is_file()
@@ -574,7 +575,7 @@ def test_deny_preserves_priority_of_deadline_budget_tunnel_and_inflight_drain(tm
 
 
 def test_version_and_async_runtime_hash_match_v010_baseline():
-    assert GEN2_THIN_VERSION == "0.1.1"
+    assert GEN2_THIN_VERSION == "0.1.2"
     hashes = pi_extensions_sha256((ASYNC_RUNTIME_EXTENSION,))
     assert hashes["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
 

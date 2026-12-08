@@ -145,7 +145,10 @@ class KaggleProcess:
                  runner=subprocess.run, direct_zip_submit_timeout=300, csv_submit_timeout=120,
                  create_dataset_timeout=_CREATE_DATASET_TIMEOUT_SECONDS,
                  push_kernel_timeout=_PUSH_KERNEL_TIMEOUT_SECONDS,
-                 default_timeout=45):
+                 default_timeout=45,
+                 allowed_accounts=None,
+                 locked_main_account='zhitaoz',
+                 allow_main_account_explicit_ack=False):
         self.python, self.research_host = Path(python), Path(research_host).resolve()
         self.accounts_file, self.outbox = Path(accounts_file), Path(outbox)
         self.selection_evidence, self.runner = selection_evidence, runner
@@ -154,6 +157,13 @@ class KaggleProcess:
         self.create_dataset_timeout = float(create_dataset_timeout)
         self.push_kernel_timeout = float(push_kernel_timeout)
         self.default_timeout = float(default_timeout)
+        self.allowed_accounts = (
+            frozenset(str(a).strip().lower() for a in allowed_accounts if str(a).strip())
+            if allowed_accounts is not None
+            else None
+        )
+        self.locked_main_account = str(locked_main_account or 'zhitaoz').strip().lower()
+        self.allow_main_account_explicit_ack = bool(allow_main_account_explicit_ack)
 
     @staticmethod
     def _cap_timeout(base, row, *keys):
@@ -177,11 +187,63 @@ class KaggleProcess:
             return self._cap_timeout(base, row, '_submit_timeout_sec', '_write_timeout_sec')
         return self.default_timeout
 
+    def _enforce_account_gate(self, account, entry=None):
+        acct = str(account or '').strip().lower()
+        if not acct:
+            raise PlatformRejected('kaggle_account_credentials_unavailable')
+        allowed = getattr(self, 'allowed_accounts', None)
+        locked_main = str(getattr(self, 'locked_main_account', 'zhitaoz') or 'zhitaoz').strip().lower()
+        explicit_ack = bool(getattr(self, 'allow_main_account_explicit_ack', False))
+        if allowed is not None and acct not in allowed:
+            raise PlatformRejected(f'kaggle_account_not_allowed:{acct}')
+        resolved_owner = acct
+        role = None
+        if isinstance(entry, dict):
+            for key in ('owner', 'username', 'kaggle_username', 'account'):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip():
+                    resolved_owner = val.strip().lower()
+                    break
+            if isinstance(entry.get('role'), str):
+                role = entry['role'].strip().lower()
+        if allowed is not None and resolved_owner not in allowed and acct not in allowed:
+            raise PlatformRejected(f'kaggle_account_not_allowed:{resolved_owner}')
+        is_main = (acct == locked_main or resolved_owner == locked_main or role == 'main')
+        if is_main and not explicit_ack:
+            raise PlatformRejected('main_account_requires_explicit_ack')
+        return resolved_owner
+
+    def _lookup_account_profile(self, account):
+        profiles = read_object(private_file(self.accounts_file), 'GPU16 Kaggle account profiles')['accounts']
+        if account in profiles:
+            return profiles[account]
+        low = str(account).strip().lower()
+        for k, v in profiles.items():
+            if str(k).strip().lower() == low:
+                return v
+        raise KeyError(account)
+
+    def resolved_owner(self, account):
+        gpu16_only()
+        self._enforce_account_gate(account)
+        try:
+            entry = self._lookup_account_profile(account)
+        except (OSError, ValueError, TypeError, KeyError):
+            raise PlatformRejected('kaggle_account_credentials_unavailable') from None
+        return self._enforce_account_gate(account, entry)
+
     def credentials(self, account):
         gpu16_only()
+        # Gate BEFORE reading accounts_file or any token_file.
+        self._enforce_account_gate(account)
         try:
-            profiles = read_object(private_file(self.accounts_file), 'GPU16 Kaggle account profiles')['accounts']
-            token_file = Path(profiles[account]['token_file'])
+            entry = self._lookup_account_profile(account)
+        except (OSError, ValueError, TypeError, KeyError):
+            raise PlatformRejected('kaggle_account_credentials_unavailable') from None
+        # Re-check resolved owner & role from frozen pool BEFORE touching token_file (defeats alias binding to main).
+        self._enforce_account_gate(account, entry)
+        try:
+            token_file = Path(entry['token_file'])
             if not token_file.is_absolute():
                 raise ValueError
             token = private_file(token_file).read_text().strip()
@@ -204,14 +266,22 @@ class KaggleProcess:
         with tempfile.TemporaryDirectory(prefix='gen2-kaggle-') as home:
             env = download_environment(inherited={'HOME': home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
             env['KAGGLE_CONFIG_DIR'] = home
+            payload_row = {k: v for k, v in row.items() if not str(k).startswith('_')} if isinstance(row, dict) else row
             if authenticated:
+                resolved_owner = self.resolved_owner(row['account'])
                 env['KAGGLE_API_TOKEN'] = self.credentials(row['account'])
+                if isinstance(payload_row, dict):
+                    payload_row = {
+                        **payload_row,
+                        'expected_owner': resolved_owner,
+                        'locked_main_account': str(getattr(self, 'locked_main_account', 'zhitaoz') or 'zhitaoz').strip().lower(),
+                        'allow_main_account_explicit_ack': bool(getattr(self, 'allow_main_account_explicit_ack', False)),
+                    }
             root = Path(__file__).resolve().parents[2]
             bootstrap = ('import runpy, sys; from pathlib import Path; '
                          'sys.path[:0] = [sys.argv[2], str(Path(sys.argv[3]) / "integrations"), sys.argv[3]]; '
                          'runpy.run_module("integrations.gen2_ops.kaggle_account", run_name="__main__")')
             command = [str(self.python), '-I', '-B', '-c', bootstrap, operation, str(self.research_host / 'src'), str(root)]
-            payload_row = {k: v for k, v in row.items() if not str(k).startswith('_')} if isinstance(row, dict) else row
             try:
                 result = self.runner(command, input=json.dumps(payload_row, allow_nan=False), env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
@@ -226,7 +296,8 @@ class KaggleProcess:
                     raise ValueError
                 if reply.get('rejection') in ('kaggle_account_identity_mismatch', 'external_source_inaccessible',
                                               'type_c_bundle_rejected', 'platform_kernel_version_changed',
-                                              'kaggle_sdk_or_research_host_unavailable'):
+                                              'kaggle_sdk_or_research_host_unavailable',
+                                              'main_account_requires_explicit_ack'):
                     raise PlatformRejected(reply['rejection'])
                 if reply.get('unavailable'):
                     raise PlatformUnavailable(str(reply['unavailable']))
@@ -416,8 +487,12 @@ def _sdk(operation, row):
                     break
     if not user:
         return {'unavailable': 'kaggle_identity_probe_unavailable'}
-    if user.lower() != str(row['account']).strip().lower():
+    expected_owner = str(row.get('expected_owner') or row['account']).strip().lower()
+    if user.lower() != expected_owner:
         return {'rejection': 'kaggle_account_identity_mismatch'}
+    locked_main = str(row.get('locked_main_account') or 'zhitaoz').strip().lower()
+    if user.lower() == locked_main and not bool(row.get('allow_main_account_explicit_ack', False)):
+        return {'rejection': 'main_account_requires_explicit_ack'}
     competition = row['competition']
 
     def reconcile():

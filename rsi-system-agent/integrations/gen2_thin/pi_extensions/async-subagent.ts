@@ -21,6 +21,7 @@ interface AgentProfile {
 	description: string;
 	tools?: string[];
 	model?: string;
+	callerScope?: string;
 	systemPrompt: string;
 	source: string;
 	filePath: string;
@@ -31,6 +32,7 @@ type AgentFrontmatter = {
 	description?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	caller_scope?: unknown;
 };
 
 type SubagentState = "running" | "completed" | "failed" | "timeout" | "stopped";
@@ -38,6 +40,7 @@ type SubagentState = "running" | "completed" | "failed" | "timeout" | "stopped";
 interface SubagentJob {
 	jobId: string;
 	agent: string;
+	isDirectorOnly: boolean;
 	model?: string;
 	tools?: string[];
 	systemPromptPath?: string;
@@ -141,6 +144,10 @@ function loadAgentsFromDir(dir: string, source: string): AgentProfile[] {
 				description: typeof frontmatter.description === "string" ? frontmatter.description.trim() : "",
 				tools: parseToolList(frontmatter.tools),
 				model: typeof frontmatter.model === "string" && frontmatter.model.trim() ? frontmatter.model.trim() : undefined,
+				callerScope:
+					typeof frontmatter.caller_scope === "string" && frontmatter.caller_scope.trim()
+						? frontmatter.caller_scope.trim()
+						: undefined,
 				systemPrompt: body.trim(),
 				source,
 				filePath,
@@ -294,6 +301,88 @@ function serializeMeta(job: SubagentJob): Record<string, unknown> {
 	};
 }
 
+function extractModelId(modelSpec: string | undefined): string | null {
+	if (!modelSpec) return null;
+	const slashIdx = modelSpec.indexOf("/");
+	const rest = slashIdx >= 0 ? modelSpec.slice(slashIdx + 1) : modelSpec;
+	const colonIdx = rest.indexOf(":");
+	const modelId = (colonIdx >= 0 ? rest.slice(0, colonIdx) : rest).trim();
+	return modelId || null;
+}
+
+function collectDirectorOnlyModelIds(profiles: Map<string, AgentProfile>): Set<string> {
+	const ids = new Set<string>();
+	for (const p of profiles.values()) {
+		if (p.callerScope === "director_only" || p.name === "alt-worker") {
+			const mid = extractModelId(p.model);
+			if (mid) ids.add(mid);
+		}
+	}
+	return ids;
+}
+
+function prepareChildAgentDir(
+	parentAgentDir: string,
+	job: SubagentJob,
+	directorOnlyModelIds: Set<string>,
+): string {
+	const childDir = path.join(job.jobDir, "agent-dir");
+	fs.mkdirSync(childDir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(childDir, 0o700);
+	} catch {
+		// best effort
+	}
+	for (const fname of ["settings.json"]) {
+		const src = path.join(parentAgentDir, fname);
+		if (fs.existsSync(src)) {
+			fs.copyFileSync(src, path.join(childDir, fname));
+		}
+	}
+	const modelsSrc = path.join(parentAgentDir, "models.json");
+	if (fs.existsSync(modelsSrc)) {
+		const doc = JSON.parse(fs.readFileSync(modelsSrc, "utf-8"));
+		const providers = doc?.providers;
+		const altToken = (process.env.GEN2_ALT_WORKER_TOKEN || "").trim();
+		if (providers && typeof providers === "object") {
+			for (const prov of Object.values(providers) as any[]) {
+				if (!prov || typeof prov !== "object" || !Array.isArray(prov.models)) continue;
+				if (!job.isDirectorOnly && directorOnlyModelIds.size > 0) {
+					const filtered = prov.models.filter(
+						(m: any) => !(m && typeof m === "object" && typeof m.id === "string" && directorOnlyModelIds.has(m.id)),
+					);
+					if (filtered.length > 0) {
+						prov.models = filtered;
+					}
+				}
+				for (const m of prov.models) {
+					if (!m || typeof m !== "object") continue;
+					const prevHeaders = m.headers && typeof m.headers === "object" ? { ...m.headers } : {};
+					delete prevHeaders["X-RSI-Alt-Token"];
+					if (job.isDirectorOnly) {
+						prevHeaders["X-RSI-Caller-Role"] = "director";
+						if (altToken) {
+							prevHeaders["X-RSI-Alt-Token"] = altToken;
+						}
+					} else {
+						prevHeaders["X-RSI-Caller-Role"] = "subagent";
+						prevHeaders["X-RSI-Subagent-Job-Id"] = job.jobId;
+					}
+					m.headers = prevHeaders;
+				}
+			}
+		}
+		const outPath = path.join(childDir, "models.json");
+		fs.writeFileSync(outPath, JSON.stringify(doc, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
+		try {
+			fs.chmodSync(outPath, 0o600);
+		} catch {
+			// best effort
+		}
+	}
+	return childDir;
+}
+
 function resolveWorkdir(
 	requested: string | undefined,
 	isolate: boolean | undefined,
@@ -376,7 +465,13 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const launchChild = (job: SubagentJob, promptText: string, timeoutSec: number) => {
+	const launchChild = (
+		job: SubagentJob,
+		promptText: string,
+		timeoutSec: number,
+		directorOnlyModelIds: Set<string> = new Set<string>(),
+	) => {
+		const childAgentDir = prepareChildAgentDir(getAgentDir(), job, directorOnlyModelIds);
 		const args: string[] = [
 			"--offline",
 			"--no-mcp",
@@ -390,7 +485,7 @@ export default function (pi: ExtensionAPI) {
 			"json",
 			"-p",
 			"--agent-dir",
-			getAgentDir(),
+			childAgentDir,
 			"--session",
 			job.sessionPath,
 		];
@@ -407,11 +502,14 @@ export default function (pi: ExtensionAPI) {
 
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
-			PI_CODING_AGENT_DIR: getAgentDir(),
+			PI_CODING_AGENT_DIR: childAgentDir,
 			PI_OFFLINE: "1",
+			GEN2_IS_SUBAGENT: "1",
+			GEN2_SUBAGENT_AGENT: job.agent,
 			GEN2_SUBAGENT_JOB_ID: job.jobId,
 			GEN2_SUBAGENT_INBOX: job.inboxPath,
 		};
+		delete env.GEN2_ALT_WORKER_TOKEN;
 		if (job.gpu !== undefined && job.gpu !== "") {
 			env.CUDA_VISIBLE_DEVICES = job.gpu;
 		}
@@ -632,6 +730,22 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			const isDirectorOnly = profile.callerScope === "director_only" || profile.name === "alt-worker";
+			const runningInsideSubagent =
+				process.env.GEN2_IS_SUBAGENT === "1" || Boolean(process.env.GEN2_SUBAGENT_JOB_ID);
+			if (isDirectorOnly && runningInsideSubagent) {
+				const errPayload = {
+					ok: false,
+					error_code: "alt_worker_director_only",
+					error: `Agent '${profile.name}' is restricted to Director only (caller_scope=director_only); subagents cannot recursively invoke it`,
+				};
+				return {
+					content: [{ type: "text", text: JSON.stringify(errPayload) }],
+					details: errPayload,
+					isError: true,
+				};
+			}
+
 			const root = resolveSubagentsRoot();
 			const jobId = `sub-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
 			const jobDir = path.join(root, jobId);
@@ -659,6 +773,7 @@ export default function (pi: ExtensionAPI) {
 			const job: SubagentJob = {
 				jobId,
 				agent: profile.name,
+				isDirectorOnly,
 				model: profile.model,
 				tools: profile.tools,
 				systemPromptPath,
@@ -687,8 +802,9 @@ export default function (pi: ExtensionAPI) {
 			};
 			jobs.set(jobId, job);
 
+			const directorOnlyModelIds = collectDirectorOnlyModelIds(profiles);
 			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
-			launchChild(job, `Task: ${params.task}`, timeoutSec);
+			launchChild(job, `Task: ${params.task}`, timeoutSec, directorOnlyModelIds);
 
 			const payload = {
 				ok: true,
@@ -715,7 +831,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Subagent Status",
 		description: "List all background subagents or inspect one subagent's live status, recent log lines, and output.",
 		parameters: StatusParams,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const tailLines = Math.max(1, Math.min(200, Math.floor(params.tail_lines ?? 20)));
 			if (params.job_id) {
 				const job = jobs.get(params.job_id);
@@ -787,7 +903,7 @@ export default function (pi: ExtensionAPI) {
 			"Send a follow-up message to an existing subagent. Resumes its saved session asynchronously if idle, " +
 			"or appends a steering note to its INBOX.md if currently running.",
 		parameters: SendParams,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const job = jobs.get(params.job_id);
 			if (!job) {
 				const diskMeta = readDiskMeta(params.job_id);
@@ -830,7 +946,8 @@ export default function (pi: ExtensionAPI) {
 
 			job.round += 1;
 			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
-			launchChild(job, params.message, timeoutSec);
+			const directorOnlyModelIds = collectDirectorOnlyModelIds(discoverProfiles(ctx.cwd));
+			launchChild(job, params.message, timeoutSec, directorOnlyModelIds);
 			const payload = {
 				ok: true,
 				job_id: job.jobId,
@@ -853,7 +970,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Subagent Stop",
 		description: "Terminate a running background subagent process group cleanly (SIGTERM -> SIGKILL after 3s).",
 		parameters: StopParams,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const job = jobs.get(params.job_id);
 			if (!job) {
 				const diskMeta = readDiskMeta(params.job_id);

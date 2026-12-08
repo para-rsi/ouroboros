@@ -166,7 +166,7 @@ class Docker:
         # Docker 29.5.3 CSV parser requires quoted device=... when passing multiple comma-separated UUIDs.
         return f'"device={",".join(uuids)}"'
 
-    def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None, model_only=False):
+    def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None, model_only=False, extra_env=None):
         if model_only and lease is not None:
             raise ValueError("model_only container must be CPU-only with lease=None")
         tmp_dir, var_tmp = self.ensure_scratch_tmp(scratch)
@@ -216,6 +216,10 @@ class Docker:
                 "-e", f"MKL_NUM_THREADS={blas_threads}"]
         if model_only:
             args.extend(("-e", "GEN2_MODEL_ONLY=1"))
+        if extra_env:
+            for k, v in extra_env.items():
+                if isinstance(k, str) and k and isinstance(v, str):
+                    args.extend(("-e", f"{k}={v}"))
         if lease:
             if self.image_profile != "vllm":
                 source = self.resolve_cuda_source()

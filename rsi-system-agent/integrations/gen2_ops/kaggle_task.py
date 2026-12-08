@@ -183,6 +183,9 @@ class KaggleTask:
     inference_budget_sec: float | None = None
     direct_zip: dict | None = None
     t0_dev_score: float | None = None
+    platform_submissions_disabled: bool = False
+    online_submit_allowed: bool | None = None
+    platform_submissions_disabled_reason: str | None = None
 
     def __post_init__(self):
         identifier(self.competition)
@@ -200,6 +203,11 @@ class KaggleTask:
                 'invalid explicit live tools')
         require(bool(self.type_c) == (self.type == 'type_c'), 'Type C requires a staged smoke contract')
         require(bool(self.direct_zip) == (self.type == 'direct_zip'), 'Direct ZIP requires a direct_zip contract')
+        require(type(self.platform_submissions_disabled) is bool, 'platform_submissions_disabled must be a boolean')
+        if self.online_submit_allowed is not None:
+            require(type(self.online_submit_allowed) is bool, 'online_submit_allowed must be a boolean or null')
+        if self.platform_submissions_disabled_reason is not None:
+            require(isinstance(self.platform_submissions_disabled_reason, str), 'platform_submissions_disabled_reason must be a string')
         if self.t0_dev_score is not None:
             require(type(self.t0_dev_score) in (int, float) and isfinite(self.t0_dev_score), 'invalid t0_dev_score')
         if isinstance(self.direct_zip, dict) and self.direct_zip.get('t0_dev_score') is not None:
@@ -210,6 +218,10 @@ class KaggleTask:
                     'fixed split is required for csv and type_c tasks')
         self.accounts
         self.gpu_contract
+
+    @property
+    def platform_submissions_allowed(self) -> bool:
+        return (not bool(self.platform_submissions_disabled)) and (self.online_submit_allowed is not False)
 
     @property
     def accounts(self):

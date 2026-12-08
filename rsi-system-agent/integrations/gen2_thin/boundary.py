@@ -51,6 +51,17 @@ def private_directory(path):
     return path
 
 
+def private_directory_readonly(path):
+    """Read-only private directory check for --preflight-only: never creates directories."""
+    path = local_private(path)
+    if not path.is_dir():
+        raise ValueError(f"GPU16 private directory not found: {path}")
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("GPU16 private directory must be owned by the runner with mode 0700")
+    return path
+
+
 def disjoint(*paths):
     roots = [Path(path).resolve() for path in paths]
     for i, root in enumerate(roots):

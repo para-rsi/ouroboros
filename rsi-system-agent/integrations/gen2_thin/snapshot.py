@@ -92,8 +92,23 @@ def create_host_snapshot(repo_root: Path, run_dir: Path, *, now: float | None = 
     """Snapshot runner code into <run_dir>/_host_snapshot/ without mutating repo_root."""
     repo_root = Path(repo_root).resolve()
     run_dir = Path(run_dir).resolve()
-    run_dir.mkdir(parents=True, exist_ok=True)
     dest = run_dir / "_host_snapshot"
+    if dest.exists() and (repo_root == dest or repo_root.is_relative_to(dest)):
+        meta_path = dest / "SNAPSHOT_META.json"
+        if meta_path.is_file():
+            try:
+                existing = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    return existing
+            except (OSError, ValueError):
+                pass
+        return {
+            "snapshot_path": str(dest),
+            "source_repo": str(repo_root),
+            "tree_sha256": _snapshot_tree_sha256(dest),
+            "reused_existing_snapshot": True,
+        }
+    run_dir.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         remove_snapshot(dest)
 

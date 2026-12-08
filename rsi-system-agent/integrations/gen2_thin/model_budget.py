@@ -210,7 +210,8 @@ class RequestBudget:
                  account_max_cost_usd, account_max_in_flight, max_in_flight, pricing,
                  fallback_account=None, fallback_account_max_cost_usd=None,
                  subagent_account=None, subagent_account_max_cost_usd=None,
-                 allowed_models=None, subagent_model=None):
+                 alt_worker_account=None, alt_worker_account_max_cost_usd=None,
+                 allowed_models=None, subagent_model=None, alt_worker_model=None):
         self.path, self.run_id, self.deadline = path, run_id, deadline
         pricing_doc = dict(pricing)
         extra_allowed = list(pricing_doc.get("allowed_models") or ())
@@ -222,6 +223,10 @@ class RequestBudget:
             if not isinstance(subagent_model, str):
                 raise ValueError("subagent_model must be a string")
             extra_allowed.append(subagent_model)
+        if alt_worker_model:
+            if not isinstance(alt_worker_model, str):
+                raise ValueError("alt_worker_model must be a string")
+            extra_allowed.append(alt_worker_model)
         if extra_allowed:
             deduped = []
             for m in extra_allowed:
@@ -236,7 +241,10 @@ class RequestBudget:
             self.account_limit[fallback_account] = micro(fallback_account_max_cost_usd)
         if subagent_account:
             self.account_limit[subagent_account] = micro(subagent_account_max_cost_usd)
+        if alt_worker_account:
+            self.account_limit[alt_worker_account] = micro(alt_worker_account_max_cost_usd)
         self.account, self.fallback_account, self.subagent_account = account, fallback_account, subagent_account
+        self.alt_worker_account = alt_worker_account
         self.account_in_flight = account_max_in_flight
         if not all(type(n) is int and n > 0 for n in (max_requests, max_in_flight, account_max_in_flight)):
             raise ValueError("request and in-flight limits must be positive integers")
