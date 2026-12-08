@@ -365,6 +365,8 @@ class KaggleBridge:
         else:
             row.pop(operation + '_next_retry_at', None)
         row.pop('blocked_reason', None)
+        if operation == 'create_dataset':
+            row.pop('last_create_dataset_error', None)
         write_object(path, row)
         return self._call_tracked(operation, self._write_payload(row, operation))
 

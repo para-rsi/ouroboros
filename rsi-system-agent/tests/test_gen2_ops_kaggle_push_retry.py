@@ -1377,3 +1377,217 @@ def test_codex_review_c7_c8_and_general_items(tmp_path, monkeypatch):
     assert closeout["final_action"] == "existing_final_failed"
     assert closeout["final_submit_enqueued"] is False
     assert closeout["final_error"] == "kernel_push_exhausted_no_version"
+
+
+def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existing(monkeypatch):
+    from requests.exceptions import HTTPError
+
+    if RESEARCH_HOST.is_dir():
+        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
+
+    def _make_403():
+        err = HTTPError("403 Client Error: Forbidden")
+        err.response = SimpleNamespace(
+            status_code=403,
+            text='{"error":{"code":403,"message":"Permission \'datasets.get\' was denied","status":"PERMISSION_DENIED"}}',
+        )
+        return err
+
+    class _Base403CreateApi:
+        CONFIG_NAME_USER = "username"
+
+        def __init__(self, ref="lilac1996/gen2-new-private-assets", list_fn=None):
+            self.ref = ref
+            self.list_fn = list_fn
+            self.create_calls = 0
+
+        def get_config_value(self, _k):
+            return "lilac1996"
+
+        def dataset_status(self, _ref):
+            raise _make_403()
+
+        def dataset_list_with_response(self, **kw):
+            return self.list_fn(**kw)
+
+        def dataset_create_new(self, folder, **_kw):
+            found = True
+            try:
+                self.dataset_status(self.ref)
+            except HTTPError:
+                found = False
+            if found:
+                return SimpleNamespace(error="already exists", id=0)
+            self.create_calls += 1
+            return SimpleNamespace(error=None, id=90123)
+
+    row = {"account": "lilac1996", "competition": "name-that-llm", "dataset_dir": "/tmp/ds"}
+
+    # 1) New private dataset: dataset_status 403 + owner list returns empty (absent) -> proceeds to create!
+    api_ok = _Base403CreateApi(
+        list_fn=lambda **kw: SimpleNamespace(datasets=[], next_page_token=""),
+    )
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_ok))
+    assert _sdk("create_dataset", row) == {"created": True, "dataset_id": 90123}
+    assert api_ok.create_calls == 1
+
+    # 2) dataset_status 403 + owner list fails with 401/403/500/TimeoutError -> fail-closed, ZERO create!
+    for list_exc, expected_suffix in (
+        (_FakeHTTPError(401, "unauthorized"), "status_401"),
+        (_FakeHTTPError(403, "forbidden"), "status_403"),
+        (_FakeHTTPError(500, "server error"), "status_500"),
+        (TimeoutError("list timed out"), "TimeoutError"),
+    ):
+        api_err = _Base403CreateApi(list_fn=lambda e=list_exc, **kw: (_ for _ in ()).throw(e))
+        monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_err))
+        res = _sdk("create_dataset", row)
+        assert res == {"unavailable": f"kaggle_create_dataset_precheck_unavailable:{expected_suffix}"}
+        assert api_err.create_calls == 0
+
+    # 3) dataset_status 403 + owner list confirms slug already exists -> blocked, ZERO overwrite!
+    api_exists = _Base403CreateApi(
+        list_fn=lambda **kw: SimpleNamespace(
+            datasets=[SimpleNamespace(ref="lilac1996/gen2-new-private-assets", id=888)],
+            next_page_token="",
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_exists))
+    assert _sdk("create_dataset", row) == {"unavailable": "kaggle_create_dataset_precheck_exists"}
+    assert api_exists.create_calls == 0
+
+    # 4) dataset_status 403 + anonymous private entry or foreign owner -> fail-closed, ZERO create!
+    api_anon = _Base403CreateApi(
+        list_fn=lambda **kw: SimpleNamespace(
+            datasets=[SimpleNamespace(ref="", slug="", title="[Private Dataset]")],
+            next_page_token="",
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_anon))
+    assert _sdk("create_dataset", row) == {"unavailable": "kaggle_create_dataset_precheck_unavailable:status_403"}
+    assert api_anon.create_calls == 0
+
+    api_foreign = _Base403CreateApi(
+        ref="otheruser/gen2-new-private-assets",
+        list_fn=lambda **kw: (_ for _ in ()).throw(AssertionError("should not probe mine=True for foreign owner")),
+    )
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_foreign))
+    assert _sdk("create_dataset", row) == {"unavailable": "kaggle_create_dataset_precheck_unavailable:status_403"}
+    assert api_foreign.create_calls == 0
+
+
+def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_path, monkeypatch):
+    if RESEARCH_HOST.is_dir():
+        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
+
+    class _RealSdkStatusDatasetPlatform(MockKaggle):
+        def __init__(self):
+            super().__init__()
+            self.create_calls = 0
+            self.remote_state = "absent_403"  # absent_403 -> indexing_403 -> ready
+
+        def _sdk_dataset_status(self, row):
+            state = self.remote_state
+            if state == "ready":
+                fake_api = SimpleNamespace(
+                    CONFIG_NAME_USER="username",
+                    get_config_value=lambda _k: row["account"],
+                    dataset_status=lambda _ref: "ready",
+                )
+            else:
+                fake_api = SimpleNamespace(
+                    CONFIG_NAME_USER="username",
+                    get_config_value=lambda _k: row["account"],
+                    dataset_status=lambda _ref: (_ for _ in ()).throw(_FakeHTTPError(403, "forbidden")),
+                    dataset_list_with_response=lambda **kw: SimpleNamespace(datasets=[], next_page_token=""),
+                )
+            monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=fake_api))
+            res = _sdk("dataset_status", {**row, "expected_owner": row["account"]})
+            if res.get("unavailable"):
+                raise PlatformUnavailable(res["unavailable"])
+            return res
+
+        def call(self, operation, row):
+            self.calls.append((operation, row.get("id")))
+            if operation == "create_dataset":
+                self.create_calls += 1
+                if self.create_calls == 1:
+                    raise PlatformUnavailable("kaggle_create_dataset_precheck_unavailable:status_403")
+                self.remote_state = "indexing_403"
+                return {"created": True, "dataset_id": 424242}
+            if operation == "dataset_status":
+                return self._sdk_dataset_status(row)
+            return super().call(operation, row)
+
+    plat = _RealSdkStatusDatasetPlatform()
+    bridge, run, queued, clock = _setup_type_c_bridge(tmp_path / "ds_403_recover", monkeypatch, plat)
+    bridge.tick()  # queued -> dataset_wait
+    bridge.tick()  # attempt 1 fails with precheck_unavailable:status_403
+    item = bridge.submission_status()["items"][0]
+    assert item["phase"] == "dataset_wait"
+    assert item["create_dataset_attempts"] == 1
+    assert "kaggle_create_dataset_precheck_unavailable:status_403" in item["last_create_dataset_error"]
+    assert "dataset_confirmed" not in item
+
+    # Before backoff elapses: dataset_status gets 403 + list empty -> returns absent (NOT ambiguous deadlock!), waits for backoff
+    clock[0] += CREATE_DATASET_RETRY_BASE_SEC - 1.0
+    bridge.tick()
+    item = bridge.submission_status()["items"][0]
+    assert plat.create_calls == 1
+    assert "last_poll_error" not in item
+
+    # After backoff elapses: dataset_status returns absent -> retries create_dataset (attempt 2) -> succeeds & sets dataset_confirmed!
+    clock[0] += 2.0
+    bridge.tick()
+    item = bridge.submission_status()["items"][0]
+    assert plat.create_calls == 2
+    assert item["create_dataset_attempts"] == 2
+    assert item["dataset_confirmed"] is not None
+    assert item["dataset_id"] == 424242
+    assert "last_create_dataset_error" not in item
+
+    # Post-create brief 403 indexing lag: dataset_status MUST treat 403+empty as ambiguous & NEVER duplicate-create!
+    clock[0] += 300.0
+    bridge.tick()
+    item = bridge.submission_status()["items"][0]
+    assert plat.create_calls == 2
+    assert item["phase"] == "dataset_wait"
+    assert "kaggle_dataset_probe_ambiguous:status_403" in item["last_poll_error_detail"]
+
+    # Once remote indexing finishes and returns ready -> advances cleanly to kernel_wait!
+    plat.remote_state = "ready"
+    bridge.tick()
+    item = bridge.submission_status()["items"][0]
+    assert plat.create_calls == 2
+    assert item["phase"] == "kernel_wait"
+
+    # Also verify SIGKILL / timeout mid-upload after a prior precheck failure clears stale precheck error and stays fail-closed on 403!
+    class _CrashOnSecondCreatePlatform(_RealSdkStatusDatasetPlatform):
+        def call(self, operation, row):
+            if operation == "create_dataset":
+                self.create_calls += 1
+                if self.create_calls == 1:
+                    raise PlatformUnavailable("kaggle_create_dataset_precheck_unavailable:status_403")
+                raise BaseException("simulated_sigkill_mid_upload")
+            return super().call(operation, row)
+
+    plat_crash = _CrashOnSecondCreatePlatform()
+    bridge_c, run_c, queued_c, clock_c = _setup_type_c_bridge(tmp_path / "ds_403_crash", monkeypatch, plat_crash)
+    bridge_c.tick()  # queued -> dataset_wait
+    bridge_c.tick()  # attempt 1 fails in precheck
+    clock_c[0] += CREATE_DATASET_RETRY_BASE_SEC + 1.0
+    with pytest.raises(BaseException, match="simulated_sigkill_mid_upload"):
+        bridge_c.tick()  # attempt 2 clears stale precheck error on disk before crashing mid-upload
+    persisted = read_object(run_c / "kaggle-outbox/items" / f"{queued_c['id']}.json", "item")
+    assert persisted["create_dataset_attempts"] == 2
+    assert "last_create_dataset_error" not in persisted
+
+    # Restart after mid-upload crash: 403 + empty list MUST fail-closed as ambiguous (NO 3rd blind create!)
+    clock_c[0] += 600.0
+    restarted = KaggleBridge(run_c, bridge_c.binding, plat_crash, clock=lambda: clock_c[0])
+    restarted.tick()
+    assert plat_crash.create_calls == 2
+    crashed_item = restarted.submission_status()["items"][0]
+    assert crashed_item["phase"] == "dataset_wait"
+    assert "kaggle_dataset_probe_ambiguous:status_403" in crashed_item["last_poll_error_detail"]

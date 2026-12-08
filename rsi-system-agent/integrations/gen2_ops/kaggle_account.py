@@ -679,9 +679,19 @@ def _visible_kernel_source(api, ref, get_metadata):
 
 
 class _CreateDatasetPrecheckError(RuntimeError):
-    def __init__(self, cause: BaseException):
-        super().__init__(str(cause))
+    def __init__(self, cause: BaseException, detail: str | None = None):
+        super().__init__(detail or str(cause))
         self.cause = cause
+        self.detail = detail
+
+
+def _dataset_upload_not_started(row) -> bool:
+    if row.get('dataset_confirmed'):
+        return False
+    if not row.get('create_dataset_attempted') and not row.get('create_dataset_attempts'):
+        return True
+    last_err = str(row.get('last_create_dataset_error') or '')
+    return 'kaggle_create_dataset_precheck_unavailable' in last_err
 
 
 def _restore_attr(obj, name, had_instance_attr, original):
@@ -697,12 +707,13 @@ def _restore_attr(obj, name, had_instance_attr, original):
 
 
 def _create_dataset_once(api, row, field):
-    """Preserve resumable uploads while enforcing single-shot CreateDataset RPC and strict 404-only precheck."""
+    """Preserve resumable uploads while enforcing single-shot CreateDataset RPC and strict absent-only precheck."""
     obj_dict = getattr(api, '__dict__', {})
     had_retry = 'with_retry' in obj_dict
     orig_with_retry = getattr(api, 'with_retry', None)
     had_status = 'dataset_status' in obj_dict
     orig_status = getattr(api, 'dataset_status', None)
+    expected_owner = str(row.get('expected_owner') or row.get('account') or '').strip().lower()
 
     if callable(orig_with_retry):
         def _single_create_with_retry(func, *args, **kwargs):
@@ -719,6 +730,19 @@ def _create_dataset_once(api, row, field):
                 code = _exc_http_status(exc)
                 if code == 404:
                     raise
+                if code == 403:
+                    try:
+                        outcome, _entry = _probe_owner_dataset_via_list(
+                            api, ref, field, bound_id=row.get('dataset_id'), expected_owner=expected_owner
+                        )
+                    except Exception as list_exc:
+                        raise _CreateDatasetPrecheckError(list_exc) from list_exc
+                    if outcome == 'absent':
+                        raise
+                    if outcome == 'found':
+                        raise _CreateDatasetPrecheckError(
+                            exc, detail='kaggle_create_dataset_precheck_exists'
+                        ) from exc
                 raise _CreateDatasetPrecheckError(exc) from exc
         api.dataset_status = _strict_precheck_status
 
@@ -727,6 +751,8 @@ def _create_dataset_once(api, row, field):
             row['dataset_dir'], public=False, quiet=True, convert_to_csv=False, dir_mode='zip'
         )
     except _CreateDatasetPrecheckError as precheck_err:
+        if precheck_err.detail:
+            return {'unavailable': precheck_err.detail}
         return {'unavailable': _unavailable_detail('kaggle_create_dataset_precheck_unavailable', precheck_err.cause)}
     except Exception as exc:
         code = _exc_http_status(exc)
@@ -879,10 +905,12 @@ def _probe_owner_kernel_via_list(api, ref, field, *, bound_id: int | None = None
     return 'unsupported', None
 
 
-def _probe_owner_dataset_via_list(api, ref, field, *, bound_id: int | None = None):
+def _probe_owner_dataset_via_list(api, ref, field, *, bound_id: int | None = None, expected_owner: str | None = None):
     owner, _, slug = str(ref or '').partition('/')
     if not owner or not slug:
         return 'unsupported', None
+    if expected_owner and owner.strip().lower() != str(expected_owner).strip().lower():
+        return 'ambiguous', None
     if callable(getattr(api, 'dataset_list_with_response', None)):
         return _probe_paginated_list(
             lambda token: api.dataset_list_with_response(mine=True, search=slug, page_size=50, page_token=token),
@@ -909,6 +937,7 @@ def _probe_owner_dataset_via_list(api, ref, field, *, bound_id: int | None = Non
 
 def _dataset_status(api, row, field):
     ref = row['dataset_ref']
+    expected_owner = str(row.get('expected_owner') or row.get('account') or '').strip().lower()
     try:
         raw = _call_with_transient_retry(lambda: api.dataset_status(ref))
         return {'status': _state(raw)}
@@ -919,7 +948,9 @@ def _dataset_status(api, row, field):
         if code not in (403, 404):
             raise
         try:
-            outcome, entry = _probe_owner_dataset_via_list(api, ref, field, bound_id=row.get('dataset_id'))
+            outcome, entry = _probe_owner_dataset_via_list(
+                api, ref, field, bound_id=row.get('dataset_id'), expected_owner=expected_owner
+            )
         except Exception as list_exc:
             if _is_transient_platform_error(list_exc):
                 return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', list_exc)}
@@ -935,7 +966,7 @@ def _dataset_status(api, row, field):
             return reply
         if outcome == 'ambiguous':
             return {'unavailable': 'kaggle_dataset_probe_ambiguous'}
-        if code == 403:
+        if code == 403 and (outcome != 'absent' or not _dataset_upload_not_started(row)):
             return {'unavailable': 'kaggle_dataset_probe_ambiguous:status_403'}
         return {'status': 'absent', 'exists': False, 'reason': 'dataset_not_found'}
 
