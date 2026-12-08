@@ -1,4 +1,4 @@
-"""Offline unit tests for adversarial_split_check.py and launch_competition_rsi.py integration.
+"""Offline unit tests for adversarial_split_check.py.
 
 Designed to collect and run non-ML tests cleanly under the base Agent venv
 (without numpy/pandas/sklearn), while running full tabular/model tests in
@@ -31,7 +31,6 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ADV_SCRIPT = REPO_ROOT / "scripts" / "adversarial_split_check.py"
-LAUNCHER_SCRIPT = REPO_ROOT / "scripts" / "launch_competition_rsi.py"
 
 
 def _load_module(path: Path, name: str):
@@ -47,14 +46,9 @@ class AdversarialSplitCheckCoreTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.adv = _load_module(ADV_SCRIPT, "test_adversarial_split_check_core_mod")
-        self.launcher = _load_module(LAUNCHER_SCRIPT, "test_launcher_adv_core_mod")
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.baseline = self.root / "baseline"
-        self.baseline.mkdir()
-        self.goal = self.root / "GOAL.md"
-        self.goal.write_text("# Goal\n", encoding="utf-8")
 
     def test_non_tabular_directory_skips_gracefully(self) -> None:
         img_tr = self.root / "train_images"
@@ -84,38 +78,6 @@ class AdversarialSplitCheckCoreTests(unittest.TestCase):
         data = json.loads(out_p.read_text(encoding="utf-8"))
         self.assertEqual(data["status"], "error")
         self.assertIn("path_not_found", data["reason"])
-
-    def test_launcher_rejects_subprocess_error_even_with_stale_or_ok_report(self) -> None:
-        tr_p = self.root / "train.csv"
-        te_p = self.root / "test.csv"
-        tr_p.write_text("a\n1\n2\n3\n", encoding="utf-8")
-        te_p.write_text("a\n1\n2\n3\n", encoding="utf-8")
-        run_dir = self.root / "run-sub-fail"
-        run_dir.mkdir()
-        out_p = run_dir / "ADVERSARIAL_CHECK.json"
-        out_p.write_text(json.dumps({"status": "ok", "auc": 0.5}), encoding="utf-8")
-
-        def _fake_fail(cmd, **kwargs):
-            # Simulate a crashed subprocess that wrote an error or left bad status with rc=1
-            out_p.write_text(json.dumps({"status": "ok", "auc": None}), encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="crash")
-
-        args = SimpleNamespace(
-            train_data=tr_p,
-            test_data=te_p,
-            adversarial_warn=0.75,
-            adversarial_block=0.90,
-            ack_adversarial_shift="",
-            adversarial_target_col=[],
-            host_python=Path("/nonexistent/python"),
-        )
-        # Force subprocess branch by hiding pandas inside _run_adversarial_split_preflight
-        with (
-            patch.dict(sys.modules, {"pandas": None}),
-            patch.object(self.launcher.subprocess, "run", side_effect=_fake_fail),
-        ):
-            with self.assertRaisesRegex(RuntimeError, r"rc=1"):
-                self.launcher._run_adversarial_split_preflight(args, run_dir)
 
 
 @unittest.skipUnless(HAS_ML_DEPS, "requires pandas/numpy/sklearn (run under host venv)")
@@ -288,98 +250,6 @@ class AdversarialSplitCheckTests(unittest.TestCase):
             blk = self.adv.run_adversarial_split_check(tr_sp, te_sp)
         self.assertEqual(blk["status"], "blocked")
         self.assertGreater(blk["auc"], 0.95)
-
-
-@unittest.skipUnless(HAS_ML_DEPS, "requires pandas/numpy/sklearn (run under host venv)")
-class LauncherAdversarialIntegrationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.launcher = _load_module(LAUNCHER_SCRIPT, "test_launcher_adv_mod")
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
-        self.baseline = self.root / "baseline"
-        self.baseline.mkdir()
-        self.goal = self.root / "GOAL.md"
-        self.goal.write_text("# Goal\n", encoding="utf-8")
-
-    def _launch(self, run_dir: Path, *extra_args: str) -> dict:
-        argv = [
-            "--competition", "demo-tab-comp",
-            "--run-dir", str(run_dir),
-            "--baseline-dir", str(self.baseline),
-            "--goal-md", str(self.goal),
-            "--gpu-mib", "0",
-            "--blank-m",
-            "--no-prior-art-skill",
-            "--no-auto-prior-art",
-            "--no-public-kernels-scout",
-            "--offline-dry-run",
-            *extra_args,
-        ]
-        runner = SimpleNamespace(discover_competition_runs=Mock(return_value=[]))
-        with (
-            patch.multiple(
-                self.launcher,
-                _preflight_four_point=lambda *a, **kw: {},
-                _ensure_gpu_runtime_and_probe=lambda *a, **kw: {},
-                _run_preflight_and_director_validate=lambda *a, **kw: {},
-            ),
-            patch.dict(sys.modules, {"plugins.u_runner": runner}),
-            redirect_stdout(StringIO()) as out,
-            redirect_stderr(StringIO()),
-        ):
-            rc = self.launcher.main(argv)
-            self.assertEqual(rc, 0)
-        return json.loads(out.getvalue())
-
-    def test_launcher_blocks_shifted_split_and_allows_with_ack(self) -> None:
-        rng = np.random.default_rng(11)
-        tr = pd.DataFrame(
-            {
-                "f1": rng.normal(size=200),
-                "ts": [f"2026-12-01 {int(h):02d}:00:00" for h in rng.integers(0, 10, size=200)],
-            }
-        )
-        te = pd.DataFrame(
-            {
-                "f1": rng.normal(size=200),
-                "ts": [f"2026-12-01 {int(h):02d}:00:00" for h in rng.integers(14, 24, size=200)],
-            }
-        )
-        tr_p = self.root / "train.csv"
-        te_p = self.root / "test.csv"
-        tr.to_csv(tr_p, index=False)
-        te.to_csv(te_p, index=False)
-
-        run_blocked = self.root / "run-blocked"
-        with self.assertRaisesRegex(RuntimeError, r"BLOCKED.*ts"):
-            self._launch(run_blocked, "--train-data", str(tr_p), "--test-data", str(te_p))
-        self.assertTrue((run_blocked / "ADVERSARIAL_CHECK.json").is_file())
-
-        run_acked = self.root / "run-acked"
-        summary = self._launch(
-            run_acked,
-            "--train-data", str(tr_p),
-            "--test-data", str(te_p),
-            "--ack-adversarial-shift", "intentional future-horizon split",
-        )
-        self.assertEqual(summary["preflight"]["adversarial_split_check"]["status"], "acknowledged")
-        self.assertTrue(any("intentional future-horizon split" in w for w in summary["warnings"]))
-
-    def test_launcher_skips_non_tabular_dir_without_blocking(self) -> None:
-        d1 = self.root / "audio_tr"
-        d2 = self.root / "audio_te"
-        d1.mkdir()
-        d2.mkdir()
-        (d1 / "clip1.wav").write_bytes(b"RIFF")
-        (d2 / "clip2.wav").write_bytes(b"RIFF")
-
-        run_dir = self.root / "run-audio"
-        summary = self._launch(run_dir, "--train-data", str(d1), "--test-data", str(d2))
-        self.assertEqual(
-            summary["preflight"]["adversarial_split_check"]["status"],
-            "skipped_unsupported_modality",
-        )
 
 
 if __name__ == "__main__":

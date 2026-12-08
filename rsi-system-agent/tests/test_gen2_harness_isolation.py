@@ -10,12 +10,31 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations'))
 
 from gen2_harness.executor import CODEX_COMMAND, PI_COMMAND, NativeExecutor, PI_TOOLS, RoleSpec
-from gen2_harness.presets import GpuPolicy
+from gen2_harness.presets import DISK4, DISK4_ALIAS, GpuPolicy
 from gen2_harness.sandbox import GATEWAY_URL, MountPolicy, Sandbox, SandboxConfig, inode
 from scripts.gen2_native_precheck import (
     FIXTURE_MODEL, HTTP_400_PROMPT, NATIVE_PROMPTS, codex_tools, fake_gateway, resumed_context, stage_runtimes,
 )
-from scripts.gen2_traffic_precheck import DISK4, DISK4_ALIAS, MULTIPROCESS_PROBE, arm_a_plan, check_arm_a
+
+MULTIPROCESS_PROBE = '''
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import Lock
+import json, os
+with Lock():
+    locked = True
+with ProcessPoolExecutor(max_workers=2) as pool:
+    assert list(pool.map(abs, [-3, -7])) == [3, 7]
+root, shm = os.statvfs('/'), os.statvfs('/dev/shm')
+cpus = os.sched_getaffinity(0)
+locked_affinity = False
+try:
+    os.sched_setaffinity(0, cpus)
+except PermissionError:
+    locked_affinity = True
+print(json.dumps(dict(lock=locked, process_pool=True, root_bytes=root.f_frsize * root.f_blocks,
+                      root_inodes=root.f_files, shm_bytes=shm.f_frsize * shm.f_blocks,
+                      affinity_cpus=len(cpus), affinity_locked=locked_affinity)))
+'''
 
 
 @pytest.fixture
@@ -212,54 +231,6 @@ def test_codex_gateway_requires_auditable_effective_tools(roots):
             adapter.isolated_launch(RoleSpec('director', 'start', ('/usr/bin/false',), 'fixture', 8),
                                     SandboxConfig(work, root / 'state', {'input': approved}, root / 'relay'))
         assert not requests
-
-
-@pytest.fixture
-def arm(tmp_path):
-    case = tmp_path / 'case'
-    case.mkdir()
-    for folder in ('inputs', 't0_baseline', 'grader'):
-        (case / folder).mkdir()
-    for file in ('T0_START_RECEIPT.json', 'CANDIDATE_CONTRACT.md'):
-        (case / file).write_text('fixture')
-    policy = {'development_read_only_paths': ['inputs', 't0_baseline', 'T0_START_RECEIPT.json', 'CANDIDATE_CONTRACT.md'],
-              'forbidden_read_roots': [str(case / 'grader'), '/tmp/tri-review-', 'old-u-workspace'],
-              'model_gateway_endpoints': [{'host': 'model.rsi', 'port': 80}], 'u': {'public_hosts_cli': ['localhost']}}
-    return case, policy, arm_a_plan(case, tmp_path, policy)
-
-
-@pytest.mark.parametrize('extra', [['--offline'], ['--offline=true'], ['--off'], ['--gateway-port=666'],
-                                   ['--enable-host-mcp'], ['--enable-host'], ['--auth-m=chatgpt'], ['--', '--offline'],
-                                   ['--run-dir=/tmp/old-run'], ['--host-env-file=/tmp/other-env']])
-def test_legacy_arm_rejects_offline_or_conflicting_flags(arm, extra):
-    case, policy, command = arm
-    assert check_arm_a(command, case, policy)['gateway_port'] == 80
-    with pytest.raises(ValueError):
-        check_arm_a(command + extra, case, policy)
-
-
-@pytest.mark.parametrize('flag', ['--host-source', '--baseline-dir', '--readonly-path', '--forbidden-root', '--gateway-port'])
-@pytest.mark.parametrize('value', [None, '/tmp/replaced'])
-def test_arm_a_rejects_missing_or_changed_host_contract(arm, flag, value):
-    case, policy, command = arm
-    index = command.index(flag)
-    command[index:index + 2] = [flag, value] if value is not None else []
-    with pytest.raises(ValueError):
-        check_arm_a(command, case, policy)
-
-
-def test_arm_a_accepts_an_independent_checkout_of_the_pinned_outer_u(tmp_path, arm):
-    case, policy, command = arm
-    source = Path(command[1]).parents[1]
-    for relative in ('scripts/run_outer_u_v3.py', 'integrations/kaggle-auto/outer_u_v3.py'):
-        staged = tmp_path / relative
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_bytes((source / relative).read_bytes())
-    command[1] = str(tmp_path / 'scripts/run_outer_u_v3.py')
-    assert check_arm_a(command, case, policy)['auth_mode'] == 'gateway'
-    (tmp_path / 'integrations/kaggle-auto/outer_u_v3.py').write_text('# mismatch')
-    with pytest.raises(ValueError, match='pinned version'):
-        check_arm_a(command, case, policy)
 
 
 THREAD = {'type': 'thread.started', 'thread_id': 'f3e6d9d2-7c5f-441d-a669-71028141ce29'}

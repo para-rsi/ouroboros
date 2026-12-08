@@ -1,25 +1,14 @@
 """Agent-facing requests and resume checks over the shared Host help ledger."""
 
-from functools import lru_cache
-import importlib.util
 from pathlib import Path
 import re
 
+from . import help_protocol as _help_protocol
 from ._host import identifier
 
 
-@lru_cache(maxsize=1)
 def _protocol():
-    # In a checkout, bind the logger to this checkout even with another Agent installed.
-    source = Path(__file__).resolve().parents[1] / "kaggle-auto" / "help_protocol.py"
-    if source.is_file():
-        spec = importlib.util.spec_from_file_location("_gen2_help_protocol", source)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    from rsi_agent import help_protocol
-
-    return help_protocol
+    return _help_protocol
 
 
 def redact_text(value: str, *, max_len: int | None = None) -> str:

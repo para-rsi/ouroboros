@@ -53,7 +53,6 @@ from integrations.gen2_thin.model_relay import (
     read_single_line_key_file,
     serve,
 )
-from integrations.gen2_thin.outer_u import _pi_opening_prompt
 from integrations.gen2_thin.profile import SCHEMA_VERSION, parse_profile
 from integrations.gen2_thin.service import Host
 from scripts import gen2_run
@@ -235,14 +234,6 @@ def test_sol_worker_short_card_and_alt_worker_profile(tmp_path):
     assert by_id["claude-fable-5-2"]["api"] == "anthropic-messages"
     assert by_id["claude-fable-5-2"]["baseUrl"] == "http://127.0.0.1:17889"
     assert by_id["claude-fable-5-2"]["compat"]["forceAdaptiveThinking"] is True
-
-
-def test_outer_u_pure_fact_three_column_prompt():
-    prompt = _pi_opening_prompt(run_id="r-test", competition="enveda", verifier_container_path=None)
-    assert "已验证最佳成绩、口径与产物位置" in prompt
-    assert "已证伪假设、适用条件与证据" in prompt
-    assert "未验证假设" in prompt
-    assert "不排序、不写下一步微调建议" in prompt
 
 
 # ==============================================================================
@@ -741,7 +732,7 @@ def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
     assert 80 <= len(short_card) <= 400
     assert "Zero NIST" in short_card
 
-    # Case 4: Compaction FALSIFIED.md (4096 B) + NOTES.md (6144 B) + async-subagent director_only + U-Local 3-col
+    # Case 4: Compaction FALSIFIED.md (4096 B) + NOTES.md (6144 B) + async-subagent director_only
     compaction_ts = (REPO / "integrations/gen2_thin/pi_extensions/headless-compaction.ts").read_text(encoding="utf-8")
     assert "MAX_NOTES_BYTES = 6144" in compaction_ts
     assert "MAX_FALSIFIED_BYTES = 4096" in compaction_ts
@@ -752,11 +743,6 @@ def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
     assert "alt_worker_director_only" in subagent_ts
     assert "GEN2_IS_SUBAGENT" in subagent_ts
     assert "X-RSI-Caller-Role" in subagent_ts
-
-    u_prompt = _pi_opening_prompt(run_id="hist-case-4", competition="name-that-llm", verifier_container_path=None)
-    assert "### 1. 已验证最佳成绩、口径与产物位置" in u_prompt
-    assert "### 2. 已证伪假设、适用条件与证据" in u_prompt
-    assert "### 3. 未验证假设" in u_prompt
 
 
 # =============================================================================

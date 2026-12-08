@@ -30,7 +30,7 @@ HELP_REQUESTS_REL = Path('control') / 'HELP_REQUESTS.jsonl'
 
 
 def _load_help_protocol():
-    module_path = Path(__file__).resolve().parent.parent / 'integrations' / 'kaggle-auto' / 'help_protocol.py'
+    module_path = Path(__file__).resolve().parent.parent / 'integrations' / 'gen2_ops' / 'help_protocol.py'
     spec = importlib.util.spec_from_file_location('_rsi_help_protocol', module_path)
     if spec is None or spec.loader is None:
         raise ImportError(f'Unable to load help protocol from {module_path}')

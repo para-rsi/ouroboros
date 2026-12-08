@@ -121,8 +121,3 @@ print(json.dumps({{"ok": True, "budget_requests": budget.status()["requests"], "
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
     assert payload["ok"] is True
     assert payload["budget_requests"] == 1
-
-
-def test_outer_u_supports_generic_local_darvin_and_research_tasks(tmp_path):
-    from integrations.gen2_thin.outer_u import SUPPORTED_GENERIC_TASKS
-    assert {"local", "darvin", "research"} <= SUPPORTED_GENERIC_TASKS

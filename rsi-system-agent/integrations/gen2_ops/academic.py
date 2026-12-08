@@ -4,7 +4,7 @@ Combines:
 - arXiv Atom API (latest preprints sorted by submission date or relevance, full abstracts)
 - OpenAlex API (250M+ works, citation counts, and 1-hop forward citation traversal via `cites:<id>`)
 
-Runs strictly on the host via `rsi_agent.host_tools.service`, never inside sandboxes.
+Runs strictly on the host via `integrations.gen2_ops.research_tools`, never inside sandboxes.
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib

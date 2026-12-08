@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from html import unescape
 from html.parser import HTMLParser
-import importlib.util
 import io
 import json
 import os
@@ -16,6 +15,7 @@ import time
 import urllib.parse
 from urllib.parse import urlsplit, urlunsplit
 
+from . import academic as _academic_module
 from .control_plane import env_file, gpu16_only
 from .help_bridge import redact_text
 from .proxy_guard import (
@@ -35,8 +35,6 @@ MIN_FETCH_CHARS = 100
 PDF_MAX_PAGES = 12
 PDF_SUBPROCESS_TIMEOUT_SEC = 10.0
 PDF_RLIMIT_AS_BYTES = 768 * 1024 * 1024
-_ACADEMIC_MODULE = None
-_ACADEMIC_LOCK = threading.Lock()
 _URL_USERINFO_RE = re.compile(r'(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@')
 
 
@@ -385,26 +383,11 @@ class WebFetch:
 
 
 def _load_academic_module():
-    global _ACADEMIC_MODULE
-    if _ACADEMIC_MODULE is not None:
-        return _ACADEMIC_MODULE
-    with _ACADEMIC_LOCK:
-        if _ACADEMIC_MODULE is not None:
-            return _ACADEMIC_MODULE
-        academic_path = Path(__file__).resolve().parents[1] / 'kaggle-auto' / 'host_tools' / 'academic.py'
-        if not academic_path.is_file():
-            raise RuntimeError(f'academic helper module not found: {academic_path}')
-        spec = importlib.util.spec_from_file_location('_gen2_kaggle_auto_academic', str(academic_path))
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f'failed to load academic helper module: {academic_path}')
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _ACADEMIC_MODULE = mod
-        return mod
+    return _academic_module
 
 
 class PaperSearch:
-    """Thin constrained-proxy wrapper reusing integrations/kaggle-auto/host_tools/academic.py (arXiv + OpenAlex)."""
+    """Thin constrained-proxy wrapper reusing integrations/gen2_ops/academic.py (arXiv + OpenAlex)."""
 
     def __init__(
         self,

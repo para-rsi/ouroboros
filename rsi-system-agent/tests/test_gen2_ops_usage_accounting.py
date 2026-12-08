@@ -2,13 +2,9 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
-import time
-from types import SimpleNamespace
 import unittest
 
 from integrations.gen2_ops.usage_accounting import UsageSource, reconcile_cost, scan_workspace, write_backfill
-from rsi_agent.director_budget import ModelBudget
-from rsi_agent.director_native import _record_subscription_usage
 
 
 def write_jsonl(path, *events):
@@ -192,28 +188,6 @@ class AccountingTests(unittest.TestCase):
         request["native_invocation"] = 2
         result = reconcile_cost(cost, [source])
         self.assertEqual((result["input_tokens"], result["output_tokens"]), (20, 4))
-
-    def test_native_accounting_producers_stamp_the_ledger_before_reconciliation(self):
-        root = self.root / "run"
-        source = replace(self.codex, native_root=root / "native")
-        owner = "director-1"
-        self.native_invocation(source, owner, 1, "subscription-fixture", "chatgpt")
-        evidence = source.native_root / owner
-        (evidence / "EXIT.json").write_text(json.dumps({
-            "session_id": "subscription-fixture", "auth_mode": "chatgpt", "usage": usage_row(20, 4),
-        }))
-        config = {"started_epoch": time.time(), "backend": "native", "model": {"name": "fixture"},
-                  "budget": {"deadline_epoch": time.time() + 60, "max_output_tokens": 512}}
-        budget = ModelBudget(root, config)
-        self.addCleanup(budget.close)
-        controller = SimpleNamespace(config=config, state={}, budget=budget)
-        _record_subscription_usage(controller, owner, evidence)
-        budget.owner_invocations[owner] = 2
-        gateway_request = budget.reserve(owner, 48, meter_api=False)
-        self.assertEqual(gateway_request["native_invocation"], 2)
-        row = json.loads((root / "COST.json").read_text())["requests"][0]
-        self.assertEqual((row["session_id"], row["native_invocation"], row["protocol"]),
-                         ("subscription-fixture", 1, "codex_subscription"))
 
     def test_invalid_cost_objects_and_protocols_are_reported_explicitly(self):
         self.codex_rollout(self.codex, token_event(usage_row(25, 5), None))

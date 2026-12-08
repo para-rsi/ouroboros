@@ -28,7 +28,7 @@ from integrations.gen2_thin.model_relay import (
     UnixHTTPConnection,
     serve,
 )
-from scripts import gen2_outer_u, gen2_run
+from scripts import gen2_run
 
 
 class _FakeClock:
@@ -372,10 +372,3 @@ def test_cli_quota_limit_validation_and_default():
     for bad in ("-1", "101", "nan"):
         with pytest.raises(SystemExit):
             gen2_run.parse_and_validate_args(["--quota-limit", bad])
-
-    outer_default = gen2_outer_u.build_parser().parse_args([])
-    assert outer_default.quota_limit == 95.0
-    outer_zero = gen2_outer_u.build_parser().parse_args(["--quota-limit", "0"])
-    assert outer_zero.quota_limit == 0.0
-    with pytest.raises(SystemExit):
-        gen2_outer_u.main(["--quota-limit", "-5"])
