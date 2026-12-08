@@ -28,6 +28,8 @@ DEFAULT_AUTH_RETRIES = 2
 DEFAULT_AUTH_RETRY_BACKOFFS = (1.0, 3.0)
 HYBRID_PRIMARY_TERMINAL_STREAK = 2
 TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+DEFAULT_ALT_WORKER_MAX_TRANSIENT_REFUNDS = 2
+_SSE_FRAME_SEP = re.compile(rb"(?:\r\n|\n)(?:\r\n|\n)")
 SAFE_RATE_LIMIT_HEADERS = (
     "x-ratelimit-limit-requests",
     "x-ratelimit-remaining-requests",
@@ -56,6 +58,25 @@ def _extract_safe_rate_headers(response) -> dict[str, str]:
     return out
 
 
+def _sanitize_error_text(raw: bytes | bytearray | str, secret_keys: tuple[str, ...] = (), *, max_chars: int = 240) -> str | None:
+    if not raw:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", errors="replace")
+    else:
+        text = str(raw)
+    text = " ".join(text.split())
+    for key in secret_keys:
+        if key:
+            text = text.replace(key, "[REDACTED]")
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", text)
+    text = re.sub(r"\b(?:sk-|eyJ)[A-Za-z0-9._-]{8,}", "[REDACTED]", text)
+    text = text.strip()
+    if not text:
+        return None
+    return text[:max_chars]
+
+
 def _extract_safe_error_summary(response, secret_keys: tuple[str, ...] = (), *, max_chars: int = 240) -> str | None:
     if response is None:
         return None
@@ -68,18 +89,47 @@ def _extract_safe_error_summary(response, secret_keys: tuple[str, ...] = (), *, 
                 raw = bytes(chunk)
             elif isinstance(chunk, str):
                 raw = chunk.encode("utf-8", errors="replace")
-    if not raw:
+    return _sanitize_error_text(raw, secret_keys, max_chars=max_chars)
+
+
+def _extract_sse_error_detail(
+    prefix: bytes | bytearray,
+    secret_keys: tuple[str, ...] = (),
+    *,
+    complete_only: bool = True,
+) -> str | None:
+    if not prefix:
         return None
-    text = " ".join(raw.decode("utf-8", errors="replace").split())
-    for key in secret_keys:
-        if key:
-            text = text.replace(key, "[REDACTED]")
-    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", text)
-    text = re.sub(r"\b(?:sk-|eyJ)[A-Za-z0-9._-]{8,}", "[REDACTED]", text)
-    text = text.strip()
-    if not text:
-        return None
-    return text[:max_chars]
+    normalized = bytes(prefix).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    frames = normalized.split(b"\n\n")
+    if complete_only:
+        frames = frames[:-1]
+    for frame in frames:
+        if not frame.strip():
+            continue
+        event_name = ""
+        data_lines: list[bytes] = []
+        for line in frame.split(b"\n"):
+            if not line or line.startswith(b":"):
+                continue
+            field, _, value = line.partition(b":")
+            if field == b"event":
+                event_name = value.strip().decode("utf-8", errors="replace").lower()
+            elif field == b"data":
+                data_lines.append(value.removeprefix(b" "))
+        data_bytes = b"\n".join(data_lines)
+        is_error = event_name in ("error", "response.failed")
+        if not is_error and data_bytes:
+            with suppress(ValueError, RecursionError):
+                doc = json.loads(data_bytes)
+                if isinstance(doc, dict):
+                    kind = str(doc.get("type") or "").lower()
+                    if kind in ("error", "response.failed") or isinstance(doc.get("error"), dict):
+                        is_error = True
+        if is_error:
+            summary = _sanitize_error_text(data_bytes or frame, secret_keys)
+            return f"sse_error: {summary}" if summary else "sse_error"
+    return None
 
 
 def _reload_route_credentials(route) -> None:
@@ -224,6 +274,7 @@ class ModelGatewayRoute:
     non_terminal_on_failure: bool = False
     is_alt_worker: bool = False
     director_token: str | None = None
+    max_transient_refunds: int | None = None
 
 
 @contextmanager
@@ -315,6 +366,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             non_terminal_route = bool(gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker))
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
+                upstream_status = None
+                upstream_error_detail = None
                 route, account, subscription, pricing, route_endpoint = self.server.route(requested_model)
                 used_subscription = bool(subscription)
                 route_key = (
@@ -333,13 +386,18 @@ class RelayHandler(BaseHTTPRequestHandler):
                 )
                 ticket = self.server.budget.reserve(maximum, account)
                 actual = None
+                charged_attempt = False
                 try:
                     left = self.server.budget.deadline - time.time()
                     if left <= 0:
                         actual = 0
                         raise RelayError("budget_exhausted", 429, terminal=True)
                     if gw_route is not None and requested_model:
-                        self.server.charge_upstream_attempt(requested_model, gw_route)
+                        try:
+                            charged_attempt = self.server.charge_upstream_attempt(requested_model, gw_route)
+                        except RelayError:
+                            actual = 0
+                            raise
                     conn, response = route.request(endpoint, safe_body, self.server.session, min(left, 60))
                     with closing(conn), response:
                         status = response.status
@@ -406,7 +464,32 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("route_mismatch" if status in (200, 404, 405, 301, 302, 307, 308)
                                              else "gateway_rejected", 502,
                                              terminal=status in (200, 404, 405, 301, 302, 307, 308))
-                        prefix = self.read_route(response, observed, pricing, accepted_models=accepted_upstream)
+                        route_error_detail: list[str] = []
+                        try:
+                            prefix = self.read_route(
+                                response,
+                                observed,
+                                pricing,
+                                accepted_models=accepted_upstream,
+                                non_terminal_route=non_terminal_route,
+                                secret_keys=self.server._secret_keys(),
+                                error_detail=route_error_detail,
+                            )
+                        except RelayError as route_err:
+                            if route_err.code in ("alt_worker_unavailable", "upstream_disconnected"):
+                                actual = 0
+                                upstream_status = status
+                                if route_error_detail:
+                                    upstream_error_detail = route_error_detail[0]
+                                if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
+                                        and requested_model and not started and wire_bytes == 0
+                                        and not any(observed.usage.values())):
+                                    self.server.refund_transient_attempt(requested_model, gw_route)
+                                    charged_attempt = False
+                                if attempt < self.server.retries and self.retry(None, subscription, attempt=attempt, transient=True):
+                                    observed = StreamUsage(endpoint)
+                                    continue
+                            raise
                         self.server.record_auth_success(route_key)
                         started = True
                         self.send_response_only(200)
@@ -458,6 +541,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                 except (OSError, client.HTTPException):
                     if not started:
                         actual = 0
+                        if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
+                                and requested_model and wire_bytes == 0
+                                and not any(observed.usage.values())):
+                            self.server.refund_transient_attempt(requested_model, gw_route)
+                            charged_attempt = False
                     if started or attempt >= self.server.retries or not self.retry(None, subscription, attempt=attempt, transient=True):
                         raise RelayError(
                             "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
@@ -524,20 +612,60 @@ class RelayHandler(BaseHTTPRequestHandler):
         return True
 
     @staticmethod
-    def read_route(response, observed, pricing, *, accepted_models=None):
+    def read_route(
+        response,
+        observed,
+        pricing,
+        *,
+        accepted_models=None,
+        non_terminal_route=False,
+        secret_keys=(),
+        error_detail=None,
+    ):
         prefix = bytearray()
         accepted = set(accepted_models) if accepted_models is not None else set(pricing.allowed_upstream_models)
+        scan_pos = 0
+        sse_error = None
         while len(prefix) < MAX_ROUTE_PREFIX:
             data = response.read1(65536)
             if not data:
+                if observed.tail or observed.data:
+                    observed.feed(b"\n\n")
+                    if observed.model:
+                        if observed.model not in accepted:
+                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                        return bytes(prefix)
                 break
             prefix.extend(data)
             observed.feed(data)
             if observed.model:
                 if observed.model not in accepted:
-                    raise RelayError("route_mismatch", 409, terminal=True)
+                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
                 return bytes(prefix)
-        raise RelayError("route_mismatch", 409, terminal=True)
+            last_end = None
+            for match in _SSE_FRAME_SEP.finditer(prefix, scan_pos):
+                last_end = match.end()
+            if last_end is not None:
+                sse_error = _extract_sse_error_detail(
+                    bytes(prefix[scan_pos:last_end]),
+                    secret_keys,
+                    complete_only=False,
+                )
+                scan_pos = last_end
+                if sse_error is not None:
+                    break
+        if sse_error is None and prefix:
+            sse_error = _extract_sse_error_detail(bytes(prefix[scan_pos:]), secret_keys, complete_only=False)
+        if error_detail is not None:
+            if sse_error is not None:
+                error_detail.append(f"http_200_{sse_error}")
+            elif not prefix:
+                error_detail.append("http_200_empty_sse")
+            else:
+                error_detail.append("http_200_no_model_in_sse")
+        if non_terminal_route:
+            raise RelayError("alt_worker_unavailable", 503, terminal=False)
+        raise RelayError("upstream_disconnected", 502, terminal=False)
 
 
 class ModelRelay(ThreadingUnixStreamServer):
@@ -549,6 +677,10 @@ class ModelRelay(ThreadingUnixStreamServer):
             raise ValueError("routed gateway model ID must be a non-empty string")
         if isinstance(spec, ModelGatewayRoute):
             transport, pricing, account, route_endpoint = spec.transport, spec.pricing, spec.account, spec.endpoint
+            if spec.max_transient_refunds is not None and (
+                type(spec.max_transient_refunds) is not int or spec.max_transient_refunds < 0
+            ):
+                raise ValueError("max_transient_refunds must be a nonnegative integer")
             extra_route_kwargs = {
                 "caller_scope": spec.caller_scope,
                 "max_calls_per_run": spec.max_calls_per_run,
@@ -560,6 +692,7 @@ class ModelRelay(ThreadingUnixStreamServer):
                 "non_terminal_on_failure": bool(spec.non_terminal_on_failure or spec.is_alt_worker),
                 "is_alt_worker": bool(spec.is_alt_worker),
                 "director_token": spec.director_token,
+                "max_transient_refunds": spec.max_transient_refunds,
             }
         elif isinstance(spec, tuple) and 1 <= len(spec) <= 4:
             padded = (*spec, None, None, None)[:4]
@@ -625,6 +758,9 @@ class ModelRelay(ThreadingUnixStreamServer):
         self._auth_failure_streaks: dict[str, int] = {}
         self.route_state_path = Path(route_state_path) if route_state_path is not None else None
         self._route_calls: dict[str, int] = self._load_persisted_route_calls(self.route_state_path)
+        self._route_transient_refunds: dict[str, int] = self._load_persisted_int_map(
+            self.route_state_path, "transient_refunds"
+        )
         self._route_in_flight: dict[str, int] = {}
         self.sleep = sleep
         routes: dict[str, ModelGatewayRoute] = {}
@@ -707,21 +843,25 @@ class ModelRelay(ThreadingUnixStreamServer):
             self._auth_failure_streaks[route_key] = 0
 
     @staticmethod
-    def _load_persisted_route_calls(state_path: Path | None) -> dict[str, int]:
+    def _load_persisted_int_map(state_path: Path | None, field: str) -> dict[str, int]:
         if state_path is None or not state_path.is_file():
             return {}
         try:
             doc = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        calls = doc.get("calls") if isinstance(doc, dict) else None
-        if not isinstance(calls, dict):
+        mapping = doc.get(field) if isinstance(doc, dict) else None
+        if not isinstance(mapping, dict):
             return {}
         loaded: dict[str, int] = {}
-        for key, val in calls.items():
+        for key, val in mapping.items():
             if isinstance(key, str) and key and type(val) is int and val >= 0:
                 loaded[key] = val
         return loaded
+
+    @classmethod
+    def _load_persisted_route_calls(cls, state_path: Path | None) -> dict[str, int]:
+        return cls._load_persisted_int_map(state_path, "calls")
 
     def _persist_route_calls_locked(self) -> None:
         if self.route_state_path is None:
@@ -733,6 +873,7 @@ class ModelRelay(ThreadingUnixStreamServer):
                 if isinstance(prev, dict):
                     payload.update(prev)
         payload["calls"] = dict(self._route_calls)
+        payload["transient_refunds"] = dict(self._route_transient_refunds)
         payload["updated_at"] = round(time.time(), 3)
         self.route_state_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_line(self.route_state_path, payload)
@@ -761,7 +902,7 @@ class ModelRelay(ThreadingUnixStreamServer):
                 raise RelayError("alt_worker_concurrency_limit", 429, terminal=False)
             self._route_in_flight[model_id] = in_flight + 1
 
-    def charge_upstream_attempt(self, model_id: str, gw: ModelGatewayRoute) -> None:
+    def charge_upstream_attempt(self, model_id: str, gw: ModelGatewayRoute) -> bool:
         """Per-upstream-attempt /v1/quota probe + durable call cap charge (covers retries and Host resumes)."""
         if gw.min_remaining_total_credits is not None and gw.min_remaining_total_credits > 0:
             probe_info = None
@@ -777,7 +918,7 @@ class ModelRelay(ThreadingUnixStreamServer):
                 if rem < int(gw.min_remaining_total_credits):
                     raise RelayError("alt_worker_quota_low", 402, terminal=False)
         if gw.max_calls_per_run is None and not gw.is_alt_worker:
-            return
+            return False
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
             if gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
@@ -785,6 +926,29 @@ class ModelRelay(ThreadingUnixStreamServer):
             self._route_calls[model_id] = used_calls + 1
             with suppress(OSError):
                 self._persist_route_calls_locked()
+            return True
+
+    def refund_transient_attempt(self, model_id: str, gw: ModelGatewayRoute) -> bool:
+        """Refund one pre-first-packet 0-token transient failure up to the durable per-run cap."""
+        if not gw.is_alt_worker:
+            return False
+        refund_cap = (
+            DEFAULT_ALT_WORKER_MAX_TRANSIENT_REFUNDS
+            if gw.max_transient_refunds is None
+            else int(gw.max_transient_refunds)
+        )
+        if refund_cap <= 0:
+            return False
+        with self.lock:
+            refunds_used = self._route_transient_refunds.get(model_id, 0)
+            used_calls = self._route_calls.get(model_id, 0)
+            if refunds_used >= refund_cap or used_calls <= 0:
+                return False
+            self._route_calls[model_id] = used_calls - 1
+            self._route_transient_refunds[model_id] = refunds_used + 1
+            with suppress(OSError):
+                self._persist_route_calls_locked()
+            return True
 
     def release_route_slot(self, model_id: str) -> None:
         with self.lock:
@@ -795,6 +959,10 @@ class ModelRelay(ThreadingUnixStreamServer):
     def route_call_counts(self) -> dict[str, int]:
         with self.lock:
             return dict(self._route_calls)
+
+    def route_transient_refund_counts(self) -> dict[str, int]:
+        with self.lock:
+            return dict(self._route_transient_refunds)
 
     def record_auth_exhausted(self, route_key: str, *, is_subagent_gateway: bool = False) -> bool:
         with self.lock:

@@ -299,3 +299,331 @@ def test_codex_inventory_is_published_and_invalid_tools_are_rejected_before_upst
             assert post(path, '/v1/responses', json.dumps({'tools': tools}), {})[0] == 204
             assert json.loads(inventory.read_text()) == ['shell.exec_command']
             assert len(calls) == 1
+
+
+# ==============================================================================
+# Item #142: gen2_thin ModelRelay pre-first-packet empty/SSE-error & alt-worker refund
+# ==============================================================================
+
+
+def _thin_sse_anthropic(model_id: str) -> bytes:
+    return (
+        'event: message_start\n'
+        f'data: {json.dumps({"type": "message_start", "message": {"id": "msg_142", "model": model_id, "usage": {"input_tokens": 50, "output_tokens": 1}}})}\n\n'
+        'event: message_delta\n'
+        'data: {"type":"message_delta","usage":{"output_tokens":12}}\n\n'
+        'event: message_stop\n'
+        'data: {"type":"message_stop"}\n\n'
+    ).encode('utf-8')
+
+
+def _thin_sse_responses(model_id: str) -> bytes:
+    return (
+        f'data: {json.dumps({"type": "response.created", "response": {"id": "resp_142", "model": model_id}})}\n\n'
+        f'data: {json.dumps({"type": "response.completed", "response": {"id": "resp_142", "model": model_id, "usage": {"input_tokens": 20, "output_tokens": 8}}})}\n\n'
+    ).encode('utf-8')
+
+
+class _ScriptedConn:
+    def close(self):
+        pass
+
+
+class _ScriptedResp:
+    def __init__(self, status: int, chunks, *, content_type: str = 'text/event-stream', fail_after_chunks: Exception | None = None):
+        self.status = status
+        self._chunks = list(chunks)
+        self._content_type = content_type
+        self._fail_after_chunks = fail_after_chunks
+        self._closed = False
+
+    def getheader(self, name, default=None):
+        if name.lower() == 'content-type':
+            return self._content_type
+        return default
+
+    def read1(self, n=-1):
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._fail_after_chunks is not None:
+            exc = self._fail_after_chunks
+            self._fail_after_chunks = None
+            raise exc
+        self._closed = True
+        return b''
+
+    def read(self, n=-1):
+        return self.read1(n)
+
+    def isclosed(self):
+        return self._closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self._closed = True
+
+
+class _ScriptedTransport:
+    def __init__(self, script, *, key: str = 'sk-test-secret-142'):
+        self.script = list(script)
+        self.key = key
+        self.calls = 0
+
+    def request(self, endpoint, body, session, timeout):
+        idx = min(self.calls, len(self.script) - 1)
+        self.calls += 1
+        item = self.script[idx]
+        if isinstance(item, Exception):
+            raise item
+        return _ScriptedConn(), item() if callable(item) else item
+
+
+def _thin_post(sock_path, endpoint, payload, extra_headers=None):
+    from integrations.gen2_thin.model_relay import UnixHTTPConnection
+
+    conn = UnixHTTPConnection(sock_path, timeout=5)
+    try:
+        headers = {'Content-Type': 'application/json', **(extra_headers or {})}
+        conn.request('POST', endpoint, json.dumps(payload).encode('utf-8'), headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def _make_thin_relay(tmp_path, name, main_tx, alt_tx=None, *, retries=1, state_path=None, max_calls=3, max_refunds=None, sock_dir=None):
+    from integrations.gen2_thin.model_budget import Pricing, RequestBudget
+    from integrations.gen2_thin.model_relay import ModelGatewayRoute, ModelRelay as ThinModelRelay
+
+    budget = RequestBudget(
+        tmp_path / f'{name}.sqlite',
+        f'run-{name}',
+        time.time() + 600,
+        account='main',
+        max_cost_usd='5.00',
+        account_max_cost_usd='5.00',
+        max_requests=50,
+        max_in_flight=4,
+        account_max_in_flight=4,
+        pricing={
+            'model': 'gpt-6.2-astra',
+            'context_window': 272000,
+            'max_output_tokens': 16384,
+            'input_per_million': '1',
+            'output_per_million': '2',
+        },
+        alt_worker_account='alt-gw',
+        alt_worker_account_max_cost_usd='0',
+        alt_worker_model='claude-fable-5-2',
+    )
+    gateways = {}
+    if alt_tx is not None:
+        alt_pricing = Pricing(
+            model='claude-fable-5-2',
+            context_window=1000000,
+            max_output_tokens=16384,
+            input_per_million='0',
+            output_per_million='0',
+            accepted_models=('claude-fable-5-2',),
+        )
+        gateways['claude-fable-5-2'] = ModelGatewayRoute(
+            transport=alt_tx,
+            pricing=alt_pricing,
+            account='alt-gw',
+            endpoint='/v1/messages',
+            caller_scope='director_only',
+            max_calls_per_run=max_calls,
+            max_concurrent_calls=1,
+            non_terminal_on_failure=True,
+            is_alt_worker=True,
+            max_transient_refunds=max_refunds,
+        )
+    sock = (Path(sock_dir) if sock_dir is not None else tmp_path) / f'{name}.sock'
+    audit = tmp_path / f'{name}.jsonl'
+    relay = ThinModelRelay(
+        sock,
+        main_tx,
+        audit,
+        budget=budget,
+        endpoint='/v1/responses',
+        retries=retries,
+        retry_backoffs=(0.0, 0.0, 0.0),
+        sleep=lambda _s: None,
+        route_state_path=state_path,
+        model_gateways=gateways or None,
+    )
+    return relay, budget, sock, audit
+
+
+def test_gen2_thin_pre_first_packet_empty_and_sse_error_retry_and_status(tmp_path):
+    from tempfile import TemporaryDirectory
+    from integrations.gen2_thin.model_relay import serve
+
+    with TemporaryDirectory(prefix='r142-', dir='/tmp') as sock_dir:
+        # 1. Normal route: empty 200 SSE retries cleanly and returns non-terminal 502 (no budget.terminal, 0 unknown cost)
+        main_empty = _ScriptedTransport([lambda: _ScriptedResp(200, [])])
+        relay, budget, sock, audit = _make_thin_relay(tmp_path, 'm1', main_empty, retries=1, sock_dir=sock_dir)
+        with serve(relay):
+            st, raw = _thin_post(sock, '/v1/responses', {'model': 'gpt-6.2-astra', 'stream': True, 'input': 'hi'})
+        assert st == 502 and json.loads(raw)['error']['code'] == 'upstream_disconnected'
+        assert main_empty.calls == 2
+        assert budget.status()['terminal'] is None
+        assert budget.status()['unknown'] == 0.0
+        row = json.loads(audit.read_text().splitlines()[-1])
+        assert row['upstream_status'] == 200 and row['upstream_error_detail'] == 'http_200_empty_sse'
+
+        # 2. Normal route: chunked SSE event: error breaks immediately without hanging, redacts secrets, and retries to 200
+        secret_key = 'sk-supersecretkey123456789'
+        sse_err_chunks = [
+            b'event: error\n',
+            f'data: {{"type":"error","error":{{"type":"api_error","message":"upstream_sse_error {secret_key}"}}}}\n\n'.encode('utf-8'),
+        ]
+        main_recover = _ScriptedTransport(
+            [
+                lambda: _ScriptedResp(200, sse_err_chunks, fail_after_chunks=AssertionError('must stop on complete SSE error frame')),
+                lambda: _ScriptedResp(200, [b': keepalive\n\nevent: ping\ndata: {"type":"ping"}\n\n', _thin_sse_responses('gpt-6.2-astra')]),
+            ],
+            key=secret_key,
+        )
+        relay2, budget2, sock2, _ = _make_thin_relay(tmp_path, 'm2', main_recover, retries=1, sock_dir=sock_dir)
+        with serve(relay2):
+            st2, raw2 = _thin_post(sock2, '/v1/responses', {'model': 'gpt-6.2-astra', 'stream': True, 'input': 'hi'})
+        assert st2 == 200 and b'response.completed' in raw2
+        assert main_recover.calls == 2
+        assert budget2.status()['terminal'] is None
+
+        # 3. Exhausted SSE event: error returns 502 upstream_disconnected with secret redacted in audit log
+        main_err_all = _ScriptedTransport([lambda: _ScriptedResp(200, sse_err_chunks)], key=secret_key)
+        relay3, budget3, sock3, audit3 = _make_thin_relay(tmp_path, 'm3', main_err_all, retries=0, sock_dir=sock_dir)
+        with serve(relay3):
+            st3, raw3 = _thin_post(sock3, '/v1/responses', {'model': 'gpt-6.2-astra', 'stream': True, 'input': 'hi'})
+        assert st3 == 502 and json.loads(raw3)['error']['code'] == 'upstream_disconnected'
+        assert budget3.status()['terminal'] is None
+        audit3_text = audit3.read_text()
+        assert secret_key not in audit3_text
+        row3 = json.loads(audit3_text.splitlines()[-1])
+        assert row3['upstream_error_detail'].startswith('http_200_sse_error:') and '[REDACTED]' in row3['upstream_error_detail']
+
+
+def test_gen2_thin_real_model_mismatch_remains_409_and_respects_non_terminal(tmp_path):
+    from tempfile import TemporaryDirectory
+    from integrations.gen2_thin.model_relay import serve
+
+    with TemporaryDirectory(prefix='r142-', dir='/tmp') as sock_dir:
+        # Normal route: observed.model != accepted -> terminal 409 route_mismatch without retry
+        main_wrong = _ScriptedTransport([lambda: _ScriptedResp(200, [_thin_sse_responses('wrong-model')])])
+        alt_wrong = _ScriptedTransport([lambda: _ScriptedResp(200, [_thin_sse_anthropic('wrong-alt-model')])])
+        relay, budget, sock, _ = _make_thin_relay(tmp_path, 'mm', main_wrong, alt_wrong, retries=2, sock_dir=sock_dir)
+        with serve(relay):
+            # First test alt-worker real mismatch -> 409 route_mismatch, non-terminal, NOT retried, NOT refunded
+            st_alt, raw_alt = _thin_post(
+                sock,
+                '/v1/messages',
+                {'model': 'claude-fable-5-2', 'max_tokens': 128, 'stream': True, 'messages': [{'role': 'user', 'content': 'hi'}]},
+                {'X-RSI-Caller-Role': 'director'},
+            )
+            assert st_alt == 409 and json.loads(raw_alt)['error']['code'] == 'route_mismatch'
+            assert alt_wrong.calls == 1
+            assert relay.route_call_counts()['claude-fable-5-2'] == 1
+            assert relay.route_transient_refund_counts().get('claude-fable-5-2', 0) == 0
+            assert budget.status()['terminal'] is None
+
+            # Next test normal route real mismatch -> 409 route_mismatch, terminal=True, NOT retried
+            st_main, raw_main = _thin_post(sock, '/v1/responses', {'model': 'gpt-6.2-astra', 'stream': True, 'input': 'hi'})
+            assert st_main == 409 and json.loads(raw_main)['error']['code'] == 'route_mismatch'
+            assert main_wrong.calls == 1
+            assert budget.status()['terminal'] == 'route_mismatch'
+
+
+def test_gen2_thin_alt_worker_transient_refund_durable_cap_and_503_boundary(tmp_path):
+    from tempfile import TemporaryDirectory
+    from integrations.gen2_thin.model_relay import serve
+
+    state_path = tmp_path / 'alt-worker-state.json'
+    state_path.write_text(json.dumps({'token': 't' * 48, 'calls': {}}), encoding='utf-8')
+    os.chmod(state_path, 0o600)
+
+    sse_err = b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"upstream_sse_error"}}\n\n'
+    alt_ok = _thin_sse_anthropic('claude-fable-5-2')
+    main_noop = _ScriptedTransport([lambda: _ScriptedResp(200, [_thin_sse_responses('gpt-6.2-astra')])])
+    req_alt = {'model': 'claude-fable-5-2', 'max_tokens': 128, 'stream': True, 'messages': [{'role': 'user', 'content': 'hi'}]}
+
+    with TemporaryDirectory(prefix='r142-', dir='/tmp') as sock_dir:
+        # Relay 1:
+        # - Req 1: attempt 1 gets 200 SSE event: error (0 token, refund #1), attempt 2 gets 200 OK -> calls=1, refunds=1
+        # - Req 2: attempt 1 gets pre-first-packet ConnectionResetError (refund #2), attempt 2 gets 200 OK -> calls=2, refunds=2
+        alt_tx1 = _ScriptedTransport([
+            lambda: _ScriptedResp(200, [sse_err]),
+            lambda: _ScriptedResp(200, [alt_ok]),
+            ConnectionResetError('upstream dropped before first byte'),
+            lambda: _ScriptedResp(200, [alt_ok]),
+        ])
+        r1, b1, sock1, _ = _make_thin_relay(tmp_path, 'r1', main_noop, alt_tx1, retries=1, state_path=state_path, max_calls=3, sock_dir=sock_dir)
+        with serve(r1):
+            st1, body1 = _thin_post(sock1, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
+            assert st1 == 200 and b'message_stop' in body1
+            assert r1.route_call_counts()['claude-fable-5-2'] == 1
+            assert r1.route_transient_refund_counts()['claude-fable-5-2'] == 1
+
+            st2, body2 = _thin_post(sock1, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
+            assert st2 == 200 and b'message_stop' in body2
+            assert r1.route_call_counts()['claude-fable-5-2'] == 2
+            assert r1.route_transient_refund_counts()['claude-fable-5-2'] == 2
+            assert b1.status()['terminal'] is None
+
+        persisted = json.loads(state_path.read_text(encoding='utf-8'))
+        assert persisted['token'] == 't' * 48
+        assert persisted['calls']['claude-fable-5-2'] == 2
+        assert persisted['transient_refunds']['claude-fable-5-2'] == 2
+        assert state_path.stat().st_mode & 0o777 == 0o600
+
+        # Relay 2 (simulated Host restart loading the same alt-worker-state.json):
+        # Refund cap (2) already exhausted -> 3rd empty SSE is NOT refunded and permanently charges call #3;
+        # 4th request is blocked before upstream with 429 alt_worker_call_cap_reached!
+        alt_tx2 = _ScriptedTransport([lambda: _ScriptedResp(200, [])])
+        r2, b2, sock2, _ = _make_thin_relay(tmp_path, 'r2', main_noop, alt_tx2, retries=0, state_path=state_path, max_calls=3, sock_dir=sock_dir)
+        assert r2.route_call_counts()['claude-fable-5-2'] == 2
+        assert r2.route_transient_refund_counts()['claude-fable-5-2'] == 2
+        with serve(r2):
+            st3, body3 = _thin_post(sock2, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
+            assert st3 == 503 and json.loads(body3)['error']['code'] == 'alt_worker_unavailable'
+            assert alt_tx2.calls == 1
+            assert r2.route_call_counts()['claude-fable-5-2'] == 3
+            assert r2.route_transient_refund_counts()['claude-fable-5-2'] == 2
+            assert b2.status()['terminal'] is None
+
+            st4, body4 = _thin_post(sock2, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
+            assert st4 == 429 and json.loads(body4)['error']['code'] == 'alt_worker_call_cap_reached'
+            assert alt_tx2.calls == 1  # never hit upstream after cap reached
+
+        # Plan A boundary 1: HTTP 503 (TRANSIENT_HTTP_STATUSES) keeps per-attempt charging (no refund)
+        alt_http503 = _ScriptedTransport([
+            lambda: _ScriptedResp(503, [b'upstream unavailable'], content_type='text/plain'),
+            lambda: _ScriptedResp(200, [alt_ok]),
+        ])
+        r3, _, sock3, _ = _make_thin_relay(tmp_path, 'r3', main_noop, alt_http503, retries=1, max_calls=2, sock_dir=sock_dir)
+        with serve(r3):
+            st5, _ = _thin_post(sock3, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
+            assert st5 == 200
+            assert alt_http503.calls == 2
+            assert r3.route_call_counts()['claude-fable-5-2'] == 2
+            assert r3.route_transient_refund_counts().get('claude-fable-5-2', 0) == 0
+
+        # Plan A boundary 2: mid-stream OSError AFTER started=True (first packet already sent) does NOT refund
+        first_chunk = (
+            'event: message_start\n'
+            f'data: {json.dumps({"type": "message_start", "message": {"id": "msg_mid", "model": "claude-fable-5-2", "usage": {"input_tokens": 50, "output_tokens": 1}}})}\n\n'
+        ).encode('utf-8')
+        alt_mid_drop = _ScriptedTransport([
+            lambda: _ScriptedResp(200, [first_chunk], fail_after_chunks=ConnectionResetError('mid-stream drop')),
+        ])
+        r4, b4, sock4, _ = _make_thin_relay(tmp_path, 'r4', main_noop, alt_mid_drop, retries=1, max_calls=3, sock_dir=sock_dir)
+        with serve(r4):
+            st6, _ = _thin_post(sock4, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
+            assert st6 == 200  # headers already sent once started=True
+            assert alt_mid_drop.calls == 1  # never retried after started=True
+            assert r4.route_call_counts()['claude-fable-5-2'] == 1
+            assert r4.route_transient_refund_counts().get('claude-fable-5-2', 0) == 0
+            assert b4.status()['terminal'] is None
