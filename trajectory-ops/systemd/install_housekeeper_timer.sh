@@ -10,20 +10,38 @@ PYTHON_BIN="${TRAJECTORY_OPS_PYTHON:-$(command -v python3)}"
 
 usage() {
   cat <<'EOF'
-Usage: install_housekeeper_timer.sh [--verify-only | --install | --uninstall | --status] [--execute-cleanup]
+Usage: install_housekeeper_timer.sh [--verify-only | --install | --uninstall | --status] [--execute-cleanup] [--tech-memory-mode deterministic|llm] [--llm-endpoint URL] [--llm-model MODEL] [--llm-timeout-sec SEC]
 
 Options:
-  --verify-only      Render temporary copies and validate unit syntax with systemd-analyze verify (no install).
-  --install          Install units into ~/.config/systemd/user, reload daemon, and enable --now the timer.
-  --uninstall        Stop/disable timer, remove installed units, and reload daemon.
-  --status           Print systemctl --user status for timer and service.
-  --execute-cleanup  (Only with --install) Enable live 7-day SHA-verified cleanup instead of --cleanup-dry-run.
+  --verify-only                 Render temporary copies and validate unit syntax with systemd-analyze verify (no install).
+  --install                     Install units into ~/.config/systemd/user, reload daemon, and enable --now the timer.
+  --uninstall                   Stop/disable timer, remove installed units, and reload daemon.
+  --status                      Print systemctl --user status for timer and service.
+  --execute-cleanup             (Only with --install) Enable live 7-day SHA-verified cleanup instead of --cleanup-dry-run.
+  --tech-memory-mode MODE       Scheme A technical memory mode: deterministic (default) or llm (read-only organizer with fallback).
+  --llm-endpoint URL            OpenAI-compatible non-AGY endpoint URL for --tech-memory-mode llm.
+  --llm-model MODEL             Model name for --tech-memory-mode llm.
+  --llm-timeout-sec SEC         Wall-clock timeout in seconds for --tech-memory-mode llm (default: 120).
 EOF
 }
 
 render_service() {
   local dst="$1"
   local cleanup_flag="$2"
+  local tm_mode="$3"
+  local llm_ep="$4"
+  local llm_mod="$5"
+  local llm_to="$6"
+  local llm_args=""
+  if [[ -n "${llm_ep}" ]]; then
+    llm_args+=" --llm-endpoint ${llm_ep}"
+  fi
+  if [[ -n "${llm_mod}" ]]; then
+    llm_args+=" --llm-model ${llm_mod}"
+  fi
+  if [[ -n "${llm_to}" ]]; then
+    llm_args+=" --llm-timeout-sec ${llm_to}"
+  fi
   cat > "${dst}" <<EOF
 [Unit]
 Description=Trajectory-Ops Low-Priority Auto-Housekeeper (Live Lane: Rescue + Scheme A U-Local + 7-Day Cleanup)
@@ -37,7 +55,8 @@ UMask=0077
 WorkingDirectory=${REPO_DIR}
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=${REPO_DIR}
-ExecStart=${PYTHON_BIN} -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode deterministic ${cleanup_flag}
+EnvironmentFile=-%h/.config/rsi-secrets/rsi-lab-kaggle-provider.env
+ExecStart=${PYTHON_BIN} -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode ${tm_mode}${llm_args} ${cleanup_flag}
 StandardOutput=journal
 StandardError=journal
 TimeoutStartSec=1800
@@ -47,6 +66,10 @@ EOF
 
 ACTION=""
 CLEANUP_FLAG="--cleanup-dry-run"
+TECH_MEMORY_MODE="${TRAJECTORY_OPS_TECH_MEMORY_MODE:-deterministic}"
+LLM_ENDPOINT="${TRAJECTORY_OPS_LLM_ENDPOINT:-}"
+LLM_MODEL="${TRAJECTORY_OPS_LLM_MODEL:-}"
+LLM_TIMEOUT_SEC="${TRAJECTORY_OPS_LLM_TIMEOUT_SEC:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -57,6 +80,22 @@ while [[ $# -gt 0 ]]; do
     --execute-cleanup)
       CLEANUP_FLAG="--execute-cleanup --cleanup-min-age-days 7"
       shift
+      ;;
+    --tech-memory-mode)
+      TECH_MEMORY_MODE="$2"
+      shift 2
+      ;;
+    --llm-endpoint)
+      LLM_ENDPOINT="$2"
+      shift 2
+      ;;
+    --llm-model)
+      LLM_MODEL="$2"
+      shift 2
+      ;;
+    --llm-timeout-sec)
+      LLM_TIMEOUT_SEC="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -70,6 +109,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "${TECH_MEMORY_MODE}" in
+  off|deterministic|llm) ;;
+  *)
+    echo "Unsupported --tech-memory-mode: ${TECH_MEMORY_MODE}" >&2
+    exit 2
+    ;;
+esac
+
 if [[ -z "${ACTION}" ]]; then
   usage >&2
   exit 2
@@ -80,7 +127,7 @@ case "${ACTION}" in
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "${TMP_DIR}"' EXIT
     chmod 0700 "${TMP_DIR}"
-    render_service "${TMP_DIR}/${SERVICE_NAME}" "${CLEANUP_FLAG}"
+    render_service "${TMP_DIR}/${SERVICE_NAME}" "${CLEANUP_FLAG}" "${TECH_MEMORY_MODE}" "${LLM_ENDPOINT}" "${LLM_MODEL}" "${LLM_TIMEOUT_SEC}"
     cp "${SCRIPT_DIR}/${TIMER_NAME}" "${TMP_DIR}/${TIMER_NAME}"
     chmod 0600 "${TMP_DIR}/${TIMER_NAME}"
     systemd-analyze --user verify "${TMP_DIR}/${SERVICE_NAME}" "${TMP_DIR}/${TIMER_NAME}"
@@ -94,7 +141,7 @@ case "${ACTION}" in
     fi
     mkdir -p "${USER_SYSTEMD_DIR}"
     chmod 0700 "${USER_SYSTEMD_DIR}"
-    render_service "${USER_SYSTEMD_DIR}/${SERVICE_NAME}" "${CLEANUP_FLAG}"
+    render_service "${USER_SYSTEMD_DIR}/${SERVICE_NAME}" "${CLEANUP_FLAG}" "${TECH_MEMORY_MODE}" "${LLM_ENDPOINT}" "${LLM_MODEL}" "${LLM_TIMEOUT_SEC}"
     cp "${SCRIPT_DIR}/${TIMER_NAME}" "${USER_SYSTEMD_DIR}/${TIMER_NAME}"
     chmod 0600 "${USER_SYSTEMD_DIR}/${TIMER_NAME}"
     systemd-analyze --user verify "${USER_SYSTEMD_DIR}/${SERVICE_NAME}" "${USER_SYSTEMD_DIR}/${TIMER_NAME}"

@@ -19,6 +19,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ import subprocess
 import time
 from typing import Any, Callable, Iterable
 from urllib import error as urllib_error
+from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 from .common import (
@@ -67,6 +69,12 @@ MAX_LLM_RESPONSE_BYTES = 512 * 1024
 MAX_MECHANISM_CHANGES = 24
 MAX_DEAD_ENDS = 32
 MAX_UNVERIFIED_HYPOTHESES = 32
+
+DEFAULT_LLM_API_KEY_ENVS: tuple[str, ...] = (
+    "TRAJECTORY_OPS_LLM_API_KEY",
+    "KAGGLE_PHANROUTER_API_KEY",
+    "OPENAI_API_KEY",
+)
 
 MECHANISM_CHANGE_KEYS: frozenset[str] = frozenset(
     {
@@ -251,9 +259,40 @@ _PENDING_STATUS_VALUE_RE = re.compile(
 )
 
 _DEAD_END_HINT_RE = re.compile(
-    r"(?i)\b(?:failed|falsified|regressed|reverted|abandoned|dead[- ]?end|rejected|"
-    r"no\s+(?:gain|improvement)|did\s+not\s+improve|worse\s+than|dropped\s+to|overfit|"
-    r"stalled)\b|未提升|回退|倒退|证伪|失败|死路|弃用|放弃"
+    r"(?i)\b(?:failed\s+screen|falsified|regressed|reverted|abandoned|dead[- ]?end|rejected|"
+    r"no\s+(?:gain|improvement|promotion|replacement|winning)|did\s+not\s+(?:improve|beat|lift|reach|sustain)|"
+    r"worse\s+than|scored\s+below|dropped\s+to|overfit|not\s+worth\s+enabling|not\s+competitive|"
+    r"still\s+fails?|failed\s+to\s+(?:sustain|improve|beat|pass)|stalled)\b|"
+    r"未提升|未改善|回退|倒退|证伪|死路|弃用|放弃"
+)
+
+_CANDIDATE_LABEL_RE = re.compile(r"^(?:[A-Z]\d+[A-Za-z0-9_-]{0,8}|[A-Z][a-z]{1,8}\d+[A-Za-z0-9_-]{0,4})$")
+
+_POSITIVE_SECTION_HEADING_RE = re.compile(
+    r"(?i)(?:\bearly\s+finish\b|\bfinal\s+selection\b|\bhost\s+result(?:\s+and\s+mid)?\b|"
+    r"\bpromotion\b|\bbaseline\s+and\s+boundaries\b|\bchampion\b|\bhandoff\b|"
+    r"\bresume\s+check\b|\bintake\s+record\b|\bfixed\s+contract\s+and\s+rollback\b)"
+)
+
+_NON_DEAD_END_LINE_RE = re.compile(
+    r"(?i)(?:^\s*(?:keep\s+[A-Z]\d+\b|final\s+selection\s*:|current\s+host\s+(?:dev\s+)?champion\b|"
+    r"resume\s+check\s*:|recovery\s+note\b|adoption\s+target\b|reran\s+successful\b|"
+    r"falsifiable\s+capacity\s+test\s*:|local\s+test_[a-z0-9_]+\.py\b)|"
+    r"\bpre-[A-Z]\d+\b[^\n.]{0,80}\b(?:rejected|failed|regressed)\b|"
+    r"\brsi\s+inbox\b[^\n.]{0,60}\bfailed\b|\bsubcommand\s+absent\b|"
+    r"\bverify\s+winning\b|\bvalidates\s+checksum\b|\bexisting\s+legacy\s+agent\s+first\b)"
+)
+
+_POSITIVE_DEAD_END_PROSE_RE = re.compile(
+    r"(?i)^\s*(?:keep\s+[A-Z]\d+\b|final\s+selection\b|resume\s+check\s*:|"
+    r"falsifiable\s+capacity\s+test\s*:|reran\s+successful\b|"
+    r"recovery\s+note\b|local\s+test_[a-z0-9_]+\.py\b)"
+)
+
+_SAFE_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,48}$")
+_DIFF_HUNK_SYMBOL_RE = re.compile(
+    r"^(?:@@[^@]+@@\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]{1,48})\b|"
+    r"\+\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]{1,48})\b)"
 )
 
 _FALSIFIED_CODE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
@@ -350,6 +389,168 @@ def _extract_touched_modules_from_diff(raw_diff_text: str) -> list[str]:
     return modules
 
 
+def _extract_changed_symbols_from_diff(redacted_diff_text: str) -> list[str]:
+    """Extract safe changed function/class symbol names from an already G2-redacted diff snippet (MF #8/#9 safe)."""
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for line in redacted_diff_text.splitlines():
+        m = _DIFF_HUNK_SYMBOL_RE.match(line)
+        if not m:
+            continue
+        sym = (m.group(1) or m.group(2) or "").strip()
+        if not sym or sym in seen:
+            continue
+        if not _SAFE_SYMBOL_RE.fullmatch(sym):
+            continue
+        if _UNIT_NUM_RE.search(sym) or _contains_g5_strategy(sym) or _contains_marker_injection(sym):
+            continue
+        if "[REDACTED" in sym:
+            continue
+        seen.add(sym)
+        symbols.append(sym)
+        if len(symbols) >= 6:
+            break
+    return symbols
+
+
+def _extract_leading_candidate_label(text: str) -> str | None:
+    """Extract a leading short candidate identifier such as H4, R2, Z1, C4, S1, Width1 from a heading or claim."""
+    s = re.sub(r"^[#>*\-\s*`]+", "", text.strip())
+    m = re.match(r"^([A-Za-z][A-Za-z0-9_-]{0,12})(?:\s*[:：(\-–—]|\s+(?:host|promotion|dev|local|structural|result|baseline|checkpoint)\b|$)", s, flags=re.IGNORECASE)
+    if not m:
+        return None
+    tok = m.group(1).strip()
+    if _CANDIDATE_LABEL_RE.fullmatch(tok):
+        return tok
+    return None
+
+
+def _collect_protected_positive_eval_ids(
+    eval_rows_by_id: dict[str, dict[str, Any]],
+    falsified_certs: Iterable[dict[str, Any]],
+    *,
+    protected_winner_ids: Iterable[str] = (),
+    t0_id: str | None = None,
+    t0_dev_score: float | None = None,
+    direction: int = 1,
+) -> set[str]:
+    """Authoritative Host set of eval_ids HARD-FORBIDDEN from falsified_dead_ends (winners, seals, T0, >=T0 passing)."""
+    host_falsified_ids = _collect_host_falsified_eval_ids(falsified_certs)
+    protected: set[str] = set()
+    for wid in protected_winner_ids:
+        if isinstance(wid, str) and wid.strip():
+            protected.add(wid.strip())
+    if isinstance(t0_id, str) and t0_id.strip() and t0_id.strip() in eval_rows_by_id:
+        protected.add(t0_id.strip())
+    dir_sign = 1.0 if direction >= 0 else -1.0
+    for eid, erow in eval_rows_by_id.items():
+        if not isinstance(erow, dict):
+            continue
+        if eid in host_falsified_ids or erow.get("classification") == "wrong_ruler_rejected":
+            continue
+        if erow.get("state") == "scored" and erow.get("score_finite") and erow.get("delivery_passed", True):
+            if t0_dev_score is None or eid == t0_id:
+                protected.add(eid)
+            else:
+                try:
+                    dval = float(erow["dev_score"])
+                    if (dval - float(t0_dev_score)) * dir_sign >= -1e-12:
+                        protected.add(eid)
+                except (TypeError, ValueError):
+                    pass
+    return protected
+
+
+def _extract_protected_candidate_labels(
+    notes_text: str | None,
+    eval_rows_by_id: dict[str, dict[str, Any]],
+    protected_eval_ids: set[str],
+) -> set[str]:
+    """Map short note labels (e.g. H4, R2, H8, C4, S1) bound to Host-protected positive/winner eval_ids."""
+    labels: set[str] = set()
+    if not notes_text or not protected_eval_ids:
+        return labels
+    sections = _parse_markdown_sections(notes_text)
+    for sec in sections:
+        heading_raw = str(sec.get("heading") or "").strip()
+        body_text = "\n".join(txt for _, txt in sec.get("lines") or [])
+        sec_text = f"{heading_raw}\n{body_text}"
+        sec_eids = _match_all_eval_ids_in_text(sec_text, eval_rows_by_id)
+        if any(eid in protected_eval_ids for eid in sec_eids):
+            lbl = _extract_leading_candidate_label(heading_raw)
+            if lbl:
+                labels.add(lbl)
+        # Explicit selection / champion / checkpoint declarations in notes text
+        for line_txt in [heading_raw, *(txt for _, txt in sec.get("lines") or [])]:
+            for m in re.finditer(
+                r"(?i)\b(?:final\s+selection|current\s+host\s+(?:dev\s+)?champion|keep)\s*[:：]?\s*\*{0,2}([A-Z]\d+[A-Za-z0-9_-]{0,6})\*{0,2}\b",
+                line_txt,
+            ):
+                tok = m.group(1).strip()
+                if _CANDIDATE_LABEL_RE.fullmatch(tok):
+                    labels.add(tok)
+            line_eids = _match_all_eval_ids_in_text(line_txt, eval_rows_by_id)
+            if any(eid in protected_eval_ids for eid in line_eids):
+                for m in re.finditer(r"/checkpoints/([A-Z]\d+[A-Za-z0-9_-]{0,6})(?:[-/]|$)", line_txt):
+                    tok = m.group(1).strip()
+                    if _CANDIDATE_LABEL_RE.fullmatch(tok):
+                        labels.add(tok)
+                for m in re.finditer(r"(?i)\b(?:anchor|submitted\s+host|eval)\b[^\n]{0,30}\b([A-Z]\d+[A-Za-z0-9_-]{0,4})\b", line_txt):
+                    tok = m.group(1).strip()
+                    if _CANDIDATE_LABEL_RE.fullmatch(tok):
+                        labels.add(tok)
+    return labels
+
+
+def _is_protected_winner_or_positive_dead_end(
+    hyp: str,
+    rea: str,
+    evr: str,
+    *,
+    eval_rows_by_id: dict[str, dict[str, Any]],
+    host_falsified_ids: set[str],
+    protected_eval_ids: set[str],
+    protected_labels: set[str],
+    carried_forward: bool = False,
+) -> bool:
+    """Return True if a candidate dead-end entry mislabels a Host-protected winner/positive candidate or positive wrap-up."""
+    ev_clean = evr.strip()
+    is_host_falsified_ev = False
+    if ev_clean.startswith("ev:eval/"):
+        eid = ev_clean[len("ev:eval/") :]
+        if eid in protected_eval_ids:
+            return True
+        if eid in eval_rows_by_id:
+            truth = _classify_eval_host_truth(eid, eval_rows_by_id, host_falsified_ids)
+            if truth == "host_scored_not_falsified":
+                return True
+            if truth == "host_falsified":
+                is_host_falsified_ev = True
+
+    if is_host_falsified_ev:
+        # Authoritative Host-falsified eval_id is genuinely falsified (even if prose compares against winner/T0)
+        return False
+
+    if not carried_forward:
+        mentioned_eids = _match_all_eval_ids_in_text(f"{hyp}\n{rea}", eval_rows_by_id)
+        if any(eid in protected_eval_ids for eid in mentioned_eids) and not any(
+            eid in host_falsified_ids for eid in mentioned_eids
+        ):
+            return True
+
+    # Non-eval (notes / falsified / carried-forward) guard against champion/winner labels & positive wrap-up sections
+    lead_lbl = _extract_leading_candidate_label(hyp)
+    if lead_lbl and lead_lbl in protected_labels:
+        return True
+    if _POSITIVE_SECTION_HEADING_RE.search(hyp):
+        return True
+    if _POSITIVE_DEAD_END_PROSE_RE.search(rea):
+        return True
+    if re.search(r"(?i)\bpre-[A-Z]\d+\b[^\n.]{0,80}\b(?:rejected|failed|regressed)\b", rea):
+        return True
+    return False
+
+
 def _redact_text_fail_closed(
     raw_text: str,
     *,
@@ -392,6 +593,7 @@ class RedactedDiffEntry:
     original_bytes: int
     truncated: bool
     g2_passed: bool
+    changed_symbols: list[str] = field(default_factory=list)
     g2_quarantine_categories: list[str] = field(default_factory=list)
 
 
@@ -418,6 +620,11 @@ class RedactedNoteInputs:
     falsified_g2_quarantine_categories: list[str] = field(default_factory=list)
     host_unverified_hypotheses: list[dict[str, Any]] = field(default_factory=list)
     prior_unverified_hypotheses: list[dict[str, Any]] = field(default_factory=list)
+    t0_id: str | None = None
+    t0_dev_score: float | None = None
+    direction: int = 1
+    effective_threshold: float = 0.0
+    protected_winner_ids: frozenset[str] = field(default_factory=frozenset)
 
 
 def _normalize_dead_end_id(hypothesis_tried: str, objective_failure_reason: str, evidence_ref: str) -> str:
@@ -614,6 +821,56 @@ def _load_prior_handoff_items(
                 continue
             prior_run_id = prior_run_id.strip()
 
+            # 1b. Read prior T0_PROMOTION.json & CERTS.jsonl FIRST to identify prior-round winners/T0/positive evals!
+            prior_protected_eids: set[str] = set()
+            prior_falsified_eids: set[str] = set()
+            prior_cert_rows: list[dict[str, Any]] = []
+            t0p_p = pdir / "T0_PROMOTION.json"
+            if t0p_p.is_file() and not t0p_p.is_symlink():
+                try:
+                    t0p_doc = read_json_object(t0p_p)
+                except Exception:
+                    t0p_doc = None
+                if isinstance(t0p_doc, dict) and t0p_doc.get("lane") == lane and t0p_doc.get("run_id") == prior_run_id:
+                    pt0 = t0p_doc.get("prior_t0")
+                    if isinstance(pt0, dict) and isinstance(pt0.get("id"), str) and pt0["id"].strip():
+                        prior_protected_eids.add(pt0["id"].strip())
+                    pcand = t0p_doc.get("promoted_candidate")
+                    if isinstance(pcand, dict) and isinstance(pcand.get("candidate_id"), str) and pcand["candidate_id"].strip():
+                        prior_protected_eids.add(pcand["candidate_id"].strip())
+
+            certs_p = pdir / "CERTS.jsonl"
+            if certs_p.is_file() and not certs_p.is_symlink():
+                try:
+                    cert_lines = certs_p.read_text(encoding="utf-8").splitlines()
+                except Exception:
+                    cert_lines = []
+                    diagnostics.append("prior_certs_read_failed")
+                if cert_lines:
+                    sources.append(f"prior_certs:{prior_run_id}")
+                scored_metric_eids: set[str] = set()
+                for line in cert_lines:
+                    if not line.strip():
+                        continue
+                    try:
+                        c = strict_json_loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("lane") != lane or c.get("run_id") != prior_run_id:
+                        continue
+                    prior_cert_rows.append(c)
+                    ck = c.get("claim_kind")
+                    ent = c.get("entity_id")
+                    if isinstance(ent, str) and ent.strip():
+                        if ck == "falsified_fact":
+                            prior_falsified_eids.add(ent.strip())
+                        elif ck == "metric_value" and str(c.get("ev_ref") or "").startswith("ev:eval/"):
+                            scored_metric_eids.add(ent.strip())
+                # Any prior-round scored eval_id with NO falsified_fact cert is Host-positive / non-falsified!
+                prior_protected_eids.update(scored_metric_eids - prior_falsified_eids)
+
             # 2. Read prior TECH_MEMORY.json (EXPLICIT lane & run_id binding required!)
             tm_p = pdir / "TECH_MEMORY.json"
             if tm_p.is_file() and not tm_p.is_symlink():
@@ -649,6 +906,17 @@ def _load_prior_handoff_items(
                                 except ValueError:
                                     diagnostics.append("prior_dead_end_invalid_provenance")
                                     continue
+                                # Filter out prior mislabeled winners/T0/positive wrap-ups so stale bugs never chain forward!
+                                ev_s = evr.strip()
+                                ev_eid = ev_s[len("ev:eval/") :] if ev_s.startswith("ev:eval/") else None
+                                if (
+                                    (ev_eid and ev_eid in prior_protected_eids)
+                                    or _POSITIVE_SECTION_HEADING_RE.search(hyp.strip())
+                                    or _POSITIVE_DEAD_END_PROSE_RE.search(rea.strip())
+                                    or re.search(r"(?i)\bpre-[A-Z]\d+\b[^\n.]{0,80}\b(?:rejected|failed|regressed)\b", rea.strip())
+                                ):
+                                    diagnostics.append("prior_dead_end_protected_winner_filtered")
+                                    continue
                                 red_hyp, ok_h = _redact_text_fail_closed(hyp.strip(), context=context)
                                 red_rea, ok_r = _redact_text_fail_closed(rea.strip(), context=context)
                                 red_reo, ok_o = _redact_text_fail_closed(reo.strip(), context=context)
@@ -657,7 +925,7 @@ def _load_prior_handoff_items(
                                     continue
                                 assert red_hyp is not None and red_rea is not None and red_reo is not None
                                 # Recompute deterministic dead_end_id from verified content (never trust arbitrary prior ID)
-                                did = _normalize_dead_end_id(red_hyp, red_rea, evr.strip())
+                                did = _normalize_dead_end_id(red_hyp, red_rea, ev_s)
                                 # Note: NO deduplication yet! MF #10 requires G2+G5+numeric validation BEFORE dedup!
                                 loaded_dead_ends.append(
                                     {
@@ -665,7 +933,7 @@ def _load_prior_handoff_items(
                                         "hypothesis_tried": red_hyp,
                                         "objective_failure_reason": red_rea,
                                         "reopen_condition": red_reo,
-                                        "evidence_ref": evr.strip(),
+                                        "evidence_ref": ev_s,
                                         "provenance_run_id": prov.strip(),
                                         "carried_forward": True,
                                     }
@@ -718,54 +986,35 @@ def _load_prior_handoff_items(
                                     }
                                 )
 
-            # 3. Read prior CERTS.jsonl (EXPLICIT lane & run_id binding required on EVERY row!)
-            certs_p = pdir / "CERTS.jsonl"
-            if certs_p.is_file() and not certs_p.is_symlink():
-                try:
-                    lines = certs_p.read_text(encoding="utf-8").splitlines()
-                except Exception:
-                    lines = []
-                    diagnostics.append("prior_certs_read_failed")
-                if lines:
-                    sources.append(f"prior_certs:{prior_run_id}")
-                for line in lines:
-                    if not line.strip():
-                        continue
-                    try:
-                        c = strict_json_loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(c, dict):
-                        continue
-                    if c.get("lane") != lane or c.get("run_id") != prior_run_id:
-                        continue
-                    if c.get("claim_kind") != "falsified_fact":
-                        continue
-                    fcode = str(c.get("falsified_hypothesis_code") or "falsified_fact")
-                    ent = str(c.get("entity_id") or prior_run_id)
-                    evr = str(c.get("ev_ref") or "")
-                    if not _SAFE_EV_REF_RE.fullmatch(evr):
-                        continue
-                    desc, reopen = _FALSIFIED_CODE_DESCRIPTIONS.get(
-                        fcode,
-                        (
-                            f"Host verified falsification code `{fcode}`.",
-                            "Reopen only if underlying mechanism or evaluation surface changes.",
-                        ),
-                    )
-                    hyp = f"Prior candidate `{ent}` falsified under `{fcode}`."
-                    did = _normalize_dead_end_id(hyp, desc, evr)
-                    loaded_dead_ends.append(
-                        {
-                            "dead_end_id": did,
-                            "hypothesis_tried": hyp,
-                            "objective_failure_reason": desc,
-                            "reopen_condition": reopen,
-                            "evidence_ref": evr,
-                            "provenance_run_id": prior_run_id,
-                            "carried_forward": True,
-                        }
-                    )
+            # 3. Emit prior CERTS.jsonl falsified_fact entries (EXPLICIT lane & run_id already verified above!)
+            for c in prior_cert_rows:
+                if c.get("claim_kind") != "falsified_fact":
+                    continue
+                fcode = str(c.get("falsified_hypothesis_code") or "falsified_fact")
+                ent = str(c.get("entity_id") or prior_run_id)
+                evr = str(c.get("ev_ref") or "")
+                if not _SAFE_EV_REF_RE.fullmatch(evr):
+                    continue
+                desc, reopen = _FALSIFIED_CODE_DESCRIPTIONS.get(
+                    fcode,
+                    (
+                        f"Host verified falsification code `{fcode}`.",
+                        "Reopen only if underlying mechanism or evaluation surface changes.",
+                    ),
+                )
+                hyp = f"Prior candidate `{ent}` falsified under `{fcode}`."
+                did = _normalize_dead_end_id(hyp, desc, evr)
+                loaded_dead_ends.append(
+                    {
+                        "dead_end_id": did,
+                        "hypothesis_tried": hyp,
+                        "objective_failure_reason": desc,
+                        "reopen_condition": reopen,
+                        "evidence_ref": evr,
+                        "provenance_run_id": prior_run_id,
+                        "carried_forward": True,
+                    }
+                )
 
     return loaded_dead_ends, loaded_unverified, sources
 
@@ -801,6 +1050,11 @@ def prepare_redacted_note_inputs(
     prior_u_local_dirs: Iterable[Path] = (),
     allowed_prior_roots: tuple[Path, ...] = (),
     host_unverified_hypotheses: Iterable[dict[str, Any]] = (),
+    t0_id: str | None = None,
+    t0_dev_score: float | None = None,
+    direction: int = 1,
+    effective_threshold: float = 0.0,
+    protected_winner_ids: Iterable[str] = (),
 ) -> RedactedNoteInputs:
     """Strictly read-only ingestion + mandatory pre-G2 redaction + safe diff filename projection (MF #8)."""
     validate_single_segment(run_id, "run_id")
@@ -959,6 +1213,12 @@ def prepare_redacted_note_inputs(
                     )
                 )
             else:
+                raw_syms = _extract_changed_symbols_from_diff(red_snip)
+                safe_syms: list[str] = []
+                for sym in raw_syms:
+                    rsym, sg2 = _redact_text_fail_closed(sym, context=context)
+                    if sg2["passed"] and rsym and rsym == sym and "[REDACTED" not in rsym:
+                        safe_syms.append(rsym)
                 diffs.append(
                     RedactedDiffEntry(
                         safe_filename=safe_fname,
@@ -968,6 +1228,7 @@ def prepare_redacted_note_inputs(
                         original_bytes=orig_size,
                         truncated=truncated,
                         g2_passed=True,
+                        changed_symbols=safe_syms,
                     )
                 )
 
@@ -1001,6 +1262,13 @@ def prepare_redacted_note_inputs(
         falsified_g2_quarantine_categories=falsified_quarantine_cats,
         host_unverified_hypotheses=list(host_unverified_hypotheses),
         prior_unverified_hypotheses=prior_unverified,
+        t0_id=t0_id,
+        t0_dev_score=t0_dev_score,
+        direction=direction,
+        effective_threshold=effective_threshold,
+        protected_winner_ids=frozenset(
+            w.strip() for w in protected_winner_ids if isinstance(w, str) and w.strip()
+        ),
     )
 
 
@@ -1041,34 +1309,81 @@ def _clean_deterministic_prose(text: str, *, max_len: int = 200) -> str:
     s = re.sub(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?Z?)?\b", " ", s)
     s = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:UTC|GMT)?\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\$\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)", " ", s)
-    s = re.sub(r"(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*/\s*(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_])", " ", s)
+    # Cleanly rewrite/remove common numeric idioms so stripping numbers does not leave broken fragments
+    s = re.sub(r"(?i)\bfast-\d+\b", "fast-eval", s)
+    s = re.sub(r"(?i)\bdev-\d+\b", "dev-eval", s)
+    s = re.sub(
+        r"(?i)\b\d+-(page|slide|node|step|shot|salt|fold|bit|way|call|turn|pass|stage|layer|track)s?\b",
+        r"multi-\1",
+        s,
+    )
+    s = re.sub(
+        r"(?i)\b(?:avg/max|avg|max|min|wall)\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:/[+-]?(?:\d+(?:\.\d+)?|\.\d+))*\s*(?:ms|us|ns|s|sec|secs|min|mins|h|hr|hrs)\b",
+        " ",
+        s,
+    )
+    s = re.sub(r"(?i)\b\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?){1,3}\s*(?:hard/valid|valid|pass|phase\s+errors?)\b", " ", s)
+    s = re.sub(r"(?i)\b\d+(?:\.\d+)?\s*(?:×|x)\s*\d+(?:\.\d+)?\b", "multi", s)
+    s = re.sub(r"(?i)[<>≤≥]=?\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*%?", " ", s)
+    s = re.sub(r"(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*/\s*(?:\d+(?:\.\d+)?|\.\d+)){1,3}(?![A-Za-z0-9_])", " ", s)
     s = re.sub(r"(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*[-–—→×x]\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_])", " ", s)
+    s = re.sub(
+        r"(?i)\b(?:on|at|by|in|after|within|over)\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:%|ms|us|ns|s|sec|secs|min|mins|h|kb|mb|gb|x))?(?:\s+and\s+[+-]?(?:\d+(?:\.\d+)?|\.\d+))?\b",
+        " ",
+        s,
+    )
     # Glue domain labels like "bank 7" -> "bank7", "fold 0" -> "fold0"
     s = re.sub(r"\b(bank|fold|stage|phase|pass|layer|head|tier|arm|seat|case|slide)\s+(\d+)\b", r"\1\2", s, flags=re.IGNORECASE)
-    # MF #9: Strip ALL standalone AND unit-suffixed numeric literals (`31s`, `5.5ms`, `128MB`, `2.5x`, `50%`, `.35`)!
+    # MF #9: Strip ALL remaining standalone AND unit-suffixed numeric literals (`31s`, `5.5ms`, `128MB`, `2.5x`, `50%`, `.35`)!
     s = _UNIT_NUM_RE.sub(" ", s)
-    # Polish leftover dashes / punctuation spacing
+    # Polish leftover dashes / orphaned slashes / dangling conjunctions / punctuation spacing
     s = re.sub(r"\s*[→←]+\s*", " ", s)
+    s = re.sub(r"\s+/\s+", " ", s)
     s = re.sub(r"([A-Za-z])-\s+", r"\1 ", s)
+    s = re.sub(r"\s+-(?=[A-Za-z])", " ", s)
+    s = re.sub(r"\b(?:on|at|by|in|for|of)\s+(?=[,.;:]|$)", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+([,.;:])", r"\1", s)
-    s = re.sub(r"\s*[,;:]\s*[,;:]+", ", ", s)
-    s = re.sub(r"\s+", " ", s).strip(" ,;:-—–.")
+    s = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", s)
+    s = re.sub(r":\s*,", ":", s)
+    s = re.sub(r"\s+", " ", s).strip(" ,;:-—–./")
     if len(s) > max_len:
         s = s[: max_len - 3].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
     return s
 
 
-def _match_eval_id_in_text(text: str, eval_rows_by_id: dict[str, dict[str, Any]]) -> str | None:
+def _match_all_eval_ids_in_text(text: str, eval_rows_by_id: dict[str, dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
     for m in _EVAL_FULL_RE.finditer(text):
         eid = m.group(0)
-        if eid in eval_rows_by_id:
-            return eid
+        if eid in eval_rows_by_id and eid not in seen:
+            seen.add(eid)
+            found.append(eid)
     for m in _EVAL_SHORT_RE.finditer(text):
         pref = m.group(0)
         matches = [k for k in eval_rows_by_id if k.startswith(pref)]
-        if len(matches) == 1:
-            return matches[0]
-    return None
+        if len(matches) == 1 and matches[0] not in seen:
+            seen.add(matches[0])
+            found.append(matches[0])
+    return found
+
+
+def _match_eval_id_in_text(text: str, eval_rows_by_id: dict[str, dict[str, Any]]) -> str | None:
+    found = _match_all_eval_ids_in_text(text, eval_rows_by_id)
+    return found[0] if found else None
+
+
+def _extract_failure_sentence(raw_line: str) -> str:
+    """Extract the specific sentence within a paragraph that contains the dead-end failure claim."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?。；;])\s+", raw_line.strip()) if p.strip()]
+    if len(parts) <= 1:
+        return raw_line.strip()
+    for sent in parts:
+        if _NON_DEAD_END_LINE_RE.search(sent):
+            continue
+        if _DEAD_END_HINT_RE.search(sent):
+            return sent
+    return ""
 
 
 def _parse_markdown_sections(notes_text: str) -> list[dict[str, Any]]:
@@ -1094,7 +1409,7 @@ def _parse_markdown_sections(notes_text: str) -> list[dict[str, Any]]:
 _CONTAINER_HEADING_RE = re.compile(
     r"(?i)^(?:"
     r"overview|falsified(?:\s+(?:hypotheses|ledger|dead\s+ends|entries|ideas))?|"
-    r"dead\s+ends|unverified(?:\s*/?\s*pending[- ]?test)?(?:\s+hypotheses)?|"
+    r"(?:bounded\s+)?negative\s+findings|dead\s+ends|unverified(?:\s*/?\s*pending[- ]?test)?(?:\s+hypotheses)?|"
     r"pending(?:[- ]?test)?(?:\s+hypotheses)?|execution\s+failures?|runtime\s+errors?|"
     r"证伪(?:列表|记录|账本|假设)?|待测(?:假设|列表)?|未验证(?:假设)?|执行失败(?:列表)?|"
     r"falsified\.md"
@@ -1142,9 +1457,15 @@ def _extract_pipe_kv_parts(raw_line: str) -> dict[str, str]:
         if matched_key is None:
             free_parts.append(part)
     if free_parts and "hypothesis" not in out:
-        out["hypothesis"] = free_parts[0]
-        if len(free_parts) > 1 and "evidence" not in out:
-            out["evidence"] = "; ".join(free_parts[1:])
+        first_free = free_parts[0]
+        m_bold = re.match(r"^\*\*([^*]{4,220})\*\*\s*(.+)$", first_free)
+        if m_bold and len(free_parts) == 1 and "evidence" not in out:
+            out["hypothesis"] = m_bold.group(1).strip()
+            out["evidence"] = m_bold.group(2).strip()
+        else:
+            out["hypothesis"] = first_free
+            if len(free_parts) > 1 and "evidence" not in out:
+                out["evidence"] = "; ".join(free_parts[1:])
     elif free_parts and "evidence" not in out:
         out["evidence"] = "; ".join(free_parts)
     return out
@@ -1487,6 +1808,19 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
         used_cands: set[str] = set()
         seen_mech_keys: set[str] = set()
         host_falsified_ids = _collect_host_falsified_eval_ids(inputs.falsified_certs)
+        protected_eval_ids = _collect_protected_positive_eval_ids(
+            inputs.eval_rows_by_id,
+            inputs.falsified_certs,
+            protected_winner_ids=inputs.protected_winner_ids,
+            t0_id=inputs.t0_id,
+            t0_dev_score=inputs.t0_dev_score,
+            direction=inputs.direction,
+        )
+        protected_labels = _extract_protected_candidate_labels(
+            inputs.notes_redacted_text,
+            inputs.eval_rows_by_id,
+            protected_eval_ids,
+        )
 
         # 0a. Prioritize authoritative Host falsified_certs FIRST (before note parsing / dedup!)
         dead_ends.extend(
@@ -1509,15 +1843,29 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
             dead_ends.extend(f_dead_ends)
             unverified.extend(f_unverified)
 
+        # Index per-eval bullet context in NOTES.md so diff-only fallback entries get crisp objective descriptions
+        notes_bullet_by_cand: dict[str, tuple[int, str]] = {}
+
         # 1. Extract objective mechanism changes from redacted NOTES.md sections
         if inputs.notes_redacted_text:
             sections = _parse_markdown_sections(inputs.notes_redacted_text)
+            for sec in sections:
+                for bline_no, bline in sec["lines"]:
+                    if _contains_g5_strategy(bline) or _contains_marker_injection(bline):
+                        continue
+                    beid = _match_eval_id_in_text(bline, inputs.eval_rows_by_id)
+                    if beid and beid not in notes_bullet_by_cand:
+                        cleaned_b = _clean_deterministic_prose(bline, max_len=160)
+                        if len(cleaned_b) >= 16 and not _contains_g5_strategy(cleaned_b) and not _contains_marker_injection(cleaned_b):
+                            notes_bullet_by_cand[beid] = (bline_no, cleaned_b)
+
             for sec in sections:
                 if len(mechanisms) >= MAX_MECHANISM_CHANGES:
                     break
                 heading_raw = sec["heading"]
                 sec_line = int(sec["line_no"])
                 body_joined = " ".join(txt for _, txt in sec["lines"][:6])
+                all_sec_text = f"{heading_raw}\n" + "\n".join(txt for _, txt in sec["lines"])
                 if not heading_raw or heading_raw.lower() in ("overview",):
                     continue
                 cand_ref = _match_eval_id_in_text(f"{heading_raw} {body_joined}", inputs.eval_rows_by_id)
@@ -1591,6 +1939,21 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
                     }
                 )
 
+                # Hard Host-authority guard: NEVER attribute falsified_dead_ends to sections bound to
+                # Host-protected winners, >=T0 passing candidates, or positive wrap-up/selection headings!
+                sec_eids = _match_all_eval_ids_in_text(all_sec_text, inputs.eval_rows_by_id)
+                sec_lead_lbl = _extract_leading_candidate_label(heading_raw)
+                section_is_protected_positive = bool(
+                    (cand_ref is not None and cand_ref in protected_eval_ids and cand_ref not in host_falsified_ids)
+                    or (sec_lead_lbl is not None and sec_lead_lbl in protected_labels)
+                    or _POSITIVE_SECTION_HEADING_RE.search(heading_raw)
+                    or (
+                        sec_eids
+                        and all(eid in protected_eval_ids for eid in sec_eids)
+                        and not any(kw in heading_raw.lower() for kw in ("exclusion", "falsified", "rejected", "dead"))
+                    )
+                )
+
                 emitted_dead_end = False
                 emitted_pending = False
                 for bline_no, bline in sec["lines"]:
@@ -1603,9 +1966,14 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
                         else "unknown"
                     )
                     if _PENDING_OR_EXEC_FAILURE_RE.search(bline) or bullet_truth == "host_unscored_exec_failure":
+                        # Do not mislabel a Host-scored positive/winner eval or positive wrap-up opener as pending_test
+                        if bullet_cand is not None and bullet_truth == "host_scored_not_falsified":
+                            continue
+                        if _POSITIVE_SECTION_HEADING_RE.search(heading_raw):
+                            continue
                         if not emitted_pending and len(unverified) < MAX_UNVERIFIED_HYPOTHESES:
                             clean_pending = _clean_deterministic_prose(bline, max_len=160)
-                            if len(clean_pending) >= 12:
+                            if len(clean_pending) >= 12 and not _POSITIVE_DEAD_END_PROSE_RE.search(clean_pending):
                                 hyp = heading_clean or "Unverified mechanism screen in notes ledger"
                                 ev_ref = f"ev:eval/{bullet_cand}" if bullet_cand else f"ev:notes/l{bline_no}"
                                 cond = "Observed under source run evaluation setup."
@@ -1624,17 +1992,26 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
                                 )
                                 emitted_pending = True
                         continue
+                    if section_is_protected_positive:
+                        continue
+                    if bullet_cand is not None and bullet_cand in protected_eval_ids:
+                        continue
                     if emitted_dead_end or len(dead_ends) >= MAX_DEAD_ENDS:
                         continue
-                    if not _DEAD_END_HINT_RE.search(bline):
+                    bline_plain = re.sub(r"^[#>*\-\s]+", "", re.sub(r"[`*]+", "", bline))
+                    if _NON_DEAD_END_LINE_RE.search(bline_plain):
                         continue
-                    clean_fail = _clean_deterministic_prose(bline, max_len=160)
-                    if len(clean_fail) < 18:
+                    if not _DEAD_END_HINT_RE.search(bline_plain):
+                        continue
+                    fail_sent = _extract_failure_sentence(bline_plain)
+                    if not fail_sent or _NON_DEAD_END_LINE_RE.search(fail_sent):
+                        continue
+                    clean_fail = _clean_deterministic_prose(fail_sent, max_len=160)
+                    if len(clean_fail) < 18 or _POSITIVE_DEAD_END_PROSE_RE.search(clean_fail):
                         continue
                     hyp = heading_clean or "Observed mechanism screen in ledger"
-                    # Bind ev:eval/<eid> ONLY if the bullet itself names an eval_id OR section cand_ref is Host-falsified
-                    # (never inherit a Host-scored winner cand_ref onto an unrelated note dead-end bullet!).
-                    if bullet_cand is not None:
+                    # Bind ev:eval/<eid> ONLY if the bullet itself names a Host-falsified eval_id OR section cand_ref is Host-falsified
+                    if bullet_cand is not None and bullet_truth == "host_falsified":
                         ev_ref = f"ev:eval/{bullet_cand}"
                     elif cand_ref is not None and _classify_eval_host_truth(cand_ref, inputs.eval_rows_by_id, host_falsified_ids) == "host_falsified":
                         ev_ref = f"ev:eval/{cand_ref}"
@@ -1655,7 +2032,7 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
                     )
                     emitted_dead_end = True
 
-        # 2. Ensure candidate_diffs not yet represented still appear using SAFE projected filenames
+        # 2. Ensure candidate_diffs not yet represented still appear using SAFE projected filenames + changed symbols
         for d in inputs.diffs:
             if len(mechanisms) >= MAX_MECHANISM_CHANGES:
                 break
@@ -1665,8 +2042,17 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
             if cand and cand in used_cands:
                 continue
             mod_list = ", ".join(d.touched_modules[:5]) if d.touched_modules else "artifact_bundle"
-            summary = f"Candidate diff recorded touching {mod_list}."
-            repro = f"Inspect readonly_notes_bundle/diffs_redacted/{d.safe_filename}."
+            sym_suffix = f" (symbols: {', '.join(d.changed_symbols[:4])})" if d.changed_symbols else ""
+            note_ctx = notes_bullet_by_cand.get(cand) if cand else None
+            if note_ctx is not None:
+                note_line_no, note_desc = note_ctx
+                summary = f"{note_desc} [modules: {mod_list}{sym_suffix}]"
+                if len(summary) > 220:
+                    summary = summary[:217].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+                repro = f"Inspect readonly_notes_bundle/diffs_redacted/{d.safe_filename} and NOTES_REDACTED.md#L{note_line_no}."
+            else:
+                summary = f"Modified {mod_list}{sym_suffix}."
+                repro = f"Inspect readonly_notes_bundle/diffs_redacted/{d.safe_filename}."
             metric_claims = []
             if cand and cand in inputs.eval_rows_by_id:
                 erow = inputs.eval_rows_by_id[cand]
@@ -1729,15 +2115,99 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
 
 _LLM_SYSTEM_PROMPT = (
     "You are an objective technical archivist for sealed ML experiment logs. "
-    "Summarize ONLY attempted mechanism changes, touched modules, objective failure reasons, objective reopen conditions, "
-    "and unordered unverified/pending-test hypotheses (strictly separating execution failures/timeouts/OOM/untested items "
-    "as 'unverified_hypotheses' with status='pending_test', NOT 'falsified_dead_ends'). "
-    "STRICTLY FORBIDDEN: any strategic advice, prioritization, ranking, 'Priority 1/2/3', 'Suggested starting point', "
-    "'preferable to', 'next round should', 'test first', '建议优先', '主攻', '推荐先试', '排序第一', or ungrounded numbers "
-    "(including unit-suffixed numbers like 31s/50%/128MB) not backed by a Host ev_ref metric claim. "
-    "Return ONLY a strict JSON object with keys 'mechanism_changes', 'falsified_dead_ends', and optionally "
-    "'unverified_hypotheses' (additionalProperties=false)."
+    "Read the redacted notes, falsified ledger, diff summaries, and Host eval statuses, and organize them into a concise, "
+    "high-signal, strictly factual JSON technical memory.\n"
+    "HARD RULES (VIOLATION REJECTS THE ENTRY):\n"
+    "1. ZERO NUMBERS IN PROSE: NEVER write ANY standalone digits, decimals, percentages, counts, timings, sizes, or "
+    "hyphenated numbers (e.g. NO 0.46, 31s, 50%, 128MB, 8/8, 4 palettes, 20 pages, 3-page, 2-step, fast-8, dev-7, rank-44) "
+    "in ANY text field. Use qualitative words instead (e.g. 'multi-page', 'two-step', 'fast-eval', 'dev-eval', 'multiple', 'all cases', 'dense'). "
+    "Short alphanumeric IDs like H4, R2, Z1, W1, S1, C4, T0, V2a and full e-<64hex> eval IDs ARE allowed.\n"
+    "2. NEVER MISLABEL WINNERS OR POSITIVE CANDIDATES AS DEAD ENDS: Any eval with is_protected_winner_or_positive=true "
+    "(including winner_or_seal, t0_baseline, at_or_above_t0) MUST NEVER appear in falsified_dead_ends. "
+    "Also never turn positive wrap-ups ('Early finish', 'Keep R2', 'Pre-H4 rejected') into falsified_dead_ends.\n"
+    "3. ZERO STRATEGY, RANKING, OR DIRECTIVES: Write strictly past-tense objective facts ('Implemented ...', 'Modified ...', "
+    "'Observed ...', 'Failed to improve ...'). FORBIDDEN words/phrases: Priority, prioritize, recommend, suggest, should, "
+    "preferable, next round, next step, best next, first choice, try/increase/reduce/switch/tune next, 建议, 优先, 主攻, 推荐, 下一轮.\n"
+    "4. SEPARATE EXECUTION FAILURES: Timeouts, OOM, crashes, cancellations, and untested ideas go ONLY in unverified_hypotheses "
+    "with status='pending_test', NEVER in falsified_dead_ends.\n"
+    "5. EXACT CLOSED-SET JSON SCHEMA:\n"
+    "Return ONLY a JSON object with exact top-level keys: 'mechanism_changes', 'falsified_dead_ends', 'unverified_hypotheses'.\n"
+    "- Each mechanism_changes item MUST have exact keys: "
+    "entry_id (string like 'mc-a'), candidate_ref (exact e-<64hex> from host_eval_summary or 'notes_only'), "
+    "summary_objective (concise 1-2 sentence mechanism description with ZERO numbers), "
+    "touched_modules (array of relative paths from diffs_index with NO digits), "
+    "reproduction_hint (short pointer to diff/note anchor with ZERO numbers), "
+    "note_anchor ('NOTES_REDACTED.md#L<n>', 'diffs_redacted/<safe_filename>', or 'none'), "
+    "provenance_run_id (exact input run_id), metric_claims (always []).\n"
+    "- Each falsified_dead_ends item MUST have exact keys: "
+    "dead_end_id (string like 'de-a'), hypothesis_tried (specific falsified mechanism, ZERO numbers), "
+    "objective_failure_reason (concrete technical reason it failed/regressed, ZERO numbers), "
+    "reopen_condition (objective condition to reopen, ZERO numbers), "
+    "evidence_ref ('ev:eval/<exact_falsified_eval_id>', 'ev:falsified/l<n>', or 'ev:notes/l<n>'), "
+    "provenance_run_id (exact input run_id), carried_forward (false).\n"
+    "- Each unverified_hypotheses item MUST have exact keys: "
+    "hypothesis_id (string like 'uh-a'), hypothesis (ZERO numbers), status ('pending_test'), "
+    "applicable_conditions (ZERO numbers), unverified_reason (ZERO numbers), "
+    "evidence_ref ('ev:eval/<exact_unscored_eval_id>', 'ev:falsified/l<n>', or 'ev:notes/l<n>'), "
+    "provenance_run_id (exact input run_id), carried_forward (false)."
 )
+
+
+def _is_internal_url(url: str) -> bool:
+    """Return True if endpoint URL targets loopback/private/internal host that must bypass external HTTP proxies."""
+    try:
+        host = (urllib_parse.urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def _extract_json_object_from_llm_text(raw_out: str) -> dict[str, Any] | None:
+    """Fault-tolerant strict JSON object extraction (handles markdown code fences and <think> tags, rejects NaN/Inf)."""
+    text = raw_out.strip()
+    if not text:
+        return None
+    # Strip optional <think>...</think> reasoning wrapper
+    text = re.sub(r"(?is)<think>.*?</think>", "", text).strip()
+    candidates: list[str] = [text]
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+        candidates.append(m.group(1).strip())
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(text[first_brace : last_brace + 1].strip())
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            parsed = strict_json_loads(cand)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _number_lines_bounded(text: str | None, *, max_chars: int) -> str:
+    if not text:
+        return ""
+    out_lines: list[str] = []
+    total = 0
+    for idx, ln in enumerate(text.splitlines(), start=1):
+        formatted = f"L{idx:03d}: {ln}"
+        if total + len(formatted) + 1 > max_chars:
+            break
+        out_lines.append(formatted)
+        total += len(formatted) + 1
+    return "\n".join(out_lines)
 
 
 class LLMNoteSynthesizer(SynthesizerBackend):
@@ -1750,9 +2220,9 @@ class LLMNoteSynthesizer(SynthesizerBackend):
         *,
         endpoint_url: str | None = None,
         model: str | None = None,
-        api_key_env: str = "OPENAI_API_KEY",
+        api_key_env: str | None = None,
         command_hook: list[str] | None = None,
-        timeout_sec: float = 120.0,
+        timeout_sec: float = 180.0,
         max_response_bytes: int = MAX_LLM_RESPONSE_BYTES,
     ) -> None:
         self.endpoint_url = endpoint_url
@@ -1762,23 +2232,70 @@ class LLMNoteSynthesizer(SynthesizerBackend):
         self.timeout_sec = max(0.5, float(timeout_sec))
         self.max_response_bytes = max(1024, int(max_response_bytes))
 
+    def _resolve_api_key(self) -> str:
+        """Load API key strictly from environment (never hardcoded, logged, or echoed)."""
+        if self.api_key_env is not None:
+            return os.environ.get(self.api_key_env, "").strip()
+        for env_name in DEFAULT_LLM_API_KEY_ENVS:
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                return val
+        return ""
+
     def _build_redacted_prompt_payload(self, inputs: RedactedNoteInputs) -> dict[str, Any]:
-        # MF #8: Uses ONLY safe projected filenames & G2-redacted excerpts
+        # MF #8: Uses ONLY safe projected filenames, G2-redacted excerpts, & qualitative Host status
+        host_falsified_ids = _collect_host_falsified_eval_ids(inputs.falsified_certs)
+        protected_eval_ids = _collect_protected_positive_eval_ids(
+            inputs.eval_rows_by_id,
+            inputs.falsified_certs,
+            protected_winner_ids=inputs.protected_winner_ids,
+            t0_id=inputs.t0_id,
+            t0_dev_score=inputs.t0_dev_score,
+            direction=inputs.direction,
+        )
+        host_eval_summary: list[dict[str, Any]] = []
+        for eid, erow in sorted(inputs.eval_rows_by_id.items()):
+            if eid in inputs.protected_winner_ids:
+                vs_t0 = "winner_or_seal"
+            elif eid == inputs.t0_id:
+                vs_t0 = "t0_baseline"
+            elif eid in host_falsified_ids:
+                vs_t0 = "below_t0_or_falsified"
+            elif erow.get("classification") == "wrong_ruler_rejected":
+                vs_t0 = "wrong_ruler_rejected"
+            elif eid in protected_eval_ids:
+                vs_t0 = "at_or_above_t0"
+            elif erow.get("state") == "scored" and erow.get("score_finite"):
+                vs_t0 = "scored_not_falsified"
+            else:
+                vs_t0 = "unscored_exec_failure"
+            host_eval_summary.append(
+                {
+                    "eval_id": eid,
+                    "state": erow.get("state"),
+                    "delivery_passed": bool(erow.get("delivery_passed")),
+                    "vs_t0_status": vs_t0,
+                    "is_protected_winner_or_positive": bool(eid in protected_eval_ids),
+                }
+            )
         return {
             "run_id": inputs.run_id,
             "lane": inputs.lane,
             "task": inputs.task,
             "current_ruler_id": inputs.current_ruler_id,
-            "notes_redacted_excerpt": (inputs.notes_redacted_text or "")[:16000],
-            "falsified_redacted_excerpt": (inputs.falsified_redacted_text or "")[:16000],
+            "host_eval_summary": host_eval_summary[:32],
+            "notes_redacted_excerpt": _number_lines_bounded(inputs.notes_redacted_text, max_chars=24000),
+            "falsified_redacted_excerpt": _number_lines_bounded(inputs.falsified_redacted_text, max_chars=16000),
             "diffs_index": [
                 {
                     "safe_filename": d.safe_filename,
                     "candidate_ref": d.candidate_ref,
                     "touched_modules": d.touched_modules,
+                    "changed_symbols": d.changed_symbols,
                     "g2_passed": d.g2_passed,
+                    "redacted_excerpt": (d.redacted_snippet or "")[:700],
                 }
-                for d in inputs.diffs[:16]
+                for d in inputs.diffs[:20]
                 if d.g2_passed
             ],
             "host_falsified_certs": [
@@ -1787,7 +2304,7 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                     "entity_id": fc.get("entity_id"),
                     "falsified_hypothesis_code": fc.get("falsified_hypothesis_code"),
                 }
-                for fc in inputs.falsified_certs[:16]
+                for fc in inputs.falsified_certs[:24]
             ],
             "host_unverified_hypotheses": list(inputs.host_unverified_hypotheses[:16]),
         }
@@ -1827,7 +2344,7 @@ class LLMNoteSynthesizer(SynthesizerBackend):
         return out_bytes.decode("utf-8", errors="replace"), None
 
     def _invoke_openai_http(self, payload: dict[str, Any]) -> tuple[str | None, str | None]:
-        """MF #12: Hard wall-clock deadline + chunked streaming read + 512 KiB max response cap (defeats slow-drip!)."""
+        """MF #12: Hard wall-clock deadline + chunked streaming read + 512 KiB max response cap + internal proxy bypass."""
         assert self.endpoint_url is not None
         deadline = time.monotonic() + self.timeout_sec
         body = json.dumps(
@@ -1843,10 +2360,15 @@ class LLMNoteSynthesizer(SynthesizerBackend):
             ensure_ascii=False,
         ).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        api_key = os.environ.get(self.api_key_env, "").strip()
+        api_key = self._resolve_api_key()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         req = urllib_request.Request(self.endpoint_url, data=body, headers=headers, method="POST")
+        opener = (
+            urllib_request.build_opener(urllib_request.ProxyHandler({}))
+            if _is_internal_url(self.endpoint_url)
+            else None
+        )
 
         chunks: list[bytes] = []
         total_read = 0
@@ -1854,7 +2376,8 @@ class LLMNoteSynthesizer(SynthesizerBackend):
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None, "llm_timeout_fallback_deterministic"
-            with urllib_request.urlopen(req, timeout=rem) as resp:
+            open_cm = opener.open(req, timeout=rem) if opener is not None else urllib_request.urlopen(req, timeout=rem)
+            with open_cm as resp:
                 if getattr(resp, "status", 200) >= 400:
                     return None, "llm_http_error_fallback_deterministic"
                 sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
@@ -1878,6 +2401,8 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                         return None, "llm_timeout_fallback_deterministic"
         except TimeoutError:
             return None, "llm_timeout_fallback_deterministic"
+        except urllib_error.HTTPError:
+            return None, "llm_http_error_fallback_deterministic"
         except urllib_error.URLError as exc:
             if isinstance(exc.reason, TimeoutError) or "timed out" in str(exc.reason).lower():
                 return None, "llm_timeout_fallback_deterministic"
@@ -1897,6 +2422,185 @@ class LLMNoteSynthesizer(SynthesizerBackend):
             return None, "llm_invalid_json_fallback_deterministic"
         except ValueError:
             return None, "llm_invalid_json_fallback_deterministic"
+
+    def _normalize_llm_entries(
+        self,
+        raw_mechs: list[Any],
+        raw_des: list[Any],
+        raw_uhs: list[Any],
+        inputs: RedactedNoteInputs,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Normalize structural defaults & attach Host verified metric claims; all 4 hard gates still run afterwards."""
+        diffs_by_cand = {d.candidate_ref: d for d in inputs.diffs if d.candidate_ref and d.g2_passed}
+        valid_diff_names = {d.safe_filename for d in inputs.diffs if d.g2_passed}
+
+        def _resolve_cand(raw_ref: Any) -> str:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                return "notes_only"
+            s = raw_ref.strip()
+            if s == "notes_only" or s in inputs.eval_rows_by_id:
+                return s
+            matched = _match_eval_id_in_text(s, inputs.eval_rows_by_id)
+            return matched if matched else s
+
+        def _normalize_anchor(raw_anchor: Any, cand_ref: str) -> str:
+            if isinstance(raw_anchor, str) and raw_anchor.strip():
+                a = raw_anchor.strip()
+                if _SAFE_ANCHOR_RE.fullmatch(a):
+                    return a
+                m_ln = re.fullmatch(r"(?:NOTES_REDACTED\.md#)?[Ll](\d+)", a)
+                if m_ln:
+                    return f"NOTES_REDACTED.md#L{m_ln.group(1)}"
+                m_fln = re.fullmatch(r"FALSIFIED_REDACTED\.md#[Ll](\d+)", a)
+                if m_fln:
+                    return f"FALSIFIED_REDACTED.md#L{m_fln.group(1)}"
+                if a in valid_diff_names:
+                    return f"diffs_redacted/{a}"
+            mdiff = diffs_by_cand.get(cand_ref)
+            if mdiff is not None:
+                return f"diffs_redacted/{mdiff.safe_filename}"
+            return "none"
+
+        norm_mechs: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_mechs):
+            if not isinstance(item, dict):
+                norm_mechs.append(item)  # let hard gate record schema_not_object
+                continue
+            cand_ref = _resolve_cand(item.get("candidate_ref"))
+            summary = item.get("summary_objective")
+            if not isinstance(summary, str) or not summary.strip():
+                norm_mechs.append(item)
+                continue
+            anchor = _normalize_anchor(item.get("note_anchor"), cand_ref)
+            raw_touched = item.get("touched_modules")
+            touched: list[str] = []
+            if isinstance(raw_touched, list):
+                for m in raw_touched:
+                    if isinstance(m, str) and _SAFE_REL_MODULE_RE.fullmatch(m.strip()) and not _UNIT_NUM_RE.search(m.strip()):
+                        if m.strip() not in touched:
+                            touched.append(m.strip())
+            mdiff = diffs_by_cand.get(cand_ref)
+            if not touched and mdiff is not None:
+                touched = list(mdiff.touched_modules)
+            repro = item.get("reproduction_hint")
+            if not isinstance(repro, str) or not repro.strip():
+                if mdiff is not None:
+                    repro = f"Inspect readonly_notes_bundle/diffs_redacted/{mdiff.safe_filename}."
+                elif anchor != "none":
+                    repro = f"Inspect readonly_notes_bundle/{anchor}."
+                else:
+                    repro = "Inspect readonly_notes_bundle/NOTES_REDACTED.md."
+            raw_claims = item.get("metric_claims")
+            claims: list[dict[str, Any]] = list(raw_claims) if isinstance(raw_claims, list) else []
+            if not claims and cand_ref in inputs.eval_rows_by_id:
+                erow = inputs.eval_rows_by_id[cand_ref]
+                if erow.get("eval_id_verified") and erow.get("state") == "scored" and erow.get("score_finite"):
+                    claims.append(
+                        {
+                            "claim_id": f"tm-{_short_hash(f'{inputs.run_id}:{cand_ref}:dev_score')}",
+                            "ev_ref": f"ev:eval/{cand_ref}",
+                            "field_path": "dev_score",
+                            "claimed_value": float(erow["dev_score"]),
+                            "claim_kind": "metric_value",
+                            "formula_spec": "direct",
+                            "entity_id": cand_ref,
+                            "ruler_id": erow.get("ruler_id"),
+                        }
+                    )
+            eid_str = item.get("entry_id")
+            if not isinstance(eid_str, str) or not eid_str.strip():
+                eid_str = f"mc-{_short_hash(f'{inputs.run_id}:{anchor}:{cand_ref}:{summary}:{idx}')}"
+            norm_mechs.append(
+                {
+                    "entry_id": eid_str.strip(),
+                    "candidate_ref": cand_ref,
+                    "summary_objective": summary.strip(),
+                    "touched_modules": touched,
+                    "reproduction_hint": repro.strip(),
+                    "note_anchor": anchor,
+                    "provenance_run_id": inputs.run_id,
+                    "metric_claims": claims,
+                }
+            )
+
+        norm_des: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_des):
+            if not isinstance(item, dict):
+                norm_des.append(item)
+                continue
+            hyp = item.get("hypothesis_tried")
+            rea = item.get("objective_failure_reason")
+            if not isinstance(hyp, str) or not hyp.strip() or not isinstance(rea, str) or not rea.strip():
+                norm_des.append(item)
+                continue
+            reo = item.get("reopen_condition")
+            if not isinstance(reo, str) or not reo.strip():
+                reo = "Reopen only if underlying mechanism or evaluation surface changes."
+            evr_raw = item.get("evidence_ref")
+            evr = evr_raw.strip() if isinstance(evr_raw, str) and evr_raw.strip() else f"ev:notes/l{idx + 1}"
+            if evr.startswith("ev:eval/"):
+                resolved_ev = _resolve_cand(evr[len("ev:eval/") :])
+                if resolved_ev != "notes_only":
+                    evr = f"ev:eval/{resolved_ev}"
+            elif not _SAFE_EV_REF_RE.fullmatch(evr):
+                m_ln = re.search(r"(?i)(falsified|notes)[^0-9]*?(\d+)", evr)
+                if m_ln:
+                    evr = f"ev:{m_ln.group(1).lower()}/l{m_ln.group(2)}"
+                else:
+                    matched_eid = _match_eval_id_in_text(f"{evr} {hyp} {rea}", inputs.eval_rows_by_id)
+                    evr = f"ev:eval/{matched_eid}" if matched_eid else f"ev:notes/l{idx + 1}"
+            did_str = item.get("dead_end_id")
+            if not isinstance(did_str, str) or not did_str.strip():
+                did_str = _normalize_dead_end_id(hyp.strip(), rea.strip(), evr)
+            norm_des.append(
+                {
+                    "dead_end_id": did_str.strip(),
+                    "hypothesis_tried": hyp.strip(),
+                    "objective_failure_reason": rea.strip(),
+                    "reopen_condition": reo.strip(),
+                    "evidence_ref": evr,
+                    "provenance_run_id": inputs.run_id,
+                    "carried_forward": False,
+                }
+            )
+
+        norm_uhs: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_uhs):
+            if not isinstance(item, dict):
+                norm_uhs.append(item)
+                continue
+            hyp = item.get("hypothesis")
+            rea = item.get("unverified_reason")
+            if not isinstance(hyp, str) or not hyp.strip() or not isinstance(rea, str) or not rea.strip():
+                norm_uhs.append(item)
+                continue
+            cond = item.get("applicable_conditions")
+            if not isinstance(cond, str) or not cond.strip():
+                cond = "Observed under source run evaluation setup."
+            evr_raw = item.get("evidence_ref")
+            evr = evr_raw.strip() if isinstance(evr_raw, str) and evr_raw.strip() else f"ev:notes/l{idx + 1}"
+            if evr.startswith("ev:eval/"):
+                resolved_ev = _resolve_cand(evr[len("ev:eval/") :])
+                if resolved_ev != "notes_only":
+                    evr = f"ev:eval/{resolved_ev}"
+            elif not _SAFE_EV_REF_RE.fullmatch(evr):
+                m_ln = re.search(r"(?i)(falsified|notes)[^0-9]*?(\d+)", evr)
+                evr = f"ev:{m_ln.group(1).lower()}/l{m_ln.group(2)}" if m_ln else f"ev:notes/l{idx + 1}"
+            hid_str = _normalize_unverified_hypothesis_id(hyp.strip(), cond.strip(), evr)
+            norm_uhs.append(
+                {
+                    "hypothesis_id": hid_str,
+                    "hypothesis": hyp.strip(),
+                    "status": "pending_test",
+                    "applicable_conditions": cond.strip(),
+                    "unverified_reason": rea.strip(),
+                    "evidence_ref": evr,
+                    "provenance_run_id": inputs.run_id,
+                    "carried_forward": False,
+                }
+            )
+
+        return norm_mechs, norm_des, norm_uhs
 
     def synthesize(self, inputs: RedactedNoteInputs) -> SynthesizerRawResult:
         if not self.command_hook and not self.endpoint_url:
@@ -1921,9 +2625,8 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                 failed_reason_code=err_code or "llm_endpoint_unavailable_fallback_deterministic",
             )
 
-        try:
-            doc = strict_json_loads(raw_out.strip())
-        except ValueError:
+        doc = _extract_json_object_from_llm_text(raw_out)
+        if doc is None:
             return SynthesizerRawResult(
                 mechanism_changes=[],
                 falsified_dead_ends=[],
@@ -1931,7 +2634,7 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                 failed_reason_code="llm_invalid_json_fallback_deterministic",
             )
 
-        if not isinstance(doc, dict) or not (
+        if not (
             set(doc.keys()) in ({"mechanism_changes", "falsified_dead_ends"}, {"mechanism_changes", "falsified_dead_ends", "unverified_hypotheses"})
         ):
             return SynthesizerRawResult(
@@ -1952,10 +2655,11 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                 failed_reason_code="llm_schema_invalid_fallback_deterministic",
             )
 
+        norm_mechs, norm_des, norm_uhs = self._normalize_llm_entries(mechs, des, uhs, inputs)
         return SynthesizerRawResult(
-            mechanism_changes=mechs,
-            falsified_dead_ends=des,
-            unverified_hypotheses=uhs,
+            mechanism_changes=norm_mechs,
+            falsified_dead_ends=norm_des,
+            unverified_hypotheses=norm_uhs,
             backend_mode=self.mode_name,
         )
 
@@ -1976,12 +2680,16 @@ def _validate_and_filter_entries(
     g5_number_checker: Callable[..., list[str]],
     raw_unverified: list[Any] = (),
     falsified_certs: Iterable[dict[str, Any]] = (),
+    protected_eval_ids: set[str] | frozenset[str] = frozenset(),
+    protected_labels: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Run all 4 hard gates (closed schema, G5 strategy, P0-3 entity-bound numeric, G2 0/0) + Host-Truth Arbitration."""
     active_deny = context.resolve_deny_list()
     scanner_a = RuleStructuredScanner(deny_list=active_deny)
     scanner_b = IndependentByteEntropyScanner(deny_list=active_deny)
     host_falsified_ids = _collect_host_falsified_eval_ids(falsified_certs)
+    prot_eids = set(protected_eval_ids)
+    prot_lbls = set(protected_labels)
 
     accepted_mechanisms: list[dict[str, Any]] = []
     accepted_dead_ends: list[dict[str, Any]] = []
@@ -2173,35 +2881,51 @@ def _validate_and_filter_entries(
             _reject("falsified_dead_end", idx, "invalid_provenance_run_id")
             continue
 
-        # Must-Fix #1: Host-Truth Arbitration BEFORE dedup!
-        # Arbitrate any referenced eval_id (ev:eval/<eid> OR text-matched current-run eval_id) against Host truth.
+        # Must-Fix #1 + Item #153: Authoritative Host-Truth Arbitration BEFORE dedup!
+        # Arbitrate any referenced eval_id (ev:eval/<eid> OR text-matched current-run eval_id) AND protected winner/positive labels.
         ref_eval_id: str | None = None
         if evr.strip().startswith("ev:eval/"):
             ref_eval_id = evr.strip()[len("ev:eval/") :]
         elif not carried:
             ref_eval_id = _match_eval_id_in_text(f"{hyp}\n{rea}", eval_rows_by_id)
-        if ref_eval_id and ref_eval_id in eval_rows_by_id:
-            truth = _classify_eval_host_truth(ref_eval_id, eval_rows_by_id, host_falsified_ids)
-            if truth == "host_scored_not_falsified":
+        if ref_eval_id and (ref_eval_id in prot_eids or ref_eval_id in eval_rows_by_id):
+            if ref_eval_id in prot_eids and ref_eval_id not in host_falsified_ids:
                 _reject("falsified_dead_end", idx, "dead_end_contradicts_host_eval_truth")
                 continue
-            if truth == "host_unscored_exec_failure":
-                _reject("falsified_dead_end", idx, "dead_end_rerouted_to_pending_test_host_unscored")
-                cond_reroute = f"Host eval `{ref_eval_id}` did not complete scoring."
-                ev_reroute = f"ev:eval/{ref_eval_id}"
-                rerouted_unverified.append(
-                    {
-                        "hypothesis_id": _normalize_unverified_hypothesis_id(hyp.strip(), cond_reroute, ev_reroute),
-                        "hypothesis": hyp.strip(),
-                        "status": "pending_test",
-                        "applicable_conditions": cond_reroute,
-                        "unverified_reason": rea.strip(),
-                        "evidence_ref": ev_reroute,
-                        "provenance_run_id": prov.strip(),
-                        "carried_forward": carried,
-                    }
-                )
-                continue
+            if ref_eval_id in eval_rows_by_id:
+                truth = _classify_eval_host_truth(ref_eval_id, eval_rows_by_id, host_falsified_ids)
+                if truth == "host_scored_not_falsified":
+                    _reject("falsified_dead_end", idx, "dead_end_contradicts_host_eval_truth")
+                    continue
+                if truth == "host_unscored_exec_failure":
+                    _reject("falsified_dead_end", idx, "dead_end_rerouted_to_pending_test_host_unscored")
+                    cond_reroute = f"Host eval `{ref_eval_id}` did not complete scoring."
+                    ev_reroute = f"ev:eval/{ref_eval_id}"
+                    rerouted_unverified.append(
+                        {
+                            "hypothesis_id": _normalize_unverified_hypothesis_id(hyp.strip(), cond_reroute, ev_reroute),
+                            "hypothesis": hyp.strip(),
+                            "status": "pending_test",
+                            "applicable_conditions": cond_reroute,
+                            "unverified_reason": rea.strip(),
+                            "evidence_ref": ev_reroute,
+                            "provenance_run_id": prov.strip(),
+                            "carried_forward": carried,
+                        }
+                    )
+                    continue
+        if _is_protected_winner_or_positive_dead_end(
+            hyp.strip(),
+            rea.strip(),
+            evr.strip(),
+            eval_rows_by_id=eval_rows_by_id,
+            host_falsified_ids=host_falsified_ids,
+            protected_eval_ids=prot_eids,
+            protected_labels=prot_lbls,
+            carried_forward=carried,
+        ):
+            _reject("falsified_dead_end", idx, "dead_end_contradicts_host_winner_or_positive")
+            continue
 
         # Gate 2: G5 zero strategy wording + marker injection across ALL fields
         de_texts = [did, hyp, rea, reo, evr, prov]
@@ -2370,13 +3094,18 @@ def synthesize_tech_memory(
     llm_endpoint: str | None = None,
     llm_model: str | None = None,
     llm_command_hook: list[str] | None = None,
-    llm_timeout_sec: float = 120.0,
+    llm_timeout_sec: float = 180.0,
     llm_max_response_bytes: int = MAX_LLM_RESPONSE_BYTES,
     prior_u_local_dirs: Iterable[Path] = (),
     allowed_prior_roots: tuple[Path, ...] = (),
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
     host_unverified_hypotheses: Iterable[dict[str, Any]] = (),
+    t0_id: str | None = None,
+    t0_dev_score: float | None = None,
+    direction: int = 1,
+    effective_threshold: float = 0.0,
+    protected_winner_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     """End-to-end Scheme A synthesis with mandatory pre-G2, 4 hard gates, multi-round dead-end merge, & unconditional fallback."""
     if mode not in VALID_TECH_MEMORY_MODES:
@@ -2414,6 +3143,25 @@ def synthesize_tech_memory(
         prior_u_local_dirs=prior_u_local_dirs,
         allowed_prior_roots=allowed_prior_roots,
         host_unverified_hypotheses=host_unverified_hypotheses,
+        t0_id=t0_id,
+        t0_dev_score=t0_dev_score,
+        direction=direction,
+        effective_threshold=effective_threshold,
+        protected_winner_ids=protected_winner_ids,
+    )
+
+    protected_eval_ids = _collect_protected_positive_eval_ids(
+        eval_rows_by_id,
+        falsified_certs,
+        protected_winner_ids=redacted_inputs.protected_winner_ids,
+        t0_id=t0_id,
+        t0_dev_score=t0_dev_score,
+        direction=direction,
+    )
+    protected_labels = _extract_protected_candidate_labels(
+        redacted_inputs.notes_redacted_text,
+        eval_rows_by_id,
+        protected_eval_ids,
     )
 
     det_backend = DeterministicNoteSynthesizer()
@@ -2489,6 +3237,8 @@ def synthesize_tech_memory(
             proposal_verifier=proposal_verifier,
             g5_number_checker=g5_number_checker,
             falsified_certs=falsified_certs,
+            protected_eval_ids=protected_eval_ids,
+            protected_labels=protected_labels,
         )
     except Exception:
         fallback_used = True
@@ -2527,6 +3277,8 @@ def synthesize_tech_memory(
             proposal_verifier=proposal_verifier,
             g5_number_checker=g5_number_checker,
             falsified_certs=falsified_certs,
+            protected_eval_ids=protected_eval_ids,
+            protected_labels=protected_labels,
         )
         validated["rejected_diagnostics"] = [*prior_rejections, *validated["rejected_diagnostics"]]
 
@@ -2547,6 +3299,8 @@ def synthesize_tech_memory(
         proposal_verifier=proposal_verifier,
         g5_number_checker=g5_number_checker,
         falsified_certs=falsified_certs,
+        protected_eval_ids=protected_eval_ids,
+        protected_labels=protected_labels,
     )
 
     # MF #10: Re-validate EVERY inherited dead end & unverified hypothesis through G2 + G5 + numeric BEFORE deduplicating!
@@ -2560,12 +3314,72 @@ def synthesize_tech_memory(
         proposal_verifier=proposal_verifier,
         g5_number_checker=g5_number_checker,
         falsified_certs=falsified_certs,
+        protected_eval_ids=protected_eval_ids,
+        protected_labels=protected_labels,
     )
+
+    # Enrich Host-proven dead ends with validated LLM / FALSIFIED.md mechanism context while ALWAYS keeping Host verdict!
+    detail_by_ev: dict[str, dict[str, Any]] = {}
+    for vde in validated["falsified_dead_ends"]:
+        if vde.get("carried_forward"):
+            continue
+        evr = str(vde.get("evidence_ref") or "")
+        if not evr.startswith("ev:eval/"):
+            continue
+        hyp_s = str(vde.get("hypothesis_tried") or "")
+        rea_s = str(vde.get("objective_failure_reason") or "")
+        if hyp_s.startswith("Candidate `") and "fell below T0 baseline" in rea_s:
+            continue
+        if evr not in detail_by_ev:
+            detail_by_ev[evr] = vde
+
+    enriched_host_dead_ends: list[dict[str, Any]] = []
+    for hde in host_truth_validated["falsified_dead_ends"]:
+        evr = str(hde.get("evidence_ref") or "")
+        detail = detail_by_ev.get(evr)
+        if detail is None:
+            enriched_host_dead_ends.append(hde)
+            continue
+        d_hyp = str(detail["hypothesis_tried"]).strip()
+        d_rea = str(detail["objective_failure_reason"]).strip()
+        d_reo = str(detail["reopen_condition"]).strip()
+        comb_hyp = f"{hde['hypothesis_tried']} — {d_hyp}"
+        if len(comb_hyp) > 240:
+            comb_hyp = comb_hyp[:237].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+        comb_rea = f"{hde['objective_failure_reason']} Detail: {d_rea}"
+        if len(comb_rea) > 340:
+            comb_rea = comb_rea[:337].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+        comb_reo = d_reo if (d_reo and "underlying mechanism or evaluation surface" not in d_reo) else hde["reopen_condition"]
+        cand_enriched = {
+            "dead_end_id": _normalize_dead_end_id(comb_hyp, comb_rea, evr),
+            "hypothesis_tried": comb_hyp,
+            "objective_failure_reason": comb_rea,
+            "reopen_condition": comb_reo,
+            "evidence_ref": evr,
+            "provenance_run_id": hde["provenance_run_id"],
+            "carried_forward": False,
+        }
+        recheck = _validate_and_filter_entries(
+            [],
+            [cand_enriched],
+            run_id=run_id,
+            eval_rows_by_id=eval_rows_by_id,
+            context=context,
+            proposal_verifier=proposal_verifier,
+            g5_number_checker=g5_number_checker,
+            falsified_certs=falsified_certs,
+            protected_eval_ids=protected_eval_ids,
+            protected_labels=protected_labels,
+        )
+        if recheck["falsified_dead_ends"]:
+            enriched_host_dead_ends.append(recheck["falsified_dead_ends"][0])
+        else:
+            enriched_host_dead_ends.append(hde)
 
     merged_dead_ends: list[dict[str, Any]] = []
     seen_de_keys: set[str] = set()
     for de in [
-        *host_truth_validated["falsified_dead_ends"],
+        *enriched_host_dead_ends,
         *validated["falsified_dead_ends"],
         *prior_validated["falsified_dead_ends"],
     ]:

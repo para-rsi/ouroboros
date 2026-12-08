@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -115,6 +116,15 @@ def _cmd_u_local(args: argparse.Namespace) -> int:
     arm_gate = _build_research_gate_from_args(args)
     llm_cmd_hook = shlex.split(args.llm_cmd) if args.llm_cmd else None
     allowed_priors = [Path(p) for p in args.allowed_prior_root] if args.allowed_prior_root else None
+    eff_llm_endpoint = args.llm_endpoint or os.environ.get("TRAJECTORY_OPS_LLM_ENDPOINT", "").strip() or None
+    eff_llm_model = args.llm_model or os.environ.get("TRAJECTORY_OPS_LLM_MODEL", "").strip() or None
+    eff_llm_timeout = args.llm_timeout_sec
+    if eff_llm_timeout is None:
+        raw_to = os.environ.get("TRAJECTORY_OPS_LLM_TIMEOUT_SEC", "").strip()
+        try:
+            eff_llm_timeout = float(raw_to) if raw_to else 180.0
+        except ValueError:
+            eff_llm_timeout = 180.0
     report = run_u_local(
         args.run_id,
         output_dir=args.output_dir,
@@ -130,10 +140,10 @@ def _cmd_u_local(args: argparse.Namespace) -> int:
         tech_memory_mode=args.tech_memory_mode,
         prior_u_local_dirs=[Path(p) for p in (args.prior_u_local_dir or [])],
         allowed_prior_roots=allowed_priors,
-        llm_endpoint=args.llm_endpoint,
-        llm_model=args.llm_model,
+        llm_endpoint=eff_llm_endpoint,
+        llm_model=eff_llm_model,
         llm_command_hook=llm_cmd_hook,
-        llm_timeout_sec=args.llm_timeout_sec,
+        llm_timeout_sec=eff_llm_timeout,
         deny_list_path=args.deny_list,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -205,6 +215,16 @@ def _cmd_housekeep(args: argparse.Namespace) -> int:
         return 2
     hosts = tuple(args.worker_host) if args.worker_host else DEFAULT_WORKER_HOSTS
     execute_cleanup = bool(args.execute_cleanup and not args.cleanup_dry_run and not args.dry_run)
+    eff_tech_mode = args.tech_memory_mode
+    eff_llm_endpoint = args.llm_endpoint or os.environ.get("TRAJECTORY_OPS_LLM_ENDPOINT", "").strip() or None
+    eff_llm_model = args.llm_model or os.environ.get("TRAJECTORY_OPS_LLM_MODEL", "").strip() or None
+    eff_llm_timeout = args.llm_timeout_sec
+    if eff_llm_timeout is None:
+        raw_to = os.environ.get("TRAJECTORY_OPS_LLM_TIMEOUT_SEC", "").strip()
+        try:
+            eff_llm_timeout = float(raw_to) if raw_to else 180.0
+        except ValueError:
+            eff_llm_timeout = 180.0
     status = run_housekeeper_tick(
         lane=args.lane,
         state_root=args.state_root,
@@ -213,7 +233,10 @@ def _cmd_housekeep(args: argparse.Namespace) -> int:
         worker_hosts=hosts,
         extra_protected_run_ids=set(args.protect_run_id),
         bwlimit_kbps=args.bwlimit,
-        tech_memory_mode=args.tech_memory_mode,
+        tech_memory_mode=eff_tech_mode,
+        llm_endpoint=eff_llm_endpoint,
+        llm_model=eff_llm_model,
+        llm_timeout_sec=eff_llm_timeout,
         run_u_local_enabled=not args.skip_u_local,
         trigger_stage_b=bool(args.trigger_stage_b),
         rule0_config_path=args.rule0_config,
@@ -292,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ul.add_argument("--llm-endpoint", default=None)
     p_ul.add_argument("--llm-model", default=None)
     p_ul.add_argument("--llm-cmd", default=None)
-    p_ul.add_argument("--llm-timeout-sec", type=float, default=120.0)
+    p_ul.add_argument("--llm-timeout-sec", type=float, default=None)
     p_ul.add_argument("--deny-list", type=Path, default=None)
     p_ul.set_defaults(func=_cmd_u_local)
 
@@ -349,8 +372,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument(
         "--tech-memory-mode",
         choices=sorted(VALID_TECH_MEMORY_MODES),
-        default="deterministic",
+        default=os.environ.get("TRAJECTORY_OPS_TECH_MEMORY_MODE", "deterministic"),
     )
+    p_hk.add_argument("--llm-endpoint", default=None)
+    p_hk.add_argument("--llm-model", default=None)
+    p_hk.add_argument("--llm-timeout-sec", type=float, default=None)
     p_hk.add_argument("--skip-u-local", action="store_true")
     p_hk.add_argument("--trigger-stage-b", action="store_true")
     p_hk.add_argument("--rule0-config", type=Path, default=None)

@@ -1386,6 +1386,9 @@ def run_housekeeper_tick(
     extra_protected_run_ids: set[str] | frozenset[str] = frozenset(),
     bwlimit_kbps: int = 50000,
     tech_memory_mode: str = "deterministic",
+    llm_endpoint: str | None = None,
+    llm_model: str | None = None,
+    llm_timeout_sec: float = 180.0,
     run_u_local_enabled: bool = True,
     trigger_stage_b: bool = False,
     rule0_config_path: Path | None = None,
@@ -1521,12 +1524,17 @@ def run_housekeeper_tick(
                     continue
 
                 try:
+                    eff_llm_endpoint = llm_endpoint or os.environ.get("TRAJECTORY_OPS_LLM_ENDPOINT", "").strip() or None
+                    eff_llm_model = llm_model or os.environ.get("TRAJECTORY_OPS_LLM_MODEL", "").strip() or None
                     urep = run_u_local(
                         rec.run_id,
                         output_dir=target_u_dir,
                         state_root=state_root,
                         expected_lane=lane,
                         tech_memory_mode=tech_memory_mode,
+                        llm_endpoint=eff_llm_endpoint,
+                        llm_model=eff_llm_model,
+                        llm_timeout_sec=llm_timeout_sec,
                         prior_u_local_dir=prior_dir,
                         allowed_prior_roots=(eff_u_local_root,),
                     )

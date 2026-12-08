@@ -1413,7 +1413,7 @@ def run_u_local(
     llm_endpoint: str | None = None,
     llm_model: str | None = None,
     llm_command_hook: list[str] | None = None,
-    llm_timeout_sec: float = 120.0,
+    llm_timeout_sec: float = 180.0,
     llm_max_response_bytes: int = 512 * 1024,
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
@@ -1932,6 +1932,34 @@ def run_u_local(
         )
         return list(g5_res["unverified_numbers"])
 
+    protected_winner_ids: set[str] = set()
+    if t0_id in eval_rows_by_id:
+        protected_winner_ids.add(t0_id)
+    if task == "kaggle":
+        w_id = receipt.get("winner_id")
+        if isinstance(w_id, str) and w_id.strip():
+            protected_winner_ids.add(w_id.strip())
+    elif task == "darvin":
+        for sr in receipt.get("seal_refs") or []:
+            if isinstance(sr, str) and sr.strip():
+                protected_winner_ids.add(sr.strip())
+        ov_id = receipt.get("online_verified_candidate_id")
+        if isinstance(ov_id, str) and ov_id.strip():
+            protected_winner_ids.add(ov_id.strip())
+    elif task == "rsi_research":
+        sp_id = receipt.get("seal_primary_ref")
+        if isinstance(sp_id, str) and sp_id.strip():
+            protected_winner_ids.add(sp_id.strip())
+    if scored_rows_sorted:
+        top_row = scored_rows_sorted[0]
+        top_eid = str(top_row["eval_id"])
+        if t0_dev_score is None:
+            protected_winner_ids.add(top_eid)
+        else:
+            top_gain = (float(top_row["dev_score"]) - t0_dev_score) * (1.0 if direction >= 0 else -1.0)
+            if top_gain >= -1e-12:
+                protected_winner_ids.add(top_eid)
+
     try:
         tech_mem_bundle = synthesize_tech_memory(
             run_id=run_id,
@@ -1955,6 +1983,11 @@ def run_u_local(
             deny_list_path=deny_list_path,
             deny_list=deny_list,
             host_unverified_hypotheses=host_unverified_hypotheses,
+            t0_id=t0_id,
+            t0_dev_score=t0_dev_score,
+            direction=direction,
+            effective_threshold=effective_threshold,
+            protected_winner_ids=protected_winner_ids,
         )
     except Exception:
         # MF #12: Never let notes synthesis crash or block Host u-local delivery!
