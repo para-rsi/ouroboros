@@ -1,22 +1,59 @@
 import {
+  clearOperatorToken,
+  deleteLauncherTemplate,
+  deleteLauncherView,
   getBenchLedger,
   getCompare,
   getCompetitionSummary,
   getEvolution,
+  getGen2Notes,
   getHarvestJobs,
+  getLauncherAlerts,
+  getLauncherAuth,
+  getLauncherCatalog,
+  getLauncherJobs,
   getMleBench,
   getOverview,
   getRunDetail,
   getRunLogs,
   getRunResearchReport,
+  markLauncherAlertsRead,
+  postLauncherNote,
+  postLauncherPreflight,
+  postLauncherStart,
+  postLauncherStop,
+  saveLauncherTemplate,
+  saveLauncherView,
+  setOperatorToken,
   submitHarvest,
-} from "./api.js";
-import { renderCompare, renderQuota, renderStrategy } from "./compare.js";
-import { renderDetail, renderLogBox } from "./detail.js";
-import { renderEvolution } from "./evolution.js";
-import { escapeHtml } from "./format.js";
-import { renderMleBench } from "./mlebench.js";
-import { renderOverview } from "./overview.js";
+  verifyLauncherAuth,
+} from "./api.js?v=20261208d";
+import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261208d";
+import { renderDetail, renderLogBox } from "./detail.js?v=20261208d";
+import { renderEvolution } from "./evolution.js?v=20261208d";
+import {
+  buildUnifiedPool,
+  loadFocusState,
+  renderFocusDrawer,
+  resolveActiveFocus,
+  saveFocusState,
+} from "./focus.js?v=20261208d";
+import { escapeHtml, shortComp } from "./format.js?v=20261208d";
+import { renderNotesDrawer } from "./gen2_ui.js?v=20261208d";
+import {
+  applyLauncherPrefill,
+  buildPreflightPayload,
+  createInitialLauncherState,
+  ensureLauncherSelection,
+  renderLauncher,
+  syncServerViewsToState,
+} from "./launcher.js?v=20261208d";
+import { renderMleBench } from "./mlebench.js?v=20261208d";
+import {
+  patchOverviewSummaryContent,
+  patchOverviewSummaryToggle,
+  renderOverview,
+} from "./overview.js?v=20261208d";
 
 const REFRESH_INTERVAL_SEC = 30;
 
@@ -30,12 +67,37 @@ const tabQuota = document.getElementById("tab-quota");
 const tabCompare = document.getElementById("tab-compare");
 const tabEvolution = document.getElementById("tab-evolution");
 const tabMleBench = document.getElementById("tab-mlebench");
+const tabLauncher = document.getElementById("tab-launcher");
 const tabDetail = document.getElementById("tab-detail");
 const btnRefresh = document.getElementById("btn-refresh");
 const styleCtlEl = document.getElementById("style-ctl");
 const fsCtlEl = document.getElementById("fs-ctl");
+const skinBarWrapEl = document.getElementById("skin-bar-wrap");
+const btnBsSkin = document.getElementById("btn-bs-skin");
+const bsSkinLabelEl = document.getElementById("bs-skin-label");
+const btnBsCta = document.getElementById("btn-bs-cta");
+const bsScrollLineEl = document.getElementById("bs-scroll-line");
+const supOverviewEl = document.getElementById("sup-overview");
+const supQuotaEl = document.getElementById("sup-quota");
+const btnFocusTrigger = document.getElementById("btn-focus-trigger");
+const focusTriggerLabelEl = document.getElementById("focus-trigger-label");
+const focusDrawerRootEl = document.getElementById("focus-drawer-root");
+const notesDrawerRootEl = document.getElementById("notes-drawer-root");
+const lineCtlEl = document.getElementById("line-ctl");
+const LINE_IDS = new Set(["all", "kaggle", "darvin", "research"]);
+const LINE_STORAGE_KEY = "rsi-board-line-v1";
+
+function loadActiveLine() {
+  try {
+    const raw = (localStorage.getItem(LINE_STORAGE_KEY) || "").trim().toLowerCase();
+    return LINE_IDS.has(raw) ? raw : "all";
+  } catch {
+    return "all";
+  }
+}
 
 const STYLE_IDS = new Set([
+  "basement",
   "paper",
   "term",
   "riso",
@@ -47,6 +109,21 @@ const STYLE_IDS = new Set([
   "hmi",
   "receipt",
 ]);
+const STYLE_LABELS = {
+  basement: "方阵",
+  paper: "报纸",
+  term: "终端",
+  riso: "孔版",
+  glass: "玻璃",
+  swiss: "瑞士",
+  blueprint: "蓝图",
+  jp: "日式",
+  data: "数新",
+  hmi: "仪表",
+  receipt: "小票",
+};
+const STYLE_STORAGE_VER_KEY = "rsi-board-style-v";
+const STYLE_STORAGE_VER = "2";
 const LEGACY_STYLE_MAP = {
   light: "paper",
   "studio-light": "swiss",
@@ -125,13 +202,16 @@ const uiState = {
   strategySelectedSlug: null,
   strategySort: "urgency",
   strategyIncludeEgguo: false,
-  strategyScope: "board",
+  strategyScope: "focus",
   quotaFilter: "all",
   quotaSort: "rem_asc",
   quotaIncludeEgguo: false,
   quotaScope: "board",
   openQuotaSlugs: new Set(),
   harvestPendingOpen: false,
+  harvestOutsideOpen: false,
+  harvestRecentOpen: false,
+  gen2FinishedOpen: false,
   harvestModal: null,
   evolutionWindow: "all",
   lastEvolution: null,
@@ -151,6 +231,29 @@ const uiState = {
   ledgerSearch: "",
   ledgerRecordsLimit: 100,
   openLedgerCampaigns: new Set(),
+  bsOverviewPane: "board",
+  bsBoardMode: "matrix",
+  bsBoardSort: "default",
+  bsOpenGpuHost: null,
+  bsHeroRevealed: false,
+  focus: loadFocusState(),
+  focusDrawer: {
+    open: false,
+    search: "",
+    sourceFilter: "all",
+    saveNameDraft: "",
+  },
+  activeLine: loadActiveLine(),
+  darvinOpenSlug: null,
+  gen1EvoOpen: false,
+  notesDrawer: {
+    open: false,
+    runId: null,
+    loading: false,
+    data: null,
+    error: null,
+  },
+  launcher: createInitialLauncherState(),
 };
 
 let countdown = REFRESH_INTERVAL_SEC;
@@ -159,6 +262,10 @@ let lastFetchAt = 0;
 let lastUserInteractAt = 0;
 let summaryPollTimer = null;
 let harvestPollTimer = null;
+let routeFetchSeq = 0;
+let launcherCatalogSeq = 0;
+let launcherJobsSeq = 0;
+let launcherPreflightSeq = 0;
 
 function stopSummaryPoll() {
   if (summaryPollTimer) {
@@ -283,8 +390,21 @@ async function triggerCompetitionSummary(slug, force) {
   };
   const rerenderCurrent = () => {
     const v = parseRoute().view;
-    if (v === "strategy") renderStrategyFromCache();
-    else if (v === "overview") renderOverviewFromCache();
+    if (v === "strategy") {
+      if (
+        !uiState.lastStrategyHandlers ||
+        !patchStrategySelection(appEl, uiState.lastStrategyOverview || uiState.lastOverview, uiState, uiState.lastStrategyHandlers, slug)
+      ) {
+        renderStrategyFromCache();
+      }
+    } else if (v === "overview") {
+      if (
+        !uiState.lastOverviewHandlers ||
+        !patchOverviewSummaryContent(appEl, uiState.lastOverview, slug, uiState.lastOverviewHandlers)
+      ) {
+        renderOverviewFromCache();
+      }
+    }
   };
   const prev = (targetData.summaries && targetData.summaries[slug]) || { competition: slug, ready: false };
   syncSummary({ ...prev, generating: true, last_error: null });
@@ -302,16 +422,61 @@ async function triggerCompetitionSummary(slug, force) {
   }
 }
 
+function updateScrollProgress() {
+  if (!bsScrollLineEl) return;
+  const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, window.scrollY / maxScroll)) : 0;
+  bsScrollLineEl.style.transform = `scaleX(${ratio.toFixed(4)})`;
+}
+
 window.addEventListener(
   "scroll",
+  () => {
+    lastUserInteractAt = Date.now();
+    updateScrollProgress();
+  },
+  { passive: true }
+);
+window.addEventListener(
+  "pointerdown",
+  () => {
+    lastUserInteractAt = Date.now();
+  },
+  { passive: true }
+);
+window.addEventListener(
+  "keydown",
   () => {
     lastUserInteractAt = Date.now();
   },
   { passive: true }
 );
 
+let lastGridCols = window.innerWidth <= 560 ? 1 : window.innerWidth <= 960 ? 2 : 3;
+window.addEventListener(
+  "resize",
+  () => {
+    updateScrollProgress();
+    const cols = window.innerWidth <= 560 ? 1 : window.innerWidth <= 960 ? 2 : 3;
+    if (cols !== lastGridCols) {
+      lastGridCols = cols;
+      if (
+        document.documentElement.getAttribute("data-theme") === "basement" &&
+        parseRoute().view === "overview" &&
+        uiState.lastOverview &&
+        uiState.openSummarySlugs.size > 0
+      ) {
+        renderOverviewFromCache();
+      }
+    }
+  },
+  { passive: true }
+);
+
 function isUserReadingBusy() {
   if (uiState.harvestModal) return true;
+  if (uiState.focusDrawer && uiState.focusDrawer.open) return true;
+  if (uiState.notesDrawer && uiState.notesDrawer.open) return true;
   if (Date.now() - lastUserInteractAt < 3000) return true;
   try {
     const sel = window.getSelection && window.getSelection();
@@ -416,8 +581,342 @@ function detectHostDark() {
   return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
 }
 
+function closeSkinPopover() {
+  if (skinBarWrapEl) skinBarWrapEl.classList.remove("is-open");
+  if (btnBsSkin) btnBsSkin.setAttribute("aria-expanded", "false");
+}
+
+function toggleSkinPopover() {
+  if (!skinBarWrapEl || !btnBsSkin) return;
+  const next = !skinBarWrapEl.classList.contains("is-open");
+  skinBarWrapEl.classList.toggle("is-open", next);
+  btnBsSkin.setAttribute("aria-expanded", String(next));
+}
+
+let bsCtaAction = null;
+
+function getOverviewSourceData() {
+  return uiState.lastOverview || uiState.lastStrategyOverview || null;
+}
+
+function getFocusContext(data = null) {
+  const src = data || getOverviewSourceData();
+  const pool = buildUnifiedPool(src || {}, src && src.generated_at);
+  const activeFocus = resolveActiveFocus(uiState.focus, pool);
+  return { pool, activeFocus };
+}
+
+function rerenderActiveViewForFocus() {
+  const route = parseRoute();
+  const src = getOverviewSourceData();
+  if (route.view === "overview" && uiState.lastOverview) {
+    if (uiState.focusDrawer.open) syncFocusDrawer(uiState.lastOverview);
+    renderOverviewFromCache();
+  } else if (route.view === "strategy" && (uiState.lastStrategyOverview || uiState.lastOverview)) {
+    if (src) updateBasementChrome(src);
+    renderStrategyFromCache();
+  } else {
+    if (src) updateBasementChrome(src);
+    else syncFocusDrawer();
+  }
+}
+
+function selectFocusPreset(presetId) {
+  uiState.focus.mode = "preset";
+  uiState.focus.presetId = presetId || "board";
+  uiState.focus.activeSavedId = null;
+  uiState.standingsGroup = "board";
+  uiState.excludedComps.clear();
+  saveExcludedComps(uiState.excludedComps);
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function selectFocusSaved(savedId) {
+  const exists = (uiState.focus.savedGroups || []).some((g) => g.id === savedId);
+  if (!exists) return;
+  uiState.focus.mode = "saved";
+  uiState.focus.activeSavedId = savedId;
+  uiState.standingsGroup = "board";
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function deleteFocusSaved(savedId) {
+  uiState.focus.savedGroups = (uiState.focus.savedGroups || []).filter((g) => g.id !== savedId);
+  if (uiState.focus.mode === "saved" && uiState.focus.activeSavedId === savedId) {
+    uiState.focus.mode = "preset";
+    uiState.focus.presetId = "board";
+    uiState.focus.activeSavedId = null;
+  }
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function saveFocusGroup(name) {
+  const trimmed = String(name || "").trim().slice(0, 24);
+  if (!trimmed) return;
+  const { activeFocus } = getFocusContext();
+  const slugs = Array.from(activeFocus.slugSet);
+  if (!slugs.length) return;
+  const existing = (uiState.focus.savedGroups || []).find((g) => g.name === trimmed);
+  let targetId;
+  if (existing) {
+    existing.slugs = slugs;
+    targetId = existing.id;
+  } else {
+    targetId = `fg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    uiState.focus.savedGroups = [...(uiState.focus.savedGroups || []), { id: targetId, name: trimmed, slugs }];
+  }
+  uiState.focus.mode = "saved";
+  uiState.focus.activeSavedId = targetId;
+  uiState.standingsGroup = "board";
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function toggleFocusSlug(slug) {
+  if (!slug) return;
+  const { activeFocus } = getFocusContext();
+  const nextSet = new Set(activeFocus.slugSet);
+  if (nextSet.has(slug)) nextSet.delete(slug);
+  else nextSet.add(slug);
+  uiState.focus.mode = "custom";
+  uiState.focus.customSlugs = Array.from(nextSet);
+  uiState.focus.activeSavedId = null;
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function selectFocusMany(slugs) {
+  const { activeFocus } = getFocusContext();
+  const nextSet = new Set(activeFocus.slugSet);
+  for (const s of slugs || []) {
+    if (s) nextSet.add(s);
+  }
+  uiState.focus.mode = "custom";
+  uiState.focus.customSlugs = Array.from(nextSet);
+  uiState.focus.activeSavedId = null;
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function unselectFocusMany(slugs) {
+  const { activeFocus } = getFocusContext();
+  const nextSet = new Set(activeFocus.slugSet);
+  for (const s of slugs || []) {
+    if (s) nextSet.delete(s);
+  }
+  uiState.focus.mode = "custom";
+  uiState.focus.customSlugs = Array.from(nextSet);
+  uiState.focus.activeSavedId = null;
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function clearFocusAll() {
+  uiState.focus.mode = "custom";
+  uiState.focus.customSlugs = [];
+  uiState.focus.activeSavedId = null;
+  saveFocusState(uiState.focus);
+  rerenderActiveViewForFocus();
+}
+
+function openFocusDrawer() {
+  closeSkinPopover();
+  uiState.focusDrawer.open = true;
+  if (btnFocusTrigger) btnFocusTrigger.setAttribute("aria-expanded", "true");
+  syncFocusDrawer();
+}
+
+function applyActiveLineUi() {
+  if (!lineCtlEl) return;
+  lineCtlEl.querySelectorAll("button[data-line]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.getAttribute("data-line") === uiState.activeLine));
+  });
+}
+
+function setActiveLine(line) {
+  const next = LINE_IDS.has(line) ? line : "all";
+  uiState.activeLine = next;
+  uiState.bsOverviewPane = "board";
+  try {
+    localStorage.setItem(LINE_STORAGE_KEY, next);
+  } catch {
+    // ignore
+  }
+  applyActiveLineUi();
+  if (parseRoute().view !== "overview") {
+    window.location.hash = "#/";
+  } else if (uiState.lastOverview) {
+    renderOverviewFromCache();
+  }
+}
+
+function syncNotesDrawer() {
+  renderNotesDrawer(notesDrawerRootEl, uiState.notesDrawer, {
+    close: closeNotesDrawer,
+    refresh: () => {
+      if (uiState.notesDrawer.runId) openGen2Notes(uiState.notesDrawer.runId);
+    },
+  });
+}
+
+function closeNotesDrawer() {
+  if (!uiState.notesDrawer.open) return;
+  uiState.notesDrawer.open = false;
+  syncNotesDrawer();
+}
+
+async function openGen2Notes(runId) {
+  if (!runId) return;
+  closeSkinPopover();
+  closeFocusDrawer();
+  uiState.notesDrawer = {
+    open: true,
+    runId,
+    loading: true,
+    data: null,
+    error: null,
+  };
+  syncNotesDrawer();
+  try {
+    const payload = await getGen2Notes(runId);
+    if (uiState.notesDrawer.open && uiState.notesDrawer.runId === runId) {
+      uiState.notesDrawer = {
+        open: true,
+        runId,
+        loading: false,
+        data: payload,
+        error: null,
+      };
+      syncNotesDrawer();
+    }
+  } catch (err) {
+    if (uiState.notesDrawer.open && uiState.notesDrawer.runId === runId) {
+      uiState.notesDrawer = {
+        open: true,
+        runId,
+        loading: false,
+        data: null,
+        error: (err && err.message) || String(err),
+      };
+      syncNotesDrawer();
+    }
+  }
+}
+
+function closeFocusDrawer() {
+  if (!uiState.focusDrawer.open) return;
+  uiState.focusDrawer.open = false;
+  if (btnFocusTrigger) btnFocusTrigger.setAttribute("aria-expanded", "false");
+  syncFocusDrawer();
+}
+
+function syncFocusDrawer(data = null) {
+  const { pool, activeFocus } = getFocusContext(data);
+  if (focusTriggerLabelEl) {
+    focusTriggerLabelEl.textContent = `Focus · ${activeFocus.shortLabel} (${activeFocus.items.length})`;
+  }
+  if (btnFocusTrigger) {
+    btnFocusTrigger.classList.toggle("is-custom", Boolean(activeFocus.isCustomOrFiltered));
+    btnFocusTrigger.setAttribute("aria-expanded", String(Boolean(uiState.focusDrawer.open)));
+  }
+  renderFocusDrawer(focusDrawerRootEl, pool, uiState.focus, uiState.focusDrawer, {
+    close: closeFocusDrawer,
+    selectPreset: selectFocusPreset,
+    selectSaved: selectFocusSaved,
+    deleteSaved: deleteFocusSaved,
+    saveGroup: saveFocusGroup,
+    toggleSlug: toggleFocusSlug,
+    selectMany: selectFocusMany,
+    unselectMany: unselectFocusMany,
+    clearAll: clearFocusAll,
+    setSearch: (v) => {
+      uiState.focusDrawer.search = v || "";
+      syncFocusDrawer();
+    },
+    setSourceFilter: (v) => {
+      uiState.focusDrawer.sourceFilter = v || "all";
+      syncFocusDrawer();
+    },
+  });
+  return { pool, activeFocus };
+}
+
+function hasPriorFailedHarvestJob(item, jobs) {
+  if (!item || !Array.isArray(jobs) || !jobs.length) return false;
+  for (const j of jobs) {
+    if (!j || j.competition !== item.competition) continue;
+    const sameTarget =
+      (item.artifact_path && j.artifact_path && j.artifact_path === item.artifact_path) ||
+      (j.run_id === item.run_id && (!item.candidate_id || !j.candidate_id || j.candidate_id === item.candidate_id));
+    if (!sameTarget) continue;
+    return j.phase === "failed" || j.phase === "rejected_quota";
+  }
+  return false;
+}
+
+function updateBasementChrome(ov) {
+  if (!ov) return;
+  const { activeFocus } = syncFocusDrawer(ov);
+  if (supOverviewEl) {
+    supOverviewEl.textContent = `(${activeFocus.items.length})`;
+  }
+  const hq = ov.harvest_queue || {};
+  const allConfirmed = (Array.isArray(hq.confirmed) ? hq.confirmed : []).filter(
+    (h) => h && h.source !== "mid_public" && !h.already_on_any_account
+  );
+  const confirmed = allConfirmed.filter((h) => activeFocus.slugSet.has(h.competition));
+  if (supQuotaEl) {
+    supQuotaEl.textContent = confirmed.length > 0 ? `(${confirmed.length})` : "";
+  }
+  if (!btnBsCta) return;
+  const topHarvest = confirmed[0] || null;
+  if (topHarvest && ov.harvest_submit_enabled && topHarvest.artifact_path) {
+    btnBsCta.textContent = `提交 ${shortComp(topHarvest.competition)} →`;
+    btnBsCta.title = `提交 ${topHarvest.competition} 未上榜本地新解`;
+    btnBsCta.classList.remove("hidden");
+    bsCtaAction = () => {
+      if (parseRoute().view !== "overview") {
+        window.location.hash = "#/";
+      }
+      uiState.bsOverviewPane = "board";
+      uiState.harvestModal = {
+        item: topHarvest,
+        tier: "confirmed",
+        retry: hasPriorFailedHarvestJob(topHarvest, ov.harvest_jobs),
+        submitting: false,
+        error: null,
+      };
+      renderOverviewFromCache();
+    };
+    return;
+  }
+  const gms = Array.isArray(ov.gpu_machines) ? ov.gpu_machines : [];
+  const totalGpus = gms.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
+  const busyGpus = gms.reduce((acc, m) => acc + (m.gpu_busy || 0), 0);
+  if (totalGpus > 0) {
+    const freeGpus = Math.max(0, totalGpus - busyGpus);
+    btnBsCta.textContent = freeGpus > 0 ? `${freeGpus} 卡空闲 →` : `算力 ${busyGpus}/${totalGpus} →`;
+    btnBsCta.title = "切换查看集群算力方阵";
+    btnBsCta.classList.remove("hidden");
+    bsCtaAction = () => {
+      uiState.bsOverviewPane = "gpu";
+      if (parseRoute().view !== "overview") {
+        window.location.hash = "#/";
+      } else {
+        renderOverviewFromCache();
+      }
+    };
+  } else {
+    btnBsCta.classList.add("hidden");
+    bsCtaAction = null;
+  }
+}
+
 function applyStyle(style, isAuto) {
-  const eff = STYLE_IDS.has(style) ? style : "paper";
+  const eff = STYLE_IDS.has(style) ? style : "basement";
   document.documentElement.setAttribute("data-theme", eff);
   document.documentElement.setAttribute("data-style-auto", isAuto ? "1" : "0");
   document.documentElement.setAttribute("data-host-dark", detectHostDark() ? "1" : "0");
@@ -426,6 +925,10 @@ function applyStyle(style, isAuto) {
       btn.setAttribute("aria-pressed", String(btn.getAttribute("data-style") === eff));
     });
   }
+  if (bsSkinLabelEl) {
+    bsSkinLabelEl.textContent = STYLE_LABELS[eff] || eff;
+  }
+  closeSkinPopover();
 }
 
 function applyFontScale(level) {
@@ -440,19 +943,42 @@ function applyFontScale(level) {
 
 function initTheme() {
   const queryStyle = getQueryStyle();
-  const savedStyle = normalizeStyle(
-    localStorage.getItem("rsi-board-style") || localStorage.getItem("rsi-board-theme")
-  );
+  let savedStyle = "";
+  let savedVer = "";
+  try {
+    savedStyle = normalizeStyle(
+      localStorage.getItem("rsi-board-style") || localStorage.getItem("rsi-board-theme")
+    );
+    savedVer = localStorage.getItem(STYLE_STORAGE_VER_KEY) || "";
+  } catch {
+    // ignore storage errors
+  }
+
   if (queryStyle) {
     applyStyle(queryStyle, false);
+  } else if (savedVer !== STYLE_STORAGE_VER) {
+    const next = !savedStyle || savedStyle === "paper" ? "basement" : savedStyle;
+    try {
+      localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
+      localStorage.setItem("rsi-board-style", next);
+      localStorage.removeItem("rsi-board-theme");
+    } catch {
+      // ignore storage errors
+    }
+    applyStyle(next, next === "basement");
   } else if (savedStyle) {
     applyStyle(savedStyle, false);
   } else {
-    applyStyle("paper", true);
+    applyStyle("basement", true);
   }
 
   const queryFs = getQueryFs();
-  const savedFs = (localStorage.getItem("rsi-board-fs") || "").trim().toLowerCase();
+  let savedFs = "";
+  try {
+    savedFs = (localStorage.getItem("rsi-board-fs") || "").trim().toLowerCase();
+  } catch {
+    // ignore
+  }
   applyFontScale(queryFs || (FS_IDS.has(savedFs) ? savedFs : "m"));
 
   if (styleCtlEl) {
@@ -460,13 +986,20 @@ function initTheme() {
       btn.addEventListener("click", () => {
         const pick = btn.getAttribute("data-style");
         if (!STYLE_IDS.has(pick)) return;
+        const prev = document.documentElement.getAttribute("data-theme") || "";
         try {
+          localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
           localStorage.setItem("rsi-board-style", pick);
           localStorage.removeItem("rsi-board-theme");
         } catch {
           // ignore
         }
         applyStyle(pick, false);
+        if (prev !== pick && parseRoute().view === "overview" && uiState.lastOverview) {
+          appEl.__lastHtml = "";
+          renderOverviewFromCache();
+        }
+        updateScrollProgress();
       });
     });
   }
@@ -485,6 +1018,42 @@ function initTheme() {
       });
     });
   }
+
+  if (btnBsSkin) {
+    btnBsSkin.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleSkinPopover();
+    });
+  }
+
+  if (btnBsCta) {
+    btnBsCta.addEventListener("click", () => {
+      if (typeof bsCtaAction === "function") bsCtaAction();
+    });
+  }
+
+  if (btnFocusTrigger) {
+    btnFocusTrigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (uiState.focusDrawer.open) closeFocusDrawer();
+      else openFocusDrawer();
+    });
+  }
+
+  if (lineCtlEl) {
+    applyActiveLineUi();
+    lineCtlEl.querySelectorAll("button[data-line]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setActiveLine(btn.getAttribute("data-line"));
+      });
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!skinBarWrapEl || !skinBarWrapEl.classList.contains("is-open")) return;
+    if (skinBarWrapEl.contains(e.target) || (btnBsSkin && btnBsSkin.contains(e.target))) return;
+    closeSkinPopover();
+  });
 
   new MutationObserver(() => {
     document.documentElement.setAttribute("data-host-dark", detectHostDark() ? "1" : "0");
@@ -518,6 +1087,9 @@ function parseRoute() {
   if (hash.startsWith("#/bench") || hash.startsWith("#/mlebench")) {
     return { view: "mlebench", runId: null, subView: null };
   }
+  if (hash.startsWith("#/launcher")) {
+    return { view: "launcher", runId: null };
+  }
   if (hash.startsWith("#/group/")) {
     const gid = decodeURIComponent(hash.slice("#/group/".length)).trim();
     if (gid) return { view: "overview", runId: null, standingsGroup: gid };
@@ -532,6 +1104,7 @@ function updateNav(route) {
   tabCompare.classList.toggle("active", route.view === "compare");
   if (tabEvolution) tabEvolution.classList.toggle("active", route.view === "evolution");
   if (tabMleBench) tabMleBench.classList.toggle("active", route.view === "mlebench");
+  if (tabLauncher) tabLauncher.classList.toggle("active", route.view === "launcher");
   if (route.view === "detail" && route.runId) {
     if (uiState.lastRunId !== route.runId) {
       uiState.detailQuestionOpen = false;
@@ -605,8 +1178,11 @@ function renderOverviewFromCache() {
   const selStart = keepFocusId ? activeEl.selectionStart : null;
   const selEnd = keepFocusId ? activeEl.selectionEnd : null;
 
-  renderOverview(appEl, uiState.lastOverview, uiState, {
+  const focusCtx = getFocusContext(uiState.lastOverview);
+  const overviewHandlers = {
     applyHtml,
+    focusPool: focusCtx.pool,
+    activeFocus: focusCtx.activeFocus,
     openRun: (rid) => {
       window.location.hash = `#/run/${encodeURIComponent(rid)}`;
     },
@@ -615,13 +1191,16 @@ function renderOverviewFromCache() {
       window.location.hash = "#/compare";
     },
     toggleSummary: (slug) => {
-      if (uiState.openSummarySlugs.has(slug)) {
-        uiState.openSummarySlugs.delete(slug);
+      const wasOpen = uiState.openSummarySlugs.has(slug);
+      uiState.openSummarySlugs.clear();
+      if (!wasOpen) uiState.openSummarySlugs.add(slug);
+      const patched = patchOverviewSummaryToggle(appEl, uiState.lastOverview, uiState, overviewHandlers, slug);
+      if (!patched) {
         renderOverviewFromCache();
-        return;
+      } else if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(updateScrollProgress);
       }
-      uiState.openSummarySlugs.add(slug);
-      renderOverviewFromCache();
+      if (wasOpen) return;
       const cur = uiState.lastOverview && uiState.lastOverview.summaries && uiState.lastOverview.summaries[slug];
       if (!cur || (!cur.ready && !cur.generating)) {
         triggerCompetitionSummary(slug, false);
@@ -648,19 +1227,29 @@ function renderOverviewFromCache() {
       triggerCompetitionSummary(slug, true);
     },
     toggleExcludeComp: (slug) => {
-      if (!slug) return;
-      if (uiState.excludedComps.has(slug)) uiState.excludedComps.delete(slug);
-      else uiState.excludedComps.add(slug);
-      saveExcludedComps(uiState.excludedComps);
-      renderOverviewFromCache();
+      toggleFocusSlug(slug);
     },
     clearExcludedComps: () => {
-      uiState.excludedComps.clear();
-      saveExcludedComps(uiState.excludedComps);
+      selectFocusPreset("board");
+    },
+    toggleFocusSlug,
+    selectFocusPreset,
+    selectFocusSaved,
+    openFocusDrawer,
+    toggleHarvestOutside: () => {
+      uiState.harvestOutsideOpen = !uiState.harvestOutsideOpen;
       renderOverviewFromCache();
     },
     toggleHarvestPending: () => {
       uiState.harvestPendingOpen = !uiState.harvestPendingOpen;
+      renderOverviewFromCache();
+    },
+    toggleHarvestRecent: () => {
+      uiState.harvestRecentOpen = !uiState.harvestRecentOpen;
+      renderOverviewFromCache();
+    },
+    toggleGen2Finished: () => {
+      uiState.gen2FinishedOpen = !uiState.gen2FinishedOpen;
       renderOverviewFromCache();
     },
     openHarvestModal: ({ tier, competition, run_id, candidate_id, retry }) => {
@@ -674,10 +1263,11 @@ function renderOverviewFromCache() {
             (!candidate_id || !x.candidate_id || x.candidate_id === candidate_id)
         ) || null;
       if (!item) return;
+      const jobs = (uiState.lastOverview && uiState.lastOverview.harvest_jobs) || [];
       uiState.harvestModal = {
         item,
         tier,
-        retry: Boolean(retry),
+        retry: Boolean(retry) || hasPriorFailedHarvestJob(item, jobs),
         submitting: false,
         error: null,
       };
@@ -710,18 +1300,23 @@ function renderOverviewFromCache() {
         scheduleHarvestPoll();
       } catch (err) {
         const code = (err && err.message) || "submit_failed";
+        if (err && err.status === 401) {
+          uiState.launcher.auth.unlocked = false;
+          uiState.launcher.auth.error = "请先在「启动」页顶部输入操作口令解锁写权限（全站通用）";
+        }
         if (uiState.lastOverview && err && err.payload && err.payload.job) {
           const prev = Array.isArray(uiState.lastOverview.harvest_jobs) ? uiState.lastOverview.harvest_jobs : [];
           const j = err.payload.job;
           uiState.lastOverview.harvest_jobs = [j, ...prev.filter((x) => x.job_id !== j.job_id)];
         }
         m.submitting = false;
-        m.error = code;
+        m.error = err && err.status === 401 ? "未解锁操作口令 (401)：请前往「启动」页输入口令解锁后再提交" : code;
         renderOverviewFromCache();
       }
     },
     setStandingsGroup: (gid, scrollToBoard = false) => {
       uiState.standingsGroup = gid || "board";
+      uiState.bsOverviewPane = "board";
       renderOverviewFromCache();
       if (scrollToBoard) {
         const el = document.getElementById("standings-board-section");
@@ -786,7 +1381,79 @@ function renderOverviewFromCache() {
       uiState.search = v;
       renderOverviewFromCache();
     },
-  });
+    setBsOverviewPane: (pane) => {
+      uiState.bsOverviewPane = pane === "gpu" ? "gpu" : "board";
+      renderOverviewFromCache();
+      updateScrollProgress();
+    },
+    setBsBoardMode: (mode) => {
+      uiState.bsBoardMode = mode === "list" ? "list" : "matrix";
+      renderOverviewFromCache();
+      updateScrollProgress();
+    },
+    setBsBoardSort: (sortKey) => {
+      const nextSort = sortKey || "default";
+      if (uiState.bsBoardSort === nextSort) return;
+      const reducedMotion = Boolean(
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      );
+      const firstRects = new Map();
+      if (!reducedMotion) {
+        appEl.querySelectorAll(".bs-cell[data-flip-key]").forEach((el) => {
+          const k = el.getAttribute("data-flip-key");
+          if (k) firstRects.set(k, el.getBoundingClientRect());
+        });
+      }
+      uiState.bsBoardSort = nextSort;
+      renderOverviewFromCache();
+      if (!reducedMotion && firstRects.size > 0) {
+        const animated = [];
+        appEl.querySelectorAll(".bs-cell[data-flip-key]").forEach((el) => {
+          const k = el.getAttribute("data-flip-key");
+          const prev = k ? firstRects.get(k) : null;
+          if (!prev) return;
+          const next = el.getBoundingClientRect();
+          const dx = prev.left - next.left;
+          const dy = prev.top - next.top;
+          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            el.style.transition = "none";
+            el.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+            animated.push(el);
+          }
+        });
+        if (animated.length > 0) {
+          void appEl.offsetWidth;
+          requestAnimationFrame(() => {
+            for (const el of animated) {
+              el.style.transition =
+                "transform 260ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, color 140ms ease";
+              el.style.transform = "";
+            }
+            setTimeout(() => {
+              for (const el of animated) {
+                el.style.transition = "";
+              }
+            }, 300);
+          });
+        }
+      }
+    },
+    toggleBsGpuHost: (hostName) => {
+      uiState.bsOpenGpuHost = uiState.bsOpenGpuHost === hostName ? null : hostName;
+      renderOverviewFromCache();
+    },
+    setActiveLine,
+    openGen2Notes,
+    openLauncherAction,
+    toggleDarvinSlug: (slug) => {
+      uiState.darvinOpenSlug = uiState.darvinOpenSlug === slug ? null : slug;
+      renderOverviewFromCache();
+    },
+  };
+  uiState.lastOverviewHandlers = overviewHandlers;
+  renderOverview(appEl, uiState.lastOverview, uiState, overviewHandlers);
+  updateBasementChrome(uiState.lastOverview);
+  updateScrollProgress();
 
   if (keepFocusId) {
     const input = document.getElementById(keepFocusId);
@@ -797,6 +1464,427 @@ function renderOverviewFromCache() {
       }
     }
   }
+}
+
+function openLauncherAction(prefill) {
+  uiState.launcher.pendingPrefill = prefill || null;
+  if (parseRoute().view === "launcher") {
+    if (uiState.launcher.catalog && uiState.launcher.pendingPrefill) {
+      applyLauncherPrefill(uiState.launcher, uiState.launcher.pendingPrefill);
+      uiState.launcher.pendingPrefill = null;
+      renderLauncherFromCache();
+    } else {
+      refreshNow(true);
+    }
+  } else {
+    window.location.hash = "#/launcher";
+  }
+}
+
+function renderLauncherFromCache() {
+  const st = uiState.launcher;
+  const nowEpoch = Math.floor(Date.now() / 1000);
+  renderLauncher(
+    appEl,
+    st,
+    {
+      applyHtml,
+      openGen2Notes,
+      rerender: () => {
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      unlockAuth: async (rawToken) => {
+        const tok = String(rawToken || "").trim();
+        if (!tok) {
+          st.auth.error = "请输入操作口令";
+          renderLauncherFromCache();
+          return;
+        }
+        st.auth.checking = true;
+        st.auth.error = null;
+        renderLauncherFromCache();
+        try {
+          await verifyLauncherAuth(tok);
+          setOperatorToken(tok);
+          st.auth.configured = true;
+          st.auth.unlocked = true;
+          st.auth.tokenInput = "";
+          st.auth.error = null;
+          st.toast = { kind: "ok", text: "操作口令验证通过，写权限已解锁（全站通用）" };
+        } catch (err) {
+          st.auth.unlocked = false;
+          if (err && err.status === 503) {
+            st.auth.configured = false;
+            st.auth.error = "服务端未配置操作口令 (503)";
+          } else {
+            st.auth.error = "口令无效或同源校验失败，请核对后重试";
+          }
+        } finally {
+          st.auth.checking = false;
+          if (parseRoute().view === "launcher") renderLauncherFromCache();
+        }
+      },
+      lockAuth: () => {
+        clearOperatorToken();
+        st.auth.unlocked = false;
+        st.auth.tokenInput = "";
+        st.auth.error = null;
+        st.toast = { kind: "ok", text: "已锁定写权限并清除本地缓存口令" };
+        renderLauncherFromCache();
+      },
+      refreshCatalog: async (forceMachines = false) => {
+        const reqSeq = ++launcherCatalogSeq;
+        try {
+          const [cat, jobs, auth, alerts] = await Promise.all([
+            getLauncherCatalog(forceMachines),
+            getLauncherJobs().catch(() => st.jobsData),
+            getLauncherAuth().catch(() => null),
+            getLauncherAlerts().catch(() => st.alertsData),
+          ]);
+          if (reqSeq !== launcherCatalogSeq || parseRoute().view !== "launcher") return;
+          st.catalog = cat;
+          if (cat && cat.views) syncServerViewsToState(st, cat.views);
+          if (cat && Array.isArray(cat.templates)) st.templates = cat.templates;
+          if (jobs) st.jobsData = jobs;
+          if (alerts) st.alertsData = alerts;
+          if (auth) {
+            st.auth.auth_required = auth.auth_required !== false;
+            st.auth.loopback_only = Boolean(auth.loopback_only);
+            st.auth.configured = Boolean(auth.configured);
+            st.auth.unlocked = Boolean(auth.unlocked);
+          }
+          ensureLauncherSelection(st);
+          st.toast = { kind: "ok", text: "已刷新节点显存与启动目录" };
+        } catch (err) {
+          if (reqSeq !== launcherCatalogSeq || parseRoute().view !== "launcher") return;
+          st.toast = { kind: "crit", text: `刷新失败：${err.message || String(err)}` };
+        }
+        renderLauncherFromCache();
+      },
+      saveViewServer: async (payload) => {
+        try {
+          const res = await saveLauncherView(payload);
+          if (res && res.by_line) syncServerViewsToState(st, res);
+        } catch (err) {
+          st.toast = { kind: "warn", text: `保存视图至服务端失败（仅保留本地缓存）：${err.message || String(err)}` };
+          if (parseRoute().view === "launcher") renderLauncherFromCache();
+        }
+      },
+      deleteViewServer: async (payload) => {
+        try {
+          const res = await deleteLauncherView(payload);
+          if (res && res.by_line) syncServerViewsToState(st, res);
+        } catch (err) {
+          st.toast = { kind: "warn", text: `删除服务端视图失败：${err.message || String(err)}` };
+          if (parseRoute().view === "launcher") renderLauncherFromCache();
+        }
+      },
+      saveTemplateServer: async (payload) => {
+        try {
+          const res = await saveLauncherTemplate(payload);
+          if (res && Array.isArray(res.templates)) {
+            st.templates = res.templates;
+            st.selectedTemplateId = (res.template && res.template.id) || "";
+            st.templateSaveName = "";
+            st.templateSaveDesc = "";
+            st.toast = { kind: "ok", text: `已保存命名模板「${payload.name}」至 GPU16 服务端` };
+          }
+        } catch (err) {
+          st.toast = { kind: "crit", text: `保存模板失败：${err.message || String(err)}` };
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      deleteTemplateServer: async (payload) => {
+        try {
+          const res = await deleteLauncherTemplate(payload);
+          if (res && Array.isArray(res.templates)) {
+            st.templates = res.templates;
+            if (st.selectedTemplateId === payload.id) st.selectedTemplateId = "";
+            st.toast = { kind: "ok", text: "已删除命名发车模板" };
+          }
+        } catch (err) {
+          st.toast = { kind: "crit", text: `删除模板失败：${err.message || String(err)}` };
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      markAlertsRead: async (payload) => {
+        try {
+          const res = await markLauncherAlertsRead(payload);
+          if (res) st.alertsData = res;
+        } catch (err) {
+          st.toast = { kind: "crit", text: `标记已读失败：${err.message || String(err)}` };
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      confirmMainAccountStart: async () => {
+        if (!st.mainAckModal || st.mainAckModal.sending) return;
+        const typedAcct = String(st.mainAckModal.typedText || "").trim().toLowerCase();
+        if (!st.mainAckModal.confirmChecked || typedAcct !== "zhitaoz") {
+          st.mainAckModal.error = "必须勾选主号确认声明并准确输入 zhitaoz";
+          renderLauncherFromCache();
+          return;
+        }
+        st.mainAckModal.sending = true;
+        st.mainAckModal.error = null;
+        renderLauncherFromCache();
+        try {
+          const payload = buildPreflightPayload(st);
+          if (!payload) throw new Error("missing_target");
+          payload.overrides = { ...(payload.overrides || {}), allow_main_account_explicit_ack: true };
+          if (payload.mode === "manual") {
+            payload.values = { ...(payload.values || {}), allow_main_account_explicit_ack: true };
+          }
+          const pfAck = await postLauncherPreflight(payload);
+          st.preflight = pfAck;
+          if (!pfAck || !pfAck.can_start) {
+            const fails = (pfAck && pfAck.checks ? pfAck.checks : []).filter((c) => c.status === "fail").map((c) => c.detail);
+            throw new Error(fails.join("；") || "preflight_failed");
+          }
+          const resolvedAccts = (
+            (pfAck.launch_profile_preview &&
+              pfAck.launch_profile_preview.submission &&
+              pfAck.launch_profile_preview.submission.accounts) ||
+            []
+          ).map((a) => String(a).trim().toLowerCase());
+          if (pfAck.includes_main_account && !resolvedAccts.includes("zhitaoz")) {
+            throw new Error("main_account_binding_mismatch");
+          }
+          const res = await postLauncherStart({
+            plan_id: pfAck.plan_id,
+            plan_hash: pfAck.plan_hash,
+            allow_warnings: true,
+            allow_main_account_explicit_ack: true,
+            main_account_confirm_text: typedAcct,
+          });
+          st.mainAckModal = null;
+          st.startResult = res.job || res;
+          st.toast = {
+            kind: "ok",
+            text: `已通过主号 zhitaoz 二次确认并托管启动：${(res.job && res.job.run_id) || ""}`,
+          };
+          const jSeq = ++launcherJobsSeq;
+          const jobs = await getLauncherJobs().catch(() => st.jobsData);
+          if (jSeq === launcherJobsSeq) st.jobsData = jobs;
+        } catch (err) {
+          if (st.mainAckModal) {
+            st.mainAckModal.sending = false;
+            st.mainAckModal.error = err.message || String(err);
+          }
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      refreshJobs: async () => {
+        const reqSeq = ++launcherJobsSeq;
+        try {
+          const jobs = await getLauncherJobs();
+          if (reqSeq !== launcherJobsSeq || parseRoute().view !== "launcher") return;
+          st.jobsData = jobs;
+        } catch (err) {
+          if (reqSeq !== launcherJobsSeq || parseRoute().view !== "launcher") return;
+          st.toast = { kind: "crit", text: `刷新控制台失败：${err.message || String(err)}` };
+        }
+        renderLauncherFromCache();
+      },
+      runPreflight: async () => {
+        if (st.preflightLoading) return;
+        const payload = buildPreflightPayload(st);
+        if (!payload) return;
+        const reqSeq = ++launcherPreflightSeq;
+        const snapFormSeq = st.formSeq || 0;
+        const snapTargetId = payload.target_id;
+        let shouldScrollPreflight = false;
+        st.preflightLoading = true;
+        st.preflightError = null;
+        st.preflightNotice = null;
+        st.startResult = null;
+        st.startError = null;
+        st.allowWarnings = false;
+        renderLauncherFromCache();
+        try {
+          const res = await postLauncherPreflight(payload);
+          if (reqSeq !== launcherPreflightSeq || parseRoute().view !== "launcher") {
+            return;
+          }
+          if ((st.formSeq || 0) !== snapFormSeq || st.targetId !== snapTargetId) {
+            st.preflight = null;
+            st.preflightError = null;
+            const staleNotice = {
+              kind: "warn",
+              text: "体检期间参数已变更，已放弃旧体检结果，请重新点击「发车体检与预览」",
+            };
+            st.toast = staleNotice;
+            st.preflightNotice = staleNotice;
+            return;
+          }
+          st.preflight = res;
+          const passCnt = Number((res && res.summary && res.summary.pass) || 0);
+          const warnCnt = Number((res && res.summary && res.summary.warn) || 0);
+          const failCnt = Number((res && res.summary && res.summary.fail) || 0);
+          const okNotice = {
+            kind: failCnt > 0 ? "crit" : warnCnt > 0 ? "warn" : "ok",
+            text: `体检完成（PASS ${passCnt} / WARN ${warnCnt} / FAIL ${failCnt}），已在下方展开确认卡`,
+          };
+          st.toast = okNotice;
+          st.preflightNotice = okNotice;
+          shouldScrollPreflight = true;
+        } catch (err) {
+          if (reqSeq !== launcherPreflightSeq || parseRoute().view !== "launcher") return;
+          if ((st.formSeq || 0) !== snapFormSeq || st.targetId !== snapTargetId) {
+            st.preflight = null;
+            st.preflightError = null;
+            const staleNotice = {
+              kind: "warn",
+              text: "体检期间参数已变更，已放弃旧体检结果，请重新点击「发车体检与预览」",
+            };
+            st.toast = staleNotice;
+            st.preflightNotice = staleNotice;
+            return;
+          }
+          if (err && err.status === 401) {
+            st.auth.unlocked = false;
+            st.auth.error = "写操作需要操作口令，请先在上方解锁";
+          } else if (err && err.status === 503) {
+            st.auth.configured = false;
+          }
+          const reason = err.message || String(err);
+          st.preflight = null;
+          st.preflightError = reason;
+          const errNotice = { kind: "crit", text: `体检失败：${reason}` };
+          st.toast = errNotice;
+          st.preflightNotice = errNotice;
+          shouldScrollPreflight = true;
+        } finally {
+          if (reqSeq === launcherPreflightSeq) {
+            st.preflightLoading = false;
+            if (parseRoute().view === "launcher") {
+              renderLauncherFromCache();
+              if (shouldScrollPreflight) {
+                const scrollTarget = () => {
+                  const pfEl = document.getElementById("ln-preflight-section");
+                  if (pfEl && typeof pfEl.scrollIntoView === "function") {
+                    pfEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                  }
+                };
+                if (typeof requestAnimationFrame === "function") {
+                  requestAnimationFrame(scrollTarget);
+                } else {
+                  scrollTarget();
+                }
+              }
+            }
+          }
+        }
+      },
+      confirmStart: async () => {
+        if (st.starting || !st.preflight || !st.preflight.plan_id) return;
+        if (st.preflight.includes_main_account) {
+          const accts =
+            (st.preflight.launch_profile_preview &&
+              st.preflight.launch_profile_preview.submission &&
+              st.preflight.launch_profile_preview.submission.accounts) ||
+            [];
+          st.mainAckModal = {
+            accountInfo: st.preflight.main_account_info || {},
+            accounts: accts,
+            targetName: st.preflight.target_name || "",
+            confirmChecked: false,
+            typedText: "",
+            sending: false,
+            error: null,
+          };
+          renderLauncherFromCache();
+          return;
+        }
+        const startPayload = {
+          plan_id: st.preflight.plan_id,
+          plan_hash: st.preflight.plan_hash,
+          allow_warnings: Boolean(st.allowWarnings),
+        };
+        st.starting = true;
+        st.startError = null;
+        st.startResult = null;
+        renderLauncherFromCache();
+        try {
+          const res = await postLauncherStart(startPayload);
+          st.startResult = res.job || res;
+          st.toast = {
+            kind: "ok",
+            text: `已通过 systemd-run 托管启动：${(res.job && res.job.run_id) || ""}`,
+          };
+          const jSeq = ++launcherJobsSeq;
+          const jobs = await getLauncherJobs().catch(() => st.jobsData);
+          if (jSeq === launcherJobsSeq) st.jobsData = jobs;
+        } catch (err) {
+          if (err && err.status === 401) {
+            st.auth.unlocked = false;
+            st.auth.error = "写操作需要操作口令，请先在上方解锁";
+          }
+          st.startError = err.message || String(err);
+          if (err.payload && err.payload.preflight) {
+            st.preflight = err.payload.preflight;
+          }
+        } finally {
+          st.starting = false;
+          if (parseRoute().view === "launcher") renderLauncherFromCache();
+        }
+      },
+      submitNote: async (runId, text) => {
+        if (!st.noteModal || st.noteModal.sending) return;
+        const body = String(text || "").trim();
+        if (!body) {
+          st.noteModal.error = "便签内容不能为空";
+          renderLauncherFromCache();
+          return;
+        }
+        st.noteModal.sending = true;
+        st.noteModal.error = null;
+        renderLauncherFromCache();
+        try {
+          await postLauncherNote({ run_id: runId, text: body });
+          st.noteModal = null;
+          st.toast = { kind: "ok", text: `已向 ${runId} 发送实时便签` };
+          const jSeq = ++launcherJobsSeq;
+          const jobs = await getLauncherJobs().catch(() => st.jobsData);
+          if (jSeq === launcherJobsSeq) st.jobsData = jobs;
+        } catch (err) {
+          if (err && err.status === 401) {
+            st.auth.unlocked = false;
+            st.auth.error = "发送便签需要操作口令，请先在顶部解锁";
+          }
+          if (st.noteModal) {
+            st.noteModal.sending = false;
+            st.noteModal.error = err.message || String(err);
+          }
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      confirmStop: async (runId, reason) => {
+        if (!st.stopModal || st.stopModal.sending || !st.stopModal.canStop) return;
+        st.stopModal.sending = true;
+        st.stopModal.error = null;
+        renderLauncherFromCache();
+        try {
+          const res = await postLauncherStop({ run_id: runId, confirm: true, reason });
+          st.stopModal = null;
+          st.toast = { kind: "ok", text: res.detail || `已向 ${runId} 发出安全停止信号` };
+          const jSeq = ++launcherJobsSeq;
+          const jobs = await getLauncherJobs().catch(() => st.jobsData);
+          if (jSeq === launcherJobsSeq) st.jobsData = jobs;
+        } catch (err) {
+          if (err && err.status === 401) {
+            st.auth.unlocked = false;
+            st.auth.error = "停止运行需要操作口令，请先在顶部解锁";
+          }
+          if (st.stopModal) {
+            st.stopModal.sending = false;
+            st.stopModal.error = err.message || String(err);
+          }
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+    },
+    nowEpoch
+  );
 }
 
 async function toggleResearchReport(runId, filename, rerenderFn) {
@@ -861,11 +1949,23 @@ function renderDetailFromCache(runId) {
 function renderStrategyFromCache() {
   const src = uiState.lastStrategyOverview || uiState.lastOverview;
   if (!src) return;
-  renderStrategy(appEl, src, uiState, {
+  const focusCtx = getFocusContext(src);
+  const strategyHandlers = {
     applyHtml,
+    focusPool: focusCtx.pool,
+    activeFocus: focusCtx.activeFocus,
+    openFocusDrawer,
+    toggleFocusSlug,
+    selectFocusPreset,
     selectStrategyComp: (slug) => {
+      if (uiState.strategySelectedSlug === slug) return;
       uiState.strategySelectedSlug = slug;
-      renderStrategyFromCache();
+      const patched = patchStrategySelection(appEl, src, uiState, strategyHandlers, slug);
+      if (!patched) {
+        renderStrategyFromCache();
+      } else if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(updateScrollProgress);
+      }
       const cur = src.summaries && src.summaries[slug];
       if (!cur || (!cur.ready && !cur.generating)) {
         triggerCompetitionSummary(slug, false);
@@ -898,20 +1998,14 @@ function renderStrategyFromCache() {
     },
     toggleExcludeComp: (slug) => {
       if (!slug) return;
-      if (uiState.excludedComps.has(slug)) uiState.excludedComps.delete(slug);
-      else uiState.excludedComps.add(slug);
-      saveExcludedComps(uiState.excludedComps);
-      if (uiState.strategySelectedSlug === slug && uiState.excludedComps.has(slug)) {
-        uiState.strategySelectedSlug = null;
-      }
-      renderStrategyFromCache();
+      toggleFocusSlug(slug);
     },
     clearExcludedComps: () => {
-      uiState.excludedComps.clear();
-      saveExcludedComps(uiState.excludedComps);
-      renderStrategyFromCache();
+      selectFocusPreset("board");
     },
-  });
+  };
+  uiState.lastStrategyHandlers = strategyHandlers;
+  renderStrategy(appEl, src, uiState, strategyHandlers);
 }
 
 function renderQuotaFromCache() {
@@ -993,6 +2087,12 @@ function renderEvolutionFromCache() {
       else uiState.openEvolutionGens.add(gid);
       renderEvolutionFromCache();
     },
+    toggleGen1Evo: () => {
+      uiState.gen1EvoOpen = !uiState.gen1EvoOpen;
+      renderEvolutionFromCache();
+    },
+    openGen2Notes,
+    openLauncherAction,
     setEvolutionResearchComp: (slug) => {
       uiState.evolutionResearchComp = slug || "";
       renderEvolutionFromCache();
@@ -1095,7 +2195,8 @@ function renderMleBenchFromCache() {
 }
 
 async function refreshNow(userInitiated = false) {
-  if (loading) return;
+  if (loading && !userInitiated) return;
+  const mySeq = ++routeFetchSeq;
   loading = true;
   updateStatusText();
   const route = parseRoute();
@@ -1110,6 +2211,7 @@ async function refreshNow(userInitiated = false) {
   try {
     if (route.view === "overview") {
       const ov = await getOverview(uiState.window);
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastOverview = ov;
       updateLiveDot(ov.summary);
       renderOverviewFromCache();
@@ -1122,28 +2224,34 @@ async function refreshNow(userInitiated = false) {
         getRunDetail(route.runId),
         uiState.lastOverview ? Promise.resolve(uiState.lastOverview) : getOverview(uiState.window),
       ]);
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastDetail = detail;
       if (ov && ov.summary) {
         uiState.lastOverview = ov;
         updateLiveDot(ov.summary);
+        updateBasementChrome(ov);
       }
       renderDetailFromCache(route.runId);
       if (routeChanged) window.scrollTo(0, 0);
       await loadLogs(route.runId, routeChanged);
     } else if (route.view === "strategy") {
       const ov = await getOverview("all");
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastStrategyOverview = ov;
       if (!uiState.lastOverview) uiState.lastOverview = ov;
       updateLiveDot(ov.summary);
+      updateBasementChrome(ov);
       renderStrategyFromCache();
       if (getGeneratingOpenSlugs().length) scheduleSummaryPoll();
       if (routeChanged) window.scrollTo(0, 0);
     } else if (route.view === "quota") {
       stopSummaryPoll();
       const ov = await getOverview("all");
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastStrategyOverview = ov;
       if (!uiState.lastOverview) uiState.lastOverview = ov;
       updateLiveDot(ov.summary);
+      updateBasementChrome(ov);
       renderQuotaFromCache();
       if (routeChanged) window.scrollTo(0, 0);
     } else if (route.view === "compare") {
@@ -1152,9 +2260,11 @@ async function refreshNow(userInitiated = false) {
         getCompare(uiState.compareWindow),
         getOverview(uiState.window),
       ]);
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastCompare = cmp;
       uiState.lastOverview = ov;
       updateLiveDot(ov.summary);
+      updateBasementChrome(ov);
       renderCompareFromCache();
       if (routeChanged) window.scrollTo(0, 0);
     } else if (route.view === "evolution") {
@@ -1163,10 +2273,12 @@ async function refreshNow(userInitiated = false) {
         getEvolution(uiState.evolutionWindow),
         uiState.lastOverview ? Promise.resolve(uiState.lastOverview) : getOverview(uiState.window),
       ]);
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastEvolution = evo;
       if (ov && ov.summary) {
         uiState.lastOverview = ov;
         updateLiveDot(ov.summary);
+        updateBasementChrome(ov);
       }
       renderEvolutionFromCache();
       if (routeChanged) window.scrollTo(0, 0);
@@ -1180,25 +2292,70 @@ async function refreshNow(userInitiated = false) {
         getBenchLedger().catch(() => null),
         uiState.lastOverview ? Promise.resolve(uiState.lastOverview) : getOverview(uiState.window),
       ]);
+      if (mySeq !== routeFetchSeq) return;
       uiState.lastMleBench = mle;
       if (ledger) uiState.lastBenchLedger = ledger;
       if (ov && ov.summary) {
         uiState.lastOverview = ov;
         updateLiveDot(ov.summary);
+        updateBasementChrome(ov);
       }
       renderMleBenchFromCache();
+      if (routeChanged) window.scrollTo(0, 0);
+    } else if (route.view === "launcher") {
+      stopSummaryPoll();
+      const st = uiState.launcher;
+      const needCatalog = !st.catalog || userInitiated;
+      const catSeq = ++launcherCatalogSeq;
+      const jobSeq = ++launcherJobsSeq;
+      const [cat, jobs, auth, alerts, ov] = await Promise.all([
+        needCatalog ? getLauncherCatalog(userInitiated) : Promise.resolve(st.catalog),
+        getLauncherJobs(),
+        getLauncherAuth().catch(() => null),
+        getLauncherAlerts().catch(() => st.alertsData),
+        uiState.lastOverview ? Promise.resolve(uiState.lastOverview) : getOverview(uiState.window),
+      ]);
+      if (mySeq !== routeFetchSeq || parseRoute().view !== "launcher") return;
+      if (catSeq === launcherCatalogSeq) {
+        st.catalog = cat;
+        if (cat && cat.views) syncServerViewsToState(st, cat.views);
+        if (cat && Array.isArray(cat.templates)) st.templates = cat.templates;
+      }
+      if (jobSeq === launcherJobsSeq) st.jobsData = jobs;
+      if (alerts) st.alertsData = alerts;
+      if (auth) {
+        st.auth.auth_required = auth.auth_required !== false;
+        st.auth.loopback_only = Boolean(auth.loopback_only);
+        st.auth.configured = Boolean(auth.configured);
+        st.auth.unlocked = Boolean(auth.unlocked);
+      }
+      if (ov && ov.summary) {
+        uiState.lastOverview = ov;
+        updateLiveDot(ov.summary);
+        updateBasementChrome(ov);
+      }
+      ensureLauncherSelection(st);
+      if (st.pendingPrefill) {
+        applyLauncherPrefill(st, st.pendingPrefill);
+        st.pendingPrefill = null;
+      }
+      const mustRender = routeChanged || !appEl.querySelector(".ln-page");
+      if (mustRender || (!st.drawerOpen && !st.noteModal && !st.stopModal && !st.mainAckModal)) {
+        renderLauncherFromCache();
+      }
       if (routeChanged) window.scrollTo(0, 0);
     }
     lastFetchAt = Date.now();
   } catch (err) {
-    applyHtml(appEl, `<div class="plate error-box">加载失败: ${escapeHtml(err.message || String(err))}</div>`);
-  } finally {
-    loading = false;
-    countdown = REFRESH_INTERVAL_SEC;
-    if (userInitiated && uiState.paused) {
-      // Keep paused state on manual refresh
+    if (mySeq === routeFetchSeq) {
+      applyHtml(appEl, `<div class="plate error-box">加载失败: ${escapeHtml(err.message || String(err))}</div>`);
     }
-    updateStatusText();
+  } finally {
+    if (mySeq === routeFetchSeq) {
+      loading = false;
+      countdown = REFRESH_INTERVAL_SEC;
+      updateStatusText();
+    }
   }
 }
 
@@ -1222,9 +2379,20 @@ window.addEventListener("hashchange", () => {
 });
 
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && uiState.harvestModal && !uiState.harvestModal.submitting) {
-    uiState.harvestModal = null;
-    renderOverviewFromCache();
+  if (e.key === "Escape") {
+    closeSkinPopover();
+    closeFocusDrawer();
+    closeNotesDrawer();
+    if (uiState.launcher.drawerOpen || uiState.launcher.noteModal || uiState.launcher.stopModal) {
+      uiState.launcher.drawerOpen = false;
+      uiState.launcher.noteModal = null;
+      uiState.launcher.stopModal = null;
+      if (parseRoute().view === "launcher") renderLauncherFromCache();
+    }
+    if (uiState.harvestModal && !uiState.harvestModal.submitting) {
+      uiState.harvestModal = null;
+      renderOverviewFromCache();
+    }
   }
 });
 

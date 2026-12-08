@@ -24,6 +24,7 @@ import math
 import os
 import re
 import ssl
+import statistics
 import threading
 import time
 import zipfile
@@ -381,6 +382,35 @@ def _parse_submission_timestamp(raw_date: Any) -> Tuple[Optional[str], Optional[
         except ValueError:
             return text[:10], None
     return None, None
+
+
+def _parse_iso_epoch(raw: Any) -> Optional[float]:
+    """Parse ISO-8601 / space-separated UTC timestamp string (or numeric epoch) into unix epoch seconds."""
+    if _is_finite_num(raw):
+        return float(raw)
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    # Python 3.10 fromisoformat only accepts 3 or 6 fractional digits; pad/truncate to 6.
+    norm = re.sub(
+        r"\.(\d+)(?=(?:[+-]\d\d:?\d\d)?$)",
+        lambda m: "." + (m.group(1) + "000000")[:6],
+        text,
+    )
+    for candidate in (norm, text):
+        try:
+            dt = datetime.fromisoformat(candidate)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).timestamp()
+        except ValueError:
+            continue
+    _, ep = _parse_submission_timestamp(raw)
+    return ep
 
 
 def _compute_submission_quota(
@@ -765,6 +795,428 @@ def _load_kaggle_auth_header() -> Optional[str]:
     return None
 
 
+_UNSET_POOL_PATH = object()
+
+
+def _load_kaggle_pool_accounts(
+    pool_path: Optional[Path],
+    primary_owner: str = "zhitaoz",
+) -> List[Dict[str, Any]]:
+    """Load enabled Kaggle test-pool accounts with in-memory auth headers; never log or persist tokens."""
+    if pool_path is None:
+        return []
+    try:
+        p = Path(pool_path).expanduser()
+        if not p.is_file():
+            return []
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("accounts"), list):
+        return []
+
+    pri_low = str(primary_owner or "zhitaoz").strip().lower()
+    accounts_out: List[Dict[str, Any]] = []
+    seen_owners: set[str] = set()
+    for idx, acc in enumerate(doc["accounts"]):
+        if not isinstance(acc, dict) or acc.get("enabled") is False:
+            continue
+        owner = str(acc.get("owner") or acc.get("name") or "").strip()
+        if not owner or owner.lower() == pri_low or owner.lower() in seen_owners:
+            continue
+        tf = acc.get("token_file")
+        if not tf:
+            continue
+        try:
+            tp = Path(str(tf)).expanduser()
+            if not tp.is_file():
+                continue
+            tok = tp.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not tok:
+            continue
+        seen_owners.add(owner.lower())
+        raw_excl = acc.get("exclude_competitions") or []
+        excl = {str(x).strip().lower() for x in raw_excl if str(x or "").strip()}
+        try:
+            prio = int(acc.get("priority") if acc.get("priority") is not None else idx + 1)
+        except (TypeError, ValueError):
+            prio = idx + 1
+        accounts_out.append(
+            {
+                "owner": owner,
+                "name": str(acc.get("name") or owner).strip() or owner,
+                "priority": prio,
+                "auth_header": f"Bearer {tok}",
+                "exclude_competitions": excl,
+            }
+        )
+    accounts_out.sort(key=lambda a: (int(a["priority"]), str(a["owner"]).lower()))
+    return accounts_out
+
+
+def _estimate_rank_from_rows(
+    rows: List[Dict[str, Any]],
+    score: Optional[float],
+    direction: str,
+) -> Optional[int]:
+    """Find expected 1-based LB rank from sorted Leaderboard CSV rows for an unmerged/newer score."""
+    if not rows or not _is_finite_num(score):
+        return None
+    target = float(score)
+    for idx, r in enumerate(rows, 1):
+        row_sc = _parse_float(r.get("Score"))
+        if row_sc is None:
+            continue
+        if not is_better_score(row_sc, target, direction):
+            try:
+                return int(str(r.get("Rank") or idx).strip())
+            except ValueError:
+                return idx
+    return len(rows) + 1
+
+
+_POOL_OWNERSHIP_SCHEMA_VERSION = 2
+_OWN_POOL_DESC_PREFIXES: Tuple[str, ...] = (
+    "rsi-mid ",
+    "gen2-",
+    "harvest ",
+    "rsi-pb-",
+    "rsi-u3",
+    "rsi-v3",
+)
+_FOREIGN_POOL_DESC_MARKERS: Tuple[str, ...] = (
+    "[rsi-opt:",
+    "[medal-gold:",
+    "kaggle-auto:",
+    "medal-gpu2",
+    "overnight rsi-gpu4",
+)
+
+
+def _is_owned_pool_submission(
+    sub: Dict[str, Any],
+    owned_refs: Optional[set[str]],
+) -> bool:
+    """Fail-closed check attributing shared test-pool submissions to Zeng Zhitao only."""
+    if owned_refs is None:
+        return True
+    ref = str(sub.get("ref") or "").strip()
+    if ref and ref in owned_refs:
+        return True
+    dl = str(sub.get("description") or "").strip().lower()
+    if any(m in dl for m in _FOREIGN_POOL_DESC_MARKERS):
+        return False
+    return any(dl.startswith(p) for p in _OWN_POOL_DESC_PREFIXES)
+
+
+def _collect_refs_from_obj(obj: Any, keys: Tuple[str, ...], out: set[str]) -> None:
+    if isinstance(obj, dict):
+        for k in keys:
+            val = obj.get(k)
+            if val is not None and not isinstance(val, bool):
+                s = str(val).strip()
+                if re.fullmatch(r"\d{6,}", s):
+                    out.add(s)
+        for v in obj.values():
+            _collect_refs_from_obj(v, keys, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_refs_from_obj(v, keys, out)
+
+
+def scan_owned_submission_refs(
+    roots: List[str],
+    *,
+    gen2_state_dir: Optional[Path] = None,
+    harvest_jobs_path: Optional[Path] = None,
+) -> set[str]:
+    """Collect Zeng Zhitao's own submission refs from local ledgers, outboxes, and receipts."""
+    owned: set[str] = set()
+
+    # 1. Gen 1 MID_LEDGER.json in discovered run dirs
+    if roots:
+        try:
+            from board.discovery import discover_disk_runs
+
+            for rd in discover_disk_runs(list(roots)):
+                mp = Path(rd) / "control" / "MID_LEDGER.json"
+                try:
+                    if not mp.is_file():
+                        continue
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    continue
+                items = data.get("items") if isinstance(data, dict) else None
+                if isinstance(items, dict):
+                    for it in items.values():
+                        if isinstance(it, dict) and it.get("submission_ref") is not None:
+                            s = str(it["submission_ref"]).strip()
+                            if re.fullmatch(r"\d{6,}", s):
+                                owned.add(s)
+        except Exception:
+            pass
+
+    # 2. Gen 2 state directory (PUBLIC_LB.json, kaggle-outbox/items/*.json, BOARD_SUMMARY.json)
+    if gen2_state_dir is not None:
+        try:
+            g2 = Path(gen2_state_dir).expanduser()
+            if g2.is_dir():
+                for pat in ("*/host/PUBLIC_LB.json", "*/kaggle-outbox/items/*.json", "*/BOARD_SUMMARY.json"):
+                    for p in g2.glob(pat):
+                        try:
+                            if not p.is_file() or p.stat().st_size > 500_000:
+                                continue
+                            data = json.loads(p.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError, ValueError):
+                            continue
+                        _collect_refs_from_obj(data, ("submission_ref", "ref"), owned)
+        except OSError:
+            pass
+
+    # 3. Harvest jobs JSON
+    if harvest_jobs_path is not None:
+        try:
+            hp = Path(harvest_jobs_path).expanduser()
+            if hp.is_file():
+                data = json.loads(hp.read_text(encoding="utf-8"))
+                jobs = data.get("jobs") if isinstance(data, dict) else None
+                if isinstance(jobs, dict):
+                    for j in jobs.values():
+                        if isinstance(j, dict) and j.get("submission_ref") is not None:
+                            s = str(j["submission_ref"]).strip()
+                            if re.fullmatch(r"\d{6,}", s):
+                                owned.add(s)
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    # 4. Shallow manual submit/push receipts under workspace roots (never scrape TREE.md)
+    skip_parts = {"venv", ".venv", "archive", "archive-gpu81", "cache", ".cache", "node_modules"}
+    for root in roots or []:
+        if not root:
+            continue
+        try:
+            rp = Path(root)
+            if not rp.is_dir():
+                continue
+        except OSError:
+            continue
+        for pat in ("*/*receipt*.json", "*/*/*receipt*.json"):
+            try:
+                matches = rp.glob(pat)
+            except OSError:
+                continue
+            for p in matches:
+                try:
+                    if any(part in skip_parts for part in p.parts):
+                        continue
+                    if not p.is_file() or p.stat().st_size > 200_000:
+                        continue
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    continue
+                _collect_refs_from_obj(data, ("submission_ref",), owned)
+
+    return owned
+
+
+def scan_competition_score_latencies(
+    roots: List[str],
+    *,
+    gen2_state_dir: Optional[Path] = None,
+    harvest_jobs_path: Optional[Path] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Collect clean, late-writeback-safe submission-to-score latency stats per competition slug."""
+    # key: (slug, ref_or_synthetic) -> (priority, wait_s, total_s)
+    # Priority order: 3 = modern MID_LEDGER w/ phase_timestamps["scored"], 2 = Gen 2 outbox,
+    # 1 = legacy MID_LEDGER w/o phase_timestamps, 0 = live-polled harvest_jobs.
+    collected: Dict[Tuple[str, str], Tuple[int, float, float]] = {}
+    noref_idx = 0
+
+    def _record(slug: str, ref: str, prio: int, wait_s: float, total_s: Optional[float]) -> None:
+        nonlocal noref_idx
+        if not slug or not math.isfinite(wait_s) or wait_s < 5.0 or wait_s > 172800.0:
+            return
+        eff_total = float(total_s) if (total_s is not None and math.isfinite(total_s) and 5.0 <= total_s <= 172800.0) else float(wait_s)
+        if ref:
+            key = (slug, ref)
+        else:
+            noref_idx += 1
+            key = (slug, f"_noref_{noref_idx}")
+        prev = collected.get(key)
+        if prev is None or prio > prev[0]:
+            collected[key] = (prio, float(wait_s), eff_total)
+
+    # Source 1: Gen 1 MID_LEDGER.json discovered via board.discovery.discover_disk_runs
+    if roots:
+        try:
+            from board.discovery import discover_disk_runs
+
+            for rd in discover_disk_runs(list(roots)):
+                rd_path = Path(rd)
+                mp = rd_path / "control" / "MID_LEDGER.json"
+                try:
+                    if not mp.is_file():
+                        continue
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                top_comp = str(data.get("competition") or "").strip()
+                if not top_comp:
+                    sp = rd_path / "STATE.json"
+                    try:
+                        if sp.is_file():
+                            sdata = json.loads(sp.read_text(encoding="utf-8"))
+                            if isinstance(sdata, dict):
+                                top_comp = str(
+                                    sdata.get("competition")
+                                    or ((sdata.get("config") or {}).get("competition") if isinstance(sdata.get("config"), dict) else "")
+                                    or ""
+                                ).strip()
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        pass
+                raw_items = data.get("items")
+                items_iter = (
+                    raw_items.values()
+                    if isinstance(raw_items, dict)
+                    else (raw_items if isinstance(raw_items, list) else ())
+                )
+                for it in items_iter:
+                    if not isinstance(it, dict):
+                        continue
+                    ph = str(it.get("phase") or it.get("status") or "").strip().lower()
+                    if ph != "scored":
+                        continue
+                    slug = canonical_comp_slug(str(it.get("competition") or top_comp or ""))
+                    if not slug:
+                        continue
+                    ref = str(it.get("submission_ref") or "").strip()
+                    pt = it.get("phase_timestamps") if isinstance(it.get("phase_timestamps"), dict) else {}
+                    cr = it.get("created_epoch")
+                    up = it.get("updated_epoch")
+                    sa = _parse_iso_epoch(it.get("scored_at"))
+
+                    if pt:
+                        # Case A: modern MID_LEDGER with explicit phase_timestamps["scored"]
+                        if _is_finite_num(pt.get("scored")):
+                            end_ts = float(pt["scored"])
+                            if _is_finite_num(pt.get("score_wait")):
+                                start_raw: Any = pt.get("score_wait")
+                            elif _is_finite_num(it.get("score_wait_started_epoch")):
+                                start_raw = it.get("score_wait_started_epoch")
+                            elif _is_finite_num(pt.get("submit_pending")):
+                                start_raw = pt.get("submit_pending")
+                            else:
+                                start_raw = cr
+                            if _is_finite_num(start_raw) and end_ts > float(start_raw):
+                                wait_s = end_ts - float(start_raw)
+                                total_s = (end_ts - float(cr)) if (_is_finite_num(cr) and end_ts > float(cr)) else wait_s
+                                _record(slug, ref, 3, wait_s, total_s)
+                        # Case B: non-empty phase_timestamps WITHOUT "scored" -> skip stalled/late-writeback records
+                        continue
+
+                    # Case C: legacy MID_LEDGER without phase_timestamps
+                    if (
+                        _is_finite_num(cr)
+                        and _is_finite_num(up)
+                        and float(up) > float(cr)
+                        and not str(it.get("error") or "").strip()
+                        and (sa is None or abs(float(up) - sa) >= 5.0)
+                    ):
+                        if sa is not None and float(cr) - 10.0 <= sa <= float(up) - 5.0:
+                            wait_s = float(up) - sa
+                            total_s = float(up) - float(cr)
+                        else:
+                            wait_s = float(up) - float(cr)
+                            total_s = wait_s
+                        _record(slug, ref, 1, wait_s, total_s)
+        except Exception:
+            pass
+
+    # Source 2: Gen 2 outbox items
+    if gen2_state_dir is not None:
+        try:
+            g2 = Path(gen2_state_dir).expanduser()
+            if g2.is_dir():
+                for p in sorted(g2.glob("*/kaggle-outbox/items/*.json")):
+                    try:
+                        if not p.is_file() or p.stat().st_size > 500_000:
+                            continue
+                        it = json.loads(p.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(it, dict):
+                        continue
+                    if str(it.get("phase") or "").strip().lower() != "scored":
+                        continue
+                    if not _is_finite_num(it.get("scored_at")):
+                        continue
+                    slug = canonical_comp_slug(str(it.get("competition") or ""))
+                    if not slug:
+                        continue
+                    ref = str(it.get("ref") or it.get("submission_ref") or "").strip()
+                    end_ts = float(it["scored_at"])
+                    cr = it.get("created_at")
+                    start_raw = it.get("submit_attempted") if _is_finite_num(it.get("submit_attempted")) else cr
+                    if _is_finite_num(start_raw) and end_ts > float(start_raw):
+                        wait_s = end_ts - float(start_raw)
+                        total_s = (end_ts - float(cr)) if (_is_finite_num(cr) and end_ts > float(cr)) else wait_s
+                        _record(slug, ref, 2, wait_s, total_s)
+        except OSError:
+            pass
+
+    # Source 3: Harvest jobs JSON (strictly live-polled cr - 10 <= scored_at <= updated_epoch - 5)
+    if harvest_jobs_path is not None:
+        try:
+            hp = Path(harvest_jobs_path).expanduser()
+            if hp.is_file():
+                data = json.loads(hp.read_text(encoding="utf-8"))
+                jobs = data.get("jobs") if isinstance(data, dict) else None
+                if isinstance(jobs, dict):
+                    for j in jobs.values():
+                        if not isinstance(j, dict):
+                            continue
+                        if str(j.get("phase") or "").strip().lower() != "scored":
+                            continue
+                        cr = j.get("created_epoch")
+                        up = j.get("updated_epoch")
+                        if not (_is_finite_num(cr) and _is_finite_num(up)):
+                            continue
+                        sa = _parse_iso_epoch(j.get("scored_at"))
+                        if sa is None or not (float(cr) - 10.0 <= sa <= float(up) - 5.0):
+                            continue
+                        slug = canonical_comp_slug(str(j.get("competition") or ""))
+                        if not slug:
+                            continue
+                        ref = str(j.get("submission_ref") or "").strip()
+                        wait_s = float(up) - sa
+                        total_s = (float(up) - float(cr)) if (sa - float(cr)) <= 7200.0 else wait_s
+                        _record(slug, ref, 0, wait_s, total_s)
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    grouped: Dict[str, List[Tuple[float, float]]] = {}
+    for (slug, _), (_, wait_s, total_s) in collected.items():
+        grouped.setdefault(slug, []).append((wait_s, total_s))
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for slug, pairs in grouped.items():
+        waits = [w for w, _ in pairs]
+        totals = [t for _, t in pairs]
+        out[slug] = {
+            "avg_seconds": round(statistics.mean(waits), 1),
+            "median_seconds": round(statistics.median(waits), 1),
+            "min_seconds": round(min(waits), 1),
+            "max_seconds": round(max(waits), 1),
+            "avg_total_seconds": round(statistics.mean(totals), 1),
+            "sample_count": len(waits),
+        }
+    return out
+
+
 def _open_bytes_with_retry(opener: Any, req: Request, timeout: float) -> bytes:
     last_err: Optional[Exception] = None
     for attempt in range(2):
@@ -1135,27 +1587,40 @@ def fetch_kaggle_live_standings(
     direction: str,
     proxy_url: Optional[str] = None,
     timeout: float = 15.0,
+    *,
+    pool_path: Any = _UNSET_POOL_PATH,
+    primary_owner: str = "zhitaoz",
+    owned_refs: Optional[set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Read-only official Kaggle REST v1 fetch for my submissions + full Public LB standings.
+    """Read-only official Kaggle REST v1 fetch for my + test-pool submissions + Public LB standings.
 
-    Uses ~/.kaggle/access_token (or kaggle.json) in memory only; never stores or exposes
-    tokens, usernames, or team names in the returned dict.
+    Uses ~/.kaggle/access_token (or kaggle.json) and optional test-pool tokens in memory only;
+    never stores or exposes tokens or file paths in the returned dict.
     """
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]+", slug):
         return None
     auth_header = _load_kaggle_auth_header()
-    if not auth_header:
+
+    if pool_path is None:
+        eff_pool_path: Optional[Path] = None
+    elif pool_path is _UNSET_POOL_PATH:
+        env_pool = (
+            os.environ.get("RSI_KAGGLE_ACCOUNT_POOL")
+            or os.environ.get("RSI_BOARD_KAGGLE_POOL_PATH")
+            or ""
+        ).strip()
+        eff_pool_path = Path(env_pool).expanduser() if env_pool else (Path.home() / ".config/kaggle-pool/pool.json")
+    else:
+        eff_pool_path = Path(pool_path).expanduser()
+
+    pool_accounts_cfg = _load_kaggle_pool_accounts(eff_pool_path, primary_owner=primary_owner)
+    if not auth_header and not pool_accounts_cfg:
         return None
 
     handlers: List[Any] = []
     if proxy_url:
         handlers.append(ProxyHandler({"http": proxy_url, "https": proxy_url}))
     opener = build_opener(*handlers)
-    headers = {
-        "Authorization": auth_header,
-        "Accept": "application/json",
-        "User-Agent": "rsi-board/0.1",
-    }
 
     my_public: Optional[float] = None
     subs_count: Optional[int] = None
@@ -1164,46 +1629,115 @@ def fetch_kaggle_live_standings(
     team_names: set[str] = set()
     got_any = False
 
-    # 1. Fetch my submissions for this competition (GET /api/v1/competitions/submissions/list/{slug}?pageSize=50)
-    try:
-        raw = _open_bytes_with_retry(
-            opener,
-            Request(f"{KAGGLE_BASE}/api/v1/competitions/submissions/list/{slug}?pageSize=50", headers=headers),
-            timeout,
+    # 1. Fetch primary account submissions (GET /api/v1/competitions/submissions/list/{slug}?pageSize=50)
+    if auth_header:
+        headers = {
+            "Authorization": auth_header,
+            "Accept": "application/json",
+            "User-Agent": "rsi-board/0.1",
+        }
+        try:
+            raw = _open_bytes_with_retry(
+                opener,
+                Request(f"{KAGGLE_BASE}/api/v1/competitions/submissions/list/{slug}?pageSize=50", headers=headers),
+                timeout,
+            )
+            subs = json.loads(raw.decode("utf-8"))
+            if isinstance(subs, list):
+                got_any = True
+                subs_ok = True
+                subs_count = len(subs)
+                recent_list: List[Dict[str, Any]] = []
+                for s in subs:
+                    if not isinstance(s, dict):
+                        continue
+                    tn = str(s.get("teamName") or "").strip().lower()
+                    if tn:
+                        team_names.add(tn)
+                    sb = str(s.get("submittedBy") or "").strip().lower()
+                    if sb:
+                        team_names.add(sb)
+                    ps = _parse_float(s.get("publicScore"))
+                    if is_better_score(ps, my_public, direction):
+                        my_public = ps
+                    raw_date = str(s.get("date") or "").strip() or None
+                    utc_day, sub_epoch = _parse_submission_timestamp(raw_date)
+                    st_str = str(s.get("status") or "").strip().lower() or "unknown"
+                    if len(recent_list) < 50:
+                        recent_list.append(
+                            {
+                                "date": raw_date,
+                                "utc_day": utc_day,
+                                "epoch": sub_epoch,
+                                "status": st_str,
+                                "public_score": ps,
+                                "submission_ref": str(s.get("ref") or "").strip() or None,
+                                "account": sb or tn or None,
+                                "kernel": str(s.get("kernel") or s.get("kernelSlug") or "").strip() or None,
+                                "kernel_version": s.get("kernelVersion") or s.get("kernel_version"),
+                            }
+                        )
+                recent_submissions = recent_list
+        except Exception:
+            pass
+
+    # 1b. Fetch enabled Kaggle test-pool accounts' submissions for the same competition
+    pri_low = str(primary_owner or "zhitaoz").strip().lower()
+    slug_low = slug.lower()
+    pool_timeout = min(timeout, 10.0)
+    pool_accts_state: List[Dict[str, Any]] = []
+    pool_attempts = 0
+    pool_success = 0
+    for acc in pool_accounts_cfg:
+        if slug_low in acc["exclude_competitions"]:
+            continue
+        pool_attempts += 1
+        acc_headers = {
+            "Authorization": acc["auth_header"],
+            "Accept": "application/json",
+            "User-Agent": "rsi-board/0.1",
+        }
+        try:
+            raw = _open_bytes_with_retry(
+                opener,
+                Request(f"{KAGGLE_BASE}/api/v1/competitions/submissions/list/{slug}?pageSize=50", headers=acc_headers),
+                pool_timeout,
+            )
+            psubs = json.loads(raw.decode("utf-8"))
+        except Exception:
+            psubs = None
+        if not isinstance(psubs, list):
+            continue
+        pool_success += 1
+        got_any = True
+        acct_score: Optional[float] = None
+        acct_names: set[str] = set()
+        owner_low = str(acc["owner"]).strip().lower()
+        for s in psubs:
+            if not isinstance(s, dict):
+                continue
+            if not _is_owned_pool_submission(s, owned_refs):
+                continue
+            if owner_low and owner_low != pri_low:
+                acct_names.add(owner_low)
+            tn = str(s.get("teamName") or "").strip().lower()
+            if tn and tn != pri_low:
+                acct_names.add(tn)
+            sb = str(s.get("submittedBy") or "").strip().lower()
+            if sb and sb != pri_low:
+                acct_names.add(sb)
+            ps = _parse_float(s.get("publicScore"))
+            if is_better_score(ps, acct_score, direction):
+                acct_score = ps
+        pool_accts_state.append(
+            {
+                "owner": acc["owner"],
+                "priority": acc["priority"],
+                "score": acct_score,
+                "names": acct_names,
+                "rank": None,
+            }
         )
-        subs = json.loads(raw.decode("utf-8"))
-        if isinstance(subs, list):
-            got_any = True
-            subs_ok = True
-            subs_count = len(subs)
-            recent_list: List[Dict[str, Any]] = []
-            for s in subs:
-                if not isinstance(s, dict):
-                    continue
-                tn = str(s.get("teamName") or "").strip().lower()
-                if tn:
-                    team_names.add(tn)
-                sb = str(s.get("submittedBy") or "").strip().lower()
-                if sb:
-                    team_names.add(sb)
-                ps = _parse_float(s.get("publicScore"))
-                if is_better_score(ps, my_public, direction):
-                    my_public = ps
-                raw_date = str(s.get("date") or "").strip() or None
-                utc_day, sub_epoch = _parse_submission_timestamp(raw_date)
-                st_str = str(s.get("status") or "").strip().lower() or "unknown"
-                if len(recent_list) < 50:
-                    recent_list.append(
-                        {
-                            "date": raw_date,
-                            "utc_day": utc_day,
-                            "epoch": sub_epoch,
-                            "status": st_str, "public_score": ps, "submission_ref": str(s.get("ref") or "").strip() or None, "account": sb or tn or None, "kernel": str(s.get("kernel") or s.get("kernelSlug") or "").strip() or None, "kernel_version": s.get("kernelVersion") or s.get("kernel_version"),
-                        }
-                    )
-            recent_submissions = recent_list
-    except Exception:
-        pass
 
     # 2. Download Public Leaderboard CSV zip (GET /api/v1/competitions/{slug}/leaderboard/download)
     lb_top1: Optional[float] = None
@@ -1217,48 +1751,92 @@ def fetch_kaggle_live_standings(
     total_teams: Optional[int] = None
     rank: Optional[int] = None
     inferred_dir: Optional[str] = None
+    eff_d = direction
 
-    try:
-        zbytes = _open_bytes_with_retry(
-            opener,
-            Request(
-                f"{KAGGLE_BASE}/api/v1/competitions/{slug}/leaderboard/download",
-                headers={"Authorization": auth_header, "User-Agent": "rsi-board/0.1"},
-            ),
-            timeout,
-        )
-        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
-            csv_name = next((n for n in zf.namelist() if n.endswith(".csv")), None)
-            if csv_name:
-                text = zf.read(csv_name).decode("utf-8-sig", errors="replace")
-                rows = list(csv.DictReader(io.StringIO(text)))
-                if rows:
-                    got_any = True
-                    total_teams = len(rows)
-                    lb_top1 = _parse_float(rows[0].get("Score"))
-                    lb_top10 = _parse_float(rows[9].get("Score")) if len(rows) >= 10 else _parse_float(rows[-1].get("Score"))
-                    lb_gold_rank, lb_silver_rank, lb_bronze_rank = compute_medal_ranks(total_teams)
-                    lb_gold = _parse_float(rows[lb_gold_rank - 1].get("Score")) if lb_gold_rank else None
-                    lb_silver = _parse_float(rows[lb_silver_rank - 1].get("Score")) if lb_silver_rank else None
-                    lb_bronze = _parse_float(rows[lb_bronze_rank - 1].get("Score")) if lb_bronze_rank else None
-                    last_sc = _parse_float(rows[-1].get("Score"))
-                    if lb_top1 is not None and last_sc is not None and abs(lb_top1 - last_sc) > 1e-12:
-                        inferred_dir = "min" if lb_top1 < last_sc else "max"
+    lb_auth = auth_header or (pool_accounts_cfg[0]["auth_header"] if pool_accounts_cfg else None)
+    rows: List[Dict[str, Any]] = []
+    if lb_auth:
+        try:
+            zbytes = _open_bytes_with_retry(
+                opener,
+                Request(
+                    f"{KAGGLE_BASE}/api/v1/competitions/{slug}/leaderboard/download",
+                    headers={"Authorization": lb_auth, "User-Agent": "rsi-board/0.1"},
+                ),
+                timeout,
+            )
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                csv_name = next((n for n in zf.namelist() if n.endswith(".csv")), None)
+                if csv_name:
+                    text = zf.read(csv_name).decode("utf-8-sig", errors="replace")
+                    rows = list(csv.DictReader(io.StringIO(text)))
+                    if rows:
+                        got_any = True
+                        total_teams = len(rows)
+                        lb_top1 = _parse_float(rows[0].get("Score"))
+                        lb_top10 = _parse_float(rows[9].get("Score")) if len(rows) >= 10 else _parse_float(rows[-1].get("Score"))
+                        lb_gold_rank, lb_silver_rank, lb_bronze_rank = compute_medal_ranks(total_teams)
+                        lb_gold = _parse_float(rows[lb_gold_rank - 1].get("Score")) if lb_gold_rank else None
+                        lb_silver = _parse_float(rows[lb_silver_rank - 1].get("Score")) if lb_silver_rank else None
+                        lb_bronze = _parse_float(rows[lb_bronze_rank - 1].get("Score")) if lb_bronze_rank else None
+                        last_sc = _parse_float(rows[-1].get("Score"))
+                        if lb_top1 is not None and last_sc is not None and abs(lb_top1 - last_sc) > 1e-12:
+                            inferred_dir = "min" if lb_top1 < last_sc else "max"
+                        eff_d = inferred_dir or direction
 
-                    for idx, r in enumerate(rows, 1):
-                        tn = str(r.get("TeamName") or "").strip().lower()
-                        if tn and tn in team_names:
+                        for idx, r in enumerate(rows, 1):
+                            tn = str(r.get("TeamName") or "").strip().lower()
+                            if not tn:
+                                continue
                             try:
-                                rank = int(str(r.get("Rank") or idx).strip())
+                                row_rank = int(str(r.get("Rank") or idx).strip())
                             except ValueError:
-                                rank = idx
+                                row_rank = idx
                             lb_sc = _parse_float(r.get("Score"))
-                            eff_d = inferred_dir or direction
-                            if is_better_score(lb_sc, my_public, eff_d) or my_public is None:
-                                my_public = lb_sc
-                            break
-    except Exception:
-        pass
+                            if rank is None and tn in team_names:
+                                rank = row_rank
+                                if is_better_score(lb_sc, my_public, eff_d) or my_public is None:
+                                    my_public = lb_sc
+                            for pa in pool_accts_state:
+                                if pa["rank"] is None and tn in pa["names"]:
+                                    cur_sc = pa["score"]
+                                    if owned_refs is None:
+                                        if is_better_score(lb_sc, cur_sc, eff_d) or cur_sc is None:
+                                            pa["score"] = lb_sc
+                                            pa["rank"] = row_rank
+                                        elif cur_sc is not None and _is_finite_num(lb_sc) and abs(float(lb_sc) - float(cur_sc)) <= 1e-12:
+                                            pa["rank"] = row_rank
+                                    else:
+                                        # Shared-pool ownership mode: never let unattributed LB CSV scores replace our owned submission score
+                                        if cur_sc is not None and _is_finite_num(lb_sc) and abs(float(lb_sc) - float(cur_sc)) <= 1e-12:
+                                            pa["rank"] = row_rank
+        except Exception:
+            pass
+
+    pool_public: Optional[float] = None
+    pool_account: Optional[str] = None
+    pool_rank: Optional[int] = None
+    pool_accounts_out: Dict[str, Dict[str, Any]] = {}
+    for pa in pool_accts_state:
+        sc = pa["score"]
+        if not _is_finite_num(sc):
+            continue
+        if pa["rank"] is None and rows:
+            pa["rank"] = _estimate_rank_from_rows(rows, sc, eff_d)
+        rk = pa["rank"] if isinstance(pa["rank"], int) else None
+        pool_accounts_out[pa["owner"]] = {"score": float(sc), "rank": rk}
+        if is_better_score(sc, pool_public, eff_d):
+            pool_public = float(sc)
+            pool_account = pa["owner"]
+            pool_rank = rk
+        elif (
+            pool_public is not None
+            and abs(float(sc) - float(pool_public)) <= 1e-12
+            and rk is not None
+            and (pool_rank is None or rk < pool_rank)
+        ):
+            pool_account = pa["owner"]
+            pool_rank = rk
 
     if not got_any:
         return None
@@ -1282,6 +1860,12 @@ def fetch_kaggle_live_standings(
         "lb_bronze_rank": lb_bronze_rank,
         "rank": rank,
         "total_teams": total_teams,
+        "pool_checked": bool(pool_accounts_cfg) and (pool_attempts == 0 or pool_success > 0),
+        "pool_ownership_v": _POOL_OWNERSHIP_SCHEMA_VERSION if owned_refs is not None else 1,
+        "pool_public": pool_public,
+        "pool_account": pool_account,
+        "pool_rank": pool_rank,
+        "pool_accounts": pool_accounts_out,
     }
 
 
@@ -1463,6 +2047,9 @@ class BenchmarkStore:
         on_lb_refresh: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         competition_memory_dir: Optional[Path] = None,
         kaggle_owner: str = "zhitaoz",
+        kaggle_pool_path: Optional[Path] = None,
+        gen2_state_dir: Optional[Path] = None,
+        harvest_jobs_path: Optional[Path] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._portfolio_dir = portfolio_dir
@@ -1480,6 +2067,9 @@ class BenchmarkStore:
         self._on_lb_refresh = on_lb_refresh
         self._competition_memory_dir = competition_memory_dir
         self._kaggle_owner = str(kaggle_owner or "zhitaoz").strip() or "zhitaoz"
+        self._kaggle_pool_path = kaggle_pool_path
+        self._gen2_state_dir = gen2_state_dir
+        self._harvest_jobs_path = harvest_jobs_path
         self._custom_live_fetcher = live_fetcher is not None
         self._custom_standings_fetcher = standings_fetcher is not None
         self._custom_egguo_fetcher = egguo_fetcher is not None
@@ -1492,6 +2082,11 @@ class BenchmarkStore:
 
         self._manifest_at: float = 0.0
         self._manifest_map: Dict[str, Dict[str, Any]] = {}
+
+        self._owned_refs_at: float = 0.0
+        self._owned_refs: set[str] = set()
+        self._score_latencies_at: float = 0.0
+        self._score_latencies: Dict[str, Dict[str, Any]] = {}
 
         self._os_cache: Dict[str, Dict[str, Any]] = {}
         self._lb_cache: Dict[str, Dict[str, Any]] = {}
@@ -1627,7 +2222,7 @@ class BenchmarkStore:
                 comps_today[slug] = {
                     "rank": rk,
                     "total_teams": tot,
-                    "my_public": b.get("primary_public") if _is_finite_num(b.get("primary_public")) else b.get("my_public"),
+                    "my_public": b.get("my_public") if _is_finite_num(b.get("my_public")) else b.get("primary_public"),
                     "group": b.get("group"),
                 }
 
@@ -1801,8 +2396,12 @@ class BenchmarkStore:
         # Exclude already-scored harvest candidates AFTER picking the latest run per slug
         # so older superseded runs in the 14-day window cannot resurface into pending_verify.
         if harvest_jobs:
+            primary_owner = (getattr(self, "_kaggle_owner", "zhitaoz") or "zhitaoz").strip().lower() or "zhitaoz"
             scored_artifacts: set[Tuple[str, str]] = set()
             scored_candidates: set[Tuple[str, str, str]] = set()
+            primary_scored_artifacts: set[Tuple[str, str]] = set()
+            primary_scored_candidates: set[Tuple[str, str, str]] = set()
+            primary_scored_fps: set[Tuple[str, str]] = set()
             for job in harvest_jobs:
                 if not isinstance(job, dict) or str(job.get("phase") or "") != "scored":
                     continue
@@ -1811,12 +2410,34 @@ class BenchmarkStore:
                 if not j_slug:
                     continue
                 j_art = self._norm_harvest_path(job.get("artifact_path"))
+                j_run = str(job.get("run_id") or "").strip()
+                j_cand = str(job.get("candidate_id") or "").strip()
+                j_fp = str(job.get("artifact_fingerprint") or "").strip()
+                j_owner = str(job.get("kaggle_owner") or "").strip().lower()
                 if j_art:
                     scored_artifacts.add((j_slug, j_art))
-                j_run = str(job.get("run_id") or "").strip()
                 if j_run:
-                    j_cand = str(job.get("candidate_id") or "").strip()
                     scored_candidates.add((j_slug, j_run, j_cand))
+                if j_owner in ("", primary_owner):
+                    if j_art:
+                        primary_scored_artifacts.add((j_slug, j_art))
+                    if j_run:
+                        primary_scored_candidates.add((j_slug, j_run, j_cand))
+                    if j_fp:
+                        primary_scored_fps.add((j_slug, j_fp))
+
+            for slug, entry in list(confirmed_by_slug.items()):
+                e_art = self._norm_harvest_path(entry.get("artifact_path"))
+                e_run = str(entry.get("run_id") or "").strip()
+                e_cand = str(entry.get("candidate_id") or "").strip()
+                e_fp = str(entry.get("artifact_fingerprint") or "").strip()
+                if (
+                    (e_art and (slug, e_art) in primary_scored_artifacts)
+                    or (e_fp and (slug, e_fp) in primary_scored_fps)
+                    or (e_run and (slug, e_run, e_cand) in primary_scored_candidates)
+                    or (e_run and (slug, e_run, "") in primary_scored_candidates)
+                ):
+                    del confirmed_by_slug[slug]
 
             for slug, entry in list(pending_by_slug.items()):
                 e_art = self._norm_harvest_path(entry.get("artifact_path"))
@@ -1828,6 +2449,27 @@ class BenchmarkStore:
                     or (e_run and (slug, e_run, "") in scored_candidates)
                 ):
                     del pending_by_slug[slug]
+
+        for entry in confirmed_by_slug.values():
+            bm_e = benchmarks.get(entry["competition"]) or {}
+            all_best = bm_e.get("my_public")
+            e_dir = str(entry.get("direction") or bm_e.get("direction") or "max").lower()
+            entry["all_accounts_best"] = float(all_best) if _is_finite_num(all_best) else None
+            if entry.get("source") == "mid_public":
+                entry["already_on_any_account"] = True
+            else:
+                c_sc = entry.get("candidate_score")
+                beats_all = (
+                    _is_finite_num(c_sc)
+                    and _is_finite_num(all_best)
+                    and ((float(c_sc) < float(all_best) - 1e-9) if e_dir == "min" else (float(c_sc) > float(all_best) + 1e-9))
+                )
+                entry["already_on_any_account"] = bool(_is_finite_num(all_best) and not beats_all)
+
+        for entry in pending_by_slug.values():
+            bm_e = benchmarks.get(entry["competition"]) or {}
+            all_best = bm_e.get("my_public")
+            entry["all_accounts_best"] = float(all_best) if _is_finite_num(all_best) else None
 
         confirmed = sorted(
             confirmed_by_slug.values(),
@@ -1899,6 +2541,22 @@ class BenchmarkStore:
             self._manifest_map = scan_local_public_manifests(self._roots)
             self._manifest_at = now
 
+        if self._owned_refs_at == 0.0 or (now - self._owned_refs_at) >= 60.0:
+            self._owned_refs = scan_owned_submission_refs(
+                self._roots,
+                gen2_state_dir=self._gen2_state_dir,
+                harvest_jobs_path=self._harvest_jobs_path,
+            )
+            self._owned_refs_at = now
+
+        if self._score_latencies_at == 0.0 or (now - self._score_latencies_at) >= 60.0:
+            self._score_latencies = scan_competition_score_latencies(
+                self._roots,
+                gen2_state_dir=self._gen2_state_dir,
+                harvest_jobs_path=self._harvest_jobs_path,
+            )
+            self._score_latencies_at = now
+
     def invalidate_live_competition(self, slug: str) -> None:
         """Mark a competition's cached live standings stale so the next poll refreshes it immediately."""
         canon = canonical_comp_slug(slug)
@@ -1936,9 +2594,19 @@ class BenchmarkStore:
                 and _is_finite_num(lb_rec.get("lb_top1"))
                 and "lb_gold" not in lb_rec
             )
+            lb_missing_pool = bool(
+                self._kaggle_pool_path is not None
+                and not self._custom_standings_fetcher
+                and isinstance(lb_rec, dict)
+                and (
+                    not lb_rec.get("pool_checked")
+                    or int(lb_rec.get("pool_ownership_v") or 0) < _POOL_OWNERSHIP_SCHEMA_VERSION
+                )
+            )
             lb_needs_schema = (
                 not isinstance(lb_rec, dict)
                 or lb_missing_medals
+                or lb_missing_pool
                 or ((not is_ended) and "subs_ok" not in lb_rec)
             )
             if lb_at == 0.0 or lb_needs_schema or (now - lb_at) >= ttl:
@@ -2002,6 +2670,21 @@ class BenchmarkStore:
                                 merged["subs"] = old["subs"]
                             if merged.get("my_public") is None and old.get("my_public") is not None:
                                 merged["my_public"] = old["my_public"]
+                        if (
+                            not merged.get("pool_checked")
+                            and old.get("pool_checked")
+                            and int(old.get("pool_ownership_v") or 0) >= _POOL_OWNERSHIP_SCHEMA_VERSION
+                        ):
+                            for pk in (
+                                "pool_checked",
+                                "pool_ownership_v",
+                                "pool_public",
+                                "pool_account",
+                                "pool_rank",
+                                "pool_accounts",
+                            ):
+                                if pk in old:
+                                    merged[pk] = old[pk]
                         if merged.get("lb_top1") is None and old.get("lb_top1") is not None:
                             for k in (
                                 "lb_top1",
@@ -2013,6 +2696,7 @@ class BenchmarkStore:
                                 "lb_silver_rank",
                                 "lb_bronze_rank",
                                 "rank",
+                                "pool_rank",
                                 "total_teams",
                             ):
                                 if merged.get(k) is None and old.get(k) is not None:
@@ -2036,9 +2720,20 @@ class BenchmarkStore:
                     return merged
 
                 def _call_lb(slug: str, direction: str) -> Optional[Dict[str, Any]]:
-                    if not self._custom_standings_fetcher:
-                        time.sleep(0.35)
-                    return self._standings_fetcher(slug, direction, self._proxy_url, 15.0)
+                    if self._custom_standings_fetcher:
+                        return self._standings_fetcher(slug, direction, self._proxy_url, 15.0)
+                    time.sleep(0.35)
+                    with self._lock:
+                        owned_refs_snap = set(self._owned_refs) if self._kaggle_pool_path is not None else None
+                    return fetch_kaggle_live_standings(
+                        slug,
+                        direction,
+                        self._proxy_url,
+                        15.0,
+                        pool_path=self._kaggle_pool_path,
+                        primary_owner=self._kaggle_owner,
+                        owned_refs=owned_refs_snap,
+                    )
 
                 def _call_os(slug: str, direction: str) -> Optional[Dict[str, Any]]:
                     if not self._custom_live_fetcher:
@@ -2051,10 +2746,10 @@ class BenchmarkStore:
                     os_items: List[Tuple[str, str]],
                 ) -> bool:
                     batch_updated = False
-                    lb_futs = [(slug, pool.submit(_call_lb, slug, direction)) for slug, direction in lb_items]
-                    for slug, fut in lb_futs:
+                    lb_futs = [(slug, direction, pool.submit(_call_lb, slug, direction)) for slug, direction in lb_items]
+                    for slug, direction, fut in lb_futs:
                         try:
-                            res = fut.result(timeout=30.0)
+                            res = fut.result(timeout=45.0)
                         except Exception:
                             res = None
                         if isinstance(res, dict):
@@ -2105,13 +2800,19 @@ class BenchmarkStore:
         all_runs: List[Dict[str, Any]],
         active_statuses: set[str],
         harvest_jobs: Optional[List[Dict[str, Any]]] = None,
+        gen2_runs: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
         """Return (benchmarks_by_slug, ordered_standings, sync_status) without blocking."""
         now = self._clock()
         observed_accounts_by_slug: Dict[str, List[str]] = {}
+        harvest_pub_candidates: Dict[str, List[Tuple[float, str]]] = {}
+        live_owned_refs: set[str] = set()
         for job in harvest_jobs or []:
             if not isinstance(job, dict):
                 continue
+            j_ref = str(job.get("submission_ref") or "").strip()
+            if j_ref and re.fullmatch(r"\d{6,}", j_ref):
+                live_owned_refs.add(j_ref)
             j_slug = canonical_comp_slug(str(job.get("competition") or ""))
             if not j_slug:
                 continue
@@ -2119,12 +2820,34 @@ class BenchmarkStore:
                 owner = str(job.get("kaggle_owner") or self._kaggle_owner).strip()
                 if owner and owner not in observed_accounts_by_slug.setdefault(j_slug, []):
                     observed_accounts_by_slug[j_slug].append(owner)
+                if job.get("phase") == "scored" and _is_finite_num(job.get("public_score")):
+                    harvest_pub_candidates.setdefault(j_slug, []).append(
+                        (float(job["public_score"]), owner or self._kaggle_owner)
+                    )
+        gen2_pub_candidates: Dict[str, List[Tuple[float, str]]] = {}
+        for gr in gen2_runs or []:
+            if not isinstance(gr, dict):
+                continue
+            plb = gr.get("public_lb_verified")
+            if not isinstance(plb, dict) or not _is_finite_num(plb.get("score")):
+                continue
+            g_ref = str(plb.get("ref") or "").strip()
+            if g_ref and re.fullmatch(r"\d{6,}", g_ref):
+                live_owned_refs.add(g_ref)
+            g_slug = canonical_comp_slug(str(gr.get("competition") or ""))
+            if not g_slug:
+                continue
+            g_acct = str(plb.get("account") or "").strip()
+            gen2_pub_candidates.setdefault(g_slug, []).append((float(plb["score"]), g_acct))
         with self._lock:
             self._refresh_local_locked(now)
+            if live_owned_refs:
+                self._owned_refs |= live_owned_refs
             portfolio = {k: dict(v) for k, v in self._portfolio_map.items()}
             manifests = {k: dict(v) for k, v in self._manifest_map.items()}
             live_os = {k: dict(v) for k, v in self._os_cache.items()}
             live_lb = {k: dict(v) for k, v in self._lb_cache.items()}
+            score_latencies = {k: dict(v) for k, v in self._score_latencies.items()}
             egguo_fetched_at = float(self._egguo_cache.get("fetched_at") or 0.0) if isinstance(self._egguo_cache, dict) else 0.0
             live_egguo_comps = (
                 {k: dict(v) for k, v in (self._egguo_cache.get("competitions") or {}).items() if isinstance(v, dict)}
@@ -2185,6 +2908,7 @@ class BenchmarkStore:
                     "mode": str(r.get("metric_mode") or "").lower() or None,
                     "metric_name": str(r.get("metric_name") or "") or None,
                     "live_public_best": None,
+                    "live_public_account": None,
                     "active_local_best": None,
                     "active_local_delta": None,
                     "active_local_metric": None,
@@ -2238,6 +2962,11 @@ class BenchmarkStore:
             pub = r.get("best_public_score")
             if is_better_score(pub, agg["live_public_best"], mode):
                 agg["live_public_best"] = float(pub)
+                psub_raw = r.get("best_public_submission") if isinstance(r.get("best_public_submission"), dict) else None
+                agg["live_public_account"] = (
+                    str((psub_raw or {}).get("kaggle_owner") or (psub_raw or {}).get("account") or r.get("best_public_account") or "").strip()
+                    or None
+                )
 
             loc = r.get("best_local_score")
             if is_act and is_better_score(loc, agg["active_local_best"], mode):
@@ -2246,11 +2975,23 @@ class BenchmarkStore:
                 agg["active_local_metric"] = r.get("metric_name")
                 agg["active_local_mode"] = r.get("metric_mode")
 
-        all_slugs = set(portfolio.keys()) | set(rsi_agg.keys()) | set(live_lb.keys())
+        all_slugs = set(portfolio.keys()) | set(rsi_agg.keys()) | set(live_lb.keys()) | set(gen2_pub_candidates.keys())
         bg_targets: List[Tuple[str, str, bool, bool]] = []
         benchmarks: Dict[str, Dict[str, Any]] = {}
         latest_lb_sync: float = 0.0
         latest_os_sync: float = 0.0
+
+        def _pick_best_score_account(
+            cands: Optional[List[Tuple[float, str]]],
+            eff_dir: str,
+        ) -> Tuple[Optional[float], Optional[str]]:
+            best_sc: Optional[float] = None
+            best_acct: Optional[str] = None
+            for sc, acct in cands or []:
+                if is_better_score(sc, best_sc, eff_dir):
+                    best_sc = float(sc)
+                    best_acct = str(acct or "").strip() or None
+            return best_sc, best_acct
 
         for slug in sorted(all_slugs):
             pf = portfolio.get(slug, {})
@@ -2274,7 +3015,8 @@ class BenchmarkStore:
             lb_gold = lb_rec.get("lb_gold") if (lb_rec and _is_finite_num(lb_rec.get("lb_gold"))) else None
             lb_silver = lb_rec.get("lb_silver") if (lb_rec and _is_finite_num(lb_rec.get("lb_silver"))) else None
             lb_bronze = lb_rec.get("lb_bronze") if (lb_rec and _is_finite_num(lb_rec.get("lb_bronze"))) else None
-            rank = lb_rec.get("rank") if (lb_rec and isinstance(lb_rec.get("rank"), int)) else pf.get("rank")
+            primary_rank = lb_rec.get("rank") if (lb_rec and isinstance(lb_rec.get("rank"), int)) else pf.get("rank")
+            rank = primary_rank
             total_teams = lb_rec.get("total_teams") if (lb_rec and isinstance(lb_rec.get("total_teams"), int)) else pf.get("total_teams")
             if total_teams is None and cur_spec and isinstance(cur_spec.get("team_count_fallback"), int):
                 total_teams = cur_spec["team_count_fallback"]
@@ -2290,24 +3032,121 @@ class BenchmarkStore:
             baseline_pub = pf.get("baseline_public")
             pf_my_pub = pf.get("my_public_snapshot")
             kaggle_live_my = lb_rec.get("my_public") if (lb_rec and _is_finite_num(lb_rec.get("my_public"))) else None
+            pool_live_pub = lb_rec.get("pool_public") if (lb_rec and _is_finite_num(lb_rec.get("pool_public"))) else None
             live_rsi_pub = ra.get("live_public_best")
+            gen2_pub, gen2_acct = _pick_best_score_account(gen2_pub_candidates.get(slug), direction)
+            hv_pub, hv_acct = _pick_best_score_account(harvest_pub_candidates.get(slug), direction)
 
-            # Merge My Public LB: live Kaggle API -> portfolio snapshot -> live RSI mid_submissions
+            # Primary account remains strictly scoped for harvest queue / promotion guard comparisons
             primary_public: Optional[float] = None
             my_public: Optional[float] = None
             my_public_source: Optional[str] = None
+            my_public_account: Optional[str] = None
             if kaggle_live_my is not None:
                 primary_public = float(kaggle_live_my)
                 my_public = float(kaggle_live_my)
                 my_public_source = "kaggle_live"
+                my_public_account = self._kaggle_owner
             elif pf_my_pub is not None:
                 primary_public = float(pf_my_pub)
                 my_public = float(pf_my_pub)
                 my_public_source = "portfolio"
+                my_public_account = self._kaggle_owner
+
+            pool_rk = lb_rec.get("pool_rank") if lb_rec else None
+            valid_pool_rk = isinstance(pool_rk, int) and not isinstance(pool_rk, bool) and pool_rk > 0
+            pool_tied_better_rank = (
+                _is_finite_num(pool_live_pub)
+                and _is_finite_num(my_public)
+                and abs(float(pool_live_pub) - float(my_public)) <= 1e-12
+                and valid_pool_rk
+                and (rank is None or pool_rk < rank)
+            )
+            if is_better_score(pool_live_pub, my_public, direction) or pool_tied_better_rank:
+                my_public = float(pool_live_pub)
+                my_public_source = "test_pool"
+                my_public_account = str(lb_rec.get("pool_account") or "").strip() or None
+                if valid_pool_rk:
+                    rank = pool_rk
 
             if is_better_score(live_rsi_pub, my_public, direction):
                 my_public = float(live_rsi_pub)
                 my_public_source = "live_rsi"
+                my_public_account = ra.get("live_public_account")
+
+            if is_better_score(gen2_pub, my_public, direction):
+                my_public = float(gen2_pub)
+                my_public_source = "gen2_live"
+                my_public_account = gen2_acct
+
+            if is_better_score(hv_pub, my_public, direction):
+                my_public = float(hv_pub)
+                eff_acct = hv_acct or self._kaggle_owner
+                my_public_account = eff_acct
+                my_public_source = (
+                    "kaggle_live" if eff_acct.lower() == self._kaggle_owner.lower() else "test_pool"
+                )
+
+            pool_accounts_clean: Dict[str, Dict[str, Any]] = {}
+            if lb_rec and isinstance(lb_rec.get("pool_accounts"), dict):
+                for owner_key, pa_val in lb_rec["pool_accounts"].items():
+                    if not isinstance(pa_val, dict) or not _is_finite_num(pa_val.get("score")):
+                        continue
+                    pa_rk = pa_val.get("rank")
+                    pool_accounts_clean[str(owner_key)] = {
+                        "score": float(pa_val["score"]),
+                        "rank": pa_rk if isinstance(pa_rk, int) and not isinstance(pa_rk, bool) else None,
+                    }
+
+            my_public_is_test_account = bool(
+                my_public is not None
+                and (
+                    my_public_source == "test_pool"
+                    or (my_public_account and my_public_account.lower() != self._kaggle_owner.lower())
+                )
+            )
+
+            merged_accounts: Dict[str, Dict[str, Any]] = {}
+            if primary_public is not None:
+                merged_accounts[self._kaggle_owner.lower()] = {
+                    "account": self._kaggle_owner,
+                    "score": float(primary_public),
+                    "rank": primary_rank if isinstance(primary_rank, int) and not isinstance(primary_rank, bool) else None,
+                }
+            for owner_key, pa_info in pool_accounts_clean.items():
+                ok = owner_key.lower()
+                sc = float(pa_info["score"])
+                rk = pa_info.get("rank")
+                prev = merged_accounts.get(ok)
+                if (
+                    prev is None
+                    or is_better_score(sc, prev["score"], direction)
+                    or (
+                        abs(sc - prev["score"]) <= 1e-12
+                        and isinstance(rk, int)
+                        and (prev["rank"] is None or rk < prev["rank"])
+                    )
+                ):
+                    merged_accounts[ok] = {"account": owner_key, "score": sc, "rank": rk}
+            if my_public is not None and my_public_account:
+                mk = my_public_account.lower()
+                m_sc = float(my_public)
+                m_rk = rank if isinstance(rank, int) and not isinstance(rank, bool) else None
+                prev = merged_accounts.get(mk)
+                if prev is None or is_better_score(m_sc, prev["score"], direction):
+                    merged_accounts[mk] = {
+                        "account": my_public_account,
+                        "score": m_sc,
+                        "rank": m_rk if prev is None else (m_rk or prev["rank"]),
+                    }
+            account_standings = sorted(
+                merged_accounts.values(),
+                key=lambda x: (
+                    -x["score"] if direction == "max" else x["score"],
+                    x["rank"] if isinstance(x["rank"], int) else 10**9,
+                    str(x["account"]).lower(),
+                ),
+            )
 
             # Open-Source Best: live Kaggle public notebook > local manifest > portfolio baseline
             os_best: Optional[float] = None
@@ -2469,6 +3308,11 @@ class BenchmarkStore:
                 "my_public": my_public,
                 "primary_public": primary_public,
                 "my_public_source": my_public_source,
+                "my_public_account": my_public_account,
+                "my_public_is_test_account": my_public_is_test_account,
+                "primary_rank": primary_rank,
+                "pool_accounts": pool_accounts_clean,
+                "account_standings": account_standings,
                 "open_source_best": os_best,
                 "open_source_source": os_source,
                 "open_source_ref": os_ref,
@@ -2496,6 +3340,7 @@ class BenchmarkStore:
                 "curated_groups": list(_CURATED_GROUP_IDS_BY_SLUG.get(slug, ())),
                 "kernels_only": eff_kernels_only,
                 "submission_quota": sub_quota,
+                "score_latency": score_latencies.get(slug),
                 "final_selection": final_selection_status,
                 "my_local_best": ra.get("active_local_best"),
                 "my_local_delta": ra.get("active_local_delta"),
@@ -2671,6 +3516,11 @@ class BenchmarkStore:
                         "my_public": None,
                         "primary_public": None,
                         "my_public_source": None,
+                        "my_public_account": None,
+                        "my_public_is_test_account": False,
+                        "primary_rank": None,
+                        "pool_accounts": {},
+                        "account_standings": [],
                         "open_source_best": None,
                         "open_source_source": None,
                         "open_source_ref": None,
@@ -2693,6 +3543,7 @@ class BenchmarkStore:
                         "reward": spec.get("reward"),
                         "kernels_only": bool(spec.get("kernels_only", False)),
                         "submission_quota": sub_quota,
+                        "score_latency": None,
                         "my_local_best": None,
                         "my_local_delta": None,
                         "my_local_metric": None,

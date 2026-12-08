@@ -101,7 +101,16 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path, members: Optional[List[str
                 shutil.copyfileobj(src, dst)
 
 
-def _detect_run_submission_filename(artifact_path: Path, is_kernels_only: bool) -> str:
+def _safe_basename(name: str) -> str:
+    """Return a traversal-safe filename component or empty string."""
+    norm = str(name or "").replace("\\", "/").strip()
+    base = Path(norm).name
+    if base in ("", ".", ".."):
+        return ""
+    return base
+
+
+def _detect_explicit_run_submission_filename(artifact_path: Path) -> Optional[str]:
     """Inspect parent run CONFIG.json (if present) for explicit `mid_submissions.submission_filename`."""
     try:
         for parent in artifact_path.resolve().parents:
@@ -110,13 +119,18 @@ def _detect_run_submission_filename(artifact_path: Path, is_kernels_only: bool) 
                 data = json.loads(cfg_path.read_text(encoding="utf-8"))
                 ms = data.get("mid_submissions") if isinstance(data, dict) else None
                 if isinstance(ms, dict):
-                    fn = str(ms.get("submission_filename") or "").strip()
+                    fn = _safe_basename(str(ms.get("submission_filename") or ""))
                     if fn:
                         return fn
                 break
     except (OSError, ValueError, TypeError):
         pass
-    return "submission.csv"
+    return None
+
+
+def _detect_run_submission_filename(artifact_path: Path, is_kernels_only: bool) -> str:
+    """Inspect parent run CONFIG.json (if present) for explicit `mid_submissions.submission_filename`."""
+    return _detect_explicit_run_submission_filename(artifact_path) or "submission.csv"
 
 
 def stage_harvest_artifact(
@@ -139,7 +153,8 @@ def stage_harvest_artifact(
     if not src.exists():
         raise FileNotFoundError(f"Artifact does not exist: {src}")
 
-    sub_name = (preferred_sub_name or "").strip() or _detect_run_submission_filename(src, is_kernels_only)
+    explicit_sub_name = _safe_basename(preferred_sub_name or "") or _detect_explicit_run_submission_filename(src)
+    sub_name = explicit_sub_name or "submission.csv"
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     if is_kernels_only:
@@ -223,7 +238,26 @@ def stage_harvest_artifact(
                 "submission_filename": extracted_file.name,
                 "initial_phase": "submit_pending",
             }
-        # Native zip submission (e.g. gemma-4-developer-agent submission.zip)
+        # Native zip submission (e.g. google-verifiable-quantum-circuit-compilation / gemma-4-developer-agent).
+        # Ensure Kaggle receives the exact expected basename (e.g. submission.zip) without mutating run/.
+        target_zip_name: Optional[str] = None
+        if sub_name.lower().endswith(".zip"):
+            target_zip_name = sub_name
+        elif src.name.lower() == "delivery-submission.zip":
+            target_zip_name = "submission.zip"
+
+        if target_zip_name and target_zip_name != src.name:
+            staged_path = (staging_dir / target_zip_name).resolve()
+            staged_path.relative_to(staging_dir.resolve())
+            shutil.copy2(src, staged_path)
+            return {
+                "mode": "direct_file",
+                "submission_csv": str(staged_path),
+                "bundle_dir": "",
+                "submission_filename": staged_path.name,
+                "initial_phase": "submit_pending",
+            }
+
         return {
             "mode": "direct_file",
             "submission_csv": str(src),
@@ -234,6 +268,22 @@ def stage_harvest_artifact(
 
     if src.stat().st_size <= 0:
         raise ValueError(f"Submission file is empty: {src.name}")
+    target_direct_name: Optional[str] = None
+    if explicit_sub_name and Path(explicit_sub_name).suffix.lower() == src.suffix.lower():
+        target_direct_name = explicit_sub_name
+    elif src.name.lower().startswith("delivery-submission.") and src.suffix:
+        target_direct_name = f"submission{src.suffix.lower()}"
+    if target_direct_name and target_direct_name != src.name:
+        staged_path = (staging_dir / target_direct_name).resolve()
+        staged_path.relative_to(staging_dir.resolve())
+        shutil.copy2(src, staged_path)
+        return {
+            "mode": "direct_file",
+            "submission_csv": str(staged_path),
+            "bundle_dir": "",
+            "submission_filename": staged_path.name,
+            "initial_phase": "submit_pending",
+        }
     return {
         "mode": "direct_file",
         "submission_csv": str(src),
@@ -464,7 +514,7 @@ class HarvestSubmitManager:
                         return self._public_job_view(existing), "already_in_flight", 409
                     if ph == "scored":
                         return self._public_job_view(existing), "already_submitted", 409
-                    if ph in ("failed", "rejected_quota") and not retry:
+                    if ph in ("failed", "rejected_quota") and bool(existing.get("quota_consumed")) and not retry:
                         return self._public_job_view(existing), "previous_attempt_failed_use_retry", 409
                 if is_kernels_only and ph in ACTIVE_JOB_PHASES:
                     return self._public_job_view(existing), "competition_type_c_busy", 409

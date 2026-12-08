@@ -1,11 +1,43 @@
-export async function fetchJson(url) {
-  const fetchFn =
-    typeof window !== "undefined" && window.sidecar && typeof window.sidecar.fetch === "function"
-      ? window.sidecar.fetch.bind(window.sidecar)
-      : fetch;
+const OPERATOR_TOKEN_STORAGE_KEY = "rsi-board-operator-token-v1";
+
+export function getOperatorToken() {
+  try {
+    return (localStorage.getItem(OPERATOR_TOKEN_STORAGE_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setOperatorToken(token) {
+  const clean = String(token || "").trim();
+  try {
+    if (clean) localStorage.setItem(OPERATOR_TOKEN_STORAGE_KEY, clean);
+    else localStorage.removeItem(OPERATOR_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearOperatorToken() {
+  try {
+    localStorage.removeItem(OPERATOR_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getFetchFn() {
+  return typeof window !== "undefined" && window.sidecar && typeof window.sidecar.fetch === "function"
+    ? window.sidecar.fetch.bind(window.sidecar)
+    : fetch;
+}
+
+export async function fetchJson(url, extraHeaders = null) {
+  const fetchFn = getFetchFn();
+  const headers = { Accept: "application/json", ...(extraHeaders || {}) };
   const resp = await fetchFn(url, {
     method: "GET",
-    headers: { Accept: "application/json" },
+    headers,
     cache: "no-store",
   });
   if (typeof window !== "undefined" && window.__RSI_BOARD_UI_VER__) {
@@ -53,6 +85,14 @@ export function getEvolution(windowParam = "all") {
   return fetchJson(`/api/evolution?window=${encodeURIComponent(windowParam)}`);
 }
 
+export function getLines() {
+  return fetchJson("/api/lines");
+}
+
+export function getGen2Notes(runId) {
+  return fetchJson(`/api/gen2/notes?run_id=${encodeURIComponent(runId)}`);
+}
+
 export function getMleBench() {
   return fetchJson("/api/mlebench");
 }
@@ -77,23 +117,20 @@ export function getHarvestJobs() {
   return fetchJson("/api/harvest/jobs");
 }
 
-export async function submitHarvest({ competition, run_id, candidate_id, retry = false }) {
-  const fetchFn =
-    typeof window !== "undefined" && window.sidecar && typeof window.sidecar.fetch === "function"
-      ? window.sidecar.fetch.bind(window.sidecar)
-      : fetch;
-  const resp = await fetchFn("/api/harvest/submit", {
+async function postJson(url, payload, { tokenOverride = null } = {}) {
+  const fetchFn = getFetchFn();
+  const tok = tokenOverride !== null ? String(tokenOverride || "").trim() : getOperatorToken();
+  const headers = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (tok) {
+    headers["X-RSI-Operator-Token"] = tok;
+  }
+  const resp = await fetchFn(url, {
     method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      competition,
-      run_id,
-      candidate_id: candidate_id || "",
-      retry: Boolean(retry),
-    }),
+    headers,
+    body: JSON.stringify(payload || {}),
     cache: "no-store",
   });
   let data = null;
@@ -110,6 +147,87 @@ export async function submitHarvest({ competition, run_id, candidate_id, retry =
     throw err;
   }
   return data;
+}
+
+function operatorAuthHeaders(tokenOverride = null) {
+  const tok = tokenOverride !== null ? String(tokenOverride || "").trim() : getOperatorToken();
+  return tok ? { "X-RSI-Operator-Token": tok } : null;
+}
+
+export function getLauncherAuth(tokenOverride = null) {
+  return fetchJson("/api/launcher/auth", operatorAuthHeaders(tokenOverride));
+}
+
+export function verifyLauncherAuth(token) {
+  return postJson("/api/launcher/auth/verify", {}, { tokenOverride: token });
+}
+
+export function getLauncherCatalog(refresh = false) {
+  return fetchJson(
+    refresh ? "/api/launcher/catalog?refresh=1" : "/api/launcher/catalog",
+    operatorAuthHeaders()
+  );
+}
+
+export function getLauncherJobs() {
+  return fetchJson("/api/launcher/jobs", operatorAuthHeaders());
+}
+
+export function postLauncherPreflight(payload) {
+  return postJson("/api/launcher/preflight", payload);
+}
+
+export function postLauncherStart(payload) {
+  return postJson("/api/launcher/start", payload);
+}
+
+export function postLauncherNote({ run_id, text }) {
+  return postJson("/api/launcher/note", { run_id, text });
+}
+
+export function postLauncherStop({ run_id, confirm = false, reason = "owner_board_stop" }) {
+  return postJson("/api/launcher/stop", { run_id, confirm: Boolean(confirm), reason });
+}
+
+export function getLauncherViews() {
+  return fetchJson("/api/launcher/views", operatorAuthHeaders());
+}
+
+export function saveLauncherView(payload) {
+  return postJson("/api/launcher/views", payload);
+}
+
+export function deleteLauncherView(payload) {
+  return postJson("/api/launcher/views/delete", payload);
+}
+
+export function getLauncherTemplates() {
+  return fetchJson("/api/launcher/templates", operatorAuthHeaders());
+}
+
+export function saveLauncherTemplate(payload) {
+  return postJson("/api/launcher/templates", payload);
+}
+
+export function deleteLauncherTemplate(payload) {
+  return postJson("/api/launcher/templates/delete", payload);
+}
+
+export function getLauncherAlerts() {
+  return fetchJson("/api/launcher/alerts", operatorAuthHeaders());
+}
+
+export function markLauncherAlertsRead(payload) {
+  return postJson("/api/launcher/alerts/read", payload);
+}
+
+export function submitHarvest({ competition, run_id, candidate_id, retry = false }) {
+  return postJson("/api/harvest/submit", {
+    competition,
+    run_id,
+    candidate_id: candidate_id || "",
+    retry: Boolean(retry),
+  });
 }
 
 export async function getCompetitionSummary(slug, refresh = false) {

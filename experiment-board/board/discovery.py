@@ -32,6 +32,12 @@ EXCLUDE_DIR_NAMES: Set[str] = {
     "implementation",
     "control",
     "run-meta",
+    "archive",
+    "archive-gpu81",
+    "asset-catalog",
+    "runtimes",
+    "runtimes-manifests",
+    "_host_snapshot",
 }
 
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")

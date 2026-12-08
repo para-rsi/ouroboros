@@ -1,4 +1,4 @@
-import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js";
+import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261208d";
 import {
   compColor,
   escapeHtml,
@@ -20,7 +20,7 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js";
+} from "./format.js?v=20261208d";
 
 const DT_MID_STEPS = [
   { key: "queued", label: "校验" },
@@ -659,7 +659,11 @@ export function renderDetail(container, detail, uiState, handlers) {
       <section class="plate detail-bm-strip">
         <div class="bm-trio" style="margin:0;border:0;padding:9px 12px;">
           <div class="bm-col is-hero">
-            <span class="bm-lbl">我的公榜 ${bm.my_public_source === "live_rsi" ? `<span class="live-micro">实时</span>` : ""}</span>
+            <span class="bm-lbl">我的公榜 ${
+              bm.my_public_source === "live_rsi" || bm.my_public_source === "gen2_live"
+                ? `<span class="live-micro">实时</span>`
+                : ""
+            }</span>
             <span class="bm-val bm-val-hero mono ${isScoreStrictlyBetter(bm.my_public, bm.open_source_best, bm.direction) ? "is-win" : ""}">${escapeHtml(fmtCompactScore(bm.my_public))}</span>
             <span class="bm-sub mono" style="display:inline-flex;align-items:center;gap:5px;">
               <span>${escapeHtml(bm.rank && bm.total_teams ? `#${bm.rank}/${bm.total_teams}` : "Public LB")}</span>

@@ -318,6 +318,211 @@ class HarvestStagingAndManagerTests(unittest.TestCase):
             self.assertEqual(j3["phase"], "failed")
             self.assertIn("Invalid submission format", j3["error"] or "")
 
+    def test_stage_native_zip_and_direct_file_rename_from_config_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) Native .zip (delivery-submission.zip with .kmb) + parent CONFIG.json -> submission.zip
+            run_dir = root / "quantum-r10"
+            cand_dir = run_dir / "run" / "candidates" / "public-component-screen-1"
+            cand_dir.mkdir(parents=True)
+            (run_dir / "CONFIG.json").write_text(
+                json.dumps({"mid_submissions": {"submission_filename": "submission.zip"}}),
+                encoding="utf-8",
+            )
+            q_zip = cand_dir / "delivery-submission.zip"
+            with zipfile.ZipFile(q_zip, "w") as zf:
+                zf.writestr("circuit_01.kmb", b"KMB01")
+                zf.writestr("circuit_02.kmb", b"KMB02")
+            orig_bytes = q_zip.read_bytes()
+
+            st_cfg = stage_harvest_artifact(q_zip, is_kernels_only=False, staging_dir=root / "s_cfg")
+            staged_cfg = Path(st_cfg["submission_csv"])
+            self.assertEqual(st_cfg["mode"], "direct_file")
+            self.assertEqual(st_cfg["submission_filename"], "submission.zip")
+            self.assertEqual(staged_cfg.name, "submission.zip")
+            self.assertEqual(staged_cfg.parent.resolve(), (root / "s_cfg").resolve())
+            self.assertEqual(staged_cfg.read_bytes(), orig_bytes)
+            self.assertTrue(q_zip.is_file())
+            self.assertEqual(q_zip.read_bytes(), orig_bytes)
+
+            # 2) delivery-submission.zip WITHOUT CONFIG.json -> fallback rename to submission.zip
+            no_cfg_dir = root / "no-cfg"
+            no_cfg_dir.mkdir(parents=True)
+            fb_zip = no_cfg_dir / "delivery-submission.zip"
+            with zipfile.ZipFile(fb_zip, "w") as zf:
+                zf.writestr("circuit_01.kmb", b"KMB_FALLBACK")
+            st_fb = stage_harvest_artifact(fb_zip, is_kernels_only=False, staging_dir=root / "s_fb")
+            staged_fb = Path(st_fb["submission_csv"])
+            self.assertEqual(st_fb["submission_filename"], "submission.zip")
+            self.assertEqual(staged_fb.name, "submission.zip")
+            self.assertEqual(staged_fb.parent.resolve(), (root / "s_fb").resolve())
+            self.assertEqual(staged_fb.read_bytes(), fb_zip.read_bytes())
+
+            # 3) Path traversal in CONFIG.json submission_filename is clamped to staging_dir basename
+            trav_dir = root / "trav-run"
+            trav_cand = trav_dir / "cand"
+            trav_cand.mkdir(parents=True)
+            (trav_dir / "CONFIG.json").write_text(
+                json.dumps({"mid_submissions": {"submission_filename": "../../escape/submission.zip"}}),
+                encoding="utf-8",
+            )
+            trav_zip = trav_cand / "delivery-submission.zip"
+            with zipfile.ZipFile(trav_zip, "w") as zf:
+                zf.writestr("a.kmb", b"K")
+            st_trav = stage_harvest_artifact(trav_zip, is_kernels_only=False, staging_dir=root / "s_trav")
+            staged_trav = Path(st_trav["submission_csv"]).resolve()
+            self.assertEqual(staged_trav.parent, (root / "s_trav").resolve())
+            self.assertEqual(staged_trav.name, "submission.zip")
+
+            # 4) Non-zip direct file with matching suffix in CONFIG.json -> staged copy with target basename
+            pq_run = root / "climx-r1"
+            pq_cand = pq_run / "run" / "cand-1"
+            pq_cand.mkdir(parents=True)
+            (pq_run / "CONFIG.json").write_text(
+                json.dumps({"mid_submissions": {"submission_filename": "submission.parquet"}}),
+                encoding="utf-8",
+            )
+            pq_file = pq_cand / "delivery-submission.parquet"
+            pq_file.write_bytes(b"PAR1DATA")
+            st_pq = stage_harvest_artifact(pq_file, is_kernels_only=False, staging_dir=root / "s_pq")
+            staged_pq = Path(st_pq["submission_csv"])
+            self.assertEqual(st_pq["submission_filename"], "submission.parquet")
+            self.assertEqual(staged_pq.name, "submission.parquet")
+            self.assertEqual(staged_pq.parent.resolve(), (root / "s_pq").resolve())
+            self.assertEqual(staged_pq.read_bytes(), b"PAR1DATA")
+            self.assertTrue(pq_file.is_file())
+
+            # 5) Wrapper delivery.zip containing submission.csv remains unchanged (extracts inner CSV)
+            wrap_zip = root / "wrapper_delivery.zip"
+            with zipfile.ZipFile(wrap_zip, "w") as zf:
+                zf.writestr("dev_oof.csv", "id,oof\n1,0.1\n")
+                zf.writestr("submission.csv", "id,pred\n1,0.77\n")
+            st_wrap = stage_harvest_artifact(wrap_zip, is_kernels_only=False, staging_dir=root / "s_wrap")
+            self.assertEqual(st_wrap["submission_filename"], "submission.csv")
+            self.assertIn("0.77", Path(st_wrap["submission_csv"]).read_text(encoding="utf-8"))
+
+    def test_failed_unconsumed_job_does_not_block_resubmit_and_passes_staged_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs_file = root / "harvest_jobs.json"
+            run_dir = root / "quantum-r10"
+            cand_dir = run_dir / "run" / "candidates" / "public-component-screen-1"
+            cand_dir.mkdir(parents=True)
+            (run_dir / "CONFIG.json").write_text(
+                json.dumps({"mid_submissions": {"submission_filename": "submission.zip"}}),
+                encoding="utf-8",
+            )
+            q_zip = cand_dir / "delivery-submission.zip"
+            with zipfile.ZipFile(q_zip, "w") as zf:
+                zf.writestr("c0.kmb", b"KMB0")
+
+            seen_payloads = []
+
+            def fake_worker(*, payload, **_kw):
+                seen_payloads.append(payload)
+                item = dict(payload["item"])
+                item["phase"] = "score_wait"
+                item["submission_ref"] = "600123"
+                item["quota_consumed"] = True
+                return {"ok": True, "item": item}
+
+            # Seed a prior failed job with quota_consumed=False (matching hv-1796539274-6e2057)
+            from board.late_writeback import _bundle_fp_and_diff
+
+            fp = _bundle_fp_and_diff(q_zip)["artifact_fingerprint"]
+            jobs_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "updated_epoch": 1796539371.0,
+                        "jobs": {
+                            "hv-1796539274-6e2057": {
+                                "job_id": "hv-1796539274-6e2057",
+                                "key": f"google-verifiable-quantum-circuit-compilation::public-component-screen:1::{fp[:10]}",
+                                "competition": "google-verifiable-quantum-circuit-compilation",
+                                "run_id": "rsi-competition-20261126--wave-20261204-quantum-r10--b75c7b",
+                                "run_name": "wave-20261204/quantum-r10",
+                                "candidate_id": "public-component-screen:1",
+                                "tier": "confirmed",
+                                "mode": "direct_file",
+                                "is_kernels_only": False,
+                                "artifact_path": str(q_zip),
+                                "artifact_fingerprint": fp,
+                                "submission_csv": str(q_zip),
+                                "bundle_dir": "",
+                                "submission_filename": "delivery-submission.zip",
+                                "staging_run_dir": str(root / "staging" / "hv-old" / "run"),
+                                "kaggle_owner": "zhitaoz",
+                                "phase": "failed",
+                                "quota_consumed": False,
+                                "error": '400 Submission files must be named "submission.zip"',
+                                "created_epoch": 1796539274.0,
+                                "updated_epoch": 1796539371.0,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            mgr = HarvestSubmitManager(
+                jobs_path=jobs_file,
+                staging_root=root / "staging",
+                worker_runner=fake_worker,
+                clock=lambda: 1796540000.0,
+                start_background=False,
+            )
+
+            hq = {
+                "confirmed": [
+                    {
+                        "competition": "google-verifiable-quantum-circuit-compilation",
+                        "run_id": "rsi-competition-20261126--wave-20261204-quantum-r10--b75c7b",
+                        "run_name": "wave-20261204/quantum-r10",
+                        "candidate_id": "public-component-screen:1",
+                        "artifact_path": str(q_zip),
+                        "is_kernels_only": False,
+                        "direction": "max",
+                        "public_score": 33.62644,
+                        "primary_public": 33.40513,
+                    }
+                ],
+                "pending_verify": [],
+            }
+            bms = {
+                "google-verifiable-quantum-circuit-compilation": {
+                    "ended": False,
+                    "kernels_only": False,
+                    "direction": "max",
+                    "primary_public": 33.40513,
+                    "submission_quota": {"remaining_today": 5, "daily_limit": 5},
+                }
+            }
+
+            # Re-submitting with retry=False must NOT be blocked by the prior failed(quota_consumed=False) job
+            job, err, code = mgr.enqueue_from_harvest(
+                competition="google-verifiable-quantum-circuit-compilation",
+                run_id="rsi-competition-20261126--wave-20261204-quantum-r10--b75c7b",
+                candidate_id="public-component-screen:1",
+                harvest_queue=hq,
+                benchmarks=bms,
+                retry=False,
+            )
+            self.assertEqual(code, 202)
+            self.assertIsNone(err)
+            assert job is not None
+            self.assertEqual(job["submission_filename"], "submission.zip")
+            self.assertEqual(job["phase"], "submit_pending")
+
+            # Worker receives staged submission.zip path (basename == "submission.zip")
+            self.assertEqual(mgr.step_active_jobs_once(), 1)
+            self.assertEqual(len(seen_payloads), 1)
+            staged_sent = Path(seen_payloads[0]["item"]["submission_csv"])
+            self.assertEqual(staged_sent.name, "submission.zip")
+            self.assertTrue(staged_sent.is_file())
+            self.assertEqual(seen_payloads[0]["settings"]["submission_filename"], "submission.zip")
+
 
 if __name__ == "__main__":
     unittest.main()

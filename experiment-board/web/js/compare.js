@@ -1,4 +1,5 @@
-import { renderCompareCharts } from "./charts.js";
+import { renderCompareCharts } from "./charts.js?v=20261208d";
+import { renderDeliveryGuardStrip } from "./gen2_ui.js?v=20261208d";
 import {
   compColor,
   compMonogram,
@@ -10,7 +11,9 @@ import {
   fmtEpoch,
   fmtRelativeAgo,
   fmtScore,
+  fmtScoreLatency,
   formatMedalTooltip,
+  formatScoreLatencyTooltip,
   getMedalTier,
   getRankPctInfo,
   hasMedalCutoffs,
@@ -25,8 +28,8 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js";
-import { renderSummaryBody } from "./overview.js";
+} from "./format.js?v=20261208d";
+import { renderSummaryBody } from "./overview.js?v=20261208d";
 
 export function renderCompare(container, data, uiState, handlers) {
   const comps = (data.competitions || []).slice().sort((a, b) => {
@@ -205,12 +208,11 @@ function stFmtDaysLeft(days) {
   return `剩 ${Math.round(days)} 天`;
 }
 
-function stBuildStrategyItems(data, scope, nowEpoch, excludedComps = null) {
+function stBuildStrategyItems(data, scope, nowEpoch, activeFocus = null, focusPool = null) {
   const standings = data.standings || [];
   const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
   const runs = data.runs || [];
   const summaries = data.summaries || {};
-  const excl = excludedComps instanceof Set ? excludedComps : new Set();
 
   const runStats = new Map();
   for (const r of runs) {
@@ -231,13 +233,16 @@ function stBuildStrategyItems(data, scope, nowEpoch, excludedComps = null) {
 
   let targetStandings;
   const curatedMatch = curatedGroups.find((g) => g.id === scope) || null;
-  if (curatedMatch) {
+  if (scope === "focus" && activeFocus) {
+    targetStandings = activeFocus.standings.slice();
+  } else if (scope === "all" && focusPool) {
+    targetStandings = focusPool.items.map((x) => x.standing);
+  } else if (curatedMatch) {
     // Strictly keep formal medal competitions (awards_points=true) in Strategy medal/rank analytics
-    targetStandings = (curatedMatch.medal_items || []).filter((s) => !excl.has(s.competition));
+    targetStandings = (curatedMatch.medal_items || []).slice();
   } else {
     const includeEgguo = scope === "egguo";
     targetStandings = standings.filter((s) => {
-      if (excl.has(s.competition)) return false;
       if (s.group === "board") return true;
       if (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended) return true;
       return false;
@@ -742,7 +747,7 @@ function stRenderPaceSection(items, selectedSlug) {
     </section>`;
 }
 
-function stRenderTrendSection(history, excludedSet, includeEgguo) {
+function stRenderTrendSection(history, allowedSlugSet, includeAll, titleText = "主榜均分与奖牌演进") {
   const hist = Array.isArray(history) ? history : [];
   const points = [];
   for (const snap of hist) {
@@ -752,9 +757,13 @@ function stRenderTrendSection(history, excludedSet, includeEgguo) {
     let bronze = 0;
     const pcts = [];
     for (const [slug, rec] of Object.entries(snap.comps)) {
-      if (!rec || excludedSet.has(slug)) continue;
-      const grp = rec.group || "board";
-      if (!includeEgguo && grp !== "board") continue;
+      if (!rec) continue;
+      if (allowedSlugSet) {
+        if (!allowedSlugSet.has(slug)) continue;
+      } else {
+        const grp = rec.group || "board";
+        if (!includeAll && grp !== "board") continue;
+      }
       if (typeof rec.rank !== "number" || typeof rec.total_teams !== "number" || rec.rank <= 0 || rec.total_teams <= 0) {
         continue;
       }
@@ -834,7 +843,7 @@ function stRenderTrendSection(history, excludedSet, includeEgguo) {
     <section class="sec-block st-sec">
       <div class="sec-head st-sec-head">
         <h2 class="sec-title">
-          <span>主榜均分与奖牌演进</span>
+          <span>${escapeHtml(titleText)}</span>
           <span class="sec-count mono">${points.length} 个快照日 · ${diffHtml} · 今日 ${latest.gold}金 ${latest.silver}银 ${latest.bronze}铜</span>
         </h2>
       </div>
@@ -913,47 +922,9 @@ function stRenderMedalPushSection(items, selectedSlug, nowEpoch) {
     </section>`;
 }
 
-export function renderStrategy(container, data, uiState, handlers) {
-  const nowEpoch = data.generated_at || Date.now() / 1000;
-  const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
-  const primaryCurated = curatedGroups[0] || null;
-  const scope = uiState.strategyScope || (uiState.strategyIncludeEgguo ? "egguo" : "board");
-  const includeEgguo = scope === "egguo";
-  const activeCurated = curatedGroups.find((g) => g.id === scope) || null;
-  const sortMode = uiState.strategySort || "urgency";
-  const excludedSet = uiState.excludedComps instanceof Set ? uiState.excludedComps : new Set();
-  const items = stBuildStrategyItems(data, scope, nowEpoch, excludedSet);
-  const excludedList = activeCurated
-    ? (activeCurated.medal_items || []).filter((s) => excludedSet.has(s.competition))
-    : (data.standings || []).filter(
-        (s) =>
-          excludedSet.has(s.competition) &&
-          (s.group === "board" || (includeEgguo && s.group === "egguo_other" && s.has_numeric_lb && !s.ended))
-      );
-  const egguoActiveCount = (data.standings || []).filter(
-    (s) => s.group === "egguo_other" && s.has_numeric_lb && !s.ended && !excludedSet.has(s.competition)
-  ).length;
-  const boardTotalCount = (data.standings || []).filter((s) => s.group === "board").length;
-
-  const urgent7 = items.filter((c) => stIsNum(c.daysLeft) && c.daysLeft > 0 && c.daysLeft <= 7);
-  const beatOsCount = items.filter((c) => c.beatOs || c.isTop1).length;
-  const top20Count = items.filter((c) => stIsNum(c.rankPct) && c.rankPct <= 20).length;
-  const stStats = computeStandingsStats(items.map((c) => c.standing));
-  const zeroOrIdleUrgent = items.filter(
-    (c) => stIsNum(c.daysLeft) && c.daysLeft <= 21 && c.activeCount === 0 && (c.totalRuns === 0 || (stIsNum(c.idleDays) && c.idleDays >= 2))
-  );
-
-  // Pick selected competition (default = soonest deadline on primary board)
-  let selected = items.find((c) => c.slug === uiState.strategySelectedSlug);
-  if (!selected) {
-    selected = items
-      .slice()
-      .sort((a, b) => (stIsNum(a.daysLeft) ? a.daysLeft : 9999) - (stIsNum(b.daysLeft) ? b.daysLeft : 9999))[0] || null;
-  }
-  const selectedSlug = selected ? selected.slug : "";
-
-  const inspectorHtml = selected
-    ? `
+function stRenderInspectorHtml(selected, selectedInFocus, nowEpoch) {
+  if (!selected) return "";
+  return `
       <div class="st-inspector">
         <div class="st-insp-head">
           <div class="st-insp-id">
@@ -963,7 +934,7 @@ export function renderStrategy(container, data, uiState, handlers) {
                 <strong>${escapeHtml(selected.shortName)}</strong>
                 ${renderRankPctBadge(selected.rank, selected.totalTeams)}
                 <span class="st-pace-dl mono ${stIsNum(selected.daysLeft) && selected.daysLeft <= 7 ? "crit" : stIsNum(selected.daysLeft) && selected.daysLeft <= 21 ? "warn" : "calm"}">${escapeHtml(stFmtDaysLeft(selected.daysLeft))}</span>
-                <button class="sb-excl-btn mono" type="button" data-toggle-exclude="${escapeHtml(selected.slug)}" title="从战局与总览统计中排除此赛题">排除</button>
+                <button class="fc-star-btn ${selectedInFocus ? "is-on" : ""}" type="button" data-toggle-focus="${escapeHtml(selected.slug)}" title="${selectedInFocus ? "移出当前 Focus" : "加入当前 Focus"}">${selectedInFocus ? "★ 已聚焦" : "☆ 加入 Focus"}</button>
               </div>
               <div class="st-insp-sub mono t-dim">
                 ${selected.rank && selected.totalTeams ? `#${selected.rank}/${selected.totalTeams} · ` : ""}我的 ${escapeHtml(fmtCompactScore(selected.my))} · 开源 ${escapeHtml(fmtCompactScore(selected.os))}${selected.useMedals ? ` · 金 ${escapeHtml(fmtCompactScore(selected.gold))} · 银 ${escapeHtml(fmtCompactScore(selected.silver))} · 铜 ${escapeHtml(fmtCompactScore(selected.bronze))}` : ` · T10 ${escapeHtml(fmtCompactScore(selected.t10))}`} · #1 ${escapeHtml(fmtCompactScore(selected.t1))}
@@ -972,26 +943,157 @@ export function renderStrategy(container, data, uiState, handlers) {
           </div>
         </div>
         ${renderSummaryBody(selected.slug, selected.sumObj, selected.totalRuns > 0, nowEpoch, false)}
-      </div>`
-    : "";
+      </div>`;
+}
 
-  const stExcludedBarHtml = excludedList.length
-    ? `
-      <div class="plate sb-excl-bar st-excl-bar mono">
-        <span class="t-dim">已排除 ${excludedList.length} 场：</span>
-        <span class="sb-excl-chips">
-          ${excludedList
-            .map(
-              (s) =>
-                `<button class="sb-excl-chip" type="button" data-toggle-exclude="${escapeHtml(s.competition)}" title="点击恢复 ${escapeHtml(s.competition)}">${escapeHtml(shortComp(s.competition))} ×</button>`
-            )
-            .join("")}
-        </span>
-        <button class="sb-excl-reset" type="button" id="btn-clear-excluded">恢复全部</button>
-      </div>`
-    : "";
+export function patchStrategySelection(container, data, uiState, handlers, slug) {
+  if (!container || !data || !slug) return false;
+  const insp = container.querySelector(".st-inspector");
+  if (!insp) return false;
+
+  const nowEpoch = data.generated_at || Date.now() / 1000;
+  const scope = uiState.strategyScope || "focus";
+  const activeFocus = handlers && handlers.activeFocus ? handlers.activeFocus : null;
+  const focusPool = handlers && handlers.focusPool ? handlers.focusPool : null;
+  const items = stBuildStrategyItems(data, scope, nowEpoch, activeFocus, focusPool);
+  const selected = items.find((c) => c.slug === slug);
+  if (!selected) return false;
+
+  const focusSlugSet = activeFocus ? activeFocus.slugSet : new Set();
+  const selectedInFocus = focusSlugSet.has(selected.slug);
+
+  container.querySelectorAll("[data-select-strategy]").forEach((el) => {
+    const isSel = el.getAttribute("data-select-strategy") === slug;
+    if (el.tagName && el.tagName.toLowerCase() === "text") {
+      el.setAttribute("fill", isSel ? "var(--rb-fg)" : "var(--rb-fg-2)");
+      el.setAttribute("font-size", isSel ? "9.8" : "9");
+      el.setAttribute("font-weight", isSel ? "700" : "500");
+    } else {
+      el.classList.toggle("is-selected", isSel);
+      const circle = el.tagName && el.tagName.toLowerCase() === "g" ? el.querySelector("circle[fill-opacity]") : null;
+      if (circle) circle.setAttribute("fill-opacity", isSel ? "1" : "0.86");
+    }
+  });
+
+  const tmp = document.createElement("div");
+  tmp.innerHTML = stRenderInspectorHtml(selected, selectedInFocus, nowEpoch).trim();
+  const nextInsp = tmp.firstElementChild;
+  if (!nextInsp) return false;
+  insp.replaceWith(nextInsp);
+
+  nextInsp.querySelectorAll("[data-toggle-focus]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const s = btn.getAttribute("data-toggle-focus");
+      if (s && handlers.toggleFocusSlug) handlers.toggleFocusSlug(s);
+    });
+  });
+  nextInsp.querySelectorAll("[data-open-comp]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const s = btn.getAttribute("data-open-comp");
+      if (s && handlers.openCompetition) handlers.openCompetition(s);
+    });
+  });
+  nextInsp.querySelectorAll("[data-refresh-summary]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const s = btn.getAttribute("data-refresh-summary");
+      if (s && handlers.refreshSummary) handlers.refreshSummary(s);
+    });
+  });
+
+  container.__lastHtml = "";
+  return true;
+}
+
+export function renderStrategy(container, data, uiState, handlers) {
+  const nowEpoch = data.generated_at || Date.now() / 1000;
+  const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
+  const primaryCurated = curatedGroups[0] || null;
+  const activeFocus = handlers.activeFocus || null;
+  const focusPool = handlers.focusPool || null;
+  const scope = uiState.strategyScope || "focus";
+  const activeCurated = curatedGroups.find((g) => g.id === scope) || null;
+  const sortMode = uiState.strategySort || "urgency";
+  const items = stBuildStrategyItems(data, scope, nowEpoch, activeFocus, focusPool);
+  const allTotalCount = focusPool ? focusPool.counts.all : (data.standings || []).length;
+  const boardTotalCount = (data.standings || []).filter((s) => s.group === "board").length;
+  const focusCount = activeFocus ? activeFocus.items.length : boardTotalCount;
+  const focusSlugSet = activeFocus ? activeFocus.slugSet : new Set();
+
+  const urgent7 = items.filter((c) => stIsNum(c.daysLeft) && c.daysLeft > 0 && c.daysLeft <= 7);
+  const beatOsCount = items.filter((c) => c.beatOs || c.isTop1).length;
+  const top20Count = items.filter((c) => stIsNum(c.rankPct) && c.rankPct <= 20).length;
+  const stStats = computeStandingsStats(items.map((c) => c.standing));
+  const zeroOrIdleUrgent = items.filter(
+    (c) => stIsNum(c.daysLeft) && c.daysLeft <= 21 && c.activeCount === 0 && (c.totalRuns === 0 || (stIsNum(c.idleDays) && c.idleDays >= 2))
+  );
+
+  // Pick selected competition (default = soonest deadline)
+  let selected = items.find((c) => c.slug === uiState.strategySelectedSlug);
+  if (!selected) {
+    selected = items
+      .slice()
+      .sort((a, b) => (stIsNum(a.daysLeft) ? a.daysLeft : 9999) - (stIsNum(b.daysLeft) ? b.daysLeft : 9999))[0] || null;
+  }
+  const selectedSlug = selected ? selected.slug : "";
+  const selectedInFocus = Boolean(selected && focusSlugSet.has(selected.slug));
+
+  const inspectorHtml = stRenderInspectorHtml(selected, selectedInFocus, nowEpoch);
+
+  const scopeLabel =
+    scope === "focus" && activeFocus
+      ? `当前 Focus · ${activeFocus.label} (${focusCount} 场)`
+      : scope === "all"
+        ? `全量赛题池 (${allTotalCount} 场)`
+        : activeCurated
+          ? `${activeCurated.short_name || activeCurated.name} (5 正式奖牌)`
+          : `主榜 (${boardTotalCount} 场)`;
+
+  const trendAllowedSet =
+    scope === "focus" && activeFocus
+      ? activeFocus.slugSet
+      : activeCurated
+        ? new Set((activeCurated.medal_items || []).map((s) => s.competition))
+        : null;
+  const trendTitle =
+    scope === "focus" && activeFocus && activeFocus.isCustomOrFiltered
+      ? `Focus (${activeFocus.shortLabel}) 均分与奖牌演进`
+      : scope === "all"
+        ? "全量赛题均分与奖牌演进"
+        : "主榜均分与奖牌演进";
+
+  const focusBarHtml = `
+    <div class="plate st-focus-bar">
+      <div class="mono">战局口径：<strong>${escapeHtml(scopeLabel)}</strong></div>
+      <div class="st-focus-bar-right">
+        <div class="segmented" role="group" aria-label="战局口径切换">
+          <button class="seg-btn ${scope === "focus" ? "active" : ""}" data-strategy-scope="focus" type="button">仅看 Focus (${focusCount})</button>
+          <button class="seg-btn ${scope === "all" ? "active" : ""}" data-strategy-scope="all" type="button">全量 (${allTotalCount})</button>
+          <button class="seg-btn ${scope === "board" ? "active" : ""}" data-strategy-scope="board" type="button">主榜 (${boardTotalCount})</button>
+          ${primaryCurated ? `<button class="seg-btn ${scope === primaryCurated.id ? "active" : ""}" data-strategy-scope="${escapeHtml(primaryCurated.id)}" type="button">精选奖牌 5</button>` : ""}
+        </div>
+        <button class="fc-mini-btn mono" type="button" data-open-focus="1">修改 Focus</button>
+      </div>
+    </div>`;
+
+  const emptyFocusBanner =
+    scope === "focus" && items.length === 0
+      ? `
+        <div class="bs-empty-focus">
+          <div class="bs-empty-focus-title">当前 Focus 集合为空</div>
+          <div class="bs-empty-focus-actions">
+            <button class="bs-btn is-primary" type="button" data-open-focus="1">打开 Focus 选择器</button>
+            <button class="bs-btn" type="button" data-strategy-scope="all">切换看全量 (${allTotalCount})</button>
+            <button class="bs-btn" type="button" data-focus-preset="board">恢复主榜</button>
+          </div>
+        </div>`
+      : "";
 
   const nextHtml = `
+    ${focusBarHtml}
+    ${emptyFocusBanner}
     <section class="plate st-kpi-strip">
       <div class="st-kpi-cell" title="${stStats.avgScore100 !== null ? `百分制 = 100 - rank/total×100 · 均位前${stStats.avgPct.toFixed(1)}% · 中位前${stStats.medianPct.toFixed(1)}%` : ""}">
         <span class="st-kpi-lbl">平均百分制</span>
@@ -1005,7 +1107,7 @@ export function renderStrategy(container, data, uiState, handlers) {
       </div>
       <div class="st-kpi-cell">
         <span class="st-kpi-lbl">已超开源</span>
-        <span class="st-kpi-val mono is-ok">${beatOsCount}<small>/${items.length}</small></span>
+        <span class="st-kpi-val mono is-ok">${beatOsCount}<small>/${stStats.osComparable || items.length}</small></span>
         <span class="st-kpi-sub mono">前20%共 ${top20Count} 场</span>
       </div>
       <div class="st-kpi-cell">
@@ -1014,21 +1116,15 @@ export function renderStrategy(container, data, uiState, handlers) {
         <span class="st-kpi-sub mono">${zeroOrIdleUrgent.length ? `21天内停摆 ${zeroOrIdleUrgent.length} 场` : "冲刺赛均活跃"}</span>
       </div>
     </section>
-    ${stExcludedBarHtml}
-    ${stRenderTrendSection(data.standings_history, excludedSet, includeEgguo)}
+    ${stRenderTrendSection(data.standings_history, trendAllowedSet, scope === "all" || scope === "egguo", trendTitle)}
     ${stRenderMedalPushSection(items, selectedSlug, nowEpoch)}
 
     <section class="sec-block st-sec">
       <div class="sec-head st-sec-head">
         <h2 class="sec-title">
           <span>战局四象限</span>
-          <span class="sec-count mono">${activeCurated ? `仅 5 道正式奖牌活榜（特种非奖牌已隔离）` : "截榜 × 排位"}</span>
+          <span class="sec-count mono">${escapeHtml(scopeLabel)} · 截榜 × 排位</span>
         </h2>
-        <div class="segmented" role="group" aria-label="战局范围">
-          <button class="seg-btn ${scope === "board" ? "active" : ""}" data-strategy-scope="board" type="button">主榜 ${boardTotalCount}</button>
-          ${primaryCurated ? `<button class="seg-btn ${scope === primaryCurated.id ? "active" : ""}" data-strategy-scope="${escapeHtml(primaryCurated.id)}" type="button">精选奖牌 5</button>` : ""}
-          ${egguoActiveCount > 0 ? `<button class="seg-btn ${scope === "egguo" ? "active" : ""}" data-strategy-scope="egguo" type="button">+egguo ${egguoActiveCount}</button>` : ""}
-        </div>
       </div>
       <div class="plate st-quad-plate">
         ${stRenderQuadrantSvg(items, selectedSlug)}
@@ -1098,6 +1194,29 @@ export function renderStrategy(container, data, uiState, handlers) {
   container.querySelector("#btn-clear-excluded")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (handlers.clearExcludedComps) handlers.clearExcludedComps();
+  });
+
+  container.querySelectorAll("[data-toggle-focus]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const slug = btn.getAttribute("data-toggle-focus");
+      if (slug && handlers.toggleFocusSlug) handlers.toggleFocusSlug(slug);
+    });
+  });
+
+  container.querySelectorAll("[data-open-focus]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (handlers.openFocusDrawer) handlers.openFocusDrawer();
+    });
+  });
+
+  container.querySelectorAll("[data-focus-preset]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute("data-focus-preset");
+      if (pid && handlers.selectFocusPreset) handlers.selectFocusPreset(pid);
+    });
   });
 }
 
@@ -1254,6 +1373,7 @@ function qtBuildItems(data, scope, nowEpoch) {
       remainingToday: rem,
       pendingToday: q.pending_today || 0,
       totalRemaining: totalRem,
+      scoreLatency: s.score_latency || null,
     };
   });
 }
@@ -1432,6 +1552,8 @@ export function renderQuota(container, data, uiState, handlers) {
               </div>`
             : "";
 
+          const latShort = fmtScoreLatency(c.scoreLatency);
+          const latTip = formatScoreLatencyTooltip(c.scoreLatency);
           let drawerHtml = "";
           if (isOpen) {
             const recent = Array.isArray(q.recent) ? q.recent.slice(0, 6) : [];
@@ -1477,7 +1599,7 @@ export function renderQuota(container, data, uiState, handlers) {
             drawerHtml = `
               <div class="qt-drawer">
                 <div class="qt-drawer-meta mono">
-                  <span>${escapeHtml(formulaStr)}</span>
+                  <span>${escapeHtml(formulaStr)}${latTip ? ` · ${escapeHtml(latTip)}` : ""}</span>
                   <span class="t-dim">${escapeHtml(srcStr)}</span>
                 </div>
                 <div class="qt-rec-list">${recentListHtml}</div>
@@ -1500,6 +1622,7 @@ export function renderQuota(container, data, uiState, handlers) {
                     ${c.awardsPoints === false ? `<span class="cur-badge is-special mono">${escapeHtml(c.tierLabel || "$400K 特种 · 非奖牌")}</span>` : ""}
                     ${c.kernelsOnly ? `<span class="qt-type-tag mono" title="仅支持 Kernel 离线提交">Type C</span>` : ""}
                     ${stIsNum(c.daysLeft) && !c.ended ? `<span class="st-pace-dl mono ${dlUrgency}">${escapeHtml(stFmtDaysLeft(c.daysLeft))}</span>` : ""}
+                    ${latShort ? `<span class="qt-type-tag mono" title="${escapeHtml(latTip)}">出分 ${escapeHtml(latShort)}</span>` : ""}
                   </div>
                   <div class="qt-right-top">
                     ${heroHtml}
@@ -1533,7 +1656,9 @@ export function renderQuota(container, data, uiState, handlers) {
       ? `同步 ${fmtRelativeAgo(syncStatus.lb_synced_at, nowEpoch)}`
       : "待同步";
 
+  const deliveryGuardHtml = renderDeliveryGuardStrip(data.delivery_guard, "full");
   const nextHtml = `
+    ${deliveryGuardHtml}
     <section class="plate qt-hero-plate">
       <div class="st-kpi-strip qt-kpi-strip">
         <div class="st-kpi-cell">

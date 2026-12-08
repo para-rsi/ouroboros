@@ -13,6 +13,8 @@ from board.benchmarks import (
     compute_medal_ranks,
     fetch_kaggle_live_standings,
     load_portfolio_snapshot,
+    scan_competition_score_latencies,
+    scan_owned_submission_refs,
 )
 
 
@@ -1262,6 +1264,893 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(pe["max_daily_submissions"], 1)
             self.assertEqual(pe["reward"], "400,000 Usd")
             self.assertEqual(pe["kaggle_url"], "https://www.kaggle.com/competitions/physical-engineerings-last-exam")
+
+    def test_build_harvest_queue_prunes_primary_scored_confirmed_while_preserving_pool_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pf_dir = Path(tmp) / "portfolio"
+            pf_dir.mkdir(parents=True)
+            (pf_dir / "KAGGLE_PORTFOLIO_DATA.json").write_text(
+                json.dumps(
+                    {
+                        "updated_at": "2026-12-06T12:00:00+08:00",
+                        "items": [
+                            {
+                                "slug": "google-verifiable-quantum-circuit-compilation",
+                                "title": "Quantum",
+                                "order": "降序",
+                                "baseline": 33.0,
+                                "best_score": 33.40,
+                                "top1": 34.0,
+                                "rank": 150,
+                                "total_teams": 4000,
+                            },
+                            {
+                                "slug": "squares-in-squares",
+                                "title": "Squares",
+                                "order": "升序",
+                                "baseline": 22.15,
+                                "best_score": 22.09,
+                                "top1": 22.04,
+                                "rank": 200,
+                                "total_teams": 2600,
+                            },
+                            {
+                                "slug": "climx-main-track",
+                                "title": "ClimX",
+                                "order": "降序",
+                                "baseline": 0.09,
+                                "best_score": 0.094,
+                                "top1": 0.15,
+                                "rank": 139,
+                                "total_teams": 318,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            t_now = 1796550000.0
+            store = BenchmarkStore(
+                portfolio_dir=pf_dir,
+                egguo_registry_path=None,
+                roots=[],
+                cache_path=None,
+                history_path=None,
+                enable_live_kaggle=False,
+                clock=lambda: t_now,
+            )
+
+            q_art = str(Path(tmp) / "quantum" / "submission.zip")
+            sq_art = str(Path(tmp) / "squares" / "submission.csv")
+            cl_art = str(Path(tmp) / "climx" / "delivery.zip")
+
+            runs = [
+                # Type A candidate beating primary_public (already submitted by zhitaoz)
+                {
+                    "run_id": "q-r10",
+                    "name": "quantum-r10",
+                    "competition": "google-verifiable-quantum-circuit-compilation",
+                    "effective_status": "completed",
+                    "metric_mode": "max",
+                    "metric_name": "score",
+                    "best_deliverable_score": 33.61,
+                    "best_deliverable_candidate_id": "public-component-screen:1",
+                    "best_deliverable_artifact_path": q_art,
+                    "has_non_baseline_deliverable_gain": True,
+                    "last_activity_epoch": t_now - 3600.0,
+                },
+                # Non-primary MID pool candidate beating primary_public (already promoted & scored on zhitaoz via fp match)
+                {
+                    "run_id": "sq-r4",
+                    "name": "squares-r4",
+                    "competition": "squares-in-squares",
+                    "effective_status": "completed",
+                    "metric_mode": "min",
+                    "metric_name": "sum_side",
+                    "best_public_score": 22.085,
+                    "best_public_submission": {
+                        "public_score": 22.085,
+                        "candidate_id": "union:1",
+                        "artifact_path": sq_art,
+                        "artifact_fingerprint": "fp-sq-1",
+                        "phase": "scored",
+                        "submission_status": "complete",
+                    },
+                    "last_activity_epoch": t_now - 3600.0,
+                },
+            ]
+            benchmarks, _, _ = store.build_benchmarks(runs, set())
+            harvest_jobs = [
+                # Primary zhitaoz scored job matching quantum Type A by (run_id, candidate_id) / artifact_path
+                {
+                    "job_id": "hv-q",
+                    "competition": "google-verifiable-quantum-circuit-compilation",
+                    "run_id": "q-r10",
+                    "candidate_id": "public-component-screen:1",
+                    "artifact_path": q_art,
+                    "artifact_fingerprint": "fp-q-1",
+                    "kaggle_owner": "zhitaoz",
+                    "phase": "scored",
+                    "public_score": 33.62644,
+                },
+                # Primary zhitaoz scored job matching squares by artifact_fingerprint
+                {
+                    "job_id": "hv-sq",
+                    "competition": "squares-in-squares",
+                    "run_id": "other-id",
+                    "candidate_id": "other-cand",
+                    "artifact_path": "/some/other/path.csv",
+                    "artifact_fingerprint": "fp-sq-1",
+                    "kaggle_owner": "zhitaoz",
+                    "phase": "scored",
+                    "public_score": 22.085,
+                },
+                # Non-primary pool account (lilac1996) scored job beating climx 0.094 -> MUST be promoted to confirmed!
+                {
+                    "job_id": "hv-cl-pool",
+                    "competition": "climx-main-track",
+                    "run_id": "cl-r8",
+                    "run_name": "climx-r8",
+                    "candidate_id": "t0:1",
+                    "artifact_path": cl_art,
+                    "artifact_fingerprint": "fp-cl-1",
+                    "kaggle_owner": "lilac1996",
+                    "phase": "scored",
+                    "public_score": 0.09802,
+                    "submission_status": "complete",
+                },
+            ]
+
+            hq = store.build_harvest_queue(benchmarks, runs, now=t_now, harvest_jobs=harvest_jobs)
+            conf_by_comp = {c["competition"]: c for c in hq["confirmed"]}
+            self.assertNotIn("google-verifiable-quantum-circuit-compilation", conf_by_comp)
+            self.assertNotIn("squares-in-squares", conf_by_comp)
+            self.assertIn("climx-main-track", conf_by_comp)
+            self.assertAlmostEqual(conf_by_comp["climx-main-track"]["candidate_score"], 0.09802)
+
+    def test_fetch_kaggle_live_standings_merges_pool_accounts_safely(self) -> None:
+        import io
+        import urllib.error
+        import zipfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok_aodi = root / "aodi.token"
+            tok_ma = root / "ma.token"
+            tok_lila = root / "lila.token"
+            tok_aodi.write_text("SECRET_TOKEN_AODI_999\n", encoding="utf-8")
+            tok_ma.write_text("SECRET_TOKEN_MA_888\n", encoding="utf-8")
+            tok_lila.write_text("SECRET_TOKEN_LILA_777\n", encoding="utf-8")
+
+            pool_file = root / "pool.json"
+            pool_file.write_text(
+                json.dumps(
+                    {
+                        "accounts": [
+                            {
+                                "name": "zhitaoz",
+                                "owner": "zhitaoz",
+                                "priority": 0,
+                                "enabled": True,
+                                "token_file": str(tok_aodi),
+                            },
+                            {
+                                "name": "wangaodi",
+                                "owner": "aodiwang",
+                                "priority": 1,
+                                "enabled": True,
+                                "token_file": str(tok_aodi),
+                                "exclude_competitions": [],
+                            },
+                            {
+                                "name": "maqiancheng",
+                                "owner": "maqiancheng93",
+                                "priority": 2,
+                                "enabled": True,
+                                "token_file": str(tok_ma),
+                                "exclude_competitions": [],
+                            },
+                            {
+                                "name": "yutong",
+                                "owner": "lilac1996",
+                                "priority": 3,
+                                "enabled": True,
+                                "token_file": str(tok_lila),
+                                "exclude_competitions": ["excluded-comp"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            buf = io.BytesIO()
+            csv_lines = ["Rank,TeamId,TeamName,Score"]
+            for r in range(1, 201):
+                if r == 10:
+                    name, sc = "aodi_wang", 0.550
+                elif r == 15:
+                    name, sc = "Qiancheng Ma", 0.545
+                elif r == 30:
+                    name, sc = "zhitaoz", 0.509
+                else:
+                    name, sc = f"team-{r}", round(0.560 - r * 0.0015, 4)
+                csv_lines.append(f"{r},{r},{name},{sc}")
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("lb.csv", "\n".join(csv_lines))
+            zbytes = buf.getvalue()
+
+            seen_auths: List[str] = []
+
+            def fake_open_bytes(_opener, req, _timeout):
+                auth = req.headers.get("Authorization") or ""
+                seen_auths.append(auth)
+                if "leaderboard/download" in req.full_url:
+                    return zbytes
+                if auth == "Bearer SECRET_TOKEN_AODI_999":
+                    return json.dumps(
+                        [{"teamName": "aodi_wang", "submittedBy": "aodiwang", "publicScore": "0.550", "status": "complete"}]
+                    ).encode("utf-8")
+                if auth == "Bearer SECRET_TOKEN_MA_888":
+                    raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", None, None)
+                if auth == "Bearer SECRET_TOKEN_LILA_777":
+                    # Team name missing from LB CSV -> tests _estimate_rank_from_rows fallback
+                    return json.dumps(
+                        [{"teamName": "lilac_new_team", "submittedBy": "lilac1996", "publicScore": "0.556", "status": "complete"}]
+                    ).encode("utf-8")
+                return json.dumps(
+                    [{"teamName": "zhitaoz", "submittedBy": "zhitaoz", "publicScore": "0.509", "status": "complete"}]
+                ).encode("utf-8")
+
+            with mock.patch("board.benchmarks._load_kaggle_auth_header", return_value="Bearer PRIMARY_TOK_111"), mock.patch(
+                "board.benchmarks._open_bytes_with_retry", side_effect=fake_open_bytes
+            ):
+                rec = fetch_kaggle_live_standings(
+                    "enveda-CASMI26-molecule-id-mass-spectra",
+                    "max",
+                    proxy_url=None,
+                    pool_path=pool_file,
+                    primary_owner="zhitaoz",
+                )
+
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            # Primary stays strictly zhitaoz
+            self.assertAlmostEqual(rec["my_public"], 0.509)
+            self.assertEqual(rec["rank"], 30)
+            # Pool picks lilac1996 (0.556) over aodiwang (0.550); maqiancheng93 403 degraded cleanly
+            self.assertTrue(rec["pool_checked"])
+            self.assertAlmostEqual(rec["pool_public"], 0.556)
+            self.assertEqual(rec["pool_account"], "lilac1996")
+            self.assertEqual(rec["pool_rank"], 3)
+            self.assertEqual(rec["pool_accounts"]["aodiwang"]["rank"], 10)
+            self.assertAlmostEqual(rec["pool_accounts"]["aodiwang"]["score"], 0.550)
+            self.assertEqual(rec["pool_accounts"]["lilac1996"]["rank"], 3)
+
+            serialized = json.dumps(rec)
+            self.assertNotIn("SECRET_TOKEN", serialized)
+            self.assertNotIn("PRIMARY_TOK", serialized)
+            self.assertNotIn(str(tok_aodi), serialized)
+
+            # Verify excluded competition skips lilac1996
+            seen_auths.clear()
+            with mock.patch("board.benchmarks._load_kaggle_auth_header", return_value="Bearer PRIMARY_TOK_111"), mock.patch(
+                "board.benchmarks._open_bytes_with_retry", side_effect=fake_open_bytes
+            ):
+                rec_excl = fetch_kaggle_live_standings(
+                    "excluded-comp",
+                    "max",
+                    proxy_url=None,
+                    pool_path=pool_file,
+                    primary_owner="zhitaoz",
+                )
+            self.assertNotIn("Bearer SECRET_TOKEN_LILA_777", seen_auths)
+            assert rec_excl is not None
+            self.assertAlmostEqual(rec_excl["pool_public"], 0.550)
+            self.assertEqual(rec_excl["pool_account"], "aodiwang")
+
+    def test_build_benchmarks_counts_test_pool_and_gen2_while_preserving_primary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pf_dir = root / "portfolio"
+            pf_dir.mkdir(parents=True, exist_ok=True)
+            t_now = 1796566000.0
+            cache_file = root / "kaggle_live_cache.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "standings": {
+                            "enveda-CASMI26-molecule-id-mass-spectra": {
+                                "fetched_at": t_now - 20.0,
+                                "direction": "max",
+                                "my_public": 0.509,
+                                "rank": 220,
+                                "total_teams": 1200,
+                                "subs": 5,
+                                "subs_ok": True,
+                                "pool_checked": True,
+                                "pool_public": 0.52,
+                                "pool_account": "lilac1996",
+                                "pool_rank": 115,
+                                "pool_accounts": {
+                                    "lilac1996": {"score": 0.52, "rank": 115},
+                                    "maqiancheng93": {"score": 0.515, "rank": 140},
+                                },
+                            },
+                            "neurips-2026-smart-buildings": {
+                                "fetched_at": t_now - 20.0,
+                                "direction": "min",
+                                "my_public": 0.00975,
+                                "rank": 40,
+                                "total_teams": 800,
+                                "subs": 5,
+                                "subs_ok": True,
+                                "pool_checked": True,
+                                "pool_public": 0.0097,
+                                "pool_account": "zhuoju",
+                                "pool_rank": 31,
+                                "pool_accounts": {
+                                    "zhuoju": {"score": 0.0097, "rank": 31},
+                                },
+                            },
+                            "google-verifiable-quantum-circuit-compilation": {
+                                "fetched_at": t_now - 20.0,
+                                "direction": "max",
+                                "my_public": 33.62644,
+                                "rank": 111,
+                                "total_teams": 4301,
+                                "subs": 2,
+                                "subs_ok": True,
+                                "pool_checked": False,
+                            },
+                            "squares-in-squares": {
+                                "fetched_at": t_now - 20.0,
+                                "direction": "min",
+                                "my_public": 22.086823224,
+                                "rank": 70,
+                                "total_teams": 2594,
+                                "subs": 3,
+                                "subs_ok": True,
+                                "pool_checked": True,
+                                "pool_public": 22.0868415878,
+                                "pool_account": "maqiancheng93",
+                                "pool_rank": 95,
+                                "pool_accounts": {
+                                    "maqiancheng93": {"score": 22.0868415878, "rank": 95},
+                                },
+                            },
+                            "one-dollar": {
+                                "fetched_at": t_now - 20.0,
+                                "direction": "min",
+                                "my_public": 0.25,
+                                "rank": 10,
+                                "total_teams": 30,
+                                "subs": 2,
+                                "subs_ok": True,
+                                "pool_checked": True,
+                                "pool_public": 0.25,
+                                "pool_account": "zhuoju",
+                                "pool_rank": 4,
+                                "pool_accounts": {
+                                    "zhuoju": {"score": 0.25, "rank": 4},
+                                },
+                            },
+                        },
+                        "open_source": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            store = BenchmarkStore(
+                portfolio_dir=pf_dir,
+                egguo_registry_path=None,
+                roots=[],
+                cache_path=cache_file,
+                history_path=None,
+                enable_live_kaggle=False,
+                clock=lambda: t_now,
+            )
+
+            runs = [
+                {
+                    "run_id": "enveda-r1",
+                    "name": "enveda-r1",
+                    "competition": "enveda-CASMI26-molecule-id-mass-spectra",
+                    "effective_status": "completed",
+                    "metric_mode": "max",
+                    "metric_name": "score",
+                    "best_public_score": 0.515,
+                    "best_public_submission": {
+                        "public_score": 0.515,
+                        "candidate_id": "cand:1",
+                        "artifact_path": str(root / "enveda" / "sub.csv"),
+                        "artifact_fingerprint": "fp-env-1",
+                        "phase": "scored",
+                        "submission_status": "complete",
+                    },
+                    "last_activity_epoch": t_now - 100.0,
+                },
+                {
+                    "run_id": "one-dollar-r2",
+                    "name": "one-dollar-r2",
+                    "competition": "one-dollar",
+                    "effective_status": "completed",
+                    "metric_mode": "min",
+                    "metric_name": "score",
+                    "best_deliverable_score": 0.21,
+                    "best_deliverable_candidate_id": "cand:2",
+                    "best_deliverable_artifact_path": str(root / "onedollar" / "sub.csv"),
+                    "last_activity_epoch": t_now - 90.0,
+                },
+                {
+                    "run_id": "sq-r2",
+                    "name": "squares-r2",
+                    "competition": "squares-in-squares",
+                    "effective_status": "completed",
+                    "metric_mode": "min",
+                    "metric_name": "sum_side",
+                    "best_deliverable_score": 22.086823224,
+                    "best_deliverable_candidate_id": "cand:3",
+                    "best_deliverable_artifact_path": str(root / "sq" / "sub.csv"),
+                    "last_activity_epoch": t_now - 80.0,
+                },
+            ]
+            gen2_runs = [
+                {
+                    "run_id": "gen2-quantum-r12b",
+                    "competition": "google-verifiable-quantum-circuit-compilation",
+                    "effective_status": "completed",
+                    "public_lb_verified": {
+                        "candidate_id": "e-123",
+                        "score": 33.66662,
+                        "ref": "59443621",
+                        "account": "aodiwang",
+                    },
+                }
+            ]
+
+            benchmarks, _, _ = store.build_benchmarks(runs, set(), gen2_runs=gen2_runs)
+
+            # 1) max competition: lilac1996 0.52 > primary 0.509 & run 0.515
+            env = benchmarks["enveda-CASMI26-molecule-id-mass-spectra"]
+            self.assertAlmostEqual(env["my_public"], 0.52)
+            self.assertAlmostEqual(env["primary_public"], 0.509)
+            self.assertEqual(env["my_public_source"], "test_pool")
+            self.assertEqual(env["my_public_account"], "lilac1996")
+            self.assertTrue(env["my_public_is_test_account"])
+            self.assertEqual(env["rank"], 115)
+            self.assertEqual(env["primary_rank"], 220)
+            self.assertEqual([a["account"] for a in env["account_standings"]], ["lilac1996", "maqiancheng93", "zhitaoz"])
+
+            # Harvest queue still keeps primary_public comparison, while annotating all_accounts_best / already_on_any_account
+            hq = store.build_harvest_queue(benchmarks, runs, now=t_now)
+            conf_by_comp = {c["competition"]: c for c in hq["confirmed"]}
+            self.assertEqual(
+                set(conf_by_comp.keys()),
+                {"enveda-CASMI26-molecule-id-mass-spectra", "one-dollar"},
+            )
+            self.assertAlmostEqual(conf_by_comp["enveda-CASMI26-molecule-id-mass-spectra"]["all_accounts_best"], 0.52)
+            self.assertTrue(conf_by_comp["enveda-CASMI26-molecule-id-mass-spectra"]["already_on_any_account"])
+            self.assertAlmostEqual(conf_by_comp["one-dollar"]["all_accounts_best"], 0.25)
+            self.assertFalse(conf_by_comp["one-dollar"]["already_on_any_account"])
+
+            # 2) min competition: zhuoju 0.0097 < primary 0.00975
+            sb = benchmarks["neurips-2026-smart-buildings"]
+            self.assertAlmostEqual(sb["my_public"], 0.0097)
+            self.assertAlmostEqual(sb["primary_public"], 0.00975)
+            self.assertEqual(sb["my_public_source"], "test_pool")
+            self.assertEqual(sb["my_public_account"], "zhuoju")
+            self.assertTrue(sb["my_public_is_test_account"])
+            self.assertEqual(sb["rank"], 31)
+            self.assertEqual(sb["primary_rank"], 40)
+
+            # 3) Gen 2 public_lb_verified (aodiwang 33.66662) updates my_public while primary stays 33.62644
+            q = benchmarks["google-verifiable-quantum-circuit-compilation"]
+            self.assertAlmostEqual(q["my_public"], 33.66662)
+            self.assertAlmostEqual(q["primary_public"], 33.62644)
+            self.assertEqual(q["my_public_source"], "gen2_live")
+            self.assertEqual(q["my_public_account"], "aodiwang")
+            self.assertTrue(q["my_public_is_test_account"])
+            self.assertEqual([a["account"] for a in q["account_standings"]], ["aodiwang", "zhitaoz"])
+
+            # 4) Worse test-pool score (min mode: 22.08684 > 22.08682) leaves primary zhitaoz untouched
+            sq = benchmarks["squares-in-squares"]
+            self.assertAlmostEqual(sq["my_public"], 22.086823224)
+            self.assertAlmostEqual(sq["primary_public"], 22.086823224)
+            self.assertEqual(sq["my_public_source"], "kaggle_live")
+            self.assertEqual(sq["my_public_account"], "zhitaoz")
+            self.assertFalse(sq["my_public_is_test_account"])
+            self.assertEqual(sq["rank"], 70)
+            self.assertEqual([a["account"] for a in sq["account_standings"]], ["zhitaoz", "maqiancheng93"])
+
+            # 5) Tied score + better LB rank on pool account (zhuoju #4 vs zhitaoz #10) adopts better rank
+            od = benchmarks["one-dollar"]
+            self.assertAlmostEqual(od["my_public"], 0.25)
+            self.assertEqual(od["rank"], 4)
+            self.assertEqual(od["my_public_account"], "zhuoju")
+            self.assertEqual([a["account"] for a in od["account_standings"]], ["zhuoju", "zhitaoz"])
+
+    def test_fetch_kaggle_live_standings_excludes_other_user_pool_submissions(self) -> None:
+        import io
+        import zipfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok_aodi = root / "aodi.token"
+            tok_ma = root / "ma.token"
+            tok_zhuo = root / "zhuo.token"
+            tok_aodi.write_text("TOK_AODI_OWN\n", encoding="utf-8")
+            tok_ma.write_text("TOK_MA_OWN\n", encoding="utf-8")
+            tok_zhuo.write_text("TOK_ZHUO_OWN\n", encoding="utf-8")
+
+            pool_file = root / "pool.json"
+            pool_file.write_text(
+                json.dumps(
+                    {
+                        "accounts": [
+                            {"name": "wangaodi", "owner": "aodiwang", "priority": 1, "enabled": True, "token_file": str(tok_aodi)},
+                            {"name": "maqiancheng", "owner": "maqiancheng93", "priority": 2, "enabled": True, "token_file": str(tok_ma)},
+                            {"name": "lizhuoju", "owner": "zhuoju", "priority": 3, "enabled": True, "token_file": str(tok_zhuo)},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Build 40-team LB CSV descending by 0.001: rank r -> score 0.740 - r * 0.001
+            # rank 11 = 0.729 (Qiancheng Ma, Hongjie's submission)
+            # rank 12 = 0.728 (Zhuoju, Hongjie's submission)
+            # rank 15 = 0.725 (Zeng Zhitao's 0.725 score -> must estimate rank 15, NOT 11!)
+            # rank 19 = 0.721 (aodi_wang, Zeng Zhitao's rsi-mid submission -> exact match rank 19)
+            # rank 20 = 0.720 (zhitaoz, primary)
+            buf = io.BytesIO()
+            csv_lines = ["Rank,TeamId,TeamName,Score"]
+            for r in range(1, 41):
+                sc = round(0.740 - r * 0.001, 3)
+                if r == 11:
+                    name = "Qiancheng Ma"
+                elif r == 12:
+                    name = "Zhuoju"
+                elif r == 19:
+                    name = "aodi_wang"
+                elif r == 20:
+                    name = "zhitaoz"
+                else:
+                    name = f"team-{r}"
+                csv_lines.append(f"{r},{r},{name},{sc}")
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("lb.csv", "\n".join(csv_lines))
+            zbytes = buf.getvalue()
+
+            def fake_open_bytes(_opener, req, _timeout):
+                auth = req.headers.get("Authorization") or ""
+                if "leaderboard/download" in req.full_url:
+                    return zbytes
+                if auth == "Bearer TOK_AODI_OWN":
+                    return json.dumps(
+                        [
+                            {
+                                "ref": 59043668,
+                                "teamName": "aodi_wang",
+                                "submittedBy": "aodiwang",
+                                "publicScore": "0.721",
+                                "description": "rsi-mid allds-ntl-r2 t0-baseline kv1",
+                            },
+                            {
+                                "ref": 59999999,
+                                "teamName": "aodi_wang",
+                                "submittedBy": "aodiwang",
+                                "publicScore": "0.735",
+                                "description": "Medal-GPU2 Cand1: clean verified [rsi-opt:aodiwang:1]",
+                            },
+                        ]
+                    ).encode("utf-8")
+                if auth == "Bearer TOK_MA_OWN":
+                    return json.dumps(
+                        [
+                            {
+                                "ref": 59005070,
+                                "teamName": "Qiancheng Ma",
+                                "submittedBy": "maqiancheng93",
+                                "publicScore": "0.729",
+                                "description": "Medal-GPU2 Cand1: clean verified 0.730 PB115",
+                            },
+                            {
+                                "ref": 59328213,
+                                "teamName": "Qiancheng Ma",
+                                "submittedBy": "maqiancheng93",
+                                "publicScore": "0.725",
+                                "description": "ntl-r4 rescue seat2_t2_paired_reader",
+                            },
+                        ]
+                    ).encode("utf-8")
+                if auth == "Bearer TOK_ZHUO_OWN":
+                    return json.dumps(
+                        [
+                            {
+                                "ref": 58960739,
+                                "teamName": "Zhuoju",
+                                "submittedBy": "zhuoju",
+                                "publicScore": "0.728",
+                                "description": "Overnight RSI-GPU4 [rsi-opt:zhuoju:1]",
+                            }
+                        ]
+                    ).encode("utf-8")
+                return json.dumps(
+                    [{"ref": 58928171, "teamName": "zhitaoz", "submittedBy": "zhitaoz", "publicScore": "0.720"}]
+                ).encode("utf-8")
+
+            with mock.patch("board.benchmarks._load_kaggle_auth_header", return_value="Bearer TOK_PRI"), mock.patch(
+                "board.benchmarks._open_bytes_with_retry", side_effect=fake_open_bytes
+            ):
+                rec = fetch_kaggle_live_standings(
+                    "name-that-llm",
+                    "max",
+                    proxy_url=None,
+                    pool_path=pool_file,
+                    primary_owner="zhitaoz",
+                    owned_refs={"59328213"},
+                )
+
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["pool_ownership_v"], 2)
+            self.assertAlmostEqual(rec["my_public"], 0.720)
+            self.assertEqual(rec["rank"], 20)
+            self.assertAlmostEqual(rec["pool_public"], 0.725)
+            self.assertEqual(rec["pool_account"], "maqiancheng93")
+            # Must estimate rank for Zeng Zhitao's 0.725 (15), NOT Hongjie's 0.729 rank (11)
+            self.assertEqual(rec["pool_rank"], 15)
+            self.assertEqual(rec["pool_accounts"]["maqiancheng93"], {"score": 0.725, "rank": 15})
+            self.assertEqual(rec["pool_accounts"]["aodiwang"], {"score": 0.721, "rank": 19})
+            self.assertNotIn("zhuoju", rec["pool_accounts"])
+
+    def test_scan_owned_submission_refs_and_ignores_tree_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_root = root / "disk3"
+            # 1. Gen 1 run with MID_LEDGER.json under rsi-* batch dir
+            run_dir = ws_root / "rsi-climx-r8" / "run"
+            (run_dir / "control").mkdir(parents=True, exist_ok=True)
+            (run_dir / "STATE.json").write_text('{"competition":"climx-main-track"}\n', encoding="utf-8")
+            (run_dir / "control" / "MID_LEDGER.json").write_text(
+                json.dumps({"competition": "climx-main-track", "items": {"t0": {"submission_ref": "59269706"}}}),
+                encoding="utf-8",
+            )
+            # 2. Shallow manual submit receipt (both int & str refs)
+            man_dir = ws_root / "enveda-clean-push" / "arm2"
+            man_dir.mkdir(parents=True, exist_ok=True)
+            (man_dir / "submit_receipt.json").write_text(
+                json.dumps({"account": "lilac1996", "submission_ref": 59305923}),
+                encoding="utf-8",
+            )
+            # 3. Gen 2 state dir
+            g2_dir = root / "gen2-state"
+            (g2_dir / "g2-q" / "host").mkdir(parents=True, exist_ok=True)
+            (g2_dir / "g2-q" / "host" / "PUBLIC_LB.json").write_text(
+                json.dumps({"ref": "59443621", "score": 33.66662}), encoding="utf-8"
+            )
+            (g2_dir / "g2-q" / "kaggle-outbox" / "items").mkdir(parents=True, exist_ok=True)
+            (g2_dir / "g2-q" / "kaggle-outbox" / "items" / "cand1.json").write_text(
+                json.dumps({"submission_ref": "59438315"}), encoding="utf-8"
+            )
+            # 4. Harvest jobs file
+            hj_path = root / "harvest_jobs.json"
+            hj_path.write_text(
+                json.dumps({"jobs": {"hv-1": {"submission_ref": "59246900"}}}), encoding="utf-8"
+            )
+            # 5. TREE.md mentioning foreign Hongjie ref MUST NOT be picked up
+            tree_dir = ws_root / "notes"
+            tree_dir.mkdir(parents=True, exist_ok=True)
+            (tree_dir / "TREE.md").write_text("59005070 is external top team ref\n", encoding="utf-8")
+
+            refs = scan_owned_submission_refs(
+                [str(ws_root)],
+                gen2_state_dir=g2_dir,
+                harvest_jobs_path=hj_path,
+            )
+            self.assertEqual(refs, {"59269706", "59305923", "59443621", "59438315", "59246900"})
+            self.assertNotIn("59005070", refs)
+
+    def test_scan_competition_score_latencies_filters_late_writeback_and_aggregates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_root = root / "disk3"
+
+            # 1. Modern MID_LEDGER (quantum: 1800s score_wait->scored, 1860s created->scored)
+            #    PLUS a stalled_timeout Type C item later flipped to phase="scored" WITHOUT "scored" in pt (must SKIP!)
+            q_run = ws_root / "rsi-quantum-r1" / "run"
+            (q_run / "control").mkdir(parents=True, exist_ok=True)
+            (q_run / "STATE.json").write_text('{"competition":"google-verifiable-quantum-circuit-compilation"}\n', encoding="utf-8")
+            (q_run / "control" / "MID_LEDGER.json").write_text(
+                json.dumps(
+                    {
+                        "competition": "google-verifiable-quantum-circuit-compilation",
+                        "items": {
+                            "k1": {
+                                "submission_ref": "59319560",
+                                "phase": "scored",
+                                "created_epoch": 1000.0,
+                                "updated_epoch": 2860.0,
+                                "phase_timestamps": {
+                                    "queued": 1000.0,
+                                    "submit_pending": 1040.0,
+                                    "score_wait": 1060.0,
+                                    "scored": 2860.0,
+                                },
+                            },
+                            "k_stalled_patched": {
+                                "competition": "enveda-CASMI26-molecule-id-mass-spectra",
+                                "submission_ref": "59271098",
+                                "phase": "scored",
+                                "created_epoch": 1000.0,
+                                "updated_epoch": 9265.8,
+                                "phase_timestamps": {
+                                    "queued": 1000.0,
+                                    "score_wait": 3283.6,
+                                    "stalled_timeout": 9265.8,
+                                },
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. Legacy MID_LEDGER (climx without phase_timestamps: 60s)
+            c_run = ws_root / "rsi-climx-r1" / "run"
+            (c_run / "control").mkdir(parents=True, exist_ok=True)
+            (c_run / "STATE.json").write_text('{"competition":"climx-main-track"}\n', encoding="utf-8")
+            (c_run / "control" / "MID_LEDGER.json").write_text(
+                json.dumps(
+                    {
+                        "competition": "climx-main-track",
+                        "items": {
+                            "c1": {
+                                "submission_ref": "59217086",
+                                "phase": "scored",
+                                "created_epoch": 2000.0,
+                                "updated_epoch": 2060.0,
+                                "phase_timestamps": {},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Gen 2 outbox (quantum duplicate ref at lower prio -> skipped, + 2nd quantum sample 1900s)
+            g2_dir = root / "gen2-state"
+            out_dir = g2_dir / "g2-q" / "kaggle-outbox" / "items"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "dup.json").write_text(
+                json.dumps(
+                    {
+                        "competition": "google-verifiable-quantum-circuit-compilation",
+                        "ref": "59319560",
+                        "phase": "scored",
+                        "created_at": 1000.0,
+                        "submit_attempted": 1050.0,
+                        "scored_at": 5000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (out_dir / "new_q.json").write_text(
+                json.dumps(
+                    {
+                        "competition": "google-verifiable-quantum-circuit-compilation",
+                        "ref": "59443621",
+                        "phase": "scored",
+                        "created_at": 3000.0,
+                        "submit_attempted": 3020.0,
+                        "scored_at": 4920.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 4. Harvest jobs:
+            #    - smart-buildings valid live poll: cr=1796146789, scored_at=2026-12-02T07:47:36.993Z (1796197656.993), up=1796223352.457 -> wait=25695.464 -> 25695.5s
+            #    - quantum duplicate ref at prio 0 -> must NOT override prio 3 (1800s)
+            #    - enveda patched up==sa -> must SKIP
+            #    - eeg late writeback sa > up -> must SKIP
+            hj_path = root / "harvest_jobs.json"
+            hj_path.write_text(
+                json.dumps(
+                    {
+                        "jobs": {
+                            "hv-sb": {
+                                "competition": "neurips-2026-smart-buildings",
+                                "submission_ref": "59243265",
+                                "phase": "scored",
+                                "created_epoch": 1796146789.036,
+                                "updated_epoch": 1796223352.457,
+                                "scored_at": "2026-12-02T07:47:36.993Z",
+                            },
+                            "hv-q-dup": {
+                                "competition": "google-verifiable-quantum-circuit-compilation",
+                                "submission_ref": "59319560",
+                                "phase": "scored",
+                                "created_epoch": 1000.0,
+                                "updated_epoch": 6000.0,
+                                "scored_at": "2026-12-06T07:00:00Z",
+                            },
+                            "hv-env-patched": {
+                                "competition": "enveda-CASMI26-molecule-id-mass-spectra",
+                                "submission_ref": "59244084",
+                                "phase": "scored",
+                                "created_epoch": 1796146775.0,
+                                "updated_epoch": 1796198873.663,
+                                "scored_at": "2026-12-02T08:07:53.663Z",
+                            },
+                            "hv-eeg-late": {
+                                "competition": "low-cost-motor-imagery-decoding-for-rehab",
+                                "submission_ref": "59217194",
+                                "phase": "scored",
+                                "created_epoch": 1796146796.0,
+                                "updated_epoch": 1796147266.4,
+                                "scored_at": "2026-12-03T14:30:27Z",
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            stats = scan_competition_score_latencies(
+                [str(ws_root)],
+                gen2_state_dir=g2_dir,
+                harvest_jobs_path=hj_path,
+            )
+
+            self.assertIn("google-verifiable-quantum-circuit-compilation", stats)
+            q_stat = stats["google-verifiable-quantum-circuit-compilation"]
+            self.assertEqual(q_stat["sample_count"], 2)
+            self.assertAlmostEqual(q_stat["avg_seconds"], 1850.0, places=1)
+            self.assertAlmostEqual(q_stat["min_seconds"], 1800.0, places=1)
+            self.assertAlmostEqual(q_stat["max_seconds"], 1900.0, places=1)
+            self.assertAlmostEqual(q_stat["avg_total_seconds"], 1890.0, places=1)
+
+            self.assertEqual(stats["climx-main-track"]["sample_count"], 1)
+            self.assertAlmostEqual(stats["climx-main-track"]["avg_seconds"], 60.0, places=1)
+
+            self.assertEqual(stats["neurips-2026-smart-buildings"]["sample_count"], 1)
+            self.assertAlmostEqual(stats["neurips-2026-smart-buildings"]["avg_seconds"], 25695.5, places=1)
+
+            self.assertNotIn("enveda-CASMI26-molecule-id-mass-spectra", stats)
+            self.assertNotIn("low-cost-motor-imagery-decoding-for-rehab", stats)
+
+            # Verify BenchmarkStore surfaces score_latency onto benchmarks and standings
+            pf_dir = root / "pf"
+            pf_dir.mkdir(parents=True)
+            (pf_dir / "KAGGLE_PORTFOLIO_DATA.json").write_text(
+                json.dumps(
+                    {
+                        "updated_at": "2026-12-06T00:00:00Z",
+                        "items": [
+                            {"id": 1, "slug": "google-verifiable-quantum-circuit-compilation", "title": "Quantum", "order": "降序"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = BenchmarkStore(
+                portfolio_dir=pf_dir,
+                roots=[str(ws_root)],
+                gen2_state_dir=g2_dir,
+                harvest_jobs_path=hj_path,
+                enable_live_kaggle=False,
+            )
+            bms, standings, _ = store.build_benchmarks([], set())
+            q_bm = bms["google-verifiable-quantum-circuit-compilation"]
+            self.assertEqual(q_bm["score_latency"]["sample_count"], 2)
+            self.assertAlmostEqual(q_bm["score_latency"]["avg_seconds"], 1850.0, places=1)
+            q_st = next(s for s in standings if s["competition"] == "google-verifiable-quantum-circuit-compilation")
+            self.assertEqual(q_st["score_latency"], q_bm["score_latency"])
 
 
 if __name__ == "__main__":

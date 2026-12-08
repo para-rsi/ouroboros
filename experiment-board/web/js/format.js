@@ -174,6 +174,45 @@ export function fmtDuration(seconds) {
   return neg ? `-${body}` : body;
 }
 
+export function fmtScoreLatency(sl) {
+  const sec =
+    typeof sl === "number"
+      ? sl
+      : sl && typeof sl.avg_seconds === "number"
+        ? sl.avg_seconds
+        : null;
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "";
+  if (sec < 90) return `~${Math.round(sec)}s`;
+  if (sec < 600) return `~${(sec / 60).toFixed(1).replace(/\.0$/, "")}m`;
+  if (sec < 5400) return `~${Math.round(sec / 60)}m`;
+  return `~${(sec / 3600).toFixed(1).replace(/\.0$/, "")}h`;
+}
+
+export function formatScoreLatencyTooltip(sl) {
+  if (!sl || typeof sl.avg_seconds !== "number" || !Number.isFinite(sl.avg_seconds) || sl.avg_seconds <= 0) {
+    return "";
+  }
+  const parts = [`平均出分耗时 ${fmtScoreLatency(sl.avg_seconds)}`];
+  const cnt = typeof sl.sample_count === "number" ? sl.sample_count : 1;
+  if (
+    cnt > 1 &&
+    typeof sl.median_seconds === "number" &&
+    typeof sl.min_seconds === "number" &&
+    typeof sl.max_seconds === "number"
+  ) {
+    parts.push(`中位 ${fmtScoreLatency(sl.median_seconds)}`);
+    parts.push(`区间 ${fmtScoreLatency(sl.min_seconds)}~${fmtScoreLatency(sl.max_seconds)}`);
+  }
+  if (
+    typeof sl.avg_total_seconds === "number" &&
+    Number.isFinite(sl.avg_total_seconds) &&
+    sl.avg_total_seconds - sl.avg_seconds >= 300
+  ) {
+    parts.push(`含Kernel全程 ${fmtScoreLatency(sl.avg_total_seconds)}`);
+  }
+  return `${parts.join(" · ")} (n=${cnt})`;
+}
+
 export function fmtEpoch(epoch, short = false) {
   if (typeof epoch !== "number" || !Number.isFinite(epoch)) return "—";
   const d = new Date(epoch * 1000);

@@ -103,6 +103,7 @@ class ServerApiTests(unittest.TestCase):
             legacy_gpu_sched_path=None,
             enable_live_kaggle=False,
             enable_auto_summary=False,
+            operator_token="test-operator-token-api",
             web_dir=web_dir,
         )
         store = BoardStateStore(
@@ -264,22 +265,109 @@ class ServerApiTests(unittest.TestCase):
             urllib.request.urlopen(req, timeout=3.0)
         self.assertEqual(ctx.exception.code, 405)
 
-        # Scoped Harvest submit endpoint: GET jobs works; POST enforces server-side allowlist
+        # Scoped Harvest submit endpoint: GET jobs works; loopback mode allows write without token (still enforces Same-Origin & allowlist)
         st, hjobs = self._get("/api/harvest/jobs")
         self.assertEqual(st, 200)
         self.assertTrue(hjobs["submit_enabled"])
         self.assertEqual(hjobs["jobs"], [])
 
-        unlisted_req = urllib.request.Request(
+        st_auth, auth_doc = self._get("/api/launcher/auth")
+        self.assertEqual(st_auth, 200)
+        self.assertEqual(auth_doc["auth_required"], False)
+        self.assertEqual(auth_doc["loopback_only"], True)
+        self.assertEqual(auth_doc["unlocked"], True)
+
+        loopback_req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/api/harvest/submit",
             data=json.dumps({"competition": "climx-main-track", "run_id": "nonexistent"}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(unlisted_req, timeout=3.0)
+            urllib.request.urlopen(loopback_req, timeout=3.0)
         self.assertEqual(ctx.exception.code, 404)
         self.assertEqual(json.loads(ctx.exception.read().decode("utf-8"))["error"], "harvest_candidate_not_found")
+
+        # Loopback STILL enforces Origin & Content-Type strictly!
+        bad_origin_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/harvest/submit",
+            data=json.dumps({"competition": "climx-main-track", "run_id": "nonexistent"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "http://evil.invalid:9999"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_orig:
+            urllib.request.urlopen(bad_origin_req, timeout=3.0)
+        self.assertEqual(ctx_orig.exception.code, 403)
+        self.assertEqual(json.loads(ctx_orig.exception.read().decode("utf-8"))["error"], "origin_mismatch")
+
+    def test_non_loopback_enforces_operator_token_fail_closed(self) -> None:
+        web_dir = Path(__file__).resolve().parent.parent / "web"
+        cfg_pub = BoardConfig(
+            host="0.0.0.0",
+            port=0,
+            roots=[self._tmp.name],
+            portfolio_dir=None,
+            egguo_registry_path=None,
+            benchmark_cache_path=None,
+            standings_history_path=None,
+            summary_cache_path=None,
+            harvest_jobs_path=None,
+            harvest_staging_dir=Path(self._tmp.name) / "harvest-staging-pub",
+            mlebench_source_dir=None,
+            mlebench_data_dir=None,
+            shared_gpu_sched_path=None,
+            legacy_gpu_sched_path=None,
+            enable_live_kaggle=False,
+            enable_auto_summary=False,
+            operator_token="test-operator-token-api",
+            web_dir=web_dir,
+        )
+        store_pub = BoardStateStore(
+            cfg_pub,
+            systemd_discoverer=lambda: [],
+            cockpit_fetcher=lambda _url, _t: None,
+            clock=lambda: 1500.0,
+        )
+        srv = create_server(cfg_pub, store=store_pub)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/launcher/auth", timeout=3.0) as resp:
+                auth_doc = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(
+                auth_doc,
+                {"auth_required": True, "loopback_only": False, "configured": True, "unlocked": False},
+            )
+
+            unauth_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/harvest/submit",
+                data=json.dumps({"competition": "climx-main-track", "run_id": "nonexistent"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                urllib.request.urlopen(unauth_req, timeout=3.0)
+            self.assertEqual(ctx_unauth.exception.code, 401)
+            self.assertEqual(json.loads(ctx_unauth.exception.read().decode("utf-8"))["error"], "operator_auth_required")
+
+            authed_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/harvest/submit",
+                data=json.dumps({"competition": "climx-main-track", "run_id": "nonexistent"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-RSI-Operator-Token": "test-operator-token-api",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_ok:
+                urllib.request.urlopen(authed_req, timeout=3.0)
+            self.assertEqual(ctx_ok.exception.code, 404)
+            self.assertEqual(json.loads(ctx_ok.exception.read().decode("utf-8"))["error"], "harvest_candidate_not_found")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":

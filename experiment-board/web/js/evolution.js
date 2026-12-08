@@ -10,7 +10,8 @@ import {
   renderMarkdownSafe,
   renderRankPctBadge,
   shortComp,
-} from "./format.js";
+} from "./format.js?v=20261208d";
+import { renderGen2RunsSection } from "./gen2_ui.js?v=20261208d";
 
 function evoFmtHours(h) {
   if (typeof h !== "number" || !Number.isFinite(h)) return "—";
@@ -252,12 +253,52 @@ export function renderEvolution(container, data, uiState, handlers) {
         .join("")
     : `<div class="t-dim" style="padding:18px;text-align:center;">该窗口/筛选下暂无深度调研报告</div>`;
 
-  const nextHtml = `
+  const gen2Runs = Array.isArray(data.gen2_runs) ? data.gen2_runs : [];
+  const lineSum = data.lines_summary || {};
+  const gen1Open = Boolean(uiState.gen1EvoOpen);
+
+  const threeLineKpiHtml = `
     <section class="sec-block">
       <div class="sec-head">
         <h2 class="sec-title">
-          <span>RSI 自进化与算力账本</span>
-          <span class="sec-count mono">${escapeHtml(totals.runs || 0)} 轮实验 · ${escapeHtml(totals.active_runs || 0)} 路在跑 · 仅统计实测 GPU 与 Token（无虚标费用）</span>
+          <span>三线投入产出与 Gen 2 进化总览</span>
+          <span class="sec-count mono">Pi 1.8.0 / Gen 2 主线 · 第一代数据已收归下方历史归档</span>
+        </h2>
+      </div>
+      <div class="evo-lines-grid mono">
+        <div class="evo-line-kpi">
+          <span class="evo-line-kpi-lbl">Gen 2 / Pi 1.8.0 实跑</span>
+          <span class="evo-line-kpi-val is-hot">${escapeHtml(lineSum.gen2_runs_total ?? gen2Runs.length)}</span>
+          <span class="evo-line-kpi-sub">${escapeHtml(lineSum.gen2_runs_active ?? 0)} 路进行中 · /mnt/zt/disk4</span>
+        </div>
+        <div class="evo-line-kpi">
+          <span class="evo-line-kpi-lbl">Kaggle 主线</span>
+          <span class="evo-line-kpi-val">${escapeHtml(lineSum.kaggle_board_count ?? 13)} 榜</span>
+          <span class="evo-line-kpi-sub">${escapeHtml(lineSum.kaggle_gen1_runs ?? totals.runs ?? 0)} 轮历史实验</span>
+        </div>
+        <div class="evo-line-kpi">
+          <span class="evo-line-kpi-lbl">Darvin 具身/Agent 线</span>
+          <span class="evo-line-kpi-val">${escapeHtml(lineSum.darvin_boards ?? 0)} 榜</span>
+          <span class="evo-line-kpi-sub">${escapeHtml(lineSum.darvin_succeeded ?? 0)}/${escapeHtml(lineSum.darvin_jobs ?? 0)} 任务成功</span>
+        </div>
+        <div class="evo-line-kpi">
+          <span class="evo-line-kpi-lbl">RSI 研究线</span>
+          <span class="evo-line-kpi-val">${escapeHtml(lineSum.rsi_research_campaigns ?? 0)} 战役</span>
+          <span class="evo-line-kpi-sub">${lineSum.rsi_firewall ? `周预算 $${Number(lineSum.rsi_firewall.weekly_spend_usd || 0).toFixed(2)}/$${Number(lineSum.rsi_firewall.weekly_budget_usd || 25).toFixed(0)}` : "/mnt/zt/disk4/rsi-research"}</span>
+        </div>
+      </div>
+    </section>`;
+
+  const gen2TrajHtml = gen2Runs.length
+    ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Gen 2 / Pi 1.8.0 实跑轨迹与 NOTES.md 演进", maxItems: 20 })
+    : `<section class="plate empty-box mono">暂未扫描到 Gen 2 实跑目录</section>`;
+
+  const gen1LegacyBodyHtml = `
+    <section class="sec-block">
+      <div class="sec-head">
+        <h2 class="sec-title">
+          <span>第一代 (Gen 1) 自进化与算力账本</span>
+          <span class="sec-count mono">${escapeHtml(totals.runs || 0)} 轮实验 · ${escapeHtml(totals.active_runs || 0)} 路在跑 · 仅统计实测 GPU 与 Token</span>
         </h2>
         <div class="segmented" role="group" aria-label="时间窗口">${winBtns}</div>
       </div>
@@ -289,7 +330,7 @@ export function renderEvolution(container, data, uiState, handlers) {
     <section class="sec-block">
       <div class="sec-head">
         <h2 class="sec-title">
-          <span>P 代际进化对照表</span>
+          <span>P 代际进化对照表 (P1 / P2 / P3)</span>
           <span class="sec-count mono">点击行展开原始 P 版本细目</span>
         </h2>
       </div>
@@ -315,7 +356,7 @@ export function renderEvolution(container, data, uiState, handlers) {
     <section class="sec-block">
       <div class="sec-head">
         <h2 class="sec-title">
-          <span>模型档位效用 · 双档 vs 单档</span>
+          <span>模型档位效用 · 双档 vs 单档 (Gen 1)</span>
           <span class="sec-count mono">路由分桶与近窗模型延迟统计</span>
         </h2>
       </div>
@@ -338,7 +379,7 @@ export function renderEvolution(container, data, uiState, handlers) {
     <section class="sec-block">
       <div class="sec-head">
         <h2 class="sec-title">
-          <span>赛题投入与产出账本</span>
+          <span>赛题投入与产出账本 (Gen 1)</span>
           <span class="sec-count mono">${ledger.length} 赛题 · 按 GPU 耗时降序 · 点击跳对比</span>
         </h2>
       </div>
@@ -364,7 +405,7 @@ export function renderEvolution(container, data, uiState, handlers) {
       <div class="sec-head">
         <h2 class="sec-title">
           <span>跨赛题深度调研报告库</span>
-          <span class="sec-count mono">展示 ${visibleReports.length}/${researchLib.length} 篇 · 破壁候选 ${escapeHtml(totals.deanchor_candidates || 0)} 个（胜基线 ${escapeHtml(totals.deanchor_beat_baseline || 0)}）· 引用调研任务 ${escapeHtml(totals.research_cited_tasks || 0)} 个</span>
+          <span class="sec-count mono">展示 ${visibleReports.length}/${researchLib.length} 篇</span>
         </h2>
         <select id="evo-res-comp" class="filter-select" aria-label="按赛题筛选调研报告">
           <option value="">全部赛题 (${researchLib.length})</option>
@@ -372,6 +413,23 @@ export function renderEvolution(container, data, uiState, handlers) {
         </select>
       </div>
       <div class="plate res-lib-plate">${researchRowsHtml}</div>
+    </section>`;
+
+  const nextHtml = `
+    ${threeLineKpiHtml}
+    ${gen2TrajHtml}
+    <section class="plate archive-plate">
+      <button id="btn-toggle-gen1-evo" class="archive-bar ${gen1Open ? "open" : ""}" type="button" aria-expanded="${gen1Open ? "true" : "false"}">
+        <span class="ab-left">
+          <span class="ab-title">第一代历史归档（Gen 1 · P1/P2/P3 与双档/单档对照）</span>
+          <span class="ab-meta mono">${escapeHtml(totals.runs || 0)} 轮 · ${escapeHtml(evoFmtHours(totals.total_gpu_hours))} GPU · ${escapeHtml(researchLib.length)} 篇调研</span>
+        </span>
+        <span class="ab-right">
+          <span>${gen1Open ? "收起归档" : "点击展开"}</span>
+          ${iconChevron(gen1Open ? "up" : "down")}
+        </span>
+      </button>
+      ${gen1Open ? `<div class="archive-drawer" style="display:flex;flex-direction:column;gap:16px;padding:14px;">${gen1LegacyBodyHtml}</div>` : ""}
     </section>`;
 
   const changed = handlers.applyHtml ? handlers.applyHtml(container, nextHtml) : ((container.innerHTML = nextHtml), true);
@@ -416,6 +474,31 @@ export function renderEvolution(container, data, uiState, handlers) {
       const rid = el.getAttribute("data-res-run");
       const fn = el.getAttribute("data-res-file");
       if (rid && fn && handlers.toggleResearchReport) handlers.toggleResearchReport(rid, fn);
+    });
+  });
+
+  container.querySelector("#btn-toggle-gen1-evo")?.addEventListener("click", () => {
+    if (handlers.toggleGen1Evo) handlers.toggleGen1Evo();
+  });
+
+  container.querySelectorAll("[data-open-gen2-notes]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const rid = btn.getAttribute("data-open-gen2-notes");
+      if (rid && handlers.openGen2Notes) handlers.openGen2Notes(rid);
+    });
+  });
+
+  container.querySelectorAll("[data-launcher-action]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (!handlers.openLauncherAction) return;
+      handlers.openLauncherAction({
+        action: btn.getAttribute("data-launcher-action") || "fresh",
+        runId: btn.getAttribute("data-launcher-run") || "",
+        line: btn.getAttribute("data-launcher-line") || "",
+        competition: btn.getAttribute("data-launcher-comp") || "",
+      });
     });
   });
 }

@@ -691,6 +691,7 @@ def test_p0_1_real_http_pipeline_blocks_run_level_mismatch_tree_and_mixed_bundle
         harvest_jobs_path=tmp_path / "harvest_jobs.json",
         harvest_staging_dir=tmp_path / "staging",
         enable_live_kaggle=False,
+        operator_token="test-op-tok",
     )
     object.__setattr__(cfg, "competition_memory_dir", mem_dir) if hasattr(cfg, "competition_memory_dir") else None
     store = BoardStateStore(cfg, systemd_discoverer=lambda: [], cockpit_fetcher=lambda *_: None)
@@ -710,7 +711,7 @@ def test_p0_1_real_http_pipeline_blocks_run_level_mismatch_tree_and_mixed_bundle
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/harvest/submit",
             data=json.dumps({"competition": "name-that-llm", "run_id": rid, "candidate_id": "t10-semantic-prompt-links:5"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-RSI-Operator-Token": "test-op-tok"},
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as exc:

@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from board.anomalies import detect_anomalies, detect_deadline_selection_anomalies
@@ -15,8 +16,17 @@ from board.bench_ledger import BenchLedgerStore, build_bench_ledger_report
 from board.benchmarks import BenchmarkStore
 from board.config import BoardConfig
 from board.evolution import build_evolution_report
+from board.gen2 import load_gen2_runs, read_gen2_notes
 from board.harvest import HarvestSubmitManager
+from board.launcher import LauncherManager
 from board.late_writeback import reconcile_lb_refresh
+from board.lines import (
+    build_unified_delivery_guard,
+    enrich_gpu_machines_with_leases,
+    load_authoritative_gpu_leases,
+    load_darvin_line,
+    load_rsi_research_line,
+)
 from board.mlebench import MleBenchCatalog, build_mlebench_report
 from board.summaries import SummaryStore
 from board.discovery import (
@@ -149,6 +159,7 @@ class BoardStateStore:
         benchmark_store: Optional[BenchmarkStore] = None,
         summary_store: Optional[SummaryStore] = None,
         harvest_manager: Optional[HarvestSubmitManager] = None,
+        launcher_manager: Optional[LauncherManager] = None,
         clock: Callable[[], float] = time.time, late_receipts_fetcher: Optional[Callable[[str, str], List[Dict[str, Any]]]] = None,
     ) -> None:
         self.config = config
@@ -161,7 +172,7 @@ class BoardStateStore:
         self._benchmarks = benchmark_store or BenchmarkStore(
             portfolio_dir=config.portfolio_dir,
             egguo_registry_path=config.egguo_registry_path,
-            roots=config.roots,
+            roots=self._effective_gen2_roots(),
             cache_path=config.benchmark_cache_path,
             history_path=config.standings_history_path,
             proxy_url=config.kaggle_proxy_url,
@@ -171,6 +182,9 @@ class BoardStateStore:
             on_lb_refresh=lambda s, d, r: reconcile_lb_refresh(s, d, r, self),
             competition_memory_dir=config.competition_memory_dir,
             kaggle_owner=config.kaggle_owner,
+            kaggle_pool_path=getattr(config, "kaggle_pool_path", None),
+            gen2_state_dir=getattr(config, "gen2_state_dir", None),
+            harvest_jobs_path=config.harvest_jobs_path,
             clock=clock,
         )
         self._summaries = summary_store or SummaryStore(
@@ -195,6 +209,23 @@ class BoardStateStore:
             clock=clock,
             start_background=bool(config.harvest_jobs_path is not None),
         )
+        self._launcher = launcher_manager or LauncherManager(
+            jobs_path=getattr(config, "launcher_jobs_path", None),
+            plans_path=getattr(config, "launcher_plans_path", None),
+            views_path=getattr(config, "launcher_views_path", None),
+            templates_path=getattr(config, "launcher_templates_path", None),
+            alerts_path=getattr(config, "launcher_alerts_path", None),
+            kaggle_pool_path=getattr(config, "kaggle_pool_path", None),
+            kaggle_repo_dir=getattr(config, "kaggle_repo_dir", Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent")),
+            kaggle_tasks_dir=getattr(config, "kaggle_tasks_dir", Path.home() / ".local/state/gen2-tasks"),
+            kaggle_output_root=getattr(config, "kaggle_output_root", Path("/mnt/zt/disk4/rsi-competition-20261126")),
+            kaggle_memory_dir=getattr(config, "competition_memory_dir", None) or Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competitions"),
+            gen2_state_dir=getattr(config, "gen2_state_dir", None) or (Path.home() / ".local/state/gen2-host"),
+            darvin_repo_dir=getattr(config, "darvin_repo_dir", None) or Path("/mnt/disk1/zengzhitao/darvin-rsi"),
+            darvin_output_root=getattr(config, "darvin_output_root", Path("/mnt/zt/disk4/darvin-rsi")),
+            dr_health_url=getattr(config, "dr_health_url", "http://127.0.0.1:18795/health"),
+            clock=clock,
+        )
         self._mlebench = MleBenchCatalog(
             source_dir=config.mlebench_source_dir,
             data_dir=config.mlebench_data_dir,
@@ -214,6 +245,44 @@ class BoardStateStore:
         self._cockpit_available: bool = False
         self._cockpit_machines: List[Dict[str, Any]] = []
         self._cockpit_gpu_lookup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+
+        self._last_gen2_at: float = 0.0
+        self._gen2_runs: List[Dict[str, Any]] = []
+        self._last_lines_at: float = 0.0
+        self._darvin_line: Dict[str, Any] = {}
+        self._rsi_research_line: Dict[str, Any] = {}
+
+    def _effective_gen2_roots(self) -> List[str]:
+        out: List[str] = []
+        for r in list(self.config.roots or []) + list(getattr(self.config, "gen2_roots", []) or []):
+            if r and r not in out:
+                out.append(r)
+        return out
+
+    def _refresh_gen2_locked(self, now: float) -> List[Dict[str, Any]]:
+        if (now - self._last_gen2_at) >= self.config.disk_ttl_seconds or self._last_gen2_at == 0.0:
+            self._gen2_runs = load_gen2_runs(
+                self._effective_gen2_roots(),
+                state_dir=getattr(self.config, "gen2_state_dir", None),
+                now=now,
+            )
+            self._last_gen2_at = now
+        return list(self._gen2_runs)
+
+    def _refresh_lines_locked(self, now: float, gen2_runs: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if (now - self._last_lines_at) >= self.config.disk_ttl_seconds or self._last_lines_at == 0.0:
+            self._darvin_line = load_darvin_line(
+                repo_dir=getattr(self.config, "darvin_repo_dir", None),
+                run_dirs=list(getattr(self.config, "darvin_runs_dirs", []) or []),
+                gen2_runs=gen2_runs,
+                now=now,
+            )
+            self._rsi_research_line = load_rsi_research_line(
+                research_dir=getattr(self.config, "rsi_research_dir", None),
+                now=now,
+            )
+            self._last_lines_at = now
+        return dict(self._darvin_line), dict(self._rsi_research_line)
 
     def _refresh_discovery_locked(self, now: float) -> List[DiscoveredRun]:
         changed = False
@@ -419,7 +488,14 @@ class BoardStateStore:
                         "run_name": r.get("name"),
                         "competition": r.get("competition"),
                     }
-        for sched_p in (self.config.shared_gpu_sched_path, self.config.legacy_gpu_sched_path):
+        # Authoritative GPU scheduler: prefer shared_gpu_sched_path; fallback to legacy only if primary missing
+        primary_sched = self.config.shared_gpu_sched_path
+        sched_candidates = (
+            [primary_sched]
+            if primary_sched and primary_sched.is_file()
+            else ([self.config.legacy_gpu_sched_path] if self.config.legacy_gpu_sched_path else [])
+        )
+        for sched_p in sched_candidates:
             if not sched_p:
                 continue
             for w in parse_shared_gpu_waiters(str(sched_p), now=now):
@@ -431,9 +507,21 @@ class BoardStateStore:
             key=lambda x: (x.get("queued_epoch") or 0.0, str(x.get("job_id") or "")),
         )
 
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+            darvin_line, rsi_research_line = self._refresh_lines_locked(now, gen2_runs)
+            raw_machines = list(self._cockpit_machines)
+
+        gpu_leases = load_authoritative_gpu_leases(
+            self.config.shared_gpu_sched_path,
+            gen2_runs=gen2_runs,
+            now=now,
+        )
+        enriched_machines = enrich_gpu_machines_with_leases(raw_machines, gpu_leases, gen2_runs)
+
         all_harvest_jobs = self._harvest.list_jobs(limit=None)
         benchmarks, standings, sync_status = self._benchmarks.build_benchmarks(
-            all_runs, _ACTIVE_STATUSES, harvest_jobs=all_harvest_jobs
+            all_runs, _ACTIVE_STATUSES, harvest_jobs=all_harvest_jobs, gen2_runs=gen2_runs
         )
         deadline_alerts = detect_deadline_selection_anomalies(benchmarks, now=now)
         if deadline_alerts:
@@ -467,12 +555,16 @@ class BoardStateStore:
         with self._lock:
             run_dir_map = {rid: d.run_dir for rid, d in self._discovered_by_id.items()}
         comp_summaries, summary_status = self._summaries.get_snapshot(standings, all_runs, run_dir_map)
+        delivery_guard = build_unified_delivery_guard(benchmarks, gen2_runs, now=now)
+        gen2_active_count = sum(1 for r in gen2_runs if r.get("effective_status") == "running")
         return {
             "generated_at": now,
             "window": norm_window,
             "cockpit_gpu_available": self._cockpit_available,
             "summary": {
                 "active_count": len(active_runs),
+                "gen2_active_count": gen2_active_count,
+                "gen2_total_count": len(gen2_runs),
                 "critical_count": sum(1 for a in alerts if a.get("severity") == "critical"),
                 "warning_count": sum(1 for a in alerts if a.get("severity") == "warning"),
                 "live_critical_count": sum(1 for a in live_alerts if a.get("severity") == "critical"),
@@ -484,11 +576,14 @@ class BoardStateStore:
                 "active_cost_usd": active_cost_usd,
                 "gpu_allocations": sorted(gpu_alloc_set),
                 "gpu_waiters_count": len(gpu_waiters),
+                "gpu_leases_count": gpu_leases.get("active_count", 0),
             },
             "alerts": alerts,
             "runs": visible,
-            "gpu_machines": list(self._cockpit_machines),
+            "gen2_runs": gen2_runs,
+            "gpu_machines": enriched_machines,
             "gpu_waiters": gpu_waiters,
+            "gpu_leases": gpu_leases,
             "benchmarks": benchmarks,
             "standings": standings,
             "curated_groups": curated_groups,
@@ -497,9 +592,43 @@ class BoardStateStore:
             "harvest_submit_enabled": self._harvest.is_enabled(),
             "harvest_jobs": all_harvest_jobs[:30],
             "benchmark_sync": sync_status,
+            "delivery_guard": delivery_guard,
+            "lines": {
+                "darvin": darvin_line,
+                "rsi_research": rsi_research_line,
+            },
             "summaries": comp_summaries,
             "summary_status": summary_status,
         }
+
+    def get_lines(self) -> Dict[str, Any]:
+        now = self._clock()
+        all_runs = self._build_all_summaries(now, include_cockpit=False)
+        benchmarks, _, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+            darvin_line, rsi_research_line = self._refresh_lines_locked(now, gen2_runs)
+        gpu_leases = load_authoritative_gpu_leases(
+            self.config.shared_gpu_sched_path,
+            gen2_runs=gen2_runs,
+            now=now,
+        )
+        delivery_guard = build_unified_delivery_guard(benchmarks, gen2_runs, now=now)
+        return {
+            "generated_at": now,
+            "gen2_runs": gen2_runs,
+            "darvin": darvin_line,
+            "rsi_research": rsi_research_line,
+            "delivery_guard": delivery_guard,
+            "gpu_leases": gpu_leases,
+        }
+
+    def get_gen2_notes(self, run_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        return read_gen2_notes(
+            run_id,
+            self._effective_gen2_roots(),
+            state_dir=getattr(self.config, "gen2_state_dir", None),
+        )
 
     def get_competition_summary(self, competition: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
         now = self._clock()
@@ -590,6 +719,98 @@ class BoardStateStore:
             "jobs": self._harvest.list_jobs(),
         }
 
+    def _launcher_context(self, refresh_machines: bool = False) -> Tuple[List[Dict[str, Any]], bool, List[Dict[str, Any]]]:
+        now = self._clock()
+        with self._lock:
+            if refresh_machines:
+                self._last_cockpit_at = 0.0
+            self._refresh_cockpit_locked(now)
+            gen2_runs = self._refresh_gen2_locked(now)
+            machines = list(self._cockpit_machines)
+            cockpit_ok = bool(self._cockpit_available)
+        return machines, cockpit_ok, gen2_runs
+
+    def get_launcher_catalog(self, refresh_machines: bool = False) -> Dict[str, Any]:
+        machines, cockpit_ok, gen2_runs = self._launcher_context(refresh_machines=refresh_machines)
+        return self._launcher.get_catalog(
+            machines=machines,
+            cockpit_available=cockpit_ok,
+            gen2_runs=gen2_runs,
+            probe_dr=refresh_machines,
+        )
+
+    def preflight_launcher(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        machines, cockpit_ok, gen2_runs = self._launcher_context(refresh_machines=False)
+        return self._launcher.preflight(
+            payload,
+            machines=machines,
+            cockpit_available=cockpit_ok,
+            gen2_runs=gen2_runs,
+        )
+
+    def start_launcher(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        machines, cockpit_ok, gen2_runs = self._launcher_context(refresh_machines=False)
+        return self._launcher.start_run(
+            payload,
+            machines=machines,
+            cockpit_available=cockpit_ok,
+            gen2_runs=gen2_runs,
+        )
+
+    def get_launcher_jobs(self) -> Dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+        return self._launcher.get_jobs(gen2_runs=gen2_runs)
+
+    def send_launcher_note(
+        self,
+        *,
+        run_id: str,
+        text: str,
+        sender: str = "owner",
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        now = self._clock()
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+        return self._launcher.send_note(run_id=run_id, text=text, sender=sender, gen2_runs=gen2_runs)
+
+    def stop_launcher_run(
+        self,
+        *,
+        run_id: str,
+        confirm: bool,
+        reason: str = "owner_board_stop",
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        now = self._clock()
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+        return self._launcher.stop_run(run_id=run_id, confirm=confirm, reason=reason, gen2_runs=gen2_runs)
+
+    def get_launcher_views(self) -> Dict[str, Any]:
+        return self._launcher.get_views()
+
+    def save_launcher_view(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        return self._launcher.save_view(payload)
+
+    def delete_launcher_view(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        return self._launcher.delete_view(payload)
+
+    def get_launcher_templates(self) -> Dict[str, Any]:
+        return self._launcher.get_templates()
+
+    def save_launcher_template(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        return self._launcher.save_template(payload)
+
+    def delete_launcher_template(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        return self._launcher.delete_template(payload)
+
+    def get_launcher_alerts(self) -> Dict[str, Any]:
+        return self._launcher.get_alerts()
+
+    def mark_launcher_alerts_read(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        return self._launcher.mark_alerts_read(payload)
+
     def submit_harvest(
         self,
         *,
@@ -622,6 +843,21 @@ class BoardStateStore:
         filtered = self._filter_by_window(all_runs, norm_window, now, keep_active_and_critical=False)
         benchmarks, _, _ = self._benchmarks.build_benchmarks(all_runs, _ACTIVE_STATUSES)
         report = build_evolution_report(filtered, benchmarks, window=norm_window)
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+            darvin_line, rsi_research_line = self._refresh_lines_locked(now, gen2_runs)
+        report["gen2_runs"] = gen2_runs
+        report["lines_summary"] = {
+            "kaggle_board_count": sum(1 for b in benchmarks.values() if isinstance(b, dict) and b.get("group") == "board"),
+            "kaggle_gen1_runs": len(all_runs),
+            "gen2_runs_total": len(gen2_runs),
+            "gen2_runs_active": sum(1 for r in gen2_runs if r.get("effective_status") == "running"),
+            "darvin_boards": darvin_line.get("board_count", 0),
+            "darvin_jobs": sum(int(b.get("job_count") or 0) for b in (darvin_line.get("boards") or [])),
+            "darvin_succeeded": sum(int(b.get("succeeded_jobs") or 0) for b in (darvin_line.get("boards") or [])),
+            "rsi_research_campaigns": rsi_research_line.get("campaign_count", 0),
+            "rsi_firewall": rsi_research_line.get("firewall"),
+        }
         report["generated_at"] = now
         return report
 
