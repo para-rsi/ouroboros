@@ -104,8 +104,12 @@ def choose_worker_site(inventory, *, min_free_gib=16, gpu_count=1, gpu_model_all
                 continue
             if gpu_model_allowlist and not any(m.casefold() in model.casefold() for m in gpu_model_allowlist):
                 continue
-            if any(item.get('active') and item.get('host') == site.hostname and item.get('index') == index
-                   for item in reservations):
+            if any(
+                (item['active'] if 'active' in item else bool(item.get('slot_id') or item.get('status') in ('active', 'cleanup_unverified')))
+                and str(item.get('host') or '').lower() == site.hostname.lower()
+                and (item.get('index') == index or item.get('gpu_index') == index)
+                for item in reservations
+            ):
                 continue
             free_cards.append(index)
         if len(free_cards) >= gpu_count:
@@ -224,7 +228,9 @@ class HostHandoff:
                             or (self.gpu_model_allowlist and not any(
                                 m.casefold() in model.casefold() for m in self.gpu_model_allowlist))
                             or any(
-                                item.get('active') and item.get('host') == name and item.get('index') == index
+                                (item['active'] if 'active' in item else bool(item.get('slot_id') or item.get('status') in ('active', 'cleanup_unverified')))
+                                and str(item.get('host') or '').lower() == name.lower()
+                                and (item.get('index') == index or item.get('gpu_index') == index)
                                 for item in reservations)):
                         continue
                     targets.append(dict(target_host=name, target_gpu_index=index, gpu_model=row.get('model'),

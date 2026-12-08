@@ -2030,7 +2030,22 @@ def resolve_worker(worker, *, contract, gpu, ledger=None, probe=None):
     reservations = ()
     if ledger is not None:
         try:
-            reservations = tuple(ledger._load()["reservations"].values())
+            if hasattr(ledger, "snapshot"):
+                active_res, borrow_slots = ledger.snapshot()
+            else:
+                state = ledger._load()
+                active_res = [r for r in state.get("reservations", {}).values() if r.get("active")]
+                borrow_slots = list(state.get("borrow_slots", {}).values())
+            reservations = tuple(active_res) + tuple(
+                {
+                    **slot,
+                    "active": slot.get("active", True) is not False,
+                    "host": str(slot.get("host") or "").lower(),
+                    "index": slot.get("gpu_index", slot.get("index")),
+                    "uuid": slot.get("gpu_uuid", slot.get("uuid")),
+                }
+                for slot in borrow_slots
+            )
         except (OSError, ValueError):
             reservations = ()
     chosen = choose_worker_site(

@@ -158,7 +158,7 @@ def run(args, site, root):
         args.handoff = handoff if getattr(args, 'cluster_handoff', False) else None
         arrival = handoff.arrival(state.data['session_id'], policy.index) if resume else None
         try:
-            with GpuSwitch(policy.index, site.hostname, claim_idle=arrival is not None) as gpu, run_scratch(state.data['run_id']) as scratch:
+            with GpuSwitch(policy.index, site.hostname, claim_idle=arrival is not None, check_reservations=True) as gpu, run_scratch(state.data['run_id']) as scratch:
                 if arrival:
                     state.update(handoff_notice=handoff_notice(arrival))
                     handoff.path.unlink()

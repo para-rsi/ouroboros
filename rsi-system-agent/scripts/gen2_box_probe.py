@@ -21,12 +21,11 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from gen2_harness.cluster_probe import COCKPIT
-from gen2_harness.gpu_switch import IDLE_MIB, TargetBusy
 from gen2_harness.host_handoff import SITES, cockpit_probe
 from integrations.gen2_ops._host import read_object, write_object
 from integrations.gen2_ops.control_plane import gpu16_only
-from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore
+from integrations.gen2_thin._gpu import GpuContract, GpuLedger, IDLE_MIB, TargetBusy
 from integrations.gen2_thin.assets import Assets
 from integrations.gen2_thin.boundary import DISK4, LOCAL, SHARED_CUDA
 from integrations.gen2_thin.box import DEFAULT_IMAGE, VLLM_IMAGE, Docker, Limits

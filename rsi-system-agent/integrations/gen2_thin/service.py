@@ -717,9 +717,13 @@ class Host:
                 return 200, self.dispatch("gpu.cancel", payload)
             return 404, _structured_error("not_found", f"unknown endpoint {method} {path}", http_status=404)
         except ValueError as exc:
-            return 400, _structured_error("bad_request", str(exc), http_status=400)
+            return 400, _structured_error(
+                "bad_request", mask_sensitive_paths(str(exc), private_roots=(self.private,)), http_status=400
+            )
         except PermissionError as exc:
-            return 403, _structured_error("forbidden", str(exc), http_status=403)
+            return 403, _structured_error(
+                "forbidden", mask_sensitive_paths(str(exc), private_roots=(self.private,)), http_status=403
+            )
 
 
 class HostRequest(StreamRequestHandler):
@@ -748,7 +752,11 @@ class HostRequest(StreamRequestHandler):
                 body_obj = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
             code, payload = self.server.host.http_dispatch(method, target, body_obj)
         except (OSError, ValueError, TypeError) as exc:
-            code, payload = 400, _structured_error("invalid_http_request", str(exc), http_status=400)
+            code, payload = 400, _structured_error(
+                "invalid_http_request",
+                mask_sensitive_paths(str(exc), private_roots=(self.server.host.private,)),
+                http_status=400,
+            )
         except Exception as exc:
             self.server.host.errors[f"http:{type(exc).__name__}"] += 1
             code, payload = 500, _structured_error("internal_error", type(exc).__name__, http_status=500)
@@ -787,7 +795,8 @@ class HostRequest(StreamRequestHandler):
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             name = f"{op[:80]}:{type(error).__name__}"
             self.server.host.errors[name] += 1
-            msg = str(error) if isinstance(error, (ValueError, PermissionError)) and not isinstance(error, UnicodeError) else type(error).__name__
+            raw_msg = str(error) if isinstance(error, (ValueError, PermissionError)) and not isinstance(error, UnicodeError) else type(error).__name__
+            msg = mask_sensitive_paths(raw_msg, private_roots=(self.server.host.private,))
             http_status = 403 if isinstance(error, PermissionError) else 400
             result = _structured_error(type(error).__name__, msg, http_status=http_status)
         except Exception as error:

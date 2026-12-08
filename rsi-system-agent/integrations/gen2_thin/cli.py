@@ -22,12 +22,14 @@ def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
         sock.sendall(payload + b"\n")
         with sock.makefile("rb") as stream:
             raw = stream.readline(4 * 1024 * 1024)
-            if not raw:
-                raise OSError("empty response from host socket")
-            try:
-                result = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise OSError(f"invalid JSON from host socket: {exc}") from None
+    if not raw:
+        raise OSError("empty response from host socket")
+    try:
+        result = json.loads(raw)
+    except ValueError as exc:
+        raise OSError(f"invalid JSON from host socket: {exc}") from None
+    if not isinstance(result, dict):
+        raise OSError(f"invalid response from host socket: expected JSON object, got {type(result).__name__}")
     if raise_on_error and ("error" in result or result.get("ok") is False):
         raise ValueError(result.get("error") or result.get("message") or result.get("error_code") or "host error")
     return result
@@ -112,11 +114,13 @@ def _split_csv_list(items):
 def _send_cancel_with_retry(job_id, sock_path, *, attempts=3, backoff=0.2):
     for i in range(attempts):
         try:
-            call("gpu.cancel", {"job_id": job_id}, path=sock_path, raise_on_error=False)
-            return True
+            resp = call("gpu.cancel", {"job_id": job_id}, path=sock_path, raise_on_error=False)
+            if resp.get("ok") is True:
+                return True
         except OSError:
-            if i + 1 < attempts:
-                time.sleep(backoff)
+            pass
+        if i + 1 < attempts:
+            time.sleep(backoff)
     return False
 
 
@@ -180,9 +184,13 @@ def _run_and_wait_gpu_job(args, sock_path, *, detach=False, poll_interval=0.4):
                 cancel_requested[0] = True
                 continue
             except OSError as error:
+                if last_char != "\n":
+                    sys.stdout.write("\n")
                 print(json.dumps({"ok": False, "error_code": "host_socket_error", "message": str(error)}, ensure_ascii=False))
                 return 130 if cancel_requested[0] else 1
             if "state" not in result:
+                if last_char != "\n":
+                    sys.stdout.write("\n")
                 print(json.dumps(result, ensure_ascii=False))
                 return 130 if cancel_requested[0] else 1
             chunk = result.get("log_chunk") or ""
@@ -205,16 +213,35 @@ def _run_and_wait_gpu_job(args, sock_path, *, detach=False, poll_interval=0.4):
                             path=sock_path,
                             raise_on_error=False,
                         )
-                    except OSError:
-                        break
+                    except OSError as error:
+                        if last_char != "\n":
+                            sys.stdout.write("\n")
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "job_id": job_id,
+                                    "error_code": "host_socket_error",
+                                    "message": str(error),
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 130 if cancel_requested[0] else 1
+                    if "state" not in more:
+                        if last_char != "\n":
+                            sys.stdout.write("\n")
+                        print(json.dumps(more, ensure_ascii=False))
+                        return 130 if cancel_requested[0] else 1
                     tail = more.get("log_chunk") or ""
+                    if tail:
+                        sys.stdout.write(tail)
+                        sys.stdout.flush()
+                        last_char = tail[-1]
+                        offset = int(more.get("next_log_offset", offset + len(tail)))
+                    result = more
                     if not tail:
                         break
-                    sys.stdout.write(tail)
-                    sys.stdout.flush()
-                    last_char = tail[-1]
-                    offset = int(more.get("next_log_offset", offset + len(tail)))
-                    result = more
                 break
             time.sleep(poll_interval)
     finally:

@@ -161,13 +161,24 @@ class GpuLedger:
         if any(
             row.get("active")
             and str(row.get("host") or "").lower() == host_l
-            and (row.get("index") == card.index or row.get("uuid") == card.uuid)
+            and (
+                row.get("index") == card.index
+                or row.get("gpu_index") == card.index
+                or row.get("uuid") == card.uuid
+                or row.get("gpu_uuid") == card.uuid
+            )
             for row in state["reservations"].values()
         ):
             return True
         return any(
-            str(row.get("host") or "").lower() == host_l
-            and (row.get("gpu_index") == card.index or row.get("gpu_uuid") == card.uuid)
+            row.get("active", True) is not False
+            and str(row.get("host") or "").lower() == host_l
+            and (
+                row.get("gpu_index") == card.index
+                or row.get("index") == card.index
+                or row.get("gpu_uuid") == card.uuid
+                or row.get("uuid") == card.uuid
+            )
             for row in state.get("borrow_slots", {}).values()
         )
 

@@ -36,17 +36,34 @@ class GpuLedger:
         self.clock = clock
 
     def _load(self):
-        state = read_object(self.path, 'global GPU scheduler state') if self.path.exists() else {'reservations': {}}
+        if not self.path.exists():
+            return {'reservations': {}, 'borrow_slots': {}}
+        state = read_object(self.path, 'global GPU scheduler state')
         if not isinstance(state.get('reservations'), dict) or any(
                 not isinstance(row, dict) for row in state['reservations'].values()):
             raise ValueError('invalid global GPU reservations')
+        borrow = state.get('borrow_slots')
+        if borrow is None:
+            state['borrow_slots'] = {}
+        elif not isinstance(borrow, dict) or any(not isinstance(row, dict) for row in borrow.values()):
+            raise ValueError('invalid global GPU borrow slots')
         return state
 
     @staticmethod
     def _taken(state, host, card):
-        return any(row.get('active') and row.get('host') == host
-                   and (row.get('index') == card.index or row.get('uuid') == card.uuid)
-                   for row in state['reservations'].values())
+        host_l = str(host).lower()
+        if any(row.get('active') and str(row.get('host') or '').lower() == host_l
+               and (row.get('index') == card.index or row.get('gpu_index') == card.index
+                    or row.get('uuid') == card.uuid or row.get('gpu_uuid') == card.uuid)
+               for row in state['reservations'].values()):
+            return True
+        return any(
+            row.get('active', True) is not False
+            and str(row.get('host') or '').lower() == host_l
+            and (row.get('gpu_index') == card.index or row.get('index') == card.index
+                 or row.get('gpu_uuid') == card.uuid or row.get('uuid') == card.uuid)
+            for row in state.get('borrow_slots', {}).values()
+        )
 
     def available(self, host, cards, contract):
         with locked(self.path.with_suffix('.lock')):

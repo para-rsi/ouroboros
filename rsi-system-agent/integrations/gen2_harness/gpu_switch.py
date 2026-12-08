@@ -71,13 +71,15 @@ class TargetBusy(ValueError):
 
 
 class GpuSwitch:
-    def __init__(self, index, hostname, *, leases=None, scheduler=None, claim_idle=False, min_free_mib=MIN_FREE_MIB):
+    def __init__(self, index, hostname, *, leases=None, scheduler=None, claim_idle=False,
+                 check_reservations=False, min_free_mib=MIN_FREE_MIB):
         self.index, self.hostname = index, hostname
         self.leases = leases if leases is not None else Path(os.getenv('RSI_GPU_LEASES_DIR') or LEASES)
         self.scheduler = scheduler if scheduler is not None else Path(os.getenv('GPU_SCHED_STATE') or SCHEDULER)
         self.mutex = Lock()
         self.current = self.pending = None
         self.claim_idle = claim_idle
+        self.check_reservations = check_reservations
         self.min_free_mib = int(min_free_mib)
         allow = os.getenv('RSI_GPU_ALLOWED_INDICES')
         self.allowed = {int(index) for index in allow.split(',')} if allow else None
@@ -101,7 +103,7 @@ class GpuSwitch:
             try:
                 self.current = self._lock(self.index)
             except BlockingIOError:
-                if self.claim_idle:
+                if self.claim_idle or self.check_reservations:
                     raise TargetBusy('Target GPU lease is already held') from None
                 raise
             if self.claim_idle:
@@ -114,6 +116,23 @@ class GpuSwitch:
                 except BaseException:
                     os.close(self.current)
                     raise
+            elif self.check_reservations:
+                try:
+                    reservations = self._reservations()
+                    if reservations is None or self._is_reserved(self.index, reservations):
+                        raise TargetBusy('Target GPU is reserved in global scheduler')
+                    if any(
+                        self._row_matches_host(row)
+                        and row.get('index') is None and row.get('gpu_index') is None
+                        and (row.get('uuid') is not None or row.get('gpu_uuid') is not None)
+                        for row in reservations
+                    ):
+                        card = card_inventory().get(self.index)
+                        if card is not None and self._is_reserved(self.index, reservations, uuid=card.uuid):
+                            raise TargetBusy('Target GPU is reserved in global scheduler')
+                except BaseException:
+                    os.close(self.current)
+                    raise
         return self
 
     def __exit__(self, *_):
@@ -122,17 +141,52 @@ class GpuSwitch:
         if self.current is not None:
             os.close(self.current)
 
+    @staticmethod
+    def _row_is_active(row):
+        if 'active' in row:
+            return bool(row['active'])
+        return bool(row.get('slot_id') or row.get('status') in ('active', 'cleanup_unverified'))
+
+    def _row_matches_host(self, row):
+        return self._row_is_active(row) and str(row.get('host') or '').lower() == str(self.hostname).lower()
+
+    def _is_reserved(self, index, rows, *, uuid=None):
+        return any(
+            self._row_matches_host(row) and (
+                row.get('index') == index
+                or row.get('gpu_index') == index
+                or (uuid is not None and (row.get('uuid') == uuid or row.get('gpu_uuid') == uuid))
+            )
+            for row in rows
+        )
+
     def _unreserved(self, card, rows):
         return ((self.allowed is None or card.index in self.allowed) and card.free_mib >= self._required_free_mib(card)
-                and card.foreign_mib < IDLE_MIB and not any(
-                    row.get('active') and row.get('host') == self.hostname and
-                    (row.get('index') == card.index or row.get('uuid') == card.uuid) for row in rows))
+                and card.foreign_mib < IDLE_MIB and not self._is_reserved(card.index, rows, uuid=card.uuid))
 
     def _reservations(self):
         try:
-            rows = json.loads(self.scheduler.read_bytes())['reservations']
-            if isinstance(rows, dict) and all(isinstance(row, dict) for row in rows.values()):
-                return tuple(rows.values())
+            state = json.loads(self.scheduler.read_bytes())
+            rows = state['reservations']
+            if not (isinstance(rows, dict) and all(isinstance(row, dict) for row in rows.values())):
+                return None
+            borrow = state.get('borrow_slots')
+            if borrow is None:
+                borrow_rows = ()
+            elif isinstance(borrow, dict) and all(isinstance(row, dict) for row in borrow.values()):
+                borrow_rows = tuple(
+                    {
+                        **row,
+                        'active': row.get('active', True) is not False,
+                        'host': str(row.get('host') or '').lower(),
+                        'index': row.get('gpu_index', row.get('index')),
+                        'uuid': row.get('gpu_uuid', row.get('uuid')),
+                    }
+                    for row in borrow.values()
+                )
+            else:
+                return None
+            return tuple(rows.values()) + borrow_rows
         except FileNotFoundError:
             if not os.getenv('GPU_SCHED_STATE'):
                 return ()
