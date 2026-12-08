@@ -95,10 +95,11 @@ def auth_preflight(
 
 
 _REMOTE_SOCKET_DIR_RE = re.compile(r"/tmp/gen2-box\.[A-Za-z0-9]{8}")
+_MAX_PENDING_CLEANUP = 16
 
 
 class _ReverseSocketTunnel:
-    """Callable streamlocal tunnel handle with safe teardown and rebuild."""
+    """Callable streamlocal tunnel handle with safe teardown, bounded cleanup retry, and deadline-clamped rebuild."""
 
     def __init__(self, local_directory: Path, ssh):
         self.local_directory = Path(local_directory)
@@ -115,6 +116,11 @@ class _ReverseSocketTunnel:
         self.socket_names: tuple[str, ...] = ()
         self._tunnel = None
         self._open = False
+        self._pending_cleanup: list[Path] = []
+
+    @property
+    def pending_cleanup(self) -> tuple[Path, ...]:
+        return tuple(self._pending_cleanup)
 
     def __call__(self) -> bool:
         if not self.ssh:
@@ -126,7 +132,7 @@ class _ReverseSocketTunnel:
         return self._tunnel is not None and self._tunnel.poll() is None
 
     @staticmethod
-    def _terminate_tunnel(proc) -> None:
+    def _terminate_tunnel(proc, *, wait_timeout: float = 5.0) -> None:
         if proc is None:
             return
         if proc.poll() is None:
@@ -135,32 +141,67 @@ class _ReverseSocketTunnel:
             except OSError:
                 pass
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=max(0.1, float(wait_timeout)))
             except subprocess.TimeoutExpired:
                 try:
                     proc.kill()
                 except OSError:
                     pass
-                proc.wait()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
-    def _remove_remote_folder(self, folder: Path | None) -> None:
+    def _record_pending_cleanup(self, folder: Path | None) -> None:
         if not self.ssh or folder is None:
             return
-        if not _REMOTE_SOCKET_DIR_RE.fullmatch(str(folder)):
+        folder_path = Path(folder)
+        if not _REMOTE_SOCKET_DIR_RE.fullmatch(str(folder_path)):
             return
+        if folder_path in self._pending_cleanup:
+            return
+        self._pending_cleanup.append(folder_path)
+        if len(self._pending_cleanup) > _MAX_PENDING_CLEANUP:
+            del self._pending_cleanup[: len(self._pending_cleanup) - _MAX_PENDING_CLEANUP]
+
+    def _remove_remote_folder(self, folder: Path | None, *, timeout: float = 8.0) -> bool:
+        if not self.ssh or folder is None:
+            return True
+        if not _REMOTE_SOCKET_DIR_RE.fullmatch(str(folder)):
+            return True
         cleanup = shlex.join(["rm", "-rf", "--", str(folder)])
         try:
-            subprocess.run(
+            res = subprocess.run(
                 [*self._command, cleanup],
                 stdin=subprocess.DEVNULL,
-                timeout=8,
+                timeout=max(0.1, float(timeout)),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            return res.returncode == 0
         except (OSError, subprocess.SubprocessError):
-            pass
+            return False
 
-    def _open_fresh(self) -> Path:
+    def _flush_pending_cleanup(self, *, timeout: float = 8.0, max_attempts: int = 4) -> None:
+        if not self.ssh or not self._pending_cleanup:
+            return
+        budget_end = time.monotonic() + max(0.2, float(timeout))
+        attempts = 0
+        for folder in list(self._pending_cleanup):
+            if attempts >= max_attempts:
+                break
+            remaining = budget_end - time.monotonic()
+            if remaining <= 0.05:
+                break
+            attempts += 1
+            if self._remove_remote_folder(folder, timeout=min(4.0, remaining)):
+                if folder in self._pending_cleanup:
+                    self._pending_cleanup.remove(folder)
+            else:
+                # Stop flushing on first transport/rm failure; remaining dirs stay queued.
+                break
+
+    def _open_fresh(self, *, timeout: float | None = None) -> Path:
         if not self.ssh:
             self.folder = self.local_directory
             self.socket_names = tuple(p.name for p in sorted(self.local_directory.glob("*.sock")))
@@ -168,11 +209,16 @@ class _ReverseSocketTunnel:
             self._open = True
             return self.folder
 
+        deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("tunnel rebuild deadline exceeded")
+
+        mktemp_timeout = 15.0 if deadline is None else min(15.0, max(0.1, deadline - time.monotonic()))
         folder = Path(
             subprocess.check_output(
                 [*self._command, "umask 077 && mktemp -d /tmp/gen2-box.XXXXXXXX"],
                 stdin=subprocess.DEVNULL,
-                timeout=15,
+                timeout=mktemp_timeout,
                 text=True,
             ).strip()
         )
@@ -182,13 +228,20 @@ class _ReverseSocketTunnel:
         names = tuple(p.name for p in sockets)
         if not sockets:
             if self.socket_names:
-                self._remove_remote_folder(folder)
+                if not self._remove_remote_folder(folder):
+                    self._record_pending_cleanup(folder)
                 raise RuntimeError("local control sockets disappeared before tunnel rebuild")
             self.folder = folder
             self.socket_names = ()
             self._tunnel = None
             self._open = True
+            self._flush_pending_cleanup(timeout=4.0 if deadline is None else max(0.2, min(4.0, deadline - time.monotonic())))
             return folder
+
+        if deadline is not None and time.monotonic() >= deadline:
+            if not self._remove_remote_folder(folder, timeout=1.0):
+                self._record_pending_cleanup(folder)
+            raise TimeoutError("tunnel rebuild deadline exceeded")
 
         forwards: list[str] = []
         for path in sockets:
@@ -208,42 +261,79 @@ class _ReverseSocketTunnel:
                 ],
                 stdin=subprocess.DEVNULL,
             )
-            until = time.monotonic() + 12
+            until = time.monotonic() + 12.0
+            if deadline is not None:
+                until = min(until, deadline)
             ready = " && ".join(f"test -S {shlex.quote(str(folder / path.name))}" for path in sockets)
             while tunnel.poll() is None and time.monotonic() < until:
-                if subprocess.run([*self._command, ready], stdin=subprocess.DEVNULL, timeout=6).returncode == 0:
+                probe_timeout = min(6.0, max(0.1, until - time.monotonic()))
+                if subprocess.run([*self._command, ready], stdin=subprocess.DEVNULL, timeout=probe_timeout).returncode == 0:
                     break
-                time.sleep(0.25)
+                sleep_for = min(0.25, max(0.0, until - time.monotonic()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
             else:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("tunnel rebuild deadline exceeded")
                 raise RuntimeError("box control tunnel failed")
         except BaseException:
             try:
-                self._terminate_tunnel(tunnel)
+                self._terminate_tunnel(tunnel, wait_timeout=2.0 if deadline is not None else 5.0)
             finally:
-                self._remove_remote_folder(folder)
+                rm_to = 2.0 if deadline is not None else 8.0
+                if not self._remove_remote_folder(folder, timeout=rm_to):
+                    self._record_pending_cleanup(folder)
             raise
 
         self.folder = folder
         self.socket_names = names
         self._tunnel = tunnel
         self._open = True
+        if self._pending_cleanup:
+            if deadline is None:
+                self._flush_pending_cleanup(timeout=4.0)
+            else:
+                rem = deadline - time.monotonic()
+                if rem > 1.0:
+                    self._flush_pending_cleanup(timeout=min(4.0, rem * 0.25))
         return folder
 
-    def close(self) -> None:
+    def close(self, *, rm_timeout: float = 8.0, wait_timeout: float = 5.0, flush_pending: bool = True) -> None:
         proc = self._tunnel
         folder = self.folder if self.ssh and self._open else None
         self._tunnel = None
         self._open = False
         try:
-            self._terminate_tunnel(proc)
+            self._terminate_tunnel(proc, wait_timeout=wait_timeout)
         finally:
-            self._remove_remote_folder(folder)
+            folder_removed = True
+            if folder is not None:
+                folder_removed = self._remove_remote_folder(folder, timeout=rm_timeout)
+                if not folder_removed:
+                    self._record_pending_cleanup(folder)
+            if flush_pending and folder_removed and self._pending_cleanup:
+                self._flush_pending_cleanup(timeout=rm_timeout)
 
-    def rebuild(self) -> Path:
+    def rebuild(self, *, timeout: float | None = None) -> Path:
         if not self.ssh:
+            return self._open_fresh(timeout=timeout)
+        deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+        if deadline is None:
+            self.close(flush_pending=False)
             return self._open_fresh()
-        self.close()
-        return self._open_fresh()
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            self.close(rm_timeout=1.0, wait_timeout=0.5, flush_pending=False)
+            raise TimeoutError("tunnel rebuild deadline exceeded")
+        self.close(
+            rm_timeout=min(4.0, max(0.2, rem * 0.25)),
+            wait_timeout=min(2.0, max(0.2, rem * 0.2)),
+            flush_pending=False,
+        )
+        rem_after = deadline - time.monotonic()
+        if rem_after <= 0.0:
+            raise TimeoutError("tunnel rebuild deadline exceeded")
+        return self._open_fresh(timeout=rem_after)
 
 
 @contextmanager

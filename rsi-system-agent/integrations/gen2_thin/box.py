@@ -9,7 +9,7 @@ import shlex
 import subprocess
 
 from ._gpu import Card
-from ._host import redact_text
+from ._host import mask_sensitive_paths, redact_text
 
 from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
 
@@ -26,6 +26,7 @@ def _sanitize_docker_output(value: object, *, max_len: int = 400) -> str:
         return ""
     text = value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else str(value)
     text = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", text))
+    text = mask_sensitive_paths(text)
     return redact_text(text, max_len=max_len)
 
 

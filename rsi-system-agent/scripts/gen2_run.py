@@ -341,6 +341,71 @@ def _verify_container_stopped_and_removed(docker, container_name: str | None) ->
     return _probe_container_removed(docker, container_name) == "removed"
 
 
+def _finalize_outer_container_cleanup(
+    *,
+    docker,
+    ledger,
+    state_path: Path,
+    runner,
+    host,
+    run_name: str,
+    worker_host: str,
+    consumer_alive: bool,
+) -> dict | None:
+    """Verify container removal on exit, release any active GPU lease before clearing identity, and persist RUN.json."""
+    cname = getattr(runner, "name", None) or getattr(host, "container", None)
+    saved_state = {}
+    if state_path.is_file():
+        with suppress(Exception):
+            saved_state = read_object(state_path, "thin run state")
+    target_container = cname or saved_state.get("container_name") or saved_state.get("container_id")
+    cleaned = _verify_container_stopped_and_removed(docker, target_container)
+
+    lease = getattr(runner, "lease", None) or getattr(host, "lease", None) or saved_state.get("lease")
+    lookup_name = cname or saved_state.get("container_name")
+    if lease is None and ledger is not None and lookup_name:
+        with suppress(Exception):
+            lease = ledger.for_container(saved_state.get("host") or worker_host, run_name, lookup_name)
+
+    lease_released = True
+    if lease and ledger is not None:
+        if cleaned:
+            inspect_fn = (
+                docker.inspect
+                if callable(getattr(docker, "inspect", None))
+                else (lambda cid: _probe_container_removed(docker, cid))
+            )
+            release_reason = str(saved_state.get("research_stop") or "outer_cleanup_verified")
+            try:
+                lease_released = bool(ledger.release_container(lease, inspect_fn, reason=release_reason))
+            except Exception:
+                lease_released = False
+            if lease_released:
+                if runner is not None:
+                    runner.lease = None
+                if host is not None:
+                    host.lease = None
+        else:
+            lease_released = False
+
+    if not consumer_alive and state_path.is_file():
+        state = read_object(state_path, "thin run state")
+        box_stopped = bool(cleaned and lease_released) if target_container else bool(state.get("box_stopped", True))
+        updated = {
+            **state,
+            "box_stopped": box_stopped,
+            "container_name": None if box_stopped else (cname or state.get("container_name")),
+            "container_id": None if box_stopped else state.get("container_id"),
+            "lease": None if (box_stopped and lease_released) else (lease or state.get("lease")),
+            "writer_exited_at": time.time(),
+        }
+        if box_stopped and state.get("cleanup_error"):
+            updated["cleanup_verified_by_outer"] = True
+        write_object(state_path, updated)
+        return updated
+    return None
+
+
 def render_run_opening(
     *,
     rules,
@@ -2561,26 +2626,16 @@ def _run_impl(args, *, stop_event: Event):
             join_timeout = 10.0 if stop_event.is_set() else platform_consumer_join_timeout(bridge)
             submissions.stopped.set()
             consumer.join(timeout=join_timeout)
-            cname = getattr(runner, "name", None) or getattr(host, "container", None)
-            saved_state = {}
-            if state_path.is_file():
-                with suppress(Exception):
-                    saved_state = read_object(state_path, "thin run state")
-            target_container = cname or saved_state.get("container_name") or saved_state.get("container_id")
-            cleaned = _verify_container_stopped_and_removed(docker, target_container)
-            if not consumer.is_alive() and state_path.is_file():
-                state = read_object(state_path, "thin run state")
-                box_stopped = bool(cleaned) if target_container else bool(state.get("box_stopped", True))
-                write_object(
-                    state_path,
-                    {
-                        **state,
-                        "box_stopped": box_stopped,
-                        "container_name": None if box_stopped else (cname or state.get("container_name")),
-                        "container_id": None if box_stopped else state.get("container_id"),
-                        "writer_exited_at": time.time(),
-                    },
-                )
+            _finalize_outer_container_cleanup(
+                docker=docker,
+                ledger=ledger,
+                state_path=state_path,
+                runner=runner,
+                host=host,
+                run_name=run.name,
+                worker_host=args.worker,
+                consumer_alive=consumer.is_alive(),
+            )
 
 
 def preflight_only(args, *, clock=time.time) -> dict:

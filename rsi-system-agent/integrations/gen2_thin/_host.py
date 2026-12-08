@@ -95,6 +95,44 @@ def write_object(path: Path, value: dict) -> None:
         temp.unlink(missing_ok=True)
 
 
+_DEFAULT_PRIVATE_PATH_PATTERNS = (
+    re.compile(r"/mnt/zt/local/gen2-(?:private|traffic-frozen)(?:/[^\s'\",;:\])}]+)?"),
+    re.compile(r"(?:(?:/[^\s'\",;:\])}]+)?|~)/\.config/kaggle(?:/[^\s'\",;:\])}]+)?"),
+)
+_DOCKER_CONFIG_PATH_RE = re.compile(
+    r"(?:(?:/[^\s'\",;:\])}]+)?|~)?/\.docker(?:/[^\s'\",;:\])}]+)?"
+    r"|(?:/[^\s'\",;:\])}]+)?/docker[-_]?config[^\s'\",;:\])}]*\.json"
+)
+_DOCKER_CONFIG_ENV_RE = re.compile(r"(?i)\b(DOCKER_CONFIG\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+
+
+def mask_sensitive_paths(value: object, *, private_roots=()) -> str:
+    """Mask known Host private roots and Docker credential config paths while preserving /tmp/gen2-box.*."""
+    cleaned = "" if value is None else str(value)
+    if not cleaned:
+        return ""
+    roots: set[str] = set()
+    for root in private_roots or ():
+        if not root:
+            continue
+        raw = str(root).rstrip("/")
+        if raw and raw != "/":
+            roots.add(raw)
+        try:
+            resolved = str(Path(root).resolve()).rstrip("/")
+            if resolved and resolved != "/":
+                roots.add(resolved)
+        except OSError:
+            pass
+    for root in sorted(roots, key=len, reverse=True):
+        cleaned = re.sub(re.escape(root) + r"(?:/[^\s'\",;:\])}]+)?", "[host-private]", cleaned)
+    for pattern in _DEFAULT_PRIVATE_PATH_PATTERNS:
+        cleaned = pattern.sub("[host-private]", cleaned)
+    cleaned = _DOCKER_CONFIG_ENV_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _DOCKER_CONFIG_PATH_RE.sub("[docker-config]", cleaned)
+    return cleaned
+
+
 def redact_text(value: object, *, max_len: int | None = None) -> str:
     """Strip common credential shapes, normalize whitespace, and optionally truncate."""
     cleaned = "" if value is None else str(value)

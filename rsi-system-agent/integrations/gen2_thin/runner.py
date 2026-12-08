@@ -2,6 +2,7 @@
 
 from contextlib import suppress
 from hashlib import sha256
+import inspect
 import json
 from math import isfinite
 from pathlib import Path
@@ -15,7 +16,7 @@ import time
 from uuid import uuid4
 
 from . import __version__
-from ._host import read_object, write_object
+from ._host import mask_sensitive_paths, read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
 from .executor import pi_extensions_sha256
@@ -26,12 +27,72 @@ DEFAULT_TUNNEL_REBUILD_LIMIT = 3
 _DEFAULT_REMOTE_SOCKETS = ("host.sock", "model.sock")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 
 
-def _format_error_detail(error: BaseException, *, max_len: int = 500) -> str:
-    raw = _CTRL_RE.sub(" ", _ANSI_RE.sub(" ", str(error)))
-    msg = sanitize_line(raw, max_len=max_len)
+class _LoopAbort(Exception):
+    """Internal control-flow signal when research deadline or owner stop interrupts container start."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _CreateTunnelLost(Exception):
+    """Internal signal that docker create failed due to an unhealthy remote socket tunnel."""
+
+    def __init__(self, detail: str):
+        super().__init__(detail)
+        self.detail = detail
+
+
+class _TunnelRecoveryStopped(RuntimeError):
+    """Raised when a confirmed tunnel/socket fault cannot be recovered (limit/unavailable/rebuild failed)."""
+
+    def __init__(self, detail: str, *, reason: str = "control_tunnel_lost"):
+        super().__init__(detail)
+        self.detail = detail
+        self.reason = reason
+
+
+def _subprocess_op_label(cmd: object) -> str:
+    if isinstance(cmd, (list, tuple)) and cmd:
+        tokens = [str(item) for item in cmd]
+        for idx, tok in enumerate(tokens):
+            if Path(tok).name == "docker":
+                if idx + 1 < len(tokens) and _SAFE_TOKEN_RE.fullmatch(tokens[idx + 1]):
+                    return f"docker {tokens[idx + 1]}"
+                return "docker"
+        head = Path(tokens[0]).name
+        if _SAFE_TOKEN_RE.fullmatch(head):
+            return head
+    return "subprocess"
+
+
+def _format_error_detail(error: BaseException, *, max_len: int = 500, private_roots=()) -> str:
     prefix = type(error).__name__
+    if isinstance(error, subprocess.TimeoutExpired):
+        op = _subprocess_op_label(getattr(error, "cmd", None))
+        timeout_val = getattr(error, "timeout", None)
+        if isinstance(timeout_val, (int, float)):
+            return f"{prefix}: {op} timed out after {timeout_val:g}s"
+        return f"{prefix}: {op} timed out"
+    if isinstance(error, subprocess.CalledProcessError):
+        op = _subprocess_op_label(getattr(error, "cmd", None))
+        rc = getattr(error, "returncode", "?")
+        base = f"{prefix}: {op} failed with exit code {rc}"
+        err_out = getattr(error, "stderr", None) or getattr(error, "output", None)
+        if isinstance(err_out, (bytes, bytearray)):
+            err_out = err_out.decode("utf-8", errors="replace")
+        if isinstance(err_out, str) and err_out.strip():
+            cleaned = mask_sensitive_paths(_CTRL_RE.sub(" ", _ANSI_RE.sub(" ", err_out)), private_roots=private_roots)
+            msg = sanitize_line(cleaned, max_len=max(64, max_len - len(base) - 2))
+            if msg:
+                combined = f"{base}: {msg}"
+                return combined if len(combined) <= max_len else combined[: max_len - 3].rstrip() + "..."
+        return base
+    raw = mask_sensitive_paths(_CTRL_RE.sub(" ", _ANSI_RE.sub(" ", str(error))), private_roots=private_roots)
+    msg = sanitize_line(raw, max_len=max_len)
     if not msg:
         return prefix
     combined = f"{prefix}: {msg}"
@@ -439,50 +500,101 @@ class Runner:
             or getattr(self.host, "gpu_borrow_mode", None) == "cpu_dynamic_borrow"
         )
 
+    def _private_roots(self) -> tuple:
+        priv = getattr(self.host, "private", None)
+        return (priv,) if priv else ()
+
+    def _remaining_budget(self) -> float:
+        return max(0.0, float(self.host.deadline) - time.time())
+
+    def _check_stop_or_deadline(self) -> str | None:
+        if self._is_stop_requested():
+            return "owner_stop_requested"
+        if time.time() >= self.host.deadline:
+            return "research_deadline"
+        return None
+
     def _expected_remote_sockets(self) -> tuple[str, ...]:
         names = getattr(self.tunnel_up, "socket_names", None)
         if names is not None:
             return tuple(str(name) for name in names if name)
         return _DEFAULT_REMOTE_SOCKETS
 
-    def _remote_sockets_healthy(self) -> tuple[bool, str]:
+    def _remote_sockets_healthy(self, *, timeout: float | None = None) -> tuple[bool, str]:
         if not self.tunnel_up():
             return False, "tunnel_process_down"
         if not getattr(self.docker, "ssh", None):
             return True, "local"
         if not self.sockets:
             return False, "missing_socket_dir"
+        probe_timeout = 8.0 if timeout is None else min(8.0, max(0.0, float(timeout)))
+        if timeout is not None and probe_timeout <= 0.0:
+            return False, "deadline_exceeded"
         sock_dir = Path(self.sockets)
         checks = [f"test -d {shlex.quote(str(sock_dir))}"]
         for name in self._expected_remote_sockets():
             checks.append(f"test -S {shlex.quote(str(sock_dir / name))}")
         probe = " && ".join(checks)
         try:
-            res = self.docker.read(("sh", "-c", probe), timeout=8)
+            res = self.docker.read(("sh", "-c", probe), timeout=max(0.1, probe_timeout))
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"remote_probe_error:{type(exc).__name__}"
+        if res.returncode == 255:
+            return False, "ssh_transport_error:rc=255"
         if res.returncode != 0:
             return False, f"remote_sockets_missing:{sock_dir}"
         return True, "ok"
 
+    def _invoke_rebuild_sockets(self, timeout: float | None):
+        if timeout is not None:
+            try:
+                params = inspect.signature(self.rebuild_sockets).parameters
+                accepts_timeout = "timeout" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_timeout = False
+            if accepts_timeout:
+                return self.rebuild_sockets(timeout=timeout)
+        return self.rebuild_sockets()
+
     def _rebuild_remote_sockets(self, *, trigger: str, detail: str) -> Path:
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         if self.rebuild_sockets is None:
-            raise RuntimeError(f"remote control sockets unhealthy ({detail}) and tunnel rebuild is unavailable")
+            raise _TunnelRecoveryStopped(
+                f"remote control sockets unhealthy ({detail}) and tunnel rebuild is unavailable"
+            )
         if self._tunnel_rebuilds >= self._tunnel_rebuild_limit:
-            raise RuntimeError(
-                f"remote control sockets unhealthy ({detail}); "
-                f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached"
+            raise _TunnelRecoveryStopped(
+                f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached ({detail})"
             )
         old_sockets = str(self.sockets) if self.sockets is not None else "none"
         attempt = self._tunnel_rebuilds + 1
         self._tunnel_rebuilds = attempt
         self.persist(tunnel_rebuilds=attempt)
-        new_sockets = self.rebuild_sockets()
+        rem = self._remaining_budget()
+        if rem <= 0.0:
+            raise _LoopAbort("research_deadline")
+        try:
+            new_sockets = self._invoke_rebuild_sockets(timeout=rem)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+            stop_reason = self._check_stop_or_deadline()
+            if stop_reason:
+                raise _LoopAbort(stop_reason) from None
+            raise _TunnelRecoveryStopped(
+                _format_error_detail(err, private_roots=self._private_roots())
+            ) from None
+        if new_sockets:
+            self.sockets = Path(new_sockets)
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         if not new_sockets:
-            raise RuntimeError("tunnel rebuild returned an empty socket directory")
-        self.sockets = Path(new_sockets)
+            raise _TunnelRecoveryStopped("tunnel rebuild returned an empty socket directory")
         if not self.tunnel_up():
-            raise RuntimeError("rebuilt control tunnel is not alive")
+            raise _TunnelRecoveryStopped("rebuilt control tunnel is not alive")
         if hasattr(self.host, "_append_live_log"):
             self.host._append_live_log(
                 "TUNNEL_REBUILD",
@@ -492,15 +604,27 @@ class Runner:
         return self.sockets
 
     def _ensure_remote_sockets(self, *, trigger: str = "pre_start") -> None:
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         if not getattr(self.docker, "ssh", None):
             return
-        healthy, detail = self._remote_sockets_healthy()
+        healthy, detail = self._remote_sockets_healthy(timeout=self._remaining_budget())
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         if healthy:
             return
         self._rebuild_remote_sockets(trigger=trigger, detail=detail)
 
     def start(self, request, resume, log, *, session_file=None, prompt=None):
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         self._ensure_remote_sockets(trigger="pre_start")
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         self.name = "gen2-" + uuid4().hex[:22]
         self.persist(container_name=self.name, box_stopped=False)
         if self._is_cpu_dynamic_borrow():
@@ -527,7 +651,12 @@ class Runner:
             if real.returncode or real.stdout.strip() != str(path):
                 raise ValueError("approved asset path changed on the worker")
             assets[target] = path
-        seconds = max(1, int(self.host.deadline - time.time()))
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
+        seconds = int(self.host.deadline - time.time())
+        if seconds <= 0:
+            raise _LoopAbort("research_deadline")
         command = ["/usr/bin/timeout", "--kill-after=5s", f"{seconds}s",
                    *self.pi.argv(self.state["session_id"], resume=resume, session_file=session_file, prompt=prompt)]
         create_kwargs = dict(
@@ -541,10 +670,27 @@ class Runner:
         )
         if self.extra_env:
             create_kwargs["extra_env"] = self.extra_env
-        self.host.container = self.docker.create(self.name, command, **create_kwargs)
+        try:
+            self.host.container = self.docker.create(self.name, command, **create_kwargs)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            stop_reason = self._check_stop_or_deadline()
+            if stop_reason:
+                raise _LoopAbort(stop_reason) from None
+            if getattr(self.docker, "ssh", None):
+                rem = self._remaining_budget()
+                healthy, detail = self._remote_sockets_healthy(timeout=rem if rem > 0 else 0.1)
+                stop_reason = self._check_stop_or_deadline()
+                if stop_reason:
+                    raise _LoopAbort(stop_reason) from None
+                if not healthy:
+                    raise _CreateTunnelLost(detail) from None
+            raise
         if self.lease:
             self.ledger.bind_container(self.lease, self.host.container)
         self.persist(container_id=self.host.container, lease=self.lease)
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            raise _LoopAbort(stop_reason)
         self.idle = None
         self.log_offset = log.tell()
         self.proc = self.docker.attach(self.host.container, log)
@@ -567,17 +713,48 @@ class Runner:
                 self.host._append_live_log("WARN", f"transient sqlite budget status error: {exc}")
             return None
 
-    def pause(self, help_action):
+    def pause(self, help_action) -> bool:
         rid, until = help_action
+        effective_until = min(float(until), float(self.host.deadline))
         self.host.phase = "waiting_for_help"
-        self.persist(blocking_help={"id": rid, "expires": until})
-        while time.time() < until and self.tunnel_up() and not self._stop_requested:
+        self.persist(blocking_help={"id": rid, "expires": float(until)})
+        replied = False
+        while time.time() < effective_until and not self._is_stop_requested():
             if (self.host.help / f"{rid}.reply.json").is_file():
+                replied = True
                 break
+            if not self.tunnel_up():
+                self.host.phase = "research"
+                return False
             self._safe_heartbeat()
-            time.sleep(1)
-        self.persist(blocking_help=None)
+            sleep_for = min(1.0, max(0.0, effective_until - time.time()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+        if replied or time.time() >= float(until):
+            self.persist(blocking_help=None)
+            self.host.phase = "research"
+            return True
         self.host.phase = "research"
+        return False
+
+    def _wait_quota_pause(self, pause_until: float) -> bool:
+        effective_until = min(float(pause_until), float(self.host.deadline))
+        self.host.phase = "waiting_for_quota"
+        self.persist(quota_pause_until=float(pause_until))
+        while time.time() < effective_until and not self._is_stop_requested():
+            if not self.tunnel_up():
+                self.host.phase = "research"
+                return False
+            self._safe_heartbeat()
+            sleep_for = min(5.0, max(0.0, effective_until - time.time()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+        if time.time() >= float(pause_until):
+            self.persist(quota_pause_until=None)
+            self.host.phase = "research"
+            return True
+        self.host.phase = "research"
+        return False
 
     def native_finished(self, rc):
         if rc:
@@ -602,7 +779,7 @@ class Runner:
                 return "owner_stop_requested", {}
             now = time.time()
             if not self.tunnel_up():
-                return "control_tunnel_lost", {}
+                return "control_tunnel_lost", {"detail": "tunnel_process_down"}
             terminal = self._safe_budget_terminal()
             if terminal:
                 return terminal, {}
@@ -616,6 +793,17 @@ class Runner:
             if rc is not None:
                 return ("native_finished" if self.native_finished(rc) else "native_crashed"), {}
             if now >= heartbeat:
+                if getattr(self.docker, "ssh", None):
+                    rem = self._remaining_budget()
+                    if rem <= 0:
+                        return ("owner_stop_requested" if self._is_stop_requested() else "research_deadline"), {}
+                    healthy, detail = self._remote_sockets_healthy(timeout=rem)
+                    if self._is_stop_requested():
+                        return "owner_stop_requested", {}
+                    if time.time() >= self.host.deadline:
+                        return "research_deadline", {}
+                    if not healthy:
+                        return "control_tunnel_lost", {"detail": detail}
                 self._check_extra_restore_receipt()
                 if self.lease and self.host.activity != "cpu":
                     try:
@@ -671,6 +859,29 @@ class Runner:
                 with suppress(ValueError, OSError):
                     signal.signal(signal.SIGTERM, prev_sigterm)
 
+    def _handle_tunnel_lost(self, detail: str, *, trigger: str) -> tuple[bool, str, str | None]:
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            return False, stop_reason, None
+        if self.rebuild_sockets is None:
+            return False, "control_tunnel_lost", None
+        try:
+            self._rebuild_remote_sockets(trigger=trigger, detail=detail)
+        except _LoopAbort as abort:
+            return False, abort.reason, None
+        except _TunnelRecoveryStopped as tunnel_err:
+            err_detail = tunnel_err.detail
+            self.host.last_error = err_detail
+            with suppress(OSError, ValueError):
+                self.persist(research_stop_detail=err_detail, last_error=err_detail)
+            if hasattr(self.host, "_append_live_log"):
+                self.host._append_live_log("ERROR", f"{tunnel_err.reason}: {err_detail}")
+            return False, tunnel_err.reason, err_detail
+        stop_reason = self._check_stop_or_deadline()
+        if stop_reason:
+            return False, stop_reason, None
+        return True, "control_tunnel_lost", None
+
     def _run_body(self, t0):
         self.recover()
         if not self.scratch:
@@ -691,35 +902,83 @@ class Runner:
         self.host.phase = "research"
         self._update_reproduce_shell()
         try:
-            if not self._is_stop_requested() and (pending := self.state.get("blocking_help")):
-                self.pause((pending["id"], pending["expires"]))
             if self._is_stop_requested():
                 reason = "owner_stop_requested"
             with (self.host.private / "pi.log").open("ab") as log:
                 while time.time() < self.host.deadline and not self._is_stop_requested():
                     if not self.tunnel_up():
-                        if self.rebuild_sockets is None or self._tunnel_rebuilds >= self._tunnel_rebuild_limit:
-                            if self.rebuild_sockets is not None and self._tunnel_rebuilds >= self._tunnel_rebuild_limit:
-                                stop_detail = f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached"
-                                if hasattr(self.host, "_append_live_log"):
-                                    self.host._append_live_log("ERROR", f"control_tunnel_lost: {stop_detail}")
-                            reason = "control_tunnel_lost"
+                        recovered, reason, stop_detail = self._handle_tunnel_lost(
+                            "tunnel_process_down", trigger="pre_start"
+                        )
+                        if not recovered:
                             break
-                        try:
-                            self._rebuild_remote_sockets(trigger="pre_start", detail="tunnel_process_down")
-                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as rebuild_err:
-                            reason = "control_tunnel_lost"
-                            stop_detail = _format_error_detail(rebuild_err)
-                            self.host.last_error = stop_detail
-                            with suppress(OSError, ValueError):
-                                self.persist(research_stop_detail=stop_detail, last_error=stop_detail)
-                            if hasattr(self.host, "_append_live_log"):
-                                self.host._append_live_log("ERROR", f"control_tunnel_lost rebuild failed: {stop_detail}")
-                            break
+                    stop_check = self._check_stop_or_deadline()
+                    if stop_check:
+                        reason = stop_check
+                        break
+                    # Preserve Host-queued help/gpu actions across tunnel drops before starting any new box.
+                    queued_actions = self.host.action()
+                    if queued_actions:
+                        if queued_actions.get("help"):
+                            rid, until = queued_actions["help"]
+                            self.persist(blocking_help={"id": rid, "expires": float(until)})
+                        if "gpu" in queued_actions:
+                            request = "cpu" if self._is_cpu_dynamic_borrow() else queued_actions.get("gpu", request)
+                            self.persist(gpu_request=request)
+                    if pending := self.state.get("blocking_help"):
+                        rid, until = pending["id"], float(pending["expires"])
+                        if (self.host.help / f"{rid}.reply.json").is_file() or time.time() >= until:
+                            self.persist(blocking_help=None)
+                        else:
+                            resolved = self.pause((rid, until))
+                            if not resolved:
+                                stop_check = self._check_stop_or_deadline()
+                                if stop_check:
+                                    reason = stop_check
+                                    break
+                                continue
+                    quota_until = self.state.get("quota_pause_until")
+                    if quota_until is None and self.host.subscription:
+                        quota_now = self.host.subscription.quota()
+                        if quota_now.get("low") and quota_now.get("policy") == "pause":
+                            quota_until = float(quota_now["pause_until"])
+                    if quota_until is not None:
+                        quota_until_f = float(quota_until)
+                        if time.time() >= quota_until_f:
+                            self.persist(quota_pause_until=None)
+                        else:
+                            done = self._wait_quota_pause(quota_until_f)
+                            if not done:
+                                stop_check = self._check_stop_or_deadline()
+                                if stop_check:
+                                    reason = stop_check
+                                    break
+                                continue
+                    stop_check = self._check_stop_or_deadline()
+                    if stop_check:
+                        reason = stop_check
+                        break
                     session_file = self._find_session_file() if resume else None
-                    self.start(request, resume, log, session_file=session_file, prompt=next_prompt)
-                    next_prompt = None
-                    reason, actions = self.watch()
+                    try:
+                        self.start(request, resume, log, session_file=session_file, prompt=next_prompt)
+                    except _CreateTunnelLost as create_tunnel_err:
+                        reason = "control_tunnel_lost"
+                        actions = {"detail": create_tunnel_err.detail, "trigger": "docker_create"}
+                    except _LoopAbort as abort:
+                        reason = abort.reason
+                        break
+                    except _TunnelRecoveryStopped as tunnel_err:
+                        reason = tunnel_err.reason
+                        stop_detail = tunnel_err.detail
+                        self.host.last_error = stop_detail
+                        with suppress(OSError, ValueError):
+                            self.persist(research_stop_detail=stop_detail, last_error=stop_detail)
+                        if hasattr(self.host, "_append_live_log"):
+                            self.host._append_live_log("ERROR", f"{reason}: {stop_detail}")
+                        break
+                    else:
+                        next_prompt = None
+                        reason, actions = self.watch()
                     if self._is_stop_requested():
                         reason = "owner_stop_requested"
                     if not self.stop(reason):
@@ -729,21 +988,28 @@ class Runner:
                         break
                     if reason == "reattach":
                         if actions.get("help"):
-                            self.pause(actions["help"])
+                            resolved = self.pause(actions["help"])
+                            if not resolved:
+                                request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
+                                self.persist(gpu_request=request)
+                                stop_check = self._check_stop_or_deadline()
+                                if stop_check:
+                                    reason = stop_check
+                                    break
+                                continue
                         if self._is_stop_requested():
                             reason = "owner_stop_requested"
                             break
                         request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
                         self.persist(gpu_request=request)
                     elif reason == "subscription_pause":
-                        self.host.phase = "waiting_for_quota"
-                        while time.time() < min(self.host.deadline, actions["quota"]) and self.tunnel_up() and not self._stop_requested:
-                            self._safe_heartbeat()
-                            time.sleep(min(5, max(0, min(self.host.deadline, actions["quota"]) - time.time())))
-                        self.host.phase = "research"
-                        if self._stop_requested:
-                            reason = "owner_stop_requested"
-                            break
+                        done = self._wait_quota_pause(float(actions["quota"]))
+                        if not done:
+                            stop_check = self._check_stop_or_deadline()
+                            if stop_check:
+                                reason = stop_check
+                                break
+                            continue
                     elif reason == "native_finished":
                         self._poll_progress()
                         if getattr(self.host, "finish_requested", False):
@@ -785,41 +1051,50 @@ class Runner:
                                 f"empty_exits={consecutive_empty_exits} last_turn_tools={tool_calls} "
                                 f"session={resumed_target}",
                             )
-                    elif reason == "native_crashed" and crashes < self.args.crash_limit:
-                        crashes += 1
-                        self.persist(crashes=crashes)
+                    elif reason == "native_crashed":
+                        if crashes < self.args.crash_limit:
+                            crashes += 1
+                            self.persist(crashes=crashes)
+                        elif getattr(self.docker, "ssh", None):
+                            stop_check = self._check_stop_or_deadline()
+                            if stop_check:
+                                reason = stop_check
+                                break
+                            healthy, detail = self._remote_sockets_healthy(timeout=self._remaining_budget())
+                            stop_check = self._check_stop_or_deadline()
+                            if stop_check:
+                                reason = stop_check
+                                break
+                            if healthy:
+                                break
+                            recovered, reason, stop_detail = self._handle_tunnel_lost(
+                                detail, trigger="native_crashed"
+                            )
+                            if not recovered:
+                                break
+                        else:
+                            break
                     elif reason == "control_tunnel_lost":
-                        if (
-                            self.rebuild_sockets is None
-                            or time.time() >= self.host.deadline
-                            or self._tunnel_rebuilds >= self._tunnel_rebuild_limit
-                        ):
-                            if self.rebuild_sockets is not None and self._tunnel_rebuilds >= self._tunnel_rebuild_limit:
-                                stop_detail = f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached"
-                                if hasattr(self.host, "_append_live_log"):
-                                    self.host._append_live_log("ERROR", f"control_tunnel_lost: {stop_detail}")
-                            break
-                        try:
-                            self._rebuild_remote_sockets(trigger="control_tunnel_lost", detail="tunnel_process_down")
-                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as rebuild_err:
-                            stop_detail = _format_error_detail(rebuild_err)
-                            self.host.last_error = stop_detail
-                            with suppress(OSError, ValueError):
-                                self.persist(research_stop_detail=stop_detail, last_error=stop_detail)
-                            if hasattr(self.host, "_append_live_log"):
-                                self.host._append_live_log("ERROR", f"control_tunnel_lost rebuild failed: {stop_detail}")
-                            break
-                        if time.time() >= self.host.deadline:
-                            reason = "research_deadline"
+                        detail = str(actions.get("detail") or "tunnel_process_down")
+                        trigger = str(actions.get("trigger") or "control_tunnel_lost")
+                        recovered, reason, stop_detail = self._handle_tunnel_lost(detail, trigger=trigger)
+                        if not recovered:
                             break
                     else:
                         break
                     resume = bool(self._find_session_file()) or (next_prompt is not None)
                 if self._stop_requested:
                     reason = "owner_stop_requested"
+                elif time.time() >= self.host.deadline and reason in (
+                    "reattach",
+                    "subscription_pause",
+                    "native_crashed",
+                    "control_tunnel_lost",
+                ):
+                    reason = "research_deadline"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             reason = "box_start_or_watch_" + type(error).__name__
-            stop_detail = _format_error_detail(error)
+            stop_detail = _format_error_detail(error, private_roots=self._private_roots())
             self.host.last_error = stop_detail
             with suppress(OSError, ValueError):
                 self.persist(research_stop_detail=stop_detail, last_error=stop_detail)
@@ -837,7 +1112,16 @@ class Runner:
             if getattr(self.host, "dr", None) is not None and hasattr(self.host.dr, "close"):
                 with suppress(Exception):
                     self.host.dr.close()
+            cleanup_error = self.host.last_error
             self.host.phase = "fault"
+            with suppress(OSError, ValueError):
+                self.persist(
+                    phase="fault",
+                    research_stop=reason,
+                    research_stop_detail=stop_detail,
+                    cleanup_error=cleanup_error,
+                    last_error=cleanup_error,
+                )
             self.host.heartbeat()
             self._archive_trajectory(reason)
             raise RuntimeError("container stop is unverified")

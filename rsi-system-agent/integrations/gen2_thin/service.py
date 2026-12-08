@@ -13,7 +13,7 @@ import urllib.parse
 from uuid import uuid4
 
 from ._errors import SearchTransportError, SubmitCircuitBreakerError, is_search_transport_error
-from ._host import identifier, read_object, redact_text, write_object
+from ._host import identifier, mask_sensitive_paths, read_object, redact_text, write_object
 
 from .board import publish_board
 from .board_adapter import evaluate_final_selection_status
@@ -227,7 +227,8 @@ class Host:
         return {"ok": True, "finish_requested": True, **record}
 
     def _append_live_log(self, tag: str, message: str) -> None:
-        line = f"[{_utc_log_stamp(self.clock())}] [{tag}] {sanitize_line(message, max_len=280)}\n"
+        masked = mask_sensitive_paths(message, private_roots=(self.private,))
+        line = f"[{_utc_log_stamp(self.clock())}] [{tag}] {sanitize_line(masked, max_len=280)}\n"
         with suppress(OSError):
             log_path = Path(self.run) / "LIVE_PROGRESS.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -373,7 +374,11 @@ class Host:
             "finish_denied_count": self.finish_denied_count,
             "first_finish_denied_at": self.first_finish_denied_at,
             "finish_anchor": self.finish_anchor,
-            "last_error": self.last_error,
+            "last_error": (
+                mask_sensitive_paths(self.last_error, private_roots=(self.private,))
+                if self.last_error is not None
+                else None
+            ),
             "diagnostics": sorted(self.diagnostics),
         }
         if unread > 0:

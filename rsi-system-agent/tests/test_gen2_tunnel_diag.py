@@ -721,3 +721,805 @@ def test_runner_rebuilds_when_tunnel_dies_between_crash_and_restart(tmp_path):
     assert state["crashes"] == 1
     assert state["tunnel_rebuilds"] == 1
     assert "[TUNNEL_REBUILD]" in (run_dir / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+
+
+# ==============================================================================
+# 4. Codex Review Findings Regression Suite (Findings #1-#6 + Minor #1)
+# ==============================================================================
+
+def test_runner_watch_heartbeat_recovers_when_remote_sockets_vanish_mid_run(tmp_path):
+    """Finding #1A: SSH alive + container stays running while remote sockets vanish -> watch() heartbeat recovers."""
+    host_box = {}
+    present_dirs = {Path("/tmp/gen2-box.OLD11111")}
+    rebuilt = []
+
+    class _MockTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True
+
+        def rebuild(self, *, timeout=None):
+            new_dir = Path("/tmp/gen2-box.NEW22222")
+            present_dirs.clear()
+            present_dirs.add(new_dir)
+            rebuilt.append(new_dir)
+            return new_dir
+
+    def remote_probe(args):
+        cmd = args[-1]
+        for d in present_dirs:
+            if str(d) in cmd:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    class _AliveThenStopProc:
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+    runner, host, docker, run_dir, private, t0 = _make_runner(
+        tmp_path,
+        [
+            {"rc": 0},
+            {"rc": 0, "on_run": lambda: host_box["host"].request_finish("recovered from watch heartbeat")},
+        ],
+        ssh=("ssh", "gpu03"),
+        sockets=Path("/tmp/gen2-box.OLD11111"),
+        tunnel_up=_MockTunnel(),
+        remote_probe=remote_probe,
+        crash_limit=0,
+    )
+    host_box["host"] = host
+    orig_attach = docker.attach
+
+    def attach_with_vanishing_socket(container, log):
+        if docker._turn_idx == 0:
+            # First container stays alive (poll() is None), remote dir vanishes mid-run!
+            docker._turn_idx += 1
+            present_dirs.clear()
+            return _AliveThenStopProc()
+        return orig_attach(container, log)
+
+    docker.attach = attach_with_vanishing_socket
+    runner.run(t0)
+
+    assert rebuilt == [Path("/tmp/gen2-box.NEW22222")]
+    assert docker.created_sockets == [Path("/tmp/gen2-box.OLD11111"), Path("/tmp/gen2-box.NEW22222")]
+    state = read_object(private / "RUN.json", "run state")
+    assert state["research_stop"] == "agent_finished"
+    assert state["tunnel_rebuilds"] == 1
+    assert "[TUNNEL_REBUILD]" in (run_dir / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+
+
+def test_runner_docker_create_race_reprobes_releases_lease_and_recovers(tmp_path):
+    """Finding #1B: Remote dir vanishes between pre-start probe and docker.create -> re-probe, release GPU lease, rebuild."""
+    from integrations.gen2_thin._gpu import Card, GpuContract, GpuLedger
+
+    host_box = {}
+    present_dirs = {Path("/tmp/gen2-box.OLD11111")}
+    rebuilt = []
+    ledger = GpuLedger(tmp_path / "gpu-sched.json")
+
+    class _MockTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True
+
+        def rebuild(self, *, timeout=None):
+            new_dir = Path("/tmp/gen2-box.NEW22222")
+            present_dirs.clear()
+            present_dirs.add(new_dir)
+            rebuilt.append(new_dir)
+            return new_dir
+
+    def remote_probe(args):
+        cmd = args[-1]
+        for d in present_dirs:
+            if str(d) in cmd:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    runner, host, docker, run_dir, private, t0 = _make_runner(
+        tmp_path,
+        [{"rc": 0, "on_run": lambda: host_box["host"].request_finish("recovered from create race")}],
+        ssh=("ssh", "gpu03"),
+        sockets=Path("/tmp/gen2-box.OLD11111"),
+        tunnel_up=_MockTunnel(),
+        remote_probe=remote_probe,
+        crash_limit=0,
+    )
+    host_box["host"] = host
+    runner.args.gpu = True
+    runner.ledger = ledger
+    runner.gpu_contract = GpuContract(min_free_gib=10.0)
+    docker.gpu_inventory = lambda: {0: Card(0, "GPU-1111", "NVIDIA RTX 4090", 24576, 24000, 0)}
+    docker.inspect = lambda cid: "removed"
+
+    orig_create = docker.create
+    create_calls = [0]
+
+    def racing_create(name, command, **kwargs):
+        create_calls[0] += 1
+        if create_calls[0] == 1:
+            # Simulate directory vanishing between pre-start probe and docker create
+            present_dirs.clear()
+            raise RuntimeError("Docker create failed: bind source path does not exist: /tmp/gen2-box.OLD11111")
+        return orig_create(name, command, **kwargs)
+
+    docker.create = racing_create
+    runner.run(t0)
+
+    assert create_calls[0] == 2
+    assert rebuilt == [Path("/tmp/gen2-box.NEW22222")]
+    assert docker.created_sockets == [Path("/tmp/gen2-box.NEW22222")]
+    active_res, _ = ledger.snapshot()
+    assert active_res == []
+    state = read_object(private / "RUN.json", "run state")
+    assert state["research_stop"] == "agent_finished"
+    assert state["tunnel_rebuilds"] == 1
+    assert "trigger=docker_create" in (run_dir / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+
+
+def test_runner_native_crashed_at_crash_limit_recovers_only_when_sockets_unhealthy(tmp_path):
+    """Finding #1C: Exhausted crash_limit still recovers via tunnel rebuild if remote sockets disappeared."""
+    host_box = {}
+    present_dirs = {Path("/tmp/gen2-box.OLD11111")}
+    rebuilt = []
+
+    class _MockTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True
+
+        def rebuild(self, *, timeout=None):
+            new_dir = Path("/tmp/gen2-box.NEW22222")
+            present_dirs.clear()
+            present_dirs.add(new_dir)
+            rebuilt.append(new_dir)
+            return new_dir
+
+    def remote_probe(args):
+        cmd = args[-1]
+        for d in present_dirs:
+            if str(d) in cmd:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    runner, host, docker, run_dir, private, t0 = _make_runner(
+        tmp_path / "recover",
+        [
+            {"rc": 1, "on_run": lambda: present_dirs.clear()},
+            {"rc": 0, "on_run": lambda: host_box["host"].request_finish("recovered at crash limit")},
+        ],
+        ssh=("ssh", "gpu03"),
+        sockets=Path("/tmp/gen2-box.OLD11111"),
+        tunnel_up=_MockTunnel(),
+        remote_probe=remote_probe,
+        crash_limit=0,
+    )
+    host_box["host"] = host
+    runner.run(t0)
+
+    assert rebuilt == [Path("/tmp/gen2-box.NEW22222")]
+    state = read_object(private / "RUN.json", "run state")
+    assert state["research_stop"] == "agent_finished"
+    assert state["tunnel_rebuilds"] == 1
+    assert state.get("crashes", 0) == 0
+
+    # Contrast: crash_limit=0 with healthy sockets stays native_crashed with 0 rebuilds
+    rebuilt_healthy = []
+
+    class _HealthyTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True
+
+        def rebuild(self, *, timeout=None):
+            rebuilt_healthy.append(True)
+            return Path("/tmp/gen2-box.NEVER000")
+
+    runner_h, _, _, _, private_h, t0_h = _make_runner(
+        tmp_path / "healthy-crash",
+        [{"rc": 1}],
+        ssh=("ssh", "gpu03"),
+        sockets=Path("/tmp/gen2-box.OK000000"),
+        tunnel_up=_HealthyTunnel(),
+        crash_limit=0,
+    )
+    runner_h.run(t0_h)
+    assert rebuilt_healthy == []
+    assert read_object(private_h / "RUN.json", "run state")["research_stop"] == "native_crashed"
+
+
+def test_runner_pre_start_rebuild_past_deadline_or_stop_never_creates_or_attaches(tmp_path):
+    """Finding #2: Re-check deadline and stop_event after probe/rebuild and before create/attach."""
+    import threading
+
+    # Subcase A: Deadline expires during pre-start rebuild -> never calls docker.create or attach
+    observed_timeouts = []
+    alive = [False]
+
+    def slow_rebuild(*, timeout=None):
+        observed_timeouts.append(timeout)
+        time.sleep(0.3)
+        alive[0] = True
+        return Path("/tmp/gen2-box.LATE0001")
+
+    runner_d, host_d, docker_d, _, private_d, t0_d = _make_runner(
+        tmp_path / "deadline",
+        [],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=lambda: alive[0],
+        rebuild_sockets=slow_rebuild,
+    )
+    host_d.deadline = time.time() + 0.2
+    runner_d.run(t0_d)
+
+    assert len(observed_timeouts) == 1 and observed_timeouts[0] is not None and observed_timeouts[0] <= 0.25
+    assert docker_d.commands == []
+    assert read_object(private_d / "RUN.json", "run state")["research_stop"] == "research_deadline"
+
+    # Subcase B: stop_event set during pre-start rebuild -> never calls docker.create or attach
+    stop_ev = threading.Event()
+    alive_s = [True]
+
+    def rebuild_sets_stop(*, timeout=None):
+        stop_ev.set()
+        return Path("/tmp/gen2-box.STOP0001")
+
+    runner_s, _, docker_s, _, private_s, t0_s = _make_runner(
+        tmp_path / "stop-in-rebuild",
+        [],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=lambda: alive_s[0],
+        rebuild_sockets=rebuild_sets_stop,
+        remote_probe=lambda args: SimpleNamespace(returncode=1, stdout="", stderr=""),
+    )
+    runner_s.stop_event = stop_ev
+    runner_s.run(t0_s)
+
+    assert docker_s.commands == []
+    assert read_object(private_s / "RUN.json", "run state")["research_stop"] == "owner_stop_requested"
+
+    # Subcase C: stop_event set during docker.create -> never calls attach, stops/removes container cleanly
+    stop_ev_c = threading.Event()
+    attach_called = [False]
+    stopped_containers = []
+    runner_c, _, docker_c, _, private_c, t0_c = _make_runner(
+        tmp_path / "stop-in-create",
+        [],
+        ssh=(),
+    )
+    runner_c.stop_event = stop_ev_c
+    orig_create = docker_c.create
+
+    def create_sets_stop(name, command, **kwargs):
+        cid = orig_create(name, command, **kwargs)
+        stop_ev_c.set()
+        return cid
+
+    def fail_if_attached(container, log):
+        attach_called[0] = True
+        raise AssertionError("attach must not be called after stop_event is set")
+
+    def track_stop(container):
+        stopped_containers.append(container)
+        return "not_running"
+
+    docker_c.create = create_sets_stop
+    docker_c.attach = fail_if_attached
+    docker_c.stop = track_stop
+    runner_c.run(t0_c)
+
+    assert attach_called[0] is False
+    assert len(stopped_containers) == 1
+    assert read_object(private_c / "RUN.json", "run state")["research_stop"] == "owner_stop_requested"
+
+
+def test_reverse_sockets_rebuild_clamps_ssh_timeouts_to_budget(monkeypatch, tmp_path):
+    """Finding #2B: _ReverseSocketTunnel.rebuild(timeout=...) clamps mktemp and readiness probe timeouts."""
+    local_dir = tmp_path / "socks"
+    local_dir.mkdir()
+    (local_dir / "host.sock").write_text("", encoding="utf-8")
+
+    mktemp_timeouts = []
+    probe_timeouts = []
+    folders = ["/tmp/gen2-box.BUD00001", "/tmp/gen2-box.BUD00002"]
+    idx = [0]
+
+    class _SlowReadyProc:
+        def __init__(self):
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self):
+            self.alive = False
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_check_output(cmd, **kwargs):
+        mktemp_timeouts.append(kwargs.get("timeout"))
+        out = folders[idx[0]]
+        idx[0] += 1
+        return out + "\n"
+
+    def fake_run(cmd, **kwargs):
+        if cmd[-1].startswith("rm -rf -- "):
+            return SimpleNamespace(returncode=0)
+        probe_timeouts.append(kwargs.get("timeout"))
+        # First open succeeds immediately; second open (rebuild) never becomes ready so deadline clamps it.
+        return SimpleNamespace(returncode=0 if idx[0] == 1 else 1)
+
+    monkeypatch.setattr(thin_control_plane.subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(thin_control_plane.subprocess, "Popen", lambda *a, **kw: _SlowReadyProc())
+    monkeypatch.setattr(thin_control_plane.subprocess, "run", fake_run)
+
+    with thin_control_plane.reverse_sockets(local_dir, ("/usr/bin/ssh", "user@gpu03")) as (_, tunnel_up):
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline exceeded"):
+            tunnel_up.rebuild(timeout=0.35)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert mktemp_timeouts[-1] <= 0.35
+        assert probe_timeouts[-1] <= 0.35
+
+
+def test_late_ssh_recovery_outer_verifier_releases_gpu_lease_and_preserves_stop_reason(monkeypatch, tmp_path):
+    """Finding #3: Real GpuLedger lease released by outer cleanup when SSH recovers late; research_stop preserved."""
+    from integrations.gen2_thin._gpu import Card, GpuContract, GpuLedger
+    from scripts import gen2_run
+
+    ledger = GpuLedger(tmp_path / "gpu-sched.json")
+    alive = [True]
+    ssh_recovered = [False]
+
+    runner, host, docker, run_dir, private, t0 = _make_runner(
+        tmp_path,
+        [{"rc": 0, "on_run": lambda: alive.__setitem__(0, False)}],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=lambda: alive[0],
+        rebuild_sockets=None,
+    )
+    runner.args.gpu = True
+    runner.ledger = ledger
+    runner.gpu_contract = GpuContract(min_free_gib=10.0)
+    docker.gpu_inventory = lambda: {0: Card(0, "GPU-1111", "NVIDIA RTX 4090", 24576, 24000, 0)}
+    docker.inspect = lambda cid: "removed" if ssh_recovered[0] else "unknown"
+    docker.stop = lambda cid: "removed" if ssh_recovered[0] else "unknown"
+
+    with pytest.raises(RuntimeError, match="container stop is unverified"):
+        runner.run(t0)
+
+    # Before SSH recovery: active lease remains fail-closed, and original research_stop is preserved
+    active_before, _ = ledger.snapshot()
+    assert len(active_before) == 1
+    fault_state = read_object(private / "RUN.json", "run state")
+    assert fault_state["phase"] == "fault"
+    assert fault_state["box_stopped"] is False
+    assert fault_state["research_stop"] == "control_tunnel_lost"
+    assert fault_state["cleanup_error"] == "docker_stop_unverified"
+    assert fault_state["container_name"] and fault_state["container_id"] and fault_state["lease"]
+
+    # Fail-closed check if outer verifier runs while SSH is still down
+    monkeypatch.setattr(gen2_run, "_verify_container_stopped_and_removed", lambda d, c: ssh_recovered[0])
+    still_fault = gen2_run._finalize_outer_container_cleanup(
+        docker=docker,
+        ledger=ledger,
+        state_path=private / "RUN.json",
+        runner=runner,
+        host=host,
+        run_name=run_dir.name,
+        worker_host="gpu03",
+        consumer_alive=False,
+    )
+    assert still_fault["box_stopped"] is False
+    assert len(ledger.snapshot()[0]) == 1
+
+    # SSH recovers late -> outer verifier confirms removed -> releases GpuLedger lease & preserves research_stop
+    ssh_recovered[0] = True
+    final_state = gen2_run._finalize_outer_container_cleanup(
+        docker=docker,
+        ledger=ledger,
+        state_path=private / "RUN.json",
+        runner=runner,
+        host=host,
+        run_name=run_dir.name,
+        worker_host="gpu03",
+        consumer_alive=False,
+    )
+    active_after, _ = ledger.snapshot()
+    assert active_after == []
+    assert final_state["box_stopped"] is True
+    assert final_state["container_name"] is None
+    assert final_state["container_id"] is None
+    assert final_state["lease"] is None
+    assert final_state["research_stop"] == "control_tunnel_lost"
+    assert final_state["cleanup_error"] == "docker_stop_unverified"
+    assert final_state["cleanup_verified_by_outer"] is True
+
+
+def test_blocking_help_preserved_across_tunnel_loss_and_rebuild(tmp_path):
+    """Finding #4A: Tunnel drop during blocking_help must not launch box 2 before reply/expiry."""
+    import threading
+
+    host_box = {}
+    alive = [True]
+    rebuilt = []
+    reply_written_at = [0.0]
+    box_start_times = []
+
+    class _MockTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return alive[0]
+
+        def rebuild(self, *, timeout=None):
+            new_dir = Path("/tmp/gen2-box.HLP00001")
+            rebuilt.append(new_dir)
+            alive[0] = True
+            return new_dir
+
+    def request_help_and_drop():
+        resp = host_box["host"].dispatch("help", {"reason": "need guidance", "timeout_sec": 120, "blocking": True})
+        rid = resp["request_id"]
+        alive[0] = False
+
+        def reply_later():
+            time.sleep(0.25)
+            reply_written_at[0] = time.time()
+            write_object(host_box["host"].help / f"{rid}.reply.json", {"id": rid, "reply": "go ahead"})
+
+        threading.Thread(target=reply_later, daemon=True).start()
+
+    runner, host, docker, _, private, t0 = _make_runner(
+        tmp_path / "drop-before-watch",
+        [
+            {"rc": 0, "on_run": request_help_and_drop},
+            {"rc": 0, "on_run": lambda: host_box["host"].request_finish("after help reply")},
+        ],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=_MockTunnel(),
+    )
+    host_box["host"] = host
+    orig_create = docker.create
+
+    def timed_create(name, command, **kwargs):
+        box_start_times.append(time.time())
+        return orig_create(name, command, **kwargs)
+
+    docker.create = timed_create
+    runner.run(t0)
+
+    assert len(rebuilt) == 1
+    assert len(box_start_times) == 2
+    assert reply_written_at[0] > 0.0
+    assert box_start_times[1] >= reply_written_at[0]
+    state = read_object(private / "RUN.json", "run state")
+    assert state["research_stop"] == "agent_finished"
+    assert state.get("blocking_help") is None
+
+    # Subcase B: watch() returns reattach(help), then SSH drops during stop("reattach") before reply arrives
+    host_box2 = {}
+    alive2 = [True]
+    rebuilt2 = []
+    reply_written_at2 = [0.0]
+    box_start_times2 = []
+    dropped_on_stop = [False]
+
+    class _MockTunnel2:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return alive2[0]
+
+        def rebuild(self, *, timeout=None):
+            new_dir = Path("/tmp/gen2-box.HLP00002")
+            rebuilt2.append(new_dir)
+            alive2[0] = True
+            return new_dir
+
+    def request_help_only():
+        resp = host_box2["host"].dispatch("help", {"reason": "need guidance 2", "timeout_sec": 120, "blocking": True})
+        rid = resp["request_id"]
+
+        def reply_later2():
+            time.sleep(0.25)
+            reply_written_at2[0] = time.time()
+            write_object(host_box2["host"].help / f"{rid}.reply.json", {"id": rid, "reply": "go ahead 2"})
+
+        threading.Thread(target=reply_later2, daemon=True).start()
+
+    runner2, host2, docker2, _, private2, t0_2 = _make_runner(
+        tmp_path / "drop-during-stop",
+        [
+            {"rc": 0, "on_run": request_help_only},
+            {"rc": 0, "on_run": lambda: host_box2["host"].request_finish("after help reply 2")},
+        ],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=_MockTunnel2(),
+    )
+    host_box2["host"] = host2
+    orig_create2 = docker2.create
+    orig_stop2 = docker2.stop
+
+    def timed_create2(name, command, **kwargs):
+        box_start_times2.append(time.time())
+        return orig_create2(name, command, **kwargs)
+
+    def stop_drops_tunnel(container):
+        if len(box_start_times2) == 1 and not dropped_on_stop[0]:
+            dropped_on_stop[0] = True
+            alive2[0] = False
+        return orig_stop2(container)
+
+    docker2.create = timed_create2
+    docker2.stop = stop_drops_tunnel
+    runner2.run(t0_2)
+
+    assert len(rebuilt2) == 1
+    assert len(box_start_times2) == 2
+    assert reply_written_at2[0] > 0.0
+    assert box_start_times2[1] >= reply_written_at2[0]
+    state2 = read_object(private2 / "RUN.json", "run state")
+    assert state2["research_stop"] == "agent_finished"
+    assert state2.get("blocking_help") is None
+
+
+def test_quota_pause_preserved_across_tunnel_loss_and_rebuild(tmp_path):
+    """Finding #4B: Tunnel drop during low-quota policy=pause must keep waiting until original pause_until."""
+    host_box = {}
+    alive = [True]
+    rebuilt = []
+    box_start_times = []
+    pause_until = [0.0]
+    dropped_once = [False]
+
+    class _MockTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return alive[0]
+
+        def rebuild(self, *, timeout=None):
+            new_dir = Path("/tmp/gen2-box.QTA00001")
+            rebuilt.append(new_dir)
+            alive[0] = True
+            return new_dir
+
+    class _FakeSub:
+        def quota(self):
+            if pause_until[0] and time.time() < pause_until[0]:
+                return {"low": True, "policy": "pause", "pause_until": pause_until[0]}
+            return {"low": False, "policy": "pause", "pause_until": 0.0}
+
+    def trigger_low_quota():
+        pause_until[0] = time.time() + 0.35
+
+    runner, host, docker, _, private, t0 = _make_runner(
+        tmp_path,
+        [
+            {"rc": 0, "on_run": trigger_low_quota},
+            {"rc": 0, "on_run": lambda: host_box["host"].request_finish("after quota wait")},
+        ],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=_MockTunnel(),
+    )
+    host_box["host"] = host
+    host.subscription = _FakeSub()
+    orig_create = docker.create
+    orig_stop = docker.stop
+
+    def timed_create(name, command, **kwargs):
+        box_start_times.append(time.time())
+        return orig_create(name, command, **kwargs)
+
+    def stop_drops_tunnel_once(container):
+        if len(box_start_times) == 1 and not dropped_once[0]:
+            dropped_once[0] = True
+            alive[0] = False
+        return orig_stop(container)
+
+    docker.create = timed_create
+    docker.stop = stop_drops_tunnel_once
+    runner.run(t0)
+
+    assert len(rebuilt) == 1
+    assert len(box_start_times) == 2
+    assert box_start_times[1] >= pause_until[0]
+    state = read_object(private / "RUN.json", "run state")
+    assert state["research_stop"] == "agent_finished"
+    assert state.get("quota_pause_until") is None
+
+
+def test_reverse_sockets_retries_failed_remote_rm_on_reconnect_and_close(monkeypatch, tmp_path):
+    """Finding #5: Remote rm returning SSH rc=255 is tracked and cleaned on reconnect or final close."""
+    local_dir = tmp_path / "socks"
+    local_dir.mkdir()
+    (local_dir / "host.sock").write_text("", encoding="utf-8")
+
+    # Case 1: rm fails (rc=255) during rebuild close, then succeeds on reconnect flush after new tunnel opens
+    folders = ["/tmp/gen2-box.OLD11111", "/tmp/gen2-box.NEW22222"]
+    idx = [0]
+    rm_attempts: list[tuple[str, int]] = []
+    fail_first_old_rm = [True]
+
+    class _FakeProc2:
+        def __init__(self):
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self):
+            self.alive = False
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_check_output(cmd, **kwargs):
+        out = folders[idx[0]]
+        idx[0] += 1
+        return out + "\n"
+
+    def fake_run(cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        if remote_cmd.startswith("rm -rf -- "):
+            target = remote_cmd.split("rm -rf -- ", 1)[1].strip("'\"")
+            if target == "/tmp/gen2-box.OLD11111" and fail_first_old_rm[0]:
+                fail_first_old_rm[0] = False
+                rm_attempts.append((target, 255))
+                return SimpleNamespace(returncode=255)
+            rm_attempts.append((target, 0))
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(thin_control_plane.subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(thin_control_plane.subprocess, "Popen", lambda *a, **kw: _FakeProc2())
+    monkeypatch.setattr(thin_control_plane.subprocess, "run", fake_run)
+
+    with thin_control_plane.reverse_sockets(local_dir, ("/usr/bin/ssh", "user@gpu03")) as (f1, tunnel_up):
+        assert f1 == Path("/tmp/gen2-box.OLD11111")
+        f2 = tunnel_up.rebuild()
+        assert f2 == Path("/tmp/gen2-box.NEW22222")
+        assert tunnel_up.pending_cleanup == ()
+        assert rm_attempts == [
+            ("/tmp/gen2-box.OLD11111", 255),
+            ("/tmp/gen2-box.OLD11111", 0),
+        ]
+    assert rm_attempts[-1] == ("/tmp/gen2-box.NEW22222", 0)
+
+    # Case 2: OLD11111 fails twice during rebuild, stays pending, then cleaned on final close()
+    folders2 = ["/tmp/gen2-box.OLD33333", "/tmp/gen2-box.NEW44444"]
+    idx2 = [0]
+    rm_attempts2: list[tuple[str, int]] = []
+    fail_count = [2]
+
+    def fake_check_output2(cmd, **kwargs):
+        out = folders2[idx2[0]]
+        idx2[0] += 1
+        return out + "\n"
+
+    def fake_run2(cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        if remote_cmd.startswith("rm -rf -- "):
+            target = remote_cmd.split("rm -rf -- ", 1)[1].strip("'\"")
+            if target == "/tmp/gen2-box.OLD33333" and fail_count[0] > 0:
+                fail_count[0] -= 1
+                rm_attempts2.append((target, 255))
+                return SimpleNamespace(returncode=255)
+            rm_attempts2.append((target, 0))
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(thin_control_plane.subprocess, "check_output", fake_check_output2)
+    monkeypatch.setattr(thin_control_plane.subprocess, "run", fake_run2)
+
+    with thin_control_plane.reverse_sockets(local_dir, ("/usr/bin/ssh", "user@gpu03")) as (_, tunnel_up2):
+        tunnel_up2.rebuild()
+        assert tunnel_up2.pending_cleanup == (Path("/tmp/gen2-box.OLD33333"),)
+    assert tunnel_up2.pending_cleanup == ()
+    assert ("/tmp/gen2-box.NEW44444", 0) in rm_attempts2
+    assert ("/tmp/gen2-box.OLD33333", 0) in rm_attempts2
+
+
+def test_shared_outputs_mask_private_paths_docker_config_and_timeout_cmd(tmp_path):
+    """Finding #6: Mask Host private paths, Docker credential config paths, and TimeoutExpired cmdlines."""
+    # 1. box.py masks Docker client credential config paths while keeping /tmp/gen2-box.*
+    class _FakeReadDocker(Docker):
+        def __init__(self, result):
+            super().__init__("gen2-dev:full")
+            self._result = result
+
+        def read(self, args, timeout=15):
+            return self._result
+
+    stderr = (
+        "WARNING: Error loading config file: /home/alice/.docker/config.json: permission denied; "
+        "DOCKER_CONFIG=/root/.secret-docker; bind missing /tmp/gen2-box.KEEP1234"
+    )
+    dk = _FakeReadDocker(SimpleNamespace(returncode=125, stderr=stderr, stdout=""))
+    with pytest.raises(RuntimeError) as dk_exc:
+        dk.call("create")
+    dk_msg = str(dk_exc.value)
+    assert "/home/alice/.docker/config.json" not in dk_msg
+    assert "/root/.secret-docker" not in dk_msg
+    assert "[docker-config]" in dk_msg
+    assert "DOCKER_CONFIG=[REDACTED]" in dk_msg
+    assert "/tmp/gen2-box.KEEP1234" in dk_msg
+
+    # 2. Runner masks Host private root (RUN.json path) in LIVE_PROGRESS.log, BOARD_SUMMARY.json, and RUN.json
+    runner_p, host_p, _, run_p, private_p, t0_p = _make_runner(
+        tmp_path / "perm",
+        [],
+        ssh=(),
+        create_error=PermissionError(13, "Permission denied", str(tmp_path / "perm/private/RUN.json")),
+    )
+    runner_p.run(t0_p)
+
+    live_log = (run_p / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+    board = read_object(run_p / "BOARD_SUMMARY.json", "board")
+    state = read_object(private_p / "RUN.json", "run state")
+    for text in (live_log, str(board.get("last_error") or ""), state["research_stop_detail"], state["last_error"]):
+        assert str(private_p) not in text
+        assert "RUN.json" not in text
+        assert "[host-private]" in text
+
+    # 3. subprocess.TimeoutExpired logs only op name & timeout, never full argv with private paths
+    to_err = subprocess.TimeoutExpired(
+        cmd=["/usr/bin/ssh", "-i", str(tmp_path / "to/private/id_ed25519"), "user@gpu03", "docker create /mnt/zt/local/gen2-private/secret"],
+        timeout=15,
+    )
+    runner_t, host_t, _, run_t, private_t, t0_t = _make_runner(
+        tmp_path / "to",
+        [],
+        ssh=(),
+        create_error=to_err,
+    )
+    runner_t.run(t0_t)
+
+    state_t = read_object(private_t / "RUN.json", "run state")
+    live_t = (run_t / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+    assert state_t["research_stop"] == "box_start_or_watch_TimeoutExpired"
+    assert state_t["research_stop_detail"] == "TimeoutExpired: ssh timed out after 15s"
+    assert "id_ed25519" not in live_t and "gen2-private" not in live_t
+
+
+def test_minor1_ssh_255_distinct_detail_and_unified_limit_stop_reason(tmp_path):
+    """Minor #1: Distinguish SSH rc=255 from missing dir, and unify rebuild-limit stop reason as control_tunnel_lost."""
+    class _AliveTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True
+
+        def rebuild(self, *, timeout=None):
+            raise AssertionError("should not rebuild when tunnel_rebuild_limit=0")
+
+    runner, _, _, run_dir, private, t0 = _make_runner(
+        tmp_path,
+        [],
+        ssh=("ssh", "gpu03"),
+        tunnel_up=_AliveTunnel(),
+        remote_probe=lambda args: SimpleNamespace(returncode=255, stdout="", stderr="Connection reset"),
+        tunnel_rebuild_limit=0,
+    )
+    runner.run(t0)
+
+    state = read_object(private / "RUN.json", "run state")
+    assert state["research_stop"] == "control_tunnel_lost"
+    assert "ssh_transport_error:rc=255" in state["research_stop_detail"]
+    assert "remote_sockets_missing" not in state["research_stop_detail"]
+    assert "[ERROR]" in (run_dir / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
