@@ -18,9 +18,18 @@ EXCLUDED_NAMES = {
     'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json',
 }
 ZERO_BYTE_ALLOWED_NAMES = {'__init__.py', '.gitkeep'}
-TEXT_SCAN_EXTS = {'.py', '.ipynb', '.json', '.sh', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt'}
+TEXT_SCAN_EXTS = {'.py', '.ipynb', '.json', '.sh', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.csv', '.tsv', '.md'}
+COMPANION_TEXT_EXTS = {'.csv', '.tsv', '.md'}
 MAX_TEXT_SCAN_BYTES = 32 * 1024 * 1024
+MAX_COMPANION_TEXT_SCAN_BYTES = 8 * 1024 * 1024
 IPYTHON_HELP_RE = re.compile(r'^[A-Za-z_][\w.]*\?\??$')
+
+
+def _text_scan_limit(rel_name: str) -> int | None:
+    ext = Path(rel_name).suffix.lower()
+    if ext not in TEXT_SCAN_EXTS:
+        return None
+    return MAX_COMPANION_TEXT_SCAN_BYTES if ext in COMPANION_TEXT_EXTS else MAX_TEXT_SCAN_BYTES
 
 
 def _strip_ipython_cell(source: str) -> tuple[str | None, str]:
@@ -93,9 +102,10 @@ def _validate_metadata(meta: dict) -> str:
 
 
 def _scan_forbidden(rel_name: str, data: bytes, compiled: list[tuple[str, re.Pattern]]) -> None:
-    if not compiled or len(data) > MAX_TEXT_SCAN_BYTES:
+    limit = _text_scan_limit(rel_name)
+    if not compiled or limit is None or len(data) > limit:
         return
-    if Path(rel_name).suffix.lower() not in TEXT_SCAN_EXTS:
+    if b'\x00' in data[:8192]:
         return
     text = data.decode('utf-8', errors='replace')
     for raw, pat in compiled:
@@ -122,7 +132,8 @@ def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None
                 continue
             rel = p.relative_to(candidate).as_posix()
             sz = p.stat().st_size
-            data = p.read_bytes() if (p.suffix.lower() in TEXT_SCAN_EXTS and sz <= MAX_TEXT_SCAN_BYTES) else None
+            limit = _text_scan_limit(rel)
+            data = p.read_bytes() if (limit is not None and sz <= limit) else None
             entries[rel] = (sz, data)
             file_paths[rel] = p
     elif candidate.is_file() and candidate.suffix.lower() == '.zip':
@@ -135,7 +146,8 @@ def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None
                 if any(part in EXCLUDED_NAMES for part in rel_parts):
                     continue
                 sz = info.file_size
-                data = zf.read(info.filename) if (Path(rel).suffix.lower() in TEXT_SCAN_EXTS and sz <= MAX_TEXT_SCAN_BYTES) else None
+                limit = _text_scan_limit(rel)
+                data = zf.read(info.filename) if (limit is not None and sz <= limit) else None
                 entries[rel] = (sz, data)
     else:
         raise ValueError(f'Bundle candidate must be a directory or .zip archive: {candidate}')

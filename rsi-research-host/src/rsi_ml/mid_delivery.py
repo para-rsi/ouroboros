@@ -1,5 +1,6 @@
 """Validate MID artifacts and stage offline Kaggle delivery bundles."""
 
+import ast
 import hashlib
 import json
 import os
@@ -262,6 +263,27 @@ def _find_kernel_dir(bundle_dir):
     raise ValueError('bundle_dir lacks kernel-metadata.json (root or notebook/)')
 
 
+def _inject_setup_after_future(source: str, setup: str) -> str:
+    tree = ast.parse(source)
+    insert_after = 0
+    for node in tree.body:
+        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str) and insert_after == 0):
+            insert_after = getattr(node, 'end_lineno', node.lineno)
+        elif isinstance(node, ast.ImportFrom) and node.module == '__future__':
+            insert_after = getattr(node, 'end_lineno', node.lineno)
+        else:
+            break
+    lines = source.splitlines(keepends=True)
+    merged = (
+        ''.join(lines[:insert_after]) + '\n' + setup + '\n' + ''.join(lines[insert_after:])
+        if insert_after > 0
+        else setup + '\n' + source
+    )
+    ast.parse(merged)
+    return merged
+
+
 def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     comp = (settings or {}).get('competition') or ''
     prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 16)
@@ -328,7 +350,10 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
 
     has_payload = any(upload.iterdir())
     code_src = k_src / code_name
-    code_dst = kernel / code_name
+    code_dst = (kernel / code_name).resolve()
+    if not code_dst.is_relative_to(kernel.resolve()):
+        raise ValueError('kernel-metadata.json code_file escapes kernel directory')
+    code_dst.parent.mkdir(parents=True, exist_ok=True)
     ds_sources = [s for s in (orig_meta.get('dataset_sources') or []) if s and s != dataset_ref]
 
     if has_payload:
@@ -358,7 +383,7 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
             })
             save(code_dst, nb)
         else:
-            code_dst.write_text(setup + '\n' + code_src.read_text())
+            code_dst.write_text(_inject_setup_after_future(code_src.read_text(), setup))
         ds_sources.append(dataset_ref)
     else:
         shutil.copy2(code_src, code_dst)

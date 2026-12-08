@@ -503,6 +503,49 @@ class MidPublisherTypeCTests(unittest.TestCase):
             self.assertEqual(len(api.dataset_created), 0)
             self.assertFalse((sp / "MID_FEEDBACK.json").exists())
 
+    def test_companion_csv_forbid_patterns_and_future_import_and_nested_code_file(self):
+        from rsi_ml.mid_delivery import _stage_dataset_and_kernel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Companion CSV triggers forbid_patterns; binary file with NUL bytes is skipped.
+            bdir = root / "bundle_csv"
+            bdir.mkdir()
+            (bdir / "infer.py").write_text("print('clean')\n", encoding="utf-8")
+            (bdir / "meta.csv").write_text("id,src\n1,NIST23_library\n", encoding="utf-8")
+            (bdir / "weights.csv").write_bytes(b"\x00\x01NIST23\x00binary")
+            (bdir / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/s", "code_file": "infer.py", "enable_internet": False,
+            }))
+            bad = validate_type_c_bundle(bdir, forbid_patterns=[r"NIST23"])
+            self.assertFalse(bad["valid"])
+            self.assertIn("meta.csv", bad["error"])
+            (bdir / "meta.csv").write_text("id,src\n1,MASSBANK\n", encoding="utf-8")
+            good = validate_type_c_bundle(bdir, forbid_patterns=[r"NIST23"])
+            self.assertTrue(good["valid"], good)
+
+            # 2. Script with docstring + from __future__ import annotations + nested code_file stages cleanly.
+            bdir2 = root / "bundle_future"
+            (bdir2 / "sub").mkdir(parents=True)
+            (bdir2 / "sub" / "infer.py").write_text(
+                '"""Module doc."""\nfrom __future__ import annotations\n\nx: int | None = 1\nprint(x)\n',
+                encoding="utf-8",
+            )
+            (bdir2 / "helper.txt").write_text("asset\n", encoding="utf-8")
+            (bdir2 / "kernel-metadata.json").write_text(json.dumps({
+                "id": "o/s", "code_file": "sub/infer.py", "enable_internet": False,
+            }))
+            upload, kernel, ds_ref, k_ref = _stage_dataset_and_kernel(
+                {"key": "k1", "bundle_dir": str(bdir2)},
+                {"competition": "demo", "prefix": "gen2"},
+                root / "run_stage",
+                "owner",
+            )
+            self.assertIsNotNone(upload)
+            staged_code = (kernel / "sub" / "infer.py").read_text(encoding="utf-8")
+            self.assertLess(staged_code.index("from __future__ import annotations"), staged_code.index("_mid_mounts"))
+            compile(staged_code, str(kernel / "sub" / "infer.py"), "exec")
+
 
 if __name__ == "__main__":
     unittest.main()
