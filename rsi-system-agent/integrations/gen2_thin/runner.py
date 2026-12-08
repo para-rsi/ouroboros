@@ -406,9 +406,19 @@ class Runner:
             "or run `rsi finish --reason '...'` to stop early."
         )
 
+    def _is_cpu_dynamic_borrow(self) -> bool:
+        return (
+            getattr(self.args, "gpu_borrow_mode", None) == "cpu_dynamic_borrow"
+            or getattr(self.host, "gpu_borrow_mode", None) == "cpu_dynamic_borrow"
+        )
+
     def start(self, request, resume, log, *, session_file=None, prompt=None):
         self.name = "gen2-" + uuid4().hex[:22]
         self.persist(container_name=self.name, box_stopped=False)
+        if self._is_cpu_dynamic_borrow():
+            request = "cpu"
+            self.lease = None
+            self.host.lease = None
         if request != "cpu":
             req_indices = getattr(self.args, "gpu_indices", None) if request == "initial" else None
             req_count = getattr(self.args, "gpus", 1) if request in ("initial", "auto") else 1
@@ -578,7 +588,11 @@ class Runner:
         if not self.scratch:
             self.scratch = self.docker.stage_scratch(self.host.run.name)
             self.persist(scratch=str(self.scratch))
-        request = self.state.get("gpu_request", "initial" if self.args.gpu else "cpu")
+        request = (
+            "cpu"
+            if self._is_cpu_dynamic_borrow()
+            else self.state.get("gpu_request", "initial" if self.args.gpu else "cpu")
+        )
         resume = bool(self._find_session_file())
         crashes = self.state.get("crashes", 0)
         consecutive_empty_exits = int(self.state.get("consecutive_empty_exits", 0))
@@ -611,7 +625,7 @@ class Runner:
                         if self._is_stop_requested():
                             reason = "owner_stop_requested"
                             break
-                        request = actions.get("gpu", request)
+                        request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
                         self.persist(gpu_request=request)
                     elif reason == "subscription_pause":
                         self.host.phase = "waiting_for_quota"

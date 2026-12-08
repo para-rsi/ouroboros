@@ -455,9 +455,14 @@ def opening(
     egress_allow_public=False,
     goal_text=None,
     alt_worker_info=None,
+    has_gpu_borrow=False,
+    gpu_borrow_mode="dedicated",
+    gpu_borrow_allow_idle_serving=False,
 ):
     if early_finish not in ("allow", "deny"):
         raise ValueError(f"early_finish must be 'allow' or 'deny', got {early_finish!r}")
+    if gpu_borrow_mode not in ("dedicated", "cpu_dynamic_borrow"):
+        raise ValueError(f"gpu_borrow_mode must be 'dedicated' or 'cpu_dynamic_borrow', got {gpu_borrow_mode!r}")
     if early_finish == "deny":
         exit_clause = (
             "- You are running autonomously in a headless session until the research deadline. Early exit is disabled "
@@ -499,6 +504,11 @@ def opening(
         instructions += "- Read `/inputs/gen2/DEV_BRIEF.md` for the public development data contract and baseline slice error profile.\n"
     if has_tree:
         instructions += "- Read `/inputs/gen2/TREE.md` for prior results.\n"
+    if has_gpu_borrow and gpu_borrow_mode == "cpu_dynamic_borrow":
+        instructions += (
+            "- Main container starts CPU-only (no exclusive whole-GPU lease held). "
+            "When GPU compute is needed, query cross-host availability with `rsi gpu probe` and run GPU jobs via `rsi gpu run`.\n"
+        )
     if has_egress:
         if egress_allow_public:
             instructions += (
@@ -544,6 +554,16 @@ def opening(
         "- `rsi env freeze` — freeze extra packages installed in `/scratch/venv` to `/work/.gen2/extra-requirements.txt`\n"
         "- `rsi help --reason \"...\" [--blocking]` — send a help request to Host/owner (use only when genuinely blocked)\n"
     )
+    if has_gpu_borrow:
+        allow_idle_str = "true" if gpu_borrow_allow_idle_serving else "false"
+        instructions += (
+            "- `rsi gpu probe [--mem-gib <N>] [--table]` — query cross-host borrowable GPU VRAM table across the 4-host 80 GiB pool "
+            "(2 GiB reserve on empty cards; 4 GiB + 1.5 GiB CUDA context buffer on idle serving cards; known bad cards excluded)\n"
+            "- `rsi gpu run --mem-gib <N> [--allow-idle-serving|--no-allow-idle-serving] [--max-gb <M>] -- <cmd>` "
+            "(also accepts `--need-gb <N>`) — cross-host dynamic GPU borrow with native `PYTORCH_ALLOC_CONF` "
+            "`per_process_memory_fraction` VRAM cap (scope: single-process PyTorch allocator) and automatic OOM failover; "
+            f"run default `allow_idle_serving={allow_idle_str}`\n"
+        )
     if has_search:
         instructions += "- `rsi search --provider tavily|serper --query \"...\"` — host-mediated web search (L1 research)\n"
     if has_fetch:

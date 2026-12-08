@@ -35,6 +35,7 @@ SCHEMA_VERSION = "gen2-profile/v1"
 VALID_LINES = ("kaggle-live", "darvin", "rsi-research")
 STARTPOINT_MODES = ("warm", "greenfield", "resume")
 STARTPOINT_KINDS = ("clean_skeleton", "history_carryover")
+GPU_BORROW_MODES = ("dedicated", "cpu_dynamic_borrow")
 MAIN_ACCOUNT_NAME = "zhitaoz"
 DEFAULT_ALT_WORKER_ORIGIN = "http://127.0.0.1:8789"
 DEFAULT_ALT_WORKER_KEY_FILE = "~/.config/phanthy-local-api/api-key"
@@ -157,6 +158,8 @@ _RESOURCES_KEYS = frozenset({
     "gpus",
     "gpu_indices",
     "min_free_gib",
+    "gpu_borrow_mode",
+    "gpu_borrow_allow_idle_serving",
     "cpus",
     "memory_gib",
     "shm_gib",
@@ -635,26 +638,72 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     # 3. resources
     raw_res = _require_dict(doc["resources"], "resources")
     _reject_unknown_keys(raw_res, _RESOURCES_KEYS, "resources")
-    worker = _opt_str(raw_res.get("worker"), "resources.worker") or ("auto" if line == "darvin" else "gpu16")
-    gpu_enabled = (
-        _require_bool(raw_res["gpu_enabled"], "resources.gpu_enabled")
-        if "gpu_enabled" in raw_res
-        else (line == "kaggle-live")
+    is_research_offline = (line == "rsi-research")
+    is_live_mode = (not is_research_offline) and (target_mode == "live")
+    gpu_borrow_mode = _opt_str(raw_res.get("gpu_borrow_mode"), "resources.gpu_borrow_mode") or "dedicated"
+    if gpu_borrow_mode not in GPU_BORROW_MODES:
+        raise ValueError(f"resources.gpu_borrow_mode must be one of {GPU_BORROW_MODES}, got {gpu_borrow_mode!r}")
+    gpu_borrow_allow_idle_serving = (
+        _require_bool(raw_res["gpu_borrow_allow_idle_serving"], "resources.gpu_borrow_allow_idle_serving")
+        if "gpu_borrow_allow_idle_serving" in raw_res
+        else False
     )
-    gpus = _require_int(raw_res.get("gpus", 1), "resources.gpus", min_val=1, max_val=8)
-    raw_gpu_indices = raw_res.get("gpu_indices")
-    gpu_indices: list[int] | None = None
-    if raw_gpu_indices is not None:
-        if not isinstance(raw_gpu_indices, list) or not raw_gpu_indices or not all(
-            type(i) is int and i >= 0 for i in raw_gpu_indices
-        ):
-            raise ValueError("resources.gpu_indices must be a non-empty list of nonnegative integers or null")
-        gpu_indices = list(raw_gpu_indices)
-        if len(gpu_indices) != gpus:
-            if "gpus" not in raw_res:
-                gpus = len(gpu_indices)
-            else:
-                raise ValueError("resources.gpu_indices length must match resources.gpus")
+    if gpu_borrow_mode == "cpu_dynamic_borrow" and not is_live_mode:
+        raise ValueError(
+            "dynamic_gpu_borrow_requires_live_mode: resources.gpu_borrow_mode='cpu_dynamic_borrow' "
+            "requires live mode and is forbidden in rsi-research/replay"
+        )
+    if gpu_borrow_allow_idle_serving and not is_live_mode:
+        raise ValueError(
+            "dynamic_gpu_borrow_requires_live_mode: resources.gpu_borrow_allow_idle_serving=true "
+            "requires live mode and is forbidden in rsi-research/replay"
+        )
+
+    worker = _opt_str(raw_res.get("worker"), "resources.worker") or ("auto" if line == "darvin" else "gpu16")
+    if gpu_borrow_mode == "cpu_dynamic_borrow":
+        if "gpu_enabled" in raw_res and _require_bool(raw_res["gpu_enabled"], "resources.gpu_enabled"):
+            raise ValueError(
+                "gpu_borrow_mode='cpu_dynamic_borrow' conflicts with resources.gpu_enabled=true "
+                "(main container must be CPU-only)"
+            )
+        gpu_enabled = False
+        if "gpus" in raw_res and raw_res["gpus"] is not None:
+            gpus_val = _require_int(raw_res["gpus"], "resources.gpus", min_val=0, max_val=8)
+            if gpus_val > 0:
+                raise ValueError(
+                    "gpu_borrow_mode='cpu_dynamic_borrow' conflicts with resources.gpus > 0 "
+                    "(main container must not request whole GPUs)"
+                )
+        gpus = 0
+        raw_gpu_indices = raw_res.get("gpu_indices")
+        if raw_gpu_indices is not None:
+            if not isinstance(raw_gpu_indices, list):
+                raise ValueError("resources.gpu_indices must be an empty list or null in cpu_dynamic_borrow mode")
+            if raw_gpu_indices:
+                raise ValueError(
+                    "gpu_borrow_mode='cpu_dynamic_borrow' conflicts with non-empty resources.gpu_indices"
+                )
+        gpu_indices = None
+    else:
+        gpu_enabled = (
+            _require_bool(raw_res["gpu_enabled"], "resources.gpu_enabled")
+            if "gpu_enabled" in raw_res
+            else (line == "kaggle-live")
+        )
+        gpus = _require_int(raw_res.get("gpus", 1), "resources.gpus", min_val=1, max_val=8)
+        raw_gpu_indices = raw_res.get("gpu_indices")
+        gpu_indices = None
+        if raw_gpu_indices is not None:
+            if not isinstance(raw_gpu_indices, list) or not raw_gpu_indices or not all(
+                type(i) is int and i >= 0 for i in raw_gpu_indices
+            ):
+                raise ValueError("resources.gpu_indices must be a non-empty list of nonnegative integers or null")
+            gpu_indices = list(raw_gpu_indices)
+            if len(gpu_indices) != gpus:
+                if "gpus" not in raw_res:
+                    gpus = len(gpu_indices)
+                else:
+                    raise ValueError("resources.gpu_indices length must match resources.gpus")
     min_free_gib = _require_float(raw_res.get("min_free_gib", 16.0), "resources.min_free_gib", min_val=0.0)
     cpus = _require_int(raw_res.get("cpus", 16 if line == "kaggle-live" else 4), "resources.cpus", min_val=1)
     memory_gib = _require_int(raw_res.get("memory_gib", 64 if line == "kaggle-live" else 16), "resources.memory_gib", min_val=1)
@@ -671,6 +720,8 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "gpus": gpus,
         "gpu_indices": gpu_indices,
         "min_free_gib": min_free_gib,
+        "gpu_borrow_mode": gpu_borrow_mode,
+        "gpu_borrow_allow_idle_serving": gpu_borrow_allow_idle_serving,
         "cpus": cpus,
         "memory_gib": memory_gib,
         "shm_gib": shm_gib,
@@ -837,8 +888,6 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
     # 5b. alt_worker (Director-only strictly rate-limited heterogeneous advisor)
-    is_research_offline = (line == "rsi-research")
-    is_live_mode = (not is_research_offline) and (target_mode == "live")
     raw_alt = doc.get("alt_worker") if "alt_worker" in doc else raw_mr.get("alt_worker")
     if raw_alt is None:
         raw_alt = {}
@@ -1210,8 +1259,18 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
     On a profile-driven resume (`startpoint.mode='resume'`), the transition from initial startpoint
     mode (`warm`/`greenfield`) to `resume` is expected; every operational/security/budget/network/
     submission/writeback/isolation policy field MUST remain identical.
+    Historical pre-Item-#145 `LAUNCH_POLICY.json` files lacking `gpu_borrow_mode`,
+    `gpu_borrow_allow_idle_serving`, or `adapters.gpu_borrow` are normalized with legacy defaults
+    (`dedicated` / `False`) so resuming older dedicated runs never triggers false drift errors.
     """
     copy = json.loads(json.dumps(policy))
+    copy.setdefault("gpu_borrow_mode", "dedicated")
+    copy.setdefault("gpu_borrow_allow_idle_serving", False)
+    adapters = copy.get("adapters")
+    if isinstance(adapters, dict) and "gpu_borrow" not in adapters:
+        adapters = dict(adapters)
+        adapters["gpu_borrow"] = "GpuJobRunner" if (copy.get("mode") == "live" and not copy.get("dry_run")) else "Disabled"
+        copy["adapters"] = adapters
     sp = copy.get("startpoint")
     if isinstance(sp, dict):
         sp = dict(sp)

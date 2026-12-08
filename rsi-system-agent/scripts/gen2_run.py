@@ -88,6 +88,7 @@ from integrations.gen2_thin.executor import (
     opening,
     pi_extensions_sha256,
 )
+from integrations.gen2_thin.gpu_runner import is_shared_disk_path
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_budget import Pricing, decimal, default_accepted_upstream_models
 from integrations.gen2_thin.model_relay import (
@@ -107,6 +108,7 @@ from integrations.gen2_thin.profile import (
     DEFAULT_ALT_WORKER_MODEL,
     DEFAULT_ALT_WORKER_ORIGIN,
     DEFAULT_ALT_WORKER_QUOTA_URL,
+    GPU_BORROW_MODES,
     LOCKED_DR_PROVIDER,
     SCHEMA_VERSION as PROFILE_SCHEMA_VERSION,
     filter_greenfield_readonly,
@@ -362,6 +364,9 @@ def render_run_opening(
     egress_allow_public=False,
     goal_text=None,
     alt_worker_info=None,
+    has_gpu_borrow=False,
+    gpu_borrow_mode="dedicated",
+    gpu_borrow_allow_idle_serving=False,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
     return opening(
@@ -386,6 +391,9 @@ def render_run_opening(
         egress_allow_public=egress_allow_public,
         goal_text=goal_text,
         alt_worker_info=alt_worker_info,
+        has_gpu_borrow=has_gpu_borrow,
+        gpu_borrow_mode=gpu_borrow_mode,
+        gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle_serving,
     )
 
 
@@ -453,10 +461,18 @@ def apply_profile_to_args(args, profile: dict):
 
     # Resources
     args.worker = res["worker"]
-    args.gpu = bool(res["gpu_enabled"])
-    args.gpus = int(res["gpus"])
-    args.gpu_indices = tuple(res["gpu_indices"]) if res.get("gpu_indices") else None
-    args.gpu_index = args.gpu_indices[0] if (args.gpu_indices and len(args.gpu_indices) == 1) else None
+    args.gpu_borrow_mode = str(res.get("gpu_borrow_mode") or "dedicated")
+    args.gpu_borrow_allow_idle_serving = bool(res.get("gpu_borrow_allow_idle_serving", False))
+    if args.gpu_borrow_mode == "cpu_dynamic_borrow":
+        args.gpu = False
+        args.gpus = 0
+        args.gpu_indices = None
+        args.gpu_index = None
+    else:
+        args.gpu = bool(res["gpu_enabled"])
+        args.gpus = int(res["gpus"])
+        args.gpu_indices = tuple(res["gpu_indices"]) if res.get("gpu_indices") else None
+        args.gpu_index = args.gpu_indices[0] if (args.gpu_indices and len(args.gpu_indices) == 1) else None
     args.min_free_gib = float(res["min_free_gib"])
     args.cpus = int(res["cpus"])
     args.memory_gib = int(res["memory_gib"])
@@ -1014,10 +1030,28 @@ def _apply_profile_budget_caps(budget_config: dict, args) -> dict:
     return updated
 
 
+def _validate_workspace_shared_disk(run_dir: Path | None, *, worker: str, gpu_borrow_mode: str) -> None:
+    """Shared workspace location validator used identically by --preflight-only and run()."""
+    if run_dir is None:
+        return
+    if is_shared_disk_path(run_dir, shared_root=DISK4):
+        return
+    if worker != "gpu16":
+        raise ValueError("remote workspaces must be on shared disk4")
+    if gpu_borrow_mode == "cpu_dynamic_borrow":
+        raise ValueError(
+            f"cross_host_gpu_borrow_requires_shared_disk4: cpu_dynamic_borrow run_dir must be under shared disk4 ({DISK4})"
+        )
+
+
 def _resolve_gpu_contract(base_contract: GpuContract | None, args) -> GpuContract:
     """Merge contract GPU floor with profile/CLI min_free_gib & gpus (never looser than contract)."""
     req_min_free = float(getattr(args, "min_free_gib", 16.0))
-    req_gpus = int(getattr(args, "gpus", 1))
+    if getattr(args, "gpu_borrow_mode", "dedicated") == "cpu_dynamic_borrow":
+        if base_contract is not None:
+            return base_contract
+        return GpuContract(max(req_min_free, 1.0), gpu_count=1)
+    req_gpus = int(getattr(args, "gpus", 1) or 1)
     if base_contract is None:
         return GpuContract(req_min_free, gpu_count=req_gpus)
     if req_gpus < int(base_contract.gpu_count):
@@ -1710,6 +1744,8 @@ def build_launch_policy(
         "gpu_index": args.gpu_index,
         "gpus": args.gpus,
         "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
+        "gpu_borrow_mode": str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated"),
+        "gpu_borrow_allow_idle_serving": bool(getattr(args, "gpu_borrow_allow_idle_serving", False)),
         "crash_limit": args.crash_limit,
         "score_timeout": args.score_timeout,
         "delivery_timeout": args.delivery_timeout,
@@ -1736,6 +1772,7 @@ def build_launch_policy(
             "fetch": "WebFetch" if (nr.get("fetch") or {}).get("enabled") else "Disabled",
             "paper": "PaperSearch" if (nr.get("paper") or {}).get("enabled") else "Disabled",
             "alt_worker": "PhanthyFable52" if (ctrl.get("alt_worker") or {}).get("enabled") else "Disabled",
+            "gpu_borrow": "GpuJobRunner" if (args.mode == "live" and not getattr(args, "dry_run", False)) else "Disabled",
             "submission": "KaggleBridge" if ctrl["submission"]["effective_enabled"] else "Disabled",
         },
     }
@@ -1964,7 +2001,8 @@ def run(args):
 
 def _run_impl(args, *, stop_event: Event):
     run, work, private = run_paths(args.run_dir, args.state_root)
-    pre_gpu = bool(args.gpu or args.task == "kaggle" or args.gpus > 1 or args.gpu_indices)
+    is_cpu_dynamic_borrow = getattr(args, "gpu_borrow_mode", "dedicated") == "cpu_dynamic_borrow"
+    pre_gpu = False if is_cpu_dynamic_borrow else bool(args.gpu or args.task == "kaggle" or (args.gpus or 0) > 1 or args.gpu_indices)
     if args.task == "kaggle" and getattr(args, "kaggle_contract", None):
         base_pre_contract = KaggleTask(**load_contract(private_file(args.kaggle_contract))).gpu_contract
         pre_contract = _resolve_gpu_contract(base_pre_contract, args)
@@ -1981,8 +2019,8 @@ def _run_impl(args, *, stop_event: Event):
     )
     expected_manifest = read_object(args.image_manifest, "image manifest") if args.image_manifest else None
     image_id = verify_worker_image(docker, expected_manifest, worker=args.worker)
-    if args.worker != "gpu16" and not run.is_relative_to(DISK4):
-        raise ValueError("remote workspaces must be on shared disk4")
+    gpu_borrow_mode_early = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
+    _validate_workspace_shared_disk(run, worker=args.worker, gpu_borrow_mode=gpu_borrow_mode_early)
     with writer(private), ExitStack() as stack:
         state_path = private / "RUN.json"
         existing = read_object(state_path, "thin run") if state_path.exists() else None
@@ -2150,6 +2188,9 @@ def _run_impl(args, *, stop_event: Event):
             raise ValueError("subscription routes only the Responses protocol")
         has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and Path(args.tree).is_file())
         has_assets = bool(args.mode == "live")
+        has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
+        gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
+        gpu_borrow_allow_idle = bool(getattr(args, "gpu_borrow_allow_idle_serving", False))
         alt_worker_info = (
             (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
             if alt_worker_route is not None
@@ -2178,6 +2219,9 @@ def _run_impl(args, *, stop_event: Event):
                     egress_allow_public=egress_allow_public,
                     goal_text=goal_text,
                     alt_worker_info=alt_worker_info,
+                    has_gpu_borrow=has_gpu_borrow,
+                    gpu_borrow_mode=gpu_borrow_mode,
+                    gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
                 ),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
@@ -2240,6 +2284,8 @@ def _run_impl(args, *, stop_event: Event):
             "submission_accounts": list(sub_ctrl["accounts"]) if sub_ctrl["effective_enabled"] else [],
             "gpus": args.gpus,
             "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
+            "gpu_borrow_mode": gpu_borrow_mode,
+            "gpu_borrow_allow_idle_serving": gpu_borrow_allow_idle,
             "competition_deadline_utc": comp_deadline_utc,
             "host_snapshot": snapshot_meta,
             "created_at": round(time.time(), 3),
@@ -2414,8 +2460,17 @@ def _run_impl(args, *, stop_event: Event):
                     live=args.mode == "live", search=search, fetch=fetch_handler, paper=paper_handler,
                     budget=budget, submission_end=submission_end,
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta,
-                    early_finish=args.early_finish)
-        host.gpu_runner.configure_runtime(enabled=(args.mode == "live" and not args.dry_run))
+                    early_finish=args.early_finish,
+                    gpu_borrow_mode=gpu_borrow_mode,
+                    gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle)
+        host.gpu_runner.configure_runtime(
+            enabled=has_gpu_borrow,
+            default_allow_idle_serving=gpu_borrow_allow_idle,
+            image=image_name,
+            image_profile=args.image_profile,
+            public_mounts=mounts,
+            ledger=ledger,
+        )
         stack.callback(host.gpu_runner.close)
         host.task_type = binding.task.type if binding else args.task
         host_ref["host"] = host
@@ -2452,7 +2507,13 @@ def _run_impl(args, *, stop_event: Event):
             )))
         args.owner_pid = os.getpid()
         args.limits = Limits(args.cpus, args.memory_gib, args.shm_gib, args.pids)
-        args.gpu = args.gpu or bool(binding) or args.gpus > 1 or bool(args.gpu_indices)
+        if is_cpu_dynamic_borrow:
+            args.gpu = False
+            args.gpus = 0
+            args.gpu_indices = None
+            args.gpu_index = None
+        else:
+            args.gpu = args.gpu or bool(binding) or (args.gpus or 0) > 1 or bool(args.gpu_indices)
         args.final_slots = args.final_slots if args.final_slots is not None else (2 if args.task == "kaggle" else 1)
         contract = _resolve_gpu_contract(binding.task.gpu_contract if binding else None, args)
         resolve_worker(args.worker, contract=contract, gpu=args.gpu, ledger=ledger)
@@ -2636,13 +2697,17 @@ def preflight_only(args, *, clock=time.time) -> dict:
                     frozen_opening_text = None
 
     # Validate explicit worker against effective GPU contract (read-only, shared with run())
+    is_cpu_dynamic_borrow = getattr(args, "gpu_borrow_mode", "dedicated") == "cpu_dynamic_borrow"
+    gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
+    gpu_borrow_allow_idle = bool(getattr(args, "gpu_borrow_allow_idle_serving", False))
+    if (is_cpu_dynamic_borrow or gpu_borrow_allow_idle) and (args.mode != "live" or getattr(args, "dry_run", False)):
+        errors.append("dynamic_gpu_borrow_requires_live_mode: dynamic GPU borrow requires live mode (non-dry-run)")
     try:
-        pre_gpu = bool(args.gpu or args.task == "kaggle" or args.gpus > 1 or args.gpu_indices)
+        pre_gpu = False if is_cpu_dynamic_borrow else bool(args.gpu or args.task == "kaggle" or (args.gpus or 0) > 1 or args.gpu_indices)
         gpu_contract = _resolve_gpu_contract(task.gpu_contract if task is not None else None, args)
         if args.worker != "auto":
             resolve_worker(args.worker, contract=gpu_contract, gpu=pre_gpu)
-        if args.worker != "gpu16" and args.run_dir and not Path(args.run_dir).resolve().is_relative_to(DISK4):
-            errors.append("remote workspaces must be on shared disk4")
+        _validate_workspace_shared_disk(args.run_dir, worker=args.worker, gpu_borrow_mode=gpu_borrow_mode)
     except (OSError, ValueError, KeyError) as exc:
         errors.append(f"worker/gpu check failed: {exc}")
 
@@ -2653,6 +2718,17 @@ def preflight_only(args, *, clock=time.time) -> dict:
         ordered_accounts = list(sub_ctrl["accounts"]) if (sub_ctrl["effective_enabled"] and sub_ban_reason is None) else []
         if sub_ctrl["effective_enabled"] and sub_ban_reason is None and not args.platform_config:
             errors.append("platform_config is required when submission is enabled")
+        if task.type not in ("csv", "direct_zip"):
+            missing_plat_keys = [k for k in ("platform_python", "research_host", "accounts_file") if not judge_config.get(k)]
+            if not args.platform_config or missing_plat_keys:
+                msg = (
+                    "type_c_staged_smoke_requires_platform_config: Type C delivery validation requires platform_config "
+                    "(platform_python, research_host, accounts_file) for staged smoke"
+                )
+                if is_cpu_dynamic_borrow:
+                    errors.append(msg)
+                else:
+                    warnings.append(msg)
         if ordered_accounts:
             try:
                 updated_dict = _apply_account_order_to_task_dict(
@@ -2851,6 +2927,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
     has_fetch = bool((nr_ctrl.get("fetch") or {}).get("enabled", False))
     has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
     has_assets = bool(args.mode == "live")
+    has_gpu_borrow = bool(args.mode == "live" and not getattr(args, "dry_run", False))
     has_platform = bool((binding is not None or task is not None) and sub_ctrl["effective_enabled"])
     alt_worker_info = (
         (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
@@ -2954,6 +3031,9 @@ def preflight_only(args, *, clock=time.time) -> dict:
             egress_allow_public=egress_allow_public,
             goal_text=goal_text,
             alt_worker_info=alt_worker_info,
+            has_gpu_borrow=has_gpu_borrow,
+            gpu_borrow_mode=gpu_borrow_mode,
+            gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
         )
 
     return redact_policy_for_output({
@@ -3023,10 +3103,14 @@ def build_parser():
     parser.add_argument("--shm-gib", type=int, default=16)
     parser.add_argument("--pids", type=int, default=1024)
     parser.add_argument("--gpu", action="store_true")
-    parser.add_argument("--gpus", type=int, default=1, help="Number of whole GPUs to lease atomically on one host")
+    parser.add_argument("--gpus", type=int, default=None, help="Number of whole GPUs to lease atomically on one host")
     parser.add_argument("--gpu-index", type=int)
     parser.add_argument("--gpu-indices", default=None, help="Explicit comma-separated GPU indices, e.g. 0,1")
     parser.add_argument("--min-free-gib", type=float, default=16)
+    parser.add_argument("--gpu-borrow-mode", choices=GPU_BORROW_MODES, default="dedicated",
+                        help="GPU allocation mode: 'dedicated' (whole-GPU lease) or 'cpu_dynamic_borrow' (CPU-only main container + cross-host rsi gpu run)")
+    parser.add_argument("--gpu-borrow-allow-idle-serving", action=argparse.BooleanOptionalAction, default=False,
+                        help="Default allow_idle_serving policy for host GpuJobRunner / rsi gpu run (default: False)")
     parser.add_argument("--frozen-snapshot", action=argparse.BooleanOptionalAction, default=None,
                         help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
     parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")
@@ -3142,15 +3226,43 @@ def parse_and_validate_args(argv=None):
                 args._profile_load_error = str(exc)
                 return parser, args
             parser.error(str(exc))
-    if args.gpu_indices is not None and not isinstance(args.gpu_indices, tuple):
-        raw_parts = [p.strip() for p in str(args.gpu_indices).split(",") if p.strip()]
-        if not raw_parts or not all(p.isdecimal() for p in raw_parts):
-            parser.error("--gpu-indices must be a comma-separated list of nonnegative integers")
-        args.gpu_indices = tuple(int(p) for p in raw_parts)
-        if args.gpus == 1 and len(args.gpu_indices) > 1:
-            args.gpus = len(args.gpu_indices)
-        elif len(args.gpu_indices) != args.gpus:
-            parser.error("--gpu-indices count must match --gpus")
+    if args.gpu_borrow_mode == "cpu_dynamic_borrow":
+        if args.mode != "live":
+            msg = "dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-mode cpu_dynamic_borrow requires --mode live"
+            if args.preflight_only:
+                args._profile_load_error = msg
+                return parser, args
+            parser.error(msg)
+        if args.gpu or args.gpu_index is not None or args.gpu_indices or (args.gpus is not None and args.gpus > 0):
+            msg = "--gpu-borrow-mode cpu_dynamic_borrow conflicts with --gpu / --gpus > 0 / --gpu-index / --gpu-indices"
+            if args.preflight_only:
+                args._profile_load_error = msg
+                return parser, args
+            parser.error(msg)
+        args.gpu = False
+        args.gpus = 0
+        args.gpu_indices = None
+        args.gpu_index = None
+    else:
+        if args.gpu_borrow_allow_idle_serving and args.mode != "live":
+            msg = "dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-allow-idle-serving requires --mode live"
+            if args.preflight_only:
+                args._profile_load_error = msg
+                return parser, args
+            parser.error(msg)
+        if args.gpus is None:
+            args.gpus = 1
+        if args.gpu_indices is not None and not isinstance(args.gpu_indices, tuple):
+            raw_parts = [p.strip() for p in str(args.gpu_indices).split(",") if p.strip()]
+            if not raw_parts or not all(p.isdecimal() for p in raw_parts):
+                parser.error("--gpu-indices must be a comma-separated list of nonnegative integers")
+            args.gpu_indices = tuple(int(p) for p in raw_parts)
+            if args.gpus == 1 and len(args.gpu_indices) > 1:
+                args.gpus = len(args.gpu_indices)
+            elif len(args.gpu_indices) != args.gpus:
+                parser.error("--gpu-indices count must match --gpus")
+        if args.gpus < 1 or args.gpus > 8:
+            parser.error("--gpus must be between 1 and 8")
     if args.egress_proxy_url is not None:
         try:
             parse_proxy_url(args.egress_proxy_url)
@@ -3161,8 +3273,6 @@ def parse_and_validate_args(argv=None):
             parser.error(str(exc))
     if args.no_tree_writeback:
         args.tree_writeback = None
-    if args.gpus < 1 or args.gpus > 8:
-        parser.error("--gpus must be between 1 and 8")
     if not math.isfinite(args.quota_limit) or not (0 <= args.quota_limit <= 100):
         parser.error("--quota-limit must be 0 (disable percentage brake) or in (0, 100]")
     if args.eval_intake_margin < 0:

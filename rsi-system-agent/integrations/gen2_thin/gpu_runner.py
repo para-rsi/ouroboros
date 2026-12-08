@@ -104,6 +104,16 @@ def _utc_iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_shared_disk_path(path: Path | str, *, shared_root: Path | None = None) -> bool:
+    """Return True iff `path` resolves strictly beneath the cross-host shared disk root."""
+    root = (shared_root if shared_root is not None else DISK4).resolve()
+    try:
+        resolved = Path(path).resolve()
+        return resolved != root and resolved.is_relative_to(root)
+    except OSError:
+        return False
+
+
 def strict_bool(value, name: str, *, default: bool) -> bool:
     if value is None:
         return default
@@ -656,6 +666,7 @@ class GpuJobRunner:
         self,
         *,
         enabled: bool | None = None,
+        default_allow_idle_serving: bool | None = None,
         image: str | None = None,
         image_profile: str | None = None,
         public_mounts: dict[str, Path] | None = None,
@@ -667,6 +678,8 @@ class GpuJobRunner:
         with self.lock:
             if enabled is not None:
                 self.enabled = bool(enabled)
+            if default_allow_idle_serving is not None:
+                self.default_allow_idle_serving = bool(default_allow_idle_serving)
             if image:
                 self.image = image
             if image_profile:
@@ -699,16 +712,12 @@ class GpuJobRunner:
         return self._local_host or current_host()
 
     def _workspace_shared_across_hosts(self) -> bool:
-        try:
-            work = (self.run_dir / "work").resolve()
-            if not work.is_relative_to(DISK4):
-                return False
-            for src in self.public_mounts.values():
-                if not Path(src).resolve().is_relative_to(DISK4):
-                    return False
-            return True
-        except OSError:
+        if not is_shared_disk_path(self.run_dir / "work", shared_root=DISK4):
             return False
+        for src in self.public_mounts.values():
+            if not is_shared_disk_path(src, shared_root=DISK4):
+                return False
+        return True
 
     def _make_docker(self, host: str) -> Docker:
         if self._docker_factory is not None:
@@ -773,15 +782,15 @@ class GpuJobRunner:
         need_gb: float = 0.0,
         reserve_gb: float | None = None,
         max_gb: float | None = None,
-        allow_idle_serving: bool | None = True,
+        allow_idle_serving: bool | None = None,
         allow_active_share: bool | None = False,
         hosts: list[str] | tuple[str, ...] | None = None,
         exclude_gpus: list[str] | tuple[str, ...] | None = None,
         blacklist_uuids: set[str] | None = None,
         min_preferred_usable_mib: int | None = None,
-        enforce_shared: bool = False,
+        enforce_shared: bool = True,
     ) -> dict:
-        allow_idle = strict_bool(allow_idle_serving, "allow_idle_serving", default=True)
+        allow_idle = strict_bool(allow_idle_serving, "allow_idle_serving", default=self.default_allow_idle_serving)
         allow_active = strict_bool(allow_active_share, "allow_active_share", default=False)
         need_val, reserve_gb, max_gb = _validate_vram_args(need_gb, reserve_gb, max_gb, require_positive_need=False)
 

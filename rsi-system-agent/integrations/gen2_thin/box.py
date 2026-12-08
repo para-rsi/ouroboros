@@ -166,6 +166,28 @@ class Docker:
         # Docker 29.5.3 CSV parser requires quoted device=... when passing multiple comma-separated UUIDs.
         return f'"device={",".join(uuids)}"'
 
+    def _stage_shared_host_bin(self, src: Path, name: str, *, work: Path, public: dict | None) -> Path | None:
+        """Stage a read-only executable copy of a host CLI/entrypoint on shared disk4 for non-frozen remote runs."""
+        shared_root = DISK4.resolve()
+        stage_base: Path | None = None
+        if isinstance(public, dict) and public.get("/inputs/gen2"):
+            cand = Path(public["/inputs/gen2"]).resolve()
+            if cand.is_dir() and cand.is_relative_to(shared_root):
+                stage_base = cand / "_host_bins"
+        if stage_base is None:
+            work_res = Path(work).resolve()
+            if work_res.is_relative_to(shared_root):
+                stage_base = work_res.parent / "public-config" / "_host_bins"
+        if stage_base is None:
+            return None
+        stage_base.mkdir(mode=0o755, parents=True, exist_ok=True)
+        dst = stage_base / name
+        tmp = stage_base / f".{name}.{os.getpid()}.tmp"
+        tmp.write_bytes(src.read_bytes())
+        tmp.chmod(0o555)
+        os.replace(tmp, dst)
+        return dst
+
     def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None, model_only=False, extra_env=None):
         if model_only and lease is not None:
             raise ValueError("model_only container must be CPU-only with lease=None")
@@ -182,18 +204,23 @@ class Docker:
             ])
         cli_src = Path(__file__).resolve().parent / "cli.py"
         ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
-        host_bins = ((ep_src, "/usr/local/bin/gen2-entrypoint"),) if model_only else (
-            (cli_src, "/usr/local/bin/rsi"),
-            (ep_src, "/usr/local/bin/gen2-entrypoint"),
+        host_bins = ((ep_src, "/usr/local/bin/gen2-entrypoint", "gen2-entrypoint"),) if model_only else (
+            (cli_src, "/usr/local/bin/rsi", "rsi"),
+            (ep_src, "/usr/local/bin/gen2-entrypoint", "gen2-entrypoint"),
         )
-        for src, target in host_bins:
+        for src, target, bin_name in host_bins:
             if not src.is_file():
                 continue
             if not self.ssh:
                 if os.access(src, os.X_OK):
                     binds.append((src, target, True))
-            elif src.resolve().is_relative_to(DISK4) and self.read(("test", "-x", str(src))).returncode == 0:
-                binds.append((src, target, True))
+            elif src.resolve().is_relative_to(DISK4):
+                if self.read(("test", "-x", str(src))).returncode == 0:
+                    binds.append((src, target, True))
+            elif os.access(src, os.X_OK):
+                staged = self._stage_shared_host_bin(src, bin_name, work=work, public=public)
+                if staged is not None and self.read(("test", "-x", str(staged))).returncode == 0:
+                    binds.append((staged, target, True))
         if not model_only and self.image_profile != "vllm":
             binds.append((self.resolve_python_env(), "/python-env", True))
         # Sort target paths by depth so parent mounts (e.g. /inputs/gen2) precede nested mounts (/inputs/gen2/inbox).

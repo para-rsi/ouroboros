@@ -69,7 +69,8 @@ class Host:
     def __init__(self, run, private, evals, submit, assets, deadline, direction, *, live=False,
                  search=None, fetch=None, paper=None, budget=None, submission_end=None, clock=time.time,
                  dr=None, competition_deadline_utc=None, host_snapshot=None,
-                 early_finish="allow", started_at=None, gpu_runner=None):
+                 early_finish="allow", started_at=None, gpu_runner=None,
+                 gpu_borrow_mode="dedicated", gpu_borrow_allow_idle_serving=False):
         if early_finish not in EARLY_FINISH_MODES:
             raise ValueError(f"early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
@@ -77,6 +78,7 @@ class Host:
         self.live, self.search, self.fetch, self.paper = live, search, fetch, paper
         self.budget, self.clock = budget, clock
         self.early_finish = early_finish
+        self.gpu_borrow_mode = str(gpu_borrow_mode or "dedicated")
         self.started_at = float(clock()) if started_at is None else float(started_at)
         self.phase = "starting"
         self.activity = self.subscription = None
@@ -99,8 +101,9 @@ class Host:
             on_error=self.record_tool_error, on_log=self._append_live_log,
         )
         self.gpu_runner = gpu_runner if gpu_runner is not None else GpuJobRunner(
-            Path(run), Path(private), enabled=bool(live), assets=assets,
-            deadline=deadline, clock=clock, on_log=self._append_live_log,
+            Path(run), Path(private), enabled=bool(live),
+            default_allow_idle_serving=bool(gpu_borrow_allow_idle_serving),
+            assets=assets, deadline=deadline, clock=clock, on_log=self._append_live_log,
         )
         self.competition_deadline_utc = competition_deadline_utc
         self.host_snapshot = host_snapshot
@@ -464,15 +467,26 @@ class Host:
             if desired:
                 if desired not in ("cpu", "auto") and not identifier(desired).startswith("GPU-"):
                     raise ValueError("switch expects a GPU UUID, auto or cpu")
+                if getattr(self, "gpu_borrow_mode", "dedicated") == "cpu_dynamic_borrow" and desired != "cpu":
+                    msg = (
+                        "gpu.switch to whole GPU is disabled in cpu_dynamic_borrow mode: "
+                        "main container stays CPU-only; use `rsi gpu probe` / `rsi gpu run` for cross-host dynamic GPU borrowing"
+                    )
+                    self.record_tool_error("gpu", "gpu_switch_disabled_in_cpu_dynamic_borrow", msg, http_status=403)
+                    return _structured_error("gpu_switch_disabled_in_cpu_dynamic_borrow", msg, http_status=403, retryable=False)
                 with self.lock:
                     self.actions["gpu"] = desired
             return {"lease": self.lease, "requested": desired}
         if op == "gpu.probe":
+            if not self.live or not getattr(self.gpu_runner, "enabled", False):
+                msg = "gpu.probe is disabled in offline/replay mode or when GPU borrowing is disabled"
+                self.record_tool_error("gpu", "gpu_probe_disabled_offline", msg, http_status=403)
+                return _structured_error("gpu_probe_disabled_offline", msg, http_status=403, retryable=False)
             return self.gpu_runner.probe(
                 need_gb=data.get("need_gb", 0.0),
                 reserve_gb=data.get("reserve_gb"),
                 max_gb=data.get("max_gb"),
-                allow_idle_serving=data.get("allow_idle_serving", True),
+                allow_idle_serving=data.get("allow_idle_serving"),
                 allow_active_share=data.get("allow_active_share", False),
                 hosts=data.get("hosts"),
                 exclude_gpus=data.get("exclude_gpus"),
@@ -681,7 +695,8 @@ class Host:
                 code = 200 if res.get("ok") or res.get("status") in {"failed", "infra_failed"} else int(res.get("http_status") or 400)
                 return code, res
             if method == "GET" and path == "/v1/gpu/probe":
-                return 200, self.dispatch("gpu.probe", {})
+                res = self.dispatch("gpu.probe", {})
+                return (200 if res.get("ok") is not False else int(res.get("http_status") or 400)), res
             if method == "POST" and path == "/v1/gpu/run":
                 return 200, self.dispatch("gpu.run", payload)
             if method == "GET" and path == "/v1/gpu/list":
