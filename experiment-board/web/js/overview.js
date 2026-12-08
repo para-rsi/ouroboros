@@ -1,4 +1,4 @@
-import { renderArcGauge, renderSparkline } from "./charts.js?v=20261208e";
+import { renderArcGauge, renderSparkline } from "./charts.js?v=20261208f";
 import {
   compColor,
   compMonogram,
@@ -29,13 +29,13 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208e";
+} from "./format.js?v=20261208f";
 import {
   renderDarvinLineView,
   renderDeliveryGuardStrip,
   renderGen2RunsSection,
   renderRsiResearchLineView,
-} from "./gen2_ui.js?v=20261208e";
+} from "./gen2_ui.js?v=20261208f";
 
 const ACTIVE_SET = new Set(["running", "closeout", "crashed"]);
 

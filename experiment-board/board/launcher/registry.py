@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.launcher.schema import (
+    _BORROW_LARGE_GPU_THRESHOLD_GB,
+    _BORROW_MAX_UTIL_PCT,
+    _BORROW_MIN_FREE_LARGE_GB,
+    _BORROW_MIN_FREE_SMALL_GB,
     _DEFAULT_PROXY_URL,
     _KAGGLE_MAIN_ACCOUNT,
     _KNOWN_MODELS,
@@ -929,6 +933,10 @@ class LauncherRegistryMixin:
                     "min_free_gib_floor": contract_min_free,
                     "supports_dynamic_gpu_borrow": True,
                     "dynamic_gpu_borrow_reason": None,
+                    "borrow_min_free_large_gib": _BORROW_MIN_FREE_LARGE_GB,
+                    "borrow_min_free_small_gib": _BORROW_MIN_FREE_SMALL_GB,
+                    "borrow_large_gpu_threshold_gib": _BORROW_LARGE_GPU_THRESHOLD_GB,
+                    "borrow_max_util_pct": _BORROW_MAX_UTIL_PCT,
                     "auth_mode_locked": contract_auth_mode,
                     "web_search_authorized": web_search_auth_latest,
                     "platform_submissions_disabled": platform_disabled_latest,

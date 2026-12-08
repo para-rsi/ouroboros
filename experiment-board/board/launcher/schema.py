@@ -506,16 +506,16 @@ def build_param_schema() -> List[Dict[str, Any]]:
         _param(
             'gpu_borrow_mode', '选卡与借卡模式', 'compute_gpu', 'select', 'dedicated', ['kaggle'],
             'resources.gpu_borrow_mode', 'essential',
-            '整卡独占模式为主容器申请整张 GPU 租约；纯 CPU + 跨机动态借卡以纯 CPU 启动主容器，按需通过 rsi gpu probe / rsi gpu run 跨机借卡（不锁整张卡）。',
+            '整卡独占模式为主容器申请整张 GPU 租约（优先纯空卡，默认值与下限不变）；纯 CPU + 跨机动态借卡以纯 CPU 启动主容器，按需通过 rsi gpu probe / rsi gpu run 按宽档三顺位（纯空卡 → 自用可拼卡 → 他人可拼卡，util<65%，80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB，硬拒孤儿显存/高算力/扎堆卡）跨机借卡（不锁整张卡）。',
             options=[
                 {'value': 'dedicated', 'label': '整卡独占模式 · 锁整张 GPU'},
                 {'value': 'cpu_dynamic_borrow', 'label': '纯 CPU + 跨机动态借卡 · 不锁整张卡'},
             ],
         ),
         _param(
-            'gpu_borrow_allow_idle_serving', '允许借用闲时推理卡（如 GPU81 H3，留 4G+1.5G 缓冲）', 'compute_gpu', 'boolean', False, ['kaggle'],
+            'gpu_borrow_allow_idle_serving', '允许宽档共享拼卡（纯空 → 自用 → 他人，util<65%，留 4–6G+1.5G 缓冲）', 'compute_gpu', 'boolean', False, ['kaggle'],
             'resources.gpu_borrow_allow_idle_serving', 'essential',
-            '安全默认关闭（仅借全空卡）；开启后 rsi gpu run 默认放开借用闲时推理卡（留 4 GiB + 1.5 GiB CUDA context 缓冲，单进程 PyTorch allocator 限额，容器内仍可传 --no-allow-idle-serving 单次关闭）。',
+            '安全默认关闭（仅借第 1 顺位纯空卡）；开启后按宽档三顺位开放拼卡：第 1 顺位纯空卡（0 进程/<2G/util<5%）→ 第 2 顺位自用可拼卡（全进程属 zengzhitao，留 4G+1.5G 缓冲）→ 第 3 顺位他人/闲时推理可拼卡（留 6G+1.5G 缓冲，严禁触碰他人进程或容器）。均要求 util<65%、80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB，硬拒孤儿显存、高算力（util≥65%）与进程扎堆卡（兼容旧 --allow-idle-serving 开关）。',
             options=[],
         ),
         _param(
@@ -532,7 +532,7 @@ def build_param_schema() -> List[Dict[str, Any]]:
         ),
         _param(
             'min_free_gib', '最低空闲显存门槛', 'compute_gpu', 'number', 16, ['kaggle', 'darvin'],
-            '--min-free-gib', 'standard', '自动/手动选卡时的最小剩余显存要求（Kaggle 不得低于契约门槛）。', options=[], unit='GiB', min_val=4, max_val=80, step=4,
+            '--min-free-gib', 'standard', '整卡独占模式保持契约显存门槛（默认 16 GiB）；动态借卡模式按宽档对齐（80G ≥12 GiB / 24G ≥8 GiB）。', options=[], unit='GiB', min_val=4, max_val=80, step=4,
         ),
         _param(
             'cpus', 'CPU 核数上限', 'compute_gpu', 'number', 16, ['kaggle', 'darvin'],
@@ -816,7 +816,9 @@ def _compute_inactive_param_keys(
     rk = target["runner_kind"]
     if resolved.get("start_mode") != "resume":
         inactive.add("resume_run_id")
-    if resolved.get("gpu_enabled") is False or resolved.get("gpu_borrow_mode") == "cpu_dynamic_borrow":
+    if resolved.get("gpu_borrow_mode") == "cpu_dynamic_borrow":
+        inactive.update({"gpus", "gpu_indices"})
+    elif resolved.get("gpu_enabled") is False:
         inactive.update({"gpus", "gpu_indices", "min_free_gib"})
     if not resolved.get("subagent_enabled", True):
         inactive.update({"subagent_model", "subagent_upstream", "subagent_gateway_profile", "subagent_thinking", "subagent_max_cost_usd"})
@@ -853,11 +855,42 @@ def _compute_inactive_param_keys(
 
 _BORROW_POOL_80G_HOSTS = frozenset({"gpu52", "gpu81", "gpu16", "gpu03"})
 _BORROW_BAD_CARDS: Dict[str, frozenset] = {"gpu16": frozenset({2})}
+_BORROW_SELF_USERS = frozenset({"zengzhitao"})
+_BORROW_MAX_UTIL_PCT, _BORROW_LARGE_GPU_THRESHOLD_GB = 65.0, 40.0
+_BORROW_MIN_FREE_LARGE_GB, _BORROW_MIN_FREE_SMALL_GB = 12.0, 8.0
+_BORROW_MAX_SHARE_PROCS, _BORROW_EMPTY_USED_MAX_GB, _BORROW_EMPTY_UTIL_MAX_PCT = 3, 2.0, 5.0
+
+
+def _borrow_default_min_free_gib() -> float:
+    """Default borrow VRAM floor for cross-host dynamic borrowing (independent of CPU container host)."""
+    return _BORROW_MIN_FREE_LARGE_GB
+
+
+def _borrow_min_free_floor_gib(_worker: str = "") -> float:
+    """Minimum allowed borrow VRAM floor across candidate sizes (24G >=8 GiB; 80G cards always enforce >=12 GiB in Host)."""
+    return _BORROW_MIN_FREE_SMALL_GB
+
+
+def _build_borrow_gpu_checks(
+    *, worker: str, allow_idle: bool, min_free_gib: Any, machines: Sequence[Dict[str, Any]], cockpit_available: bool,
+) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    b_floor = _borrow_min_free_floor_gib(worker)
+    b_min = float(min_free_gib if min_free_gib is not None else _borrow_default_min_free_gib())
+    if b_min < b_floor:
+        out.append({"id": "gpu_borrow_min_free_floor", "label": "动态借卡显存下限校验（宽档）", "status": "fail", "detail": f"宽档动态借卡显存下限不得低于 {b_floor:g} GiB（Host 按实际候选卡大小强制 80G ≥12 GiB / 24G ≥8 GiB），当前设定 {b_min:g} GiB 低于下限（fail-closed）。"})
+    allow_lbl = "true（开放宽档三顺位拼卡：纯空卡 → 自用 zengzhitao 留 4G+1.5G → 他人/闲时卡留 6G+1.5G；util<65%，80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB，硬拒孤儿显存/高算力/≥4 进程扎堆卡）" if allow_idle else "false（安全默认仅借第 1 顺位纯空卡）"
+    has_cockpit = bool(cockpit_available and machines)
+    pool_summary = _summarize_4016_borrow_pool(machines) if has_cockpit else "4016 实时显存暂不可达（运行时由 rsi gpu probe 实时探测四机可借卡池）"
+    eff_80 = max(_BORROW_MIN_FREE_LARGE_GB, b_min)
+    eff_24 = max(_BORROW_MIN_FREE_SMALL_GB, b_min)
+    out.append({"id": "gpu_capacity", "label": "纯 CPU 起主容器 · 跨机动态借卡（不锁整卡）", "status": "pass" if has_cockpit else "warn", "detail": f"主容器运行于 {worker}（纯 CPU，不占整卡租约），按需经 rsi gpu run 跨机借卡；借卡显存下限 {b_min:g} GiB（实际候选卡生效：80G ≥{eff_80:g} GiB / 24G ≥{eff_24:g} GiB）；默认 allow_idle_serving={allow_lbl}；{pool_summary}。"})
+    return out
 
 
 def _summarize_4016_borrow_pool(machines: Sequence[Dict[str, Any]]) -> str:
-    """Read-only summary of Cockpit 4016 80G borrow pool (excludes out-of-pool hosts, bad gpu16 #2, and busy cards)."""
-    online_hosts = empty_cards = shared_cards = busy_cards = total_cards = 0
+    """Read-only summary of Cockpit 4016 80G borrow pool under unified wide-tier 3-priority policy (fail-closed when processes missing)."""
+    online_hosts = empty_cards = self_shared_cards = other_shared_cards = busy_cards = total_cards = missing_proc_cards = 0
     for m in machines:
         if not isinstance(m, dict) or str(m.get("status") or "").lower() != "online":
             continue
@@ -877,18 +910,35 @@ def _summarize_4016_borrow_pool(machines: Sequence[Dict[str, Any]]) -> str:
                 continue
             total_cards += 1
             util_pct = float(g.get("utilization_pct") if g.get("utilization_pct") is not None else (g.get("util_pct") or 0.0))
-            active_compute = util_pct > 5.0
-            low_vram_busy = bool(g.get("busy")) and used_mb < 2048.0
-            free_gb, used_gb = max(0.0, (tot_mb - used_mb) / 1024.0), used_mb / 1024.0
-            if not active_compute and not low_vram_busy and not (g.get("processes") or ()) and used_gb < 2.0 and free_gb >= 16.0:
+            tot_gb, used_gb, free_gb = tot_mb / 1024.0, used_mb / 1024.0, max(0.0, (tot_mb - used_mb) / 1024.0)
+            min_free_floor = _BORROW_MIN_FREE_LARGE_GB if tot_gb >= _BORROW_LARGE_GPU_THRESHOLD_GB else _BORROW_MIN_FREE_SMALL_GB
+            has_procs = "processes" in g and isinstance(g.get("processes"), list)
+            procs = [p for p in (g.get("processes") or ()) if isinstance(p, dict)] if has_procs else []
+            low_vram_busy = bool(g.get("busy")) and used_mb < (_BORROW_EMPTY_USED_MAX_GB * 1024.0)
+            if has_procs:
+                if not procs:
+                    if not low_vram_busy and used_gb < _BORROW_EMPTY_USED_MAX_GB and util_pct < _BORROW_EMPTY_UTIL_MAX_PCT and free_gb >= min_free_floor:
+                        empty_cards += 1
+                    else:
+                        busy_cards += 1
+                elif util_pct < _BORROW_MAX_UTIL_PCT and len(procs) <= _BORROW_MAX_SHARE_PROCS and free_gb >= min_free_floor:
+                    if all(str(p.get("owner") or p.get("user") or "").strip().lower() in _BORROW_SELF_USERS for p in procs):
+                        self_shared_cards += 1
+                    else:
+                        other_shared_cards += 1
+                else:
+                    busy_cards += 1
+            elif not bool(g.get("busy")) and used_gb < _BORROW_EMPTY_USED_MAX_GB and util_pct < _BORROW_EMPTY_UTIL_MAX_PCT and free_gb >= min_free_floor:
                 empty_cards += 1
-            elif not active_compute and free_gb >= 16.0:
-                shared_cards += 1
             else:
+                # Fail-closed: when Cockpit cache strips `processes`, never classify used>=2G / busy cards as shareable (could be orphan VRAM or crowded).
                 busy_cards += 1
+                if used_gb >= _BORROW_EMPTY_USED_MAX_GB or bool(g.get("busy")):
+                    missing_proc_cards += 1
+    proc_note = f"（其中 {missing_proc_cards} 张缺进程明细已按不可拼 fail-closed）" if missing_proc_cards else ""
     return (
         f"4016 集群概况：{online_hosts} 机在线（80G 借卡池 {total_cards} 卡有效，已剔除故障卡与池外节点），"
-        f"全空卡 {empty_cards} 张、低算力高余量闲时候选 {shared_cards} 张、忙/低余量卡 {busy_cards} 张"
+        f"纯空卡 {empty_cards} 张、自用可拼 {self_shared_cards} 张、他人可拼 {other_shared_cards} 张、不可拼/忙卡 {busy_cards} 张{proc_note}"
     )
 
 

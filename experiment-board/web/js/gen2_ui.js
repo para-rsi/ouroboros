@@ -9,7 +9,7 @@ import {
   fmtTokens,
   renderMarkdownSafe,
   shortComp,
-} from "./format.js?v=20261208e";
+} from "./format.js?v=20261208f";
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);

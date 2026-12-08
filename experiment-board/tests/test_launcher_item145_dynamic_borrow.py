@@ -113,13 +113,14 @@ def test_kaggle_cpu_dynamic_borrow_preflight_passes_without_60g_empty_and_dedica
     assert prof_res["gpus"] == 0
     assert prof_res["gpu_indices"] is None
 
-    # Whole-GPU-only fields marked inactive in resolved_params
+    # Whole-GPU-only fields marked inactive in resolved_params; min_free_gib stays active at wide-tier 12 GiB default
     resolved_keys = {p["key"] for p in plan_cpu["resolved_params"]}
     assert "gpu_borrow_mode" in resolved_keys
     assert "gpu_borrow_allow_idle_serving" in resolved_keys
     assert "gpus" not in resolved_keys
     assert "gpu_indices" not in resolved_keys
-    assert "min_free_gib" not in resolved_keys
+    assert "min_free_gib" in resolved_keys
+    assert prof_res["min_free_gib"] == 12.0
 
     gpu_chk = next(c for c in plan_cpu["checks"] if c["id"] == "gpu_capacity")
     assert gpu_chk["status"] == "pass"
@@ -284,24 +285,24 @@ def test_launcher_template_cli_renders_dynamic_borrow_profile(tmp_path: Path, mo
     assert json.loads(out_file.read_text(encoding="utf-8"))["resources"]["gpu_borrow_mode"] == "cpu_dynamic_borrow"
 
 
-def test_single_instance_esm_version_20261208e_and_frontend_controls() -> None:
+def test_single_instance_esm_version_20261208f_and_frontend_controls() -> None:
     idx_text = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
-    assert 'href="/web/styles.css?v=20261208e"' in idx_text
-    assert 'href="/web/basement.css?v=20261208e"' in idx_text
-    assert 'src="/web/js/main.js?v=20261208e"' in idx_text
+    assert 'href="/web/styles.css?v=20261208f"' in idx_text
+    assert 'href="/web/basement.css?v=20261208f"' in idx_text
+    assert 'src="/web/js/main.js?v=20261208f"' in idx_text
 
     import_re = re.compile(r"""from\s+["'](\./[^"']+)["']""")
     for jf in sorted((_WEB_DIR / "js").glob("*.js")):
         txt = jf.read_text(encoding="utf-8")
         for m in import_re.finditer(txt):
             spec = m.group(1)
-            assert spec.endswith("?v=20261208e"), f"Mismatched ESM version in {jf.name}: {spec}"
+            assert spec.endswith("?v=20261208f"), f"Mismatched ESM version in {jf.name}: {spec}"
 
     launcher_js = (_WEB_DIR / "js" / "launcher.js").read_text(encoding="utf-8")
     assert "data-ln-borrow-mode" in launcher_js
     assert "data-ln-borrow-idle" in launcher_js
     assert "纯 CPU + 跨机动态借卡（不锁整张卡）" in launcher_js
-    assert "允许借用闲时推理卡（如 GPU81 H3，留 4G+1.5G 缓冲）" in launcher_js
+    assert "允许宽档共享拼卡（纯空 → 自用 → 他人，util&lt;65%，留 4–6G+1.5G 缓冲）" in launcher_js
     assert "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）" in launcher_js
 
 
@@ -490,8 +491,8 @@ def test_p2_1_cockpit_offline_warns_and_pool_summary_excludes_bad_busy_and_out_o
             "name": "GPU81",
             "status": "online",
             "gpus": [
-                # Idle serving card (util=0, 41G free) -> idle candidate
-                {"index": 0, "memory_total_mb": 81920, "memory_used_mb": 39500, "utilization_pct": 0, "busy": True},
+                # Idle serving card with explicit process owner (util=0, 41G free) -> 他人可拼
+                {"index": 0, "memory_total_mb": 81920, "memory_used_mb": 39500, "utilization_pct": 0, "busy": True, "processes": [{"owner": "dengshiwei"}]},
             ],
         },
         {
@@ -507,9 +508,10 @@ def test_p2_1_cockpit_offline_warns_and_pool_summary_excludes_bad_busy_and_out_o
     summary = _summarize_4016_borrow_pool(mixed_machines)
     assert "2 机在线" in summary
     assert "80G 借卡池 4 卡有效" in summary
-    assert "全空卡 1 张" in summary
-    assert "低算力高余量闲时候选 1 张" in summary
-    assert "忙/低余量卡 2 张" in summary
+    assert "纯空卡 1 张" in summary
+    assert "自用可拼 0 张" in summary
+    assert "他人可拼 1 张" in summary
+    assert "不可拼/忙卡 2 张" in summary
 
 
 def test_p1_5_and_p2_4_frontend_launcher_js_behavior_via_node() -> None:

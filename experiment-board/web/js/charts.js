@@ -1,4 +1,4 @@
-import { escapeHtml, fmtEpoch, fmtScore } from "./format.js?v=20261208e";
+import { escapeHtml, fmtEpoch, fmtScore } from "./format.js?v=20261208f";
 
 function stableGradId(prefix, seed) {
   let h = 2166136261;

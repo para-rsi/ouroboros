@@ -31,19 +31,19 @@ import {
   setOperatorToken,
   submitHarvest,
   verifyLauncherAuth,
-} from "./api.js?v=20261208e";
-import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261208e";
-import { renderDetail, renderLogBox } from "./detail.js?v=20261208e";
-import { renderEvolution } from "./evolution.js?v=20261208e";
+} from "./api.js?v=20261208f";
+import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261208f";
+import { renderDetail, renderLogBox } from "./detail.js?v=20261208f";
+import { renderEvolution } from "./evolution.js?v=20261208f";
 import {
   buildUnifiedPool,
   loadFocusState,
   renderFocusDrawer,
   resolveActiveFocus,
   saveFocusState,
-} from "./focus.js?v=20261208e";
-import { escapeHtml, shortComp } from "./format.js?v=20261208e";
-import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261208e";
+} from "./focus.js?v=20261208f";
+import { escapeHtml, shortComp } from "./format.js?v=20261208f";
+import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261208f";
 import {
   applyLauncherPrefill,
   buildPreflightPayload,
@@ -51,13 +51,13 @@ import {
   ensureLauncherSelection,
   renderLauncher,
   syncServerViewsToState,
-} from "./launcher.js?v=20261208e";
-import { renderMleBench } from "./mlebench.js?v=20261208e";
+} from "./launcher.js?v=20261208f";
+import { renderMleBench } from "./mlebench.js?v=20261208f";
 import {
   patchOverviewSummaryContent,
   patchOverviewSummaryToggle,
   renderOverview,
-} from "./overview.js?v=20261208e";
+} from "./overview.js?v=20261208f";
 
 const REFRESH_INTERVAL_SEC = 30;
 

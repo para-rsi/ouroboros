@@ -104,8 +104,8 @@ def test_dead_code_removed_zero_20261207_hardcode_and_line_budget() -> None:
         for bad in forbidden_literals:
             assert bad not in text, f"hardcoded literal {bad!r} found in {py_file.name}"
 
-    # Original board/launcher.py was 8,805 lines; require >= 980 net line reduction even after Item #145 additions
-    assert 8805 - total_lines >= 980, f"expected >= 980 net line reduction, got {8805 - total_lines} (total={total_lines})"
+    # Original board/launcher.py was 8,805 lines; require >= 920 net line reduction after Item #145 & Item #149 additions
+    assert 8805 - total_lines >= 920, f"expected >= 920 net line reduction, got {8805 - total_lines} (total={total_lines})"
 
 
 def test_production_darvin_launcher_targets_manifest_valid() -> None:

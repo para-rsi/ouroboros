@@ -1,4 +1,4 @@
-import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261208e";
+import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261208f";
 
 const VIEWS_STORAGE_KEY = "rsi-board-launcher-views-v2";
 
@@ -598,7 +598,41 @@ export function applyNamedTemplate(st, tpl) {
   return true;
 }
 
+export function getBorrowDefaultMinFree(_st, target) {
+  const caps = (target && target.capabilities) || {};
+  return Number(caps.borrow_min_free_large_gib) > 0 ? Number(caps.borrow_min_free_large_gib) : 12;
+}
+
+export function getBorrowMinFreeFloor(_st, target) {
+  const caps = (target && target.capabilities) || {};
+  return Number(caps.borrow_min_free_small_gib) > 0 ? Number(caps.borrow_min_free_small_gib) : 8;
+}
+
+export function validateGpuBorrowMinFree(st, target) {
+  const cpuBorrow = isCpuDynamicBorrowActive(st, target);
+  const caps = (target && target.capabilities) || {};
+  const sp = getSelectedStartpoint(st, target);
+  const floor = cpuBorrow
+    ? getBorrowMinFreeFloor(st, target)
+    : Number((sp && sp.min_free_gib) || caps.min_free_gib_floor || 16);
+  const defVal = cpuBorrow ? getBorrowDefaultMinFree(st, target) : floor;
+  const val = Number(getEffectiveValue(st, target, { key: "min_free_gib", type: "number", default: defVal }));
+  if (!Number.isFinite(val) || val < floor) {
+    const modeTag = cpuBorrow ? "宽档动态借卡（按实际候选卡 80G ≥12 GiB / 24G ≥8 GiB，配置下限 ≥8 GiB）" : "整卡独占契约";
+    return {
+      ok: false,
+      floor,
+      value: val,
+      message: `${modeTag}显存下限为 ≥${floor} GiB，当前设置 ${Number.isFinite(val) ? val : "?"} GiB 低于门槛`,
+    };
+  }
+  return { ok: true, floor, value: val, message: "" };
+}
+
 function getDefaultValue(st, target, param) {
+  if (param.key === "min_free_gib" && isCpuDynamicBorrowActive(st, target)) {
+    return getBorrowDefaultMinFree(st, target);
+  }
   const sp = getSelectedStartpoint(st, target);
   if (target && target.line === "kaggle" && sp) {
     if (param.key === "auth_mode" && sp.auth_mode) return sp.auth_mode;
@@ -657,22 +691,30 @@ export function applyGpuBorrowMode(st, target, nextMode) {
         hasOverrideGpuIndices: Object.prototype.hasOwnProperty.call(st.overrides, "gpu_indices"),
         overrideGpuIndices: st.overrides.gpu_indices,
         valueGpuIndices: st.values.gpu_indices,
+        hasOverrideMinFreeGib: Object.prototype.hasOwnProperty.call(st.overrides, "min_free_gib"),
+        overrideMinFreeGib: st.overrides.min_free_gib,
+        valueMinFreeGib: st.values.min_free_gib,
         unlockedGpus: st.unlockedInDefault.has("gpus"),
         unlockedGpuIndices: st.unlockedInDefault.has("gpu_indices"),
+        unlockedMinFreeGib: st.unlockedInDefault.has("min_free_gib"),
       };
     }
     delete st.overrides.gpu_enabled;
     delete st.overrides.gpus;
     delete st.overrides.gpu_indices;
+    delete st.overrides.min_free_gib;
     st.values.gpu_enabled = false;
     st.values.gpus = 0;
     st.values.gpu_indices = "";
+    st.values.min_free_gib = getBorrowDefaultMinFree(st, target);
   } else {
     const saved = st._savedDedicatedGpu && st._savedDedicatedGpu.targetId === target.id ? st._savedDedicatedGpu : null;
     st._savedDedicatedGpu = null;
     const defGpuEnabled = Boolean((target.defaults && target.defaults.gpu_enabled) ?? true);
     const defGpus = Number((target.defaults && target.defaults.gpus) || 1);
     const defIndices = String((target.defaults && target.defaults.gpu_indices) || "");
+    const sp = getSelectedStartpoint(st, target);
+    const defMinFree = Number((sp && sp.min_free_gib) || (target.defaults && target.defaults.min_free_gib) || 16);
     if (saved) {
       if (saved.hasOverrideGpuEnabled) st.overrides.gpu_enabled = saved.overrideGpuEnabled;
       else delete st.overrides.gpu_enabled;
@@ -694,17 +736,27 @@ export function applyGpuBorrowMode(st, target, nextMode) {
       }
       st.values.gpu_indices = restoredIdx !== "" ? restoredIdx : defIndices;
 
+      const restoredMinFree = Number(saved.hasOverrideMinFreeGib ? saved.overrideMinFreeGib : saved.valueMinFreeGib);
+      if (saved.hasOverrideMinFreeGib && Number.isFinite(restoredMinFree) && restoredMinFree > 0) {
+        st.overrides.min_free_gib = restoredMinFree;
+      } else {
+        delete st.overrides.min_free_gib;
+      }
+      st.values.min_free_gib = Number.isFinite(restoredMinFree) && restoredMinFree > 0 ? restoredMinFree : defMinFree;
+
       if (saved.unlockedGpus) st.unlockedInDefault.add("gpus");
       if (saved.unlockedGpuIndices) st.unlockedInDefault.add("gpu_indices");
+      if (saved.unlockedMinFreeGib) st.unlockedInDefault.add("min_free_gib");
     } else {
+      // Returning to dedicated from a loaded manual/borrow template: clear stale borrow-mode overrides & restore dedicated defaults
       delete st.overrides.gpu_enabled;
+      delete st.overrides.gpus;
+      delete st.overrides.gpu_indices;
+      delete st.overrides.min_free_gib;
       st.values.gpu_enabled = defGpuEnabled;
-      if (!Number(st.values.gpus) || Number(st.values.gpus) < 1) {
-        st.values.gpus = defGpus;
-      }
-      if (st.values.gpu_indices === undefined || st.values.gpu_indices === null) {
-        st.values.gpu_indices = defIndices;
-      }
+      st.values.gpus = defGpus;
+      st.values.gpu_indices = defIndices;
+      st.values.min_free_gib = defMinFree;
     }
   }
   return true;
@@ -761,7 +813,7 @@ function isParamLocked(st, target, param) {
     if (param.key === "gpu_enabled") {
       return { locked: true, reason: "纯 CPU 动态借卡主容器无整卡" };
     }
-    if (param.key === "gpu_indices" || param.key === "min_free_gib" || param.key === "gpus") {
+    if (param.key === "gpu_indices" || param.key === "gpus") {
       return { locked: true, reason: "纯 CPU 动态借卡不锁整卡" };
     }
   }
@@ -797,7 +849,7 @@ function isParamLocked(st, target, param) {
     if (!allowed) return { locked: true, reason: "契约未授权 web_search" };
   }
   const gpuOn = Boolean(getEffectiveValue(st, target, { key: "gpu_enabled", type: "boolean", default: true }));
-  if (!gpuOn && (param.key === "gpu_indices" || param.key === "min_free_gib" || param.key === "gpus")) {
+  if (!gpuOn && !cpuBorrow && (param.key === "gpu_indices" || param.key === "min_free_gib" || param.key === "gpus")) {
     return { locked: true, reason: "CPU 模式禁用" };
   }
   return { locked: false, reason: "" };
@@ -1012,9 +1064,9 @@ function renderDynamicGpuBorrowBar(st, target) {
         </div>
 
         <label class="ln-borrow-toggle mono ${supported ? "" : "is-disabled"}"
-          title="${escapeHtml(supported ? "安全默认关闭（仅借全空卡）；开启后 rsi gpu run 默认放开借用闲时推理卡（单进程 PyTorch allocator 限额）" : disabledReason)}">
+          title="${escapeHtml(supported ? "安全默认关闭（仅借第 1 顺位纯空卡）；开启后按宽档三顺位开放拼卡：纯空卡 → 自用可拼卡(zengzhitao，留 4G+1.5G) → 他人/闲时可拼卡(留 6G+1.5G)，util<65%，80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB，硬拒孤儿显存/高算力/扎堆卡，严禁触碰他人进程或容器" : disabledReason)}">
           <input type="checkbox" data-ln-borrow-idle="1" ${allowIdle ? "checked" : ""} ${supported ? "" : "disabled"} />
-          <span>允许借用闲时推理卡（如 GPU81 H3，留 4G+1.5G 缓冲）</span>
+          <span>允许宽档共享拼卡（纯空 → 自用 → 他人，util&lt;65%，留 4–6G+1.5G 缓冲）</span>
           ${idleOverridden ? `<span class="ln-badge is-override">已手动覆盖</span>` : ""}
         </label>
       </div>
@@ -1066,13 +1118,14 @@ function renderGpuPicker(st, target) {
   };
 
   if (isCpuBorrow) {
+    const borrowCheck = validateGpuBorrowMinFree(st, target);
     return `
       <section class="plate ln-gpu-panel is-cpu-borrow">
         <div class="ln-panel-head">
           <div class="ln-panel-title-wrap">
             <h3 class="ln-panel-title">算力节点与实时显卡选择</h3>
             <span class="ln-sub mono">
-              当前：<strong>${escapeHtml(curWorker)}</strong> · 纯 CPU 起主容器 + 跨机动态借卡（不锁整张卡）· 闲时推理卡默认 <strong>${allowIdle ? "允许" : "关闭"}</strong>
+              当前：<strong>${escapeHtml(curWorker)}</strong> · 纯 CPU 起主容器 + 跨机动态借卡（不锁整张卡）· 宽档拼卡默认 <strong>${allowIdle ? "开启（三顺位）" : "关闭（仅纯空卡）"}</strong> · 显存下限 <strong>≥${escapeHtml(String(borrowCheck.floor))} GiB</strong>
             </span>
           </div>
           <div class="ln-panel-actions">
@@ -1083,8 +1136,9 @@ function renderGpuPicker(st, target) {
         ${borrowBarHtml}
         <div class="ln-cpu-borrow-box mono">
           <div class="ln-cpu-borrow-hint">
-            主容器纯 CPU 启动（不锁整张 GPU），按需通过 <code>rsi gpu probe</code> / <code>rsi gpu run</code> 跨机动态借卡（单进程 PyTorch allocator 限额，OOM 自动换卡）。下方仅用于选择主容器 CPU 宿主机：
+            主容器纯 CPU 启动（不锁整张 GPU），按需通过 <code>rsi gpu probe</code> / <code>rsi gpu run</code> 按<strong>宽档三顺位</strong>跨机借卡：<strong>纯空卡</strong> → <strong>自用可拼卡（zengzhitao，留 4G+1.5G）</strong> → <strong>他人/闲时可拼卡（留 6G+1.5G，禁碰他人进程/容器）</strong>；均要求 <code>util&lt;65%</code>、按实际候选卡 <code>80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB</code>，硬拒孤儿显存 / 高算力 / ≥4 进程扎堆卡（单进程 PyTorch allocator 限额，OOM 自动换卡）。下方仅用于选择主容器 CPU 宿主机：
           </div>
+          ${!borrowCheck.ok ? `<div class="ln-borrow-disabled-note"><span class="ln-badge is-crit">显存下限校验失败</span><span>${escapeHtml(borrowCheck.message)}</span></div>` : ""}
           <div class="ln-cpu-host-strip">
             <button type="button" class="ln-btn ${curWorker === "auto" ? "is-active" : ""}" data-ln-pick-host="auto">auto (自动选宿主机)</button>
             ${machines
@@ -1278,15 +1332,21 @@ function renderParamField(st, target, param) {
           .join("")}
       </select>`;
   } else if (param.type === "number") {
+    const dynMin =
+      param.key === "min_free_gib" && isCpuDynamicBorrowActive(st, target)
+        ? getBorrowMinFreeFloor(st, target)
+        : param.min;
+    const minFreeCheck = param.key === "min_free_gib" ? validateGpuBorrowMinFree(st, target) : null;
     controlHtml = `
       <div class="ln-num-wrap">
         <input class="ln-input mono" type="number" data-ln-input="${escapeHtml(param.key)}" data-ln-type="number"
           value="${escapeHtml(String(eff ?? ""))}"
-          ${param.min !== undefined ? `min="${escapeHtml(String(param.min))}"` : ""}
+          ${dynMin !== undefined ? `min="${escapeHtml(String(dynMin))}"` : ""}
           ${param.max !== undefined ? `max="${escapeHtml(String(param.max))}"` : ""}
           ${param.step !== undefined ? `step="${escapeHtml(String(param.step))}"` : ""} />
         ${param.unit ? `<span class="ln-unit mono">${escapeHtml(param.unit)}</span>` : ""}
-      </div>`;
+      </div>
+      ${minFreeCheck && !minFreeCheck.ok ? `<div class="ln-field-risk mono">${escapeHtml(minFreeCheck.message)}</div>` : ""}`;
   } else {
     const ph =
       param.key === "gpu_indices"
@@ -2628,7 +2688,7 @@ function bindDelegatedLauncherEvents(container) {
             delete st.overrides.auth_mode;
             st.values.auth_mode = sp.auth_mode;
           }
-          if (typeof sp.min_free_gib === "number") {
+          if (typeof sp.min_free_gib === "number" && !isCpuDynamicBorrowActive(st, target)) {
             delete st.overrides.min_free_gib;
             st.values.min_free_gib = sp.min_free_gib;
           }

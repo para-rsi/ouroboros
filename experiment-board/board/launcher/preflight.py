@@ -37,7 +37,8 @@ from board.launcher.schema import (
     _redact_secrets,
     _resolve_task_timeouts,
     _stop_semantics_for_line,
-    _summarize_4016_borrow_pool,
+    _borrow_default_min_free_gib,
+    _build_borrow_gpu_checks,
 )
 from board.launcher.store import (
     _GW_KEY_VARS,
@@ -437,6 +438,9 @@ class LauncherPreflightMixin:
                 resolved_map["gpus"] = 0
             if "gpu_indices" in resolved_map:
                 resolved_map["gpu_indices"] = ""
+            if "min_free_gib" in resolved_map and "min_free_gib" not in explicit_keys:
+                b_def = _borrow_default_min_free_gib()
+                resolved_map["min_free_gib"] = int(b_def) if b_def.is_integer() else b_def
         else:
             if gpu_policy == "required" and resolved_map.get("gpu_enabled") is False:
                 return None, "kaggle_gpu_required", 400
@@ -830,7 +834,10 @@ class LauncherPreflightMixin:
         if line == "kaggle":
             eff_defaults["auth_mode"] = startpoint.get("auth_mode") or eff_defaults.get("auth_mode")
             eff_defaults["model"] = startpoint.get("model") or eff_defaults.get("model")
-            if startpoint.get("min_free_gib") is not None:
+            if is_cpu_dynamic_borrow:
+                b_def = _borrow_default_min_free_gib()
+                eff_defaults["min_free_gib"] = int(b_def) if b_def.is_integer() else b_def
+            elif startpoint.get("min_free_gib") is not None:
                 mf = float(startpoint["min_free_gib"])
                 eff_defaults["min_free_gib"] = int(mf) if mf.is_integer() else mf
 
@@ -1150,12 +1157,14 @@ class LauncherPreflightMixin:
             if (receipt and receipt.get("tag") and img_prof == "office")
             else ("gen2-dev:office" if img_prof == "office" else None)
         )
+        worker_val = str(resolved.get("worker") or (target.get("capabilities") or {}).get("fixed_worker") or "auto")
+        default_min_free = _borrow_default_min_free_gib() if is_cpu_dynamic_borrow else 16.0
         resources_block: Dict[str, Any] = {
-            "worker": str(resolved.get("worker") or (target.get("capabilities") or {}).get("fixed_worker") or "auto"),
+            "worker": worker_val,
             "gpu_enabled": gpu_enabled_val,
             "gpus": gpus_cnt,
             "gpu_indices": gpu_indices_list,
-            "min_free_gib": float(resolved.get("min_free_gib") or 16.0),
+            "min_free_gib": float(resolved.get("min_free_gib") if resolved.get("min_free_gib") is not None else default_min_free),
             "cpus": int(resolved.get("cpus") or (16 if line == "kaggle" else 4)),
             "memory_gib": int(resolved.get("memory_gib") or (64 if line == "kaggle" else 16)),
             "shm_gib": int(resolved.get("shm_gib") or (16 if line == "kaggle" else 4)),
@@ -2009,10 +2018,7 @@ class LauncherPreflightMixin:
         borrow_mode = str(resolved.get("gpu_borrow_mode") or "dedicated")
         allow_idle = bool(resolved.get("gpu_borrow_allow_idle_serving", False))
         if borrow_mode == "cpu_dynamic_borrow":
-            allow_lbl = "true（允许借闲时推理卡，留 4G+1.5G 缓冲）" if allow_idle else "false（安全默认仅借全空卡）"
-            has_cockpit = bool(cockpit_available and machines)
-            pool_summary = _summarize_4016_borrow_pool(machines) if has_cockpit else "4016 实时显存暂不可达（运行时由 rsi gpu probe 实时探测四机可借卡池）"
-            _add_check(checks, "gpu_capacity", "纯 CPU 起主容器 · 跨机动态借卡（不锁整卡）", "pass" if has_cockpit else "warn", f"主容器运行于 {worker}（纯 CPU，不占整卡租约），按需经 rsi gpu run 跨机借卡；默认 allow_idle_serving={allow_lbl}；{pool_summary}。")
+            checks.extend(_build_borrow_gpu_checks(worker=worker, allow_idle=allow_idle, min_free_gib=resolved.get("min_free_gib"), machines=machines, cockpit_available=cockpit_available))
             return
 
         if not gpu_enabled:
