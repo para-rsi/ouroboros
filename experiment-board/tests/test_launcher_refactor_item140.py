@@ -356,6 +356,8 @@ def test_p1_2_legacy_kaggle_resume_unified_contract_accounts_ban_and_tree_lock(t
     rid = "gen2-ntl-legacy-p1-2-20261207-0202"
     rdir = mgr.kaggle_output_root / rid
     (rdir / "inbox").mkdir(parents=True)
+    (rdir / "public-config").mkdir(parents=True)
+    (rdir / "public-config" / "TREE.md").write_text("# Frozen Legacy Tree\n", encoding="utf-8")
     snap_script = rdir / "_host_snapshot/scripts/gen2_run.py"
     snap_script.parent.mkdir(parents=True)
     snap_script.write_text("import argparse\np = argparse.ArgumentParser()\np.add_argument('--resume', action='store_true')\n", encoding="utf-8")

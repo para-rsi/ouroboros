@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from board.launcher.hooks import populate_resume_original_tree_path, resolve_effective_kaggle_tree_path
+from board.launcher.hooks import populate_resume_original_tree_path, resolve_effective_kaggle_tree_path, resolve_kaggle_tree_for_preflight
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_PREFLIGHT_KEYS,
@@ -471,8 +471,8 @@ class LauncherPreflightMixin:
         if caps.get("tree_locked") and resolved_map.get("tree_enabled") is False:
             return None, "darvin_tree_cannot_be_disabled", 400
 
-        # Keep tree_writeback_enabled consistent when tree_enabled is disabled
-        if resolved_map.get("tree_enabled") is False and "tree_writeback_enabled" in resolved_map:
+        # Keep tree_writeback_enabled consistent on non-Kaggle; Kaggle Scheme A allows Round-1 publication without prior tree (S1)
+        if line != "kaggle" and resolved_map.get("tree_enabled") is False and "tree_writeback_enabled" in resolved_map:
             resolved_map["tree_writeback_enabled"] = False
 
         # Resolve effective Kaggle contract triplet & script protocol ONCE so checks, profile, accounts, fps & argv never split
@@ -514,10 +514,17 @@ class LauncherPreflightMixin:
                 eff_task_name = td_p.name
             ec_doc = (_read_json_safe(ec_p) if ec_p else None) or {}
             ep_doc = (_read_json_safe(ep_p) if ep_p else None) or {}
-            eff_kaggle_contract = {
-                "task_name": eff_task_name, "contract_p": ec_p, "plat_p": ep_p, "rules_p": er_p,
-                "contract_doc": ec_doc, "plat_doc": ep_doc,
-            }
+            kt_res = resolve_kaggle_tree_for_preflight(
+                start_mode=start_mode, tree_enabled=bool(resolved_map.get("tree_enabled", False)),
+                tree_enabled_explicit=("tree_enabled" in explicit_keys),
+                competition=str(ec_doc.get("competition") or target["slug"]), contract_doc=ec_doc,
+                resume_target=resume_target, target_tree_path=target.get("tree_path"),
+                kaggle_output_root=self.kaggle_output_root, kaggle_memory_dir=self.kaggle_memory_dir,
+                gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs,
+            )
+            if start_mode == "warm" and "tree_enabled" not in explicit_keys:
+                resolved_map["tree_enabled"] = bool(kt_res.get("tree_enabled", False))
+            eff_kaggle_contract = {"task_name": eff_task_name, "contract_p": ec_p, "plat_p": ep_p, "rules_p": er_p, "contract_doc": ec_doc, "plat_doc": ep_doc, "tree_res": kt_res}
             sp_online_tools = [
                 str(x) for x in (ec_doc.get("online_tools") if ec_doc else (startpoint.get("online_tools") or ()))
                 if isinstance(x, str)
@@ -926,13 +933,10 @@ class LauncherPreflightMixin:
             },
         }
 
-        tree_src = (
-            launch_profile["startpoint"].get("tree_path")
-            or (resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target) else None)
-            or target.get("tree_path")
-        )
+        tree_src = launch_profile["startpoint"].get("tree_path") if line == "kaggle" else (launch_profile["startpoint"].get("tree_path") or (resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target) else None) or target.get("tree_path"))
         resolved_tree_path_norm = str(Path(str(tree_src)).resolve()) if tree_src else None
         tree_writeback_reserved = bool(launch_profile["startpoint"].get("tree_writeback_enabled"))
+        tree_source_check = (eff_kaggle_contract.get("tree_res") or {}).get("validation_spec") if line == "kaggle" else None
         snap_dir_exec: Optional[str] = None
         snap_script_exec: Optional[str] = None
         if line == "kaggle" and start_mode == "resume" and resume_target is not None and resume_target.get("snapshot_script"):
@@ -948,21 +952,14 @@ class LauncherPreflightMixin:
                 "workdir": snap_dir_exec or str(target["workdir"]), "snapshot_dir": snap_dir_exec, "snapshot_script": snap_script_exec,
                 "run_id": run_id, "run_dir": str(run_dir), "meta_dir": str(meta_dir), "attempt_id": attempt_id,
                 "unit_name": unit_name, "line": line, "target_id": target_id, "target_slug": str(target["slug"]),
-                "target_name": target["name"],
-                "runner_kind": target["runner_kind"],
-                "mode": mode,
-                "start_mode": start_mode,
-                "purity_tag": purity_tag,
+                "target_name": target["name"], "runner_kind": target["runner_kind"], "mode": mode,
+                "start_mode": start_mode, "purity_tag": purity_tag,
                 "resume_run_id": resume_target["run_id"] if resume_target else None,
-                "includes_main_account": includes_main_account,
-                "submission_accounts": list(sub_accounts) if sub_enabled else [],
-                "allow_main_account_explicit_ack": main_ack,
-                "tree_path": resolved_tree_path_norm,
-                "tree_writeback_reserved": tree_writeback_reserved,
-                "tree_writeback_auto_downgraded": tree_writeback_auto_downgraded,
-                "post_run": dict(launch_profile["post_run"]),
-                "stop_mode": stop_sem["stop_mode"],
-                "stop_signal": stop_sem["stop_signal"],
+                "includes_main_account": includes_main_account, "submission_accounts": list(sub_accounts) if sub_enabled else [],
+                "allow_main_account_explicit_ack": main_ack, "tree_path": resolved_tree_path_norm,
+                "tree_source_check": tree_source_check, "tree_writeback_reserved": tree_writeback_reserved,
+                "tree_writeback_auto_downgraded": tree_writeback_auto_downgraded, "post_run": dict(launch_profile["post_run"]),
+                "stop_mode": stop_sem["stop_mode"], "stop_signal": stop_sem["stop_signal"],
                 "input_fingerprints": fingerprints,
             },
         }
@@ -1074,13 +1071,14 @@ class LauncherPreflightMixin:
         sp_kind = str(startpoint.get("startpoint_kind") or "history_carryover")
 
         tree_enabled = bool(resolved.get("tree_enabled", False))
-        raw_tree = (
-            resume_target.get("original_tree_path")
-            if (start_mode == "resume" and resume_target is not None and resume_target.get("original_tree_path"))
-            else target.get("tree_path")
-        )
-        tree_path_str = str(Path(str(raw_tree)).resolve()) if (tree_enabled and raw_tree and Path(str(raw_tree)).is_file()) else None
-        tree_writeback_enabled = bool(tree_enabled and resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
+        if line == "kaggle":
+            kt_p = ((eff_kaggle_contract or {}).get("tree_res") or {}).get("path")
+            tree_path_str = str(kt_p) if (tree_enabled and kt_p is not None) else None
+            tree_writeback_enabled = bool(resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
+        else:
+            raw_tree = resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target is not None and resume_target.get("original_tree_path")) else target.get("tree_path")
+            tree_path_str = str(Path(str(raw_tree)).resolve()) if (tree_enabled and raw_tree and Path(str(raw_tree)).is_file()) else None
+            tree_writeback_enabled = bool(tree_enabled and resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
 
         brief_next_str: Optional[str] = None
         if brief_obj is not None and Path(brief_obj["path"]).name == "DEV_BRIEF_NEXT.md":
@@ -1739,15 +1737,13 @@ class LauncherPreflightMixin:
             else:
                 _add_check(checks, "image_receipt", "容器镜像回执校验", "fail", f"镜像档位 {img_prof} 缺失本地构建回执或有效 image_id（fail-closed）。")
 
-            if resolved.get("tree_enabled"):
-                tp = resolve_effective_kaggle_tree_path(
-                    start_mode=str(resolved.get("start_mode") or "warm"), resume_target=resume_target,
-                    target_tree_path=target.get("tree_path"), kaggle_output_root=self.kaggle_output_root,
-                    kaggle_memory_dir=self.kaggle_memory_dir,
-                )
-                if tp is not None:
-                    track_fp(tp)
-                    ctx["tree_path"] = tp
+            kt_res = (eff_kaggle_contract or {}).get("tree_res") or {}
+            if kt_res.get("error"):
+                _add_check(checks, "kaggle_tree_validation", "经验树冻结与来源校验", "fail", str(kt_res["error"]))
+            for tfp in kt_res.get("fingerprinted_paths") or ():
+                track_fp(Path(tfp))
+            if kt_res.get("path") is not None:
+                ctx["tree_path"] = Path(kt_res["path"])
 
             # P1-7 #3 + P1-6: Substantive gateway env var check & credential fingerprints
             if auth_mode == "subscription":

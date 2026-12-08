@@ -787,10 +787,9 @@ class LauncherRegistryMixin:
             briefs = self._discover_readonly_briefs(comp, gen2_runs=gen2_runs)
             resumable = self._discover_resumable_runs("kaggle", comp, gen2_runs=gen2_runs, sd_states=sd_states)
             published_tree_next = discover_latest_published_tree_next(
-                competition=comp, comp_tokens=self._competition_tokens(comp), output_root=self.kaggle_output_root,
+                competition=comp, output_root=self.kaggle_output_root,
                 gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs, line="kaggle",
-                expected_metric=latest_doc.get("metric"), expected_competition_type=latest_doc.get("type"),
-                expected_fixed_split=latest_doc.get("fixed_split"),
+                expected_contract_doc=latest_doc,
             )
             tree_path = published_tree_next["path"] if published_tree_next is not None else None
             tree_source = "u_local_tree_next" if published_tree_next is not None else "none"
@@ -846,7 +845,7 @@ class LauncherRegistryMixin:
                 "resume_run_id": resumable[0]["run_id"] if resumable else "",
                 "dev_brief_id": "none",
                 "tree_enabled": tree_path is not None,
-                "tree_writeback_enabled": tree_path is not None,
+                "tree_writeback_enabled": True,
                 "isolate_cache": False,
                 "run_label": "",
                 "image_profile": kaggle_img_opts[0]["value"],

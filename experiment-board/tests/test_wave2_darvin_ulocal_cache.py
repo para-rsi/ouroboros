@@ -294,6 +294,10 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
         json.dumps({"run_id": prior_run.name, "task": "obstacle270", "lane": "live", "status": "ok"}),
         encoding="utf-8",
     )
+    priv_prior = tmp_path / "gen2-host" / prior_run.name
+    priv_prior.mkdir(parents=True)
+    (priv_prior / "RUN.json").write_text(json.dumps({"phase": "sealed", "writer_exited_at": 1796600000.0}), encoding="utf-8")
+    (priv_prior / "JUDGE.json").write_text(json.dumps({"task": "darvin", "darvin": {"slug": "obstacle270"}}), encoding="utf-8")
 
     # Also seed a contract DEV_BRIEF.md inside prior_run that MUST NEVER be discovered
     (prior_run / "DEV_BRIEF.md").write_text("# Contract Brief MUST BE IGNORED\n", encoding="utf-8")

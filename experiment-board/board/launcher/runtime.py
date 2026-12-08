@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from board.launcher.hooks import _systemd_quote
+from board.launcher.hooks import _systemd_quote, verify_published_tree_next_candidate
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_START_KEYS,
@@ -480,6 +480,17 @@ class LauncherRuntimeMixin:
             drift = self._verify_fingerprints(ex.get("input_fingerprints") or ())
             if drift is not None:
                 return {"preflight": rec.get("public_plan")}, f"plan_inputs_drifted:{drift}", 409
+
+            # S2: Re-verify published TREE_NEXT.md source eligibility at start_run time (TOCTOU guard)
+            tsc = ex.get("tree_source_check")
+            if isinstance(tsc, dict) and tsc.get("path"):
+                recheck = verify_published_tree_next_candidate(
+                    fp=Path(str(tsc["path"])), output_root=Path(str(tsc.get("output_root") or self.kaggle_output_root)),
+                    gen2_state_dir=self.gen2_state_dir, competition=str(tsc.get("competition") or ex.get("target_slug") or ""),
+                    line=str(tsc.get("line") or ex.get("line") or "kaggle"), expected_ruler=tsc.get("expected_ruler"),
+                )
+                if recheck is None:
+                    return {"preflight": rec.get("public_plan")}, "tree_source_no_longer_eligible", 409
 
             # Re-validate frozen snapshot_script containment under run_dir/allowed_roots (P1-6)
             if ex.get("snapshot_dir") or ex.get("snapshot_script"):
