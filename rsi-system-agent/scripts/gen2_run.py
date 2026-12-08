@@ -37,6 +37,7 @@ from gen2_harness.resources import ResourceLimits
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
+from integrations.gen2_ops.kaggle_public_fetch import resolve_kaggle_read_token_file
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
@@ -1366,7 +1367,7 @@ def seed_work(source, work):
     return target.name
 
 
-DEFAULT_SKILLS_2_0_ROOT = DISK4 / "runtimes/rsi-skills-2.0.0"
+DEFAULT_SKILLS_2_0_ROOT = DISK4 / "runtimes/rsi-skills-2.0.1"
 DEFAULT_SKILLS_2_0_DIR = DEFAULT_SKILLS_2_0_ROOT / "skills"
 DEFAULT_SKILLS_1_0_DIR = DISK4 / "runtimes/rsi-skills-1.0.0/skills"
 DEFAULT_PRIOR_ART_DIR = DEFAULT_SKILLS_2_0_ROOT / "tools/prior-art"
@@ -1427,7 +1428,7 @@ def resolve_skill_paths(
 def is_using_skills_v2(resolved_skills) -> bool:
     for p in resolved_skills or ():
         path = Path(p)
-        if "rsi-skills-2.0.0" in path.parts:
+        if any(part.startswith("rsi-skills-2.") for part in path.parts):
             return True
         name = path.parent.name if path.is_file() and path.name == "SKILL.md" else path.name
         if name in DEFAULT_CORE_SKILLS_2_0:
@@ -2506,12 +2507,18 @@ def _run_impl(args, *, stop_event: Event):
             else None
         )
         research_audit_log = private / "research-audit.jsonl"
+        kaggle_read_token_file = (
+            resolve_kaggle_read_token_file()
+            if (args.mode == "live" and has_fetch)
+            else None
+        )
         fetch_handler = (
             WebFetch(
                 max_bytes=int((nr_ctrl.get("fetch") or {}).get("max_bytes", 2 * 1024 * 1024)),
                 timeout=float((nr_ctrl.get("fetch") or {}).get("timeout_sec", 25.0)),
                 audit_log=research_audit_log,
                 max_calls_per_run=int((nr_ctrl.get("fetch") or {}).get("max_calls_per_run", 60)),
+                kaggle_read_token_file=kaggle_read_token_file,
             ).fetch
             if has_fetch
             else None
@@ -3263,7 +3270,7 @@ def build_parser():
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--skill", type=Path, action="append", default=[])
     parser.add_argument("--no-default-skills", action="store_true",
-                        help="Disable auto-loading default rsi-skills-2.0.0 core methodology skills")
+                        help="Disable auto-loading default rsi-skills-2.0.1 core methodology skills")
     parser.add_argument("--default-skills-dir", type=Path, default=DEFAULT_SKILLS_DIR,
                         help="Override directory for default core methodology skills (e.g. rsi-skills-1.0.0/skills for rollback)")
     parser.add_argument("--dev-brief", type=Path, default=None,

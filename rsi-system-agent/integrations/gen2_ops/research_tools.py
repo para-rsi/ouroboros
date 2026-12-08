@@ -18,6 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 from . import academic as _academic_module
 from .control_plane import env_file, gpu16_only
 from .help_bridge import redact_text
+from .kaggle_public_fetch import KagglePublicFetcher, parse_kaggle_public_url, redact_multiline_text
 from .proxy_guard import (
     DEFAULT_FETCH_MAX_BYTES,
     DEFAULT_FETCH_TIMEOUT,
@@ -300,10 +301,16 @@ class WebFetch:
         timeout=DEFAULT_FETCH_TIMEOUT,
         audit_log=None,
         max_calls_per_run=None,
+        kaggle_read_token_file=None,
+        kaggle_fetcher=None,
     ):
+        self.proxy = proxy
+        self.timeout = float(timeout)
         self.transport = transport or ProxyFetchTransport(proxy=proxy, max_bytes=max_bytes, timeout=timeout)
         self.audit_log = Path(audit_log) if audit_log is not None else None
         self.max_calls_per_run = int(max_calls_per_run) if max_calls_per_run is not None else None
+        self.kaggle_read_token_file = Path(kaggle_read_token_file) if kaggle_read_token_file is not None else None
+        self.kaggle_fetcher = kaggle_fetcher
         self._lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self.calls = 0
@@ -336,25 +343,54 @@ class WebFetch:
 
         started = time.time()
         try:
-            resp = self.transport.get(url.strip())
-            text, kind = _extract_readable_text(resp['body'], resp['content_type'], resp['final_url'], max_chars)
-            text = redact_text(text, max_len=max_chars + 16)
-            char_truncated = len(text) > max_chars
-            if char_truncated:
-                text = text[:max_chars]
-            out = {
-                'ok': True,
-                'url': compact_url(url.strip()) or _sanitize_audit_url(url),
-                'final_url': compact_url(resp['final_url']) or _sanitize_audit_url(resp['final_url']),
-                'status': resp['status'],
-                'content_type': resp['content_type'],
-                'extracted_kind': kind,
-                'bytes': resp['bytes'],
-                'chars': len(text),
-                'truncated': bool(resp['truncated'] or char_truncated),
-                'redirects': resp['redirects'],
-                'text': text,
-            }
+            clean_url = url.strip()
+            kaggle_target = parse_kaggle_public_url(clean_url)
+            if kaggle_target is not None and (self.kaggle_fetcher is not None or self.kaggle_read_token_file is not None):
+                fetcher = self.kaggle_fetcher or KagglePublicFetcher(
+                    token_file=self.kaggle_read_token_file,
+                    proxy=self.proxy,
+                    timeout=self.timeout,
+                )
+                kres = fetcher.fetch(clean_url, target=kaggle_target, max_chars=max_chars)
+                text = redact_multiline_text(str(kres.get('text') or ''))
+                char_truncated = bool(kres.get('truncated')) or len(text) > max_chars
+                if len(text) > max_chars:
+                    text = text[:max_chars]
+                final_url = str(kres.get('final_url') or kaggle_target.canonical_url)
+                kind = str(kres.get('extracted_kind') or kaggle_target.kind)
+                out = {
+                    'ok': True,
+                    'url': compact_url(clean_url) or _sanitize_audit_url(clean_url),
+                    'final_url': compact_url(final_url) or _sanitize_audit_url(final_url),
+                    'status': int(kres.get('status', 200)),
+                    'content_type': str(kres.get('content_type') or 'text/markdown; charset=utf-8'),
+                    'extracted_kind': kind,
+                    'bytes': int(kres.get('bytes', len(text.encode('utf-8')))),
+                    'chars': len(text),
+                    'truncated': char_truncated,
+                    'redirects': 0,
+                    'text': text,
+                }
+            else:
+                resp = self.transport.get(clean_url)
+                text, kind = _extract_readable_text(resp['body'], resp['content_type'], resp['final_url'], max_chars)
+                text = redact_text(text, max_len=max_chars + 16)
+                char_truncated = len(text) > max_chars
+                if char_truncated:
+                    text = text[:max_chars]
+                out = {
+                    'ok': True,
+                    'url': compact_url(clean_url) or _sanitize_audit_url(clean_url),
+                    'final_url': compact_url(resp['final_url']) or _sanitize_audit_url(resp['final_url']),
+                    'status': resp['status'],
+                    'content_type': resp['content_type'],
+                    'extracted_kind': kind,
+                    'bytes': resp['bytes'],
+                    'chars': len(text),
+                    'truncated': bool(resp['truncated'] or char_truncated),
+                    'redirects': resp['redirects'],
+                    'text': text,
+                }
             _append_audit_record(self.audit_log, self._audit_lock, {
                 'timestamp': round(time.time(), 3),
                 'op': 'fetch',
