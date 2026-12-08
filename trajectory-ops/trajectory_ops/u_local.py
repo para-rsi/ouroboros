@@ -2411,20 +2411,27 @@ def run_u_local(
     def _render_and_verify_docs(active_tm: dict[str, Any] | None, active_idents: list[str]) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
         b_lines = list(host_only_brief_lines)
         t_lines = list(host_only_tree_lines)
-        # Render technical memory ONCE into TREE_NEXT.md (never duplicate the same payload into DEV_BRIEF_NEXT.md)
+        # G4: Kaggle read-side consumes TREE_NEXT.md mounted at `/inputs/gen2/TREE.md` (render technical memory once in
+        # TREE_NEXT.md and keep DEV_BRIEF_NEXT.md as a thin index pointing to `/inputs/gen2/TREE.md`).
+        # Darvin read-side still consumes DEV_BRIEF_NEXT.md, so retain technical memory in DEV_BRIEF_NEXT.md for Darvin!
         if active_tm is not None:
             tm_md = render_tech_memory_markdown_sections(active_tm)
             t_lines.extend(tm_md)
+            if task == "darvin":
+                b_lines.extend(tm_md)
         else:
             uh_md = render_unverified_hypotheses_markdown_section(host_unverified_hypotheses)
             t_lines.extend(uh_md)
-        b_lines.extend(
-            [
-                "",
-                "## 技术记忆索引",
-                "- 客观技术改动、累计已证伪死路与待测假设统一汇总于 `TREE_NEXT.md`（不在此重复渲染）。",
-            ]
-        )
+            if task == "darvin":
+                b_lines.extend(uh_md)
+        if task != "darvin":
+            b_lines.extend(
+                [
+                    "",
+                    "## 技术记忆索引",
+                    "- 客观技术改动、累计已证伪死路与待测假设统一汇总于容器内只读挂载 `/inputs/gen2/TREE.md`（不在此重复渲染）。",
+                ]
+            )
         b_txt = "\n".join(b_lines) + "\n"
         t_txt = "\n".join(t_lines) + "\n"
         g5_b = verify_brief_g5(b_txt, allowed_numbers, allowed_identifiers=active_idents, expected_field_bindings=expected_bindings)

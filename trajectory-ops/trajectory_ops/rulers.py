@@ -209,6 +209,11 @@ def compute_semantic_ruler(
     """
     task = str(judge_doc.get("task") or "unknown")
     projected = copy.deepcopy(judge_doc)
+    # S5: Normalize default `kaggle.enable_platform: None` identically to missing key so legacy JUDGE.json
+    # keeps the exact same ruler_id, while preserving explicit True/False.
+    if task == "kaggle" and isinstance(projected.get("kaggle"), dict):
+        if "enable_platform" in projected["kaggle"] and projected["kaggle"]["enable_platform"] is None:
+            projected["kaggle"].pop("enable_platform", None)
     excluded_applied: list[dict[str, Any]] = []
     excluded_rejected: list[dict[str, Any]] = []
 

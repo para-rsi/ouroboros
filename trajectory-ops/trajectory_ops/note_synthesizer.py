@@ -174,7 +174,12 @@ SCHEME_A_G5_STRATEGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("zh_yinggai_youxian", re.compile(r"应该优先")),
     ("zh_jianyi_xiayibu", re.compile(r"建议下一步")),
     ("zh_youxian_changshi", re.compile(r"优先尝试")),
-    ("zh_shouxuan_fangan", re.compile(r"(?:首选|次选)\s*[:：]|首选(?:方案|方向|路线|候选|策略)")),
+    (
+        "zh_shouxuan_fangan",
+        re.compile(
+            r"(?:(?:^|[\n。；;！!？?]\s*|[-\*•|｜]\s*)(?:首选|次选)\s*[:：](?![’”'\"`])|首选(?:方案|方向|路线|候选|策略))"
+        ),
+    ),
     ("zh_jianyi_caiyong", re.compile(r"建议采用")),
     ("zh_qianglie_jianyi", re.compile(r"强烈建议")),
     ("zh_tuijian_xianshi", re.compile(r"推荐先试")),
@@ -227,7 +232,9 @@ SCHEME_A_G5_STRATEGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "en_rank_priority",
         re.compile(
-            r"(?i)\b(?:top[- ]ranked|highest[- ]ranked|rank(?:ed)?\s*(?:#\s*[123]|first|highest)|(?:first|second|third|top|primary|preferred)\s+choice|most\s+promising)\b"
+            r"(?i)(?:\b(?:top[- ]ranked|highest[- ]ranked|rank(?:ed)?\s*(?:#\s*[123]|first|highest)|most\s+promising)\b|"
+            r"(?:^|[\n.;!?]\s*|[-\*•|｜]\s*)(?:first|second|third|top|primary|preferred)[\s-]+choice\s*[:：]|"
+            r"\b(?:is|as|remains?|be)\s+(?:our|the|a)?\s*(?:first|second|third|top|primary|preferred)[\s-]+choice\b)"
         ),
     ),
     (
@@ -306,28 +313,46 @@ _UNIT_NUM_RE = re.compile(
     r"(?![A-Za-z0-9_])"
 )
 
+# Shared structured HTTP 429 & rate-limit boundary (S8: works when touching Hanzi like `触发429 budget_in_flight后退出`,
+# while NEVER matching embedded numbers like `1429 row cases` or `line 429`!)
+_HTTP_429_BIF_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:http\s*)?429\s+budget[_ -]?in[_ -]?flight(?![A-Za-z0-9_])"
+)
+_EXPLICIT_HTTP_429_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])http\s*429(?![A-Za-z0-9_])"
+)
+
 _PENDING_OR_EXEC_FAILURE_RE = re.compile(
-    r"(?i)\b(?:pending[_ -]?(?:test|retest)|awaiting[_ -]?retest|waiting[_ -]+for[_ -]+retest|unverified|untested|"
+    r"(?i)(?<![A-Za-z0-9_])(?:pending[_ -]?(?:test|retest)|awaiting[_ -]?retest|waiting[_ -]+for[_ -]+retest|unverified|untested|"
     r"not\s+(?:yet\s+)?(?:tested|verified|evaluated|scored)|"
     r"rate[_ -]?limited(?:[_ -]?retryable)?|budget[_ -]?in[_ -]?flight|max[_ -]?concurrent[_ -]?subagents(?:[_ -]?reached)?|"
-    r"http\s*429|429\s+budget[_ -]?in[_ -]?flight|too\s+many\s+requests|"
+    r"http\s*429|(?:http\s*)?429\s+budget[_ -]?in[_ -]?flight|too\s+many\s+requests|"
     r"execution[_ -]+fail(?:ed|ure)?|runtime[_ -]+error|traceback|"
     r"timed?[_ -]*out|timeout|oom|out[_ -]+of[_ -]+memory|"
     r"infra(?:structure)?[_ -]+(?:abort(?:ed)?|error|fault|fail(?:ed|ure)?|rate[_ -]?limit|interruption)|"
     r"crashed?|killed|segfault|sigkill|sigterm|cuda\s+error|"
     r"aborted|cancelled|canceled|"
-    r"status\s*[:=]\s*(?:pending|unverified|untested|error|failed_exec|timeout|oom|traceback|aborted|cancelled|incomplete|rate_limited_retryable))\b|"
+    r"status\s*[:=]\s*(?:pending|unverified|untested|error|failed_exec|timeout|oom|traceback|aborted|cancelled|incomplete|rate_limited_retryable))(?![A-Za-z0-9_])|"
     r"待测|待验证|未验证|未测试|未完成测试|尚未验证|尚未测试|等待复测|待复测|等待重测|待重测|"
     r"执行失败|运行失败|运行错误|运行时错误|超时|显存溢出|内存溢出|环境故障|基础设施故障|基建故障|基础设施中断|中断未测|并发限流|限流重试|零工具早退"
 )
 
 _PENDING_STATUS_VALUE_RE = re.compile(
-    r"(?i)\b(?:pending(?:[_ -]?(?:test|retest))?|awaiting[_ -]?retest|unverified|untested|todo|tbd|"
+    r"(?i)(?<![A-Za-z0-9_])(?:pending(?:[_ -]?(?:test|retest))?|awaiting[_ -]?retest|unverified|untested|todo|tbd|"
     r"rate[_ -]?limited(?:[_ -]?retryable)?|budget[_ -]?in[_ -]?flight|"
     r"infra(?:structure)?[_ -]+(?:fault|failure|error|rate[_ -]?limit|interruption)|"
     r"error|failed_exec|exec(?:ution)?[_ -]?fail(?:ed|ure)?|runtime[_ -]?error|"
-    r"timeout|timed?[_ -]*out|oom|traceback|crash(?:ed)?|aborted|cancelled|canceled|incomplete)\b|"
+    r"timeout|timed?[_ -]*out|oom|traceback|crash(?:ed)?|aborted|cancelled|canceled|incomplete)(?![A-Za-z0-9_])|"
     r"待测|待验证|未验证|未测试|等待复测|待复测|等待重测|待重测|执行失败|运行失败|运行错误|超时|显存溢出|内存溢出|基础设施故障|基建故障|并发限流|限流重试|中断"
+)
+
+_EXPLICIT_FALSIFIED_STATUS_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:falsified|dead[- ]?end|rejected|regressed|reverted|abandoned)(?![A-Za-z0-9_])|"
+    r"已证伪|证伪|死路|回退|弃用"
+)
+
+_FALSIFIED_HEADING_HINT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:falsified|dead[- ]?ends?)(?![A-Za-z0-9_])|已证伪|证伪|死路"
 )
 
 _DEAD_END_HINT_RE = re.compile(
@@ -1517,9 +1542,9 @@ def _clean_deterministic_prose(text: str, *, max_len: int = 200) -> str:
         " ",
         s,
     )
-    # Preserve readable token for local 429 rate-limit before stripping bare numbers
-    s = re.sub(r"(?i)(?:http\s*)?429\s+budget_in_flight", "rate_limited_retryable budget_in_flight", s)
-    s = re.sub(r"(?i)(?:http\s*)?429\b", "rate_limited_retryable", s)
+    # Preserve readable token for explicit HTTP 429 / 429 budget_in_flight before stripping bare numbers (S8: never mangle `1429 row cases`)
+    s = _HTTP_429_BIF_RE.sub("rate_limited_retryable budget_in_flight", s)
+    s = _EXPLICIT_HTTP_429_RE.sub("rate_limited_retryable", s)
     # Glue domain labels like "bank 7" -> "bank7", "fold 0" -> "fold0"
     s = re.sub(r"\b(bank|fold|stage|phase|pass|layer|head|tier|arm|seat|case|slide)\s+(\d+)\b", r"\1\2", s, flags=re.IGNORECASE)
     # MF #9: Strip ALL remaining standalone AND unit-suffixed numeric literals (`31s`, `5.5ms`, `128MB`, `2.5x`, `50%`, `.35`)!
@@ -1809,15 +1834,28 @@ def _parse_falsified_markdown(
             if cand_ref is not None
             else "unknown"
         )
-        is_pending = bool(
-            section_is_pending
-            or host_truth == "host_unscored_exec_failure"
-            or (status_raw and _PENDING_STATUS_VALUE_RE.search(status_raw))
-            or _PENDING_OR_EXEC_FAILURE_RE.search(status_raw)
-            or _PENDING_OR_EXEC_FAILURE_RE.search(ev_raw)
-            or _PENDING_OR_EXEC_FAILURE_RE.search(hyp_raw)
-            or _PENDING_OR_EXEC_FAILURE_RE.search(raw_block)
+        # S8 precedence: Host current truth > row-level explicit status > unambiguous heading > text hints
+        row_explicit_pending = bool(
+            status_raw and (_PENDING_STATUS_VALUE_RE.search(status_raw) or _PENDING_OR_EXEC_FAILURE_RE.search(status_raw))
         )
+        row_explicit_falsified = bool(
+            status_raw and _EXPLICIT_FALSIFIED_STATUS_RE.search(status_raw) and not row_explicit_pending
+        )
+        if host_truth == "host_unscored_exec_failure":
+            is_pending = True
+        elif host_truth in ("host_falsified", "host_scored_not_falsified"):
+            is_pending = False
+        elif row_explicit_pending:
+            is_pending = True
+        elif row_explicit_falsified:
+            is_pending = False
+        else:
+            is_pending = bool(
+                section_is_pending
+                or _PENDING_OR_EXEC_FAILURE_RE.search(ev_raw)
+                or _PENDING_OR_EXEC_FAILURE_RE.search(hyp_raw)
+                or _PENDING_OR_EXEC_FAILURE_RE.search(raw_block)
+            )
 
         if is_pending:
             if len(unverified_out) >= MAX_UNVERIFIED_HYPOTHESES:
@@ -1932,7 +1970,11 @@ def _parse_falsified_markdown(
             continue
 
         sec_is_container = bool(not heading_raw or _CONTAINER_HEADING_RE.fullmatch(heading_raw))
-        sec_is_pending = bool(_PENDING_OR_EXEC_FAILURE_RE.search(heading_raw))
+        # S8: Mixed headings like "已证伪与待测账本" contain both falsified and pending terms and must NOT demote the whole section
+        sec_is_pending = bool(
+            _PENDING_OR_EXEC_FAILURE_RE.search(heading_raw)
+            and not _FALSIFIED_HEADING_HINT_RE.search(heading_raw)
+        )
         has_md_table = any(
             ln.strip().startswith(("|", "｜")) and ln.strip().endswith(("|", "｜")) for _, ln in lines
         )
@@ -3815,11 +3857,11 @@ def synthesize_tech_memory(
             break
         evr = str(uh["evidence_ref"])
         hyp_key = _hypothesis_match_key(str(uh["hypothesis"]))
-        if uh.get("carried_forward"):
-            if evr.startswith("ev:eval/") and evr[len("ev:eval/") :] in resolved_eval_ids:
-                continue
-            if _is_hyp_resolved(hyp_key):
-                continue
+        # S8: Eliminate pending entries (both current-round and carried-forward) when Host truth already resolved the eval!
+        if evr.startswith("ev:eval/") and evr[len("ev:eval/") :] in resolved_eval_ids:
+            continue
+        if uh.get("carried_forward") and _is_hyp_resolved(hyp_key):
+            continue
         hid = uh["hypothesis_id"]
         ev_prov_key = f"{uh['provenance_run_id']}|{evr}"
         if hid in seen_uh_ids or ev_prov_key in seen_uh_ev_prov or (hyp_key and hyp_key in seen_uh_hyp_keys):
