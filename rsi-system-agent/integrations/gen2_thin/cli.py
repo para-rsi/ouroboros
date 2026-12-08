@@ -21,7 +21,13 @@ def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
         payload = json.dumps({"operation": operation, "data": data}).encode()
         sock.sendall(payload + b"\n")
         with sock.makefile("rb") as stream:
-            result = json.loads(stream.readline(4 * 1024 * 1024))
+            raw = stream.readline(4 * 1024 * 1024)
+            if not raw:
+                raise OSError("empty response from host socket")
+            try:
+                result = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise OSError(f"invalid JSON from host socket: {exc}") from None
     if raise_on_error and ("error" in result or result.get("ok") is False):
         raise ValueError(result.get("error") or result.get("message") or result.get("error_code") or "host error")
     return result

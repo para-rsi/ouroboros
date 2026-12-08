@@ -893,6 +893,23 @@ class GpuJobRunner:
             if deadline is not None:
                 self.deadline = deadline
 
+    @staticmethod
+    def _validate_ledger(ledger):
+        required = (
+            "snapshot",
+            "reserve_borrow_slot",
+            "release_borrow_slot",
+            "mark_borrow_slot_unverified",
+            "reap_stale_borrow_slots",
+        )
+        missing = [name for name in required if not callable(getattr(ledger, name, None))]
+        if missing:
+            raise TypeError(
+                f"GpuJobRunner requires gen2_thin._gpu.GpuLedger-compatible ledger; "
+                f"{type(ledger).__module__}.{type(ledger).__qualname__} is missing {missing}"
+            )
+        return ledger
+
     @property
     def jobs_root(self) -> Path:
         return self.private_dir / "gpu-jobs"
@@ -958,7 +975,8 @@ class GpuJobRunner:
         return requested
 
     def _ledger_leases_and_slots(self) -> tuple[set[tuple[str, int]], set[str], list[dict]]:
-        # Fail-closed: corrupt/unreadable ledger raises ValueError rather than assuming empty.
+        # Fail-closed: incompatible or corrupt ledger raises immediately rather than assuming empty.
+        self._validate_ledger(self.ledger)
         active_res, borrow_slots = self.ledger.snapshot()
         leased_hi: set[tuple[str, int]] = set()
         leased_uuids: set[str] = set()
@@ -1143,6 +1161,7 @@ class GpuJobRunner:
         allow_other = _opt_strict_bool(params.get("allow_other_share"), "allow_other_share")
         eff_legacy_idle = self.legacy_idle_serving_only
         hosts = list(self._resolve_hosts(params.get("hosts"), enforce_shared=True))
+        self._validate_ledger(self.ledger)
         exclude_gpus = list(params.get("exclude_gpus") or ())
         cmd = self._normalize_cmd(params.get("cmd"))
         resume_cmd = self._normalize_cmd(params["resume_cmd"]) if params.get("resume_cmd") else None

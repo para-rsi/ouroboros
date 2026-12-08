@@ -36,12 +36,12 @@ from gen2_harness.host_handoff import (
 from gen2_harness.resources import ResourceLimits
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
-from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
 from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
+from integrations.gen2_thin._gpu import GpuContract, GpuLedger
 from integrations.gen2_thin.assets import Assets, record_public_asset
 from integrations.gen2_thin.boundary import (
     DISK4,
