@@ -22,6 +22,20 @@ SMOKE_VERIFICATION_SCHEMA = "e-smoke-verification-v1"
 VALIDATION_LOCK_DRAFT_SCHEMA = "e-validation-lock-draft-v1"
 VALIDATION_LOCK_DRAFT_STATUS = "draft_pending_human_signoff"
 
+HOST_RESERVED_FILENAMES: frozenset[str] = frozenset(
+    {
+        "E_RUN_RECEIPT.json",
+        "LOCK_SNAPSHOT_PRE.json",
+        "LOCK_SNAPSHOT_POST.json",
+        "E_PROMPT.md",
+        "agent_stdout.log",
+        "agent_stderr.log",
+        "agent_last_message.txt",
+        "BOOTSTRAP_PROPOSAL.json",
+        "VNEXT_PROPOSAL.json",
+    }
+)
+
 RULER_ALERT_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -810,7 +824,7 @@ def evaluate_reveal(
 
 
 def scan_candidate_files(candidate_dir: Path | str) -> list[dict[str, Any]]:
-    """Scan a candidate ruler directory for real files (excluding __pycache__ and .pyc); fail closed on symlinks."""
+    """Scan a candidate ruler directory for real files (excluding __pycache__ and .pyc); fail closed on symlinks or errors."""
     raw_dir = Path(candidate_dir).expanduser()
     if raw_dir.is_symlink():
         raise ContractError(f"Candidate directory must not be a symlink: {raw_dir}")
@@ -818,8 +832,27 @@ def scan_candidate_files(candidate_dir: Path | str) -> list[dict[str, Any]]:
     if not cand_resolved.is_dir():
         raise ContractError(f"Candidate directory does not exist or is not a directory: {cand_resolved}")
 
+    def _raise_walk_error(exc: OSError) -> None:
+        raise ContractError(f"Failed to traverse candidate_dir: {exc}") from exc
+
+    def _assert_pycache_has_no_symlinks(pycache_dir: Path) -> None:
+        for p_dirpath, p_dirnames, p_filenames in os.walk(
+            pycache_dir, topdown=True, followlinks=False, onerror=_raise_walk_error
+        ):
+            p_cur = Path(p_dirpath)
+            for p_dname in sorted(p_dirnames):
+                p_dpath = p_cur / p_dname
+                if p_dpath.is_symlink():
+                    raise ContractError(f"Symlink directory is forbidden inside __pycache__: {p_dpath}")
+            for p_fname in sorted(p_filenames):
+                p_fpath = p_cur / p_fname
+                if p_fpath.is_symlink():
+                    raise ContractError(f"Symlink file is forbidden inside __pycache__: {p_fpath}")
+
     entries: list[dict[str, Any]] = []
-    for dirpath, dirnames, filenames in os.walk(cand_resolved, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        cand_resolved, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
         cur = Path(dirpath)
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
@@ -827,6 +860,7 @@ def scan_candidate_files(candidate_dir: Path | str) -> list[dict[str, Any]]:
             if dpath.is_symlink():
                 raise ContractError(f"Symlink directory is forbidden inside candidate_dir: {dpath}")
             if dname == "__pycache__":
+                _assert_pycache_has_no_symlinks(dpath)
                 continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
@@ -1166,16 +1200,28 @@ def validate_bootstrap_proposal(
         if not report_path.is_file():
             raise ContractError(f"Bootstrap proposal report_path does not exist: {report_path}")
 
-        forbidden_report_targets = {smoke_path, lock_draft_path}
+        host_reserved_paths: set[Path] = set()
         if proposal_file_path is not None:
-            forbidden_report_targets.add(Path(proposal_file_path).resolve())
+            host_reserved_paths.add(Path(proposal_file_path).resolve())
+        if base_resolved is not None:
+            for reserved_name in HOST_RESERVED_FILENAMES:
+                host_reserved_paths.add((base_resolved / reserved_name).resolve())
+
+        for label, target_path in (
+            ("smoke_verification_path", smoke_path),
+            ("validation_lock_draft_path", lock_draft_path),
+            ("report_path", report_path),
+        ):
+            if target_path in host_reserved_paths:
+                raise ContractError(
+                    f"Bootstrap proposal {label} must not target Host-reserved path: {target_path}"
+                )
+
+        forbidden_report_targets = {smoke_path, lock_draft_path, *host_reserved_paths}
         if base_resolved is not None:
             for json_name in (
-                "BOOTSTRAP_PROPOSAL.json",
                 "SMOKE_VERIFICATION.json",
                 "VALIDATION_LOCK_DRAFT.json",
-                "E_RUN_RECEIPT.json",
-                "LOCK_SNAPSHOT_PRE.json",
                 "AGENT_COST_RECEIPT.json",
             ):
                 forbidden_report_targets.add((base_resolved / json_name).resolve())
@@ -1184,8 +1230,17 @@ def validate_bootstrap_proposal(
             raise ContractError(
                 f"Bootstrap proposal report_path must be an independent file distinct from JSON receipts: {report_path}"
             )
-        if not report_path.read_text(encoding="utf-8").strip():
+        report_text = report_path.read_text(encoding="utf-8").strip()
+        if not report_text:
             raise ContractError(f"Bootstrap proposal report_path is empty: {report_path}")
+        try:
+            parsed_report = json.loads(report_text)
+        except Exception:
+            parsed_report = None
+        if isinstance(parsed_report, (dict, list)):
+            raise ContractError(
+                f"Bootstrap proposal report_path must be a human-readable report, not raw JSON: {report_path}"
+            )
 
         if smoke_path == lock_draft_path:
             raise ContractError("smoke_verification_path and validation_lock_draft_path must be distinct files")

@@ -412,7 +412,7 @@ def test_smoke_verification_and_report_strict_fail_closed(tmp_path: Path) -> Non
     for alias_expr in ("str(smoke_path)", 'str(out_dir / "BOOTSTRAP_PROPOSAL.json")'):
         alias_script = GOOD_BOOTSTRAP_STUB_SCRIPT.replace('"report_path": str(report_path)', f'"report_path": {alias_expr}')
         slug = "alias_smoke" if "smoke_path" in alias_expr else "alias_prop"
-        with pytest.raises(ContractError, match="independent file"):
+        with pytest.raises(ContractError, match="independent file|Host-reserved"):
             run_e_agent_session(
                 mode="bootstrap",
                 lane="kaggle",
@@ -649,3 +649,277 @@ sys.stderr.flush()
     for blob in (cli_out, rec_text):
         for forbidden in (secret_val, "bpass999", "buser:bpass999"):
             assert forbidden not in blob
+
+
+# ---------------------------------------------------------------------------
+# Item #220 Codex Cross-Review P1 Regression Tests (P1-1 .. P1-6)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_host_reserved_paths_rejected(tmp_path: Path) -> None:
+    """P1-1: Reject smoke_verification_path, validation_lock_draft_path, and report_path targeting Host-reserved files."""
+    # Case A: validation_lock_draft_path targets E_RUN_RECEIPT.json (which Host writes right after validation)
+    draft_to_receipt = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
+        'lock_draft_path = out_dir / "VALIDATION_LOCK_DRAFT.json"',
+        'lock_draft_path = out_dir / "E_RUN_RECEIPT.json"',
+    ).replace(
+        '"-m",\n        "e_agent.cli",\n        "seal-lock-draft",\n        "--candidate-dir",\n        str(cand_dir),\n        "--out",\n        str(lock_draft_path),',
+        '"-c",\n        "import json, os, sys; from e_agent.contracts import build_validation_lock_draft; '
+        "d = build_validation_lock_draft(e_run_id=os.environ['E_AGENT_RUN_ID'], lane=os.environ['E_AGENT_LANE'], "
+        "task=os.environ['E_AGENT_TASK'], ruler_id=os.environ['E_AGENT_RULER_ID'], candidate_dir=sys.argv[1]); "
+        'open(sys.argv[2], \'w\').write(json.dumps(d))",\n        str(cand_dir),\n        str(lock_draft_path),',
+    )
+    with pytest.raises(ContractError, match="Host-reserved"):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_1_draft_receipt",
+            out_dir=tmp_path / "out_p1_1_draft",
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_1_draft.py", draft_to_receipt),
+        )
+
+    # Case B: smoke_verification_path targets LOCK_SNAPSHOT_PRE.json
+    smoke_to_pre = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
+        'smoke_path = out_dir / "SMOKE_VERIFICATION.json"',
+        'smoke_path = out_dir / "LOCK_SNAPSHOT_PRE.json"',
+    )
+    with pytest.raises(ContractError, match="Host-reserved"):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_1_smoke_pre",
+            out_dir=tmp_path / "out_p1_1_smoke",
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_1_smoke.py", smoke_to_pre),
+        )
+
+    # Case C: report_path targets E_PROMPT.md or agent_stdout.log
+    for reserved_name in ("E_PROMPT.md", "agent_stdout.log"):
+        report_to_reserved = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
+            '"report_path": str(report_path)',
+            f'"report_path": str(out_dir / {reserved_name!r})',
+        )
+        slug = reserved_name.replace(".", "_")
+        with pytest.raises(ContractError, match="Host-reserved"):
+            run_e_agent_session(
+                mode="bootstrap",
+                lane="kaggle",
+                task=f"p1_1_{slug}",
+                out_dir=tmp_path / f"out_p1_1_{slug}",
+                agent_cmd=_write_stub_agent(tmp_path / f"stub_p1_1_{slug}.py", report_to_reserved),
+            )
+
+
+def test_p1_2_unreadable_subdir_and_pycache_symlink_fail_closed(tmp_path: Path) -> None:
+    """P1-2: Unreadable subdirectory inside candidate/ and symlinks inside __pycache__ both fail closed."""
+    # Subcase A: symlink hidden inside candidate/__pycache__/
+    outside_target = tmp_path / "outside_cache_target.txt"
+    outside_target.write_text("secret\n", encoding="utf-8")
+    pycache_symlink_script = (
+        GOOD_BOOTSTRAP_STUB_SCRIPT
+        + f'\n(cand_dir / "__pycache__" / "hidden_link.pyc").symlink_to(Path({str(outside_target)!r}))\n'
+    )
+    with pytest.raises(ContractError, match="Symlink file is forbidden inside __pycache__"):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_2_pycache_link",
+            out_dir=tmp_path / "out_p1_2_pycache",
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_2_pycache.py", pycache_symlink_script),
+        )
+
+    # Subcase B: unreadable subdirectory inside candidate/ triggers os.walk(onerror=...) fail-closed
+    if os.geteuid() != 0:
+        cand_unreadable = tmp_path / "cand_unreadable"
+        cand_unreadable.mkdir()
+        (cand_unreadable / "score_dev.py").write_text("print(1)\n", encoding="utf-8")
+        locked_sub = cand_unreadable / "secret_sub"
+        locked_sub.mkdir()
+        (locked_sub / "hidden.py").write_text("x = 1\n", encoding="utf-8")
+        locked_sub.chmod(0o000)
+        try:
+            with pytest.raises(ContractError, match="Failed to traverse candidate_dir"):
+                build_validation_lock_draft(
+                    e_run_id="run-p1-2",
+                    lane="kaggle",
+                    task="p1_2_unreadable",
+                    ruler_id="p1_2-v1",
+                    candidate_dir=cand_unreadable,
+                )
+        finally:
+            locked_sub.chmod(0o755)
+
+
+def test_p1_3_primary_proposal_symlink_fail_closed(tmp_path: Path) -> None:
+    """P1-3: Primary proposal file (BOOTSTRAP_PROPOSAL.json / VNEXT_PROPOSAL.json) as symlink fails closed & is never followed."""
+    outside_proposal = tmp_path / "external_proposal.json"
+    outside_proposal.write_text('{"secret_external": "do-not-read"}\n', encoding="utf-8")
+
+    # Case A: BOOTSTRAP_PROPOSAL.json replaced with symlink to outside file -> fail-closed
+    symlink_prop_script = (
+        GOOD_BOOTSTRAP_STUB_SCRIPT
+        + f"""
+prop_file = out_dir / "BOOTSTRAP_PROPOSAL.json"
+prop_file.unlink()
+prop_file.symlink_to(Path({str(outside_proposal)!r}))
+"""
+    )
+    with pytest.raises(ContractError, match="Proposal file must not be a symlink"):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_3_symlink_prop",
+            out_dir=tmp_path / "out_p1_3_symlink",
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_3_symlink.py", symlink_prop_script),
+        )
+
+    # Case B: Protected lock tamper + symlinked BOOTSTRAP_PROPOSAL.json -> external file never read or deleted!
+    lock_file = tmp_path / "LOCK_P1_3.json"
+    lock_file.write_text('{"v": 1}\n', encoding="utf-8")
+    tamper_symlink_script = (
+        symlink_prop_script
+        + f'\nPath({str(lock_file)!r}).write_text(\'{{"v": "tampered"}}\\n\', encoding="utf-8")\n'
+    )
+    out_tamper = tmp_path / "out_p1_3_tamper"
+    with pytest.raises(ProtectedLockTamperError):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_3_tamper_symlink",
+            out_dir=out_tamper,
+            protect_locks=[lock_file],
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_3_tamper.py", tamper_symlink_script),
+        )
+    assert outside_proposal.is_file()
+    inv = strict_load_json(out_tamper / "BOOTSTRAP_PROPOSAL.INVALIDATED.json")
+    assert inv.get("original_proposal_symlink_rejected") is True
+    assert "do-not-read" not in json.dumps(inv)
+
+
+def test_p1_4_seal_lock_draft_restricts_filename_to_validation_lock_draft(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1-4: seal-lock-draft refuses writing any filename other than VALIDATION_LOCK_DRAFT.json (blocks overwriting formal lock)."""
+    cand = tmp_path / "cand_p1_4"
+    cand.mkdir()
+    (cand / "score_dev.py").write_text("print(1)\n", encoding="utf-8")
+
+    formal_lock = tmp_path / "VALIDATION_LOCK.json"
+    formal_lock.write_text('{"formal": true}\n', encoding="utf-8")
+    formal_sha_before = sha256_file(formal_lock)
+
+    # Direct attempt to overwrite VALIDATION_LOCK.json -> fail-closed
+    rc_formal = cli_main(
+        [
+            "seal-lock-draft",
+            "--e-run-id",
+            "run-p1-4",
+            "--lane",
+            "kaggle",
+            "--task",
+            "p1_4",
+            "--ruler-id",
+            "p1_4-v1",
+            "--candidate-dir",
+            str(cand),
+            "--out",
+            str(formal_lock),
+        ]
+    )
+    assert rc_formal == 1
+    err_formal = json.loads(capsys.readouterr().out)
+    assert err_formal["error_type"] == "ContractError"
+    assert "VALIDATION_LOCK_DRAFT.json" in err_formal["error"]
+    assert sha256_file(formal_lock) == formal_sha_before
+
+    # Symlink named VALIDATION_LOCK_DRAFT.json pointing at formal lock -> fail-closed
+    symlink_draft = tmp_path / "VALIDATION_LOCK_DRAFT.json"
+    symlink_draft.symlink_to(formal_lock)
+    rc_sym = cli_main(
+        [
+            "seal-lock-draft",
+            "--e-run-id",
+            "run-p1-4",
+            "--lane",
+            "kaggle",
+            "--task",
+            "p1_4",
+            "--ruler-id",
+            "p1_4-v1",
+            "--candidate-dir",
+            str(cand),
+            "--out",
+            str(symlink_draft),
+        ]
+    )
+    assert rc_sym == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "IsolationViolationError"
+    assert sha256_file(formal_lock) == formal_sha_before
+
+
+def test_p1_5_stdout_and_stderr_logs_redacted_before_disk_write(tmp_path: Path) -> None:
+    """P1-5: Both agent_stdout.log and agent_stderr.log are redacted before persisting to disk (0 secret residue)."""
+    secret_key = "sk-p1-5-log-secret-xyz789"
+    proxy_pass = "p15proxypass"
+    env_file = tmp_path / "p1_5.env"
+    env_file.write_text(
+        f'OPENAI_API_KEY="{secret_key}"\nHTTP_PROXY="http://p15user:{proxy_pass}@127.0.0.1:17890"\n',
+        encoding="utf-8",
+    )
+    loud_script = (
+        GOOD_BOOTSTRAP_STUB_SCRIPT
+        + """
+import sys
+sys.stdout.write(f"stdout leak key={os.environ['OPENAI_API_KEY']} proxy={os.environ['HTTP_PROXY']}\\n")
+sys.stdout.flush()
+sys.stderr.write(f"stderr leak key={os.environ['OPENAI_API_KEY']} proxy={os.environ['HTTP_PROXY']}\\n")
+sys.stderr.flush()
+"""
+    )
+    out_dir = tmp_path / "out_p1_5"
+    run_e_agent_session(
+        mode="bootstrap",
+        lane="kaggle",
+        task="p1_5_logs",
+        out_dir=out_dir,
+        env_file=env_file,
+        agent_cmd=_write_stub_agent(tmp_path / "stub_p1_5.py", loud_script),
+    )
+    stdout_log = (out_dir / "agent_stdout.log").read_text(encoding="utf-8")
+    stderr_log = (out_dir / "agent_stderr.log").read_text(encoding="utf-8")
+    receipt_log = (out_dir / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
+    for text_blob in (stdout_log, stderr_log):
+        assert "[REDACTED]" in text_blob
+        assert "http://[REDACTED]@127.0.0.1:17890" in text_blob
+    for text_blob in (stdout_log, stderr_log, receipt_log):
+        for secret in (secret_key, proxy_pass, f"p15user:{proxy_pass}"):
+            assert secret not in text_blob
+
+
+def test_p1_6_raw_json_disguised_as_bootstrap_report_rejected(tmp_path: Path) -> None:
+    """P1-6: Copying raw JSON object or array into BOOTSTRAP_REPORT.md fails closed."""
+    json_obj_report = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
+        '"# Cold-Start Bootstrap Report\\n- Read spec read-only.\\n- Ran positive/negative smoke checks.\\n"',
+        'json.dumps({"passed": True, "score": 0.95})',
+    )
+    with pytest.raises(ContractError, match="not raw JSON"):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_6_json_obj",
+            out_dir=tmp_path / "out_p1_6_obj",
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_6_obj.py", json_obj_report),
+        )
+
+    json_arr_report = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
+        '"# Cold-Start Bootstrap Report\\n- Read spec read-only.\\n- Ran positive/negative smoke checks.\\n"',
+        'json.dumps(["smoke", "ok"])',
+    )
+    with pytest.raises(ContractError, match="not raw JSON"):
+        run_e_agent_session(
+            mode="bootstrap",
+            lane="kaggle",
+            task="p1_6_json_arr",
+            out_dir=tmp_path / "out_p1_6_arr",
+            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_6_arr.py", json_arr_report),
+        )
+

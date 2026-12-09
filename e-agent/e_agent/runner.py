@@ -19,6 +19,7 @@ from typing import Any, Sequence
 
 from .contracts import (
     BOOTSTRAP_PROPOSAL_SCHEMA,
+    HOST_RESERVED_FILENAMES,
     RULER_ALERT_KEYS,
     SMOKE_VERIFICATION_SCHEMA,
     VALIDATION_LOCK_DRAFT_SCHEMA,
@@ -563,15 +564,25 @@ def _invalidate_proposal(
     }
     if extra:
         payload.update(extra)
-    if proposal_path.is_file():
-        try:
-            payload["original_proposal"] = strict_load_json(proposal_path)
-        except Exception as exc:
-            payload["original_proposal_read_error"] = str(exc)
+    if proposal_path.is_symlink():
+        payload["original_proposal_symlink_rejected"] = True
         try:
             proposal_path.unlink()
         except OSError:
             pass
+    elif proposal_path.is_file():
+        resolved_out_dir = out_dir.resolve()
+        if proposal_path.resolve().is_relative_to(resolved_out_dir):
+            try:
+                payload["original_proposal"] = strict_load_json(proposal_path)
+            except Exception as exc:
+                payload["original_proposal_read_error"] = str(exc)
+            try:
+                proposal_path.unlink()
+            except OSError:
+                pass
+        else:
+            payload["original_proposal_outside_out_dir"] = True
     atomic_write_json(invalidated_path, payload)
 
 
@@ -937,20 +948,14 @@ def run_e_agent_session(
             _kill_process_group_and_reap(proc, grace_sec=0.15 if not timed_out else 1.5)
 
     elapsed_sec = round(time.monotonic() - t0, 3)
-    (resolved_out / "agent_stdout.log").write_text(stdout_text, encoding="utf-8")
-    (resolved_out / "agent_stderr.log").write_text(stderr_text, encoding="utf-8")
+    redacted_stdout = _redact_text(stdout_text, sensitive_values)
+    redacted_stderr = _redact_text(stderr_text, sensitive_values)
+    (resolved_out / "agent_stdout.log").write_text(redacted_stdout, encoding="utf-8")
+    (resolved_out / "agent_stderr.log").write_text(redacted_stderr, encoding="utf-8")
 
     last_message_path_str: str | None = str(last_message_path) if last_message_path.is_file() else None
-    max_secret_len = max((len(s) for s in sensitive_values), default=0)
-    raw_stderr_tail = _stderr_tail_excerpt(
-        stderr_text,
-        max_chars=STDERR_TAIL_EXCERPT_MAX_CHARS + max_secret_len + 128,
-    )
-    stderr_tail = _stderr_tail_excerpt(
-        _redact_text(raw_stderr_tail, sensitive_values),
-        max_chars=STDERR_TAIL_EXCERPT_MAX_CHARS,
-    )
-    observed_tokens = _redact_obj(_extract_observed_tokens(stderr_text, stdout_text), sensitive_values)
+    stderr_tail = _stderr_tail_excerpt(redacted_stderr, max_chars=STDERR_TAIL_EXCERPT_MAX_CHARS)
+    observed_tokens = _redact_obj(_extract_observed_tokens(redacted_stderr, redacted_stdout), sensitive_values)
 
     # Always verify protected locks AFTER the child process group is completely dead and reaped.
     try:
@@ -1033,8 +1038,17 @@ def run_e_agent_session(
         return (resolved_out / p).resolve() if not p.is_absolute() else p.resolve()
 
     def _validate_deliverables_and_cost() -> dict[str, Any]:
+        if proposal_path.is_symlink():
+            raise ContractError(f"Proposal file must not be a symlink: {proposal_path}")
         raw_proposal: dict[str, Any] | None = None
-        if proposal_path.is_file():
+        if proposal_path.exists():
+            resolved_prop = proposal_path.resolve()
+            if not resolved_prop.is_relative_to(resolved_out):
+                raise ContractError(
+                    f"Proposal file escapes isolated output directory: {resolved_prop} not inside {resolved_out}"
+                )
+            if not resolved_prop.is_file():
+                raise ContractError(f"Proposal path is not a regular file: {proposal_path}")
             loaded = strict_load_json(proposal_path)
             if isinstance(loaded, dict):
                 raw_proposal = loaded
@@ -1150,6 +1164,13 @@ def run_e_agent_session(
                 f"Proposal falsification_report_path must be an independent file distinct from "
                 f"PRE_REVEAL_PREDICTION.json and VNEXT_PROPOSAL.json: {report_file}"
             )
+        host_reserved_paths = {(resolved_out / name).resolve() for name in HOST_RESERVED_FILENAMES}
+        for label, target_file in (
+            ("prediction_file", pred_file),
+            ("falsification_report_path", report_file),
+        ):
+            if target_file in host_reserved_paths:
+                raise ContractError(f"Proposal {label} must not target Host-reserved path: {target_file}")
         if not report_file.is_file() or not report_file.read_text(encoding="utf-8").strip():
             raise ContractError(f"Proposal falsification_report_path is empty: {report_file}")
 
@@ -1253,7 +1274,7 @@ def run_e_agent_session(
                 "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             },
         )
-        redacted_stderr_head = _redact_text(stderr_text[: 300 + max_secret_len + 128], sensitive_values)[:300]
+        redacted_stderr_head = redacted_stderr[:300]
         raise AgentExecutionError(
             f"E Agent exited with code {returncode} (out_dir={resolved_out}, stderr={redacted_stderr_head!r})"
         )

@@ -134,8 +134,17 @@ def _cmd_seal_lock_draft(args: argparse.Namespace) -> int:
     out_raw = Path(args.out).expanduser()
     if out_raw.is_symlink():
         raise IsolationViolationError(f"Output path for VALIDATION_LOCK_DRAFT.json must not be a symlink: {out_raw}")
+    if out_raw.name != "VALIDATION_LOCK_DRAFT.json":
+        raise ContractError(
+            f"seal-lock-draft --out filename must be 'VALIDATION_LOCK_DRAFT.json' "
+            f"(to prevent overwriting formal locks), got {out_raw.name!r}"
+        )
     cand_resolved = cand_raw.resolve()
     out_resolved = out_raw.resolve()
+    if out_resolved.name != "VALIDATION_LOCK_DRAFT.json":
+        raise ContractError(
+            f"seal-lock-draft resolved output filename must be 'VALIDATION_LOCK_DRAFT.json', got {out_resolved.name!r}"
+        )
     if out_resolved == cand_resolved or out_resolved.is_relative_to(cand_resolved):
         raise IsolationViolationError(
             f"VALIDATION_LOCK_DRAFT.json output path must be outside candidate_dir: {out_resolved} inside {cand_resolved}"
