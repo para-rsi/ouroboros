@@ -829,3 +829,481 @@ def test_bug4_multi_entry_root_file_and_existing_manifest_untouched(tmp_path, mo
             assert not (ds_dir / "_rsi_layout_manifest.json").exists(), label
         else:
             assert (ds_dir / "_rsi_layout_manifest.json").read_text(encoding="utf-8") == expected_manifest
+
+
+# ==============================================================================
+# Step 1C Codex Review Closures (P1-01..P1-05, P2-01..P2-04)
+# ==============================================================================
+
+
+def test_codex_p1_01_second_disconnect_during_post_rebuild_stop_uses_remaining_budget(tmp_path):
+    """P1-01 repro 1: If SSH drops AGAIN during post-rebuild stop(), consume remaining rebuild budget and recover."""
+    ledger = GpuLedger(tmp_path / "gpu-sched.json")
+    host_box = {}
+    state = {"alive": True, "ssh_ok": True, "rebuild_calls": 0, "stop_calls": 0}
+
+    class _DoubleBlipTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return state["alive"]
+
+        def rebuild(self):
+            state["rebuild_calls"] += 1
+            if state["rebuild_calls"] == 1:
+                # First rebuild brings tunnel back briefly, then SSH drops again during stop()
+                state["alive"] = True
+                state["ssh_ok"] = False
+                return Path("/tmp/gen2-box.REC1")
+            # Second rebuild restores SSH cleanly
+            state["alive"] = True
+            state["ssh_ok"] = True
+            return Path("/tmp/gen2-box.REC2")
+
+    def first_blip():
+        state["alive"] = False
+        state["ssh_ok"] = False
+
+    def finish():
+        host_box["host"].request_finish("done after double blip")
+
+    runner, host, docker, run_dir, private, t0 = _make_runner(
+        tmp_path,
+        [{"rc": 0, "on_run": first_blip}, {"rc": 0, "on_run": finish}],
+        ssh=("ssh", "gpu52"),
+        sockets=Path("/tmp/gen2-box.INIT"),
+        tunnel_up=_DoubleBlipTunnel(),
+        tunnel_rebuild_limit=3,
+    )
+    host_box["host"] = host
+    runner._tunnel_rebuild_retry_delays = (0.0, 0.0)
+    runner.args.gpu = True
+    runner.ledger = ledger
+    runner.gpu_contract = GpuContract(min_free_gib=10.0)
+    docker.gpu_inventory = lambda: {0: Card(0, "GPU-5200", "NVIDIA RTX 4090", 24576, 24000, 0)}
+    docker.stop = lambda cid: (
+        state.__setitem__("stop_calls", state["stop_calls"] + 1)
+        or ("removed" if state["ssh_ok"] else "unknown")
+    )
+    docker.inspect = lambda cid: "removed" if state["ssh_ok"] else "unknown"
+    runner._remote_sockets_healthy = lambda timeout=None: (True, "ok") if state["ssh_ok"] else (False, "ssh_255")
+
+    runner.run(t0)
+
+    assert state["rebuild_calls"] == 2
+    assert state["stop_calls"] >= 3  # fail #1 -> rebuild #1 -> fail #2 -> rebuild #2 -> ok
+    final = read_object(private / "RUN.json", "run state")
+    assert final["research_stop"] == "agent_finished"
+    assert final["tunnel_rebuilds"] == 2
+    assert final["box_stopped"] is True
+    assert final.get("last_error") is None
+    assert ledger.snapshot()[0] == []
+
+
+def test_codex_p1_01_remote_attach_ssh_255_recovers_while_healthy_exit_255_crashes(tmp_path):
+    """P1-01 repro 2: Remote docker attach rc=255 with unhealthy SSH triggers tunnel recovery; healthy rc=255 stays native_crashed."""
+    # Case A: attach returns 255 while reverse tunnel process hasn't exited yet, but SSH probe fails -> recovers!
+    host_box = {}
+    state = {"ssh_ok": True, "rebuilds": 0}
+
+    class _Tunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True  # reverse tunnel process hasn't exited yet when attach hits SSH 255
+
+        def rebuild(self):
+            state["rebuilds"] += 1
+            state["ssh_ok"] = True
+            return Path(f"/tmp/gen2-box.SSH255_{state['rebuilds']}")
+
+    runner, host, docker, _, private, t0 = _make_runner(
+        tmp_path / "ssh255",
+        [
+            {"rc": 255, "on_run": lambda: state.__setitem__("ssh_ok", False)},
+            {"rc": 0, "on_run": lambda: host_box["host"].request_finish("recovered from ssh 255")},
+        ],
+        ssh=("ssh", "gpu52"),
+        tunnel_up=_Tunnel(),
+        tunnel_rebuild_limit=3,
+    )
+    host_box["host"] = host
+    runner._tunnel_rebuild_retry_delays = (0.0, 0.0)
+    docker.stop = lambda cid: "removed" if state["ssh_ok"] else "unknown"
+    docker.inspect = lambda cid: "removed" if state["ssh_ok"] else "unknown"
+    runner._remote_sockets_healthy = lambda timeout=None: (True, "ok") if state["ssh_ok"] else (False, "ssh_255:conn_reset")
+
+    runner.run(t0)
+
+    final = read_object(private / "RUN.json", "run state")
+    assert state["rebuilds"] == 1
+    assert final["research_stop"] == "agent_finished"
+    assert final.get("crashes", 0) == 0
+
+    # Case B: container genuinely exits 255 while SSH & remote sockets are healthy -> counts as native_crashed, 0 rebuilds!
+    rebuilds_b = [0]
+
+    class _HealthyTunnel:
+        socket_names = ("host.sock", "model.sock")
+
+        def __call__(self):
+            return True
+
+        def rebuild(self):
+            rebuilds_b[0] += 1
+            return Path("/tmp/gen2-box.UNUSED")
+
+    runner_b, host_b, _, _, private_b, t0_b = _make_runner(
+        tmp_path / "real255",
+        [{"rc": 255}],
+        ssh=("ssh", "gpu52"),
+        tunnel_up=_HealthyTunnel(),
+        tunnel_rebuild_limit=3,
+    )
+    runner_b.args.crash_limit = 0
+    runner_b._remote_sockets_healthy = lambda timeout=None: (True, "ok")
+    runner_b.run(t0_b)
+
+    final_b = read_object(private_b / "RUN.json", "run state")
+    assert rebuilds_b[0] == 0
+    assert final_b["research_stop"] == "native_crashed"
+
+
+def test_codex_p1_02_resume_policy_compat_missing_max_turns_per_session():
+    """P1-02: Legacy LAUNCH_POLICY.json lacking alt_worker.max_turns_per_session resumes when current uses default 20."""
+    from integrations.gen2_thin.profile import validate_resume_policy
+
+    for enabled in (False, True):
+        frozen = {
+            "mode": "live",
+            "alt_worker": {
+                "enabled": enabled,
+                "model": "claude-opus-5-5",
+                "max_calls_per_run": 3,
+                "max_concurrent_calls": 1,
+            },
+            "startpoint": {"mode": "warm"},
+        }
+        current_default = {
+            "mode": "live",
+            "alt_worker": {
+                "enabled": enabled,
+                "model": "claude-opus-5-5",
+                "max_calls_per_run": 3,
+                "max_concurrent_calls": 1,
+                "max_turns_per_session": DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION,
+            },
+            "startpoint": {"mode": "resume"},
+        }
+        # Legacy receipt with missing max_turns_per_session + current default (20) -> allowed!
+        validate_resume_policy(frozen, current_default)
+
+        # Explicit non-default override -> still rejected as drift!
+        current_override = json.loads(json.dumps(current_default))
+        current_override["alt_worker"]["max_turns_per_session"] = 12
+        with pytest.raises(ValueError, match="drifted field\\(s\\): alt_worker"):
+            validate_resume_policy(frozen, current_override)
+
+        # Changing another alt_worker field -> still rejected!
+        current_other = json.loads(json.dumps(current_default))
+        current_other["alt_worker"]["max_calls_per_run"] = 5
+        with pytest.raises(ValueError, match="drifted field\\(s\\): alt_worker"):
+            validate_resume_policy(frozen, current_other)
+
+
+def test_codex_p1_03_async_subagent_cleans_up_director_models_json():
+    """P1-03: async-subagent.ts writes 0o600 models.json and cleans it up on finalize & spawn error."""
+    sub_ts = (REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts").read_text(encoding="utf-8")
+    assert "function cleanupDirectorModelsFile(" in sub_ts
+    assert 'fs.rmSync(path.join(childAgentDir, "models.json"), { force: true })' in sub_ts
+    assert sub_ts.count("cleanupDirectorModelsFile(job, childAgentDir)") >= 2
+
+
+def test_codex_p1_04_non_alt_worker_route_ignores_alt_session_header(tmp_path):
+    """P1-04: A normal capped route (is_alt_worker=False, max_calls_per_run=1) must NEVER honor X-RSI-Alt-Session-Id."""
+    sse = _anthropic_sse("claude-opus-5-5")
+
+    class _OkResp:
+        status = 200
+        def __init__(self):
+            self._sent = False
+        def getheader(self, name, default=None):
+            return "text/event-stream" if name.lower() == "content-type" else default
+        def read1(self, n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return sse
+        def read(self, n=-1):
+            return self.read1(n)
+        def isclosed(self):
+            return self._sent
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+
+    class _OkTx:
+        key = "sk-test-normal-capped"
+        def request(self, endpoint, body, session, timeout):
+            return SimpleNamespace(close=lambda: None), _OkResp()
+
+    primary_doc = {
+        "model": "gpt-6.2-astra",
+        "context_window": 272000,
+        "max_output_tokens": 16384,
+        "input_per_million": "0",
+        "output_per_million": "0",
+    }
+    capped_pricing = Pricing(
+        model="claude-opus-5-5",
+        context_window=1000000,
+        max_output_tokens=16384,
+        input_per_million="0",
+        output_per_million="0",
+        accepted_models=("claude-opus-5-5",),
+    )
+    budget = RequestBudget(
+        tmp_path / "b_p104.sqlite",
+        "p104-run",
+        time.time() + 600,
+        account="main",
+        max_cost_usd="0",
+        account_max_cost_usd="0",
+        max_requests=20,
+        max_in_flight=4,
+        account_max_in_flight=4,
+        pricing=primary_doc,
+        subagent_account="sub-gw",
+        subagent_account_max_cost_usd="0",
+    )
+    sock = tmp_path / "m_p104.sock"
+    relay = ModelRelay(
+        sock,
+        _OkTx(),
+        tmp_path / "r_p104.jsonl",
+        budget=budget,
+        endpoint="/v1/responses",
+        retries=0,
+        model_gateways={
+            "claude-opus-5-5": ModelGatewayRoute(
+                transport=_OkTx(),
+                pricing=capped_pricing,
+                account="sub-gw",
+                endpoint="/v1/messages",
+                max_calls_per_run=1,
+                is_alt_worker=False,
+            )
+        },
+    )
+    with serve(relay):
+        st1, _ = _post_alt(sock, {"X-RSI-Alt-Session-Id": "forged-session:r1"})
+        assert st1 == 200
+        assert relay.route_call_counts()["claude-opus-5-5"] == 1
+        assert relay.route_session_turns() == {}
+        # Second request with SAME X-RSI-Alt-Session-Id MUST be blocked by max_calls_per_run=1!
+        st2, b2 = _post_alt(sock, {"X-RSI-Alt-Session-Id": "forged-session:r1"})
+        assert st2 == 429 and b"alt_worker_call_cap_reached" in b2
+
+
+def test_codex_p1_05_and_p2_04_kaggle_ignore_patterns_and_parent_timeout_cleanup(tmp_path, monkeypatch):
+    """P1-05: Ignored dirs/files (.cache/, .git/, cover image) still trigger layout manifest; P2-04: parent cleans staging dir on TimeoutExpired."""
+    import subprocess
+    from integrations.gen2_ops.kaggle_account import KaggleProcess
+    from integrations.gen2_ops.kaggle_bridge import PlatformUnavailable
+
+    ds_dir = tmp_path / "assets-with-cache"
+    (ds_dir / "models").mkdir(parents=True)
+    (ds_dir / "models" / "w.bin").write_bytes(b"weights")
+    (ds_dir / ".cache").mkdir()
+    (ds_dir / ".cache" / "junk.tmp").write_text("x", encoding="utf-8")
+    (ds_dir / ".git").mkdir()
+    (ds_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (ds_dir / "dataset-cover-image.png").write_bytes(b"\x89PNG")
+    (ds_dir / "dataset-metadata.json").write_text('{"id":"u/ds","title":"t"}', encoding="utf-8")
+
+    # P1-05: _single_top_level_subdir ignores .cache/, .git/, dataset-cover-image.png -> detects 'models'
+    assert kaggle_account._single_top_level_subdir(ds_dir) == "models"
+
+    # P2-04: Parent KaggleProcess._invoke stages BEFORE runner() and deletes staging dir even on TimeoutExpired!
+    token_file = tmp_path / "u.token"
+    token_file.write_text("KGAT_dummy_12345\n", encoding="utf-8")
+    token_file.chmod(0o600)
+    accts_file = tmp_path / "accounts.json"
+    accts_file.write_text(json.dumps({"accounts": {"u": {"token_file": str(token_file)}}}), encoding="utf-8")
+    accts_file.chmod(0o600)
+    monkeypatch.setattr(kaggle_account, "gpu16_only", lambda: None)
+
+    captured_stage_dir: list[Path] = []
+
+    def timeout_runner(cmd, **kwargs):
+        payload = json.loads(kwargs["input"])
+        staged = Path(payload["dataset_dir"])
+        captured_stage_dir.append(staged)
+        assert staged != ds_dir
+        assert (staged / "_rsi_layout_manifest.json").is_file()
+        assert (staged / "models" / "w.bin").read_bytes() == b"weights"
+        raise subprocess.TimeoutExpired(cmd, timeout=5)
+
+    proc = KaggleProcess(
+        python=Path(sys.executable),
+        research_host=RESEARCH_HOST,
+        accounts_file=accts_file,
+        outbox=tmp_path / "outbox",
+        runner=timeout_runner,
+    )
+    with pytest.raises(PlatformUnavailable, match="kaggle_subprocess_timeout:create_dataset"):
+        proc.call("create_dataset", {"account": "u", "competition": "c", "dataset_dir": str(ds_dir)})
+
+    assert len(captured_stage_dir) == 1
+    assert not captured_stage_dir[0].exists()  # cleaned up by parent even after TimeoutExpired!
+    assert not (ds_dir / "_rsi_layout_manifest.json").exists()  # source dir untouched!
+
+
+def test_codex_p2_01_and_p2_02_non_retryable_429_header_and_refund_classification(tmp_path):
+    """P2-01: Permanent 429 caps emit X-Should-Retry: false; P2-02: 503 refunds last turn while permanent SSE error does not."""
+    sse_ok = _anthropic_sse("claude-opus-5-5")
+    perm_sse = (
+        b'event: error\n'
+        b'data: {"type":"error","error":{"type":"invalid_request_error","message":"bad tool schema"}}\n\n'
+    )
+    script = [
+        ("http", 503, b"service unavailable"),
+        ("sse", 200, sse_ok),
+        ("sse", 200, perm_sse),
+    ]
+    pos = [0]
+
+    class _Resp:
+        def __init__(self, kind, status, buf):
+            self._kind = kind
+            self.status = status
+            self._buf = buf
+            self._sent = False
+        def getheader(self, name, default=None):
+            if name.lower() == "content-type":
+                return "text/event-stream" if self._kind == "sse" else "text/plain"
+            return default
+        def read1(self, n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._buf
+        def read(self, n=-1):
+            return self.read1(n)
+        def isclosed(self):
+            return self._sent
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+
+    class _ScriptTx:
+        key = "sk-test-p202"
+        def request(self, endpoint, body, session, timeout):
+            kind, status, buf = script[min(pos[0], len(script) - 1)]
+            pos[0] += 1
+            return SimpleNamespace(close=lambda: None), _Resp(kind, status, buf)
+
+    def _post_with_headers(sock: Path, headers: dict[str, str]):
+        conn = UnixHTTPConnection(sock, timeout=5)
+        try:
+            req = {
+                "model": "claude-opus-5-5",
+                "max_tokens": 128,
+                "stream": True,
+                "messages": [{"role": "user", "content": "check"}],
+            }
+            conn.request(
+                "POST",
+                "/v1/messages",
+                json.dumps(req).encode("utf-8"),
+                {"Content-Type": "application/json", "X-RSI-Caller-Role": "director", **headers},
+            )
+            r = conn.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+        finally:
+            conn.close()
+
+    state_path = tmp_path / "p202-state.json"
+    # max_calls=1, max_turns=2:
+    # - Turn 1: HTTP 503 (refunded!) -> internal retry gets 200 OK -> calls=1, turns=1, refunds=1
+    # - Turn 2: HTTP 200 permanent SSE invalid_request_error -> NOT refunded, NOT retried -> calls=1, turns=2, refunds=1
+    # - Turn 3: hits max_turns=2 -> 429 alt_worker_session_turn_cap_reached WITH X-Should-Retry: false!
+    # - Session 2: hits max_calls=1 -> 429 alt_worker_call_cap_reached WITH X-Should-Retry: false!
+    sock, relay, budget = _make_alt_relay(
+        tmp_path, "p202", state_path=state_path, tx=_ScriptTx(), max_calls=1, max_turns=2, retries=1, max_refunds=2
+    )
+    with serve(relay):
+        st1, _, b1 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2:r1"})
+        assert st1 == 200 and b"message_stop" in b1
+        assert pos[0] == 2
+        assert relay.route_call_counts()["claude-opus-5-5"] == 1
+        assert relay.route_session_turns()["claude-opus-5-5"]["sub-p2:r1"] == 1
+        assert relay.route_transient_refund_counts()["claude-opus-5-5"] == 1
+
+        st2, _, _ = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2:r1"})
+        assert st2 == 503
+        assert pos[0] == 3  # permanent SSE invalid_request_error was NOT retried!
+        assert relay.route_session_turns()["claude-opus-5-5"]["sub-p2:r1"] == 2  # NOT refunded!
+        assert relay.route_transient_refund_counts()["claude-opus-5-5"] == 1
+
+        st3, hdrs3, b3 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2:r1"})
+        assert st3 == 429 and b"alt_worker_session_turn_cap_reached" in b3
+        assert {k.lower(): v for k, v in hdrs3.items()}.get("x-should-retry") == "false"
+
+        st4, hdrs4, b4 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2-other:r1"})
+        assert st4 == 429 and b"alt_worker_call_cap_reached" in b4
+        assert {k.lower(): v for k, v in hdrs4.items()}.get("x-should-retry") == "false"
+        assert budget.status()["terminal"] is None
+
+
+def test_codex_p2_03_progress_deliverable_priority_and_board_adapter_explicit_none(tmp_path):
+    """P2-03: ProgressTracker prefers deliverable scored rows; board_adapter honors explicit LIVE_STATUS dev_champion=None."""
+    from integrations.gen2_thin.board_adapter import parse_gen2_run
+
+    run_dir = tmp_path / "run"
+    priv_dir = tmp_path / "priv"
+    run_dir.mkdir()
+    priv_dir.mkdir()
+
+    # 1. ProgressTracker: undeliverable 0.95 does not block deliverable 0.90 from becoming best, and later undeliverable 0.98 does not poison _best_score
+    tracker = ProgressTracker(run_dir, priv_dir, started_at=time.time(), direction=1)
+    tracker.poll(
+        {"remaining_sec": 1000, "phase": "research", "dev_champion": None},
+        eval_rows=[
+            {"id": "e-nodeliv-95", "state": "scored", "dev_score": 0.95, "delivery": {"delivery_ready": False}},
+            {"id": "e-deliv-90", "state": "scored", "dev_score": 0.90, "delivery": {"delivery_ready": True}},
+            {"id": "e-nodeliv-98", "state": "scored", "dev_score": 0.98, "delivery": {"delivery_ready": False}},
+            {"id": "e-deliv-92", "state": "scored", "dev_score": 0.92, "delivery": {"delivery_ready": True}},
+        ],
+    )
+    assert tracker._best_score == pytest.approx(0.92)
+    assert tracker._best_deliverable is True
+    log_text = (run_dir / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+    assert "e-deliv-92 state=scored dev=0.92 delta=+0.02 (NEW BEST)" in log_text
+    assert "e-nodeliv-98 state=scored dev=0.98 delta=+0.08" in log_text
+    assert "e-nodeliv-98 state=scored dev=0.98 delta=+0.08 (NEW BEST)" not in log_text
+
+    # 2. board_adapter: explicit LIVE_STATUS dev_champion=None must NOT fall back to stale BOARD_SUMMARY dev_champion
+    (run_dir / "BOARD_SUMMARY.json").write_text(
+        json.dumps({"run_id": "demo", "phase": "research", "dev_champion": {"id": "e-stale-err", "dev_score": 0.99}}),
+        encoding="utf-8",
+    )
+    (run_dir / "LIVE_STATUS.json").write_text(
+        json.dumps({"run_id": "demo", "phase": "research", "dev_champion": None}),
+        encoding="utf-8",
+    )
+    parsed = parse_gen2_run(run_dir)
+    assert parsed["best_local_score"] is None
+    assert parsed["best_local_candidate_id"] is None
+
+    # When LIVE_STATUS omits dev_champion key entirely, still falls back to BOARD_SUMMARY
+    (run_dir / "LIVE_STATUS.json").write_text(
+        json.dumps({"run_id": "demo", "phase": "research"}),
+        encoding="utf-8",
+    )
+    parsed_fallback = parse_gen2_run(run_dir)
+    assert parsed_fallback["best_local_score"] == 0.99
+    assert parsed_fallback["best_local_candidate_id"] == "e-stale-err"
+

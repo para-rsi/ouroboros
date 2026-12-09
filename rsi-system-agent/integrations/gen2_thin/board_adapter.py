@@ -184,7 +184,8 @@ def parse_gen2_run(
     run_id = str(live.get("run_id") or board.get("run_id") or manifest.get("run_id") or run_dir.name)
     phase = str(live.get("phase") or board.get("phase") or "unknown")
     last_error = live.get("last_error") or board.get("last_error")
-    champ = live.get("dev_champion") or board.get("dev_champion") or {}
+    raw_champ = live["dev_champion"] if "dev_champion" in live else board.get("dev_champion")
+    champ = raw_champ if isinstance(raw_champ, dict) else {}
     pub_lb = live.get("public_lb_verified") or board.get("public_lb_verified")
     budget = live.get("budget") or board.get("budget") or {}
     eval_q = live.get("eval_queue") or board.get("eval_queue") or {}

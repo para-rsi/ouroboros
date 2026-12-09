@@ -823,6 +823,19 @@ class Runner:
                 return "reattach", actions
             rc = self.proc.poll()
             if rc is not None:
+                if rc == 255 and getattr(self.docker, "ssh", None):
+                    if not self.tunnel_up():
+                        return "control_tunnel_lost", {"detail": "remote_attach_ssh_255", "trigger": "attach_ssh_255"}
+                    rem = self._remaining_budget()
+                    if rem <= 0:
+                        return ("owner_stop_requested" if self._is_stop_requested() else "research_deadline"), {}
+                    healthy, detail = self._remote_sockets_healthy(timeout=min(10.0, rem))
+                    if self._is_stop_requested():
+                        return "owner_stop_requested", {}
+                    if time.time() >= self.host.deadline:
+                        return "research_deadline", {}
+                    if not healthy:
+                        return "control_tunnel_lost", {"detail": detail, "trigger": "attach_ssh_255"}
                 return ("native_finished" if self.native_finished(rc) else "native_crashed"), {}
             if now >= heartbeat:
                 if getattr(self.docker, "ssh", None):
@@ -1014,13 +1027,63 @@ class Runner:
                     if self._is_stop_requested():
                         reason = "owner_stop_requested"
                     if not self.stop(reason):
-                        if reason == "control_tunnel_lost" and not self._is_stop_requested():
-                            detail = str(actions.get("detail") or "tunnel_process_down")
-                            trigger = str(actions.get("trigger") or "control_tunnel_lost")
-                            recovered, reason, stop_detail = self._handle_tunnel_lost(detail, trigger=trigger)
-                            if not recovered:
-                                break
-                            if not self.stop(reason):
+                        recovery_detail: str | None = None
+                        recovery_trigger: str | None = None
+                        if not self._is_stop_requested():
+                            if reason == "control_tunnel_lost":
+                                recovery_detail = str(actions.get("detail") or "tunnel_process_down")
+                                recovery_trigger = str(actions.get("trigger") or "control_tunnel_lost")
+                            elif (
+                                reason == "native_crashed"
+                                and getattr(self.docker, "ssh", None)
+                                and self.rebuild_sockets is not None
+                            ):
+                                if not self.tunnel_up():
+                                    reason = "control_tunnel_lost"
+                                    recovery_detail = "tunnel_process_down"
+                                    recovery_trigger = "stop_unverified"
+                                else:
+                                    stop_check = self._check_stop_or_deadline()
+                                    if stop_check:
+                                        reason = stop_check
+                                        break
+                                    healthy, probe_detail = self._remote_sockets_healthy(timeout=self._remaining_budget())
+                                    stop_check = self._check_stop_or_deadline()
+                                    if stop_check:
+                                        reason = stop_check
+                                        break
+                                    if not healthy:
+                                        reason = "control_tunnel_lost"
+                                        recovery_detail = probe_detail
+                                        recovery_trigger = "stop_unverified"
+                        if recovery_detail is not None and recovery_trigger is not None:
+                            detail = recovery_detail
+                            trigger = recovery_trigger
+                            stopped_after_recovery = False
+                            while not self._is_stop_requested():
+                                recovered, reason, stop_detail = self._handle_tunnel_lost(detail, trigger=trigger)
+                                if not recovered:
+                                    break
+                                if self.stop(reason):
+                                    stopped_after_recovery = True
+                                    break
+                                stop_check = self._check_stop_or_deadline()
+                                if stop_check:
+                                    reason = stop_check
+                                    break
+                                if not self.tunnel_up():
+                                    detail = "tunnel_process_down"
+                                else:
+                                    healthy, probe_detail = self._remote_sockets_healthy(timeout=self._remaining_budget())
+                                    stop_check = self._check_stop_or_deadline()
+                                    if stop_check:
+                                        reason = stop_check
+                                        break
+                                    if healthy:
+                                        break
+                                    detail = probe_detail
+                                trigger = "stop_unverified"
+                            if not stopped_after_recovery:
                                 break
                             if self.host.last_error in ("docker_stop_unverified", "docker_remove_unverified"):
                                 self.host.last_error = None

@@ -190,6 +190,7 @@ class ProgressTracker:
         self._last_phase: str | None = None
         self._seen_evals: dict[str, str] = {}
         self._best_score: float | None = None
+        self._best_deliverable = False
         self._last_summary_at = 0.0
         self._tool_calls = 0
         self._last_tool: str | None = None
@@ -307,9 +308,19 @@ class ProgressTracker:
             slice_suffix = _format_slice_summary(telem)
             if type(score) in (int, float) and math.isfinite(score):
                 if state == "scored":
+                    is_deliverable = delivery_passed(row.get("delivery"))
                     if self._best_score is None:
                         delta_str = "baseline"
                         self._best_score = float(score)
+                        self._best_deliverable = is_deliverable
+                    elif self._best_deliverable and not is_deliverable:
+                        raw_delta = float(score) - self._best_score
+                        delta_str = f"{raw_delta:+.6g}"
+                    elif not self._best_deliverable and is_deliverable:
+                        raw_delta = float(score) - self._best_score
+                        self._best_score = float(score)
+                        self._best_deliverable = True
+                        delta_str = f"{raw_delta:+.6g} (NEW BEST)"
                     else:
                         raw_delta = float(score) - self._best_score
                         improved = (self.direction * float(score)) > (self.direction * self._best_score)

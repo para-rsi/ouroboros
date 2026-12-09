@@ -1049,7 +1049,7 @@ def test_review_item3_per_attempt_quota_and_durable_call_cap(tmp_path):
                     transport=_FlakyTx(), pricing=alt_pricing, account="alt-gw", endpoint="/v1/messages",
                     caller_scope="director_only", max_calls_per_run=max_calls, max_concurrent_calls=1,
                     min_remaining_total_credits=3000, quota_probe_fn=_probe,
-                    non_terminal_on_failure=True, is_alt_worker=True,
+                    non_terminal_on_failure=True, is_alt_worker=True, max_transient_refunds=0,
                 )
             },
         )

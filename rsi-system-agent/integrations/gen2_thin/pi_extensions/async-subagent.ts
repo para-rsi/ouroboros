@@ -357,11 +357,24 @@ function collectDirectorOnlyModelIds(profiles: Map<string, AgentProfile>): Set<s
 	return ids;
 }
 
+function cleanupDirectorModelsFile(job: SubagentJob, childAgentDir: string): void {
+	if (!job.isDirectorOnly) return;
+	try {
+		fs.rmSync(path.join(childAgentDir, "models.json"), { force: true });
+	} catch {
+		// best effort cleanup of temporary director token file
+	}
+}
+
 function prepareChildAgentDir(
 	parentAgentDir: string,
 	job: SubagentJob,
 	directorOnlyModelIds: Set<string>,
 ): string {
+	// Note on container trust boundary: Director and subagents share the same container UID, so
+	// child models.json (mode 0o600, deleted immediately on child exit/error) reduces exposure
+	// while Host-side model_relay.py hard caps (max_calls_per_run * max_turns_per_session + USD budget)
+	// remain the authoritative enforcement boundary.
 	const childDir = path.join(job.jobDir, "agent-dir");
 	fs.mkdirSync(childDir, { recursive: true, mode: 0o700 });
 	try {
@@ -587,12 +600,18 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const invocation = getPiInvocation(args);
-		const child = spawn(invocation.command, invocation.args, {
-			cwd: job.workdir,
-			env,
-			detached: true,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		let child: ChildProcess;
+		try {
+			child = spawn(invocation.command, invocation.args, {
+				cwd: job.workdir,
+				env,
+				detached: true,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch (err) {
+			cleanupDirectorModelsFile(job, childAgentDir);
+			throw err;
+		}
 
 		job.child = child;
 		job.pid = child.pid ?? null;
@@ -656,6 +675,7 @@ export default function (pi: ExtensionAPI) {
 		const finalize = (state: SubagentState, code: number | null, errMsg: string | null) => {
 			if (settled || job.generation !== myGen) return;
 			settled = true;
+			cleanupDirectorModelsFile(job, childAgentDir);
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
 				job.timeoutTimer = null;

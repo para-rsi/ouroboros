@@ -802,7 +802,7 @@ def test_gen2_thin_alt_worker_transient_refund_durable_cap_and_503_boundary(tmp_
         assert r_fc.handler_errors == []
         monkeypatch.setattr(thin_mr, 'atomic_line', orig_atomic_line)
 
-        # Plan A boundary 1: HTTP 503 (TRANSIENT_HTTP_STATUSES) keeps per-attempt charging (no refund)
+        # P2-02 boundary 1: Pre-stream HTTP 503 (TRANSIENT_HTTP_STATUSES) refunds within durable cap (0-token confirmed)
         alt_http503 = _ScriptedTransport([
             lambda: _ScriptedResp(503, [b'upstream unavailable'], content_type='text/plain'),
             lambda: _ScriptedResp(200, [alt_ok]),
@@ -812,8 +812,8 @@ def test_gen2_thin_alt_worker_transient_refund_durable_cap_and_503_boundary(tmp_
             st5, _ = _thin_post(sock3, '/v1/messages', req_alt, {'X-RSI-Caller-Role': 'director'})
             assert st5 == 200
             assert alt_http503.calls == 2
-            assert r3.route_call_counts()['claude-fable-5-2'] == 2
-            assert r3.route_transient_refund_counts().get('claude-fable-5-2', 0) == 0
+            assert r3.route_call_counts()['claude-fable-5-2'] == 1
+            assert r3.route_transient_refund_counts().get('claude-fable-5-2', 0) == 1
         assert r3.handler_errors == []
 
         # Plan A boundary 2: REAL TCP loopback socket mid-stream drop AFTER started=True does NOT refund & raises 0 thread errors

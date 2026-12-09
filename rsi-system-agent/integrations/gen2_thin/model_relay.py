@@ -31,6 +31,22 @@ TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 DEFAULT_ALT_WORKER_MAX_TRANSIENT_REFUNDS = 2
 DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION = 20
 _ALT_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_NON_RETRYABLE_ERROR_CODES = frozenset({
+    "alt_worker_call_cap_reached",
+    "alt_worker_session_turn_cap_reached",
+    "alt_worker_director_only",
+    "alt_worker_endpoint_forbidden",
+    "alt_worker_quota_low",
+    "alt_worker_insufficient_credits",
+    "budget_exhausted",
+    "auth_hard_error",
+    "route_mismatch",
+})
+_PERMANENT_SSE_ERROR_RE = re.compile(
+    r'"(?:type|code)"\s*:\s*"(?:invalid_request_error|authentication_error|permission_error|'
+    r'not_found_error|request_too_large|billing_error|unsupported_value|context_length_exceeded)"',
+    re.IGNORECASE,
+)
 _SSE_FRAME_SEP = re.compile(rb"(?:\r\n|\n)(?:\r\n|\n)")
 SAFE_RATE_LIMIT_HEADERS = (
     "x-ratelimit-limit-requests",
@@ -164,6 +180,10 @@ def _inspect_sse_frame(
         return None, model
     summary = _sanitize_error_text(data_bytes or frame_raw, secret_keys)
     return (f"sse_error: {summary}" if summary else "sse_error"), model
+
+
+def _is_permanent_sse_error(detail: str | None) -> bool:
+    return bool(detail and _PERMANENT_SSE_ERROR_RE.search(detail))
 
 
 def _settle_prestart_cost(observed, pricing, subscription, input_cap: int, output_cap: int) -> int | None:
@@ -373,6 +393,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if error.terminal or error.code in _NON_RETRYABLE_ERROR_CODES:
+                self.send_header("X-Should-Retry", "false")
             self.end_headers()
             self.wfile.write(body)
 
@@ -405,7 +427,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         is_subagent_gateway = False
         gw_route: ModelGatewayRoute | None = None
         acquired_route_slot = False
-        alt_session_id = _extract_alt_session_id(self.headers)
+        alt_session_id: str | None = None
         try:
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
@@ -424,6 +446,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 used_subscription = False
                 is_subagent_gateway = True
                 gw_route = self.server.model_gateways[requested_model]
+                alt_session_id = _extract_alt_session_id(self.headers) if gw_route.is_alt_worker else None
                 self.server.acquire_route_slot(
                     requested_model,
                     gw_route,
@@ -514,6 +537,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("auth_hard_error", status, terminal=should_terminal)
                         if status == 429:
                             actual = 0
+                            if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
+                                    and requested_model and not started and wire_bytes == 0
+                                    and not any(observed.usage.values())):
+                                self.server.refund_transient_attempt(
+                                    requested_model, gw_route, session_id=alt_session_id
+                                )
+                                charged_attempt = False
                             if attempt < self.server.retries and self.server.can_retry_route_attempt(
                                 requested_model, gw_route, session_id=alt_session_id
                             ):
@@ -528,6 +558,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError(code, 429, terminal=False)
                         if status in TRANSIENT_HTTP_STATUSES:
                             actual = 0
+                            if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
+                                    and requested_model and not started and wire_bytes == 0
+                                    and not any(observed.usage.values())):
+                                self.server.refund_transient_attempt(
+                                    requested_model, gw_route, session_id=alt_session_id
+                                )
+                                charged_attempt = False
                             if attempt < self.server.retries and self.server.can_retry_route_attempt(
                                 requested_model, gw_route, session_id=alt_session_id
                             ):
@@ -571,16 +608,18 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 upstream_status = status
                                 if route_error_detail:
                                     upstream_error_detail = route_error_detail[0]
-                                if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
-                                        and requested_model and not started and wire_bytes == 0
-                                        and not any(observed.usage.values())):
+                                permanent_sse = _is_permanent_sse_error(upstream_error_detail)
+                                if (not permanent_sse and charged_attempt and gw_route is not None
+                                        and gw_route.is_alt_worker and requested_model and not started
+                                        and wire_bytes == 0 and not any(observed.usage.values())):
                                     self.server.refund_transient_attempt(
                                         requested_model, gw_route, session_id=alt_session_id
                                     )
                                     charged_attempt = False
-                                if attempt < self.server.retries and self.server.can_retry_route_attempt(
-                                    requested_model, gw_route, session_id=alt_session_id
-                                ):
+                                if (not permanent_sse and attempt < self.server.retries
+                                        and self.server.can_retry_route_attempt(
+                                            requested_model, gw_route, session_id=alt_session_id
+                                        )):
                                     settle_now(actual)
                                     if self.retry(None, subscription, attempt=attempt, transient=True):
                                         observed = StreamUsage(endpoint)
@@ -1044,15 +1083,16 @@ class ModelRelay(ThreadingUnixStreamServer):
                 provided = (headers.get("X-RSI-Alt-Token") or "").strip()
                 if not provided or not hmac.compare_digest(provided, gw.director_token):
                     raise RelayError("alt_worker_director_only", 403, terminal=False)
+        eff_session_id = session_id if gw.is_alt_worker else None
         turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
             sessions = self._route_session_turns.get(model_id, {})
-            session_turns = sessions.get(session_id, 0) if session_id else 0
-            is_existing_session = bool(session_id and session_turns > 0)
+            session_turns = sessions.get(eff_session_id, 0) if eff_session_id else 0
+            is_existing_session = bool(eff_session_id and session_turns > 0)
             if not is_existing_session and gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
                 raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
-            if session_id and turn_cap is not None and session_turns >= turn_cap:
+            if eff_session_id and turn_cap is not None and session_turns >= turn_cap:
                 raise RelayError("alt_worker_session_turn_cap_reached", 429, terminal=False)
             in_flight = self._route_in_flight.get(model_id, 0)
             if gw.max_concurrent_calls is not None and in_flight >= int(gw.max_concurrent_calls):
@@ -1064,10 +1104,11 @@ class ModelRelay(ThreadingUnixStreamServer):
     ) -> bool:
         if gw is None or not model_id:
             return True
+        eff_session_id = session_id if gw.is_alt_worker else None
         turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
-            if session_id:
-                session_turns = self._route_session_turns.get(model_id, {}).get(session_id, 0)
+            if eff_session_id:
+                session_turns = self._route_session_turns.get(model_id, {}).get(eff_session_id, 0)
                 if turn_cap is not None and session_turns >= turn_cap:
                     return False
                 if session_turns > 0:
@@ -1095,12 +1136,13 @@ class ModelRelay(ThreadingUnixStreamServer):
                     raise RelayError("alt_worker_quota_low", 402, terminal=False)
         if gw.max_calls_per_run is None and not gw.is_alt_worker:
             return False
+        eff_session_id = session_id if gw.is_alt_worker else None
         turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
-            if session_id:
+            if eff_session_id:
                 sessions = self._route_session_turns.setdefault(model_id, {})
-                prev_turns = sessions.get(session_id, 0)
+                prev_turns = sessions.get(eff_session_id, 0)
                 is_new_session = prev_turns == 0
                 if is_new_session and gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
                     if not sessions:
@@ -1110,16 +1152,16 @@ class ModelRelay(ThreadingUnixStreamServer):
                     if not sessions:
                         self._route_session_turns.pop(model_id, None)
                     raise RelayError("alt_worker_session_turn_cap_reached", 429, terminal=False)
-                sessions[session_id] = prev_turns + 1
+                sessions[eff_session_id] = prev_turns + 1
                 if is_new_session:
                     self._route_calls[model_id] = used_calls + 1
                 try:
                     self._persist_route_calls_locked()
                 except OSError:
                     if prev_turns:
-                        sessions[session_id] = prev_turns
+                        sessions[eff_session_id] = prev_turns
                     else:
-                        sessions.pop(session_id, None)
+                        sessions.pop(eff_session_id, None)
                         if not sessions:
                             self._route_session_turns.pop(model_id, None)
                     if is_new_session:

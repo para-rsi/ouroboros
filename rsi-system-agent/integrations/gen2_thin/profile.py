@@ -1322,6 +1322,11 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
         adapters = dict(adapters)
         adapters["gpu_borrow"] = "GpuJobRunner" if (copy.get("mode") == "live" and not copy.get("dry_run")) else "Disabled"
         copy["adapters"] = adapters
+    alt = copy.get("alt_worker")
+    if isinstance(alt, dict) and "max_turns_per_session" not in alt:
+        alt = dict(alt)
+        alt["max_turns_per_session"] = DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION
+        copy["alt_worker"] = alt
     sp = copy.get("startpoint")
     if isinstance(sp, dict):
         sp = dict(sp)

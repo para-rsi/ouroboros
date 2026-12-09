@@ -1,8 +1,9 @@
 """Kaggle SDK calls in a fresh process with one GPU16-held account token."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import csv
 from datetime import datetime, timezone
+import fnmatch
 import json
 from math import isfinite
 import os
@@ -30,6 +31,25 @@ _VISIBILITY_TIMEOUT_SECONDS = 180.0
 _PUSH_KERNEL_TIMEOUT_SECONDS = 180.0
 _CREATE_DATASET_TIMEOUT_SECONDS = 900.0
 _DATASET_LAYOUT_MANIFEST_NAME = '_rsi_layout_manifest.json'
+_KAGGLE_SDK_IGNORED_ROOT_NAMES = frozenset({
+    'dataset-metadata.json',
+    'datapackage.json',
+    'dataset-cover-image.png',
+    'dataset-cover-image.jpg',
+    'dataset-cover-image.jpeg',
+    'dataset-cover-image.webp',
+    'kernel-metadata.json',
+    'model-metadata.json',
+    'model-instance-metadata.json',
+    '.DS_Store',
+})
+_KAGGLE_SDK_DEFAULT_IGNORE_PATTERNS = (
+    '.git/',
+    '*/.git/',
+    '.cache/',
+    '.huggingface/',
+    '__pycache__/',
+)
 _MAX_LIST_PAGES = 20
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _TRANSIENT_EXC_NAMES = frozenset({
@@ -485,14 +505,22 @@ class KaggleProcess:
                          'sys.path[:0] = [sys.argv[2], str(Path(sys.argv[3]) / "integrations"), sys.argv[3]]; '
                          'runpy.run_module("integrations.gen2_ops.kaggle_account", run_name="__main__")')
             command = [str(self.python), '-I', '-B', '-c', bootstrap, operation, str(self.research_host / 'src'), str(root)]
-            try:
-                result = self.runner(command, input=json.dumps(payload_row, allow_nan=False), env=env,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                     timeout=self._timeout_for(operation, row))
-            except subprocess.TimeoutExpired:
-                raise PlatformUnavailable(f'kaggle_subprocess_timeout:{operation}') from None
-            except OSError:
-                raise PlatformUnavailable('kaggle_subprocess_unavailable') from None
+            upload_ctx = (
+                _staged_dataset_upload_dir(payload_row['dataset_dir'])
+                if operation == 'create_dataset' and isinstance(payload_row, dict) and payload_row.get('dataset_dir')
+                else nullcontext(None)
+            )
+            with upload_ctx as staged_dir:
+                if staged_dir is not None and isinstance(payload_row, dict) and staged_dir != payload_row.get('dataset_dir'):
+                    payload_row = {**payload_row, 'dataset_dir': staged_dir}
+                try:
+                    result = self.runner(command, input=json.dumps(payload_row, allow_nan=False), env=env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                         timeout=self._timeout_for(operation, row))
+                except subprocess.TimeoutExpired:
+                    raise PlatformUnavailable(f'kaggle_subprocess_timeout:{operation}') from None
+                except OSError:
+                    raise PlatformUnavailable('kaggle_subprocess_unavailable') from None
             try:
                 reply = json.loads(result.stdout)
                 if not isinstance(reply, dict):
@@ -1018,13 +1046,30 @@ def _restore_attr(obj, name, had_instance_attr, original):
             pass
 
 
+def _kaggle_sdk_ignores_root_entry(entry: Path) -> bool:
+    """Match Kaggle SDK 2.2.4 upload_files() root-level metadata and ignore filtering."""
+    name = entry.name
+    if name in _KAGGLE_SDK_IGNORED_ROOT_NAMES:
+        return True
+    is_dir = entry.is_dir()
+    if not (is_dir or entry.is_file()):
+        return True
+    match_path = f'{name}/' if is_dir else name
+    for pattern in _KAGGLE_SDK_DEFAULT_IGNORE_PATTERNS:
+        if pattern.endswith('/') and not is_dir:
+            continue
+        if fnmatch.fnmatch(match_path, pattern):
+            return True
+    return False
+
+
 def _single_top_level_subdir(src_dir: Path) -> str | None:
-    """Return the sole top-level subdir name when root has only 1 subdir besides dataset-metadata.json."""
+    """Return the sole uploadable top-level subdir name under Kaggle SDK 2.2.4 filtering."""
     if not src_dir.is_dir():
         return None
     if (src_dir / _DATASET_LAYOUT_MANIFEST_NAME).exists():
         return None
-    entries = [p for p in src_dir.iterdir() if p.name != 'dataset-metadata.json']
+    entries = [p for p in src_dir.iterdir() if not _kaggle_sdk_ignores_root_entry(p)]
     if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink():
         return entries[0].name
     return None
