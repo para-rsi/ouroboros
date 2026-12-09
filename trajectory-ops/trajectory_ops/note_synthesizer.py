@@ -3974,7 +3974,11 @@ def render_unverified_hypotheses_markdown_section(unverified_hypotheses: list[di
     return lines
 
 
-def render_tech_memory_markdown_sections(tech_memory_doc: dict[str, Any]) -> list[str]:
+def render_tech_memory_markdown_sections(
+    tech_memory_doc: dict[str, Any],
+    *,
+    uncalibrated_or_diverged: bool = False,
+) -> list[str]:
     """Render concise Objective Technical Changes, Cumulative Falsified Dead Ends, & Unverified/Pending-Test sections."""
     lines: list[str] = [
         "",
@@ -3989,10 +3993,30 @@ def render_tech_memory_markdown_sections(tech_memory_doc: dict[str, Any]) -> lis
             if claims:
                 parts = []
                 for c in claims:
+                    ck = str(c.get("claim_kind") or "")
+                    fs = str(c.get("formula_spec") or "")
+                    is_rank_claim = ck == "rank" or fs == "rank_among_scored"
+                    is_delta_claim = ck in ("delta_vs_t0", "pct_delta_vs_t0") or fs in (
+                        "diff_vs_t0",
+                        "pct_diff_vs_t0",
+                        "diff_candidates",
+                    )
+                    if uncalibrated_or_diverged and (is_rank_claim or is_delta_claim):
+                        continue
                     val = c["verified_value"]
                     vstr = f"{float(val):.6f}" if isinstance(val, float) else str(val)
-                    parts.append(f"{c['field_path']}=`{vstr}` (`{c['cert_id']}`)")
-                claim_str = f" | verified_metrics: {', '.join(parts)}"
+                    if is_rank_claim:
+                        label = "rank"
+                    elif ck in ("delta_vs_t0", "pct_delta_vs_t0"):
+                        label = ck
+                    elif uncalibrated_or_diverged and c.get("field_path") == "dev_score":
+                        label = "local_dev_score"
+                    else:
+                        label = str(c["field_path"])
+                    parts.append(f"{label}=`{vstr}` (`{c['cert_id']}`)")
+                if parts:
+                    prefix_label = "uncalibrated_local_metrics" if uncalibrated_or_diverged else "verified_metrics"
+                    claim_str = f" | {prefix_label}: {', '.join(parts)}"
             lines.append(
                 f"- `{mc['entry_id']}` (candidate=`{mc['candidate_ref']}`, anchor=`{mc['note_anchor']}`, "
                 f"modules={mods})：{mc['summary_objective']} 复现：{mc['reproduction_hint']}{claim_str}"

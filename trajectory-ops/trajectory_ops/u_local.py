@@ -42,6 +42,7 @@ from .common import (
     DEFAULT_LIVE_LAKE_ROOT,
     DEFAULT_RESEARCH_LAKE_ROOT,
     DEFAULT_STATE_ROOT,
+    assert_confined_to,
     atomic_write_json,
     atomic_write_jsonl,
     atomic_write_text,
@@ -771,12 +772,70 @@ def _extract_external_noise_band(judge_doc: dict[str, Any]) -> float | None:
     return None
 
 
+def discover_protected_darvin_online_receipt(
+    run_id: str,
+    *,
+    state_root: Path = DEFAULT_STATE_ROOT,
+) -> Path | None:
+    """Discover a strictly state_dir-confined protected Darvin online receipt file (prefers verified match)."""
+    state_dir = Path(state_root) / run_id
+    host_dir = state_dir / "host"
+    if not host_dir.is_dir() or host_dir.is_symlink():
+        return None
+
+    candidates: list[Path] = []
+    direct = host_dir / "online_receipt.json"
+    if direct.is_file() and not direct.is_symlink():
+        candidates.append(direct)
+
+    extra_files: list[tuple[float, str, Path]] = []
+    for sub_name in ("online_receipts", "public_receipts"):
+        rdir = host_dir / sub_name
+        if not rdir.is_dir() or rdir.is_symlink():
+            continue
+        try:
+            children = sorted(rdir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.suffix != ".json" or not child.is_file() or child.is_symlink():
+                continue
+            try:
+                assert_confined_to(child, state_dir, allow_missing_leaf=False)
+                mt = child.stat().st_mtime
+            except Exception:
+                continue
+            extra_files.append((mt, child.name, child))
+
+    extra_files.sort(key=lambda item: (-item[0], item[1]))
+    for _mt, _name, fp in extra_files:
+        if fp not in candidates:
+            candidates.append(fp)
+
+    if not candidates:
+        return None
+
+    for cand in candidates:
+        try:
+            assert_confined_to(cand, state_dir, allow_missing_leaf=False)
+            chk = inspect_darvin_receipts(run_id, state_root=state_root, online_receipt_path=cand)
+            if chk.get("online_score_verified") is True:
+                return cand
+        except Exception:
+            continue
+
+    return candidates[0]
+
+
 def compute_external_receipt_fingerprint(
     state_dir: Path,
     run_doc: dict[str, Any],
     judge_doc: dict[str, Any],
+    *,
+    state_root: Path | None = None,
+    lane: str | None = None,
 ) -> dict[str, Any]:
-    """Compute content-based SHA256 fingerprint over a sealed run's authoritative external receipts."""
+    """Compute content-based SHA256 fingerprint over a sealed run's authoritative external receipts (incl. Kaggle prior-T0 siblings)."""
     state_dir = Path(state_dir)
     host_dir = state_dir / "host"
     items: list[tuple[str, str]] = []
@@ -805,9 +864,13 @@ def compute_external_receipt_fingerprint(
     ):
         _add_file(f"host/{fname}", host_dir / fname)
 
-    # Also capture host/public_receipts or darvin.public_receipts_dir regular JSON files
-    receipt_dirs: list[tuple[str, Path]] = [("host/public_receipts", host_dir / "public_receipts")]
-    if str(judge_doc.get("task") or "") == "darvin":
+    # Also capture host/online_receipts, host/public_receipts, and darvin.public_receipts_dir regular JSON files
+    receipt_dirs: list[tuple[str, Path]] = [
+        ("host/online_receipts", host_dir / "online_receipts"),
+        ("host/public_receipts", host_dir / "public_receipts"),
+    ]
+    task = str(judge_doc.get("task") or "")
+    if task == "darvin":
         dcfg = extract_darvin_judge_config(judge_doc)
         pub_dir_raw = dcfg.get("public_receipts_dir")
         if isinstance(pub_dir_raw, str) and pub_dir_raw.strip():
@@ -822,6 +885,63 @@ def compute_external_receipt_fingerprint(
             for child in children:
                 if child.suffix in (".json", ".jsonl"):
                     _add_file(f"{prefix}/{child.name}", child)
+
+    # Item #193 P1 #3: For Kaggle runs, include sealed same-lane, same-competition sibling receipts referencing this run's T0 SHA
+    # so a late-arriving external LB score on a prior T0 round triggers successor round re-projection!
+    if task == "kaggle":
+        eff_state_root = Path(state_root) if state_root is not None else state_dir.parent
+        run_id = str(run_doc.get("run_id") or state_dir.name)
+        eff_lane = lane or infer_lane(run_id, judge_doc, run_doc)
+        kcfg = judge_doc.get("kaggle") if isinstance(judge_doc.get("kaggle"), dict) else {}
+        cur_comp = str(kcfg.get("competition") or "").strip()
+        is_direct_zip = isinstance(kcfg.get("direct_zip"), dict)
+        t0_info = run_doc.get("t0") if isinstance(run_doc.get("t0"), dict) else {}
+        t0_ident = t0_info.get("identity") if isinstance(t0_info.get("identity"), dict) else {}
+        expected_t0_sha = str(
+            (t0_ident.get("entry_sha256") if is_direct_zip else t0_ident.get("sha256")) or ""
+        )
+        if cur_comp and len(expected_t0_sha) >= 16 and eff_state_root.is_dir():
+            for sib in sorted(eff_state_root.iterdir(), key=lambda p: p.name):
+                if not sib.is_dir() or sib.is_symlink() or sib.name == run_id or sib.name.startswith("_"):
+                    continue
+                rj_p = sib / "RUN.json"
+                jj_p = sib / "JUDGE.json"
+                if not (rj_p.is_file() and not rj_p.is_symlink() and jj_p.is_file() and not jj_p.is_symlink()):
+                    continue
+                try:
+                    sib_run = read_json_object(rj_p)
+                    if sib_run.get("phase") != "sealed" or sib_run.get("box_stopped") is not True:
+                        continue
+                    wexit = sib_run.get("writer_exited_at")
+                    if not _is_number(wexit) or float(wexit) <= 0:
+                        continue
+                    sib_judge = read_json_object(jj_p)
+                except Exception:
+                    continue
+                if str(sib_judge.get("task") or "") != "kaggle":
+                    continue
+                if infer_lane(sib.name, sib_judge, sib_run) != eff_lane:
+                    continue
+                sib_kcfg = sib_judge.get("kaggle") if isinstance(sib_judge.get("kaggle"), dict) else {}
+                if str(sib_kcfg.get("competition") or "").strip() != cur_comp:
+                    continue
+                if isinstance(sib_kcfg.get("direct_zip"), dict) != is_direct_zip:
+                    continue
+                fc_p = sib / "host/FINAL_CLOSEOUT.json"
+                if not fc_p.is_file() or fc_p.is_symlink():
+                    continue
+                try:
+                    fc_doc = read_json_object(fc_p)
+                except Exception:
+                    continue
+                raw_subs = fc_doc.get("submissions")
+                if not isinstance(raw_subs, list) or not any(
+                    isinstance(s, dict) and s.get("artifact_sha") == expected_t0_sha
+                    for s in raw_subs
+                ):
+                    continue
+                for sf in ("FINAL_CLOSEOUT.json", "DELIVERY.json", "SEAL.json"):
+                    _add_file(f"sibling/{sib.name}/host/{sf}", sib / "host" / sf)
 
     items.sort()
     digest = hashlib.sha256(
@@ -1007,14 +1127,18 @@ def _render_host_cert_statement(cert: dict[str, Any]) -> str:
 
 
 def _lookup_verified_public_lb(receipt: dict[str, Any], candidate_id: str) -> float | None:
-    if receipt.get("repo_kind") != "kaggle":
+    if receipt.get("repo_kind") != "kaggle" or receipt.get("authoritative_ok") is not True:
         return None
     if receipt.get("winner_id") == candidate_id and receipt.get("winner_sha_verified") is True:
         wlb = receipt.get("winner_public_lb_score")
         if _is_number(wlb):
             return float(wlb)
     for sub in receipt.get("submissions_checked") or []:
-        if sub.get("candidate_id") == candidate_id and sub.get("artifact_verified") is True:
+        if (
+            sub.get("candidate_id") == candidate_id
+            and sub.get("artifact_verified") is True
+            and sub.get("phase") in (None, "scored")
+        ):
             sc = sub.get("public_score")
             if _is_number(sc):
                 return float(sc)
@@ -1613,10 +1737,15 @@ def run_u_local(
     if task == "kaggle":
         receipt = inspect_kaggle_receipts(run_id, state_root=state_root)
     elif task == "darvin":
+        eff_darvin_online_path = (
+            darvin_online_receipt_path
+            if darvin_online_receipt_path is not None
+            else discover_protected_darvin_online_receipt(run_id, state_root=state_root)
+        )
         receipt = inspect_darvin_receipts(
             run_id,
             state_root=state_root,
-            online_receipt_path=darvin_online_receipt_path,
+            online_receipt_path=eff_darvin_online_path,
         )
     elif task == "rsi_research":
         receipt = inspect_research_receipts(run_id, state_root=state_root)
@@ -1641,7 +1770,13 @@ def run_u_local(
     source_judge_digest = str(ruler_report["current_source_judge_digest"])
     direction, metric_name, min_effect = _extract_direction_and_metric(judge_doc, run_doc)
     external_noise_band = _extract_external_noise_band(judge_doc)
-    external_receipt_fp = compute_external_receipt_fingerprint(state_dir, run_doc, judge_doc)
+    external_receipt_fp = compute_external_receipt_fingerprint(
+        state_dir,
+        run_doc,
+        judge_doc,
+        state_root=state_root,
+        lane=lane,
+    )
     eps = float(epsilon_dev) if epsilon_dev is not None else min_effect
     effective_threshold = max(min_effect, eps)
 
@@ -1877,12 +2012,18 @@ def run_u_local(
 
     kaggle_verified_winner_lb: float | None = None
     if task == "kaggle":
-        if receipt.get("winner_sha_verified") is True and _is_number(receipt.get("winner_public_lb_score")):
-            kaggle_verified_winner_lb = float(receipt["winner_public_lb_score"])
-            allowed_numbers.append(kaggle_verified_winner_lb)
-        for sub in receipt.get("submissions_checked") or []:
-            if isinstance(sub, dict) and sub.get("artifact_verified") is True and _is_number(sub.get("public_score")):
-                allowed_numbers.append(float(sub["public_score"]))
+        if receipt.get("authoritative_ok") is True:
+            if receipt.get("winner_sha_verified") is True and _is_number(receipt.get("winner_public_lb_score")):
+                kaggle_verified_winner_lb = float(receipt["winner_public_lb_score"])
+                allowed_numbers.append(kaggle_verified_winner_lb)
+            for sub in receipt.get("submissions_checked") or []:
+                if (
+                    isinstance(sub, dict)
+                    and sub.get("artifact_verified") is True
+                    and sub.get("phase") in (None, "scored")
+                    and _is_number(sub.get("public_score"))
+                ):
+                    allowed_numbers.append(float(sub["public_score"]))
         if _is_number(receipt.get("winner_dev_score")):
             allowed_numbers.append(float(receipt["winner_dev_score"]))
         allowed_numbers.extend(
@@ -2136,10 +2277,6 @@ def run_u_local(
     base_allowed_identifiers = list(allowed_identifiers)
     if tech_memory_doc is not None:
         allowed_identifiers.extend(collect_tech_memory_allowed_identifiers(tech_memory_doc))
-        for mc in tech_memory_doc.get("mechanism_changes") or []:
-            for cl in mc.get("metric_claims") or []:
-                if _is_number(cl.get("verified_value")):
-                    allowed_numbers.append(float(cl["verified_value"]))
 
     degraded_reason = ";".join(degraded_reasons) if degraded_reasons else None
     base_certs = [*host_certs, *pi_accepted_certs]
@@ -2356,12 +2493,28 @@ def run_u_local(
         allowed_numbers.append(float(external_noise_band))
 
     is_uncalibrated_or_diverged = bool(local_vs_lb_divergence or promotion_action != "promote")
+    if tech_memory_doc is not None:
+        for mc in tech_memory_doc.get("mechanism_changes") or []:
+            for cl in mc.get("metric_claims") or []:
+                ck = str(cl.get("claim_kind") or "")
+                fs = str(cl.get("formula_spec") or "")
+                if is_uncalibrated_or_diverged and (
+                    ck in ("rank", "delta_vs_t0", "pct_delta_vs_t0")
+                    or fs in ("rank_among_scored", "diff_vs_t0", "pct_diff_vs_t0", "diff_candidates")
+                ):
+                    continue
+                if _is_number(cl.get("verified_value")):
+                    allowed_numbers.append(float(cl["verified_value"]))
     if task == "kaggle":
-        verified_seat_ids_brief: set[str] = {
-            str(s["candidate_id"])
-            for s in (receipt.get("seats_checked") or [])
-            if isinstance(s, dict) and s.get("verified") is True and s.get("candidate_id")
-        }
+        verified_seat_ids_brief: set[str] = (
+            {
+                str(s["candidate_id"])
+                for s in (receipt.get("seats_checked") or [])
+                if isinstance(s, dict) and s.get("verified") is True and s.get("candidate_id")
+            }
+            if receipt.get("authoritative_ok") is True
+            else set()
+        )
     elif task == "darvin":
         verified_seat_ids_brief = {str(cid) for cid in (receipt.get("seal_refs") or []) if cid}
     elif task == "rsi_research":
@@ -2636,7 +2789,10 @@ def run_u_local(
         # TREE_NEXT.md and keep DEV_BRIEF_NEXT.md as a thin index pointing to `/inputs/gen2/TREE.md`).
         # Darvin read-side still consumes DEV_BRIEF_NEXT.md, so retain technical memory in DEV_BRIEF_NEXT.md for Darvin!
         if active_tm is not None:
-            tm_md = render_tech_memory_markdown_sections(active_tm)
+            tm_md = render_tech_memory_markdown_sections(
+                active_tm,
+                uncalibrated_or_diverged=is_uncalibrated_or_diverged,
+            )
             t_lines.extend(tm_md)
             if task == "darvin":
                 b_lines.extend(tm_md)

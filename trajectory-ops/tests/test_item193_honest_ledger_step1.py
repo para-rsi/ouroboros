@@ -689,3 +689,545 @@ def test_housekeeper_late_receipt_reprojection_active_round_safety_and_ruler_ale
     assert res_emit["written"] is False
     assert res_emit["action"] == "suppressed_rule0_research_lane"
     assert not res_alerts_dir.exists()
+
+
+def test_p1_1_stage_b_rebuild_preserves_quarantined_rows_and_never_resurrects(tmp_path: Path) -> None:
+    sr, rid, t0_eid, best_eid = _build_synthetic_kaggle_run(tmp_path / "p1_1")
+    run_path = Path(json.loads((sr / rid / "RUN.json").read_text())["run_path"])
+    _write_parent_session(run_path, [t0_eid, best_eid])
+    r0_cfg = tmp_path / "r0_live.json"
+    _write_json(r0_cfg, {"schema": RULE0_CONFIG_SCHEMA_VERSION, "lane": "live", "terms": ["synth-deny"]})
+
+    out_root = tmp_path / "stage_b"
+    u_root = out_root / "u_local"
+    u_rep = run_u_local(rid, output_dir=u_root / rid, state_root=sr, expected_lane="live")
+    assert u_rep["status"] == "ok" and u_rep["t0_promotion_action"] == "promote"
+
+    # Initial Stage B build exports 1 active pair for rid
+    sb1 = build_stage_b_pipeline([rid], lane="live", output_root=out_root, state_root=sr, u_local_root=u_root, rule0_config_path=r0_cfg)
+    assert sb1["rm_freeze_status"]["valid_eval_pairs"] == 1
+    pairs_file = out_root / "l2/live/eval_pairs.jsonl"
+    orig_active = json.loads(pairs_file.read_text().splitlines()[0])
+
+    # Plant 3 quarantined R16b-structured rows + mark orig_active's exact canonical pair as quarantined!
+    r16b_ruler = "ruler-v1-" + ("b" * 64)
+    quar_r16b_rows = []
+    for idx, (ca, cb, sa, sb_v) in enumerate(
+        (("e-t1", "e-t0", 33.714928, 33.695699), ("e-t1", "e-d1", 33.714928, 33.713141), ("e-d1", "e-t0", 33.713141, 33.695699)),
+        start=1,
+    ):
+        p = _make_valid_eval_pair(idx, f"{idx:032x}", f"{idx + 10:032x}", score_a=sa, score_b=sb_v)
+        p["ruler_id"] = r16b_ruler
+        p["threshold_used"] = 1e-6
+        p["chosen"]["eval_id"] = ca
+        p["chosen"]["run_id"] = "gen2-quantum-r16b-synth"
+        p["rejected"]["eval_id"] = cb
+        p["rejected"]["run_id"] = "gen2-quantum-r16b-synth"
+        p["eligibility_status"] = "quarantined"
+        p["quarantine_reason"] = "local_vs_lb_divergence;promotion_action_pending_calibration;pseudo_threshold_1e6_uncalibrated"
+        quar_r16b_rows.append(p)
+
+    quar_orig = {**orig_active, "eligibility_status": "quarantined", "quarantine_reason": "manual_audit_quarantine"}
+    pairs_file.write_text("\n".join(json.dumps(x) for x in [*quar_r16b_rows, quar_orig]) + "\n", encoding="utf-8")
+
+    # Rebuild Stage B: MUST preserve all 3 R16b quarantined rows AND MUST NOT resurrect quar_orig as active!
+    sb2 = build_stage_b_pipeline([rid], lane="live", output_root=out_root, state_root=sr, u_local_root=u_root, rule0_config_path=r0_cfg)
+    assert sb2["eval_pair_audit"]["preserved_quarantined_pairs"] == 4
+    assert sb2["eval_pair_audit"]["resurrected_quarantined_blocked"] == 1
+    assert sb2["rm_freeze_status"]["valid_eval_pairs"] == 0
+    assert sb2["rm_freeze_status"]["quarantined_or_invalidated_pairs"] == 4
+
+    rebuilt_rows = [json.loads(ln) for ln in pairs_file.read_text().splitlines() if ln.strip()]
+    assert len(rebuilt_rows) == 4
+    assert all(not is_eval_pair_active(r) for r in rebuilt_rows)
+    assert sum(1 for r in rebuilt_rows if r["chosen"]["run_id"] == "gen2-quantum-r16b-synth") == 3
+
+    # Also test: an active row whose run is later revoked to pending_calibration transitions to quarantined on rebuild (never deleted!)
+    pairs_file.write_text("\n".join(json.dumps(x) for x in [*quar_r16b_rows, orig_active]) + "\n", encoding="utf-8")
+    t0p_p = u_root / rid / "T0_PROMOTION.json"
+    t0p = json.loads(t0p_p.read_text())
+    t0p["action"] = "pending_calibration"
+    t0p["local_vs_lb_divergence"] = True
+    _write_json(t0p_p, t0p)
+
+    sb3 = build_stage_b_pipeline([rid], lane="live", output_root=out_root, state_root=sr, u_local_root=u_root, rule0_config_path=r0_cfg)
+    assert sb3["rm_freeze_status"]["valid_eval_pairs"] == 0
+    assert sb3["rm_freeze_status"]["quarantined_or_invalidated_pairs"] == 4
+    rows3 = [json.loads(ln) for ln in pairs_file.read_text().splitlines() if ln.strip()]
+    assert len(rows3) == 4
+    revoked_row = [r for r in rows3 if r["chosen"]["run_id"] == rid][0]
+    assert revoked_row["eligibility_status"] == "quarantined"
+    assert "local_vs_lb_divergence" in revoked_row["quarantine_reason"]
+
+
+def test_p1_2_isolated_reprojection_revocation_blocks_l2_export(tmp_path: Path) -> None:
+    sr, r_curr = _build_diverged_or_inconclusive_kaggle_pair(tmp_path / "p1_2", prior_lb=0.90, curr_lb=0.84)
+    rj_curr = json.loads((sr / r_curr / "RUN.json").read_text())
+    curr_rp = Path(rj_curr["run_path"])
+    t0_eid = rj_curr["t0"]["id"]
+    best_eid = json.loads((sr / r_curr / "host/FINAL_CLOSEOUT.json").read_text())["winner_id"]
+    _write_parent_session(curr_rp, [t0_eid, best_eid])
+
+    # Initially remove sibling's scored prior LB so r_curr gets promoted on Tick 1!
+    sib_fc_p = sr / "gen2-synth-kag-r0/host/FINAL_CLOSEOUT.json"
+    sib_rp = Path(json.loads((sr / "gen2-synth-kag-r0/RUN.json").read_text())["run_path"])
+    orig_sib_fc = json.loads(sib_fc_p.read_text())
+    no_prior_fc = {**orig_sib_fc, "submissions": [orig_sib_fc["submissions"][0]]}
+    for p in (sib_fc_p, sib_rp / "FINAL_CLOSEOUT.json"):
+        _write_json(p, no_prior_fc)
+    for p in (sr / "gen2-synth-kag-r0/host/DELIVERY.json", sib_rp / "DELIVERY.json"):
+        d = json.loads(p.read_text())
+        d["closeout"] = no_prior_fc
+        _write_json(p, d)
+
+    scratch_root = tmp_path / "scratch"
+    for rid_s in ("gen2-synth-kag-r0", r_curr):
+        sdir = scratch_root / f"gen2-{rid_s}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        rj_p = sr / rid_s / "RUN.json"
+        rjd = json.loads(rj_p.read_text())
+        rjd["scratch"] = str(sdir)
+        _write_json(rj_p, rjd)
+        rps = Path(rjd["run_path"])
+        (rps / "trajectory").mkdir(parents=True, exist_ok=True)
+        (rps / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Baseline note.\n", encoding="utf-8")
+
+    r0_cfg = tmp_path / "r0_live.json"
+    _write_json(r0_cfg, {"schema": RULE0_CONFIG_SCHEMA_VERSION, "lane": "live", "terms": ["synth-deny"]})
+    lake = tmp_path / "lake"
+    tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
+
+    # Tick 1: r_curr promoted -> Stage B exports 1 active pair for r_curr
+    st1 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        trigger_stage_b=True,
+        rule0_config_path=r0_cfg,
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st1["status"] == "ok"
+    assert st1["stage_b_triggered"] is True
+    assert st1["stage_b_summary"]["eval_pairs"] == 1
+    assert json.loads((lake / "stage_b/u_local" / r_curr / "T0_PROMOTION.json").read_text())["action"] == "promote"
+
+    # Now mount r_curr's u_local dir in an active round AND deliver late prior-T0 LB receipt (0.90 > 0.84 -> divergence!)
+    u_dir_curr = lake / "stage_b/u_local" / r_curr
+    active_rid = "gen2-active-holder"
+    _write_json(
+        sr / active_rid / "RUN.json",
+        {"run_id": active_rid, "run_path": str(tmp_path / "runs" / active_rid), "host": "gpu16", "phase": "running", "box_stopped": False, "writer_exited_at": None},
+    )
+    _write_json(
+        sr / active_rid / "JUDGE.json",
+        {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"u": str(u_dir_curr)}}},
+    )
+    for p in (sib_fc_p, sib_rp / "FINAL_CLOSEOUT.json"):
+        _write_json(p, orig_sib_fc)
+    for p in (sr / "gen2-synth-kag-r0/host/DELIVERY.json", sib_rp / "DELIVERY.json"):
+        d = json.loads(p.read_text())
+        d["closeout"] = orig_sib_fc
+        _write_json(p, d)
+
+    # Tick 2 (P1 #2 + P1 #3 together!):
+    # 1) Sibling r0 late prior-T0 LB triggers r_curr isolated re-projection (leaving mounted u_dir_curr untouched!)
+    # 2) Stage B reads LATEST isolated re-projection (revoked/diverged) -> 0 active pairs, old pair quarantined!
+    st2 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        trigger_stage_b=True,
+        rule0_config_path=r0_cfg,
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st2["status"] == "ok"
+    assert st2["u_local_reprojected_count"] >= 1
+    assert any(p["run_id"] == r_curr and p["isolated_reprojection"] is True for p in st2["u_local_processed"])
+    # Mounted snapshot still untouched as promote
+    assert json.loads((u_dir_curr / "T0_PROMOTION.json").read_text())["action"] == "promote"
+    # LATEST.json points to revoked isolated re-projection
+    latest_ptr = lake / "stage_b/u_local/_reprojections" / r_curr / "LATEST.json"
+    assert latest_ptr.is_file()
+    assert json.loads(latest_ptr.read_text())["t0_promotion_action"] == "pending_calibration"
+    # Stage B L2 export read the isolated re-projection and revoked the pair (0 valid active pairs!)
+    assert st2["stage_b_triggered"] is True
+    assert st2["stage_b_summary"]["eval_pairs"] == 0
+    l2_rows = [json.loads(ln) for ln in (lake / "stage_b/l2/live/eval_pairs.jsonl").read_text().splitlines() if ln.strip()]
+    assert len(l2_rows) == 1
+    assert l2_rows[0]["eligibility_status"] == "quarantined"
+    assert "local_vs_lb_divergence" in l2_rows[0]["quarantine_reason"]
+
+    # Tick 3: Strictly idempotent (0 re-runs even while active round holds mount!)
+    st3 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        trigger_stage_b=True,
+        rule0_config_path=r0_cfg,
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st3["u_local_processed_count"] == 0
+
+
+def test_p1_4_active_mount_protects_host_only_output_and_no_per_tick_loop(tmp_path: Path) -> None:
+    sr, rid, _t0_eid, _best_eid = _build_synthetic_kaggle_run(tmp_path / "p1_4")
+    scratch_root = tmp_path / "scratch"
+    sdir = scratch_root / f"gen2-{rid}"
+    sdir.mkdir(parents=True, exist_ok=True)
+    rj_p = sr / rid / "RUN.json"
+    rjd = json.loads(rj_p.read_text())
+    rjd["scratch"] = str(sdir)
+    _write_json(rj_p, rjd)
+    rp = Path(rjd["run_path"])
+    (rp / "trajectory").mkdir(parents=True, exist_ok=True)
+    (rp / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Added clean transform.\n", encoding="utf-8")
+
+    lake = tmp_path / "lake"
+    tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
+
+    # Tick 1 with tech_memory_mode="off" -> writes Host-only output (no TECH_MEMORY.json!)
+    st1 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        tech_memory_mode="off",
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    u_dir = lake / "stage_b/u_local" / rid
+    assert st1["u_local_processed_count"] == 1
+    assert (u_dir / "U_REPORT.json").is_file()
+    assert not (u_dir / "TECH_MEMORY.json").exists()
+
+    # Tick 2 with tech_memory_mode="off" -> MUST NOT infinite-loop re-running Host-only!
+    st2 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        tech_memory_mode="off",
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st2["u_local_processed_count"] == 0
+
+    # Now mount Host-only `u_dir` inside an active running round and switch housekeeper to `tech_memory_mode="deterministic"`
+    orig_urep_bytes = (u_dir / "U_REPORT.json").read_bytes()
+    active_rid = "gen2-active-hostonly-mount"
+    _write_json(
+        sr / active_rid / "RUN.json",
+        {"run_id": active_rid, "run_path": str(tmp_path / "runs" / active_rid), "host": "gpu16", "phase": "running", "box_stopped": False, "writer_exited_at": None},
+    )
+    _write_json(
+        sr / active_rid / "JUDGE.json",
+        {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"u_snap": str(u_dir)}}},
+    )
+
+    # Tick 3: MUST NOT overwrite Host-only `u_dir` in place; writes isolated upgrade once!
+    st3 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        tech_memory_mode="deterministic",
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st3["u_local_processed_count"] == 1
+    assert st3["u_local_processed"][0]["isolated_reprojection"] is True
+    assert (u_dir / "U_REPORT.json").read_bytes() == orig_urep_bytes
+    assert not (u_dir / "TECH_MEMORY.json").exists()
+
+    # Tick 4: Active round still mounted -> MUST NOT re-run in a per-tick loop!
+    st4 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        tech_memory_mode="deterministic",
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st4["u_local_processed_count"] == 0
+
+
+def test_p1_5_darvin_late_online_receipt_reprojects_and_verifies(tmp_path: Path) -> None:
+    from trajectory_ops.rulers import canonical_judge_digest, recompute_eval_id
+
+    sr = tmp_path / "state"
+    rid = "darvin-late-receipt-r1"
+    run_dir = tmp_path / "runs" / rid
+    work_dir = run_dir / "work"
+    work_dir.mkdir(parents=True)
+    host_dir = sr / rid / "host"
+    host_dir.mkdir(parents=True)
+    scratch_root = tmp_path / "scratch"
+    sdir = scratch_root / f"gen2-{rid}"
+    sdir.mkdir(parents=True)
+
+    judge_doc = {
+        "task": "darvin",
+        "darvin": {
+            "slug": "synth-darvin-suite",
+            "subnet_id": "sn-42",
+            "competition": "darvin-comp-42",
+            "metric": "score",
+            "direction": "maximize",
+            "min_effect": 0.005,
+        },
+    }
+    _write_json(sr / rid / "JUDGE.json", judge_doc)
+    jdig = canonical_judge_digest(judge_doc)
+
+    def _emit_cand(name: str, body: bytes, score: float, *, is_t0: bool = False) -> tuple[str, dict[str, Any]]:
+        f = work_dir / name
+        f.write_bytes(body)
+        ident = {"kind": "file", "entry": name, "sha256": recompute_host_artifact_hash(f), "entry_sha256": sha256_file(f)}
+        eid = recompute_eval_id(ident, {}, jdig)
+        prom = host_dir / "promoted" / eid / name
+        prom.parent.mkdir(parents=True, exist_ok=True)
+        prom.write_bytes(body)
+        ev = {
+            "id": eid,
+            "identity": ident,
+            "prediction_sha": {},
+            "state": "scored",
+            "dev_score": score,
+            "metric": "score",
+            "delivery": {"delivery_ready": True},
+        }
+        if is_t0:
+            ev["is_t0"] = True
+        _write_json(host_dir / "eval" / f"{eid}.json", ev)
+        return eid, ident
+
+    t0_eid, t0_ident = _emit_cand("t0.py", b"x = 1\n", 0.60, is_t0=True)
+    best_eid, best_ident = _emit_cand("best.py", b"x = 2\n", 0.78)
+    seal_doc = {"sealed_at": 1796800000.0, "refs": [best_eid], "t0_eval_id": t0_eid, "best_eval_id": best_eid}
+    res_doc = {"schema": "darvin-result-v1", "seal": seal_doc, "best_eval_id": best_eid}
+    for fname, doc in (("SEAL.json", seal_doc), ("RESULT.json", res_doc)):
+        _write_json(host_dir / fname, doc)
+        _write_json(run_dir / fname, doc)
+    _write_json(
+        sr / rid / "RUN.json",
+        {
+            "run_id": rid,
+            "run_path": str(run_dir),
+            "host": "gpu16",
+            "scratch": str(sdir),
+            "phase": "sealed",
+            "writer_exited_at": 1796800000.0,
+            "box_stopped": True,
+            "direction": 1,
+            "t0": {"id": t0_eid, "dev_score": 0.60, "identity": t0_ident},
+        },
+    )
+    (run_dir / "trajectory").mkdir(parents=True, exist_ok=True)
+    (run_dir / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Added Darvin solver update.\n", encoding="utf-8")
+
+    lake = tmp_path / "lake"
+    tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
+
+    # Tick 1 (no online receipt yet): pending_calibration & online_score_verified=False
+    st1 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st1["u_local_processed_count"] == 1
+    assert st1["u_local_processed"][0]["t0_promotion_action"] == "pending_calibration"
+
+    # Late protected online receipt arrives under host/online_receipt.json!
+    _write_json(
+        host_dir / "online_receipt.json",
+        {
+            "candidate_id": best_eid,
+            "artifact_sha256": best_ident["entry_sha256"],
+            "subnet_id": "sn-42",
+            "competition": "darvin-comp-42",
+            "online_score": 0.88,
+        },
+    )
+
+    # Tick 2: Housekeeper detects late Darvin receipt, passes it into validator -> verified & promoted!
+    st2 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st2["u_local_reprojected_count"] == 1
+    assert st2["u_local_processed"][0]["t0_promotion_action"] == "promote"
+    t0p = json.loads((lake / "stage_b/u_local" / rid / "T0_PROMOTION.json").read_text())
+    assert t0p["promoted_candidate"]["online_score_verified"] is True
+    assert t0p["promoted_candidate"]["online_score"] == 0.88
+
+    # Tick 3: Strictly idempotent
+    st3 = run_housekeeper_tick(
+        lane="live",
+        state_root=sr,
+        live_lake_root=lake,
+        transport=tx,
+        worker_hosts=("gpu16",),
+        allowed_scratch_roots=(scratch_root,),
+        process_inspector=lambda: [],
+        host_scratch_in_use_checker=lambda _h, _s, _r: False,
+    )
+    assert st3["u_local_processed_count"] == 0
+
+
+def test_p1_6_unauthoritative_mirror_lb_blocked_from_g5_and_brief(tmp_path: Path) -> None:
+    sr, rid, _t0_eid, _best_eid = _build_synthetic_kaggle_run(tmp_path / "p1_6")
+    run_path = Path(json.loads((sr / rid / "RUN.json").read_text())["run_path"])
+    fake_lb = 0.987654
+    # Plant a distinct LB score in host FINAL_CLOSEOUT, and tamper run_path/FINAL_CLOSEOUT so authoritative_ok=False!
+    host_fc = json.loads((sr / rid / "host/FINAL_CLOSEOUT.json").read_text())
+    host_fc["submissions"][0]["phase"] = "scored"
+    host_fc["submissions"][0]["public_score"] = fake_lb
+    host_fc["winner_public_lb"]["public_lb_verified"]["score"] = fake_lb
+    _write_json(sr / rid / "host/FINAL_CLOSEOUT.json", host_fc)
+    _write_json(run_path / "FINAL_CLOSEOUT.json", {**host_fc, "tampered": True})
+
+    out_dir = tmp_path / "out_unauth"
+    rep = run_u_local(
+        rid,
+        output_dir=out_dir,
+        state_root=sr,
+        expected_lane="live",
+        raw_draft_markdown=f"Unverified draft cites LB {fake_lb:.6f}",
+    )
+    assert rep["receipt_audit"]["authoritative_ok"] is False
+    assert rep["t0_promotion_action"] == "blocked_unverified"
+    assert rep["g5_verification"]["ok"] is True
+    assert rep["tree_g5_verification"]["ok"] is True
+    # G5 MUST reject raw draft citing the unauthoritative LB score!
+    assert rep["claims_summary"]["draft_only_rejection"] == "raw_draft_rejected_unverified_numbers_or_strategy"
+
+    brief_txt = (out_dir / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    tree_txt = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert f"{fake_lb:.6f}" not in brief_txt
+    assert f"{fake_lb:.6f}" not in tree_txt
+    assert "closeout_external_lb_score: `unverified_pending`" in brief_txt
+
+
+def test_p1_7_scheme_a_rank_claim_never_rendered_as_dev_score_1_on_divergence(tmp_path: Path) -> None:
+    from trajectory_ops.note_synthesizer import (
+        SynthesizerBackend,
+        SynthesizerRawResult,
+        render_tech_memory_markdown_sections,
+    )
+
+    sr, rid = _build_diverged_or_inconclusive_kaggle_pair(tmp_path / "p1_7", prior_lb=0.90, curr_lb=0.84)
+    rj = json.loads((sr / rid / "RUN.json").read_text())
+    run_path = Path(rj["run_path"])
+    best_eid = json.loads((sr / rid / "host/FINAL_CLOSEOUT.json").read_text())["winner_id"]
+    (run_path / "trajectory").mkdir(parents=True, exist_ok=True)
+    (run_path / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Candidate update.\n", encoding="utf-8")
+
+    class _RankProposingBackend(SynthesizerBackend):
+        mode_name = "llm"
+
+        def synthesize(self, inputs: Any) -> SynthesizerRawResult:
+            return SynthesizerRawResult(
+                mechanism_changes=[
+                    {
+                        "entry_id": "mc-test00000001",
+                        "candidate_ref": best_eid,
+                        "summary_objective": "Adjusted feature scaling layer.",
+                        "touched_modules": [],
+                        "reproduction_hint": "Inspect readonly_notes_bundle/NOTES_REDACTED.md#L1.",
+                        "note_anchor": "NOTES_REDACTED.md#L1",
+                        "provenance_run_id": rid,
+                        "metric_claims": [
+                            {
+                                "claim_id": "tm-rank-1",
+                                "ev_ref": f"ev:eval/{best_eid}",
+                                "field_path": "dev_score",
+                                "claimed_value": 1,
+                                "claim_kind": "rank",
+                                "formula_spec": "rank_among_scored",
+                                "entity_id": best_eid,
+                            },
+                            {
+                                "claim_id": "tm-dev",
+                                "ev_ref": f"ev:eval/{best_eid}",
+                                "field_path": "dev_score",
+                                "claimed_value": 0.85,
+                                "claim_kind": "metric_value",
+                                "formula_spec": "direct",
+                                "entity_id": best_eid,
+                            },
+                            {
+                                "claim_id": "tm-delta",
+                                "ev_ref": f"ev:eval/{best_eid}",
+                                "field_path": "dev_score",
+                                "claimed_value": 0.05,
+                                "claim_kind": "delta_vs_t0",
+                                "formula_spec": "diff_vs_t0",
+                                "entity_id": best_eid,
+                            },
+                        ],
+                    }
+                ],
+                falsified_dead_ends=[],
+                unverified_hypotheses=[],
+                backend_mode="llm",
+            )
+
+    out_dir = tmp_path / "out_p1_7"
+    rep = run_u_local(
+        rid,
+        output_dir=out_dir,
+        state_root=sr,
+        expected_lane="live",
+        tech_memory_mode="llm",
+        synthesizer_backend=_RankProposingBackend(),
+    )
+    assert rep["status"] in ("ok", "degraded")
+    assert rep["local_vs_lb_divergence"] is True
+    assert rep["g5_verification"]["ok"] is True
+    assert rep["tree_g5_verification"]["ok"] is True
+
+    tree_txt = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert "dev_score=`1`" not in tree_txt
+    assert "rank=`1`" not in tree_txt
+    assert "verified_metrics:" not in tree_txt
+    assert "uncalibrated_local_metrics: local_dev_score=`0.850000`" in tree_txt
+    assert "delta_vs_t0=" not in tree_txt
+
+    # Even on promoted runs (uncalibrated_or_diverged=False), rank claims MUST render as `rank=`1`` (NEVER `dev_score=`1``!)
+    tm_doc = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    promoted_md = "\n".join(render_tech_memory_markdown_sections(tm_doc, uncalibrated_or_diverged=False))
+    assert "dev_score=`1`" not in promoted_md
+    assert "rank=`1`" in promoted_md
+

@@ -765,11 +765,87 @@ def _index_candidate_decision_events(parent_session: Path | None) -> dict[str, i
     return eval_to_decision_idx
 
 
-def _load_t0_promotion(run_id: str, u_local_root: Path | None) -> dict[str, Any] | None:
-    """Read regular non-symlink `T0_PROMOTION.json` for `run_id` under `u_local_root` if present."""
+def _eval_pair_canonical_key(pair: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """Stable canonical identity key `(run_id, ruler_id, chosen_eval_id, rejected_eval_id)` across legacy & new pair_ids."""
+    if not isinstance(pair, dict):
+        return None
+    ch = pair.get("chosen") if isinstance(pair.get("chosen"), dict) else {}
+    rj = pair.get("rejected") if isinstance(pair.get("rejected"), dict) else {}
+    rid = str(ch.get("run_id") or rj.get("run_id") or "").strip()
+    ruler_id = str(pair.get("ruler_id") or "").strip()
+    ch_id = str(ch.get("eval_id") or "").strip()
+    rj_id = str(rj.get("eval_id") or "").strip()
+    if not (rid and ruler_id and ch_id and rj_id):
+        return None
+    return (rid, ruler_id, ch_id, rj_id)
+
+
+def _resolve_latest_u_local_dir(run_id: str, u_local_root: Path | None) -> Path | None:
+    """Resolve the newest valid U-Local snapshot dir for `run_id`, preferring isolated `_reprojections` when newer/equal."""
     if u_local_root is None:
         return None
-    t0p = Path(u_local_root) / run_id / "T0_PROMOTION.json"
+    root = Path(u_local_root)
+    base_dir = root / run_id
+    base_t0p = base_dir / "T0_PROMOTION.json"
+    base_exists = base_t0p.is_file() and not base_t0p.is_symlink()
+
+    reproj_root = root / "_reprojections" / run_id
+    reproj_dir: Path | None = None
+    if reproj_root.is_dir() and not reproj_root.is_symlink():
+        latest_ptr = reproj_root / "LATEST.json"
+        if latest_ptr.is_file() and not latest_ptr.is_symlink():
+            try:
+                ptr_doc = read_json_object(latest_ptr)
+                rev = ptr_doc.get("reprojection_rev")
+                if isinstance(rev, str) and rev.strip():
+                    validate_single_segment(rev.strip(), "reprojection_rev")
+                    cand = reproj_root / rev.strip()
+                    cand_t0p = cand / "T0_PROMOTION.json"
+                    if cand_t0p.is_file() and not cand_t0p.is_symlink():
+                        reproj_dir = cand
+            except Exception:
+                reproj_dir = None
+        if reproj_dir is None:
+            # Fallback: scan rev_* dirs if LATEST.json absent
+            best_mtime = -1.0
+            for child in sorted(reproj_root.iterdir(), key=lambda p: p.name):
+                if not child.is_dir() or child.is_symlink() or not child.name.startswith("rev_"):
+                    continue
+                cand_t0p = child / "T0_PROMOTION.json"
+                if cand_t0p.is_file() and not cand_t0p.is_symlink():
+                    try:
+                        mt = cand_t0p.stat().st_mtime
+                    except OSError:
+                        continue
+                    if mt >= best_mtime:
+                        best_mtime = mt
+                        reproj_dir = child
+
+    if reproj_dir is None:
+        return base_dir if base_exists else None
+    if not base_exists:
+        return reproj_dir
+
+    # Prefer isolated re-projection whenever its T0_PROMOTION is newer or equal (computed_at_utc or mtime)
+    try:
+        reproj_t0p = reproj_dir / "T0_PROMOTION.json"
+        base_doc = read_json_object(base_t0p)
+        reproj_doc = read_json_object(reproj_t0p)
+        base_ts = _parse_epoch_ts(base_doc.get("computed_at_utc"))
+        reproj_ts = _parse_epoch_ts(reproj_doc.get("computed_at_utc"))
+        if base_ts is not None and reproj_ts is not None:
+            return reproj_dir if reproj_ts >= base_ts else base_dir
+        return reproj_dir if reproj_t0p.stat().st_mtime >= base_t0p.stat().st_mtime else base_dir
+    except Exception:
+        return reproj_dir
+
+
+def _load_t0_promotion(run_id: str, u_local_root: Path | None) -> dict[str, Any] | None:
+    """Read regular non-symlink `T0_PROMOTION.json` for `run_id` from the latest U-Local snapshot (incl. isolated re-projections)."""
+    eff_dir = _resolve_latest_u_local_dir(run_id, u_local_root)
+    if eff_dir is None:
+        return None
+    t0p = eff_dir / "T0_PROMOTION.json"
     if not t0p.is_file() or t0p.is_symlink():
         return None
     try:
@@ -1159,7 +1235,11 @@ def quarantine_eval_pairs(
             min_effect=pair_thresh,
             eps=0.0,
         )
-        if ruler_id and ruler_id in invalid_rulers and "stale_ruler_invalidated" not in reasons:
+        if (
+            (ruler_id and ruler_id in invalid_rulers)
+            or row.get("eligibility_status") == "stale_ruler_invalidated"
+            or row.get("stale_ruler_invalidated") is True
+        ) and "stale_ruler_invalidated" not in reasons:
             reasons.insert(0, "stale_ruler_invalidated")
         if max(pair_thresh, eff_floor) <= PSEUDO_NOISE_THRESHOLD_FLOOR and not exact_zero_noise:
             if "pseudo_threshold_1e6_uncalibrated" not in reasons:
@@ -1517,7 +1597,77 @@ def build_stage_b_pipeline(
         raise RuntimeError(f"SFT quality validation failed: {sft_validation}")
 
     selector_reg = run_selector_offline_regression(all_selector_pairs)
-    rm_freeze = evaluate_rm_freeze_status(all_process_rm_pairs, dual_rater_audit=dual_rater_audit)
+
+    # Item #193 P1 #1: Preserve existing quarantined / stale_ruler_invalidated rows from prior `eval_pairs.jsonl`
+    # without deleting them OR resurrecting any matching pair as `active`, and transition previously active pairs
+    # belonging to newly rejected runs to quarantined/stale_ruler_invalidated!
+    skipped_reasons_by_run: dict[str, list[str]] = {
+        str(item["run_id"]): list(item.get("reasons") or [])
+        for item in skipped_eval_pair_runs
+        if isinstance(item.get("run_id"), str)
+    }
+    preserved_quarantined_pairs: list[dict[str, Any]] = []
+    quarantined_pair_ids: set[str] = set()
+    quarantined_canonical_keys: set[tuple[str, str, str, str]] = set()
+    existing_eval_pairs_path = l2_root / "eval_pairs.jsonl"
+    if existing_eval_pairs_path.is_file() and not existing_eval_pairs_path.is_symlink():
+        try:
+            for raw_ln in existing_eval_pairs_path.read_text(encoding="utf-8").splitlines():
+                if not raw_ln.strip():
+                    continue
+                old_row = strict_json_loads(raw_ln)
+                if not isinstance(old_row, dict):
+                    continue
+                ckey = _eval_pair_canonical_key(old_row)
+                old_pid = str(old_row.get("pair_id") or "").strip()
+                old_rid = ckey[0] if ckey is not None else ""
+                if not is_eval_pair_active(old_row):
+                    if (ckey and ckey in quarantined_canonical_keys) or (old_pid and old_pid in quarantined_pair_ids):
+                        continue
+                    preserved_quarantined_pairs.append(old_row)
+                    if old_pid:
+                        quarantined_pair_ids.add(old_pid)
+                    if ckey is not None:
+                        quarantined_canonical_keys.add(ckey)
+                elif old_rid and old_rid in skipped_reasons_by_run:
+                    reasons = skipped_reasons_by_run[old_rid]
+                    if (ckey and ckey in quarantined_canonical_keys) or (old_pid and old_pid in quarantined_pair_ids):
+                        continue
+                    revoked = dict(old_row)
+                    target_status = "stale_ruler_invalidated" if "stale_ruler_invalidated" in reasons else "quarantined"
+                    revoked["eligibility_status"] = target_status
+                    revoked["quarantine_reason"] = ";".join(reasons)
+                    if target_status == "stale_ruler_invalidated":
+                        revoked["ruler_status"] = "stale_ruler_invalidated"
+                        revoked["stale_ruler_invalidated"] = True
+                    preserved_quarantined_pairs.append(revoked)
+                    if old_pid:
+                        quarantined_pair_ids.add(old_pid)
+                    if ckey is not None:
+                        quarantined_canonical_keys.add(ckey)
+        except Exception:
+            pass
+
+    active_new_pairs: list[dict[str, Any]] = []
+    seen_active_keys: set[tuple[str, str, str, str]] = set()
+    seen_active_pids: set[str] = set()
+    resurrected_blocked_count = 0
+    for pair in all_process_rm_pairs:
+        ckey = _eval_pair_canonical_key(pair)
+        pid = str(pair.get("pair_id") or "").strip()
+        if (pid and pid in quarantined_pair_ids) or (ckey is not None and ckey in quarantined_canonical_keys):
+            resurrected_blocked_count += 1
+            continue
+        if (pid and pid in seen_active_pids) or (ckey is not None and ckey in seen_active_keys):
+            continue
+        if pid:
+            seen_active_pids.add(pid)
+        if ckey is not None:
+            seen_active_keys.add(ckey)
+        active_new_pairs.append(pair)
+
+    merged_eval_pairs = [*preserved_quarantined_pairs, *active_new_pairs]
+    rm_freeze = evaluate_rm_freeze_status(merged_eval_pairs, dual_rater_audit=dual_rater_audit)
 
     # Rule 0 single-card + session-cumulative cross-field/cross-card filter
     single_lessons_passed: list[dict[str, Any]] = []
@@ -1593,7 +1743,9 @@ def build_stage_b_pipeline(
         },
         "sft_manifest": sft_manifest,
         "eval_pair_audit": {
-            "process_rm_eval_pairs": len(all_process_rm_pairs),
+            "process_rm_eval_pairs": len(active_new_pairs),
+            "preserved_quarantined_pairs": len(preserved_quarantined_pairs),
+            "resurrected_quarantined_blocked": resurrected_blocked_count,
             "selector_regression_pairs": len(all_selector_pairs),
             "zero_threshold_diagnostic_runs": zero_threshold_runs,
             "skipped_runs_by_reason": skipped_eval_pair_reasons,
@@ -1614,7 +1766,7 @@ def build_stage_b_pipeline(
         try:
             atomic_write_jsonl(l2_staging / "sft_samples.jsonl", sft_samples, mode=0o600, confined_root=l2_staging)
             atomic_write_json(l2_staging / "SFT_MANIFEST.json", sft_manifest, mode=0o600, confined_root=l2_staging)
-            atomic_write_jsonl(l2_staging / "eval_pairs.jsonl", all_process_rm_pairs, mode=0o600, confined_root=l2_staging)
+            atomic_write_jsonl(l2_staging / "eval_pairs.jsonl", merged_eval_pairs, mode=0o600, confined_root=l2_staging)
             atomic_write_json(l2_staging / "SELECTOR_REGRESSION.json", selector_reg, mode=0o600, confined_root=l2_staging)
             atomic_write_json(l2_staging / "RM_FREEZE_STATUS.json", rm_freeze, mode=0o600, confined_root=l2_staging)
             atomic_write_jsonl(

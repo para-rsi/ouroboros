@@ -59,7 +59,7 @@ from .common import (
 )
 from .note_synthesizer import resolve_llm_runtime_config
 from .pipeline import build_stage_b_pipeline
-from .receipts import inspect_run_receipts, resolve_resumed_from_chain
+from .receipts import inspect_darvin_receipts, inspect_run_receipts, resolve_resumed_from_chain
 from .redactor import (
     ChainRedactionContext,
     IndependentByteEntropyScanner,
@@ -80,7 +80,11 @@ from .sidecar import (
     discover_runs,
     run_sidecar_archive,
 )
-from .u_local import compute_external_receipt_fingerprint, run_u_local
+from .u_local import (
+    compute_external_receipt_fingerprint,
+    discover_protected_darvin_online_receipt,
+    run_u_local,
+)
 
 HOUSEKEEPER_STATUS_SCHEMA_VERSION = "stage-b-housekeeper-status-v1"
 CLEANUP_AUDIT_SCHEMA_VERSION = "stage-b-cleanup-audit-v1"
@@ -1560,8 +1564,20 @@ def evaluate_and_emit_ruler_alerts_for_run(
         except Exception:
             t0_promo = None
 
+    darvin_online_path = (
+        discover_protected_darvin_online_receipt(run_id, state_root=state_root)
+        if str(judge_doc.get("task") or "") == "darvin"
+        else None
+    )
     try:
-        receipt = inspect_run_receipts(run_id, state_root=state_root)
+        if str(judge_doc.get("task") or "") == "darvin":
+            receipt = inspect_darvin_receipts(
+                run_id,
+                state_root=state_root,
+                online_receipt_path=darvin_online_path,
+            )
+        else:
+            receipt = inspect_run_receipts(run_id, state_root=state_root)
     except Exception:
         receipt = {}
     try:
@@ -1632,6 +1648,8 @@ def evaluate_and_emit_ruler_alerts_for_run(
         fp = host_dir / fname
         if fp.is_file() and not fp.is_symlink():
             eval_receipts_paths.append(str(fp.resolve()))
+    if darvin_online_path is not None and darvin_online_path.is_file() and not darvin_online_path.is_symlink():
+        eval_receipts_paths.append(str(darvin_online_path.resolve()))
     for eid in sorted(anchors_by_eid):
         ep = host_dir / "eval" / f"{eid}.json"
         if ep.is_file() and not ep.is_symlink():
@@ -1750,9 +1768,17 @@ def _needs_late_receipt_reprojection(
     state_dir: Path,
     run_doc: dict[str, Any],
     judge_doc: dict[str, Any],
+    state_root: Path | None = None,
+    lane: str | None = None,
 ) -> tuple[bool, str]:
-    """Return (needs_reproject, current_receipt_digest) when a sealed run receives newer external receipts."""
-    fp = compute_external_receipt_fingerprint(state_dir, run_doc, judge_doc)
+    """Return (needs_reproject, current_receipt_digest) when a sealed run or its prior T0 receives newer external receipts."""
+    fp = compute_external_receipt_fingerprint(
+        state_dir,
+        run_doc,
+        judge_doc,
+        state_root=state_root,
+        lane=lane,
+    )
     u_report_path = Path(target_u_dir) / "U_REPORT.json"
     if not u_report_path.is_file() or u_report_path.is_symlink():
         return False, fp["digest"]
@@ -1962,8 +1988,10 @@ def run_housekeeper_tick(
                 if not sealed_ok:
                     continue
                 target_u_dir = eff_u_local_root / rec.run_id
+                u_report_p = target_u_dir / "U_REPORT.json"
+                has_existing_u_report = u_report_p.is_file() and not u_report_p.is_symlink()
                 already_scheme_a = (
-                    (target_u_dir / "U_REPORT.json").is_file()
+                    has_existing_u_report
                     and (target_u_dir / "TECH_MEMORY.json").is_file()
                     and (target_u_dir / "readonly_notes_bundle/BUNDLE_MANIFEST.json").is_file()
                 )
@@ -1971,19 +1999,38 @@ def run_housekeeper_tick(
                 isolated_reprojection = False
                 effective_out_dir = target_u_dir
                 reproj_rev: str | None = None
+                receipt_digest: str | None = None
 
-                if already_scheme_a:
+                if has_existing_u_report:
+                    try:
+                        existing_urep = read_json_object(u_report_p)
+                    except Exception:
+                        existing_urep = {}
+                    tm_sum = existing_urep.get("tech_memory_summary")
+                    tm_fallback_done = bool(
+                        isinstance(tm_sum, dict)
+                        and tm_sum.get("fallback_used") is True
+                        and tm_sum.get("mode_requested") == tech_memory_mode
+                    )
+                    already_complete = bool(already_scheme_a or tech_memory_mode == "off" or tm_fallback_done)
                     needs_reproj, receipt_digest = _needs_late_receipt_reprojection(
                         target_u_dir,
                         state_dir=state_dir,
                         run_doc=rdoc,
                         judge_doc=jdoc,
+                        state_root=state_root,
+                        lane=lane,
                     )
-                    if not needs_reproj:
+                    if already_complete and not needs_reproj:
                         alert_candidate_dirs.append((rec.run_id, target_u_dir))
                         continue
-                    is_reprojection = True
-                    reproj_rev = f"rev_{receipt_digest[:12]}"
+                    is_reprojection = bool(needs_reproj)
+                    reproj_rev = (
+                        f"rev_{receipt_digest[:12]}"
+                        if is_reprojection
+                        else f"rev_{receipt_digest[:12]}_{tech_memory_mode}"
+                    )
+                    # Item #193 P1 #4: Protect ANY existing target_u_dir (Host-only OR Scheme A) mounted by an active round!
                     if _is_u_local_dir_referenced_by_active_run(
                         rec.run_id,
                         target_u_dir,
@@ -1994,11 +2041,16 @@ def run_housekeeper_tick(
                     ):
                         isolated_reprojection = True
                         effective_out_dir = eff_u_local_root / "_reprojections" / rec.run_id / reproj_rev
-                        # Idempotent check: skip if this exact isolated revision was already projected!
+                        # Idempotent check: skip if this exact isolated revision was already projected (0 per-tick loop!)
                         iso_rep_p = effective_out_dir / "U_REPORT.json"
                         if iso_rep_p.is_file() and not iso_rep_p.is_symlink():
                             try:
-                                if read_json_object(iso_rep_p).get("external_receipt_digest") == receipt_digest:
+                                iso_doc = read_json_object(iso_rep_p)
+                                iso_tm = iso_doc.get("tech_memory_summary")
+                                iso_mode_ok = is_reprojection or (
+                                    isinstance(iso_tm, dict) and iso_tm.get("mode_requested") == tech_memory_mode
+                                )
+                                if iso_doc.get("external_receipt_digest") == receipt_digest and iso_mode_ok:
                                     alert_candidate_dirs.append((rec.run_id, effective_out_dir))
                                     continue
                             except Exception:
@@ -2018,6 +2070,8 @@ def run_housekeeper_tick(
                             if isolated_reprojection
                             else "would_reproject_late_receipt"
                         )
+                    elif isolated_reprojection:
+                        action_label = "would_upgrade_scheme_a_isolated"
                     else:
                         action_label = "would_run_scheme_a_u_local"
                     plan_entry: dict[str, Any] = {
@@ -2028,7 +2082,7 @@ def run_housekeeper_tick(
                     if reproj_rev is not None:
                         plan_entry["reprojection_rev"] = reproj_rev
                     u_local_runs_planned.append(plan_entry)
-                    if already_scheme_a:
+                    if has_existing_u_report:
                         alert_candidate_dirs.append((rec.run_id, target_u_dir))
                     continue
 
@@ -2038,11 +2092,17 @@ def run_housekeeper_tick(
                         llm_model=llm_model,
                         llm_timeout_sec=llm_timeout_sec,
                     )
+                    darvin_online_p = (
+                        discover_protected_darvin_online_receipt(rec.run_id, state_root=state_root)
+                        if str(jdoc.get("task") or "") == "darvin"
+                        else None
+                    )
                     urep = run_u_local(
                         rec.run_id,
                         output_dir=effective_out_dir,
                         state_root=state_root,
                         expected_lane=lane,
+                        darvin_online_receipt_path=darvin_online_p,
                         tech_memory_mode=tech_memory_mode,
                         llm_endpoint=eff_llm_endpoint,
                         llm_model=eff_llm_model,
@@ -2065,6 +2125,26 @@ def run_housekeeper_tick(
                         newly_updated_run_ids.append(rec.run_id)
                         if is_reprojection:
                             u_local_reprojected_count += 1
+                        # Item #193 P1 #2: Keep `_reprojections/<run_id>/LATEST.json` synchronized so Stage B L2 export
+                        # always reads the newest isolated re-projection (and clears stale pointer on in-place refresh).
+                        reproj_ptr = eff_u_local_root / "_reprojections" / rec.run_id / "LATEST.json"
+                        if isolated_reprojection and reproj_rev is not None:
+                            ensure_private_dir(reproj_ptr.parent, confined_root=eff_u_local_root)
+                            atomic_write_json(
+                                reproj_ptr,
+                                {
+                                    "schema": "stage-b-reprojection-latest-v1",
+                                    "run_id": rec.run_id,
+                                    "reprojection_rev": reproj_rev,
+                                    "external_receipt_digest": urep.get("external_receipt_digest") or receipt_digest,
+                                    "t0_promotion_action": urep.get("t0_promotion_action"),
+                                    "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                },
+                                mode=0o600,
+                                confined_root=reproj_ptr.parent,
+                            )
+                        elif not isolated_reprojection and reproj_ptr.is_file() and not reproj_ptr.is_symlink():
+                            reproj_ptr.unlink(missing_ok=True)
                         alert_candidate_dirs.append((rec.run_id, effective_out_dir))
                     else:
                         errors.append(
