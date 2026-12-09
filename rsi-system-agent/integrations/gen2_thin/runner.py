@@ -1,5 +1,6 @@
 """Watch one persistent Pi session and seal from Host-owned receipts."""
 
+import base64
 from contextlib import suppress
 from hashlib import sha256
 import inspect
@@ -11,6 +12,7 @@ import shlex
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from uuid import uuid4
@@ -20,6 +22,7 @@ from ._host import mask_sensitive_paths, read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
 from .executor import pi_extensions_sha256
+from .inbox import _read_notes_unlocked
 from .progress import ProgressTracker, delivery_passed, sanitize_line
 from .service import is_platform_job_terminal
 from .trajectory import assemble_trajectory
@@ -137,7 +140,9 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
     t0_dev_score = float(t0_raw) if (type(t0_raw) in (int, float) and isfinite(t0_raw)) else None
     t0_lb_raw = t0_verified_lb
     if t0_lb_raw is None and isinstance(t0, dict):
-        t0_lb_raw = t0.get("t0_verified_lb")
+        t0_lb_raw = t0.get("verified_lb")
+        if t0_lb_raw is None:
+            t0_lb_raw = t0.get("t0_verified_lb")
     t0_lb_score = float(t0_lb_raw) if (type(t0_lb_raw) in (int, float) and isfinite(t0_lb_raw)) else None
     explicit_vetos = {str(cid) for cid in (veto_candidate_ids or ()) if cid is not None}
 
@@ -923,6 +928,110 @@ class Runner:
             return "平台等待结束，状态：目标提交已达终态，详见 inbox 与 rsi status。"
         return "平台等待结束，状态：等待超时（目标提交仍在途），详见 inbox 与 rsi status。"
 
+    def _read_delivered_note_ids(self) -> set[str] | None:
+        if not self.scratch:
+            return None
+        delivered_path = Path(self.scratch) / "pi" / "delivered-notes.json"
+        if not getattr(self.docker, "ssh", None):
+            if not delivered_path.is_file():
+                return set()
+            try:
+                doc = json.loads(delivered_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                return set()
+            ids = doc.get("delivered_ids") if isinstance(doc, dict) else None
+            return {str(x) for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
+        quoted = shlex.quote(str(delivered_path))
+        try:
+            res = self.docker.read(("sh", "-c", f"if [ -f {quoted} ]; then cat {quoted}; else printf '__MISSING__'; fi"))
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if res.returncode != 0:
+            return None
+        raw = (res.stdout or "").strip()
+        if not raw or raw == "__MISSING__":
+            return set()
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return set()
+        ids = doc.get("delivered_ids") if isinstance(doc, dict) else None
+        return {str(x) for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
+
+    def _write_delivered_note_ids(self, ids: set[str]) -> bool:
+        if not self.scratch:
+            return False
+        pi_dir = Path(self.scratch) / "pi"
+        delivered_path = pi_dir / "delivered-notes.json"
+        payload = json.dumps(
+            {"delivered_ids": sorted(ids), "updated_at": round(time.time(), 3)},
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n"
+        if not getattr(self.docker, "ssh", None):
+            try:
+                pi_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=pi_dir, prefix=".delivered-notes-", delete=False
+                ) as fh:
+                    tmp = Path(fh.name)
+                    try:
+                        fh.write(payload)
+                        fh.flush()
+                        fh.close()
+                        tmp.chmod(0o644)
+                        tmp.replace(delivered_path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+        b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        tmp_remote = pi_dir / f".delivered-notes.{uuid4().hex[:8]}.tmp"
+        cmd = (
+            f"mkdir -p {shlex.quote(str(pi_dir))} && "
+            f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(str(tmp_remote))} && "
+            f"chmod 644 {shlex.quote(str(tmp_remote))} && "
+            f"mv {shlex.quote(str(tmp_remote))} {shlex.quote(str(delivered_path))}"
+        )
+        try:
+            res = self.docker.read(("sh", "-c", cmd))
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _build_platform_wait_wakeup_prompt(self, wake_reason: str) -> str:
+        """Build one positional wakeup prompt and pre-mark pending inbox notes delivered to avoid Pi session_start collision."""
+        base = (
+            "平台等待结束，状态：目标提交已达终态。"
+            if wake_reason == "platform_settled"
+            else "平台等待结束，状态：等待超时（目标提交仍在途）。"
+        )
+        notes_jsonl = Path(self.host.run) / "inbox" / "notes.jsonl"
+        notes = _read_notes_unlocked(notes_jsonl)
+        if not notes:
+            return self._platform_wait_wakeup_prompt(wake_reason)
+        delivered = self._read_delivered_note_ids()
+        if delivered is None:
+            return self._platform_wait_wakeup_prompt(wake_reason)
+        undelivered = [
+            row for row in notes
+            if isinstance(row.get("note_id"), str) and row["note_id"] and row["note_id"] not in delivered
+        ]
+        if not undelivered:
+            return self._platform_wait_wakeup_prompt(wake_reason)
+        merged = set(delivered) | {str(row["note_id"]) for row in undelivered}
+        if not self._write_delivered_note_ids(merged):
+            return self._platform_wait_wakeup_prompt(wake_reason)
+        lines = [base, "等待期间新增 inbox 客观回执："]
+        for row in undelivered:
+            nid = str(row["note_id"])
+            sender = sanitize_line(str(row.get("sender") or "owner"), max_len=32)
+            text = sanitize_line(str(row.get("text") or ""), max_len=240)
+            lines.append(f"- [{nid} ({sender})] {text}")
+        lines.append("详见 `rsi inbox` 与 `rsi status`。")
+        return "\n".join(lines)
+
     def _wait_platform_pause(self, wait_spec: dict) -> tuple[bool, str]:
         spec = dict(wait_spec)
         effective_until = min(float(spec["until"]), float(self.host.deadline))
@@ -1183,7 +1292,7 @@ class Runner:
                         done, pw_reason = self._wait_platform_pause(pw_spec)
                         if done:
                             forced_session_file = pw_spec.get("session_file")
-                            next_prompt = self._platform_wait_wakeup_prompt(pw_reason)
+                            next_prompt = self._build_platform_wait_wakeup_prompt(pw_reason)
                             resume = bool(forced_session_file or self._find_session_file())
                         else:
                             if pw_reason in ("owner_stop_requested", "research_deadline"):
@@ -1239,9 +1348,18 @@ class Runner:
                         reason, actions = self.watch()
                     if self._is_stop_requested():
                         reason = "owner_stop_requested"
-                    if reason == "reattach" and actions.get("platform_wait"):
-                        self._wait_pi_turn_flush_before_platform_wait()
-                        actions["platform_wait"] = self._lock_platform_wait_session_file(dict(actions["platform_wait"]))
+                    if reason == "reattach":
+                        if actions.get("help"):
+                            rid, until = actions["help"]
+                            self.persist(blocking_help={"id": rid, "expires": float(until)})
+                        if "gpu" in actions:
+                            request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
+                            self.persist(gpu_request=request)
+                        if actions.get("platform_wait"):
+                            self._wait_pi_turn_flush_before_platform_wait()
+                            actions["platform_wait"] = self._lock_platform_wait_session_file(dict(actions["platform_wait"]))
+                    elif reason == "subscription_pause" and actions.get("quota") is not None:
+                        self.persist(quota_pause_until=float(actions["quota"]))
                     if not self.stop(reason):
                         recovery_detail: str | None = None
                         recovery_trigger: str | None = None
@@ -1250,7 +1368,7 @@ class Runner:
                                 recovery_detail = str(actions.get("detail") or "tunnel_process_down")
                                 recovery_trigger = str(actions.get("trigger") or "control_tunnel_lost")
                             elif (
-                                reason == "native_crashed"
+                                reason in ("native_crashed", "reattach", "subscription_pause")
                                 and getattr(self.docker, "ssh", None)
                                 and self.rebuild_sockets is not None
                             ):
@@ -1330,7 +1448,7 @@ class Runner:
                             done, pw_reason = self._wait_platform_pause(pw_spec)
                             if done:
                                 forced_session_file = pw_spec.get("session_file")
-                                next_prompt = self._platform_wait_wakeup_prompt(pw_reason)
+                                next_prompt = self._build_platform_wait_wakeup_prompt(pw_reason)
                             else:
                                 request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
                                 self.persist(gpu_request=request)

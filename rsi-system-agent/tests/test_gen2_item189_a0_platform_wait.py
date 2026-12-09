@@ -730,6 +730,9 @@ class _FakeLedger:
         lease["container_id"] = cid
 
     def release_container(self, lease, inspect_fn, reason=""):
+        state = inspect_fn(lease.get("container_id"))
+        if state not in ("not_running", "removed"):
+            return False
         self.released.append((lease.get("container_id"), reason))
         return True
 
@@ -887,12 +890,17 @@ def test_pillar4_runner_platform_wait_settle_exact_session_lock_and_no_double_in
     assert "--session" in second_cmd
     sess_arg = second_cmd[second_cmd.index("--session") + 1]
     assert sess_arg == "/work/.pi/sessions/2026-12-09_sess-orig.jsonl"
-    # Concise single-sentence wakeup prompt (does NOT duplicate public_score=0.538 already in inbox!)
+    # F2: delivered-notes.json pre-marked BEFORE restart so async-runtime.ts session_start will not collide with positional prompt
+    delivered_file = runner.scratch / "pi" / "delivered-notes.json"
+    assert delivered_file.is_file()
+    delivered_doc = json.loads(delivered_file.read_text(encoding="utf-8"))
+    assert "note-0001" in delivered_doc["delivered_ids"]
+    # Single positional wakeup prompt delivers the objective receipt ONCE (zero session_start collision)
     wakeup_prompt = second_cmd[-1]
-    assert "平台等待结束" in wakeup_prompt and "inbox" in wakeup_prompt
-    assert "0.538" not in wakeup_prompt
-    # Inbox holds the single objective receipt
-    notes = host.inbox.list_notes(include_all=True)["notes"]
+    assert "平台等待结束" in wakeup_prompt and "rsi inbox" in wakeup_prompt
+    assert "note-0001" in wakeup_prompt and "public_score=0.538" in wakeup_prompt
+    # Inbox retains the unread original note for `rsi inbox` auditability
+    notes = host.inbox.list_notes(include_all=False)["notes"]
     assert len(notes) == 1 and "public_score=0.538" in notes[0]["text"]
     # Persisted platform_wait cleared after wakeup
     saved = read_object(priv_dir / "RUN.json", "run state")
@@ -1015,3 +1023,261 @@ def test_pillar4_runner_platform_wait_timeout_owner_stop_and_ssh_recovery(tmp_pa
     runner_u.run(t0_u)
     assert len(docker_u.created) == 1
     assert read_object(priv_u / "RUN.json", "run state")["research_stop"] == "control_tunnel_lost"
+
+
+# ---------------------------------------------------------------------------
+# 5. F1–F4 P1 regression tests (Codex review triage fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_f1_verified_t0_lb_wired_through_gen2_run_runner_and_closeout(tmp_path):
+    # _resolve_verified_t0_lb reads structured verified_t0_lb and respects isolated_clean_seed
+    binding_with_lb = SimpleNamespace(task=SimpleNamespace(verified_t0_lb=0.529), schema=SimpleNamespace(document={}))
+    assert gen2_run._resolve_verified_t0_lb(binding_with_lb, isolated_clean_seed=False) == pytest.approx(0.529)
+    assert gen2_run._resolve_verified_t0_lb(binding_with_lb, isolated_clean_seed=True) is None
+    binding_no_lb = SimpleNamespace(task=SimpleNamespace(verified_t0_lb=None), schema=SimpleNamespace(document={}))
+    assert gen2_run._resolve_verified_t0_lb(binding_no_lb, isolated_clean_seed=False) is None
+
+    # End-to-end: t0 carrying verified_lb=0.529 auto-vetoes #3 (LB=0.271) in BOTH Runner.run() AND closeout_platform()
+    priv = tmp_path / "f1_priv"
+    run_dir = tmp_path / "f1_run"
+    (priv / "host").mkdir(parents=True)
+    (run_dir / "work/.pi/sessions").mkdir(parents=True)
+    ensure_inbox_dir(run_dir)
+    now = time.time()
+    t0 = {
+        "id": "t0-10p-gold-v1",
+        "dev_score": 0.391568705,
+        "verified_lb": 0.529,
+        "identity": {"sha256": "sha-t0"},
+        "delivery": {"baseline": "frozen_t0"},
+    }
+    rows = [
+        {"id": "cand-1", "state": "scored", "dev_score": 0.497387583, "proxy_score": None,
+         "identity": {"sha256": "sha-1"}, "delivery": {"delivery_ready": True}},
+        {"id": "cand-3", "state": "scored", "dev_score": 0.465514268, "proxy_score": None,
+         "identity": {"sha256": "sha-3"}, "delivery": {"delivery_ready": True}},
+    ]
+    pub = {
+        "cand-3": {"public_lb_verified": {"score": 0.271, "ref": "59582141"}, "public_lb_pending": []},
+        "cand-1": {"public_lb_verified": None, "public_lb_pending": [{"id": "j1", "ref": "59582676", "phase": "score_wait"}]},
+    }
+    write_object(priv / "RUN.json", {
+        "run_id": run_dir.name, "run_path": str(run_dir), "host": "gpu16", "session_id": "s-f1",
+        "research_end": now + 3600, "submission_end": now + 4200, "direction": 1,
+        "box_stopped": True, "phase": "starting", "t0": t0,
+    })
+    evals = _make_stub_evals(rows)
+    submit = _make_stub_submit(jobs=[], public_results_map=pub)
+    host = Host(run_dir, priv, evals, submit, SimpleNamespace(mounts=lambda: {}),
+                now + 3600, 1, submission_end=now + 4200, early_finish="allow",
+                gpu_runner=_make_stub_gpu_runner())
+    docker = _FakeDocker(run_dir / "work")
+    pi = Pi("gpt-6.2-astra", "openai-responses", 200000, 16384)
+    args = SimpleNamespace(gpu=False, gpus=0, gpu_index=None, gpu_indices=None, owner_pid=1234,
+                           limits=None, crash_limit=1, final_slots=2, gpu_borrow_mode="dedicated")
+    runner = Runner(host, docker, "kaggle", pi, tmp_path / "socks", lambda: True, args, {})
+
+    def _watch_finish():
+        host.request_finish("done")
+        return "native_finished", {}
+
+    runner.watch = _watch_finish
+    seal_runner = runner.run(t0)
+    # Runner seal MUST NOT place #3 (LB 0.271 < T0 0.529) into Seat 2!
+    assert seal_runner["refs"] == ["cand-1", "t0-10p-gold-v1"]
+    assert seal_runner["t0_verified_lb"] == pytest.approx(0.529)
+    assert [v["candidate_id"] for v in seal_runner["vetoed_candidates"]] == ["cand-3"]
+
+    # closeout_platform() also respects t0["verified_lb"] automatically even without explicit kwarg
+    class _StubCloseoutBridge:
+        def __init__(self):
+            self.host = priv / "host"
+            self.policy = SimpleNamespace(selected_account="maqiancheng93", accounts={"maqiancheng93": "test"})
+            self.task = SimpleNamespace(competition="demo-comp")
+
+        def submission_status(self):
+            return {"items": []}
+
+        def public_results(self):
+            return pub
+
+        def confirm_final(self):
+            pass
+
+    seal_closeout, _ = closeout_platform(
+        host,
+        _StubCloseoutBridge(),
+        submit,
+        t0,
+        "kaggle",
+        final_slots=2,
+        submission_end=now + 4200,
+        allow_test_account_final=False,
+        mid_readback_budget_sec=0.0,
+        poll_interval=0.0,
+        sleep=lambda _s: None,
+    )
+    assert seal_closeout["refs"] == ["cand-1", "t0-10p-gold-v1"]
+    assert [v["candidate_id"] for v in seal_closeout["vetoed_candidates"]] == ["cand-3"]
+
+
+def test_f2_cold_resume_delivered_notes_sync_idempotent_and_remote_ssh(tmp_path):
+    jobs = [{"id": "j-f2", "candidate_id": "cand-1", "action": "mid", "phase": "accepted", "stage": "score_wait", "ref": "555"}]
+    runner, host, _, _, _, _, run_dir, _ = _build_runner_harness(tmp_path / "local_f2", jobs=jobs)
+    runner.scratch = tmp_path / "local_f2" / "scratch"
+    runner.scratch.mkdir(parents=True, exist_ok=True)
+
+    # First terminal note -> pre-marked in delivered-notes.json and embedded ONCE in prompt
+    host.notify_platform_terminal({
+        "submission_id": "p-f2",
+        "candidate_id": "cand-1",
+        "ref": "555",
+        "account": "maqiancheng93",
+        "action": "mid",
+        "phase": "scored",
+        "public_score": 0.612,
+    })
+    prompt1 = runner._build_platform_wait_wakeup_prompt("platform_settled")
+    assert "note-0001" in prompt1 and "public_score=0.612" in prompt1
+    delivered = json.loads((runner.scratch / "pi" / "delivered-notes.json").read_text(encoding="utf-8"))
+    assert delivered["delivered_ids"] == ["note-0001"]
+
+    # Second call with no new notes -> does NOT re-embed note-0001
+    prompt2 = runner._build_platform_wait_wakeup_prompt("platform_settled")
+    assert "note-0001" not in prompt2
+    assert "public_score=0.612" not in prompt2
+
+    # Remote SSH read/write round-trip via docker.read()
+    remote_root = tmp_path / "remote_f2" / "scratch"
+    runner_ssh, host_ssh, docker_ssh, _, _, _, _, _ = _build_runner_harness(tmp_path / "remote_f2", jobs=jobs, ssh="fake-ssh")
+    runner_ssh.scratch = remote_root
+
+    import subprocess as _sp
+    docker_ssh.read = lambda cmd, timeout=None: _sp.run(cmd, capture_output=True, text=True, check=False)
+    host_ssh.notify_platform_terminal({
+        "submission_id": "p-ssh",
+        "candidate_id": "cand-1",
+        "ref": "556",
+        "account": "maqiancheng93",
+        "action": "mid",
+        "phase": "scored",
+        "public_score": 0.625,
+    })
+    prompt_ssh = runner_ssh._build_platform_wait_wakeup_prompt("platform_settled")
+    assert "note-0001" in prompt_ssh and "public_score=0.625" in prompt_ssh
+    assert json.loads((remote_root / "pi" / "delivered-notes.json").read_text(encoding="utf-8"))["delivered_ids"] == ["note-0001"]
+
+
+def test_f3_unforwarded_final_intent_rejected_by_platform_wait(tmp_path):
+    run_dir = tmp_path / "run_f3"
+    priv_dir = tmp_path / "priv_f3"
+    (run_dir / "work").mkdir(parents=True)
+    priv_dir.mkdir(parents=True)
+    ensure_inbox_dir(run_dir)
+    now = 1_800_000_000.0
+
+    # Pre-seal unforwarded final intent (queued, no platform_job_id, no ref) MUST NOT be treated as active
+    unforwarded_final = {"id": "intent-final-1", "candidate_id": "cand-1", "action": "final", "phase": "queued"}
+    forwarded_final = {"id": "intent-final-2", "platform_job_id": "p-final-2", "candidate_id": "cand-1", "action": "final", "phase": "forwarded"}
+    queued_mid = {"id": "intent-mid-1", "candidate_id": "cand-1", "action": "mid", "phase": "queued"}
+    assert is_platform_job_active(unforwarded_final) is False
+    assert is_platform_job_active(forwarded_final) is True
+    assert is_platform_job_active(queued_mid) is True
+
+    submit = _make_stub_submit(jobs=[unforwarded_final])
+    host = Host(
+        run_dir, priv_dir, _make_stub_evals(), submit, SimpleNamespace(mounts=lambda: {}),
+        now + 3600.0, 1, submission_end=now + 4200.0, clock=lambda: now,
+        gpu_runner=_make_stub_gpu_runner(),
+    )
+    res = host.dispatch("platform.wait", {})
+    assert res["ok"] is False
+    assert res["error_code"] == "no_active_platform_submission"
+
+    # Once a real mid intent exists alongside unforwarded final, platform.wait binds ONLY the real mid job
+    submit.state["jobs"] = [unforwarded_final, queued_mid]
+    res2 = host.dispatch("platform.wait", {})
+    assert res2["ok"] is True
+    assert res2["job_ids"] == ["intent-mid-1"]
+
+
+def test_f4_reattach_platform_wait_stop_ssh_255_recovers_and_resumes_wait(tmp_path):
+    tunnel_state = {"up": True, "rebuilds": 0, "stop_calls": 0}
+    jobs = [{"id": "j-f4", "platform_job_id": "p-f4", "candidate_id": "cand-1", "action": "mid", "phase": "accepted", "stage": "score_wait", "ref": "9994"}]
+
+    def _rebuild(timeout=None):
+        tunnel_state["rebuilds"] += 1
+        tunnel_state["up"] = True
+        rebuilt_dir = tmp_path / "f4" / f"sockets-{tunnel_state['rebuilds']}"
+        rebuilt_dir.mkdir(parents=True, exist_ok=True)
+        return rebuilt_dir
+
+    runner, host, docker, ledger, submit, t0, run_dir, priv_dir = _build_runner_harness(
+        tmp_path / "f4",
+        jobs=jobs,
+        tunnel_up=lambda: tunnel_state["up"],
+        rebuild_sockets=_rebuild,
+        ssh="fake-ssh",
+    )
+    runner._tunnel_rebuild_retry_delays = (0.0,)
+
+    orig_stop = docker.stop
+
+    def _flaky_stop(cid):
+        tunnel_state["stop_calls"] += 1
+        if tunnel_state["stop_calls"] == 1:
+            # Simulate remote SSH 255 failure right when stopping container for reattach/platform_wait!
+            tunnel_state["up"] = False
+            return "unknown"
+        return orig_stop(cid)
+
+    docker.stop = _flaky_stop
+    watch_calls = {"n": 0}
+    wait_calls = {"n": 0}
+    orig_wait = runner._wait_platform_pause
+
+    def _watch():
+        watch_calls["n"] += 1
+        if watch_calls["n"] == 1:
+            res = host.dispatch("platform.wait", {"mode": "any", "timeout_seconds": 300})
+            assert res["ok"] is True
+            return "reattach", host.action()
+        host.request_finish("done_after_f4_recovery")
+        return "native_finished", {}
+
+    def _spy_wait(spec):
+        wait_calls["n"] += 1
+        # Confirm old container was cleanly stopped & lease released BEFORE wait started
+        assert host.container is None and host.lease is None
+        assert len(ledger.released) == 1
+        host.notify_platform_terminal({
+            "submission_id": "p-f4",
+            "candidate_id": "cand-1",
+            "ref": "9994",
+            "account": "maqiancheng93",
+            "action": "mid",
+            "phase": "scored",
+            "public_score": 0.577,
+        })
+        submit.state["jobs"][0]["phase"] = "scored"
+        submit.state["jobs"][0]["stage"] = "scored"
+        submit.state["jobs"][0]["public_score"] = 0.577
+        return orig_wait(spec)
+
+    runner.watch = _watch
+    runner._wait_platform_pause = _spy_wait
+    seal = runner.run(t0)
+
+    assert seal["refs"] == ["cand-1"]
+    assert tunnel_state["stop_calls"] == 3  # 1st failed (SSH 255), 2nd succeeded after rebuild, 3rd final teardown
+    assert tunnel_state["rebuilds"] == 1
+    assert wait_calls["n"] == 1
+    assert len(docker.created) == 2
+    assert "/work/.pi/sessions/2026-12-09_sess-orig.jsonl" in docker.created[1]["command"]
+    assert "public_score=0.577" in docker.created[1]["command"][-1]
+    saved = read_object(priv_dir / "RUN.json", "run state")
+    assert saved["phase"] == "sealed"
+    assert saved["research_stop"] == "agent_finished"
+    assert saved.get("platform_wait") is None
+

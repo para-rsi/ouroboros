@@ -462,6 +462,25 @@ def _finalize_outer_container_cleanup(
     return None
 
 
+def _resolve_verified_t0_lb(binding, *, isolated_clean_seed: bool) -> float | None:
+    """Resolve an optional verified T0 Public LB baseline from structured task metadata (never fabricated)."""
+    if isolated_clean_seed or binding is None:
+        return None
+    task = getattr(binding, "task", None)
+    candidates = [
+        getattr(task, "verified_t0_lb", None),
+        getattr(task, "t0_verified_lb", None),
+        getattr(task, "baseline_public_lb", None),
+    ]
+    schema_doc = getattr(getattr(binding, "schema", None), "document", None)
+    if isinstance(schema_doc, dict):
+        candidates.extend((schema_doc.get("t0_verified_lb"), schema_doc.get("verified_t0_lb")))
+    for val in candidates:
+        if type(val) in (int, float) and math.isfinite(val):
+            return float(val)
+    return None
+
+
 def _build_platform_policy(
     *,
     has_platform: bool,
@@ -2642,12 +2661,14 @@ def _run_impl(args, *, stop_event: Event):
                           submission_end=submission_end, eval_intake_margin=args.eval_intake_margin)
         stack.callback(evals.close)
         isolated_clean_seed = bool(getattr(args, "_isolated_clean_seed", False))
+        t0_verified_lb = _resolve_verified_t0_lb(binding, isolated_clean_seed=isolated_clean_seed)
         evaluation_anchor = (
             {
                 "anchor_kind": "frozen_t0_reference",
                 "t0_source_path": str(binding.t0.resolve()),
                 "t0_entry": binding.task.t0_entry,
                 "t0_dev_score": binding.task.verified_t0_dev_score,
+                "t0_verified_lb": t0_verified_lb,
                 "work_startpoint_isolated": isolated_clean_seed,
             }
             if binding is not None
@@ -2666,6 +2687,8 @@ def _run_impl(args, *, stop_event: Event):
                 artifact_role="clean_greenfield_seed" if isolated_clean_seed else "frozen_t0_baseline",
                 is_clean_greenfield_seed=isolated_clean_seed,
             )
+            if t0_verified_lb is not None:
+                t0["verified_lb"] = t0_verified_lb
             if evaluation_anchor is not None:
                 t0["evaluation_anchor"] = evaluation_anchor
             write_object(state_path, dict(run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
@@ -2682,6 +2705,8 @@ def _run_impl(args, *, stop_event: Event):
             t0 = existing["t0"]
             if t0.get("dev_score") is None and t0_dev_score is not None:
                 t0 = {**t0, "dev_score": t0_dev_score}
+            if t0.get("verified_lb") is None and t0_verified_lb is not None:
+                t0 = {**t0, "verified_lb": t0_verified_lb}
         bridge = None
         allow_test_account_final = False
         sub_ban_reason = _contract_forbids_platform_submission(
@@ -2894,6 +2919,7 @@ def _run_impl(args, *, stop_event: Event):
                     submission_end=submission_end,
                     allow_test_account_final=allow_test_account_final,
                     stop_event=stop_event,
+                    t0_verified_lb=t0.get("verified_lb"),
                 )
             if args.dry_run and result["reason"].startswith("t0_fallback"):
                 raise RuntimeError("Traffic Docker fixture did not deliver a candidate")

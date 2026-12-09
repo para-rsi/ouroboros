@@ -50,7 +50,16 @@ def is_platform_job_active(job: dict) -> bool:
     has_identity = bool(job.get("id") or job.get("platform_job_id") or job.get("ref"))
     if not has_identity:
         return False
-    return not is_platform_job_terminal(job)
+    if is_platform_job_terminal(job):
+        return False
+    action = str(job.get("action") or "").strip().lower()
+    phase = str(job.get("phase") or "").strip().lower()
+    stage = str(job.get("stage") or "").strip().lower()
+    has_platform_binding = bool(job.get("platform_job_id") or job.get("ref"))
+    # Pre-seal local `final` intents are never forwarded until FINAL_SELECTION_RECEIPT.json exists.
+    if action == "final" and not has_platform_binding and (phase == "queued" or (not phase and not stage)):
+        return False
+    return True
 
 
 def _utc_log_stamp(ts: float | None = None) -> str:

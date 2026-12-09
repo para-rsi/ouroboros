@@ -183,6 +183,7 @@ class KaggleTask:
     inference_budget_sec: float | None = None
     direct_zip: dict | None = None
     t0_dev_score: float | None = None
+    t0_verified_lb: float | None = None
     platform_submissions_disabled: bool = False
     online_submit_allowed: bool | None = None
     enable_platform: bool | None = None
@@ -213,9 +214,17 @@ class KaggleTask:
             require(isinstance(self.platform_submissions_disabled_reason, str), 'platform_submissions_disabled_reason must be a string')
         if self.t0_dev_score is not None:
             require(type(self.t0_dev_score) in (int, float) and isfinite(self.t0_dev_score), 'invalid t0_dev_score')
+        if self.t0_verified_lb is not None:
+            require(type(self.t0_verified_lb) in (int, float) and isfinite(self.t0_verified_lb), 'invalid t0_verified_lb')
         if isinstance(self.direct_zip, dict) and self.direct_zip.get('t0_dev_score') is not None:
             raw_t0 = self.direct_zip['t0_dev_score']
             require(type(raw_t0) in (int, float) and isfinite(raw_t0), 'invalid direct_zip t0_dev_score')
+        if isinstance(self.direct_zip, dict) and self.direct_zip.get('t0_verified_lb') is not None:
+            raw_lb = self.direct_zip['t0_verified_lb']
+            require(type(raw_lb) in (int, float) and isfinite(raw_lb), 'invalid direct_zip t0_verified_lb')
+        if isinstance(self.type_c, dict) and self.type_c.get('t0_verified_lb') is not None:
+            raw_lb = self.type_c['t0_verified_lb']
+            require(type(raw_lb) in (int, float) and isfinite(raw_lb), 'invalid type_c t0_verified_lb')
         if self.type != 'direct_zip':
             require(isinstance(self.fixed_split, str) and bool(self.fixed_split.strip()),
                     'fixed split is required for csv and type_c tasks')
@@ -231,6 +240,17 @@ class KaggleTask:
         val = self.t0_dev_score
         if val is None and isinstance(self.direct_zip, dict):
             val = self.direct_zip.get('t0_dev_score')
+        if val is None:
+            return None
+        return float(val)
+
+    @property
+    def verified_t0_lb(self) -> float | None:
+        val = self.t0_verified_lb
+        if val is None and isinstance(self.direct_zip, dict):
+            val = self.direct_zip.get('t0_verified_lb')
+        if val is None and isinstance(self.type_c, dict):
+            val = self.type_c.get('t0_verified_lb')
         if val is None:
             return None
         return float(val)
