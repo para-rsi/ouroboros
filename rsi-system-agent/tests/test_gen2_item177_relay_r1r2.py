@@ -496,3 +496,494 @@ def test_v5_r2_fail_closed_on_model_spoof_invalid_usage_and_incomplete_stream(tm
         _raw_unix_request(sock_inc, "POST", "/v1/responses", req)
         assert b_inc.status()["unknown"] > 0.0
         assert b_inc.status()["spent"] == 0.0
+
+
+# ==============================================================================
+# Step 1E — Codex Review Closures (P1-1..P1-5, P2-1..P2-4, P3)
+# ==============================================================================
+
+
+class _HeaderedSSEResp(_ScriptedSSEResp):
+    def __init__(self, chunks: list[bytes], *, status: int = 200, extra_headers: dict[str, str] | None = None):
+        super().__init__(chunks, status=status)
+        self._extra_headers = {k.lower(): v for k, v in (extra_headers or {}).items()}
+
+    def getheader(self, name, default=None):
+        low = name.lower()
+        if low in self._extra_headers:
+            return self._extra_headers[low]
+        return super().getheader(name, default)
+
+
+class _FactoryTx:
+    key = "sk-test-factory"
+
+    def __init__(self, factories):
+        self._factories = list(factories)
+        self.calls = 0
+
+    def request(self, endpoint, body, session, timeout):
+        idx = min(self.calls, len(self._factories) - 1)
+        self.calls += 1
+        return SimpleNamespace(close=lambda: None), self._factories[idx]()
+
+
+def test_step1e_p1_1_invalid_cache_and_missing_messages_delta_output_fail_closed(tmp_path):
+    """P1-1: Invalid cache fields are never silently dropped; Anthropic missing/invalid message_delta output_tokens never falls back to 1."""
+    pricing_doc = {
+        "model": "gpt-6.2-sol",
+        "context_window": 200000,
+        "max_output_tokens": 4096,
+        "input_per_million": "1.25",
+        "output_per_million": "10.00",
+    }
+    req_resp = {"model": "gpt-6.2-sol", "stream": True, "input": "x" * 4000, "max_output_tokens": 1000}
+
+    # Case A: OpenAI Responses with negative/bool/string cached_tokens -> fail-closed unknown, completed withheld
+    for bad_cache in (-5, True, "bad"):
+        b = RequestBudget(
+            tmp_path / f"p11_cache_{bad_cache}.sqlite", f"p11-c-{bad_cache}", time.time() + 600,
+            account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+            max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+        )
+        sse_bad_cache = [
+            b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","model":"gpt-6.2-sol"}}\n\n',
+            (
+                b'event: response.completed\ndata: '
+                + json.dumps({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "r1",
+                        "model": "gpt-6.2-sol",
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 50,
+                            "input_tokens_details": {"cached_tokens": bad_cache},
+                        },
+                    },
+                }).encode("utf-8")
+                + b'\n\n'
+            ),
+        ]
+        sock = tmp_path / f"p11_c_{bad_cache}.sock"
+        with serve(ModelRelay(sock, _ScriptedTx([sse_bad_cache]), tmp_path / f"p11_c_{bad_cache}.jsonl", budget=b, endpoint="/v1/responses", retries=0)):
+            _, _, body = _raw_unix_request(sock, "POST", "/v1/responses", req_resp)
+            assert b"response.completed" not in body
+            assert b.status()["terminal"] == "route_mismatch"
+            assert b.status()["spent"] == 0.0
+            assert b.status()["unknown"] > 0.0
+
+    # Case B: Anthropic Messages with missing output_tokens in message_delta, invalid output_tokens, or missing message_delta entirely
+    msg_pricing = {
+        "model": "claude-opus-5-5",
+        "context_window": 200000,
+        "max_output_tokens": 4096,
+        "input_per_million": "1.00",
+        "output_per_million": "10.00",
+    }
+    req_msg = {
+        "model": "claude-opus-5-5",
+        "stream": True,
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    msg_start = (
+        b'event: message_start\n'
+        b'data: {"type":"message_start","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":1}}}\n\n'
+    )
+    msg_stop = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    bad_streams = [
+        ("missing_delta", [msg_start, msg_stop]),
+        ("delta_no_output", [msg_start, b'event: message_delta\ndata: {"type":"message_delta","usage":{}}\n\n', msg_stop]),
+        ("delta_bool_output", [msg_start, b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":true}}\n\n', msg_stop]),
+        ("delta_neg_output", [msg_start, b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":-3}}\n\n', msg_stop]),
+    ]
+    for label, chunks in bad_streams:
+        b = RequestBudget(
+            tmp_path / f"p11_{label}.sqlite", f"p11-{label}", time.time() + 600,
+            account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+            max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=msg_pricing,
+        )
+        sock = tmp_path / f"p11_{label}.sock"
+        with serve(ModelRelay(sock, _ScriptedTx([chunks]), tmp_path / f"p11_{label}.jsonl", budget=b, endpoint="/v1/messages", retries=0)):
+            _, _, body = _raw_unix_request(sock, "POST", "/v1/messages", req_msg)
+            assert b"message_stop" not in body, label
+            assert b.status()["spent"] == 0.0, label
+            assert b.status()["unknown"] > 0.0, label
+            assert b.status()["terminal"] == "route_mismatch", label
+
+
+def test_step1e_p1_2_generated_output_without_usage_never_settles_zero_or_refunds_alt_worker(tmp_path):
+    """P1-2: Once upstream emits output/generation events, missing usage holds unknown (not $0) and never refunds alt_worker."""
+    pricing_doc = {
+        "model": "gpt-6.2-sol",
+        "context_window": 200000,
+        "max_output_tokens": 4096,
+        "input_per_million": "1.25",
+        "output_per_million": "10.00",
+    }
+    alt_pricing = Pricing(
+        model="claude-opus-5-5",
+        context_window=200000,
+        max_output_tokens=4096,
+        input_per_million="1.00",
+        output_per_million="10.00",
+        accepted_models=("claude-opus-5-5",),
+    )
+    budget = RequestBudget(
+        tmp_path / "p12.sqlite", "p12-run", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+        alt_worker_account="alt-gw", alt_worker_account_max_cost_usd="5.00", alt_worker_model="claude-opus-5-5",
+    )
+    # Main emits output delta without model/usage then drops
+    main_gen_drop = [
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial work"}\n\n',
+    ]
+    # Alt-worker emits content_block_delta without model/usage then drops
+    alt_gen_drop = [
+        b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}\n\n',
+    ]
+    sock = tmp_path / "p12.sock"
+    relay = ModelRelay(
+        sock,
+        _ScriptedTx([main_gen_drop]),
+        tmp_path / "p12.jsonl",
+        budget=budget,
+        endpoint="/v1/responses",
+        retries=0,
+        model_gateways={
+            "claude-opus-5-5": ModelGatewayRoute(
+                transport=_ScriptedTx([alt_gen_drop]),
+                pricing=alt_pricing,
+                account="alt-gw",
+                endpoint="/v1/messages",
+                caller_scope="director_only",
+                max_calls_per_run=3,
+                max_concurrent_calls=1,
+                max_transient_refunds=2,
+                non_terminal_on_failure=True,
+                is_alt_worker=True,
+            )
+        },
+    )
+    with serve(relay):
+        # 1. Main route generated output without usage -> 502 upstream_disconnected, unknown > 0 (NOT $0!)
+        st_m, _, _ = _raw_unix_request(
+            sock, "POST", "/v1/responses", {"model": "gpt-6.2-sol", "stream": True, "input": "hi", "max_output_tokens": 512}
+        )
+        assert st_m == 502
+        b1 = budget.status()
+        assert b1["spent"] == 0.0
+        assert b1["unknown"] > 0.0
+
+        # 2. Alt-worker generated output without usage -> 503 alt_worker_unavailable, NOT refunded, unknown increased!
+        conn = UnixHTTPConnection(sock, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/v1/messages",
+                json.dumps({"model": "claude-opus-5-5", "stream": True, "max_tokens": 512, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                {"Content-Type": "application/json", "X-RSI-Caller-Role": "director", "X-RSI-Alt-Session-Id": "sub-p12:r1"},
+            )
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 503
+        finally:
+            conn.close()
+        assert relay.route_call_counts()["claude-opus-5-5"] == 1
+        assert relay.route_transient_refund_counts().get("claude-opus-5-5", 0) == 0
+        assert budget.status()["unknown"] > b1["unknown"]
+
+
+def test_step1e_p1_3_missing_sse_delimiter_and_content_length_short_read_fail_closed(tmp_path):
+    """P1-3: Unterminated SSE tail (missing \\n\\n) and HTTP Content-Length short read never settle."""
+    pricing_doc = {
+        "model": "gpt-6.2-sol",
+        "context_window": 200000,
+        "max_output_tokens": 4096,
+        "input_per_million": "1.25",
+        "output_per_million": "10.00",
+    }
+    req = {"model": "gpt-6.2-sol", "stream": True, "input": "x" * 2000, "max_output_tokens": 512}
+
+    # Case A: Missing trailing \n\n on response.completed
+    b_delim = RequestBudget(
+        tmp_path / "p13_delim.sqlite", "p13-delim", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+    )
+    no_delim = [
+        b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","model":"gpt-6.2-sol"}}\n\n',
+        b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-sol","usage":{"input_tokens":50,"output_tokens":20}}}',
+    ]
+    sock_d = tmp_path / "p13_d.sock"
+    with serve(ModelRelay(sock_d, _ScriptedTx([no_delim]), tmp_path / "p13_d.jsonl", budget=b_delim, endpoint="/v1/responses", retries=0)):
+        _, _, body_d = _raw_unix_request(sock_d, "POST", "/v1/responses", req)
+        assert b"response.completed" not in body_d
+        assert b_delim.status()["spent"] == 0.0
+        assert b_delim.status()["unknown"] > 0.0
+
+    # Case B: HTTP Content-Length header promises 5000 bytes, stream ends after ~250 bytes
+    b_cl = RequestBudget(
+        tmp_path / "p13_cl.sqlite", "p13-cl", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+    )
+    full_sse = _responses_sse("gpt-6.2-sol", input_tokens=50, output_tokens=20, text="short-read")
+    tx_cl = _FactoryTx([lambda: _HeaderedSSEResp(full_sse, extra_headers={"Content-Length": "5000"})])
+    sock_cl = tmp_path / "p13_cl.sock"
+    with serve(ModelRelay(sock_cl, tx_cl, tmp_path / "p13_cl.jsonl", budget=b_cl, endpoint="/v1/responses", retries=0)):
+        _, _, body_cl = _raw_unix_request(sock_cl, "POST", "/v1/responses", req)
+        assert b"response.completed" not in body_cl
+        assert b_cl.status()["spent"] == 0.0
+        assert b_cl.status()["unknown"] > 0.0
+
+
+def test_step1e_p1_4_per_frame_sticky_model_mismatch_in_single_read1_chunk(tmp_path):
+    """P1-4: Wrong model frame followed by valid model frame in the SAME read1() chunk still fails closed."""
+    pricing_doc = {
+        "model": "gpt-6.2-sol",
+        "context_window": 200000,
+        "max_output_tokens": 4096,
+        "input_per_million": "1.25",
+        "output_per_million": "10.00",
+    }
+    budget = RequestBudget(
+        tmp_path / "p14.sqlite", "p14-run", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+    )
+
+    class _TwoReadResp:
+        status = 200
+        def __init__(self):
+            self._r, self._w = socket.socketpair()
+            self._parts = [
+                b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","model":"gpt-6.2-sol"}}\n\n',
+                (
+                    b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","response":{"model":"evil-spoof"},"delta":"x"}\n\n'
+                    b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-sol","usage":{"input_tokens":50,"output_tokens":20}}}\n\n'
+                ),
+            ]
+            self._idx = 0
+        def fileno(self):
+            return self._r.fileno()
+        def getheader(self, name, default=None):
+            return "text/event-stream" if name.lower() == "content-type" else default
+        def read1(self, n=65536):
+            if self._idx >= len(self._parts):
+                return b""
+            p = self._parts[self._idx]
+            self._idx += 1
+            return p
+        def read(self, n=65536):
+            return self.read1(n)
+        def isclosed(self):
+            return self._idx >= len(self._parts)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            self._r.close()
+            self._w.close()
+
+    sock = tmp_path / "p14.sock"
+    tx = _FactoryTx([_TwoReadResp])
+    with serve(ModelRelay(sock, tx, tmp_path / "p14.jsonl", budget=budget, endpoint="/v1/responses", retries=0)):
+        _, _, body = _raw_unix_request(
+            sock, "POST", "/v1/responses", {"model": "gpt-6.2-sol", "stream": True, "input": "hi", "max_output_tokens": 512}
+        )
+        assert b"response.completed" not in body
+        assert b"evil-spoof" not in body
+        assert budget.status()["terminal"] == "route_mismatch"
+        assert budget.status()["spent"] == 0.0
+        assert budget.status()["unknown"] > 0.0
+
+
+def test_step1e_p1_5_over_reservation_withholds_terminal_completion_frame_from_client(tmp_path):
+    """P1-5: Both main route and alt_worker withhold terminal completion frame when actual cost > single-request reservation."""
+    pricing_doc = {
+        "model": "gpt-6.2-sol",
+        "context_window": 272000,
+        "max_output_tokens": 1000,
+        "input_per_million": "1.00",
+        "output_per_million": "10.00",
+    }
+    alt_pricing = Pricing(
+        model="claude-opus-5-5",
+        context_window=272000,
+        max_output_tokens=1000,
+        input_per_million="1.00",
+        output_per_million="10.00",
+        accepted_models=("claude-opus-5-5",),
+    )
+    budget = RequestBudget(
+        tmp_path / "p15.sqlite", "p15-run", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+        alt_worker_account="alt-gw", alt_worker_account_max_cost_usd="5.00", alt_worker_model="claude-opus-5-5",
+    )
+    alt_over_sse = [
+        b'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":1}}}\n\n',
+        b'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n',
+        b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20000}}\n\n',
+        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ]
+    main_over_sse = _responses_sse("gpt-6.2-sol", input_tokens=50, output_tokens=20000, text="too-expensive")
+    sock = tmp_path / "p15.sock"
+    relay = ModelRelay(
+        sock,
+        _ScriptedTx([main_over_sse]),
+        tmp_path / "p15.jsonl",
+        budget=budget,
+        endpoint="/v1/responses",
+        retries=0,
+        model_gateways={
+            "claude-opus-5-5": ModelGatewayRoute(
+                transport=_ScriptedTx([alt_over_sse]),
+                pricing=alt_pricing,
+                account="alt-gw",
+                endpoint="/v1/messages",
+                caller_scope="director_only",
+                max_calls_per_run=3,
+                max_concurrent_calls=1,
+                non_terminal_on_failure=True,
+                is_alt_worker=True,
+            )
+        },
+    )
+    with serve(relay):
+        # 1. Alt-worker over-reservation -> message_stop withheld, unknown held, main terminal remains None!
+        conn = UnixHTTPConnection(sock, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/v1/messages",
+                json.dumps({"model": "claude-opus-5-5", "stream": True, "max_tokens": 100, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                {"Content-Type": "application/json", "X-RSI-Caller-Role": "director", "X-RSI-Alt-Session-Id": "sub-p15:r1"},
+            )
+            r = conn.getresponse()
+            alt_body = r.read()
+        finally:
+            conn.close()
+        assert b"message_stop" not in alt_body
+        assert budget.status()["terminal"] is None  # alt_worker isolation preserved
+        assert budget.status()["unknown"] > 0.0
+        assert budget.status()["spent"] == 0.0
+
+        # 2. Main route over-reservation -> response.completed withheld, unknown held, terminal == route_mismatch!
+        _, _, main_body = _raw_unix_request(
+            sock, "POST", "/v1/responses", {"model": "gpt-6.2-sol", "stream": True, "input": "tiny", "max_output_tokens": 100}
+        )
+        assert b"response.completed" not in main_body
+        assert budget.status()["terminal"] == "route_mismatch"
+        assert budget.status()["spent"] == 0.0
+
+
+def test_step1e_p2_1_to_p2_4_and_p3_large_post_quota_order_head_malformed_uri_audit(tmp_path):
+    """P2-1 (256KiB 404 no BrokenPipe), P2-2 (endpoint before quota pause), P2-3 (HEAD 0-byte & Allow: POST), P2-4 (malformed URI 400), P3 (audit rows)."""
+    pricing_doc = {
+        "model": "gpt-6.2-astra",
+        "context_window": 200000,
+        "max_output_tokens": 4096,
+        "input_per_million": "0",
+        "output_per_million": "0",
+    }
+    sub_pricing = Pricing(
+        model="gpt-6.2-sol",
+        context_window=200000,
+        max_output_tokens=4096,
+        input_per_million="1.25",
+        output_per_million="10.00",
+    )
+    budget = RequestBudget(
+        tmp_path / "p2.sqlite", "p2-run", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=20, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+        subagent_account="sub", subagent_account_max_cost_usd="5.00",
+    )
+
+    class _PausedSubscription:
+        policy = "pause"
+        def quota(self):
+            return {"low": True, "policy": "pause", "pause_until": time.time() + 300}
+
+    sock = tmp_path / "p2.sock"
+    audit = tmp_path / "p2.jsonl"
+    relay = ModelRelay(
+        sock,
+        None,
+        audit,
+        budget=budget,
+        subscription=_PausedSubscription(),
+        endpoint="/v1/responses",
+        retries=0,
+        model_gateways={
+            "gpt-6.2-sol": ModelGatewayRoute(
+                transport=_ScriptedTx([]),
+                pricing=sub_pricing,
+                account="sub",
+                endpoint="/v1/chat/completions",
+            )
+        },
+    )
+    with serve(relay):
+        # P2-1: 256 KiB POST to unknown endpoint gets clean 404 JSON without BrokenPipeError
+        big_payload = {"blob": "A" * (256 * 1024)}
+        st_big, hdr_big, b_big = _raw_unix_request(sock, "POST", "/v1/foo", big_payload)
+        assert st_big == 404
+        assert json.loads(b_big)["error"]["code"] == "unsupported_endpoint"
+        assert hdr_big.get("x-should-retry") == "false"
+
+        # P2-2: Misrouted main model to /v1/chat/completions during subscription quota pause -> 409 route_mismatch (NOT 429!)
+        st_q, hdr_q, b_q = _raw_unix_request(
+            sock,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "gpt-6.2-astra", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert st_q == 409
+        assert json.loads(b_q)["error"]["code"] == "route_mismatch"
+        assert hdr_q.get("x-should-retry") == "false"
+
+        # P2-3: HEAD returns 405 with Allow: POST, Content-Length: 0, and exact 0-byte body; GET has Allow: POST
+        st_head, hdr_head, b_head = _raw_unix_request(sock, "HEAD", "/v1/responses")
+        assert st_head == 405
+        assert hdr_head.get("allow") == "POST"
+        assert hdr_head.get("x-should-retry") == "false"
+        assert hdr_head.get("content-length") == "0"
+        assert b_head == b""
+
+        st_get, hdr_get, b_get = _raw_unix_request(sock, "GET", "/v1/responses")
+        assert st_get == 405 and hdr_get.get("allow") == "POST"
+        assert json.loads(b_get)["error"]["code"] == "method_not_allowed"
+
+        # P2-4: Malformed absolute URI (unmatched IPv6 bracket triggers ValueError in urlsplit) -> clean non-terminal 400
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_s:
+            raw_s.connect(str(sock))
+            raw_s.sendall(b"POST http://[::1/v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            raw_resp = b""
+            while chunk := raw_s.recv(4096):
+                raw_resp += chunk
+        assert b"HTTP/1.1 400" in raw_resp
+        assert b"X-Should-Retry: false" in raw_resp
+        assert b"invalid_model_request" in raw_resp
+
+        # P3: Unknown HTTP verb (BREW) & /v1/messages/count_tokens both log audit rows cleanly
+        st_brew, hdr_brew, _ = _raw_unix_request(sock, "BREW", "/v1/responses")
+        assert st_brew == 405 and hdr_brew.get("allow") == "POST"
+        st_ct, hdr_ct, _ = _raw_unix_request(sock, "POST", "/v1/messages/count_tokens", {"model": "claude-opus-5-5"})
+        assert st_ct == 403 and hdr_ct.get("x-should-retry") == "false"
+
+        assert budget.status()["requests"] == 0
+        assert budget.status()["terminal"] is None
+
+    audit_rows = [json.loads(ln) for ln in audit.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    errors_logged = [(r["method"], r["status"], r["error"]) for r in audit_rows]
+    assert ("POST", 404, "unsupported_endpoint") in errors_logged
+    assert ("HEAD", 405, "method_not_allowed") in errors_logged
+    assert ("GET", 405, "method_not_allowed") in errors_logged
+    assert ("POST", 400, "invalid_model_request") in errors_logged
+    assert ("BREW", 405, "method_not_allowed") in errors_logged
+    assert ("POST", 403, "alt_worker_endpoint_forbidden") in errors_logged
+

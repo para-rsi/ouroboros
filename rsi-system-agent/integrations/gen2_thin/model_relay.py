@@ -43,6 +43,7 @@ _NON_RETRYABLE_ERROR_CODES = frozenset({
     "route_mismatch",
     "unsupported_endpoint",
     "method_not_allowed",
+    "invalid_model_request",
 })
 _PERMANENT_SSE_ERROR_RE = re.compile(
     r'"(?:type|code)"\s*:\s*"(?:invalid_request_error|authentication_error|permission_error|'
@@ -188,10 +189,77 @@ def _is_permanent_sse_error(detail: str | None) -> bool:
     return bool(detail and _PERMANENT_SSE_ERROR_RE.search(detail))
 
 
+def _safe_request_path(raw_target: str) -> tuple[str, bool]:
+    try:
+        parsed = urlsplit(raw_target)
+    except ValueError:
+        return "", False
+    return (parsed.path or raw_target), True
+
+
+def _parse_expected_content_length(response) -> int | None:
+    if response is None or getattr(response, "chunked", False):
+        return None
+    if not hasattr(response, "getheader"):
+        return None
+    raw = response.getheader("Content-Length")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text.isdigit():
+        return int(text)
+    return None
+
+
+def _is_terminal_sse_frame(frame_raw: bytes, endpoint: str) -> bool:
+    """Return True if an SSE frame carries terminal completion/final-usage state that must be validated before delivery."""
+    if not frame_raw.strip():
+        return False
+    event_name = ""
+    data_lines: list[bytes] = []
+    for line in frame_raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+        if not line or line.startswith(b":"):
+            continue
+        field, _, value = line.partition(b":")
+        if field == b"event":
+            event_name = value.strip().decode("utf-8", errors="replace").lower()
+        elif field == b"data":
+            data_lines.append(value.removeprefix(b" "))
+    data_bytes = b"\n".join(data_lines)
+    if data_bytes == b"[DONE]":
+        return True
+    if endpoint == "/v1/responses" and event_name == "response.completed":
+        return True
+    if endpoint == "/v1/messages" and event_name in ("message_delta", "message_stop"):
+        return True
+    if not data_bytes:
+        return False
+    with suppress(ValueError, RecursionError):
+        doc = json.loads(data_bytes)
+        if not isinstance(doc, dict):
+            return False
+        kind = str(doc.get("type") or event_name).lower()
+        if endpoint == "/v1/responses":
+            return kind == "response.completed"
+        if endpoint == "/v1/messages":
+            return kind in ("message_delta", "message_stop")
+        if endpoint == "/v1/chat/completions":
+            if doc.get("usage") is not None:
+                return True
+            choices = doc.get("choices")
+            if isinstance(choices, list) and any(
+                isinstance(c, dict) and bool(c.get("finish_reason")) for c in choices
+            ):
+                return True
+    return False
+
+
 def _settle_prestart_cost(observed, pricing, subscription, input_cap: int, output_cap: int) -> int | None:
-    """Return 0 only for verified 0-token failures; otherwise price observed usage or fall back to unknown (None)."""
+    """Return 0 only for verified 0-token, 0-generation failures; otherwise price complete valid usage or hold unknown (None)."""
+    if getattr(observed, "usage_invalid", False):
+        return None
     if not any(observed.usage.values()):
-        return 0
+        return None if getattr(observed, "generated_output", False) else 0
     if subscription:
         return 0
     if {"input_tokens", "output_tokens"} <= observed.usage.keys():
@@ -385,33 +453,65 @@ class RelayHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_error(self, code, *_):
-        if code == 501:
-            self.close_connection = True
-            self.failure(RelayError("method_not_allowed", 405, terminal=False))
-            return
-        self.failure(RelayError("invalid_model_request", code))
+    def _drain_unread_body(self, max_bytes: int = 1024 * 1024) -> int:
+        """Bounded drain of a small rejected request body so clients receive 4xx instead of BrokenPipeError."""
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return 0
+        sizes = headers.get_all("Content-Length", [])
+        if len(sizes) != 1 or headers.get("Transfer-Encoding"):
+            return 0
+        try:
+            length = int(sizes[0])
+        except ValueError:
+            return 0
+        if not (0 < length <= max_bytes):
+            return 0
+        prev_timeout = None
+        with suppress(OSError):
+            prev_timeout = self.connection.gettimeout()
+            self.connection.settimeout(1.0)
+        drained = 0
+        try:
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                drained += len(chunk)
+                remaining -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            with suppress(OSError):
+                self.connection.settimeout(prev_timeout)
+        return drained
 
-    def _reject_method(self):
-        self.close_connection = True
-        start = time.time()
-        raw_path = urlsplit(self.path).path or self.path
-        self.failure(RelayError("method_not_allowed", 405, terminal=False))
+    def _log_local_rejection(
+        self,
+        start: float,
+        *,
+        method: str,
+        path: str,
+        status: int,
+        error_code: str,
+        request_bytes: int = 0,
+    ) -> None:
         self.server.log(
             dict(
                 timestamp=time.time(),
                 request_started_at=start,
-                method=self.command,
-                path=raw_path,
-                status=405,
+                method=method,
+                path=path,
+                status=status,
                 elapsed_ms=round(1000 * (time.time() - start)),
-                request_bytes=0,
+                request_bytes=request_bytes,
                 response_bytes=0,
                 attempts=0,
                 upstream_mode=self.server.upstream_mode,
                 requested_model=None,
                 usd_cost=0.0,
-                error="method_not_allowed",
+                error=error_code,
                 upstream_model=None,
                 upstream_response_id=None,
                 stream_complete=False,
@@ -419,51 +519,111 @@ class RelayHandler(BaseHTTPRequestHandler):
             )
         )
 
+    def send_error(self, code, *_):
+        start = time.time()
+        if code == 501:
+            self.close_connection = True
+            drained = self._drain_unread_body()
+            raw_path, ok = _safe_request_path(getattr(self, "path", "") or "")
+            self.failure(RelayError("method_not_allowed", 405, terminal=False))
+            self._log_local_rejection(
+                start,
+                method=str(getattr(self, "command", "UNKNOWN") or "UNKNOWN"),
+                path=raw_path if ok else "<malformed_uri>",
+                status=405,
+                error_code="method_not_allowed",
+                request_bytes=drained,
+            )
+            return
+        self.failure(RelayError("invalid_model_request", code, terminal=False))
+
+    def _reject_method(self):
+        self.close_connection = True
+        start = time.time()
+        drained = self._drain_unread_body()
+        raw_path, ok = _safe_request_path(self.path)
+        if not ok:
+            self.failure(RelayError("invalid_model_request", 400, terminal=False))
+            self._log_local_rejection(
+                start,
+                method=self.command,
+                path="<malformed_uri>",
+                status=400,
+                error_code="invalid_model_request",
+                request_bytes=drained,
+            )
+            return
+        self.failure(RelayError("method_not_allowed", 405, terminal=False))
+        self._log_local_rejection(
+            start,
+            method=self.command,
+            path=raw_path,
+            status=405,
+            error_code="method_not_allowed",
+            request_bytes=drained,
+        )
+
     do_GET = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _reject_method
 
     def failure(self, error):
-        body = json.dumps({"error": {"type": error.code, "code": error.code, "message": error.code}}).encode()
+        is_head = getattr(self, "command", None) == "HEAD"
+        body = b"" if is_head else json.dumps({"error": {"type": error.code, "code": error.code, "message": error.code}}).encode()
         with suppress(OSError):
             self.send_response_only(error.status)
             self.send_header("Connection", "close")
+            if error.status == 405:
+                self.send_header("Allow", "POST")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             if error.terminal or error.code in _NON_RETRYABLE_ERROR_CODES:
                 self.send_header("X-Should-Retry", "false")
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                self.wfile.write(body)
+            self.wfile.flush()
+            with suppress(OSError):
+                self.connection.shutdown(socket.SHUT_WR)
 
     def do_POST(self):
         self.close_connection = True
         start = time.time()
-        raw_path = urlsplit(self.path).path or self.path
+        raw_path, path_ok = _safe_request_path(self.path)
+        if not path_ok:
+            drained = self._drain_unread_body()
+            self.failure(RelayError("invalid_model_request", 400, terminal=False))
+            self._log_local_rejection(
+                start,
+                method="POST",
+                path="<malformed_uri>",
+                status=400,
+                error_code="invalid_model_request",
+                request_bytes=drained,
+            )
+            return
         endpoint = "/v1/responses" if raw_path == "/v1/codex/responses" else raw_path
         if endpoint == "/v1/messages/count_tokens":
             # Never hit Phanthy /v1/messages/count_tokens (returns 404 HTML) and never kill the main run budget.
+            drained = self._drain_unread_body()
             self.failure(RelayError("alt_worker_endpoint_forbidden", 403, terminal=False))
+            self._log_local_rejection(
+                start,
+                method="POST",
+                path=endpoint,
+                status=403,
+                error_code="alt_worker_endpoint_forbidden",
+                request_bytes=drained,
+            )
             return
         if endpoint not in OUTPUT_FIELDS or (self.server.allowed_endpoints and endpoint not in self.server.allowed_endpoints):
+            drained = self._drain_unread_body()
             self.failure(RelayError("unsupported_endpoint", 404, terminal=False))
-            self.server.log(
-                dict(
-                    timestamp=time.time(),
-                    request_started_at=start,
-                    method="POST",
-                    path=endpoint,
-                    status=404,
-                    elapsed_ms=round(1000 * (time.time() - start)),
-                    request_bytes=0,
-                    response_bytes=0,
-                    attempts=0,
-                    upstream_mode=self.server.upstream_mode,
-                    requested_model=None,
-                    usd_cost=0.0,
-                    error="unsupported_endpoint",
-                    upstream_model=None,
-                    upstream_response_id=None,
-                    stream_complete=False,
-                    usage=None,
-                )
+            self._log_local_rejection(
+                start,
+                method="POST",
+                path=endpoint,
+                status=404,
+                error_code="unsupported_endpoint",
+                request_bytes=drained,
             )
             return
         status, error, attempts = 400, None, 0
@@ -513,6 +673,19 @@ class RelayHandler(BaseHTTPRequestHandler):
                 )
                 acquired_route_slot = True
             non_terminal_route = bool(gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker))
+            # Validate static route endpoint BEFORE checking subscription quota pause (P2-2)
+            if gw_route is not None:
+                static_ep = gw_route.endpoint or self.server.endpoint
+                if static_ep and endpoint != static_ep:
+                    raise RelayError("route_mismatch", 409, terminal=False)
+            else:
+                if (self.server.endpoint and endpoint != self.server.endpoint) or (
+                    self.server.subscription is not None
+                    and self.server.gateway is None
+                    and self.server.fallback is None
+                    and endpoint != "/v1/responses"
+                ):
+                    raise RelayError("route_mismatch", 409, terminal=False)
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
                 upstream_status = None
@@ -646,6 +819,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("route_mismatch" if status in (200, 404, 405, 301, 302, 307, 308)
                                              else "gateway_rejected", 502,
                                              terminal=status in (200, 404, 405, 301, 302, 307, 308))
+                        expected_content_length = _parse_expected_content_length(response)
                         route_error_detail: list[str] = []
                         try:
                             prefix = self.read_route(
@@ -668,7 +842,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 permanent_sse = _is_permanent_sse_error(upstream_error_detail)
                                 if (not permanent_sse and charged_attempt and gw_route is not None
                                         and gw_route.is_alt_worker and requested_model and not started
-                                        and wire_bytes == 0 and not any(observed.usage.values())):
+                                        and wire_bytes == 0 and not any(observed.usage.values())
+                                        and not observed.generated_output and not observed.usage_invalid):
                                     self.server.refund_transient_attempt(
                                         requested_model, gw_route, session_id=alt_session_id
                                     )
@@ -682,30 +857,68 @@ class RelayHandler(BaseHTTPRequestHandler):
                                         observed = StreamUsage(endpoint)
                                         continue
                             raise
+                        if observed.has_model_mismatch(accepted_upstream):
+                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
                         self.server.record_auth_success(route_key)
-                        started = True
-                        self.send_response_only(200)
-                        self.send_header("Content-Type", "text/event-stream")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.wfile.write(prefix)
-                        wire_bytes += len(prefix)
+                        upstream_bytes_read = len(prefix)
+                        pending_buf = bytearray(prefix)
+                        held_frames: list[bytes] = []
+                        held_bytes = 0
+                        deadline_hit = False
+
+                        def ensure_response_started() -> None:
+                            nonlocal started
+                            if not started:
+                                started = True
+                                self.send_response_only(200)
+                                self.send_header("Content-Type", "text/event-stream")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+
+                        def process_pending_frames() -> None:
+                            nonlocal wire_bytes, held_bytes
+                            scan_pos = 0
+                            for match in _SSE_FRAME_SEP.finditer(pending_buf):
+                                frame_raw = bytes(pending_buf[scan_pos:match.end()])
+                                scan_pos = match.end()
+                                if held_frames or _is_terminal_sse_frame(frame_raw, endpoint):
+                                    if held_bytes + len(frame_raw) > MAX_ROUTE_PREFIX:
+                                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                                    held_frames.append(frame_raw)
+                                    held_bytes += len(frame_raw)
+                                else:
+                                    ensure_response_started()
+                                    self.wfile.write(frame_raw)
+                                    wire_bytes += len(frame_raw)
+                            if scan_pos:
+                                del pending_buf[:scan_pos]
+
+                        process_pending_frames()
                         guard = (cancel_on_disconnect(self.connection, response)
                                  if not response.isclosed() else nullcontext())
                         with guard:
                             while data := response.read1(65536):
+                                upstream_bytes_read += len(data)
                                 observed.feed(data)
-                                if observed.model not in accepted_upstream:
+                                if observed.has_model_mismatch(accepted_upstream):
                                     raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
-                                self.wfile.write(data)
-                                wire_bytes += len(data)
+                                pending_buf.extend(data)
+                                process_pending_frames()
                                 if time.time() >= self.server.budget.deadline:
+                                    deadline_hit = True
                                     break
-                        report = observed.receipt(False)
+                        http_complete = not deadline_hit and not bytes(pending_buf).strip()
+                        if expected_content_length is not None and upstream_bytes_read != expected_content_length:
+                            http_complete = False
+                        if (not getattr(response, "chunked", False)
+                                and type(getattr(response, "length", None)) is int
+                                and response.length > 0):
+                            http_complete = False
+                        report = observed.receipt(False, http_complete=http_complete)
                         usage = report["usage"] or {}
+                        if observed.has_model_mismatch(accepted_upstream) or observed.usage_invalid:
+                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
                         if report["stream_complete"] and {"input_tokens", "output_tokens"} <= usage.keys():
-                            if observed.model not in accepted_upstream:
-                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
                             inputs, outputs = usage["input_tokens"], usage["output_tokens"]
                             cache = usage.get("cached_input_tokens", 0)
                             writes = usage.get("cache_write_input_tokens", 0)
@@ -727,8 +940,19 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     }
                                 else:
                                     raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                            if held_frames:
+                                ensure_response_started()
+                                for hframe in held_frames:
+                                    self.wfile.write(hframe)
+                                    wire_bytes += len(hframe)
                             actual = computed_actual
                             settled_usd += 0.0 if subscription else (actual / 1_000_000)
+                        elif not started:
+                            raise RelayError(
+                                "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
+                                503 if non_terminal_route else 502,
+                                terminal=False,
+                            )
                         return
                 except ValueError as auth_exc:
                     if not is_subscription_auth_error(auth_exc):
@@ -755,7 +979,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                             settled_usd += actual / 1_000_000
                         if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
                                 and requested_model and wire_bytes == 0
-                                and not any(observed.usage.values())):
+                                and not any(observed.usage.values())
+                                and not observed.generated_output and not observed.usage_invalid):
                             self.server.refund_transient_attempt(
                                 requested_model, gw_route, session_id=alt_session_id
                             )

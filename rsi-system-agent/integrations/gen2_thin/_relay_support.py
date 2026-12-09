@@ -12,12 +12,29 @@ from threading import Event, Thread
 MAX_EVENT = 1024 * 1024
 
 
-def _counts(usage, fields, details):
-    result = {key: usage.get(source) for key, source in fields.items()}
+def _counts(usage, fields, details) -> tuple[dict[str, int], bool]:
+    result: dict[str, int] = {}
+    invalid = False
+    for key, source in fields.items():
+        if source in usage and usage[source] is not None:
+            value = usage[source]
+            if type(value) is int and value >= 0:
+                result[key] = value
+            else:
+                invalid = True
     for key, (section, name) in details.items():
-        doc = usage.get(section)
-        result[key] = doc.get(name) if isinstance(doc, dict) else None
-    return {key: value for key, value in result.items() if type(value) is int and value >= 0}
+        if section in usage and usage[section] is not None:
+            doc = usage[section]
+            if not isinstance(doc, dict):
+                invalid = True
+                continue
+            if name in doc and doc[name] is not None:
+                value = doc[name]
+                if type(value) is int and value >= 0:
+                    result[key] = value
+                else:
+                    invalid = True
+    return result, invalid
 
 
 class StreamUsage:
@@ -29,11 +46,18 @@ class StreamUsage:
         self.data: list[bytes] = []
         self.size = 0
         self.skipping = self.completed = self.chat_finished = self.chat_usage = False
+        self.usage_invalid = False
+        self.generated_output = False
         self.event = self.response_id = self.model = None
+        self.seen_models: set[str] = set()
         self.usage: dict[str, int] = {}
         self._anthropic_raw_input: int | None = None
         self._anthropic_cache_read: int = 0
         self._anthropic_cache_write: int = 0
+        self._anthropic_delta_output_seen: bool = False
+
+    def has_model_mismatch(self, accepted_models) -> bool:
+        return any(m not in accepted_models for m in self.seen_models)
 
     def feed(self, chunk: bytes) -> None:
         *lines, self.tail = (self.tail + chunk).split(b"\n")
@@ -69,29 +93,59 @@ class StreamUsage:
             return
         if not isinstance(event, dict):
             return
-        kind = event.get("type") or self.event
+        kind = str(event.get("type") or self.event or "")
         if self.endpoint == "/v1/responses":
+            if kind.startswith((
+                "response.output_",
+                "response.content_",
+                "response.function_call",
+                "response.reasoning",
+                "response.refusal",
+                "response.text",
+                "response.audio",
+            )):
+                self.generated_output = True
             doc = event.get("response")
             if isinstance(doc, dict):
                 self._identifiers(doc)
+                if isinstance(doc.get("output"), list) and len(doc["output"]) > 0:
+                    self.generated_output = True
                 if kind == "response.completed" and doc.get("status") in (None, "completed"):
-                    self._openai(doc.get("usage"))
+                    self.generated_output = True
+                    if "usage" in doc and doc.get("usage") is not None:
+                        self._openai(doc.get("usage"))
                     self.completed = True
         elif self.endpoint == "/v1/chat/completions":
             self._identifiers(event)
             if isinstance(event.get("choices"), list):
-                self.chat_finished |= any(
-                    isinstance(choice, dict) and bool(choice.get("finish_reason"))
-                    for choice in event["choices"]
-                )
-            self._openai(event.get("usage"), chat=True)
-            self.chat_usage = "input_tokens" in self.usage and "output_tokens" in self.usage
+                for choice in event["choices"]:
+                    if not isinstance(choice, dict):
+                        continue
+                    if choice.get("finish_reason"):
+                        self.chat_finished = True
+                        self.generated_output = True
+                    for container_key in ("delta", "message"):
+                        part = choice.get(container_key)
+                        if isinstance(part, dict) and any(
+                            part.get(k)
+                            for k in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls", "function_call")
+                        ):
+                            self.generated_output = True
+            if "usage" in event and event.get("usage") is not None:
+                self._openai(event.get("usage"), chat=True)
+            self.chat_usage = (not self.usage_invalid) and "input_tokens" in self.usage and "output_tokens" in self.usage
         elif kind == "message_start" and isinstance(event.get("message"), dict):
             self._identifiers(event["message"])
-            self._anthropic(event["message"].get("usage"))
+            self._anthropic(event["message"].get("usage"), final_delta=False)
+        elif kind in ("content_block_start", "content_block_delta", "content_block_stop"):
+            self.generated_output = True
         elif kind == "message_delta":
-            self._anthropic(event.get("usage"))
+            self.generated_output = True
+            self._anthropic(event.get("usage"), final_delta=True)
         elif kind == "message_stop":
+            self.generated_output = True
+            if not self._anthropic_delta_output_seen:
+                self.usage_invalid = True
             self.completed = True
 
     def _identifiers(self, doc: dict) -> None:
@@ -99,53 +153,75 @@ class StreamUsage:
             self.response_id = doc["id"]
         if isinstance(doc.get("model"), str) and doc["model"]:
             self.model = doc["model"]
+            self.seen_models.add(doc["model"])
 
     def _openai(self, usage, *, chat: bool = False) -> None:
-        if isinstance(usage, dict):
-            source, target = ("prompt", "completion") if chat else ("input", "output")
-            self.usage.update(
-                _counts(
-                    usage,
-                    {"input_tokens": f"{source}_tokens", "output_tokens": f"{target}_tokens"},
-                    {
-                        "cached_input_tokens": (f"{source}_tokens_details", "cached_tokens"),
-                        "cache_write_input_tokens": (f"{source}_tokens_details", "cache_write_tokens"),
-                        "reasoning_output_tokens": (f"{target}_tokens_details", "reasoning_tokens"),
-                    },
-                )
+        if not isinstance(usage, dict):
+            self.usage_invalid = True
+            return
+        source, target = ("prompt", "completion") if chat else ("input", "output")
+        counts, invalid = _counts(
+            usage,
+            {"input_tokens": f"{source}_tokens", "output_tokens": f"{target}_tokens"},
+            {
+                "cached_input_tokens": (f"{source}_tokens_details", "cached_tokens"),
+                "cache_write_input_tokens": (f"{source}_tokens_details", "cache_write_tokens"),
+                "reasoning_output_tokens": (f"{target}_tokens_details", "reasoning_tokens"),
+            },
+        )
+        if invalid:
+            self.usage_invalid = True
+            return
+        self.usage.update(counts)
+
+    def _anthropic(self, usage, *, final_delta: bool = False) -> None:
+        if final_delta:
+            if not isinstance(usage, dict) or "output_tokens" not in usage or usage.get("output_tokens") is None:
+                self.usage_invalid = True
+                return
+        if usage is None:
+            return
+        if not isinstance(usage, dict):
+            self.usage_invalid = True
+            return
+        counts, invalid = _counts(
+            usage,
+            {
+                "input_tokens": "input_tokens",
+                "output_tokens": "output_tokens",
+                "cached_input_tokens": "cache_read_input_tokens",
+                "cache_write_input_tokens": "cache_creation_input_tokens",
+            },
+            {},
+        )
+        if invalid:
+            self.usage_invalid = True
+            return
+        if "input_tokens" in counts:
+            self._anthropic_raw_input = counts["input_tokens"]
+        if "cached_input_tokens" in counts:
+            self._anthropic_cache_read = counts["cached_input_tokens"]
+            self.usage["cached_input_tokens"] = self._anthropic_cache_read
+        if "cache_write_input_tokens" in counts:
+            self._anthropic_cache_write = counts["cache_write_input_tokens"]
+            self.usage["cache_write_input_tokens"] = self._anthropic_cache_write
+        if "output_tokens" in counts:
+            self.usage["output_tokens"] = counts["output_tokens"]
+            if final_delta:
+                self._anthropic_delta_output_seen = True
+        if self._anthropic_raw_input is not None:
+            self.usage["input_tokens"] = (
+                self._anthropic_raw_input + self._anthropic_cache_read + self._anthropic_cache_write
             )
 
-    def _anthropic(self, usage) -> None:
-        if isinstance(usage, dict):
-            counts = _counts(
-                usage,
-                {
-                    "input_tokens": "input_tokens",
-                    "output_tokens": "output_tokens",
-                    "cached_input_tokens": "cache_read_input_tokens",
-                    "cache_write_input_tokens": "cache_creation_input_tokens",
-                },
-                {},
-            )
-            if "input_tokens" in counts:
-                self._anthropic_raw_input = counts["input_tokens"]
-            if "cached_input_tokens" in counts:
-                self._anthropic_cache_read = counts["cached_input_tokens"]
-                self.usage["cached_input_tokens"] = self._anthropic_cache_read
-            if "cache_write_input_tokens" in counts:
-                self._anthropic_cache_write = counts["cache_write_input_tokens"]
-                self.usage["cache_write_input_tokens"] = self._anthropic_cache_write
-            if "output_tokens" in counts:
-                self.usage["output_tokens"] = counts["output_tokens"]
-            if self._anthropic_raw_input is not None:
-                self.usage["input_tokens"] = (
-                    self._anthropic_raw_input + self._anthropic_cache_read + self._anthropic_cache_write
-                )
-
-    def receipt(self, cancelled: bool) -> dict:
-        if self.tail and not self.skipping:
-            self.feed(b"\n\n")
-        complete = bool(not cancelled and (self.completed or (self.chat_finished and self.chat_usage)))
+    def receipt(self, cancelled: bool, *, http_complete: bool = True) -> dict:
+        unterminated = bool(self.tail.strip() or self.data)
+        complete = bool(
+            not cancelled
+            and http_complete
+            and not unterminated
+            and (self.completed or (self.chat_finished and self.chat_usage))
+        )
         return {
             "upstream_response_id": self.response_id,
             "upstream_model": self.model,
