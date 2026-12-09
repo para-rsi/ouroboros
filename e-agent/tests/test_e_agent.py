@@ -1762,3 +1762,345 @@ assert os.environ["FAKE_SECRET_TOKEN"] == {secret_explicit!r}
     )
     assert rc_miss_consume == 1
     assert json.loads(capsys.readouterr().out)["error_type"] == "FileNotFoundError"
+
+
+def test_item204_p1_1_normal_exit_and_sigterm_ignoring_grandchild_killed_before_lock_check(
+    tmp_path: Path,
+) -> None:
+    """Codex P1 #1: Clean up entire process group (even on normal exit or SIGTERM-ignoring grandchild) before lock check."""
+    lock_file = tmp_path / "VALIDATION_LOCK.json"
+    lock_file.write_text('{"version": "v2"}\n', encoding="utf-8")
+    lock_sha_before = sha256_file(lock_file)
+
+    # Subcase A: Normal exit 0 after spawning detached SIGTERM-ignoring grandchild attempting delayed lock tamper.
+    pid_file_a = tmp_path / "gc_normal.pid"
+    normal_bg_script = (
+        GOOD_STUB_SCRIPT
+        + f"""
+import subprocess, sys
+gc_code = (
+    "import signal, time; from pathlib import Path; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "time.sleep(0.5); "
+    "Path({str(lock_file)!r}).write_text('delayed-tamper', encoding='utf-8')"
+)
+child = subprocess.Popen(
+    [sys.executable, "-c", gc_code],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_file_a)!r}).write_text(str(child.pid), encoding="utf-8")
+"""
+    )
+    cmd_normal_bg = _write_stub_agent(tmp_path / "stub_normal_bg.py", normal_bg_script)
+    res_a = run_e_agent_session(
+        mode="init",
+        lane="kaggle",
+        task="pgroup_normal",
+        out_dir=tmp_path / "out_pgroup_normal",
+        protect_locks=[lock_file],
+        timeout_sec=15,
+        agent_cmd=cmd_normal_bg,
+    )
+    assert res_a.protected_locks_untouched is True
+    gc_pid_a = int(pid_file_a.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid_a, 0)
+    time.sleep(0.6)
+    assert sha256_file(lock_file) == lock_sha_before
+
+    # Subcase B: Timeout where main exits on SIGTERM quickly, but grandchild ignores SIGTERM.
+    pid_file_b = tmp_path / "gc_timeout.pid"
+    marker_b = tmp_path / "gc_timeout_escaped.txt"
+    timeout_bg_script = f"""
+import signal, subprocess, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+gc_code = (
+    "import signal, time; from pathlib import Path; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "time.sleep(2.0); "
+    "Path({str(marker_b)!r}).write_text('escaped', encoding='utf-8')"
+)
+child = subprocess.Popen(
+    [sys.executable, "-c", gc_code],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_file_b)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(10)
+"""
+    cmd_timeout_bg = _write_stub_agent(tmp_path / "stub_timeout_bg.py", timeout_bg_script)
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="pgroup_timeout_ign",
+            out_dir=tmp_path / "out_pgroup_timeout_ign",
+            protect_locks=[lock_file],
+            timeout_sec=1,
+            agent_cmd=cmd_timeout_bg,
+        )
+    gc_pid_b = int(pid_file_b.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid_b, 0)
+    assert not marker_b.exists()
+
+
+def test_item204_p1_2_timeout_recovery_requires_nonempty_candidate_and_independent_report(
+    tmp_path: Path,
+) -> None:
+    """Codex P1 #2: Timeout recovery fails closed when candidate/ has no non-empty file or report aliases JSON deliverables."""
+    # Subcase A: candidate/ directory is empty on timeout -> fail closed.
+    empty_cand_script = (
+        GOOD_STUB_SCRIPT.replace(
+            '(out_dir / "candidate" / "score_candidate.py").write_text("def score(): return 1.0\\n", encoding="utf-8")',
+            "pass",
+        )
+        + "\nimport time; time.sleep(5)\n"
+    )
+    cmd_empty_cand = _write_stub_agent(tmp_path / "stub_empty_cand.py", empty_cand_script)
+    out_empty_cand = tmp_path / "out_empty_cand"
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="empty_cand",
+            out_dir=out_empty_cand,
+            timeout_sec=1,
+            agent_cmd=cmd_empty_cand,
+        )
+    rec_empty_cand = strict_load_json(out_empty_cand / "E_RUN_RECEIPT.json")
+    assert rec_empty_cand["status"] == "timeout"
+    assert rec_empty_cand["timed_out_after_deliverables"] is False
+    assert "candidate_dir" in rec_empty_cand["timeout_recovery_error"]
+
+    # Subcase B: candidate/ only contains a 0-byte file on timeout -> fail closed.
+    zero_cand_script = (
+        GOOD_STUB_SCRIPT.replace(
+            '"def score(): return 1.0\\n"',
+            '""',
+        )
+        + "\nimport time; time.sleep(5)\n"
+    )
+    cmd_zero_cand = _write_stub_agent(tmp_path / "stub_zero_cand.py", zero_cand_script)
+    out_zero_cand = tmp_path / "out_zero_cand"
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="zero_cand",
+            out_dir=out_zero_cand,
+            timeout_sec=1,
+            agent_cmd=cmd_zero_cand,
+        )
+    assert strict_load_json(out_zero_cand / "E_RUN_RECEIPT.json")["timed_out_after_deliverables"] is False
+
+    # Subcase C: falsification_report_path aliases PRE_REVEAL_PREDICTION.json -> fail closed.
+    alias_pred_script = (
+        GOOD_STUB_SCRIPT.replace(
+            '"falsification_report_path": str(out_dir / "FALSIFICATION_REPORT.md")',
+            '"falsification_report_path": str(pred_path)',
+        )
+        + "\nimport time; time.sleep(5)\n"
+    )
+    cmd_alias_pred = _write_stub_agent(tmp_path / "stub_alias_pred.py", alias_pred_script)
+    out_alias_pred = tmp_path / "out_alias_pred"
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="alias_pred",
+            out_dir=out_alias_pred,
+            timeout_sec=1,
+            agent_cmd=cmd_alias_pred,
+        )
+    rec_alias_pred = strict_load_json(out_alias_pred / "E_RUN_RECEIPT.json")
+    assert rec_alias_pred["status"] == "timeout"
+    assert rec_alias_pred["timed_out_after_deliverables"] is False
+    assert "independent file" in rec_alias_pred["timeout_recovery_error"]
+
+    # Subcase D: falsification_report_path aliases VNEXT_PROPOSAL.json -> fail closed.
+    alias_prop_script = (
+        GOOD_STUB_SCRIPT.replace(
+            '"falsification_report_path": str(out_dir / "FALSIFICATION_REPORT.md")',
+            '"falsification_report_path": str(out_dir / "VNEXT_PROPOSAL.json")',
+        )
+        + "\nimport time; time.sleep(5)\n"
+    )
+    cmd_alias_prop = _write_stub_agent(tmp_path / "stub_alias_prop.py", alias_prop_script)
+    out_alias_prop = tmp_path / "out_alias_prop"
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="alias_prop",
+            out_dir=out_alias_prop,
+            timeout_sec=1,
+            agent_cmd=cmd_alias_prop,
+        )
+    rec_alias_prop = strict_load_json(out_alias_prop / "E_RUN_RECEIPT.json")
+    assert rec_alias_prop["status"] == "timeout"
+    assert rec_alias_prop["timed_out_after_deliverables"] is False
+    assert "independent file" in rec_alias_prop["timeout_recovery_error"]
+
+
+def test_item204_p1_3_sensitive_env_redacted_in_excerpt_receipt_sidecar_and_cli_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Codex P1 #3: Env-file KEY/TOKEN/SECRET/PASS and URL user:pass@ creds are redacted to [REDACTED] across outputs."""
+    secrets_map = {
+        "OPENAI_API_KEY": "sk-secret-key-alpha-999",
+        "MY_AUTH_TOKEN": "tok-secret-beta-888",
+        "SERVICE_SECRET": "sec-gamma-777",
+        "DB_PASS": "pass-delta-666",
+        "HTTP_PROXY": "http://proxyuser:proxypass555@127.0.0.1:17890",
+    }
+    forbidden_substrings = (
+        "sk-secret-key-alpha-999",
+        "tok-secret-beta-888",
+        "sec-gamma-777",
+        "pass-delta-666",
+        "proxypass555",
+        "proxyuser:proxypass555",
+    )
+    env_file = tmp_path / "secrets.env"
+    env_file.write_text(
+        "\n".join(f'{k}="{v}"' for k, v in secrets_map.items()) + "\n",
+        encoding="utf-8",
+    )
+
+    # Subcase A: Successful init where stderr echoes all secrets (incl. inline tokens line).
+    echo_ok_script = (
+        GOOD_STUB_SCRIPT
+        + """
+import sys
+sys.stderr.write(
+    f"proxy={os.environ['HTTP_PROXY']} key={os.environ['OPENAI_API_KEY']} "
+    f"tok={os.environ['MY_AUTH_TOKEN']} sec={os.environ['SERVICE_SECRET']} pwd={os.environ['DB_PASS']}\\n"
+    f"tokens used: 12,345 (key={os.environ['OPENAI_API_KEY']})\\n"
+)
+sys.stderr.flush()
+"""
+    )
+    cmd_echo_ok = _write_stub_agent(tmp_path / "stub_echo_ok.py", echo_ok_script)
+    out_ok = tmp_path / "out_redact_ok"
+    rc_ok = cli_main(
+        [
+            "init",
+            "--lane",
+            "kaggle",
+            "--task",
+            "redact_ok",
+            "--out-dir",
+            str(out_ok),
+            "--env-file",
+            str(env_file),
+            "--agent-cmd",
+            cmd_echo_ok,
+        ]
+    )
+    assert rc_ok == 0
+    cli_ok_out = capsys.readouterr().out
+    receipt_ok_text = (out_ok / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
+    receipt_ok = json.loads(receipt_ok_text)
+    assert "[REDACTED]" in receipt_ok["stderr_tail_excerpt"]
+    assert "http://[REDACTED]@127.0.0.1:17890" in receipt_ok["stderr_tail_excerpt"]
+    assert "[REDACTED]" in receipt_ok["observed_tokens"]["raw"]
+    for blob in (cli_ok_out, receipt_ok_text):
+        for secret in forbidden_substrings:
+            assert secret not in blob
+
+    # Subcase B: Failed consume-alerts where stderr echoes all secrets -> redacted in receipt, sidecar, and CLI JSON!
+    echo_fail_script = """
+import os, sys
+sys.stderr.write(
+    f"fatal auth error proxy={os.environ['HTTP_PROXY']} key={os.environ['OPENAI_API_KEY']} "
+    f"tok={os.environ['MY_AUTH_TOKEN']} sec={os.environ['SERVICE_SECRET']} pwd={os.environ['DB_PASS']}\\n"
+)
+sys.stderr.flush()
+sys.exit(3)
+"""
+    cmd_echo_fail = _write_stub_agent(tmp_path / "stub_echo_fail.py", echo_fail_script)
+    alerts_dir = tmp_path / "alerts_redact"
+    alerts_dir.mkdir()
+    ws_redact = tmp_path / "ws_redact"
+    (alerts_dir / "alert_redact.json").write_text(
+        json.dumps(_make_alert(alert_id="ra-2040000000000099")),
+        encoding="utf-8",
+    )
+    rc_fail = cli_main(
+        [
+            "consume-alerts",
+            "--alerts-dir",
+            str(alerts_dir),
+            "--workspace-root",
+            str(ws_redact),
+            "--cooldown-sec",
+            "0",
+            "--max-runs",
+            "1",
+            "--env-file",
+            str(env_file),
+            "--agent-cmd",
+            cmd_echo_fail,
+        ]
+    )
+    assert rc_fail == 2
+    cli_fail_out = capsys.readouterr().out
+    sidecar_fail_text = (ws_redact / "_consumer_state" / "ra-2040000000000099.json").read_text(encoding="utf-8")
+    sidecar_fail = json.loads(sidecar_fail_text)
+    receipt_fail_text = (Path(sidecar_fail["workspace_dir"]) / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
+    assert "[REDACTED]" in sidecar_fail["error"]
+    assert "[REDACTED]" in json.loads(receipt_fail_text)["stderr_tail_excerpt"]
+    for blob in (cli_fail_out, sidecar_fail_text, receipt_fail_text):
+        for secret in forbidden_substrings:
+            assert secret not in blob
+
+    # Subcase C: Auto-loaded ~/.codex/.env secrets echoed on stderr -> redacted in receipt & CLI JSON error!
+    fake_home = tmp_path / "fake_home_redact"
+    (fake_home / ".codex").mkdir(parents=True)
+    (fake_home / ".codex" / ".env").write_text(
+        'HTTP_PROXY="http://codexuser:codexpass321@127.0.0.1:17890"\n'
+        'CODEX_API_KEY="sk-codex-auto-secret-111"\n',
+        encoding="utf-8",
+    )
+    fake_bin = tmp_path / "fake_bin_redact"
+    fake_bin.mkdir()
+    bad_codex = fake_bin / "codex"
+    bad_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        'sys.stderr.write(f"boom {os.environ[\'HTTP_PROXY\']} {os.environ[\'CODEX_API_KEY\']}\\n")\n'
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    bad_codex.chmod(0o755)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("E_AGENT_CMD", raising=False)
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+    out_codex_fail = tmp_path / "out_codex_redact_fail"
+    rc_codex_fail = cli_main(
+        [
+            "init",
+            "--lane",
+            "kaggle",
+            "--task",
+            "codex_redact",
+            "--out-dir",
+            str(out_codex_fail),
+        ]
+    )
+    assert rc_codex_fail == 1
+    cli_codex_err = capsys.readouterr().out
+    codex_rec_text = (out_codex_fail / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
+    assert "[REDACTED]" in cli_codex_err
+    assert "[REDACTED]" in json.loads(codex_rec_text)["stderr_tail_excerpt"]
+    for blob in (cli_codex_err, codex_rec_text):
+        for secret in ("codexpass321", "codexuser:codexpass321", "sk-codex-auto-secret-111"):
+            assert secret not in blob
