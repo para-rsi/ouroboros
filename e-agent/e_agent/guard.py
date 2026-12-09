@@ -20,11 +20,12 @@ LIVE_PRODUCTION_PATH_MARKERS: tuple[str, ...] = (
     "/mnt/zt/disk4/trajectory-lake",
     "/mnt/zt/disk4/gen2-thin-releases",
     "/mnt/zt/disk4/enveda",
+    "/mnt/zt/disk4/darvin-rsi",
+    "/mnt/zt/disk4/e-agent-runs",
     "/mnt/disk1/zengzhitao/darvin-rsi",
-    "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent",
-    "/mnt/disk1/zengzhitao/rsi-lab/trajectory-ops",
-    "/mnt/disk1/zengzhitao/rsi-lab/experiment-board",
+    "/mnt/disk1/zengzhitao/rsi-lab",
     "/.local/state/gen2-tasks",
+    "/.local/state/gen2-host",
 )
 
 
@@ -33,7 +34,7 @@ class Rule0ViolationError(PermissionError):
 
 
 class IsolationViolationError(ValueError):
-    """Raised when output workspace overlaps read-only/protected paths or escapes its confined root."""
+    """Raised when output workspace overlaps read-only/protected paths, is non-empty, or escapes its confined root."""
 
 
 class ProtectedLockTamperError(RuntimeError):
@@ -195,8 +196,9 @@ def assert_isolated_out_dir(
     read_only_paths: Iterable[Path | str] = (),
     protect_locks: Iterable[Path | str] = (),
     workspace_root: Path | str | None = None,
+    require_empty: bool = True,
 ) -> Path:
-    """Verify `out_dir` is isolated from all read-only/protected paths and confined to `workspace_root` if given."""
+    """Verify `out_dir` is isolated, confined to `workspace_root` if given, and empty/nonexistent when required."""
     raw_out = Path(out_dir).expanduser()
     _check_no_parent_traversal(raw_out)
     if raw_out.is_symlink():
@@ -223,6 +225,15 @@ def assert_isolated_out_dir(
                 raise IsolationViolationError(
                     f"Output directory {resolved_out} overlaps {label} {resolved_item}"
                 )
+
+    if require_empty and resolved_out.exists():
+        if not resolved_out.is_dir():
+            raise IsolationViolationError(f"Output path exists and is not a directory: {resolved_out}")
+        if any(resolved_out.iterdir()):
+            raise IsolationViolationError(
+                f"Output directory must be empty or nonexistent to prevent stale artifact reuse: {resolved_out}"
+            )
+
     return resolved_out
 
 
@@ -248,7 +259,6 @@ def _scan_target(root: Path) -> ProtectedTargetSnapshot:
             rel_dir_key = "." if str(rel_dir) == "." else rel_dir.as_posix()
             entries[rel_dir_key] = {"kind": "dir"}
 
-            # Handle directory symlinks explicitly without descending into them.
             non_link_dirs: list[str] = []
             for dname in dirnames:
                 dpath = cur / dname

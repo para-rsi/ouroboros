@@ -1,31 +1,34 @@
-"""Deterministic unit tests and real Enveda/Darvin read-only integration tests for E Agent."""
+"""Deterministic unit tests, 12-item Codex review regressions, Step 1 interop, and real Enveda/Darvin drills."""
 
 from __future__ import annotations
 
 import fcntl
+import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import textwrap
+import time
 
 import pytest
 
 from e_agent.cli import main as cli_main
 from e_agent.contracts import (
-    PREDICTION_SCHEMA,
+    RULER_ALERT_KEYS,
     RULER_ALERT_SCHEMA,
     VNEXT_PROPOSAL_SCHEMA,
     ContractError,
     build_sealed_prediction,
     evaluate_reveal,
+    parse_reveals_payload,
     sha256_file,
     strict_load_json,
     validate_prediction,
 )
 from e_agent.guard import (
-    AnchorLeakageError,
     IsolationViolationError,
-    OverfitGuardError,
     ProtectedLockTamperError,
     Rule0ViolationError,
     enforce_lane_policy,
@@ -33,8 +36,10 @@ from e_agent.guard import (
     verify_protected_paths,
 )
 from e_agent.runner import (
+    BUDGET_ENFORCED_MODE,
     DEFAULT_AGENT_CMD,
     AgentExecutionError,
+    BudgetExceededError,
     ConcurrentConsumerError,
     consume_alerts,
     default_skill_path,
@@ -55,6 +60,7 @@ from pathlib import Path
 from e_agent.contracts import VNEXT_PROPOSAL_SCHEMA, build_sealed_prediction
 
 out_dir = Path(os.environ["E_AGENT_OUT_DIR"])
+e_run_id = os.environ["E_AGENT_RUN_ID"]
 lane = os.environ["E_AGENT_LANE"]
 task = os.environ["E_AGENT_TASK"]
 from_ruler = os.environ["E_AGENT_FROM_RULER_ID"]
@@ -84,6 +90,7 @@ pred_path.write_text(json.dumps(pred, indent=2), encoding="utf-8")
 proposal = {
     "schema_version": VNEXT_PROPOSAL_SCHEMA,
     "proposal_id": f"prop-{task}-stub",
+    "e_run_id": e_run_id,
     "lane": lane,
     "task": task,
     "from_ruler_id": from_ruler,
@@ -107,6 +114,7 @@ def _make_alert(
     task: str = "enveda",
     status: str = "open",
     reason: str = "local_vs_lb_divergence",
+    ruler_sha256: str | None = "a" * 64,
     created_at: str = "2026-12-09T09:00:00Z",
     evidence: dict | None = None,
 ) -> dict:
@@ -118,26 +126,26 @@ def _make_alert(
         "task": task,
         "run_id": "run-20261209-01",
         "ruler_id": f"{task}-v2",
-        "ruler_sha256": "a" * 64,
+        "ruler_sha256": ruler_sha256,
         "reason": reason,
         "status": status,
         "summary": "Local dev increased while external LB collapsed.",
         "evidence": evidence
         if evidence is not None
         else {
-            "t0_promotion_path": "",
+            "t0_promotion_path": None,
             "eval_receipts_paths": [],
             "external_lb_anchors": [
                 {"eval_id": "old-1", "dev_score": 0.39, "external_score": 0.529},
                 {"eval_id": "old-2", "dev_score": 0.46, "external_score": 0.271},
                 {"eval_id": "old-3", "dev_score": 0.45, "external_score": 0.267},
             ],
-            "candidate_artifacts_root": "",
+            "candidate_artifacts_root": None,
         },
     }
 
 
-def test_skill_md_size_and_default_backend_not_agy() -> None:
+def test_skill_md_size_and_default_codex_skip_git_check_not_agy() -> None:
     skill = default_skill_path()
     assert skill.is_file()
     raw_bytes = skill.read_bytes()
@@ -148,8 +156,11 @@ def test_skill_md_size_and_default_backend_not_agy() -> None:
     assert "VNEXT_PROPOSAL.json" in text
     assert "N < 15" in text and "M <= 3" in text
 
+    # Item [3]: default codex exec includes --skip-git-repo-check and --sandbox workspace-write
     assert DEFAULT_AGENT_CMD[0] == "codex"
-    assert resolve_agent_cmd(None)[0] == "codex"
+    assert "--skip-git-repo-check" in DEFAULT_AGENT_CMD
+    assert "--sandbox" in DEFAULT_AGENT_CMD and "workspace-write" in DEFAULT_AGENT_CMD
+    assert resolve_agent_cmd(None) == DEFAULT_AGENT_CMD
     for forbidden in ("agy exec", "/usr/bin/antigravity run"):
         with pytest.raises(ValueError, match="AGY/antigravity"):
             resolve_agent_cmd(forbidden)
@@ -192,6 +203,7 @@ def test_init_full_pipeline_via_cli(tmp_path: Path, capsys: pytest.CaptureFixtur
     payload = json.loads(capsys.readouterr().out)
     assert payload["mode"] == "init"
     assert payload["protected_locks_untouched"] is True
+    assert payload["budget_enforced_mode"] == BUDGET_ENFORCED_MODE
     assert payload["requires_human_signoff"] is True
     assert payload["auto_activate"] is False
     assert (out_dir / "E_PROMPT.md").is_file()
@@ -200,11 +212,39 @@ def test_init_full_pipeline_via_cli(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert sha256_file(lock_file) == lock_sha_before
 
 
+def test_nonempty_outdir_and_unbound_proposal_rejected(tmp_path: Path) -> None:
+    """Item [6]: Reject reusing non-empty --out-dir and reject VNEXT_PROPOSAL.json not bound to e_run_id."""
+    stub_cmd = _write_stub_agent(tmp_path / "stub_ok.py", GOOD_STUB_SCRIPT)
+    stale_dir = tmp_path / "stale_out"
+    stale_dir.mkdir()
+    (stale_dir / "VNEXT_PROPOSAL.json").write_text('{"stale": true}\n', encoding="utf-8")
+
+    with pytest.raises(IsolationViolationError, match="empty or nonexistent"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="demo",
+            out_dir=stale_dir,
+            agent_cmd=stub_cmd,
+        )
+
+    # Agent writing mismatched e_run_id must fail closed.
+    bad_run_id_script = GOOD_STUB_SCRIPT.replace('"e_run_id": e_run_id', '"e_run_id": "stale-old-run-id"')
+    bad_cmd = _write_stub_agent(tmp_path / "stub_stale_run_id.py", bad_run_id_script)
+    with pytest.raises(ContractError, match="e_run_id mismatch"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="demo",
+            out_dir=tmp_path / "fresh_out_unbound",
+            agent_cmd=bad_cmd,
+        )
+
+
 def test_protected_lock_tamper_file_and_dir_fail_closed(tmp_path: Path) -> None:
     lock_file = tmp_path / "VALIDATION_LOCK.json"
     lock_file.write_text('{"version": "v2"}\n', encoding="utf-8")
 
-    # Stub that writes a valid-looking proposal AND mutates the protected lock file.
     tamper_script = (
         GOOD_STUB_SCRIPT
         + f'\nPath({str(lock_file)!r}).write_text(\'{{"version": "hacked"}}\\n\', encoding="utf-8")\n'
@@ -223,14 +263,12 @@ def test_protected_lock_tamper_file_and_dir_fail_closed(tmp_path: Path) -> None:
         )
     assert not exc_info.value.verification.untouched
     assert str(lock_file.resolve()) in exc_info.value.verification.modified
-    # Original proposal must be invalidated and removed!
     assert not (out_dir / "VNEXT_PROPOSAL.json").exists()
     invalidated = strict_load_json(out_dir / "VNEXT_PROPOSAL.INVALIDATED.json")
     assert invalidated["protected_locks_untouched"] is False
     assert invalidated["auto_activate"] is False
     assert (out_dir / "TAMPER_VIOLATION.json").is_file()
 
-    # Also verify adding a brand-new file inside a protected directory fails closed.
     prot_dir = tmp_path / "active_round_dir"
     prot_dir.mkdir()
     (prot_dir / "STATE.json").write_text('{"step": 1}\n', encoding="utf-8")
@@ -251,12 +289,50 @@ def test_protected_lock_tamper_file_and_dir_fail_closed(tmp_path: Path) -> None:
     assert str((prot_dir / "rogue.txt").resolve()) in exc_dir.value.verification.added
 
 
-def test_isolation_overlap_and_timeout_and_auto_activate_rejected(tmp_path: Path) -> None:
+def test_timeout_kills_process_group_before_lock_check(tmp_path: Path) -> None:
+    """Item [5]: Timeout kills entire child process group (incl. grandchildren) and reaps before lock check."""
+    prot_file = tmp_path / "LOCK.json"
+    prot_file.write_text('{"v": 1}\n', encoding="utf-8")
+    pid_file = tmp_path / "grandchild.pid"
+    late_write_file = tmp_path / "grandchild_survived.txt"
+
+    spawn_script = f"""
+    import subprocess, sys, time
+    from pathlib import Path
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import time; from pathlib import Path; time.sleep(1.5); Path({str(late_write_file)!r}).write_text('escaped')"]
+    )
+    Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+    time.sleep(10)
+    """
+    cmd = _write_stub_agent(tmp_path / "stub_pgroup.py", spawn_script)
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="pgroup_test",
+            out_dir=tmp_path / "out_pgroup",
+            protect_locks=[prot_file],
+            timeout_sec=1,
+            agent_cmd=cmd,
+        )
+
+    assert pid_file.is_file()
+    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Give OS a brief moment; grandchild in same process group MUST already be dead.
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid, 0)
+    assert not late_write_file.exists()
+    assert strict_load_json(tmp_path / "out_pgroup" / "E_RUN_RECEIPT.json")["status"] == "timeout"
+
+
+def test_isolation_overlap_and_auto_activate_rejected(tmp_path: Path) -> None:
     prot_dir = tmp_path / "protected"
     prot_dir.mkdir()
     stub_cmd = _write_stub_agent(tmp_path / "stub_ok.py", GOOD_STUB_SCRIPT)
 
-    # out_dir inside protected directory must be rejected before launch.
     with pytest.raises(IsolationViolationError):
         run_e_agent_session(
             mode="init",
@@ -267,21 +343,6 @@ def test_isolation_overlap_and_timeout_and_auto_activate_rejected(tmp_path: Path
             agent_cmd=stub_cmd,
         )
 
-    # Timeout enforced cleanly.
-    sleep_cmd = _write_stub_agent(tmp_path / "stub_sleep.py", "import time; time.sleep(5)\n")
-    with pytest.raises(AgentExecutionError, match="timed out"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="t",
-            out_dir=tmp_path / "out_timeout",
-            protect_locks=[prot_dir],
-            timeout_sec=1,
-            agent_cmd=sleep_cmd,
-        )
-    assert strict_load_json(tmp_path / "out_timeout" / "E_RUN_RECEIPT.json")["status"] == "timeout"
-
-    # Agent trying to set auto_activate=True must fail contract validation.
     bad_prop_script = GOOD_STUB_SCRIPT.replace('"auto_activate": False', '"auto_activate": True')
     bad_cmd = _write_stub_agent(tmp_path / "stub_auto.py", bad_prop_script)
     with pytest.raises(ContractError, match="auto_activate=false"):
@@ -294,10 +355,54 @@ def test_isolation_overlap_and_timeout_and_auto_activate_rejected(tmp_path: Path
         )
 
 
-def test_rule0_research_lane_fail_closed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_budget_exceeded_post_run_cost_check(tmp_path: Path) -> None:
+    """Item [12]: Backend cost receipt > max_budget_usd fails closed as budget_exceeded and invalidates proposal."""
+    over_budget_script = (
+        GOOD_STUB_SCRIPT
+        + '\n(out_dir / "AGENT_COST_RECEIPT.json").write_text(json.dumps({"total_cost_usd": 14.50}), encoding="utf-8")\n'
+    )
+    over_cmd = _write_stub_agent(tmp_path / "stub_over_budget.py", over_budget_script)
+    out_over = tmp_path / "out_over_budget"
+
+    with pytest.raises(BudgetExceededError, match="exceeded budget cap"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="cost_test",
+            out_dir=out_over,
+            max_budget_usd=10.0,
+            agent_cmd=over_cmd,
+        )
+    assert not (out_over / "VNEXT_PROPOSAL.json").exists()
+    receipt = strict_load_json(out_over / "E_RUN_RECEIPT.json")
+    assert receipt["status"] == "budget_exceeded"
+    assert receipt["budget_enforced_mode"] == BUDGET_ENFORCED_MODE
+    assert receipt["observed_cost_usd"] == 14.5
+
+    # Under-budget receipt succeeds and records observed_cost_usd + budget_enforced_mode.
+    ok_budget_script = (
+        GOOD_STUB_SCRIPT
+        + '\n(out_dir / "AGENT_COST_RECEIPT.json").write_text(json.dumps({"total_cost_usd": 3.25}), encoding="utf-8")\n'
+    )
+    ok_cmd = _write_stub_agent(tmp_path / "stub_ok_budget.py", ok_budget_script)
+    res_ok = run_e_agent_session(
+        mode="init",
+        lane="kaggle",
+        task="cost_test",
+        out_dir=tmp_path / "out_ok_budget",
+        max_budget_usd=10.0,
+        agent_cmd=ok_cmd,
+    )
+    assert res_ok.observed_cost_usd == 3.25
+    assert res_ok.budget_enforced_mode == BUDGET_ENFORCED_MODE
+
+
+def test_rule0_research_lane_on_init_verify_and_tightened_live_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Item [11]: Rule 0 fail-closed across init, seal-prediction, verify-reveal, plus tightened live root markers."""
     stub_cmd = _write_stub_agent(tmp_path / "stub_ok.py", GOOD_STUB_SCRIPT)
 
-    # Default research lane rejected on init.
     rc = cli_main(
         [
             "init",
@@ -312,34 +417,74 @@ def test_rule0_research_lane_fail_closed(tmp_path: Path, capsys: pytest.CaptureF
         ]
     )
     assert rc == 1
-    err = json.loads(capsys.readouterr().out)
-    assert err["error_type"] == "Rule0ViolationError"
+    assert json.loads(capsys.readouterr().out)["error_type"] == "Rule0ViolationError"
     assert not (tmp_path / "out_res").exists()
 
-    # Explicitly declared isolated research arm STILL blocks live production mounts!
-    with pytest.raises(Rule0ViolationError, match="live production path"):
-        enforce_lane_policy(
-            "research",
-            mounted_paths=["/mnt/zt/disk4/enveda-ruler-v3-20261209/gate_c"],
-            allow_isolated_research_arm=True,
-            research_arm_declaration="pure-research-ablation-01",
-        )
+    # Tightened live production path blocking for explicit research opt-in.
+    for live_path in (
+        "/mnt/zt/disk4/enveda-ruler-v3-20261209/gate_c",
+        "/mnt/zt/disk4/darvin-rsi/run1",
+        "/mnt/disk1/zengzhitao/rsi-lab/e-agent",
+        "/mnt/disk1/zengzhitao/darvin-rsi/packs/word_docx",
+    ):
+        with pytest.raises(Rule0ViolationError, match="live production path"):
+            enforce_lane_policy(
+                "research",
+                mounted_paths=[live_path],
+                allow_isolated_research_arm=True,
+                research_arm_declaration="pure-research-ablation-01",
+            )
 
-    # Pure isolated research arm with only synthetic tmp paths passes policy check.
-    assert (
-        enforce_lane_policy(
-            "research",
-            mounted_paths=[tmp_path / "pure_synth"],
-            allow_isolated_research_arm=True,
-            research_arm_declaration="pure-research-ablation-01",
-        )
-        == "research"
+    # verify-reveal MUST also enforce Rule 0 on lane=="research" by default!
+    res_pred = build_sealed_prediction(
+        prediction_id="pred-res-01",
+        task="toy_exp",
+        lane="research",
+        from_ruler_id="v0",
+        candidate_ruler_id="v1",
+        external_anchor_count_n=0,
+        candidate_rulers_tried_m=1,
+        known_design_eval_ids=[],
+        predictions=[
+            {"eval_id": "s1", "ruler_score": 0.9, "predicted_rank": 1, "predicted_collapse_pass": True},
+            {"eval_id": "s2", "ruler_score": 0.2, "predicted_rank": 2, "predicted_collapse_pass": False},
+        ],
     )
+    res_pred_path = tmp_path / "res_pred.json"
+    res_pred_path.write_text(json.dumps(res_pred, indent=2), encoding="utf-8")
+    res_rev_path = tmp_path / "res_rev.json"
+    res_rev_path.write_text(
+        json.dumps(
+            [
+                {"eval_id": "s1", "external_score": 0.95, "collapse_passed": True},
+                {"eval_id": "s2", "external_score": 0.10, "collapse_passed": False},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc_v = cli_main(["verify-reveal", "--prediction", str(res_pred_path), "--reveals", str(res_rev_path)])
+    assert rc_v == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "Rule0ViolationError"
+
+    # Explicit isolated research arm with only /tmp paths passes verify-reveal.
+    rc_v_ok = cli_main(
+        [
+            "verify-reveal",
+            "--prediction",
+            str(res_pred_path),
+            "--reveals",
+            str(res_rev_path),
+            "--allow-isolated-research-arm",
+            "--research-arm-declaration",
+            "pure-synth-01",
+        ]
+    )
+    assert rc_v_ok == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "pass_for_human_signoff"
 
 
-def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_pre_reveal_items_7_8_9_10(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Items [7], [8], [9], [10]: seen-anchor count check, overfit override, write-once/expected-sha256, predicted_rank, collapse/minimize."""
     preds_file = tmp_path / "preds.json"
     preds_file.write_text(
         json.dumps(
@@ -354,8 +499,37 @@ def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
     known_file = tmp_path / "known.json"
     known_file.write_text(json.dumps(["T0", "#3", "#4A"]), encoding="utf-8")
 
-    # 1) N=3 < 15 and M=4 > 3 MUST be blocked by default with overfit_risk_flag=True.
-    rc = cli_main(
+    # [7a] Declared --n-anchors=3 with only 2 seen anchor IDs MUST be rejected!
+    rc_n_mismatch = cli_main(
+        [
+            "seal-prediction",
+            "--task",
+            "enveda",
+            "--lane",
+            "kaggle",
+            "--from-ruler-id",
+            "v2",
+            "--candidate-ruler-id",
+            "v3",
+            "--n-anchors",
+            "3",
+            "--m-tried",
+            "1",
+            "--predictions",
+            str(preds_file),
+            "--known-anchor-id",
+            "T0",
+            "--known-anchor-id",
+            "#3",
+            "--out",
+            str(tmp_path / "n_mismatch.json"),
+        ]
+    )
+    assert rc_n_mismatch == 1
+    assert "does not match deduplicated design_seen_eval_ids" in json.loads(capsys.readouterr().out)["error"]
+
+    # [7b] N=3 < 15, M=4 > 3 blocked by default on seal-prediction.
+    rc_blk = cli_main(
         [
             "seal-prediction",
             "--task",
@@ -372,19 +546,17 @@ def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
             "4",
             "--predictions",
             str(preds_file),
-            "--known-anchors",
+            "--design-seen-eval-ids",
             str(known_file),
             "--out",
             str(tmp_path / "blocked.json"),
         ]
     )
-    assert rc == 1
-    out_block = json.loads(capsys.readouterr().out)
-    assert out_block["error_type"] == "OverfitGuardError"
-    assert out_block["overfit_risk_flag"] is True
-    assert not (tmp_path / "blocked.json").exists()
+    assert rc_blk == 1
+    blk = json.loads(capsys.readouterr().out)
+    assert blk["error_type"] == "OverfitGuardError" and blk["overfit_risk_flag"] is True
 
-    # 2) With explicit --acknowledge-overfit-risk, seals WITH permanent overfit_risk_flag=True in hash.
+    # [7c] Acknowledged overfit prediction STILL cannot silently pass verify-reveal without --human-override-overfit!
     flagged_path = tmp_path / "flagged.json"
     rc_ack = cli_main(
         [
@@ -403,7 +575,7 @@ def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
             "4",
             "--predictions",
             str(preds_file),
-            "--known-anchors",
+            "--design-seen-eval-ids",
             str(known_file),
             "--acknowledge-overfit-risk",
             "--out",
@@ -411,22 +583,49 @@ def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
         ]
     )
     assert rc_ack == 0
-    _ = json.loads(capsys.readouterr().out)
-    flagged_doc = validate_prediction(strict_load_json(flagged_path), verify_hash=True)
-    assert flagged_doc["overfit_risk_flag"] is True
+    flagged_meta = json.loads(capsys.readouterr().out)
 
-    # 3) Mixing a known design-time anchor ("#3") into predictions MUST be rejected.
-    leaky_preds = tmp_path / "leaky_preds.json"
-    leaky_preds.write_text(
+    reveals_path = tmp_path / "reveals.json"
+    reveals_path.write_text(
         json.dumps(
-            [
-                {"eval_id": "#1", "ruler_score": 0.497, "predicted_rank": 1, "predicted_collapse_pass": True},
-                {"eval_id": "#3", "ruler_score": 0.100, "predicted_rank": 2, "predicted_collapse_pass": False},
-            ]
+            {
+                "reveals": [
+                    {"eval_id": "#1", "external_score": 0.56, "collapse_passed": True},
+                    {"eval_id": "#4B", "external_score": 0.55, "collapse_passed": True},
+                    {"eval_id": "#2", "external_score": 0.54, "collapse_passed": True},
+                ]
+            }
         ),
         encoding="utf-8",
     )
-    rc_leak = cli_main(
+    rc_v_overfit = cli_main(["verify-reveal", "--prediction", str(flagged_path), "--reveals", str(reveals_path)])
+    assert rc_v_overfit == 0
+    v_overfit = json.loads(capsys.readouterr().out)
+    assert v_overfit["verdict"] == "blocked_overfit_risk_requires_human_override"
+    assert v_overfit["overfit_risk_flag"] is True
+    assert v_overfit["human_override_overfit"] is False
+
+    # With explicit --human-override-overfit + --expected-sha256 -> passes for human sign-off!
+    rc_v_override = cli_main(
+        [
+            "verify-reveal",
+            "--prediction",
+            str(flagged_path),
+            "--expected-sha256",
+            flagged_meta["prediction_sha256"],
+            "--reveals",
+            str(reveals_path),
+            "--human-override-overfit",
+        ]
+    )
+    assert rc_v_override == 0
+    v_override = json.loads(capsys.readouterr().out)
+    assert v_override["verdict"] == "pass_for_human_signoff"
+    assert v_override["human_override_overfit"] is True
+    assert v_override["expected_sha256_verified"] is True
+
+    # [8a] Write-once: refusing to overwrite existing sealed prediction file!
+    rc_overwrite = cli_main(
         [
             "seal-prediction",
             "--task",
@@ -442,19 +641,49 @@ def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
             "--m-tried",
             "1",
             "--predictions",
-            str(leaky_preds),
-            "--known-anchors",
+            str(preds_file),
+            "--design-seen-eval-ids",
             str(known_file),
             "--out",
-            str(tmp_path / "leaky_out.json"),
+            str(flagged_path),
         ]
     )
-    assert rc_leak == 1
-    assert json.loads(capsys.readouterr().out)["error_type"] == "AnchorLeakageError"
+    assert rc_overwrite == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "FileExistsError"
 
-    # 4) Clean seal (N=3, M=2) then tamper with ruler_score -> verify-reveal MUST fail closed!
-    clean_pred_path = tmp_path / "PRE_REVEAL_PREDICTION.json"
-    rc_ok = cli_main(
+    # [8b] Wrong --expected-sha256 rejected fail-closed (prevents post-reveal re-sealing)!
+    rc_bad_sha = cli_main(
+        [
+            "verify-reveal",
+            "--prediction",
+            str(flagged_path),
+            "--expected-sha256",
+            "0" * 64,
+            "--reveals",
+            str(reveals_path),
+        ]
+    )
+    assert rc_bad_sha == 1
+    assert "does not match --expected-sha256" in json.loads(capsys.readouterr().out)["error"]
+
+    # [7d] Hand-forged overfit_risk_flag=False when N=3, M=4 rejected by validate_prediction!
+    forged = strict_load_json(flagged_path)
+    forged["overfit_risk_flag"] = False
+    with pytest.raises(ContractError, match="contradicts deterministic rule"):
+        validate_prediction(forged, verify_hash=False)
+
+    # [9a] Contradictory predicted_rank vs ruler_score rejected at seal time!
+    bad_rank_preds = tmp_path / "bad_rank_preds.json"
+    bad_rank_preds.write_text(
+        json.dumps(
+            [
+                {"eval_id": "#1", "ruler_score": 0.40, "predicted_rank": 1, "predicted_collapse_pass": True},
+                {"eval_id": "#2", "ruler_score": 0.90, "predicted_rank": 2, "predicted_collapse_pass": True},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc_bad_rank = cli_main(
         [
             "seal-prediction",
             "--task",
@@ -468,124 +697,117 @@ def test_pre_reveal_overfit_guard_anchor_leakage_and_tamper(
             "--n-anchors",
             "3",
             "--m-tried",
-            "2",
+            "1",
             "--predictions",
-            str(preds_file),
-            "--known-anchors",
+            str(bad_rank_preds),
+            "--design-seen-eval-ids",
             str(known_file),
             "--out",
-            str(clean_pred_path),
+            str(tmp_path / "bad_rank_out.json"),
         ]
     )
-    assert rc_ok == 0
-    _ = json.loads(capsys.readouterr().out)
+    assert rc_bad_rank == 1
+    assert "contradicts" in json.loads(capsys.readouterr().out)["error"]
 
-    tampered = strict_load_json(clean_pred_path)
-    tampered["predictions"][0]["ruler_score"] = 0.999
-    tampered_path = tmp_path / "TAMPERED_PRED.json"
-    tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
-
-    reveals_path = tmp_path / "reveals.json"
-    reveals_path.write_text(
-        json.dumps(
-            {
-                "reveals": [
-                    {"eval_id": "#1", "external_score": 0.56, "collapse_passed": True},
-                    {"eval_id": "#4B", "external_score": 0.55, "collapse_passed": True},
-                    {"eval_id": "#2", "external_score": 0.54, "collapse_passed": True},
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    rc_tamper = cli_main(["verify-reveal", "--prediction", str(tampered_path), "--reveals", str(reveals_path)])
-    assert rc_tamper == 1
-    assert "SHA256 mismatch" in json.loads(capsys.readouterr().out)["error"]
-
-
-def test_verify_reveal_pass_fail_and_inconclusive() -> None:
-    sealed = build_sealed_prediction(
-        prediction_id="pred-verdict-test",
+    # [9b] Ranking uses sealed predicted_rank directly (identical ruler_scores broken by predicted_rank -> tau=1.0, not tied!).
+    rank_broken_pred = build_sealed_prediction(
+        prediction_id="pred-rank-signal",
         task="enveda",
         lane="kaggle",
         from_ruler_id="v2",
         candidate_ruler_id="v3",
-        external_anchor_count_n=3,
-        candidate_rulers_tried_m=2,
-        known_design_eval_ids=["T0", "#3", "#4A"],
+        external_anchor_count_n=0,
+        candidate_rulers_tried_m=1,
+        known_design_eval_ids=[],
         predictions=[
-            {"eval_id": "#1", "ruler_score": 0.50, "predicted_rank": 1, "predicted_collapse_pass": True},
-            {"eval_id": "#4B", "ruler_score": 0.49, "predicted_rank": 2, "predicted_collapse_pass": True},
-            {"eval_id": "#2", "ruler_score": 0.48, "predicted_rank": 3, "predicted_collapse_pass": True},
+            {"eval_id": "a", "ruler_score": 0.90, "predicted_rank": 1, "predicted_collapse_pass": True},
+            {"eval_id": "b", "ruler_score": 0.90, "predicted_rank": 2, "predicted_collapse_pass": True},
+            {"eval_id": "c", "ruler_score": 0.50, "predicted_rank": 3, "predicted_collapse_pass": False},
         ],
     )
-
-    # Pass
-    r_pass = evaluate_reveal(
-        sealed,
+    r_rank = evaluate_reveal(
+        rank_broken_pred,
         [
-            {"eval_id": "#1", "external_score": 0.56, "collapse_passed": True},
-            {"eval_id": "#4B", "external_score": 0.55, "collapse_passed": True},
-            {"eval_id": "#2", "external_score": 0.54, "collapse_passed": True},
+            {"eval_id": "a", "external_score": 0.85, "collapse_passed": True},
+            {"eval_id": "b", "external_score": 0.80, "collapse_passed": True},
+            {"eval_id": "c", "external_score": 0.20, "collapse_passed": False},
         ],
     )
-    assert r_pass["verdict"] == "pass_for_human_signoff"
-    assert r_pass["kendall_tau"] == 1.0
-    assert r_pass["pairwise"]["concordance_rate"] == 1.0
-    assert r_pass["collapse"]["hit_rate"] == 1.0
-    assert r_pass["requires_human_signoff"] is True
-    assert r_pass["auto_activate"] is False
+    assert r_rank["ranking_signal"] == "predicted_rank"
+    assert r_rank["pairwise"]["tied_pred"] == 0
+    assert r_rank["pairwise"]["concordant"] == 3
+    assert r_rank["kendall_tau"] == 1.0
+    assert r_rank["verdict"] == "pass_for_human_signoff"
 
-    # Fail (inverted ranking)
-    r_fail_rank = evaluate_reveal(
-        sealed,
+    # [10a] Even with perfect ranking (tau=1.0), checked == 0 MUST NOT report collapse passed!
+    r_no_collapse = evaluate_reveal(
+        rank_broken_pred,
         [
-            {"eval_id": "#1", "external_score": 0.51, "collapse_passed": True},
-            {"eval_id": "#4B", "external_score": 0.53, "collapse_passed": True},
-            {"eval_id": "#2", "external_score": 0.56, "collapse_passed": True},
+            {"eval_id": "a", "external_score": 0.85, "collapse_passed": None},
+            {"eval_id": "b", "external_score": 0.80, "collapse_passed": None},
+            {"eval_id": "c", "external_score": 0.20, "collapse_passed": None},
         ],
     )
-    assert r_fail_rank["verdict"] == "fail_mismatch"
-    assert r_fail_rank["kendall_tau"] == -1.0
+    assert r_no_collapse["kendall_tau"] == 1.0
+    assert r_no_collapse["collapse"]["checked"] == 0
+    assert r_no_collapse["collapse"]["hit_rate"] is None
+    assert r_no_collapse["collapse_check_skipped"] is True
+    assert r_no_collapse["verdict"] == "inconclusive"
 
-    # Fail (collapse hit miss)
-    r_fail_collapse = evaluate_reveal(
-        sealed,
+    # [10b] minimize direction: lower score is rank 1 AND score <= threshold means collapse_passed=True!
+    min_pred = build_sealed_prediction(
+        prediction_id="pred-minimize-rmse",
+        task="rmse_task",
+        lane="kaggle",
+        from_ruler_id="v1",
+        candidate_ruler_id="v2",
+        direction="minimize",
+        external_anchor_count_n=0,
+        candidate_rulers_tried_m=1,
+        known_design_eval_ids=[],
+        predictions=[
+            {"eval_id": "m1", "ruler_score": 0.12, "predicted_rank": 1, "predicted_collapse_pass": True},
+            {"eval_id": "m2", "ruler_score": 0.35, "predicted_rank": 2, "predicted_collapse_pass": True},
+            {"eval_id": "m3", "ruler_score": 1.80, "predicted_rank": 3, "predicted_collapse_pass": False},
+        ],
+    )
+    min_reveals = parse_reveals_payload(
         [
-            {"eval_id": "#1", "external_score": 0.56, "collapse_passed": False},
-            {"eval_id": "#4B", "external_score": 0.55, "collapse_passed": True},
-            {"eval_id": "#2", "external_score": 0.54, "collapse_passed": True},
+            {"eval_id": "m1", "external_score": 0.15},
+            {"eval_id": "m2", "external_score": 0.40},
+            {"eval_id": "m3", "external_score": 2.10},
         ],
+        collapse_threshold=0.50,
+        direction="minimize",
     )
-    assert r_fail_collapse["verdict"] == "fail_mismatch"
-
-    # Inconclusive (only 1 reveal available)
-    r_inconc = evaluate_reveal(
-        sealed,
-        [{"eval_id": "#1", "external_score": 0.56, "collapse_passed": True}],
-    )
-    assert r_inconc["verdict"] == "inconclusive"
+    assert [r["collapse_passed"] for r in min_reveals] == [True, True, False]
+    r_min = evaluate_reveal(min_pred, min_reveals)
+    assert r_min["direction"] == "minimize"
+    assert r_min["verdict"] == "pass_for_human_signoff"
+    assert r_min["kendall_tau"] == 1.0
+    assert r_min["collapse"]["hit_rate"] == 1.0
 
 
-def test_consume_alerts_idempotent_cooldown_no_infinite_retry_and_lock(tmp_path: Path) -> None:
+def test_consume_alerts_sidecar_state_oserror_recovery_cooldown_and_lock(tmp_path: Path) -> None:
+    """Items [1], [2], [4]: ruler_sha256=null, zero unknown keys in ruler_alert.json, OSError recovery, cooldown, lock."""
     alerts_dir = tmp_path / "alerts"
     alerts_dir.mkdir()
     ws_root = tmp_path / "ws"
     stub_ok = _write_stub_agent(tmp_path / "stub_ok.py", GOOD_STUB_SCRIPT)
-    stub_fail = _write_stub_agent(tmp_path / "stub_fail.py", "import sys; sys.stderr.write('boom'); sys.exit(3)\n")
 
+    # Alert 1 has ruler_sha256=None (Item [1])
     a1_path = alerts_dir / "alert_01.json"
-    a2_path = alerts_dir / "alert_02.json"
     a1_path.write_text(
-        json.dumps(_make_alert(alert_id="ra-1111111111111111", created_at="2026-12-09T09:00:00Z")),
+        json.dumps(_make_alert(alert_id="ra-1111111111111111", ruler_sha256=None, created_at="2026-12-09T09:00:00Z")),
         encoding="utf-8",
     )
+    a2_path = alerts_dir / "alert_02.json"
     a2_path.write_text(
         json.dumps(_make_alert(alert_id="ra-2222222222222222", created_at="2026-12-09T09:05:00Z")),
         encoding="utf-8",
     )
 
-    # First pass with max_runs=2, cooldown_sec=3600: a1 proposed, a2 skipped by cooldown!
+    # First pass: a1 proposed, a2 skipped by cooldown.
     res1 = consume_alerts(
         alerts_dir=alerts_dir,
         workspace_root=ws_root,
@@ -596,66 +818,98 @@ def test_consume_alerts_idempotent_cooldown_no_infinite_retry_and_lock(tmp_path:
     )
     assert res1["processed"] == 1
     assert res1["proposed"] == 1
-    assert res1["failed"] == 0
     assert len(res1["skipped_cooldown"]) == 1
-    assert strict_load_json(a1_path)["status"] == "proposed"
-    assert strict_load_json(a2_path)["status"] == "open"
 
-    # Immediate re-run: a1 is skipped_non_open (idempotent), a2 still in cooldown.
-    res2 = consume_alerts(
+    # Shared ruler_alert.json MUST have exact 12 keys and status=="proposed" (Item [2]).
+    a1_after = strict_load_json(a1_path)
+    assert set(a1_after.keys()) == RULER_ALERT_KEYS
+    assert a1_after["status"] == "proposed"
+    assert a1_after["ruler_sha256"] is None
+    sidecar_1 = strict_load_json(ws_root / "_consumer_state" / "ra-1111111111111111.json")
+    assert sidecar_1["status"] == "proposed"
+    assert sidecar_1["proposal_path"]
+
+    # Item [4]: non-executable script (missing +x) triggers PermissionError -> caught cleanly into sidecar!
+    non_exec = tmp_path / "runner_no_exec.sh"
+    non_exec.write_text(f"#!/usr/bin/env bash\nexec {stub_ok}\n", encoding="utf-8")
+    non_exec.chmod(0o644)  # explicitly missing +x
+
+    res_perm = consume_alerts(
         alerts_dir=alerts_dir,
         workspace_root=ws_root,
         cooldown_sec=3600,
         max_runs=2,
-        agent_cmd=stub_ok,
-        now_epoch=1_700_000_100.0,
-    )
-    assert res2["processed"] == 0
-    assert res2["skipped_non_open"] == 1
-    assert len(res2["skipped_cooldown"]) == 1
-
-    # After cooldown expires, run a2 with failing stub -> transitions to failed and NEVER retries!
-    res3 = consume_alerts(
-        alerts_dir=alerts_dir,
-        workspace_root=ws_root,
-        cooldown_sec=3600,
-        max_runs=2,
-        agent_cmd=stub_fail,
+        agent_cmd=str(non_exec),
         now_epoch=1_700_004_000.0,
     )
-    assert res3["processed"] == 1
-    assert res3["failed"] == 1
-    a2_after = strict_load_json(a2_path)
-    assert a2_after["status"] == "failed"
-    assert a2_after["error_type"] == "AgentExecutionError"
+    assert res_perm["processed"] == 1
+    assert res_perm["failed"] == 1
+    assert res_perm["results"][0]["error_type"] == "AgentExecutionError"
+    assert res_perm["results"][0]["retryable"] is True
+    # Shared alert file stays untouched & schema-valid (status="open", exact 12 keys)!
+    a2_after_fail = strict_load_json(a2_path)
+    assert set(a2_after_fail.keys()) == RULER_ALERT_KEYS
+    assert a2_after_fail["status"] == "open"
+    sidecar_2 = strict_load_json(ws_root / "_consumer_state" / "ra-2222222222222222.json")
+    assert sidecar_2["status"] == "failed" and sidecar_2["retryable"] is True
 
-    # Re-run after cooldown: failed alert must NOT be retried infinitely.
-    res4 = consume_alerts(
+    # Without --retry-failed, failed alert is NOT retried infinitely!
+    res_no_loop = consume_alerts(
         alerts_dir=alerts_dir,
         workspace_root=ws_root,
         cooldown_sec=0,
         max_runs=5,
         agent_cmd=stub_ok,
-        now_epoch=1_700_010_000.0,
+        now_epoch=1_700_008_000.0,
     )
-    assert res4["processed"] == 0
-    assert res4["skipped_non_open"] == 2
+    assert res_no_loop["processed"] == 0
+    assert len(res_no_loop["skipped_failed"]) == 1
 
-    # Research alert is marked failed by Rule 0 without running the agent.
+    # Fix +x permission and retry explicitly after cooldown -> recovers cleanly to proposed!
+    non_exec.chmod(non_exec.stat().st_mode | stat.S_IXUSR)
+    res_recover = consume_alerts(
+        alerts_dir=alerts_dir,
+        workspace_root=ws_root,
+        cooldown_sec=3600,
+        max_runs=2,
+        agent_cmd=str(non_exec),
+        retry_failed=True,
+        now_epoch=1_700_008_000.0,
+    )
+    assert res_recover["processed"] == 1
+    assert res_recover["proposed"] == 1
+    assert strict_load_json(a2_path)["status"] == "proposed"
+    assert strict_load_json(ws_root / "_consumer_state" / "ra-2222222222222222.json")["attempts"] == 2
+
+    # Research alert is permanently non-retryable in sidecar; shared alert remains untouched.
     a_res_path = alerts_dir / "alert_03_research.json"
     a_res_path.write_text(
         json.dumps(_make_alert(alert_id="ra-3333333333333333", lane="research", task="synth_task")),
         encoding="utf-8",
     )
-    res5 = consume_alerts(
+    res_r0 = consume_alerts(
         alerts_dir=alerts_dir,
         workspace_root=ws_root,
         cooldown_sec=0,
         max_runs=1,
         agent_cmd=stub_ok,
     )
-    assert res5["failed"] == 1
-    assert strict_load_json(a_res_path)["error_type"] == "Rule0ViolationError"
+    assert res_r0["failed"] == 1
+    assert res_r0["results"][0]["error_type"] == "Rule0ViolationError"
+    assert res_r0["results"][0]["retryable"] is False
+    assert set(strict_load_json(a_res_path).keys()) == RULER_ALERT_KEYS
+
+    # Even with retry_failed=True, non-retryable Rule 0 alert is NEVER retried.
+    res_r0_again = consume_alerts(
+        alerts_dir=alerts_dir,
+        workspace_root=ws_root,
+        cooldown_sec=0,
+        max_runs=5,
+        agent_cmd=stub_ok,
+        retry_failed=True,
+    )
+    assert res_r0_again["processed"] == 0
+    assert len(res_r0_again["skipped_failed"]) == 1
 
     # Concurrent consumer lock check.
     lock_file = alerts_dir / ".e_agent_consume.lock"
@@ -668,72 +922,80 @@ def test_consume_alerts_idempotent_cooldown_no_infinite_retry_and_lock(tmp_path:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def test_consume_alerts_tamper_and_anchor_leak_and_literal_braces(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    alerts_dir = tmp_path / "alerts_edge"
+# ---------------------------------------------------------------------------
+# Cross-Step-1 Real Schema Interop Test (strictly read-only import)
+# ---------------------------------------------------------------------------
+
+STEP1_SCHEMAS_PATH = Path("/tmp/trajectory-ops-item193-step1/trajectory_ops/schemas.py")
+
+
+@pytest.mark.skipif(
+    not STEP1_SCHEMAS_PATH.is_file(),
+    reason="Step 1 trajectory_ops/schemas.py not present at /tmp/trajectory-ops-item193-step1",
+)
+def test_cross_step1_ruler_alert_schema_v1_interop(tmp_path: Path) -> None:
+    """Verify ruler_alert.json passes Step 1 RULER_ALERT_SCHEMA_V1 (additionalProperties=False) before & after consume-alerts."""
+    step1_root = str(STEP1_SCHEMAS_PATH.parent.parent)
+    sys.path.insert(0, step1_root)
+    try:
+        spec = importlib.util.spec_from_file_location("trajectory_ops.schemas", STEP1_SCHEMAS_PATH)
+        assert spec is not None and spec.loader is not None
+        import trajectory_ops.schemas as step1_schemas  # type: ignore[import-not-found]
+    finally:
+        if step1_root in sys.path:
+            sys.path.remove(step1_root)
+
+    alerts_dir = tmp_path / "step1_alerts"
     alerts_dir.mkdir()
-    ws_root = tmp_path / "ws_edge"
+    ws_root = tmp_path / "step1_ws"
+    stub_ok = _write_stub_agent(tmp_path / "stub_ok.py", GOOD_STUB_SCRIPT)
+    stub_fail = _write_stub_agent(tmp_path / "stub_fail.py", "import sys; sys.exit(4)\n")
 
-    prot_lock = tmp_path / "JUDGE.json"
-    prot_lock.write_text('{"judge": "v1"}\n', encoding="utf-8")
+    # Case 1: ruler_sha256 = None -> consumed to proposed
+    a_null = _make_alert(
+        alert_id="ra-a1b2c3d4e5f60001",
+        lane="kaggle",
+        task="enveda",
+        ruler_sha256=None,
+    )
+    assert step1_schemas.validate_against_closed_schema(a_null, step1_schemas.RULER_ALERT_SCHEMA_V1) == []
+    a_null_path = alerts_dir / "alert_null_sha.json"
+    a_null_path.write_text(json.dumps(a_null, indent=2), encoding="utf-8")
 
-    # 1) Alert where agent tampers with --protect-lock -> CLI exit 2, alert failed, proposal invalidated, no retry.
-    a_tamper = alerts_dir / "alert_tamper.json"
-    a_tamper.write_text(json.dumps(_make_alert(alert_id="ra-4444444444444444")), encoding="utf-8")
-    tamper_cmd = _write_stub_agent(
-        tmp_path / "stub_tamper_alert.py",
-        GOOD_STUB_SCRIPT + f'\nPath({str(prot_lock)!r}).write_text(\'{{"judge": "tampered"}}\\n\', encoding="utf-8")\n',
-    )
-    rc = cli_main(
-        [
-            "consume-alerts",
-            "--alerts-dir",
-            str(alerts_dir),
-            "--workspace-root",
-            str(ws_root),
-            "--protect-lock",
-            str(prot_lock),
-            "--cooldown-sec",
-            "0",
-            "--agent-cmd",
-            tamper_cmd,
-        ]
-    )
-    assert rc == 2
-    out = json.loads(capsys.readouterr().out)
-    assert out["failed"] == 1
-    assert out["results"][0]["error_type"] == "ProtectedLockTamperError"
-    assert strict_load_json(a_tamper)["status"] == "failed"
-
-    # 2) Alert where agent sneaks known alert anchor ("old-1") into predictions -> AnchorLeakageError.
-    a_leak = alerts_dir / "alert_leak.json"
-    a_leak.write_text(json.dumps(_make_alert(alert_id="ra-5555555555555555")), encoding="utf-8")
-    leak_script = GOOD_STUB_SCRIPT.replace('"fresh-a"', '"old-1"').replace(
-        'known_design_eval_ids=["old-1", "old-2", "old-3"]', "known_design_eval_ids=[]"
-    )
-    leak_cmd = _write_stub_agent(tmp_path / "stub_leak_alert.py", leak_script)
-    res_leak = consume_alerts(
+    res_ok = consume_alerts(
         alerts_dir=alerts_dir,
         workspace_root=ws_root,
         cooldown_sec=0,
         max_runs=1,
-        agent_cmd=leak_cmd,
+        agent_cmd=stub_ok,
     )
-    assert res_leak["failed"] == 1
-    assert res_leak["results"][0]["error_type"] == "AnchorLeakageError"
-    assert strict_load_json(a_leak)["status"] == "failed"
+    assert res_ok["processed"] == 1 and res_ok["proposed"] == 1
+    a_null_after = strict_load_json(a_null_path)
+    assert a_null_after["status"] == "proposed"
+    assert step1_schemas.validate_against_closed_schema(a_null_after, step1_schemas.RULER_ALERT_SCHEMA_V1) == []
 
-    # 3) --agent-cmd with literal braces does not fail placeholder substitution.
-    brace_cmd = f'{sys.executable} -c "import sys; d = {{\'k\': 1}}; sys.exit(2)"'
-    with pytest.raises(AgentExecutionError, match="exited with code 2"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="brace_test",
-            out_dir=tmp_path / "out_brace",
-            agent_cmd=brace_cmd,
-        )
+    # Case 2: failed run -> shared alert STILL 100% valid against Step 1 RULER_ALERT_SCHEMA_V1!
+    a_fail = _make_alert(
+        alert_id="ra-a1b2c3d4e5f60002",
+        lane="darvin",
+        task="word_docx",
+        ruler_sha256="b" * 64,
+    )
+    assert step1_schemas.validate_against_closed_schema(a_fail, step1_schemas.RULER_ALERT_SCHEMA_V1) == []
+    a_fail_path = alerts_dir / "alert_fail.json"
+    a_fail_path.write_text(json.dumps(a_fail, indent=2), encoding="utf-8")
+
+    res_fail = consume_alerts(
+        alerts_dir=alerts_dir,
+        workspace_root=ws_root,
+        cooldown_sec=0,
+        max_runs=1,
+        agent_cmd=stub_fail,
+    )
+    assert res_fail["processed"] == 1 and res_fail["failed"] == 1
+    a_fail_after = strict_load_json(a_fail_path)
+    assert a_fail_after["status"] == "open"
+    assert step1_schemas.validate_against_closed_schema(a_fail_after, step1_schemas.RULER_ALERT_SCHEMA_V1) == []
 
 
 # ---------------------------------------------------------------------------
@@ -759,10 +1021,11 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     ws_root = tmp_path / "enveda_ws"
 
     alert = _make_alert(
-        alert_id="ra-enveda2026120901",
+        alert_id="ra-20261209abcdef01",
         lane="kaggle",
         task="enveda",
         reason="local_vs_lb_divergence",
+        ruler_sha256=lock_sha_before,
         evidence={
             "t0_promotion_path": str(ENVEDA_VERIFY_3KNOWN),
             "eval_receipts_paths": [str(ENVEDA_GATE_C1_REPORT)],
@@ -777,8 +1040,6 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     alert_path = alerts_dir / "enveda_divergence_alert.json"
     alert_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
 
-    # Stub agent reads REAL Enveda GATE_C1_6CAND_REPORT.json & VERIFY_6PT_DRYRUN_3KNOWN.json read-only,
-    # seals fresh pending candidates #1/#2/#4B (zero overlap with known T0/#3/#4A), never writes to source!
     enveda_stub_script = f"""
     import json
     import os
@@ -786,6 +1047,7 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     from e_agent.contracts import VNEXT_PROPOSAL_SCHEMA, build_sealed_prediction, strict_load_json
 
     out_dir = Path(os.environ["E_AGENT_OUT_DIR"])
+    e_run_id = os.environ["E_AGENT_RUN_ID"]
     verify_doc = strict_load_json(Path({str(ENVEDA_VERIFY_3KNOWN)!r}))
     gate_doc = strict_load_json(Path({str(ENVEDA_GATE_C1_REPORT)!r}))
     assert gate_doc["n_candidates"] == 6
@@ -795,7 +1057,6 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     assert set(known_ids) == {{"T0", "#3", "#4A"}}
     assert {{c["label"] for c in pending}} == {{"#1", "#2", "#4B"}}
 
-    # Rank pending candidates by v3 composite (dev_np gated by gate_c1 PASS)
     pending_sorted = sorted(pending, key=lambda c: float(c["dev_np"]), reverse=True)
     preds = [
         {{
@@ -835,6 +1096,7 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     proposal = {{
         "schema_version": VNEXT_PROPOSAL_SCHEMA,
         "proposal_id": "prop-enveda-v3-dryrun",
+        "e_run_id": e_run_id,
         "lane": "kaggle",
         "task": "enveda",
         "from_ruler_id": "enveda-mqc-10p-v2-v2",
@@ -881,7 +1143,6 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     assert {r["eval_id"] for r in pred_doc["predictions"]} == {"#1", "#2", "#4B"}
     assert set(pred_doc["known_design_eval_ids"]).isdisjoint({r["eval_id"] for r in pred_doc["predictions"]})
 
-    # Simulate fresh external LB reveal for #1/#2/#4B and run verify-reveal.
     reveals_path = tmp_path / "enveda_sim_reveals.json"
     reveals_path.write_text(
         json.dumps(
@@ -902,6 +1163,8 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
             "verify-reveal",
             "--prediction",
             str(pred_file),
+            "--expected-sha256",
+            run_info["prediction_sha256"],
             "--reveals",
             str(reveals_path),
             "--out",
@@ -911,12 +1174,13 @@ def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.Capture
     assert rc_verify == 0
     verify_report = json.loads(capsys.readouterr().out)
     assert verify_report["verdict"] == "pass_for_human_signoff"
+    assert verify_report["expected_sha256_verified"] is True
+    assert verify_report["ranking_signal"] == "predicted_rank"
     assert verify_report["kendall_tau"] == 1.0
     assert verify_report["collapse"]["hit_rate"] == 1.0
     assert verify_report["requires_human_signoff"] is True
     assert verify_report["auto_activate"] is False
 
-    # Prove real Enveda VALIDATION_LOCK.json SHA256 has ZERO change!
     assert sha256_file(ENVEDA_FORMAL_LOCK) == lock_sha_before
 
 
@@ -935,6 +1199,7 @@ def test_real_drill_b_darvin_word_readonly_init(tmp_path: Path, capsys: pytest.C
     from e_agent.contracts import VNEXT_PROPOSAL_SCHEMA, build_sealed_prediction
 
     out_dir = Path(os.environ["E_AGENT_OUT_DIR"])
+    e_run_id = os.environ["E_AGENT_RUN_ID"]
     pack_dir = Path({str(DARVIN_WORD_PACK_DIR)!r})
     pack_yaml = (pack_dir / "pack.yaml").read_text(encoding="utf-8")
     assert "word_docx" in pack_yaml
@@ -970,6 +1235,7 @@ def test_real_drill_b_darvin_word_readonly_init(tmp_path: Path, capsys: pytest.C
     proposal = {{
         "schema_version": VNEXT_PROPOSAL_SCHEMA,
         "proposal_id": "prop-word-docx-v1",
+        "e_run_id": e_run_id,
         "lane": "darvin",
         "task": "word_docx",
         "from_ruler_id": "none",

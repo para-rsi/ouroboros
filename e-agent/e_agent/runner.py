@@ -6,15 +6,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
+import signal
 import subprocess
 import time
 from typing import Any, Sequence
 
 from .contracts import (
+    RULER_ALERT_KEYS,
     ContractError,
     atomic_write_json,
     strict_load_json,
@@ -38,17 +42,29 @@ from .guard import (
 )
 
 DEFAULT_WORKSPACE_ROOT = Path("/mnt/zt/disk4/e-agent-runs")
-DEFAULT_AGENT_CMD: tuple[str, ...] = ("codex", "exec", "--sandbox", "workspace-write", "-")
+DEFAULT_AGENT_CMD: tuple[str, ...] = (
+    "codex",
+    "exec",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "workspace-write",
+    "-",
+)
 DEFAULT_TIMEOUT_SEC = 1800
 DEFAULT_MAX_BUDGET_USD = 10.0
 DEFAULT_COOLDOWN_SEC = 3600
+BUDGET_ENFORCED_MODE = "post_run_cost_check_plus_timeout"
 
 _FORBIDDEN_DEFAULT_BINARIES: frozenset[str] = frozenset({"agy", "antigravity"})
 _SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 class AgentExecutionError(RuntimeError):
-    """Raised when the single-session E Agent subprocess fails or times out."""
+    """Raised when the single-session E Agent subprocess fails to launch, exits non-zero, or times out."""
+
+
+class BudgetExceededError(AgentExecutionError):
+    """Raised when a backend cost receipt reports total_cost_usd > max_budget_usd."""
 
 
 class ConcurrentConsumerError(RuntimeError):
@@ -57,6 +73,7 @@ class ConcurrentConsumerError(RuntimeError):
 
 @dataclass(frozen=True)
 class RunResult:
+    e_run_id: str
     mode: str
     lane: str
     task: str
@@ -68,9 +85,13 @@ class RunResult:
     protected_locks_untouched: bool
     elapsed_sec: float
     agent_cmd: tuple[str, ...]
+    max_budget_usd: float
+    observed_cost_usd: float | None
+    budget_enforced_mode: str = BUDGET_ENFORCED_MODE
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "e_run_id": self.e_run_id,
             "mode": self.mode,
             "lane": self.lane,
             "task": self.task,
@@ -82,6 +103,9 @@ class RunResult:
             "protected_locks_untouched": self.protected_locks_untouched,
             "elapsed_sec": self.elapsed_sec,
             "agent_cmd": list(self.agent_cmd),
+            "max_budget_usd": self.max_budget_usd,
+            "observed_cost_usd": self.observed_cost_usd,
+            "budget_enforced_mode": self.budget_enforced_mode,
             "requires_human_signoff": True,
             "auto_activate": False,
         }
@@ -92,7 +116,7 @@ def default_skill_path() -> Path:
 
 
 def resolve_agent_cmd(agent_cmd: Sequence[str] | str | None = None) -> tuple[str, ...]:
-    """Resolve the CLI runner command; defaults to `codex exec`, never hardcodes AGY/antigravity."""
+    """Resolve the CLI runner command; defaults to `codex exec --skip-git-repo-check`, never AGY/antigravity."""
     if agent_cmd is None:
         env_cmd = os.environ.get("E_AGENT_CMD", "").strip()
         tokens = tuple(shlex.split(env_cmd)) if env_cmd else DEFAULT_AGENT_CMD
@@ -111,8 +135,16 @@ def resolve_agent_cmd(agent_cmd: Sequence[str] | str | None = None) -> tuple[str
     return tokens
 
 
+def _generate_run_id(lane: str, task: str, tag: str | None = None) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    nonce = secrets.token_hex(4)
+    raw = f"e-{lane}-{task}-{tag}-{stamp}-{nonce}" if tag else f"e-{lane}-{task}-{stamp}-{nonce}"
+    return _SLUG_CLEAN_RE.sub("-", raw)[:96]
+
+
 def render_startup_prompt(
     *,
+    e_run_id: str,
     mode: str,
     lane: str,
     task: str,
@@ -149,9 +181,10 @@ def render_startup_prompt(
 
     return (
         f"# E Agent 任务启动上下文（{mode}）\n\n"
+        f"- 本次运行 ID（必须写入 `VNEXT_PROPOSAL.json` 的 `e_run_id` 字段）：`{e_run_id}`\n"
         f"- 赛道 / 任务：`{lane}` / `{task}`\n"
         f"- 当前基线尺：`{from_ruler_id}`\n"
-        f"- 预算与超时硬上限：`${max_budget_usd:.2f}` / `{timeout_sec}s`\n"
+        f"- 预算与超时硬上限：`${max_budget_usd:.2f}`（`{BUDGET_ENFORCED_MODE}`） / `{timeout_sec}s`\n"
         f"- 隔离可写工作目录（唯一允许写入位置）：`{out_dir}`\n"
         f"- 科研打假规约：`{skill_path}`\n\n"
         f"## 只读输入路径（严禁修改）\n{ro_lines}\n\n"
@@ -161,23 +194,23 @@ def render_startup_prompt(
         f"- 候选尺目录：`{out_dir / 'candidate'}`\n"
         f"- 客观证伪报告：`{out_dir / 'FALSIFICATION_REPORT.md'}`\n"
         f"- 封存预登记预测（`e-prediction-v1`）：`{out_dir / 'PRE_REVEAL_PREDICTION.json'}`\n"
-        f"- 提案清单（`e-vnext-proposal-v1`，`requires_human_signoff=true`, `auto_activate=false`）："
+        f"- 提案清单（`e-vnext-proposal-v1`，含 `e_run_id={e_run_id}`、`requires_human_signoff=true`、`auto_activate=false`）："
         f"`{out_dir / 'VNEXT_PROPOSAL.json'}`\n\n"
         f"---\n\n{skill_text}\n"
     )
 
 
-def _invalidate_proposal_on_tamper(out_dir: Path, reason: str, verification_dict: dict[str, Any]) -> None:
+def _invalidate_proposal(out_dir: Path, reason: str, extra: dict[str, Any] | None = None) -> None:
     proposal_path = out_dir / "VNEXT_PROPOSAL.json"
     invalidated_path = out_dir / "VNEXT_PROPOSAL.INVALIDATED.json"
     payload: dict[str, Any] = {
         "invalidated_at": utc_now_iso(),
         "invalidated_reason": reason,
-        "protected_locks_untouched": False,
         "auto_activate": False,
         "requires_human_signoff": True,
-        "lock_verification": verification_dict,
     }
+    if extra:
+        payload.update(extra)
     if proposal_path.is_file():
         try:
             payload["original_proposal"] = strict_load_json(proposal_path)
@@ -203,6 +236,50 @@ def _extract_alert_anchor_ids(alert: dict[str, Any] | None) -> list[str]:
     return ids
 
 
+def _extract_observed_cost_usd(out_dir: Path, proposal_doc: dict[str, Any] | None = None) -> float | None:
+    """Extract backend-reported `total_cost_usd` from AGENT_COST_RECEIPT.json or VNEXT_PROPOSAL.json if present."""
+    candidates: list[Any] = []
+    receipt_path = out_dir / "AGENT_COST_RECEIPT.json"
+    if receipt_path.is_file():
+        doc = strict_load_json(receipt_path)
+        if not isinstance(doc, dict):
+            raise ContractError(f"AGENT_COST_RECEIPT.json must be a JSON object: {receipt_path}")
+        if "total_cost_usd" in doc and doc["total_cost_usd"] is not None:
+            candidates.append(doc["total_cost_usd"])
+    if isinstance(proposal_doc, dict) and "total_cost_usd" in proposal_doc and proposal_doc["total_cost_usd"] is not None:
+        candidates.append(proposal_doc["total_cost_usd"])
+
+    if not candidates:
+        return None
+    parsed: list[float] = []
+    for raw in candidates:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ContractError(f"Invalid total_cost_usd value: {raw!r}")
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            raise ContractError(f"total_cost_usd must be finite and >= 0, got {raw!r}")
+        parsed.append(val)
+    return max(parsed)
+
+
+def _kill_process_group_and_reap(proc: subprocess.Popen[str], *, grace_sec: float = 3.0) -> None:
+    """Terminate and SIGKILL the entire child process group, then reap `proc` before returning."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace_sec)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
 def run_e_agent_session(
     *,
     mode: str,
@@ -214,6 +291,7 @@ def run_e_agent_session(
     workspace_root: Path | str | None = None,
     from_ruler_id: str = "none",
     alert: dict[str, Any] | None = None,
+    e_run_id: str | None = None,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     max_budget_usd: float = DEFAULT_MAX_BUDGET_USD,
     agent_cmd: Sequence[str] | str | None = None,
@@ -230,6 +308,7 @@ def run_e_agent_session(
         raise ValueError(f"max_budget_usd must be > 0, got {max_budget_usd}")
 
     cmd_template = resolve_agent_cmd(agent_cmd)
+    effective_run_id = e_run_id or _generate_run_id(lane, task, alert["alert_id"] if alert else None)
 
     mounted_for_rule0: list[Path | str] = [out_dir, *read_only_paths, *protect_locks]
     if workspace_root is not None:
@@ -263,6 +342,7 @@ def run_e_agent_session(
         read_only_paths=resolved_ro,
         protect_locks=resolved_locks,
         workspace_root=workspace_root,
+        require_empty=True,
     )
 
     pre_snapshot = snapshot_protected_paths(resolved_locks)
@@ -272,11 +352,12 @@ def run_e_agent_session(
 
     atomic_write_json(
         resolved_out / "LOCK_SNAPSHOT_PRE.json",
-        {"captured_at": utc_now_iso(), **pre_snapshot.to_dict()},
+        {"captured_at": utc_now_iso(), "e_run_id": effective_run_id, **pre_snapshot.to_dict()},
     )
 
     skill = skill_path if skill_path is not None else default_skill_path()
     prompt_text = render_startup_prompt(
+        e_run_id=effective_run_id,
         mode=mode,
         lane=lane,
         task=task,
@@ -297,6 +378,7 @@ def run_e_agent_session(
     falsification_path = resolved_out / "FALSIFICATION_REPORT.md"
 
     substitutions = {
+        "e_run_id": effective_run_id,
         "out_dir": str(resolved_out),
         "prompt_file": str(prompt_file),
         "proposal_path": str(proposal_path),
@@ -307,6 +389,7 @@ def run_e_agent_session(
         "task": task,
         "mode": mode,
     }
+
     def _substitute(tok: str) -> str:
         out = tok
         for k, v in substitutions.items():
@@ -324,6 +407,7 @@ def run_e_agent_session(
     env["PYTHONPATH"] = os.pathsep.join(py_parts)
     env.update(
         {
+            "E_AGENT_RUN_ID": effective_run_id,
             "E_AGENT_MODE": mode,
             "E_AGENT_LANE": lane,
             "E_AGENT_TASK": task,
@@ -344,47 +428,65 @@ def run_e_agent_session(
     started_at = utc_now_iso()
     t0 = time.monotonic()
     timed_out = False
+    launch_error: OSError | None = None
     returncode: int | None = None
     stdout_text = ""
     stderr_text = ""
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            input=prompt_text,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            capture_output=True,
             cwd=str(resolved_out),
             env=env,
-            timeout=timeout_sec,
-            check=False,
+            start_new_session=True,
         )
-        returncode = proc.returncode
-        stdout_text = proc.stdout or ""
-        stderr_text = proc.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stdout_text = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr_text = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-    finally:
-        elapsed_sec = round(time.monotonic() - t0, 3)
-        (resolved_out / "agent_stdout.log").write_text(stdout_text, encoding="utf-8")
-        (resolved_out / "agent_stderr.log").write_text(stderr_text, encoding="utf-8")
+    except OSError as exc:
+        launch_error = exc
+    else:
+        try:
+            stdout_text, stderr_text = proc.communicate(input=prompt_text, timeout=timeout_sec)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group_and_reap(proc)
+            try:
+                out_rem, err_rem = proc.communicate(timeout=2)
+                stdout_text = out_rem or ""
+                stderr_text = err_rem or ""
+            except Exception:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            returncode = proc.returncode
 
-    # Always verify protected locks immediately after the agent process finishes or times out.
+    elapsed_sec = round(time.monotonic() - t0, 3)
+    (resolved_out / "agent_stdout.log").write_text(stdout_text, encoding="utf-8")
+    (resolved_out / "agent_stderr.log").write_text(stderr_text, encoding="utf-8")
+
+    # Always verify protected locks AFTER the child process group is completely dead and reaped.
     try:
         lock_check = assert_protected_paths_untouched(pre_snapshot)
     except ProtectedLockTamperError as tamper_exc:
         atomic_write_json(
             resolved_out / "TAMPER_VIOLATION.json",
-            {"detected_at": utc_now_iso(), **tamper_exc.verification.to_dict()},
+            {"detected_at": utc_now_iso(), "e_run_id": effective_run_id, **tamper_exc.verification.to_dict()},
         )
-        _invalidate_proposal_on_tamper(
-            resolved_out, "protected_lock_tampered", tamper_exc.verification.to_dict()
+        _invalidate_proposal(
+            resolved_out,
+            "protected_lock_tampered",
+            {"protected_locks_untouched": False, "lock_verification": tamper_exc.verification.to_dict()},
         )
         atomic_write_json(
             resolved_out / "E_RUN_RECEIPT.json",
             {
+                "e_run_id": effective_run_id,
                 "status": "tampered",
                 "mode": mode,
                 "lane": lane,
@@ -396,16 +498,44 @@ def run_e_agent_session(
                 "timed_out": timed_out,
                 "protected_locks_untouched": False,
                 "lock_verification": tamper_exc.verification.to_dict(),
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": None,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
                 "requires_human_signoff": True,
                 "auto_activate": False,
             },
         )
         raise
 
+    if launch_error is not None:
+        atomic_write_json(
+            resolved_out / "E_RUN_RECEIPT.json",
+            {
+                "e_run_id": effective_run_id,
+                "status": "launch_failed",
+                "mode": mode,
+                "lane": lane,
+                "task": task,
+                "started_at": started_at,
+                "finished_at": utc_now_iso(),
+                "elapsed_sec": elapsed_sec,
+                "error_type": type(launch_error).__name__,
+                "error": str(launch_error),
+                "protected_locks_untouched": True,
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": None,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+            },
+        )
+        raise AgentExecutionError(
+            f"Failed to launch E Agent command {cmd[0]!r}: {type(launch_error).__name__}: {launch_error}"
+        ) from launch_error
+
     if timed_out:
         atomic_write_json(
             resolved_out / "E_RUN_RECEIPT.json",
             {
+                "e_run_id": effective_run_id,
                 "status": "timeout",
                 "mode": mode,
                 "lane": lane,
@@ -414,6 +544,9 @@ def run_e_agent_session(
                 "finished_at": utc_now_iso(),
                 "elapsed_sec": elapsed_sec,
                 "protected_locks_untouched": True,
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": None,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             },
         )
         raise AgentExecutionError(f"E Agent timed out after {timeout_sec}s (out_dir={resolved_out})")
@@ -422,6 +555,7 @@ def run_e_agent_session(
         atomic_write_json(
             resolved_out / "E_RUN_RECEIPT.json",
             {
+                "e_run_id": effective_run_id,
                 "status": "failed",
                 "mode": mode,
                 "lane": lane,
@@ -431,23 +565,70 @@ def run_e_agent_session(
                 "elapsed_sec": elapsed_sec,
                 "returncode": returncode,
                 "protected_locks_untouched": True,
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": None,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             },
         )
         raise AgentExecutionError(
             f"E Agent exited with code {returncode} (out_dir={resolved_out}, stderr={stderr_text[:300]!r})"
         )
 
+    # Check post-run cost receipt before accepting any proposal.
+    raw_proposal: dict[str, Any] | None = None
+    if proposal_path.is_file():
+        loaded = strict_load_json(proposal_path)
+        if isinstance(loaded, dict):
+            raw_proposal = loaded
+
+    observed_cost_usd = _extract_observed_cost_usd(resolved_out, raw_proposal)
+    if observed_cost_usd is not None and observed_cost_usd > max_budget_usd:
+        _invalidate_proposal(
+            resolved_out,
+            "budget_exceeded",
+            {
+                "protected_locks_untouched": True,
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": observed_cost_usd,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+            },
+        )
+        atomic_write_json(
+            resolved_out / "E_RUN_RECEIPT.json",
+            {
+                "e_run_id": effective_run_id,
+                "status": "budget_exceeded",
+                "mode": mode,
+                "lane": lane,
+                "task": task,
+                "started_at": started_at,
+                "finished_at": utc_now_iso(),
+                "elapsed_sec": elapsed_sec,
+                "returncode": returncode,
+                "protected_locks_untouched": True,
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": observed_cost_usd,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                "requires_human_signoff": True,
+                "auto_activate": False,
+            },
+        )
+        raise BudgetExceededError(
+            f"E Agent run exceeded budget cap: observed_cost_usd={observed_cost_usd:.4f} > "
+            f"max_budget_usd={max_budget_usd:.4f} (e_run_id={effective_run_id})"
+        )
+
     if not proposal_path.is_file():
         raise ContractError(f"E Agent exited 0 without producing VNEXT_PROPOSAL.json at {proposal_path}")
 
     proposal = validate_vnext_proposal(
-        strict_load_json(proposal_path),
+        raw_proposal if raw_proposal is not None else strict_load_json(proposal_path),
         base_dir=resolved_out,
         verify_files=True,
         confine_to_base_dir=True,
+        expected_run_id=effective_run_id,
     )
 
-    # Cross-check sealed prediction against known alert anchors and overfit flag consistency.
     pred_file_path = Path(proposal["prediction_file"])
     if not pred_file_path.is_absolute():
         pred_file_path = (resolved_out / pred_file_path).resolve()
@@ -470,6 +651,7 @@ def run_e_agent_session(
     atomic_write_json(
         resolved_out / "E_RUN_RECEIPT.json",
         {
+            "e_run_id": effective_run_id,
             "status": "proposed",
             "mode": mode,
             "lane": lane,
@@ -483,12 +665,16 @@ def run_e_agent_session(
             "prediction_file": str(pred_file_path),
             "prediction_sha256": proposal["prediction_sha256"],
             "overfit_risk_flag": overfit.overfit_risk_flag,
+            "max_budget_usd": max_budget_usd,
+            "observed_cost_usd": observed_cost_usd,
+            "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             "requires_human_signoff": True,
             "auto_activate": False,
         },
     )
 
     return RunResult(
+        e_run_id=effective_run_id,
         mode=mode,
         lane=lane,
         task=task,
@@ -504,6 +690,8 @@ def run_e_agent_session(
         protected_locks_untouched=lock_check.untouched,
         elapsed_sec=elapsed_sec,
         agent_cmd=cmd,
+        max_budget_usd=max_budget_usd,
+        observed_cost_usd=observed_cost_usd,
     )
 
 
@@ -522,6 +710,16 @@ def _load_cooldown_state(state_path: Path) -> dict[str, float]:
 
 def _save_cooldown_state(state_path: Path, last_run_epoch: dict[str, float]) -> None:
     atomic_write_json(state_path, {"updated_at": utc_now_iso(), "last_run_epoch": last_run_epoch})
+
+
+def _load_sidecar_state(sidecar_path: Path) -> dict[str, Any] | None:
+    if not sidecar_path.is_file():
+        return None
+    try:
+        doc = strict_load_json(sidecar_path)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
 
 
 def _collect_evidence_read_only_paths(alert: dict[str, Any]) -> list[Path]:
@@ -545,10 +743,12 @@ def _collect_evidence_read_only_paths(alert: dict[str, Any]) -> list[Path]:
     return existing
 
 
-def _make_e_run_id(lane: str, task: str, alert_id: str) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    raw = f"e-{lane}-{task}-{alert_id}-{stamp}"
-    return _SLUG_CLEAN_RE.sub("-", raw)[:96]
+_NON_RETRYABLE_ERRORS = (
+    Rule0ViolationError,
+    ProtectedLockTamperError,
+    AnchorLeakageError,
+    IsolationViolationError,
+)
 
 
 def consume_alerts(
@@ -562,12 +762,18 @@ def consume_alerts(
     read_only_paths: Sequence[Path | str] = (),
     protect_locks: Sequence[Path | str] = (),
     agent_cmd: Sequence[str] | str | None = None,
+    retry_failed: bool = False,
     allow_isolated_research_arm: bool = False,
     research_arm_declaration: str | None = None,
     skill_path: Path | None = None,
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
-    """Consume `open` `ruler-alert-v1` alerts with file locking, per-(lane, task) cooldown, and atomic state transitions."""
+    """Consume `open` `ruler-alert-v1` alerts without adding unknown fields to shared alert JSON files.
+
+    Runtime state (in_progress/failed/attempts/proposal paths) is recorded strictly in
+    `<workspace_root>/_consumer_state/<alert_id>.json`. The shared `ruler_alert.json` only ever
+    keeps its exact 12 closed-set contract keys, updating `status` to `"proposed"` upon success.
+    """
     if cooldown_sec < 0:
         raise ValueError(f"cooldown_sec must be >= 0, got {cooldown_sec}")
     if max_runs < 1:
@@ -579,6 +785,8 @@ def consume_alerts(
 
     ws_root = Path(workspace_root).expanduser().resolve()
     ws_root.mkdir(parents=True, exist_ok=True)
+    sidecar_dir = ws_root / "_consumer_state"
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
 
     lock_file = alerts_root / ".e_agent_consume.lock"
     cooldown_file = ws_root / ".e_agent_cooldown.json"
@@ -595,6 +803,7 @@ def consume_alerts(
             cooldown_map = _load_cooldown_state(cooldown_file)
             candidates: list[tuple[str, str, Path, dict[str, Any]]] = []
             skipped_non_open = 0
+            skipped_failed: list[dict[str, Any]] = []
             invalid_files: list[dict[str, str]] = []
 
             for path in sorted(alerts_root.glob("*.json")):
@@ -622,8 +831,27 @@ def consume_alerts(
                 if processed >= max_runs:
                     break
 
+                alert_id = alert_doc["alert_id"]
                 lane = alert_doc["lane"]
                 task = alert_doc["task"]
+                sidecar_path = sidecar_dir / f"{alert_id}.json"
+                prev_sidecar = _load_sidecar_state(sidecar_path)
+
+                if prev_sidecar is not None and prev_sidecar.get("status") == "failed":
+                    is_retryable = bool(prev_sidecar.get("retryable", False))
+                    if not retry_failed or not is_retryable:
+                        skipped_failed.append(
+                            {
+                                "alert_id": alert_id,
+                                "alert_path": str(alert_path),
+                                "sidecar_path": str(sidecar_path),
+                                "error_type": prev_sidecar.get("error_type"),
+                                "retryable": is_retryable,
+                                "attempts": prev_sidecar.get("attempts", 1),
+                            }
+                        )
+                        continue
+
                 key = f"{lane}:{task}"
                 current_ts = now_epoch if now_epoch is not None else time.time()
                 last_ts = cooldown_map.get(key)
@@ -631,7 +859,7 @@ def consume_alerts(
                     remaining = round(cooldown_sec - (current_ts - last_ts), 2)
                     skipped_cooldown.append(
                         {
-                            "alert_id": alert_doc["alert_id"],
+                            "alert_id": alert_id,
                             "alert_path": str(alert_path),
                             "lane": lane,
                             "task": task,
@@ -641,15 +869,27 @@ def consume_alerts(
                     continue
 
                 processed += 1
-                e_run_id = _make_e_run_id(lane, task, alert_doc["alert_id"])
+                attempts = int(prev_sidecar.get("attempts", 0)) + 1 if prev_sidecar else 1
+                e_run_id = _generate_run_id(lane, task, alert_id)
                 out_dir = ws_root / e_run_id
+                started_at = utc_now_iso()
 
-                # Transition open -> in_progress atomically before running.
-                alert_doc["status"] = "in_progress"
-                alert_doc["e_run_id"] = e_run_id
-                alert_doc["started_at"] = utc_now_iso()
-                alert_doc["workspace_dir"] = str(out_dir)
-                atomic_write_json(alert_path, alert_doc)
+                # Record in_progress strictly in the isolated sidecar (NEVER mutate shared ruler_alert.json!).
+                atomic_write_json(
+                    sidecar_path,
+                    {
+                        "alert_id": alert_id,
+                        "alert_path": str(alert_path),
+                        "lane": lane,
+                        "task": task,
+                        "status": "in_progress",
+                        "e_run_id": e_run_id,
+                        "workspace_dir": str(out_dir),
+                        "started_at": started_at,
+                        "attempts": attempts,
+                        "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                    },
+                )
 
                 try:
                     ev_paths = _collect_evidence_read_only_paths(alert_doc)
@@ -671,6 +911,7 @@ def consume_alerts(
                         workspace_root=ws_root,
                         from_ruler_id=alert_doc["ruler_id"],
                         alert=alert_doc,
+                        e_run_id=e_run_id,
                         timeout_sec=timeout_sec,
                         max_budget_usd=max_budget_usd,
                         agent_cmd=agent_cmd,
@@ -684,28 +925,46 @@ def consume_alerts(
                     IsolationViolationError,
                     OverfitGuardError,
                     AnchorLeakageError,
+                    BudgetExceededError,
                     AgentExecutionError,
                     ContractError,
-                    FileNotFoundError,
+                    OSError,
                     ValueError,
                 ) as exc:
-                    alert_doc["status"] = "failed"
-                    alert_doc["finished_at"] = utc_now_iso()
-                    alert_doc["error_type"] = type(exc).__name__
-                    alert_doc["error"] = str(exc)
-                    atomic_write_json(alert_path, alert_doc)
-
+                    retryable = not isinstance(exc, _NON_RETRYABLE_ERRORS)
+                    atomic_write_json(
+                        sidecar_path,
+                        {
+                            "alert_id": alert_id,
+                            "alert_path": str(alert_path),
+                            "lane": lane,
+                            "task": task,
+                            "status": "failed",
+                            "e_run_id": e_run_id,
+                            "workspace_dir": str(out_dir),
+                            "started_at": started_at,
+                            "finished_at": utc_now_iso(),
+                            "attempts": attempts,
+                            "retryable": retryable,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                            "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                        },
+                    )
                     cooldown_map[key] = current_ts
                     _save_cooldown_state(cooldown_file, cooldown_map)
 
                     failed += 1
                     results.append(
                         {
-                            "alert_id": alert_doc["alert_id"],
+                            "alert_id": alert_id,
                             "alert_path": str(alert_path),
+                            "sidecar_path": str(sidecar_path),
                             "lane": lane,
                             "task": task,
                             "status": "failed",
+                            "retryable": retryable,
+                            "attempts": attempts,
                             "e_run_id": e_run_id,
                             "error_type": type(exc).__name__,
                             "error": str(exc),
@@ -713,15 +972,36 @@ def consume_alerts(
                     )
                     continue
 
-                alert_doc["status"] = "proposed"
-                alert_doc["finished_at"] = utc_now_iso()
-                alert_doc["proposal_path"] = run_res.proposal_path
-                alert_doc["prediction_file"] = run_res.prediction_file
-                alert_doc["prediction_sha256"] = run_res.prediction_sha256
-                alert_doc["protected_locks_untouched"] = run_res.protected_locks_untouched
-                alert_doc["requires_human_signoff"] = True
-                alert_doc["auto_activate"] = False
-                atomic_write_json(alert_path, alert_doc)
+                # Update ONLY the contract-compliant `status` field in shared ruler_alert.json (exact 12 keys).
+                updated_alert = {k: alert_doc[k] for k in RULER_ALERT_KEYS}
+                updated_alert["status"] = "proposed"
+                validate_ruler_alert(updated_alert)
+                atomic_write_json(alert_path, updated_alert)
+
+                atomic_write_json(
+                    sidecar_path,
+                    {
+                        "alert_id": alert_id,
+                        "alert_path": str(alert_path),
+                        "lane": lane,
+                        "task": task,
+                        "status": "proposed",
+                        "e_run_id": e_run_id,
+                        "workspace_dir": str(out_dir),
+                        "started_at": started_at,
+                        "finished_at": utc_now_iso(),
+                        "attempts": attempts,
+                        "proposal_path": run_res.proposal_path,
+                        "prediction_file": run_res.prediction_file,
+                        "prediction_sha256": run_res.prediction_sha256,
+                        "protected_locks_untouched": run_res.protected_locks_untouched,
+                        "max_budget_usd": run_res.max_budget_usd,
+                        "observed_cost_usd": run_res.observed_cost_usd,
+                        "budget_enforced_mode": run_res.budget_enforced_mode,
+                        "requires_human_signoff": True,
+                        "auto_activate": False,
+                    },
+                )
 
                 cooldown_map[key] = current_ts
                 _save_cooldown_state(cooldown_file, cooldown_map)
@@ -729,11 +1009,13 @@ def consume_alerts(
                 proposed += 1
                 results.append(
                     {
-                        "alert_id": alert_doc["alert_id"],
+                        "alert_id": alert_id,
                         "alert_path": str(alert_path),
+                        "sidecar_path": str(sidecar_path),
                         "lane": lane,
                         "task": task,
                         "status": "proposed",
+                        "attempts": attempts,
                         "e_run_id": e_run_id,
                         "run": run_res.to_dict(),
                     }
@@ -742,13 +1024,16 @@ def consume_alerts(
             return {
                 "alerts_dir": str(alerts_root),
                 "workspace_root": str(ws_root),
+                "sidecar_dir": str(sidecar_dir),
                 "processed": processed,
                 "proposed": proposed,
                 "failed": failed,
                 "skipped_cooldown": skipped_cooldown,
+                "skipped_failed": skipped_failed,
                 "skipped_non_open": skipped_non_open,
                 "invalid_files": invalid_files,
                 "results": results,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
                 "requires_human_signoff": True,
                 "auto_activate": False,
             }

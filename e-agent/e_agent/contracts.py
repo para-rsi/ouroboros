@@ -18,6 +18,31 @@ PREDICTION_SCHEMA = "e-prediction-v1"
 VNEXT_PROPOSAL_SCHEMA = "e-vnext-proposal-v1"
 REVEAL_VERIFICATION_SCHEMA = "e-reveal-verification-v1"
 
+RULER_ALERT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "alert_id",
+        "created_at",
+        "lane",
+        "task",
+        "run_id",
+        "ruler_id",
+        "ruler_sha256",
+        "reason",
+        "status",
+        "summary",
+        "evidence",
+    }
+)
+RULER_ALERT_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "t0_promotion_path",
+        "eval_receipts_paths",
+        "external_lb_anchors",
+        "candidate_artifacts_root",
+    }
+)
+
 VALID_ALERT_REASONS: frozenset[str] = frozenset(
     {
         "local_vs_lb_divergence",
@@ -26,8 +51,16 @@ VALID_ALERT_REASONS: frozenset[str] = frozenset(
         "distribution_collapse",
     }
 )
-VALID_ALERT_STATUSES: frozenset[str] = frozenset({"open", "in_progress", "proposed", "failed"})
-VALID_VERDICTS: frozenset[str] = frozenset({"pass_for_human_signoff", "fail_mismatch", "inconclusive"})
+VALID_ALERT_STATUSES: frozenset[str] = frozenset({"open", "proposed", "resolved", "dismissed"})
+VALID_DIRECTIONS: frozenset[str] = frozenset({"maximize", "minimize"})
+VALID_VERDICTS: frozenset[str] = frozenset(
+    {
+        "pass_for_human_signoff",
+        "blocked_overfit_risk_requires_human_override",
+        "fail_mismatch",
+        "inconclusive",
+    }
+)
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -71,9 +104,11 @@ def strict_load_json(path: Path) -> Any:
         raise ContractError(f"Failed to read valid JSON from {path}: {exc}") from exc
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
+def atomic_write_json(path: Path, data: Any, *, exclusive: bool = False) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if exclusive and (target.exists() or target.is_symlink()):
+        raise FileExistsError(f"Refusing to overwrite existing write-once artifact: {target}")
     rendered = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     try:
@@ -81,7 +116,11 @@ def atomic_write_json(path: Path, data: Any) -> None:
             fh.write(rendered)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, target)
+        if exclusive:
+            os.link(tmp_name, target)
+            os.unlink(tmp_name)
+        else:
+            os.replace(tmp_name, target)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -149,9 +188,16 @@ def validate_sha256_hex(value: Any, field_name: str) -> str:
 
 
 def validate_ruler_alert(doc: Any) -> dict[str, Any]:
-    """Validate a `ruler-alert-v1` JSON document produced by trajectory-ops."""
+    """Validate a closed-set `ruler-alert-v1` JSON document matching trajectory-ops RULER_ALERT_SCHEMA_V1."""
     if not isinstance(doc, dict):
         raise ContractError("Alert must be a JSON object")
+    unknown_keys = sorted(set(doc.keys()) - RULER_ALERT_KEYS)
+    if unknown_keys:
+        raise ContractError(f"Alert contains forbidden unknown keys: {unknown_keys}")
+    missing_keys = sorted(RULER_ALERT_KEYS - set(doc.keys()))
+    if missing_keys:
+        raise ContractError(f"Alert missing required keys: {missing_keys}")
+
     if doc.get("schema_version") != RULER_ALERT_SCHEMA:
         raise ContractError(f"Unsupported alert schema_version: {doc.get('schema_version')!r}")
     validate_safe_id(doc.get("alert_id"), "alert_id")
@@ -160,28 +206,92 @@ def validate_ruler_alert(doc: Any) -> dict[str, Any]:
     validate_safe_id(doc.get("task"), "task")
     _require_str(doc, "run_id")
     _require_str(doc, "ruler_id")
-    _require_str(doc, "ruler_sha256")
+
+    ruler_sha = doc.get("ruler_sha256")
+    if ruler_sha is not None:
+        validate_sha256_hex(ruler_sha, "ruler_sha256")
+
     reason = _require_str(doc, "reason")
     if reason not in VALID_ALERT_REASONS:
         raise ContractError(f"Unsupported alert reason: {reason!r}")
     status = _require_str(doc, "status")
     if status not in VALID_ALERT_STATUSES:
         raise ContractError(f"Unsupported alert status: {status!r}")
-    _require_str(doc, "summary", allow_empty=True)
+    _require_str(doc, "summary")
+
     evidence = doc.get("evidence")
     if not isinstance(evidence, dict):
         raise ContractError("Field 'evidence' must be a JSON object")
-    if "eval_receipts_paths" in evidence and evidence["eval_receipts_paths"] is not None:
-        if not isinstance(evidence["eval_receipts_paths"], list) or not all(
-            isinstance(p, str) for p in evidence["eval_receipts_paths"]
-        ):
-            raise ContractError("evidence.eval_receipts_paths must be a list of strings")
-    if "external_lb_anchors" in evidence and evidence["external_lb_anchors"] is not None:
-        if not isinstance(evidence["external_lb_anchors"], list) or not all(
-            isinstance(a, dict) for a in evidence["external_lb_anchors"]
-        ):
-            raise ContractError("evidence.external_lb_anchors must be a list of objects")
+    unknown_ev = sorted(set(evidence.keys()) - RULER_ALERT_EVIDENCE_KEYS)
+    if unknown_ev:
+        raise ContractError(f"Alert evidence contains forbidden unknown keys: {unknown_ev}")
+    missing_ev = sorted(RULER_ALERT_EVIDENCE_KEYS - set(evidence.keys()))
+    if missing_ev:
+        raise ContractError(f"Alert evidence missing required keys: {missing_ev}")
+
+    for nullable_path_key in ("t0_promotion_path", "candidate_artifacts_root"):
+        val = evidence.get(nullable_path_key)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise ContractError(f"evidence.{nullable_path_key} must be null or a non-empty string")
+
+    receipts = evidence.get("eval_receipts_paths")
+    if not isinstance(receipts, list) or not all(isinstance(p, str) and p.strip() for p in receipts):
+        raise ContractError("evidence.eval_receipts_paths must be a list of non-empty strings")
+
+    anchors = evidence.get("external_lb_anchors")
+    if not isinstance(anchors, list):
+        raise ContractError("evidence.external_lb_anchors must be a list of objects")
+    for idx, anchor in enumerate(anchors):
+        if not isinstance(anchor, dict):
+            raise ContractError(f"evidence.external_lb_anchors[{idx}] must be an object")
+        _require_str(anchor, "eval_id")
+        _require_finite_number(anchor, "dev_score")
+        _require_finite_number(anchor, "external_score")
     return doc
+
+
+def _validate_predicted_ranks(preds: list[dict[str, Any]], *, direction: str) -> None:
+    if direction not in VALID_DIRECTIONS:
+        raise ContractError(f"Unsupported direction: {direction!r}")
+    ranks = [row["predicted_rank"] for row in preds]
+    unique_ranks = sorted(set(ranks))
+    expected_contiguous = list(range(1, len(unique_ranks) + 1))
+    if unique_ranks != expected_contiguous:
+        raise ContractError(
+            f"predicted_rank values must form contiguous positive ranks starting at 1 "
+            f"(expected unique set {expected_contiguous}, got {unique_ranks})"
+        )
+
+    sign_mult = 1.0 if direction == "maximize" else -1.0
+    eps = 1e-12
+    for i in range(len(preds)):
+        for j in range(i + 1, len(preds)):
+            ri = preds[i]["predicted_rank"]
+            rj = preds[j]["predicted_rank"]
+            si = float(preds[i]["ruler_score"]) * sign_mult
+            sj = float(preds[j]["ruler_score"]) * sign_mult
+            if ri < rj and si < sj - eps:
+                raise ContractError(
+                    f"predicted_rank contradicts ruler_score under direction={direction!r}: "
+                    f"{preds[i]['eval_id']}(rank={ri}, score={preds[i]['ruler_score']}) vs "
+                    f"{preds[j]['eval_id']}(rank={rj}, score={preds[j]['ruler_score']})"
+                )
+            if rj < ri and sj < si - eps:
+                raise ContractError(
+                    f"predicted_rank contradicts ruler_score under direction={direction!r}: "
+                    f"{preds[j]['eval_id']}(rank={rj}, score={preds[j]['ruler_score']}) vs "
+                    f"{preds[i]['eval_id']}(rank={ri}, score={preds[i]['ruler_score']})"
+                )
+            if si > sj + eps and ri > rj:
+                raise ContractError(
+                    f"ruler_score contradicts predicted_rank under direction={direction!r}: "
+                    f"{preds[i]['eval_id']} vs {preds[j]['eval_id']}"
+                )
+            if sj > si + eps and rj > ri:
+                raise ContractError(
+                    f"ruler_score contradicts predicted_rank under direction={direction!r}: "
+                    f"{preds[j]['eval_id']} vs {preds[i]['eval_id']}"
+                )
 
 
 def compute_prediction_sha256(doc: dict[str, Any]) -> str:
@@ -201,10 +311,31 @@ def build_sealed_prediction(
     candidate_rulers_tried_m: int,
     predictions: list[dict[str, Any]],
     known_design_eval_ids: Iterable[str] = (),
-    overfit_risk_flag: bool = False,
+    direction: str = "maximize",
     overfit_risk_reason: str | None = None,
     sealed_at: str | None = None,
 ) -> dict[str, Any]:
+    if direction not in VALID_DIRECTIONS:
+        raise ContractError(f"Unsupported direction: {direction!r}")
+    dedup_seen = sorted({str(x).strip() for x in known_design_eval_ids if str(x).strip()})
+    if len(dedup_seen) != external_anchor_count_n:
+        raise ContractError(
+            f"external_anchor_count_n ({external_anchor_count_n}) MUST equal deduplicated "
+            f"known_design_eval_ids count ({len(dedup_seen)})."
+        )
+
+    # Mechanically computed; never trusts caller-supplied boolean.
+    computed_overfit = external_anchor_count_n < 15 and candidate_rulers_tried_m > 3
+    computed_reason = (
+        overfit_risk_reason
+        or (
+            f"Second-order overfit risk: external_anchor_count_n={external_anchor_count_n} < 15 "
+            f"with candidate_rulers_tried_m={candidate_rulers_tried_m} > 3."
+            if computed_overfit
+            else None
+        )
+    )
+
     doc: dict[str, Any] = {
         "schema_version": PREDICTION_SCHEMA,
         "prediction_id": prediction_id,
@@ -212,21 +343,22 @@ def build_sealed_prediction(
         "lane": lane,
         "from_ruler_id": from_ruler_id,
         "candidate_ruler_id": candidate_ruler_id,
+        "direction": direction,
         "external_anchor_count_n": external_anchor_count_n,
         "candidate_rulers_tried_m": candidate_rulers_tried_m,
-        "known_design_eval_ids": sorted({str(x).strip() for x in known_design_eval_ids if str(x).strip()}),
-        "overfit_risk_flag": bool(overfit_risk_flag),
+        "known_design_eval_ids": dedup_seen,
+        "overfit_risk_flag": computed_overfit,
         "predictions": predictions,
         "sealed_at": sealed_at or utc_now_iso(),
     }
-    if overfit_risk_reason:
-        doc["overfit_risk_reason"] = overfit_risk_reason
+    if computed_reason:
+        doc["overfit_risk_reason"] = computed_reason
     doc["prediction_sha256"] = compute_prediction_sha256(doc)
     return validate_prediction(doc, verify_hash=True)
 
 
 def validate_prediction(doc: Any, *, verify_hash: bool = True) -> dict[str, Any]:
-    """Validate an `e-prediction-v1` document and optionally verify its canonical SHA256."""
+    """Validate an `e-prediction-v1` document, rank consistency, anchor count, overfit flag, and SHA256."""
     if not isinstance(doc, dict):
         raise ContractError("Prediction must be a JSON object")
     if doc.get("schema_version") != PREDICTION_SCHEMA:
@@ -236,17 +368,35 @@ def validate_prediction(doc: Any, *, verify_hash: bool = True) -> dict[str, Any]
     _require_str(doc, "lane")
     _require_str(doc, "from_ruler_id")
     _require_str(doc, "candidate_ruler_id")
-    _require_int(doc, "external_anchor_count_n", min_value=0)
-    _require_int(doc, "candidate_rulers_tried_m", min_value=1)
+    n_anchors = _require_int(doc, "external_anchor_count_n", min_value=0)
+    m_tried = _require_int(doc, "candidate_rulers_tried_m", min_value=1)
     validate_iso8601(doc.get("sealed_at"), "sealed_at")
     expected_hash = validate_sha256_hex(doc.get("prediction_sha256"), "prediction_sha256")
 
-    if "overfit_risk_flag" in doc:
-        _require_bool(doc, "overfit_risk_flag")
+    direction = doc.get("direction", "maximize")
+    if direction not in VALID_DIRECTIONS:
+        raise ContractError(f"Unsupported prediction direction: {direction!r}")
 
-    known_ids_raw = doc.get("known_design_eval_ids", [])
-    if not isinstance(known_ids_raw, list) or not all(isinstance(x, str) for x in known_ids_raw):
-        raise ContractError("Field 'known_design_eval_ids' must be a list of strings")
+    known_ids_raw = doc.get("known_design_eval_ids")
+    if not isinstance(known_ids_raw, list) or not all(isinstance(x, str) and x.strip() for x in known_ids_raw):
+        raise ContractError("Field 'known_design_eval_ids' must be a list of non-empty strings")
+    dedup_known = {x.strip() for x in known_ids_raw}
+    if len(dedup_known) != len(known_ids_raw):
+        raise ContractError("Field 'known_design_eval_ids' must not contain duplicates")
+    if len(dedup_known) != n_anchors:
+        raise ContractError(
+            f"external_anchor_count_n ({n_anchors}) does not match known_design_eval_ids count ({len(dedup_known)})"
+        )
+
+    expected_overfit = n_anchors < 15 and m_tried > 3
+    if "overfit_risk_flag" not in doc:
+        raise ContractError("Field 'overfit_risk_flag' is required")
+    declared_overfit = _require_bool(doc, "overfit_risk_flag")
+    if declared_overfit != expected_overfit:
+        raise ContractError(
+            f"overfit_risk_flag={declared_overfit} contradicts deterministic rule "
+            f"(N={n_anchors}, M={m_tried} -> expected {expected_overfit})"
+        )
 
     preds = doc.get("predictions")
     if not isinstance(preds, list) or not preds:
@@ -264,7 +414,9 @@ def validate_prediction(doc: Any, *, verify_hash: bool = True) -> dict[str, Any]
         _require_int(row, "predicted_rank", min_value=1)
         _require_bool(row, "predicted_collapse_pass")
 
-    overlap = seen_eval_ids.intersection(known_ids_raw)
+    _validate_predicted_ranks(preds, direction=direction)
+
+    overlap = seen_eval_ids.intersection(dedup_known)
     if overlap:
         raise ContractError(
             f"Prediction eval_ids overlap known_design_eval_ids (anchor leakage): {sorted(overlap)}"
@@ -286,6 +438,7 @@ def validate_vnext_proposal(
     base_dir: Path | None = None,
     verify_files: bool = True,
     confine_to_base_dir: bool = False,
+    expected_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate `VNEXT_PROPOSAL.json` (`e-vnext-proposal-v1`) and enforce human-signoff / non-auto-activation."""
     if not isinstance(doc, dict):
@@ -296,6 +449,14 @@ def validate_vnext_proposal(
     _require_str(doc, "prediction_file")
     prop_pred_hash = validate_sha256_hex(doc.get("prediction_sha256"), "prediction_sha256")
     _require_str(doc, "falsification_report_path")
+
+    if expected_run_id is not None:
+        bound_run_id = doc.get("e_run_id")
+        if bound_run_id != expected_run_id:
+            raise ContractError(
+                f"VNEXT_PROPOSAL.json e_run_id mismatch (stale or unbound proposal): "
+                f"expected={expected_run_id!r}, got={bound_run_id!r}"
+            )
 
     if doc.get("requires_human_signoff") is not True:
         raise ContractError("VNEXT_PROPOSAL.json MUST set requires_human_signoff=true")
@@ -357,7 +518,7 @@ def parse_predictions_input(raw: Any) -> list[dict[str, Any]]:
 
 def parse_known_anchors_input(raw: Any) -> list[str]:
     if isinstance(raw, dict):
-        for key in ("known_design_eval_ids", "eval_ids", "external_lb_anchors", "anchors"):
+        for key in ("design_seen_eval_ids", "known_design_eval_ids", "eval_ids", "external_lb_anchors", "anchors"):
             if key in raw:
                 raw = raw[key]
                 break
@@ -378,7 +539,14 @@ def parse_known_anchors_input(raw: Any) -> list[str]:
     return out
 
 
-def parse_reveals_payload(raw: Any, *, collapse_threshold: float | None = None) -> list[dict[str, Any]]:
+def parse_reveals_payload(
+    raw: Any,
+    *,
+    collapse_threshold: float | None = None,
+    direction: str = "maximize",
+) -> list[dict[str, Any]]:
+    if direction not in VALID_DIRECTIONS:
+        raise ContractError(f"Invalid direction: {direction!r}")
     rows = raw["reveals"] if isinstance(raw, dict) and "reveals" in raw else raw
     if not isinstance(rows, list):
         raise ContractError("Reveals input must be a list or {'reveals': [...]}")
@@ -396,7 +564,7 @@ def parse_reveals_payload(raw: Any, *, collapse_threshold: float | None = None) 
         if "collapse_passed" in row and row["collapse_passed"] is not None:
             collapse_passed = _require_bool(row, "collapse_passed")
         elif collapse_threshold is not None:
-            collapse_passed = score >= collapse_threshold
+            collapse_passed = (score >= collapse_threshold) if direction == "maximize" else (score <= collapse_threshold)
         else:
             collapse_passed = None
         out.append({"eval_id": eid, "external_score": score, "collapse_passed": collapse_passed})
@@ -422,15 +590,28 @@ def evaluate_reveal(
     reveals: list[dict[str, Any]],
     *,
     extra_known_design_eval_ids: Iterable[str] = (),
-    direction: str = "maximize",
+    direction: str | None = None,
+    expected_sha256: str | None = None,
+    human_override_overfit: bool = False,
     min_kendall: float = 0.6,
     min_concordance: float = 0.75,
     min_collapse_hit_rate: float = 0.8,
 ) -> dict[str, Any]:
-    """Verify sealed pre-reveal predictions against fresh revealed external scores."""
-    if direction not in ("maximize", "minimize"):
-        raise ContractError(f"Invalid direction: {direction!r}")
+    """Verify sealed pre-reveal predictions (using sealed `predicted_rank`) against fresh external scores."""
     pred = validate_prediction(prediction_doc, verify_hash=True)
+    effective_direction = direction if direction is not None else pred.get("direction", "maximize")
+    if effective_direction not in VALID_DIRECTIONS:
+        raise ContractError(f"Invalid direction: {effective_direction!r}")
+
+    expected_sha_verified = False
+    if expected_sha256 is not None:
+        clean_expected = validate_sha256_hex(expected_sha256, "expected_sha256")
+        if not hmac.compare_digest(pred["prediction_sha256"], clean_expected):
+            raise ContractError(
+                f"Sealed prediction SHA256 does not match --expected-sha256 "
+                f"(possible post-reveal re-sealing): expected={clean_expected}, actual={pred['prediction_sha256']}"
+            )
+        expected_sha_verified = True
 
     known_set = set(pred.get("known_design_eval_ids") or [])
     known_set.update(str(x).strip() for x in extra_known_design_eval_ids if str(x).strip())
@@ -449,8 +630,10 @@ def evaluate_reveal(
     missing_ids = [row["eval_id"] for row in pred["predictions"] if row["eval_id"] not in reveal_by_id]
     extra_ids = [row["eval_id"] for row in reveals if row["eval_id"] not in pred_by_id]
 
-    sign_mult = 1.0 if direction == "maximize" else -1.0
-    xs = [float(pred_by_id[eid]["ruler_score"]) * sign_mult for eid in matched_ids]
+    # Rank correlation directly compares sealed `predicted_rank` (lower rank = better -> negate)
+    # against revealed `external_score` oriented by `direction`.
+    sign_mult = 1.0 if effective_direction == "maximize" else -1.0
+    xs = [-float(pred_by_id[eid]["predicted_rank"]) for eid in matched_ids]
     ys = [float(reveal_by_id[eid]["external_score"]) * sign_mult for eid in matched_ids]
 
     n = len(matched_ids)
@@ -488,7 +671,7 @@ def evaluate_reveal(
             kendall_tau = round((concordant - discordant) / denom, 6)
 
     actual_scores = [float(reveal_by_id[eid]["external_score"]) for eid in matched_ids]
-    actual_ranks = _dense_ranks(actual_scores, reverse=(direction == "maximize")) if matched_ids else []
+    actual_ranks = _dense_ranks(actual_scores, reverse=(effective_direction == "maximize")) if matched_ids else []
 
     collapse_checked = 0
     collapse_hits = 0
@@ -516,18 +699,19 @@ def evaluate_reveal(
             }
         )
 
+    collapse_check_skipped = collapse_checked == 0
     collapse_hit_rate: float | None = (
         round(collapse_hits / collapse_checked, 6) if collapse_checked > 0 else None
     )
 
+    # Always compute overfit_risk_flag deterministically from N and M.
+    overfit_flag = pred["external_anchor_count_n"] < 15 and pred["candidate_rulers_tried_m"] > 3
+
     reasons: list[str] = []
-    overfit_flag = bool(pred.get("overfit_risk_flag", False)) or (
-        pred["external_anchor_count_n"] < 15 and pred["candidate_rulers_tried_m"] > 3
-    )
     if overfit_flag:
         reasons.append(
-            f"Overfit risk flagged at seal time (N={pred['external_anchor_count_n']}, "
-            f"M={pred['candidate_rulers_tried_m']}); requires heightened human review."
+            f"Second-order overfit risk flagged (N={pred['external_anchor_count_n']}, "
+            f"M={pred['candidate_rulers_tried_m']})."
         )
 
     if n == 0:
@@ -550,12 +734,25 @@ def evaluate_reveal(
     elif missing_ids:
         verdict = "inconclusive"
         reasons.append(f"Partial reveal only ({n}/{len(pred_by_id)}); awaiting {missing_ids}.")
+    elif collapse_check_skipped:
+        verdict = "inconclusive"
+        reasons.append(
+            "Collapse check skipped (checked=0; no collapse_passed labels or --collapse-threshold supplied); "
+            "refusing to report collapse verification as passed."
+        )
+    elif overfit_flag and not human_override_overfit:
+        verdict = "blocked_overfit_risk_requires_human_override"
+        reasons.append(
+            "Metrics passed but overfit_risk_flag=true (N<15, M>3); pass --human-override-overfit only after "
+            "explicit human review."
+        )
     else:
         verdict = "pass_for_human_signoff"
+        if overfit_flag and human_override_overfit:
+            reasons.append("Explicit --human-override-overfit applied by reviewer.")
         reasons.append(
-            f"All {n} fresh reveals verified: kendall_tau={kendall_tau:.3f}, "
-            f"concordance_rate={concordance_rate:.3f}"
-            + (f", collapse_hit_rate={collapse_hit_rate:.3f}." if collapse_hit_rate is not None else ".")
+            f"All {n} fresh reveals verified on sealed predicted_rank: kendall_tau={kendall_tau:.3f}, "
+            f"concordance_rate={concordance_rate:.3f}, collapse_hit_rate={collapse_hit_rate:.3f}."
         )
 
     return {
@@ -563,14 +760,17 @@ def evaluate_reveal(
         "verified_at": utc_now_iso(),
         "prediction_id": pred["prediction_id"],
         "prediction_sha256": pred["prediction_sha256"],
+        "expected_sha256_verified": expected_sha_verified,
         "task": pred["task"],
         "lane": pred["lane"],
         "from_ruler_id": pred["from_ruler_id"],
         "candidate_ruler_id": pred["candidate_ruler_id"],
-        "direction": direction,
+        "direction": effective_direction,
+        "ranking_signal": "predicted_rank",
         "external_anchor_count_n": pred["external_anchor_count_n"],
         "candidate_rulers_tried_m": pred["candidate_rulers_tried_m"],
         "overfit_risk_flag": overfit_flag,
+        "human_override_overfit": bool(human_override_overfit),
         "predicted_count": len(pred_by_id),
         "matched_count": n,
         "missing_eval_ids": missing_ids,
@@ -589,7 +789,9 @@ def evaluate_reveal(
             "checked": collapse_checked,
             "hits": collapse_hits,
             "hit_rate": collapse_hit_rate,
+            "skipped": collapse_check_skipped,
         },
+        "collapse_check_skipped": collapse_check_skipped,
         "thresholds": {
             "min_kendall": min_kendall,
             "min_concordance": min_concordance,
