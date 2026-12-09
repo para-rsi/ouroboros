@@ -40,6 +40,7 @@ MAIN_ACCOUNT_NAME = "zhitaoz"
 DEFAULT_ALT_WORKER_ORIGIN = "http://127.0.0.1:8789"
 DEFAULT_ALT_WORKER_KEY_FILE = "~/.config/phanthy-local-api/api-key"
 DEFAULT_ALT_WORKER_MODEL = "claude-fable-5-2"
+ALLOWED_ALT_WORKER_MODELS = (DEFAULT_ALT_WORKER_MODEL, "claude-opus-5-5")
 DEFAULT_ALT_WORKER_QUOTA_URL = "http://127.0.0.1:8789/v1/quota"
 DEFAULT_ALT_WORKER_MAX_CALLS = 3
 DEFAULT_ALT_WORKER_MAX_CONCURRENT = 1
@@ -938,9 +939,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     if alt_auth_header not in ("x-api-key", "bearer"):
         raise ValueError("alt_worker.auth_header must be 'x-api-key' or 'bearer'")
     alt_model = _opt_str(raw_alt.get("model"), "alt_worker.model") or DEFAULT_ALT_WORKER_MODEL
-    if alt_model != DEFAULT_ALT_WORKER_MODEL:
+    if alt_model not in ALLOWED_ALT_WORKER_MODELS:
         raise ValueError(
-            f"alt_worker.model is locked to {DEFAULT_ALT_WORKER_MODEL!r} (never AGY/custom), got {alt_model!r}"
+            f"alt_worker.model is locked to controlled Phanthy models {ALLOWED_ALT_WORKER_MODELS!r} (never AGY/custom), got {alt_model!r}"
         )
     alt_key_file = validate_alt_worker_key_file_path(
         _opt_str(raw_alt.get("key_file"), "alt_worker.key_file") or DEFAULT_ALT_WORKER_KEY_FILE
@@ -980,9 +981,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         raw_alt.get("accepted_upstream_models", [alt_model]),
         "alt_worker.accepted_upstream_models",
     )
-    if not alt_accepted or any(m != DEFAULT_ALT_WORKER_MODEL for m in alt_accepted):
+    if not alt_accepted or any(m != alt_model for m in alt_accepted):
         raise ValueError(
-            f"alt_worker.accepted_upstream_models is locked to [{DEFAULT_ALT_WORKER_MODEL!r}], got {alt_accepted!r}"
+            f"alt_worker.accepted_upstream_models is locked to [{alt_model!r}], got {alt_accepted!r}"
         )
     alt_forbidden_eps = _require_str_list(
         raw_alt.get("forbidden_endpoints", ["/v1/messages/count_tokens"]),
@@ -1002,7 +1003,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "anthropic_version": _opt_str(raw_alt.get("anthropic_version"), "alt_worker.anthropic_version") or "2023-06-01",
         "key_file": alt_key_file,
         "model": alt_model,
-        "accepted_upstream_models": [DEFAULT_ALT_WORKER_MODEL],
+        "accepted_upstream_models": [alt_model],
         "context_window": _require_int(raw_alt.get("context_window", 1000000), "alt_worker.context_window", min_val=4096),
         "max_output_tokens": _require_int(raw_alt.get("max_output_tokens", 16384), "alt_worker.max_output_tokens", min_val=256),
         "effort": alt_effort,

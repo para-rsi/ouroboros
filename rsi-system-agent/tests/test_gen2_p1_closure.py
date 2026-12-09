@@ -405,9 +405,15 @@ def test_item128_p0_enveda_write_ban_p1_2_greenfield_p1_6_dr_lock_p1_7_alt_worke
     with pytest.raises(ValueError, match="dr_provider_locked_to_chatgpt"):
         dr_proxy.submit("test", provider="both")
 
-    # P1-7: alt-worker strictly locked to claude-fable-5-2 + 127.0.0.1:8789 + controlled key dir
+    # P1-7: alt-worker strictly locked to controlled Phanthy models + 127.0.0.1:8789 + controlled key dir
     with pytest.raises(ValueError, match="locked to"):
         gen2_run._enforce_locked_alt_worker_cfg({"model": "gpt-5", "origin": "http://127.0.0.1:8789"})
+    with pytest.raises(ValueError, match="locked to"):
+        gen2_run._enforce_locked_alt_worker_cfg({"model": "agy-claude-opus", "origin": "http://127.0.0.1:8789"})
+    with pytest.raises(ValueError, match="locked to"):
+        gen2_run._enforce_locked_alt_worker_cfg(
+            {"model": "claude-opus-5-5", "accepted_upstream_models": ["claude-fable-5-2"], "origin": "http://127.0.0.1:8789"}
+        )
     with pytest.raises(ValueError, match="locked to"):
         gen2_run._enforce_locked_alt_worker_cfg({"model": "claude-fable-5-2", "origin": "http://127.0.0.1:9999"})
     with pytest.raises(ValueError, match="controlled host role credential dirs"):
@@ -415,3 +421,42 @@ def test_item128_p0_enveda_write_ban_p1_2_greenfield_p1_6_dr_lock_p1_7_alt_worke
             {"model": "claude-fable-5-2", "origin": "http://127.0.0.1:8789", "key_file": str(tmp_path / "other.key")},
             check_key_dir=True,
         )
+
+    # claude-opus-5-5 is permitted as an explicit controlled alt-worker model
+    role_key_dir = tmp_path / ".config" / "phanthy-local-api"
+    role_key_dir.mkdir(parents=True)
+    role_key_file = role_key_dir / "api-key"
+    role_key_file.write_text("phanthy-test-key\n", encoding="utf-8")
+    opus_cfg = gen2_run._enforce_locked_alt_worker_cfg(
+        {"enabled": True, "model": "claude-opus-5-5", "origin": "http://127.0.0.1:8789", "key_file": str(role_key_file)},
+        check_key_dir=False,
+    )
+    assert opus_cfg["model"] == "claude-opus-5-5"
+    assert opus_cfg["accepted_upstream_models"] == ["claude-opus-5-5"]
+    opus_route = gen2_run.resolve_alt_worker_route({"alt_worker": opus_cfg}, run_id="r-opus")
+    assert opus_route is not None and opus_route["model"] == "claude-opus-5-5"
+    assert opus_route["pricing"].accepted_models == ("claude-opus-5-5",)
+
+    contract_file = tmp_path / "contract.json"
+    contract_file.write_text("{}", encoding="utf-8")
+    prof_doc = {
+        "schema_version": "gen2-profile/v1",
+        "line": "kaggle-live",
+        "target": {
+            "competition_or_board": "name-that-llm",
+            "contract_path": str(contract_file),
+            "rules_path": str(rules_file),
+            "mode": "live",
+        },
+        "startpoint": {"mode": "warm", "startpoint_id": "t0", "startpoint_path": str(clean_dir), "tree_enabled": False},
+        "resources": {"worker": "gpu16", "gpu_enabled": True, "gpus": 1, "cpus": 8, "memory_gib": 32, "shm_gib": 8, "pids": 512, "image_profile": "full"},
+        "timing_budget": {"seconds": 1800, "seal_buffer": 120, "early_finish": "allow", "score_timeout": 300, "delivery_timeout": 120, "max_cost_usd": 10},
+        "model_routing": {"auth_mode": "subscription", "model": "gpt-6.2-astra", "thinking": "high"},
+        "network_research": {"l1_search": {"enabled": False}, "l2_egress": {"enabled": False}, "l3_dr": {"enabled": False}},
+        "alt_worker": {"enabled": True, "model": "claude-opus-5-5", "max_calls_per_run": 4},
+        "submission": {"enabled": False, "accounts": []},
+        "post_run": {"auto_u_local": True, "update_tree_if_uncontested": False, "notify_on_complete": True},
+    }
+    parsed_prof = parse_profile(prof_doc)
+    assert parsed_prof["alt_worker"]["model"] == "claude-opus-5-5"
+    assert parsed_prof["alt_worker"]["accepted_upstream_models"] == ["claude-opus-5-5"]

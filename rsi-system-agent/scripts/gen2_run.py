@@ -103,6 +103,7 @@ from integrations.gen2_thin.model_relay import (
     serve,
 )
 from integrations.gen2_thin.profile import (
+    ALLOWED_ALT_WORKER_MODELS,
     DEFAULT_ALT_WORKER_KEY_FILE,
     DEFAULT_ALT_WORKER_MAX_CALLS,
     DEFAULT_ALT_WORKER_MAX_CONCURRENT,
@@ -281,7 +282,7 @@ class _SingleProviderChatGPTDRProxy:
 
 
 def _enforce_locked_alt_worker_cfg(cfg: dict, *, check_key_dir: bool = True) -> dict:
-    """Fail-closed enforcement of locked Phanthy 8789 + claude-fable-5-2 alt-worker configuration."""
+    """Fail-closed enforcement of locked Phanthy 8789 alt-worker configuration."""
     out = dict(cfg or {})
     origin = str(out.get("origin") or DEFAULT_ALT_WORKER_ORIGIN).strip()
     if origin.rstrip("/") != DEFAULT_ALT_WORKER_ORIGIN.rstrip("/"):
@@ -302,17 +303,17 @@ def _enforce_locked_alt_worker_cfg(cfg: dict, *, check_key_dir: bool = True) -> 
         raise ValueError(f"alt_worker.pi_api must be 'anthropic-messages', got {pi_api!r}")
     out["pi_api"] = "anthropic-messages"
     model = str(out.get("model") or DEFAULT_ALT_WORKER_MODEL).strip()
-    if model != DEFAULT_ALT_WORKER_MODEL:
+    if model not in ALLOWED_ALT_WORKER_MODELS:
         raise ValueError(
-            f"alt_worker.model is locked to {DEFAULT_ALT_WORKER_MODEL!r} (never AGY/custom), got {model!r}"
+            f"alt_worker.model is locked to controlled Phanthy models {ALLOWED_ALT_WORKER_MODELS!r} (never AGY/custom), got {model!r}"
         )
-    out["model"] = DEFAULT_ALT_WORKER_MODEL
-    accepted = list(out.get("accepted_upstream_models") or [DEFAULT_ALT_WORKER_MODEL])
-    if any(str(m).strip() != DEFAULT_ALT_WORKER_MODEL for m in accepted):
+    out["model"] = model
+    accepted = list(out.get("accepted_upstream_models") or [model])
+    if any(str(m).strip() != model for m in accepted):
         raise ValueError(
-            f"alt_worker.accepted_upstream_models is locked to [{DEFAULT_ALT_WORKER_MODEL!r}], got {accepted!r}"
+            f"alt_worker.accepted_upstream_models is locked to [{model!r}], got {accepted!r}"
         )
-    out["accepted_upstream_models"] = [DEFAULT_ALT_WORKER_MODEL]
+    out["accepted_upstream_models"] = [model]
     quota_url = str(out.get("quota_probe_url") or DEFAULT_ALT_WORKER_QUOTA_URL).strip()
     if quota_url.rstrip("/") != DEFAULT_ALT_WORKER_QUOTA_URL.rstrip("/"):
         raise ValueError(
@@ -910,6 +911,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             and not is_research_line
             and (alt_flag is True or (alt_flag is None and Path(alt_key_file).expanduser().is_file()))
         )
+        alt_model = str(getattr(args, "alt_worker_model", DEFAULT_ALT_WORKER_MODEL) or DEFAULT_ALT_WORKER_MODEL).strip()
         alt_resolved = _enforce_locked_alt_worker_cfg(
             {
                 "enabled": alt_enabled,
@@ -922,8 +924,8 @@ def resolve_launch_controls(args, *, binding=None, task=None):
                 "auth_header": "x-api-key",
                 "anthropic_version": "2023-06-01",
                 "key_file": alt_key_file,
-                "model": DEFAULT_ALT_WORKER_MODEL,
-                "accepted_upstream_models": [DEFAULT_ALT_WORKER_MODEL],
+                "model": alt_model,
+                "accepted_upstream_models": [alt_model],
                 "context_window": 1000000,
                 "max_output_tokens": 16384,
                 "effort": "high",
@@ -1725,7 +1727,7 @@ def _load_or_create_alt_worker_state(private: Path) -> tuple[Path, str]:
 
 
 def resolve_alt_worker_route(controls, *, run_id=None, warnings=None):
-    """Resolve Director-only strictly rate-limited alt-worker route (Phanthy claude-fable-5-2).
+    """Resolve Director-only strictly rate-limited alt-worker route (controlled Phanthy gateway model).
 
     Gracefully returns None (with a warning, never crashing the main run) if the local key file
     is missing, empty, or malformed.
@@ -1744,10 +1746,10 @@ def resolve_alt_worker_route(controls, *, run_id=None, warnings=None):
         else:
             print(f"[WARN] {msg}", file=sys.stderr)
         return None
-    model_id = DEFAULT_ALT_WORKER_MODEL
+    model_id = str(alt_cfg.get("model") or DEFAULT_ALT_WORKER_MODEL).strip()
     ctx_win = int(alt_cfg.get("context_window") or 1000000)
     max_out = int(alt_cfg.get("max_output_tokens") or 16384)
-    accepted = (DEFAULT_ALT_WORKER_MODEL,)
+    accepted = (model_id,)
     pricing = Pricing(
         model=model_id,
         context_window=ctx_win,
@@ -1990,7 +1992,11 @@ def build_launch_policy(
             "l3_dr": nr["l3_dr"]["adapter"],
             "fetch": "WebFetch" if (nr.get("fetch") or {}).get("enabled") else "Disabled",
             "paper": "PaperSearch" if (nr.get("paper") or {}).get("enabled") else "Disabled",
-            "alt_worker": "PhanthyFable52" if (ctrl.get("alt_worker") or {}).get("enabled") else "Disabled",
+            "alt_worker": (
+                ("PhanthyOpus55" if (ctrl.get("alt_worker") or {}).get("model") == "claude-opus-5-5" else "PhanthyFable52")
+                if (ctrl.get("alt_worker") or {}).get("enabled")
+                else "Disabled"
+            ),
             "gpu_borrow": "GpuJobRunner" if (args.mode == "live" and not getattr(args, "dry_run", False)) else "Disabled",
             "submission": "KaggleBridge" if ctrl["submission"]["effective_enabled"] else "Disabled",
         },
@@ -3473,7 +3479,9 @@ def build_parser():
     parser.add_argument("--no-subagent", action="store_true",
                         help="Disable Pi subagent extension even if model_budget specifies subagent_model")
     parser.add_argument("--alt-worker", action=argparse.BooleanOptionalAction, default=None,
-                        help="Enable/disable Director-only heterogeneous advisor alt-worker (claude-fable-5-2; default: on in live mode, off in replay/research)")
+                        help="Enable/disable Director-only heterogeneous advisor alt-worker (default: on in live mode, off in replay/research)")
+    parser.add_argument("--alt-worker-model", choices=list(ALLOWED_ALT_WORKER_MODELS), default=DEFAULT_ALT_WORKER_MODEL,
+                        help="Controlled Phanthy 8789 model ID for alt-worker (default: claude-fable-5-2)")
     parser.add_argument("--alt-worker-max-calls", type=int, default=DEFAULT_ALT_WORKER_MAX_CALLS,
                         help="Hard per-run call cap for alt-worker (default: 3)")
     parser.add_argument("--alt-worker-key-file", default=DEFAULT_ALT_WORKER_KEY_FILE,
