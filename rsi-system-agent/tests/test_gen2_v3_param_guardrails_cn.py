@@ -150,9 +150,12 @@ def test_dynamic_chinese_opening_contract_rendering_and_skeleton_size():
     assert "agents/alt-worker.md" in q_open
     # Language convention present
     assert "请用中文撰写 `/work/NOTES.md`、`/work/FALSIFIED.md`、候选 `--note`、实验总结与求助说明" in q_open
-    # Skeleton strictly < 2 KB
+    # A0-1 MID authorization & platform_wait CLI listed when platform enabled
+    assert "MID 已授权" in q_open
+    assert "rsi wait-platform" in q_open
+    # Skeleton strictly < 2.5 KB (including A0-1 authorization & platform_wait CLI)
     skeleton = "## 会话契约\n" + q_open.split("\n\n## 会话契约\n", 1)[1]
-    assert len(skeleton.encode("utf-8")) < 2048
+    assert len(skeleton.encode("utf-8")) < 2560
 
     # NTL / Enveda require --oof and --test-pred (mandatory, no square brackets)
     ntl_open = opening(

@@ -197,6 +197,8 @@ def closeout_platform(
     sleep=time.sleep,
     on_poll=None,
     stop_event=None,
+    veto_candidate_ids=None,
+    t0_verified_lb=None,
 ) -> tuple[dict, dict]:
     """Run bounded MID readback, freeze seal, optionally auto-enqueue authorized test-account FINAL, and wait."""
     from .runner import _candidate_artifact_sha256, select
@@ -241,7 +243,14 @@ def closeout_platform(
                 sleep(wait_s)
 
     # Step 2: Re-freeze local seal with any freshly scored MID Public LB scores.
-    seal = select(host, t0, task, top_k=final_slots)
+    seal = select(
+        host,
+        t0,
+        task,
+        top_k=final_slots,
+        veto_candidate_ids=veto_candidate_ids,
+        t0_verified_lb=t0_verified_lb,
+    )
     winner_id = seal["refs"][0] if seal.get("refs") else None
     is_t0_fallback = bool(seal.get("is_t0_fallback")) or (winner_id == t0.get("id"))
     beats_t0 = bool(seal.get("beats_t0")) and not is_t0_fallback
@@ -368,7 +377,14 @@ def closeout_platform(
                 sleep(wait_s)
 
     # Step 5: Re-freeze seal AFTER followup so all MID/FINAL Public LB scores are reflected.
-    seal = select(host, t0, task, top_k=final_slots)
+    seal = select(
+        host,
+        t0,
+        task,
+        top_k=final_slots,
+        veto_candidate_ids=veto_candidate_ids,
+        t0_verified_lb=t0_verified_lb,
+    )
     bridge.confirm_final()
     selection_confirmation = _selection_confirmation_summary(bridge, selected_account)
     all_items = bridge.submission_status().get("items", [])
@@ -420,11 +436,15 @@ def closeout_platform(
 
 class Submissions:
     def __init__(self, private, evals, research_end, submission_end, *, bridge=None, fixture=False, tree=None,
-                 on_circuit_breaker=None, clock=time.time, account_order=None,
+                 on_circuit_breaker=None, on_terminal_result=None, run_dir=None, platform_policy=None,
+                 clock=time.time, account_order=None,
                  allow_main_account_explicit_ack=False, locked_main_account="zhitaoz"):
         self.private, self.evals, self.bridge, self.fixture, self.tree = private, evals, bridge, fixture, tree
         self.research_end, self.submission_end = research_end, submission_end
         self.on_circuit_breaker = on_circuit_breaker
+        self.on_terminal_result = on_terminal_result
+        self.run_dir = Path(run_dir) if run_dir is not None else None
+        self.platform_policy = dict(platform_policy) if isinstance(platform_policy, dict) else None
         self.clock = clock
         self.allow_main_account_explicit_ack = bool(allow_main_account_explicit_ack)
         self.locked_main_account = str(locked_main_account or "zhitaoz").strip().lower()
@@ -437,6 +457,7 @@ class Submissions:
         self.intents = private / "submit-intents"
         self.intents.mkdir(mode=0o700, exist_ok=True)
         self.breaker_path = private / "SUBMIT_CIRCUIT_BREAKER.json"
+        self.notified_path = private / "PLATFORM_INBOX_NOTIFIED.json"
         self.stopped = Event()
         self.error = None
         if self.bridge is not None and getattr(self.bridge, "write_blocked", None) is None:
@@ -703,6 +724,129 @@ class Submissions:
             if self.tree and Path(self.tree).name != "TREE_NEXT.md":
                 from .board import write_late_scores
                 write_late_scores(self.tree, self.private.name, self.bridge.public_results(), self.bridge.task.metric)
+        self._notify_terminal_results()
+
+    def _collect_terminal_events(self) -> list[dict]:
+        """Collect all currently terminal submission events (never queued/preview/pending)."""
+        events: list[dict] = []
+        seen_sub_ids: set[str] = set()
+        if self.bridge is not None and hasattr(self.bridge, "submission_status"):
+            for item in (self.bridge.submission_status() or {}).get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                phase = str(item.get("phase") or "").strip().lower()
+                if phase not in ("scored", "failed", "stalled_timeout"):
+                    continue
+                score = item.get("public_score")
+                if phase == "scored" and (type(score) not in (int, float) or not isfinite(score)):
+                    continue
+                sub_id = str(item.get("id") or "")
+                ref = str(item["ref"]) if item.get("ref") is not None and str(item["ref"]).strip() else None
+                err = item.get("failure") or item.get("failure_detail") or item.get("blocked_reason")
+                if not err and phase == "stalled_timeout":
+                    rec_phase = item.get("reconcile_phase") or "score_wait"
+                    err = f"stalled_timeout:{rec_phase}"
+                if sub_id:
+                    seen_sub_ids.add(sub_id)
+                events.append({
+                    "submission_id": sub_id or None,
+                    "candidate_id": item.get("candidate_id"),
+                    "ref": ref,
+                    "account": item.get("account"),
+                    "action": item.get("action"),
+                    "phase": phase,
+                    "status": phase,
+                    "public_score": float(score) if (type(score) in (int, float) and isfinite(score)) else None,
+                    "error_summary": str(err)[:240] if err else None,
+                })
+        for path in sorted(self.intents.glob("*.json")):
+            try:
+                job = read_object(path, "platform intent")
+            except (OSError, ValueError):
+                continue
+            phase = str(job.get("phase") or "").strip().lower()
+            if phase != "failed":
+                continue
+            pjid = str(job.get("platform_job_id") or "")
+            if pjid and pjid in seen_sub_ids:
+                continue
+            sub_id = str(job.get("id") or "")
+            err = job.get("failure") or "submission_failed"
+            events.append({
+                "submission_id": sub_id or None,
+                "candidate_id": job.get("candidate_id"),
+                "ref": None,
+                "account": job.get("account"),
+                "action": job.get("action"),
+                "phase": "failed",
+                "status": "failed",
+                "public_score": None,
+                "error_summary": str(err)[:240],
+            })
+        return events
+
+    def _notify_terminal_results(self) -> int:
+        """Idempotently push first-time terminal platform results via callback or inbox."""
+        if self.on_terminal_result is None and self.run_dir is None:
+            return 0
+        events = self._collect_terminal_events()
+        if not events:
+            return 0
+        sent = 0
+        with locked(self.notified_path.with_suffix(".lock")):
+            notified_keys: set[str] = set()
+            if self.notified_path.is_file():
+                try:
+                    doc = read_object(self.notified_path, "platform inbox notified state")
+                    raw_keys = doc.get("notified_keys")
+                    if isinstance(raw_keys, list):
+                        notified_keys = {str(k) for k in raw_keys}
+                except (OSError, ValueError):
+                    notified_keys = set()
+            changed = False
+            for ev in events:
+                key_id = ev.get("ref") or ev.get("submission_id") or ev.get("candidate_id") or "unknown"
+                dedup_key = f"platform:{key_id}:{ev['phase']}"
+                if dedup_key in notified_keys:
+                    continue
+                payload = {**ev, "dedup_key": dedup_key}
+                if self.on_terminal_result is not None:
+                    self.on_terminal_result(payload)
+                elif self.run_dir is not None:
+                    from .inbox import append_note
+                    parts = [
+                        f"phase={ev['phase']}",
+                        f"candidate_id={ev.get('candidate_id') or '-'}",
+                        f"action={ev.get('action') or '-'}",
+                        f"account={ev.get('account') or '-'}",
+                    ]
+                    if ev.get("ref"):
+                        parts.append(f"ref={ev['ref']}")
+                    if ev.get("public_score") is not None:
+                        parts.append(f"public_score={ev['public_score']}")
+                    if ev.get("error_summary"):
+                        parts.append(f"error={ev['error_summary']}")
+                    text = "平台提交终态：" + " | ".join(parts)
+                    append_note(
+                        self.run_dir,
+                        text,
+                        sender="platform",
+                        kind="platform_result",
+                        dedup_key=dedup_key,
+                        now=self.clock(),
+                    )
+                notified_keys.add(dedup_key)
+                changed = True
+                sent += 1
+            if changed:
+                write_object(
+                    self.notified_path,
+                    {
+                        "notified_keys": sorted(notified_keys),
+                        "updated_at": round(float(self.clock()), 3),
+                    },
+                )
+        return sent
 
     def start(self):
         def consume():
@@ -761,9 +905,37 @@ class Submissions:
             confirmations = [{"account": self.bridge.policy.selected_account, "confirmed_refs": [],
                               "status": "unconfirmed", "remediation_deadline": self.submission_end,
                               "unconfirmed_seats": read_object(seal, "final seal")["refs"], "observations": []}]
+        pol = self.platform_policy if isinstance(self.platform_policy, dict) else {}
+        mid_allowed = (
+            bool(pol["mid_allowed"])
+            if "mid_allowed" in pol
+            else bool(self.bridge is not None or self.fixture)
+        )
+        final_allowed = (
+            bool(pol["final_allowed"])
+            if "final_allowed" in pol
+            else bool(self.bridge is not None and getattr(self.bridge, "allow_test_account_final", False))
+        )
+        if pol.get("reserve_final") is not None:
+            reserve_final = int(pol["reserve_final"])
+        elif self.bridge is not None and getattr(self.bridge, "policy", None) is not None:
+            reserve_final = int(getattr(self.bridge.policy, "reserve_final", 1))
+        else:
+            reserve_final = 1 if mid_allowed else 0
+        type_c_preview_submits = (
+            bool(pol["type_c_preview_submits"])
+            if "type_c_preview_submits" in pol
+            else bool(self.bridge is not None and getattr(getattr(self.bridge, "task", None), "type", None) == "type_c")
+        )
         return {
             "jobs": rows,
+            "mid_allowed": mid_allowed,
+            "final_allowed": final_allowed,
             "account_order": list(self.account_order),
+            "reserve_final": reserve_final,
+            "research_end": self.research_end,
+            "submission_end": self.submission_end,
+            "type_c_preview_submits": type_c_preview_submits,
             "final_confirmation": confirmations,
             "consumer_error": self.error,
             "circuit_breaker": self.circuit_breaker(),

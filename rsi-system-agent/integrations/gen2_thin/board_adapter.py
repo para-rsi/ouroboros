@@ -113,7 +113,7 @@ def evaluate_final_selection_status(
 
 def _effective_status(phase: str, last_error: str | None) -> str:
     p = (phase or "unknown").strip().lower()
-    if p in {"research", "starting", "waiting_for_help", "waiting_for_quota", "platform_followup"}:
+    if p in {"research", "starting", "waiting_for_help", "waiting_for_quota", "waiting_for_platform", "platform_followup"}:
         return "running"
     if p == "sealed":
         return "completed" if not last_error else "completed_with_error"

@@ -21,10 +21,36 @@ from .boundary import notes_health
 from .deep_research import DeepResearchError, DeepResearchManager
 from .eval_queue import parse_public_delivery_diagnostic
 from .gpu_runner import GpuJobRunner
-from .inbox import InboxStore
+from .inbox import InboxStore, append_note
 from .progress import delivery_passed, sanitize_line
 
 EARLY_FINISH_MODES = ("allow", "deny")
+PLATFORM_TERMINAL_PHASES = frozenset({"scored", "failed", "stalled_timeout", "confirmed_final"})
+DEFAULT_MAX_PLATFORM_WAITS = 1
+DEFAULT_PLATFORM_WAIT_MIN_REMAINING_SEC = 600.0
+
+
+def is_platform_job_terminal(job: dict) -> bool:
+    """Return True iff a registered submission job has reached a platform terminal state."""
+    if not isinstance(job, dict):
+        return True
+    stage = str(job.get("stage") or "").strip().lower()
+    phase = str(job.get("phase") or "").strip().lower()
+    if stage in PLATFORM_TERMINAL_PHASES or phase in PLATFORM_TERMINAL_PHASES:
+        return True
+    if job.get("source") == "local_fixture" and phase == "accepted":
+        return True
+    return False
+
+
+def is_platform_job_active(job: dict) -> bool:
+    """Return True iff a registered submission job is real, reconcilable, and still non-terminal."""
+    if not isinstance(job, dict):
+        return False
+    has_identity = bool(job.get("id") or job.get("platform_job_id") or job.get("ref"))
+    if not has_identity:
+        return False
+    return not is_platform_job_terminal(job)
 
 
 def _utc_log_stamp(ts: float | None = None) -> str:
@@ -85,7 +111,10 @@ class Host:
                  search=None, fetch=None, paper=None, budget=None, submission_end=None, clock=time.time,
                  dr=None, competition_deadline_utc=None, host_snapshot=None,
                  early_finish="allow", started_at=None, gpu_runner=None,
-                 gpu_borrow_mode="dedicated", gpu_borrow_allow_idle_serving=False):
+                 gpu_borrow_mode="dedicated", gpu_borrow_allow_idle_serving=False,
+                 platform_policy=None, max_platform_waits=DEFAULT_MAX_PLATFORM_WAITS,
+                 platform_wait_min_remaining_sec=DEFAULT_PLATFORM_WAIT_MIN_REMAINING_SEC,
+                 platform_wait_max_timeout_sec=None):
         if early_finish not in EARLY_FINISH_MODES:
             raise ValueError(f"early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
@@ -94,6 +123,12 @@ class Host:
         self.budget, self.clock = budget, clock
         self.early_finish = early_finish
         self.gpu_borrow_mode = str(gpu_borrow_mode or "dedicated")
+        self.platform_policy = dict(platform_policy) if isinstance(platform_policy, dict) else None
+        self.max_platform_waits = max(0, int(max_platform_waits))
+        self.platform_wait_min_remaining_sec = max(60.0, float(platform_wait_min_remaining_sec))
+        self.platform_wait_max_timeout_sec = (
+            float(platform_wait_max_timeout_sec) if platform_wait_max_timeout_sec is not None else None
+        )
         self.started_at = float(clock()) if started_at is None else float(started_at)
         self.phase = "starting"
         self.activity = self.subscription = None
@@ -126,6 +161,8 @@ class Host:
         self.finish_anchor = None
         self.finish_denied_count = 0
         self.first_finish_denied_at = None
+        self.platform_waits_used = 0
+        self.active_platform_wait = None
         run_json = Path(private) / "RUN.json"
         if run_json.is_file():
             with suppress(OSError, ValueError):
@@ -136,6 +173,10 @@ class Host:
                     self.finish_denied_count = saved["finish_denied_count"]
                 if saved.get("first_finish_denied_at") is not None:
                     self.first_finish_denied_at = saved["first_finish_denied_at"]
+                if isinstance(saved.get("platform_waits_used"), int) and saved["platform_waits_used"] > 0:
+                    self.platform_waits_used = saved["platform_waits_used"]
+                if isinstance(saved.get("platform_wait"), dict):
+                    self.active_platform_wait = dict(saved["platform_wait"])
 
     @property
     def finish_requested(self) -> bool:
@@ -261,6 +302,278 @@ class Host:
         self._append_live_log("CIRCUIT_BREAKER", f"submit_circuit_breaker OPEN reason={reason} submission_id={sid}")
         self.degrade("submit_circuit_breaker_open")
 
+    def notify_platform_terminal(self, event: dict) -> dict | None:
+        """Append a concise, objective, idempotent platform terminal receipt into the run inbox."""
+        if not isinstance(event, dict):
+            return None
+        phase = sanitize_line(str(event.get("phase") or event.get("status") or "unknown"), max_len=40)
+        cid = sanitize_line(str(event.get("candidate_id") or "-"), max_len=80)
+        action = sanitize_line(str(event.get("action") or "-"), max_len=24)
+        account = sanitize_line(str(event.get("account") or "-"), max_len=64)
+        ref = sanitize_line(str(event.get("ref") or ""), max_len=80) or None
+        sub_id = sanitize_line(str(event.get("submission_id") or ""), max_len=80) or None
+        score = event.get("public_score")
+        err = event.get("error_summary")
+        parts = [
+            f"phase={phase}",
+            f"candidate_id={cid}",
+            f"action={action}",
+            f"account={account}",
+        ]
+        if ref:
+            parts.append(f"ref={ref}")
+        elif sub_id:
+            parts.append(f"submission_id={sub_id}")
+        if type(score) in (int, float) and isfinite(score):
+            parts.append(f"public_score={score}")
+        if err:
+            clean_err = sanitize_line(
+                mask_sensitive_paths(redact_text(str(err), max_len=240), private_roots=(self.private,)),
+                max_len=200,
+            )
+            if clean_err:
+                parts.append(f"error={clean_err}")
+        text = "平台提交终态：" + " | ".join(parts)
+        dedup_key = str(event.get("dedup_key") or f"platform:{ref or sub_id or cid}:{phase}")
+        return append_note(
+            Path(self.run),
+            text,
+            sender="platform",
+            kind="platform_result",
+            dedup_key=dedup_key,
+            now=self.clock(),
+        )
+
+    def _enrich_submission_status(self, sub_status) -> dict:
+        base = dict(sub_status) if isinstance(sub_status, dict) else {"jobs": []}
+        pol = self.platform_policy if isinstance(self.platform_policy, dict) else {}
+        if "mid_allowed" in pol:
+            mid_allowed = bool(pol["mid_allowed"])
+        elif "mid_allowed" in base:
+            mid_allowed = bool(base["mid_allowed"])
+        else:
+            mid_allowed = bool(
+                getattr(self.submit, "bridge", None) is not None
+                or getattr(self.submit, "fixture", False)
+            )
+        if "final_allowed" in pol:
+            final_allowed = bool(pol["final_allowed"])
+        elif "final_allowed" in base:
+            final_allowed = bool(base["final_allowed"])
+        else:
+            bridge = getattr(self.submit, "bridge", None)
+            final_allowed = bool(bridge is not None and getattr(bridge, "allow_test_account_final", False))
+        if "account_order" in pol:
+            account_order = [str(a) for a in (pol.get("account_order") or ()) if str(a).strip()]
+        elif "account_order" in base:
+            account_order = [str(a) for a in (base.get("account_order") or ()) if str(a).strip()]
+        else:
+            account_order = []
+        if pol.get("reserve_final") is not None:
+            reserve_final = int(pol["reserve_final"])
+        elif base.get("reserve_final") is not None:
+            reserve_final = int(base["reserve_final"])
+        else:
+            reserve_final = 1 if mid_allowed else 0
+        if "type_c_preview_submits" in pol:
+            type_c_preview_submits = bool(pol["type_c_preview_submits"])
+        elif "type_c_preview_submits" in base:
+            type_c_preview_submits = bool(base["type_c_preview_submits"])
+        else:
+            type_c_preview_submits = getattr(self, "task_type", None) == "type_c"
+        base["mid_allowed"] = mid_allowed
+        base["final_allowed"] = final_allowed
+        base["account_order"] = account_order
+        base["reserve_final"] = reserve_final
+        base["research_end"] = base.get("research_end") if base.get("research_end") is not None else self.deadline
+        base["submission_end"] = (
+            base.get("submission_end") if base.get("submission_end") is not None else self.submission_end
+        )
+        base["type_c_preview_submits"] = type_c_preview_submits
+        return base
+
+    def _active_local_jobs(self) -> tuple[list[str], list[str]]:
+        active_evals = []
+        with suppress(OSError, ValueError, RuntimeError):
+            for row in self.evals.rows():
+                if isinstance(row, dict) and row.get("state") in ("queued", "running"):
+                    active_evals.append(str(row.get("id") or "eval"))
+        active_gpu = []
+        if getattr(self, "gpu_runner", None) is not None and hasattr(self.gpu_runner, "list_jobs"):
+            with suppress(OSError, ValueError, RuntimeError):
+                for row in (self.gpu_runner.list_jobs() or {}).get("jobs", []):
+                    if isinstance(row, dict) and row.get("state") in ("queued", "running"):
+                        active_gpu.append(str(row.get("job_id") or "gpu"))
+        return active_evals, active_gpu
+
+    def _persist_platform_wait_count_locked(self) -> None:
+        run_json = Path(self.private) / "RUN.json"
+        if run_json.is_file():
+            with suppress(OSError, ValueError):
+                state = read_object(run_json, "run state")
+                state["platform_waits_used"] = self.platform_waits_used
+                write_object(run_json, state)
+
+    def request_platform_wait(self, data: dict | None = None) -> dict:
+        payload = data if isinstance(data, dict) else {}
+        mode = str(payload.get("mode") or "any").strip().lower()
+        if mode not in ("any", "all"):
+            return _structured_error("invalid_platform_wait_request", f"mode must be 'any' or 'all', got {mode!r}", http_status=400, retryable=False)
+        raw_timeout = payload.get("timeout_seconds")
+        if raw_timeout is None and "timeout_sec" in payload:
+            raw_timeout = payload.get("timeout_sec")
+        req_timeout = None
+        if raw_timeout is not None:
+            if type(raw_timeout) not in (int, float) or not isfinite(raw_timeout) or raw_timeout <= 0:
+                return _structured_error("invalid_platform_wait_request", "timeout_seconds must be a positive number", http_status=400, retryable=False)
+            req_timeout = float(raw_timeout)
+
+        raw_refs = payload.get("refs")
+        raw_job_ids = payload.get("job_ids")
+        req_refs = [str(x).strip() for x in (raw_refs or ()) if str(x).strip()] if isinstance(raw_refs, (list, tuple)) else ([str(raw_refs).strip()] if raw_refs else [])
+        req_job_ids = [str(x).strip() for x in (raw_job_ids or ()) if str(x).strip()] if isinstance(raw_job_ids, (list, tuple)) else ([str(raw_job_ids).strip()] if raw_job_ids else [])
+
+        # Guardrail 1: per-run wait limit
+        if self.platform_waits_used >= self.max_platform_waits:
+            return _structured_error(
+                "platform_wait_limit_reached",
+                f"platform_wait limit reached ({self.platform_waits_used}/{self.max_platform_waits})",
+                http_status=400,
+                retryable=False,
+            )
+
+        # Guardrail 2: remaining research_end window > min_remaining_sec
+        now = float(self.clock())
+        remaining = float(self.deadline) - now
+        min_rem = float(self.platform_wait_min_remaining_sec)
+        if remaining <= min_rem:
+            return _structured_error(
+                "insufficient_remaining_window",
+                f"remaining research window ({int(max(0, remaining))}s) must exceed min_remaining_sec ({int(min_rem)}s)",
+                http_status=400,
+                retryable=False,
+            )
+        max_wait_sec = remaining - min_rem
+        if self.platform_wait_max_timeout_sec is not None:
+            max_wait_sec = min(max_wait_sec, float(self.platform_wait_max_timeout_sec))
+        eff_timeout = max_wait_sec if req_timeout is None else min(req_timeout, max_wait_sec)
+        until = min(float(self.deadline) - min_rem, now + eff_timeout)
+
+        # Guardrail 3: reject if active eval_queue or gpu_runner jobs exist (never call irreversible close())
+        active_evals, active_gpu = self._active_local_jobs()
+        if active_evals or active_gpu:
+            err = _structured_error(
+                "active_local_jobs_running",
+                f"active local jobs running (evals={active_evals}, gpu={active_gpu}); wait for completion or cancel them before platform_wait",
+                http_status=409,
+                retryable=True,
+            )
+            err["active_eval_jobs"] = active_evals
+            err["active_gpu_jobs"] = active_gpu
+            return err
+
+        # Guardrail 4: require real, reconcilable, non-terminal registered platform submission(s)
+        sub_status = self.submit.status() if self.submit is not None else {}
+        jobs = sub_status.get("jobs", []) if isinstance(sub_status, dict) else []
+        active_jobs = [row for row in jobs if is_platform_job_active(row)]
+        if not active_jobs:
+            return _structured_error(
+                "no_active_platform_submission",
+                "no active non-terminal platform submission found to wait on",
+                http_status=400,
+                retryable=False,
+            )
+
+        matched: list[dict] = []
+        if req_refs or req_job_ids:
+            seen_keys: set[str] = set()
+            for r in req_refs:
+                hit = next((j for j in active_jobs if j.get("ref") is not None and str(j.get("ref")) == r), None)
+                if hit is None:
+                    return _structured_error(
+                        "no_active_platform_submission",
+                        f"requested ref {r!r} is not an active non-terminal platform submission",
+                        http_status=400,
+                        retryable=False,
+                    )
+                k = str(hit.get("id") or hit.get("platform_job_id") or hit.get("ref"))
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    matched.append(hit)
+            for jid in req_job_ids:
+                hit = next(
+                    (
+                        j for j in active_jobs
+                        if str(j.get("id") or "") == jid or str(j.get("platform_job_id") or "") == jid
+                    ),
+                    None,
+                )
+                if hit is None:
+                    return _structured_error(
+                        "no_active_platform_submission",
+                        f"requested job_id {jid!r} is not an active non-terminal platform submission",
+                        http_status=400,
+                        retryable=False,
+                    )
+                k = str(hit.get("id") or hit.get("platform_job_id") or hit.get("ref"))
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    matched.append(hit)
+        else:
+            matched = list(active_jobs)
+
+        targets = [
+            {
+                "job_id": j.get("id"),
+                "platform_job_id": j.get("platform_job_id"),
+                "candidate_id": j.get("candidate_id"),
+                "ref": str(j["ref"]) if j.get("ref") is not None else None,
+                "action": j.get("action"),
+            }
+            for j in matched
+        ]
+        wait_spec = {
+            "wait_id": "pwait-" + uuid4().hex[:12],
+            "mode": mode,
+            "targets": targets,
+            "job_ids": [t["job_id"] for t in targets if t.get("job_id")],
+            "refs": [t["ref"] for t in targets if t.get("ref")],
+            "requested_at": round(now, 3),
+            "until": round(until, 3),
+            "timeout_seconds": round(eff_timeout, 3),
+        }
+        with self.lock:
+            if self.platform_waits_used >= self.max_platform_waits:
+                return _structured_error(
+                    "platform_wait_limit_reached",
+                    f"platform_wait limit reached ({self.platform_waits_used}/{self.max_platform_waits})",
+                    http_status=400,
+                    retryable=False,
+                )
+            if "platform_wait" in self.actions or self.phase == "waiting_for_platform":
+                return _structured_error(
+                    "platform_wait_already_pending",
+                    "a platform_wait request is already pending or active",
+                    http_status=409,
+                    retryable=False,
+                )
+            self.platform_waits_used += 1
+            self.active_platform_wait = dict(wait_spec)
+            self.actions["platform_wait"] = dict(wait_spec)
+            self._persist_platform_wait_count_locked()
+            used = self.platform_waits_used
+        self._append_live_log(
+            "PLATFORM_WAIT_REQUESTED",
+            f"wait_id={wait_spec['wait_id']} mode={mode} targets={len(targets)} timeout={int(round(eff_timeout))}s used={used}/{self.max_platform_waits}",
+        )
+        return {
+            "ok": True,
+            "state": "platform_wait_pending",
+            **wait_spec,
+            "waits_used": used,
+            "max_waits": self.max_platform_waits,
+        }
+
     def public_scores(self):
         return self.submit.bridge.public_results() if self.submit.bridge else {}
 
@@ -348,7 +661,7 @@ class Host:
         lb = [{"candidate_id": cid, **row["public_lb_verified"]} for cid, row in scores.items()
               if row["public_lb_verified"]]
         unread = self.inbox.unread_count()
-        sub_status = self.submit.status()
+        sub_status = self._enrich_submission_status(self.submit.status())
         breaker = sub_status.get("circuit_breaker") if isinstance(sub_status, dict) else None
         if breaker is None and hasattr(self.submit, "circuit_breaker"):
             breaker = self.submit.circuit_breaker()
@@ -372,6 +685,14 @@ class Host:
             "subscription_quota": self.subscription.quota() if self.subscription else None,
             "gpu_lease": self.lease.copy() if self.lease else None, "container_id": self.container,
             "eval_queue": dict(Counter(row["state"] for row in rows)), "submissions": sub_status,
+            "platform_wait": {
+                "supported": True,
+                "max_waits": self.max_platform_waits,
+                "waits_used": self.platform_waits_used,
+                "remaining_waits": max(0, self.max_platform_waits - self.platform_waits_used),
+                "min_remaining_sec": self.platform_wait_min_remaining_sec,
+                "active": dict(self.active_platform_wait) if isinstance(self.active_platform_wait, dict) else None,
+            },
             "submit_circuit_breaker": breaker or {"open": False, "reason": None, "ts_utc": None, "submission_id": None},
             "dev_champion": champion, "public_lb_verified": max(lb, default=None,
                                                                 key=lambda row: self.direction * row["score"]),
@@ -543,6 +864,8 @@ class Host:
             return {"request_id": rid, "state": "blocking" if blocking else "open", "expires": until}
         if op == "finish":
             return self.request_finish(data.get("reason") or "")
+        if op == "platform.wait":
+            return self.request_platform_wait(data)
         if op == "asset.search":
             return self.assets.search(data.get("query", ""))
         if op == "asset.request":
@@ -707,6 +1030,9 @@ class Host:
                 )
             if method == "POST" and path == "/v1/finish":
                 return 200, self.request_finish(payload.get("reason") or "")
+            if method == "POST" and path == "/v1/platform/wait":
+                res = self.request_platform_wait(payload)
+                return (200 if res.get("ok") else int(res.get("http_status") or 400)), res
             if method == "POST" and path == "/v1/dr/submit":
                 res = self.dispatch("dr.submit", payload)
                 return (200 if res.get("ok") else int(res.get("http_status") or 400)), res

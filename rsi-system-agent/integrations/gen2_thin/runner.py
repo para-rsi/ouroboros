@@ -21,6 +21,7 @@ from ._host import mask_sensitive_paths, read_object, write_object
 from .env_freeze import freeze_in_container, write_reproduce_shell
 from .executor import pi_extensions_sha256
 from .progress import ProgressTracker, delivery_passed, sanitize_line
+from .service import is_platform_job_terminal
 from .trajectory import assemble_trajectory
 
 DEFAULT_TUNNEL_REBUILD_LIMIT = 3
@@ -128,16 +129,20 @@ def _candidate_artifact_sha256(host, row) -> str | None:
     return None
 
 
-def select(host, t0, task, *, top_k=1):
+def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=None):
     rows = [row for row in host.evals.rows() if row["state"] == "scored" and delivery_passed(row.get("delivery"))]
     public = host.public_scores()
     max_slots = max(1, int(top_k))
     t0_raw = t0.get("dev_score") if isinstance(t0, dict) else None
     t0_dev_score = float(t0_raw) if (type(t0_raw) in (int, float) and isfinite(t0_raw)) else None
+    t0_lb_raw = t0_verified_lb
+    if t0_lb_raw is None and isinstance(t0, dict):
+        t0_lb_raw = t0.get("t0_verified_lb")
+    t0_lb_score = float(t0_lb_raw) if (type(t0_lb_raw) in (int, float) and isfinite(t0_lb_raw)) else None
+    explicit_vetos = {str(cid) for cid in (veto_candidate_ids or ()) if cid is not None}
 
-    def ranked(row):
-        lb = public.get(row["id"], {}).get("public_lb_verified")
-        return (bool(lb), host.direction * lb["score"] if lb else 0, host.direction * row["dev_score"])
+    def dev_rank(row):
+        return host.direction * float(row["dev_score"])
 
     if t0_dev_score is not None:
         eligible = [
@@ -147,12 +152,43 @@ def select(host, t0, task, *, top_k=1):
             and host.direction * float(row["dev_score"]) > host.direction * t0_dev_score
         ]
     else:
-        eligible = rows
+        eligible = [
+            row for row in rows
+            if type(row.get("dev_score")) in (int, float) and isfinite(row["dev_score"])
+        ]
+
+    non_vetoed = []
+    vetoed = []
+    vetoed_candidates = []
+    for row in eligible:
+        cid = row["id"]
+        lb = public.get(cid, {}).get("public_lb_verified")
+        lb_score = (
+            float(lb["score"])
+            if (isinstance(lb, dict) and type(lb.get("score")) in (int, float) and isfinite(lb["score"]))
+            else None
+        )
+        veto_reason = None
+        if cid in explicit_vetos:
+            veto_reason = "explicit_veto"
+        elif t0_lb_score is not None and lb_score is not None and host.direction * lb_score < host.direction * t0_lb_score:
+            veto_reason = "below_t0_verified_lb"
+        if veto_reason is not None:
+            vetoed.append(row)
+            vetoed_candidates.append({
+                "candidate_id": cid,
+                "reason": veto_reason,
+                "dev_score": row.get("dev_score"),
+                "public_lb_score": lb_score,
+                "t0_verified_lb": t0_lb_score,
+            })
+        else:
+            non_vetoed.append(row)
 
     deduplicated = []
     artifact_sha256s = {}
-    if eligible:
-        ordered = sorted(eligible, key=ranked, reverse=True)
+    if non_vetoed:
+        ordered = sorted(non_vetoed, key=dev_rank, reverse=True)
         chosen = []
         seen_shas: dict[str, str] = {}
         for row in ordered:
@@ -172,24 +208,50 @@ def select(host, t0, task, *, top_k=1):
                 chosen.append((row, sha))
                 if sha:
                     artifact_sha256s[cid] = sha
-        if len(chosen) < max_slots and t0_dev_score is not None and isinstance(t0, dict) and t0.get("id") and t0.get("identity"):
+        if (
+            len(chosen) < max_slots
+            and (t0_dev_score is not None or t0_lb_score is not None)
+            and isinstance(t0, dict)
+            and t0.get("id")
+            and t0.get("identity")
+        ):
             t0_sha = _candidate_artifact_sha256(host, t0)
             if not (t0_sha and t0_sha in seen_shas):
                 chosen.append((t0, t0_sha))
                 if t0_sha:
+                    seen_shas[t0_sha] = t0["id"]
                     artifact_sha256s[t0["id"]] = t0_sha
+        if len(chosen) < max_slots and vetoed:
+            for row in sorted(vetoed, key=dev_rank, reverse=True):
+                cid = row["id"]
+                sha = _candidate_artifact_sha256(host, row)
+                if sha and sha in seen_shas:
+                    deduplicated.append({
+                        "candidate_id": cid,
+                        "duplicate_of": seen_shas[sha],
+                        "artifact_sha256": sha,
+                        "dev_score": row.get("dev_score"),
+                    })
+                    continue
+                if sha:
+                    seen_shas[sha] = cid
+                if len(chosen) < max_slots:
+                    chosen.append((row, sha))
+                    if sha:
+                        artifact_sha256s[cid] = sha
         selected = chosen[0][0]
-        reason = "highest_verified_public_lb" if ranked(selected)[0] else "best_delivery_checked_development"
+        reason = "best_delivery_checked_development"
         refs = [row["id"] for row, _ in chosen]
         seats = {row["id"]: row["identity"] for row, _ in chosen}
         beats_t0 = True
     else:
         selected = t0
-        reason = (
-            "t0_fallback_no_candidate_beat_t0"
-            if (rows and t0_dev_score is not None)
-            else "t0_fallback_no_candidate_passed_delivery"
-        )
+        if vetoed:
+            reason = "t0_fallback_candidates_vetoed"
+        elif rows and t0_dev_score is not None:
+            reason = "t0_fallback_no_candidate_beat_t0"
+        else:
+            reason = "t0_fallback_no_candidate_passed_delivery"
         cid = selected["id"]
         refs = [cid]
         seats = {cid: selected["identity"]}
@@ -204,9 +266,11 @@ def select(host, t0, task, *, top_k=1):
         "seats": seats,
         "artifact_sha256s": artifact_sha256s,
         "deduplicated_candidates": deduplicated,
+        "vetoed_candidates": vetoed_candidates,
         "reason": reason,
         "dev_score": selected.get("dev_score"),
         "t0_dev_score": t0_dev_score,
+        "t0_verified_lb": t0_lb_score,
         "beats_t0": beats_t0,
         "is_t0_fallback": selected is t0,
         "proxy_score": selected.get("proxy_score"),
@@ -352,6 +416,9 @@ class Runner:
         first_at = getattr(self.host, "first_finish_denied_at", None)
         if first_at is not None:
             self.state["first_finish_denied_at"] = first_at
+        pw_used = getattr(self.host, "platform_waits_used", 0)
+        if isinstance(pw_used, int) and pw_used > 0:
+            self.state["platform_waits_used"] = pw_used
 
     def persist(self, **fields):
         lock = getattr(self.host, "lock", None)
@@ -788,6 +855,132 @@ class Runner:
         self.host.phase = "research"
         return False
 
+    def _wait_pi_turn_flush_before_platform_wait(self) -> None:
+        grace = float(getattr(self, "_platform_wait_stop_grace_sec", 2.0))
+        if grace <= 0 or self.proc is None:
+            return
+        deadline = min(time.time() + grace, float(self.host.deadline))
+        while time.time() < deadline and not self._is_stop_requested():
+            if self.proc.poll() is not None:
+                return
+            step = min(0.1, max(0.0, deadline - time.time()))
+            if step <= 0:
+                break
+            if self.stop_event is not None:
+                if self.stop_event.wait(step):
+                    return
+            else:
+                time.sleep(step)
+
+    def _lock_platform_wait_session_file(self, wait_spec: dict) -> dict:
+        locked_spec = dict(wait_spec)
+        if not locked_spec.get("session_file"):
+            locked_spec["session_file"] = self._find_session_file()
+        self.host.active_platform_wait = dict(locked_spec)
+        self.persist(platform_wait=dict(locked_spec))
+        return locked_spec
+
+    def _platform_wait_settled(self, wait_spec: dict) -> tuple[bool, str | None]:
+        targets = wait_spec.get("targets") or ()
+        if not targets:
+            return True, "no_targets"
+        sub = getattr(self.host, "submit", None)
+        sub_status = sub.status() if sub is not None and hasattr(sub, "status") else {}
+        jobs = sub_status.get("jobs", []) if isinstance(sub_status, dict) else []
+        terminal_phases: list[str] = []
+        for target in targets:
+            t_jid = str(target.get("job_id") or "")
+            t_pjid = str(target.get("platform_job_id") or "")
+            t_ref = str(target.get("ref") or "")
+            matched = None
+            for row in jobs:
+                if not isinstance(row, dict):
+                    continue
+                if t_jid and str(row.get("id") or "") == t_jid:
+                    matched = row
+                    break
+                if t_pjid and str(row.get("platform_job_id") or "") == t_pjid:
+                    matched = row
+                    break
+                if t_ref and row.get("ref") is not None and str(row.get("ref")) == t_ref:
+                    matched = row
+                    break
+            if matched is not None and is_platform_job_terminal(matched):
+                phase = str(matched.get("stage") or matched.get("phase") or "terminal")
+                terminal_phases.append(phase)
+        mode = str(wait_spec.get("mode") or "any").lower()
+        if mode == "all":
+            if len(terminal_phases) >= len(targets):
+                return True, ",".join(terminal_phases)
+            return False, None
+        if terminal_phases:
+            return True, terminal_phases[0]
+        return False, None
+
+    @staticmethod
+    def _platform_wait_wakeup_prompt(wake_reason: str) -> str:
+        if wake_reason == "platform_settled":
+            return "平台等待结束，状态：目标提交已达终态，详见 inbox 与 rsi status。"
+        return "平台等待结束，状态：等待超时（目标提交仍在途），详见 inbox 与 rsi status。"
+
+    def _wait_platform_pause(self, wait_spec: dict) -> tuple[bool, str]:
+        spec = dict(wait_spec)
+        effective_until = min(float(spec["until"]), float(self.host.deadline))
+        self.host.phase = "waiting_for_platform"
+        self.host.active_platform_wait = dict(spec)
+        self.persist(platform_wait=dict(spec))
+        self._safe_heartbeat()
+        self._poll_progress(force_summary=True)
+        poll_interval = max(0.01, float(getattr(self, "_platform_wait_poll_interval", 5.0)))
+        wake_reason: str | None = None
+        while not self._is_stop_requested():
+            settled, _detail = self._platform_wait_settled(spec)
+            if settled:
+                wake_reason = "platform_settled"
+                break
+            now = time.time()
+            if now >= effective_until:
+                if now >= float(self.host.deadline):
+                    self.host.active_platform_wait = None
+                    self.persist(platform_wait=None)
+                    self.host.phase = "research"
+                    self._safe_heartbeat()
+                    self._poll_progress(force_summary=True)
+                    return False, "research_deadline"
+                wake_reason = "timeout"
+                break
+            if not self.tunnel_up():
+                self.host.phase = "research"
+                return False, "control_tunnel_lost"
+            self._safe_heartbeat()
+            self._poll_progress()
+            sleep_for = min(poll_interval, max(0.0, effective_until - time.time()))
+            if sleep_for > 0:
+                if self.stop_event is not None:
+                    if self.stop_event.wait(sleep_for):
+                        break
+                else:
+                    time.sleep(sleep_for)
+        if self._is_stop_requested():
+            self.host.active_platform_wait = None
+            self.persist(platform_wait=None)
+            self.host.phase = "research"
+            self._safe_heartbeat()
+            self._poll_progress(force_summary=True)
+            return False, "owner_stop_requested"
+        final_reason = wake_reason or "timeout"
+        self.host.active_platform_wait = None
+        self.persist(platform_wait=None)
+        self.host.phase = "research"
+        self._safe_heartbeat()
+        self._poll_progress(force_summary=True)
+        if hasattr(self.host, "_append_live_log"):
+            self.host._append_live_log(
+                "PLATFORM_WAIT_DONE",
+                f"wait_id={spec.get('wait_id')} reason={final_reason} session={spec.get('session_file')}",
+            )
+        return True, final_reason
+
     def native_finished(self, rc):
         if rc:
             return False
@@ -942,6 +1135,7 @@ class Runner:
         consecutive_empty_exits = int(self.state.get("consecutive_empty_exits", 0))
         resumes = int(self.state.get("session_resumes", 0))
         next_prompt = None
+        forced_session_file = None
         reason = "owner_stop_requested" if self._is_stop_requested() else "research_deadline"
         stop_detail = None
         self.host.phase = "research"
@@ -961,12 +1155,14 @@ class Runner:
                     if stop_check:
                         reason = stop_check
                         break
-                    # Preserve Host-queued help/gpu actions across tunnel drops before starting any new box.
+                    # Preserve Host-queued help/gpu/platform_wait actions across tunnel drops before starting any new box.
                     queued_actions = self.host.action()
                     if queued_actions:
                         if queued_actions.get("help"):
                             rid, until = queued_actions["help"]
                             self.persist(blocking_help={"id": rid, "expires": float(until)})
+                        if queued_actions.get("platform_wait"):
+                            self._lock_platform_wait_session_file(dict(queued_actions["platform_wait"]))
                         if "gpu" in queued_actions:
                             request = "cpu" if self._is_cpu_dynamic_borrow() else queued_actions.get("gpu", request)
                             self.persist(gpu_request=request)
@@ -982,6 +1178,22 @@ class Runner:
                                     reason = stop_check
                                     break
                                 continue
+                    if pending_pw := self.state.get("platform_wait"):
+                        pw_spec = dict(pending_pw)
+                        done, pw_reason = self._wait_platform_pause(pw_spec)
+                        if done:
+                            forced_session_file = pw_spec.get("session_file")
+                            next_prompt = self._platform_wait_wakeup_prompt(pw_reason)
+                            resume = bool(forced_session_file or self._find_session_file())
+                        else:
+                            if pw_reason in ("owner_stop_requested", "research_deadline"):
+                                reason = pw_reason
+                                break
+                            stop_check = self._check_stop_or_deadline()
+                            if stop_check:
+                                reason = stop_check
+                                break
+                            continue
                     quota_until = self.state.get("quota_pause_until")
                     if quota_until is None and self.host.subscription:
                         quota_now = self.host.subscription.quota()
@@ -1003,7 +1215,7 @@ class Runner:
                     if stop_check:
                         reason = stop_check
                         break
-                    session_file = self._find_session_file() if resume else None
+                    session_file = forced_session_file if forced_session_file else (self._find_session_file() if resume else None)
                     try:
                         self.start(request, resume, log, session_file=session_file, prompt=next_prompt)
                     except _CreateTunnelLost as create_tunnel_err:
@@ -1023,9 +1235,13 @@ class Runner:
                         break
                     else:
                         next_prompt = None
+                        forced_session_file = None
                         reason, actions = self.watch()
                     if self._is_stop_requested():
                         reason = "owner_stop_requested"
+                    if reason == "reattach" and actions.get("platform_wait"):
+                        self._wait_pi_turn_flush_before_platform_wait()
+                        actions["platform_wait"] = self._lock_platform_wait_session_file(dict(actions["platform_wait"]))
                     if not self.stop(reason):
                         recovery_detail: str | None = None
                         recovery_trigger: str | None = None
@@ -1092,7 +1308,7 @@ class Runner:
                             if self._is_stop_requested():
                                 reason = "owner_stop_requested"
                                 break
-                            resume = bool(self._find_session_file()) or (next_prompt is not None)
+                            resume = bool(forced_session_file or self._find_session_file()) or (next_prompt is not None)
                             continue
                         break
                     if reason == "owner_stop_requested" or self._is_stop_requested():
@@ -1104,6 +1320,23 @@ class Runner:
                             if not resolved:
                                 request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
                                 self.persist(gpu_request=request)
+                                stop_check = self._check_stop_or_deadline()
+                                if stop_check:
+                                    reason = stop_check
+                                    break
+                                continue
+                        if actions.get("platform_wait"):
+                            pw_spec = dict(actions["platform_wait"])
+                            done, pw_reason = self._wait_platform_pause(pw_spec)
+                            if done:
+                                forced_session_file = pw_spec.get("session_file")
+                                next_prompt = self._platform_wait_wakeup_prompt(pw_reason)
+                            else:
+                                request = "cpu" if self._is_cpu_dynamic_borrow() else actions.get("gpu", request)
+                                self.persist(gpu_request=request)
+                                if pw_reason in ("owner_stop_requested", "research_deadline"):
+                                    reason = pw_reason
+                                    break
                                 stop_check = self._check_stop_or_deadline()
                                 if stop_check:
                                     reason = stop_check
@@ -1194,7 +1427,7 @@ class Runner:
                             break
                     else:
                         break
-                    resume = bool(self._find_session_file()) or (next_prompt is not None)
+                    resume = bool(forced_session_file or self._find_session_file()) or (next_prompt is not None)
                 if self._stop_requested:
                     reason = "owner_stop_requested"
                 elif time.time() >= self.host.deadline and reason in (

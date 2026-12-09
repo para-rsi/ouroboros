@@ -650,19 +650,26 @@ def opening(
     gpu_borrow_allow_idle_serving=False,
     eval_needs_oof=False,
     eval_needs_test_pred=False,
+    platform_policy=None,
 ):
     del has_gm_memo  # Retired in v3: superseded by Chinese Skills 2.0
     if early_finish not in ("allow", "deny"):
         raise ValueError(f"early_finish must be 'allow' or 'deny', got {early_finish!r}")
     if gpu_borrow_mode not in ("dedicated", "cpu_dynamic_borrow"):
         raise ValueError(f"gpu_borrow_mode must be 'dedicated' or 'cpu_dynamic_borrow', got {gpu_borrow_mode!r}")
+    pol = platform_policy if isinstance(platform_policy, dict) else {}
+    mid_allowed = bool(pol["mid_allowed"]) if "mid_allowed" in pol else bool(has_platform)
+    final_allowed = bool(pol.get("final_allowed", False)) if mid_allowed else False
+    account_order = [str(a).strip() for a in (pol.get("account_order") or ()) if str(a).strip()]
+    reserve_final = int(pol["reserve_final"]) if pol.get("reserve_final") is not None else (1 if mid_allowed else 0)
+    type_c_preview_submits = bool(pol.get("type_c_preview_submits", False))
     if early_finish == "deny":
         exit_clause = "- 自主迭代至截止（`early_finish=deny`），勿停。\n"
     else:
         exit_clause = "- 自主迭代至截止，勿停。\n"
     norm_goal = _normalize_goal_heading(goal_text)
     goal_prefix = f"{norm_goal}\n\n" if norm_goal else ""
-    rendered_rules = rules if has_platform else _sanitize_rules_for_disabled_platform(rules)
+    rendered_rules = rules if mid_allowed else _sanitize_rules_for_disabled_platform(rules)
     instructions = (
         f"{goal_prefix}"
         f"{rendered_rules}\n\n"
@@ -672,8 +679,21 @@ def opening(
         f"- 起点：`/work/{artifact}`（`{entry}`）；维护 `/work/NOTES.md`、`/work/FALSIFIED.md`。\n"
         "- 请用中文撰写 `/work/NOTES.md`、`/work/FALSIFIED.md`、候选 `--note`、实验总结与求助说明（代码、路径、CLI、eval ID 与表格 ASCII `|` 保持原样，eval ID 前后留空格）。\n"
     )
-    if not has_platform:
+    if not mid_allowed:
         instructions += "- 平台提交：本场禁止线上平台提交，仅执行本地评测。\n"
+    else:
+        acct_part = f"账号 `{'/'.join(account_order)}`，" if account_order else ""
+        final_part = "FINAL=allow" if final_allowed else "FINAL 需另批"
+        type_c_part = (
+            "Type C 的 `rsi submit` 会云端预演并直接正式提交（无单独 preview-only）；"
+            if type_c_preview_submits
+            else ""
+        )
+        instructions += (
+            f"- 平台提交：MID 已授权（{acct_part}{final_part}，`reserve_final={reserve_final}`）；"
+            f"{type_c_part}过本地交付门禁即可发 1 笔 `rsi submit --candidate <eval_id> --kind mid` 校准，"
+            "拿到云端回执后方可宣称全链交付。\n"
+        )
     if has_dev_brief:
         instructions += "- 契约：`/inputs/gen2/DEV_BRIEF.md`。\n"
     if has_tree:
@@ -741,6 +761,7 @@ def opening(
         instructions += f'- `subagent_start(agent="{alt_name}", task="...")` — 异构顾问（`{alt_model}`，限 {alt_max_calls} 次，详 `agents/{alt_name}.md`）\n'
     if early_finish == "allow":
         instructions += '- `rsi finish [--reason "..."]` — 提前结束\n'
-    if has_platform:
+    if mid_allowed:
         instructions += "- `rsi submit --candidate <eval_id> --kind mid` — 平台提交\n"
+        instructions += "- `rsi wait-platform [--mode any|all] [--timeout-sec <N>]` — 零模型调用等待在途提交出分\n"
     return instructions

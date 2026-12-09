@@ -90,12 +90,16 @@ def append_note(
     *,
     sender: str = "owner",
     now: float | None = None,
+    kind: str | None = None,
+    dedup_key: str | None = None,
 ) -> dict:
-    """Atomically append a monotonic owner note to <run_dir>/inbox/ and log to LIVE_PROGRESS.log."""
+    """Atomically append a monotonic note to <run_dir>/inbox/ and log to LIVE_PROGRESS.log."""
     body = str(text or "").strip()
     if not body:
         raise ValueError("owner note text must be non-empty")
     clean_sender = sanitize_line(str(sender or "owner").strip() or "owner", max_len=64)
+    clean_kind = sanitize_line(str(kind).strip(), max_len=64) if kind else None
+    clean_dedup = sanitize_line(str(dedup_key).strip(), max_len=160) if dedup_key else None
     run_dir = Path(run_dir)
     inbox_dir = ensure_inbox_dir(run_dir)
     notes_jsonl = inbox_dir / "notes.jsonl"
@@ -105,6 +109,10 @@ def append_note(
 
     with locked(lock_path):
         existing = _read_notes_unlocked(notes_jsonl)
+        if clean_dedup:
+            for row in existing:
+                if row.get("dedup_key") == clean_dedup:
+                    return dict(row)
         next_num = len(existing) + 1
         seen_ids = {str(r.get("note_id")) for r in existing}
         while f"note-{next_num:04d}" in seen_ids:
@@ -115,15 +123,20 @@ def append_note(
             "sender": clean_sender,
             "text": body,
         }
+        if clean_kind:
+            entry["kind"] = clean_kind
+        if clean_dedup:
+            entry["dedup_key"] = clean_dedup
         updated = [*existing, entry]
         serialized = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in updated)
         _atomic_write_text(notes_jsonl, serialized)
         _atomic_write_text(inbox_md, _render_inbox_md(updated))
 
-    # Append a concise single-line [OWNER_NOTE] event to LIVE_PROGRESS.log
+    # Append a concise single-line event to LIVE_PROGRESS.log
     log_path = run_dir / "LIVE_PROGRESS.log"
     excerpt = sanitize_line(body, max_len=200)
-    log_line = f"[{_utc_log_stamp(ts)}] [OWNER_NOTE] {entry['note_id']} ({clean_sender}): {excerpt}\n"
+    tag = "PLATFORM_NOTICE" if (clean_sender == "platform" or clean_kind == "platform_result") else "OWNER_NOTE"
+    log_line = f"[{_utc_log_stamp(ts)}] [{tag}] {entry['note_id']} ({clean_sender}): {excerpt}\n"
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(log_line)
         fh.flush()

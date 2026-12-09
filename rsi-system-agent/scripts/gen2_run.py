@@ -462,6 +462,40 @@ def _finalize_outer_container_cleanup(
     return None
 
 
+def _build_platform_policy(
+    *,
+    has_platform: bool,
+    task=None,
+    account_order=(),
+    allow_test_account_final: bool = False,
+    research_end: float | None = None,
+    submission_end: float | None = None,
+) -> dict:
+    """Single source of truth for frozen platform submission capabilities (OPENING.md, Host.status, Submissions)."""
+    mid_allowed = bool(has_platform)
+    ordered = [str(a).strip().lower() for a in (account_order or ()) if str(a).strip()]
+    if mid_allowed and not ordered and task is not None and getattr(task, "accounts", None) is not None:
+        sel = getattr(task.accounts, "selected_account", None)
+        if sel:
+            ordered = [str(sel).strip().lower()]
+    reserve_final = 0
+    if mid_allowed:
+        if task is not None and getattr(task, "accounts", None) is not None and getattr(task.accounts, "reserve_final", None) is not None:
+            reserve_final = int(task.accounts.reserve_final)
+        else:
+            reserve_final = 1
+    task_type = getattr(task, "type", None) if task is not None else None
+    return {
+        "mid_allowed": mid_allowed,
+        "final_allowed": bool(mid_allowed and allow_test_account_final),
+        "account_order": ordered if mid_allowed else [],
+        "reserve_final": reserve_final,
+        "research_end": research_end,
+        "submission_end": submission_end,
+        "type_c_preview_submits": bool(task_type == "type_c"),
+    }
+
+
 def render_run_opening(
     *,
     rules,
@@ -491,6 +525,7 @@ def render_run_opening(
     gpu_borrow_allow_idle_serving=False,
     eval_needs_oof=False,
     eval_needs_test_pred=False,
+    platform_policy=None,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
     return opening(
@@ -521,6 +556,7 @@ def render_run_opening(
         gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle_serving,
         eval_needs_oof=eval_needs_oof,
         eval_needs_test_pred=eval_needs_test_pred,
+        platform_policy=platform_policy,
     )
 
 
@@ -627,6 +663,9 @@ def apply_profile_to_args(args, profile: dict):
     args._profile_max_cost_usd = tb.get("max_cost_usd")
     args._profile_account_max_cost_usd = tb.get("account_max_cost_usd")
     args._profile_max_requests = tb.get("max_requests")
+    args.max_platform_waits = int(tb.get("max_platform_waits", 1))
+    args.platform_wait_min_remaining_sec = float(tb.get("platform_wait_min_remaining_sec", 600.0))
+    args.platform_wait_max_timeout_sec = tb.get("platform_wait_max_timeout_sec")
 
     # Model routing
     args.auth_mode = mr["auth_mode"]
@@ -2012,6 +2051,12 @@ def build_launch_policy(
         policy["type_c_require_baseline_sources"] = bool(args._type_c_require_baseline_sources)
     if getattr(args, "early_finish", "allow") != "allow":
         policy["early_finish"] = args.early_finish
+    if getattr(args, "max_platform_waits", 1) != 1:
+        policy["max_platform_waits"] = int(args.max_platform_waits)
+    if float(getattr(args, "platform_wait_min_remaining_sec", 600.0)) != 600.0:
+        policy["platform_wait_min_remaining_sec"] = float(args.platform_wait_min_remaining_sec)
+    if getattr(args, "platform_wait_max_timeout_sec", None) is not None:
+        policy["platform_wait_max_timeout_sec"] = float(args.platform_wait_max_timeout_sec)
     if subagent_route is not None:
         policy["subagent_upstream"] = subagent_route["upstream"]
         policy["subagent_gateway_env"] = str(subagent_route["gateway_env"].resolve())
@@ -2463,6 +2508,16 @@ def _run_impl(args, *, stop_event: Event):
         eval_needs_oof = bool(binding is not None and binding.task.type in ("csv", "type_c"))
         eval_needs_test_pred = bool(binding is not None and binding.task.type in ("csv", "type_c"))
         dr_providers = (_normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider")),)
+        allow_test_account_final_cfg = bool((config.get("platform") or {}).get("allow_test_account_final", False))
+        opening_accounts = list(sub_ctrl["accounts"]) if has_platform else []
+        platform_policy = _build_platform_policy(
+            has_platform=has_platform,
+            task=binding.task if binding else None,
+            account_order=opening_accounts,
+            allow_test_account_final=allow_test_account_final_cfg,
+            research_end=research_end,
+            submission_end=submission_end,
+        )
         if not existing:
             if has_tree:
                 shutil.copy2(args.tree, public / "TREE.md")
@@ -2492,6 +2547,7 @@ def _run_impl(args, *, stop_event: Event):
                     gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
                     eval_needs_oof=eval_needs_oof,
                     eval_needs_test_pred=eval_needs_test_pred,
+                    platform_policy=platform_policy,
                 ),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
@@ -2665,6 +2721,8 @@ def _run_impl(args, *, stop_event: Event):
             bridge=bridge,
             fixture=args.dry_run,
             tree=controls["effective_tree_writeback"],
+            run_dir=run,
+            platform_policy=platform_policy,
             account_order=ordered_accounts or None,
             allow_main_account_explicit_ack=allow_main_ack,
             locked_main_account=locked_main,
@@ -2751,7 +2809,11 @@ def _run_impl(args, *, stop_event: Event):
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta,
                     early_finish=args.early_finish,
                     gpu_borrow_mode=gpu_borrow_mode,
-                    gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle)
+                    gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
+                    platform_policy=platform_policy,
+                    max_platform_waits=int(getattr(args, "max_platform_waits", 1)),
+                    platform_wait_min_remaining_sec=float(getattr(args, "platform_wait_min_remaining_sec", 600.0)),
+                    platform_wait_max_timeout_sec=getattr(args, "platform_wait_max_timeout_sec", None))
         host.gpu_runner.configure_runtime(
             enabled=has_gpu_borrow,
             default_allow_idle_serving=gpu_borrow_allow_idle,
@@ -2768,6 +2830,7 @@ def _run_impl(args, *, stop_event: Event):
         dr_manager.on_error = host.record_tool_error
         dr_manager.on_log = host._append_live_log
         submissions.on_circuit_breaker = host.record_circuit_breaker
+        submissions.on_terminal_result = host.notify_platform_terminal
         host.subscription = subscription
         relay = ModelRelay(sockets / "model.sock", transport, private / "model-relay.jsonl",
                            budget=budget, subscription=subscription, fallback=fallback,
@@ -3319,6 +3382,14 @@ def preflight_only(args, *, clock=time.time) -> dict:
     if is_resume and frozen_opening_text is not None:
         opening_preview = frozen_opening_text
     else:
+        preflight_platform_policy = _build_platform_policy(
+            has_platform=has_platform,
+            task=task,
+            account_order=list(sub_ctrl["accounts"]) if has_platform else [],
+            allow_test_account_final=bool(judge_config.get("allow_test_account_final", False)) if isinstance(judge_config, dict) else False,
+            research_end=research_end,
+            submission_end=submission_end,
+        )
         opening_preview = render_run_opening(
             rules=rules,
             deadline=research_end,
@@ -3347,6 +3418,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
             eval_needs_oof=eval_needs_oof,
             eval_needs_test_pred=eval_needs_test_pred,
+            platform_policy=preflight_platform_policy,
         )
 
     return redact_policy_for_output({
@@ -3411,6 +3483,12 @@ def build_parser():
     parser.add_argument("--crash-limit", type=int, default=2)
     parser.add_argument("--early-finish", choices=EARLY_FINISH_MODES, default="allow",
                         help="Session early-finish contract: 'allow' (default) or 'deny' (ignore rsi finish and record finish_anchor)")
+    parser.add_argument("--max-platform-waits", type=int, default=1,
+                        help="Max in-process platform_wait pauses per run (default: 1)")
+    parser.add_argument("--platform-wait-min-remaining", dest="platform_wait_min_remaining_sec", type=float, default=600.0,
+                        help="Minimum remaining seconds before research_end required to enter platform_wait (default: 600.0)")
+    parser.add_argument("--platform-wait-max-timeout", dest="platform_wait_max_timeout_sec", type=float, default=None,
+                        help="Optional per-wait timeout ceiling in seconds for platform_wait")
     parser.add_argument("--cpus", type=int, default=16)
     parser.add_argument("--memory-gib", type=int, default=64)
     parser.add_argument("--shm-gib", type=int, default=16)
@@ -3598,6 +3676,12 @@ def parse_and_validate_args(argv=None):
         parser.error("--dr-timeout must be positive")
     if args.dr_min_remaining < 0:
         parser.error("--dr-min-remaining must be nonnegative")
+    if args.max_platform_waits < 0:
+        parser.error("--max-platform-waits must be nonnegative")
+    if args.platform_wait_min_remaining_sec < 60:
+        parser.error("--platform-wait-min-remaining must be at least 60")
+    if args.platform_wait_max_timeout_sec is not None and args.platform_wait_max_timeout_sec < 60:
+        parser.error("--platform-wait-max-timeout must be at least 60")
     if args.max_concurrent_subagents is None or args.max_concurrent_subagents <= 0 or args.max_concurrent_subagents > 64:
         parser.error("--max-concurrent-subagents must be an integer between 1 and 64")
     if args.subagent_upstream == "gateway":

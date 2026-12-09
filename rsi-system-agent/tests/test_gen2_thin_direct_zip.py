@@ -638,7 +638,7 @@ def test_fix2_t0_dev_score_regression_guard_and_bounded_mid_readback(tmp_path):
     rows_min.append({"id": "better_min", "state": "scored", "dev_score": 0.40, "identity": {"sha256": "bm"}, "delivery": {"delivery_ready": True}})
     assert select(host_min, t0_min, "kaggle")["refs"][0] == "better_min"
 
-    # Bounded MID readback promotes a pending MID candidate before freezing FINAL and avoids duplicate upload
+    # Bounded MID readback settles an in-flight MID before freezing FINAL and reuses it when top-dev matches (0 duplicate uploads)
     now = datetime.now(timezone.utc).timestamp()
     binding = fixture_direct_zip_binding(tmp_path / "mid_rb", account="aodiwang")
     priv_rb = tmp_path / "mid_rb" / "priv"
@@ -651,7 +651,7 @@ def test_fix2_t0_dev_score_regression_guard_and_bounded_mid_readback(tmp_path):
     t0_rb = {"id": "t0", "identity": ident_t0, "dev_score": 33.60937542722001, "delivery": {"baseline": "frozen_t0"}}
     rows_rb = [
         {"id": "cand_a", "state": "scored", "dev_score": 33.70, "identity": ident_a, "test_pred": None, "delivery": {"delivery_ready": True}},
-        {"id": "cand_b", "state": "scored", "dev_score": 33.65, "identity": ident_b, "test_pred": None, "delivery": {"delivery_ready": True}},
+        {"id": "cand_b", "state": "scored", "dev_score": 33.75, "identity": ident_b, "test_pred": None, "delivery": {"delivery_ready": True}},
     ]
 
     class PendingMidPlatform(MockDirectZipPlatform):
@@ -691,9 +691,9 @@ def test_fix2_t0_dev_score_regression_guard_and_bounded_mid_readback(tmp_path):
         on_poll=subs_rb.tick,
         sleep=lambda _s: None,
     )
-    # Bounded MID readback let cand_b's Public LB (33.888) land BEFORE freezing FINAL -> cand_b promoted to #1 and reused!
+    # Bounded MID readback let cand_b's Public LB (33.888) land BEFORE freezing FINAL -> top-dev cand_b reused without duplicate upload!
     assert seal_rb["refs"] == ["cand_b", "cand_a"]
-    assert seal_rb["reason"] == "highest_verified_public_lb"
+    assert seal_rb["reason"] == "best_delivery_checked_development"
     assert seal_rb["public_lb"]["public_lb_verified"]["score"] == pytest.approx(33.888)
     assert closeout_rb["final_action"] == "reused_existing_submission"
     assert len([op for op, _ in plat_rb.calls if op == "submit"]) == 1

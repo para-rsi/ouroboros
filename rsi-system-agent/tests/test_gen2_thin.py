@@ -291,7 +291,9 @@ def test_seal_uses_direction_and_verified_public_scores_and_late_tree_is_idempot
                            public_scores=lambda: {})
     assert select(view, {}, "traffic")["refs"] == ["b"]
     view.public_scores = lambda: platform
-    assert select(view, {}, "kaggle")["refs"] == ["a"]
+    # A0-2: having a verified Public LB alone never promotes a worse-dev candidate over an unverified better-dev candidate
+    assert select(view, {}, "kaggle")["refs"] == ["b"]
+    assert select(view, {}, "kaggle", veto_candidate_ids={"b"})["refs"] == ["a"]
     tree = tmp_path / "TREE.md"
     assert write_late_scores(tree, "run", platform, "RMSE") == 1
     assert write_late_scores(tree, "run", platform, "RMSE") == 0

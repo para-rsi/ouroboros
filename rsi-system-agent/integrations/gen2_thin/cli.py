@@ -294,6 +294,14 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     submission = sub.add_parser("submit")
     submission.add_argument("--candidate", required=True)
     submission.add_argument("--kind", required=True, choices=("mid", "final"))
+    wait_plat = sub.add_parser(
+        "wait-platform",
+        help="Pause container with zero LLM calls until active platform submission(s) settle",
+    )
+    wait_plat.add_argument("--ref", action="append", dest="refs", default=None)
+    wait_plat.add_argument("--job-id", action="append", dest="job_ids", default=None)
+    wait_plat.add_argument("--mode", choices=("any", "all"), default="any")
+    wait_plat.add_argument("--timeout-sec", "--timeout-seconds", dest="timeout_seconds", type=int, default=None)
     sub.add_parser("status")
     inbox = sub.add_parser("inbox")
     inbox.add_argument("--all", action="store_true", dest="include_all")
@@ -414,6 +422,12 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
             operation = "inbox.ack"
         else:
             operation = "inbox.list"
+    elif command == "wait-platform":
+        operation = "platform.wait"
+        if args.get("refs") is not None:
+            args["refs"] = _split_csv_list(args["refs"])
+        if args.get("job_ids") is not None:
+            args["job_ids"] = _split_csv_list(args["job_ids"])
     else:
         operation = f"{command}.{action}" if action else command
     try:

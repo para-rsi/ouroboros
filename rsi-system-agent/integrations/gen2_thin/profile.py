@@ -186,6 +186,9 @@ _TIMING_BUDGET_KEYS = frozenset({
     "account_max_cost_usd",
     "subagent_max_cost_usd",
     "max_requests",
+    "max_platform_waits",
+    "platform_wait_min_remaining_sec",
+    "platform_wait_max_timeout_sec",
 })
 _MODEL_ROUTING_KEYS = frozenset({
     "auth_mode",
@@ -796,6 +799,22 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     if subagent_max_cost_usd is not None and subagent_max_cost_usd <= 0:
         raise ValueError("timing_budget.subagent_max_cost_usd must be positive")
     max_requests = _opt_int(raw_tb.get("max_requests"), "timing_budget.max_requests", min_val=1)
+    max_platform_waits = _require_int(
+        raw_tb.get("max_platform_waits", 1),
+        "timing_budget.max_platform_waits",
+        min_val=0,
+    )
+    platform_wait_min_remaining_sec = _require_float(
+        raw_tb.get("platform_wait_min_remaining_sec", 600.0),
+        "timing_budget.platform_wait_min_remaining_sec",
+        min_val=60.0,
+    )
+    platform_wait_max_timeout_sec = _opt_float(
+        raw_tb.get("platform_wait_max_timeout_sec"),
+        "timing_budget.platform_wait_max_timeout_sec",
+    )
+    if platform_wait_max_timeout_sec is not None and platform_wait_max_timeout_sec < 60.0:
+        raise ValueError("timing_budget.platform_wait_max_timeout_sec must be at least 60.0")
     timing_budget = {
         "seconds": seconds,
         "seal_buffer": seal_buffer,
@@ -809,6 +828,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "account_max_cost_usd": account_max_cost_usd,
         "subagent_max_cost_usd": subagent_max_cost_usd,
         "max_requests": max_requests,
+        "max_platform_waits": max_platform_waits,
+        "platform_wait_min_remaining_sec": platform_wait_min_remaining_sec,
+        "platform_wait_max_timeout_sec": platform_wait_max_timeout_sec,
     }
 
     # 5. model_routing
