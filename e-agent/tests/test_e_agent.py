@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import textwrap
 import time
@@ -37,6 +38,8 @@ from e_agent.guard import (
 )
 from e_agent.runner import (
     BUDGET_ENFORCED_MODE,
+    COST_TRACKING_RECEIPT_USD,
+    COST_TRACKING_SUBSCRIPTION_UNMETERED,
     DEFAULT_AGENT_CMD,
     AgentExecutionError,
     BudgetExceededError,
@@ -156,10 +159,11 @@ def test_skill_md_size_and_default_codex_skip_git_check_not_agy() -> None:
     assert "VNEXT_PROPOSAL.json" in text
     assert "N < 15" in text and "M <= 3" in text
 
-    # Item [3]: default codex exec includes --skip-git-repo-check and --sandbox workspace-write
+    # Item [3]: default codex exec includes --skip-git-repo-check, --sandbox workspace-write, and --output-last-message
     assert DEFAULT_AGENT_CMD[0] == "codex"
     assert "--skip-git-repo-check" in DEFAULT_AGENT_CMD
     assert "--sandbox" in DEFAULT_AGENT_CMD and "workspace-write" in DEFAULT_AGENT_CMD
+    assert "--output-last-message" in DEFAULT_AGENT_CMD
     assert resolve_agent_cmd(None) == DEFAULT_AGENT_CMD
     for forbidden in ("agy exec", "/usr/bin/antigravity run"):
         with pytest.raises(ValueError, match="AGY/antigravity"):
@@ -394,7 +398,10 @@ def test_budget_exceeded_post_run_cost_check(tmp_path: Path) -> None:
         agent_cmd=ok_cmd,
     )
     assert res_ok.observed_cost_usd == 3.25
+    assert res_ok.cost_tracking_mode == COST_TRACKING_RECEIPT_USD
     assert res_ok.budget_enforced_mode == BUDGET_ENFORCED_MODE
+    ok_receipt = strict_load_json(tmp_path / "out_ok_budget" / "E_RUN_RECEIPT.json")
+    assert ok_receipt["cost_tracking_mode"] == COST_TRACKING_RECEIPT_USD
 
 
 def test_rule0_research_lane_on_init_verify_and_tightened_live_paths(
@@ -926,12 +933,17 @@ def test_consume_alerts_sidecar_state_oserror_recovery_cooldown_and_lock(tmp_pat
 # Cross-Step-1 Real Schema Interop Test (strictly read-only import)
 # ---------------------------------------------------------------------------
 
-STEP1_SCHEMAS_PATH = Path("/tmp/trajectory-ops-item193-step1/trajectory_ops/schemas.py")
+_CANDIDATE_STEP1_SCHEMAS = (
+    Path("/mnt/disk1/zengzhitao/rsi-lab/trajectory-ops/trajectory_ops/schemas.py"),
+    Path(__file__).resolve().parent.parent.parent / "trajectory-ops" / "trajectory_ops" / "schemas.py",
+    Path("/tmp/trajectory-ops-item193-step1/trajectory_ops/schemas.py"),
+)
+STEP1_SCHEMAS_PATH = next((p for p in _CANDIDATE_STEP1_SCHEMAS if p.is_file()), _CANDIDATE_STEP1_SCHEMAS[0])
 
 
 @pytest.mark.skipif(
     not STEP1_SCHEMAS_PATH.is_file(),
-    reason="Step 1 trajectory_ops/schemas.py not present at /tmp/trajectory-ops-item193-step1",
+    reason="trajectory_ops/schemas.py not present on this host",
 )
 def test_cross_step1_ruler_alert_schema_v1_interop(tmp_path: Path) -> None:
     """Verify ruler_alert.json passes Step 1 RULER_ALERT_SCHEMA_V1 (additionalProperties=False) before & after consume-alerts."""
@@ -1286,3 +1298,467 @@ def test_real_drill_b_darvin_word_readonly_init(tmp_path: Path, capsys: pytest.C
     assert post_check.modified == ()
     assert post_check.added == ()
     assert post_check.deleted == ()
+
+
+# ---------------------------------------------------------------------------
+# Item #204 Usability Fixes Unit Tests (4 Empirically Reproduced Shortcomings)
+# ---------------------------------------------------------------------------
+
+
+def test_item204_1_cli_module_entrypoint_matches_package_entrypoint() -> None:
+    """Fix 1: `python3 -m e_agent.cli --help` behaves identically to `python3 -m e_agent --help`."""
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    res_pkg = subprocess.run(
+        [sys.executable, "-m", "e_agent", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    res_cli = subprocess.run(
+        [sys.executable, "-m", "e_agent.cli", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res_pkg.returncode == 0
+    assert res_cli.returncode == 0
+    assert res_cli.stdout == res_pkg.stdout
+    assert "e-agent" in res_cli.stdout
+    for subcmd in ("init", "consume-alerts", "seal-prediction", "verify-reveal"):
+        assert subcmd in res_cli.stdout
+
+
+def test_item204_2_timeout_recovery_valid_deliverables_vs_fail_closed_and_prompt_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fix 2: E_PROMPT.md time-budget hint + honest recovery when valid deliverables exist before timeout, fail-closed otherwise."""
+    lock_file = tmp_path / "VALIDATION_LOCK.json"
+    lock_file.write_text('{"version": "v2"}\n', encoding="utf-8")
+    lock_sha_before = sha256_file(lock_file)
+
+    alerts_dir = tmp_path / "alerts"
+    alerts_dir.mkdir()
+    ws_root = tmp_path / "ws"
+    alert_path = alerts_dir / "alert_timeout_ok.json"
+    alert_path.write_text(
+        json.dumps(_make_alert(alert_id="ra-2040000000000001", ruler_sha256=lock_sha_before)),
+        encoding="utf-8",
+    )
+
+    # Case A: writes all 4 valid deliverables, then hangs past timeout_sec=1 -> recovered cleanly!
+    slow_ok_script = (
+        GOOD_STUB_SCRIPT
+        + '\nimport sys, time\nsys.stderr.write("final summary printing...\\n")\nsys.stderr.flush()\ntime.sleep(5)\n'
+    )
+    slow_ok_cmd = _write_stub_agent(tmp_path / "stub_timeout_ok.py", slow_ok_script)
+
+    rc = cli_main(
+        [
+            "consume-alerts",
+            "--alerts-dir",
+            str(alerts_dir),
+            "--workspace-root",
+            str(ws_root),
+            "--protect-lock",
+            str(lock_file),
+            "--timeout-sec",
+            "1",
+            "--cooldown-sec",
+            "0",
+            "--max-runs",
+            "1",
+            "--agent-cmd",
+            slow_ok_cmd,
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["proposed"] == 1
+    assert summary["failed"] == 0
+    run_dict = summary["results"][0]["run"]
+    assert run_dict["timed_out_after_deliverables"] is True
+    assert run_dict["protected_locks_untouched"] is True
+
+    out_dir = Path(run_dict["out_dir"])
+    prompt_text = (out_dir / "E_PROMPT.md").read_text(encoding="utf-8")
+    assert "1s" in prompt_text
+    assert "2 分钟" in prompt_text
+    assert "PRE_REVEAL_PREDICTION.json" in prompt_text
+    assert "VNEXT_PROPOSAL.json" in prompt_text
+    assert "FALSIFICATION_REPORT.md" in prompt_text
+
+    receipt = strict_load_json(out_dir / "E_RUN_RECEIPT.json")
+    assert receipt["status"] == "proposed"
+    assert receipt["timed_out"] is True
+    assert receipt["timed_out_after_deliverables"] is True
+    assert receipt["protected_locks_untouched"] is True
+
+    sidecar = strict_load_json(ws_root / "_consumer_state" / "ra-2040000000000001.json")
+    assert sidecar["status"] == "proposed"
+    assert sidecar["timed_out_after_deliverables"] is True
+
+    # Shared alert strictly keeps exact 12 ruler-alert-v1 keys!
+    alert_after = strict_load_json(alert_path)
+    assert set(alert_after.keys()) == RULER_ALERT_KEYS
+    assert alert_after["status"] == "proposed"
+    if STEP1_SCHEMAS_PATH.is_file():
+        step1_root = str(STEP1_SCHEMAS_PATH.parent.parent)
+        sys.path.insert(0, step1_root)
+        try:
+            import trajectory_ops.schemas as step1_schemas  # type: ignore[import-not-found]
+        finally:
+            if step1_root in sys.path:
+                sys.path.remove(step1_root)
+        assert step1_schemas.validate_against_closed_schema(alert_after, step1_schemas.RULER_ALERT_SCHEMA_V1) == []
+
+    # Case B: empty FALSIFICATION_REPORT.md before timeout -> MUST fail closed!
+    empty_report_script = (
+        GOOD_STUB_SCRIPT.replace(
+            '"# Falsification Report\\n- Checked leakage and collapse.\\n"',
+            '"   \\n\\t "',
+        )
+        + "\nimport time; time.sleep(5)\n"
+    )
+    empty_report_cmd = _write_stub_agent(tmp_path / "stub_timeout_empty_report.py", empty_report_script)
+    out_empty = tmp_path / "out_timeout_empty_report"
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="timeout_empty",
+            out_dir=out_empty,
+            timeout_sec=1,
+            agent_cmd=empty_report_cmd,
+        )
+    rec_empty = strict_load_json(out_empty / "E_RUN_RECEIPT.json")
+    assert rec_empty["status"] == "timeout"
+    assert rec_empty["timed_out"] is True
+    assert rec_empty["timed_out_after_deliverables"] is False
+    assert "empty" in rec_empty["timeout_recovery_error"].lower()
+
+    # Case C: corrupted prediction hash before timeout -> MUST fail closed!
+    bad_hash_script = (
+        GOOD_STUB_SCRIPT
+        + '\npred["predictions"][0]["ruler_score"] = 0.01\n'
+        + 'pred_path.write_text(json.dumps(pred, indent=2), encoding="utf-8")\n'
+        + "import time; time.sleep(5)\n"
+    )
+    bad_hash_cmd = _write_stub_agent(tmp_path / "stub_timeout_bad_hash.py", bad_hash_script)
+    out_bad_hash = tmp_path / "out_timeout_bad_hash"
+    with pytest.raises(AgentExecutionError, match="timed out"):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="timeout_bad_hash",
+            out_dir=out_bad_hash,
+            timeout_sec=1,
+            agent_cmd=bad_hash_cmd,
+        )
+    rec_bad_hash = strict_load_json(out_bad_hash / "E_RUN_RECEIPT.json")
+    assert rec_bad_hash["status"] == "timeout"
+    assert rec_bad_hash["timed_out_after_deliverables"] is False
+
+    # Case D: valid deliverables before timeout BUT protected lock tampered -> MUST fail closed with tamper!
+    tamper_timeout_script = (
+        GOOD_STUB_SCRIPT
+        + f'\nPath({str(lock_file)!r}).write_text(\'{{"version": "tampered"}}\\n\', encoding="utf-8")\n'
+        + "import time; time.sleep(5)\n"
+    )
+    tamper_timeout_cmd = _write_stub_agent(tmp_path / "stub_timeout_tamper.py", tamper_timeout_script)
+    out_tamper = tmp_path / "out_timeout_tamper"
+    with pytest.raises(ProtectedLockTamperError):
+        run_e_agent_session(
+            mode="init",
+            lane="kaggle",
+            task="timeout_tamper",
+            out_dir=out_tamper,
+            protect_locks=[lock_file],
+            timeout_sec=1,
+            agent_cmd=tamper_timeout_cmd,
+        )
+    assert not (out_tamper / "VNEXT_PROPOSAL.json").exists()
+    rec_tamper = strict_load_json(out_tamper / "E_RUN_RECEIPT.json")
+    assert rec_tamper["status"] == "tampered"
+    assert rec_tamper["protected_locks_untouched"] is False
+    assert rec_tamper["timed_out_after_deliverables"] is False
+
+
+def _make_fake_codex_binary(bin_dir: Path, extra_body: str = "") -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    codex_path = bin_dir / "codex"
+    script = (
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "from e_agent.contracts import VNEXT_PROPOSAL_SCHEMA, build_sealed_prediction\n\n"
+        "argv = sys.argv[1:]\n"
+        'assert argv[0] == "exec", f"unexpected argv: {argv}"\n'
+        'assert "--skip-git-repo-check" in argv\n'
+        'assert "--output-last-message" in argv\n'
+        'lm_idx = argv.index("--output-last-message")\n'
+        "lm_path = Path(argv[lm_idx + 1])\n"
+        "_ = sys.stdin.read()\n"
+        + textwrap.dedent(GOOD_STUB_SCRIPT).lstrip()
+        + "\n"
+        + textwrap.dedent(extra_body).lstrip()
+    )
+    codex_path.write_text(script, encoding="utf-8")
+    codex_path.chmod(0o755)
+    return codex_path
+
+
+def test_item204_3_codex_cost_mode_tokens_last_message_and_stderr_excerpt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 3: Default codex exec appends --output-last-message, extracts tokens, marks subscription_unmetered (never fakes USD)."""
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    fake_bin = tmp_path / "fake_bin"
+    _make_fake_codex_binary(
+        fake_bin,
+        extra_body="""
+        lm_path.write_text("Final readable conclusion: P1 passed all checks.\\n", encoding="utf-8")
+        sys.stderr.write("thinking...\\nstep completed\\ntokens used\\n42,195\\n")
+        sys.stderr.flush()
+        """,
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("E_AGENT_CMD", raising=False)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+    out_dir = tmp_path / "out_codex_obs"
+    res = run_e_agent_session(
+        mode="init",
+        lane="kaggle",
+        task="codex_obs",
+        out_dir=out_dir,
+        timeout_sec=30,
+        agent_cmd=None,
+    )
+    assert res.observed_cost_usd is None
+    assert res.cost_tracking_mode == COST_TRACKING_SUBSCRIPTION_UNMETERED
+    assert res.observed_tokens == {
+        "total_tokens": 42195,
+        "source": "stderr",
+        "raw": "tokens used: 42,195",
+    }
+    expected_lm = out_dir / "agent_last_message.txt"
+    assert res.last_message_path == str(expected_lm.resolve())
+    assert "Final readable conclusion" in expected_lm.read_text(encoding="utf-8")
+    assert (out_dir / "agent_stdout.log").read_text(encoding="utf-8") == ""
+
+    receipt = strict_load_json(out_dir / "E_RUN_RECEIPT.json")
+    assert receipt["cost_tracking_mode"] == COST_TRACKING_SUBSCRIPTION_UNMETERED
+    assert receipt["observed_cost_usd"] is None
+    assert receipt["observed_tokens"]["total_tokens"] == 42195
+    assert receipt["last_message_path"] == str(expected_lm.resolve())
+    assert "42,195" in receipt["stderr_tail_excerpt"]
+
+
+def test_item204_4_env_file_explicit_codex_autoload_no_secret_leak_and_missing_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fix 4: Explicit --env-file & auto ~/.codex/.env (subprocess-only, proxy override, preserve explicit non-proxy, 0 secret leak)."""
+    secret_explicit = "super-secret-explicit-token-999"
+    secret_codex = "codex-autoload-secret-token-777"
+
+    # Case A: Explicit --env-file via `init` CLI
+    env_file = tmp_path / "custom.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "# Comment line",
+                "",
+                "HTTP_PROXY=http://127.0.0.1:17890 # inline comment",
+                'export EXPORTED_VAR="hello world"',
+                "SINGLE_Q='a#b'",
+                f'FAKE_SECRET_TOKEN="{secret_explicit}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:17891")
+    monkeypatch.delenv("FAKE_SECRET_TOKEN", raising=False)
+
+    check_env_script = (
+        GOOD_STUB_SCRIPT
+        + f"""
+assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:17890"
+assert os.environ["EXPORTED_VAR"] == "hello world"
+assert os.environ["SINGLE_Q"] == "a#b"
+assert os.environ["FAKE_SECRET_TOKEN"] == {secret_explicit!r}
+"""
+    )
+    stub_env_cmd = _write_stub_agent(tmp_path / "stub_env.py", check_env_script)
+    out_explicit = tmp_path / "out_env_explicit"
+
+    rc = cli_main(
+        [
+            "init",
+            "--lane",
+            "kaggle",
+            "--task",
+            "env_test",
+            "--out-dir",
+            str(out_explicit),
+            "--env-file",
+            str(env_file),
+            "--agent-cmd",
+            stub_env_cmd,
+        ]
+    )
+    assert rc == 0
+    cli_stdout = capsys.readouterr().out
+    payload = json.loads(cli_stdout)
+    assert payload["env_file_loaded"] == str(env_file.resolve())
+    assert payload["env_file_keys_count"] == 4
+
+    # Parent environment must NOT be mutated!
+    assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:17891"
+    assert "FAKE_SECRET_TOKEN" not in os.environ
+
+    # Zero secret leakage across CLI output, receipt, prompt, and logs!
+    receipt_text = (out_explicit / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert receipt["env_file_loaded"] == str(env_file.resolve())
+    assert receipt["env_file_keys_count"] == 4
+    for text_blob in (
+        cli_stdout,
+        receipt_text,
+        (out_explicit / "E_PROMPT.md").read_text(encoding="utf-8"),
+        (out_explicit / "agent_stdout.log").read_text(encoding="utf-8"),
+        (out_explicit / "agent_stderr.log").read_text(encoding="utf-8"),
+    ):
+        assert secret_explicit not in text_blob
+
+    # Case B: Default codex backend auto-loads ~/.codex/.env (overrides proxy 17891->17890, preserves explicit non-proxy var)
+    fake_home = tmp_path / "fake_home_codex"
+    codex_dir = fake_home / ".codex"
+    codex_dir.mkdir(parents=True)
+    codex_env = codex_dir / ".env"
+    codex_env.write_text(
+        "\n".join(
+            [
+                "HTTP_PROXY=http://127.0.0.1:17890",
+                "HTTPS_PROXY=http://127.0.0.1:17890",
+                'EXPLICIT_KEEP="from-codex-env-should-not-win"',
+                f'AUTO_ONLY_SECRET="{secret_codex}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:17891")
+    monkeypatch.setenv("EXPLICIT_KEEP", "explicit-caller-value")
+    monkeypatch.delenv("AUTO_ONLY_SECRET", raising=False)
+    monkeypatch.delenv("E_AGENT_CMD", raising=False)
+
+    fake_bin = tmp_path / "fake_bin_env"
+    _make_fake_codex_binary(
+        fake_bin,
+        extra_body=f"""
+        assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:17890"
+        assert os.environ["HTTPS_PROXY"] == "http://127.0.0.1:17890"
+        assert os.environ["EXPLICIT_KEEP"] == "explicit-caller-value"
+        assert os.environ["AUTO_ONLY_SECRET"] == {secret_codex!r}
+        lm_path.write_text("codex env ok\\n", encoding="utf-8")
+        """,
+    )
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+    out_autoload = tmp_path / "out_codex_autoload"
+    res_auto = run_e_agent_session(
+        mode="init",
+        lane="kaggle",
+        task="codex_autoload",
+        out_dir=out_autoload,
+        agent_cmd=None,
+        env_file=None,
+    )
+    assert res_auto.env_file_loaded == str(codex_env.resolve())
+    assert res_auto.env_file_keys_count == 3  # HTTP_PROXY, HTTPS_PROXY, AUTO_ONLY_SECRET (EXPLICIT_KEEP preserved)
+    assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:17891"
+    assert "AUTO_ONLY_SECRET" not in os.environ
+    auto_receipt_text = (out_autoload / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
+    assert secret_codex not in auto_receipt_text
+    assert "explicit-caller-value" not in auto_receipt_text
+
+    # Case B2: Explicit --env-file via `consume-alerts` CLI
+    alerts_env_dir = tmp_path / "alerts_with_env"
+    alerts_env_dir.mkdir()
+    ws_env = tmp_path / "ws_with_env"
+    (alerts_env_dir / "alert_env.json").write_text(
+        json.dumps(_make_alert(alert_id="ra-2040000000000004")),
+        encoding="utf-8",
+    )
+    rc_consume_env = cli_main(
+        [
+            "consume-alerts",
+            "--alerts-dir",
+            str(alerts_env_dir),
+            "--workspace-root",
+            str(ws_env),
+            "--cooldown-sec",
+            "0",
+            "--max-runs",
+            "1",
+            "--env-file",
+            str(env_file),
+            "--agent-cmd",
+            stub_env_cmd,
+        ]
+    )
+    assert rc_consume_env == 0
+    consume_env_stdout = capsys.readouterr().out
+    assert secret_explicit not in consume_env_stdout
+    sidecar_env_text = (ws_env / "_consumer_state" / "ra-2040000000000004.json").read_text(encoding="utf-8")
+    assert secret_explicit not in sidecar_env_text
+    sidecar_env = json.loads(sidecar_env_text)
+    assert sidecar_env["env_file_loaded"] == str(env_file.resolve())
+    assert sidecar_env["env_file_keys_count"] == 4
+
+    # Case C: Nonexistent explicit --env-file -> explicit non-zero exit for both init & consume-alerts
+    missing_env = tmp_path / "does_not_exist.env"
+    rc_miss_init = cli_main(
+        [
+            "init",
+            "--lane",
+            "kaggle",
+            "--task",
+            "missing_env",
+            "--out-dir",
+            str(tmp_path / "out_never_created"),
+            "--env-file",
+            str(missing_env),
+            "--agent-cmd",
+            stub_env_cmd,
+        ]
+    )
+    assert rc_miss_init == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "FileNotFoundError"
+    assert not (tmp_path / "out_never_created").exists()
+
+    alerts_dir = tmp_path / "alerts_miss_env"
+    alerts_dir.mkdir()
+    rc_miss_consume = cli_main(
+        [
+            "consume-alerts",
+            "--alerts-dir",
+            str(alerts_dir),
+            "--workspace-root",
+            str(tmp_path / "ws_miss_env"),
+            "--env-file",
+            str(missing_env),
+            "--agent-cmd",
+            stub_env_cmd,
+        ]
+    )
+    assert rc_miss_consume == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "FileNotFoundError"

@@ -75,6 +75,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout_sec,
         max_budget_usd=args.max_budget_usd,
         agent_cmd=args.agent_cmd,
+        env_file=args.env_file,
         allow_isolated_research_arm=args.allow_isolated_research_arm,
         research_arm_declaration=args.research_arm_declaration,
     )
@@ -93,6 +94,7 @@ def _cmd_consume_alerts(args: argparse.Namespace) -> int:
         read_only_paths=args.read_only_path or (),
         protect_locks=args.protect_lock or (),
         agent_cmd=args.agent_cmd,
+        env_file=args.env_file,
         retry_failed=args.retry_failed,
         allow_isolated_research_arm=args.allow_isolated_research_arm,
         research_arm_declaration=args.research_arm_declaration,
@@ -260,7 +262,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--agent-cmd",
         default=None,
-        help="Override CLI agent runner command (default: codex exec --skip-git-repo-check --sandbox workspace-write -).",
+        help=(
+            "Override CLI agent runner command "
+            "(default: codex exec --skip-git-repo-check --sandbox workspace-write --output-last-message {last_message_path} -)."
+        ),
+    )
+    p_init.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional KEY=VALUE env file loaded into the agent subprocess only (defaults to ~/.codex/.env for codex).",
     )
     p_init.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
     p_init.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
@@ -286,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Protected formal lock file/dir checked via SHA256 before and after every run (repeatable).",
     )
     p_consume.add_argument("--agent-cmd", default=None, help="Override CLI agent runner command (default: codex exec).")
+    p_consume.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional KEY=VALUE env file loaded into each agent subprocess only (defaults to ~/.codex/.env for codex).",
+    )
     p_consume.add_argument(
         "--retry-failed",
         action="store_true",
@@ -386,3 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as exc:
         _print_json({"ok": False, "error_type": type(exc).__name__, "error": str(exc)})
         return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

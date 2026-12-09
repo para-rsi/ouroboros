@@ -48,15 +48,37 @@ DEFAULT_AGENT_CMD: tuple[str, ...] = (
     "--skip-git-repo-check",
     "--sandbox",
     "workspace-write",
+    "--output-last-message",
+    "{last_message_path}",
     "-",
 )
 DEFAULT_TIMEOUT_SEC = 1800
 DEFAULT_MAX_BUDGET_USD = 10.0
 DEFAULT_COOLDOWN_SEC = 3600
 BUDGET_ENFORCED_MODE = "post_run_cost_check_plus_timeout"
+COST_TRACKING_RECEIPT_USD = "receipt_usd"
+COST_TRACKING_SUBSCRIPTION_UNMETERED = "subscription_unmetered"
+COST_TRACKING_UNREPORTED = "unreported"
+STDERR_TAIL_EXCERPT_MAX_CHARS = 1200
 
 _FORBIDDEN_DEFAULT_BINARIES: frozenset[str] = frozenset({"agy", "antigravity"})
 _SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_CODEX_PROXY_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    }
+)
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_TOKENS_USED_MULTILINE_RE = re.compile(r"(?im)^\s*tokens\s+used\s*\r?\n\s*([0-9][0-9,]*)\s*$")
+_TOKENS_USED_INLINE_RE = re.compile(r"(?im)^\s*(tokens\s+used\s*[:=]\s*([0-9][0-9,]*).*)$")
 
 
 class AgentExecutionError(RuntimeError):
@@ -88,6 +110,12 @@ class RunResult:
     max_budget_usd: float
     observed_cost_usd: float | None
     budget_enforced_mode: str = BUDGET_ENFORCED_MODE
+    cost_tracking_mode: str = COST_TRACKING_UNREPORTED
+    observed_tokens: dict[str, Any] | None = None
+    last_message_path: str | None = None
+    timed_out_after_deliverables: bool = False
+    env_file_loaded: str | None = None
+    env_file_keys_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,6 +133,12 @@ class RunResult:
             "agent_cmd": list(self.agent_cmd),
             "max_budget_usd": self.max_budget_usd,
             "observed_cost_usd": self.observed_cost_usd,
+            "cost_tracking_mode": self.cost_tracking_mode,
+            "observed_tokens": self.observed_tokens,
+            "last_message_path": self.last_message_path,
+            "timed_out_after_deliverables": self.timed_out_after_deliverables,
+            "env_file_loaded": self.env_file_loaded,
+            "env_file_keys_count": self.env_file_keys_count,
             "budget_enforced_mode": self.budget_enforced_mode,
             "requires_human_signoff": True,
             "auto_activate": False,
@@ -133,6 +167,167 @@ def resolve_agent_cmd(agent_cmd: Sequence[str] | str | None = None) -> tuple[str
             f"Refusing forbidden agent backend {tokens[0]!r}: AGY/antigravity must not be used as E Agent runner."
         )
     return tokens
+
+
+def _is_codex_backend(cmd: Sequence[str]) -> bool:
+    return bool(cmd) and Path(cmd[0]).name.lower() == "codex"
+
+
+def _default_codex_env_file() -> Path:
+    return Path("~/.codex/.env").expanduser()
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE / `export KEY=VALUE` lines without echoing values in errors."""
+    target = Path(path).expanduser().resolve()
+    if not target.is_file():
+        raise FileNotFoundError(f"Environment file does not exist: {target}")
+
+    parsed: dict[str, str] = {}
+    for lineno, raw_line in enumerate(target.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6] in (" ", "\t"):
+            line = line[6:].lstrip()
+        if "=" not in line:
+            raise ValueError(f"Malformed env file entry at {target}:{lineno} (expected KEY=VALUE)")
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise ValueError(f"Invalid env variable name at {target}:{lineno}: {key!r}")
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+            val = val[1:-1]
+        else:
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+        parsed[key] = val
+    return parsed
+
+
+def _resolve_env_file_plan(
+    cmd: Sequence[str],
+    env_file: Path | str | None,
+) -> tuple[Path | None, dict[str, str], bool]:
+    """Resolve explicit `--env-file` or auto-discovered `~/.codex/.env` for default codex backend."""
+    if env_file is not None:
+        resolved = Path(env_file).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Specified --env-file does not exist: {resolved}")
+        return resolved, parse_env_file(resolved), True
+
+    if _is_codex_backend(cmd):
+        default_path = _default_codex_env_file()
+        if default_path.is_file():
+            resolved = default_path.resolve()
+            return resolved, parse_env_file(resolved), False
+
+    return None, {}, False
+
+
+def _apply_subprocess_env_file(
+    env: dict[str, str],
+    *,
+    parsed: dict[str, str],
+    is_explicit: bool,
+) -> int:
+    """Apply env-file entries to child `env` only (never mutates `os.environ`).
+
+    - Explicit `--env-file`: applies every entry to the child environment.
+    - Auto-loaded `~/.codex/.env`: overrides proxy keys (e.g. codex 17890 over shell 17891)
+      and uses `setdefault` for all other keys so explicit caller env vars are preserved.
+    """
+    applied = 0
+    for key, val in parsed.items():
+        if is_explicit or key in _CODEX_PROXY_ENV_KEYS:
+            env[key] = val
+            applied += 1
+        elif key not in env:
+            env[key] = val
+            applied += 1
+    return applied
+
+
+def _stderr_tail_excerpt(stderr_text: str, *, max_chars: int = STDERR_TAIL_EXCERPT_MAX_CHARS) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", stderr_text or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[-max_chars:]
+
+
+def _extract_observed_tokens(stderr_text: str, stdout_text: str) -> dict[str, Any] | None:
+    """Best-effort extraction of codex/CLI token summary lines from stderr/stdout without fabricating USD."""
+    for source_name, raw_text in (("stderr", stderr_text), ("stdout", stdout_text)):
+        clean = _ANSI_ESCAPE_RE.sub("", raw_text or "")
+        if not clean.strip():
+            continue
+
+        multiline_matches = list(_TOKENS_USED_MULTILINE_RE.finditer(clean))
+        if multiline_matches:
+            m = multiline_matches[-1]
+            return {
+                "total_tokens": int(m.group(1).replace(",", "")),
+                "source": source_name,
+                "raw": f"tokens used: {m.group(1)}",
+            }
+
+        inline_matches = list(_TOKENS_USED_INLINE_RE.finditer(clean))
+        if inline_matches:
+            m = inline_matches[-1]
+            return {
+                "total_tokens": int(m.group(2).replace(",", "")),
+                "source": source_name,
+                "raw": m.group(1).strip(),
+            }
+
+        total_in = 0
+        total_cached = 0
+        total_out = 0
+        found_usage = False
+        for line in clean.splitlines():
+            s = line.strip()
+            if not (s.startswith("{") and s.endswith("}") and "usage" in s):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            usage = obj.get("usage") if isinstance(obj, dict) else None
+            if (
+                isinstance(usage, dict)
+                and not isinstance(usage.get("input_tokens"), bool)
+                and isinstance(usage.get("input_tokens"), int)
+                and not isinstance(usage.get("output_tokens"), bool)
+                and isinstance(usage.get("output_tokens"), int)
+            ):
+                found_usage = True
+                total_in += usage["input_tokens"]
+                total_out += usage["output_tokens"]
+                if not isinstance(usage.get("cached_input_tokens"), bool) and isinstance(
+                    usage.get("cached_input_tokens"), int
+                ):
+                    total_cached += usage["cached_input_tokens"]
+        if found_usage:
+            return {
+                "total_tokens": total_in + total_out,
+                "input_tokens": total_in,
+                "cached_input_tokens": total_cached,
+                "output_tokens": total_out,
+                "source": source_name,
+            }
+    return None
+
+
+def _determine_cost_tracking_mode(observed_cost_usd: float | None, cmd: Sequence[str]) -> str:
+    if observed_cost_usd is not None:
+        return COST_TRACKING_RECEIPT_USD
+    if _is_codex_backend(cmd):
+        return COST_TRACKING_SUBSCRIPTION_UNMETERED
+    return COST_TRACKING_UNREPORTED
 
 
 def _generate_run_id(lane: str, task: str, tag: str | None = None) -> str:
@@ -185,6 +380,8 @@ def render_startup_prompt(
         f"- 赛道 / 任务：`{lane}` / `{task}`\n"
         f"- 当前基线尺：`{from_ruler_id}`\n"
         f"- 预算与超时硬上限：`${max_budget_usd:.2f}`（`{BUDGET_ENFORCED_MODE}`） / `{timeout_sec}s`\n"
+        f"- 收尾时间提示：本次硬时间预算为 `{timeout_sec}s`；请在剩余约 2 分钟前先完成并落盘 "
+        f"`PRE_REVEAL_PREDICTION.json`、`VNEXT_PROPOSAL.json` 与非空 `FALSIFICATION_REPORT.md` 后再输出总结并退出，避免超时强杀。\n"
         f"- 隔离可写工作目录（唯一允许写入位置）：`{out_dir}`\n"
         f"- 科研打假规约：`{skill_path}`\n\n"
         f"## 只读输入路径（严禁修改）\n{ro_lines}\n\n"
@@ -295,6 +492,7 @@ def run_e_agent_session(
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     max_budget_usd: float = DEFAULT_MAX_BUDGET_USD,
     agent_cmd: Sequence[str] | str | None = None,
+    env_file: Path | str | None = None,
     allow_isolated_research_arm: bool = False,
     research_arm_declaration: str | None = None,
     skill_path: Path | None = None,
@@ -313,6 +511,8 @@ def run_e_agent_session(
     mounted_for_rule0: list[Path | str] = [out_dir, *read_only_paths, *protect_locks]
     if workspace_root is not None:
         mounted_for_rule0.append(workspace_root)
+    if env_file is not None:
+        mounted_for_rule0.append(env_file)
     if alert is not None:
         ev = alert.get("evidence", {})
         for key in ("t0_promotion_path", "candidate_artifacts_root"):
@@ -328,6 +528,8 @@ def run_e_agent_session(
         allow_isolated_research_arm=allow_isolated_research_arm,
         research_arm_declaration=research_arm_declaration,
     )
+
+    resolved_env_file, parsed_env_file, is_explicit_env_file = _resolve_env_file_plan(cmd_template, env_file)
 
     resolved_ro: list[Path] = []
     for raw_ro in read_only_paths:
@@ -376,6 +578,7 @@ def run_e_agent_session(
     proposal_path = resolved_out / "VNEXT_PROPOSAL.json"
     prediction_path = resolved_out / "PRE_REVEAL_PREDICTION.json"
     falsification_path = resolved_out / "FALSIFICATION_REPORT.md"
+    last_message_path = resolved_out / "agent_last_message.txt"
 
     substitutions = {
         "e_run_id": effective_run_id,
@@ -384,6 +587,7 @@ def run_e_agent_session(
         "proposal_path": str(proposal_path),
         "prediction_path": str(prediction_path),
         "falsification_path": str(falsification_path),
+        "last_message_path": str(last_message_path),
         "skill_path": str(skill),
         "lane": lane,
         "task": task,
@@ -399,6 +603,13 @@ def run_e_agent_session(
     cmd = tuple(_substitute(tok) for tok in cmd_template)
 
     env = os.environ.copy()
+    env_file_loaded: str | None = str(resolved_env_file) if resolved_env_file is not None else None
+    env_file_keys_count = (
+        _apply_subprocess_env_file(env, parsed=parsed_env_file, is_explicit=is_explicit_env_file)
+        if resolved_env_file is not None
+        else 0
+    )
+
     pkg_root = str(Path(__file__).resolve().parent.parent)
     existing_py_path = env.get("PYTHONPATH", "")
     py_parts = [p for p in existing_py_path.split(os.pathsep) if p and p != "."]
@@ -417,6 +628,7 @@ def run_e_agent_session(
             "E_AGENT_PROPOSAL_PATH": str(proposal_path),
             "E_AGENT_PREDICTION_PATH": str(prediction_path),
             "E_AGENT_FALSIFICATION_PATH": str(falsification_path),
+            "E_AGENT_LAST_MESSAGE_PATH": str(last_message_path),
             "E_AGENT_SKILL_PATH": str(skill),
             "E_AGENT_READ_ONLY_PATHS": json.dumps([str(p) for p in resolved_ro], ensure_ascii=False),
             "E_AGENT_PROTECT_LOCKS": json.dumps([str(p) for p in resolved_locks], ensure_ascii=False),
@@ -470,6 +682,10 @@ def run_e_agent_session(
     (resolved_out / "agent_stdout.log").write_text(stdout_text, encoding="utf-8")
     (resolved_out / "agent_stderr.log").write_text(stderr_text, encoding="utf-8")
 
+    last_message_path_str: str | None = str(last_message_path) if last_message_path.is_file() else None
+    stderr_tail = _stderr_tail_excerpt(stderr_text)
+    observed_tokens = _extract_observed_tokens(stderr_text, stdout_text)
+
     # Always verify protected locks AFTER the child process group is completely dead and reaped.
     try:
         lock_check = assert_protected_paths_untouched(pre_snapshot)
@@ -496,10 +712,17 @@ def run_e_agent_session(
                 "elapsed_sec": elapsed_sec,
                 "returncode": returncode,
                 "timed_out": timed_out,
+                "timed_out_after_deliverables": False,
                 "protected_locks_untouched": False,
                 "lock_verification": tamper_exc.verification.to_dict(),
                 "max_budget_usd": max_budget_usd,
                 "observed_cost_usd": None,
+                "cost_tracking_mode": _determine_cost_tracking_mode(None, cmd),
+                "observed_tokens": observed_tokens,
+                "last_message_path": last_message_path_str,
+                "stderr_tail_excerpt": stderr_tail,
+                "env_file_loaded": env_file_loaded,
+                "env_file_keys_count": env_file_keys_count,
                 "budget_enforced_mode": BUDGET_ENFORCED_MODE,
                 "requires_human_signoff": True,
                 "auto_activate": False,
@@ -521,9 +744,17 @@ def run_e_agent_session(
                 "elapsed_sec": elapsed_sec,
                 "error_type": type(launch_error).__name__,
                 "error": str(launch_error),
+                "timed_out": False,
+                "timed_out_after_deliverables": False,
                 "protected_locks_untouched": True,
                 "max_budget_usd": max_budget_usd,
                 "observed_cost_usd": None,
+                "cost_tracking_mode": _determine_cost_tracking_mode(None, cmd),
+                "observed_tokens": None,
+                "last_message_path": None,
+                "stderr_tail_excerpt": "",
+                "env_file_loaded": env_file_loaded,
+                "env_file_keys_count": env_file_keys_count,
                 "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             },
         )
@@ -531,27 +762,153 @@ def run_e_agent_session(
             f"Failed to launch E Agent command {cmd[0]!r}: {type(launch_error).__name__}: {launch_error}"
         ) from launch_error
 
-    if timed_out:
-        atomic_write_json(
-            resolved_out / "E_RUN_RECEIPT.json",
-            {
-                "e_run_id": effective_run_id,
-                "status": "timeout",
-                "mode": mode,
-                "lane": lane,
-                "task": task,
-                "started_at": started_at,
-                "finished_at": utc_now_iso(),
-                "elapsed_sec": elapsed_sec,
-                "protected_locks_untouched": True,
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": None,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-            },
-        )
-        raise AgentExecutionError(f"E Agent timed out after {timeout_sec}s (out_dir={resolved_out})")
+    def _validate_deliverables_and_cost() -> tuple[dict[str, Any], Path, Path, dict[str, Any], Any, float | None]:
+        raw_proposal: dict[str, Any] | None = None
+        if proposal_path.is_file():
+            loaded = strict_load_json(proposal_path)
+            if isinstance(loaded, dict):
+                raw_proposal = loaded
 
-    if returncode != 0:
+        observed_cost = _extract_observed_cost_usd(resolved_out, raw_proposal)
+        if observed_cost is not None and observed_cost > max_budget_usd:
+            _invalidate_proposal(
+                resolved_out,
+                "budget_exceeded",
+                {
+                    "protected_locks_untouched": True,
+                    "max_budget_usd": max_budget_usd,
+                    "observed_cost_usd": observed_cost,
+                    "cost_tracking_mode": COST_TRACKING_RECEIPT_USD,
+                    "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                },
+            )
+            atomic_write_json(
+                resolved_out / "E_RUN_RECEIPT.json",
+                {
+                    "e_run_id": effective_run_id,
+                    "status": "budget_exceeded",
+                    "mode": mode,
+                    "lane": lane,
+                    "task": task,
+                    "started_at": started_at,
+                    "finished_at": utc_now_iso(),
+                    "elapsed_sec": elapsed_sec,
+                    "returncode": returncode,
+                    "timed_out": timed_out,
+                    "timed_out_after_deliverables": False,
+                    "protected_locks_untouched": True,
+                    "max_budget_usd": max_budget_usd,
+                    "observed_cost_usd": observed_cost,
+                    "cost_tracking_mode": COST_TRACKING_RECEIPT_USD,
+                    "observed_tokens": observed_tokens,
+                    "last_message_path": last_message_path_str,
+                    "stderr_tail_excerpt": stderr_tail,
+                    "env_file_loaded": env_file_loaded,
+                    "env_file_keys_count": env_file_keys_count,
+                    "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                    "requires_human_signoff": True,
+                    "auto_activate": False,
+                },
+            )
+            raise BudgetExceededError(
+                f"E Agent run exceeded budget cap: observed_cost_usd={observed_cost:.4f} > "
+                f"max_budget_usd={max_budget_usd:.4f} (e_run_id={effective_run_id})"
+            )
+
+        if not proposal_path.is_file():
+            raise ContractError(f"E Agent exited without producing VNEXT_PROPOSAL.json at {proposal_path}")
+
+        validated_proposal = validate_vnext_proposal(
+            raw_proposal if raw_proposal is not None else strict_load_json(proposal_path),
+            base_dir=resolved_out,
+            verify_files=True,
+            confine_to_base_dir=True,
+            expected_run_id=effective_run_id,
+        )
+
+        report_file = Path(validated_proposal["falsification_report_path"])
+        if not report_file.is_absolute():
+            report_file = (resolved_out / report_file).resolve()
+        else:
+            report_file = report_file.resolve()
+        if not report_file.is_file() or not report_file.read_text(encoding="utf-8").strip():
+            raise ContractError(f"Proposal falsification_report_path is empty: {report_file}")
+
+        pred_file = Path(validated_proposal["prediction_file"])
+        if not pred_file.is_absolute():
+            pred_file = (resolved_out / pred_file).resolve()
+        else:
+            pred_file = pred_file.resolve()
+        validated_pred = validate_prediction(strict_load_json(pred_file), verify_hash=True)
+
+        alert_anchor_ids = _extract_alert_anchor_ids(alert)
+        if alert_anchor_ids:
+            assert_fresh_prediction_eval_ids([row["eval_id"] for row in validated_pred["predictions"]], alert_anchor_ids)
+
+        validated_overfit = evaluate_overfit_guard(
+            validated_pred["external_anchor_count_n"],
+            validated_pred["candidate_rulers_tried_m"],
+            allow_overfit_override=bool(validated_pred.get("overfit_risk_flag", False)),
+        )
+        if validated_overfit.overfit_risk_flag and not validated_pred.get("overfit_risk_flag", False):
+            raise OverfitGuardError(
+                f"Proposal prediction hides small-sample overfit risk without overfit_risk_flag=true: "
+                f"{validated_overfit.reason}"
+            )
+
+        return validated_proposal, pred_file, report_file, validated_pred, validated_overfit, observed_cost
+
+    timed_out_after_deliverables = False
+    if timed_out:
+        try:
+            proposal, pred_file_path, report_file_path, pred_doc, overfit, observed_cost_usd = (
+                _validate_deliverables_and_cost()
+            )
+            timed_out_after_deliverables = True
+        except BudgetExceededError:
+            raise
+        except (ContractError, AnchorLeakageError, OverfitGuardError, OSError, UnicodeDecodeError, ValueError) as exc:
+            best_effort_cost: float | None = None
+            try:
+                best_effort_cost = _extract_observed_cost_usd(resolved_out, None)
+            except Exception:
+                best_effort_cost = None
+            atomic_write_json(
+                resolved_out / "E_RUN_RECEIPT.json",
+                {
+                    "e_run_id": effective_run_id,
+                    "status": "timeout",
+                    "mode": mode,
+                    "lane": lane,
+                    "task": task,
+                    "started_at": started_at,
+                    "finished_at": utc_now_iso(),
+                    "elapsed_sec": elapsed_sec,
+                    "returncode": returncode,
+                    "timed_out": True,
+                    "timed_out_after_deliverables": False,
+                    "timeout_recovery_error": f"{type(exc).__name__}: {exc}",
+                    "protected_locks_untouched": True,
+                    "max_budget_usd": max_budget_usd,
+                    "observed_cost_usd": best_effort_cost,
+                    "cost_tracking_mode": _determine_cost_tracking_mode(best_effort_cost, cmd),
+                    "observed_tokens": observed_tokens,
+                    "last_message_path": last_message_path_str,
+                    "stderr_tail_excerpt": stderr_tail,
+                    "env_file_loaded": env_file_loaded,
+                    "env_file_keys_count": env_file_keys_count,
+                    "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                },
+            )
+            raise AgentExecutionError(
+                f"E Agent timed out after {timeout_sec}s (out_dir={resolved_out}; deliverables incomplete/invalid: {exc})"
+            ) from exc
+    elif returncode != 0:
+        best_effort_cost_fail: float | None = None
+        try:
+            best_effort_cost_fail = _extract_observed_cost_usd(resolved_out, None)
+        except Exception:
+            best_effort_cost_fail = None
         atomic_write_json(
             resolved_out / "E_RUN_RECEIPT.json",
             {
@@ -564,90 +921,29 @@ def run_e_agent_session(
                 "finished_at": utc_now_iso(),
                 "elapsed_sec": elapsed_sec,
                 "returncode": returncode,
+                "timed_out": False,
+                "timed_out_after_deliverables": False,
                 "protected_locks_untouched": True,
                 "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": None,
+                "observed_cost_usd": best_effort_cost_fail,
+                "cost_tracking_mode": _determine_cost_tracking_mode(best_effort_cost_fail, cmd),
+                "observed_tokens": observed_tokens,
+                "last_message_path": last_message_path_str,
+                "stderr_tail_excerpt": stderr_tail,
+                "env_file_loaded": env_file_loaded,
+                "env_file_keys_count": env_file_keys_count,
                 "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             },
         )
         raise AgentExecutionError(
             f"E Agent exited with code {returncode} (out_dir={resolved_out}, stderr={stderr_text[:300]!r})"
         )
-
-    # Check post-run cost receipt before accepting any proposal.
-    raw_proposal: dict[str, Any] | None = None
-    if proposal_path.is_file():
-        loaded = strict_load_json(proposal_path)
-        if isinstance(loaded, dict):
-            raw_proposal = loaded
-
-    observed_cost_usd = _extract_observed_cost_usd(resolved_out, raw_proposal)
-    if observed_cost_usd is not None and observed_cost_usd > max_budget_usd:
-        _invalidate_proposal(
-            resolved_out,
-            "budget_exceeded",
-            {
-                "protected_locks_untouched": True,
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": observed_cost_usd,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-            },
-        )
-        atomic_write_json(
-            resolved_out / "E_RUN_RECEIPT.json",
-            {
-                "e_run_id": effective_run_id,
-                "status": "budget_exceeded",
-                "mode": mode,
-                "lane": lane,
-                "task": task,
-                "started_at": started_at,
-                "finished_at": utc_now_iso(),
-                "elapsed_sec": elapsed_sec,
-                "returncode": returncode,
-                "protected_locks_untouched": True,
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": observed_cost_usd,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                "requires_human_signoff": True,
-                "auto_activate": False,
-            },
-        )
-        raise BudgetExceededError(
-            f"E Agent run exceeded budget cap: observed_cost_usd={observed_cost_usd:.4f} > "
-            f"max_budget_usd={max_budget_usd:.4f} (e_run_id={effective_run_id})"
+    else:
+        proposal, pred_file_path, report_file_path, pred_doc, overfit, observed_cost_usd = (
+            _validate_deliverables_and_cost()
         )
 
-    if not proposal_path.is_file():
-        raise ContractError(f"E Agent exited 0 without producing VNEXT_PROPOSAL.json at {proposal_path}")
-
-    proposal = validate_vnext_proposal(
-        raw_proposal if raw_proposal is not None else strict_load_json(proposal_path),
-        base_dir=resolved_out,
-        verify_files=True,
-        confine_to_base_dir=True,
-        expected_run_id=effective_run_id,
-    )
-
-    pred_file_path = Path(proposal["prediction_file"])
-    if not pred_file_path.is_absolute():
-        pred_file_path = (resolved_out / pred_file_path).resolve()
-    pred_doc = validate_prediction(strict_load_json(pred_file_path), verify_hash=True)
-
-    alert_anchor_ids = _extract_alert_anchor_ids(alert)
-    if alert_anchor_ids:
-        assert_fresh_prediction_eval_ids([row["eval_id"] for row in pred_doc["predictions"]], alert_anchor_ids)
-
-    overfit = evaluate_overfit_guard(
-        pred_doc["external_anchor_count_n"],
-        pred_doc["candidate_rulers_tried_m"],
-        allow_overfit_override=bool(pred_doc.get("overfit_risk_flag", False)),
-    )
-    if overfit.overfit_risk_flag and not pred_doc.get("overfit_risk_flag", False):
-        raise OverfitGuardError(
-            f"Proposal prediction hides small-sample overfit risk without overfit_risk_flag=true: {overfit.reason}"
-        )
-
+    cost_tracking_mode = _determine_cost_tracking_mode(observed_cost_usd, cmd)
     atomic_write_json(
         resolved_out / "E_RUN_RECEIPT.json",
         {
@@ -660,6 +956,8 @@ def run_e_agent_session(
             "finished_at": utc_now_iso(),
             "elapsed_sec": elapsed_sec,
             "returncode": returncode,
+            "timed_out": timed_out,
+            "timed_out_after_deliverables": timed_out_after_deliverables,
             "protected_locks_untouched": lock_check.untouched,
             "proposal_path": str(proposal_path),
             "prediction_file": str(pred_file_path),
@@ -667,6 +965,12 @@ def run_e_agent_session(
             "overfit_risk_flag": overfit.overfit_risk_flag,
             "max_budget_usd": max_budget_usd,
             "observed_cost_usd": observed_cost_usd,
+            "cost_tracking_mode": cost_tracking_mode,
+            "observed_tokens": observed_tokens,
+            "last_message_path": last_message_path_str,
+            "stderr_tail_excerpt": stderr_tail,
+            "env_file_loaded": env_file_loaded,
+            "env_file_keys_count": env_file_keys_count,
             "budget_enforced_mode": BUDGET_ENFORCED_MODE,
             "requires_human_signoff": True,
             "auto_activate": False,
@@ -682,16 +986,18 @@ def run_e_agent_session(
         proposal_path=str(proposal_path),
         prediction_file=str(pred_file_path),
         prediction_sha256=proposal["prediction_sha256"],
-        falsification_report_path=str(
-            (resolved_out / proposal["falsification_report_path"]).resolve()
-            if not Path(proposal["falsification_report_path"]).is_absolute()
-            else Path(proposal["falsification_report_path"]).resolve()
-        ),
+        falsification_report_path=str(report_file_path),
         protected_locks_untouched=lock_check.untouched,
         elapsed_sec=elapsed_sec,
         agent_cmd=cmd,
         max_budget_usd=max_budget_usd,
         observed_cost_usd=observed_cost_usd,
+        cost_tracking_mode=cost_tracking_mode,
+        observed_tokens=observed_tokens,
+        last_message_path=last_message_path_str,
+        timed_out_after_deliverables=timed_out_after_deliverables,
+        env_file_loaded=env_file_loaded,
+        env_file_keys_count=env_file_keys_count,
     )
 
 
@@ -762,6 +1068,7 @@ def consume_alerts(
     read_only_paths: Sequence[Path | str] = (),
     protect_locks: Sequence[Path | str] = (),
     agent_cmd: Sequence[str] | str | None = None,
+    env_file: Path | str | None = None,
     retry_failed: bool = False,
     allow_isolated_research_arm: bool = False,
     research_arm_declaration: str | None = None,
@@ -778,6 +1085,9 @@ def consume_alerts(
         raise ValueError(f"cooldown_sec must be >= 0, got {cooldown_sec}")
     if max_runs < 1:
         raise ValueError(f"max_runs must be >= 1, got {max_runs}")
+    if env_file is not None:
+        # Fail fast before touching alerts/state if an explicit --env-file is missing or malformed.
+        parse_env_file(Path(env_file))
 
     alerts_root = Path(alerts_dir).expanduser().resolve()
     if not alerts_root.is_dir():
@@ -915,6 +1225,7 @@ def consume_alerts(
                         timeout_sec=timeout_sec,
                         max_budget_usd=max_budget_usd,
                         agent_cmd=agent_cmd,
+                        env_file=env_file,
                         allow_isolated_research_arm=allow_isolated_research_arm,
                         research_arm_declaration=research_arm_declaration,
                         skill_path=skill_path,
@@ -995,8 +1306,14 @@ def consume_alerts(
                         "prediction_file": run_res.prediction_file,
                         "prediction_sha256": run_res.prediction_sha256,
                         "protected_locks_untouched": run_res.protected_locks_untouched,
+                        "timed_out_after_deliverables": run_res.timed_out_after_deliverables,
                         "max_budget_usd": run_res.max_budget_usd,
                         "observed_cost_usd": run_res.observed_cost_usd,
+                        "cost_tracking_mode": run_res.cost_tracking_mode,
+                        "observed_tokens": run_res.observed_tokens,
+                        "last_message_path": run_res.last_message_path,
+                        "env_file_loaded": run_res.env_file_loaded,
+                        "env_file_keys_count": run_res.env_file_keys_count,
                         "budget_enforced_mode": run_res.budget_enforced_mode,
                         "requires_human_signoff": True,
                         "auto_activate": False,
