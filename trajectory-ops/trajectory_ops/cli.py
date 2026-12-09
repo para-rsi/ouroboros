@@ -35,7 +35,7 @@ from .note_synthesizer import (
     resolve_llm_runtime_config,
     resolve_tech_memory_mode,
 )
-from .pipeline import build_stage_b_pipeline
+from .pipeline import build_stage_b_pipeline, quarantine_eval_pairs
 from .receipts import inspect_run_receipts
 from .rulers import backtrack_run_eval_rulers
 from .sidecar import LocalAndSshTransport, run_sidecar_archive
@@ -268,6 +268,20 @@ def _cmd_u_global(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_quarantine_pairs(args: argparse.Namespace) -> int:
+    report = quarantine_eval_pairs(
+        args.eval_pairs,
+        u_local_root=args.u_local_root,
+        state_root=args.state_root,
+        run_ids=args.run_id if args.run_id else None,
+        invalidated_ruler_ids=args.invalidate_ruler_id,
+        output_path=args.output,
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="trajectory-ops", description="Stage A/B trajectory operations CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -390,6 +404,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument("--audit-log-path", type=Path, default=None)
     p_hk.add_argument("--u-local-root", type=Path, default=None)
     p_hk.set_defaults(func=_cmd_housekeep)
+
+    # quarantine-pairs
+    p_qp = sub.add_parser(
+        "quarantine-pairs",
+        help="Idempotently & non-destructively quarantine ineligible eval_pairs.jsonl rows",
+    )
+    p_qp.add_argument("--eval-pairs", type=Path, required=True)
+    p_qp.add_argument("--u-local-root", type=Path, default=None)
+    p_qp.add_argument("--state-root", type=Path, default=None)
+    p_qp.add_argument("--run-id", action="append", default=[])
+    p_qp.add_argument("--invalidate-ruler-id", action="append", default=[])
+    p_qp.add_argument("--output", type=Path, default=None)
+    p_qp.add_argument("--dry-run", action="store_true")
+    p_qp.set_defaults(func=_cmd_quarantine_pairs)
 
     return p
 

@@ -409,12 +409,31 @@ def test_l1_cache_invalidation_l2_pipeline_legacy_pool_and_cli(tmp_path: Path) -
     )
     assert m3["cache_hit"] is False and m3["rebuilt"] is True
 
-    # Full Stage B L2 build (with mandatory lane-bound Rule 0 config)
+    # Fail-closed without T0_PROMOTION.json -> 0 eval_pairs exported!
+    sb_no_promo = build_stage_b_pipeline(
+        [run_id],
+        lane="live",
+        output_root=out_root,
+        state_root=state_root,
+        rule0_config_path=r0_cfg_path,
+        dry_run=True,
+    )
+    assert sb_no_promo["rm_freeze_status"]["valid_eval_pairs"] == 0
+    assert sb_no_promo["eval_pair_audit"]["skipped_runs_by_reason"].get("missing_t0_promotion") == 1
+
+    # Seed verified promoted T0_PROMOTION.json via run_u_local, then run full Stage B L2 build
+    from trajectory_ops.u_local import run_u_local
+
+    u_local_root = out_root / "u_local"
+    u_rep = run_u_local(run_id, output_dir=u_local_root / run_id, state_root=state_root, expected_lane="live")
+    assert u_rep["status"] == "ok" and u_rep["t0_promotion_action"] == "promote"
+
     sb = build_stage_b_pipeline(
         [run_id],
         lane="live",
         output_root=out_root,
         state_root=state_root,
+        u_local_root=u_local_root,
         rule0_config_path=r0_cfg_path,
     )
     assert sb["l1_summary"]["runs_passed"] == 1

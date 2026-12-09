@@ -66,7 +66,9 @@ from .rule0 import Rule0Firewall, Rule0LaneConfig, load_rule0_config
 from .rulers import backtrack_run_eval_rulers, can_join_eval_rows
 from .schemas import (
     DualRaterAudit,
+    compute_stable_eval_pair_id,
     evaluate_rm_freeze_status,
+    is_eval_pair_active,
     project_lesson_to_cross_problem_view,
     validate_eval_pair,
     validate_observation_lesson,
@@ -79,6 +81,7 @@ from .u_local import ResearchArmGate, _extract_direction_and_metric, validate_re
 REDACTOR_VERSION = "g2-hard-redactor-v2.1"
 L1_MANIFEST_SCHEMA_VERSION = "stage-b-l1-cache-v2"
 L2_STAGE_B_MANIFEST_SCHEMA_VERSION = "stage-b-l2-summary-v2"
+PSEUDO_NOISE_THRESHOLD_FLOOR: float = 1e-6
 
 _RAW_FORBIDDEN_BYTES_MARKERS: tuple[bytes, ...] = (
     b'"thinkingSignature"',
@@ -762,6 +765,123 @@ def _index_candidate_decision_events(parent_session: Path | None) -> dict[str, i
     return eval_to_decision_idx
 
 
+def _load_t0_promotion(run_id: str, u_local_root: Path | None) -> dict[str, Any] | None:
+    """Read regular non-symlink `T0_PROMOTION.json` for `run_id` under `u_local_root` if present."""
+    if u_local_root is None:
+        return None
+    t0p = Path(u_local_root) / run_id / "T0_PROMOTION.json"
+    if not t0p.is_file() or t0p.is_symlink():
+        return None
+    try:
+        doc = read_json_object(t0p)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _read_positive_float_field(mapping: dict[str, Any] | None, keys: tuple[str, ...]) -> float:
+    if not isinstance(mapping, dict):
+        return 0.0
+    best = 0.0
+    for k in keys:
+        val = mapping.get(k)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fv = abs(float(val))
+            if fv > best:
+                best = fv
+        elif isinstance(val, str):
+            try:
+                fv = abs(float(val))
+                if fv > best:
+                    best = fv
+            except ValueError:
+                pass
+    return best
+
+
+def _extract_noise_floor_and_zero_noise_flag(
+    judge_doc: dict[str, Any] | None,
+    t0_promo: dict[str, Any] | None,
+    *,
+    min_effect: float,
+    eps: float,
+) -> tuple[float, bool]:
+    """Compute effective noise floor and explicit exact-zero-noise official declaration."""
+    noise_keys = ("effective_noise_floor", "empirical_noise_floor", "noise_band", "external_noise_band")
+    task_cfg: dict[str, Any] | None = None
+    if isinstance(judge_doc, dict):
+        task = str(judge_doc.get("task") or "")
+        if task == "kaggle" and isinstance(judge_doc.get("kaggle"), dict):
+            task_cfg = judge_doc["kaggle"]
+        elif task == "darvin":
+            task_cfg = extract_darvin_judge_config(judge_doc)
+        elif task == "rsi_research" and isinstance(judge_doc.get("research"), dict):
+            task_cfg = judge_doc["research"]
+
+    promo_floor = _read_positive_float_field(t0_promo, (*noise_keys, "effective_threshold", "min_effect", "epsilon_dev"))
+    judge_floor = _read_positive_float_field(judge_doc, noise_keys)
+    task_floor = _read_positive_float_field(task_cfg, noise_keys)
+    effective_noise_floor = max(abs(float(min_effect)), abs(float(eps)), promo_floor, judge_floor, task_floor)
+
+    exact_zero_noise = bool(
+        (isinstance(t0_promo, dict) and t0_promo.get("exact_zero_noise_official") is True)
+        or (isinstance(judge_doc, dict) and judge_doc.get("exact_zero_noise_official") is True)
+        or (isinstance(task_cfg, dict) and task_cfg.get("exact_zero_noise_official") is True)
+    )
+    return effective_noise_floor, exact_zero_noise
+
+
+def _evaluate_l2_pair_run_eligibility(
+    run_id: str,
+    *,
+    t0_promo: dict[str, Any] | None,
+    judge_doc: dict[str, Any] | None,
+    min_effect: float,
+    eps: float,
+) -> tuple[bool, list[str], float, bool]:
+    """Fail-closed L2 eval_pair admission check (Item #193 Step 1)."""
+    reasons: list[str] = []
+    effective_noise_floor, exact_zero_noise = _extract_noise_floor_and_zero_noise_flag(
+        judge_doc,
+        t0_promo,
+        min_effect=min_effect,
+        eps=eps,
+    )
+
+    if isinstance(judge_doc, dict) and (
+        judge_doc.get("stale_ruler_invalidated") is True or judge_doc.get("ruler_status") == "stale_ruler_invalidated"
+    ):
+        reasons.append("stale_ruler_invalidated")
+
+    if t0_promo is None:
+        reasons.append("missing_t0_promotion")
+    else:
+        promo_rid = t0_promo.get("run_id")
+        if isinstance(promo_rid, str) and promo_rid and promo_rid != run_id:
+            reasons.append("t0_promotion_run_id_mismatch")
+        if (
+            t0_promo.get("stale_ruler_invalidated") is True
+            or t0_promo.get("ruler_status") == "stale_ruler_invalidated"
+        ):
+            reasons.append("stale_ruler_invalidated")
+        promo_cand = t0_promo.get("promoted_candidate")
+        if t0_promo.get("local_vs_lb_divergence") is True or (
+            isinstance(promo_cand, dict) and promo_cand.get("local_vs_lb_divergence") is True
+        ):
+            reasons.append("local_vs_lb_divergence")
+        action = str(t0_promo.get("action") or "").strip()
+        if action != "promote":
+            reasons.append(f"promotion_action_{action or 'missing'}")
+
+    if effective_noise_floor <= 0.0:
+        reasons.append("zero_or_missing_noise_floor")
+    elif effective_noise_floor <= PSEUDO_NOISE_THRESHOLD_FLOOR and not exact_zero_noise:
+        reasons.append("pseudo_threshold_1e6_uncalibrated")
+
+    dedup_reasons = list(dict.fromkeys(reasons))
+    return (len(dedup_reasons) == 0), dedup_reasons, effective_noise_floor, exact_zero_noise
+
+
 def _resolve_frozen_epsilon_dev(
     run_id: str,
     *,
@@ -771,17 +891,15 @@ def _resolve_frozen_epsilon_dev(
     """Read frozen `T0_PROMOTION.epsilon_dev` if available (Must-Fix #11)."""
     if explicit_epsilon_dev is not None:
         return abs(float(explicit_epsilon_dev))
-    if u_local_root is not None:
-        t0p = Path(u_local_root) / run_id / "T0_PROMOTION.json"
-        if t0p.is_file() and not t0p.is_symlink():
+    doc = _load_t0_promotion(run_id, u_local_root)
+    if doc is not None:
+        val = doc.get("epsilon_dev")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return abs(float(val))
+        if isinstance(val, str):
             try:
-                doc = read_json_object(t0p)
-                val = doc.get("epsilon_dev")
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    return abs(float(val))
-                if isinstance(val, str):
-                    return abs(float(val))
-            except Exception:
+                return abs(float(val))
+            except ValueError:
                 pass
     return 0.0
 
@@ -795,7 +913,7 @@ def _build_eval_pairs_for_run(
     u_local_root: Path | None = None,
     epsilon_dev: float | None = None,
 ) -> dict[str, Any]:
-    """Must-Fix #11: Strictly positive threshold >0, real disk byte SHA verification, & real traced fork `prefix_ref`."""
+    """Fail-closed L2 eval_pair builder: requires promoted/calibrated T0_PROMOTION, effective noise floor > 1e-6 (unless exact zero-noise), verified disk bytes, and traced fork prefix."""
     state_dir = state_root / run_id
     host_dir = state_dir / "host"
     run_doc = read_json_object(state_dir / "RUN.json")
@@ -803,14 +921,22 @@ def _build_eval_pairs_for_run(
     run_path = Path(run_doc["run_path"])
     direction, _metric, min_effect = _extract_direction_and_metric(judge_doc, run_doc)
     eps = _resolve_frozen_epsilon_dev(run_id, u_local_root=u_local_root, explicit_epsilon_dev=epsilon_dev)
-    threshold = max(min_effect, eps)
+    t0_promo = _load_t0_promotion(run_id, u_local_root)
 
-    # Must-Fix #11: Reject runs without a strictly positive frozen magnitude threshold!
-    if threshold <= 0.0:
+    eligible, skip_reasons, threshold, _exact_zero_noise = _evaluate_l2_pair_run_eligibility(
+        run_id,
+        t0_promo=t0_promo,
+        judge_doc=judge_doc,
+        min_effect=min_effect,
+        eps=eps,
+    )
+    if not eligible:
         return {
             "process_rm_pairs": [],
             "selector_regression_pairs": [],
-            "skipped_zero_threshold": True,
+            "skipped_zero_threshold": "zero_or_missing_noise_floor" in skip_reasons,
+            "skip_reasons": skip_reasons,
+            "skip_reason": ";".join(skip_reasons),
             "disk_verification_failures": 0,
             "untraced_fork_prefix_count": 0,
         }
@@ -842,6 +968,7 @@ def _build_eval_pairs_for_run(
     eval_decision_idx = _index_candidate_decision_events(parent_sess)
 
     process_rm_pairs: list[dict[str, Any]] = []
+    seen_pair_ids: set[str] = set()
     selector_reg_pairs: list[dict[str, Any]] = []
     untraced_fork_count = 0
 
@@ -857,9 +984,9 @@ def _build_eval_pairs_for_run(
 
             sa, sb = float(a["dev_score"]), float(b["dev_score"])
             diff = (sa - sb) * direction
-            if diff > threshold:
+            if diff >= threshold:
                 chosen, rejected, gain = a, b, diff
-            elif -diff > threshold:
+            elif -diff >= threshold:
                 chosen, rejected, gain = b, a, -diff
             else:
                 continue
@@ -888,16 +1015,17 @@ def _build_eval_pairs_for_run(
                 continue
 
             fork_idx = min(idx_ch, idx_rj)
-            pair_hash = hashlib.sha256(
-                f"{lane}:{run_id}:{ch_id}:{rj_id}:{chosen['ruler_id']}:{fork_idx}".encode("utf-8")
-            ).hexdigest()[:14]
+            stable_pid = compute_stable_eval_pair_id(run_id, str(chosen["ruler_id"]), ch_id, rj_id)
+            if stable_pid in seen_pair_ids:
+                continue
 
             pair = {
                 "schema_version": "v1",
                 "asset": "eval_pair",
                 "lane": lane,
                 "kind": "eval",
-                "pair_id": f"pair-{lane}-{pair_hash}",
+                "pair_id": stable_pid,
+                "eligibility_status": "active",
                 "domain_id": domain_id,
                 "prefix_ref": f"ev:l1/{lane}/r_{run_hash}/event_{fork_idx}",
                 "t0_id": t0_id,
@@ -931,14 +1059,164 @@ def _build_eval_pairs_for_run(
                 ],
             }
             if not validate_eval_pair(pair):
+                seen_pair_ids.add(stable_pid)
                 process_rm_pairs.append(pair)
 
     return {
         "process_rm_pairs": process_rm_pairs,
         "selector_regression_pairs": selector_reg_pairs,
         "skipped_zero_threshold": False,
+        "skip_reasons": [],
+        "skip_reason": None,
         "disk_verification_failures": disk_failures,
         "untraced_fork_prefix_count": untraced_fork_count,
+    }
+
+
+def quarantine_eval_pairs(
+    eval_pairs_path: Path,
+    *,
+    u_local_root: Path | None = None,
+    state_root: Path | None = None,
+    run_ids: Iterable[str] | None = None,
+    invalidated_ruler_ids: Iterable[str] = (),
+    output_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently & non-destructively mark ineligible eval_pairs as quarantined or stale_ruler_invalidated.
+
+    Original rows and eval/LB facts are never deleted; downstream L2/RM readers skip any row whose
+    `eligibility_status != "active"`.
+    """
+    src_path = Path(eval_pairs_path)
+    if not src_path.is_file() or src_path.is_symlink():
+        raise FileNotFoundError(f"eval_pairs.jsonl not found or is symlink: {src_path}")
+
+    eff_u_local_root = Path(u_local_root) if u_local_root is not None else None
+    if eff_u_local_root is None:
+        # Infer standard `<stage_b>/l2/<lane>/eval_pairs.jsonl` -> `<stage_b>/u_local`
+        candidate_u = src_path.parent.parent.parent / "u_local"
+        if candidate_u.is_dir() and not candidate_u.is_symlink():
+            eff_u_local_root = candidate_u
+
+    target_run_ids = {str(r).strip() for r in run_ids if str(r).strip()} if run_ids is not None else None
+    invalid_rulers = {str(r).strip() for r in invalidated_ruler_ids if str(r).strip()}
+
+    raw_lines = [ln for ln in src_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    updated_rows: list[dict[str, Any]] = []
+    t0_cache: dict[str, dict[str, Any] | None] = {}
+    judge_cache: dict[str, dict[str, Any] | None] = {}
+
+    newly_quarantined = 0
+    already_quarantined = 0
+    active_count = 0
+    quarantined_by_reason: dict[str, int] = {}
+    quarantined_pair_ids: list[str] = []
+
+    for raw in raw_lines:
+        row = strict_json_loads(raw)
+        if not isinstance(row, dict):
+            raise ValueError("eval_pairs.jsonl contains non-object JSON line")
+
+        ch = row.get("chosen") if isinstance(row.get("chosen"), dict) else {}
+        rj = row.get("rejected") if isinstance(row.get("rejected"), dict) else {}
+        rid = str(ch.get("run_id") or rj.get("run_id") or "").strip()
+        ruler_id = str(row.get("ruler_id") or "").strip()
+
+        if not row.get("pair_id") and rid and ruler_id and ch.get("eval_id") and rj.get("eval_id"):
+            row["pair_id"] = compute_stable_eval_pair_id(rid, ruler_id, str(ch["eval_id"]), str(rj["eval_id"]))
+
+        if target_run_ids is not None and rid not in target_run_ids:
+            if is_eval_pair_active(row):
+                active_count += 1
+            else:
+                already_quarantined += 1
+            updated_rows.append(row)
+            continue
+
+        if rid not in t0_cache:
+            t0_cache[rid] = _load_t0_promotion(rid, eff_u_local_root) if rid else None
+        t0_promo = t0_cache[rid]
+
+        if rid not in judge_cache:
+            jdoc: dict[str, Any] | None = None
+            if state_root is not None and rid:
+                jp = Path(state_root) / rid / "JUDGE.json"
+                if jp.is_file() and not jp.is_symlink():
+                    try:
+                        jdoc = read_json_object(jp)
+                    except Exception:
+                        jdoc = None
+            judge_cache[rid] = jdoc
+        judge_doc = judge_cache[rid]
+
+        pair_thresh = float(row.get("threshold_used") or 0.0)
+        pair_delta = abs(float(row.get("score_delta") or 0.0))
+        _elig, reasons, eff_floor, exact_zero_noise = _evaluate_l2_pair_run_eligibility(
+            rid,
+            t0_promo=t0_promo,
+            judge_doc=judge_doc,
+            min_effect=pair_thresh,
+            eps=0.0,
+        )
+        if ruler_id and ruler_id in invalid_rulers and "stale_ruler_invalidated" not in reasons:
+            reasons.insert(0, "stale_ruler_invalidated")
+        if max(pair_thresh, eff_floor) <= PSEUDO_NOISE_THRESHOLD_FLOOR and not exact_zero_noise:
+            if "pseudo_threshold_1e6_uncalibrated" not in reasons:
+                reasons.append("pseudo_threshold_1e6_uncalibrated")
+        if eff_floor > 0.0 and pair_delta + 1e-12 < eff_floor:
+            if "below_effective_noise_floor" not in reasons:
+                reasons.append("below_effective_noise_floor")
+
+        if reasons:
+            target_status = "stale_ruler_invalidated" if "stale_ruler_invalidated" in reasons else "quarantined"
+            target_reason = ";".join(reasons)
+            prev_status = row.get("eligibility_status")
+            prev_reason = row.get("quarantine_reason")
+            already_marked_same = (
+                prev_status == target_status
+                and prev_reason == target_reason
+                and (target_status != "stale_ruler_invalidated" or row.get("stale_ruler_invalidated") is True)
+            )
+            row["eligibility_status"] = target_status
+            row["quarantine_reason"] = target_reason
+            if target_status == "stale_ruler_invalidated":
+                row["ruler_status"] = "stale_ruler_invalidated"
+                row["stale_ruler_invalidated"] = True
+            if already_marked_same:
+                already_quarantined += 1
+            else:
+                newly_quarantined += 1
+            for rsn in reasons:
+                quarantined_by_reason[rsn] = quarantined_by_reason.get(rsn, 0) + 1
+            quarantined_pair_ids.append(str(row.get("pair_id") or ""))
+        else:
+            if not is_eval_pair_active(row):
+                already_quarantined += 1
+            else:
+                active_count += 1
+
+        updated_rows.append(row)
+
+    dst_path = Path(output_path) if output_path is not None else src_path
+    written = False
+    if not dry_run and (dst_path != src_path or newly_quarantined > 0):
+        ensure_private_dir(dst_path.parent)
+        atomic_write_jsonl(dst_path, updated_rows, mode=0o600, confined_root=dst_path.parent)
+        written = True
+
+    return {
+        "schema": "stage-b-quarantine-pairs-v1",
+        "source_path": str(src_path),
+        "output_path": str(dst_path),
+        "dry_run": dry_run,
+        "written": written,
+        "total_rows": len(updated_rows),
+        "active_pairs": active_count,
+        "newly_quarantined": newly_quarantined,
+        "already_quarantined": already_quarantined,
+        "quarantined_by_reason": quarantined_by_reason,
+        "quarantined_pair_ids": quarantined_pair_ids,
     }
 
 
@@ -1097,6 +1375,7 @@ def build_stage_b_pipeline(
 
     l1_root = output_root / "l1"
     l2_root = output_root / "l2" / lane
+    eff_u_local_root = Path(u_local_root) if u_local_root is not None else (output_root / "u_local")
 
     # Pre-validate every run_id BEFORE reading or building anything (lane, sealed exit, G6 Research arm gate!)
     validated_runs: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
@@ -1148,6 +1427,8 @@ def build_stage_b_pipeline(
     all_process_rm_pairs: list[dict[str, Any]] = []
     all_selector_pairs: list[dict[str, Any]] = []
     zero_threshold_runs: list[str] = []
+    skipped_eval_pair_reasons: dict[str, int] = {}
+    skipped_eval_pair_runs: list[dict[str, Any]] = []
     total_disk_ver_failures = 0
     total_untraced_fork_pairs = 0
     raw_single_lessons: list[dict[str, Any]] = []
@@ -1202,11 +1483,21 @@ def build_stage_b_pipeline(
             lane=lane,
             domain_id=domain_id,
             state_root=state_root,
-            u_local_root=u_local_root,
+            u_local_root=eff_u_local_root,
             epsilon_dev=epsilon_dev,
         )
         if pair_res["skipped_zero_threshold"]:
             zero_threshold_runs.append(rid)
+        if pair_res.get("skip_reasons"):
+            for rsn in pair_res["skip_reasons"]:
+                skipped_eval_pair_reasons[rsn] = skipped_eval_pair_reasons.get(rsn, 0) + 1
+            skipped_eval_pair_runs.append(
+                {
+                    "run_id": rid,
+                    "reason": pair_res.get("skip_reason"),
+                    "reasons": list(pair_res["skip_reasons"]),
+                }
+            )
         total_disk_ver_failures += int(pair_res["disk_verification_failures"])
         total_untraced_fork_pairs += int(pair_res["untraced_fork_prefix_count"])
         all_process_rm_pairs.extend(pair_res["process_rm_pairs"])
@@ -1305,6 +1596,8 @@ def build_stage_b_pipeline(
             "process_rm_eval_pairs": len(all_process_rm_pairs),
             "selector_regression_pairs": len(all_selector_pairs),
             "zero_threshold_diagnostic_runs": zero_threshold_runs,
+            "skipped_runs_by_reason": skipped_eval_pair_reasons,
+            "skipped_runs": skipped_eval_pair_runs,
             "disk_verification_failures": total_disk_ver_failures,
             "untraced_fork_prefix_pairs": total_untraced_fork_pairs,
         },

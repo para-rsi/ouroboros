@@ -748,6 +748,92 @@ def _extract_direction_and_metric(judge_doc: dict[str, Any], run_doc: dict[str, 
     return direction, metric, min_effect
 
 
+def _extract_external_noise_band(judge_doc: dict[str, Any]) -> float | None:
+    """Read optional positive finite external/public-LB noise band from JUDGE.json (None if absent)."""
+    task = str(judge_doc.get("task") or "")
+    candidates: list[Any] = [
+        judge_doc.get("external_noise_band"),
+        judge_doc.get("public_lb_noise_band"),
+    ]
+    if task == "kaggle" and isinstance(judge_doc.get("kaggle"), dict):
+        kcfg = judge_doc["kaggle"]
+        candidates.extend([kcfg.get("external_noise_band"), kcfg.get("public_lb_noise_band")])
+    elif task == "darvin":
+        dcfg = extract_darvin_judge_config(judge_doc)
+        candidates.extend([dcfg.get("external_noise_band"), dcfg.get("online_noise_band")])
+    elif task == "rsi_research" and isinstance(judge_doc.get("research"), dict):
+        rcfg = judge_doc["research"]
+        candidates.append(rcfg.get("external_noise_band"))
+
+    for raw in candidates:
+        if _is_number(raw) and float(raw) > 0.0:
+            return float(raw)
+    return None
+
+
+def compute_external_receipt_fingerprint(
+    state_dir: Path,
+    run_doc: dict[str, Any],
+    judge_doc: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute content-based SHA256 fingerprint over a sealed run's authoritative external receipts."""
+    state_dir = Path(state_dir)
+    host_dir = state_dir / "host"
+    items: list[tuple[str, str]] = []
+    max_mtime = 0.0
+
+    def _add_file(label: str, path: Path) -> None:
+        nonlocal max_mtime
+        if not path.is_file() or path.is_symlink():
+            return
+        try:
+            st = path.stat()
+            h = sha256_file(path)
+        except OSError:
+            return
+        items.append((label, h))
+        if st.st_mtime > max_mtime:
+            max_mtime = float(st.st_mtime)
+
+    for fname in (
+        "FINAL_CLOSEOUT.json",
+        "DELIVERY.json",
+        "SEAL.json",
+        "RESULT.json",
+        "online_receipt.json",
+        "EXTERNAL_RECEIPTS.json",
+    ):
+        _add_file(f"host/{fname}", host_dir / fname)
+
+    # Also capture host/public_receipts or darvin.public_receipts_dir regular JSON files
+    receipt_dirs: list[tuple[str, Path]] = [("host/public_receipts", host_dir / "public_receipts")]
+    if str(judge_doc.get("task") or "") == "darvin":
+        dcfg = extract_darvin_judge_config(judge_doc)
+        pub_dir_raw = dcfg.get("public_receipts_dir")
+        if isinstance(pub_dir_raw, str) and pub_dir_raw.strip():
+            receipt_dirs.append(("darvin_public_receipts", Path(pub_dir_raw)))
+
+    for prefix, rdir in receipt_dirs:
+        if rdir.is_dir() and not rdir.is_symlink():
+            try:
+                children = sorted(rdir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                children = []
+            for child in children:
+                if child.suffix in (".json", ".jsonl"):
+                    _add_file(f"{prefix}/{child.name}", child)
+
+    items.sort()
+    digest = hashlib.sha256(
+        json.dumps(items, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return {
+        "digest": digest,
+        "file_count": len(items),
+        "max_mtime_epoch": max_mtime,
+    }
+
+
 def _read_finish_anchor(run_path: Path, host_dir: Path, run_doc: dict[str, Any]) -> dict[str, Any] | None:
     for candidate in (host_dir / "FINISH_ANCHOR.json", run_path / "FINISH_ANCHOR.json"):
         if candidate.is_file() and not candidate.is_symlink():
@@ -1554,6 +1640,8 @@ def run_u_local(
     current_ruler_id = str(ruler_report["current_ruler_id"])
     source_judge_digest = str(ruler_report["current_source_judge_digest"])
     direction, metric_name, min_effect = _extract_direction_and_metric(judge_doc, run_doc)
+    external_noise_band = _extract_external_noise_band(judge_doc)
+    external_receipt_fp = compute_external_receipt_fingerprint(state_dir, run_doc, judge_doc)
     eps = float(epsilon_dev) if epsilon_dev is not None else min_effect
     effective_threshold = max(min_effect, eps)
 
@@ -1792,6 +1880,9 @@ def run_u_local(
         if receipt.get("winner_sha_verified") is True and _is_number(receipt.get("winner_public_lb_score")):
             kaggle_verified_winner_lb = float(receipt["winner_public_lb_score"])
             allowed_numbers.append(kaggle_verified_winner_lb)
+        for sub in receipt.get("submissions_checked") or []:
+            if isinstance(sub, dict) and sub.get("artifact_verified") is True and _is_number(sub.get("public_score")):
+                allowed_numbers.append(float(sub["public_score"]))
         if _is_number(receipt.get("winner_dev_score")):
             allowed_numbers.append(float(receipt["winner_dev_score"]))
         allowed_numbers.extend(
@@ -2153,7 +2244,12 @@ def run_u_local(
                         public_lb_comparison_status = "first_verified_lb_anchor"
                     else:
                         lb_gain = (wlb - prior_t0_lb) if direction > 0 else (prior_t0_lb - wlb)
-                        if lb_gain < 0.0:
+                        if external_noise_band is not None and abs(lb_gain) <= external_noise_band:
+                            local_vs_lb_divergence = False
+                            promotion_action = "pending_calibration"
+                            promotion_reason = "kaggle_verified_public_lb_within_external_noise_band_inconclusive"
+                            public_lb_comparison_status = "inconclusive"
+                        elif lb_gain < 0.0:
                             local_vs_lb_divergence = True
                             promotion_action = "pending_calibration"
                             promotion_reason = "kaggle_verified_public_lb_regressed_vs_prior_t0"
@@ -2243,6 +2339,8 @@ def run_u_local(
         pending_actions.append("kaggle_public_lb_calibration_pending")
     if local_vs_lb_divergence:
         pending_actions.append("kaggle_local_vs_lb_divergence_public_lb_regressed")
+    if public_lb_comparison_status == "inconclusive":
+        pending_actions.append("kaggle_public_lb_delta_within_noise_band_inconclusive")
     if task == "darvin" and not (promoted_candidate and promoted_candidate.get("online_score_verified")):
         pending_actions.append("online_receipt_unverified_offline_local_only")
     if task == "kaggle" and (receipt.get("trajectory_receipt") or {}).get("divergences"):
@@ -2251,6 +2349,48 @@ def run_u_local(
         pending_actions.append(f"research_receipt_status_{receipt.get('status')}_examiner_diagnostic_only")
     if finish_anchor is not None:
         pending_actions.append("diagnostic_finish_anchor_recorded_not_rm_eligible")
+
+    if prior_t0_lb_match is not None and _is_number(prior_t0_lb_match.get("public_lb_score")):
+        allowed_numbers.append(float(prior_t0_lb_match["public_lb_score"]))
+    if external_noise_band is not None:
+        allowed_numbers.append(float(external_noise_band))
+
+    is_uncalibrated_or_diverged = bool(local_vs_lb_divergence or promotion_action != "promote")
+    if task == "kaggle":
+        verified_seat_ids_brief: set[str] = {
+            str(s["candidate_id"])
+            for s in (receipt.get("seats_checked") or [])
+            if isinstance(s, dict) and s.get("verified") is True and s.get("candidate_id")
+        }
+    elif task == "darvin":
+        verified_seat_ids_brief = {str(cid) for cid in (receipt.get("seal_refs") or []) if cid}
+    elif task == "rsi_research":
+        sp_ref = receipt.get("seal_primary_ref")
+        verified_seat_ids_brief = (
+            {str(sp_ref)} if receipt.get("status") == "verified_matched" and isinstance(sp_ref, str) and sp_ref else set()
+        )
+    else:
+        verified_seat_ids_brief = set()
+
+    def _external_receipt_display_for_eval(eid: str) -> str:
+        if task == "kaggle":
+            lb_val = _lookup_verified_public_lb(receipt, eid)
+            if lb_val is None and eid == t0_id and prior_t0_lb_match is not None and _is_number(prior_t0_lb_match.get("public_lb_score")):
+                lb_val = float(prior_t0_lb_match["public_lb_score"])
+            if lb_val is not None:
+                return _format_num(lb_val)
+            if eid in verified_seat_ids_brief or eid == receipt.get("winner_id"):
+                return "unverified_pending"
+            return "none"
+        if task == "darvin":
+            if (
+                receipt.get("online_score_verified") is True
+                and receipt.get("online_verified_candidate_id") == eid
+                and _is_number((receipt.get("online_check") or {}).get("online_score"))
+            ):
+                return _format_num(float(receipt["online_check"]["online_score"]))
+            return "unverified_pending" if eid in verified_seat_ids_brief else "none"
+        return "none"
 
     # Step 7: Render Purely Objective Host `DEV_BRIEF_NEXT.md` (verified-only rows & verified-only LB!)
     expected_bindings: dict[str, str] = {
@@ -2281,40 +2421,100 @@ def run_u_local(
         f"- t0_entry_sha256: `{t0_entry_sha or 'none'}`",
         f"- t0_dev_score: `{expected_bindings['t0_dev_score']}`",
         "",
-        "## 已验证评测谱系",
-        f"- total_eval_rows: `{summary_counts['total_eval_rows']}`",
-        f"- scored_eligible_count: `{summary_counts['scored_eligible_count']}`",
-        f"- delivery_passed_count: `{summary_counts['delivery_passed_count']}`",
-        f"- unverified_or_diagnostic_rows: `{unverified_or_diag_row_count}`",
-        "",
-        "| eval_id | state | dev_score | delta_vs_t0 | delivery_ready | provenance_run_id |",
-        "| --- | --- | ---: | ---: | --- | --- |",
     ]
-    for erow in brief_verified_rows:
-        eid = str(erow["eval_id"])
-        st = str(erow["state"])
-        dstr = _format_num(float(erow["dev_score"])) if erow["score_finite"] else "none"
-        if erow["score_finite"] and t0_dev_score is not None and erow.get("ruler_id") == current_ruler_id:
-            delt_str = _format_signed_num(float(erow["dev_score"]) - t0_dev_score)
+
+    if not is_uncalibrated_or_diverged:
+        brief_lines.extend(
+            [
+                "## 已验证评测谱系",
+                f"- total_eval_rows: `{summary_counts['total_eval_rows']}`",
+                f"- scored_eligible_count: `{summary_counts['scored_eligible_count']}`",
+                f"- delivery_passed_count: `{summary_counts['delivery_passed_count']}`",
+                f"- unverified_or_diagnostic_rows: `{unverified_or_diag_row_count}`",
+                "",
+                "| eval_id | state | dev_score | delta_vs_t0 | delivery_ready | provenance_run_id |",
+                "| --- | --- | ---: | ---: | --- | --- |",
+            ]
+        )
+        for erow in brief_verified_rows:
+            eid = str(erow["eval_id"])
+            st = str(erow["state"])
+            dstr = _format_num(float(erow["dev_score"])) if erow["score_finite"] else "none"
+            if erow["score_finite"] and t0_dev_score is not None and erow.get("ruler_id") == current_ruler_id:
+                delt_str = _format_signed_num(float(erow["dev_score"]) - t0_dev_score)
+            else:
+                delt_str = "none"
+            deliv_str = "true" if erow["delivery_passed"] else "false"
+            prov_str = str(erow.get("provenance_run_id") or "unverified")
+            brief_lines.append(f"| `{eid}` | `{st}` | {dstr} | {delt_str} | `{deliv_str}` | `{prov_str}` |")
+    else:
+        if local_vs_lb_divergence:
+            eval_heading = "## 未校准本地评测记录（存在内外榜分歧）"
+            cal_status = "diverged_local_vs_external"
+        elif public_lb_comparison_status == "inconclusive":
+            eval_heading = "## 未校准本地评测记录（外榜差异在噪声带内：inconclusive）"
+            cal_status = "inconclusive"
         else:
-            delt_str = "none"
-        deliv_str = "true" if erow["delivery_passed"] else "false"
-        prov_str = str(erow.get("provenance_run_id") or "unverified")
-        brief_lines.append(f"| `{eid}` | `{st}` | {dstr} | {delt_str} | `{deliv_str}` | `{prov_str}` |")
+            eval_heading = "## 未校准本地评测记录（未通过晋升核验）"
+            cal_status = "uncalibrated_not_promoted"
+
+        brief_lines.extend(
+            [
+                eval_heading,
+                f"- calibration_status: `{cal_status}`",
+                f"- total_eval_rows: `{summary_counts['total_eval_rows']}`",
+                f"- scored_eligible_count: `{summary_counts['scored_eligible_count']}`",
+                f"- delivery_passed_count: `{summary_counts['delivery_passed_count']}`",
+                f"- unverified_or_diagnostic_rows: `{unverified_or_diag_row_count}`",
+                "",
+                "| eval_id | state | local_dev_score | seal_seat | external_receipt_score | delivery_ready | provenance_run_id |",
+                "| --- | --- | ---: | --- | ---: | --- | --- |",
+            ]
+        )
+        for erow in sorted(brief_verified_rows, key=lambda r: str(r["eval_id"])):
+            eid = str(erow["eval_id"])
+            st = str(erow["state"])
+            dstr = _format_num(float(erow["dev_score"])) if erow["score_finite"] else "none"
+            seat_str = "true" if eid in verified_seat_ids_brief else "false"
+            ext_str = _external_receipt_display_for_eval(eid)
+            deliv_str = "true" if erow["delivery_passed"] else "false"
+            prov_str = str(erow.get("provenance_run_id") or "unverified")
+            brief_lines.append(
+                f"| `{eid}` | `{st}` | {dstr} | `{seat_str}` | `{ext_str}` | `{deliv_str}` | `{prov_str}` |"
+            )
 
     brief_lines.extend(["", "## 交付与封箱状态"])
     if task == "kaggle":
         wlb_str = _format_num(kaggle_verified_winner_lb) if kaggle_verified_winner_lb is not None else "unverified_pending"
-        expected_bindings["winner_public_lb_score"] = wlb_str
-        brief_lines.extend(
-            [
-                f"- authoritative_ok: `{str(bool(receipt.get('authoritative_ok'))).lower()}`",
-                f"- seats_verified: `{receipt.get('seats_verified_count', 0)}` / `{receipt.get('seats_total_count', 0)}`",
-                f"- submissions_verified: `{receipt.get('submissions_verified_count', 0)}` / `{receipt.get('submissions_total_count', 0)}`",
-                f"- winner_id: `{receipt.get('winner_id') or 'none'}`",
-                f"- winner_public_lb_score: `{wlb_str}`",
-            ]
-        )
+        if not is_uncalibrated_or_diverged:
+            expected_bindings["winner_public_lb_score"] = wlb_str
+            brief_lines.extend(
+                [
+                    f"- authoritative_ok: `{str(bool(receipt.get('authoritative_ok'))).lower()}`",
+                    f"- seats_verified: `{receipt.get('seats_verified_count', 0)}` / `{receipt.get('seats_total_count', 0)}`",
+                    f"- submissions_verified: `{receipt.get('submissions_verified_count', 0)}` / `{receipt.get('submissions_total_count', 0)}`",
+                    f"- winner_id: `{receipt.get('winner_id') or 'none'}`",
+                    f"- winner_public_lb_score: `{wlb_str}`",
+                ]
+            )
+        else:
+            prior_lb_str = (
+                _format_num(float(prior_t0_lb_match["public_lb_score"]))
+                if prior_t0_lb_match is not None and _is_number(prior_t0_lb_match.get("public_lb_score"))
+                else "none"
+            )
+            expected_bindings["closeout_external_lb_score"] = wlb_str
+            brief_lines.extend(
+                [
+                    f"- authoritative_ok: `{str(bool(receipt.get('authoritative_ok'))).lower()}`",
+                    f"- seats_verified: `{receipt.get('seats_verified_count', 0)}` / `{receipt.get('seats_total_count', 0)}`",
+                    f"- submissions_verified: `{receipt.get('submissions_verified_count', 0)}` / `{receipt.get('submissions_total_count', 0)}`",
+                    f"- closeout_candidate_id: `{receipt.get('winner_id') or 'none'}`",
+                    f"- closeout_external_lb_score: `{wlb_str}`",
+                    f"- prior_t0_external_lb_score: `{prior_lb_str}`",
+                    f"- external_lb_comparison_status: `{public_lb_comparison_status or 'uncalibrated'}`",
+                ]
+            )
     elif task == "darvin":
         sdev_str = _format_num(float(receipt["seal_dev_score"])) if _is_number(receipt.get("seal_dev_score")) else "none"
         expected_bindings["seal_dev_score"] = sdev_str
@@ -2393,20 +2593,41 @@ def run_u_local(
         f"- ruler: `{current_ruler_id}`",
         f"- root_t0: `{t0_id}` (dev_score=`{_format_num(t0_dev_score) if t0_dev_score is not None else 'none'}`)",
         "",
-        "## 已验证节点",
     ]
-    for erow in scored_rows_sorted:
-        eid = str(erow["eval_id"])
-        rank = scored_ranking[eid]
-        dv = _format_num(float(erow["dev_score"]))
-        host_only_tree_lines.append(
-            f"- rank={rank} `{eid}` dev_score={dv} delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
-            f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
-        )
-    if not scored_rows_sorted:
-        host_only_tree_lines.append("- （无已验证评分候选）")
-
-    tree_allowed_numbers = [*allowed_numbers, *list(scored_ranking.values())]
+    if not is_uncalibrated_or_diverged:
+        host_only_tree_lines.append("## 已验证节点")
+        for erow in scored_rows_sorted:
+            eid = str(erow["eval_id"])
+            rank = scored_ranking[eid]
+            dv = _format_num(float(erow["dev_score"]))
+            host_only_tree_lines.append(
+                f"- rank={rank} `{eid}` dev_score={dv} delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
+                f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
+            )
+        if not scored_rows_sorted:
+            host_only_tree_lines.append("- （无已验证评分候选）")
+        tree_allowed_numbers = [*allowed_numbers, *list(scored_ranking.values())]
+    else:
+        if local_vs_lb_divergence:
+            tree_nodes_heading = "## 未校准候选记录（存在内外榜分歧，撤除本地名次）"
+        elif public_lb_comparison_status == "inconclusive":
+            tree_nodes_heading = "## 未校准候选记录（外榜差异在噪声带内：inconclusive，不排定名次）"
+        else:
+            tree_nodes_heading = "## 未校准候选记录（未通过晋升核验，撤除本地名次）"
+        host_only_tree_lines.append(tree_nodes_heading)
+        for erow in sorted(scored_rows_sorted, key=lambda r: str(r["eval_id"])):
+            eid = str(erow["eval_id"])
+            dv = _format_num(float(erow["dev_score"]))
+            seat_str = "true" if eid in verified_seat_ids_brief else "false"
+            ext_str = _external_receipt_display_for_eval(eid)
+            host_only_tree_lines.append(
+                f"- `{eid}` local_dev_score={dv} seal_seat={seat_str} external_receipt_score={ext_str} "
+                f"delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
+                f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
+            )
+        if not scored_rows_sorted:
+            host_only_tree_lines.append("- （无本地评分候选）")
+        tree_allowed_numbers = list(allowed_numbers)
 
     def _render_and_verify_docs(active_tm: dict[str, Any] | None, active_idents: list[str]) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
         b_lines = list(host_only_brief_lines)
@@ -2513,6 +2734,7 @@ def run_u_local(
         "min_effect": min_effect,
         "epsilon_dev": eps,
         "effective_threshold": effective_threshold,
+        "external_noise_band": external_noise_band,
         "semantic_ruler_id": current_ruler_id,
         "source_judge_digest": source_judge_digest,
         "prior_t0": {
@@ -2672,6 +2894,7 @@ def run_u_local(
         "t0_promotion_reason": promotion_reason,
         "public_lb_comparison_status": public_lb_comparison_status,
         "local_vs_lb_divergence": local_vs_lb_divergence,
+        "external_receipt_digest": external_receipt_fp["digest"],
         "finish_anchor_diagnostic_written": finish_anchor_doc is not None,
         "artifacts_written": artifacts_written,
     }

@@ -49,6 +49,7 @@ from .common import (
     extract_darvin_judge_config,
     file_lock,
     infer_lane,
+    paths_overlap,
     read_json_object,
     sha256_file,
     validate_lane,
@@ -58,12 +59,14 @@ from .common import (
 )
 from .note_synthesizer import resolve_llm_runtime_config
 from .pipeline import build_stage_b_pipeline
-from .receipts import resolve_resumed_from_chain
+from .receipts import inspect_run_receipts, resolve_resumed_from_chain
 from .redactor import (
     ChainRedactionContext,
     IndependentByteEntropyScanner,
     RuleStructuredScanner,
 )
+from .rulers import backtrack_run_eval_rulers
+from .schemas import RULER_ALERT_SCHEMA_VERSION, validate_ruler_alert
 from .sidecar import (
     ARCHIVE_SCHEMA_VERSION,
     RESERVED_ARCHIVE_FILENAME,
@@ -77,7 +80,7 @@ from .sidecar import (
     discover_runs,
     run_sidecar_archive,
 )
-from .u_local import run_u_local
+from .u_local import compute_external_receipt_fingerprint, run_u_local
 
 HOUSEKEEPER_STATUS_SCHEMA_VERSION = "stage-b-housekeeper-status-v1"
 CLEANUP_AUDIT_SCHEMA_VERSION = "stage-b-cleanup-audit-v1"
@@ -490,12 +493,19 @@ def discover_active_protected_run_ids(
             else:
                 _add_protect(rid, "missing_complete_sealed_receipts")
 
+    all_active_mount_sources: set[str] = set()
+    for mset in mounts_by_host.values():
+        if mset:
+            all_active_mount_sources.update(mset)
+
     return {
         "protected_run_ids": protected,
         "protection_reasons": {k: reasons[k] for k in sorted(reasons)},
         "probed_worker_hosts": hosts_to_probe,
         "unreachable_worker_hosts": sorted(unreachable_hosts),
         "active_process_run_ids": sorted(proc_rids),
+        "_active_cmdlines": list(cmdlines),
+        "_active_mount_sources": all_active_mount_sources,
     }
 
 
@@ -1376,6 +1386,455 @@ def evaluate_and_run_7day_cleanup(
     }
 
 
+def compute_ruler_alert_id(
+    lane: str,
+    task: str,
+    run_id: str,
+    ruler_id: str,
+    reason: str,
+) -> str:
+    """Deterministic alert_id matching `ra-<16hex>` for idempotent deduplication."""
+    raw = f"{lane}:{task}:{run_id}:{ruler_id}:{reason}".encode("utf-8")
+    return "ra-" + hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _resolve_alert_lane_and_task(
+    judge_doc: dict[str, Any],
+    housekeeper_lane: str,
+) -> tuple[str, str]:
+    task = str(judge_doc.get("task") or "").strip()
+    if housekeeper_lane == "research_dev" or task == "rsi_research":
+        rcfg = judge_doc.get("research") if isinstance(judge_doc.get("research"), dict) else {}
+        slug = str(rcfg.get("slug") or "rsi_research").strip() or "rsi_research"
+        return "research", slug
+    if task == "kaggle":
+        kcfg = judge_doc.get("kaggle") if isinstance(judge_doc.get("kaggle"), dict) else {}
+        slug = str(kcfg.get("competition") or "kaggle").strip() or "kaggle"
+        return "kaggle", slug
+    if task == "darvin":
+        dcfg = extract_darvin_judge_config(judge_doc)
+        slug = (
+            str(dcfg.get("slug") or dcfg.get("subnet_id") or dcfg.get("competition") or dcfg.get("problem_id") or "darvin")
+            .strip()
+            or "darvin"
+        )
+        return "darvin", slug
+    return task or housekeeper_lane, task or "unknown"
+
+
+def emit_ruler_alert(
+    *,
+    alerts_dir: Path,
+    lane: str,
+    task: str,
+    run_id: str,
+    ruler_id: str,
+    ruler_sha256: str | None,
+    reason: str,
+    summary: str,
+    evidence: dict[str, Any],
+    dry_run: bool = False,
+    confined_root: Path | None = None,
+) -> dict[str, Any]:
+    """Emit standardized `ruler-alert-v1` JSON atomically (0700/0600), idempotently, with Rule 0 research protection."""
+    alert_id = compute_ruler_alert_id(lane, task, run_id, ruler_id, reason)
+
+    # Rule 0 guard: research lane MUST NEVER emit into live E-Agent alerts queue!
+    if lane in ("research", "research_dev") or task == "rsi_research":
+        return {
+            "alert_id": alert_id,
+            "run_id": run_id,
+            "reason": reason,
+            "written": False,
+            "action": "suppressed_rule0_research_lane",
+        }
+
+    alerts_dir = Path(alerts_dir)
+    if confined_root is not None and paths_overlap(alerts_dir, DEFAULT_RESEARCH_LAKE_ROOT):
+        return {
+            "alert_id": alert_id,
+            "run_id": run_id,
+            "reason": reason,
+            "written": False,
+            "action": "suppressed_cross_lane_alerts_dir",
+        }
+
+    norm_sha = ruler_sha256 if isinstance(ruler_sha256, str) and len(ruler_sha256) == 64 else None
+    alert_doc: dict[str, Any] = {
+        "schema_version": RULER_ALERT_SCHEMA_VERSION,
+        "alert_id": alert_id,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "lane": lane,
+        "task": task,
+        "run_id": run_id,
+        "ruler_id": ruler_id,
+        "ruler_sha256": norm_sha,
+        "reason": reason,
+        "status": "open",
+        "summary": summary[:400],
+        "evidence": {
+            "t0_promotion_path": evidence.get("t0_promotion_path"),
+            "eval_receipts_paths": list(evidence.get("eval_receipts_paths") or []),
+            "external_lb_anchors": list(evidence.get("external_lb_anchors") or []),
+            "candidate_artifacts_root": evidence.get("candidate_artifacts_root"),
+        },
+    }
+    schema_errs = validate_ruler_alert(alert_doc)
+    if schema_errs:
+        raise ValueError(f"ruler_alert_schema_validation_failed: {schema_errs}")
+
+    alert_path = alerts_dir / f"{alert_id}.json"
+    if alert_path.is_file() and not alert_path.is_symlink():
+        try:
+            existing = read_json_object(alert_path)
+            existing_status = str(existing.get("status") or "").strip()
+        except Exception:
+            existing_status = ""
+        if existing_status and existing_status != "open":
+            return {
+                "alert_id": alert_id,
+                "run_id": run_id,
+                "reason": reason,
+                "written": False,
+                "action": "preserved_non_open_status",
+                "existing_status": existing_status,
+            }
+        return {
+            "alert_id": alert_id,
+            "run_id": run_id,
+            "reason": reason,
+            "written": False,
+            "action": "already_open_idempotent",
+            "existing_status": "open",
+        }
+
+    if dry_run:
+        return {
+            "alert_id": alert_id,
+            "run_id": run_id,
+            "reason": reason,
+            "written": False,
+            "action": "would_emit_alert",
+        }
+
+    ensure_private_dir(alerts_dir, confined_root=confined_root)
+    atomic_write_json(alert_path, alert_doc, mode=0o600, confined_root=alerts_dir)
+    return {
+        "alert_id": alert_id,
+        "run_id": run_id,
+        "reason": reason,
+        "written": True,
+        "action": "emitted",
+    }
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def evaluate_and_emit_ruler_alerts_for_run(
+    run_id: str,
+    *,
+    housekeeper_lane: str,
+    state_root: Path,
+    u_local_dir: Path,
+    alerts_dir: Path,
+    confined_root: Path | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Inspect a sealed run's T0_PROMOTION, receipts, and eval rows; emit standard `ruler_alert.json` on anomalies."""
+    state_dir = Path(state_root) / run_id
+    host_dir = state_dir / "host"
+    try:
+        run_doc = read_json_object(state_dir / "RUN.json")
+        judge_doc = read_json_object(state_dir / "JUDGE.json")
+    except Exception:
+        return []
+
+    alert_lane, alert_task = _resolve_alert_lane_and_task(judge_doc, housekeeper_lane)
+    t0p_path = Path(u_local_dir) / "T0_PROMOTION.json"
+    t0_promo: dict[str, Any] | None = None
+    if t0p_path.is_file() and not t0p_path.is_symlink():
+        try:
+            t0_promo = read_json_object(t0p_path)
+        except Exception:
+            t0_promo = None
+
+    try:
+        receipt = inspect_run_receipts(run_id, state_root=state_root)
+    except Exception:
+        receipt = {}
+    try:
+        ruler_rep = backtrack_run_eval_rulers(run_id, state_root=state_root)
+    except Exception:
+        ruler_rep = {"rows": [], "current_ruler_id": None, "current_source_judge_digest": None}
+
+    ruler_id = str(
+        (t0_promo or {}).get("semantic_ruler_id")
+        or ruler_rep.get("current_ruler_id")
+        or f"ruler-unknown-{run_id}"
+    )
+    raw_sha = (t0_promo or {}).get("source_judge_digest") or ruler_rep.get("current_source_judge_digest")
+    ruler_sha256 = raw_sha if isinstance(raw_sha, str) and len(raw_sha) == 64 else None
+
+    rows = list(ruler_rep.get("rows") or [])
+    eval_dev_by_id: dict[str, float] = {}
+    for r in rows:
+        eid = str(r.get("eval_id") or "")
+        if eid and r.get("score_finite") and _is_finite_num(r.get("dev_score")):
+            eval_dev_by_id[eid] = float(r["dev_score"])
+
+    # Collect objective external LB / online anchors
+    anchors_by_eid: dict[str, dict[str, Any]] = {}
+    if isinstance(t0_promo, dict):
+        prior_t0 = t0_promo.get("prior_t0")
+        if (
+            isinstance(prior_t0, dict)
+            and isinstance(prior_t0.get("id"), str)
+            and prior_t0["id"]
+            and _is_finite_num(prior_t0.get("dev_score"))
+            and _is_finite_num(prior_t0.get("public_lb_score"))
+        ):
+            anchors_by_eid[prior_t0["id"]] = {
+                "eval_id": prior_t0["id"],
+                "dev_score": float(prior_t0["dev_score"]),
+                "external_score": float(prior_t0["public_lb_score"]),
+            }
+        pc = t0_promo.get("promoted_candidate")
+        if isinstance(pc, dict) and isinstance(pc.get("candidate_id"), str) and pc["candidate_id"]:
+            ext_val = pc.get("public_lb_score") if _is_finite_num(pc.get("public_lb_score")) else pc.get("online_score")
+            if _is_finite_num(pc.get("dev_score")) and _is_finite_num(ext_val):
+                anchors_by_eid[pc["candidate_id"]] = {
+                    "eval_id": pc["candidate_id"],
+                    "dev_score": float(pc["dev_score"]),
+                    "external_score": float(ext_val),
+                }
+    for sub in receipt.get("submissions_checked") or []:
+        if (
+            isinstance(sub, dict)
+            and sub.get("artifact_verified") is True
+            and isinstance(sub.get("candidate_id"), str)
+            and sub["candidate_id"] in eval_dev_by_id
+            and _is_finite_num(sub.get("public_score"))
+        ):
+            cid = sub["candidate_id"]
+            anchors_by_eid.setdefault(
+                cid,
+                {
+                    "eval_id": cid,
+                    "dev_score": eval_dev_by_id[cid],
+                    "external_score": float(sub["public_score"]),
+                },
+            )
+
+    eval_receipts_paths: list[str] = []
+    for fname in ("FINAL_CLOSEOUT.json", "DELIVERY.json", "SEAL.json", "RESULT.json", "online_receipt.json"):
+        fp = host_dir / fname
+        if fp.is_file() and not fp.is_symlink():
+            eval_receipts_paths.append(str(fp.resolve()))
+    for eid in sorted(anchors_by_eid):
+        ep = host_dir / "eval" / f"{eid}.json"
+        if ep.is_file() and not ep.is_symlink():
+            eval_receipts_paths.append(str(ep.resolve()))
+
+    prom_root = host_dir / "promoted"
+    evidence: dict[str, Any] = {
+        "t0_promotion_path": str(t0p_path.resolve()) if t0p_path.is_file() and not t0p_path.is_symlink() else None,
+        "eval_receipts_paths": sorted(set(eval_receipts_paths)),
+        "external_lb_anchors": [anchors_by_eid[k] for k in sorted(anchors_by_eid)],
+        "candidate_artifacts_root": str(prom_root.resolve()) if prom_root.is_dir() and not prom_root.is_symlink() else None,
+    }
+
+    triggered: list[tuple[str, str]] = []
+
+    # 1) local_vs_lb_divergence
+    if isinstance(t0_promo, dict):
+        pc = t0_promo.get("promoted_candidate")
+        if t0_promo.get("local_vs_lb_divergence") is True or (
+            isinstance(pc, dict) and pc.get("local_vs_lb_divergence") is True
+        ):
+            dl = pc.get("delta_vs_t0") if isinstance(pc, dict) else None
+            dlb = pc.get("delta_public_lb_vs_t0") if isinstance(pc, dict) else None
+            dl_s = f"{float(dl):+.6f}" if _is_finite_num(dl) else "n/a"
+            dlb_s = f"{float(dlb):+.6f}" if _is_finite_num(dlb) else "n/a"
+            triggered.append(
+                (
+                    "local_vs_lb_divergence",
+                    f"Run {run_id}: local dev delta ({dl_s}) diverged from verified external LB delta ({dlb_s}) under ruler {ruler_id[:20]}.",
+                )
+            )
+
+    # 2) trajectory_receipt_divergence
+    traj_divs = (receipt.get("trajectory_receipt") or {}).get("divergences")
+    if isinstance(traj_divs, list) and len(traj_divs) > 0:
+        triggered.append(
+            (
+                "trajectory_receipt_divergence",
+                f"Run {run_id}: workspace trajectory receipt diverged from authoritative host SEAL/FINAL_CLOSEOUT ({len(traj_divs)} discrepancy entries).",
+            )
+        )
+
+    # 3) zero_score_anomaly
+    t0_info = run_doc.get("t0") if isinstance(run_doc.get("t0"), dict) else {}
+    t0_id = str(t0_info.get("id") or "")
+    t0_dev = float(t0_info["dev_score"]) if _is_finite_num(t0_info.get("dev_score")) else None
+    scored_non_t0 = [
+        r
+        for r in rows
+        if r.get("eval_id_verified")
+        and r.get("state") == "scored"
+        and r.get("score_finite")
+        and _is_finite_num(r.get("dev_score"))
+        and str(r.get("eval_id")) != t0_id
+    ]
+    zero_dev_anomaly = bool(
+        scored_non_t0
+        and t0_dev is not None
+        and abs(t0_dev) > 1e-12
+        and all(abs(float(r["dev_score"])) <= 1e-12 for r in scored_non_t0)
+    )
+    zero_ext_anomaly = False
+    if isinstance(t0_promo, dict):
+        prior_lb = (t0_promo.get("prior_t0") or {}).get("public_lb_score")
+        pc = t0_promo.get("promoted_candidate") or {}
+        cur_lb = pc.get("public_lb_score")
+        if _is_finite_num(prior_lb) and abs(float(prior_lb)) > 1e-12 and _is_finite_num(cur_lb) and abs(float(cur_lb)) <= 1e-12:
+            zero_ext_anomaly = True
+    if zero_dev_anomaly or zero_ext_anomaly:
+        triggered.append(
+            (
+                "zero_score_anomaly",
+                f"Run {run_id}: anomalous zero score detected against non-zero baseline (zero_dev={zero_dev_anomaly}, zero_external={zero_ext_anomaly}).",
+            )
+        )
+
+    # 4) distribution_collapse (>=3 distinct-artifact scored candidates with identical dev_score)
+    distinct_art_scores: dict[str, float] = {}
+    for r in rows:
+        if r.get("eval_id_verified") and r.get("state") == "scored" and r.get("score_finite") and _is_finite_num(r.get("dev_score")):
+            asha = str(r.get("artifact_sha") or "")
+            if asha and asha not in distinct_art_scores:
+                distinct_art_scores[asha] = float(r["dev_score"])
+    if len(distinct_art_scores) >= 3:
+        vals = list(distinct_art_scores.values())
+        if (max(vals) - min(vals)) <= 1e-12:
+            triggered.append(
+                (
+                    "distribution_collapse",
+                    f"Run {run_id}: {len(distinct_art_scores)} distinct artifacts collapsed to identical dev_score={vals[0]:.6f}.",
+                )
+            )
+
+    results: list[dict[str, Any]] = []
+    for reason, summary in triggered:
+        res = emit_ruler_alert(
+            alerts_dir=alerts_dir,
+            lane=alert_lane,
+            task=alert_task,
+            run_id=run_id,
+            ruler_id=ruler_id,
+            ruler_sha256=ruler_sha256,
+            reason=reason,
+            summary=summary,
+            evidence=evidence,
+            dry_run=dry_run,
+            confined_root=confined_root,
+        )
+        results.append(res)
+    return results
+
+
+def _needs_late_receipt_reprojection(
+    target_u_dir: Path,
+    *,
+    state_dir: Path,
+    run_doc: dict[str, Any],
+    judge_doc: dict[str, Any],
+) -> tuple[bool, str]:
+    """Return (needs_reproject, current_receipt_digest) when a sealed run receives newer external receipts."""
+    fp = compute_external_receipt_fingerprint(state_dir, run_doc, judge_doc)
+    u_report_path = Path(target_u_dir) / "U_REPORT.json"
+    if not u_report_path.is_file() or u_report_path.is_symlink():
+        return False, fp["digest"]
+    try:
+        urep = read_json_object(u_report_path)
+    except Exception:
+        return False, fp["digest"]
+
+    recorded_digest = urep.get("external_receipt_digest")
+    if isinstance(recorded_digest, str) and len(recorded_digest) == 64:
+        return (fp["digest"] != recorded_digest), fp["digest"]
+
+    # Backwards-compatible fallback for pre-Item-193 U_REPORT.json without external_receipt_digest
+    try:
+        u_mtime = u_report_path.stat().st_mtime
+    except OSError:
+        return False, fp["digest"]
+    return (fp["max_mtime_epoch"] > u_mtime + 1.0), fp["digest"]
+
+
+def _is_u_local_dir_referenced_by_active_run(
+    run_id: str,
+    target_u_dir: Path,
+    *,
+    state_root: Path,
+    protected_ids: set[str],
+    active_cmdlines: list[str],
+    active_mount_sources: set[str],
+) -> bool:
+    """Detect whether any active running round mounts or references `target_u_dir` as its input snapshot."""
+    target_norm = os.path.normpath(str(target_u_dir))
+    target_prefix = target_norm.rstrip("/") + "/"
+    rel_marker = f"u_local/{run_id}"
+
+    for cmd in active_cmdlines:
+        if target_norm in cmd or rel_marker in cmd:
+            return True
+
+    if _mount_overlaps_path(active_mount_sources, target_norm):
+        return True
+
+    def _path_matches(val: Any) -> bool:
+        if not isinstance(val, str) or not val.strip():
+            return False
+        pn = os.path.normpath(val.strip())
+        return pn == target_norm or pn.startswith(target_prefix) or target_norm.startswith(pn.rstrip("/") + "/")
+
+    for active_rid in protected_ids:
+        if active_rid == run_id:
+            continue
+        adir = Path(state_root) / active_rid
+        for fname in ("JUDGE.json", "RUN.json"):
+            fp = adir / fname
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            try:
+                doc = read_json_object(fp)
+            except Exception:
+                continue
+            if fname == "JUDGE.json":
+                for sec_key in ("kaggle", "darvin", "research"):
+                    sec = doc.get(sec_key)
+                    if isinstance(sec, dict) and isinstance(sec.get("readonly"), dict):
+                        if any(_path_matches(v) for v in sec["readonly"].values()):
+                            return True
+                if isinstance(doc.get("readonly"), dict):
+                    if any(_path_matches(v) for v in doc["readonly"].values()):
+                        return True
+            else:
+                rf = doc.get("resumed_from")
+                if isinstance(rf, dict) and str(rf.get("prior_run_id") or "") == run_id:
+                    return True
+                for key in ("prior_u_local_dir", "u_local_dir", "tree_path", "brief_path"):
+                    if _path_matches(doc.get(key)):
+                        return True
+                if isinstance(doc.get("readonly"), dict):
+                    if any(_path_matches(v) for v in doc["readonly"].values()):
+                        return True
+
+    return False
+
+
 def run_housekeeper_tick(
     *,
     lane: str = "live",
@@ -1479,11 +1938,15 @@ def run_housekeeper_tick(
             if r.lane == lane
         ]
 
-        # Step 3: Scheme A U-Local for sealed runs missing or needing Scheme A update
+        # Step 3: Scheme A U-Local for sealed runs missing, needing Scheme A update, or receiving late external receipts
         eff_u_local_root = Path(u_local_root) if u_local_root is not None else (lake_root / "stage_b/u_local")
         u_local_runs_processed: list[dict[str, Any]] = []
         u_local_runs_planned: list[dict[str, Any]] = []
         newly_updated_run_ids: list[str] = []
+        u_local_reprojected_count = 0
+        alert_candidate_dirs: list[tuple[str, Path]] = []
+        active_cmdlines: list[str] = list(prot_info.get("_active_cmdlines") or [])
+        active_mount_sources: set[str] = set(prot_info.get("_active_mount_sources") or ())
 
         if run_u_local_enabled:
             for rec in discovered:
@@ -1504,8 +1967,42 @@ def run_housekeeper_tick(
                     and (target_u_dir / "TECH_MEMORY.json").is_file()
                     and (target_u_dir / "readonly_notes_bundle/BUNDLE_MANIFEST.json").is_file()
                 )
+                is_reprojection = False
+                isolated_reprojection = False
+                effective_out_dir = target_u_dir
+                reproj_rev: str | None = None
+
                 if already_scheme_a:
-                    continue
+                    needs_reproj, receipt_digest = _needs_late_receipt_reprojection(
+                        target_u_dir,
+                        state_dir=state_dir,
+                        run_doc=rdoc,
+                        judge_doc=jdoc,
+                    )
+                    if not needs_reproj:
+                        alert_candidate_dirs.append((rec.run_id, target_u_dir))
+                        continue
+                    is_reprojection = True
+                    reproj_rev = f"rev_{receipt_digest[:12]}"
+                    if _is_u_local_dir_referenced_by_active_run(
+                        rec.run_id,
+                        target_u_dir,
+                        state_root=state_root,
+                        protected_ids=protected_ids,
+                        active_cmdlines=active_cmdlines,
+                        active_mount_sources=active_mount_sources,
+                    ):
+                        isolated_reprojection = True
+                        effective_out_dir = eff_u_local_root / "_reprojections" / rec.run_id / reproj_rev
+                        # Idempotent check: skip if this exact isolated revision was already projected!
+                        iso_rep_p = effective_out_dir / "U_REPORT.json"
+                        if iso_rep_p.is_file() and not iso_rep_p.is_symlink():
+                            try:
+                                if read_json_object(iso_rep_p).get("external_receipt_digest") == receipt_digest:
+                                    alert_candidate_dirs.append((rec.run_id, effective_out_dir))
+                                    continue
+                            except Exception:
+                                pass
 
                 prior_dir = find_prior_u_local_dir(
                     rec.run_id,
@@ -1515,13 +2012,24 @@ def run_housekeeper_tick(
                 )
                 prior_rid = prior_dir.name if prior_dir is not None else None
                 if dry_run:
-                    u_local_runs_planned.append(
-                        {
-                            "run_id": rec.run_id,
-                            "prior_run_id": prior_rid,
-                            "action": "would_run_scheme_a_u_local",
-                        }
-                    )
+                    if is_reprojection:
+                        action_label = (
+                            "would_reproject_late_receipt_isolated"
+                            if isolated_reprojection
+                            else "would_reproject_late_receipt"
+                        )
+                    else:
+                        action_label = "would_run_scheme_a_u_local"
+                    plan_entry: dict[str, Any] = {
+                        "run_id": rec.run_id,
+                        "prior_run_id": prior_rid,
+                        "action": action_label,
+                    }
+                    if reproj_rev is not None:
+                        plan_entry["reprojection_rev"] = reproj_rev
+                    u_local_runs_planned.append(plan_entry)
+                    if already_scheme_a:
+                        alert_candidate_dirs.append((rec.run_id, target_u_dir))
                     continue
 
                 try:
@@ -1532,7 +2040,7 @@ def run_housekeeper_tick(
                     )
                     urep = run_u_local(
                         rec.run_id,
-                        output_dir=target_u_dir,
+                        output_dir=effective_out_dir,
                         state_root=state_root,
                         expected_lane=lane,
                         tech_memory_mode=tech_memory_mode,
@@ -1542,16 +2050,22 @@ def run_housekeeper_tick(
                         prior_u_local_dir=prior_dir,
                         allowed_prior_roots=(eff_u_local_root,),
                     )
-                    u_local_runs_processed.append(
-                        {
-                            "run_id": rec.run_id,
-                            "status": urep.get("status"),
-                            "prior_run_id": prior_rid,
-                            "t0_promotion_action": urep.get("t0_promotion_action"),
-                        }
-                    )
+                    proc_entry: dict[str, Any] = {
+                        "run_id": rec.run_id,
+                        "status": urep.get("status"),
+                        "prior_run_id": prior_rid,
+                        "t0_promotion_action": urep.get("t0_promotion_action"),
+                        "reprojected": is_reprojection,
+                        "isolated_reprojection": isolated_reprojection,
+                    }
+                    if reproj_rev is not None:
+                        proc_entry["reprojection_rev"] = reproj_rev
+                    u_local_runs_processed.append(proc_entry)
                     if urep.get("status") in ("ok", "degraded"):
                         newly_updated_run_ids.append(rec.run_id)
+                        if is_reprojection:
+                            u_local_reprojected_count += 1
+                        alert_candidate_dirs.append((rec.run_id, effective_out_dir))
                     else:
                         errors.append(
                             {
@@ -1562,6 +2076,43 @@ def run_housekeeper_tick(
                         )
                 except Exception:
                     errors.append({"stage": "u_local", "run_id": rec.run_id, "error_code": "u_local_exception"})
+
+        # Step 3b: Emit standardized `ruler_alert.json` for Step 2 E-Agent (idempotent, Rule 0 safe)
+        alerts_dir = lake_root / "alerts"
+        ruler_alerts_summary: list[dict[str, Any]] = []
+        ruler_alerts_emitted = 0
+        ruler_alerts_skipped_existing = 0
+        ruler_alerts_suppressed_rule0 = 0
+        for a_rid, a_u_dir in alert_candidate_dirs:
+            try:
+                emitted_list = evaluate_and_emit_ruler_alerts_for_run(
+                    a_rid,
+                    housekeeper_lane=lane,
+                    state_root=state_root,
+                    u_local_dir=a_u_dir,
+                    alerts_dir=alerts_dir,
+                    confined_root=lake_root,
+                    dry_run=dry_run,
+                )
+            except Exception:
+                errors.append({"stage": "ruler_alerts", "run_id": a_rid, "error_code": "ruler_alert_exception"})
+                continue
+            for item in emitted_list:
+                act = str(item.get("action") or "")
+                if act == "emitted":
+                    ruler_alerts_emitted += 1
+                elif act in ("already_open_idempotent", "preserved_non_open_status"):
+                    ruler_alerts_skipped_existing += 1
+                elif act in ("suppressed_rule0_research_lane", "suppressed_cross_lane_alerts_dir"):
+                    ruler_alerts_suppressed_rule0 += 1
+                ruler_alerts_summary.append(
+                    {
+                        "alert_id": item.get("alert_id"),
+                        "run_id": item.get("run_id"),
+                        "reason": item.get("reason"),
+                        "action": act,
+                    }
+                )
 
         # Step 4: Optional incremental build-stage-b ONLY when newly archived or newly u-local processed sealed runs exist
         newly_rescued_jobs = int(rescue_manifest["totals"].get("archived_ok", 0))
@@ -1633,8 +2184,13 @@ def run_housekeeper_tick(
             "newly_rescued_jobs": newly_rescued_jobs,
             "u_local_processed_count": len(u_local_runs_processed),
             "u_local_processed": u_local_runs_processed,
+            "u_local_reprojected_count": u_local_reprojected_count,
             "u_local_planned_count": len(u_local_runs_planned),
             "u_local_planned": u_local_runs_planned,
+            "ruler_alerts_emitted_count": ruler_alerts_emitted,
+            "ruler_alerts_skipped_existing_count": ruler_alerts_skipped_existing,
+            "ruler_alerts_suppressed_rule0_count": ruler_alerts_suppressed_rule0,
+            "ruler_alerts": ruler_alerts_summary,
             "stage_b_triggered": stage_b_triggered,
             "stage_b_summary": stage_b_result_summary,
             "cleanup_summary": cleanup_summary,

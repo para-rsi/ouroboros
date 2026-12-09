@@ -15,13 +15,15 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import hashlib
 import math
 import re
-from typing import Any
+from typing import Any, Iterable
 
 from .common import VALID_LANES
 
 L2_SCHEMA_VERSION = "v1"
+RULER_ALERT_SCHEMA_VERSION = "ruler-alert-v1"
 
 MIN_DISJOINT_EVIDENCE_UNITS_FOR_RM = 30
 MIN_INTER_RATER_KAPPA_FOR_RM = 0.6
@@ -32,9 +34,24 @@ _L1_LANE_REF_RE = re.compile(r"^ev:l1/(live|research_dev)/[a-z0-9][a-z0-9/_.-]{1
 _FORK_PREFIX_REF_RE = re.compile(r"^ev:l1/(live|research_dev)/[a-z0-9][a-z0-9/_.-]{1,120}/event_[0-9]+$")
 _OBS_LANE_REF_RE = re.compile(r"^ev:obs/(live|research_dev)/[a-z0-9][a-z0-9/_.-]{1,140}$")
 _RULER_ID_RE = re.compile(r"^ruler-v\d+-[0-9a-f]{64}$")
+_ALERT_ID_RE = re.compile(r"^ra-[0-9a-f]{16}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 VALID_SPLITS: frozenset[str] = frozenset({"train", "valid", "test"})
 VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "toolResult", "custom_message"})
+EVAL_PAIR_ELIGIBILITY_STATUS_ENUM: frozenset[str] = frozenset(
+    {"active", "quarantined", "stale_ruler_invalidated"}
+)
+RULER_STATUS_ENUM: frozenset[str] = frozenset({"active", "stale_ruler_invalidated"})
+RULER_ALERT_REASON_ENUM: frozenset[str] = frozenset(
+    {
+        "local_vs_lb_divergence",
+        "trajectory_receipt_divergence",
+        "zero_score_anomaly",
+        "distribution_collapse",
+    }
+)
+RULER_ALERT_STATUS_ENUM: frozenset[str] = frozenset({"open", "proposed", "resolved", "dismissed"})
 
 MECHANISM_TAG_ENUM: frozenset[str] = frozenset(
     {
@@ -254,6 +271,8 @@ SFT_SAMPLE_SCHEMA_V1: dict[str, Any] = {
             "uniqueItems": True,
             "items": {"type": "string", "pattern": _EV_REF_RE.pattern},
         },
+        "ruler_status": {"enum": sorted(RULER_STATUS_ENUM)},
+        "stale_ruler_invalidated": {"type": "boolean"},
     },
 }
 
@@ -325,6 +344,10 @@ EVAL_PAIR_SCHEMA_V1: dict[str, Any] = {
             "uniqueItems": True,
             "items": {"type": "string", "pattern": _EV_REF_RE.pattern},
         },
+        "eligibility_status": {"enum": sorted(EVAL_PAIR_ELIGIBILITY_STATUS_ENUM)},
+        "quarantine_reason": {"type": "string", "minLength": 1, "maxLength": 240, "nullable": True},
+        "ruler_status": {"enum": sorted(RULER_STATUS_ENUM)},
+        "stale_ruler_invalidated": {"type": "boolean"},
     },
 }
 
@@ -363,6 +386,8 @@ OBSERVATION_LESSON_SINGLE_SCHEMA_V1: dict[str, Any] = {
         "effect_sign": {"enum": sorted(EFFECT_SIGN_ENUM)},
         "ev_ref": {"type": "string", "pattern": _OBS_LANE_REF_RE.pattern},
         "sanitized_single_domain_note": {"type": "string", "maxLength": 300},
+        "ruler_status": {"enum": sorted(RULER_STATUS_ENUM)},
+        "stale_ruler_invalidated": {"type": "boolean"},
     },
 }
 
@@ -429,6 +454,71 @@ UNVERIFIED_HYPOTHESIS_SCHEMA_V1: dict[str, Any] = {
     },
 }
 
+RULER_ALERT_SCHEMA_V1: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ruler_alert",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema_version",
+        "alert_id",
+        "created_at",
+        "lane",
+        "task",
+        "run_id",
+        "ruler_id",
+        "ruler_sha256",
+        "reason",
+        "status",
+        "summary",
+        "evidence",
+    ],
+    "properties": {
+        "schema_version": {"const": RULER_ALERT_SCHEMA_VERSION},
+        "alert_id": {"type": "string", "pattern": _ALERT_ID_RE.pattern},
+        "created_at": {"type": "string", "minLength": 10, "maxLength": 64},
+        "lane": {"type": "string", "minLength": 1, "maxLength": 64},
+        "task": {"type": "string", "minLength": 1, "maxLength": 160},
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "ruler_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "ruler_sha256": {"type": "string", "pattern": _SHA256_HEX_RE.pattern, "nullable": True},
+        "reason": {"enum": sorted(RULER_ALERT_REASON_ENUM)},
+        "status": {"enum": sorted(RULER_ALERT_STATUS_ENUM)},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 400},
+        "evidence": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "t0_promotion_path",
+                "eval_receipts_paths",
+                "external_lb_anchors",
+                "candidate_artifacts_root",
+            ],
+            "properties": {
+                "t0_promotion_path": {"type": "string", "minLength": 1, "maxLength": 1024, "nullable": True},
+                "eval_receipts_paths": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1024},
+                },
+                "external_lb_anchors": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["eval_id", "dev_score", "external_score"],
+                        "properties": {
+                            "eval_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "dev_score": {"type": "number"},
+                            "external_score": {"type": "number"},
+                        },
+                    },
+                },
+                "candidate_artifacts_root": {"type": "string", "minLength": 1, "maxLength": 1024, "nullable": True},
+            },
+        },
+    },
+}
+
 
 # ---------------------------------------------------------------------------
 # Pure-Python Closed-Set JSON Schema Validator (zero third-party dependency)
@@ -438,6 +528,9 @@ UNVERIFIED_HYPOTHESIS_SCHEMA_V1: dict[str, Any] = {
 def validate_against_closed_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
     """Validate `value` strictly against a closed-set JSON schema (`additionalProperties=False`)."""
     errors: list[str] = []
+
+    if value is None and schema.get("nullable") is True:
+        return errors
 
     if "const" in schema:
         expected = schema["const"]
@@ -613,6 +706,32 @@ def validate_sft_dataset_splits(samples: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def compute_stable_eval_pair_id(
+    run_id: str,
+    ruler_id: str,
+    chosen_eval_id: str,
+    rejected_eval_id: str,
+) -> str:
+    """Deterministic short hash pair_id based on (run_id, ruler_id, chosen_eval_id, rejected_eval_id)."""
+    payload = f"{run_id}:{ruler_id}:{chosen_eval_id}:{rejected_eval_id}".encode("utf-8")
+    return "pair-" + hashlib.sha256(payload).hexdigest()[:16]
+
+
+def is_eval_pair_active(pair: dict[str, Any]) -> bool:
+    """Return True iff pair is eligible for downstream L2/RM consumption (not quarantined or stale-invalidated)."""
+    if not isinstance(pair, dict):
+        return False
+    if pair.get("stale_ruler_invalidated") is True or pair.get("ruler_status") == "stale_ruler_invalidated":
+        return False
+    status = pair.get("eligibility_status", "active")
+    return status == "active"
+
+
+def filter_active_eval_pairs(pairs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter eval_pairs down to schema-valid AND active pairs (skipping quarantined / stale_ruler_invalidated)."""
+    return [p for p in pairs if is_eval_pair_active(p) and not validate_eval_pair(p)]
+
+
 def validate_eval_pair(pair: dict[str, Any]) -> list[str]:
     """Validate closed-set eval_pair schema + strict positive threshold, disk verification, & same-lane fork prefix."""
     errors = validate_against_closed_schema(pair, EVAL_PAIR_SCHEMA_V1)
@@ -635,8 +754,8 @@ def validate_eval_pair(pair: dict[str, Any]) -> list[str]:
 
     direction = int(pair["direction"])
     gain = (float(ch["dev_score"]) - float(rj["dev_score"])) * direction
-    if gain <= threshold:
-        errors.append(f"below_frozen_threshold: gain={gain:.8f} <= threshold={threshold:.8f}")
+    if gain + 1e-12 < threshold:
+        errors.append(f"below_frozen_threshold: gain={gain:.8f} < threshold={threshold:.8f}")
     if abs(float(pair["score_delta"]) - gain) > 1e-6:
         errors.append(f"score_delta_mismatch: recorded={pair['score_delta']} != recomputed={gain}")
 
@@ -727,13 +846,13 @@ def _edmonds_blossom_max_matching(num_vertices: int, edges: list[tuple[int, int]
 
 
 def compute_max_disjoint_evidence_units(pairs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute exact maximum disjoint evidence units (no shared artifact endpoints across pairs)."""
+    """Compute exact maximum disjoint evidence units (no shared artifact endpoints across active valid pairs)."""
     node_to_idx: dict[str, int] = {}
     unique_edges: set[tuple[int, int]] = set()
     domains: set[str] = set()
 
     for pair in pairs:
-        if validate_eval_pair(pair):
+        if not is_eval_pair_active(pair) or validate_eval_pair(pair):
             continue
         sha_a = str(pair["chosen"]["artifact_sha"])
         sha_b = str(pair["rejected"]["artifact_sha"])
@@ -763,8 +882,10 @@ def evaluate_rm_freeze_status(
     dual_rater_audit: DualRaterAudit | None = None,
 ) -> dict[str, Any]:
     """Hardcoded RM stop-loss gate (Must-Fix #12): requires >=30 disjoint units AND verified DualRaterAudit kappa>=0.6."""
-    valid_pairs = [p for p in pairs if not validate_eval_pair(p)]
-    invalid_pair_count = len(pairs) - len(valid_pairs)
+    quarantined_pairs = [p for p in pairs if isinstance(p, dict) and not is_eval_pair_active(p)]
+    active_pairs = [p for p in pairs if is_eval_pair_active(p)]
+    valid_pairs = [p for p in active_pairs if not validate_eval_pair(p)]
+    invalid_pair_count = len(active_pairs) - len(valid_pairs)
     unit_stats = compute_max_disjoint_evidence_units(valid_pairs)
     disjoint_units = int(unit_stats["disjoint_evidence_units"])
 
@@ -797,6 +918,7 @@ def evaluate_rm_freeze_status(
         "schema": "stage-b-rm-freeze-status-v1",
         "total_input_pairs": len(pairs),
         "valid_eval_pairs": len(valid_pairs),
+        "quarantined_or_invalidated_pairs": len(quarantined_pairs),
         "invalid_pairs_rejected": invalid_pair_count,
         "unique_artifact_endpoints": unit_stats["unique_artifact_endpoints"],
         "disjoint_evidence_units": disjoint_units,
@@ -852,3 +974,8 @@ def project_lesson_to_cross_problem_view(lesson: dict[str, Any]) -> dict[str, An
 def validate_unverified_hypothesis(entry: dict[str, Any]) -> list[str]:
     """Validate closed-set Skills 2.0 `unverified_hypothesis` handoff record (strictly `status == 'pending_test'`)."""
     return validate_against_closed_schema(entry, UNVERIFIED_HYPOTHESIS_SCHEMA_V1)
+
+
+def validate_ruler_alert(alert: dict[str, Any]) -> list[str]:
+    """Validate closed-set `ruler-alert-v1` contract for Step 2 E-Agent consumption."""
+    return validate_against_closed_schema(alert, RULER_ALERT_SCHEMA_V1)
