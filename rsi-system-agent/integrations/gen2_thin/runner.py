@@ -554,6 +554,19 @@ class Runner:
                 return self.rebuild_sockets(timeout=timeout)
         return self.rebuild_sockets()
 
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        if seconds <= 0:
+            return not self._check_stop_or_deadline()
+        if self.stop_event is not None:
+            self.stop_event.wait(seconds)
+            return not self._check_stop_or_deadline()
+        end = min(time.time() + seconds, float(self.host.deadline))
+        while time.time() < end:
+            if self._check_stop_or_deadline():
+                return False
+            time.sleep(min(0.2, max(0.0, end - time.time())))
+        return not self._check_stop_or_deadline()
+
     def _rebuild_remote_sockets(self, *, trigger: str, detail: str) -> Path:
         stop_reason = self._check_stop_or_deadline()
         if stop_reason:
@@ -567,37 +580,60 @@ class Runner:
                 f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached ({detail})"
             )
         old_sockets = str(self.sockets) if self.sockets is not None else "none"
-        attempt = self._tunnel_rebuilds + 1
-        self._tunnel_rebuilds = attempt
-        self.persist(tunnel_rebuilds=attempt)
-        rem = self._remaining_budget()
-        if rem <= 0.0:
-            raise _LoopAbort("research_deadline")
-        try:
-            new_sockets = self._invoke_rebuild_sockets(timeout=rem)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+        last_err_detail = f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached ({detail})"
+        retry_delays = getattr(self, "_tunnel_rebuild_retry_delays", (1.0, 2.0))
+        while self._tunnel_rebuilds < self._tunnel_rebuild_limit:
             stop_reason = self._check_stop_or_deadline()
             if stop_reason:
-                raise _LoopAbort(stop_reason) from None
-            raise _TunnelRecoveryStopped(
-                _format_error_detail(err, private_roots=self._private_roots())
-            ) from None
-        if new_sockets:
-            self.sockets = Path(new_sockets)
-        stop_reason = self._check_stop_or_deadline()
-        if stop_reason:
-            raise _LoopAbort(stop_reason)
-        if not new_sockets:
-            raise _TunnelRecoveryStopped("tunnel rebuild returned an empty socket directory")
-        if not self.tunnel_up():
-            raise _TunnelRecoveryStopped("rebuilt control tunnel is not alive")
-        if hasattr(self.host, "_append_live_log"):
-            self.host._append_live_log(
-                "TUNNEL_REBUILD",
-                f"trigger={trigger} reason={detail} attempt={attempt}/{self._tunnel_rebuild_limit} "
-                f"old={old_sockets} new={self.sockets}",
-            )
-        return self.sockets
+                raise _LoopAbort(stop_reason)
+            attempt = self._tunnel_rebuilds + 1
+            self._tunnel_rebuilds = attempt
+            self.persist(tunnel_rebuilds=attempt)
+            rem = self._remaining_budget()
+            if rem <= 0.0:
+                raise _LoopAbort("research_deadline")
+            attempt_err: str | None = None
+            new_sockets = None
+            try:
+                new_sockets = self._invoke_rebuild_sockets(timeout=rem)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+                stop_reason = self._check_stop_or_deadline()
+                if stop_reason:
+                    raise _LoopAbort(stop_reason) from None
+                attempt_err = _format_error_detail(err, private_roots=self._private_roots())
+            else:
+                if new_sockets:
+                    self.sockets = Path(new_sockets)
+                stop_reason = self._check_stop_or_deadline()
+                if stop_reason:
+                    raise _LoopAbort(stop_reason)
+                if not new_sockets:
+                    attempt_err = "tunnel rebuild returned an empty socket directory"
+                elif not self.tunnel_up():
+                    attempt_err = "rebuilt control tunnel is not alive"
+            if attempt_err is None:
+                if hasattr(self.host, "_append_live_log"):
+                    self.host._append_live_log(
+                        "TUNNEL_REBUILD",
+                        f"trigger={trigger} reason={detail} attempt={attempt}/{self._tunnel_rebuild_limit} "
+                        f"old={old_sockets} new={self.sockets}",
+                    )
+                return self.sockets
+            last_err_detail = attempt_err
+            if self._tunnel_rebuilds >= self._tunnel_rebuild_limit:
+                break
+            if hasattr(self.host, "_append_live_log"):
+                self.host._append_live_log(
+                    "WARN",
+                    f"TUNNEL_REBUILD_RETRY trigger={trigger} attempt={attempt}/{self._tunnel_rebuild_limit} "
+                    f"err={attempt_err}",
+                )
+            delay = float(retry_delays[min(attempt - 1, len(retry_delays) - 1)]) if retry_delays else 0.0
+            delay = min(delay, self._remaining_budget())
+            if not self._sleep_interruptible(delay):
+                stop_reason = self._check_stop_or_deadline() or "research_deadline"
+                raise _LoopAbort(stop_reason)
+        raise _TunnelRecoveryStopped(last_err_detail)
 
     def _ensure_remote_sockets(self, *, trigger: str = "pre_start") -> None:
         stop_reason = self._check_stop_or_deadline()
@@ -978,6 +1014,23 @@ class Runner:
                     if self._is_stop_requested():
                         reason = "owner_stop_requested"
                     if not self.stop(reason):
+                        if reason == "control_tunnel_lost" and not self._is_stop_requested():
+                            detail = str(actions.get("detail") or "tunnel_process_down")
+                            trigger = str(actions.get("trigger") or "control_tunnel_lost")
+                            recovered, reason, stop_detail = self._handle_tunnel_lost(detail, trigger=trigger)
+                            if not recovered:
+                                break
+                            if not self.stop(reason):
+                                break
+                            if self.host.last_error in ("docker_stop_unverified", "docker_remove_unverified"):
+                                self.host.last_error = None
+                                with suppress(OSError, ValueError):
+                                    self.persist(last_error=None)
+                            if self._is_stop_requested():
+                                reason = "owner_stop_requested"
+                                break
+                            resume = bool(self._find_session_file()) or (next_prompt is not None)
+                            continue
                         break
                     if reason == "owner_stop_requested" or self._is_stop_requested():
                         reason = "owner_stop_requested"

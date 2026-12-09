@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import suppress
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -304,17 +305,21 @@ class ProgressTracker:
             wall_sec = telem.get("eval_wall_sec")
             wall_suffix = f" wall={float(wall_sec):.1f}s" if isinstance(wall_sec, (int, float)) else ""
             slice_suffix = _format_slice_summary(telem)
-            if isinstance(score, (int, float)):
-                if self._best_score is None:
-                    delta_str = "baseline"
-                    self._best_score = float(score)
-                else:
-                    raw_delta = float(score) - self._best_score
-                    improved = (self.direction * float(score)) > (self.direction * self._best_score)
-                    delta_str = f"{raw_delta:+.6g}" + (" (NEW BEST)" if improved else "")
-                    if improved:
+            if type(score) in (int, float) and math.isfinite(score):
+                if state == "scored":
+                    if self._best_score is None:
+                        delta_str = "baseline"
                         self._best_score = float(score)
-                msg = f"{cid[:14]} state={state} dev={score:.6g} delta={delta_str} {deliv_field}{wall_suffix}{slice_suffix}{reason_suffix}"
+                    else:
+                        raw_delta = float(score) - self._best_score
+                        improved = (self.direction * float(score)) > (self.direction * self._best_score)
+                        delta_str = f"{raw_delta:+.6g}" + (" (NEW BEST)" if improved else "")
+                        if improved:
+                            self._best_score = float(score)
+                    msg = f"{cid[:14]} state={state} dev={score:.6g} delta={delta_str} {deliv_field}{wall_suffix}{slice_suffix}{reason_suffix}"
+                else:
+                    err = row.get("error") or state
+                    msg = f"{cid[:14]} state={state} dev={score:.6g} {deliv_field}{wall_suffix} err={err}{reason_suffix}"
             else:
                 err = row.get("error") or state
                 msg = f"{cid[:14]} state={state} {deliv_field}{wall_suffix} err={err}{reason_suffix}"

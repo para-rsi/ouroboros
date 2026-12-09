@@ -29,6 +29,8 @@ DEFAULT_AUTH_RETRY_BACKOFFS = (1.0, 3.0)
 HYBRID_PRIMARY_TERMINAL_STREAK = 2
 TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 DEFAULT_ALT_WORKER_MAX_TRANSIENT_REFUNDS = 2
+DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION = 20
+_ALT_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SSE_FRAME_SEP = re.compile(rb"(?:\r\n|\n)(?:\r\n|\n)")
 SAFE_RATE_LIMIT_HEADERS = (
     "x-ratelimit-limit-requests",
@@ -322,6 +324,24 @@ class ModelGatewayRoute:
     is_alt_worker: bool = False
     director_token: str | None = None
     max_transient_refunds: int | None = None
+    max_turns_per_session: int | None = None
+
+
+def _extract_alt_session_id(headers) -> str | None:
+    if headers is None:
+        return None
+    raw = (headers.get("X-RSI-Alt-Session-Id") or "").strip()
+    if not raw or not _ALT_SESSION_ID_RE.fullmatch(raw):
+        return None
+    return raw
+
+
+def _effective_max_turns_per_session(gw: ModelGatewayRoute) -> int | None:
+    if gw.max_turns_per_session is not None:
+        return int(gw.max_turns_per_session)
+    if gw.is_alt_worker:
+        return DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION
+    return None
 
 
 @contextmanager
@@ -385,6 +405,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         is_subagent_gateway = False
         gw_route: ModelGatewayRoute | None = None
         acquired_route_slot = False
+        alt_session_id = _extract_alt_session_id(self.headers)
         try:
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
@@ -408,6 +429,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                     gw_route,
                     endpoint=endpoint,
                     headers=self.headers,
+                    session_id=alt_session_id,
                 )
                 acquired_route_slot = True
             non_terminal_route = bool(gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker))
@@ -448,7 +470,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                         raise RelayError("budget_exhausted", 429, terminal=True)
                     if gw_route is not None and requested_model:
                         try:
-                            charged_attempt = self.server.charge_upstream_attempt(requested_model, gw_route)
+                            charged_attempt = self.server.charge_upstream_attempt(
+                                requested_model,
+                                gw_route,
+                                session_id=alt_session_id,
+                            )
                         except RelayError:
                             actual = 0
                             raise
@@ -488,7 +514,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("auth_hard_error", status, terminal=should_terminal)
                         if status == 429:
                             actual = 0
-                            if attempt < self.server.retries and self.server.can_retry_route_attempt(requested_model, gw_route):
+                            if attempt < self.server.retries and self.server.can_retry_route_attempt(
+                                requested_model, gw_route, session_id=alt_session_id
+                            ):
                                 settle_now(actual)
                                 if self.retry(response, subscription, attempt=attempt, transient=False):
                                     observed = StreamUsage(endpoint)
@@ -500,7 +528,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError(code, 429, terminal=False)
                         if status in TRANSIENT_HTTP_STATUSES:
                             actual = 0
-                            if attempt < self.server.retries and self.server.can_retry_route_attempt(requested_model, gw_route):
+                            if attempt < self.server.retries and self.server.can_retry_route_attempt(
+                                requested_model, gw_route, session_id=alt_session_id
+                            ):
                                 settle_now(actual)
                                 if self.retry(response, subscription, attempt=attempt, transient=True):
                                     observed = StreamUsage(endpoint)
@@ -544,9 +574,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
                                         and requested_model and not started and wire_bytes == 0
                                         and not any(observed.usage.values())):
-                                    self.server.refund_transient_attempt(requested_model, gw_route)
+                                    self.server.refund_transient_attempt(
+                                        requested_model, gw_route, session_id=alt_session_id
+                                    )
                                     charged_attempt = False
-                                if attempt < self.server.retries and self.server.can_retry_route_attempt(requested_model, gw_route):
+                                if attempt < self.server.retries and self.server.can_retry_route_attempt(
+                                    requested_model, gw_route, session_id=alt_session_id
+                                ):
                                     settle_now(actual)
                                     if self.retry(None, subscription, attempt=attempt, transient=True):
                                         observed = StreamUsage(endpoint)
@@ -608,10 +642,14 @@ class RelayHandler(BaseHTTPRequestHandler):
                         if (charged_attempt and gw_route is not None and gw_route.is_alt_worker
                                 and requested_model and wire_bytes == 0
                                 and not any(observed.usage.values())):
-                            self.server.refund_transient_attempt(requested_model, gw_route)
+                            self.server.refund_transient_attempt(
+                                requested_model, gw_route, session_id=alt_session_id
+                            )
                             charged_attempt = False
                     if (started or attempt >= self.server.retries
-                            or not self.server.can_retry_route_attempt(requested_model, gw_route)):
+                            or not self.server.can_retry_route_attempt(
+                                requested_model, gw_route, session_id=alt_session_id
+                            )):
                         raise RelayError(
                             "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
                             503 if non_terminal_route else 502,
@@ -758,6 +796,10 @@ class ModelRelay(ThreadingUnixStreamServer):
                 type(spec.max_transient_refunds) is not int or spec.max_transient_refunds < 0
             ):
                 raise ValueError("max_transient_refunds must be a nonnegative integer")
+            if spec.max_turns_per_session is not None and (
+                type(spec.max_turns_per_session) is not int or spec.max_turns_per_session < 1
+            ):
+                raise ValueError("max_turns_per_session must be a positive integer")
             extra_route_kwargs = {
                 "caller_scope": spec.caller_scope,
                 "max_calls_per_run": spec.max_calls_per_run,
@@ -770,6 +812,7 @@ class ModelRelay(ThreadingUnixStreamServer):
                 "is_alt_worker": bool(spec.is_alt_worker),
                 "director_token": spec.director_token,
                 "max_transient_refunds": spec.max_transient_refunds,
+                "max_turns_per_session": spec.max_turns_per_session,
             }
         elif isinstance(spec, tuple) and 1 <= len(spec) <= 4:
             padded = (*spec, None, None, None)[:4]
@@ -837,6 +880,9 @@ class ModelRelay(ThreadingUnixStreamServer):
         self._route_calls: dict[str, int] = self._load_persisted_route_calls(self.route_state_path)
         self._route_transient_refunds: dict[str, int] = self._load_persisted_int_map(
             self.route_state_path, "transient_refunds"
+        )
+        self._route_session_turns: dict[str, dict[str, int]] = self._load_persisted_session_turns(
+            self.route_state_path
         )
         self._route_in_flight: dict[str, int] = {}
         self.sleep = sleep
@@ -940,6 +986,29 @@ class ModelRelay(ThreadingUnixStreamServer):
     def _load_persisted_route_calls(cls, state_path: Path | None) -> dict[str, int]:
         return cls._load_persisted_int_map(state_path, "calls")
 
+    @staticmethod
+    def _load_persisted_session_turns(state_path: Path | None) -> dict[str, dict[str, int]]:
+        if state_path is None or not state_path.is_file():
+            return {}
+        try:
+            doc = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        raw = doc.get("session_turns") if isinstance(doc, dict) else None
+        if not isinstance(raw, dict):
+            return {}
+        loaded: dict[str, dict[str, int]] = {}
+        for model_id, sessions in raw.items():
+            if not isinstance(model_id, str) or not model_id or not isinstance(sessions, dict):
+                continue
+            cleaned: dict[str, int] = {}
+            for sid, turns in sessions.items():
+                if isinstance(sid, str) and _ALT_SESSION_ID_RE.fullmatch(sid) and type(turns) is int and turns > 0:
+                    cleaned[sid] = turns
+            if cleaned:
+                loaded[model_id] = cleaned
+        return loaded
+
     def _persist_route_calls_locked(self) -> None:
         if self.route_state_path is None:
             return
@@ -951,13 +1020,18 @@ class ModelRelay(ThreadingUnixStreamServer):
                     payload.update(prev)
         payload["calls"] = dict(self._route_calls)
         payload["transient_refunds"] = dict(self._route_transient_refunds)
+        payload["session_turns"] = {
+            mid: dict(sessions) for mid, sessions in self._route_session_turns.items() if sessions
+        }
         payload["updated_at"] = round(time.time(), 3)
         self.route_state_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_line(self.route_state_path, payload)
         with suppress(OSError):
             os.chmod(self.route_state_path, 0o600)
 
-    def acquire_route_slot(self, model_id: str, gw: ModelGatewayRoute, *, endpoint: str, headers) -> None:
+    def acquire_route_slot(
+        self, model_id: str, gw: ModelGatewayRoute, *, endpoint: str, headers, session_id: str | None = None
+    ) -> None:
         """Host-side admission check + concurrency slot acquisition for gated gateway routes."""
         if gw.forbidden_endpoints and endpoint in gw.forbidden_endpoints:
             raise RelayError("alt_worker_endpoint_forbidden", 403, terminal=False)
@@ -970,23 +1044,42 @@ class ModelRelay(ThreadingUnixStreamServer):
                 provided = (headers.get("X-RSI-Alt-Token") or "").strip()
                 if not provided or not hmac.compare_digest(provided, gw.director_token):
                     raise RelayError("alt_worker_director_only", 403, terminal=False)
+        turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
-            if gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
+            sessions = self._route_session_turns.get(model_id, {})
+            session_turns = sessions.get(session_id, 0) if session_id else 0
+            is_existing_session = bool(session_id and session_turns > 0)
+            if not is_existing_session and gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
                 raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
+            if session_id and turn_cap is not None and session_turns >= turn_cap:
+                raise RelayError("alt_worker_session_turn_cap_reached", 429, terminal=False)
             in_flight = self._route_in_flight.get(model_id, 0)
             if gw.max_concurrent_calls is not None and in_flight >= int(gw.max_concurrent_calls):
                 raise RelayError("alt_worker_concurrency_limit", 429, terminal=False)
             self._route_in_flight[model_id] = in_flight + 1
 
-    def can_retry_route_attempt(self, model_id: str | None, gw: ModelGatewayRoute | None) -> bool:
-        if gw is None or not model_id or gw.max_calls_per_run is None:
+    def can_retry_route_attempt(
+        self, model_id: str | None, gw: ModelGatewayRoute | None, *, session_id: str | None = None
+    ) -> bool:
+        if gw is None or not model_id:
             return True
+        turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
+            if session_id:
+                session_turns = self._route_session_turns.get(model_id, {}).get(session_id, 0)
+                if turn_cap is not None and session_turns >= turn_cap:
+                    return False
+                if session_turns > 0:
+                    return True
+            if gw.max_calls_per_run is None:
+                return True
             return self._route_calls.get(model_id, 0) < int(gw.max_calls_per_run)
 
-    def charge_upstream_attempt(self, model_id: str, gw: ModelGatewayRoute) -> bool:
-        """Per-upstream-attempt /v1/quota probe + durable call cap charge (covers retries and Host resumes)."""
+    def charge_upstream_attempt(
+        self, model_id: str, gw: ModelGatewayRoute, *, session_id: str | None = None
+    ) -> bool:
+        """Per-upstream-attempt /v1/quota probe + durable session/call cap charge (covers retries and Host resumes)."""
         if gw.min_remaining_total_credits is not None and gw.min_remaining_total_credits > 0:
             probe_info = None
             try:
@@ -1002,8 +1095,40 @@ class ModelRelay(ThreadingUnixStreamServer):
                     raise RelayError("alt_worker_quota_low", 402, terminal=False)
         if gw.max_calls_per_run is None and not gw.is_alt_worker:
             return False
+        turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
+            if session_id:
+                sessions = self._route_session_turns.setdefault(model_id, {})
+                prev_turns = sessions.get(session_id, 0)
+                is_new_session = prev_turns == 0
+                if is_new_session and gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
+                    if not sessions:
+                        self._route_session_turns.pop(model_id, None)
+                    raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
+                if turn_cap is not None and prev_turns >= turn_cap:
+                    if not sessions:
+                        self._route_session_turns.pop(model_id, None)
+                    raise RelayError("alt_worker_session_turn_cap_reached", 429, terminal=False)
+                sessions[session_id] = prev_turns + 1
+                if is_new_session:
+                    self._route_calls[model_id] = used_calls + 1
+                try:
+                    self._persist_route_calls_locked()
+                except OSError:
+                    if prev_turns:
+                        sessions[session_id] = prev_turns
+                    else:
+                        sessions.pop(session_id, None)
+                        if not sessions:
+                            self._route_session_turns.pop(model_id, None)
+                    if is_new_session:
+                        if used_calls:
+                            self._route_calls[model_id] = used_calls
+                        else:
+                            self._route_calls.pop(model_id, None)
+                    raise RelayError("alt_worker_unavailable", 503, terminal=False) from None
+                return True
             if gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
                 raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
             self._route_calls[model_id] = used_calls + 1
@@ -1017,7 +1142,9 @@ class ModelRelay(ThreadingUnixStreamServer):
                 raise RelayError("alt_worker_unavailable", 503, terminal=False) from None
             return True
 
-    def refund_transient_attempt(self, model_id: str, gw: ModelGatewayRoute) -> bool:
+    def refund_transient_attempt(
+        self, model_id: str, gw: ModelGatewayRoute, *, session_id: str | None = None
+    ) -> bool:
         """Refund one pre-first-packet 0-token transient failure up to the durable per-run cap."""
         if not gw.is_alt_worker:
             return False
@@ -1031,7 +1158,37 @@ class ModelRelay(ThreadingUnixStreamServer):
         with self.lock:
             refunds_used = self._route_transient_refunds.get(model_id, 0)
             used_calls = self._route_calls.get(model_id, 0)
-            if refunds_used >= refund_cap or used_calls <= 0:
+            if refunds_used >= refund_cap:
+                return False
+            if session_id:
+                sessions = self._route_session_turns.get(model_id)
+                prev_turns = sessions.get(session_id, 0) if sessions else 0
+                if prev_turns <= 0:
+                    return False
+                new_turns = prev_turns - 1
+                decrement_call = new_turns == 0 and used_calls > 0
+                if new_turns > 0:
+                    sessions[session_id] = new_turns
+                else:
+                    sessions.pop(session_id, None)
+                    if not sessions:
+                        self._route_session_turns.pop(model_id, None)
+                if decrement_call:
+                    self._route_calls[model_id] = used_calls - 1
+                self._route_transient_refunds[model_id] = refunds_used + 1
+                try:
+                    self._persist_route_calls_locked()
+                except OSError:
+                    self._route_session_turns.setdefault(model_id, {})[session_id] = prev_turns
+                    if decrement_call:
+                        self._route_calls[model_id] = used_calls
+                    if refunds_used:
+                        self._route_transient_refunds[model_id] = refunds_used
+                    else:
+                        self._route_transient_refunds.pop(model_id, None)
+                    return False
+                return True
+            if used_calls <= 0:
                 return False
             self._route_calls[model_id] = used_calls - 1
             self._route_transient_refunds[model_id] = refunds_used + 1
@@ -1055,6 +1212,10 @@ class ModelRelay(ThreadingUnixStreamServer):
     def route_call_counts(self) -> dict[str, int]:
         with self.lock:
             return dict(self._route_calls)
+
+    def route_session_turns(self) -> dict[str, dict[str, int]]:
+        with self.lock:
+            return {mid: dict(sessions) for mid, sessions in self._route_session_turns.items()}
 
     def route_transient_refund_counts(self) -> dict[str, int]:
         with self.lock:

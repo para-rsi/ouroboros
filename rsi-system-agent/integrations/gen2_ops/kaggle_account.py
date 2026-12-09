@@ -1,10 +1,11 @@
 """Kaggle SDK calls in a fresh process with one GPU16-held account token."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import csv
 from datetime import datetime, timezone
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import re
 import shutil
@@ -28,6 +29,7 @@ _VISIBILITY_MAX_WORKERS = 8
 _VISIBILITY_TIMEOUT_SECONDS = 180.0
 _PUSH_KERNEL_TIMEOUT_SECONDS = 180.0
 _CREATE_DATASET_TIMEOUT_SECONDS = 900.0
+_DATASET_LAYOUT_MANIFEST_NAME = '_rsi_layout_manifest.json'
 _MAX_LIST_PAGES = 20
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _TRANSIENT_EXC_NAMES = frozenset({
@@ -1016,6 +1018,64 @@ def _restore_attr(obj, name, had_instance_attr, original):
             pass
 
 
+def _single_top_level_subdir(src_dir: Path) -> str | None:
+    """Return the sole top-level subdir name when root has only 1 subdir besides dataset-metadata.json."""
+    if not src_dir.is_dir():
+        return None
+    if (src_dir / _DATASET_LAYOUT_MANIFEST_NAME).exists():
+        return None
+    entries = [p for p in src_dir.iterdir() if p.name != 'dataset-metadata.json']
+    if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink():
+        return entries[0].name
+    return None
+
+
+def _link_or_copy(src: str, dst: str) -> str:
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
+
+
+@contextmanager
+def _staged_dataset_upload_dir(dataset_dir):
+    """Stage a single-subdir companion dataset in an isolated temp dir with _rsi_layout_manifest.json.
+
+    Kaggle's ``dataset_create_new(..., dir_mode='zip')`` flattens/strips the sole top-level directory
+    when a dataset root has only one subdirectory besides ``dataset-metadata.json``. Adding a small
+    root-level manifest in a disposable upload staging dir preserves the directory layout without
+    mutating the frozen source directory or overwriting any existing manifest.
+    """
+    src_dir = Path(dataset_dir)
+    single_subdir = _single_top_level_subdir(src_dir)
+    if single_subdir is None:
+        yield str(src_dir)
+        return
+    try:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix='.gen2-kaggle-upload-', dir=str(src_dir.parent))
+    except OSError:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix='gen2-kaggle-upload-')
+    with tmp_ctx as tmp_name:
+        stage_dir = Path(tmp_name)
+        for child in src_dir.iterdir():
+            dst = stage_dir / child.name
+            if child.is_dir() and not child.is_symlink():
+                shutil.copytree(child, dst, copy_function=_link_or_copy)
+            else:
+                _link_or_copy(str(child), str(dst))
+        manifest = {
+            'schema': 'gen2-kaggle-layout-manifest-v1',
+            'purpose': 'preserve_single_top_level_directory_under_kaggle_zip',
+            'top_level_dirs': [single_subdir],
+        }
+        (stage_dir / _DATASET_LAYOUT_MANIFEST_NAME).write_text(
+            json.dumps(manifest, sort_keys=True, indent=2) + '\n',
+            encoding='utf-8',
+        )
+        yield str(stage_dir)
+
+
 def _create_dataset_once(api, row, field):
     """Preserve resumable uploads while enforcing single-shot CreateDataset RPC and strict absent-only precheck."""
     obj_dict = getattr(api, '__dict__', {})
@@ -1065,9 +1125,10 @@ def _create_dataset_once(api, row, field):
         api.dataset_status = _strict_precheck_status
 
     try:
-        upload = api.dataset_create_new(
-            row['dataset_dir'], public=False, quiet=True, convert_to_csv=False, dir_mode='zip'
-        )
+        with _staged_dataset_upload_dir(row['dataset_dir']) as upload_dir:
+            upload = api.dataset_create_new(
+                upload_dir, public=False, quiet=True, convert_to_csv=False, dir_mode='zip'
+            )
     except _CreateDatasetPrecheckError as precheck_err:
         if precheck_err.exists:
             reply = {'created': False, 'exists': True, 'dataset_confirmed': True}

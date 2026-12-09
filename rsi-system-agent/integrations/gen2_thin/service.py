@@ -52,6 +52,20 @@ def _row_artifact_sha(row: dict, *, task_type: str | None = None) -> str | None:
     return None
 
 
+def _select_dev_champion(rows, direction: int):
+    scored = [
+        row for row in rows
+        if row.get("state") == "scored"
+        and type(row.get("dev_score")) in (int, float)
+        and isfinite(row["dev_score"])
+    ]
+    if not scored:
+        return None
+    deliverable = [row for row in scored if delivery_passed(row.get("delivery"))]
+    pool = deliverable if deliverable else scored
+    return max(pool, key=lambda row: direction * row["dev_score"])
+
+
 def _structured_error(error_code: str, message: str, *, http_status: int = 400, retryable: bool | None = None) -> dict:
     clean = sanitize_line(str(message or error_code), max_len=300)
     doc = {
@@ -131,11 +145,7 @@ class Host:
         rows = []
         with suppress(OSError, ValueError, RuntimeError):
             rows = list(self.evals.rows())
-        candidates = [
-            row for row in rows
-            if type(row.get("dev_score")) in (int, float) and isfinite(row["dev_score"])
-        ]
-        champion = max(candidates, key=lambda row: self.direction * row["dev_score"], default=None)
+        champion = _select_dev_champion(rows, self.direction)
         best_dev_candidate = None
         if champion is not None:
             best_dev_candidate = {
@@ -328,8 +338,7 @@ class Host:
         now = self.clock()
         rows = self.evals.rows()
         scores = self.public_scores()
-        candidates = [row for row in rows if row["dev_score"] is not None]
-        champion_row = max(candidates, key=lambda row: self.direction * row["dev_score"], default=None)
+        champion_row = _select_dev_champion(rows, self.direction)
         champion = None
         if champion_row:
             champion = {key: champion_row[key] for key in ("id", "dev_score", "proxy_score", "state", "delivery")}

@@ -40,6 +40,14 @@ def default_accepted_upstream_models(model_id: str) -> tuple[str, ...]:
     return ()
 
 
+def _model_rejects_none_reasoning_effort(model_id: str | None) -> bool:
+    """Return True for models whose upstream API rejects reasoning.effort='none' (e.g. gpt-6.2-astra)."""
+    if not isinstance(model_id, str):
+        return False
+    tail = model_id.strip().lower().rsplit("/", 1)[-1]
+    return tail == "gpt-6.2-astra" or (tail.startswith("gpt-6") and "-astra" in tail)
+
+
 class RelayError(ValueError):
     def __init__(self, code, status=400, *, terminal=False):
         super().__init__(code)
@@ -150,6 +158,15 @@ class Pricing:
                 thinking = request.get("thinking") or {}
                 if thinking.get("budget_tokens", 0) >= output:
                     raise ValueError
+            if endpoint in ("/v1/responses", "/v1/chat/completions") and _model_rejects_none_reasoning_effort(requested_model):
+                reasoning = request.get("reasoning")
+                if isinstance(reasoning, dict):
+                    effort = reasoning.get("effort")
+                    if isinstance(effort, str) and effort.strip().lower() == "none":
+                        reasoning["effort"] = "low"
+                reasoning_effort = request.get("reasoning_effort")
+                if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "none":
+                    request["reasoning_effort"] = "low"
             if endpoint == "/v1/chat/completions":
                 request["stream_options"] = {"include_usage": True}
             if endpoint in ("/v1/responses", "/v1/chat/completions") and not uncapped_provider:

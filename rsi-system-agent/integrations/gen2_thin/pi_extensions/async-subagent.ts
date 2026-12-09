@@ -82,7 +82,7 @@ const KILL_GRACE_MS = 3000;
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
 const PERMANENT_NON_RETRYABLE_RE =
-	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch)\b/i;
+	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_session_turn_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch)\b/i;
 const RETRYABLE_RELAY_CODE_RE =
 	/\b(?:budget_in_flight|max_concurrent_subagents_reached|alt_worker_concurrency_limit)\b/i;
 const EXPLICIT_HTTP_429_RE =
@@ -395,8 +395,10 @@ function prepareChildAgentDir(
 					if (!m || typeof m !== "object") continue;
 					const prevHeaders = m.headers && typeof m.headers === "object" ? { ...m.headers } : {};
 					delete prevHeaders["X-RSI-Alt-Token"];
+					delete prevHeaders["X-RSI-Alt-Session-Id"];
 					if (job.isDirectorOnly) {
 						prevHeaders["X-RSI-Caller-Role"] = "director";
+						prevHeaders["X-RSI-Alt-Session-Id"] = `${job.jobId}:r${job.round}`;
 						if (altToken) {
 							prevHeaders["X-RSI-Alt-Token"] = altToken;
 						}

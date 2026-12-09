@@ -44,6 +44,7 @@ ALLOWED_ALT_WORKER_MODELS = (DEFAULT_ALT_WORKER_MODEL, "claude-opus-5-5")
 DEFAULT_ALT_WORKER_QUOTA_URL = "http://127.0.0.1:8789/v1/quota"
 DEFAULT_ALT_WORKER_MAX_CALLS = 3
 DEFAULT_ALT_WORKER_MAX_CONCURRENT = 1
+DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION = 20
 DEFAULT_ALT_WORKER_MIN_CREDITS = 3000
 DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6
 LOCKED_DR_PROVIDER = "chatgpt"
@@ -232,6 +233,7 @@ _ALT_WORKER_KEYS = frozenset({
     "effort",
     "max_calls_per_run",
     "max_concurrent_calls",
+    "max_turns_per_session",
     "min_remaining_total_credits",
     "quota_probe_url",
     "rate_limits",
@@ -242,6 +244,7 @@ _ALT_WORKER_KEYS = frozenset({
 _ALT_WORKER_RATE_LIMIT_KEYS = frozenset({
     "max_calls_per_run",
     "max_concurrent_calls",
+    "max_turns_per_session",
     "min_remaining_total_credits",
     "quota_probe_url",
 })
@@ -963,6 +966,12 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         min_val=1,
         max_val=4,
     )
+    alt_max_turns = _require_int(
+        raw_alt.get("max_turns_per_session", raw_rl.get("max_turns_per_session", DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION)),
+        "alt_worker.max_turns_per_session",
+        min_val=1,
+        max_val=100,
+    )
     alt_min_credits = _require_int(
         raw_alt.get("min_remaining_total_credits", raw_rl.get("min_remaining_total_credits", DEFAULT_ALT_WORKER_MIN_CREDITS)),
         "alt_worker.min_remaining_total_credits",
@@ -1009,6 +1018,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "effort": alt_effort,
         "max_calls_per_run": alt_max_calls,
         "max_concurrent_calls": alt_max_concurrent,
+        "max_turns_per_session": alt_max_turns,
         "min_remaining_total_credits": alt_min_credits,
         "quota_probe_url": alt_quota_url,
         "forbidden_endpoints": alt_forbidden_eps,
