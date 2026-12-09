@@ -263,7 +263,7 @@ def test_default_allow_preserves_short_smoke_and_offline_behavior(tmp_path):
     state = read_object(private / "RUN.json", "run state")
     assert state["research_stop"] == "agent_finished"
     assert state["early_finish"] == "allow"
-    assert state["gen2_thin_version"] == "0.1.2"
+    assert state["gen2_thin_version"] == "0.1.3"
     assert "denied_then_idle_exit" not in state
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
 
@@ -469,7 +469,7 @@ def test_deny_then_3_empty_exits_marks_denied_then_idle_exit_in_run_json(tmp_pat
     assert state["denied_then_idle_exit"] is True
     assert state["finish_denied_count"] == 1
     assert state["finish_anchor"]["reason"] == "want to quit"
-    assert state["gen2_thin_version"] == "0.1.2"
+    assert state["gen2_thin_version"] == "0.1.3"
     assert state["early_finish"] == "deny"
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
     assert (run_dir / "FINISH_ANCHOR.json").is_file()
@@ -568,7 +568,7 @@ def test_deny_preserves_priority_of_deadline_budget_tunnel_and_inflight_drain(tm
 
 
 def test_version_and_async_runtime_hash_match_v010_baseline():
-    assert GEN2_THIN_VERSION == "0.1.2"
+    assert GEN2_THIN_VERSION == "0.1.3"
     hashes = pi_extensions_sha256((ASYNC_RUNTIME_EXTENSION,))
     assert hashes["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
 

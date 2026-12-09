@@ -94,7 +94,7 @@ def _minimal_live_profile(**overrides) -> dict:
 # ==============================================================================
 
 def test_v012_version_and_live_defaults_all_on_vs_rsi_research_locked_off():
-    assert GEN2_THIN_VERSION == "0.1.2"
+    assert GEN2_THIN_VERSION == "0.1.3"
 
     # Live kaggle-live with empty network_research gets boss-approved live-all-on defaults
     live = parse_profile(_minimal_live_profile())

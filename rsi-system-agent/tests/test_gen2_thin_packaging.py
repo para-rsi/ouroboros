@@ -16,10 +16,10 @@ from scripts.build_gen2_thin_wheel import EXCLUDED_MODULES, build_release
 
 
 def test_gen2_thin_wheel_excludes_business_modules_and_passes_isolated_import(tmp_path):
-    out_dir = tmp_path / "release-v0.1.2"
+    out_dir = tmp_path / "release-v0.1.3"
     manifest = build_release(out_dir)
 
-    assert manifest["version"] == "0.1.2"
+    assert manifest["version"] == "0.1.3"
     assert manifest["purity_check"]["ok"] is True
     assert manifest["purity_check"]["leaks"] == []
     assert manifest["purity_check"]["loaded_count"] >= 24
