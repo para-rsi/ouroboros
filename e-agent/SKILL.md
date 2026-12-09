@@ -22,4 +22,6 @@
 - **小样本上限**：外部锚点 `N < 15` 时，最多试 `M <= 3` 个有科学假设的候选尺，禁止暴力调权。
 
 ## 4. 交付契约
-隔离目录内交付：`candidate/`、`FALSIFICATION_REPORT.md`、封存的 `PRE_REVEAL_PREDICTION.json`（`e-prediction-v1`）与 `VNEXT_PROPOSAL.json`（`e-vnext-proposal-v1`，强制 `requires_human_signoff: true`、`auto_activate: false`），由新鲜开奖与人工拍板签锁。
+- **告警/迭代（`init`/`alert`）**：隔离目录交付 `candidate/`、`FALSIFICATION_REPORT.md`、封存 `PRE_REVEAL_PREDICTION.json`（`e-prediction-v1`）与 `VNEXT_PROPOSAL.json`（`e-vnext-proposal-v1`）。
+- **零锚点冷启动（`bootstrap`）**：隔离目录交付 `candidate/`（无 symlink）、独立 `BOOTSTRAP_REPORT.md`、实跑正负对照 `SMOKE_VERIFICATION.json`、用 `python3 -m e_agent.cli seal-lock-draft` 机械生成的 `VALIDATION_LOCK_DRAFT.json` 与 `BOOTSTRAP_PROPOSAL.json`。
+- 所有提案强制 `requires_human_signoff: true`、`auto_activate: false`，仅由人工拍板签锁。

@@ -1,10 +1,11 @@
-"""Unified CLI for E Agent: init, consume-alerts, seal-prediction, verify-reveal."""
+"""Unified CLI for E Agent: init, bootstrap, consume-alerts, seal-prediction, seal-lock-draft, verify-reveal."""
 
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 from typing import Sequence
 
@@ -12,6 +13,7 @@ from .contracts import (
     ContractError,
     atomic_write_json,
     build_sealed_prediction,
+    build_validation_lock_draft,
     evaluate_reveal,
     parse_known_anchors_input,
     parse_predictions_input,
@@ -80,6 +82,88 @@ def _cmd_init(args: argparse.Namespace) -> int:
         research_arm_declaration=args.research_arm_declaration,
     )
     _print_json(res.to_dict())
+    return 0
+
+
+def _cmd_bootstrap(args: argparse.Namespace) -> int:
+    res = run_e_agent_session(
+        mode="bootstrap",
+        lane=args.lane,
+        task=args.task,
+        out_dir=Path(args.out_dir),
+        spec_paths=args.spec_path or (),
+        read_only_paths=args.read_only_path or (),
+        protect_locks=args.protect_lock or (),
+        workspace_root=Path(args.workspace_root) if args.workspace_root else None,
+        ruler_id=args.ruler_id,
+        e_run_id=args.run_id,
+        timeout_sec=args.timeout_sec,
+        max_budget_usd=args.max_budget_usd,
+        agent_cmd=args.agent_cmd,
+        env_file=args.env_file,
+        allow_isolated_research_arm=args.allow_isolated_research_arm,
+        research_arm_declaration=args.research_arm_declaration,
+    )
+    _print_json(res.to_dict())
+    return 0
+
+
+def _cmd_seal_lock_draft(args: argparse.Namespace) -> int:
+    e_run_id = (args.e_run_id or os.environ.get("E_AGENT_RUN_ID", "")).strip()
+    lane = (args.lane or os.environ.get("E_AGENT_LANE", "")).strip()
+    task = (args.task or os.environ.get("E_AGENT_TASK", "")).strip()
+    ruler_id = (args.ruler_id or os.environ.get("E_AGENT_RULER_ID", "")).strip() or (f"{task}-v1" if task else "")
+
+    if not e_run_id:
+        raise ContractError("--e-run-id is required (or set E_AGENT_RUN_ID in environment)")
+    if not lane:
+        raise ContractError("--lane is required (or set E_AGENT_LANE in environment)")
+    if not task:
+        raise ContractError("--task is required (or set E_AGENT_TASK in environment)")
+    if not ruler_id:
+        raise ContractError("--ruler-id is required (or set E_AGENT_RULER_ID in environment)")
+
+    enforce_lane_policy(
+        lane,
+        mounted_paths=[args.candidate_dir, args.out],
+        allow_isolated_research_arm=args.allow_isolated_research_arm,
+        research_arm_declaration=args.research_arm_declaration,
+    )
+
+    cand_raw = Path(args.candidate_dir).expanduser()
+    out_raw = Path(args.out).expanduser()
+    if out_raw.is_symlink():
+        raise IsolationViolationError(f"Output path for VALIDATION_LOCK_DRAFT.json must not be a symlink: {out_raw}")
+    cand_resolved = cand_raw.resolve()
+    out_resolved = out_raw.resolve()
+    if out_resolved == cand_resolved or out_resolved.is_relative_to(cand_resolved):
+        raise IsolationViolationError(
+            f"VALIDATION_LOCK_DRAFT.json output path must be outside candidate_dir: {out_resolved} inside {cand_resolved}"
+        )
+
+    draft = build_validation_lock_draft(
+        e_run_id=e_run_id,
+        lane=lane,
+        task=task,
+        ruler_id=ruler_id,
+        candidate_dir=cand_raw,
+    )
+    atomic_write_json(out_resolved, draft)
+    _print_json(
+        {
+            "out_path": str(out_resolved),
+            "schema_version": draft["schema_version"],
+            "e_run_id": draft["e_run_id"],
+            "lane": draft["lane"],
+            "task": draft["task"],
+            "ruler_id": draft["ruler_id"],
+            "status": draft["status"],
+            "files_count": len(draft["files"]),
+            "files": draft["files"],
+            "requires_human_signoff": True,
+            "auto_activate": False,
+        }
+    )
     return 0
 
 
@@ -234,7 +318,7 @@ def _cmd_verify_reveal(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e-agent",
-        description="Minimal native E Agent CLI (init, consume-alerts, seal-prediction, verify-reveal).",
+        description="Minimal native E Agent CLI (init, bootstrap, consume-alerts, seal-prediction, seal-lock-draft, verify-reveal).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -275,6 +359,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
     p_init.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
     p_init.set_defaults(func=_cmd_init)
+
+    # 1b) bootstrap (cold-start new-leaderboard ruler creation with zero historical anchors)
+    p_boot = sub.add_parser(
+        "bootstrap",
+        help="Launch a cold-start E Agent to build & smoke-verify a v1 ruler for a new task (0 historical anchors).",
+    )
+    p_boot.add_argument("--lane", required=True, help="Target lane: kaggle or darvin (research blocked by Rule 0).")
+    p_boot.add_argument("--task", required=True, help="Task or competition slug.")
+    p_boot.add_argument(
+        "--spec-path",
+        action="append",
+        default=[],
+        help="Read-only competition spec/protocol/sample/contract path (repeatable).",
+    )
+    p_boot.add_argument("--read-only-path", action="append", default=[], help="Additional read-only path (repeatable).")
+    p_boot.add_argument(
+        "--protect-lock",
+        action="append",
+        default=[],
+        help="Formal lock file or directory protected by pre/post SHA256 snapshot (repeatable).",
+    )
+    p_boot.add_argument(
+        "--out-dir",
+        required=True,
+        help="Fresh (empty or nonexistent) isolated writable output directory for this E Agent run.",
+    )
+    p_boot.add_argument("--workspace-root", default=None, help="Optional confining workspace root for --out-dir.")
+    p_boot.add_argument("--ruler-id", default=None, help="Optional explicit candidate ruler ID to enforce.")
+    p_boot.add_argument("--run-id", default=None, help="Optional explicit e_run_id bound to this run.")
+    p_boot.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout in seconds.")
+    p_boot.add_argument("--max-budget-usd", type=float, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
+    p_boot.add_argument(
+        "--agent-cmd",
+        default=None,
+        help=(
+            "Override CLI agent runner command "
+            "(default: codex exec --skip-git-repo-check --sandbox workspace-write --output-last-message {last_message_path} -)."
+        ),
+    )
+    p_boot.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional KEY=VALUE env file loaded into the agent subprocess only (defaults to ~/.codex/.env for codex).",
+    )
+    p_boot.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
+    p_boot.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+    p_boot.set_defaults(func=_cmd_bootstrap)
+
+    # 3b) seal-lock-draft (mechanical SHA256 manifest builder for candidate/ files)
+    p_lock_draft = sub.add_parser(
+        "seal-lock-draft",
+        help="Compute real SHA256 hashes of candidate/ files and write VALIDATION_LOCK_DRAFT.json atomically.",
+    )
+    p_lock_draft.add_argument("--candidate-dir", required=True, help="Directory containing candidate ruler files.")
+    p_lock_draft.add_argument("--out", required=True, help="Output path for VALIDATION_LOCK_DRAFT.json.")
+    p_lock_draft.add_argument("--e-run-id", default=None, help="Run ID (defaults to E_AGENT_RUN_ID).")
+    p_lock_draft.add_argument("--lane", default=None, help="Lane: kaggle or darvin (defaults to E_AGENT_LANE).")
+    p_lock_draft.add_argument("--task", default=None, help="Task slug (defaults to E_AGENT_TASK).")
+    p_lock_draft.add_argument("--ruler-id", default=None, help="Candidate ruler ID (defaults to E_AGENT_RULER_ID or <task>-v1).")
+    p_lock_draft.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
+    p_lock_draft.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+    p_lock_draft.set_defaults(func=_cmd_seal_lock_draft)
 
     # 2) consume-alerts
     p_consume = sub.add_parser("consume-alerts", help="Consume open ruler-alert-v1 alerts from trajectory-ops.")

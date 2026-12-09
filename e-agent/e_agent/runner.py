@@ -18,13 +18,20 @@ import time
 from typing import Any, Sequence
 
 from .contracts import (
+    BOOTSTRAP_PROPOSAL_SCHEMA,
     RULER_ALERT_KEYS,
+    SMOKE_VERIFICATION_SCHEMA,
+    VALIDATION_LOCK_DRAFT_SCHEMA,
+    VALIDATION_LOCK_DRAFT_STATUS,
     ContractError,
     atomic_write_json,
+    scan_candidate_files,
     strict_load_json,
     utc_now_iso,
+    validate_bootstrap_proposal,
     validate_prediction,
     validate_ruler_alert,
+    validate_safe_id,
     validate_vnext_proposal,
 )
 from .guard import (
@@ -103,9 +110,9 @@ class RunResult:
     task: str
     out_dir: str
     proposal_path: str
-    prediction_file: str
-    prediction_sha256: str
-    falsification_report_path: str
+    prediction_file: str | None
+    prediction_sha256: str | None
+    falsification_report_path: str | None
     protected_locks_untouched: bool
     elapsed_sec: float
     agent_cmd: tuple[str, ...]
@@ -118,8 +125,43 @@ class RunResult:
     timed_out_after_deliverables: bool = False
     env_file_loaded: str | None = None
     env_file_keys_count: int = 0
+    ruler_id: str | None = None
+    candidate_dir: str | None = None
+    report_path: str | None = None
+    smoke_verification_path: str | None = None
+    validation_lock_draft_path: str | None = None
+    candidate_files_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        if self.mode == "bootstrap":
+            return {
+                "e_run_id": self.e_run_id,
+                "mode": self.mode,
+                "lane": self.lane,
+                "task": self.task,
+                "ruler_id": self.ruler_id,
+                "out_dir": self.out_dir,
+                "proposal_path": self.proposal_path,
+                "candidate_dir": self.candidate_dir,
+                "report_path": self.report_path,
+                "smoke_verification_path": self.smoke_verification_path,
+                "validation_lock_draft_path": self.validation_lock_draft_path,
+                "candidate_files_count": self.candidate_files_count,
+                "protected_locks_untouched": self.protected_locks_untouched,
+                "elapsed_sec": self.elapsed_sec,
+                "agent_cmd": list(self.agent_cmd),
+                "max_budget_usd": self.max_budget_usd,
+                "observed_cost_usd": self.observed_cost_usd,
+                "cost_tracking_mode": self.cost_tracking_mode,
+                "observed_tokens": self.observed_tokens,
+                "last_message_path": self.last_message_path,
+                "timed_out_after_deliverables": self.timed_out_after_deliverables,
+                "env_file_loaded": self.env_file_loaded,
+                "env_file_keys_count": self.env_file_keys_count,
+                "budget_enforced_mode": self.budget_enforced_mode,
+                "requires_human_signoff": True,
+                "auto_activate": False,
+            }
         return {
             "e_run_id": self.e_run_id,
             "mode": self.mode,
@@ -395,11 +437,73 @@ def render_startup_prompt(
     timeout_sec: int,
     max_budget_usd: float,
     alert: dict[str, Any] | None = None,
+    spec_paths: Sequence[Path] = (),
+    ruler_id: str | None = None,
+    explicit_ruler_id: bool = False,
 ) -> str:
     """Build a minimal Chinese startup context: objective inputs, boundaries, SKILL.md, and output contracts only."""
     ro_lines = "\n".join(f"- `{p}`" for p in read_only_paths) if read_only_paths else "- （无额外只读路径）"
     lock_lines = "\n".join(f"- `{p}`" for p in protect_locks) if protect_locks else "- （未指定额外受保护锁）"
     skill_text = skill_path.read_text(encoding="utf-8").strip() if skill_path.is_file() else ""
+
+    if mode == "bootstrap":
+        spec_lines = "\n".join(f"- `{p}`" for p in spec_paths) if spec_paths else "- （见下方只读输入路径）"
+        target_ruler_id = ruler_id or f"{task}-v1"
+        ruler_id_note = (
+            f"本次指定候选尺 ID（必须原样写入全部三个 JSON 产物）：`{target_ruler_id}`"
+            if explicit_ruler_id
+            else f"建议候选尺 ID（全部三个 JSON 产物的 `ruler_id` 必须严格一致）：`{target_ruler_id}`"
+        )
+        cand_dir = out_dir / "candidate"
+        report_path = out_dir / "BOOTSTRAP_REPORT.md"
+        smoke_path = out_dir / "SMOKE_VERIFICATION.json"
+        lock_draft_path = out_dir / "VALIDATION_LOCK_DRAFT.json"
+        proposal_path = out_dir / "BOOTSTRAP_PROPOSAL.json"
+        return (
+            f"# E Agent 冷启动建尺任务启动上下文（bootstrap）\n\n"
+            f"- 本次运行 ID（必须写入 `BOOTSTRAP_PROPOSAL.json`、`SMOKE_VERIFICATION.json`、`VALIDATION_LOCK_DRAFT.json` 的 `e_run_id` 字段）：`{e_run_id}`\n"
+            f"- 赛道 / 任务：`{lane}` / `{task}`\n"
+            f"- {ruler_id_note}\n"
+            f"- 预算与超时硬上限：`${max_budget_usd:.2f}`（`{BUDGET_ENFORCED_MODE}`） / `{timeout_sec}s`\n"
+            f"- 收尾时间提示：本次硬时间预算为 `{timeout_sec}s`；请在剩余约 2 分钟前先完成并落盘 "
+            f"`candidate/`、`BOOTSTRAP_REPORT.md`、`SMOKE_VERIFICATION.json`、`VALIDATION_LOCK_DRAFT.json` 与 `BOOTSTRAP_PROPOSAL.json` 后再输出总结并退出，避免超时强杀。\n"
+            f"- 隔离可写工作目录（唯一允许写入位置）：`{out_dir}`\n"
+            f"- 科研打假规约：`{skill_path}`\n\n"
+            f"## 赛题协议与规格输入（只读，严禁修改）\n{spec_lines}\n\n"
+            f"## 额外只读输入路径（严禁修改）\n{ro_lines}\n\n"
+            f"## 受保护正式锁与现役文件（严禁修改或新增，运行后做 SHA256 强制复核）\n{lock_lines}\n\n"
+            f"## 冷启动建尺要求（零历史锚点）\n"
+            f"1. 自主阅读上方只读赛题协议、公开样例与契约，在 `{cand_dir}` 内实现可独立运行、确定性的单题本地尺子（严禁放任何 symlink）。\n"
+            f"2. 必须真实执行**正对照**与**负对照**烟雾测试（并检验确定性），将实跑命令、退出码、正负对照结果与证据摘要如实记录到 `{smoke_path}`；绝不允许空壳自证或编造分数。\n"
+            f"3. 完成 `{cand_dir}` 全部代码改动并通过烟雾测试后，务必调用 Host 辅助工具机械生成零手抄误差的锁草案：\n"
+            f"```bash\n"
+            f"python3 -m e_agent.cli seal-lock-draft \\\n"
+            f"  --e-run-id \"{e_run_id}\" \\\n"
+            f"  --lane \"{lane}\" \\\n"
+            f"  --task \"{task}\" \\\n"
+            f"  --ruler-id \"{target_ruler_id}\" \\\n"
+            f"  --candidate-dir \"{cand_dir}\" \\\n"
+            f"  --out \"{lock_draft_path}\"\n"
+            f"```\n"
+            f"（Host 会在结束后逐一核对 `{cand_dir}` 磁盘真实文件 SHA-256 与 `{lock_draft_path}` 完全匹配，排除 `__pycache__`/`.pyc`。）\n\n"
+            f"## 必须交付的产物契约路径\n"
+            f"- 候选尺目录（至少 1 个非空非 symlink 文件）：`{cand_dir}`\n"
+            f"- 独立冷启动分析与验证报告（非空 Markdown，严禁复用 JSON 回执）：`{report_path}`\n"
+            f"- 烟雾验证回执（`{SMOKE_VERIFICATION_SCHEMA}`）：`{smoke_path}`\n"
+            f"  必填字段：`schema_version`, `e_run_id`, `ruler_id`, `passed` (`true`), `command`, `exit_code` (`0`), "
+            f"`positive_control` (`{{\"passed\": true, \"score\": <finite_number|null>}}`), "
+            f"`negative_control` (`{{\"fail_closed_or_lower\": true, ...}}`), `determinism_checked` (`bool`), `evidence_summary`。\n"
+            f"- 正式锁草案（`{VALIDATION_LOCK_DRAFT_SCHEMA}`，由 `seal-lock-draft` 生成）：`{lock_draft_path}`\n"
+            f"  必填字段：`schema_version`, `e_run_id`, `lane`, `task`, `ruler_id`, `status` (`\"{VALIDATION_LOCK_DRAFT_STATUS}\"`), "
+            f"`requires_human_signoff` (`true`), `auto_activate` (`false`), `files`。\n"
+            f"- 冷启动建尺提案（`{BOOTSTRAP_PROPOSAL_SCHEMA}`）：`{proposal_path}`\n"
+            f"  必填字段：`schema_version`, `e_run_id`, `lane`, `task`, `ruler_id`, `candidate_dir`, `report_path`, "
+            f"`smoke_verification_path`, `validation_lock_draft_path`, `requires_human_signoff` (`true`), "
+            f"`auto_activate` (`false`), `protected_locks_untouched` (`true`)；"
+            f"可选：`summary`, `direction` (`maximize`/`minimize`), `metric_name`, `external_anchor_count_n`（冷启动可为 `0`）。\n\n"
+            f"> 注：当前为冷启动建尺模式（`bootstrap`），交付上述 5 项产物（无需 `PRE_REVEAL_PREDICTION.json` / `VNEXT_PROPOSAL.json`），仍严格遵守下方规约的隔离、只读、反作弊与 Rule 0 红线。\n\n"
+            f"---\n\n{skill_text}\n"
+        )
 
     alert_block = ""
     if alert is not None:
@@ -441,9 +545,16 @@ def render_startup_prompt(
     )
 
 
-def _invalidate_proposal(out_dir: Path, reason: str, extra: dict[str, Any] | None = None) -> None:
-    proposal_path = out_dir / "VNEXT_PROPOSAL.json"
-    invalidated_path = out_dir / "VNEXT_PROPOSAL.INVALIDATED.json"
+def _invalidate_proposal(
+    out_dir: Path,
+    reason: str,
+    extra: dict[str, Any] | None = None,
+    *,
+    proposal_filename: str = "VNEXT_PROPOSAL.json",
+) -> None:
+    proposal_path = out_dir / proposal_filename
+    stem = proposal_filename[:-5] if proposal_filename.endswith(".json") else proposal_filename
+    invalidated_path = out_dir / f"{stem}.INVALIDATED.json"
     payload: dict[str, Any] = {
         "invalidated_at": utc_now_iso(),
         "invalidated_reason": reason,
@@ -570,9 +681,11 @@ def run_e_agent_session(
     task: str,
     out_dir: Path | str,
     read_only_paths: Sequence[Path | str] = (),
+    spec_paths: Sequence[Path | str] = (),
     protect_locks: Sequence[Path | str] = (),
     workspace_root: Path | str | None = None,
     from_ruler_id: str = "none",
+    ruler_id: str | None = None,
     alert: dict[str, Any] | None = None,
     e_run_id: str | None = None,
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
@@ -584,17 +697,30 @@ def run_e_agent_session(
     skill_path: Path | None = None,
 ) -> RunResult:
     """Launch one autonomous E Agent session with pre/post lock SHA256 verification and strict contract checks."""
-    if mode not in ("init", "alert"):
+    if mode not in ("init", "alert", "bootstrap"):
         raise ValueError(f"Unsupported mode: {mode!r}")
+    if mode == "bootstrap":
+        validate_safe_id(task, "task")
     if timeout_sec <= 0:
         raise ValueError(f"timeout_sec must be > 0, got {timeout_sec}")
     if max_budget_usd <= 0:
         raise ValueError(f"max_budget_usd must be > 0, got {max_budget_usd}")
+    explicit_ruler_id: str | None = None
+    if ruler_id is not None:
+        cleaned_ruler_id = ruler_id.strip()
+        if not cleaned_ruler_id:
+            raise ValueError("ruler_id must be a non-empty string when provided")
+        explicit_ruler_id = cleaned_ruler_id
+    suggested_ruler_id = explicit_ruler_id or f"{task}-v1"
 
     cmd_template = resolve_agent_cmd(agent_cmd)
-    effective_run_id = e_run_id or _generate_run_id(lane, task, alert["alert_id"] if alert else None)
+    effective_run_id = e_run_id or _generate_run_id(
+        lane,
+        task,
+        alert["alert_id"] if alert else ("bootstrap" if mode == "bootstrap" else None),
+    )
 
-    mounted_for_rule0: list[Path | str] = [out_dir, *read_only_paths, *protect_locks]
+    mounted_for_rule0: list[Path | str] = [out_dir, *spec_paths, *read_only_paths, *protect_locks]
     if workspace_root is not None:
         mounted_for_rule0.append(workspace_root)
     if env_file is not None:
@@ -617,17 +743,38 @@ def run_e_agent_session(
 
     resolved_env_file, parsed_env_file, is_explicit_env_file = _resolve_env_file_plan(cmd_template, env_file)
 
+    resolved_specs: list[Path] = []
+    seen_specs: set[str] = set()
+    for raw_spec in spec_paths:
+        p = Path(raw_spec).expanduser().resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Spec path does not exist: {p}")
+        if str(p) not in seen_specs:
+            seen_specs.add(str(p))
+            resolved_specs.append(p)
+
     resolved_ro: list[Path] = []
+    seen_ro: set[str] = set()
     for raw_ro in read_only_paths:
         p = Path(raw_ro).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"Read-only path does not exist: {p}")
-        resolved_ro.append(p)
+        if str(p) not in seen_ro:
+            seen_ro.add(str(p))
+            resolved_ro.append(p)
+
+    all_ro: list[Path] = []
+    seen_all_ro: set[str] = set()
+    for p in (*resolved_specs, *resolved_ro):
+        if str(p) not in seen_all_ro:
+            seen_all_ro.add(str(p))
+            all_ro.append(p)
+    extra_ro_for_bootstrap = [p for p in resolved_ro if str(p) not in seen_specs]
 
     resolved_locks = [Path(raw_lk).expanduser().resolve() for raw_lk in protect_locks]
     resolved_out = assert_isolated_out_dir(
         out_dir,
-        read_only_paths=resolved_ro,
+        read_only_paths=all_ro,
         protect_locks=resolved_locks,
         workspace_root=workspace_root,
         require_empty=True,
@@ -650,20 +797,28 @@ def run_e_agent_session(
         lane=lane,
         task=task,
         out_dir=resolved_out,
-        read_only_paths=resolved_ro,
+        read_only_paths=extra_ro_for_bootstrap if mode == "bootstrap" else all_ro,
         protect_locks=resolved_locks,
         skill_path=skill,
         from_ruler_id=from_ruler_id,
         timeout_sec=timeout_sec,
         max_budget_usd=max_budget_usd,
         alert=alert,
+        spec_paths=resolved_specs,
+        ruler_id=suggested_ruler_id,
+        explicit_ruler_id=explicit_ruler_id is not None,
     )
     prompt_file = resolved_out / "E_PROMPT.md"
     prompt_file.write_text(prompt_text, encoding="utf-8")
 
-    proposal_path = resolved_out / "VNEXT_PROPOSAL.json"
+    is_bootstrap = mode == "bootstrap"
+    proposal_filename = "BOOTSTRAP_PROPOSAL.json" if is_bootstrap else "VNEXT_PROPOSAL.json"
+    proposal_path = resolved_out / proposal_filename
     prediction_path = resolved_out / "PRE_REVEAL_PREDICTION.json"
     falsification_path = resolved_out / "FALSIFICATION_REPORT.md"
+    bootstrap_report_path = resolved_out / "BOOTSTRAP_REPORT.md"
+    smoke_verification_path = resolved_out / "SMOKE_VERIFICATION.json"
+    validation_lock_draft_path = resolved_out / "VALIDATION_LOCK_DRAFT.json"
     last_message_path = resolved_out / "agent_last_message.txt"
 
     substitutions = {
@@ -673,11 +828,15 @@ def run_e_agent_session(
         "proposal_path": str(proposal_path),
         "prediction_path": str(prediction_path),
         "falsification_path": str(falsification_path),
+        "report_path": str(bootstrap_report_path),
+        "smoke_verification_path": str(smoke_verification_path),
+        "validation_lock_draft_path": str(validation_lock_draft_path),
         "last_message_path": str(last_message_path),
         "skill_path": str(skill),
         "lane": lane,
         "task": task,
         "mode": mode,
+        "ruler_id": suggested_ruler_id,
     }
 
     def _substitute(tok: str) -> str:
@@ -713,14 +872,19 @@ def run_e_agent_session(
             "E_AGENT_LANE": lane,
             "E_AGENT_TASK": task,
             "E_AGENT_FROM_RULER_ID": from_ruler_id,
+            "E_AGENT_RULER_ID": suggested_ruler_id,
             "E_AGENT_OUT_DIR": str(resolved_out),
             "E_AGENT_PROMPT_FILE": str(prompt_file),
             "E_AGENT_PROPOSAL_PATH": str(proposal_path),
             "E_AGENT_PREDICTION_PATH": str(prediction_path),
             "E_AGENT_FALSIFICATION_PATH": str(falsification_path),
+            "E_AGENT_BOOTSTRAP_REPORT_PATH": str(bootstrap_report_path),
+            "E_AGENT_SMOKE_VERIFICATION_PATH": str(smoke_verification_path),
+            "E_AGENT_VALIDATION_LOCK_DRAFT_PATH": str(validation_lock_draft_path),
             "E_AGENT_LAST_MESSAGE_PATH": str(last_message_path),
             "E_AGENT_SKILL_PATH": str(skill),
-            "E_AGENT_READ_ONLY_PATHS": json.dumps([str(p) for p in resolved_ro], ensure_ascii=False),
+            "E_AGENT_SPEC_PATHS": json.dumps([str(p) for p in resolved_specs], ensure_ascii=False),
+            "E_AGENT_READ_ONLY_PATHS": json.dumps([str(p) for p in all_ro], ensure_ascii=False),
             "E_AGENT_PROTECT_LOCKS": json.dumps([str(p) for p in resolved_locks], ensure_ascii=False),
             "E_AGENT_TIMEOUT_SEC": str(timeout_sec),
             "E_AGENT_MAX_BUDGET_USD": f"{max_budget_usd:.4f}",
@@ -800,6 +964,7 @@ def run_e_agent_session(
             resolved_out,
             "protected_lock_tampered",
             {"protected_locks_untouched": False, "lock_verification": tamper_exc.verification.to_dict()},
+            proposal_filename=proposal_filename,
         )
         _write_receipt(
             {
@@ -863,7 +1028,11 @@ def run_e_agent_session(
             f"Failed to launch E Agent command {cmd[0]!r}: {type(launch_error).__name__}: {launch_err_msg}"
         ) from launch_error
 
-    def _validate_deliverables_and_cost() -> tuple[dict[str, Any], Path, Path, dict[str, Any], Any, float | None]:
+    def _resolve_out_rel(raw_path: str) -> Path:
+        p = Path(raw_path).expanduser()
+        return (resolved_out / p).resolve() if not p.is_absolute() else p.resolve()
+
+    def _validate_deliverables_and_cost() -> dict[str, Any]:
         raw_proposal: dict[str, Any] | None = None
         if proposal_path.is_file():
             loaded = strict_load_json(proposal_path)
@@ -882,6 +1051,7 @@ def run_e_agent_session(
                     "cost_tracking_mode": COST_TRACKING_RECEIPT_USD,
                     "budget_enforced_mode": BUDGET_ENFORCED_MODE,
                 },
+                proposal_filename=proposal_filename,
             )
             _write_receipt(
                 {
@@ -915,6 +1085,37 @@ def run_e_agent_session(
                 f"max_budget_usd={max_budget_usd:.4f} (e_run_id={effective_run_id})"
             )
 
+        if is_bootstrap:
+            if not proposal_path.is_file():
+                raise ContractError(f"E Agent exited without producing BOOTSTRAP_PROPOSAL.json at {proposal_path}")
+
+            validated_proposal = validate_bootstrap_proposal(
+                raw_proposal if raw_proposal is not None else strict_load_json(proposal_path),
+                base_dir=resolved_out,
+                verify_files=True,
+                confine_to_base_dir=True,
+                expected_run_id=effective_run_id,
+                expected_lane=lane,
+                expected_task=task,
+                expected_ruler_id=explicit_ruler_id,
+                proposal_file_path=proposal_path,
+            )
+            cand_dir = _resolve_out_rel(validated_proposal["candidate_dir"])
+            report_file = _resolve_out_rel(validated_proposal["report_path"])
+            smoke_file = _resolve_out_rel(validated_proposal["smoke_verification_path"])
+            lock_draft_file = _resolve_out_rel(validated_proposal["validation_lock_draft_path"])
+            candidate_files = scan_candidate_files(cand_dir)
+            return {
+                "proposal": validated_proposal,
+                "ruler_id": validated_proposal["ruler_id"],
+                "candidate_dir": cand_dir,
+                "report_file": report_file,
+                "smoke_file": smoke_file,
+                "lock_draft_file": lock_draft_file,
+                "candidate_files_count": len(candidate_files),
+                "observed_cost": observed_cost,
+            }
+
         if not proposal_path.is_file():
             raise ContractError(f"E Agent exited without producing VNEXT_PROPOSAL.json at {proposal_path}")
 
@@ -926,11 +1127,7 @@ def run_e_agent_session(
             expected_run_id=effective_run_id,
         )
 
-        cand_dir = Path(validated_proposal["candidate_dir"])
-        if not cand_dir.is_absolute():
-            cand_dir = (resolved_out / cand_dir).resolve()
-        else:
-            cand_dir = cand_dir.resolve()
+        cand_dir = _resolve_out_rel(validated_proposal["candidate_dir"])
         has_nonempty_candidate_file = False
         for dirpath, _, filenames in os.walk(cand_dir, followlinks=False):
             for fname in filenames:
@@ -945,17 +1142,8 @@ def run_e_agent_session(
         if not has_nonempty_candidate_file:
             raise ContractError(f"Proposal candidate_dir contains no non-empty deliverable file: {cand_dir}")
 
-        pred_file = Path(validated_proposal["prediction_file"])
-        if not pred_file.is_absolute():
-            pred_file = (resolved_out / pred_file).resolve()
-        else:
-            pred_file = pred_file.resolve()
-
-        report_file = Path(validated_proposal["falsification_report_path"])
-        if not report_file.is_absolute():
-            report_file = (resolved_out / report_file).resolve()
-        else:
-            report_file = report_file.resolve()
+        pred_file = _resolve_out_rel(validated_proposal["prediction_file"])
+        report_file = _resolve_out_rel(validated_proposal["falsification_report_path"])
         resolved_proposal_file = proposal_path.resolve()
         if report_file in (pred_file, resolved_proposal_file):
             raise ContractError(
@@ -982,14 +1170,19 @@ def run_e_agent_session(
                 f"{validated_overfit.reason}"
             )
 
-        return validated_proposal, pred_file, report_file, validated_pred, validated_overfit, observed_cost
+        return {
+            "proposal": validated_proposal,
+            "pred_file": pred_file,
+            "report_file": report_file,
+            "pred_doc": validated_pred,
+            "overfit": validated_overfit,
+            "observed_cost": observed_cost,
+        }
 
     timed_out_after_deliverables = False
     if timed_out:
         try:
-            proposal, pred_file_path, report_file_path, pred_doc, overfit, observed_cost_usd = (
-                _validate_deliverables_and_cost()
-            )
+            validated = _validate_deliverables_and_cost()
             timed_out_after_deliverables = True
         except BudgetExceededError:
             raise
@@ -1065,11 +1258,81 @@ def run_e_agent_session(
             f"E Agent exited with code {returncode} (out_dir={resolved_out}, stderr={redacted_stderr_head!r})"
         )
     else:
-        proposal, pred_file_path, report_file_path, pred_doc, overfit, observed_cost_usd = (
-            _validate_deliverables_and_cost()
+        validated = _validate_deliverables_and_cost()
+
+    observed_cost_usd = validated["observed_cost"]
+    cost_tracking_mode = _determine_cost_tracking_mode(observed_cost_usd, cmd)
+    proposal = validated["proposal"]
+
+    if is_bootstrap:
+        _write_receipt(
+            {
+                "e_run_id": effective_run_id,
+                "status": "proposed",
+                "mode": mode,
+                "lane": lane,
+                "task": task,
+                "ruler_id": validated["ruler_id"],
+                "started_at": started_at,
+                "finished_at": utc_now_iso(),
+                "elapsed_sec": elapsed_sec,
+                "returncode": returncode,
+                "timed_out": timed_out,
+                "timed_out_after_deliverables": timed_out_after_deliverables,
+                "protected_locks_untouched": lock_check.untouched,
+                "proposal_path": str(proposal_path),
+                "candidate_dir": str(validated["candidate_dir"]),
+                "report_path": str(validated["report_file"]),
+                "smoke_verification_path": str(validated["smoke_file"]),
+                "validation_lock_draft_path": str(validated["lock_draft_file"]),
+                "candidate_files_count": validated["candidate_files_count"],
+                "lock_draft_sha256_verified": True,
+                "max_budget_usd": max_budget_usd,
+                "observed_cost_usd": observed_cost_usd,
+                "cost_tracking_mode": cost_tracking_mode,
+                "observed_tokens": observed_tokens,
+                "last_message_path": last_message_path_str,
+                "stderr_tail_excerpt": stderr_tail,
+                "env_file_loaded": env_file_loaded,
+                "env_file_keys_count": env_file_keys_count,
+                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+                "requires_human_signoff": True,
+                "auto_activate": False,
+            },
+        )
+        return RunResult(
+            e_run_id=effective_run_id,
+            mode=mode,
+            lane=lane,
+            task=task,
+            out_dir=str(resolved_out),
+            proposal_path=str(proposal_path),
+            prediction_file=None,
+            prediction_sha256=None,
+            falsification_report_path=None,
+            protected_locks_untouched=lock_check.untouched,
+            elapsed_sec=elapsed_sec,
+            agent_cmd=cmd,
+            max_budget_usd=max_budget_usd,
+            observed_cost_usd=observed_cost_usd,
+            cost_tracking_mode=cost_tracking_mode,
+            observed_tokens=observed_tokens,
+            last_message_path=last_message_path_str,
+            timed_out_after_deliverables=timed_out_after_deliverables,
+            env_file_loaded=env_file_loaded,
+            env_file_keys_count=env_file_keys_count,
+            ruler_id=validated["ruler_id"],
+            candidate_dir=str(validated["candidate_dir"]),
+            report_path=str(validated["report_file"]),
+            smoke_verification_path=str(validated["smoke_file"]),
+            validation_lock_draft_path=str(validated["lock_draft_file"]),
+            candidate_files_count=validated["candidate_files_count"],
         )
 
-    cost_tracking_mode = _determine_cost_tracking_mode(observed_cost_usd, cmd)
+    pred_file_path = validated["pred_file"]
+    report_file_path = validated["report_file"]
+    overfit = validated["overfit"]
+
     _write_receipt(
         {
             "e_run_id": effective_run_id,

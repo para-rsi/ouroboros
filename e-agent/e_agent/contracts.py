@@ -1,4 +1,4 @@
-"""Strict JSON contracts for E Agent: alerts, sealed predictions, vNext proposals, and reveal verification."""
+"""Strict JSON contracts for E Agent: alerts, sealed predictions, vNext/bootstrap proposals, smoke, lock drafts, and reveal verification."""
 
 from __future__ import annotations
 
@@ -17,6 +17,10 @@ RULER_ALERT_SCHEMA = "ruler-alert-v1"
 PREDICTION_SCHEMA = "e-prediction-v1"
 VNEXT_PROPOSAL_SCHEMA = "e-vnext-proposal-v1"
 REVEAL_VERIFICATION_SCHEMA = "e-reveal-verification-v1"
+BOOTSTRAP_PROPOSAL_SCHEMA = "e-bootstrap-proposal-v1"
+SMOKE_VERIFICATION_SCHEMA = "e-smoke-verification-v1"
+VALIDATION_LOCK_DRAFT_SCHEMA = "e-validation-lock-draft-v1"
+VALIDATION_LOCK_DRAFT_STATUS = "draft_pending_human_signoff"
 
 RULER_ALERT_KEYS: frozenset[str] = frozenset(
     {
@@ -803,3 +807,400 @@ def evaluate_reveal(
         "requires_human_signoff": True,
         "auto_activate": False,
     }
+
+
+def scan_candidate_files(candidate_dir: Path | str) -> list[dict[str, Any]]:
+    """Scan a candidate ruler directory for real files (excluding __pycache__ and .pyc); fail closed on symlinks."""
+    raw_dir = Path(candidate_dir).expanduser()
+    if raw_dir.is_symlink():
+        raise ContractError(f"Candidate directory must not be a symlink: {raw_dir}")
+    cand_resolved = raw_dir.resolve()
+    if not cand_resolved.is_dir():
+        raise ContractError(f"Candidate directory does not exist or is not a directory: {cand_resolved}")
+
+    entries: list[dict[str, Any]] = []
+    for dirpath, dirnames, filenames in os.walk(cand_resolved, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            dpath = cur / dname
+            if dpath.is_symlink():
+                raise ContractError(f"Symlink directory is forbidden inside candidate_dir: {dpath}")
+            if dname == "__pycache__":
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if fpath.is_symlink():
+                raise ContractError(f"Symlink file is forbidden inside candidate_dir: {fpath}")
+            if fname.endswith(".pyc"):
+                continue
+            if not fpath.is_file():
+                raise ContractError(f"Non-regular file is forbidden inside candidate_dir: {fpath}")
+            resolved_f = fpath.resolve()
+            if not resolved_f.is_relative_to(cand_resolved):
+                raise ContractError(f"Candidate file escapes candidate_dir: {resolved_f} not inside {cand_resolved}")
+            rel_posix = fpath.relative_to(cand_resolved).as_posix()
+            entries.append(
+                {
+                    "path": rel_posix,
+                    "sha256": sha256_file(fpath),
+                    "size_bytes": fpath.stat().st_size,
+                }
+            )
+
+    entries.sort(key=lambda row: row["path"])
+    if not entries or not any(row["size_bytes"] > 0 for row in entries):
+        raise ContractError(f"Candidate directory contains no non-empty deliverable file: {cand_resolved}")
+    return entries
+
+
+def _validate_candidate_rel_path(raw_path: Any, label: str) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ContractError(f"{label} must be a non-empty relative path string")
+    if raw_path != raw_path.strip():
+        raise ContractError(f"{label} must not have leading/trailing whitespace: {raw_path!r}")
+    if raw_path.startswith("/") or "\\" in raw_path:
+        raise ContractError(f"{label} must be a relative POSIX path: {raw_path!r}")
+    parts = raw_path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ContractError(f"{label} contains forbidden path segment: {raw_path!r}")
+    if "__pycache__" in parts or raw_path.endswith(".pyc"):
+        raise ContractError(f"{label} must not include __pycache__ or .pyc artifacts: {raw_path!r}")
+    return raw_path
+
+
+def _normalize_lock_draft_files(raw_files: Any) -> dict[str, str]:
+    """Normalize VALIDATION_LOCK_DRAFT `files` (list of {path, sha256} or dict) into {rel_path: sha256}."""
+    out: dict[str, str] = {}
+    if isinstance(raw_files, list):
+        if not raw_files:
+            raise ContractError("VALIDATION_LOCK_DRAFT.json 'files' list must not be empty")
+        for idx, item in enumerate(raw_files):
+            if not isinstance(item, dict):
+                raise ContractError(f"VALIDATION_LOCK_DRAFT.json files[{idx}] must be an object")
+            rel_path = _validate_candidate_rel_path(item.get("path"), f"files[{idx}].path")
+            if rel_path in out:
+                raise ContractError(f"Duplicate file path in VALIDATION_LOCK_DRAFT.json: {rel_path!r}")
+            digest = validate_sha256_hex(item.get("sha256"), f"files[{idx}].sha256")
+            out[rel_path] = digest
+        return out
+
+    if isinstance(raw_files, dict):
+        if not raw_files:
+            raise ContractError("VALIDATION_LOCK_DRAFT.json 'files' mapping must not be empty")
+        for raw_key, raw_val in raw_files.items():
+            rel_path = _validate_candidate_rel_path(raw_key, "files key")
+            if isinstance(raw_val, str):
+                digest = validate_sha256_hex(raw_val, f"files[{rel_path!r}]")
+            elif isinstance(raw_val, dict):
+                digest = validate_sha256_hex(raw_val.get("sha256"), f"files[{rel_path!r}].sha256")
+            else:
+                raise ContractError(f"files[{rel_path!r}] must be a SHA256 hex string or object with 'sha256'")
+            out[rel_path] = digest
+        return out
+
+    raise ContractError("VALIDATION_LOCK_DRAFT.json 'files' must be a non-empty list or object")
+
+
+def validate_smoke_verification(
+    doc: Any,
+    *,
+    expected_run_id: str | None = None,
+    expected_ruler_id: str | None = None,
+) -> dict[str, Any]:
+    """Validate `SMOKE_VERIFICATION.json` (`e-smoke-verification-v1`) with strict positive/negative control checks."""
+    if not isinstance(doc, dict):
+        raise ContractError("SMOKE_VERIFICATION.json must be a JSON object")
+    if doc.get("schema_version") != SMOKE_VERIFICATION_SCHEMA:
+        raise ContractError(f"Unsupported smoke verification schema_version: {doc.get('schema_version')!r}")
+
+    run_id = _require_str(doc, "e_run_id")
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ContractError(
+            f"SMOKE_VERIFICATION.json e_run_id mismatch: expected={expected_run_id!r}, got={run_id!r}"
+        )
+
+    ruler_id = _require_str(doc, "ruler_id")
+    if expected_ruler_id is not None and ruler_id != expected_ruler_id:
+        raise ContractError(
+            f"SMOKE_VERIFICATION.json ruler_id mismatch: expected={expected_ruler_id!r}, got={ruler_id!r}"
+        )
+
+    if doc.get("passed") is not True:
+        raise ContractError("SMOKE_VERIFICATION.json MUST set passed=true")
+
+    cmd = doc.get("command")
+    if isinstance(cmd, str):
+        if not cmd.strip():
+            raise ContractError("SMOKE_VERIFICATION.json 'command' must be a non-empty string or list of strings")
+    elif isinstance(cmd, list):
+        if not cmd or not all(isinstance(tok, str) and tok.strip() for tok in cmd):
+            raise ContractError("SMOKE_VERIFICATION.json 'command' list must contain non-empty strings")
+    else:
+        raise ContractError("SMOKE_VERIFICATION.json 'command' must be a non-empty string or list of strings")
+
+    exit_code = _require_int(doc, "exit_code")
+    if exit_code != 0:
+        raise ContractError(f"SMOKE_VERIFICATION.json exit_code MUST be 0, got {exit_code}")
+
+    pos = doc.get("positive_control")
+    if not isinstance(pos, dict):
+        raise ContractError("SMOKE_VERIFICATION.json 'positive_control' must be a JSON object")
+    if pos.get("passed") is not True:
+        raise ContractError("SMOKE_VERIFICATION.json positive_control.passed MUST be true")
+    if "score" not in pos:
+        raise ContractError("SMOKE_VERIFICATION.json positive_control must include 'score' (finite number or null)")
+    if pos["score"] is not None:
+        _require_finite_number(pos, "score")
+
+    neg = doc.get("negative_control")
+    if not isinstance(neg, dict):
+        raise ContractError("SMOKE_VERIFICATION.json 'negative_control' must be a JSON object")
+    if neg.get("fail_closed_or_lower") is not True:
+        raise ContractError("SMOKE_VERIFICATION.json negative_control.fail_closed_or_lower MUST be true")
+    if "score" in neg and neg["score"] is not None:
+        _require_finite_number(neg, "score")
+
+    _require_bool(doc, "determinism_checked")
+    _require_str(doc, "evidence_summary")
+    return doc
+
+
+def build_validation_lock_draft(
+    *,
+    e_run_id: str,
+    lane: str,
+    task: str,
+    ruler_id: str,
+    candidate_dir: Path | str,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Mechanically compute SHA256 manifest for all real files in `candidate_dir` and build a valid lock draft."""
+    cand_path = Path(candidate_dir).expanduser()
+    files = scan_candidate_files(cand_path)
+    doc: dict[str, Any] = {
+        "schema_version": VALIDATION_LOCK_DRAFT_SCHEMA,
+        "e_run_id": e_run_id,
+        "lane": lane,
+        "task": task,
+        "ruler_id": ruler_id,
+        "status": VALIDATION_LOCK_DRAFT_STATUS,
+        "requires_human_signoff": True,
+        "auto_activate": False,
+        "created_at": created_at or utc_now_iso(),
+        "files": files,
+    }
+    return validate_validation_lock_draft(
+        doc,
+        candidate_dir=cand_path,
+        expected_run_id=e_run_id,
+        expected_lane=lane,
+        expected_task=task,
+        expected_ruler_id=ruler_id,
+    )
+
+
+def validate_validation_lock_draft(
+    doc: Any,
+    *,
+    candidate_dir: Path | str | None = None,
+    expected_run_id: str | None = None,
+    expected_lane: str | None = None,
+    expected_task: str | None = None,
+    expected_ruler_id: str | None = None,
+) -> dict[str, Any]:
+    """Validate `VALIDATION_LOCK_DRAFT.json` (`e-validation-lock-draft-v1`) and verify exact on-disk SHA256 hashes."""
+    if not isinstance(doc, dict):
+        raise ContractError("VALIDATION_LOCK_DRAFT.json must be a JSON object")
+    if doc.get("schema_version") != VALIDATION_LOCK_DRAFT_SCHEMA:
+        raise ContractError(f"Unsupported validation lock draft schema_version: {doc.get('schema_version')!r}")
+
+    run_id = _require_str(doc, "e_run_id")
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ContractError(
+            f"VALIDATION_LOCK_DRAFT.json e_run_id mismatch: expected={expected_run_id!r}, got={run_id!r}"
+        )
+
+    lane = _require_str(doc, "lane")
+    if expected_lane is not None and lane != expected_lane:
+        raise ContractError(f"VALIDATION_LOCK_DRAFT.json lane mismatch: expected={expected_lane!r}, got={lane!r}")
+
+    task = validate_safe_id(doc.get("task"), "task")
+    if expected_task is not None and task != expected_task:
+        raise ContractError(f"VALIDATION_LOCK_DRAFT.json task mismatch: expected={expected_task!r}, got={task!r}")
+
+    ruler_id = _require_str(doc, "ruler_id")
+    if expected_ruler_id is not None and ruler_id != expected_ruler_id:
+        raise ContractError(
+            f"VALIDATION_LOCK_DRAFT.json ruler_id mismatch: expected={expected_ruler_id!r}, got={ruler_id!r}"
+        )
+
+    if doc.get("status") != VALIDATION_LOCK_DRAFT_STATUS:
+        raise ContractError(
+            f"VALIDATION_LOCK_DRAFT.json status MUST be {VALIDATION_LOCK_DRAFT_STATUS!r}, got {doc.get('status')!r}"
+        )
+    if doc.get("requires_human_signoff") is not True:
+        raise ContractError("VALIDATION_LOCK_DRAFT.json MUST set requires_human_signoff=true")
+    if doc.get("auto_activate") is not False:
+        raise ContractError("VALIDATION_LOCK_DRAFT.json MUST set auto_activate=false")
+
+    declared_map = _normalize_lock_draft_files(doc.get("files"))
+
+    if candidate_dir is not None:
+        actual_entries = scan_candidate_files(candidate_dir)
+        actual_map = {row["path"]: row["sha256"] for row in actual_entries}
+
+        missing_in_draft = sorted(set(actual_map.keys()) - set(declared_map.keys()))
+        extra_in_draft = sorted(set(declared_map.keys()) - set(actual_map.keys()))
+        mismatched = [
+            rel_path
+            for rel_path in sorted(actual_map.keys() & declared_map.keys())
+            if not hmac.compare_digest(actual_map[rel_path], declared_map[rel_path])
+        ]
+        if missing_in_draft or extra_in_draft or mismatched:
+            parts: list[str] = []
+            if missing_in_draft:
+                parts.append(f"missing_in_draft={missing_in_draft}")
+            if extra_in_draft:
+                parts.append(f"extra_in_draft={extra_in_draft}")
+            if mismatched:
+                parts.append(f"sha256_mismatch={mismatched}")
+            raise ContractError(
+                "VALIDATION_LOCK_DRAFT.json files do not match candidate_dir on disk (" + "; ".join(parts) + ")"
+            )
+    return doc
+
+
+def validate_bootstrap_proposal(
+    doc: Any,
+    *,
+    base_dir: Path | None = None,
+    verify_files: bool = True,
+    confine_to_base_dir: bool = True,
+    expected_run_id: str | None = None,
+    expected_lane: str | None = None,
+    expected_task: str | None = None,
+    expected_ruler_id: str | None = None,
+    proposal_file_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate `BOOTSTRAP_PROPOSAL.json` (`e-bootstrap-proposal-v1`) and all referenced cold-start deliverables."""
+    if not isinstance(doc, dict):
+        raise ContractError("BOOTSTRAP_PROPOSAL.json must be a JSON object")
+    if doc.get("schema_version") != BOOTSTRAP_PROPOSAL_SCHEMA:
+        raise ContractError(f"Unsupported bootstrap proposal schema_version: {doc.get('schema_version')!r}")
+
+    run_id = _require_str(doc, "e_run_id")
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ContractError(
+            f"BOOTSTRAP_PROPOSAL.json e_run_id mismatch (stale or unbound proposal): "
+            f"expected={expected_run_id!r}, got={run_id!r}"
+        )
+
+    lane = _require_str(doc, "lane")
+    if expected_lane is not None and lane != expected_lane:
+        raise ContractError(f"BOOTSTRAP_PROPOSAL.json lane mismatch: expected={expected_lane!r}, got={lane!r}")
+
+    task = validate_safe_id(doc.get("task"), "task")
+    if expected_task is not None and task != expected_task:
+        raise ContractError(f"BOOTSTRAP_PROPOSAL.json task mismatch: expected={expected_task!r}, got={task!r}")
+
+    ruler_id = _require_str(doc, "ruler_id")
+    if expected_ruler_id is not None and ruler_id != expected_ruler_id:
+        raise ContractError(
+            f"BOOTSTRAP_PROPOSAL.json ruler_id mismatch: expected={expected_ruler_id!r}, got={ruler_id!r}"
+        )
+
+    _require_str(doc, "candidate_dir")
+    _require_str(doc, "report_path")
+    _require_str(doc, "smoke_verification_path")
+    _require_str(doc, "validation_lock_draft_path")
+
+    if doc.get("requires_human_signoff") is not True:
+        raise ContractError("BOOTSTRAP_PROPOSAL.json MUST set requires_human_signoff=true")
+    if doc.get("auto_activate") is not False:
+        raise ContractError("BOOTSTRAP_PROPOSAL.json MUST set auto_activate=false")
+    if doc.get("protected_locks_untouched") is not True:
+        raise ContractError("BOOTSTRAP_PROPOSAL.json MUST set protected_locks_untouched=true")
+
+    if doc.get("summary") is not None:
+        _require_str(doc, "summary")
+    if doc.get("direction") is not None and doc.get("direction") not in VALID_DIRECTIONS:
+        raise ContractError(f"Unsupported bootstrap proposal direction: {doc.get('direction')!r}")
+    if doc.get("metric_name") is not None:
+        _require_str(doc, "metric_name")
+    if doc.get("external_anchor_count_n") is not None:
+        _require_int(doc, "external_anchor_count_n", min_value=0)
+
+    if verify_files:
+        base_resolved = base_dir.resolve() if base_dir is not None else None
+
+        def _resolve_confined(raw_path: str, label: str) -> tuple[Path, Path]:
+            p = Path(raw_path).expanduser()
+            raw_target = (base_resolved / p) if (not p.is_absolute() and base_resolved is not None) else p
+            if raw_target.is_symlink():
+                raise ContractError(f"Bootstrap proposal {label} must not be a symlink: {raw_target}")
+            resolved = raw_target.resolve()
+            if confine_to_base_dir and base_resolved is not None and not resolved.is_relative_to(base_resolved):
+                raise ContractError(
+                    f"Bootstrap proposal {label} escapes isolated output directory: "
+                    f"{resolved} not inside {base_resolved}"
+                )
+            return raw_target, resolved
+
+        raw_cand, cand_dir = _resolve_confined(doc["candidate_dir"], "candidate_dir")
+        if not cand_dir.is_dir():
+            raise ContractError(f"Bootstrap proposal candidate_dir does not exist or is not a directory: {cand_dir}")
+
+        _, smoke_path = _resolve_confined(doc["smoke_verification_path"], "smoke_verification_path")
+        if not smoke_path.is_file():
+            raise ContractError(f"Bootstrap proposal smoke_verification_path does not exist: {smoke_path}")
+
+        _, lock_draft_path = _resolve_confined(doc["validation_lock_draft_path"], "validation_lock_draft_path")
+        if not lock_draft_path.is_file():
+            raise ContractError(f"Bootstrap proposal validation_lock_draft_path does not exist: {lock_draft_path}")
+
+        _, report_path = _resolve_confined(doc["report_path"], "report_path")
+        if not report_path.is_file():
+            raise ContractError(f"Bootstrap proposal report_path does not exist: {report_path}")
+
+        forbidden_report_targets = {smoke_path, lock_draft_path}
+        if proposal_file_path is not None:
+            forbidden_report_targets.add(Path(proposal_file_path).resolve())
+        if base_resolved is not None:
+            for json_name in (
+                "BOOTSTRAP_PROPOSAL.json",
+                "SMOKE_VERIFICATION.json",
+                "VALIDATION_LOCK_DRAFT.json",
+                "E_RUN_RECEIPT.json",
+                "LOCK_SNAPSHOT_PRE.json",
+                "AGENT_COST_RECEIPT.json",
+            ):
+                forbidden_report_targets.add((base_resolved / json_name).resolve())
+
+        if report_path in forbidden_report_targets:
+            raise ContractError(
+                f"Bootstrap proposal report_path must be an independent file distinct from JSON receipts: {report_path}"
+            )
+        if not report_path.read_text(encoding="utf-8").strip():
+            raise ContractError(f"Bootstrap proposal report_path is empty: {report_path}")
+
+        if smoke_path == lock_draft_path:
+            raise ContractError("smoke_verification_path and validation_lock_draft_path must be distinct files")
+
+        validate_smoke_verification(
+            strict_load_json(smoke_path),
+            expected_run_id=run_id,
+            expected_ruler_id=ruler_id,
+        )
+        validate_validation_lock_draft(
+            strict_load_json(lock_draft_path),
+            candidate_dir=raw_cand,
+            expected_run_id=run_id,
+            expected_lane=lane,
+            expected_task=task,
+            expected_ruler_id=ruler_id,
+        )
+    return doc
