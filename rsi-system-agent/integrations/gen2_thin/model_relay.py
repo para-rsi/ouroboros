@@ -41,6 +41,8 @@ _NON_RETRYABLE_ERROR_CODES = frozenset({
     "budget_exhausted",
     "auth_hard_error",
     "route_mismatch",
+    "unsupported_endpoint",
+    "method_not_allowed",
 })
 _PERMANENT_SSE_ERROR_RE = re.compile(
     r'"(?:type|code)"\s*:\s*"(?:invalid_request_error|authentication_error|permission_error|'
@@ -384,7 +386,40 @@ class RelayHandler(BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code, *_):
+        if code == 501:
+            self.close_connection = True
+            self.failure(RelayError("method_not_allowed", 405, terminal=False))
+            return
         self.failure(RelayError("invalid_model_request", code))
+
+    def _reject_method(self):
+        self.close_connection = True
+        start = time.time()
+        raw_path = urlsplit(self.path).path or self.path
+        self.failure(RelayError("method_not_allowed", 405, terminal=False))
+        self.server.log(
+            dict(
+                timestamp=time.time(),
+                request_started_at=start,
+                method=self.command,
+                path=raw_path,
+                status=405,
+                elapsed_ms=round(1000 * (time.time() - start)),
+                request_bytes=0,
+                response_bytes=0,
+                attempts=0,
+                upstream_mode=self.server.upstream_mode,
+                requested_model=None,
+                usd_cost=0.0,
+                error="method_not_allowed",
+                upstream_model=None,
+                upstream_response_id=None,
+                stream_complete=False,
+                usage=None,
+            )
+        )
+
+    do_GET = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _reject_method
 
     def failure(self, error):
         body = json.dumps({"error": {"type": error.code, "code": error.code, "message": error.code}}).encode()
@@ -408,8 +443,28 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.failure(RelayError("alt_worker_endpoint_forbidden", 403, terminal=False))
             return
         if endpoint not in OUTPUT_FIELDS or (self.server.allowed_endpoints and endpoint not in self.server.allowed_endpoints):
-            self.failure(RelayError("route_mismatch", 409, terminal=True))
-            self.server.budget.terminal("route_mismatch")
+            self.failure(RelayError("unsupported_endpoint", 404, terminal=False))
+            self.server.log(
+                dict(
+                    timestamp=time.time(),
+                    request_started_at=start,
+                    method="POST",
+                    path=endpoint,
+                    status=404,
+                    elapsed_ms=round(1000 * (time.time() - start)),
+                    request_bytes=0,
+                    response_bytes=0,
+                    attempts=0,
+                    upstream_mode=self.server.upstream_mode,
+                    requested_model=None,
+                    usd_cost=0.0,
+                    error="unsupported_endpoint",
+                    upstream_model=None,
+                    upstream_response_id=None,
+                    stream_complete=False,
+                    usage=None,
+                )
+            )
             return
         status, error, attempts = 400, None, 0
         observed = StreamUsage(endpoint)
@@ -422,6 +477,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         requested_model = None
         upstream_error_detail: str | None = None
         upstream_status: int | None = None
+        warning_code: str | None = None
+        token_limit_exceeded_info: dict | None = None
         auth_failures = 0
         max_auth_retries = min(self.server.auth_retries, self.server.retries)
         is_subagent_gateway = False
@@ -468,7 +525,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                     else ("subscription" if subscription else "gateway")
                 )
                 if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
-                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                    raise RelayError("route_mismatch", 409, terminal=False)
                 safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
                                                                           uncapped_provider=subscription)
                 accepted_upstream = (
@@ -647,12 +704,30 @@ class RelayHandler(BaseHTTPRequestHandler):
                         report = observed.receipt(False)
                         usage = report["usage"] or {}
                         if report["stream_complete"] and {"input_tokens", "output_tokens"} <= usage.keys():
+                            if observed.model not in accepted_upstream:
+                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
                             inputs, outputs = usage["input_tokens"], usage["output_tokens"]
                             cache = usage.get("cached_input_tokens", 0)
                             writes = usage.get("cache_write_input_tokens", 0)
-                            if inputs > input_cap or outputs > output_cap or cache + writes > inputs:
+                            if (
+                                any(type(v) is not int or v < 0 for v in (inputs, outputs, cache, writes))
+                                or inputs > input_cap
+                                or cache + writes > inputs
+                            ):
                                 raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
-                            actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
+                            computed_actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
+                            if outputs > output_cap:
+                                if computed_actual <= maximum and outputs <= pricing.context_window:
+                                    warning_code = "token_limit_exceeded_within_reservation"
+                                    token_limit_exceeded_info = {
+                                        "requested_output_cap": output_cap,
+                                        "observed_output_tokens": outputs,
+                                        "actual_usd": round(computed_actual / 1_000_000, 6),
+                                        "reserved_usd": round(maximum / 1_000_000, 6),
+                                    }
+                                else:
+                                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                            actual = computed_actual
                             settled_usd += 0.0 if subscription else (actual / 1_000_000)
                         return
                 except ValueError as auth_exc:
@@ -726,6 +801,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 log_row["upstream_status"] = upstream_status
             if upstream_error_detail is not None and error is not None:
                 log_row["upstream_error_detail"] = upstream_error_detail
+            if warning_code is not None:
+                log_row["warning"] = warning_code
+            if token_limit_exceeded_info is not None:
+                log_row["token_limit_exceeded"] = token_limit_exceeded_info
             self.server.log(log_row, rate_headers=rate_headers)
 
     def retry_auth(self, route, auth_failure_count: int) -> bool:
