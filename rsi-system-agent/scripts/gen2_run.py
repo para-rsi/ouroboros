@@ -126,6 +126,9 @@ from integrations.gen2_thin.profile import (
     validate_submission_accounts,
 )
 from integrations.gen2_thin.telemetry_export import default_telemetry_dir
+
+KAGGLE_DEFAULT_ALT_WORKER_MODEL = "claude-opus-5-5"
+assert KAGGLE_DEFAULT_ALT_WORKER_MODEL in ALLOWED_ALT_WORKER_MODELS
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
 from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
@@ -731,7 +734,9 @@ def apply_profile_to_args(args, profile: dict):
     args._paper_cfg = dict(nr.get("paper") or {})
     args._alt_worker_cfg = dict(profile.get("alt_worker") or {})
     args.alt_worker = bool(args._alt_worker_cfg.get("enabled", False))
+    args.alt_worker_model = str(args._alt_worker_cfg.get("model") or KAGGLE_DEFAULT_ALT_WORKER_MODEL)
     args.alt_worker_max_calls = int(args._alt_worker_cfg.get("max_calls_per_run", DEFAULT_ALT_WORKER_MAX_CALLS))
+    args.alt_worker_key_file = str(args._alt_worker_cfg.get("key_file") or DEFAULT_ALT_WORKER_KEY_FILE)
 
     # Submission accounts & zhitaoz gate
     args.enable_platform = bool(sub["effective_enabled"])
@@ -953,7 +958,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         fetch_resolved = {"enabled": any_live_net, "max_calls_per_run": 60 if any_live_net else 0, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
         paper_resolved = {"enabled": any_live_net, "max_calls_per_run": 40 if any_live_net else 0, "timeout_sec": 25.0}
 
-    # 4c. Director-only heterogeneous alt-worker (claude-fable-5-2, strictly locked to Phanthy 8789)
+    # 4c. Director-only heterogeneous alt-worker (free Phanthy 8789 claude-opus-5-5 default, strictly locked to Phanthy 8789)
     if profile is not None:
         raw_alt = _enforce_locked_alt_worker_cfg(dict(profile.get("alt_worker") or {}), check_key_dir=True)
         alt_resolved = {
@@ -962,6 +967,13 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         }
     else:
         alt_flag = getattr(args, "alt_worker", None)
+        enable_alt_flag = bool(getattr(args, "enable_alt_worker", False))
+        if enable_alt_flag and alt_flag is False:
+            raise ValueError("conflicting_alt_worker_flags: cannot pass both --enable-alt-worker and --no-alt-worker")
+        if enable_alt_flag:
+            alt_flag = True
+        if is_research_line and alt_flag is True:
+            raise ValueError("rsi_research_forbids_alt_worker: alt_worker must be disabled in rsi-research")
         alt_key_file = validate_alt_worker_key_file_path(
             str(getattr(args, "alt_worker_key_file", DEFAULT_ALT_WORKER_KEY_FILE) or DEFAULT_ALT_WORKER_KEY_FILE)
         )
@@ -970,7 +982,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             and not is_research_line
             and (alt_flag is True or (alt_flag is None and Path(alt_key_file).expanduser().is_file()))
         )
-        alt_model = str(getattr(args, "alt_worker_model", DEFAULT_ALT_WORKER_MODEL) or DEFAULT_ALT_WORKER_MODEL).strip()
+        alt_model = str(getattr(args, "alt_worker_model", KAGGLE_DEFAULT_ALT_WORKER_MODEL) or KAGGLE_DEFAULT_ALT_WORKER_MODEL).strip()
         alt_resolved = _enforce_locked_alt_worker_cfg(
             {
                 "enabled": alt_enabled,
@@ -2622,6 +2634,7 @@ def _run_impl(args, *, stop_event: Event):
             "alt_worker_enabled": bool(alt_worker_route),
             "alt_worker_model": alt_worker_route["model"] if alt_worker_route else None,
             "alt_worker_max_calls": alt_worker_route["max_calls_per_run"] if alt_worker_route else None,
+            "non_terminal_4xx_isolated_routes": ["alt_worker"] if alt_worker_route is not None else [],
             "startpoint_mode": sp_ctrl["mode"],
             "purity_tag": sp_ctrl["purity_tag"],
             "isolate_cache": bool(sp_ctrl["isolate_cache"]),
@@ -3324,6 +3337,12 @@ def preflight_only(args, *, clock=time.time) -> dict:
         mounted_readonly.append({"container_path": "/inputs/gen2/GM_MEMO.md", "host_path": "<generated>", "kind": "gm_memo"})
     mounted_readonly.append({"container_path": "/inputs/gen2/models.json", "host_path": "<generated>", "kind": "pi_config"})
     mounted_readonly.append({"container_path": "/inputs/gen2/settings.json", "host_path": "<generated>", "kind": "pi_config"})
+    if alt_worker_route is not None:
+        mounted_readonly.append({
+            "container_path": f"/inputs/gen2/agents/{alt_worker_route['name']}.md",
+            "host_path": "<generated>",
+            "kind": "agent_card",
+        })
     if has_tree:
         mounted_readonly.append({
             "container_path": "/inputs/gen2/TREE.md",
@@ -3379,6 +3398,26 @@ def preflight_only(args, *, clock=time.time) -> dict:
         subagent_route=subagent_route,
         controls=controls,
     )
+    allowed_models: list[str] = []
+    primary_model_name = str(model_doc.get("model") or getattr(args, "model", "") or "").strip()
+    if primary_model_name:
+        allowed_models.append(primary_model_name)
+    for m in _extra_models:
+        m_name = str(m.get("model") or "").strip() if isinstance(m, dict) else ""
+        if m_name and m_name not in allowed_models:
+            allowed_models.append(m_name)
+    if subagent_model and subagent_model not in allowed_models:
+        allowed_models.append(subagent_model)
+    if alt_worker_route is not None:
+        alt_m = str(alt_worker_route["model"]).strip()
+        if alt_m and alt_m not in allowed_models:
+            allowed_models.append(alt_m)
+    non_terminal_4xx_isolated_routes = ["alt_worker"] if alt_worker_route is not None else []
+    resolved_policy["allowed_models"] = allowed_models
+    resolved_policy["non_terminal_4xx_isolated_routes"] = list(non_terminal_4xx_isolated_routes)
+    resolved_policy["retry_policy"] = {
+        "non_terminal_4xx_isolated_routes": list(non_terminal_4xx_isolated_routes),
+    }
     resolved_policy["excluded_carryover_mounts"] = excluded_carryover
     resolved_policy["timing_budget"] = {
         "seconds": int(args.seconds),
@@ -3400,7 +3439,10 @@ def preflight_only(args, *, clock=time.time) -> dict:
             elif "gpu_borrow_share_scope" in frozen_doc:
                 resolved_policy["gpu_borrow_share_scope"] = str(frozen_doc["gpu_borrow_share_scope"])
         try:
-            compare_policy = {k: v for k, v in resolved_policy.items() if k not in ("excluded_carryover_mounts", "timing_budget")}
+            compare_policy = {
+                k: v for k, v in resolved_policy.items()
+                if k not in ("excluded_carryover_mounts", "timing_budget", "allowed_models", "non_terminal_4xx_isolated_routes", "retry_policy")
+            }
             _compare_resume_launch_policy(frozen_doc, compare_policy)
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
@@ -3588,8 +3630,10 @@ def build_parser():
                         help="Disable Pi subagent extension even if model_budget specifies subagent_model")
     parser.add_argument("--alt-worker", action=argparse.BooleanOptionalAction, default=None,
                         help="Enable/disable Director-only heterogeneous advisor alt-worker (default: on in live mode, off in replay/research)")
-    parser.add_argument("--alt-worker-model", choices=list(ALLOWED_ALT_WORKER_MODELS), default=DEFAULT_ALT_WORKER_MODEL,
-                        help="Controlled Phanthy 8789 model ID for alt-worker (default: claude-fable-5-2)")
+    parser.add_argument("--enable-alt-worker", action="store_true", default=False,
+                        help="Alias for --alt-worker: enable Director-only Phanthy 8789 heterogeneous advisor")
+    parser.add_argument("--alt-worker-model", choices=list(ALLOWED_ALT_WORKER_MODELS), default=KAGGLE_DEFAULT_ALT_WORKER_MODEL,
+                        help=f"Controlled Phanthy 8789 model ID for alt-worker (default: {KAGGLE_DEFAULT_ALT_WORKER_MODEL})")
     parser.add_argument("--alt-worker-max-calls", type=int, default=DEFAULT_ALT_WORKER_MAX_CALLS,
                         help="Hard per-run call cap for alt-worker (default: 3)")
     parser.add_argument("--alt-worker-key-file", default=DEFAULT_ALT_WORKER_KEY_FILE,

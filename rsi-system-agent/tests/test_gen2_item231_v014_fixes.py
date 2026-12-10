@@ -356,6 +356,7 @@ def test_bug3_standby_zero_nfs_path_checks_never_stat_disk4(tmp_path, monkeypatc
 
 
 def test_p1_1_standby_box_binds_local_runtime_and_catalog_never_disk4(tmp_path, monkeypatch):
+    from integrations.gen2_thin import box as box_mod
     from integrations.gen2_thin.box import Docker, Limits
 
     standby_root = tmp_path / "rsi-standby"
@@ -367,6 +368,9 @@ def test_p1_1_standby_box_binds_local_runtime_and_catalog_never_disk4(tmp_path, 
     cat_md = cat_dir / "ASSET_CATALOG.md"
     cat_json.write_text("{}", encoding="utf-8")
     cat_md.write_text("# Catalog\n", encoding="utf-8")
+    fake_pkg = tmp_path / "standby-pkg" / "gen2_thin"
+    fake_pkg.mkdir(parents=True)
+    monkeypatch.setattr(box_mod, "__file__", str(fake_pkg / "box.py"))
 
     monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", "gpu52")
     monkeypatch.setenv("GEN2_STANDBY_ROOT", str(standby_root))
@@ -482,14 +486,23 @@ def test_p1_3_retention_validates_control_plane_before_any_deletion(tmp_path, mo
 
 def test_p1_4_standby_rejects_legacy_nfs_paths_lexically_before_stat_or_resolve(tmp_path, monkeypatch):
     from integrations.gen2_thin._host import write_object
+    from integrations.gen2_thin import boundary as boundary_mod
+    from integrations.gen2_thin import box as box_mod
     from integrations.gen2_thin.box import Docker, Limits
     from integrations.gen2_thin.gpu_runner import is_shared_disk_path
     from integrations.gen2_thin import retention
 
     monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", "gpu52")
     monkeypatch.setattr(cp, "current_host", lambda: "gpu52")
+    fake_pkg = tmp_path / "standby-pkg" / "gen2_thin"
+    fake_pkg.mkdir(parents=True)
+    monkeypatch.setattr(box_mod, "__file__", str(fake_pkg / "box.py"))
+    # Standby hosts do not run GPU16's /etc/exports NFS server; avoid resolving GPU16 exports in local_private.
+    monkeypatch.setattr(boundary_mod, "local_private", lambda p: Path(p).resolve())
 
     # Trap any stat/lstat/resolve attempt on GPU16 NFS paths!
+    # Exclude the test repository itself when pytest runs from a GPU16 /mnt/disk1 checkout.
+    repo_root = str(Path(__file__).resolve().parents[1])
     real_resolve = Path.resolve
     real_stat = Path.stat
     real_lstat = Path.lstat
@@ -497,7 +510,10 @@ def test_p1_4_standby_rejects_legacy_nfs_paths_lexically_before_stat_or_resolve(
     def _guard_nfs(fn):
         def _wrapped(self, *args, **kwargs):
             s = str(self)
-            if s.startswith(("/mnt/zt/disk4", "/mnt/disk1", "/mnt/disk2", "/mnt/disk3")):
+            if (
+                s.startswith(("/mnt/zt/disk4", "/mnt/disk1", "/mnt/disk2", "/mnt/disk3"))
+                and not (s == repo_root or s.startswith(repo_root + "/"))
+            ):
                 raise AssertionError(f"NFS syscall attempted on standby: {fn.__name__}({s})")
             return fn(self, *args, **kwargs)
         return _wrapped
