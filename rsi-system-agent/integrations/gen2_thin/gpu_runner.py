@@ -860,6 +860,7 @@ class GpuJobRunner:
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._active_jobs: set[str] = set()
         self._claimed_gpus: dict[str, str] = {}
+        self._unverified_gpus: dict[str, tuple[str, str]] = {}
         self._threads: dict[str, Thread] = {}
 
     def configure_runtime(
@@ -961,7 +962,16 @@ class GpuJobRunner:
     def _reap_container(self, host: str, container_name: str) -> bool:
         if host not in SITES:
             return False
-        return remove_container_fail_closed(self._make_docker(host), container_name)[0]
+        removed = remove_container_fail_closed(self._make_docker(host), container_name)[0]
+        if removed:
+            with self.lock:
+                stale_uuids = [
+                    u for u, (h, cname) in self._unverified_gpus.items()
+                    if h == host and cname == container_name
+                ]
+                for u in stale_uuids:
+                    self._unverified_gpus.pop(u, None)
+        return removed
 
     def _log_event(self, tag: str, message: str) -> None:
         if callable(self.on_log):
@@ -1539,7 +1549,7 @@ class GpuJobRunner:
         container_name: str | None = None,
     ) -> dict:
         host = chosen["host"]
-        docker = self._make_docker(host)
+        docker = None
         container_name = container_name or (prereserved[2] if prereserved is not None else f"gen2-gpu-{job_id[-8:]}-a{attempt_no}-{uuid4().hex[:6]}")
         started_epoch = float(self.clock())
         attempt = {
@@ -1576,15 +1586,18 @@ class GpuJobRunner:
         }
 
         slot_id = prereserved[0] if prereserved is not None else None
+        card_uuid = prereserved[1]["gpu_uuid"] if prereserved is not None else chosen["gpu_uuid"]
         scratch = None
         create_attempted = False
         create_uncertain = False
         timed_out = False
         cancelled = False
         log_path = self._log_path(job_id)
-        log_start_offset = log_path.stat().st_size if log_path.is_file() else 0
+        log_start_offset = 0
 
         try:
+            docker = self._make_docker(host)
+            log_start_offset = log_path.stat().st_size if log_path.is_file() else 0
             if prestart_error is not None:
                 attempt["prestart_rejected"] = True
                 attempt["failover_reason"] = f"prestart_rejected:{prestart_error}"
@@ -1720,21 +1733,22 @@ class GpuJobRunner:
         except Exception as exc:
             attempt["exit_code"] = -1
             attempt["failover_reason"] = f"container_launch_error:{type(exc).__name__}"
-            self._append_log(job_id, f"[rsi gpu run] attempt error: {exc}\n")
+            with suppress(OSError):
+                self._append_log(job_id, f"[rsi gpu run] attempt error: {exc}\n")
         finally:
             with self.lock:
                 self._active_procs.pop(job_id, None)
-            if create_uncertain:
+            if create_uncertain and docker is not None:
                 remove_container_fail_closed(docker, container_name)
                 verified, warn = False, "cleanup_unverified:create_transport_uncertain"
-            elif create_attempted:
+            elif create_attempted and docker is not None:
                 verified, warn = remove_container_fail_closed(docker, container_name)
             else:
                 verified, warn = True, None
             attempt["cleanup_verified"] = bool(verified)
             attempt["cleanup_warning"] = warn
 
-            if scratch is not None:
+            if scratch is not None and docker is not None:
                 try:
                     docker.remove_scratch(scratch)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -1743,18 +1757,24 @@ class GpuJobRunner:
                     attempt["cleanup_warning"] = f"{warn}; {s_warn}" if warn else s_warn
 
             if not verified:
-                self._append_log(job_id, f"[rsi gpu run] WARNING: {attempt['cleanup_warning']}\n")
+                with suppress(OSError):
+                    self._append_log(job_id, f"[rsi gpu run] WARNING: {attempt['cleanup_warning']}\n")
                 if slot_id:
                     with suppress(OSError, ValueError):
                         self.ledger.mark_borrow_slot_unverified(
                             slot_id, attempt["cleanup_warning"] or "cleanup_unverified",
                             scratch_path=str(scratch) if scratch else None,
                         )
-            elif slot_id:
-                with suppress(OSError, ValueError):
-                    self.ledger.release_borrow_slot(slot_id)
-            with self.lock:
-                self._claimed_gpus.pop(job_id, None)
+                with self.lock:
+                    if card_uuid:
+                        self._unverified_gpus[card_uuid] = (host, container_name)
+                    self._claimed_gpus.pop(job_id, None)
+            else:
+                if slot_id:
+                    with suppress(OSError, ValueError):
+                        self.ledger.release_borrow_slot(slot_id)
+                with self.lock:
+                    self._claimed_gpus.pop(job_id, None)
 
             finished_epoch = float(self.clock())
             attempt["finished_at"] = _utc_iso(finished_epoch)
@@ -1790,7 +1810,7 @@ class GpuJobRunner:
                         break
 
                     with self.lock:
-                        in_use_uuids = set(self._claimed_gpus.values())
+                        in_use_uuids = set(self._claimed_gpus.values()) | set(self._unverified_gpus.keys())
                     probe_res = self.probe(
                         need_gb=spec["need_gb"],
                         reserve_gb=spec["reserve_gb"],
@@ -1849,11 +1869,21 @@ class GpuJobRunner:
                     except TargetBusy as exc:
                         prestart_err = str(exc)
 
-                cmd_for_attempt = spec["resume_cmd"] if (attempt_no > 1 and spec.get("resume_cmd")) else spec["cmd"]
-                attempt = self._run_attempt(
-                    job_id, attempt_no, chosen, spec, cmd_for_attempt, deadline_epoch, cancel_ev,
-                    prereserved=prereserved, prestart_error=prestart_err, container_name=container_name,
-                )
+                prereserved_handed_off = False
+                try:
+                    cmd_for_attempt = spec["resume_cmd"] if (attempt_no > 1 and spec.get("resume_cmd")) else spec["cmd"]
+                    prereserved_handed_off = True
+                    attempt = self._run_attempt(
+                        job_id, attempt_no, chosen, spec, cmd_for_attempt, deadline_epoch, cancel_ev,
+                        prereserved=prereserved, prestart_error=prestart_err, container_name=container_name,
+                    )
+                except Exception:
+                    if prereserved is not None and not prereserved_handed_off:
+                        with suppress(OSError, ValueError):
+                            self.ledger.release_borrow_slot(prereserved[0])
+                        with self.lock:
+                            self._claimed_gpus.pop(job_id, None)
+                    raise
                 receipt["attempts"].append(attempt)
                 receipt["exit_code"] = attempt["exit_code"]
                 if not attempt["cleanup_verified"]:

@@ -347,14 +347,25 @@ def _validate_alt_worker_model_disjoint(alt_worker_route, *, primary_model=None,
 
 
 def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> list[str]:
-    """Translate or fail-closed guard new CLI flags before execve into an older frozen snapshot."""
+    """Translate or fail-closed guard new CLI flags & profile fields before execve into an older frozen snapshot."""
     snap_text = snap_script.read_text(encoding="utf-8", errors="ignore")
+    snap_profile_py = snap_script.resolve().parent.parent / "integrations" / "gen2_thin" / "profile.py"
+    snap_profile_text = (
+        snap_profile_py.read_text(encoding="utf-8", errors="ignore")
+        if snap_profile_py.is_file()
+        else None
+    )
     has_enable_alt = "--enable-alt-worker" in snap_text
     has_alt_worker = "--alt-worker" in snap_text
     has_alt_model = "--alt-worker-model" in snap_text
     has_alt_max_calls = "--alt-worker-max-calls" in snap_text
     has_alt_key_file = "--alt-worker-key-file" in snap_text
     has_gpu_borrow_max_conc = "--gpu-borrow-max-concurrent-jobs" in snap_text
+    has_profile_gpu_borrow_max_conc = (
+        ("gpu_borrow_max_concurrent_jobs" in snap_profile_text)
+        if snap_profile_text is not None
+        else has_gpu_borrow_max_conc
+    )
     disabling_alt = "--no-alt-worker" in argv
     flag_support = {
         "--alt-worker-model": has_alt_model,
@@ -365,6 +376,60 @@ def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> l
     i = 0
     while i < len(argv):
         tok = argv[i]
+        if (tok == "--profile" or tok.startswith("--profile=")) and not has_profile_gpu_borrow_max_conc:
+            has_inline = tok.startswith("--profile=")
+            raw_prof = tok.split("=", 1)[1] if has_inline else (argv[i + 1] if i + 1 < len(argv) else "")
+            prof_path = Path(raw_prof) if raw_prof else None
+            sanitized_prof: Path | None = None
+            if prof_path is not None and prof_path.is_file():
+                try:
+                    prof_doc = json.loads(prof_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    prof_doc = None
+                if isinstance(prof_doc, dict) and isinstance(prof_doc.get("resources"), dict):
+                    res_block = prof_doc["resources"]
+                    if "gpu_borrow_max_concurrent_jobs" in res_block:
+                        conc_val = res_block["gpu_borrow_max_concurrent_jobs"]
+                        if conc_val is not None and conc_val != 1:
+                            raise ValueError(
+                                "frozen_snapshot_unsupported_gpu_borrow_max_concurrent_jobs: "
+                                f"frozen run snapshot does not support resources.gpu_borrow_max_concurrent_jobs={conc_val!r} > 1"
+                            )
+                        sanitized_doc = json.loads(json.dumps(prof_doc))
+                        sanitized_doc["resources"].pop("gpu_borrow_max_concurrent_jobs", None)
+                        compat_candidate = prof_path.with_name(f"{prof_path.stem}.compat-snap.json")
+                        try:
+                            compat_candidate.write_text(
+                                json.dumps(sanitized_doc, indent=2, ensure_ascii=False) + "\n",
+                                encoding="utf-8",
+                            )
+                            sanitized_prof = compat_candidate
+                        except OSError:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                encoding="utf-8",
+                                prefix="gen2-profile-compat-",
+                                suffix=".json",
+                                delete=False,
+                            ) as tf:
+                                json.dump(sanitized_doc, tf, indent=2, ensure_ascii=False)
+                                tf.write("\n")
+                                sanitized_prof = Path(tf.name)
+            if sanitized_prof is not None:
+                if has_inline:
+                    out.append(f"--profile={sanitized_prof}")
+                    i += 1
+                else:
+                    out.extend(["--profile", str(sanitized_prof)])
+                    i += 2
+            else:
+                out.append(tok)
+                if not has_inline and i + 1 < len(argv):
+                    out.append(argv[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            continue
         if tok == "--gpu-borrow-max-concurrent-jobs" or tok.startswith("--gpu-borrow-max-concurrent-jobs="):
             has_inline = tok.startswith("--gpu-borrow-max-concurrent-jobs=")
             raw_val = tok.split("=", 1)[1] if has_inline else (argv[i + 1] if i + 1 < len(argv) else "")

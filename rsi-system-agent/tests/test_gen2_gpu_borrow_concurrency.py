@@ -443,3 +443,180 @@ def test_opening_prompt_and_resume_policy_compatibility() -> None:
     validate_resume_policy(legacy_pol, {**legacy_pol, "gpu_borrow_max_concurrent_jobs": 1})
     with pytest.raises(ValueError, match="gpu_borrow_max_concurrent_jobs"):
         validate_resume_policy(legacy_pol, {**legacy_pol, "gpu_borrow_max_concurrent_jobs": 3})
+
+
+def test_p1_1_unverified_cleanup_blocks_same_run_gpu_reuse_until_reaped(tmp_path: Path, monkeypatch) -> None:
+    """P1 #1: Unverified container cleanup keeps the GPU UUID blocked for sibling jobs until cleanup is verified."""
+    shared_root = tmp_path / "disk4"
+    run_dir = shared_root / "runs" / "gen2-p1-1"
+    (run_dir / "work").mkdir(parents=True)
+    priv_dir = tmp_path / "priv"
+    priv_dir.mkdir(parents=True)
+    ledger = GpuLedger(tmp_path / "sched.json")
+    monkeypatch.setattr("integrations.gen2_thin.gpu_runner.DISK4", shared_root)
+
+    cards_by_host = {
+        "gpu52": [_empty_card("gpu52", 0, "GPU-52-0")],
+        "gpu81": [_empty_card("gpu81", 0, "GPU-81-0")],
+    }
+
+    def fake_probe(host: str, *, local_host=None, timeout=10):
+        return {"host": host, "ok": True, "error": None, "cards": list(cards_by_host.get(host, ()))}
+
+    remove_state = {"gpu52_ok": False}
+    started: list[threading.Event] = []
+    release_ev = threading.Event()
+    release_ev.set()
+    lock = threading.Lock()
+    active_log: list[tuple[str, str]] = []
+
+    class _FlakyCleanupDocker(_BarrierFakeDocker):
+        def remove(self, container):
+            if self.host == "gpu52":
+                return remove_state["gpu52_ok"]
+            return True
+
+        def inspect(self, container):
+            if self.host == "gpu52" and not remove_state["gpu52_ok"]:
+                return "unknown"
+            return "removed"
+
+    runner = GpuJobRunner(
+        run_dir,
+        priv_dir,
+        enabled=True,
+        max_concurrent_jobs=2,
+        ledger=ledger,
+        probe_host_fn=fake_probe,
+        docker_factory=lambda h, img, prof: _FlakyCleanupDocker(h, started, release_ev, lock, active_log),
+        local_host="gpu16",
+    )
+    try:
+        # Job 1 lands on gpu52:0 with max_gb=20 on 80GB card and suffers unverified cleanup
+        r1 = runner.submit({"need_gb": 16, "max_gb": 20, "hosts": ["gpu52", "gpu81"], "cmd": ["echo", "j1"]})
+        rec1 = _wait_job(runner, r1["job_id"])
+        assert rec1["state"] == "failed" and rec1["error_code"] == "cleanup_unverified"
+        assert "GPU-52-0" in runner._unverified_gpus
+        c1_name = rec1["attempts"][0]["container_name"]
+
+        # Job 2 (with max_gb=20, where GPU-52-0 still has ~58 GiB remaining free VRAM) MUST NOT reuse GPU-52-0!
+        r2 = runner.submit({"need_gb": 16, "max_gb": 20, "hosts": ["gpu52", "gpu81"], "cmd": ["echo", "j2"]})
+        rec2 = _wait_job(runner, r2["job_id"])
+        assert rec2["state"] == "succeeded"
+        assert rec2["attempts"][0]["host"] == "gpu81"
+        assert rec2["attempts"][0]["gpu_uuid"] == "GPU-81-0"
+
+        # Once the reaper verifies container removal on gpu52, GPU-52-0 is unblocked
+        remove_state["gpu52_ok"] = True
+        assert runner._reap_container("gpu52", c1_name) is True
+        assert "GPU-52-0" not in runner._unverified_gpus
+    finally:
+        runner.close(join_timeout=5.0)
+
+
+def test_p1_2_io_error_after_reservation_releases_slot_and_claim(tmp_path: Path, monkeypatch) -> None:
+    """P1 #2: OSError/EIO on output.log stat after GPU reservation must release both ledger slot and _claimed_gpus."""
+    shared_root = tmp_path / "disk4"
+    run_dir = shared_root / "runs" / "gen2-p1-2"
+    (run_dir / "work").mkdir(parents=True)
+    priv_dir = tmp_path / "priv"
+    priv_dir.mkdir(parents=True)
+    ledger = GpuLedger(tmp_path / "sched.json")
+    monkeypatch.setattr("integrations.gen2_thin.gpu_runner.DISK4", shared_root)
+
+    def fake_probe(host: str, *, local_host=None, timeout=10):
+        return {"host": host, "ok": True, "error": None, "cards": [_empty_card("gpu52", 0, "GPU-52-0")] if host == "gpu52" else []}
+
+    started: list[threading.Event] = []
+    release_ev = threading.Event()
+    release_ev.set()
+    lock = threading.Lock()
+    active_log: list[tuple[str, str]] = []
+
+    runner = GpuJobRunner(
+        run_dir,
+        priv_dir,
+        enabled=True,
+        max_concurrent_jobs=2,
+        ledger=ledger,
+        probe_host_fn=fake_probe,
+        docker_factory=lambda h, img, prof: _BarrierFakeDocker(h, started, release_ev, lock, active_log),
+        local_host="gpu16",
+    )
+
+    orig_stat = Path.stat
+    fail_once = {"armed": True}
+
+    def flaky_stat(self: Path, *args, **kwargs):
+        if fail_once["armed"] and self.name == "output.log":
+            fail_once["armed"] = False
+            raise OSError(5, "Input/output error")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    try:
+        r1 = runner.submit({"need_gb": 16, "max_gb": 20, "hosts": ["gpu52"], "cmd": ["echo", "j1"]})
+        rec1 = _wait_job(runner, r1["job_id"])
+        assert rec1["state"] == "failed"
+        assert rec1["cleanup_verified"] is True
+        # Zero leaked borrow slots, zero leaked active jobs or GPU claims!
+        _, slots = ledger.snapshot()
+        assert slots == []
+        assert runner._active_jobs == set()
+        assert runner._claimed_gpus == {}
+        assert runner._unverified_gpus == {}
+
+        # Next job can immediately reserve and succeed on GPU-52-0
+        r2 = runner.submit({"need_gb": 16, "max_gb": 20, "hosts": ["gpu52"], "cmd": ["echo", "j2"]})
+        rec2 = _wait_job(runner, r2["job_id"])
+        assert rec2["state"] == "succeeded"
+        assert rec2["attempts"][0]["gpu_uuid"] == "GPU-52-0"
+    finally:
+        runner.close(join_timeout=5.0)
+
+
+def test_p1_3_frozen_snapshot_profile_translation_strips_default_and_rejects_gt1(tmp_path: Path) -> None:
+    """P1 #3: Delegating --profile into a pre-fe50917 frozen snapshot strips default concurrency=1 and rejects >1."""
+    import json
+
+    old_root = tmp_path / "old_snap"
+    (old_root / "scripts").mkdir(parents=True)
+    (old_root / "integrations" / "gen2_thin").mkdir(parents=True)
+    old_script = old_root / "scripts" / "gen2_run.py"
+    old_script.write_text('parser.add_argument("--profile")\nparser.add_argument("--gpu-borrow-mode")\n', encoding="utf-8")
+    (old_root / "integrations" / "gen2_thin" / "profile.py").write_text(
+        '_RESOURCES_KEYS = frozenset({"gpu_borrow_mode", "gpu_borrow_allow_idle_serving"})\n', encoding="utf-8"
+    )
+
+    new_root = tmp_path / "new_snap"
+    (new_root / "scripts").mkdir(parents=True)
+    (new_root / "integrations" / "gen2_thin").mkdir(parents=True)
+    new_script = new_root / "scripts" / "gen2_run.py"
+    new_script.write_text('parser.add_argument("--profile")\nparser.add_argument("--gpu-borrow-max-concurrent-jobs")\n', encoding="utf-8")
+    (new_root / "integrations" / "gen2_thin" / "profile.py").write_text(
+        '_RESOURCES_KEYS = frozenset({"gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs"})\n', encoding="utf-8"
+    )
+
+    p1 = tmp_path / "profile_default1.json"
+    p1_doc = _base_kaggle_profile(tmp_path, gpu_borrow_max_concurrent_jobs=1)
+    p1.write_text(json.dumps(p1_doc), encoding="utf-8")
+
+    p3 = tmp_path / "profile_conc3.json"
+    p3_doc = _base_kaggle_profile(tmp_path, gpu_borrow_max_concurrent_jobs=3)
+    p3.write_text(json.dumps(p3_doc), encoding="utf-8")
+
+    # Old snapshot + default 1 -> strips field into compat copy without mutating original
+    fwd_old_1 = gen2_run._translate_argv_for_frozen_snapshot(["--profile", str(p1)], old_script)
+    assert fwd_old_1[0] == "--profile" and fwd_old_1[1] != str(p1)
+    compat_doc = json.loads(Path(fwd_old_1[1]).read_text(encoding="utf-8"))
+    assert "gpu_borrow_max_concurrent_jobs" not in compat_doc["resources"]
+    assert json.loads(p1.read_text(encoding="utf-8"))["resources"]["gpu_borrow_max_concurrent_jobs"] == 1
+
+    # Old snapshot + concurrency > 1 -> fails closed
+    with pytest.raises(ValueError, match="frozen_snapshot_unsupported_gpu_borrow_max_concurrent_jobs"):
+        gen2_run._translate_argv_for_frozen_snapshot(["--profile", str(p3)], old_script)
+    with pytest.raises(ValueError, match="frozen_snapshot_unsupported_gpu_borrow_max_concurrent_jobs"):
+        gen2_run._translate_argv_for_frozen_snapshot([f"--profile={p3}"], old_script)
+
+    # New snapshot + concurrency 3 -> passes original profile untouched
+    assert gen2_run._translate_argv_for_frozen_snapshot(["--profile", str(p3)], new_script) == ["--profile", str(p3)]
