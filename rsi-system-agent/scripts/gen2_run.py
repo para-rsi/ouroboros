@@ -230,9 +230,9 @@ def check_resume_ruler(run_dir: Path, state_root: Path) -> bool:
     _validate_resume_type_c_ruler(state, locked_score)
     if config.get("validation_lock_sha256") not in (None, lock.version):
         raise ValueError("resume_t0_ruler_mismatch: validation lock differs from the frozen judge policy")
-    # Old runners promote against the seed's score. Use the maintained runner for an unscored seed
-    # with a scored anchor, keeping the run's frozen policy, work, and original snapshot intact.
-    return not (_frozen_seed_is_isolated(state) and locked_score is not None)
+    # Old runners promote against the seed's score. They are safe to resume only
+    # with a scored seed on the locked ruler. The maintained runner handles unscored seeds.
+    return locked_score is not None and not _frozen_seed_is_isolated(state)
 
 
 def _contract_forbids_platform_submission(

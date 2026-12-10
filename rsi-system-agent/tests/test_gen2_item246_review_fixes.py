@@ -23,7 +23,8 @@ from scripts import gen2_run
 def _resume_fixture(tmp_path, score, saved_score, *, greenfield=False):
     binding = fixture_task(tmp_path, kind="type_c", direction="maximize")
     lock = json.loads(binding.lock.path.read_text())
-    lock["t0_baseline"] = {"dev_score": score}
+    if score is not None:
+        lock["t0_baseline"] = {"dev_score": score}
     write_object(binding.lock.path, lock)
     run = tmp_path / "gen2-resume"
     snapshot = run / "_host_snapshot/scripts/gen2_run.py"
@@ -94,6 +95,19 @@ def test_greenfield_resume_restores_frozen_seed_and_judges_against_anchor(tmp_pa
     candidate["dev_score"] = 0.620
     seal = select(host, t0, "kaggle", top_k=2)
     assert seal["beats_t0"] is True and seal["refs"] == ["v1"]
+
+
+def test_resume_with_unscored_anchor_keeps_candidate_without_claiming_a_win(tmp_path):
+    run, state_root, state = _resume_fixture(tmp_path, None, None, greenfield=True)
+    assert gen2_run.check_resume_ruler(run, state_root) is False
+    private = state_root / run.name
+    (private / "host").mkdir()
+    candidate = {"id": "v1", "state": "scored", "dev_score": 0.601333, "delivery": {"delivery_ready": True},
+                 "identity": {"sha256": "candidate"}}
+    host = SimpleNamespace(evals=SimpleNamespace(rows=lambda: [candidate]), public_scores=lambda: {},
+                           direction=1, private=private, run=run)
+    seal = select(host, {**state["t0"], "evaluation_anchor": state["evaluation_anchor"]}, "kaggle")
+    assert seal["refs"] == ["v1"] and seal["t0_dev_score"] is None and seal["beats_t0"] is False
 
 
 def test_historical_reconcile_reads_existing_submission_with_legacy_lock(tmp_path, monkeypatch):
