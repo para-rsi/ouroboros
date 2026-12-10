@@ -85,6 +85,7 @@ def _responses_sse(
     input_tokens: int,
     output_tokens: int,
     cached_tokens: int = 0,
+    cache_write_tokens: int = 0,
     text: str = "final answer",
     complete: bool = True,
 ) -> list[bytes]:
@@ -102,18 +103,18 @@ def _responses_sse(
         f'event: response.completed\n'
         f'data: {{"type":"response.completed","response":{{"id":"resp_177","model":"{model}",'
         f'"usage":{{"input_tokens":{input_tokens},"output_tokens":{output_tokens},'
-        f'"input_tokens_details":{{"cached_tokens":{cached_tokens}}}}}}}}}\n\n'
+        f'"input_tokens_details":{{"cached_tokens":{cached_tokens},"cache_write_tokens":{cache_write_tokens}}}}}}}}}\n\n'
     ).encode("utf-8")
     return [created, delta, completed]
 
 
-def _raw_unix_request(sock: Path, method: str, path: str, body: dict | None = None):
+def _raw_unix_request(sock: Path, method: str, path: str, body: dict | bytes | None = None):
     conn = UnixHTTPConnection(sock, timeout=5)
     try:
         if body is None:
             conn.request(method, path, headers={"Connection": "close"})
         else:
-            raw = json.dumps(body).encode("utf-8")
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
             conn.request(
                 method,
                 path,
@@ -395,6 +396,96 @@ def test_v5_r2_word_r4_output_exceeds_derived_cap_within_reservation_keeps_sessi
 # ==============================================================================
 
 
+def _ntl_relay(tmp_path, response, output_cap=32768):
+    model = "phanrouter-PR-O-6.2-sol"
+    endpoint = "/v1/responses"
+    pricing_doc = {
+        "model": model,
+        "context_window": 272000,
+        "max_output_tokens": 32768,
+        "input_per_million": "2.50",
+        "output_per_million": "15.00",
+        "cached_input_per_million": "0.25",
+        "cache_write_per_million": "2.50",
+    }
+    request = {
+        "model": model,
+        "stream": True,
+        "input": [{"role": "user", "content": ""} for _ in range(81)],
+        "max_output_tokens": output_cap,
+    }
+    # Synthetic content with the same wire length and reservation input cap as 003519.
+    compact_length = len(json.dumps(request, separators=(",", ":")).encode())
+    request["input"][0]["content"] = "x" * (25185 - compact_length - 19)
+    raw = json.dumps(request, separators=(",", ":")).encode() + b" " * 19
+    budget = RequestBudget(
+        tmp_path / "ntl.sqlite", "ntl-replay", time.time() + 600,
+        account="main", max_cost_usd="5.00", account_max_cost_usd="5.00",
+        max_requests=10, max_in_flight=4, account_max_in_flight=4, pricing=pricing_doc,
+    )
+    _, maximum, input_cap, prepared_output_cap = budget.pricing.prepare(raw, endpoint)
+    assert (len(raw), input_cap, prepared_output_cap) == (25185, 28839, output_cap)
+    audit = tmp_path / "model-relay.jsonl"
+    relay = ModelRelay(tmp_path / "ntl.sock", _ScriptedTx([response]), audit,
+                       budget=budget, endpoint=endpoint, retries=0)
+    return relay, budget, audit, raw, maximum
+
+
+@pytest.mark.parametrize("output_cap", [32768, 1800], ids=["003519", "both-caps"])
+def test_ntl_003519_sol_input_above_estimate_settles_within_reservation(tmp_path, output_cap):
+    response = _responses_sse("gpt-6.2-sol", input_tokens=34595, output_tokens=1908, cached_tokens=13409)
+    relay, budget, audit, request, maximum = _ntl_relay(tmp_path, response, output_cap)
+    assert 84938 <= maximum
+
+    with serve(relay):
+        status, _, body = _raw_unix_request(relay.server_address, "POST", "/v1/responses", request)
+    assert status == 200
+    assert b"response.completed" in body
+    summary = budget.status()
+    assert summary["terminal"] is None
+    assert summary["spent"] == 0.084938
+    assert summary["reserved"] == summary["unknown"] == 0
+
+    row = json.loads(audit.read_text())
+    assert row["request_bytes"] == 25185
+    assert row["error"] is None and row["stream_complete"] is True
+    assert row["usd_cost"] == 0.084938
+    assert row["warning"] == "token_limit_exceeded_within_reservation"
+    warning = {
+        "input_cap": 28839, "observed_input_tokens": 34595,
+        "actual_usd": 0.084938, "reserved_usd": maximum / 1_000_000,
+    }
+    if output_cap == 1800:
+        warning.update(requested_output_cap=1800, observed_output_tokens=1908)
+    assert row["token_limit_exceeded"] == warning
+
+
+@pytest.mark.parametrize(("inputs", "outputs", "cache", "writes", "reason"), [
+    (272001, 1908, 272001, 0, "input_context_window_exceeded"),
+    (34595, 272001, 13409, 0, "output_context_window_exceeded"),
+    (250000, 1908, 0, 0, "input_cap_exceeded_over_budget"),
+    (34595, 1908, 34000, 596, "usage_invalid"),
+    (34595.5, 1908, 13409, 0, "usage_invalid"),
+    (34595, -1, 13409, 0, "usage_invalid"),
+])
+def test_ntl_sol_invalid_usage_keeps_reservation_and_withholds_completion(tmp_path, inputs, outputs, cache, writes, reason):
+    *_, completed = _responses_sse("gpt-6.2-sol", input_tokens=inputs, output_tokens=outputs,
+                                   cached_tokens=cache, cache_write_tokens=writes)
+    relay, budget, audit, request, maximum = _ntl_relay(tmp_path, [completed])
+
+    with serve(relay):
+        status, _, body = _raw_unix_request(relay.server_address, "POST", "/v1/responses", request)
+    assert status == 409 and json.loads(body)["error"]["code"] == "route_mismatch"
+    summary = budget.status()
+    assert summary["terminal"] == "route_mismatch"
+    assert summary["spent"] == summary["reserved"] == 0
+    assert summary["unknown"] == maximum / 1_000_000
+    row = json.loads(audit.read_text())
+    assert row["error"] == "route_mismatch"
+    assert row["route_mismatch_reason"] == reason
+    assert "warning" not in row
+
+
 def test_v5_r2_fail_closed_when_actual_cost_exceeds_reservation(tmp_path):
     """If output_tokens exceeds cap AND actual USD cost > single-request reservation, MUST fail closed."""
     pricing_doc = {
@@ -434,8 +525,9 @@ def test_v5_r2_fail_closed_when_actual_cost_exceeds_reservation(tmp_path):
     relay = ModelRelay(sock, tx, audit, budget=budget, endpoint="/v1/responses", retries=0)
 
     with serve(relay):
-        st1, _, _ = _raw_unix_request(sock, "POST", "/v1/responses", req)
+        st1, _, body = _raw_unix_request(sock, "POST", "/v1/responses", req)
         assert st1 == 200  # already started streaming before tail usage arrived
+        assert b"response.completed" not in body
         bstat = budget.status()
         assert bstat["terminal"] == "route_mismatch"
         assert bstat["unknown"] == pytest.approx(reserved_micro / 1_000_000, abs=1e-6)
@@ -444,6 +536,9 @@ def test_v5_r2_fail_closed_when_actual_cost_exceeds_reservation(tmp_path):
         # Subsequent request MUST be blocked because route is now terminal!
         st2, _, b2 = _raw_unix_request(sock, "POST", "/v1/responses", req)
         assert st2 == 429 and b"route_mismatch" in b2
+    first, second = map(json.loads, audit.read_text().splitlines())
+    assert first["route_mismatch_reason"] == "output_cap_exceeded_over_budget"
+    assert second["route_mismatch_reason"] == "run_budget_terminal"
 
 
 def test_v5_r2_fail_closed_on_model_spoof_invalid_usage_and_incomplete_stream(tmp_path):
@@ -465,10 +560,12 @@ def test_v5_r2_fail_closed_on_model_spoof_invalid_usage_and_incomplete_stream(tm
     )
     tx_spoof = _ScriptedTx([_responses_sse("evil-model-9000", input_tokens=100, output_tokens=20)])
     sock_spoof = tmp_path / "spoof.sock"
-    with serve(ModelRelay(sock_spoof, tx_spoof, tmp_path / "spoof.jsonl", budget=b_spoof, endpoint="/v1/responses", retries=0)):
+    audit_spoof = tmp_path / "spoof.jsonl"
+    with serve(ModelRelay(sock_spoof, tx_spoof, audit_spoof, budget=b_spoof, endpoint="/v1/responses", retries=0)):
         st, _, body = _raw_unix_request(sock_spoof, "POST", "/v1/responses", req)
         assert st == 409 and b"route_mismatch" in body
         assert b_spoof.status()["terminal"] == "route_mismatch"
+    assert json.loads(audit_spoof.read_text())["route_mismatch_reason"] == "model_mismatch"
 
     # 2. Impossible usage (cached_tokens > input_tokens) even when cost <= reserve -> terminal route_mismatch + unknown held
     b_badu = RequestBudget(

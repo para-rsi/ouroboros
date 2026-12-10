@@ -49,9 +49,10 @@ def _model_rejects_none_reasoning_effort(model_id: str | None) -> bool:
 
 
 class RelayError(ValueError):
-    def __init__(self, code, status=400, *, terminal=False):
+    def __init__(self, code, status=400, *, terminal=False, route_mismatch_reason=None):
         super().__init__(code)
         self.code, self.status, self.terminal = code, status, terminal
+        self.route_mismatch_reason = route_mismatch_reason
 
 
 def decimal(value):
@@ -136,7 +137,7 @@ class Pricing:
             request = json.loads(body)
             requested_model = request.get("model")
             if not isinstance(requested_model, str) or requested_model not in self.allowed_request_models:
-                raise RelayError("route_mismatch", 409, terminal=True)
+                raise RelayError("route_mismatch", 409, terminal=True, route_mismatch_reason="model_mismatch")
             if (request.get("stream") is not True or request.get("n", 1) != 1
                     or request.get("best_of", 1) != 1 or request.get("previous_response_id")
                     or request.get("conversation") or request.get("service_tier") not in
@@ -213,8 +214,7 @@ class Pricing:
             raise
         except (AttributeError, ValueError, TypeError, KeyError, RecursionError):
             raise RelayError("invalid_budget_request") from None
-        # Text tokens cannot exceed the bytes of the supplied JSON plus provider framing.
-        # Count every vision input at its configured worst case, then apply the route's context limit.
+        # Estimate text tokens from request bytes and framing, and reserve each image at its configured upper bound.
         input_tokens = min(self.context_window, max(len(body), len(prepared)) + self.request_overhead_tokens
                            + items * self.per_item_overhead_tokens + images * self.image_tokens_upper)
         plain, price_out, cached, written = self.rates
@@ -364,7 +364,8 @@ class RequestBudget:
                 "FROM reservation WHERE account=?", (account,)).fetchone()
             terminal = db.execute("SELECT terminal FROM run_budget WHERE run=?", (self.run_id,)).fetchone()[0]
             if terminal:
-                raise RelayError(terminal, 429, terminal=True)
+                reason = "run_budget_terminal" if terminal == "route_mismatch" else None
+                raise RelayError(terminal, 429, terminal=True, route_mismatch_reason=reason)
             if (now >= self.deadline or requests >= self.max_requests or total + value > self.max_cost
                     or account_total + value > self.account_limit[account]):
                 raise RelayError("budget_exhausted", 429, terminal=True)

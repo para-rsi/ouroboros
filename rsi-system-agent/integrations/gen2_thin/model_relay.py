@@ -637,7 +637,6 @@ class RelayHandler(BaseHTTPRequestHandler):
         requested_model = None
         upstream_error_detail: str | None = None
         upstream_status: int | None = None
-        warning_code: str | None = None
         token_limit_exceeded_info: dict | None = None
         auth_failures = 0
         max_auth_retries = min(self.server.auth_retries, self.server.retries)
@@ -677,7 +676,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             if gw_route is not None:
                 static_ep = gw_route.endpoint or self.server.endpoint
                 if static_ep and endpoint != static_ep:
-                    raise RelayError("route_mismatch", 409, terminal=False)
+                    raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
             else:
                 if (self.server.endpoint and endpoint != self.server.endpoint) or (
                     self.server.subscription is not None
@@ -685,7 +684,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                     and self.server.fallback is None
                     and endpoint != "/v1/responses"
                 ):
-                    raise RelayError("route_mismatch", 409, terminal=False)
+                    raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
             for attempt in range(self.server.retries + 1):
                 attempts = attempt + 1
                 upstream_status = None
@@ -698,7 +697,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                     else ("subscription" if subscription else "gateway")
                 )
                 if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
-                    raise RelayError("route_mismatch", 409, terminal=False)
+                    raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
                 safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
                                                                           uncapped_provider=subscription)
                 accepted_upstream = (
@@ -816,9 +815,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 upstream_error_detail = f"http_{status}: {summary}"
                             if non_terminal_route:
                                 raise RelayError("alt_worker_unavailable", 503, terminal=False)
-                            raise RelayError("route_mismatch" if status in (200, 404, 405, 301, 302, 307, 308)
-                                             else "gateway_rejected", 502,
-                                             terminal=status in (200, 404, 405, 301, 302, 307, 308))
+                            if status in (200, 404, 405, 301, 302, 307, 308):
+                                reason = "upstream_content_type_mismatch" if status == 200 else "upstream_route_status"
+                                raise RelayError("route_mismatch", 502, terminal=True, route_mismatch_reason=reason)
+                            raise RelayError("gateway_rejected", 502)
                         expected_content_length = _parse_expected_content_length(response)
                         route_error_detail: list[str] = []
                         try:
@@ -858,7 +858,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                                         continue
                             raise
                         if observed.has_model_mismatch(accepted_upstream):
-                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                             route_mismatch_reason="model_mismatch")
                         self.server.record_auth_success(route_key)
                         upstream_bytes_read = len(prefix)
                         pending_buf = bytearray(prefix)
@@ -883,7 +884,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 scan_pos = match.end()
                                 if held_frames or _is_terminal_sse_frame(frame_raw, endpoint):
                                     if held_bytes + len(frame_raw) > MAX_ROUTE_PREFIX:
-                                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                                         route_mismatch_reason="terminal_frames_too_large")
                                     held_frames.append(frame_raw)
                                     held_bytes += len(frame_raw)
                                 else:
@@ -901,7 +903,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 upstream_bytes_read += len(data)
                                 observed.feed(data)
                                 if observed.has_model_mismatch(accepted_upstream):
-                                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                                     route_mismatch_reason="model_mismatch")
                                 pending_buf.extend(data)
                                 process_pending_frames()
                                 if time.time() >= self.server.budget.deadline:
@@ -916,37 +919,56 @@ class RelayHandler(BaseHTTPRequestHandler):
                             http_complete = False
                         report = observed.receipt(False, http_complete=http_complete)
                         usage = report["usage"] or {}
-                        if observed.has_model_mismatch(accepted_upstream) or observed.usage_invalid:
-                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                        if observed.usage_invalid:
+                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                             route_mismatch_reason="usage_invalid")
                         if report["stream_complete"] and {"input_tokens", "output_tokens"} <= usage.keys():
                             inputs, outputs = usage["input_tokens"], usage["output_tokens"]
                             cache = usage.get("cached_input_tokens", 0)
                             writes = usage.get("cache_write_input_tokens", 0)
                             if (
                                 any(type(v) is not int or v < 0 for v in (inputs, outputs, cache, writes))
-                                or inputs > input_cap
                                 or cache + writes > inputs
                             ):
-                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                                 route_mismatch_reason="usage_invalid")
+                            if inputs > pricing.context_window or outputs > pricing.context_window:
+                                reason = ("input_context_window_exceeded" if inputs > pricing.context_window
+                                          else "output_context_window_exceeded")
+                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                                 route_mismatch_reason=reason)
                             computed_actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
-                            if outputs > output_cap:
-                                if computed_actual <= maximum and outputs <= pricing.context_window:
-                                    warning_code = "token_limit_exceeded_within_reservation"
-                                    token_limit_exceeded_info = {
+                            if computed_actual > maximum:
+                                if inputs > input_cap:
+                                    reason = "input_cap_exceeded_over_budget"
+                                elif outputs > output_cap:
+                                    reason = "output_cap_exceeded_over_budget"
+                                else:
+                                    reason = "usage_exceeds_reservation"
+                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                                 route_mismatch_reason=reason)
+                            if inputs > input_cap or outputs > output_cap:
+                                token_limit_exceeded_info = {
+                                    "actual_usd": computed_actual / 1_000_000,
+                                    "reserved_usd": maximum / 1_000_000,
+                                }
+                                if inputs > input_cap:
+                                    token_limit_exceeded_info.update({
+                                        "input_cap": input_cap,
+                                        "observed_input_tokens": inputs,
+                                    })
+                                if outputs > output_cap:
+                                    token_limit_exceeded_info.update({
                                         "requested_output_cap": output_cap,
                                         "observed_output_tokens": outputs,
-                                        "actual_usd": round(computed_actual / 1_000_000, 6),
-                                        "reserved_usd": round(maximum / 1_000_000, 6),
-                                    }
-                                else:
-                                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                                    })
+                            actual = computed_actual
+                            settled_usd += actual / 1_000_000
                             if held_frames:
                                 ensure_response_started()
                                 for hframe in held_frames:
                                     self.wfile.write(hframe)
                                     wire_bytes += len(hframe)
-                            actual = computed_actual
-                            settled_usd += 0.0 if subscription else (actual / 1_000_000)
                         elif not started:
                             raise RelayError(
                                 "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
@@ -1007,7 +1029,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (ValueError, OSError, client.HTTPException) as failure:
             error = failure if isinstance(failure, RelayError) else RelayError("model_request_unavailable", 502)
             if gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker) and error.code != "budget_exhausted":
-                error = RelayError(error.code, error.status, terminal=False)
+                error = RelayError(error.code, error.status, route_mismatch_reason=error.route_mismatch_reason)
             if error.terminal:
                 self.server.budget.terminal(error.code)
             if not started:
@@ -1026,9 +1048,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 log_row["upstream_status"] = upstream_status
             if upstream_error_detail is not None and error is not None:
                 log_row["upstream_error_detail"] = upstream_error_detail
-            if warning_code is not None:
-                log_row["warning"] = warning_code
+            if error is not None and error.route_mismatch_reason is not None:
+                log_row["route_mismatch_reason"] = error.route_mismatch_reason
             if token_limit_exceeded_info is not None:
+                log_row["warning"] = "token_limit_exceeded_within_reservation"
                 log_row["token_limit_exceeded"] = token_limit_exceeded_info
             self.server.log(log_row, rate_headers=rate_headers)
 
@@ -1088,7 +1111,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                     observed.feed(tail_raw)
                     observed.feed(b"\n\n")
                     if frame_model is not None and frame_model not in accepted:
-                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                         route_mismatch_reason="model_mismatch")
                     if err_detail is not None and sse_error is None:
                         sse_error = err_detail
                 break
@@ -1100,7 +1124,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                 err_detail, frame_model = _inspect_sse_frame(frame_raw, observed.endpoint, secret_keys)
                 observed.feed(frame_raw)
                 if frame_model is not None and frame_model not in accepted:
-                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route)
+                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                     route_mismatch_reason="model_mismatch")
                 if err_detail is not None and not confirmed:
                     sse_error = err_detail
                     break
