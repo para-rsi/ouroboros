@@ -648,6 +648,7 @@ def opening(
     has_gpu_borrow=False,
     gpu_borrow_mode="dedicated",
     gpu_borrow_allow_idle_serving=False,
+    gpu_borrow_max_concurrent_jobs=1,
     eval_needs_oof=False,
     eval_needs_test_pred=False,
     platform_policy=None,
@@ -657,6 +658,14 @@ def opening(
         raise ValueError(f"early_finish must be 'allow' or 'deny', got {early_finish!r}")
     if gpu_borrow_mode not in ("dedicated", "cpu_dynamic_borrow"):
         raise ValueError(f"gpu_borrow_mode must be 'dedicated' or 'cpu_dynamic_borrow', got {gpu_borrow_mode!r}")
+    if (
+        isinstance(gpu_borrow_max_concurrent_jobs, bool)
+        or not isinstance(gpu_borrow_max_concurrent_jobs, int)
+        or not 1 <= gpu_borrow_max_concurrent_jobs <= 8
+    ):
+        raise ValueError(
+            f"gpu_borrow_max_concurrent_jobs must be an integer between 1 and 8, got {gpu_borrow_max_concurrent_jobs!r}"
+        )
     pol = platform_policy if isinstance(platform_policy, dict) else {}
     mid_allowed = bool(pol["mid_allowed"]) if "mid_allowed" in pol else bool(has_platform)
     final_allowed = bool(pol.get("final_allowed", False)) if mid_allowed else False
@@ -699,7 +708,9 @@ def opening(
     if has_tree:
         instructions += "- 历史：`/inputs/gen2/TREE.md`。\n"
     if has_gpu_borrow and gpu_borrow_mode == "cpu_dynamic_borrow":
-        instructions += "- 主容器纯 CPU，需卡用 `rsi gpu probe` / `rsi gpu run`。\n"
+        instructions += (
+            f"- 主容器纯 CPU，需卡用 `rsi gpu probe` / `rsi gpu run`（最多同时并发 {gpu_borrow_max_concurrent_jobs} 个跨机借卡任务）。\n"
+        )
     if has_egress:
         if egress_allow_public:
             instructions += "- 代理：`127.0.0.1:17888`（公共出口门，拦内网/遥测）。\n"
@@ -736,7 +747,7 @@ def opening(
         allow_idle_str = "true" if gpu_borrow_allow_idle_serving else "false"
         instructions += (
             "- `rsi gpu probe [--mem-gib <N>] [--table]` — 查可借显存\n"
-            f"- `rsi gpu run --mem-gib <N> -- <cmd>` — 动态借卡（显存护栏+OOM 重试，`allow_idle_serving={allow_idle_str}`）\n"
+            f"- `rsi gpu run --mem-gib <N> -- <cmd>` — 动态借卡（显存护栏+OOM 重试，`allow_idle_serving={allow_idle_str}`，最多同时并发 {gpu_borrow_max_concurrent_jobs} 个跨机借卡任务）\n"
         )
     instructions += (
         "- `rsi env freeze` — 冻结 `/scratch/venv` 依赖\n"

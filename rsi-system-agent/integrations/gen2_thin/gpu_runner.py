@@ -854,10 +854,12 @@ class GpuJobRunner:
         self._docker_factory = docker_factory
         self._local_host = local_host
         self.lock = Lock()
+        self._select_lock = Lock()
         self._closing = Event()
         self._cancel_events: dict[str, Event] = {}
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._active_jobs: set[str] = set()
+        self._claimed_gpus: dict[str, str] = {}
         self._threads: dict[str, Thread] = {}
 
     def configure_runtime(
@@ -868,6 +870,7 @@ class GpuJobRunner:
         self_user: str | None = None,
         min_free_gib: float | None = None,
         legacy_idle_serving_only: bool | None = None,
+        max_concurrent_jobs: int | None = None,
         image: str | None = None,
         image_profile: str | None = None,
         public_mounts: dict[str, Path] | None = None,
@@ -888,6 +891,10 @@ class GpuJobRunner:
                 self.min_free_gib = mf if (math.isfinite(mf) and mf > 0) else None
             if legacy_idle_serving_only is not None:
                 self.legacy_idle_serving_only = bool(legacy_idle_serving_only)
+            if max_concurrent_jobs is not None:
+                if isinstance(max_concurrent_jobs, bool) or not isinstance(max_concurrent_jobs, int) or not 1 <= max_concurrent_jobs <= 8:
+                    raise ValueError(f"max_concurrent_jobs must be an integer between 1 and 8, got {max_concurrent_jobs!r}")
+                self.max_concurrent_jobs = max_concurrent_jobs
             if image:
                 self.image = image
             if image_profile:
@@ -1234,6 +1241,7 @@ class GpuJobRunner:
         except Exception:
             with self.lock:
                 self._active_jobs.discard(job_id)
+                self._claimed_gpus.pop(job_id, None)
                 self._cancel_events.pop(job_id, None)
                 self._threads.pop(job_id, None)
             raise
@@ -1525,10 +1533,14 @@ class GpuJobRunner:
         command: list[str],
         deadline_epoch: float,
         cancel_ev: Event,
+        *,
+        prereserved: tuple[str, dict, str] | None = None,
+        prestart_error: str | None = None,
+        container_name: str | None = None,
     ) -> dict:
         host = chosen["host"]
         docker = self._make_docker(host)
-        container_name = f"gen2-gpu-{job_id[-8:]}-a{attempt_no}-{uuid4().hex[:6]}"
+        container_name = container_name or (prereserved[2] if prereserved is not None else f"gen2-gpu-{job_id[-8:]}-a{attempt_no}-{uuid4().hex[:6]}")
         started_epoch = float(self.clock())
         attempt = {
             "attempt": attempt_no,
@@ -1563,7 +1575,7 @@ class GpuJobRunner:
             "scratch_path": None,
         }
 
-        slot_id = None
+        slot_id = prereserved[0] if prereserved is not None else None
         scratch = None
         create_attempted = False
         create_uncertain = False
@@ -1573,6 +1585,11 @@ class GpuJobRunner:
         log_start_offset = log_path.stat().st_size if log_path.is_file() else 0
 
         try:
+            if prestart_error is not None:
+                attempt["prestart_rejected"] = True
+                attempt["failover_reason"] = f"prestart_rejected:{prestart_error}"
+                self._append_log(job_id, f"[rsi gpu run] pre-start check rejected {host}:{chosen['gpu_index']}: {prestart_error}\n")
+                return attempt
             if cancel_ev.is_set() or self._closing.is_set():
                 cancelled = True
                 attempt["cancelled"] = True
@@ -1583,15 +1600,18 @@ class GpuJobRunner:
                 attempt["timed_out"] = True
                 return attempt
 
-            try:
-                slot_id, card = self._fresh_card_and_reserve(
-                    job_id=job_id, container_name=container_name, chosen=chosen, spec=spec, expires_at=deadline_epoch,
-                )
-            except TargetBusy as exc:
-                attempt["prestart_rejected"] = True
-                attempt["failover_reason"] = f"prestart_rejected:{exc}"
-                self._append_log(job_id, f"[rsi gpu run] pre-start check rejected {host}:{chosen['gpu_index']}: {exc}\n")
-                return attempt
+            if prereserved is not None:
+                slot_id, card, _ = prereserved
+            else:
+                try:
+                    slot_id, card = self._fresh_card_and_reserve(
+                        job_id=job_id, container_name=container_name, chosen=chosen, spec=spec, expires_at=deadline_epoch,
+                    )
+                except TargetBusy as exc:
+                    attempt["prestart_rejected"] = True
+                    attempt["failover_reason"] = f"prestart_rejected:{exc}"
+                    self._append_log(job_id, f"[rsi gpu run] pre-start check rejected {host}:{chosen['gpu_index']}: {exc}\n")
+                    return attempt
 
             attempt.update(
                 free_mib=card["free_mib"],
@@ -1733,6 +1753,8 @@ class GpuJobRunner:
             elif slot_id:
                 with suppress(OSError, ValueError):
                     self.ledger.release_borrow_slot(slot_id)
+            with self.lock:
+                self._claimed_gpus.pop(job_id, None)
 
             finished_epoch = float(self.clock())
             attempt["finished_at"] = _utc_iso(finished_epoch)
@@ -1759,55 +1781,78 @@ class GpuJobRunner:
             attempt_no = 0
             prestart_skips = 0
             while attempt_no < max_attempts:
-                if cancel_ev.is_set() or self._closing.is_set():
-                    receipt.update(state="cancelled", error_code="cancelled", message="job cancelled before attempt start")
-                    break
-                if self.clock() >= deadline_epoch - 1.0:
-                    receipt.update(state="timeout", error_code="deadline_reached", message="job deadline reached")
-                    break
+                with self._select_lock:
+                    if cancel_ev.is_set() or self._closing.is_set():
+                        receipt.update(state="cancelled", error_code="cancelled", message="job cancelled before attempt start")
+                        break
+                    if self.clock() >= deadline_epoch - 1.0:
+                        receipt.update(state="timeout", error_code="deadline_reached", message="job deadline reached")
+                        break
 
-                probe_res = self.probe(
-                    need_gb=spec["need_gb"],
-                    reserve_gb=spec["reserve_gb"],
-                    max_gb=spec["max_gb"],
-                    allow_idle_serving=spec["allow_idle_serving"],
-                    allow_active_share=spec["allow_active_share"],
-                    allow_self_share=spec.get("allow_self_share"),
-                    allow_other_share=spec.get("allow_other_share"),
-                    legacy_idle_serving_only=bool(spec.get("legacy_idle_serving_only", self.legacy_idle_serving_only)),
-                    hosts=spec["hosts"],
-                    exclude_gpus=spec["exclude_gpus"],
-                    blacklist_uuids=blacklist_uuids,
-                    min_preferred_usable_mib=prev_usable_mib,
-                    enforce_shared=True,
-                )
-                last_probe = probe_res
-                if cancel_ev.is_set() or self._closing.is_set():
-                    receipt.update(state="cancelled", error_code="cancelled", message="job cancelled during probe")
-                    break
-                if self.clock() >= deadline_epoch - 1.0:
-                    receipt.update(state="timeout", error_code="deadline_reached", message="job deadline reached during probe")
-                    break
-
-                chosen = probe_res.get("recommended")
-                if chosen is None:
-                    receipt["latest_pool_snapshot"] = _compact_pool_snapshot(probe_res, blacklisted_uuids=blacklist_uuids)
-                    err_code = "all_hosts_probe_failed" if probe_res.get("error_code") == "all_hosts_probe_failed" else "no_eligible_gpu"
-                    receipt.update(
-                        state="failed",
-                        error_code=err_code,
-                        message=f"{err_code} for need_gb={spec['need_gb']} (attempt {attempt_no + 1}/{max_attempts}, blacklisted={len(blacklist_uuids)})",
+                    with self.lock:
+                        in_use_uuids = set(self._claimed_gpus.values())
+                    probe_res = self.probe(
+                        need_gb=spec["need_gb"],
+                        reserve_gb=spec["reserve_gb"],
+                        max_gb=spec["max_gb"],
+                        allow_idle_serving=spec["allow_idle_serving"],
+                        allow_active_share=spec["allow_active_share"],
+                        allow_self_share=spec.get("allow_self_share"),
+                        allow_other_share=spec.get("allow_other_share"),
+                        legacy_idle_serving_only=bool(spec.get("legacy_idle_serving_only", self.legacy_idle_serving_only)),
+                        hosts=spec["hosts"],
+                        exclude_gpus=spec["exclude_gpus"],
+                        blacklist_uuids=blacklist_uuids | in_use_uuids,
+                        min_preferred_usable_mib=prev_usable_mib,
+                        enforce_shared=True,
                     )
-                    self._append_log(job_id, f"[rsi gpu run] {receipt['message']}\n")
-                    break
+                    last_probe = probe_res
+                    if cancel_ev.is_set() or self._closing.is_set():
+                        receipt.update(state="cancelled", error_code="cancelled", message="job cancelled during probe")
+                        break
+                    if self.clock() >= deadline_epoch - 1.0:
+                        receipt.update(state="timeout", error_code="deadline_reached", message="job deadline reached during probe")
+                        break
 
-                attempt_no += 1
-                receipt["current_attempt"] = attempt_no
-                self._write_receipt(receipt)
+                    chosen = probe_res.get("recommended")
+                    if chosen is None:
+                        receipt["latest_pool_snapshot"] = _compact_pool_snapshot(
+                            probe_res, blacklisted_uuids=blacklist_uuids | in_use_uuids,
+                        )
+                        err_code = "all_hosts_probe_failed" if probe_res.get("error_code") == "all_hosts_probe_failed" else "no_eligible_gpu"
+                        receipt.update(
+                            state="failed",
+                            error_code=err_code,
+                            message=f"{err_code} for need_gb={spec['need_gb']} (attempt {attempt_no + 1}/{max_attempts}, blacklisted={len(blacklist_uuids)})",
+                        )
+                        self._append_log(job_id, f"[rsi gpu run] {receipt['message']}\n")
+                        break
+
+                    attempt_no += 1
+                    receipt["current_attempt"] = attempt_no
+                    self._write_receipt(receipt)
+
+                    container_name = f"gen2-gpu-{job_id[-8:]}-a{attempt_no}-{uuid4().hex[:6]}"
+                    prereserved: tuple[str, dict, str] | None = None
+                    prestart_err: str | None = None
+                    try:
+                        slot_id, admitted_card = self._fresh_card_and_reserve(
+                            job_id=job_id,
+                            container_name=container_name,
+                            chosen=chosen,
+                            spec=spec,
+                            expires_at=deadline_epoch,
+                        )
+                        with self.lock:
+                            self._claimed_gpus[job_id] = admitted_card["gpu_uuid"]
+                        prereserved = (slot_id, admitted_card, container_name)
+                    except TargetBusy as exc:
+                        prestart_err = str(exc)
 
                 cmd_for_attempt = spec["resume_cmd"] if (attempt_no > 1 and spec.get("resume_cmd")) else spec["cmd"]
                 attempt = self._run_attempt(
                     job_id, attempt_no, chosen, spec, cmd_for_attempt, deadline_epoch, cancel_ev,
+                    prereserved=prereserved, prestart_error=prestart_err, container_name=container_name,
                 )
                 receipt["attempts"].append(attempt)
                 receipt["exit_code"] = attempt["exit_code"]
@@ -1886,6 +1931,7 @@ class GpuJobRunner:
                 self._write_receipt(receipt)
             with self.lock:
                 self._active_jobs.discard(job_id)
+                self._claimed_gpus.pop(job_id, None)
                 self._cancel_events.pop(job_id, None)
                 self._active_procs.pop(job_id, None)
                 self._threads.pop(job_id, None)

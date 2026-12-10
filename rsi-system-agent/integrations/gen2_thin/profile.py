@@ -163,6 +163,7 @@ _RESOURCES_KEYS = frozenset({
     "min_free_gib",
     "gpu_borrow_mode",
     "gpu_borrow_allow_idle_serving",
+    "gpu_borrow_max_concurrent_jobs",
     "cpus",
     "memory_gib",
     "shm_gib",
@@ -660,6 +661,16 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         if "gpu_borrow_allow_idle_serving" in raw_res
         else False
     )
+    gpu_borrow_max_concurrent_jobs = (
+        _require_int(
+            raw_res["gpu_borrow_max_concurrent_jobs"],
+            "resources.gpu_borrow_max_concurrent_jobs",
+            min_val=1,
+            max_val=8,
+        )
+        if ("gpu_borrow_max_concurrent_jobs" in raw_res and raw_res["gpu_borrow_max_concurrent_jobs"] is not None)
+        else 1
+    )
     if gpu_borrow_mode == "cpu_dynamic_borrow" and not is_live_mode:
         raise ValueError(
             "dynamic_gpu_borrow_requires_live_mode: resources.gpu_borrow_mode='cpu_dynamic_borrow' "
@@ -668,6 +679,15 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     if gpu_borrow_allow_idle_serving and not is_live_mode:
         raise ValueError(
             "dynamic_gpu_borrow_requires_live_mode: resources.gpu_borrow_allow_idle_serving=true "
+            "requires live mode and is forbidden in rsi-research/replay"
+        )
+    if gpu_borrow_max_concurrent_jobs > 1 and gpu_borrow_mode != "cpu_dynamic_borrow":
+        raise ValueError(
+            "resources.gpu_borrow_max_concurrent_jobs > 1 requires resources.gpu_borrow_mode='cpu_dynamic_borrow'"
+        )
+    if gpu_borrow_max_concurrent_jobs > 1 and not is_live_mode:
+        raise ValueError(
+            "dynamic_gpu_borrow_requires_live_mode: resources.gpu_borrow_max_concurrent_jobs > 1 "
             "requires live mode and is forbidden in rsi-research/replay"
         )
 
@@ -736,6 +756,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "min_free_gib": min_free_gib,
         "gpu_borrow_mode": gpu_borrow_mode,
         "gpu_borrow_allow_idle_serving": gpu_borrow_allow_idle_serving,
+        "gpu_borrow_max_concurrent_jobs": gpu_borrow_max_concurrent_jobs,
         "cpus": cpus,
         "memory_gib": memory_gib,
         "shm_gib": shm_gib,
@@ -1334,6 +1355,7 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
     copy = json.loads(json.dumps(policy))
     copy.setdefault("gpu_borrow_mode", "dedicated")
     copy.setdefault("gpu_borrow_allow_idle_serving", False)
+    copy.setdefault("gpu_borrow_max_concurrent_jobs", 1)
     copy.setdefault("max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS)
     if "gpu_borrow_share_scope" not in copy:
         copy["gpu_borrow_share_scope"] = (

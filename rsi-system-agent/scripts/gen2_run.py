@@ -291,6 +291,14 @@ def _validate_alt_worker_max_calls(val) -> int:
     return val
 
 
+def _validate_gpu_borrow_max_concurrent_jobs(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 8:
+        raise ValueError(
+            f"gpu_borrow_max_concurrent_jobs must be an integer between 1 and 8, got {val!r}"
+        )
+    return val
+
+
 def _apply_kaggle_alt_worker_profile_default(profile: dict, raw_doc: dict | None = None) -> dict:
     """For kaggle-live profiles with alt_worker.enabled=true and no explicit model, default to claude-opus-5-5."""
     if not isinstance(profile, dict) or profile.get("line") != "kaggle-live":
@@ -339,13 +347,14 @@ def _validate_alt_worker_model_disjoint(alt_worker_route, *, primary_model=None,
 
 
 def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> list[str]:
-    """Translate or fail-closed guard new alt-worker CLI flags before execve into an older frozen snapshot."""
+    """Translate or fail-closed guard new CLI flags before execve into an older frozen snapshot."""
     snap_text = snap_script.read_text(encoding="utf-8", errors="ignore")
     has_enable_alt = "--enable-alt-worker" in snap_text
     has_alt_worker = "--alt-worker" in snap_text
     has_alt_model = "--alt-worker-model" in snap_text
     has_alt_max_calls = "--alt-worker-max-calls" in snap_text
     has_alt_key_file = "--alt-worker-key-file" in snap_text
+    has_gpu_borrow_max_conc = "--gpu-borrow-max-concurrent-jobs" in snap_text
     disabling_alt = "--no-alt-worker" in argv
     flag_support = {
         "--alt-worker-model": has_alt_model,
@@ -356,6 +365,24 @@ def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> l
     i = 0
     while i < len(argv):
         tok = argv[i]
+        if tok == "--gpu-borrow-max-concurrent-jobs" or tok.startswith("--gpu-borrow-max-concurrent-jobs="):
+            has_inline = tok.startswith("--gpu-borrow-max-concurrent-jobs=")
+            raw_val = tok.split("=", 1)[1] if has_inline else (argv[i + 1] if i + 1 < len(argv) else "")
+            if has_gpu_borrow_max_conc:
+                out.append(tok)
+                if not has_inline and i + 1 < len(argv):
+                    out.append(argv[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            elif str(raw_val).strip() == "1":
+                i += 1 if has_inline else 2
+            else:
+                raise ValueError(
+                    "frozen_snapshot_unsupported_gpu_borrow_max_concurrent_jobs: "
+                    "frozen run snapshot does not support --gpu-borrow-max-concurrent-jobs > 1"
+                )
+            continue
         if tok == "--enable-alt-worker":
             if has_enable_alt:
                 out.append(tok)
@@ -670,6 +697,7 @@ def render_run_opening(
     has_gpu_borrow=False,
     gpu_borrow_mode="dedicated",
     gpu_borrow_allow_idle_serving=False,
+    gpu_borrow_max_concurrent_jobs=1,
     eval_needs_oof=False,
     eval_needs_test_pred=False,
     platform_policy=None,
@@ -701,6 +729,7 @@ def render_run_opening(
         has_gpu_borrow=has_gpu_borrow,
         gpu_borrow_mode=gpu_borrow_mode,
         gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle_serving,
+        gpu_borrow_max_concurrent_jobs=gpu_borrow_max_concurrent_jobs,
         eval_needs_oof=eval_needs_oof,
         eval_needs_test_pred=eval_needs_test_pred,
         platform_policy=platform_policy,
@@ -773,6 +802,9 @@ def apply_profile_to_args(args, profile: dict):
     args.worker = res["worker"]
     args.gpu_borrow_mode = str(res.get("gpu_borrow_mode") or "dedicated")
     args.gpu_borrow_allow_idle_serving = bool(res.get("gpu_borrow_allow_idle_serving", False))
+    args.gpu_borrow_max_concurrent_jobs = _validate_gpu_borrow_max_concurrent_jobs(
+        res.get("gpu_borrow_max_concurrent_jobs", 1)
+    )
     if args.gpu_borrow_mode == "cpu_dynamic_borrow":
         args.gpu = False
         args.gpus = 0
@@ -2193,6 +2225,9 @@ def build_launch_policy(
         "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
         "gpu_borrow_mode": str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated"),
         "gpu_borrow_allow_idle_serving": bool(getattr(args, "gpu_borrow_allow_idle_serving", False)),
+        "gpu_borrow_max_concurrent_jobs": _validate_gpu_borrow_max_concurrent_jobs(
+            getattr(args, "gpu_borrow_max_concurrent_jobs", 1)
+        ),
         "gpu_borrow_share_scope": str(
             getattr(args, "_gpu_borrow_share_scope", None)
             or ("wide_tier" if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)) else "empty_only")
@@ -2693,6 +2728,9 @@ def _run_impl(args, *, stop_event: Event):
         has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
         gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
         gpu_borrow_allow_idle = bool(getattr(args, "gpu_borrow_allow_idle_serving", False))
+        gpu_borrow_max_conc = _validate_gpu_borrow_max_concurrent_jobs(
+            getattr(args, "gpu_borrow_max_concurrent_jobs", 1)
+        )
         alt_worker_info = (
             (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
             if alt_worker_route is not None
@@ -2738,6 +2776,7 @@ def _run_impl(args, *, stop_event: Event):
                     has_gpu_borrow=has_gpu_borrow,
                     gpu_borrow_mode=gpu_borrow_mode,
                     gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
+                    gpu_borrow_max_concurrent_jobs=gpu_borrow_max_conc,
                     eval_needs_oof=eval_needs_oof,
                     eval_needs_test_pred=eval_needs_test_pred,
                     platform_policy=platform_policy,
@@ -2807,6 +2846,7 @@ def _run_impl(args, *, stop_event: Event):
             "gpu_indices": list(args.gpu_indices) if args.gpu_indices else None,
             "gpu_borrow_mode": gpu_borrow_mode,
             "gpu_borrow_allow_idle_serving": gpu_borrow_allow_idle,
+            "gpu_borrow_max_concurrent_jobs": gpu_borrow_max_conc,
             "competition_deadline_utc": comp_deadline_utc,
             "host_snapshot": snapshot_meta,
             "created_at": round(time.time(), 3),
@@ -3010,6 +3050,7 @@ def _run_impl(args, *, stop_event: Event):
                     early_finish=args.early_finish,
                     gpu_borrow_mode=gpu_borrow_mode,
                     gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
+                    gpu_borrow_max_concurrent_jobs=gpu_borrow_max_conc,
                     platform_policy=platform_policy,
                     max_platform_waits=int(getattr(args, "max_platform_waits", 1)),
                     platform_wait_min_remaining_sec=float(getattr(args, "platform_wait_min_remaining_sec", 600.0)),
@@ -3019,6 +3060,7 @@ def _run_impl(args, *, stop_event: Event):
             default_allow_idle_serving=gpu_borrow_allow_idle,
             min_free_gib=float(args.min_free_gib) if is_cpu_dynamic_borrow else None,
             legacy_idle_serving_only=(policy.get("gpu_borrow_share_scope") == "idle_serving_only"),
+            max_concurrent_jobs=gpu_borrow_max_conc,
             image=image_name,
             image_profile=args.image_profile,
             public_mounts=mounts,
@@ -3248,8 +3290,17 @@ def preflight_only(args, *, clock=time.time) -> dict:
     is_cpu_dynamic_borrow = getattr(args, "gpu_borrow_mode", "dedicated") == "cpu_dynamic_borrow"
     gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
     gpu_borrow_allow_idle = bool(getattr(args, "gpu_borrow_allow_idle_serving", False))
-    if (is_cpu_dynamic_borrow or gpu_borrow_allow_idle) and (args.mode != "live" or getattr(args, "dry_run", False)):
+    try:
+        gpu_borrow_max_conc = _validate_gpu_borrow_max_concurrent_jobs(
+            getattr(args, "gpu_borrow_max_concurrent_jobs", 1)
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
+        gpu_borrow_max_conc = 1
+    if (is_cpu_dynamic_borrow or gpu_borrow_allow_idle or gpu_borrow_max_conc > 1) and (args.mode != "live" or getattr(args, "dry_run", False)):
         errors.append("dynamic_gpu_borrow_requires_live_mode: dynamic GPU borrow requires live mode (non-dry-run)")
+    if gpu_borrow_max_conc > 1 and not is_cpu_dynamic_borrow:
+        errors.append("gpu_borrow_max_concurrent_jobs > 1 requires gpu_borrow_mode='cpu_dynamic_borrow'")
     try:
         pre_gpu = False if is_cpu_dynamic_borrow else bool(args.gpu or args.task == "kaggle" or (args.gpus or 0) > 1 or args.gpu_indices)
         gpu_contract = _resolve_gpu_contract(task.gpu_contract if task is not None else None, args)
@@ -3655,6 +3706,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             has_gpu_borrow=has_gpu_borrow,
             gpu_borrow_mode=gpu_borrow_mode,
             gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
+            gpu_borrow_max_concurrent_jobs=gpu_borrow_max_conc,
             eval_needs_oof=eval_needs_oof,
             eval_needs_test_pred=eval_needs_test_pred,
             platform_policy=preflight_platform_policy,
@@ -3741,6 +3793,8 @@ def build_parser():
                         help="GPU allocation mode: 'dedicated' (whole-GPU lease) or 'cpu_dynamic_borrow' (CPU-only main container + cross-host rsi gpu run)")
     parser.add_argument("--gpu-borrow-allow-idle-serving", action=argparse.BooleanOptionalAction, default=False,
                         help="Default shared-borrow policy for host GpuJobRunner / rsi gpu run (False: Tier 1 empty only; True: wide-tier Tier 2 self_shared + Tier 3 other_shared under all guardrails)")
+    parser.add_argument("--gpu-borrow-max-concurrent-jobs", type=int, default=1,
+                        help="Maximum concurrent cross-host dynamic GPU borrow jobs in cpu_dynamic_borrow mode (1..8, default: 1)")
     parser.add_argument("--frozen-snapshot", action=argparse.BooleanOptionalAction, default=None,
                         help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
     parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")
@@ -3866,6 +3920,7 @@ def parse_and_validate_args(argv=None):
             parser.error(str(exc))
     try:
         _validate_alt_worker_max_calls(args.alt_worker_max_calls)
+        _validate_gpu_borrow_max_concurrent_jobs(args.gpu_borrow_max_concurrent_jobs)
     except ValueError as exc:
         if args.preflight_only:
             args._profile_load_error = str(exc)
@@ -3889,6 +3944,12 @@ def parse_and_validate_args(argv=None):
         args.gpu_indices = None
         args.gpu_index = None
     else:
+        if args.gpu_borrow_max_concurrent_jobs > 1:
+            msg = "--gpu-borrow-max-concurrent-jobs > 1 requires --gpu-borrow-mode cpu_dynamic_borrow"
+            if args.preflight_only:
+                args._profile_load_error = msg
+                return parser, args
+            parser.error(msg)
         if args.gpu_borrow_allow_idle_serving and args.mode != "live":
             msg = "dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-allow-idle-serving requires --mode live"
             if args.preflight_only:

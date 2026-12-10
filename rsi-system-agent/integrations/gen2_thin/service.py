@@ -121,6 +121,7 @@ class Host:
                  dr=None, competition_deadline_utc=None, host_snapshot=None,
                  early_finish="allow", started_at=None, gpu_runner=None,
                  gpu_borrow_mode="dedicated", gpu_borrow_allow_idle_serving=False,
+                 gpu_borrow_max_concurrent_jobs=1,
                  platform_policy=None, max_platform_waits=DEFAULT_MAX_PLATFORM_WAITS,
                  platform_wait_min_remaining_sec=DEFAULT_PLATFORM_WAIT_MIN_REMAINING_SEC,
                  platform_wait_max_timeout_sec=None):
@@ -162,6 +163,7 @@ class Host:
         self.gpu_runner = gpu_runner if gpu_runner is not None else GpuJobRunner(
             Path(run), Path(private), enabled=bool(live),
             default_allow_idle_serving=bool(gpu_borrow_allow_idle_serving),
+            max_concurrent_jobs=int(gpu_borrow_max_concurrent_jobs),
             assets=assets, deadline=deadline, clock=clock, on_log=self._append_live_log,
         )
         self.competition_deadline_utc = competition_deadline_utc
