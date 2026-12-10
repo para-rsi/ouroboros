@@ -655,6 +655,7 @@ def test_runner_control_tunnel_lost_rebuild_failure_logs_error_and_seals(tmp_pat
         ssh=("ssh", "gpu03"),
         tunnel_up=_FailingRebuildTunnel(),
     )
+    runner._tunnel_rebuild_retry_delays = (0.0,)
     runner.run(t0)
 
     state = read_object(private / "RUN.json", "run state")

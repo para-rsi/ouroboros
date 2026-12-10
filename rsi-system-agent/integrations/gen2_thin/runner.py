@@ -27,7 +27,9 @@ from .progress import ProgressTracker, delivery_passed, sanitize_line
 from .service import is_platform_job_terminal
 from .trajectory import assemble_trajectory
 
-DEFAULT_TUNNEL_REBUILD_LIMIT = 3
+DEFAULT_TUNNEL_REBUILD_LIMIT = 5
+DEFAULT_TUNNEL_REBUILD_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+_NATIVE_FINISHED_CHUNK_BYTES = 2 * 1024**2
 _DEFAULT_REMOTE_SOCKETS = ("host.sock", "model.sock")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -312,6 +314,12 @@ class Runner:
             max(0, int(limit_override))
             if limit_override is not None
             else DEFAULT_TUNNEL_REBUILD_LIMIT
+        )
+        delays_override = getattr(args, "tunnel_rebuild_retry_delays", None)
+        self._tunnel_rebuild_retry_delays = (
+            tuple(max(0.0, float(d)) for d in delays_override)
+            if delays_override is not None
+            else DEFAULT_TUNNEL_REBUILD_RETRY_DELAYS
         )
         self.name = None
         self.lease = None
@@ -627,12 +635,15 @@ class Runner:
         return self.rebuild_sockets()
 
     def _sleep_interruptible(self, seconds: float) -> bool:
-        if seconds <= 0:
+        if self._check_stop_or_deadline():
+            return False
+        effective = min(float(seconds), self._remaining_budget())
+        if effective <= 0:
             return not self._check_stop_or_deadline()
         if self.stop_event is not None:
-            self.stop_event.wait(seconds)
+            self.stop_event.wait(effective)
             return not self._check_stop_or_deadline()
-        end = min(time.time() + seconds, float(self.host.deadline))
+        end = time.time() + effective
         while time.time() < end:
             if self._check_stop_or_deadline():
                 return False
@@ -653,7 +664,7 @@ class Runner:
             )
         old_sockets = str(self.sockets) if self.sockets is not None else "none"
         last_err_detail = f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached ({detail})"
-        retry_delays = getattr(self, "_tunnel_rebuild_retry_delays", (1.0, 2.0))
+        retry_delays = getattr(self, "_tunnel_rebuild_retry_delays", DEFAULT_TUNNEL_REBUILD_RETRY_DELAYS)
         while self._tunnel_rebuilds < self._tunnel_rebuild_limit:
             stop_reason = self._check_stop_or_deadline()
             if stop_reason:
@@ -1090,20 +1101,68 @@ class Runner:
             )
         return True, final_reason
 
+    @staticmethod
+    def _check_native_message_end(raw: bytes) -> bool | None:
+        if b"message_end" not in raw:
+            return None
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            return None
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            return None
+        return message.get("stopReason") in {"stop", "end_turn"}
+
     def native_finished(self, rc):
         if rc:
             return False
-        # Pi 1.8.0 JSON mode can exit 0 after an assistant stream error.
-        with (self.host.private / "pi.log").open("rb") as stream:
+        # Pi 1.8.0 JSON mode can exit 0 after an assistant stream error, and a
+        # trailing agent_end line can exceed 2 MiB; scan backwards in chunks to
+        # self.log_offset and fast-skip lines without "message_end".
+        log_path = self.host.private / "pi.log"
+        if not log_path.is_file():
+            return False
+        floor = max(0, int(getattr(self, "log_offset", 0) or 0))
+        chunk_size = _NATIVE_FINISHED_CHUNK_BYTES
+        with log_path.open("rb") as stream:
             stream.seek(0, 2)
-            stream.seek(max(self.log_offset, stream.tell() - 2 * 1024**2))
-            for raw in reversed(stream.read().splitlines()):
-                try:
-                    event = json.loads(raw)
-                except (ValueError, RecursionError):
+            pos = stream.tell()
+            if pos <= floor:
+                return False
+            pending_parts: list[bytes] = []
+            while pos > floor:
+                read_start = max(floor, pos - chunk_size)
+                stream.seek(read_start)
+                data = stream.read(pos - read_start)
+                pos = read_start
+                if not data:
+                    break
+                parts = data.split(b"\n")
+                if len(parts) == 1:
+                    pending_parts.append(parts[0])
                     continue
-                if event.get("type") == "message_end" and event["message"].get("role") == "assistant":
-                    return event["message"].get("stopReason") in {"stop", "end_turn"}
+                if pending_parts:
+                    pending_parts.append(parts[-1])
+                    completed = b"".join(reversed(pending_parts))
+                    pending_parts.clear()
+                else:
+                    completed = parts[-1]
+                verdict = self._check_native_message_end(completed)
+                if verdict is not None:
+                    return verdict
+                for raw in reversed(parts[1:-1]):
+                    verdict = self._check_native_message_end(raw)
+                    if verdict is not None:
+                        return verdict
+                if parts[0]:
+                    pending_parts.append(parts[0])
+            if pending_parts:
+                verdict = self._check_native_message_end(b"".join(reversed(pending_parts)))
+                if verdict is not None:
+                    return verdict
         return False
 
     def watch(self):

@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import shutil
 
+from ._control_plane import control_plane_host
 from ._host import identifier, locked, read_object
 
 from .boundary import STATE, private_directory, writer
@@ -72,7 +73,7 @@ def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
             for blob in (host / "blobs").iterdir():
                 if blob.is_file() and blob.stat().st_nlink == 1:
                     blob.unlink()
-        if scratch and state["host"] == "gpu16" and state.get("scratch"):
+        if scratch and state["host"] == control_plane_host() and state.get("scratch"):
             target = Path(state["scratch"]).resolve()
             assert_not_trajectory(target, run_path=run_path)
             if target.parent != Path("/mnt/zt/local") or not target.name.startswith(f"gen2-{run_id}."):

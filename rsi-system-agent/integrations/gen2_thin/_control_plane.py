@@ -16,6 +16,8 @@ from ._errors import PreflightBlocked
 from ._gpu import SITES, current_host
 from .boundary import local_private
 
+DEFAULT_CONTROL_PLANE_HOST = "gpu16"
+CONTROL_PLANE_HOST_ENV = "GEN2_CONTROL_PLANE_HOST"
 DEFAULT_GATEWAY_ORIGIN_VARS = ("RSI_MODEL_BASE_URL", "OPENAI_BASE_URL")
 DEFAULT_GATEWAY_KEY_VARS = ("RSI_MODEL_API_KEY", "PHANROUTER_API_KEY", "OPENAI_API_KEY")
 
@@ -53,8 +55,19 @@ def env_file(path, allowed) -> dict[str, str]:
     return result
 
 
+def control_plane_host() -> str:
+    """Return the authorized control-plane site name (defaults fail-closed to gpu16)."""
+    raw = os.environ.get(CONTROL_PLANE_HOST_ENV, "")
+    host = raw.strip().lower()
+    if not host:
+        return DEFAULT_CONTROL_PLANE_HOST
+    if host not in SITES:
+        raise PreflightBlocked("gpu16_control_plane_required")
+    return host
+
+
 def gpu16_only() -> None:
-    if current_host() != "gpu16":
+    if current_host() != control_plane_host():
         raise PreflightBlocked("gpu16_control_plane_required")
 
 
@@ -348,6 +361,6 @@ def reverse_sockets(local_directory: Path, ssh):
 
 
 def thin_box_sockets(directory: Path, hostname: str):
-    """Open GPU16-to-worker reverse sockets for local or remote registered worker sites."""
+    """Open control-plane-to-worker reverse sockets for local or remote registered worker sites."""
     gpu16_only()
-    return reverse_sockets(directory, None if hostname == "gpu16" else SITES[hostname].ssh)
+    return reverse_sockets(directory, None if hostname == control_plane_host() else SITES[hostname].ssh)

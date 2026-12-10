@@ -184,7 +184,8 @@ class Docker:
 
     def _stage_shared_host_bin(self, src: Path, name: str, *, work: Path, public: dict | None) -> Path | None:
         """Stage a read-only executable copy of a host CLI/entrypoint on shared disk4 for non-frozen remote runs."""
-        shared_root = DISK4.resolve()
+        # Avoid stat/resolve on canonical /mnt/zt/disk4 mount (hangs in D-state when GPU16 NFS is offline).
+        shared_root = DISK4 if str(DISK4) == "/mnt/zt/disk4" else DISK4.resolve()
         stage_base: Path | None = None
         if isinstance(public, dict) and public.get("/inputs/gen2"):
             cand = Path(public["/inputs/gen2"]).resolve()

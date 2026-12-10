@@ -133,7 +133,9 @@ def _utc_iso(ts: float | None = None) -> str:
 
 def is_shared_disk_path(path: Path | str, *, shared_root: Path | None = None) -> bool:
     """Return True iff `path` resolves strictly beneath the cross-host shared disk root."""
-    root = (shared_root if shared_root is not None else DISK4).resolve()
+    raw_root = Path(shared_root) if shared_root is not None else DISK4
+    # Avoid stat/resolve on canonical /mnt/zt/disk4 mount (hangs in D-state when GPU16 NFS is offline).
+    root = raw_root if str(raw_root) == "/mnt/zt/disk4" else raw_root.resolve()
     try:
         resolved = Path(path).resolve()
         return resolved != root and resolved.is_relative_to(root)
