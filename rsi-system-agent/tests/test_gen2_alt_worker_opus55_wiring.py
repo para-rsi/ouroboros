@@ -241,7 +241,7 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
     )
 
 
-def test_real_enveda_mqc_10p_v3_preflight_with_opus55_alt_worker() -> None:
+def test_real_enveda_mqc_10p_v3_preflight_with_opus55_alt_worker(tmp_path: Path) -> None:
     task_dir = Path.home() / ".local/state/gen2-tasks/enveda-mqc-10p-v3"
     gw_env = Path.home() / ".config/rsi-secrets/rsi-lab-kaggle-provider.env"
     key_file = Path.home() / ".config/phanthy-local-api/api-key"
@@ -267,15 +267,22 @@ def test_real_enveda_mqc_10p_v3_preflight_with_opus55_alt_worker() -> None:
         "--enable-alt-worker",
         "--alt-worker-max-calls", "3",
     ]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(repo_root),
-        env={**os.environ, "PYTHONPATH": str(repo_root)},
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    options = dict(cwd=str(repo_root), env={**os.environ, "PYTHONPATH": str(repo_root)},
+                   capture_output=True, text=True, timeout=30, check=False)
+    contract = json.loads((task_dir / "kaggle_contract.json").read_bytes())
+    lock = json.loads((task_dir / "VALIDATION_LOCK.json").read_bytes())
+    locked_score = lock["t0_baseline"]["dev_score"]
+    if contract.get("t0_dev_score") != locked_score:
+        stale = subprocess.run(cmd, **options)
+        assert stale.returncode != 0
+        assert any("differs from the validation lock T0" in error for error in json.loads(stale.stdout)["errors"])
+
+    # Verify the same launcher with a local override and preserve the historical task package.
+    aligned = tmp_path / "aligned_contract.json"
+    aligned.write_text(json.dumps({**contract, "t0_dev_score": locked_score}), encoding="utf-8")
+    aligned.chmod(0o600)
+    cmd[cmd.index("--kaggle-contract") + 1] = str(aligned)
+    proc = subprocess.run(cmd, **options)
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     doc = json.loads(proc.stdout)
     assert doc["ok"] is True, doc["errors"]

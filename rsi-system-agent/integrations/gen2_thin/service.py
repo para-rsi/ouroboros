@@ -656,7 +656,10 @@ class Host:
         worst = self._top_worst_slices(row, limit=3)
         if worst:
             public["worst_slices"] = worst
-        return {**public, **self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))}
+        scores = self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))
+        if isinstance(public.get("delivery"), dict) and "platform_verified" in public["delivery"]:
+            public["delivery"] = {**public["delivery"], "platform_verified": bool(scores.get("public_lb_verified"))}
+        return {**public, **scores}
 
     def status(self):
         now = self.clock()

@@ -20,6 +20,9 @@ def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
         sock.connect(str(path))
         payload = json.dumps({"operation": operation, "data": data}).encode()
         sock.sendall(payload + b"\n")
+        if operation == "eval.submit":
+            # The host can spend up to 600 seconds freezing a large artifact before allocating its ID.
+            sock.settimeout(630)
         with sock.makefile("rb") as stream:
             raw = stream.readline(4 * 1024 * 1024)
     if not raw:

@@ -1090,7 +1090,7 @@ def test_codex_review_c4_permission_error_not_swallowed_and_breaker_blocks_retri
     bridge.allow_test_account_final = True
     monkeypatch.setattr(
         "integrations.gen2_thin.runner.select",
-        lambda host, t0, task, top_k=2: {"refs": ["candidate"], "is_t0_fallback": False, "beats_t0": True, "dev_score": 0.1, "t0_dev_score": 0.5},
+        lambda host, t0, task, **_options: {"refs": ["candidate"], "is_t0_fallback": False, "beats_t0": True, "dev_score": 0.1, "t0_dev_score": 0.5},
     )
     _seal, closeout = closeout_platform(
         fake_host,
@@ -1358,7 +1358,7 @@ def test_codex_review_c7_c8_and_general_items(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "integrations.gen2_thin.runner.select",
-        lambda host, t0, task, top_k=2: {"refs": ["candidate"], "is_t0_fallback": False, "beats_t0": True, "dev_score": 0.1, "t0_dev_score": 0.5},
+        lambda host, t0, task, **_options: {"refs": ["candidate"], "is_t0_fallback": False, "beats_t0": True, "dev_score": 0.1, "t0_dev_score": 0.5},
     )
     _seal, closeout = closeout_platform(
         fake_host,
@@ -1432,6 +1432,16 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_ok))
     assert _sdk("create_dataset", row) == {"created": True}
     assert api_ok.create_calls == 1
+
+    # A missing owner-list response is different from a complete empty owner list.
+    for invalid_response in (None, {}, SimpleNamespace(datasets=None)):
+        api_no_proof = _Base403CreateApi(list_fn=lambda **kw: invalid_response)
+        monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=api_no_proof))
+        assert _sdk("create_dataset", row) == {
+            "unavailable": "kaggle_create_dataset_precheck_unavailable:status_403",
+            "precheck_only": True,
+        }
+        assert api_no_proof.create_calls == 0
 
     # 2) dataset_status 403 + owner list directly raises 401/403/500/TimeoutError/ReadTimeout ->
     #    fail-closed with precheck_only=True, preserving the list error (NEVER swallowed into outer status_403)!

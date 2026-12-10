@@ -766,6 +766,7 @@ def render_run_opening(
     eval_needs_oof=False,
     eval_needs_test_pred=False,
     platform_policy=None,
+    type_c=None,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
     return opening(
@@ -798,6 +799,7 @@ def render_run_opening(
         eval_needs_oof=eval_needs_oof,
         eval_needs_test_pred=eval_needs_test_pred,
         platform_policy=platform_policy,
+        type_c_source_bytes=int(type_c.get("max_kernel_source_bytes", 950_000)) if type_c else None,
     )
 
 
@@ -1376,6 +1378,8 @@ def judge_job(private, cid, stage):
     else:
         task = KaggleTask(**config["kaggle"])
         binding = task.binding(validate_private=private_directory)
+        if task.type == "type_c" and config.get("validation_lock_sha256") != binding.lock.version:
+            raise ValueError("Type C validation lock differs from the frozen launch")
         if stage == "score":
             if task.type == "direct_zip":
                 result = binding.score_direct_zip(artifact, row["identity"].get("entry"))
@@ -1406,10 +1410,11 @@ def judge_job(private, cid, stage):
             lp_path = private / "LAUNCH_POLICY.json"
             lp_doc = read_object(lp_path, "launch policy") if lp_path.is_file() else None
             eff_req_baseline = _resolve_type_c_require_baseline_sources(task.type_c, frozen_policy=lp_doc)
-            platform.stage({"id": cid, "artifact_path": str(artifact), "artifact_sha": row["identity"]["sha256"],
-                            "account": task.accounts.selected_account, "filename": task.submission_filename,
-                            "competition": task.competition, "require_baseline_sources": eff_req_baseline}, binding)
-            result = {"delivery_ready": True, "type_c_static_and_staged_smoke": True}
+            prepared = platform.stage(
+                {"id": cid, "artifact_path": str(artifact), "artifact_sha": row["identity"]["sha256"],
+                 "account": task.accounts.selected_account, "filename": task.submission_filename,
+                 "competition": task.competition, "require_baseline_sources": eff_req_baseline}, binding)
+            result = {"delivery_ready": True, "type_c_static_and_staged_smoke": True, **prepared["smoke_checks"]}
     print(json.dumps(result, allow_nan=False))
 
 
@@ -1683,6 +1688,8 @@ def setup(args, run, private, box):
     if kaggle_dict.get("enable_platform") is None:
         kaggle_dict.pop("enable_platform", None)
     config.update(kaggle=kaggle_dict, platform=platform_cfg_out)
+    if task.type == "type_c":
+        config["validation_lock_sha256"] = binding.lock.version
     ruler = (task.metric, binding.schema.document["fold"], binding.schema.document["seed"])
     round_submission_end = min(task.submission_end, now + args.seconds)
     effective_seal = max(args.seal_buffer, task.seal_buffer_sec)
@@ -2615,6 +2622,10 @@ def _run_impl(args, *, stop_event: Event):
                 read_object(private / "JUDGE.json", "judge policy")
             ):
                 raise ValueError("resume judge policy differs from the frozen launch")
+            if binding is not None and binding.task.type == "type_c":
+                expected_t0 = None if args._isolated_clean_seed else binding.t0_dev_score
+                if existing["t0"].get("dev_score") != expected_t0:
+                    raise ValueError("resumed Type C T0 score differs from the validation lock")
         else:
             if run.exists() and any(child.name != "_host_snapshot" for child in run.iterdir()):
                 raise ValueError("run output directory already exists")
@@ -2845,6 +2856,7 @@ def _run_impl(args, *, stop_event: Event):
                     eval_needs_oof=eval_needs_oof,
                     eval_needs_test_pred=eval_needs_test_pred,
                     platform_policy=platform_policy,
+                    type_c=binding.task.type_c if binding else None,
                 ),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
@@ -2938,7 +2950,8 @@ def _run_impl(args, *, stop_event: Event):
         }
         evals = EvalQueue(private / "host", work, ruler, research_end, stages,
                           concurrency=args.eval_concurrency, telemetry_config=telemetry_cfg,
-                          submission_end=submission_end, eval_intake_margin=args.eval_intake_margin)
+                          submission_end=submission_end, eval_intake_margin=args.eval_intake_margin,
+                          companion_stage_seconds=900 if binding and binding.task.type == "type_c" else 0)
         stack.callback(evals.close)
         isolated_clean_seed = bool(getattr(args, "_isolated_clean_seed", False))
         t0_verified_lb = _resolve_verified_t0_lb(binding, isolated_clean_seed=isolated_clean_seed)
@@ -2947,7 +2960,7 @@ def _run_impl(args, *, stop_event: Event):
                 "anchor_kind": "frozen_t0_reference",
                 "t0_source_path": str(binding.t0.resolve()),
                 "t0_entry": binding.task.t0_entry,
-                "t0_dev_score": binding.task.verified_t0_dev_score,
+                "t0_dev_score": binding.t0_dev_score,
                 "t0_verified_lb": t0_verified_lb,
                 "work_startpoint_isolated": isolated_clean_seed,
             }
@@ -2957,7 +2970,7 @@ def _run_impl(args, *, stop_event: Event):
         t0_dev_score = (
             None
             if isolated_clean_seed
-            else (binding.task.verified_t0_dev_score if binding else None)
+            else (binding.t0_dev_score if binding else None)
         )
         if not existing:
             t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
@@ -3775,6 +3788,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             eval_needs_oof=eval_needs_oof,
             eval_needs_test_pred=eval_needs_test_pred,
             platform_policy=preflight_platform_policy,
+            type_c=task.type_c if task else None,
         )
 
     return redact_policy_for_output({

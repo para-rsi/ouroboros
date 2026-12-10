@@ -489,6 +489,7 @@ class KaggleProcess:
         with tempfile.TemporaryDirectory(prefix='gen2-kaggle-') as home:
             env = download_environment(inherited={'HOME': home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
             env['KAGGLE_CONFIG_DIR'] = home
+            env['TMPDIR'] = home
             payload_row = {k: v for k, v in row.items() if not str(k).startswith('_')} if isinstance(row, dict) else row
             if authenticated:
                 resolved_owner = self.resolved_owner(row['account'])
@@ -595,8 +596,14 @@ class KaggleProcess:
                     '--output', '/work/' + row['filename']]
             allowlist = [kernel]
             if dataset:
+                setup = dataset.parent / 'mount_assets.py'
+                if not setup.is_file():
+                    raise PlatformRejected('type_c_staged_smoke_failed', public_detail='type_c_staged_smoke_failed')
                 mounts['assets'] = dataset
-                allowlist.append(dataset)
+                mounts['asset-setup'] = setup
+                mounts['companion-smoke'] = Path(__file__).with_name('companion_smoke.py')
+                allowlist.extend((dataset, setup))
+                argv[3] = '/companion-smoke'
                 argv.extend(('--assets', '/assets'))
             sandbox = Sandbox(SandboxConfig(work, scratch / 'state', mounts, home_allowlist=tuple(allowlist)))
             try:
@@ -627,7 +634,18 @@ class KaggleProcess:
                     'type_c_staged_smoke_failed',
                     public_detail='type_c_staged_smoke_failed: schema_invalid',
                 ) from None
-        return prepared
+        checks = {
+            'static_check': 'passed',
+            'candidate_replay': 'passed' if b'RSI_CANDIDATE_REPLAY passed' in result.stdout.splitlines() else 'not_run',
+            'platform_verified': False,
+        }
+        if dataset:
+            marker = b'RSI_COMPANION_SMOKE '
+            line = next((line for line in result.stdout.splitlines() if line.startswith(marker)), None)
+            if line is None:
+                raise PlatformRejected('type_c_staged_smoke_failed', public_detail='type_c_staged_smoke_failed')
+            checks['companion_assets'] = json.loads(line[len(marker):])
+        return {**prepared, 'smoke_checks': checks}
 
 
 def _stage(payload):
@@ -683,7 +701,7 @@ def _stage(payload):
                 bundle_fingerprint=payload['artifact_sha'])
     max_source_bytes = int(config.get('max_kernel_source_bytes', 950_000) or 0)
     settings = dict(competition=payload['competition'], prefix='gen2',
-                    max_kernel_source_bytes=max_source_bytes)
+                    max_kernel_source_bytes=max_source_bytes, companion_staged_smoke=True)
     try:
         upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, SyntaxError) as exc:
@@ -1284,13 +1302,15 @@ def _probe_paginated_list(fetch_page, items_attr: str, owner: str, slug: str, *,
     for _ in range(_MAX_LIST_PAGES):
         resp = _call_with_transient_retry(lambda t=token: fetch_page(t))
         if resp is None:
-            return ('ambiguous', None) if saw_anonymous else ('absent', None)
+            return 'ambiguous', None
         if isinstance(resp, dict):
-            rows = resp.get(items_attr) or []
+            rows = resp.get(items_attr)
             next_token = resp.get('next_page_token') or resp.get('nextPageToken') or ''
         else:
-            rows = getattr(resp, items_attr, None) or []
+            rows = getattr(resp, items_attr, None)
             next_token = getattr(resp, 'next_page_token', None) or getattr(resp, 'nextPageToken', None) or ''
+        if not isinstance(rows, (list, tuple)):
+            return 'ambiguous', None
         for entry in rows:
             if entry is None:
                 continue
@@ -1350,7 +1370,9 @@ def _probe_owner_dataset_via_list(api, ref, field, *, bound_id: int | None = Non
             bound_id=bound_id,
         )
     if callable(getattr(api, 'dataset_list', None)):
-        rows = _call_with_transient_retry(lambda: api.dataset_list(mine=True, search=slug)) or []
+        rows = _call_with_transient_retry(lambda: api.dataset_list(mine=True, search=slug))
+        if not isinstance(rows, (list, tuple)):
+            return 'ambiguous', None
         saw_anonymous = False
         for entry in rows:
             if entry is None:

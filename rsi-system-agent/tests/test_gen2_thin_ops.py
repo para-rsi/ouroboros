@@ -426,3 +426,20 @@ def test_reject_unfrozen_type_c_parity(tmp_path):
     write_object(path, {**content, "internet": True})
     with pytest.raises(ValueError):
         check_deployment_parity(binding)
+
+
+def test_type_c_t0_score_comes_from_the_frozen_ruler(tmp_path):
+    binding = fixture_task(tmp_path, kind="type_c")
+    task = binding.task
+    options = {"validate_private": lambda p: p.relative_to(tmp_path), "local": tmp_path / "nvme"}
+    with pytest.raises(ValueError, match="t0_baseline.dev_score"):
+        replace(task, t0_dev_score=0.47887816617245205).binding(**options)
+
+    doc = read_object(binding.lock.path, "test validation lock")
+    current = 0.6917317562067563
+    doc["t0_baseline"] = {"dev_score": current}
+    write_object(binding.lock.path, doc)
+    with pytest.raises(ValueError, match="differs from the validation lock T0"):
+        replace(task, t0_dev_score=0.47887816617245205).binding(**options)
+    assert task.binding(**options).t0_dev_score == current
+    assert replace(task, t0_dev_score=current).binding(**options).t0_dev_score == current

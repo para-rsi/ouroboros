@@ -282,6 +282,16 @@ class KaggleTask:
         metric = lock_doc.get('primary', lock_doc)
         require(metric.get('metric') == self.metric and lock.direction == DIRECTIONS[self.direction],
                 'task metric or direction differs from the validation lock')
+        locked_t0_score = None
+        if self.type == 'type_c':
+            baseline = lock_doc.get('t0_baseline')
+            if baseline is not None or self.t0_dev_score is not None:
+                score = baseline.get('dev_score') if isinstance(baseline, dict) else None
+                require(type(score) in (int, float) and isfinite(score),
+                        'Type C T0 needs a finite t0_baseline.dev_score in VALIDATION_LOCK.json')
+                locked_t0_score = float(score)
+                require(self.t0_dev_score is None or self.t0_dev_score == locked_t0_score,
+                        f'Type C t0_dev_score {self.t0_dev_score} differs from the validation lock T0 {locked_t0_score}')
         if self.type == 'direct_zip':
             cfg = self.direct_zip
             require(isinstance(cfg, dict), 'Direct ZIP requires a configuration mapping')
@@ -336,7 +346,7 @@ class KaggleTask:
             require(local_path(t0, self.t0_entry).is_file(), 'trusted T0 entry is missing')
         else:
             require(t0.name == self.t0_entry, 'trusted T0 entry differs from the file name')
-        return TaskBinding(self, root, env, lock, schema, t0)
+        return TaskBinding(self, root, env, lock, schema, t0, locked_t0_score)
 
 
 def csv_rows(path):
@@ -428,6 +438,13 @@ class TaskBinding:
     lock: ValidationLock
     schema: PredictionSchema | DirectZipSchema
     t0: Path
+    locked_t0_dev_score: float | None = None
+
+    @property
+    def t0_dev_score(self) -> float | None:
+        if self.task.type == 'type_c':
+            return self.locked_t0_dev_score
+        return self.task.verified_t0_dev_score
 
     def bind(self, lock, split):
         return dict(t0_sha256=self.schema.document['t0_sha256'], t0_entry=self.task.t0_entry,

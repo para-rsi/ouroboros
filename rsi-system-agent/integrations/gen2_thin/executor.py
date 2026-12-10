@@ -652,6 +652,7 @@ def opening(
     eval_needs_oof=False,
     eval_needs_test_pred=False,
     platform_policy=None,
+    type_c_source_bytes=None,
 ):
     del has_gm_memo  # Retired in v3: superseded by Chinese Skills 2.0
     if early_finish not in ("allow", "deny"):
@@ -725,6 +726,18 @@ def opening(
         async_events = "`rsi eval`/`rsi dr`" if has_dr else "`rsi eval`"
         instructions += (
             f"- 后台：`bg_start`/`bg_status`/`bg_stop`；{async_events} 与留言自动推送，免 `sleep`。\n"
+        )
+
+    if type(type_c_source_bytes) is int and type_c_source_bytes > 0:
+        instructions += (
+            "\n## Type C 交付\n"
+            f"- 注入资产挂载代码后的主 `code_file` 上限为 `{type_c_source_bytes:,}` 字节。\n"
+            f"- 伴随文件放在 `/work/{artifact}/`。目录仅接收普通文件及子目录，严禁符号链接。"
+            "获准发起平台提交时，Host 自动创建并挂载同账号的私有伴随数据集。\n"
+            "- 本地分阶段烟测和 Kaggle 均通过 `RSI_MID_ASSET_ROOT` 暴露资产根，"
+            "并在当前工作目录映射伴随文件。\n"
+            "- GPU16 合成验收覆盖本地 1 MiB、100 MiB 和 1 GiB。"
+            "线上私有数据集实测约 2 MiB 与 100 MiB，后者创建回包用时约 90 秒。\n"
         )
 
     eval_cmd = f"rsi eval submit --artifact {artifact} --entry {entry}"

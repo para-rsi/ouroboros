@@ -345,6 +345,7 @@ class EvalQueue:
         telemetry_config=None,
         submission_end=None,
         eval_intake_margin=30.0,
+        companion_stage_seconds=0,
     ):
         if (not stages or not all(type(limit) in (int, float) and isfinite(limit) and limit > 0
                                   for _, limit, _ in stages)
@@ -357,6 +358,7 @@ class EvalQueue:
         self.ruler, self.deadline, self.stages, self.limit = ruler, deadline, stages, queue_limit
         self.research_end = float(deadline)
         self.eval_intake_margin = float(eval_intake_margin)
+        self.companion_stage_seconds = companion_stage_seconds
         self.telemetry_config = dict(telemetry_config or {})
         self.vram_sampler = self.telemetry_config.get("vram_sampler")
         if submission_end is not None:
@@ -410,7 +412,7 @@ class EvalQueue:
         with self.lock:
             if len(self.events) >= self.limit:
                 raise ValueError("eval queue is full")
-        frozen = self.artifacts.capture(self.work, request, self.ruler, time.monotonic() + remaining)
+        frozen = self.artifacts.capture(self.work, request, self.ruler, time.monotonic() + min(remaining, 600))
         path = self._path(frozen["id"])
         with self.lock:
             if path.exists():
@@ -452,6 +454,8 @@ class EvalQueue:
                 for stage, limit, command in self.stages:
                     if event.is_set():
                         raise InterruptedError
+                    if stage == "delivery" and row.get("artifact_bytes", 0) >= 100 * 1024**2:
+                        limit += self.companion_stage_seconds
                     row.update(stage=stage)
                     write_object(path, row)
                     stage_start = time.monotonic()

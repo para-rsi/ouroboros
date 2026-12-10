@@ -64,6 +64,30 @@ def test_private_boundary_rejects_export_and_bind_alias():
             local_private(root)
 
 
+def test_capture_uses_the_streamed_digest_and_checks_a_reused_blob(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "entry.py").write_bytes(b"print(1)\n")
+    store = Artifacts(tmp_path / "host")
+    request = {"artifact": "entry.py", "entry": "entry.py"}
+    ruler = ("score", 1, 42)
+    deadline = time.monotonic() + 30
+    with monkeypatch.context() as patch:
+        def unexpected_digest(*args, **kwargs):
+            pytest.fail("a new file should not be read again after the capture")
+
+        patch.setattr("integrations.gen2_thin.artifacts.digest", unexpected_digest)
+        patch.setattr("integrations.gen2_thin._contracts.digest", unexpected_digest)
+        capture = store.capture(work, request, ruler, deadline)
+    assert capture["artifact_bytes"] == (work / "entry.py").stat().st_size
+    verify_delivery(stored_path(store.host, capture["id"], capture["identity"]), capture["identity"])
+    blob = next(store.blobs.iterdir())
+    blob.chmod(0o600)
+    blob.write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="blob differs"):
+        store.capture(work, request, ruler, deadline)
+
+
 def test_frozen_hardlinks_cannot_be_changed_from_work_and_ruler_dedup(tmp_path):
     work, root = tmp_path / "work", tmp_path / "host"
     work.mkdir()

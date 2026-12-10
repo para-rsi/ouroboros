@@ -78,7 +78,7 @@ def local_path(root: Path, name: str) -> Path:
     return candidate
 
 
-def artifact_hash(path: Path, *, deadline: float | None = None) -> str:
+def artifact_hash(path: Path, *, deadline: float | None = None, captured_digests: dict[Path, str] | None = None) -> str:
     path = Path(path)
     items = artifact_items(path, deadline=deadline)
     if not any(item.is_file() for item in items):
@@ -89,7 +89,8 @@ def artifact_hash(path: Path, *, deadline: float | None = None) -> str:
             item.relative_to(path).as_posix(),
             artifact_kind(item),
             item.stat().st_mode & 0o777,
-            digest(item, deadline=deadline) if item.is_file() else None,
+            (captured_digests[item] if captured_digests is not None else digest(item, deadline=deadline))
+            if item.is_file() else None,
         )
         for item in items
     ]
@@ -122,10 +123,11 @@ def copy_artifact(source: Path, destination: Path, *, into_empty_dir: bool = Fal
         shutil.copy2(source, destination, follow_symlinks=False)
 
 
-def copy_live_artifact(workspace: Path, relative: Path, destination: Path, deadline: float | None) -> None:
-    """Freeze a live workspace without following renamed or substituted symlinks."""
+def copy_live_artifact(workspace: Path, relative: Path, destination: Path, deadline: float | None) -> tuple[dict[Path, str], int]:
+    """Freeze a live workspace and hash the bytes written to private storage."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     size = count = 0
+    digests = {}
 
     def copy(fd: int, target: Path) -> None:
         nonlocal size, count
@@ -149,6 +151,7 @@ def copy_live_artifact(workspace: Path, relative: Path, destination: Path, deadl
                         os.close(child)
         else:
             remaining = info.st_size
+            hashed = sha256()
             with open(fd, "rb", closefd=False) as reader, target.open("xb") as writer:
                 while remaining:
                     capture_checkpoint(deadline)
@@ -156,7 +159,12 @@ def copy_live_artifact(workspace: Path, relative: Path, destination: Path, deadl
                     if not chunk:
                         raise ValueError("artifact changed during capture")
                     writer.write(chunk)
+                    hashed.update(chunk)
                     remaining -= len(chunk)
+            after = os.fstat(fd)
+            if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                raise ValueError("artifact changed during capture")
+            digests[target] = hashed.hexdigest()
         target.chmod(info.st_mode & 0o777)
 
     with ExitStack() as opened:
@@ -166,3 +174,4 @@ def copy_live_artifact(workspace: Path, relative: Path, destination: Path, deadl
             fd = os.open(name, flags, dir_fd=fd)
             opened.callback(os.close, fd)
         copy(fd, Path(destination))
+    return digests, size

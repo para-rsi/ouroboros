@@ -17,6 +17,7 @@ sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from gen2_harness.sandbox import Sandbox, SandboxConfig
 from integrations.gen2_ops.kaggle_account import KaggleProcess
+from integrations.gen2_ops.kaggle_bridge import PlatformRejected
 from integrations.gen2_thin.model_budget import RelayError, RequestBudget
 from integrations.gen2_thin.runner import Runner
 
@@ -225,16 +226,27 @@ def test_type_c_stage_allows_home_outbox_in_sandbox(monkeypatch, tmp_path):
         assets.mkdir()
         (kernel / "kernel-metadata.json").write_text("{}", encoding="utf-8")
         (assets / "weights.bin").write_bytes(b"ok")
+        header = json.dumps({"w": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}).encode()
+        weights = assets / "tensor.safetensors"
+        weights.write_bytes(len(header).to_bytes(8, "little") + header + b"\x01")
+        (root / "mount_assets.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "for asset in Path(os.environ['RSI_MID_ASSET_ROOT']).iterdir():\n"
+            "    Path(asset.name).symlink_to(asset)\n",
+            encoding="utf-8",
+        )
 
         smoke = tmp_path / "smoke.py"
         smoke.write_text(
-            "import argparse, pathlib\n"
+            "import argparse, os, pathlib\n"
             "ap = argparse.ArgumentParser()\n"
             "ap.add_argument('--bundle'); ap.add_argument('--sample')\n"
             "ap.add_argument('--output'); ap.add_argument('--assets')\n"
             "a = ap.parse_args()\n"
             "assert (pathlib.Path(a.bundle) / 'kernel-metadata.json').is_file()\n"
             "assert (pathlib.Path(a.assets) / 'weights.bin').is_file()\n"
+            "assert os.environ['RSI_MID_ASSET_ROOT'] == a.assets\n"
+            "assert pathlib.Path('weights.bin').read_bytes() == b'ok'\n"
             "pathlib.Path(a.output).write_text('id,model\\n1,m\\n', encoding='utf-8')\n",
             encoding="utf-8",
         )
@@ -267,4 +279,11 @@ def test_type_c_stage_allows_home_outbox_in_sandbox(monkeypatch, tmp_path):
 
         prepared = kp.stage({"id": "c1", "filename": "submission.parquet"}, binding)
         assert prepared["kernel_dir"] == str(kernel)
+        assert prepared["smoke_checks"] == {
+            "static_check": "passed", "candidate_replay": "not_run", "platform_verified": False,
+            "companion_assets": {"readable_files": 2, "mapped_safetensors": 1},
+        }
         assert checked["text"] == "id,model\n1,m\n"
+        weights.write_bytes(b"invalid")
+        with pytest.raises(PlatformRejected, match="type_c_staged_smoke_failed"):
+            kp.stage({"id": "c1", "filename": "submission.parquet"}, binding)
