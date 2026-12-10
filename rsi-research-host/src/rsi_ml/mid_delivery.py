@@ -284,6 +284,36 @@ def _inject_setup_after_future(source: str, setup: str) -> str:
     return merged
 
 
+def _companion_mount_source(dataset_slug):
+    return f"""def _rsi_mount_companion():
+    import os
+    from pathlib import Path
+
+    configured = os.environ.get('RSI_MID_ASSET_ROOT')
+    if configured:
+        root = Path(configured).resolve(strict=True)
+    else:
+        mounts = [p for p in Path('/kaggle/input').rglob({dataset_slug!r}) if p.is_dir()]
+        if len(mounts) != 1:
+            raise RuntimeError('Expected exactly one mounted RSI companion dataset')
+        root = mounts[0].resolve(strict=True)
+    if not root.is_dir():
+        raise RuntimeError('RSI companion mount is not a directory')
+    os.environ['RSI_MID_ASSET_ROOT'] = str(root)
+    for item in root.iterdir():
+        if item.name in ('dataset-metadata.json', '_rsi_layout_manifest.json'):
+            continue
+        destination = Path.cwd() / item.name
+        if destination.exists() or destination.is_symlink():
+            if destination.resolve() != item.resolve():
+                raise RuntimeError('RSI companion asset conflicts with working directory: ' + item.name)
+        else:
+            destination.symlink_to(item, target_is_directory=item.is_dir())
+
+_rsi_mount_companion()
+"""
+
+
 def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     comp = (settings or {}).get('competition') or ''
     prefix = _slugify((settings or {}).get('prefix') or comp[:12] or 'rsi', 16)
@@ -363,18 +393,23 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
             'licenses': [{'name': 'other'}],
             'description': 'Private frozen MID inference assets from RSI run.',
         })
-        setup = (
-            "from pathlib import Path\n"
-            "import os\n"
-            f"_mid_mounts = [p for p in Path('/kaggle/input').rglob({dataset_slug!r}) if p.is_dir()]\n"
-            "if _mid_mounts:\n"
-            "    os.environ.setdefault('RSI_MID_ASSET_ROOT', str(_mid_mounts[0]))\n"
-            "    for _item in _mid_mounts[0].iterdir():\n"
-            "        _dst = Path.cwd() / _item.name\n"
-            "        if not _dst.exists():\n"
-            "            try: os.symlink(_item, _dst)\n"
-            "            except OSError: pass\n"
-        )
+        if (settings or {}).get('companion_staged_smoke'):
+            setup = _companion_mount_source(dataset_slug)
+            (staging / 'mount_assets.py').write_text(setup, encoding='utf-8')
+        else:
+            # A frozen launcher can still call this shared module with its original MID contract.
+            setup = (
+                "from pathlib import Path\n"
+                "import os\n"
+                f"_mid_mounts = [p for p in Path('/kaggle/input').rglob({dataset_slug!r}) if p.is_dir()]\n"
+                "if _mid_mounts:\n"
+                "    os.environ.setdefault('RSI_MID_ASSET_ROOT', str(_mid_mounts[0]))\n"
+                "    for _item in _mid_mounts[0].iterdir():\n"
+                "        _dst = Path.cwd() / _item.name\n"
+                "        if not _dst.exists():\n"
+                "            try: os.symlink(_item, _dst)\n"
+                "            except OSError: pass\n"
+            )
         if code_src.suffix == '.ipynb':
             nb = json.loads(code_src.read_text())
             nb.setdefault('cells', []).insert(0, {

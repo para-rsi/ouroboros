@@ -2,7 +2,10 @@ import json
 import tempfile
 import unittest
 import zipfile
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 from rsi_ml.type_c_validator import validate_type_c_bundle
 
@@ -545,6 +548,37 @@ class MidPublisherTypeCTests(unittest.TestCase):
             staged_code = (kernel / "sub" / "infer.py").read_text(encoding="utf-8")
             self.assertLess(staged_code.index("from __future__ import annotations"), staged_code.index("_mid_mounts"))
             compile(staged_code, str(kernel / "sub" / "infer.py"), "exec")
+
+    def test_gen2_companion_mount_uses_the_same_source_for_smoke_and_kernel(self):
+        from rsi_ml.mid_delivery import _stage_dataset_and_kernel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            (bundle / "models").mkdir(parents=True)
+            (bundle / "models/payload.bin").write_bytes(b"weights")
+            (bundle / "infer.py").write_text(
+                "from __future__ import annotations\n"
+                "from pathlib import Path\nimport os\n"
+                "asset = Path(os.environ['RSI_MID_ASSET_ROOT']) / 'models/payload.bin'\n"
+                "assert Path('models/payload.bin').samefile(asset)\n"
+                "assert asset.read_bytes() == b'weights'\n",
+                encoding="utf-8",
+            )
+            (bundle / "kernel-metadata.json").write_text(json.dumps({
+                "id": "owner/source", "code_file": "infer.py", "enable_internet": False,
+            }))
+            upload, kernel, _, _ = _stage_dataset_and_kernel(
+                {"key": "candidate", "bundle_dir": str(bundle)},
+                {"competition": "demo", "companion_staged_smoke": True}, root / "stage", "owner",
+            )
+            setup = (upload.parent / "mount_assets.py").read_text()
+            self.assertIn(setup, (kernel / "infer.py").read_text())
+            work = root / "work"
+            work.mkdir()
+            env = {**os.environ, "RSI_MID_ASSET_ROOT": str(upload)}
+            subprocess.run([sys.executable, "-I", "-B", str(kernel / "infer.py")], cwd=work, env=env, check=True)
+            self.assertTrue((work / "models").is_symlink())
 
 
 if __name__ == "__main__":
