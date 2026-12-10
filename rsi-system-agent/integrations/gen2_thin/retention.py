@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import shutil
 
-from ._control_plane import control_plane_host
+from ._control_plane import control_plane_host, gpu16_only, reject_gpu16_nfs_on_standby
 from ._host import identifier, locked, read_object
 
 from .boundary import STATE, private_directory, writer
@@ -12,6 +12,9 @@ from .boundary import STATE, private_directory, writer
 
 def is_protected_trajectory(path, run_path=None):
     """Return True if path is or overlaps a saved <run_dir>/trajectory/ archive."""
+    reject_gpu16_nfs_on_standby(path, label="trajectory_path")
+    if run_path:
+        reject_gpu16_nfs_on_standby(run_path, label="trajectory_run_path")
     resolved = Path(path).resolve()
     if "trajectory" in resolved.parts:
         return True
@@ -28,6 +31,9 @@ def assert_not_trajectory(path, run_path=None):
 
 
 def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
+    gpu16_only()
+    active_host = control_plane_host()
+    reject_gpu16_nfs_on_standby(state_base, label="retention_state_base")
     private = private_directory(Path(state_base) / identifier(run_id))
     if type(top_k) is not int or top_k < 0:
         raise ValueError("top-k must be nonnegative")
@@ -35,6 +41,10 @@ def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
         state = read_object(private / "RUN.json", "run state")
         if state["run_id"] != run_id or not state.get("writer_exited_at") or state.get("box_stopped") is not True:
             raise ValueError("retention requires an exited writer and verified container stop")
+        if state.get("run_path"):
+            reject_gpu16_nfs_on_standby(state["run_path"], label="retention_run_path")
+        if scratch and state.get("scratch"):
+            reject_gpu16_nfs_on_standby(state["scratch"], label="retention_scratch")
         run_path = Path(state["run_path"]) if state.get("run_path") else None
         host = private / "host"
         seal = read_object(host / "FINAL_SELECTION_RECEIPT.json", "seal")
@@ -73,7 +83,7 @@ def clean(run_id, state_base, *, top_k=3, referenced=(), scratch=False):
             for blob in (host / "blobs").iterdir():
                 if blob.is_file() and blob.stat().st_nlink == 1:
                     blob.unlink()
-        if scratch and state["host"] == control_plane_host() and state.get("scratch"):
+        if scratch and state.get("host") == active_host and state.get("scratch"):
             target = Path(state["scratch"]).resolve()
             assert_not_trajectory(target, run_path=run_path)
             if target.parent != Path("/mnt/zt/local") or not target.name.startswith(f"gen2-{run_id}."):

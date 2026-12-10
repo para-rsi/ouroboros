@@ -14,10 +14,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 from ._errors import PreflightBlocked
 from ._gpu import SITES, current_host
-from .boundary import local_private
+from .boundary import is_gpu16_nfs_path, local_private
 
 DEFAULT_CONTROL_PLANE_HOST = "gpu16"
 CONTROL_PLANE_HOST_ENV = "GEN2_CONTROL_PLANE_HOST"
+DEFAULT_STANDBY_ROOT = Path("/mnt/zt/local/rsi-standby")
 DEFAULT_GATEWAY_ORIGIN_VARS = ("RSI_MODEL_BASE_URL", "OPENAI_BASE_URL")
 DEFAULT_GATEWAY_KEY_VARS = ("RSI_MODEL_API_KEY", "PHANROUTER_API_KEY", "OPENAI_API_KEY")
 
@@ -64,6 +65,17 @@ def control_plane_host() -> str:
     if host not in SITES:
         raise PreflightBlocked("gpu16_control_plane_required")
     return host
+
+
+def is_standby_control_plane() -> bool:
+    """Return True when GEN2_CONTROL_PLANE_HOST selects a non-gpu16 standby control plane."""
+    return control_plane_host() != DEFAULT_CONTROL_PLANE_HOST
+
+
+def reject_gpu16_nfs_on_standby(path, *, label: str = "path") -> None:
+    """Fail closed lexically on standby before any stat/lstat/resolve/mkdir hits GPU16 NFS."""
+    if is_standby_control_plane() and is_gpu16_nfs_path(path):
+        raise PreflightBlocked(f"standby_nfs_path_forbidden:{label}:{os.path.normpath(os.fspath(path))}")
 
 
 def gpu16_only() -> None:

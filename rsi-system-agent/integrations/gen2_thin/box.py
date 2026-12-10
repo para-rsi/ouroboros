@@ -8,10 +8,12 @@ import re
 import shlex
 import subprocess
 
-from ._gpu import Card
+from ._control_plane import DEFAULT_STANDBY_ROOT, is_standby_control_plane, reject_gpu16_nfs_on_standby
+from ._errors import PreflightBlocked
+from ._gpu import Card, current_host
 from ._host import mask_sensitive_paths, redact_text
 
-from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, mount_arg
+from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHARED_CUDA, is_gpu16_nfs_path, mount_arg
 
 DEFAULT_IMAGE = "gen2-dev:full"
 VLLM_IMAGE = "gen2-dev:vllm"
@@ -73,7 +75,9 @@ class Docker:
 
     def resolve_cuda_source(self):
         if self.cuda_source is not None:
-            return Path(self.cuda_source)
+            chosen = Path(self.cuda_source)
+            reject_gpu16_nfs_on_standby(chosen, label="cuda_source")
+            return chosen
         if self._resolved_cuda_source is not None:
             return self._resolved_cuda_source
         has_local = (
@@ -81,6 +85,8 @@ class Docker:
             if not self.ssh
             else self.read(("test", "-x", str(CUDA / "bin/nvcc"))).returncode == 0
         )
+        if not has_local and is_standby_control_plane():
+            raise PreflightBlocked(f"standby_nfs_path_forbidden:cuda_source:{SHARED_CUDA}")
         self._resolved_cuda_source = CUDA if has_local else SHARED_CUDA
         return self._resolved_cuda_source
 
@@ -182,10 +188,66 @@ class Docker:
         # Docker 29.5.3 CSV parser requires quoted device=... when passing multiple comma-separated UUIDs.
         return f'"device={",".join(uuids)}"'
 
+    @staticmethod
+    def _standby_root() -> Path:
+        raw = (os.environ.get("GEN2_STANDBY_ROOT") or "").strip()
+        root = Path(raw) if raw else DEFAULT_STANDBY_ROOT
+        reject_gpu16_nfs_on_standby(root, label="standby_root")
+        return root
+
+    def _resolve_pi_source(self) -> Path:
+        if not is_standby_control_plane():
+            return PI
+        pi_override = (os.environ.get("GEN2_PI_ROOT") or "").strip()
+        runtime_override = (os.environ.get("GEN2_RUNTIME_ROOT") or "").strip()
+        if pi_override:
+            pi_src = Path(pi_override)
+        elif runtime_override:
+            pi_src = Path(runtime_override) / "pi-1.8.0"
+        else:
+            pi_src = self._standby_root() / "runtimes/pi-1.8.0"
+        reject_gpu16_nfs_on_standby(pi_src, label="pi_runtime")
+        if not self.ssh and not pi_src.is_dir():
+            raise PreflightBlocked(f"standby_pi_runtime_unavailable:{pi_src}")
+        return pi_src
+
+    def _resolve_catalog_binds(self) -> list[tuple[Path, str, bool]]:
+        if not is_standby_control_plane():
+            return [
+                (CATALOG, "/catalog/ASSET_CATALOG.json", True),
+                (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True),
+            ]
+        cat_override = (os.environ.get("GEN2_CATALOG_PATH") or "").strip()
+        cat_src = Path(cat_override) if cat_override else (self._standby_root() / "asset-catalog/ASSET_CATALOG.json")
+        reject_gpu16_nfs_on_standby(cat_src, label="asset_catalog")
+        cat_md = cat_src.with_suffix(".md")
+        if not self.ssh:
+            if not cat_src.is_file():
+                raise PreflightBlocked(f"standby_asset_catalog_unavailable:{cat_src}")
+            binds = [(cat_src, "/catalog/ASSET_CATALOG.json", True)]
+            if cat_md.is_file():
+                binds.append((cat_md, "/catalog/ASSET_CATALOG.md", True))
+            return binds
+        return [
+            (cat_src, "/catalog/ASSET_CATALOG.json", True),
+            (cat_md, "/catalog/ASSET_CATALOG.md", True),
+        ]
+
     def _stage_shared_host_bin(self, src: Path, name: str, *, work: Path, public: dict | None) -> Path | None:
         """Stage a read-only executable copy of a host CLI/entrypoint on shared disk4 for non-frozen remote runs."""
-        # Avoid stat/resolve on canonical /mnt/zt/disk4 mount (hangs in D-state when GPU16 NFS is offline).
-        shared_root = DISK4 if str(DISK4) == "/mnt/zt/disk4" else DISK4.resolve()
+        if is_standby_control_plane():
+            reject_gpu16_nfs_on_standby(work, label="work")
+            if isinstance(public, dict) and public.get("/inputs/gen2"):
+                reject_gpu16_nfs_on_standby(public["/inputs/gen2"], label="public:/inputs/gen2")
+            if is_gpu16_nfs_path(DISK4):
+                return None
+            shared_root = DISK4.resolve()
+        else:
+            if is_gpu16_nfs_path(DISK4) and current_host() != "gpu16":
+                pub_gen2 = public.get("/inputs/gen2") if isinstance(public, dict) else None
+                if not is_gpu16_nfs_path(work) and not (pub_gen2 and is_gpu16_nfs_path(pub_gen2)):
+                    return None
+            shared_root = DISK4.resolve()
         stage_base: Path | None = None
         if isinstance(public, dict) and public.get("/inputs/gen2"):
             cand = Path(public["/inputs/gen2"]).resolve()
@@ -208,17 +270,23 @@ class Docker:
     def create(self, name, command, *, work, scratch, sockets, public, assets, limits, lease=None, model_only=False, extra_env=None):
         if model_only and lease is not None:
             raise ValueError("model_only container must be CPU-only with lease=None")
+        standby = is_standby_control_plane()
+        if standby:
+            reject_gpu16_nfs_on_standby(work, label="work")
+            reject_gpu16_nfs_on_standby(scratch, label="scratch")
+            reject_gpu16_nfs_on_standby(sockets, label="sockets")
+            for target, src in (public or {}).items():
+                reject_gpu16_nfs_on_standby(src, label=f"public:{target}")
+            for target, src in (assets or {}).items():
+                reject_gpu16_nfs_on_standby(src, label=f"assets:{target}")
         tmp_dir, var_tmp = self.ensure_scratch_tmp(scratch)
         self.ensure_scratch_pi_settings(scratch, public)
         binds = [(work, "/work", False), (scratch, "/scratch", False),
                  (tmp_dir, "/tmp", False), (var_tmp, "/var/tmp", False),
                  (sockets, "/run/rsi", True),
-                 (PI, str(PI), True)]
+                 (self._resolve_pi_source(), str(PI), True)]
         if not model_only:
-            binds.extend([
-                (CATALOG, "/catalog/ASSET_CATALOG.json", True),
-                (CATALOG.with_suffix(".md"), "/catalog/ASSET_CATALOG.md", True),
-            ])
+            binds.extend(self._resolve_catalog_binds())
         cli_src = Path(__file__).resolve().parent / "cli.py"
         ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
         host_bins = ((ep_src, "/usr/local/bin/gen2-entrypoint", "gen2-entrypoint"),) if model_only else (
@@ -273,6 +341,9 @@ class Docker:
             args.extend(("--runtime=nvidia", "--gpus", self.gpu_device_arg(lease),
                          "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"))
         recursive_ro = self.supports_bind_recursive()
+        if standby:
+            for source, target, _ in binds:
+                reject_gpu16_nfs_on_standby(source, label=f"docker_mount:{target}")
         for source, target, read_only in binds:
             args.extend(("--mount", mount_arg(source, target, read_only, recursive_readonly=recursive_ro)))
         container = self.call(*args, self.image, *command)

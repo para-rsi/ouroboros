@@ -300,7 +300,8 @@ def test_seal_uses_direction_and_verified_public_scores_and_late_tree_is_idempot
     assert tree.read_text().count("verified RMSE") == 1
 
 
-def test_retention_protects_seals_pending_top_and_baseline_references(tmp_path):
+def test_retention_protects_seals_pending_top_and_baseline_references(tmp_path, monkeypatch):
+    monkeypatch.setattr("integrations.gen2_thin.retention.gpu16_only", lambda: None)
     private = tmp_path / "run"
     host = private / "host"
     for path in (host / "promoted", host / "eval", host / "blobs", private / "submit-intents"):
@@ -544,11 +545,13 @@ def test_pi_skills_and_vision_defaults(tmp_path):
     assert resolve_vision(SimpleNamespace(mode="replay", vision=False), {"model": "gpt-6.2-astra", "image_tokens_upper": 1200}, None) is False
 
 
-def test_progress_tracker_watch_and_trajectory_archive_protected_by_retention(tmp_path):
+def test_progress_tracker_watch_and_trajectory_archive_protected_by_retention(tmp_path, monkeypatch):
     import io
     from integrations.gen2_thin.progress import ProgressTracker, list_runs, watch_run
     from integrations.gen2_thin.retention import assert_not_trajectory, clean
     from integrations.gen2_thin.trajectory import assemble_trajectory
+
+    monkeypatch.setattr("integrations.gen2_thin.retention.gpu16_only", lambda: None)
 
     run_dir = tmp_path / "run-demo"
     work = run_dir / "work"

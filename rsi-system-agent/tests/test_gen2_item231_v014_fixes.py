@@ -335,10 +335,11 @@ def test_bug3_control_plane_invalid_or_mismatched_host_fails_closed(monkeypatch)
             cp.gpu16_only()
 
 
-def test_bug3_standby_zero_nfs_path_checks_never_stat_disk4(tmp_path):
+def test_bug3_standby_zero_nfs_path_checks_never_stat_disk4(tmp_path, monkeypatch):
     from integrations.gen2_thin.box import Docker
     from integrations.gen2_thin.gpu_runner import is_shared_disk_path
 
+    monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", "gpu52")
     # Must return False / None purely from local path resolution without stat'ing /mnt/zt/disk4
     local_work = tmp_path / "work"
     local_work.mkdir()
@@ -347,6 +348,278 @@ def test_bug3_standby_zero_nfs_path_checks_never_stat_disk4(tmp_path):
     src = tmp_path / "cli.py"
     src.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     assert docker._stage_shared_host_bin(src, "rsi", work=local_work, public={}) is None
+
+
+# ==============================================================================
+# Codex Cross-Review P1-1 .. P1-7 Regression Tests
+# ==============================================================================
+
+
+def test_p1_1_standby_box_binds_local_runtime_and_catalog_never_disk4(tmp_path, monkeypatch):
+    from integrations.gen2_thin.box import Docker, Limits
+
+    standby_root = tmp_path / "rsi-standby"
+    pi_dir = standby_root / "runtimes" / "pi-1.8.0"
+    pi_dir.mkdir(parents=True)
+    cat_dir = standby_root / "asset-catalog"
+    cat_dir.mkdir(parents=True)
+    cat_json = cat_dir / "ASSET_CATALOG.json"
+    cat_md = cat_dir / "ASSET_CATALOG.md"
+    cat_json.write_text("{}", encoding="utf-8")
+    cat_md.write_text("# Catalog\n", encoding="utf-8")
+
+    monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", "gpu52")
+    monkeypatch.setenv("GEN2_STANDBY_ROOT", str(standby_root))
+    monkeypatch.delenv("GEN2_PI_ROOT", raising=False)
+    monkeypatch.delenv("GEN2_RUNTIME_ROOT", raising=False)
+    monkeypatch.delenv("GEN2_CATALOG_PATH", raising=False)
+
+    seen: list[tuple] = []
+
+    class _FakeDocker(Docker):
+        def read(self, args, timeout=15):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def call(self, *args, timeout=20):
+            seen.append(args)
+            return "a" * 64
+
+    work = tmp_path / "work"
+    scratch = tmp_path / "scratch"
+    sockets = tmp_path / "sockets"
+    for d in (work, scratch, sockets):
+        d.mkdir()
+
+    box = _FakeDocker("gen2-dev:full", python_env=tmp_path / "py311")
+    box.create("standby-full", ["true"], work=work, scratch=scratch, sockets=sockets,
+               public={}, assets={}, limits=Limits(2, 4, 1), model_only=False)
+    box.create("standby-model-only", ["true"], work=work, scratch=scratch, sockets=sockets,
+               public={}, assets={}, limits=Limits(2, 4, 1), model_only=True)
+
+    for cmd in seen:
+        mounts = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--mount"]
+        assert mounts
+        for m in mounts:
+            source_part = m.split(",", 2)[1]
+            assert not source_part.startswith("source=/mnt/zt/disk4"), f"NFS source leaked: {m}"
+            assert not source_part.startswith("source=/mnt/disk"), f"NFS source leaked: {m}"
+        assert any(f"source={pi_dir},target=/mnt/zt/disk4/runtimes/pi-1.8.0," in m for m in mounts)
+
+    full_mounts = [seen[0][i + 1] for i in range(len(seen[0]) - 1) if seen[0][i] == "--mount"]
+    assert any(f"source={cat_json},target=/catalog/ASSET_CATALOG.json," in m for m in full_mounts)
+    assert any(f"source={cat_md},target=/catalog/ASSET_CATALOG.md," in m for m in full_mounts)
+
+    # Missing standby catalog fails closed BEFORE docker call
+    cat_json.unlink()
+    with pytest.raises(PreflightBlocked, match="standby_asset_catalog_unavailable"):
+        box.create("standby-missing-cat", ["true"], work=work, scratch=scratch, sockets=sockets,
+                   public={}, assets={}, limits=Limits(2, 4, 1), model_only=False)
+
+    # Missing standby Pi runtime fails closed even for model_only=True
+    monkeypatch.setenv("GEN2_PI_ROOT", str(tmp_path / "does-not-exist"))
+    with pytest.raises(PreflightBlocked, match="standby_pi_runtime_unavailable"):
+        box.create("standby-missing-pi", ["true"], work=work, scratch=scratch, sockets=sockets,
+                   public={}, assets={}, limits=Limits(2, 4, 1), model_only=True)
+
+
+def test_p1_2_standby_gpu_ledger_requires_explicit_local_sched_state(tmp_path, monkeypatch):
+    from integrations.gen2_thin._gpu import SCHEDULER, GpuLedger
+
+    # On standby without GPU_SCHED_STATE: fail closed BEFORE touching /mnt/disk3
+    monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", "gpu52")
+    monkeypatch.delenv("GPU_SCHED_STATE", raising=False)
+    with pytest.raises(PreflightBlocked, match="standby_gpu_sched_state_required"):
+        GpuLedger()
+
+    # On standby with NFS GPU_SCHED_STATE: fail closed lexically
+    monkeypatch.setenv("GPU_SCHED_STATE", "/mnt/disk3/zengzhitao/rsi-global-gpu-sched.json")
+    with pytest.raises(PreflightBlocked, match="standby_nfs_path_forbidden:gpu_sched_state"):
+        GpuLedger()
+
+    # On standby with explicit local GPU_SCHED_STATE: works cleanly
+    local_sched = tmp_path / "gpu-sched.json"
+    monkeypatch.setenv("GPU_SCHED_STATE", str(local_sched))
+    ledger = GpuLedger()
+    assert ledger.path == local_sched
+
+    # On gpu16 (default): existing SCHEDULER default preserved 100%
+    monkeypatch.delenv("GEN2_CONTROL_PLANE_HOST", raising=False)
+    monkeypatch.delenv("GPU_SCHED_STATE", raising=False)
+    assert GpuLedger().path == SCHEDULER
+
+
+def test_p1_3_retention_validates_control_plane_before_any_deletion(tmp_path, monkeypatch):
+    from integrations.gen2_thin._host import write_object
+    from integrations.gen2_thin import retention
+
+    private = tmp_path / "run-p13"
+    host = private / "host"
+    for sub in (host / "promoted" / "remove", host / "promoted" / "keep", host / "eval", host / "blobs", private / "submit-intents"):
+        sub.mkdir(parents=True, mode=0o700)
+    private.chmod(0o700)
+    write_object(private / "RUN.json", {
+        "run_id": "run-p13",
+        "host": "gpu52",
+        "phase": "sealed",
+        "writer_exited_at": 1,
+        "box_stopped": True,
+        "direction": 1,
+        "t0": {"id": "keep"},
+    })
+    write_object(host / "FINAL_SELECTION_RECEIPT.json", {"refs": ["keep"]})
+    write_object(host / "eval" / "remove.json", {"id": "remove", "state": "scored", "dev_score": 1})
+    write_object(host / "eval" / "keep.json", {"id": "keep", "state": "scored", "dev_score": 2})
+
+    monkeypatch.setattr(cp, "current_host", lambda: "gpu52")
+    for bad_env in ("gpu16", "unknown-host"):
+        monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", bad_env)
+        with pytest.raises(PreflightBlocked, match="gpu16_control_plane_required"):
+            retention.clean("run-p13", tmp_path, top_k=1, scratch=True)
+        # Critical: ZERO files deleted before PreflightBlocked!
+        assert (host / "promoted" / "remove").is_dir()
+        assert (host / "eval" / "remove.json").is_file()
+
+
+def test_p1_4_standby_rejects_legacy_nfs_paths_lexically_before_stat_or_resolve(tmp_path, monkeypatch):
+    from integrations.gen2_thin._host import write_object
+    from integrations.gen2_thin.box import Docker, Limits
+    from integrations.gen2_thin.gpu_runner import is_shared_disk_path
+    from integrations.gen2_thin import retention
+
+    monkeypatch.setenv("GEN2_CONTROL_PLANE_HOST", "gpu52")
+    monkeypatch.setattr(cp, "current_host", lambda: "gpu52")
+
+    # Trap any stat/lstat/resolve attempt on GPU16 NFS paths!
+    real_resolve = Path.resolve
+    real_stat = Path.stat
+    real_lstat = Path.lstat
+
+    def _guard_nfs(fn):
+        def _wrapped(self, *args, **kwargs):
+            s = str(self)
+            if s.startswith(("/mnt/zt/disk4", "/mnt/disk1", "/mnt/disk2", "/mnt/disk3")):
+                raise AssertionError(f"NFS syscall attempted on standby: {fn.__name__}({s})")
+            return fn(self, *args, **kwargs)
+        return _wrapped
+
+    monkeypatch.setattr(Path, "resolve", _guard_nfs(real_resolve))
+    monkeypatch.setattr(Path, "stat", _guard_nfs(real_stat))
+    monkeypatch.setattr(Path, "lstat", _guard_nfs(real_lstat))
+
+    # 1. gpu_runner.is_shared_disk_path rejects legacy NFS paths lexically
+    for legacy in ("/mnt/zt/disk4/runs/r1/work", "/mnt/disk1/zengzhitao/repo", "/mnt/disk3/zengzhitao/sched.json"):
+        with pytest.raises(PreflightBlocked, match="standby_nfs_path_forbidden"):
+            is_shared_disk_path(legacy)
+
+    # 2. box._stage_shared_host_bin and box.create reject legacy NFS paths lexically
+    docker = Docker("gen2-dev:full", ssh=("ssh", "gpu03"))
+    src = tmp_path / "cli.py"
+    src.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    with pytest.raises(PreflightBlocked, match="standby_nfs_path_forbidden:work"):
+        docker._stage_shared_host_bin(src, "rsi", work=Path("/mnt/zt/disk4/runs/r1/work"), public={})
+    with pytest.raises(PreflightBlocked, match="standby_nfs_path_forbidden:public:/inputs/gen2"):
+        docker._stage_shared_host_bin(src, "rsi", work=tmp_path, public={"/inputs/gen2": "/mnt/zt/disk4/pub"})
+    with pytest.raises(PreflightBlocked, match="standby_nfs_path_forbidden:work"):
+        docker.create("b", ["true"], work=Path("/mnt/zt/disk4/runs/r1/work"), scratch=tmp_path,
+                      sockets=tmp_path, public={}, assets={}, limits=Limits(1, 2, 1))
+
+    # 3. retention.clean rejects legacy NFS run_path in RUN.json BEFORE any deletion or stat
+    private = tmp_path / "run-p14"
+    host = private / "host"
+    for sub in (host / "promoted" / "remove", host / "eval", host / "blobs", private / "submit-intents"):
+        sub.mkdir(parents=True, mode=0o700)
+    private.chmod(0o700)
+    write_object(private / "RUN.json", {
+        "run_id": "run-p14",
+        "run_path": "/mnt/zt/disk4/runs/legacy-r1",
+        "host": "gpu52",
+        "phase": "sealed",
+        "writer_exited_at": 1,
+        "box_stopped": True,
+        "direction": 1,
+        "t0": {"id": "t0"},
+    })
+    write_object(host / "FINAL_SELECTION_RECEIPT.json", {"refs": ["t0"]})
+    write_object(host / "eval" / "remove.json", {"id": "remove", "state": "scored", "dev_score": 1})
+    with pytest.raises(PreflightBlocked, match="standby_nfs_path_forbidden:retention_run_path"):
+        retention.clean("run-p14", tmp_path, top_k=1)
+    assert (host / "promoted" / "remove").is_dir()
+    assert (host / "eval" / "remove.json").is_file()
+
+
+def test_p1_5_tunnel_backoff_resets_per_disconnect_incident_after_prior_rebuilds(tmp_path):
+    calls = [0]
+    recorded_delays: list[float] = []
+
+    def fail_once_then_recover(*, timeout=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("transient new disconnect")
+        return Path("/tmp/gen2-box.NEW00005")
+
+    r = _tunnel_runner(tmp_path, rebuild_fn=fail_once_then_recover)
+    # Simulate 3 prior successful reconnects earlier in this long run
+    r._tunnel_rebuilds = 3
+    r.persist(tunnel_rebuilds=3)
+    r._sleep_interruptible = lambda d: (recorded_delays.append(d) or True)
+
+    result = r._rebuild_remote_sockets(trigger="watch", detail="tunnel_process_down")
+    assert result == Path("/tmp/gen2-box.NEW00005")
+    assert r._tunnel_rebuilds == 5  # cumulative cap still tracks 3 + 2 = 5
+    # Per-incident backoff starts at 5.0s (index 0), NOT 60.0s (index 3)!
+    assert recorded_delays == [5.0]
+
+
+def test_p1_6_native_finished_guards_mid_line_log_offset_and_start_aligns_newline(tmp_path, monkeypatch):
+    log = tmp_path / "pi.log"
+    # Earlier line starts with leading space so byte offset 1 is valid JSON if sliced mid-line!
+    raw = (
+        b' {"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}\n'
+        b'{"type":"turn_start"}\n'
+    )
+    log.write_bytes(raw)
+
+    # Default 2 MiB chunk size: mid-line log_offset=1 MUST discard partial line and return False
+    assert _bare_runner(tmp_path, log_offset=1).native_finished(0) is False
+
+    # Small chunk size spanning the partial line across multiple chunks: MUST still return False
+    monkeypatch.setattr(runner_mod, "_NATIVE_FINISHED_CHUNK_BYTES", 19)
+    assert _bare_runner(tmp_path, log_offset=1).native_finished(0) is False
+
+    # Contrast: true line boundary (offset after '\n') parses current turn cleanly
+    turn2_offset = len(raw)
+    log.write_bytes(
+        raw + b'{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}\n'
+    )
+    assert _bare_runner(tmp_path, log_offset=turn2_offset).native_finished(0) is True
+
+
+def test_p1_7_gpu16_preserves_disk4_symlink_canonicalization(tmp_path, monkeypatch):
+    from integrations.gen2_thin import box as box_mod
+    from integrations.gen2_thin import gpu_runner as gr_mod
+
+    real_disk4 = tmp_path / "real_disk4"
+    run_work = real_disk4 / "runs" / "r1" / "work"
+    run_work.mkdir(parents=True)
+    link_disk4 = tmp_path / "mnt_zt_disk4"
+    link_disk4.symlink_to(real_disk4)
+
+    monkeypatch.delenv("GEN2_CONTROL_PLANE_HOST", raising=False)
+    monkeypatch.setattr(cp, "current_host", lambda: "gpu16")
+    monkeypatch.setattr(box_mod, "current_host", lambda: "gpu16")
+    monkeypatch.setattr(gr_mod, "current_host", lambda: "gpu16")
+    monkeypatch.setattr(box_mod, "DISK4", link_disk4)
+
+    # Shared-root check canonicalizes symlinked DISK4 on GPU16
+    assert gr_mod.is_shared_disk_path(run_work, shared_root=link_disk4) is True
+
+    # Remote host CLI staging also canonicalizes symlinked DISK4 on GPU16
+    src_cli = tmp_path / "cli.py"
+    src_cli.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+    docker = box_mod.Docker("gen2-dev:full", ssh=("ssh", "gpu03"))
+    staged = docker._stage_shared_host_bin(src_cli, "rsi", work=run_work, public={})
+    assert staged == (real_disk4 / "runs" / "r1" / "public-config" / "_host_bins" / "rsi").resolve()
+    assert staged.is_file()
 
 
 def test_v014_version_string():

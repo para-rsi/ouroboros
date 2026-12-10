@@ -137,7 +137,20 @@ class GpuLedger:
     """Whole-GPU claims sharing the global gpu_sched state and advisory lock."""
 
     def __init__(self, path=None, *, clock=time.time):
-        self.path = Path(path or os.getenv("GPU_SCHED_STATE") or SCHEDULER)
+        from ._control_plane import is_standby_control_plane, reject_gpu16_nfs_on_standby
+        from ._errors import PreflightBlocked
+
+        env_state = (os.getenv("GPU_SCHED_STATE") or "").strip()
+        if path is not None:
+            chosen = Path(path)
+        elif env_state:
+            chosen = Path(env_state)
+        elif is_standby_control_plane():
+            raise PreflightBlocked("standby_gpu_sched_state_required")
+        else:
+            chosen = SCHEDULER
+        reject_gpu16_nfs_on_standby(chosen, label="gpu_sched_state")
+        self.path = chosen
         self.clock = clock
 
     def _load(self) -> dict:

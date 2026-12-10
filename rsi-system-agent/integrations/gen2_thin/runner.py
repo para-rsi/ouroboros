@@ -665,10 +665,12 @@ class Runner:
         old_sockets = str(self.sockets) if self.sockets is not None else "none"
         last_err_detail = f"tunnel rebuild limit ({self._tunnel_rebuild_limit}) reached ({detail})"
         retry_delays = getattr(self, "_tunnel_rebuild_retry_delays", DEFAULT_TUNNEL_REBUILD_RETRY_DELAYS)
+        local_attempt = 0
         while self._tunnel_rebuilds < self._tunnel_rebuild_limit:
             stop_reason = self._check_stop_or_deadline()
             if stop_reason:
                 raise _LoopAbort(stop_reason)
+            local_attempt += 1
             attempt = self._tunnel_rebuilds + 1
             self._tunnel_rebuilds = attempt
             self.persist(tunnel_rebuilds=attempt)
@@ -711,7 +713,7 @@ class Runner:
                     f"TUNNEL_REBUILD_RETRY trigger={trigger} attempt={attempt}/{self._tunnel_rebuild_limit} "
                     f"err={attempt_err}",
                 )
-            delay = float(retry_delays[min(attempt - 1, len(retry_delays) - 1)]) if retry_delays else 0.0
+            delay = float(retry_delays[min(local_attempt - 1, len(retry_delays) - 1)]) if retry_delays else 0.0
             delay = min(delay, self._remaining_budget())
             if not self._sleep_interruptible(delay):
                 stop_reason = self._check_stop_or_deadline() or "research_deadline"
@@ -807,7 +809,19 @@ class Runner:
         if stop_reason:
             raise _LoopAbort(stop_reason)
         self.idle = None
-        self.log_offset = log.tell()
+        with suppress(OSError):
+            log.flush()
+        log_pos = log.tell()
+        if log_pos > 0:
+            log_path = self.host.private / "pi.log"
+            with suppress(OSError):
+                with log_path.open("rb") as probe:
+                    probe.seek(log_pos - 1)
+                    if probe.read(1) != b"\n":
+                        log.write(b"\n")
+                        log.flush()
+                        log_pos = log.tell()
+        self.log_offset = log_pos
         self.proc = self.docker.attach(self.host.container, log)
         self.host.mounted_assets = set(assets)
 
@@ -1132,6 +1146,10 @@ class Runner:
             pos = stream.tell()
             if pos <= floor:
                 return False
+            at_line_start = True
+            if floor > 0:
+                stream.seek(floor - 1)
+                at_line_start = stream.read(1) == b"\n"
             pending_parts: list[bytes] = []
             while pos > floor:
                 read_start = max(floor, pos - chunk_size)
@@ -1159,7 +1177,7 @@ class Runner:
                         return verdict
                 if parts[0]:
                     pending_parts.append(parts[0])
-            if pending_parts:
+            if pending_parts and at_line_start:
                 verdict = self._check_native_message_end(b"".join(reversed(pending_parts)))
                 if verdict is not None:
                     return verdict

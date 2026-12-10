@@ -20,6 +20,26 @@ PI = DISK4 / "runtimes/pi-1.8.0"
 CATALOG = DISK4 / "asset-catalog/ASSET_CATALOG.json"
 CUDA = Path("/usr/local/cuda-12.9")
 SHARED_CUDA = DISK4 / "runtimes/gen2-cuda-12.9-devel"
+GPU16_NFS_ROOTS: tuple[Path, ...] = (
+    Path("/mnt/zt/disk4"),
+    Path("/mnt/disk4"),
+    Path("/mnt/disk1"),
+    Path("/mnt/disk2"),
+    Path("/mnt/disk3"),
+    Path("/mnt/zengzhitao/disk1"),
+    Path("/mnt/zengzhitao/disk2"),
+    Path("/mnt/zengzhitao/disk3"),
+)
+
+
+def is_gpu16_nfs_path(path) -> bool:
+    """Pure lexical check whether path targets a GPU16-exported NFS root (zero syscalls)."""
+    raw = os.path.normpath(os.fspath(path))
+    for root in GPU16_NFS_ROOTS:
+        root_s = str(root)
+        if raw == root_s or raw.startswith(root_s + "/"):
+            return True
+    return False
 
 
 def local_private(path):

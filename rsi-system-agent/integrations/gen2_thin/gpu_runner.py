@@ -15,9 +15,10 @@ from threading import Event, Lock, Thread
 import time
 from uuid import uuid4
 
+from ._control_plane import is_standby_control_plane, reject_gpu16_nfs_on_standby
 from ._gpu import GpuLedger, SITES, Site, TargetBusy, current_host
 from ._host import identifier, read_object, write_object
-from .boundary import CUDA, DISK4, mount_arg
+from .boundary import CUDA, DISK4, is_gpu16_nfs_path, mount_arg
 from .box import DEFAULT_IMAGE, Docker, Limits
 from .progress import sanitize_line
 
@@ -134,8 +135,15 @@ def _utc_iso(ts: float | None = None) -> str:
 def is_shared_disk_path(path: Path | str, *, shared_root: Path | None = None) -> bool:
     """Return True iff `path` resolves strictly beneath the cross-host shared disk root."""
     raw_root = Path(shared_root) if shared_root is not None else DISK4
-    # Avoid stat/resolve on canonical /mnt/zt/disk4 mount (hangs in D-state when GPU16 NFS is offline).
-    root = raw_root if str(raw_root) == "/mnt/zt/disk4" else raw_root.resolve()
+    if is_standby_control_plane():
+        reject_gpu16_nfs_on_standby(path, label="shared_disk_path")
+        if is_gpu16_nfs_path(raw_root):
+            return False
+        root = raw_root.resolve()
+    else:
+        if is_gpu16_nfs_path(raw_root) and current_host() != "gpu16" and not is_gpu16_nfs_path(path):
+            return False
+        root = raw_root.resolve()
     try:
         resolved = Path(path).resolve()
         return resolved != root and resolved.is_relative_to(root)
@@ -1339,6 +1347,10 @@ class GpuJobRunner:
         card: dict,
         timeout_sec: int,
     ) -> str:
+        standby = is_standby_control_plane()
+        if standby:
+            reject_gpu16_nfs_on_standby(self.run_dir / "work", label="gpu_job_work")
+            reject_gpu16_nfs_on_standby(scratch, label="gpu_job_scratch")
         tmp_dir, var_tmp = docker.ensure_scratch_tmp(scratch)
         binds: list[tuple[Path, str, bool]] = [
             (self.run_dir / "work", "/work", False),
@@ -1360,10 +1372,12 @@ class GpuJobRunner:
         extra_mounts: dict[str, Path] = {t: Path(s) for t, s in self.public_mounts.items()}
         extra_mounts.update(self._resolve_target_assets(docker, host))
         for target, src in sorted(extra_mounts.items(), key=lambda kv: (kv[0].count("/"), kv[0])):
+            if standby:
+                reject_gpu16_nfs_on_standby(src, label=f"gpu_job_mount:{target}")
             if not docker.ssh:
                 if src.exists():
                     binds.append((src, target, True))
-            elif src.resolve().is_relative_to(DISK4) or docker.read(("test", "-e", str(src)), timeout=6).returncode == 0:
+            elif (not standby and src.resolve().is_relative_to(DISK4)) or docker.read(("test", "-e", str(src)), timeout=6).returncode == 0:
                 binds.append((src, target, True))
 
         uid, gid = docker.worker_user()
