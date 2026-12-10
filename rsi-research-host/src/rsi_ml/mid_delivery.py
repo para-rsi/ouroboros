@@ -284,6 +284,19 @@ def _inject_setup_after_future(source: str, setup: str) -> str:
     return merged
 
 
+def validate_companion_archive(upload_dir):
+    """Reject payload directories filtered by Kaggle SDK 2.2.4's default ZIP rules."""
+    upload = Path(upload_dir)
+    for entry in upload.rglob("*"):
+        if entry.name not in {".git", ".cache", ".huggingface"} or not entry.is_dir():
+            continue
+        relative = entry.relative_to(upload)
+        # The SDK filters the upload root and, separately, the archive rooted
+        # at each immediate subdirectory. Only .git has a nested ignore rule.
+        if entry.name == ".git" or len(relative.parts) <= 2:
+            raise ValueError(f"companion directory omitted by Kaggle upload: {relative}")
+
+
 def _companion_mount_source(dataset_slug):
     return f"""def _rsi_mount_companion():
     import os
@@ -394,6 +407,7 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
             'description': 'Private frozen MID inference assets from RSI run.',
         })
         if (settings or {}).get('companion_staged_smoke'):
+            validate_companion_archive(upload)
             setup = _companion_mount_source(dataset_slug)
             (staging / 'mount_assets.py').write_text(setup, encoding='utf-8')
         else:

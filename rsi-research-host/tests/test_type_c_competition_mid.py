@@ -549,6 +549,31 @@ class MidPublisherTypeCTests(unittest.TestCase):
             self.assertLess(staged_code.index("from __future__ import annotations"), staged_code.index("_mid_mounts"))
             compile(staged_code, str(kernel / "sub" / "infer.py"), "exec")
 
+    def test_gen2_companion_rejects_directories_omitted_from_kaggle_zip(self):
+        from rsi_ml.mid_delivery import _stage_dataset_and_kernel
+
+        for asset_dir, rejected in ((".cache", True), ("models/.cache", True),
+                                    ("models/.huggingface", True), ("models/nested/.cache", False),
+                                    ("models", False)):
+            with self.subTest(asset_dir=asset_dir), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / "candidate"
+                asset = bundle / asset_dir / ".weights"
+                asset.parent.mkdir(parents=True)
+                asset.write_bytes(b"weights")
+                (bundle / "infer.py").write_text("print('ok')\n")
+                (bundle / "kernel-metadata.json").write_text(json.dumps({
+                    "id": "owner/infer", "code_file": "infer.py", "enable_internet": False,
+                }))
+                item = {"key": "test", "bundle_dir": str(bundle)}
+                settings = {"competition": "test", "companion_staged_smoke": True}
+                if rejected:
+                    with self.assertRaisesRegex(ValueError, "companion directory omitted by Kaggle upload"):
+                        _stage_dataset_and_kernel(item, settings, root / "stage", "owner")
+                else:
+                    upload, *_ = _stage_dataset_and_kernel(item, settings, root / "stage", "owner")
+                    self.assertTrue((upload / asset.relative_to(bundle)).is_file())
+
     def test_gen2_companion_mount_uses_the_same_source_for_smoke_and_kernel(self):
         from rsi_ml.mid_delivery import _stage_dataset_and_kernel
 
