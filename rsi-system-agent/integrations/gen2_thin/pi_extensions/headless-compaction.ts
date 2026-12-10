@@ -147,7 +147,7 @@ async function buildPreservedStateBlock(budget?: CompactionBudget): Promise<stri
 	const falsifiedLimit = budget ? budget.falsifiedChars : MAX_FALSIFIED_CHARS;
 	const notesLimit = budget ? budget.notesChars : MAX_NOTES_CHARS;
 	const lines: string[] = ["## Preserved Run State Snapshot"];
-	const status = await hostSocketCall("status");
+	const status = await hostSocketCall("status", { compact: true });
 	if (status && typeof status === "object") {
 		if (typeof status.remaining_sec === "number") {
 			const mins = Math.round(status.remaining_sec / 60);

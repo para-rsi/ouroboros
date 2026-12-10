@@ -305,7 +305,7 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     wait_plat.add_argument("--job-id", action="append", dest="job_ids", default=None)
     wait_plat.add_argument("--mode", choices=("any", "all"), default="any")
     wait_plat.add_argument("--timeout-sec", "--timeout-seconds", dest="timeout_seconds", type=int, default=None)
-    sub.add_parser("status")
+    sub.add_parser("status").add_argument("--full", action="store_true", help="Include full submission history and diagnostics")
     inbox = sub.add_parser("inbox")
     inbox.add_argument("--all", action="store_true", dest="include_all")
     inbox.add_argument("--ack", dest="note_id", default=None)
@@ -434,7 +434,9 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     else:
         operation = f"{command}.{action}" if action else command
     try:
-        if operation == "eval.wait":
+        if operation == "status":
+            result = call("status", {"compact": not args["full"]}, path=sock_path, raise_on_error=False)
+        elif operation == "eval.wait":
             while True:
                 result = call("eval.status", args, path=sock_path, raise_on_error=False)
                 if result.get("ok") is False or "error" in result:

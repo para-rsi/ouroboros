@@ -188,6 +188,7 @@ class KaggleTask:
     online_submit_allowed: bool | None = None
     enable_platform: bool | None = None
     platform_submissions_disabled_reason: str | None = None
+    max_concurrent_subagents: int | None = None
 
     def __post_init__(self):
         identifier(self.competition)
@@ -205,6 +206,9 @@ class KaggleTask:
                 'invalid explicit live tools')
         require(bool(self.type_c) == (self.type == 'type_c'), 'Type C requires a staged smoke contract')
         require(bool(self.direct_zip) == (self.type == 'direct_zip'), 'Direct ZIP requires a direct_zip contract')
+        if self.max_concurrent_subagents is not None:
+            require(type(self.max_concurrent_subagents) is int and 1 <= self.max_concurrent_subagents <= 64,
+                    'max_concurrent_subagents must be an integer between 1 and 64')
         require(type(self.platform_submissions_disabled) is bool, 'platform_submissions_disabled must be a boolean')
         if self.online_submit_allowed is not None:
             require(type(self.online_submit_allowed) is bool, 'online_submit_allowed must be a boolean or null')

@@ -19,7 +19,7 @@ from ._control_plane import is_standby_control_plane, reject_gpu16_nfs_on_standb
 from ._gpu import GpuLedger, SITES, Site, TargetBusy, current_host
 from ._host import identifier, read_object, write_object
 from .boundary import CUDA, DISK4, is_gpu16_nfs_path, mount_arg
-from .box import DEFAULT_IMAGE, Docker, Limits
+from .box import DEFAULT_IMAGE, TASK_RUNTIME_MOUNT, TASK_RUNTIME_SITE, Docker, Limits
 from .progress import sanitize_line
 
 POOL_80G_HOSTS: tuple[str, ...] = ("gpu52", "gpu81", "gpu16", "gpu03")
@@ -1362,7 +1362,7 @@ class GpuJobRunner:
         container_name: str,
         command: list[str],
         scratch: Path,
-        card: dict,
+        card: dict | None,
         timeout_sec: int,
     ) -> str:
         standby = is_standby_control_plane()
@@ -1403,7 +1403,6 @@ class GpuJobRunner:
         blas_threads = str(min(limits.cpus, 8))
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env_path = f"/python-env/bin:{CUDA}/bin:{base_path}" if docker.image_profile != "vllm" else base_path
-        alloc_conf = f"expandable_segments:True,per_process_memory_fraction:{card['fraction']:.4f}"
         env_pairs = [
             ("USER", "agent"),
             ("LOGNAME", "agent"),
@@ -1413,26 +1412,32 @@ class GpuJobRunner:
             ("OMP_NUM_THREADS", str(limits.cpus)),
             ("OPENBLAS_NUM_THREADS", blas_threads),
             ("MKL_NUM_THREADS", blas_threads),
-            ("NVIDIA_DRIVER_CAPABILITIES", "compute,utility"),
-            ("PYTORCH_ALLOC_CONF", alloc_conf),
-            ("PYTORCH_CUDA_ALLOC_CONF", alloc_conf),
-            ("RSI_GPU_MEM_FRACTION", f"{card['fraction']:.4f}"),
-            ("RSI_GPU_MAX_MIB", str(card["budget_mib"])),
-            ("RSI_GPU_HOST", str(card["host"])),
-            ("RSI_GPU_INDEX", str(card["gpu_index"])),
-            ("RSI_GPU_UUID", str(card["gpu_uuid"])),
-            ("RSI_GPU_FREE_MIB", str(card["free_mib"])),
-            ("RSI_GPU_RESERVE_MIB", str(card["reserve_mib"])),
-            ("RSI_GPU_OVERHEAD_MIB", str(card["non_allocator_overhead_mib"])),
-            ("RSI_GPU_TOTAL_MIB", str(card["total_mib"])),
         ]
+        if TASK_RUNTIME_MOUNT in {target for _, target, _ in binds}:
+            env_pairs.append(("PYTHONPATH", TASK_RUNTIME_SITE))
+        if card is not None:
+            alloc_conf = f"expandable_segments:True,per_process_memory_fraction:{card['fraction']:.4f}"
+            env_pairs.extend([
+                ("NVIDIA_DRIVER_CAPABILITIES", "compute,utility"),
+                ("PYTORCH_ALLOC_CONF", alloc_conf),
+                ("PYTORCH_CUDA_ALLOC_CONF", alloc_conf),
+                ("RSI_GPU_MEM_FRACTION", f"{card['fraction']:.4f}"),
+                ("RSI_GPU_MAX_MIB", str(card["budget_mib"])),
+                ("RSI_GPU_HOST", str(card["host"])),
+                ("RSI_GPU_INDEX", str(card["gpu_index"])),
+                ("RSI_GPU_UUID", str(card["gpu_uuid"])),
+                ("RSI_GPU_FREE_MIB", str(card["free_mib"])),
+                ("RSI_GPU_RESERVE_MIB", str(card["reserve_mib"])),
+                ("RSI_GPU_OVERHEAD_MIB", str(card["non_allocator_overhead_mib"])),
+                ("RSI_GPU_TOTAL_MIB", str(card["total_mib"])),
+            ])
         if docker.image_profile != "vllm":
             env_pairs.append(("CUDA_HOME", str(CUDA)))
 
         args = [
             "create", "--pull=never", "--name", container_name,
             "--label", "rsi.gen2.thin=1",
-            "--label", "rsi.gen2.ephemeral_gpu=1",
+            "--label", "rsi.gen2.ephemeral_gpu=1" if card is not None else "rsi.gen2.turn0=1",
             "--network=none", f"--user={uid}:{gid}",
             "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
             "--pids-limit", str(limits.pids),
@@ -1441,8 +1446,9 @@ class GpuJobRunner:
             "--log-driver=json-file", "--log-opt", "max-size=50m", "--log-opt", "max-file=2",
             "--read-only", "--init", "--workdir", "/work",
             "--entrypoint", "/bin/sh",
-            "--runtime=nvidia", "--gpus", Docker.gpu_device_arg({"gpu_uuid": card["gpu_uuid"]}),
         ]
+        if card is not None:
+            args.extend(("--runtime=nvidia", "--gpus", Docker.gpu_device_arg({"gpu_uuid": card["gpu_uuid"]})))
         for k, v in env_pairs:
             args.extend(("-e", f"{k}={v}"))
         recursive_ro = docker.supports_bind_recursive()

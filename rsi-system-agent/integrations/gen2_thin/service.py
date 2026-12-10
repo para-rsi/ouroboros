@@ -762,7 +762,8 @@ class Host:
 
     def dispatch(self, op, data):
         if op == "status":
-            return self.status()
+            status = self.status()
+            return _compact_status(status) if data.get("compact") is True else status
         if op in ("inbox", "inbox.list"):
             return self.inbox.list_notes(include_all=bool(data.get("include_all") or data.get("all")))
         if op == "inbox.ack":
@@ -1162,6 +1163,29 @@ class HostRequest(StreamRequestHandler):
             self.wfile.write(json.dumps(result, allow_nan=False).encode() + b"\n")
         except OSError:
             pass
+
+
+def _compact_status(status: dict) -> dict:
+    """Keep routine CLI status small while the full view retains delivery history."""
+    out = {**status}
+    out.pop("host_snapshot", None)
+    out["public_lb_pending_count"] = sum(len(items) for items in out.pop("public_lb_pending", {}).values())
+    if isinstance(cost := out.get("cost_summary"), dict):
+        out["cost_summary"] = {key: cost[key] for key in ("requests", "errors", "usd_spent", "usd_budget") if key in cost}
+    if isinstance(champion := out.get("dev_champion"), dict) and isinstance(delivery := champion.get("delivery"), dict):
+        keys = ("delivery_ready", "probe_ok", "static_check", "candidate_replay", "platform_verified")
+        out["dev_champion"] = {**champion, "delivery": {key: delivery[key] for key in keys if key in delivery}}
+    if isinstance(submissions := out.get("submissions"), dict):
+        jobs = submissions.get("jobs") or []
+        pending = [row for row in jobs if row.get("phase") not in ("failed", "scored", "confirmed_final")]
+        pending.sort(key=lambda row: row.get("created_at") or 0, reverse=True)
+        job_keys = ("id", "candidate_id", "action", "phase", "stage", "ref", "blocked_reason")
+        out["submissions"] = {
+            **{key: submissions[key] for key in ("mid_allowed", "final_allowed", "reserve_final") if key in submissions},
+            "phase_counts": dict(Counter(row.get("phase") for row in jobs)),
+            "active_jobs": [{key: row[key] for key in job_keys if key in row} for row in pending[:5]],
+        }
+    return out
 
 
 class HostSocket(ThreadingUnixStreamServer):

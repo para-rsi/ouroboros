@@ -78,6 +78,8 @@ interface SubagentJob {
 
 const DEFAULT_SUBAGENT_TIMEOUT_SEC = 1800;
 const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
+const RECENT_SUBAGENTS = 6;
+const STATUS_PREVIEW_CHARS = 400;
 const KILL_GRACE_MS = 3000;
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
@@ -478,9 +480,22 @@ const StartParams = Type.Object({
 });
 
 const StatusParams = Type.Object({
-	job_id: Type.Optional(Type.String({ description: "Specific subagent job_id; omit to list all subagents" })),
-	tail_lines: Type.Optional(Type.Number({ description: "Number of recent log lines to include (default: 20)" })),
+	job_id: Type.Optional(Type.String({ description: "Inspect a job; omit for counts, active jobs and recent completions" })),
+	full: Type.Optional(Type.Boolean({ description: "Include all jobs or the selected job's paths, output and log tail" })),
+	tail_lines: Type.Optional(Type.Number({ description: "Request the selected job's full view with this many recent log lines" })),
 });
+
+function briefStatus(meta: Record<string, unknown>, detail = false): Record<string, unknown> {
+	const keys = ["job_id", "agent", "status", "active", "round", "elapsed_sec", "exit_code", "retryable", "failure_kind", "stale_after_restart"];
+	if (detail) keys.push("turns", "tool_calls", "round_tool_calls", "last_tool", "slot_held", "terminating", "from_previous_session");
+	const brief = Object.fromEntries(keys.filter((key) => meta[key] !== undefined).map((key) => [key, meta[key]]));
+	if (detail) {
+		for (const key of ["error_message", "final_output_preview", "note"]) {
+			if (typeof meta[key] === "string" && meta[key]) brief[key] = meta[key].slice(0, STATUS_PREVIEW_CHARS);
+		}
+	}
+	return brief;
+}
 
 const SendParams = Type.Object({
 	job_id: Type.String({ description: "Existing subagent job_id" }),
@@ -720,21 +735,18 @@ export default function (pi: ExtensionAPI) {
 			writeJsonAtomic(job.summaryPath, meta);
 
 			if (!shuttingDown && !job.stopRequested) {
-				const preview = (job.finalOutput || job.errorMessage || "(no assistant text output)").slice(0, 2500);
+				const preview = (job.finalOutput || job.errorMessage || "").trim().slice(0, STATUS_PREVIEW_CHARS);
 				const retryTag = job.retryable ? " retryable=true failure_kind=infrastructure_rate_limit" : "";
 				const content =
-					`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=${job.status}${retryTag} ` +
-					`exit_code=${job.exitCode ?? "null"} turns=${job.turns} tool_calls=${job.toolCalls} round_tool_calls=${job.roundToolCalls} elapsed=${meta.elapsed_sec}s ` +
-					`workdir=${job.workdir}${job.gpu ? ` gpu=${job.gpu}` : ""}\n` +
-					`session=${job.sessionPath} log=${job.logPath}\n` +
-					`--- final output ---\n${preview}`;
+					`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=${job.status}${retryTag} round=${job.round} elapsed=${meta.elapsed_sec}s` +
+					(preview ? `\n${preview}` : "");
 				try {
 					pi.sendMessage(
 						{
 							customType: "subagent_done",
 							content,
 							display: true,
-							details: meta,
+							details: briefStatus(meta),
 						},
 						{ triggerTurn: true, deliverAs: "followUp" },
 					);
@@ -983,15 +995,16 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "subagent_status",
 		label: "Subagent Status",
-		description: "List all background subagents or inspect one subagent's live status, recent log lines, and output.",
+		description: "Summarize active and recent subagents. Set full=true to inspect complete job metadata and logs.",
 		parameters: StatusParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const full = params.full === true || (params.job_id !== undefined && params.tail_lines !== undefined);
 			const tailLines = Math.max(1, Math.min(200, Math.floor(params.tail_lines ?? 20)));
 			if (params.job_id) {
 				const job = jobs.get(params.job_id);
 				if (job) {
 					const meta = serializeMeta(job);
-					const payload = {
+					const payload = !full ? { ok: true, ...briefStatus(meta, true) } : {
 						ok: true,
 						...meta,
 						final_output: job.finalOutput.slice(0, 8000),
@@ -999,7 +1012,7 @@ export default function (pi: ExtensionAPI) {
 						recent_stderr_lines: readTailLines(job.stderrPath, 10),
 					};
 					return {
-						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						content: [{ type: "text", text: JSON.stringify(payload, null, full ? 2 : undefined) }],
 						details: payload,
 					};
 				}
@@ -1008,13 +1021,13 @@ export default function (pi: ExtensionAPI) {
 				if (diskMeta) {
 					const normalized = normalizePersistedMeta(diskMeta);
 					const logPath = typeof diskMeta.log_path === "string" ? diskMeta.log_path : "";
-					const payload = {
+					const payload = !full ? { ok: true, ...briefStatus(normalized, true) } : {
 						ok: true,
 						...normalized,
 						recent_log_lines: logPath ? readTailLines(logPath, tailLines) : [],
 					};
 					return {
-						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						content: [{ type: "text", text: JSON.stringify(payload, null, full ? 2 : undefined) }],
 						details: payload,
 					};
 				}
@@ -1029,7 +1042,7 @@ export default function (pi: ExtensionAPI) {
 			const seen = new Set<string>();
 			for (const job of jobs.values()) {
 				seen.add(job.jobId);
-				list.push({ ...serializeMeta(job), active: job.status === "running" });
+				list.push({ ...serializeMeta(job), active: job.slotHeld || job.status === "running" || job.terminating });
 			}
 			const root = resolveSubagentsRoot();
 			try {
@@ -1042,9 +1055,22 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				// ignore read errors
 			}
-			const payload = { ok: true, count: list.length, subagents: list };
+			const active = list.filter((job) => job.active === true);
+			const recent = list.filter((job) => job.active !== true)
+				.sort((left, right) => Number(right.finished_at ?? right.started_at ?? 0) - Number(left.finished_at ?? left.started_at ?? 0))
+				.slice(0, RECENT_SUBAGENTS);
+			const counts: Record<string, number> = {};
+			for (const job of list) {
+				const state = String(job.status ?? "unknown");
+				counts[state] = (counts[state] ?? 0) + 1;
+			}
+			const payload = full ? { ok: true, count: list.length, subagents: list } : {
+				ok: true, count: list.length, counts, active_count: active.length,
+				max_concurrent_subagents: resolveMaxConcurrentSubagents(),
+				subagents: [...active, ...recent].map((job) => briefStatus(job)),
+			};
 			return {
-				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+				content: [{ type: "text", text: JSON.stringify(payload, null, full ? 2 : undefined) }],
 				details: payload,
 			};
 		},

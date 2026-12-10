@@ -18,6 +18,8 @@ from .boundary import CATALOG, CUDA, DISK4, PI, PYTHON_ENV, PYTHON_ENV_FULL, SHA
 DEFAULT_IMAGE = "gen2-dev:full"
 VLLM_IMAGE = "gen2-dev:vllm"
 IMAGE_PROFILES = {"full": DEFAULT_IMAGE, "vllm": VLLM_IMAGE}
+TASK_RUNTIME_MOUNT = "/inputs/task-runtime"
+TASK_RUNTIME_SITE = TASK_RUNTIME_MOUNT + "/site"
 FULL_ID = re.compile(r"[0-9a-f]{64}")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -328,6 +330,8 @@ class Docker:
                 "-e", f"MKL_NUM_THREADS={blas_threads}"]
         if model_only:
             args.extend(("-e", "GEN2_MODEL_ONLY=1"))
+        elif TASK_RUNTIME_MOUNT in public:
+            args.extend(("-e", f"PYTHONPATH={TASK_RUNTIME_SITE}"))
         if extra_env:
             for k, v in extra_env.items():
                 if isinstance(k, str) and k and isinstance(v, str):

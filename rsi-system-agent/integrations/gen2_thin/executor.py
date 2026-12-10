@@ -736,6 +736,7 @@ def opening(
             "获准发起平台提交时，Host 自动创建并挂载同账号的私有伴随数据集。\n"
             "- 本地分阶段烟测和 Kaggle 均通过 `RSI_MID_ASSET_ROOT` 暴露资产根，"
             "并在当前工作目录映射伴随文件。\n"
+            "- 本地分阶段烟测核验映射与文件可读性，并映射读取 Safetensors 数据。\n"
             "- GPU16 合成验收覆盖本地 1 MiB、100 MiB 和 1 GiB。"
             "线上私有数据集实测约 2 MiB 与 100 MiB，后者创建回包用时约 90 秒。\n"
         )
@@ -749,7 +750,7 @@ def opening(
 
     instructions += (
         "\n## Host CLI (`rsi`)\n"
-        "- `rsi status` — 进度、队列、最佳/切片、GPU、留言\n"
+        "- `rsi status` — 进度、队列、最佳/切片、GPU、留言，`--full` 查看完整状态\n"
         f"- `{eval_cmd}` — 提交评测\n"
         "- `rsi eval status <eval_id>` / `wait` / `cancel` — 查/等/取消\n"
         "- `rsi inbox [--all] [--ack <id>|--ack-all]` — 主人留言\n"

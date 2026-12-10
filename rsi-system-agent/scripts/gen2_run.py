@@ -47,6 +47,7 @@ from integrations.gen2_thin._gpu import GpuContract, GpuLedger
 from integrations.gen2_thin.assets import Assets, record_public_asset
 from integrations.gen2_thin.boundary import (
     DISK4,
+    LOCAL,
     STATE,
     disjoint,
     local_private,
@@ -90,7 +91,8 @@ from integrations.gen2_thin.executor import (
     opening,
     pi_extensions_sha256,
 )
-from integrations.gen2_thin.gpu_runner import is_shared_disk_path
+from integrations.gen2_thin.gpu_runner import GpuJobRunner, is_shared_disk_path
+from integrations.gen2_thin import turn0_probe
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_budget import Pricing, decimal, default_accepted_upstream_models
 from integrations.gen2_thin.model_relay import (
@@ -1594,6 +1596,25 @@ def public_mounts(inputs, run, private, box):
     return _validate_public_mount_paths(inputs, run, private, box=box)
 
 
+def _apply_subagent_capacity(args, task, frozen_policy=None):
+    if getattr(args, "_explicit_max_concurrent_subagents", False):
+        return
+    saved = (frozen_policy or {}).get("max_concurrent_subagents")
+    task_default = getattr(task, "max_concurrent_subagents", None)
+    args.max_concurrent_subagents = saved or task_default or getattr(args, "max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS)
+
+
+def _kaggle_runtime_mounts(task, public):
+    type_c = getattr(task, "type_c", None) or {}
+    spec = type_c.get("turn0")
+    if spec is None:
+        return {}, None
+    if not isinstance(spec, dict):
+        raise ValueError("Type C turn0 must be a mapping")
+    aliases = turn0_probe.runtime_aliases(spec, public)
+    return aliases, turn0_probe.probe_plan(type_c, {**public, **aliases})
+
+
 def setup(args, run, private, box):
     now = time.time()
     config = {"task": args.task}
@@ -1654,6 +1675,7 @@ def setup(args, run, private, box):
     frozen_policy_doc = None
     if getattr(args, "resume", False) and (private / "LAUNCH_POLICY.json").is_file():
         frozen_policy_doc = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy")
+    _apply_subagent_capacity(args, task, frozen_policy_doc)
     if task.type == "type_c":
         if frozen_policy_doc is not None and "type_c_require_baseline_sources" not in frozen_policy_doc:
             if isinstance(task.type_c, dict) and "require_baseline_sources" in task.type_c:
@@ -1672,6 +1694,8 @@ def setup(args, run, private, box):
     args._excluded_carryover_mounts = excluded_carryover
     args._effective_readonly_mounts = {k: str(Path(v).resolve()) for k, v in sorted(raw_readonly.items())}
     mounts = public_mounts(raw_readonly, run, private, box)
+    runtime_aliases, _ = _kaggle_runtime_mounts(task, mounts)
+    mounts.update(runtime_aliases)
     rules = Path(private_file(args.rules)).read_text() if args.rules else ""
     if not rules:
         raise ValueError("Kaggle requires frozen competition rules")
@@ -1687,6 +1711,8 @@ def setup(args, run, private, box):
     kaggle_dict = asdict(task)
     if kaggle_dict.get("enable_platform") is None:
         kaggle_dict.pop("enable_platform", None)
+    if kaggle_dict.get("max_concurrent_subagents") is None:
+        kaggle_dict.pop("max_concurrent_subagents", None)
     config.update(kaggle=kaggle_dict, platform=platform_cfg_out)
     if task.type == "type_c":
         config["validation_lock_sha256"] = binding.lock.version
@@ -3425,6 +3451,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             check_deployment_parity(binding)
         except (OSError, ValueError, TypeError) as exc:
             errors.append(f"task binding/parity failed: {exc}")
+        _apply_subagent_capacity(args, task, frozen_doc)
         if args.pi_api is not None and args.pi_api != task.pi_api:
             errors.append(f"pi_api mismatch: {args.pi_api!r} != contract {task.pi_api!r}")
         else:
@@ -3469,7 +3496,11 @@ def preflight_only(args, *, clock=time.time) -> dict:
         try:
             run_p = Path(args.run_dir).resolve() if args.run_dir else None
             priv_p = (Path(args.state_root) / identifier(run_p.name)).resolve() if run_p is not None else None
-            _validate_public_mount_paths(raw_readonly, run_p, priv_p, box=None)
+            public = _validate_public_mount_paths(raw_readonly, run_p, priv_p, box=None)
+            aliases, args._turn0_plan = _kaggle_runtime_mounts(task, public)
+            args._turn0_mounts = {**public, **aliases}
+            mounted_readonly.extend({"container_path": target, "host_path": str(source), "kind": "public_data"}
+                                    for target, source in sorted(aliases.items()))
         except (OSError, ValueError) as exc:
             errors.append(f"readonly mount invalid: {exc}")
         for key, src in sorted(raw_readonly.items()):
@@ -3804,6 +3835,52 @@ def preflight_only(args, *, clock=time.time) -> dict:
     })
 
 
+def run_turn0_smoke(args):
+    plan = getattr(args, "_turn0_plan", None)
+    if plan is None or args.worker == "auto":
+        raise ValueError("Turn-0 smoke requires a declared Type C environment and an explicit worker")
+    image = args.image or IMAGE_PROFILES[args.image_profile]
+    site = SITES[args.worker]
+    primary = Docker(image, ssh=() if args.worker == "gpu16" else site.ssh,
+                     python_env=args.python_env, image_profile=args.image_profile)
+    expected = read_object(args.image_manifest, "image manifest") if args.image_manifest else None
+    image_id = verify_worker_image(primary, expected, worker=args.worker)
+    limits = Limits(cpus=2, memory_gib=4, shm_gib=1, pids=128)
+    source = Path(turn0_probe.__file__).read_text(encoding="utf-8")
+    command = ["python", "-B", "-c", source, json.dumps(plan)]
+    mounts = args._turn0_mounts
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="gen2-turn0-", dir=DISK4 if primary.ssh else LOCAL) as tmp:
+        root = Path(tmp)
+        for directory in ("work", "primary", "borrow", "sockets"):
+            (root / directory).mkdir()
+        borrower = GpuJobRunner(root, root / "private", enabled=False, public_mounts=mounts, limits=limits,
+                                image=image, image_profile=args.image_profile, local_host="gpu16",
+                                ledger=GpuLedger(root / "unused-ledger.json"))
+        borrowed = borrower._make_docker(args.worker)
+        for role, docker in (("primary", primary), ("borrow", borrowed)):
+            name = "rsi-turn0-" + role + "-" + uuid4().hex[:12]
+            start = time.monotonic()
+            if role == "primary":
+                container = docker.create(name, command, work=root / "work", scratch=root / role,
+                                          sockets=root / "sockets", public=mounts, assets={}, limits=limits)
+            else:
+                container = borrower._create_ephemeral_container(
+                    docker, host=args.worker, container_name=name, command=command,
+                    scratch=root / role, card=None, timeout_sec=90,
+                )
+            try:
+                finished = docker.read(("docker", "start", "-a", container), timeout=95)
+                if finished.returncode or not finished.stdout.strip():
+                    raise RuntimeError(f"Turn-0 {role} container failed before returning an environment receipt")
+                receipt = json.loads(finished.stdout.strip().splitlines()[-1])
+                results[role] = {**receipt, "wall_sec": round(time.monotonic() - start, 3)}
+            finally:
+                docker.call("rm", "-f", container)
+    return {"worker": args.worker, "image_id": image_id, "gpu_devices_requested": 0,
+            "ok": all(receipt["ok"] for receipt in results.values()), "roles": results}
+
+
 def relay_only(args):
     gpu16_only()
     account = private_directory(args.state_root / "_model-accounts")
@@ -3831,6 +3908,8 @@ def build_parser():
                         help="Path to declarative gen2-profile/v1 JSON launch profile")
     parser.add_argument("--preflight-only", action="store_true",
                         help="Run full read-only preflight validation and print sanitized JSON (no container/GPU/disk mutations)")
+    parser.add_argument("--turn0-smoke", action="store_true",
+                        help="With --preflight-only, probe the declared Type C runtime in two disposable CPU containers")
     parser.add_argument("--task", choices=("traffic", "kaggle"), default="traffic")
     parser.add_argument("--mode", choices=("live", "replay"), default="replay")
     parser.add_argument("--run-dir", type=Path)
@@ -3928,7 +4007,7 @@ def build_parser():
                         help="Thinking level for preconfigured subagent worker (defaults to --thinking)")
     parser.add_argument("--subagent-name", default="sol-worker",
                         help="Preconfigured Pi subagent profile name (default: sol-worker)")
-    parser.add_argument("--max-concurrent-subagents", type=int, default=DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+    parser.add_argument("--max-concurrent-subagents", type=int,
                         help=f"Maximum concurrent Pi subagents allowed by async-subagent extension (default: {DEFAULT_MAX_CONCURRENT_SUBAGENTS})")
     parser.add_argument("--no-subagent", action="store_true",
                         help="Disable Pi subagent extension even if model_budget specifies subagent_model")
@@ -3986,12 +4065,17 @@ def build_parser():
 def parse_and_validate_args(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.turn0_smoke and not args.preflight_only:
+        parser.error("--turn0-smoke requires --preflight-only")
+    cli_capacity = args.max_concurrent_subagents
+    args._explicit_max_concurrent_subagents = cli_capacity is not None
     if args.profile is not None:
         try:
             raw_profile_doc = json.loads(Path(args.profile).read_text(encoding="utf-8"))
             profile = load_profile(args.profile)
             profile = _apply_kaggle_alt_worker_profile_default(profile, raw_profile_doc)
             apply_profile_to_args(args, profile)
+            args._explicit_max_concurrent_subagents |= "max_concurrent_subagents" in (raw_profile_doc.get("model_routing") or {})
         except (OSError, ValueError) as exc:
             if args.preflight_only:
                 args._profile_load_error = str(exc)
@@ -4072,7 +4156,11 @@ def parse_and_validate_args(argv=None):
         parser.error("--platform-wait-min-remaining must be at least 60")
     if args.platform_wait_max_timeout_sec is not None and args.platform_wait_max_timeout_sec < 60:
         parser.error("--platform-wait-max-timeout must be at least 60")
-    if args.max_concurrent_subagents is None or args.max_concurrent_subagents <= 0 or args.max_concurrent_subagents > 64:
+    if cli_capacity is not None:
+        args.max_concurrent_subagents = cli_capacity
+    if args.max_concurrent_subagents is None:
+        args.max_concurrent_subagents = DEFAULT_MAX_CONCURRENT_SUBAGENTS
+    if not 1 <= args.max_concurrent_subagents <= 64:
         parser.error("--max-concurrent-subagents must be an integer between 1 and 64")
     if args.subagent_upstream == "gateway":
         if args.no_subagent:
@@ -4110,6 +4198,18 @@ def main():
                 }
             else:
                 out = preflight_only(args)
+                if out["ok"] and args.turn0_smoke:
+                    try:
+                        smoke = run_turn0_smoke(args)
+                        out["turn0_smoke"] = smoke
+                        if not smoke["ok"]:
+                            out["errors"].extend(
+                                f"Turn-0 {role}: {error}" for role, receipt in smoke["roles"].items()
+                                for error in receipt["errors"]
+                            )
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                        out["errors"].append(f"Turn-0 smoke failed: {exc}")
+                    out["ok"] = not out["errors"]
             print(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False))
             raise SystemExit(0 if out["ok"] else 1)
         if args.judge_job:
