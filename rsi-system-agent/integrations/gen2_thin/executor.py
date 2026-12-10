@@ -733,6 +733,7 @@ def opening(
             "\n## Type C 交付\n"
             f"- 注入资产挂载代码后的主 `code_file` 上限为 `{type_c_source_bytes:,}` 字节。\n"
             f"- 伴随文件放在 `/work/{artifact}/`。目录仅接收普通文件及子目录，严禁符号链接。"
+            "同时禁止放入云端打包会忽略的隐藏目录（任意层级的 `.git`，根目录或一级子目录下的 `.cache`、`.huggingface`）。"
             "获准发起平台提交时，Host 自动创建并挂载同账号的私有伴随数据集。\n"
             "- 本地分阶段烟测和 Kaggle 均通过 `RSI_MID_ASSET_ROOT` 暴露资产根，"
             "并在当前工作目录映射伴随文件。\n"

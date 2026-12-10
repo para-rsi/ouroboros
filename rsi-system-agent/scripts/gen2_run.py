@@ -117,6 +117,7 @@ from integrations.gen2_thin.profile import (
     DEFAULT_MAX_CONCURRENT_SUBAGENTS,
     GPU_BORROW_MODES,
     LOCKED_DR_PROVIDER,
+    MAIN_ACCOUNT_NAME,
     SCHEMA_VERSION as PROFILE_SCHEMA_VERSION,
     filter_greenfield_readonly,
     load_profile,
@@ -807,6 +808,10 @@ def render_run_opening(
     type_c=None,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
+    if type_c:
+        rules = rules.replace(str(STATE.parent), "the private Host state directory")
+        if MAIN_ACCOUNT_NAME not in (platform_policy or {}).get("account_order", ()):
+            rules = rules.replace(f" `{MAIN_ACCOUNT_NAME}`", "")
     return opening(
         rules=rules,
         deadline=deadline,
