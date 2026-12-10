@@ -22,7 +22,7 @@ from .deep_research import DeepResearchError, DeepResearchManager
 from .eval_queue import parse_public_delivery_diagnostic
 from .gpu_runner import GpuJobRunner
 from .inbox import InboxStore, append_note
-from .progress import delivery_passed, sanitize_line
+from .progress import delivery_passed, delivery_with_platform_result, sanitize_line
 
 EARLY_FINISH_MODES = ("allow", "deny")
 PLATFORM_TERMINAL_PHASES = frozenset({"scored", "failed", "stalled_timeout", "confirmed_final"})
@@ -657,8 +657,8 @@ class Host:
         if worst:
             public["worst_slices"] = worst
         scores = self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))
-        if isinstance(public.get("delivery"), dict) and "platform_verified" in public["delivery"]:
-            public["delivery"] = {**public["delivery"], "platform_verified": bool(scores.get("public_lb_verified"))}
+        if "delivery" in public:
+            public["delivery"] = delivery_with_platform_result(public["delivery"], scores)
         return {**public, **scores}
 
     def status(self):
@@ -669,6 +669,7 @@ class Host:
         champion = None
         if champion_row:
             champion = {key: champion_row[key] for key in ("id", "dev_score", "proxy_score", "state", "delivery")}
+            champion["delivery"] = delivery_with_platform_result(champion["delivery"], scores.get(champion["id"]))
             worst = self._top_worst_slices(champion_row, limit=3)
             if worst:
                 champion["worst_slices"] = worst

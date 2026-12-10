@@ -248,6 +248,7 @@ _PUBLIC_DELIVERY_DIAGNOSTIC_RE = re.compile(
     r"|type_c_bundle_rejected"
     r"|type_c_forbidden_pattern(?:: rule#[1-9][0-9]{0,4})?"
     r"|type_c_source_too_large: [0-9]{1,12} > [0-9]{1,12}"
+    r"|type_c_hidden_companion_asset"
     rf"|type_c_unapproved_source: {_DELIVERY_UNAPPROVED_GROUP_PAT}(?:; {_DELIVERY_UNAPPROVED_GROUP_PAT}){{0,2}}"
     r"|type_c_staged_smoke_failed(?:: (?:rc=-?[0-9]{1,6}|timeout|schema_invalid))?"
     r"|direct_zip_delivery_rejected"

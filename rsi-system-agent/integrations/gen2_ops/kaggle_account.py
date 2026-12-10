@@ -172,6 +172,7 @@ _PUBLIC_DELIVERY_DIAGNOSTIC_RE = re.compile(
     r'|type_c_internet_must_be_disabled'
     r'|type_c_empty_file'
     r'|type_c_broken_symlink'
+    r'|type_c_hidden_companion_asset'
     r'|type_c_smoke_not_frozen'
     r'|type_c_bundle_rejected'
     r'|type_c_forbidden_pattern(?:: rule#[1-9][0-9]{0,4})?'
@@ -335,6 +336,8 @@ def _map_validator_error_to_public_code(raw_error: object) -> str:
         return 'type_c_empty_file'
     if 'Broken symlink inside bundle' in text:
         return 'type_c_broken_symlink'
+    if 'companion directory omitted by Kaggle upload' in text:
+        return 'type_c_hidden_companion_asset'
     return 'type_c_bundle_rejected'
 
 
@@ -1141,6 +1144,15 @@ def _staged_dataset_upload_dir(dataset_dir):
 
 def _create_dataset_once(api, row, field):
     """Preserve resumable uploads while enforcing single-shot CreateDataset RPC and strict absent-only precheck."""
+    dataset_dir = Path(row['dataset_dir'])
+    # Match the SDK ZIP rules used by rsi_ml.mid_delivery without requiring its
+    # source tree in the uploader. Existing outbox entries can predate staging checks.
+    for asset in dataset_dir.rglob('*'):
+        omitted = asset.name == '.git' or (
+            asset.name in {'.cache', '.huggingface'} and len(asset.relative_to(dataset_dir).parts) <= 2
+        )
+        if omitted and asset.is_dir():
+            return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_hidden_companion_asset'}
     obj_dict = getattr(api, '__dict__', {})
     had_retry = 'with_retry' in obj_dict
     orig_with_retry = getattr(api, 'with_retry', None)

@@ -276,26 +276,34 @@ class KaggleTask:
         return Deadline(self.research_end + self.seal_buffer_sec, replay=False, seal_window=self.seal_buffer_sec,
                         competition_end=self.submission_end)
 
-    def binding(self, *, validate_private, local=LOCAL):
+    def validation_lock(self, *, validate_private):
         root = Path(self.validation_root).resolve(strict=True)
         validate_private(root)
-        env = Path(self.env_root).resolve()
-        require(env != local.resolve() and env.is_relative_to(local.resolve()), 'env_root must be on worker-local NVMe')
         lock = ValidationLock.open(root / 'VALIDATION_LOCK.json', root, self.scorer_entrypoint)
         lock_doc = read_object(lock.path, 'validation lock')
         metric = lock_doc.get('primary', lock_doc)
         require(metric.get('metric') == self.metric and lock.direction == DIRECTIONS[self.direction],
                 'task metric or direction differs from the validation lock')
-        locked_t0_score = None
-        if self.type == 'type_c':
-            baseline = lock_doc.get('t0_baseline')
-            if baseline is not None or self.t0_dev_score is not None:
-                score = baseline.get('dev_score') if isinstance(baseline, dict) else None
-                require(type(score) in (int, float) and isfinite(score),
-                        'Type C T0 needs a finite t0_baseline.dev_score in VALIDATION_LOCK.json')
-                locked_t0_score = float(score)
-                require(self.t0_dev_score is None or self.t0_dev_score == locked_t0_score,
-                        f'Type C t0_dev_score {self.t0_dev_score} differs from the validation lock T0 {locked_t0_score}')
+        return lock, lock_doc
+
+    def locked_type_c_t0(self, lock_doc) -> float | None:
+        baseline = lock_doc.get('t0_baseline')
+        if baseline is None and self.t0_dev_score is None:
+            return None
+        score = baseline.get('dev_score') if isinstance(baseline, dict) else None
+        require(type(score) in (int, float) and isfinite(score),
+                'Type C T0 needs a finite t0_baseline.dev_score in VALIDATION_LOCK.json')
+        require(self.t0_dev_score is None or self.t0_dev_score == score,
+                f'Type C t0_dev_score {self.t0_dev_score} differs from the validation lock T0 {score}')
+        return float(score)
+
+    def binding(self, *, validate_private, local=LOCAL, reconcile_only=False):
+        env = Path(self.env_root).resolve()
+        require(env != local.resolve() and env.is_relative_to(local.resolve()), 'env_root must be on worker-local NVMe')
+        lock, lock_doc = self.validation_lock(validate_private=validate_private)
+        root = lock.root
+        # Historical receipt polling does not score or promote a candidate.
+        locked_t0_score = self.locked_type_c_t0(lock_doc) if self.type == 'type_c' and not reconcile_only else None
         if self.type == 'direct_zip':
             cfg = self.direct_zip
             require(isinstance(cfg, dict), 'Direct ZIP requires a configuration mapping')

@@ -1,11 +1,22 @@
 """Check access to staged companion assets inside the Type C smoke sandbox."""
 
 import json
+from math import prod
 import mmap
 import os
 from pathlib import Path
 import runpy
 import sys
+
+
+_DTYPE_BITS = {
+    "F4": 4, "F6_E2M3": 6, "F6_E3M2": 6,
+    "BOOL": 8, "I8": 8, "U8": 8,
+    "F8_E4M3": 8, "F8_E5M2": 8, "F8_E8M0": 8, "F8_E4M3FNUZ": 8, "F8_E5M2FNUZ": 8,
+    "I16": 16, "U16": 16, "F16": 16, "BF16": 16,
+    "I32": 32, "U32": 32, "F32": 32,
+    "I64": 64, "U64": 64, "F64": 64, "C64": 64,
+}
 
 
 def read_safetensors(path):
@@ -22,9 +33,18 @@ def read_safetensors(path):
         for name, tensor in header.items():
             if name == "__metadata__":
                 continue
+            dtype = tensor.get("dtype")
+            bits_per_element = _DTYPE_BITS.get(dtype) if isinstance(dtype, str) else None
+            shape = tensor.get("shape")
+            if bits_per_element is None or not isinstance(shape, list) or not all(
+                type(dimension) is int and dimension >= 0 for dimension in shape
+            ):
+                raise ValueError("invalid safetensors dtype or shape")
             start, stop = tensor["data_offsets"]
             if type(start) is not int or type(stop) is not int or not 0 <= start <= stop <= size:
                 raise ValueError("invalid safetensors data offsets")
+            if prod(shape) * bits_per_element != (stop - start) * 8:
+                raise ValueError("safetensors data size does not match dtype and shape")
             ranges.append((start, stop))
             if start < stop:
                 weights[data_start + start]

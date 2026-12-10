@@ -23,7 +23,9 @@ from ._host import mask_sensitive_paths, read_object, write_object
 from .env_freeze import freeze_in_container, write_reproduce_shell
 from .executor import pi_extensions_sha256
 from .inbox import _read_notes_unlocked
-from .progress import ProgressTracker, delivery_passed, sanitize_line
+from .progress import (
+    ProgressTracker, delivery_passed, delivery_with_platform_result, is_clean_greenfield_seed, sanitize_line,
+)
 from .service import is_platform_job_terminal
 from .trajectory import assemble_trajectory
 
@@ -139,6 +141,9 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
     public = host.public_scores()
     max_slots = max(1, int(top_k))
     t0_raw = t0.get("dev_score") if isinstance(t0, dict) else None
+    anchor = t0.get("evaluation_anchor") if isinstance(t0, dict) else None
+    if isinstance(anchor, dict):
+        t0_raw = anchor.get("t0_dev_score")
     t0_dev_score = float(t0_raw) if (type(t0_raw) in (int, float) and isfinite(t0_raw)) else None
     t0_lb_raw = t0_verified_lb
     if t0_lb_raw is None and isinstance(t0, dict):
@@ -219,6 +224,7 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
             len(chosen) < max_slots
             and (t0_dev_score is not None or t0_lb_score is not None)
             and isinstance(t0, dict)
+            and not is_clean_greenfield_seed(t0)
             and t0.get("id")
             and t0.get("identity")
         ):
@@ -250,7 +256,7 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
         reason = "best_delivery_checked_development"
         refs = [row["id"] for row, _ in chosen]
         seats = {row["id"]: row["identity"] for row, _ in chosen}
-        beats_t0 = True
+        beats_t0 = t0_dev_score is not None or not isinstance(anchor, dict)
     else:
         selected = t0
         if vetoed:
@@ -281,7 +287,7 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
         "beats_t0": beats_t0,
         "is_t0_fallback": selected is t0,
         "proxy_score": selected.get("proxy_score"),
-        "delivery": selected.get("delivery"),
+        "delivery": delivery_with_platform_result(selected.get("delivery"), public.get(cid)),
         "public_lb": public.get(cid),
         "official_delivery": "prior_t0_acceptance" if selected is t0 and task == "traffic" else "pending",
         "sealed_at": time.time(),

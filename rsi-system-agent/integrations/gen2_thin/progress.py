@@ -107,6 +107,22 @@ def _summarize_tool_result(event: dict) -> str:
     return f"{status} | {tail}" if tail else status
 
 
+def is_clean_greenfield_seed(t0: dict) -> bool:
+    anchor = t0.get("evaluation_anchor") or {}
+    return (
+        t0.get("is_clean_greenfield_seed") is True
+        or t0.get("artifact_role") == "clean_greenfield_seed"
+        or anchor.get("work_startpoint_isolated") is True
+    )
+
+
+def delivery_with_platform_result(delivery, platform_result):
+    verified = bool((platform_result or {}).get("public_lb_verified"))
+    if isinstance(delivery, dict) and (verified or "platform_verified" in delivery):
+        return {**delivery, "platform_verified": verified}
+    return delivery
+
+
 def delivery_passed(delivery) -> bool:
     if not delivery:
         return False

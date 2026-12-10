@@ -91,7 +91,7 @@ from integrations.gen2_thin.executor import (
     opening,
     pi_extensions_sha256,
 )
-from integrations.gen2_thin.gpu_runner import GpuJobRunner, is_shared_disk_path
+from integrations.gen2_thin.gpu_runner import GpuJobRunner, is_shared_disk_path, remove_container_fail_closed
 from integrations.gen2_thin import turn0_probe
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_budget import Pricing, decimal, default_accepted_upstream_models
@@ -132,7 +132,7 @@ from integrations.gen2_thin.telemetry_export import default_telemetry_dir
 KAGGLE_DEFAULT_ALT_WORKER_MODEL = "claude-opus-5-5"
 assert KAGGLE_DEFAULT_ALT_WORKER_MODEL in ALLOWED_ALT_WORKER_MODELS
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
-from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
+from integrations.gen2_thin.progress import is_clean_greenfield_seed, list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import EARLY_FINISH_MODES, Host, HostSocket
 from integrations.gen2_thin.snapshot import create_host_snapshot, snapshot_env
@@ -197,6 +197,42 @@ def _normalize_judge_config_for_resume(doc: dict) -> dict:
     if isinstance(kag, dict) and kag.get("enable_platform") is None:
         kag.pop("enable_platform", None)
     return out
+
+
+def _frozen_seed_is_isolated(state: dict) -> bool:
+    anchor = state.get("evaluation_anchor") or {}
+    return is_clean_greenfield_seed(state["t0"]) or anchor.get("work_startpoint_isolated") is True
+
+
+def _validate_resume_type_c_ruler(state: dict, locked_score: float | None) -> None:
+    seed = state["t0"]
+    expected_seed_score = None if _frozen_seed_is_isolated(state) else locked_score
+    if seed.get("dev_score") != expected_seed_score:
+        raise ValueError(f"resume_t0_ruler_mismatch: seed T0 {seed.get('dev_score')} differs from expected {expected_seed_score}")
+    for anchor in (state.get("evaluation_anchor"), seed.get("evaluation_anchor")):
+        if anchor is not None and anchor["t0_dev_score"] != locked_score:
+            raise ValueError(f"resume_t0_ruler_mismatch: evaluation anchor {anchor['t0_dev_score']} differs from lock T0 {locked_score}")
+
+
+def check_resume_ruler(run_dir: Path, state_root: Path) -> bool:
+    """Check a frozen run before dispatch. Return whether its old Host code can handle the resume."""
+    run_dir = run_dir.resolve(strict=True)
+    private = private_directory_readonly(state_root / identifier(run_dir.name))
+    state = read_object(private / "RUN.json", "frozen run state")
+    if state.get("run_path") != str(run_dir):
+        raise ValueError("resume state does not belong to the requested run path")
+    config = read_object(private / "JUDGE.json", "frozen judge policy")
+    if config["task"] != "kaggle" or config["kaggle"]["type"] != "type_c":
+        return True
+    task = KaggleTask(**config["kaggle"])
+    lock, document = task.validation_lock(validate_private=private_directory_readonly)
+    locked_score = task.locked_type_c_t0(document)
+    _validate_resume_type_c_ruler(state, locked_score)
+    if config.get("validation_lock_sha256") not in (None, lock.version):
+        raise ValueError("resume_t0_ruler_mismatch: validation lock differs from the frozen judge policy")
+    # Old runners promote against the seed's score. Use the maintained runner for an unscored seed
+    # with a scored anchor, keeping the run's frozen policy, work, and original snapshot intact.
+    return not (_frozen_seed_is_isolated(state) and locked_score is not None)
 
 
 def _contract_forbids_platform_submission(
@@ -1548,8 +1584,11 @@ def _enforce_kaggle_greenfield_seed(
     binding,
     *,
     warnings: list[str] | None = None,
+    existing: dict | None = None,
 ) -> tuple[Path | None, bool]:
     """Fail-closed verification that Kaggle greenfield binds an isolated clean seed (NEVER falls back to hot T0)."""
+    if existing is not None and _frozen_seed_is_isolated(existing):
+        return Path(existing["baseline_source"]), True
     sp_mode = sp_ctrl.get("mode")
     raw_sp_path = sp_ctrl.get("startpoint_path")
     if raw_sp_path:
@@ -1615,7 +1654,7 @@ def _kaggle_runtime_mounts(task, public):
     return aliases, turn0_probe.probe_plan(type_c, {**public, **aliases})
 
 
-def setup(args, run, private, box):
+def setup(args, run, private, box, *, existing=None):
     now = time.time()
     config = {"task": args.task}
     if args.task == "traffic":
@@ -1720,7 +1759,7 @@ def setup(args, run, private, box):
     round_submission_end = min(task.submission_end, now + args.seconds)
     effective_seal = max(args.seal_buffer, task.seal_buffer_sec)
     round_research_end = min(task.research_end, round_submission_end - effective_seal)
-    seed_source, isolated_clean_seed = _enforce_kaggle_greenfield_seed(controls_pre["startpoint"], binding)
+    seed_source, isolated_clean_seed = _enforce_kaggle_greenfield_seed(controls_pre["startpoint"], binding, existing=existing)
     args._isolated_clean_seed = isolated_clean_seed
     return (config, mounts, seed_source, task.t0_entry, binding.lock.direction, ruler, round_research_end,
             round_submission_end, rules, task.model_budget, binding)
@@ -2458,7 +2497,7 @@ def reconcile_platform(run_id, args):
         ban_reason = _contract_forbids_platform_submission(reconcile_task)
         if ban_reason is not None:
             raise ValueError(f"platform_submissions_disabled_by_contract: {ban_reason}")
-        binding = reconcile_task.binding(validate_private=private_directory)
+        binding = reconcile_task.binding(validate_private=private_directory, reconcile_only=True)
         sub_policy = launch_policy.get("submission") if isinstance(launch_policy.get("submission"), dict) else {}
         allow_main_ack = bool(
             getattr(args, "allow_main_account_explicit_ack", False)
@@ -2641,7 +2680,7 @@ def _run_impl(args, *, stop_event: Event):
             raise ValueError("resumed run ownership or image differs")
         (private / "host").mkdir(mode=0o700, exist_ok=True)
         config, mounts, source, entry, direction, ruler, research_end, submission_end, rules, budget_config, binding = setup(
-            args, run, private, docker)
+            args, run, private, docker, existing=existing)
         if existing:
             research_end, submission_end = existing["research_end"], existing["submission_end"]
             if _normalize_judge_config_for_resume(config) != _normalize_judge_config_for_resume(
@@ -2649,9 +2688,7 @@ def _run_impl(args, *, stop_event: Event):
             ):
                 raise ValueError("resume judge policy differs from the frozen launch")
             if binding is not None and binding.task.type == "type_c":
-                expected_t0 = None if args._isolated_clean_seed else binding.t0_dev_score
-                if existing["t0"].get("dev_score") != expected_t0:
-                    raise ValueError("resumed Type C T0 score differs from the validation lock")
+                _validate_resume_type_c_ruler(existing, binding.t0_dev_score)
         else:
             if run.exists() and any(child.name != "_host_snapshot" for child in run.iterdir()):
                 raise ValueError("run output directory already exists")
@@ -3022,6 +3059,8 @@ def _run_impl(args, *, stop_event: Event):
                                           competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta))
         else:
             t0 = existing["t0"]
+            if evaluation_anchor is not None:
+                t0 = {**t0, "evaluation_anchor": evaluation_anchor, "is_clean_greenfield_seed": isolated_clean_seed}
             if t0.get("dev_score") is None and t0_dev_score is not None:
                 t0 = {**t0, "dev_score": t0_dev_score}
             if t0.get("verified_lb") is None and t0_verified_lb is not None:
@@ -3449,7 +3488,9 @@ def preflight_only(args, *, clock=time.time) -> dict:
             # Strictly read-only private directory check (never calls mkdir!)
             binding = task.binding(validate_private=private_directory_readonly)
             check_deployment_parity(binding)
-        except (OSError, ValueError, TypeError) as exc:
+            if frozen_run_state is not None and task.type == "type_c":
+                _validate_resume_type_c_ruler(frozen_run_state, binding.t0_dev_score)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
             errors.append(f"task binding/parity failed: {exc}")
         _apply_subagent_capacity(args, task, frozen_doc)
         if args.pi_api is not None and args.pi_api != task.pi_api:
@@ -3474,11 +3515,13 @@ def preflight_only(args, *, clock=time.time) -> dict:
         if now >= research_end and not is_resume:
             errors.append("research deadline already passed")
         try:
-            t0_source, _isolated_clean = _enforce_kaggle_greenfield_seed(sp_ctrl, binding, warnings=warnings)
-        except (OSError, ValueError) as exc:
+            t0_source, isolated_clean = _enforce_kaggle_greenfield_seed(
+                sp_ctrl, binding, warnings=warnings, existing=frozen_run_state,
+            )
+        except (OSError, ValueError, KeyError) as exc:
             t0_source = None
             errors.append(f"startpoint invalid: {exc}")
-        if t0_source is not None:
+        if t0_source is not None and not (frozen_run_state is not None and isolated_clean):
             if not t0_source.exists():
                 errors.append(f"startpoint path not found: {t0_source}")
             else:
@@ -3861,22 +3904,24 @@ def run_turn0_smoke(args):
         for role, docker in (("primary", primary), ("borrow", borrowed)):
             name = "rsi-turn0-" + role + "-" + uuid4().hex[:12]
             start = time.monotonic()
-            if role == "primary":
-                container = docker.create(name, command, work=root / "work", scratch=root / role,
-                                          sockets=root / "sockets", public=mounts, assets={}, limits=limits)
-            else:
-                container = borrower._create_ephemeral_container(
-                    docker, host=args.worker, container_name=name, command=command,
-                    scratch=root / role, card=None, timeout_sec=90,
-                )
             try:
+                if role == "primary":
+                    container = docker.create(name, command, work=root / "work", scratch=root / role,
+                                              sockets=root / "sockets", public=mounts, assets={}, limits=limits)
+                else:
+                    container = borrower._create_ephemeral_container(
+                        docker, host=args.worker, container_name=name, command=command,
+                        scratch=root / role, card=None, timeout_sec=90,
+                    )
                 finished = docker.read(("docker", "start", "-a", container), timeout=95)
                 if finished.returncode or not finished.stdout.strip():
                     raise RuntimeError(f"Turn-0 {role} container failed before returning an environment receipt")
                 receipt = json.loads(finished.stdout.strip().splitlines()[-1])
                 results[role] = {**receipt, "wall_sec": round(time.monotonic() - start, 3)}
             finally:
-                docker.call("rm", "-f", container)
+                removed, detail = remove_container_fail_closed(docker, name)
+                if not removed:
+                    raise RuntimeError(f"Turn-0 {role} container cleanup unverified ({name}): {detail}")
     return {"worker": args.worker, "image_id": image_id, "gpu_devices_requested": 0,
             "ok": all(receipt["ok"] for receipt in results.values()), "roles": results}
 
@@ -3910,6 +3955,8 @@ def build_parser():
                         help="Run full read-only preflight validation and print sanitized JSON (no container/GPU/disk mutations)")
     parser.add_argument("--turn0-smoke", action="store_true",
                         help="With --preflight-only, probe the declared Type C runtime in two disposable CPU containers")
+    parser.add_argument("--check-resume-ruler", type=Path, metavar="RUN_DIR",
+                        help="Check the frozen evaluation ruler before handing off a resume")
     parser.add_argument("--task", choices=("traffic", "kaggle"), default="traffic")
     parser.add_argument("--mode", choices=("live", "replay"), default="replay")
     parser.add_argument("--run-dir", type=Path)
@@ -4183,6 +4230,15 @@ def main():
     parser, args = parse_and_validate_args()
     os.umask(0o077)
     try:
+        if args.check_resume_ruler:
+            try:
+                use_frozen_snapshot = check_resume_ruler(args.check_resume_ruler, args.state_root)
+            except (OSError, TypeError, ValueError, KeyError) as exc:
+                detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+                print(json.dumps({"ok": False, "error": detail}))
+                raise SystemExit(1) from None
+            print(json.dumps({"ok": True, "use_frozen_snapshot": use_frozen_snapshot}))
+            return
         if args.preflight_only:
             if getattr(args, "_profile_load_error", None):
                 out = {
@@ -4268,18 +4324,19 @@ def main():
                         os.environ["GEN2_FROZEN_SNAPSHOT_META"] = meta_file.read_text(encoding="utf-8")
                 elif args.resume and (snap_root / "scripts/gen2_run.py").is_file():
                     # Resume directly from the original frozen snapshot without overwriting it.
-                    meta_file = snap_root / "SNAPSHOT_META.json"
-                    meta = (
-                        json.loads(meta_file.read_text(encoding="utf-8"))
-                        if meta_file.is_file()
-                        else {"snapshot_path": str(snap_root), "reused_existing_snapshot": True}
-                    )
-                    env = snapshot_env(snap_root, meta)
-                    snap_script = snap_root / "scripts/gen2_run.py"
-                    forwarded_argv = _translate_argv_for_frozen_snapshot(sys.argv[1:], snap_script)
-                    sys.stdout.flush()
-                    sys.stderr.flush()
-                    os.execve(sys.executable, [sys.executable, "-B", str(snap_script), *forwarded_argv], env)
+                    if args.task != "kaggle" or check_resume_ruler(run_dir_resolved, args.state_root):
+                        meta_file = snap_root / "SNAPSHOT_META.json"
+                        meta = (
+                            json.loads(meta_file.read_text(encoding="utf-8"))
+                            if meta_file.is_file()
+                            else {"snapshot_path": str(snap_root), "reused_existing_snapshot": True}
+                        )
+                        env = snapshot_env(snap_root, meta)
+                        snap_script = snap_root / "scripts/gen2_run.py"
+                        forwarded_argv = _translate_argv_for_frozen_snapshot(sys.argv[1:], snap_script)
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                        os.execve(sys.executable, [sys.executable, "-B", str(snap_script), *forwarded_argv], env)
                 else:
                     meta = create_host_snapshot(REPO, args.run_dir)
                     snap_dir = Path(meta["snapshot_path"])
