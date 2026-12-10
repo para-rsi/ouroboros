@@ -285,6 +285,131 @@ class _SingleProviderChatGPTDRProxy:
             setattr(self._inner, name, value)
 
 
+def _validate_alt_worker_max_calls(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 20:
+        raise ValueError(f"alt_worker.max_calls_per_run must be an integer between 1 and 20, got {val!r}")
+    return val
+
+
+def _apply_kaggle_alt_worker_profile_default(profile: dict, raw_doc: dict | None = None) -> dict:
+    """For kaggle-live profiles with alt_worker.enabled=true and no explicit model, default to claude-opus-5-5."""
+    if not isinstance(profile, dict) or profile.get("line") != "kaggle-live":
+        return profile
+    alt = profile.get("alt_worker")
+    if not isinstance(alt, dict) or not alt.get("enabled"):
+        return profile
+    raw_alt: dict = {}
+    if isinstance(raw_doc, dict):
+        if isinstance(raw_doc.get("alt_worker"), dict):
+            raw_alt = raw_doc["alt_worker"]
+        elif isinstance(raw_doc.get("model_routing"), dict) and isinstance(raw_doc["model_routing"].get("alt_worker"), dict):
+            raw_alt = raw_doc["model_routing"]["alt_worker"]
+        explicit_model = str(raw_alt.get("model") or "").strip()
+        explicit_accepted = raw_alt.get("accepted_upstream_models")
+    else:
+        explicit_model = str(alt.get("model") or "").strip()
+        explicit_accepted = alt.get("accepted_upstream_models")
+    if not explicit_model and not explicit_accepted:
+        alt = dict(alt)
+        alt["model"] = KAGGLE_DEFAULT_ALT_WORKER_MODEL
+        alt["accepted_upstream_models"] = [KAGGLE_DEFAULT_ALT_WORKER_MODEL]
+        profile = dict(profile)
+        profile["alt_worker"] = alt
+    return profile
+
+
+def _validate_alt_worker_model_disjoint(alt_worker_route, *, primary_model=None, subagent_model=None) -> None:
+    """Prevent normal primary/subagent routing from colliding with director_only alt_worker model_gateways."""
+    if alt_worker_route is None:
+        return
+    alt_model = str(alt_worker_route.get("model") or "").strip()
+    if not alt_model:
+        return
+    if subagent_model and str(subagent_model).strip() == alt_model:
+        raise ValueError(
+            f"alt_worker_subagent_model_conflict: subagent_model {subagent_model!r} cannot share "
+            f"director_only alt_worker model {alt_model!r}; choose a different --subagent-model or "
+            f"--alt-worker-model, or disable alt_worker with --no-alt-worker"
+        )
+    if primary_model and str(primary_model).strip() == alt_model:
+        raise ValueError(
+            f"alt_worker_primary_model_conflict: primary model {primary_model!r} cannot share "
+            f"director_only alt_worker model {alt_model!r}"
+        )
+
+
+def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> list[str]:
+    """Translate or fail-closed guard new alt-worker CLI flags before execve into an older frozen snapshot."""
+    snap_text = snap_script.read_text(encoding="utf-8", errors="ignore")
+    has_enable_alt = "--enable-alt-worker" in snap_text
+    has_alt_worker = "--alt-worker" in snap_text
+    has_alt_model = "--alt-worker-model" in snap_text
+    has_alt_max_calls = "--alt-worker-max-calls" in snap_text
+    has_alt_key_file = "--alt-worker-key-file" in snap_text
+    disabling_alt = "--no-alt-worker" in argv
+    flag_support = {
+        "--alt-worker-model": has_alt_model,
+        "--alt-worker-max-calls": has_alt_max_calls,
+        "--alt-worker-key-file": has_alt_key_file,
+    }
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--enable-alt-worker":
+            if has_enable_alt:
+                out.append(tok)
+            elif has_alt_worker:
+                out.append("--alt-worker")
+            else:
+                raise ValueError(
+                    "frozen_snapshot_unsupported_alt_worker: frozen run snapshot does not support --enable-alt-worker / --alt-worker"
+                )
+            i += 1
+            continue
+        if tok == "--alt-worker":
+            if not has_alt_worker:
+                raise ValueError(
+                    "frozen_snapshot_unsupported_alt_worker: frozen run snapshot does not support --alt-worker"
+                )
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "--no-alt-worker":
+            if has_alt_worker:
+                out.append(tok)
+            i += 1
+            continue
+        matched_flag = None
+        has_inline_val = False
+        for flag in flag_support:
+            if tok == flag:
+                matched_flag = flag
+                break
+            if tok.startswith(flag + "="):
+                matched_flag = flag
+                has_inline_val = True
+                break
+        if matched_flag is not None:
+            if flag_support[matched_flag]:
+                out.append(tok)
+                if not has_inline_val and i + 1 < len(argv):
+                    out.append(argv[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            elif disabling_alt:
+                i += 1 if has_inline_val else 2
+            else:
+                raise ValueError(
+                    f"frozen_snapshot_unsupported_alt_worker_flag: frozen run snapshot does not support {matched_flag}"
+                )
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _enforce_locked_alt_worker_cfg(cfg: dict, *, check_key_dir: bool = True) -> dict:
     """Fail-closed enforcement of locked Phanthy 8789 alt-worker configuration."""
     out = dict(cfg or {})
@@ -958,9 +1083,10 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         fetch_resolved = {"enabled": any_live_net, "max_calls_per_run": 60 if any_live_net else 0, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
         paper_resolved = {"enabled": any_live_net, "max_calls_per_run": 40 if any_live_net else 0, "timeout_sec": 25.0}
 
-    # 4c. Director-only heterogeneous alt-worker (free Phanthy 8789 claude-opus-5-5 default, strictly locked to Phanthy 8789)
+    # 4c. Director-only heterogeneous alt-worker (Phanthy 8789 Pro half-credit claude-opus-5-5 default, strictly locked to Phanthy 8789)
     if profile is not None:
-        raw_alt = _enforce_locked_alt_worker_cfg(dict(profile.get("alt_worker") or {}), check_key_dir=True)
+        eff_profile = _apply_kaggle_alt_worker_profile_default(profile)
+        raw_alt = _enforce_locked_alt_worker_cfg(dict(eff_profile.get("alt_worker") or {}), check_key_dir=True)
         alt_resolved = {
             **raw_alt,
             "enabled": bool(raw_alt.get("enabled", False) and args.mode == "live" and not is_research_line),
@@ -982,7 +1108,13 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             and not is_research_line
             and (alt_flag is True or (alt_flag is None and Path(alt_key_file).expanduser().is_file()))
         )
-        alt_model = str(getattr(args, "alt_worker_model", KAGGLE_DEFAULT_ALT_WORKER_MODEL) or KAGGLE_DEFAULT_ALT_WORKER_MODEL).strip()
+        explicit_alt_model = getattr(args, "alt_worker_model", None)
+        default_alt_model = KAGGLE_DEFAULT_ALT_WORKER_MODEL if alt_enabled else DEFAULT_ALT_WORKER_MODEL
+        alt_model = str(explicit_alt_model or default_alt_model).strip()
+        raw_alt_max_calls = getattr(args, "alt_worker_max_calls", DEFAULT_ALT_WORKER_MAX_CALLS)
+        alt_max_calls = _validate_alt_worker_max_calls(
+            DEFAULT_ALT_WORKER_MAX_CALLS if raw_alt_max_calls is None else raw_alt_max_calls
+        )
         alt_resolved = _enforce_locked_alt_worker_cfg(
             {
                 "enabled": alt_enabled,
@@ -1000,7 +1132,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
                 "context_window": 1000000,
                 "max_output_tokens": 16384,
                 "effort": "high",
-                "max_calls_per_run": int(getattr(args, "alt_worker_max_calls", DEFAULT_ALT_WORKER_MAX_CALLS)),
+                "max_calls_per_run": alt_max_calls,
                 "max_concurrent_calls": DEFAULT_ALT_WORKER_MAX_CONCURRENT,
                 "max_turns_per_session": DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION,
                 "min_remaining_total_credits": DEFAULT_ALT_WORKER_MIN_CREDITS,
@@ -1490,6 +1622,11 @@ def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=No
             endpoint=subagent_route["endpoint"],
         )
     if alt_worker_route is not None:
+        _validate_alt_worker_model_disjoint(
+            alt_worker_route,
+            primary_model=(config.get("pricing") or {}).get("model") if isinstance(config, dict) else None,
+            subagent_model=subagent_route["model"] if subagent_route is not None else getattr(args, "subagent_model", None),
+        )
         try:
             alt_key = read_single_line_key_file(alt_worker_route["key_file"])
             alt_transport = GatewayTransport(
@@ -1833,6 +1970,10 @@ def resolve_alt_worker_route(controls, *, run_id=None, warnings=None):
         cache_write_per_million="0",
         accepted_models=accepted,
     )
+    raw_max_calls = alt_cfg.get("max_calls_per_run", DEFAULT_ALT_WORKER_MAX_CALLS)
+    max_calls_per_run = _validate_alt_worker_max_calls(
+        DEFAULT_ALT_WORKER_MAX_CALLS if raw_max_calls is None else raw_max_calls
+    )
     return {
         "enabled": True,
         "name": str(alt_cfg.get("name") or "alt-worker"),
@@ -1848,7 +1989,7 @@ def resolve_alt_worker_route(controls, *, run_id=None, warnings=None):
         "pricing": pricing,
         "account": f"alt-worker-gw:{run_id or 'run'}",
         "account_max_cost_usd": "0",
-        "max_calls_per_run": int(alt_cfg.get("max_calls_per_run") or DEFAULT_ALT_WORKER_MAX_CALLS),
+        "max_calls_per_run": max_calls_per_run,
         "max_concurrent_calls": int(alt_cfg.get("max_concurrent_calls") or DEFAULT_ALT_WORKER_MAX_CONCURRENT),
         "max_turns_per_session": int(alt_cfg.get("max_turns_per_session") or DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION),
         "min_remaining_total_credits": int(alt_cfg.get("min_remaining_total_credits", DEFAULT_ALT_WORKER_MIN_CREDITS)),
@@ -1970,11 +2111,26 @@ def _resolve_type_c_require_baseline_sources(type_c_cfg: dict | None, *, frozen_
 
 
 def _compare_resume_launch_policy(frozen_lp: dict, candidate_policy: dict) -> None:
-    """Compare frozen and candidate launch policies, treating legacy runs missing type_c_require_baseline_sources as strict True."""
+    """Compare frozen and candidate launch policies, keeping legacy disabled-alt-worker and Type C defaults compatible."""
     frozen_for_cmp = frozen_lp
+    candidate_for_cmp = candidate_policy
     if "type_c_require_baseline_sources" in candidate_policy and "type_c_require_baseline_sources" not in frozen_lp:
         frozen_for_cmp = {**frozen_lp, "type_c_require_baseline_sources": True}
-    validate_resume_policy(frozen_for_cmp, candidate_policy)
+    frozen_alt = frozen_for_cmp.get("alt_worker")
+    cand_alt = candidate_for_cmp.get("alt_worker")
+    if (
+        isinstance(frozen_alt, dict)
+        and isinstance(cand_alt, dict)
+        and frozen_alt.get("enabled") is False
+        and cand_alt.get("enabled") is False
+    ):
+        norm_alt = dict(cand_alt)
+        if "model" in frozen_alt:
+            norm_alt["model"] = frozen_alt["model"]
+        if "accepted_upstream_models" in frozen_alt:
+            norm_alt["accepted_upstream_models"] = frozen_alt["accepted_upstream_models"]
+        candidate_for_cmp = {**candidate_for_cmp, "alt_worker": norm_alt}
+    validate_resume_policy(frozen_for_cmp, candidate_for_cmp)
 
 
 def build_launch_policy(
@@ -2407,6 +2563,12 @@ def _run_impl(args, *, stop_event: Event):
             has_platform = False
         alt_worker_warnings: list[str] = []
         alt_worker_route = resolve_alt_worker_route(controls, run_id=run.name, warnings=alt_worker_warnings)
+        if alt_worker_route is not None:
+            _validate_alt_worker_model_disjoint(
+                alt_worker_route,
+                primary_model=model.get("model") if isinstance(model, dict) else None,
+                subagent_model=subagent_model,
+            )
         if alt_worker_route is None and (controls.get("alt_worker") or {}).get("enabled"):
             controls["alt_worker"] = {
                 **controls["alt_worker"],
@@ -3277,6 +3439,15 @@ def preflight_only(args, *, clock=time.time) -> dict:
     alt_worker_route = resolve_alt_worker_route(
         controls, run_id=Path(args.run_dir).name if args.run_dir else "preflight", warnings=warnings,
     )
+    if alt_worker_route is not None:
+        try:
+            _validate_alt_worker_model_disjoint(
+                alt_worker_route,
+                primary_model=model_doc.get("model") or getattr(args, "model", None),
+                subagent_model=subagent_model,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
     if alt_worker_route is None and (controls.get("alt_worker") or {}).get("enabled"):
         controls["alt_worker"] = {
             **controls["alt_worker"],
@@ -3632,8 +3803,8 @@ def build_parser():
                         help="Enable/disable Director-only heterogeneous advisor alt-worker (default: on in live mode, off in replay/research)")
     parser.add_argument("--enable-alt-worker", action="store_true", default=False,
                         help="Alias for --alt-worker: enable Director-only Phanthy 8789 heterogeneous advisor")
-    parser.add_argument("--alt-worker-model", choices=list(ALLOWED_ALT_WORKER_MODELS), default=KAGGLE_DEFAULT_ALT_WORKER_MODEL,
-                        help=f"Controlled Phanthy 8789 model ID for alt-worker (default: {KAGGLE_DEFAULT_ALT_WORKER_MODEL})")
+    parser.add_argument("--alt-worker-model", choices=list(ALLOWED_ALT_WORKER_MODELS), default=None,
+                        help=f"Controlled Phanthy 8789 model ID for alt-worker (default when enabled: {KAGGLE_DEFAULT_ALT_WORKER_MODEL})")
     parser.add_argument("--alt-worker-max-calls", type=int, default=DEFAULT_ALT_WORKER_MAX_CALLS,
                         help="Hard per-run call cap for alt-worker (default: 3)")
     parser.add_argument("--alt-worker-key-file", default=DEFAULT_ALT_WORKER_KEY_FILE,
@@ -3684,13 +3855,22 @@ def parse_and_validate_args(argv=None):
     args = parser.parse_args(argv)
     if args.profile is not None:
         try:
+            raw_profile_doc = json.loads(Path(args.profile).read_text(encoding="utf-8"))
             profile = load_profile(args.profile)
+            profile = _apply_kaggle_alt_worker_profile_default(profile, raw_profile_doc)
             apply_profile_to_args(args, profile)
         except (OSError, ValueError) as exc:
             if args.preflight_only:
                 args._profile_load_error = str(exc)
                 return parser, args
             parser.error(str(exc))
+    try:
+        _validate_alt_worker_max_calls(args.alt_worker_max_calls)
+    except ValueError as exc:
+        if args.preflight_only:
+            args._profile_load_error = str(exc)
+            return parser, args
+        parser.error(str(exc))
     if args.gpu_borrow_mode == "cpu_dynamic_borrow":
         if args.mode != "live":
             msg = "dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-mode cpu_dynamic_borrow requires --mode live"
@@ -3856,9 +4036,10 @@ def main():
                     )
                     env = snapshot_env(snap_root, meta)
                     snap_script = snap_root / "scripts/gen2_run.py"
+                    forwarded_argv = _translate_argv_for_frozen_snapshot(sys.argv[1:], snap_script)
                     sys.stdout.flush()
                     sys.stderr.flush()
-                    os.execve(sys.executable, [sys.executable, "-B", str(snap_script), *sys.argv[1:]], env)
+                    os.execve(sys.executable, [sys.executable, "-B", str(snap_script), *forwarded_argv], env)
                 else:
                     meta = create_host_snapshot(REPO, args.run_dir)
                     snap_dir = Path(meta["snapshot_path"])
