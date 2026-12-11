@@ -122,7 +122,7 @@ class LauncherManager(
         darvin_targets_manifest: Optional[Path] = None,
         trajectory_ops_dir: Path = Path("/mnt/disk1/zengzhitao/rsi-lab/trajectory-ops"),
         secrets_dir: Path = Path.home() / ".config/rsi-secrets",
-        ppt_secrets_dir: Path = Path.home() / ".config/ppt-darvin",
+        ppt_secrets_dir: Optional[Path] = None,
         dr_health_url: str = _DEFAULT_DR_HEALTH_URL,
         web_research_bin: Path = _DEFAULT_WEB_RESEARCH_BIN,
         dr_health_fetcher: Callable[[str, float], Dict[str, Any]] = _default_dr_health_fetcher,
@@ -170,7 +170,7 @@ class LauncherManager(
         )
         self.trajectory_ops_dir = Path(trajectory_ops_dir)
         self.secrets_dir = Path(secrets_dir)
-        self.ppt_secrets_dir = Path(ppt_secrets_dir)
+        self.ppt_secrets_dir = Path(ppt_secrets_dir) if ppt_secrets_dir is not None else None
         self.dr_health_url = dr_health_url
         self.web_research_bin = Path(web_research_bin)
         self._dr_health_fetcher = dr_health_fetcher

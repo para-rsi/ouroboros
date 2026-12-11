@@ -682,6 +682,24 @@ def _build_fixture_env(
     }
 
 
+def test_darvin_service_profile_uses_rsi_secrets_by_default(tmp_path: Path) -> None:
+    secrets = tmp_path / ".config" / "rsi-secrets"
+    legacy = secrets.with_name("ppt-darvin")
+    secrets.mkdir(parents=True)
+    legacy.mkdir()
+    (secrets / "darvin-service.env").write_text("PPT_AGENT_BASE_URL=http://localhost\n", encoding="utf-8")
+    (legacy / "service.env").write_text("PPT_AGENT_BASE_URL=http://localhost\n", encoding="utf-8")
+
+    launcher = LauncherManager(jobs_path=None, secrets_dir=secrets)
+    assert launcher.ppt_secrets_dir is None
+    profiles = launcher._discover_env_profiles()
+    assert set(profiles) == {"darvin-service"}
+    assert profiles["darvin-service"]["roles"] == ["service"]
+
+    launcher = LauncherManager(jobs_path=None, secrets_dir=secrets, ppt_secrets_dir=legacy)
+    assert set(launcher._discover_env_profiles()) == {"darvin-service", "ppt-darvin-service"}
+
+
 def test_catalog_enforces_dev_brief_redline_resumable_eligibility_and_image_profiles(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
     cat = fx["mgr"].get_catalog(machines=fx["machines"], cockpit_available=True, gen2_runs=fx["gen2_runs"])

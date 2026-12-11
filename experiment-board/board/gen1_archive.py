@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from board.anomalies import detect_anomalies
+from board.config import DEFAULT_GEN1_ARCHIVE_PATH as DEFAULT_ARCHIVE_PATH
 from board.discovery import DiscoveredRun, SystemdUnitInfo, discover_disk_runs, discover_runs, discover_systemd_runs
 from board.parser import parse_run_summary
 
 SCHEMA_VERSION = "rsi-gen1-archive-v1"
-DEFAULT_ARCHIVE_PATH = Path(__file__).resolve().parent.parent / "archive" / "gen1_runs_snapshot.json"
 
 
 def _finite_float(val: Any) -> Optional[float]:

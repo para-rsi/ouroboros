@@ -311,7 +311,7 @@ class LauncherRegistryMixin:
         """Discover whitelisted `.env` profiles by safe ID and variable-name role (never reads/returns secret values)."""
         profiles: Dict[str, Dict[str, Any]] = {}
         for root, group in ((self.secrets_dir, "rsi-secrets"), (self.ppt_secrets_dir, "ppt-darvin")):
-            if not root.is_dir():
+            if root is None or not root.is_dir():
                 continue
             for p in sorted(root.glob("*.env")):
                 resolved = _safe_resolve_under(p, [root], expect="file")

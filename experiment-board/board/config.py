@@ -12,7 +12,9 @@ from typing import List, Optional
 
 DEFAULT_SCAN_ROOTS = ["/mnt/disk3/zengzhitao", "/mnt/zt/disk4"]
 DEFAULT_GEN2_ROOTS = ["/mnt/zt/disk4"]
-DEFAULT_EGGUO_REGISTRY_PATH = Path(__file__).resolve().parent.parent / "archive" / "BASELINE_REGISTRY.json"
+DEFAULT_RUNTIME_SNAPSHOTS_DIR = Path("/mnt/zt/disk4/archives/board-runtime-snapshots")
+DEFAULT_EGGUO_REGISTRY_PATH = DEFAULT_RUNTIME_SNAPSHOTS_DIR / "BASELINE_REGISTRY.json"
+DEFAULT_GEN1_ARCHIVE_PATH = DEFAULT_RUNTIME_SNAPSHOTS_DIR / "gen1_runs_snapshot.json"
 DEFAULT_DARVIN_RUNS_DIRS = ["/mnt/disk3/zengzhitao/darvin-rsi", "/mnt/zt/disk4/darvin-rsi"]
 DEFAULT_RUN_SUMMARY_ENV_PATH = Path("/home/zengzhitao/.config/rsi-secrets/rsi-lab-kaggle-provider.env")
 
@@ -323,8 +325,7 @@ class BoardConfig:
             else:
                 gen1_archive_path = Path(norm_arch).expanduser()
         else:
-            default_arch = Path(__file__).resolve().parent.parent / "archive" / "gen1_runs_snapshot.json"
-            gen1_archive_path = default_arch if default_arch.is_file() else None
+            gen1_archive_path = DEFAULT_GEN1_ARCHIVE_PATH if DEFAULT_GEN1_ARCHIVE_PATH.is_file() else None
         return cls(
             host=os.environ.get("RSI_BOARD_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_parse_int(os.environ.get("RSI_BOARD_PORT"), 24020),

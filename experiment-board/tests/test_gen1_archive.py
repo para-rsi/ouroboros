@@ -183,7 +183,12 @@ def test_export_load_and_store_serves_frozen_gen1_without_scanning(tmp_path: Pat
 
 def test_config_from_env_archive_overrides_and_gen2_skip_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     custom_arch = tmp_path / "custom.json"
+    monkeypatch.delenv("RSI_BOARD_GEN1_ARCHIVE_PATH", raising=False)
+    monkeypatch.setattr("board.config.DEFAULT_GEN1_ARCHIVE_PATH", custom_arch)
+    assert BoardConfig.from_env().gen1_archive_path is None
+
     custom_arch.write_text("{}", encoding="utf-8")
+    assert BoardConfig.from_env().gen1_archive_path == custom_arch
 
     monkeypatch.setenv("RSI_BOARD_GEN1_ARCHIVE_PATH", str(custom_arch))
     assert BoardConfig.from_env().gen1_archive_path == custom_arch
