@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import ipaddress
 import json
 from pathlib import Path
@@ -46,6 +47,7 @@ from integrations.gen2_thin.profile import (
 )
 from integrations.gen2_thin.service import Host
 from scripts import gen2_run
+from test_gen2_thin_ops import fixture_task
 
 
 def _base_kaggle_profile(**overrides) -> dict:
@@ -336,6 +338,130 @@ def test_egress_disabled_by_default_no_socket_in_launch_controls():
     controls = gen2_run.resolve_launch_controls(args)
     assert controls["network_research"]["l2_egress"]["enabled"] is False
     assert controls["network_research"]["l2_egress"]["socket_created"] is False
+
+
+@pytest.fixture
+def live_kaggle_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr("integrations.gen2_ops.control_plane.current_host", lambda: "gpu16")
+    binding = fixture_task(tmp_path)
+    binding.root.chmod(0o700)
+    budget = gen2_run.fixture_budget()
+    contract = {
+        **asdict(binding.task), "online_tools": ["web_search"], "auth_mode": "subscription",
+        "pi_api": "openai-responses", "env_root": str(gen2_run.LOCAL / "item256-test-env"),
+        "model_budget": budget, "model": budget["pricing"]["model"],
+        "context_window": budget["pricing"]["context_window"],
+    }
+    contract_path = tmp_path / "contract.json"
+    rules_path = tmp_path / "rules.md"
+    platform_path = tmp_path / "platform.json"
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    rules_path.write_text("# Fixture competition rules\n", encoding="utf-8")
+    platform_path.write_text(json.dumps({"allowed_accounts": ["approved-test"], "allow_test_account_final": True}), encoding="utf-8")
+    for path in (contract_path, rules_path, platform_path):
+        path.chmod(0o600)
+
+    profile = _base_kaggle_profile(
+        target={"competition_or_board": "contest", "contract_path": str(contract_path),
+                "platform_config_path": str(platform_path), "rules_path": str(rules_path)},
+        startpoint={"mode": "warm", "isolate_cache": False},
+        model_routing={"model": contract["model"]},
+        network_research={"l1_search": {"enabled": False}, "l2_egress": {"enabled": False}},
+        submission={"enabled": False, "accounts": []},
+        alt_worker={"enabled": False},
+    )
+    argv = [
+        "--task", "kaggle", "--mode", "live", "--kaggle-contract", str(contract_path),
+        "--rules", str(rules_path), "--auth-mode", "subscription", "--disable-dr", "--no-alt-worker",
+        "--run-dir", str(tmp_path / "never-created-run"),
+    ]
+    return profile, argv
+
+
+def test_live_cli_requires_both_network_controls_before_preflight_or_launch(live_kaggle_launch, monkeypatch, capsys):
+    _, argv = live_kaggle_launch
+    _, args = gen2_run.parse_and_validate_args([*argv, "--preflight-only"])
+    out = gen2_run.preflight_only(args)
+    assert out["ok"] is False
+    assert any("--search-env-file" in error and "24020" in error for error in out["errors"])
+    assert any("--egress-allow-public" in error and "24020" in error for error in out["errors"])
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("live launch reached snapshot creation")
+
+    monkeypatch.setattr(gen2_run, "create_host_snapshot", unexpected_snapshot)
+    monkeypatch.setattr(sys, "argv", ["gen2_run.py", *argv, "--frozen-snapshot"])
+    with pytest.raises(SystemExit) as exc:
+        gen2_run.main()
+    assert exc.value.code == 1
+    assert "--disable-egress" in capsys.readouterr().err
+    assert not args.run_dir.exists()
+
+
+def test_live_cli_can_explicitly_disable_search_and_egress(live_kaggle_launch):
+    _, argv = live_kaggle_launch
+    _, args = gen2_run.parse_and_validate_args([*argv, "--disable-search", "--disable-egress", "--preflight-only"])
+    out = gen2_run.preflight_only(args)
+    assert out["ok"] is True, out["errors"]
+    network = out["resolved_policy"]["network_research"]
+    assert network["l1_search"]["effective_enabled"] is False
+    assert network["l2_egress"]["enabled"] is False
+
+
+def test_live_profile_requires_search_env_file_when_enabled(live_kaggle_launch, tmp_path):
+    profile, _ = live_kaggle_launch
+    profile["network_research"]["l1_search"] = {"enabled": True}
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    _, args = gen2_run.parse_and_validate_args(["--profile", str(path), "--preflight-only"])
+    out = gen2_run.preflight_only(args)
+    assert out["ok"] is False
+    assert any("search_env_file is missing" in error for error in out["errors"])
+
+
+def test_profile_asset_policy_uses_cli_validation_and_frozen_contents(live_kaggle_launch, tmp_path):
+    profile, _ = live_kaggle_launch
+    policy_path = tmp_path / "asset_policy.json"
+    profile["asset_policy"] = str(policy_path)
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    _, args = gen2_run.parse_and_validate_args(["--profile", str(profile_path), "--preflight-only"])
+    assert args.asset_policy == policy_path
+    missing = gen2_run.preflight_only(args)
+    assert not missing["ok"] and "asset_policy invalid" in missing["errors"][0]
+
+    contents = {"approved": {}, "denied": ["unapproved-fixture"]}
+    policy_path.write_text(json.dumps(contents), encoding="utf-8")
+    policy_path.chmod(0o644)
+    public = gen2_run.preflight_only(args)
+    assert not public["ok"] and "private_env_file_unavailable" in public["errors"][0]
+
+    policy_path.chmod(0o600)
+    out = gen2_run.preflight_only(args)
+    assert out["ok"] is True, out["errors"]
+    receipt = gen2_run.frozen_policy(args, tmp_path, resume=False, resolved_vision=False)
+    assert out["resolved_policy"]["asset_policy"] == receipt["asset_policy"] == {
+        "enabled": True, "asset_policy_path": str(policy_path),
+    }
+    assert receipt["assets"] == contents
+
+
+def test_profile_final_override_keeps_mid_authorized(live_kaggle_launch, tmp_path):
+    profile, _ = live_kaggle_launch
+    profile["submission"].update(enabled=True, accounts=["approved-test"])
+    path = tmp_path / "profile.json"
+
+    def preflight_platform():
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        _, args = gen2_run.parse_and_validate_args(["--profile", str(path), "--preflight-only"])
+        out = gen2_run.preflight_only(args)
+        assert out["ok"] is True, out["errors"]
+        return out["resolved_policy"]["platform_policy"]
+
+    assert preflight_platform()["final_allowed"] is True
+    profile["submission"]["allow_test_account_final"] = False
+    policy = preflight_platform()
+    assert policy["mid_allowed"] is True and policy["final_allowed"] is False
 
 
 # ==============================================================================

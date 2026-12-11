@@ -257,6 +257,7 @@ def test_real_enveda_mqc_10p_v3_preflight_with_opus55_alt_worker(tmp_path: Path)
         "--task", "kaggle",
         "--mode", "live",
         "--auth-mode", "subscription",
+        "--disable-search", "--disable-egress",
         "--subagent-upstream", "gateway",
         "--subagent-gateway-env", str(gw_env),
         "--kaggle-contract", str(task_dir / "kaggle_contract.json"),

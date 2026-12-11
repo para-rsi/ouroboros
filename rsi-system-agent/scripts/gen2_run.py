@@ -511,6 +511,10 @@ def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> l
                 out.append(tok)
             i += 1
             continue
+        if tok in ("--disable-search", "--disable-egress") and tok not in snap_text:
+            # These controls already defaulted to off in bare CLI invocations of older snapshots.
+            i += 1
+            continue
         matched_flag = None
         has_inline_val = False
         for flag in flag_support:
@@ -774,6 +778,11 @@ def _build_platform_policy(
     }
 
 
+def _apply_final_submission_override(platform_config: dict, submission: dict) -> None:
+    if submission.get("allow_test_account_final") is False:
+        platform_config["allow_test_account_final"] = False
+
+
 def render_run_opening(
     *,
     rules,
@@ -885,6 +894,8 @@ def apply_profile_to_args(args, profile: dict):
         args.competition_deadline_utc = target["competition_deadline_utc"]
     if target.get("final_slots") is not None:
         args.final_slots = target["final_slots"]
+    if profile.get("asset_policy") is not None:
+        args.asset_policy = Path(profile["asset_policy"])
 
     if profile.get("state_root") and args.state_root == STATE:
         args.state_root = Path(profile["state_root"])
@@ -1323,6 +1334,15 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         else {"auto_u_local": True, "update_tree_if_uncontested": True, "notify_on_complete": True}
     )
 
+    asset_path = getattr(args, "asset_policy", None)
+    assets = {}
+    if asset_path is not None:
+        try:
+            asset_path = private_file(asset_path)
+            assets = read_object(asset_path, "asset policy")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"asset_policy invalid: {asset_path}: {exc}") from None
+
     return {
         "startpoint": sp,
         "effective_tree_writeback": effective_tree_writeback,
@@ -1337,7 +1357,45 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         "public_research_allowed": public_research_allowed,
         "submission": sub_resolved,
         "post_run": post_run,
+        "asset_policy": {"enabled": asset_path is not None, "asset_policy_path": str(asset_path) if asset_path else None},
+        "assets": assets,
     }
+
+
+def _live_network_errors(args, network_research: dict) -> list[str]:
+    if args.mode != "live":
+        return []
+
+    l1 = network_research["l1_search"]
+    l2 = network_research["l2_egress"]
+    errors = []
+    if getattr(args, "_profile", None) is not None:
+        if l1["enabled"] and not l1["effective_enabled"]:
+            if not l1["contract_allows_web_search"]:
+                reason = "the contract does not authorize web_search"
+            elif not l1["search_env_file"]:
+                reason = "search_env_file is missing"
+            else:
+                reason = "max_calls_per_run must be positive"
+            errors.append(f"L1 search: {reason}; fix network_research.l1_search or set enabled=false in the profile")
+    elif l1["contract_allows_web_search"]:
+        prefer_profile = "Prefer --profile or the 24020 launcher."
+        if not l1["effective_enabled"] and not getattr(args, "disable_search", False):
+            errors.append(f"L1 search: provide --search-env-file or explicitly set --disable-search. {prefer_profile}")
+        if not l2["enabled"] and not getattr(args, "disable_egress", False):
+            errors.append(f"L2 egress: provide --egress-allow-public or --egress-policy, or explicitly set --disable-egress. {prefer_profile}")
+
+    if l1["effective_enabled"] and not Path(l1["search_env_file"]).is_file():
+        errors.append(f"L1 search: search_env_file not found: {l1['search_env_file']}")
+    return errors
+
+
+def _require_live_network(args, task) -> None:
+    if args.mode == "live":
+        controls = resolve_launch_controls(args, task=task)
+        errors = _live_network_errors(args, controls["network_research"])
+        if errors:
+            raise ValueError("\n".join(errors))
 
 
 def _apply_account_order_to_task_dict(
@@ -1696,6 +1754,7 @@ def setup(args, run, private, box, *, existing=None):
         if judge_config.get(name):
             local_private(judge_config[name])
     controls_pre = resolve_launch_controls(args, task=KaggleTask(**raw_contract))
+    _apply_final_submission_override(judge_config, controls_pre["submission"])
     ordered_accounts = controls_pre["submission"]["accounts"]
     if controls_pre["submission"]["effective_enabled"] and not args.platform_config:
         raise ValueError("platform_config is required when submission is enabled")
@@ -2288,6 +2347,9 @@ def _compare_resume_launch_policy(frozen_lp: dict, candidate_policy: dict) -> No
     """Compare frozen and candidate launch policies, keeping legacy disabled-alt-worker and Type C defaults compatible."""
     frozen_for_cmp = frozen_lp
     candidate_for_cmp = candidate_policy
+    if "asset_policy" in candidate_policy and "asset_policy" not in frozen_lp:
+        # Older receipts already freeze the asset policy contents in `assets`.
+        candidate_for_cmp = {k: v for k, v in candidate_policy.items() if k != "asset_policy"}
     if "type_c_require_baseline_sources" in candidate_policy and "type_c_require_baseline_sources" not in frozen_lp:
         frozen_for_cmp = {**frozen_lp, "type_c_require_baseline_sources": True}
     frozen_alt = frozen_for_cmp.get("alt_worker")
@@ -2335,7 +2397,6 @@ def build_launch_policy(
         }
     else:
         domains = {}
-    assets = read_object(private_file(args.asset_policy), "frozen assets") if getattr(args, "asset_policy", None) else {}
     policy = {
         "schema_version": PROFILE_SCHEMA_VERSION if getattr(args, "_profile", None) else "gen2-launch-policy/v1",
         "line": "kaggle-live" if getattr(args, "_profile", None) else args.task,
@@ -2354,7 +2415,8 @@ def build_launch_policy(
         "quota_policy": args.quota_policy,
         "quota_limit": args.quota_limit,
         "egress": domains,
-        "assets": assets,
+        "assets": ctrl["assets"],
+        "asset_policy": ctrl["asset_policy"],
         "preload_assets": list(args.preload_asset or ()),
         "skills": [str(Path(p).resolve()) for p in resolved_skills],
         "default_skills": not bool(args.no_default_skills),
@@ -2655,14 +2717,15 @@ def run(args):
 
 
 def _run_impl(args, *, stop_event: Event):
-    run, work, private = run_paths(args.run_dir, args.state_root)
     is_cpu_dynamic_borrow = getattr(args, "gpu_borrow_mode", "dedicated") == "cpu_dynamic_borrow"
     pre_gpu = False if is_cpu_dynamic_borrow else bool(args.gpu or args.task == "kaggle" or (args.gpus or 0) > 1 or args.gpu_indices)
     if args.task == "kaggle" and getattr(args, "kaggle_contract", None):
-        base_pre_contract = KaggleTask(**load_contract(private_file(args.kaggle_contract))).gpu_contract
-        pre_contract = _resolve_gpu_contract(base_pre_contract, args)
+        task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
+        _require_live_network(args, task)
+        pre_contract = _resolve_gpu_contract(task.gpu_contract, args)
     else:
         pre_contract = _resolve_gpu_contract(None, args)
+    run, work, private = run_paths(args.run_dir, args.state_root)
     ledger = GpuLedger()
     args.worker = resolve_worker(args.worker, contract=pre_contract, gpu=pre_gpu, ledger=ledger)
     image_name = args.image or IMAGE_PROFILES[args.image_profile]
@@ -2977,6 +3040,7 @@ def _run_impl(args, *, stop_event: Event):
             "has_dr": has_dr,
             "has_egress": has_egress,
             "egress_allow_public": egress_allow_public,
+            "asset_policy": {"enabled": policy["asset_policy"]["enabled"]},
             "alt_worker_enabled": bool(alt_worker_route),
             "alt_worker_model": alt_worker_route["model"] if alt_worker_route else None,
             "alt_worker_max_calls": alt_worker_route["max_calls_per_run"] if alt_worker_route else None,
@@ -3396,6 +3460,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
     sp_ctrl = controls["startpoint"]
     nr_ctrl = controls["network_research"]
     sub_ctrl = controls["submission"]
+    errors.extend(_live_network_errors(args, nr_ctrl))
+    _apply_final_submission_override(judge_config, sub_ctrl)
     is_resume = bool(sp_ctrl["mode"] == "resume" or getattr(args, "resume", False))
 
     frozen_doc: dict | None = None
@@ -3583,15 +3649,6 @@ def preflight_only(args, *, clock=time.time) -> dict:
         except (ValueError, TypeError) as exc:
             errors.append(f"budget cap invalid: {exc}")
 
-    # Validate L1 search env file existence & contract online_tools authorization (read-only, zero key values emitted)
-    l1_ctrl = nr_ctrl["l1_search"]
-    if l1_ctrl["enabled"]:
-        if l1_ctrl.get("contract_allows_web_search") is False:
-            warnings.append("l1_search.enabled=true but frozen contract online_tools does not authorize web_search; L1 search forced OFF")
-        elif not l1_ctrl.get("search_env_file"):
-            warnings.append("l1_search.enabled=true but search_env_file is not set; L1 search will be inactive")
-        elif not Path(l1_ctrl["search_env_file"]).is_file():
-            errors.append(f"search_env_file not found: {l1_ctrl['search_env_file']}")
     # Validate gateway env files existence (read-only, zero key values emitted)
     if args.auth_mode == "gateway" and not getattr(args, "dry_run", False):
         if not args.gateway_env_file or not Path(args.gateway_env_file).is_file():
@@ -3689,7 +3746,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
         for raw in all_ext_sources
     )
 
-    has_search = bool(l1_ctrl["effective_enabled"])
+    has_search = bool(nr_ctrl["l1_search"]["effective_enabled"])
     has_egress = bool(nr_ctrl["l2_egress"]["enabled"])
     egress_allow_public = bool(nr_ctrl["l2_egress"].get("allow_public", False))
     has_dr = bool(nr_ctrl["l3_dr"]["effective_enabled"])
@@ -3826,17 +3883,18 @@ def preflight_only(args, *, clock=time.time) -> dict:
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
 
+    preflight_platform_policy = _build_platform_policy(
+        has_platform=has_platform,
+        task=task,
+        account_order=list(sub_ctrl["accounts"]) if has_platform else [],
+        allow_test_account_final=bool(judge_config.get("allow_test_account_final", False)),
+        research_end=research_end,
+        submission_end=submission_end,
+    )
+    resolved_policy["platform_policy"] = preflight_platform_policy
     if is_resume and frozen_opening_text is not None:
         opening_preview = frozen_opening_text
     else:
-        preflight_platform_policy = _build_platform_policy(
-            has_platform=has_platform,
-            task=task,
-            account_order=list(sub_ctrl["accounts"]) if has_platform else [],
-            allow_test_account_final=bool(judge_config.get("allow_test_account_final", False)) if isinstance(judge_config, dict) else False,
-            research_end=research_end,
-            submission_end=submission_end,
-        )
         opening_preview = render_run_opening(
             rules=rules,
             deadline=research_end,
@@ -4094,6 +4152,8 @@ def build_parser():
                         help="Explicit upstream HTTP(S) proxy URL for L2 egress gate (e.g. http://127.0.0.1:17891)")
     parser.add_argument("--asset-policy", type=Path)
     parser.add_argument("--search-env-file", type=Path)
+    parser.add_argument("--disable-search", action="store_true", help="Explicitly disable L1 search on a bare live CLI launch")
+    parser.add_argument("--disable-egress", action="store_true", help="Explicitly disable L2 egress on a bare live CLI launch")
     parser.add_argument("--rules", type=Path)
     parser.add_argument("--tree", type=Path)
     parser.add_argument("--tree-writeback", type=Path)
@@ -4134,6 +4194,12 @@ def parse_and_validate_args(argv=None):
                 return parser, args
             parser.error(str(exc))
     try:
+        if args.profile is not None and (args.disable_search or args.disable_egress):
+            raise ValueError("with --profile, set network_research.l1_search.enabled or l2_egress.enabled to false in the profile")
+        if args.disable_search and args.search_env_file is not None:
+            raise ValueError("--disable-search conflicts with --search-env-file")
+        if args.disable_egress and (args.egress_allow_public or args.egress_policy is not None):
+            raise ValueError("--disable-egress conflicts with --egress-allow-public / --egress-policy")
         _validate_alt_worker_max_calls(args.alt_worker_max_calls)
         _validate_gpu_borrow_max_concurrent_jobs(args.gpu_borrow_max_concurrent_jobs)
     except ValueError as exc:
@@ -4318,6 +4384,8 @@ def main():
                 or (args.frozen_snapshot is None and args.seconds >= 1800 and not args.dry_run)
             )
             if use_snapshot and os.environ.get("GEN2_FROZEN_SNAPSHOT_ACTIVE") != "1":
+                if args.task == "kaggle" and args.mode == "live" and args.kaggle_contract is not None:
+                    _require_live_network(args, KaggleTask(**load_contract(private_file(args.kaggle_contract))))
                 run_dir_resolved = Path(args.run_dir).resolve()
                 snap_root = run_dir_resolved / "_host_snapshot"
                 this_script = Path(__file__).resolve()

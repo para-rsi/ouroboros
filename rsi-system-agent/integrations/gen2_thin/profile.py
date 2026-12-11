@@ -125,6 +125,7 @@ _OPTIONAL_TOP_KEYS = frozenset({
     "state_root",
     "notes",
     "alt_worker",
+    "asset_policy",
 })
 _ALLOWED_TOP_KEYS = _REQUIRED_TOP_KEYS | _OPTIONAL_TOP_KEYS
 
@@ -279,6 +280,7 @@ _SUBMISSION_KEYS = frozenset({
     "enabled",
     "accounts",
     "allow_main_account_explicit_ack",
+    "allow_test_account_final",
     "platform_submissions_disabled",
     "platform_submissions_disabled_reason",
     "enable_platform",
@@ -1269,6 +1271,10 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         allow_main_account_explicit_ack=sub_ack,
         line=line,
     )
+    if raw_sub.get("allow_test_account_final") is not None:
+        submission["allow_test_account_final"] = _require_bool(
+            raw_sub["allow_test_account_final"], "submission.allow_test_account_final"
+        )
     if sub_disabled or sub_enable_platform is False:
         submission["effective_enabled"] = False
         submission["enabled"] = False
@@ -1300,6 +1306,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "run_dir": _opt_str(doc.get("run_dir"), "run_dir"),
         "state_root": _opt_str(doc.get("state_root"), "state_root"),
         "notes": _opt_str(doc.get("notes"), "notes"),
+        "asset_policy": _require_str(doc["asset_policy"], "asset_policy") if doc.get("asset_policy") is not None else None,
         "purity_tag": purity_tag,
         "warnings": profile_warnings,
         "target": target,
