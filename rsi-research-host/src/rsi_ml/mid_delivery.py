@@ -357,6 +357,16 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
     # Copy bundle payload except kernel metadata, workspace internals, and external read-only symlinks (recursively).
     bundle_root = bundle_dir.resolve()
     k_resolved = k_src.resolve()
+    max_companion_bytes = (settings or {}).get('max_companion_bytes')
+    copied_bytes = 0
+
+    def copy_payload(src, dest):
+        nonlocal copied_bytes
+        if max_companion_bytes is not None:
+            copied_bytes += Path(src).stat().st_size
+            if copied_bytes > max_companion_bytes:
+                raise ValueError('companion payload exceeds byte limit')
+        return shutil.copy2(src, dest)
 
     def _copytree_ignore(folder, names):
         base = Path(folder)
@@ -381,15 +391,20 @@ def _stage_dataset_and_kernel(item, settings, run_dir, owner):
                     continue
                 dest = upload / sub.name
                 if sub.is_dir():
-                    shutil.copytree(sub, dest, ignore=_copytree_ignore)
+                    shutil.copytree(sub, dest, ignore=_copytree_ignore, copy_function=copy_payload)
                 else:
-                    shutil.copy2(sub, dest)
+                    copy_payload(sub, dest)
             continue
         dest = upload / child.name
         if child.is_dir():
-            shutil.copytree(child, dest, ignore=_copytree_ignore)
+            shutil.copytree(child, dest, ignore=_copytree_ignore, copy_function=copy_payload)
         else:
-            shutil.copy2(child, dest)
+            copy_payload(child, dest)
+
+    for slot, original in (settings or {}).get('verified_originals', {}).items():
+        if Path(slot).name != slot or slot in ('.', '..') or (upload / slot).exists():
+            raise ValueError('verified original collides with a companion payload path')
+        shutil.copytree(original, upload / slot, copy_function=copy_payload)
 
     has_payload = any(upload.iterdir())
     code_src = k_src / code_name
