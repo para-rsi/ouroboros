@@ -14,6 +14,7 @@ DEFAULT_SCAN_ROOTS = ["/mnt/disk3/zengzhitao", "/mnt/zt/disk4"]
 DEFAULT_GEN2_ROOTS = ["/mnt/zt/disk4"]
 DEFAULT_EGGUO_REGISTRY_PATH = Path(__file__).resolve().parent.parent / "archive" / "BASELINE_REGISTRY.json"
 DEFAULT_DARVIN_RUNS_DIRS = ["/mnt/disk3/zengzhitao/darvin-rsi", "/mnt/zt/disk4/darvin-rsi"]
+DEFAULT_RUN_SUMMARY_ENV_PATH = Path("/home/zengzhitao/.config/rsi-secrets/rsi-lab-kaggle-provider.env")
 
 
 def _parse_roots(raw: str | None, default: Optional[List[str]] = None) -> List[str]:
@@ -212,9 +213,7 @@ class BoardConfig:
     summary_fallback_model: str = "deepseek-v4.1-flash-1017"
     run_summary_api_url: str = "http://172.28.4.3:4000/v1/chat/completions"
     run_summary_model: str = "qwen4-35b-a3b"
-    run_summary_env_path: Path = field(
-        default_factory=lambda: Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
-    )
+    run_summary_env_path: Path = DEFAULT_RUN_SUMMARY_ENV_PATH
     run_summary_timeout_seconds: float = 25.0
     live_kaggle_ttl_seconds: float = 1800.0
     active_kaggle_ttl_seconds: float = 600.0
@@ -373,7 +372,7 @@ class BoardConfig:
             run_summary_env_path=(
                 Path(os.environ["RSI_BOARD_RUN_SUMMARY_ENV_PATH"].strip()).expanduser()
                 if os.environ.get("RSI_BOARD_RUN_SUMMARY_ENV_PATH", "").strip()
-                else Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
+                else DEFAULT_RUN_SUMMARY_ENV_PATH
             ),
             stall_threshold_seconds=_parse_int(
                 os.environ.get("RSI_BOARD_STALL_SECONDS"), 1200

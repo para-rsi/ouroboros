@@ -8,7 +8,7 @@ Model routing:
 1. Primary: GPU03 local LAN LiteLLM gateway (`http://172.28.4.3:4000/v1/chat/completions`,
    direct LAN via `ProxyHandler({})`), model `qwen4-35b-a3b`, reading
    `KAGGLE_PHANROUTER_API_KEY` in memory from
-   `/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env`.
+   `/home/zengzhitao/.config/rsi-secrets/rsi-lab-kaggle-provider.env`.
 2. Automatic Fallback: local `http://127.0.0.1:8789/v1/chat/completions`
    (`ProxyHandler({})`), model `phanthy.com/deepseek-v4` (0-credit free tier,
    reading `~/.config/phanthy-local-api/api-key` in memory), then
@@ -35,11 +35,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.request import ProxyHandler, Request, build_opener
 
+from .config import DEFAULT_RUN_SUMMARY_ENV_PATH
+
 PROMPT_VERSION = "v1"
 
 DEFAULT_RUN_SUMMARY_URL = "http://172.28.4.3:4000/v1/chat/completions"
 DEFAULT_RUN_SUMMARY_MODEL = "qwen4-35b-a3b"
-DEFAULT_RUN_SUMMARY_ENV_PATH = Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
 DEFAULT_PHANTHY_API_URL = "http://127.0.0.1:8789/v1/chat/completions"
 DEFAULT_PHANTHY_KEY_PATH = Path.home() / ".config/phanthy-local-api/api-key"
 DEFAULT_FALLBACK_PRIMARY_MODEL = "phanthy.com/deepseek-v4"

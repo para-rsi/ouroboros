@@ -694,6 +694,21 @@ def test_catalog_enforces_dev_brief_redline_resumable_eligibility_and_image_prof
     assert "SUPER_SECRET_SUB_TOKEN" not in raw_json
 
 
+def test_catalog_ignores_archived_and_hidden_task_directories(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    active_task = fx["task_dir"]
+    contract = (active_task / "kaggle_contract.json").read_text(encoding="utf-8")
+    for name in ("_archived", ".hidden"):
+        excluded_task = active_task.parent / name
+        excluded_task.mkdir()
+        (excluded_task / "kaggle_contract.json").write_text(contract, encoding="utf-8")
+
+    catalog = fx["mgr"].get_catalog(machines=fx["machines"], cockpit_available=True)
+    target = next(t for t in catalog["targets"] if t["id"] == "kaggle:name-that-llm")
+    task_ids = [sp["id"] for sp in target["startpoints"] if sp["kind"] == "kaggle_task_contract"]
+    assert task_ids == [f"task:{active_task.name}"]
+
+
 def test_strict_type_validation_gpu_consistency_and_contract_locks(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
     mgr: LauncherManager = fx["mgr"]
