@@ -1,0 +1,30 @@
+ARG BASE
+FROM ${BASE}
+USER 0:0
+RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+        [ -f "$f" ] && sed -i -E 's#https?://(archive|security)\.ubuntu\.com/ubuntu#http://mirrors.aliyun.com/ubuntu#g' "$f" || true; \
+    done \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Proxy::mirrors.aliyun.com=DIRECT update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Proxy::mirrors.aliyun.com=DIRECT install -y --no-install-recommends \
+        tmux ripgrep fd-find jq git sqlite3 fonts-noto-cjk locales less vim-tiny zstd unzip rsync \
+    && (locale-gen en_US.UTF-8 || true) \
+    && (getent group 1001 >/dev/null || groupadd --gid 1001 agent) \
+    && (id -u 1001 >/dev/null 2>&1 || useradd --uid 1001 --gid 1001 --home-dir /state/home --shell /bin/bash agent) \
+    && mkdir -p /state /work /scratch /run/rsi /inputs /assets /catalog \
+    && ln -sfn /scratch/home /state/home \
+    && ([ -e /usr/local/bin/fd ] || ln -s /usr/bin/fdfind /usr/local/bin/fd) \
+    && git config --system user.name "RSI Agent" \
+    && git config --system user.email agent@rsi.local \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+COPY runtime/ /mnt/zt/
+COPY entrypoint /usr/local/bin/gen2-entrypoint
+COPY cli.py /usr/local/bin/rsi
+COPY egress_shim.py /usr/local/bin/rsi-egress-shim
+RUN chmod 0755 /usr/local/bin/gen2-entrypoint /usr/local/bin/rsi /usr/local/bin/rsi-egress-shim
+ENV GEN2_IMAGE_PROFILE=vllm HOME=/state/home TMPDIR=/scratch/tmp XDG_CACHE_HOME=/scratch/.cache \
+    TRITON_CACHE_DIR=/scratch/.triton TORCH_EXTENSIONS_DIR=/scratch/.torch_ext PIP_CACHE_DIR=/scratch/.pip \
+    LANG=en_US.UTF-8 PYTHONDONTWRITEBYTECODE=1
+USER 1001:1001
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/gen2-entrypoint"]
+CMD []

@@ -1,0 +1,43 @@
+name: RSI compatibility
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gen2-wheel-purity:
+    name: Gen 2 wheel purity and packaging compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: rsi-system-agent
+    steps:
+      - name: Checkout Agent repository
+        uses: actions/checkout@v4
+        with:
+          path: rsi-system-agent
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pure gen2_thin wheel build and isolated imports
+        run: python3 scripts/build_gen2_thin_wheel.py --output-dir "$RUNNER_TEMP/gen2-thin-compat"
+      - name: Run Gen 2 packaging and ops smoke tests
+        run: |
+          python -m pip install pytest
+          PYTHONPATH=.:integrations python -m pytest -q \
+            tests/test_gen2_thin_packaging.py \
+            tests/test_gen2_ops_help_bridge.py \
+            tests/test_gen2_ops_usage_accounting.py
+  required:
+    name: RSI compatibility
+    if: always()
+    needs: gen2-wheel-purity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Gen 2 compatibility check
+        env:
+          RESULT: ${{ needs.gen2-wheel-purity.result }}
+        run: test "$RESULT" = success

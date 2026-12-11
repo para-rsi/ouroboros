@@ -1,0 +1,18 @@
+{
+  "host": {
+    "repository": "https://github.com/zhitao-zeng/rsi-research-host.git",
+    "commit": "76da8f97a60ff6559f2835bcd8dbf56cafd3efbb",
+    "interpreter": "independent rsi-research-host/.venv/bin/python; explicit deployment binding"
+  },
+  "skills": {
+    "repository": "https://github.com/para-rsi/rsi-skills.git",
+    "commit": "7796603e865b1ba596779124a0f0c3a951eda9e1",
+    "submodule": "rsi-skills"
+  },
+  "default_skills": [
+    "rsi-agent",
+    "rsi-kaggle-ops"
+  ],
+  "research_policy": "same text as deployed closeout; experimental key-unknown paragraph not promoted",
+  "release_scope": "local version freeze; no remote push, PR merge or research efficacy claim"
+}

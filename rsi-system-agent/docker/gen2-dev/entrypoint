@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+mkdir -p /scratch/home /tmp /var/tmp "$TMPDIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$PIP_CACHE_DIR"
+if [ "${GEN2_MODEL_ONLY:-0}" = "1" ]; then
+    export PATH="/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
+    export PI_CODING_AGENT_DIR=/scratch/pi
+    export PI_OFFLINE=1
+    if [ -f /inputs/gen2/models.json ]; then
+        mkdir -p /scratch/pi
+        cp /inputs/gen2/models.json /scratch/pi/models.json
+    fi
+    if [ -f /inputs/gen2/settings.json ]; then
+        mkdir -p /scratch/pi
+        cp /inputs/gen2/settings.json /scratch/pi/settings.json
+    fi
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+    if [ -S /run/rsi/model.sock ] && [ "${RSI_MODEL_SHIM:-1}" = 1 ]; then
+        rsi-egress-shim model 17889 &
+    fi
+    exec "$@"
+fi
+if [ "${GEN2_IMAGE_PROFILE:-full}" = "vllm" ]; then
+    if [ ! -f /scratch/venv/.gen2-ready ]; then
+        /usr/bin/python3 -m venv --system-site-packages --without-pip /scratch/venv
+        touch /scratch/venv/.gen2-ready
+    fi
+else
+    if [ ! -f /scratch/venv/.gen2-ready ]; then
+        /python-env/bin/python -m venv /scratch/venv
+        site=$(/scratch/venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        printf '%s\n' /python-env/lib/python3.11/site-packages > "$site/gen2-runtime.pth"
+        touch /scratch/venv/.gen2-ready
+    fi
+    if [ -d /usr/local/cuda-12.9 ]; then
+        export CUDA_HOME=/usr/local/cuda-12.9
+        export PATH="$CUDA_HOME/bin:$PATH"
+    fi
+fi
+export PATH="/scratch/venv/bin:/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
+export VIRTUAL_ENV=/scratch/venv
+export PI_CODING_AGENT_DIR=/scratch/pi
+export PI_OFFLINE=1
+if [ -f /inputs/gen2/models.json ]; then
+    mkdir -p /scratch/pi
+    cp /inputs/gen2/models.json /scratch/pi/models.json
+fi
+if [ -f /inputs/gen2/settings.json ]; then
+    mkdir -p /scratch/pi
+    cp /inputs/gen2/settings.json /scratch/pi/settings.json
+fi
+if [ -d /inputs/gen2/agents ]; then
+    mkdir -p /scratch/pi/agents
+    cp -f /inputs/gen2/agents/*.md /scratch/pi/agents/ 2>/dev/null || true
+fi
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+if [ -S /run/rsi/egress.sock ]; then
+    rsi-egress-shim egress 17888 &
+    export HTTP_PROXY=http://127.0.0.1:17888 HTTPS_PROXY=http://127.0.0.1:17888 NO_PROXY=localhost,127.0.0.1
+    export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY no_proxy=$NO_PROXY
+fi
+if [ -S /run/rsi/model.sock ] && [ "${RSI_MODEL_SHIM:-1}" = 1 ]; then
+    rsi-egress-shim model 17889 &
+fi
+if [ -f /work/.gen2/extra-requirements.txt ] && [ -x /scratch/venv/bin/pip ]; then
+    if grep -qvE '^[[:space:]]*(#|$)' /work/.gen2/extra-requirements.txt; then
+        mkdir -p /work/.gen2
+        if [ -n "${HTTP_PROXY:-}" ]; then
+            PIP_CMD="/scratch/venv/bin/pip install --no-build-isolation --cache-dir $PIP_CACHE_DIR -r /work/.gen2/extra-requirements.txt"
+        else
+            PIP_CMD="/scratch/venv/bin/pip install --no-build-isolation --no-index --find-links $PIP_CACHE_DIR -r /work/.gen2/extra-requirements.txt"
+        fi
+        if sh -c "$PIP_CMD" >/work/.gen2/extra-restore.log 2>&1; then
+            printf '{"ok":true,"status":"restored","requirements":"/work/.gen2/extra-requirements.txt"}\n' > /work/.gen2/extra-restore.json
+        else
+            rc=$?
+            printf '{"ok":false,"status":"restore_failed","exit_code":%d,"log":"/work/.gen2/extra-restore.log"}\n' "$rc" > /work/.gen2/extra-restore.json
+            echo "gen2-entrypoint: extra-requirements restore failed (exit=$rc); see /work/.gen2/extra-restore.log" >&2
+        fi
+    fi
+fi
+exec "$@"

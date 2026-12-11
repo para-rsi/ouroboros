@@ -1,0 +1,63 @@
+name: Check RSI Agent dependency and adapter
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    defaults:
+      run:
+        working-directory: rsi-system-agent
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rsi-system-agent
+          persist-credentials: false
+      - name: Reject tracked local-only records
+        run: |
+          tracked_local=$(git ls-files -ci --exclude-standard)
+          if [ -n "$tracked_local" ]; then
+            echo 'Files intended only for local use are tracked:'
+            echo "$tracked_local"
+            exit 1
+          fi
+      - name: Require read access to private dependency
+        env:
+          RSI_REPO_READ_TOKEN: ${{ secrets.RSI_REPO_READ_TOKEN }}
+        working-directory: .
+        run: |
+          test -n "$RSI_REPO_READ_TOKEN" || { echo "Set RSI_REPO_READ_TOKEN with Contents: read for para-rsi/rsi-skills"; exit 1; }
+      - name: Read pinned skill submodule revision
+        id: skills
+        run: echo "revision=$(git rev-parse HEAD:rsi-skills)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: para-rsi/rsi-skills
+          ref: ${{ steps.skills.outputs.revision }}
+          path: rsi-system-agent/rsi-skills
+          token: ${{ secrets.RSI_REPO_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install uv
+      - run: uv sync --locked --extra research
+      - name: Import optional research dependencies
+        run: uv run python -c "import six, playwright, huggingface_hub"
+      - name: Run portable Gen 2 unit tests
+        run: |
+          PYTHONPATH=.:integrations uv run --with pytest python -m pytest -q \
+            tests/test_gen2_gpu_runner.py \
+            tests/test_gen2_thin_packaging.py \
+            tests/test_gen2_ops_help_bridge.py \
+            tests/test_gen2_ops_usage_accounting.py \
+            tests/test_gen2_ops_heterogeneous_critic.py \
+            tests/test_gen2_ops_live_quota_and_submit.py \
+            tests/test_adversarial_split_check.py \
+            tests/test_pre_deadline_selection_audit.py
+      - run: uv build --wheel
+      - name: Build and verify pure gen2_thin wheel without model calls
+        run: uv run python scripts/build_gen2_thin_wheel.py --output-dir "$RUNNER_TEMP/gen2-thin-wheel"

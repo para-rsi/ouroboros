@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "default_harness": {
+    "name": "Claude Code",
+    "version": "deployment-bound"
+  },
+  "tools": [
+    {
+      "id": "native-cc",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/bridge.py",
+      "entry": "rsi-agent / rsi-agent-claude",
+      "effect": "current mainline model calls, local files and commands"
+    },
+    {
+      "id": "native-dsh",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/dsh_bridge.py",
+      "entry": "rsi-agent-dsh",
+      "effect": "model calls, local files and commands"
+    },
+    {
+      "id": "native-pi",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/pi_bridge.py",
+      "entry": "rsi-agent-pi",
+      "effect": "task-owned native sessions, files, commands and the shared MCP tools"
+    },
+    {
+      "id": "research-client",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/tools.py",
+      "entry": "rsi-agent-tools / MCP",
+      "effect": "bound host requests; no platform credentials"
+    },
+    {
+      "id": "research-service",
+      "owner": "rsi-system-agent",
+      "source": "integrations/kaggle-auto/host_tools/service.py",
+      "entry": "rsi-research-service",
+      "effect": "public reads and asset downloads"
+    },
+    {
+      "id": "skill-library",
+      "owner": "rsi-skills",
+      "source": "rsi-skills/skills/atomic/rsi-kaggle-ops",
+      "entry": "frozen .rsi-runtime.py",
+      "effect": "method discovery and reading"
+    },
+    {
+      "id": "notebook-and-submit",
+      "owner": "kaggle-auto",
+      "source": "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/kaggle_gateway.py",
+      "entry": "KAGGLE_AUTO_TOOLS / outer controller",
+      "effect": "debug uploads and authorized formal submission"
+    },
+    {
+      "id": "score",
+      "owner": "kaggle-auto",
+      "source": "https://github.com/para-rsi/kaggle-auto/blob/d67d206f917a095f5a6aee95f50c38599b8144a8/scripts/submissions.py",
+      "entry": "submissions.py score",
+      "effect": "read exact formal receipt"
+    },
+    {
+      "id": "codex-comparison",
+      "owner": "rsi-system-agent",
+      "source": "integrations/codex/native_codex.py",
+      "entry": "native_codex.py PRIVATE_SPEC",
+      "effect": "native account-backed turn; deployment required"
+    },
+    {
+      "id": "resource-service",
+      "owner": "rsi-research-host",
+      "source": "src/rsi_ml/resources.py",
+      "entry": "python -m rsi_ml.resources --workspace TASK --registry REGISTRY",
+      "effect": "registered inventory, live capacity, reusable read-only worker references and explicit budget requests; no training or submission"
+    }
+  ],
+  "external_services": [
+    "Registered remote GPU service for gpu_run/gpu_control",
+    "Authorized MID publisher for stage_mid/mid_status"
+  ],
+  "deployment_guide": "README.md",
+  "kaggle_guide": "kaggle.md",
+  "optional_harness": {
+    "name": "@deepseek-ai/dsh",
+    "version": "0.2.1-rc.5"
+  }
+}

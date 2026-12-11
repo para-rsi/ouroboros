@@ -1,0 +1,37 @@
+.superpowers/
+/docs/superpowers/plans/
+.validation/
+.venv/
+__pycache__/
+runs/
+artifacts/
+.DS_Store
+
+build/
+
+dist/
+
+*.egg-info/
+
+# Local research and development records (never publish)
+/.local/
+/experiments/
+/analysis/
+/reports/
+/artifacts/
+/docs/experiments/
+/docs/analysis/
+/docs/reports/
+/docs/project-memory/
+/docs/superpowers/
+/docs/history/
+/docs/validation.md
+/docs/acceptance.md
+/docs/assets/baseline-results.svg
+/TODO.md
+
+# Experiment summaries and result indexes remain local
+/docs/research/
+
+# Old host migration is not part of the current product
+/research-host/
