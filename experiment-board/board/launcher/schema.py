@@ -459,8 +459,8 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'startpoint.resume_run_dir', 'essential', '仅列出未封存、已退出且原配置完整的历史运行。', options=[],
         ),
         _param(
-            'dev_brief_id', '带入单场复盘笔记', 'task_start', 'select', 'none', ['kaggle', 'darvin'],
-            'startpoint.dev_brief_next_path', 'essential', '选择某场历史运行完赛后自动生成的下一步建议（DEV_BRIEF_NEXT.md），与长期经验树互补。', '安全限制：只允许系统生成的只读复盘笔记，不支持手填。', options=[],
+            'dev_brief_id', '带入上轮宿主机结算单', 'task_start', 'select', 'none', ['kaggle', 'darvin'],
+            'startpoint.dev_brief_next_path', 'essential', '选择历史运行的只读宿主机权威结算单（DEV_BRIEF_NEXT.md）。', '附加交接事实，不覆盖任务包 DEV_BRIEF.md。', options=[],
         ),
         _param(
             'tree_enabled', '带入赛题长期经验树', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
@@ -727,8 +727,8 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'network_research.l3_dr.min_remaining_sec', 'advanced', '距离研究截止不足该秒数时拒绝新开 DR。', options=[], unit='s', min_val=0, max_val=3600, step=60,
         ),
         _param(
-            'post_run_auto_u_local', '完赛自动触发 U-Local 产出续跑简报', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
-            'post_run.auto_u_local', 'essential', '默认开启：通过 systemd ExecStopPost 受控钩子产出下一轮只读 DEV_BRIEF_NEXT.md（绝不自动提交线上榜单）。', '方案 A 保留旧 TREE.md 只读；仅当 tree_writeback_enabled=True 且无并发冲突时暂存 TREE_NEXT.md 与交接回执。', options=[],
+            'post_run_auto_u_local', '完赛自动触发 U-Local', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'post_run.auto_u_local', 'essential', '完赛钩子产出宿主机结算单，默认单次调用只读 Agent 重整经验树。', '通过宿主机校验的活树可供后续轮次只读带入；失败时仍产出宿主机摘要。', options=[],
         ),
         _param(
             'post_run_notify', '完赛与异常告警提醒', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],

@@ -63,6 +63,7 @@ class LauncherHooksMixin:
             "tree_path": tree_path,
             "tree_writeback_reserved": bool(tree_writeback_reserved),
             "auto_u_local": bool(post_run.get("auto_u_local", False)),
+            "tech_memory_mode": "agent",
             "update_tree_if_uncontested": bool(post_run.get("update_tree_if_uncontested", False)) and bool(tree_writeback_reserved),
             "notify_on_complete": bool(post_run.get("notify_on_complete", True)),
         }

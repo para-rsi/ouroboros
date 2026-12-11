@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+_AGENT_TREE_MAX_BYTES = 12_288
+
 
 def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
     try:
@@ -344,6 +346,21 @@ def verify_published_tree_next_candidate(
         u_rid = str(udoc.get("run_id") or "").strip()
         if not u_rid or u_rid != run_id_name:
             return None
+        summary = udoc.get("tech_memory_summary")
+        agent_gate = None
+        if isinstance(summary, dict) and summary.get("mode_requested") == "agent":
+            agent_gate = udoc.get("agent_tree_verification")
+            if (
+                summary.get("mode_effective") != "agent"
+                or summary.get("fallback_used") is not False
+                or not isinstance(agent_gate, dict)
+                or agent_gate.get("ok") is not True
+                or any(
+                    not isinstance(agent_gate.get(gate), dict) or agent_gate[gate].get("ok") is not True
+                    for gate in ("g2", "g5", "authority")
+                )
+            ):
+                return None
 
         # 3. Strict publication authorization check (S2): same-run authorization via PUBLISH_META or tree_next_handoff.json
         pmeta = _read_json_safe(pub_meta_p)
@@ -417,6 +434,11 @@ def verify_published_tree_next_candidate(
             exp_r = expected_ruler if isinstance(expected_ruler, dict) else {}
             if not _rulers_compatible(src_ruler, exp_r):
                 return None
+        elif agent_gate is not None:
+            src_metric = str(d_judge.get("metric") or "").strip().lower()
+            expected_metric = str((expected_ruler or {}).get("metric") or "").strip().lower()
+            if expected_metric and src_metric != expected_metric:
+                return None
 
         # 6. Safe published_at parsing (G5): skip bad candidate instead of crashing scan
         pub_ts = 0.0
@@ -429,10 +451,14 @@ def verify_published_tree_next_candidate(
         # 7. ONLY NOW (after all identity, authorization, sealed, and ruler checks pass) read TREE_NEXT.md bytes!
         if resolved.is_symlink() or not resolved.is_file():
             return None
+        st = resolved.stat()
+        if agent_gate is not None and not (0 < st.st_size <= _AGENT_TREE_MAX_BYTES and agent_gate.get("size_bytes") == st.st_size):
+            return None
         raw_bytes = resolved.read_bytes()
         if not raw_bytes.strip():
             return None
-        st = resolved.stat()
+        if agent_gate is not None and hashlib.sha256(raw_bytes).hexdigest() != agent_gate.get("tree_sha256"):
+            return None
 
         fp_paths: List[Path] = [resolved, run_json_p, judge_json_p, urep_p]
         if pub_meta_p.is_file() and not pub_meta_p.is_symlink():
@@ -450,6 +476,8 @@ def verify_published_tree_next_candidate(
             "metric": src_metric or None,
             "competition_type": src_type or None,
             "sealed": True,
+            "agent_tree_verified": agent_gate is not None,
+            "t0_promotion_action": udoc.get("t0_promotion_action"),
             "fingerprinted_paths": fp_paths,
             "validation_spec": {
                 "path": str(resolved),
@@ -485,6 +513,7 @@ def discover_latest_published_tree_next(
     expected_competition_type: Optional[str] = None,
     expected_fixed_split: Optional[str] = None,
     expected_contract_doc: Optional[Dict[str, Any]] = None,
+    agent_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Discover the single latest verified published `u-local/TREE_NEXT.md` for warm start.
 
@@ -538,7 +567,7 @@ def discover_latest_published_tree_next(
             line=line,
             expected_ruler=expected_ruler,
         )
-        if entry is None:
+        if entry is None or (agent_only and not entry["agent_tree_verified"]):
             continue
         rank = (float(entry["published_at"]), float(entry["mtime"]))
         if rank > best_rank:
@@ -942,11 +971,12 @@ def main() -> int:
                 prior_dir = _find_latest_prior_u_local(
                     output_root, run_dir, str(CFG["run_id"]), str(CFG.get("line") or ""), str(CFG.get("target_slug") or ""), Path(CFG["state_root"]),
                 )
+                tech_mode = os.environ.get("TRAJECTORY_OPS_TECH_MEMORY_MODE", "").strip() or CFG["tech_memory_mode"]
                 cmd = [
                     str(py_bin), "-B", "-m", "trajectory_ops.cli", "u-local",
                     "--run-id", str(CFG["run_id"]), "--output-dir", str(stage_out),
                     "--state-root", str(CFG["state_root"]), "--lane", "live",
-                    "--tech-memory-mode", "deterministic",
+                    "--tech-memory-mode", tech_mode,
                 ]
                 if prior_dir is not None:
                     cmd.extend(["--prior-u-local-dir", str(prior_dir), "--allowed-prior-root", str(output_root.resolve())])
@@ -962,7 +992,7 @@ def main() -> int:
                         env=env,
                         capture_output=True,
                         text=True,
-                        timeout=180,
+                        timeout=240,  # Leave time for the CLI's 180 s Agent deadline and host fallback.
                         check=False,
                         shell=False,
                     )
@@ -982,6 +1012,7 @@ def main() -> int:
                     report_matches_run = bool(
                         isinstance(report_doc, dict)
                         and report_doc.get("status") in ("ok", "degraded")
+                        and report_doc.get("lane") == "live"
                         and (not report_doc.get("run_id") or str(report_doc.get("run_id")) == str(CFG["run_id"]))
                     )
                     lfd = os.open(str(pub_lock_file), os.O_RDWR | os.O_CREAT, 0o600)
@@ -998,7 +1029,17 @@ def main() -> int:
                             k_meta = judge_meta.get("kaggle") if isinstance(judge_meta.get("kaggle"), dict) else {{}}
                             d_meta = judge_meta.get("darvin") if isinstance(judge_meta.get("darvin"), dict) else {{}}
                             st_tn = stage_out / "TREE_NEXT.md"
-                            pub_auth = bool(CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved"))
+                            tree_present = bool(st_tn.is_file() and not st_tn.is_symlink() and st_tn.stat().st_size > 0)
+                            summary = report_doc.get("tech_memory_summary") or {{}}
+                            agent_requested = summary.get("mode_requested") == "agent"
+                            agent_gate = report_doc.get("agent_tree_verification") or {{}}
+                            agent_verified = (
+                                tree_present and agent_requested and summary.get("mode_effective") == "agent"
+                                and agent_gate.get("ok") is True
+                            )
+                            pub_auth = agent_verified or (
+                                not agent_requested and bool(CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved"))
+                            )
                             pub_meta = {{
                                 "schema": "u-local-publish-meta-v1", "run_id": CFG["run_id"], "line": CFG["line"],
                                 "target_id": CFG["target_id"], "target_slug": CFG["target_slug"], "competition": CFG["target_slug"],
@@ -1006,7 +1047,7 @@ def main() -> int:
                                 "publish_authorized": pub_auth,
                                 "metric": k_meta.get("metric") or d_meta.get("metric"), "competition_type": k_meta.get("type"),
                                 "round_id": k_meta.get("round_id"), "fixed_split": k_meta.get("fixed_split"),
-                                "tree_next_present": bool(st_tn.is_file() and not st_tn.is_symlink() and st_tn.stat().st_size > 0),
+                                "tree_next_present": tree_present,
                                 "published_at": round(time.time(), 3),
                             }}
                             _atomic_write(stage_out / "PUBLISH_META.json", pub_meta)

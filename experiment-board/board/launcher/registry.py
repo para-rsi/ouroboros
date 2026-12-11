@@ -72,9 +72,23 @@ def _rel_tree_label(tree_path: Optional[Path], *bases: Path) -> Optional[str]:
     return tree_path.name
 
 
+def _published_tree_label(tree: Dict[str, Any]) -> str:
+    label = f"来自 {tree['source_label']}"
+    if tree["agent_tree_verified"] and tree["t0_promotion_action"] != "promote":
+        label += "（保留原 T0）"
+    return label
+
+
 class LauncherRegistryMixin:
     """Discovers Kaggle/Darvin targets, accounts, env profiles, image receipts, briefs, and resumable runs."""
 
+    def _discover_darvin_agent_tree(
+        self, slug: str, metric: str, gen2_runs: Sequence[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        return discover_latest_published_tree_next(
+            competition=slug, output_root=self.darvin_output_root, gen2_state_dir=self.gen2_state_dir,
+            gen2_runs=gen2_runs, line="darvin", expected_metric=metric, agent_only=True,
+        )
 
     def _discover_kaggle_accounts(
         self,
@@ -682,6 +696,8 @@ class LauncherRegistryMixin:
         by_comp: Dict[str, List[Tuple[Path, Dict[str, Any]]]] = {}
         if self.kaggle_tasks_dir.is_dir():
             for td in sorted(self.kaggle_tasks_dir.iterdir()):
+                if td.name.startswith(("_", ".")):
+                    continue
                 resolved_td = _safe_resolve_under(td, [self.kaggle_tasks_dir], expect="dir")
                 if resolved_td is None:
                     continue
@@ -819,15 +835,7 @@ class LauncherRegistryMixin:
             )
             tree_path = published_tree_next["path"] if published_tree_next is not None else None
             tree_source = "u_local_tree_next" if published_tree_next is not None else "none"
-            if published_tree_next is not None:
-                tree_run_id = str(published_tree_next.get("run_id") or "").strip()
-                tree_source_label = (
-                    f"来自 {tree_run_id}/u-local/TREE_NEXT.md"
-                    if tree_run_id
-                    else (Path(str(tree_path)).name if tree_path else None)
-                )
-            else:
-                tree_source_label = None
+            tree_source_label = _published_tree_label(published_tree_next) if published_tree_next is not None else None
             mb = latest_doc.get("model_budget") if isinstance(latest_doc.get("model_budget"), dict) else {}
             gpu_cfg = latest_doc.get("gpu") if isinstance(latest_doc.get("gpu"), dict) else {}
             default_sub_model = str(mb.get("subagent_model") or "phanrouter-PR-O-6.2-sol")
@@ -1191,8 +1199,9 @@ class LauncherRegistryMixin:
                 ]
                 d_briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
                 d_resumable = self._discover_resumable_runs("darvin", slug, gen2_runs=gen2_runs, sd_states=sd_states)
-                d_tree_p = Path(str(cfg["tree_path"])) if cfg.get("tree_path") else None
-                d_tree_label = _rel_tree_label(d_tree_p, self.darvin_repo_dir)
+                d_published = self._discover_darvin_agent_tree(slug, cfg["metric"], gen2_runs)
+                d_tree_p = d_published["path"] if d_published else cfg.get("tree_path")
+                d_tree_label = _published_tree_label(d_published) if d_published else _rel_tree_label(d_tree_p, self.darvin_repo_dir)
                 defaults = {
                     "start_mode": "warm",
                     "startpoint_id": warm_sp_id,
@@ -1243,7 +1252,9 @@ class LauncherRegistryMixin:
                     "output_root": self.darvin_output_root,
                     "dev_dir": cfg["dev_dir"],
                     "truth_path": cfg["truth_path"],
-                    "tree_path": cfg["tree_path"],
+                    "tree_path": d_tree_p,
+                    "tree_source": "u_local_tree_next" if d_published else None,
+                    "tree_next_meta": d_published,
                     "tree_source_label": d_tree_label,
                     "image_receipts": image_receipts,
                     "image_profile_options": darvin_local_img_opts,
@@ -1810,7 +1821,13 @@ class LauncherRegistryMixin:
                     sp_item.setdefault("readonly_mounts", [])
                     sp_item.setdefault("stripped_carryover_mounts", [])
 
-                spec_tree_label = _rel_tree_label(tree_path, workdir, self.darvin_workspace_root)
+                d_published = (
+                    self._discover_darvin_agent_tree(slug, spec_metric, gen2_runs)
+                    if "tree_enabled" in supported and not spec.get("tree_locked") else None
+                )
+                if d_published:
+                    tree_path = d_published["path"]
+                spec_tree_label = _published_tree_label(d_published) if d_published else _rel_tree_label(tree_path, workdir, self.darvin_workspace_root)
 
                 briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
                 gw_key = str(spec.get("gateway_profile_key") or ("word" if rk == "darvin_word_delivery_gen2" else "darvin"))
@@ -1890,6 +1907,9 @@ class LauncherRegistryMixin:
                     entry["dev_dir"] = dev_dir_resolved
                 if tree_path is not None:
                     entry["tree_path"] = tree_path
+                if d_published:
+                    entry["tree_source"] = "u_local_tree_next"
+                    entry["tree_next_meta"] = d_published
                 if spec_tree_label is not None:
                     entry["tree_source_label"] = spec_tree_label
                 if rk == "darvin_word_delivery_gen2":

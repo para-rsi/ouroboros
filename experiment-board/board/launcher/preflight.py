@@ -1115,6 +1115,9 @@ class LauncherPreflightMixin:
             raw_tree = resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target is not None and resume_target.get("original_tree_path")) else target.get("tree_path")
             tree_path_str = str(Path(str(raw_tree)).resolve()) if (tree_enabled and raw_tree and Path(str(raw_tree)).is_file()) else None
             tree_writeback_enabled = bool(tree_enabled and resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
+            published = target.get("tree_next_meta")
+            if published and tree_path_str == str(published["path"]):
+                tree_writeback_enabled = False
 
         brief_next_str: Optional[str] = None
         if brief_obj is not None and Path(brief_obj["path"]).name == "DEV_BRIEF_NEXT.md":
@@ -1889,6 +1892,8 @@ class LauncherPreflightMixin:
         tree_p = target.get("tree_path")
         if tree_p and Path(tree_p).is_file():
             track_fp(Path(tree_p))
+        for fp in (target.get("tree_next_meta") or {}).get("fingerprinted_paths", ()):
+            track_fp(fp)
 
         # P1-7 #2: PPT / Word forbid disabling vision (`vision=off`)
         if (target.get("capabilities") or {}).get("vision_can_disable") is False and str(resolved.get("vision") or "").lower() == "off":
