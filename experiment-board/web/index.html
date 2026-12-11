@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RSI Experiment Board</title>
+  <script>
+    (function () {
+      var VALID = {
+        louielouie: 1, basement: 1, paper: 1, term: 1, riso: 1,
+        glass: 1, swiss: 1, blueprint: 1, jp: 1, data: 1, hmi: 1, receipt: 1
+      };
+      var LEGACY = {
+        light: "paper", "studio-light": "swiss", "editorial-paper": "paper",
+        dark: "glass", "obsidian-dark": "glass", "emerald-matrix": "term",
+        synthwave: "glass", "sunset-warm": "glass"
+      };
+      var FS = { s: 1, m: 1, l: 1, xl: 1 };
+      function norm(v) {
+        var k = String(v || "").trim().toLowerCase();
+        return VALID[k] ? k : (LEGACY[k] || "");
+      }
+      var qStyle = "";
+      var qFs = "";
+      try {
+        var sp = new URLSearchParams(window.location.search || "");
+        qStyle = norm(sp.get("style") || sp.get("theme"));
+        var rawFs = (sp.get("fs") || "").trim().toLowerCase();
+        if (FS[rawFs]) qFs = rawFs;
+      } catch (e) {}
+      var savedStyle = "";
+      var savedVer = "";
+      var savedManual = "";
+      var savedFs = "";
+      try {
+        savedStyle = norm(localStorage.getItem("rsi-board-style") || localStorage.getItem("rsi-board-theme"));
+        savedVer = localStorage.getItem("rsi-board-style-v") || "";
+        savedManual = localStorage.getItem("rsi-board-style-manual") || "";
+        savedFs = (localStorage.getItem("rsi-board-fs") || "").trim().toLowerCase();
+      } catch (e) {}
+      var eff = "louielouie";
+      var isAuto = "1";
+      if (qStyle) {
+        eff = qStyle;
+        isAuto = "0";
+      } else if (savedVer === "3" && savedStyle) {
+        eff = savedStyle;
+        isAuto = savedManual === "1" ? "0" : (eff === "louielouie" ? "1" : "0");
+      } else if (savedStyle && savedManual === "1" && savedStyle !== "paper" && savedStyle !== "basement") {
+        eff = savedStyle;
+        isAuto = "0";
+      }
+      var root = document.documentElement;
+      root.setAttribute("data-theme", eff);
+      root.setAttribute("data-style-auto", isAuto);
+      root.setAttribute("data-fs", FS[qFs] ? qFs : (FS[savedFs] ? savedFs : "m"));
+    })();
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23111111'/%3E%3Ctext x='5' y='23' font-family='Helvetica,Arial,sans-serif' font-weight='800' font-size='20' fill='%23ffffff'%3Er%3C/text%3E%3Crect x='20' y='19' width='6' height='6' fill='%23D8F56B'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/web/styles.css?v=20261210a" />
+  <link rel="stylesheet" href="/web/basement.css?v=20261209a" />
+  <link rel="stylesheet" href="/web/louielouie.css?v=20261209a" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="topbar-left">
+        <a class="brand" href="#/">
+          <span class="brand-text">RSI 战报</span>
+          <span class="brand-bs" aria-hidden="true">rsi.</span>
+        </a>
+        <nav class="nav-tabs" role="tablist" aria-label="主视图">
+          <a id="tab-overview" class="nav-tab" href="#/">总览<sup class="nav-sup" id="sup-overview"></sup></a>
+          <a id="tab-launcher" class="nav-tab" href="#/launcher" title="Kaggle + Darvin 实盘启动与控制台">启动</a>
+          <a id="tab-mlebench" class="nav-tab" href="#/mlebench" title="Bench 台账">Bench</a>
+          <a id="tab-detail" class="nav-tab hidden" href="#/">详情</a>
+        </nav>
+        <div class="nav-more-wrap" id="nav-more-wrap">
+          <button id="btn-nav-more" class="nav-more-btn mono" type="button" aria-expanded="false" aria-controls="nav-more-menu" title="提交配额与 Gen 1 归档视图">
+            <span id="nav-more-label">旧视图</span>
+            <sup class="nav-sup" id="sup-nav-more"></sup>
+            <span class="nav-more-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="nav-more-menu" class="nav-more-menu" role="menu" aria-label="配额与归档视图">
+            <a id="tab-quota" class="nav-more-item" href="#/quota" role="menuitem">
+              <span>提交配额<sup class="nav-sup" id="sup-quota"></sup></span>
+              <span class="nav-more-hint mono">Kaggle 配额 &amp; 交付防线</span>
+            </a>
+            <div class="nav-more-divider mono">Gen 1 归档</div>
+            <a id="tab-strategy" class="nav-more-item" href="#/strategy" role="menuitem">
+              <span>战局<sup class="nav-sup" id="sup-strategy"></sup></span>
+              <span class="nav-more-hint mono">旧版奖牌与截榜</span>
+            </a>
+            <a id="tab-compare" class="nav-more-item" href="#/compare" role="menuitem">
+              <span>对比</span>
+              <span class="nav-more-hint mono">Gen 1 同赛题多轮</span>
+            </a>
+            <a id="tab-evolution" class="nav-more-item" href="#/evolution" role="menuitem">
+              <span>进化</span>
+              <span class="nav-more-hint mono">Gen 1 P1-P3 算力账本</span>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-focus-trigger" class="focus-trigger mono" type="button" aria-expanded="false" aria-controls="focus-drawer-root" title="自由选择当前 Focus 赛题集合（支持全量 47 场自定义与命名分组）">
+          <span class="fc-trig-dot" aria-hidden="true"></span>
+          <span id="focus-trigger-label">Focus · 主榜 (13)</span>
+          <span class="fc-trig-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="ll-mode-toggle mono" id="mode-toggle" role="group" aria-label="亮暗主模式切换">
+          <button type="button" data-mode-pick="louielouie" aria-pressed="true" title="纯 LouieLouie 白墙亮色">亮色</button>
+          <button type="button" data-mode-pick="basement" aria-pressed="false" title="Basement 纯黑方阵暗色">暗色</button>
+        </div>
+        <button id="btn-pause" class="util-status" type="button" title="点击暂停或恢复自动刷新">
+          <span id="live-dot" class="live-dot pulsing" aria-hidden="true"></span>
+          <span id="refresh-status" class="mono">30s</span>
+        </button>
+        <button id="btn-refresh" class="util-btn" type="button" title="立即刷新" aria-label="立即刷新">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+        </button>
+        <button id="btn-bs-skin" class="bs-skin-toggle mono" type="button" aria-expanded="false" aria-controls="skin-bar-wrap" title="切换皮肤与字号">
+          <span id="bs-skin-label">白墙</span>
+          <span class="bs-skin-caret" aria-hidden="true">▾</span>
+        </button>
+        <button id="btn-bs-cta" class="bs-cta-link hidden" type="button"></button>
+      </div>
+    </div>
+
+    <div class="topbar-subrow">
+      <div class="topbar-sub-inner">
+        <span class="topbar-sub-lbl mono">三线视图</span>
+        <div class="line-ctl mono" id="line-ctl" role="group" aria-label="三线分账切换">
+          <button type="button" data-line="all" aria-pressed="true">全部</button>
+          <button type="button" data-line="kaggle" aria-pressed="false">Kaggle</button>
+          <button type="button" data-line="darvin" aria-pressed="false">Darvin</button>
+          <button type="button" data-line="research" aria-pressed="false">RSI 研究</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="skin-bar" id="skin-bar-wrap">
+      <div class="stylectl" id="style-ctl" role="group" aria-label="版式风格">
+        <button type="button" data-style="louielouie" title="00L 白墙画廊（默认）：纯白零卡片、Stabilo 荧光笔语义色块与聚光灯聚焦">白墙</button>
+        <button type="button" data-style="basement" title="00 暴力方阵：纯黑直角建筑网格、悬停反白与信号橙强调">方阵</button>
+        <button type="button" data-style="paper" title="01 报纸头版：米纸衬线与规则线（暗色宿主自动转夜纸）">报纸</button>
+        <button type="button" data-style="term" title="02 交易终端：黑底等宽与青红高亮">终端</button>
+        <button type="button" data-style="riso" title="03 孔版印刷：双色叠印、颗粒与海报重影">孔版</button>
+        <button type="button" data-style="glass" title="04 极光玻璃：深底光斑与磨砂玻璃卡片">玻璃</button>
+        <button type="button" data-style="swiss" title="05 瑞士网格：纯白基准线与瑞士红">瑞士</button>
+        <button type="button" data-style="blueprint" title="06 工程蓝图：深蓝图纸、20px青网格与四角取景框">蓝图</button>
+        <button type="button" data-style="jp" title="07 日式编辑：和纸明朝体、宽字距与朱红战印">日式</button>
+        <button type="button" data-style="data" title="08 数据新闻：NYT/Pudding白底、行内排位底纹条与蓝红双色">数新</button>
+        <button type="button" data-style="hmi" title="09 工业仪表：SCADA石板灰、安全黄与高对比色块">仪表</button>
+        <button type="button" data-style="receipt" title="10 热敏小票：Courier等宽、虚线清单与条码">小票</button>
+      </div>
+      <div class="fsctl" id="fs-ctl" role="group" aria-label="字号档位">
+        <button type="button" data-fs="s" title="小字号">A</button>
+        <button type="button" data-fs="m" title="标准字号">A</button>
+        <button type="button" data-fs="l" title="大字号">A</button>
+        <button type="button" data-fs="xl" title="特大字号">A</button>
+      </div>
+    </div>
+    <div id="bs-scroll-line" class="bs-scroll-line" aria-hidden="true"></div>
+  </header>
+
+  <main id="app" class="main-container">
+    <div class="loading-box">正在连接 RSI 实时遥测…</div>
+  </main>
+  <div id="focus-drawer-root"></div>
+  <div id="notes-drawer-root"></div>
+  <div id="bundle-drawer-root"></div>
+
+  <script type="module" src="/web/js/main.js?v=20261210a"></script>
+  <!-- Trusted local loopback TM telemetry widget (same operator host 127.0.0.1:18920; board write APIs remain loopback/Host/Origin/operator-token gated) -->
+  <script src="http://127.0.0.1:18920/widget.js" data-project="rsi-board" defer></script>
+</body>
+</html>

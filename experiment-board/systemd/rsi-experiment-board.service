@@ -1,0 +1,22 @@
+[Unit]
+Description=RSI Experiment Board (read-only live monitor)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/disk1/zengzhitao/rsi-lab/experiment-board
+ExecStart=/usr/bin/python3 /mnt/disk1/zengzhitao/rsi-lab/experiment-board/run_server.py
+Environment=PYTHONUNBUFFERED=1
+Environment=RSI_BOARD_HOST=0.0.0.0
+Environment=RSI_BOARD_PORT=24020
+Environment=RSI_BOARD_ROOTS=/mnt/disk3/zengzhitao
+Environment=RSI_BOARD_COCKPIT_URL=http://172.28.4.16:4016
+Environment=RSI_BOARD_KAGGLE_PROXY=http://127.0.0.1:17891
+Environment=RSI_BOARD_AUTO_SUMMARY=0
+Environment=NO_PROXY=127.0.0.1,localhost,172.28.4.16
+EnvironmentFile=-%h/.config/rsi-experiment-board/egguo.env
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
