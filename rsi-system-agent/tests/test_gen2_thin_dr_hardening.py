@@ -1,4 +1,4 @@
-"""Tests for Gen 2 w34 Deep Research hardening (health check, dual-parallel DR, retries, timeouts, refunds) and ModelRelay backoff."""
+"""Tests for Gen 2 w34 Deep Research hardening (health check, provider routing, retries, timeouts, refunds) and ModelRelay backoff."""
 
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ from integrations.gen2_thin.deep_research import (
     DEFAULT_MAX_DR_PER_RUN,
     DEFAULT_MIN_REMAINING_SEC,
     DEFAULT_TRANSIENT_BACKOFF_SEC,
-    PROVIDER_MAP,
+    DR_PROVIDERS,
     DeepResearchManager,
 )
+from integrations.gen2_thin.cli import main as rsi_main
 from integrations.gen2_thin.inbox import ensure_inbox_dir
 from integrations.gen2_thin.model_budget import RequestBudget
 from integrations.gen2_thin.model_relay import (
@@ -38,8 +39,7 @@ from integrations.gen2_thin.model_relay import (
 )
 from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.service import Host, HostSocket
-from integrations.gen2_thin.trajectory import assemble_trajectory
-from scripts.gen2_run import _SingleProviderChatGPTDRProxy, fixture_budget
+from scripts.gen2_run import fixture_budget
 
 
 @contextmanager
@@ -128,8 +128,22 @@ pr.add_argument("--thinking")
 pr.add_argument("--cleanup")
 pr.add_argument("--wait", action="store_true")
 pr.add_argument("--json", action="store_true")
+pr.add_argument("--request-id", required=True)
+pr.add_argument("--keep-open", action="store_true")
+pr.add_argument("--conversation-url")
+finish = sub.add_parser("finish")
+finish.add_argument("--provider", required=True)
+finish.add_argument("--conversation-url", required=True)
+finish.add_argument("--request-id", required=True)
+finish.add_argument("--wait", action="store_true")
+finish.add_argument("--json", action="store_true")
 args = ap.parse_args()
-if args.provider == "gemini_chat":
+with (BEHAVIOR.parent / "gateway-calls.jsonl").open("a") as audit:
+    audit.write(json.dumps(vars(args)) + "\\n")
+if args.cmd == "finish":
+    print(json.dumps({{"job_id": "mac-finish", "status": "done", "conversation_url": args.conversation_url}}))
+    sys.exit(0)
+if args.provider in ("gemini_dr", "gemini_chat"):
     assert (args.model, args.thinking, args.cleanup) == ("4 Neon", "high", "auto")
     assert "--fallback-model" not in sys.argv and "delete" not in sys.argv
 
@@ -162,6 +176,7 @@ if mode == "ok":
         "status": "done",
         "provider": args.provider,
         "gpu16_path": str(report),
+        "conversation_url": args.conversation_url or "https://chatgpt.com/c/run-session" if args.keep_open else None,
     }}))
     sys.exit(0)
 
@@ -199,214 +214,81 @@ def _pid_alive(pid: int) -> bool:
 
 
 # ==============================================================================
-# 1. Dual-Parallel DR (auto & both), Partial-Failure Resilience, and Trajectory
+# 1. Configured channels, quote handling, and conversation ownership
 # ==============================================================================
-
-def test_dr_auto_and_both_dual_parallel_success_and_incremental_report_visibility(tmp_path):
-    assert PROVIDER_MAP["auto"] == "both"
-    assert PROVIDER_MAP["both"] == "both"
-    assert DEFAULT_JOB_TIMEOUT_SEC == 2400.0
-    assert DEFAULT_MIN_REMAINING_SEC == 600.0
-    assert DEFAULT_MAX_DR_PER_RUN == 10
-    assert DEFAULT_MAX_DR_PER_DAY == 50
-    assert DEFAULT_TRANSIENT_BACKOFF_SEC == (5.0, 15.0)
-
+def test_dr_uses_default_and_never_switches_on_failure_or_gateway_quota(tmp_path):
     behavior = tmp_path / "behavior.json"
-    behavior.write_text(json.dumps({
-        "chatgpt_dr": [{"mode": "ok", "sleep": 0.05}],
-        "gemini_dr": [{"mode": "ok", "sleep": 0.45}],
-    }), encoding="utf-8")
-    mock_bin = _write_scripted_web_research(tmp_path / "mock-wr", behavior)
-
-    health_state = {
-        "status": 200,
-        "body": {
-            "ok": True,
-            "daily_usage": {
-                "chatgpt": {"used": 1, "limit": 10},
-                "gemini": {"used": 2, "limit": 20},
-            },
-        },
-    }
-
-    with _mock_health_server(health_state) as (health_url, _):
-        host, run, private = _make_host(tmp_path / "h1", live=True)
-        dr = DeepResearchManager(
-            run, private, live=True, web_research_bin=mock_bin,
-            max_per_run=2, max_per_day=4, max_concurrent=1,
-            daily_ledger_path=tmp_path / "ledger.json",
-            gateway_health_url=health_url,
-            research_end=time.time() + 3600,
-            on_error=host.record_tool_error,
-            on_log=host._append_live_log,
-        )
+    behavior.write_text(json.dumps({"gemini_dr": [{"mode": "exit", "code": 2}]}))
+    mock_cli = _write_scripted_web_research(tmp_path / "mock-web-research", behavior)
+    state = {"body": {"ok": True, "daily_usage": {"gemini": {"remaining": 0}, "chatgpt": {"remaining": 3}}}}
+    host, run, private = _make_host(tmp_path / "host")
+    with _mock_health_server(state) as (health, _):
+        dr = DeepResearchManager(run, private, live=True, web_research_bin=mock_cli, gateway_health_url=health,
+                                 default_provider="gemini", allowed_providers=["gemini_dr", "chatgpt_dr"])
         host.dr = dr
-
-        res = host.dispatch("dr.submit", {"topic": "dual parallel test", "provider": "auto"})
-        assert res["ok"] is True
-        assert res["provider"] == "both"
-        assert res["providers"] == ["chatgpt_dr", "gemini_dr"]
-        job_id = res["job_id"]
-
-        # Poll while gemini_dr is still running -> chatgpt_dr report should appear early in status.json
-        saw_early_gpt = False
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
-            st = host.dispatch("dr.status", {"job_id": job_id})
-            if st["status"] == "running" and "chatgpt_dr" in st.get("report_paths", {}):
-                saw_early_gpt = True
-                break
-            if st["status"] != "running":
-                break
-            time.sleep(0.03)
-        assert saw_early_gpt
-
-        dr.wait_all(timeout=5.0)
-        final = host.dispatch("dr.status", {"job_id": job_id})
-        assert final["ok"] is True
-        assert final["status"] == "succeeded"
-        assert final["partial_failure"] is False
-        assert set(final["succeeded_providers"]) == {"chatgpt_dr", "gemini_dr"}
-        assert final["failed_providers"] == {}
-        assert final["report_paths"]["chatgpt_dr"].startswith(f"/inputs/gen2/dr/{job_id}/chatgpt_dr/")
-        assert final["report_paths"]["gemini_dr"].startswith(f"/inputs/gen2/dr/{job_id}/gemini_dr/")
-        assert any((run / "dr" / job_id / "chatgpt_dr").glob("*.md"))
-        assert any((run / "dr" / job_id / "gemini_dr").glob("*.md"))
-
-        # Dual-parallel DR counts as 1 logical run slot and 1 daily slot
-        listed = host.dispatch("dr.list", {})
-        assert listed["quota"]["run_used"] == 1
-        assert listed["quota"]["day_used"] == 1
-        assert listed["quota"]["active"] == 0
-
-        # Trajectory archive preserves nested chatgpt_dr/ and gemini_dr/ reports
-        write_object(private / "RUN.json", {"run_id": run.name, "host": "gpu16", "phase": "sealed", "direction": 1})
-        assemble_trajectory(run, private, research_stop="native_finished", task="kaggle")
-        assert any((run / "trajectory/dr" / job_id / "chatgpt_dr").glob("*.md"))
-        assert any((run / "trajectory/dr" / job_id / "gemini_dr").glob("*.md"))
+        code, reply = host.http_dispatch("POST", "/v1/dr/submit", {"topic": "blocked by quota"})
+        assert code == 429 and reply["error_code"] == "dr_gateway_daily_quota_exhausted"
+        assert dr.list_jobs()["quota"]["run_used"] == 0
+        assert not (tmp_path / "gateway-calls.jsonl").exists()
+        state["body"]["daily_usage"]["gemini"]["remaining"] = 1
+        code, reply = host.http_dispatch("POST", "/v1/dr/submit", {"topic": "empty provider", "provider": ""})
+        assert code == 200 and reply["provider"] == "gemini_dr"
+        dr.wait_all()
+        status = dr.status(reply["job_id"])
+        assert status["status"] == "failed"
+        assert [attempt["provider"] for attempt in status["attempts"]] == ["gemini_dr"]
+        code, rejected = host.http_dispatch("POST", "/v1/dr/submit", {"topic": "cropped", "provider": "gemini_chat"})
+        assert code == 403 and rejected["error_code"] == "dr_provider_not_allowed"
+        assert state["hits"] == 2
+        dr.close()
 
 
-def test_dr_dual_parallel_partial_failure_resilience_when_gemini_fails_exit_5(tmp_path):
+def test_dr_follow_up_and_finish_via_host_socket(tmp_path, capsys):
     behavior = tmp_path / "behavior.json"
-    behavior.write_text(json.dumps({
-        "chatgpt_dr": [{"mode": "ok", "sleep": 0.05}],
-        "gemini_dr": [{"mode": "exit", "code": 5, "stderr": "ERROR: Gemini blank page render failure"}],
-    }), encoding="utf-8")
-    mock_bin = _write_scripted_web_research(tmp_path / "mock-wr", behavior)
+    behavior.write_text("{}")
+    host, run, private = _make_host(tmp_path / "host")
+    dr = DeepResearchManager(run, private, live=True, web_research_bin=_write_scripted_web_research(tmp_path / "wr", behavior),
+                             max_per_run=2, max_per_day=2, gateway_health_url=None)
+    host.dr = dr
+    fake_url = "https://chatgpt.com/c/not-this-round"
+    with TemporaryDirectory(prefix="g2-follow-", dir="/tmp") as sock_dir:
+        socket_path = Path(sock_dir) / "host.sock"
+        with serve(HostSocket(socket_path, host)):
+            def invoke(*args, expected=0):
+                assert rsi_main(["dr", *args], sock_path=socket_path) == expected
+                return json.loads(capsys.readouterr().out)
 
-    health_state = {
-        "status": 200,
-        "body": {
-            "ok": True,
-            "daily_usage": {
-                "chatgpt": {"used": 0, "limit": 10},
-                "gemini": {"used": 0, "limit": 20},
-            },
-        },
-    }
-
-    with _mock_health_server(health_state) as (health_url, _):
-        host, run, private = _make_host(tmp_path / "h2", live=True)
-        dr = DeepResearchManager(
-            run, private, live=True, web_research_bin=mock_bin,
-            max_per_run=2, max_per_day=4, max_concurrent=1,
-            daily_ledger_path=tmp_path / "ledger.json",
-            gateway_health_url=health_url,
-            transient_retry_backoffs=(),
-            on_error=host.record_tool_error,
-            on_log=host._append_live_log,
-        )
-        host.dr = dr
-
-        res = host.dispatch("dr.submit", {"topic": "partial resilience", "provider": "both"})
-        assert res["ok"] is True and res["providers"] == ["chatgpt_dr", "gemini_dr"]
-        dr.wait_all(timeout=5.0)
-
-        st = host.dispatch("dr.status", {"job_id": res["job_id"]})
-        assert st["ok"] is True
-        assert st["status"] == "succeeded"
-        assert st["partial_failure"] is True
-        assert st["succeeded_providers"] == ["chatgpt_dr"]
-        assert "gemini_dr" in st["failed_providers"]
-        assert st["failed_providers"]["gemini_dr"]["exit_code"] == 5
-        assert "blank page" in (st["failed_providers"]["gemini_dr"]["error"] or "").lower()
-        assert st["report_path"].startswith(f"/inputs/gen2/dr/{res['job_id']}/chatgpt_dr/")
-        assert "chatgpt_dr" in st["report_paths"] and "gemini_dr" not in st["report_paths"]
-        assert "[TOOL_ERROR]" in (run / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
-        assert host.tool_errors["dr"] >= 1
-
-
-# ==============================================================================
-# 2. Quota-Aware Auto Routing, Exhausted 429, and Single Fallback
-# ==============================================================================
-
-def test_dr_auto_quota_routing_exhausted_429_and_single_fallback(tmp_path):
-    behavior = tmp_path / "behavior.json"
-    behavior.write_text(json.dumps({
-        "chatgpt_dr": [{"mode": "exit", "code": 2, "stderr": "ERROR: ChatGPT UI DOM exception"}],
-        "gemini_dr": [{"mode": "ok", "sleep": 0.02}],
-    }), encoding="utf-8")
-    mock_bin = _write_scripted_web_research(tmp_path / "mock-wr", behavior)
-
-    # Case A: chatgpt full -> auto picks gemini_dr directly
-    health_state = {
-        "status": 200,
-        "body": {
-            "ok": True,
-            "daily_usage": {
-                "chatgpt": {"used": 10, "limit": 10},
-                "gemini": {"used": 3, "limit": 20},
-            },
-        },
-    }
-    with _mock_health_server(health_state) as (health_url, _):
-        host, run, private = _make_host(tmp_path / "ha", live=True)
-        dr = DeepResearchManager(
-            run, private, live=True, web_research_bin=mock_bin,
-            max_per_run=3, max_per_day=5, max_concurrent=1,
-            daily_ledger_path=tmp_path / "ledger.json",
-            gateway_health_url=health_url,
-            research_end=time.time() + 3600,
-            on_error=host.record_tool_error,
-            on_log=host._append_live_log,
-        )
-        host.dr = dr
-
-        r1 = host.dispatch("dr.submit", {"topic": "chatgpt full picks gemini", "provider": "auto"})
-        assert r1["ok"] is True and r1["provider"] == "gemini_dr" and r1["providers"] == ["gemini_dr"]
-        dr.wait_all(timeout=5.0)
-        assert host.dispatch("dr.status", {"job_id": r1["job_id"]})["status"] == "done"
-
-        # Case B: BOTH exhausted -> 429 dr_gateway_daily_quota_exhausted, 0 slots consumed!
-        health_state["body"]["daily_usage"]["gemini"] = {"used": 20, "limit": 20}
-        r_exh = host.dispatch("dr.submit", {"topic": "both full", "provider": "auto"})
-        assert r_exh["ok"] is False
-        assert r_exh["error_code"] == "dr_gateway_daily_quota_exhausted"
-        assert r_exh["http_status"] == 429
-        listed = host.dispatch("dr.list", {})
-        assert listed["quota"]["run_used"] == 1 and listed["quota"]["day_used"] == 1
-
-        # Case C: Only chatgpt has quota at submit, chatgpt fails transiently, then gemini quota opens -> single [DR_FALLBACK]!
-        health_state["body"]["daily_usage"]["chatgpt"] = {"used": 1, "limit": 10}
-        health_state["body"]["daily_usage"]["gemini"] = {"used": 20, "limit": 20}
-        # Flip gemini quota to available right after submit so the runtime fallback check succeeds
-        orig_check = dr._check_gateway_health
-
-        def flipping_check(*, record_on_fail=True):
-            data = orig_check(record_on_fail=record_on_fail)
-            health_state["body"]["daily_usage"]["gemini"] = {"used": 5, "limit": 20}
-            return data
-
-        dr._check_gateway_health = flipping_check
-        r_fb = host.dispatch("dr.submit", {"topic": "single fallback test", "provider": "auto"})
-        assert r_fb["ok"] is True and r_fb["provider"] == "chatgpt_dr"
-        dr.wait_all(timeout=5.0)
-        st_fb = host.dispatch("dr.status", {"job_id": r_fb["job_id"]})
-        assert st_fb["ok"] is True and st_fb["status"] == "done"
-        assert st_fb["fallback_used"] is True and st_fb["fallback_from"] == "chatgpt_dr"
-        assert st_fb["provider"] == "gemini_dr"
-        assert [a["provider"] for a in st_fb["attempts"]] == ["chatgpt_dr", "gemini_dr"]
-        assert "[DR_FALLBACK]" in (run / "LIVE_PROGRESS.log").read_text(encoding="utf-8")
+            assert invoke("submit", "injected URL", "--conversation-url", fake_url, expected=1)["error_code"] == "dr_conversation_not_owned"
+            assert invoke("submit", "forbidden", "--model", "instant", expected=1)["error_code"] == "dr_provider_instant_forbidden"
+            first = invoke("submit", "opening", "--keep-open")
+            dr.wait_all()
+            first_status = invoke("status", first["job_id"])
+            url = first_status["conversation_url"]
+            assert url == "https://chatgpt.com/c/run-session"
+            wrong = invoke("submit", "wrong provider", "--conversation-url", url, "--provider", "chatgpt_pro", expected=1)
+            assert wrong["http_status"] == 403
+            follow = invoke("submit", "follow up", "--conversation-url", url, "--provider", "chatgpt")
+            dr.wait_all()
+            assert invoke("status", follow["job_id"])["conversation_url"] == url
+            assert follow["request_id"] != first["request_id"]
+            finish = invoke("finish", first["job_id"])
+            dr.wait_all()
+            assert invoke("status", finish["job_id"])["status"] == "done"
+            assert invoke("finish", url, expected=1)["error_code"] == "dr_conversation_not_owned"
+            quota = invoke("list")["quota"]
+            assert quota["run_used"] == quota["day_used"] == 2
+    calls = [json.loads(line) for line in (tmp_path / "gateway-calls.jsonl").read_text().splitlines()]
+    assert [row["cmd"] for row in calls] == ["run", "run", "finish"]
+    assert [row["request_id"] for row in calls] == [first["request_id"], follow["request_id"], finish["request_id"]]
+    assert calls[0]["keep_open"] is True and calls[1]["keep_open"] is True
+    assert calls[1]["conversation_url"] == calls[2]["conversation_url"] == url
+    dr.allow_follow_up = False
+    for path, payload in (("submit", {"topic": "one", "keep_open": True}),
+                          ("submit", {"topic": "two", "conversation_url": url}),
+                          ("finish", {"job_id_or_url": url})):
+        code, result = host.http_dispatch("POST", f"/v1/dr/{path}", payload)
+        assert code == 403 and result["error_code"] == "dr_follow_up_disabled"
+    dr.close()
 
 
 # ==============================================================================
@@ -694,20 +576,21 @@ def test_kaggle_host_accepts_chatgpt_online_and_explicit_blind_modes(tmp_path):
     with _mock_health_server({}) as (health_url, health):
         dr = DeepResearchManager(
             run, private, live=True, web_research_bin=web_research,
-            max_per_run=7, gateway_health_url=health_url,
+            max_per_run=8, gateway_health_url=health_url,
         )
-        host.dr = _SingleProviderChatGPTDRProxy(dr)
+        host.dr = dr
         try:
             topic = "仅按题面独立推导"
-            for provider in ("both", "gemini", "gemini_dr", "unknown"):
+            forbidden = ("instant", "chatgpt_instant", "chatgpt_chat")
+            for provider in ("both", "unknown", *forbidden):
                 code, res = host.http_dispatch("POST", "/v1/dr/submit", {"topic": topic, "provider": provider})
-                assert code == 400
-                assert "dr_provider_locked_to_chatgpt" in res["message"]
+                assert code == 403
+                assert res["error_code"] == ("dr_provider_instant_forbidden" if provider in forbidden else "dr_provider_not_allowed")
             assert health.get("hits", 0) == 0
             assert dr.list_jobs()["quota"]["run_used"] == 0
 
-            for provider in ("chatgpt_pro", "gemini_chat", "auto", "", "chatgpt", "chatgpt_dr"):
-                expected = provider if provider in ("chatgpt_pro", "gemini_chat") else "chatgpt_dr"
+            for provider in (*DR_PROVIDERS, "auto", "", "gemini"):
+                expected = provider if provider in DR_PROVIDERS else ("gemini_dr" if provider == "gemini" else "chatgpt_dr")
                 code, res = host.http_dispatch("POST", "/v1/dr/submit", {"topic": topic, "provider": provider})
                 assert code == 200 and res["providers"] == [expected]
                 dr.wait_all(timeout=5)
@@ -722,12 +605,12 @@ def test_kaggle_host_accepts_chatgpt_online_and_explicit_blind_modes(tmp_path):
             dr.wait_all(timeout=5)
             failed = dr.status(response["job_id"])
             assert failed["status"] == "failed" and failed["provider"] == "gemini_chat"
-            assert not (tmp_path / "behavior_counters/gemini_dr.count").exists()
+            assert (tmp_path / "behavior_counters/gemini_dr.count").read_text() == "2"
         finally:
             dr.close()
 
 
-def test_cli_dr_accepts_both_provider_and_gen2_run_dr_defaults(tmp_path):
+def test_cli_dr_lists_four_channels_and_gen2_run_dr_defaults(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     cli_path = repo / "integrations/gen2_thin/cli.py"
     proc = subprocess.run(
@@ -735,7 +618,7 @@ def test_cli_dr_accepts_both_provider_and_gen2_run_dr_defaults(tmp_path):
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0
-    assert "both" in proc.stdout
+    assert "both" not in proc.stdout and "instant" not in proc.stdout
     assert "chatgpt_pro" in proc.stdout
     assert "gemini_chat" in proc.stdout
 
@@ -993,8 +876,12 @@ pr.add_argument("--prompt", required=True)
 pr.add_argument("--slug", default="topic")
 pr.add_argument("--remote-dir", required=True)
 pr.add_argument("--max-minutes", type=int, required=True)
+pr.add_argument("--model")
+pr.add_argument("--thinking")
+pr.add_argument("--cleanup")
 pr.add_argument("--wait", action="store_true")
 pr.add_argument("--json", action="store_true")
+pr.add_argument("--request-id", required=True)
 args = ap.parse_args()
 out_dir = pathlib.Path(args.remote_dir)
 out_dir.mkdir(parents=True, exist_ok=True)

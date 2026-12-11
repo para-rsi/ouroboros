@@ -383,27 +383,12 @@ def test_item128_p0_enveda_write_ban_p1_2_greenfield_p1_6_dr_lock_p1_7_alt_worke
     )
     assert is_isolated is True and seed_p == clean_dir.resolve()
 
-    # P1-6: L3 DR strictly locked to chatgpt (rejects both/gemini at profile & proxy levels)
-    with pytest.raises(ValueError, match="dr_provider_locked_to_chatgpt"):
-        gen2_run._normalize_locked_dr_provider("both")
-    with pytest.raises(ValueError, match="dr_provider_locked_to_chatgpt"):
-        gen2_run._normalize_locked_dr_provider("gemini")
-    assert gen2_run._normalize_locked_dr_provider("chatgpt") == "chatgpt"
-
-    class _DummyDR:
-        def __init__(self) -> None:
-            self.calls = []
-
-        def submit(self, topic, provider="auto"):
-            self.calls.append((topic, provider))
-            return {"ok": True, "provider": provider}
-
-    dr_proxy = gen2_run._SingleProviderChatGPTDRProxy(_DummyDR())
-    assert dr_proxy.submit("test", provider="auto")["provider"] == "chatgpt"
-    with pytest.raises(ValueError, match="dr_provider_locked_to_chatgpt"):
-        dr_proxy.submit("test", provider="gemini")
-    with pytest.raises(ValueError, match="dr_provider_locked_to_chatgpt"):
-        dr_proxy.submit("test", provider="both")
+    # L3 DR rejects an invalid default or a default outside the configured run allowlist.
+    with pytest.raises(ValueError, match="dr_provider_not_allowed"):
+        gen2_run.resolve_dr_providers("both", ("chatgpt_dr",))
+    with pytest.raises(ValueError, match="dr_provider_not_allowed"):
+        gen2_run.resolve_dr_providers("gemini", ("chatgpt_dr",))
+    assert gen2_run.resolve_dr_providers("gemini", ("gemini_dr",)) == ("gemini_dr", ["gemini_dr"])
 
     # P1-7: alt-worker strictly locked to controlled Phanthy models + 127.0.0.1:8789 + controlled key dir
     with pytest.raises(ValueError, match="locked to"):

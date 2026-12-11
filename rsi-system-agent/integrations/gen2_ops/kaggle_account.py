@@ -794,6 +794,13 @@ def _stage(payload):
         cleanup.callback(shutil.rmtree, staging, ignore_errors=True)
         try:
             upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
+            if upload:
+                for slot in settings['verified_originals']:
+                    for directory, _, _ in os.walk(upload / slot):
+                        # Copying an original preserves its read-only delivery directory mode.
+                        # Staging must still be replaceable when this candidate is retried.
+                        path = Path(directory)
+                        path.chmod(path.stat().st_mode | 0o200)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, SyntaxError) as exc:
             return {
                 'rejection': 'type_c_bundle_rejected',

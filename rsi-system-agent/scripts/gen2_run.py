@@ -57,6 +57,7 @@ from integrations.gen2_thin.boundary import (
     run_paths,
     writer,
 )
+from integrations.gen2_thin.batch_llm import BatchLLM, DEFAULT_BATCH_LLM, resolve_batch_llm
 from integrations.gen2_thin.board import board_summary, publish_board, write_late_scores
 from integrations.gen2_thin.box import DEFAULT_IMAGE, IMAGE_PROFILES, Docker, Limits
 from integrations.gen2_thin.deep_research import (
@@ -71,6 +72,8 @@ from integrations.gen2_thin.deep_research import (
     DeepResearchManager,
     DisabledDRAdapter,
     ensure_dr_dir,
+    DR_PROVIDERS,
+    resolve_dr_providers,
 )
 from integrations.gen2_thin.egress_gate import (
     DEFAULT_BLOCKED_DOMAINS,
@@ -117,13 +120,14 @@ from integrations.gen2_thin.profile import (
     DEFAULT_ALT_WORKER_QUOTA_URL,
     DEFAULT_MAX_CONCURRENT_SUBAGENTS,
     GPU_BORROW_MODES,
-    LOCKED_DR_PROVIDER,
+    DEFAULT_L1_MAX_CALLS,
     MAIN_ACCOUNT_NAME,
     SCHEMA_VERSION as PROFILE_SCHEMA_VERSION,
     filter_greenfield_readonly,
     load_profile,
     redact_policy_for_output,
     resolve_task_timeouts,
+    resolve_asset_controls,
     validate_alt_worker_key_file_path,
     validate_dev_brief_next_path,
     validate_resume_policy,
@@ -284,48 +288,9 @@ def _contract_forbids_platform_submission(
     return None
 
 
-def _normalize_locked_dr_provider(raw: str | None) -> str:
-    """Strictly lock L3 DR provider to single-channel chatgpt (fail-closed on both/gemini/other)."""
-    val = str(raw or LOCKED_DR_PROVIDER).strip().lower()
-    if val in ("chatgpt", "chatgpt_dr"):
-        return LOCKED_DR_PROVIDER
-    raise ValueError(
-        f"dr_provider_locked_to_chatgpt: L3 DR strictly permits single-channel {LOCKED_DR_PROVIDER!r}, got {val!r}"
-    )
-
-
-HOST_DR_PROVIDERS = (LOCKED_DR_PROVIDER, "chatgpt_pro", "gemini_chat")
-
-
-class _SingleProviderChatGPTDRProxy:
-    """Keep online research on ChatGPT and allow explicit blind consultations."""
-
-    def __init__(self, inner):
-        self._inner = inner
-
-    def submit(self, topic, provider="auto"):
-        norm = str(provider or "auto").strip().lower()
-        if norm in ("", "auto", "chatgpt", "chatgpt_dr"):
-            norm = LOCKED_DR_PROVIDER
-        if norm not in HOST_DR_PROVIDERS:
-            raise ValueError(
-                f"dr_provider_locked_to_chatgpt: L3 permits {', '.join(HOST_DR_PROVIDERS)}, got {provider!r}"
-            )
-        return self._inner.submit(topic, provider=norm)
-
-    def __getattr__(self, name: str):
-        return getattr(self._inner, name)
-
-    def __setattr__(self, name: str, value):
-        if name == "_inner":
-            super().__setattr__(name, value)
-        else:
-            setattr(self._inner, name, value)
-
-
 def _validate_alt_worker_max_calls(val) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 20:
-        raise ValueError(f"alt_worker.max_calls_per_run must be an integer between 1 and 20, got {val!r}")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 30:
+        raise ValueError(f"alt_worker.max_calls_per_run must be an integer between 1 and 30, got {val!r}")
     return val
 
 
@@ -803,7 +768,11 @@ def render_run_opening(
     automatic_assets=False,
     has_prior_art=False,
     has_dr=False,
-    dr_providers=HOST_DR_PROVIDERS,
+    dr_providers=DR_PROVIDERS,
+    dr_default_provider=LIVE_DEFAULT_DR_PROVIDER,
+    dr_allow_follow_up=True,
+    remote_assets=False,
+    has_batch_llm=False,
     has_egress=False,
     egress_allow_public=False,
     goal_text=None,
@@ -857,6 +826,10 @@ def render_run_opening(
         has_prior_art=has_prior_art,
         has_dr=has_dr,
         dr_providers=dr_providers,
+        dr_default_provider=dr_default_provider,
+        dr_allow_follow_up=dr_allow_follow_up,
+        remote_assets=remote_assets,
+        has_batch_llm=has_batch_llm,
         has_egress=has_egress,
         egress_allow_public=egress_allow_public,
         goal_text=goal_text,
@@ -1018,7 +991,9 @@ def apply_profile_to_args(args, profile: dict):
     args.egress_allow_public = bool(l2.get("allow_public", False))
     args._l3_dr_cfg = dict(l3)
     args.disable_dr = not bool(l3["effective_enabled"])
-    args.dr_default_provider = str(l3.get("default_provider") or LIVE_DEFAULT_DR_PROVIDER)
+    args.dr_default_provider = l3["default_provider"]
+    args.dr_allowed_providers = l3["allowed_providers"]
+    args.dr_allow_follow_up = l3["allow_follow_up"]
     args.max_dr_per_run = int(l3["max_per_run"]) if l3["enabled"] else 0
     args.max_dr_per_day = int(l3["max_per_day"])
     args.dr_timeout = float(l3["timeout_sec"])
@@ -1046,6 +1021,11 @@ def resolve_launch_controls(args, *, binding=None, task=None):
     """Resolve authoritative L1/L2/L3, startpoint, tree writeback, and submission account controls."""
     profile = getattr(args, "_profile", None)
     eff_task = task or (binding.task if binding is not None else None)
+    is_research_line = bool(
+        (profile is not None and profile.get("line") == "rsi-research")
+        or getattr(args, "task", "") == "research"
+    )
+    external_allowed = args.mode == "live" and not is_research_line
 
     # 1. Startpoint & TREE writeback (S1: published TREE_NEXT.md is strictly read-only mount input, NEVER mutated!)
     no_writeback_flag = bool(getattr(args, "no_tree_writeback", False))
@@ -1088,7 +1068,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         contract_allows = True if eff_task is None else ("web_search" in (eff_task.online_tools or ()))
         l1_effective = bool(
             l1["enabled"]
-            and args.mode == "live"
+            and external_allowed
             and l1["max_calls_per_run"] > 0
             and search_env is not None
             and contract_allows
@@ -1103,19 +1083,22 @@ def resolve_launch_controls(args, *, binding=None, task=None):
     else:
         search_env = Path(args.search_env_file).resolve() if getattr(args, "search_env_file", None) else None
         contract_allows = bool(eff_task is not None and "web_search" in (eff_task.online_tools or ()))
-        l1_effective = bool(search_env is not None and args.mode == "live" and contract_allows)
+        l1_max = getattr(args, "l1_max_calls_per_run", DEFAULT_L1_MAX_CALLS)
+        if not 0 <= l1_max <= 1000:
+            raise ValueError("l1_max_calls_per_run must be between 0 and 1000")
+        l1_effective = bool(search_env is not None and external_allowed and contract_allows and l1_max)
         l1_resolved = {
             "enabled": l1_effective,
             "effective_enabled": l1_effective,
             "contract_allows_web_search": contract_allows,
-            "max_calls_per_run": None,
+            "max_calls_per_run": l1_max,
             "search_env_file": str(search_env) if search_env else None,
         }
 
     # 3. L2 egress
     if profile is not None:
         l2 = dict(profile["network_research"]["l2_egress"])
-        l2_enabled = bool(l2["enabled"] and args.mode == "live")
+        l2_enabled = bool(l2["enabled"] and external_allowed)
         l2_resolved = {
             "enabled": l2_enabled,
             "allow_public": bool(l2.get("allow_public", False)) if l2_enabled else False,
@@ -1131,7 +1114,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             ),
             "ports": list(l2.get("ports") or (80, 443)),
         }
-    elif args.mode == "live" and getattr(args, "egress_allow_public", False):
+    elif external_allowed and getattr(args, "egress_allow_public", False):
         proxy_url = getattr(args, "egress_proxy_url", None) or DEFAULT_PROXY_URL
         scheme, host, port = parse_proxy_url(proxy_url)
         proxy_url = format_proxy_url(scheme, host, port)
@@ -1146,7 +1129,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             "direct_domains": list(DEFAULT_DIRECT_DOMAINS),
             "ports": [80, 443],
         }
-    elif args.mode == "live" and getattr(args, "egress_policy", None):
+    elif external_allowed and getattr(args, "egress_policy", None):
         raw_egress = read_object(private_file(args.egress_policy), "egress policy")
         raw_allow_public = bool(raw_egress.get("allow_public", False))
         if "allowed_domains" in raw_egress:
@@ -1194,62 +1177,57 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         }
 
     # 4. L3 Deep Research
-    is_research_line = bool(
-        (profile is not None and profile.get("line") == "rsi-research")
-        or getattr(args, "task", "") == "research"
-    )
-    l3_allowed = args.mode == "live" and not is_research_line
     if profile is not None:
-        l3 = dict(profile["network_research"]["l3_dr"])
-        l3_provider = _normalize_locked_dr_provider(l3.get("default_provider"))
-        l3_effective = bool(l3_allowed and l3["enabled"] and int(l3["max_per_run"]) > 0)
-        l3_resolved = {
-            "enabled": bool(l3["enabled"]),
-            "effective_enabled": l3_effective,
-            "adapter": "DeepResearchManager" if l3_effective else "DisabledDRAdapter",
-            "default_provider": l3_provider,
-            "max_per_run": int(l3["max_per_run"]) if l3["enabled"] else 0,
-            "max_per_day": int(l3["max_per_day"]),
-            "timeout_sec": float(l3["timeout_sec"]),
-            "min_remaining_sec": float(l3["min_remaining_sec"]),
-            "health_url": l3["health_url"] if l3_effective else None,
-        }
+        l3 = profile["network_research"]["l3_dr"]
     else:
-        disabled_flag = bool(getattr(args, "disable_dr", False))
-        max_dr_run = int(getattr(args, "max_dr_per_run", DEFAULT_MAX_DR_PER_RUN))
-        l3_provider = _normalize_locked_dr_provider(getattr(args, "dr_default_provider", LOCKED_DR_PROVIDER))
-        l3_effective = bool(l3_allowed and not disabled_flag and max_dr_run > 0)
-        l3_resolved = {
-            "enabled": l3_effective,
-            "effective_enabled": l3_effective,
-            "adapter": "DeepResearchManager" if l3_effective else "DisabledDRAdapter",
-            "default_provider": l3_provider,
-            "max_per_run": max_dr_run if l3_effective else 0,
-            "max_per_day": int(getattr(args, "max_dr_per_day", DEFAULT_MAX_DR_PER_DAY)),
-            "timeout_sec": float(getattr(args, "dr_timeout", DEFAULT_JOB_TIMEOUT_SEC)),
-            "min_remaining_sec": float(getattr(args, "dr_min_remaining", DEFAULT_MIN_REMAINING_SEC)),
-            "health_url": getattr(args, "dr_health_url", DEFAULT_GATEWAY_HEALTH_URL) if l3_effective else None,
+        l3 = {
+            "enabled": not getattr(args, "disable_dr", False),
+            "default_provider": getattr(args, "dr_default_provider", LIVE_DEFAULT_DR_PROVIDER),
+            "allowed_providers": getattr(args, "dr_allowed_providers", DR_PROVIDERS),
+            "allow_follow_up": getattr(args, "dr_allow_follow_up", True),
+            "max_per_run": getattr(args, "max_dr_per_run", DEFAULT_MAX_DR_PER_RUN),
+            "max_per_day": getattr(args, "max_dr_per_day", DEFAULT_MAX_DR_PER_DAY),
+            "timeout_sec": getattr(args, "dr_timeout", DEFAULT_JOB_TIMEOUT_SEC),
+            "min_remaining_sec": getattr(args, "dr_min_remaining", DEFAULT_MIN_REMAINING_SEC),
+            "health_url": getattr(args, "dr_health_url", DEFAULT_GATEWAY_HEALTH_URL),
         }
+    l3_provider, l3_providers = resolve_dr_providers(l3["default_provider"], l3["allowed_providers"])
+    max_dr_run = l3["max_per_run"]
+    if not 0 <= max_dr_run <= 50:
+        raise ValueError("dr_max_per_run must be between 0 and 50")
+    l3_effective = bool(external_allowed and l3["enabled"] and max_dr_run > 0)
+    l3_resolved = {
+        "enabled": bool(l3["enabled"] and external_allowed),
+        "effective_enabled": l3_effective,
+        "adapter": "DeepResearchManager" if l3_effective else "DisabledDRAdapter",
+        "default_provider": l3_provider,
+        "allowed_providers": l3_providers,
+        "allow_follow_up": l3["allow_follow_up"],
+        "max_per_run": max_dr_run if l3["enabled"] and external_allowed else 0,
+        "max_per_day": l3["max_per_day"],
+        "timeout_sec": l3["timeout_sec"],
+        "min_remaining_sec": l3["min_remaining_sec"],
+        "health_url": l3["health_url"] if l3_effective else None,
+    }
 
     # 4b. Host primary-source fetch & scholarly paper search
     if profile is not None:
         raw_fetch = dict(profile["network_research"].get("fetch") or {})
         raw_paper = dict(profile["network_research"].get("paper") or {})
         fetch_resolved = {
-            "enabled": bool(raw_fetch.get("enabled", False) and args.mode == "live" and not is_research_line),
+            "enabled": bool(raw_fetch.get("enabled", False) and external_allowed),
             "max_calls_per_run": int(raw_fetch.get("max_calls_per_run", 60)),
             "max_bytes": int(raw_fetch.get("max_bytes", 2 * 1024 * 1024)),
             "timeout_sec": float(raw_fetch.get("timeout_sec", 25.0)),
         }
         paper_resolved = {
-            "enabled": bool(raw_paper.get("enabled", False) and args.mode == "live" and not is_research_line),
+            "enabled": bool(raw_paper.get("enabled", False) and external_allowed),
             "max_calls_per_run": int(raw_paper.get("max_calls_per_run", 40)),
             "timeout_sec": float(raw_paper.get("timeout_sec", 25.0)),
         }
     else:
         any_live_net = bool(
-            args.mode == "live"
-            and not is_research_line
+            external_allowed
             and (l1_resolved["effective_enabled"] or l2_resolved["enabled"] or l3_resolved["effective_enabled"])
         )
         fetch_resolved = {"enabled": any_live_net, "max_calls_per_run": 60 if any_live_net else 0, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
@@ -1261,7 +1239,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         raw_alt = _enforce_locked_alt_worker_cfg(dict(eff_profile.get("alt_worker") or {}), check_key_dir=True)
         alt_resolved = {
             **raw_alt,
-            "enabled": bool(raw_alt.get("enabled", False) and args.mode == "live" and not is_research_line),
+            "enabled": bool(raw_alt.get("enabled", False) and external_allowed),
         }
     else:
         alt_flag = getattr(args, "alt_worker", None)
@@ -1276,8 +1254,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             str(getattr(args, "alt_worker_key_file", DEFAULT_ALT_WORKER_KEY_FILE) or DEFAULT_ALT_WORKER_KEY_FILE)
         )
         alt_enabled = bool(
-            args.mode == "live"
-            and not is_research_line
+            external_allowed
             and (alt_flag is True or (alt_flag is None and Path(alt_key_file).expanduser().is_file()))
         )
         explicit_alt_model = getattr(args, "alt_worker_model", None)
@@ -1354,21 +1331,31 @@ def resolve_launch_controls(args, *, binding=None, task=None):
     )
 
     asset_path = getattr(args, "asset_policy", None)
+    asset_controls = profile.get("asset_controls", {}) if profile is not None else resolve_asset_controls({
+        "automatic_enabled": getattr(args, "asset_auto_enabled", None),
+        "allow_remote_fetch": getattr(args, "asset_allow_remote_fetch", None),
+        "remote_cache_dir": getattr(args, "asset_remote_cache_dir", None),
+    })
+    batch_config = (profile.get("batch_llm", DEFAULT_BATCH_LLM) if profile is not None else resolve_batch_llm({
+        key: getattr(args, f"batch_llm_{key}", default) for key, default in DEFAULT_BATCH_LLM.items()
+    }))
+    batch_config = {**batch_config, "enabled": bool(batch_config["enabled"] and external_allowed)}
     assets = {}
     auto_assets = None
-    kaggle_live = getattr(args, "task", None) == "kaggle" and args.mode == "live" and not is_research_line
+    kaggle_live = getattr(args, "task", None) == "kaggle" and external_allowed
     if asset_path is not None:
         try:
             asset_path = private_file(asset_path)
             assets = read_object(asset_path, "asset policy")
             if kaggle_live:
-                auto_assets = automatic_rules(assets)
+                auto_assets = automatic_rules(assets, asset_controls)
         except (OSError, ValueError) as exc:
             raise ValueError(f"asset_policy invalid: {asset_path}: {exc}") from None
 
     asset_binding = {"enabled": asset_path is not None, "asset_policy_path": str(asset_path) if asset_path else None}
     if auto_assets is not None:
-        asset_binding["automatic"] = True
+        asset_binding.update(automatic=True, allow_remote_fetch=auto_assets["allow_remote_fetch"],
+                             remote_cache_dir=auto_assets["remote_cache_dir"])
     return {
         "startpoint": sp,
         "effective_tree_writeback": effective_tree_writeback,
@@ -1386,6 +1373,8 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         "asset_policy": asset_binding,
         "asset_enabled": bool(kaggle_live and (auto_assets or assets.get("approved"))),
         "automatic_asset_rules": auto_assets,
+        "batch_llm": batch_config,
+        "is_research_line": is_research_line,
         "assets": assets,
     }
 
@@ -1398,17 +1387,15 @@ def _live_network_errors(args, network_research: dict) -> list[str]:
     l2 = network_research["l2_egress"]
     errors = []
     if getattr(args, "_profile", None) is not None:
-        if l1["enabled"] and not l1["effective_enabled"]:
+        if l1["enabled"] and l1["max_calls_per_run"] and not l1["effective_enabled"]:
             if not l1["contract_allows_web_search"]:
                 reason = "the contract does not authorize web_search"
-            elif not l1["search_env_file"]:
-                reason = "search_env_file is missing"
             else:
-                reason = "max_calls_per_run must be positive"
+                reason = "search_env_file is missing"
             errors.append(f"L1 search: {reason}; fix network_research.l1_search or set enabled=false in the profile")
     elif l1["contract_allows_web_search"]:
         prefer_profile = "Prefer --profile or the 24020 launcher."
-        if not l1["effective_enabled"] and not getattr(args, "disable_search", False):
+        if l1["max_calls_per_run"] and not l1["effective_enabled"] and not getattr(args, "disable_search", False):
             errors.append(f"L1 search: provide --search-env-file or explicitly set --disable-search. {prefer_profile}")
         if not l2["enabled"] and not getattr(args, "disable_egress", False):
             errors.append(f"L2 egress: provide --egress-allow-public or --egress-policy, or explicitly set --disable-egress. {prefer_profile}")
@@ -2476,6 +2463,7 @@ def build_launch_policy(
         "egress": domains,
         "assets": ctrl["assets"],
         "asset_policy": ctrl["asset_policy"],
+        "batch_llm": ctrl["batch_llm"],
         "preload_assets": list(args.preload_asset or ()),
         "skills": [str(Path(p).resolve()) for p in resolved_skills],
         "default_skills": not bool(args.no_default_skills),
@@ -3053,8 +3041,13 @@ def _run_impl(args, *, stop_event: Event):
                     has_paper=has_paper,
                     has_assets=has_assets,
                     automatic_assets=asset_rules is not None,
+                    remote_assets=bool(asset_rules and asset_rules["allow_remote_fetch"]),
+                    has_batch_llm=controls["batch_llm"]["enabled"],
                     has_prior_art=has_prior_art,
                     has_dr=has_dr,
+                    dr_providers=nr_ctrl["l3_dr"]["allowed_providers"],
+                    dr_default_provider=nr_ctrl["l3_dr"]["default_provider"],
+                    dr_allow_follow_up=nr_ctrl["l3_dr"]["allow_follow_up"],
                     has_egress=has_egress,
                     egress_allow_public=egress_allow_public,
                     goal_text=goal_text,
@@ -3339,27 +3332,29 @@ def _run_impl(args, *, stop_event: Event):
             else None
         )
         if has_dr:
-            locked_dr_provider = _normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider"))
-            dr_manager = _SingleProviderChatGPTDRProxy(
-                DeepResearchManager(
-                    run,
-                    private,
-                    live=(args.mode == "live"),
-                    web_research_bin=args.web_research_bin,
-                    max_per_run=nr_ctrl["l3_dr"]["max_per_run"],
-                    max_per_day=nr_ctrl["l3_dr"]["max_per_day"],
-                    default_provider=locked_dr_provider,
-                    daily_ledger_path=args.state_root / "_dr-daily-ledger.json",
-                    gateway_health_url=nr_ctrl["l3_dr"]["health_url"],
-                    job_timeout_sec=nr_ctrl["l3_dr"]["timeout_sec"],
-                    research_end=research_end,
-                    min_remaining_sec=nr_ctrl["l3_dr"]["min_remaining_sec"],
-                )
+            dr_manager = DeepResearchManager(
+                run,
+                private,
+                live=(args.mode == "live"),
+                web_research_bin=args.web_research_bin,
+                max_per_run=nr_ctrl["l3_dr"]["max_per_run"],
+                max_per_day=nr_ctrl["l3_dr"]["max_per_day"],
+                default_provider=nr_ctrl["l3_dr"]["default_provider"],
+                allowed_providers=nr_ctrl["l3_dr"]["allowed_providers"],
+                allow_follow_up=nr_ctrl["l3_dr"]["allow_follow_up"],
+                daily_ledger_path=args.state_root / "_dr-daily-ledger.json",
+                gateway_health_url=nr_ctrl["l3_dr"]["health_url"],
+                job_timeout_sec=nr_ctrl["l3_dr"]["timeout_sec"],
+                research_end=research_end,
+                min_remaining_sec=nr_ctrl["l3_dr"]["min_remaining_sec"],
             )
         else:
             dr_manager = DisabledDRAdapter(run, private, reason="l3_dr_disabled_by_launch_policy")
         stack.callback(dr_manager.close)
+        batch_llm = (BatchLLM(run, work, controls["batch_llm"], deadline=research_end)
+                     if controls["batch_llm"]["enabled"] else None)
         host = Host(run, private, evals, submissions, assets, research_end, direction,
+                    is_research_line=controls["is_research_line"], batch_llm=batch_llm,
                     live=args.mode == "live", search=search, fetch=fetch_handler, paper=paper_handler,
                     budget=budget, submission_end=submission_end,
                     dr=dr_manager, competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta,
@@ -4045,8 +4040,13 @@ def preflight_only(args, *, clock=time.time) -> dict:
             has_paper=has_paper,
             has_assets=has_assets,
             automatic_assets=auto_assets,
+            remote_assets=auto_assets and controls["automatic_asset_rules"]["allow_remote_fetch"],
+            has_batch_llm=controls["batch_llm"]["enabled"],
             has_prior_art=has_prior_art,
             has_dr=has_dr,
+            dr_providers=nr_ctrl["l3_dr"]["allowed_providers"],
+            dr_default_provider=nr_ctrl["l3_dr"]["default_provider"],
+            dr_allow_follow_up=nr_ctrl["l3_dr"]["allow_follow_up"],
             has_egress=has_egress,
             egress_allow_public=egress_allow_public,
             goal_text=goal_text,
@@ -4203,11 +4203,16 @@ def build_parser():
                         help="Run Host from a frozen read-only code snapshot (default: auto when --seconds >= 1800)")
     parser.add_argument("--competition-deadline-utc", default=None, help="ISO8601 UTC competition deadline for manual final-selection alerts")
     parser.add_argument("--final-slots", type=int, default=None, help="Max distinct artifact final selection slots (default: 2 kaggle, 1 traffic)")
+    parser.add_argument("--l1-max-calls-per-run", type=int, default=DEFAULT_L1_MAX_CALLS,
+                        help="Per-run search calls (0..1000, default: 200)")
     parser.add_argument("--dr-max-per-run", "--max-dr-per-run", dest="max_dr_per_run", type=int, default=LIVE_DEFAULT_MAX_DR_PER_RUN,
-                        help="Max logical Deep Research jobs per run (default: 2)")
+                        help="Logical web research jobs per run (0..50, default: 10)")
     parser.add_argument("--dr-default-provider", default=LIVE_DEFAULT_DR_PROVIDER,
-                        choices=("chatgpt", "chatgpt_dr"),
-                        help="Locked online provider for auto. Blind consultations use rsi dr submit --provider chatgpt_pro or gemini_chat.")
+                        help=f"Default web research channel ({', '.join(DR_PROVIDERS)}; default: chatgpt_dr)")
+    parser.add_argument("--dr-allowed-providers", type=lambda value: [item.strip() for item in value.split(",")],
+                        default=DR_PROVIDERS, help="Comma-separated web research channels enabled for the run")
+    parser.add_argument("--dr-allow-follow-up", action=argparse.BooleanOptionalAction, default=True,
+                        help="Enable retained research conversations and follow-ups")
     parser.add_argument("--dr-max-per-day", "--max-dr-per-day", dest="max_dr_per_day", type=int, default=DEFAULT_MAX_DR_PER_DAY,
                         help="Max logical Deep Research jobs per UTC day across runs (default: 50)")
     parser.add_argument("--dr-timeout", type=float, default=DEFAULT_JOB_TIMEOUT_SEC,
@@ -4264,7 +4269,7 @@ def build_parser():
     parser.add_argument("--alt-worker-model", choices=list(ALLOWED_ALT_WORKER_MODELS), default=None,
                         help=f"Controlled Phanthy 8789 model ID for alt-worker (default when enabled: {KAGGLE_DEFAULT_ALT_WORKER_MODEL})")
     parser.add_argument("--alt-worker-max-calls", type=int, default=DEFAULT_ALT_WORKER_MAX_CALLS,
-                        help="Hard per-run call cap for alt-worker (default: 3)")
+                        help="Hard per-run call cap for alt-worker (1..30, default: 10)")
     parser.add_argument("--alt-worker-key-file", default=DEFAULT_ALT_WORKER_KEY_FILE,
                         help="Path to single-line Phanthy local API key file")
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
@@ -4275,6 +4280,18 @@ def build_parser():
                         help="Override directory for core skills (rsi-skills-2.0.2/skills for new runs, frozen skills dir on --resume)")
     parser.add_argument("--dev-brief", type=Path, default=None,
                         help="Optional read-only DEV_BRIEF.md path to mount at /inputs/gen2/DEV_BRIEF.md")
+    parser.add_argument("--asset-auto-enabled", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--asset-allow-remote-fetch", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--asset-remote-cache-dir")
+    parser.add_argument("--enable-batch-llm", dest="batch_llm_enabled", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--batch-llm-endpoint", dest="batch_llm_endpoint_url", default=DEFAULT_BATCH_LLM["endpoint_url"])
+    parser.add_argument("--batch-llm-model", default=DEFAULT_BATCH_LLM["model"])
+    parser.add_argument("--batch-llm-key-file", dest="batch_llm_api_key_file", default=DEFAULT_BATCH_LLM["api_key_file"])
+    parser.add_argument("--batch-llm-max-requests", dest="batch_llm_max_requests_per_run", type=int,
+                        default=DEFAULT_BATCH_LLM["max_requests_per_run"])
+    parser.add_argument("--batch-llm-max-tokens", dest="batch_llm_max_tokens_per_run", type=int,
+                        default=DEFAULT_BATCH_LLM["max_tokens_per_run"])
+    parser.add_argument("--batch-llm-max-cost-usd", type=float, default=DEFAULT_BATCH_LLM["max_cost_usd"])
     parser.add_argument("--preload-asset", action="append", default=[])
     parser.add_argument("--watch", metavar="RUN_DIR_OR_ID")
     parser.add_argument("--no-follow", action="store_true")

@@ -15,6 +15,7 @@ from threading import Event, Lock, Thread
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ._host import identifier, locked, read_object, write_object
@@ -27,25 +28,46 @@ DEFAULT_HEALTH_TIMEOUT_SEC = 3.0
 DEFAULT_JOB_TIMEOUT_SEC = 2400.0
 DEFAULT_MIN_REMAINING_SEC = 600.0
 DEFAULT_MAX_DR_PER_RUN = 10
-LIVE_DEFAULT_MAX_DR_PER_RUN = 2
-LIVE_DEFAULT_DR_PROVIDER = "chatgpt"
+LIVE_DEFAULT_MAX_DR_PER_RUN = DEFAULT_MAX_DR_PER_RUN
+LIVE_DEFAULT_DR_PROVIDER = "chatgpt_dr"
 DEFAULT_MAX_DR_PER_DAY = 50
 DEFAULT_TRANSIENT_BACKOFF_SEC = (5.0, 15.0)
 DEFAULT_TRANSIENT_MAX_ELAPSED_SEC = 60.0
 DEFAULT_KILL_GRACE_SEC = 3.0
 
-DUAL_PROVIDERS = ("chatgpt_dr", "gemini_dr")
+DR_PROVIDERS = ("chatgpt_dr", "chatgpt_pro", "gemini_dr", "gemini_chat")
+DR_PROVIDER_ALIASES = {"chatgpt": "chatgpt_dr", "gemini": "gemini_dr"}
+_FORBIDDEN_PROVIDERS = {"instant", "chatgpt_instant", "chatgpt_chat"}
 
-PROVIDER_MAP = {
-    "auto": "both",
-    "both": "both",
-    "gemini": "gemini_dr",
-    "chatgpt": "chatgpt_dr",
-    "gemini_dr": "gemini_dr",
-    "chatgpt_dr": "chatgpt_dr",
-    "chatgpt_pro": "chatgpt_pro",
-    "gemini_chat": "gemini_chat",
-}
+
+def normalize_dr_provider(value, *, default=LIVE_DEFAULT_DR_PROVIDER):
+    name = str(value or "").strip().lower()
+    if name in {"", "auto"}:
+        name = default
+    name = DR_PROVIDER_ALIASES.get(name, name)
+    if name in _FORBIDDEN_PROVIDERS:
+        raise DeepResearchError("dr_provider_instant_forbidden", "this research channel is forbidden", http_status=403)
+    if name not in DR_PROVIDERS:
+        raise DeepResearchError("dr_provider_not_allowed", f"research provider must be one of {', '.join(DR_PROVIDERS)}",
+                                http_status=403)
+    return name
+
+
+def resolve_dr_providers(default, allowed):
+    if not isinstance(allowed, (list, tuple)) or not allowed:
+        raise ValueError("dr_provider_not_allowed: allowed_providers must be a non-empty list")
+    for provider in allowed:
+        if isinstance(provider, str) and provider.strip().lower() in _FORBIDDEN_PROVIDERS:
+            raise ValueError("dr_provider_instant_forbidden: forbidden provider in allowed_providers")
+        if provider not in DR_PROVIDERS:
+            raise ValueError("dr_provider_not_allowed: allowed_providers must contain canonical provider names")
+    if not isinstance(default, str) or default.strip().lower() in {"", "auto"}:
+        raise ValueError("dr_provider_not_allowed: default_provider must select a channel")
+    default = normalize_dr_provider(default)
+    if default not in allowed:
+        raise ValueError("dr_provider_not_allowed: default_provider must be in allowed_providers")
+    return default, list(dict.fromkeys(allowed))
+
 
 _NEEDS_LOGIN_RE = re.compile(
     r"\bneeds_login\b|login[_\s-]*required|not logged in|re-?authenticate|session expired.*login",
@@ -71,7 +93,7 @@ _TRANSIENT_5XX_RE = re.compile(
 
 class DeepResearchError(ValueError):
     def __init__(self, error_code: str, message: str, *, http_status: int = 400, recorded: bool = False):
-        super().__init__(message)
+        super().__init__(f"{error_code}: {message}")
         self.error_code = error_code
         self.http_status = http_status
         self.message = message
@@ -165,7 +187,7 @@ def ensure_dr_dir(run_dir: Path) -> Path:
 
 
 class DeepResearchManager:
-    """Host-side async manager for `rsi dr`, enforcing replay off, health checks, dual-parallel DR, timeouts, retries, and quota refunds."""
+    """Host-side async manager for `rsi dr`, enforcing replay off, health checks, session ownership, timeouts, retries, and quota refunds."""
 
     def __init__(
         self,
@@ -177,7 +199,9 @@ class DeepResearchManager:
         max_per_run: int = DEFAULT_MAX_DR_PER_RUN,
         max_per_day: int = DEFAULT_MAX_DR_PER_DAY,
         max_concurrent: int = 1,
-        default_provider: str = "both",
+        default_provider: str = LIVE_DEFAULT_DR_PROVIDER,
+        allowed_providers=DR_PROVIDERS,
+        allow_follow_up: bool = True,
         daily_ledger_path: Path | None = None,
         gateway_health_url: str | None = DEFAULT_GATEWAY_HEALTH_URL,
         health_timeout_sec: float = DEFAULT_HEALTH_TIMEOUT_SEC,
@@ -199,10 +223,8 @@ class DeepResearchManager:
         self.max_per_run = int(max_per_run)
         self.max_per_day = int(max_per_day)
         self.max_concurrent = int(max_concurrent)
-        dp = str(default_provider or "both").strip().lower()
-        if dp not in PROVIDER_MAP:
-            raise ValueError(f"unsupported default_provider: {default_provider!r}")
-        self.default_provider = dp
+        self.default_provider, self.allowed_providers = resolve_dr_providers(default_provider, allowed_providers)
+        self.allow_follow_up = allow_follow_up
         self.daily_ledger_path = Path(daily_ledger_path) if daily_ledger_path else (self.private_dir.parent / "_dr-daily-ledger.json")
         self.gateway_health_url = str(gateway_health_url).strip() if gateway_health_url else None
         self.health_timeout_sec = max(0.1, float(health_timeout_sec))
@@ -251,7 +273,7 @@ class DeepResearchManager:
 
     @staticmethod
     def _counted_run_jobs(jobs: list[dict]) -> list[dict]:
-        return [j for j in jobs if j.get("status") != "infra_failed"]
+        return [j for j in jobs if j.get("action") != "finish" and j.get("status") != "infra_failed"]
 
     def _read_daily_count(self, day: str) -> int:
         if not self.daily_ledger_path.is_file():
@@ -366,186 +388,142 @@ class DeepResearchManager:
             raise DeepResearchError("dr_gateway_unavailable", msg, http_status=503, recorded=record_on_fail)
         return data
 
-    def _select_providers(self, raw_provider: str, health: dict | None) -> tuple[list[str], dict[str, dict], bool]:
-        """Resolve which sub-provider(s) to launch given user request and live /health quota."""
-        exhausted_skipped: dict[str, dict] = {}
-        if raw_provider in {"auto", "both"}:
-            chatgpt_ok = _provider_has_quota(health, "chatgpt")
-            gemini_ok = _provider_has_quota(health, "gemini")
-            selected: list[str] = []
-            if chatgpt_ok is not False:
-                selected.append("chatgpt_dr")
-            else:
-                exhausted_skipped["chatgpt_dr"] = {
-                    "provider": "chatgpt_dr",
-                    "status": "failed",
-                    "exit_code": None,
-                    "error": "dr_gateway_daily_quota_exhausted",
-                    "report_path": None,
-                    "needs_login": False,
-                    "timed_out": False,
-                    "infra_failed": False,
-                    "quota_exhausted": True,
-                    "attempts": [],
-                }
-            if gemini_ok is not False:
-                selected.append("gemini_dr")
-            else:
-                exhausted_skipped["gemini_dr"] = {
-                    "provider": "gemini_dr",
-                    "status": "failed",
-                    "exit_code": None,
-                    "error": "dr_gateway_daily_quota_exhausted",
-                    "report_path": None,
-                    "needs_login": False,
-                    "timed_out": False,
-                    "infra_failed": False,
-                    "quota_exhausted": True,
-                    "attempts": [],
-                }
-            if not selected:
-                raise DeepResearchError(
-                    "dr_gateway_daily_quota_exhausted",
-                    "deep research gateway daily quota exhausted for both chatgpt and gemini",
-                    http_status=429,
-                )
-            is_dual = len(selected) > 1 or raw_provider == "both"
-            return selected, exhausted_skipped if raw_provider == "both" else {}, is_dual
-
-        mapped = PROVIDER_MAP[raw_provider]
-        fam = _provider_family(mapped)
-        if _provider_has_quota(health, fam) is False:
-            raise DeepResearchError(
-                "dr_gateway_daily_quota_exhausted",
-                f"deep research gateway daily quota exhausted for {fam}",
-                http_status=429,
-            )
-        return [mapped], {}, False
-
-    def submit(self, topic: str, *, provider: str = "auto") -> dict:
+    def _require_live(self):
         if not self.live:
-            raise DeepResearchError(
-                "dr_disabled_in_replay",
-                "mode=replay, deep research disabled",
-                http_status=403,
-            )
+            raise DeepResearchError("dr_disabled_in_replay", "deep research is disabled", http_status=403)
+
+    def _resolve_provider(self, value):
+        provider = normalize_dr_provider(value, default=self.default_provider)
+        if provider not in self.allowed_providers:
+            raise DeepResearchError("dr_provider_not_allowed", "research provider is disabled for this run",
+                                    http_status=403)
+        return provider
+
+    def _require_follow_up(self):
+        if not self.allow_follow_up:
+            raise DeepResearchError("dr_follow_up_disabled", "research follow-ups are disabled for this run",
+                                    http_status=403)
+
+    @staticmethod
+    def _owned_conversation(jobs, reference, provider, *, allow_job_id=False):
+        if allow_job_id:
+            job = next((j for j in jobs if j["job_id"] == reference and j.get("action") != "finish"), None)
+            if job is not None:
+                reference = job.get("conversation_url")
+        if not isinstance(reference, str) or not reference:
+            raise DeepResearchError("dr_conversation_not_owned", "no open research conversation matches this reference",
+                                    http_status=403)
+        matches = [j for j in jobs if j.get("conversation_url") == reference and j.get("provider") == provider]
+        if (not any(j.get("kept_open") for j in matches)
+                or any(j.get("action") == "finish" and j.get("status") == "done" for j in matches)):
+            raise DeepResearchError("dr_conversation_not_owned", "no open research conversation matches this reference and provider",
+                                    http_status=403)
+        if any(j.get("status") in {"queued", "running"} for j in matches):
+            raise DeepResearchError("dr_conversation_busy", "this research conversation already has an active job",
+                                    http_status=429)
+        return reference
+
+    @staticmethod
+    def _reject_model_override(model):
+        if model is not None:
+            if isinstance(model, str) and model.strip().lower() in _FORBIDDEN_PROVIDERS:
+                raise DeepResearchError("dr_provider_instant_forbidden", "this research model is forbidden",
+                                        http_status=403)
+            raise DeepResearchError("dr_provider_not_allowed", "choose a research provider to select the model",
+                                    http_status=403)
+
+    def submit(self, topic: str, *, provider: str = "auto", keep_open=False, conversation_url=None, model=None) -> dict:
+        self._require_live()
+        self._reject_model_override(model)
+        selected = self._resolve_provider(provider)
         clean_topic = str(topic or "").strip()
         if not clean_topic or len(clean_topic) > 4000:
-            raise DeepResearchError("dr_invalid_topic", "deep research topic must be 1..4000 characters", http_status=400)
-        raw_provider = str(provider or "auto").strip().lower()
-        if raw_provider not in PROVIDER_MAP:
-            raise DeepResearchError(
-                "dr_invalid_provider",
-                f"unsupported deep research provider: {provider} (expected {'|'.join(PROVIDER_MAP)})",
-                http_status=400,
-            )
+            raise DeepResearchError("dr_invalid_topic", "deep research topic must be 1..4000 characters")
+        if type(keep_open) is not bool or (conversation_url is not None and not isinstance(conversation_url, str)):
+            raise DeepResearchError("dr_invalid_conversation", "invalid research conversation options")
+        if keep_open or conversation_url is not None:
+            self._require_follow_up()
 
         now = float(self.clock())
-        if self.research_end is not None:
-            remaining = float(self.research_end) - now
-            if remaining < self.min_remaining_sec:
-                raise DeepResearchError(
-                    "dr_insufficient_time_remaining",
-                    f"insufficient time remaining for deep research ({max(0.0, remaining):.0f}s < {self.min_remaining_sec:.0f}s)",
-                    http_status=400,
-                )
+        if self.research_end is not None and self.research_end - now < self.min_remaining_sec:
+            remaining = max(0.0, self.research_end - now)
+            raise DeepResearchError(
+                "dr_insufficient_time_remaining",
+                f"insufficient time remaining for deep research ({remaining:.0f}s < {self.min_remaining_sec:.0f}s)",
+            )
+        return self._start("submit", selected, topic=clean_topic, keep_open=keep_open,
+                           reference=conversation_url, provider_requested=provider)
 
-        health = self._check_gateway_health(record_on_fail=True)
-        effective_provider = (
-            self.default_provider
-            if (raw_provider == "auto" and self.default_provider != "both")
-            else raw_provider
-        )
-        selected_providers, exhausted_skipped, is_dual = self._select_providers(effective_provider, health)
-        top_provider = "both" if len(selected_providers) > 1 else selected_providers[0]
+    def finish(self, reference: str, *, provider: str = "auto", model=None) -> dict:
+        self._require_live()
+        self._reject_model_override(model)
+        self._require_follow_up()
+        return self._start("finish", self._resolve_provider(provider), reference=reference,
+                           provider_requested=provider)
 
+    def _start(self, action, provider, *, topic="", keep_open=False, reference=None, provider_requested):
         with self.lock:
+            if self._closing.is_set():
+                raise DeepResearchError("dr_disabled", "deep research service is closing", http_status=403)
             jobs = self._all_jobs()
-            active = [j for j in jobs if j.get("status") in {"queued", "running"}]
-            if len(active) >= self.max_concurrent:
-                raise DeepResearchError(
-                    "dr_concurrency_limit",
-                    f"max concurrent deep research jobs reached ({len(active)}/{self.max_concurrent})",
-                    http_status=429,
-                )
-            counted = self._counted_run_jobs(jobs)
-            if len(counted) >= self.max_per_run:
-                raise DeepResearchError(
-                    "dr_run_quota_exceeded",
-                    f"per-run deep research quota reached ({len(counted)}/{self.max_per_run})",
-                    http_status=429,
-                )
+            conversation_url = (
+                self._owned_conversation(jobs, reference, provider, allow_job_id=action == "finish")
+                if reference is not None or action == "finish" else None
+            )
+            active = sum(j.get("status") in {"queued", "running"} for j in jobs)
+            if active >= self.max_concurrent:
+                raise DeepResearchError("dr_concurrency_limit", "max concurrent deep research jobs reached",
+                                        http_status=429)
             now = float(self.clock())
-            day = _utc_day(now)
             job_id = "dr-" + uuid4().hex[:12]
-            self._reserve_daily_slot(day, job_id)
-            pub_dir = self._job_public_dir(job_id)
-            pub_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-            providers_state: dict[str, dict] = {
-                p: {
-                    "provider": p,
-                    "status": "running",
-                    "exit_code": None,
-                    "error": None,
-                    "stderr_snippet": None,
-                    "report_path": None,
-                    "needs_login": False,
-                    "timed_out": False,
-                    "infra_failed": False,
-                    "remote_job_id": None,
-                    "attempts": [],
-                }
-                for p in selected_providers
-            }
-            for p, skipped in exhausted_skipped.items():
-                providers_state[p] = dict(skipped)
-
+            day = None
+            if action == "submit":
+                used = len(self._counted_run_jobs(jobs))
+                if used >= self.max_per_run:
+                    raise DeepResearchError("dr_run_quota_exceeded",
+                                            f"per-run deep research quota reached ({used}/{self.max_per_run})",
+                                            http_status=429)
+                health = self._check_gateway_health(record_on_fail=True)
+                family = _provider_family(provider)
+                if _provider_has_quota(health, provider) is False or (
+                        provider.endswith("_dr") and _provider_has_quota(health, family) is False):
+                    raise DeepResearchError("dr_gateway_daily_quota_exhausted",
+                                            f"deep research gateway daily quota exhausted for {provider}",
+                                            http_status=429)
+                day = _utc_day(now)
+                self._reserve_daily_slot(day, job_id)
             record = {
                 "job_id": job_id,
+                "request_id": job_id,
+                "action": action,
                 "status": "running",
-                "topic": sanitize_line(clean_topic, max_len=240),
-                "provider_requested": raw_provider,
-                "provider": top_provider,
-                "providers": providers_state,
+                "topic": sanitize_line(topic, max_len=240),
+                "provider_requested": provider_requested,
+                "provider": provider,
+                "providers": {provider: {"provider": provider, "status": "running"}},
                 "created_at_utc": _utc_iso(now),
                 "created_at_epoch": round(now, 3),
                 "finished_at_utc": None,
-                "exit_code": None,
-                "error": None,
-                "stderr_snippet": None,
                 "report_path": None,
                 "report_paths": {},
-                "partial_failure": False,
-                "succeeded_providers": [],
-                "failed_providers": {p: dict(s) for p, s in exhausted_skipped.items()},
-                "needs_login": False,
-                "needs_login_providers": [],
-                "fallback_used": False,
-                "quota_refunded": False,
-                "attempts": [],
                 "ledger_day": day,
+                "conversation_url": conversation_url,
                 "output_dir": f"/inputs/gen2/dr/{job_id}",
-                "host_output_dir": str(pub_dir),
             }
-            self._write_job(record)
-
-            thread = Thread(
-                target=self._run_worker,
-                args=(job_id, clean_topic, raw_provider, selected_providers, is_dual, exhausted_skipped, pub_dir, day),
-                name=f"gen2-dr-{job_id}",
-                daemon=True,
-            )
-            self._threads[job_id] = thread
-            thread.start()
-
-        return {
-            "ok": True,
-            "job_id": job_id,
-            "status": "running",
-            "provider": top_provider,
-            "providers": list(selected_providers),
-            "output_dir": f"/inputs/gen2/dr/{job_id}",
-        }
+            try:
+                self._write_job(record)
+                thread = Thread(target=self._run_worker, args=(record, topic, keep_open),
+                                name=f"gen2-dr-{job_id}", daemon=True)
+                self._threads[job_id] = thread
+                thread.start()
+            except (OSError, RuntimeError):
+                if day is not None:
+                    self._release_daily_slot(day, job_id)
+                self._job_private_path(job_id).unlink(missing_ok=True)
+                raise
+        return {"ok": True, "job_id": job_id, "request_id": job_id, "status": "running",
+                "provider": provider, "providers": [provider], "conversation_url": conversation_url,
+                "output_dir": record["output_dir"]}
 
     def _effective_timeout(self) -> float:
         timeout = float(self.job_timeout_sec)
@@ -561,31 +539,24 @@ class DeepResearchManager:
         provider: str,
         slug: str,
         target_dir: Path,
-        rel_prefix: str,
         attempt_num: int,
+        *, action, keep_open, conversation_url,
     ) -> dict:
         target_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         started = float(self.clock())
         effective_timeout = self._effective_timeout()
         max_minutes = max(5, min(60, int(math.ceil(effective_timeout / 60.0))))
-        cmd = [
-            str(self.web_research_bin),
-            "run",
-            "--provider",
-            provider,
-            "--prompt",
-            topic,
-            "--slug",
-            slug,
-            "--remote-dir",
-            str(target_dir),
-            "--max-minutes",
-            str(max_minutes),
-            "--wait",
-            "--json",
-        ]
-        if provider == "gemini_chat":
-            cmd.extend(("--model", "4 Neon", "--thinking", "high", "--cleanup", "auto"))
+        cmd = [str(self.web_research_bin), "finish" if action == "finish" else "run",
+               "--provider", provider, "--request-id", job_id, "--wait", "--json"]
+        if action == "submit":
+            cmd.extend(("--prompt", topic, "--slug", slug, "--remote-dir", str(target_dir),
+                        "--max-minutes", str(max_minutes)))
+            if provider in {"gemini_dr", "gemini_chat"}:
+                cmd.extend(("--model", "4 Neon", "--thinking", "high", "--cleanup", "auto"))
+            if keep_open or conversation_url:
+                cmd.append("--keep-open")
+        if conversation_url:
+            cmd.extend(("--conversation-url", conversation_url))
         exit_code: int | None = None
         stdout_text = ""
         stderr_text = ""
@@ -599,15 +570,17 @@ class DeepResearchManager:
         proc_key = (job_id, provider)
         proc = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
             with self.lock:
+                if self._closing.is_set():
+                    raise OSError("research service is closing")
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
                 self._active_procs[proc_key] = proc
             try:
                 stdout_text, stderr_text = proc.communicate(timeout=effective_timeout)
@@ -657,7 +630,7 @@ class DeepResearchManager:
             status = "done"
             md_files = sorted(target_dir.glob("*.md"))
             if md_files:
-                report_container_path = f"/inputs/gen2/dr/{job_id}/{rel_prefix}{md_files[0].name}"
+                report_container_path = f"/inputs/gen2/dr/{job_id}/{md_files[0].name}"
             elif isinstance(parsed, dict) and parsed.get("gpu16_path"):
                 gp = str(parsed["gpu16_path"])
                 if ":" in gp:
@@ -668,12 +641,12 @@ class DeepResearchManager:
                     if dest_file.resolve() != src_file.resolve():
                         dest_file.write_bytes(src_file.read_bytes())
                         dest_file.chmod(0o644)
-                    report_container_path = f"/inputs/gen2/dr/{job_id}/{rel_prefix}{dest_file.name}"
+                    report_container_path = f"/inputs/gen2/dr/{job_id}/{dest_file.name}"
             elif isinstance(parsed, dict) and parsed.get("report_markdown"):
                 rep = target_dir / "report.md"
                 rep.write_text(str(parsed["report_markdown"]), encoding="utf-8")
                 rep.chmod(0o644)
-                report_container_path = f"/inputs/gen2/dr/{job_id}/{rel_prefix}report.md"
+                report_container_path = f"/inputs/gen2/dr/{job_id}/report.md"
         elif not timed_out and not os_error:
             if parsed_error:
                 error_msg = sanitize_line(parsed_error, max_len=300)
@@ -733,6 +706,7 @@ class DeepResearchManager:
             "stderr_snippet": stderr_snippet,
             "report_path": report_container_path,
             "remote_job_id": parsed.get("job_id") if isinstance(parsed, dict) else None,
+            "conversation_url": parsed.get("conversation_url") if isinstance(parsed, dict) else None,
             "needs_login": needs_login,
             "quota_exhausted": quota_exhausted,
             "connection_error": connection_error,
@@ -764,11 +738,11 @@ class DeepResearchManager:
         provider: str,
         slug: str,
         target_dir: Path,
-        rel_prefix: str,
+        **options,
     ) -> tuple[dict, list[dict]]:
         """Run one sub-provider with up to len(transient_retry_backoffs) short-backoff retries on immediate transient 5xx/connection errors."""
         attempts: list[dict] = []
-        last = self._execute_single_attempt(job_id, topic, provider, slug, target_dir, rel_prefix, 1)
+        last = self._execute_single_attempt(job_id, topic, provider, slug, target_dir, 1, **options)
         attempts.append(last)
 
         retry_idx = 0
@@ -789,7 +763,7 @@ class DeepResearchManager:
             )
             if not self._sleep_backoff(backoff):
                 break
-            last = self._execute_single_attempt(job_id, topic, provider, slug, target_dir, rel_prefix, retry_idx + 1)
+            last = self._execute_single_attempt(job_id, topic, provider, slug, target_dir, retry_idx + 1, **options)
             attempts.append(last)
 
         return last, attempts
@@ -838,238 +812,53 @@ class DeepResearchManager:
                 http_status=502,
             )
 
-    def _publish_subprovider_update(self, job_id: str, prov: str, summary: dict) -> None:
-        """Persist a completed sub-provider immediately so status.json exposes ready reports without waiting for slower peers."""
+    def _run_worker(self, record, topic, keep_open):
+        job_id, provider, action = record["job_id"], record["provider"], record["action"]
+        url = record["conversation_url"]
+        final, attempts = self._run_provider_with_retries(
+            job_id, topic, provider, f"{job_id}-{_slugify(topic)}", self._job_public_dir(job_id),
+            action=action, keep_open=keep_open, conversation_url=url,
+        )
+        summary = self._provider_summary(final, attempts)
+        success = final["status"] == "done"
+        retained = success and action == "submit" and (keep_open or url is not None)
+        if retained and url is None:
+            candidate = final["conversation_url"]
+            if isinstance(candidate, str):
+                try:
+                    parsed = urlsplit(candidate)
+                    if parsed.scheme == "https" and parsed.hostname and not parsed.username:
+                        url = candidate
+                except ValueError:
+                    pass
+        refunded = bool(final["infra_failed"] and record["ledger_day"]
+                        and self._release_daily_slot(record["ledger_day"], job_id))
+        if not success:
+            self._emit_provider_error(job_id, final)
+        report = final["report_path"]
         with self.lock:
-            try:
-                record = read_object(self._job_private_path(job_id), "dr job")
-            except (OSError, ValueError):
-                return
-            providers = dict(record.get("providers") or {})
-            providers[prov] = summary
-            record["providers"] = providers
-
-            report_paths = dict(record.get("report_paths") or {})
-            if summary.get("status") == "done" and summary.get("report_path"):
-                report_paths[prov] = summary["report_path"]
-            record["report_paths"] = report_paths
-            if report_paths:
-                record["report_path"] = report_paths.get("chatgpt_dr") or next(iter(report_paths.values()))
-
-            succeeded = [p for p, info in providers.items() if info.get("status") == "done"]
-            failed = {p: info for p, info in providers.items() if info.get("status") in {"failed", "infra_failed"}}
-            login_provs = [p for p, info in providers.items() if info.get("needs_login")]
-            record["succeeded_providers"] = succeeded
-            record["failed_providers"] = failed
-            record["needs_login_providers"] = login_provs
-            record["needs_login"] = bool(login_provs)
-            self._write_job(record)
-
-    def _can_fallback_to_gemini(self) -> bool:
-        if self._closing.is_set():
-            return False
-        if self.research_end is not None and (float(self.research_end) - float(self.clock())) < self.min_remaining_sec:
-            return False
-        if self.gateway_health_url:
-            try:
-                health = self._check_gateway_health(record_on_fail=False)
-            except DeepResearchError:
-                return False
-            if _provider_has_quota(health, "gemini") is False:
-                return False
-        return True
-
-    def _run_worker(
-        self,
-        job_id: str,
-        topic: str,
-        raw_provider: str,
-        selected_providers: list[str],
-        is_dual: bool,
-        exhausted_skipped: dict[str, dict],
-        pub_dir: Path,
-        day: str,
-    ) -> None:
-        base_slug = f"{job_id}-{_slugify(topic)}"
-        all_attempts: list[dict] = []
-        provider_summaries: dict[str, dict] = {p: dict(s) for p, s in exhausted_skipped.items()}
-        provider_finals: dict[str, dict] = {}
-        fallback_used = False
-        fallback_from = None
-
-        if len(selected_providers) > 1:
-            # Dual parallel execution: each sub-provider writes into <pub_dir>/<provider>/
-            results_lock = Lock()
-            sub_threads: list[Thread] = []
-
-            def _sub_worker(prov: str) -> None:
-                sub_dir = pub_dir / prov
-                sub_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-                final_att, att_list = self._run_provider_with_retries(
-                    job_id, topic, prov, f"{job_id}-{prov}-{_slugify(topic)}", sub_dir, f"{prov}/"
-                )
-                summary = self._provider_summary(final_att, att_list)
-                with results_lock:
-                    provider_finals[prov] = final_att
-                    provider_summaries[prov] = summary
-                    all_attempts.extend(att_list)
-                self._publish_subprovider_update(job_id, prov, summary)
-                if final_att["status"] != "done":
-                    self._emit_provider_error(job_id, final_att)
-
-            for prov in selected_providers:
-                t = Thread(target=_sub_worker, args=(prov,), name=f"gen2-dr-{job_id}-{prov}", daemon=True)
-                sub_threads.append(t)
-                t.start()
-            for t in sub_threads:
-                t.join()
-
-            succeeded_provs = [p for p in selected_providers if provider_finals[p]["status"] == "done"]
-            failed_provs = {p: provider_summaries[p] for p in selected_providers if provider_finals[p]["status"] != "done"}
-            for p, s in exhausted_skipped.items():
-                failed_provs[p] = dict(s)
-
-            report_paths = {
-                p: provider_finals[p]["report_path"]
-                for p in succeeded_provs
-                if provider_finals[p].get("report_path")
-            }
-            primary_report = report_paths.get("chatgpt_dr") or next(iter(report_paths.values()), None)
-            login_provs = [p for p in selected_providers if provider_finals[p]["needs_login"]]
-
-            if succeeded_provs:
-                final_status = "succeeded"
-                partial_failure = bool(failed_provs)
-                final_exit = 0
-                final_error = None
-                stderr_snippet = next(
-                    (provider_finals[p]["stderr_snippet"] for p in selected_providers if provider_finals[p].get("stderr_snippet")),
-                    None,
-                )
-                quota_refunded = False
-            else:
-                all_infra = all(provider_finals[p]["infra_failed"] for p in selected_providers)
-                all_timed_out = all(provider_finals[p]["timed_out"] for p in selected_providers)
-                final_status = "infra_failed" if all_infra else "failed"
-                partial_failure = False
-                final_exit = provider_finals[selected_providers[0]]["exit_code"]
-                final_error = (
-                    "dr_timeout"
-                    if all_timed_out
-                    else (
-                        "; ".join(
-                            f"{p}: {provider_finals[p]['error']}" for p in selected_providers if provider_finals[p].get("error")
-                        )
-                        or "all deep research providers failed"
-                    )
-                )
-                stderr_snippet = next(
-                    (provider_finals[p]["stderr_snippet"] for p in selected_providers if provider_finals[p].get("stderr_snippet")),
-                    None,
-                )
-                quota_refunded = self._release_daily_slot(day, job_id) if all_infra else False
-
-            final_provider = "both"
-            remote_job_id = next(
-                (provider_finals[p]["remote_job_id"] for p in selected_providers if provider_finals[p].get("remote_job_id")),
-                None,
-            )
-        else:
-            # Single-provider execution (explicit provider, or auto when only 1 provider had quota).
-            prov = selected_providers[0]
-            use_subdir = is_dual
-            target_dir = (pub_dir / prov) if use_subdir else pub_dir
-            rel_prefix = f"{prov}/" if use_subdir else ""
-            final_att, att_list = self._run_provider_with_retries(job_id, topic, prov, base_slug, target_dir, rel_prefix)
-            all_attempts.extend(att_list)
-            provider_finals[prov] = final_att
-            provider_summaries[prov] = self._provider_summary(final_att, att_list)
-            final_provider = prov
-
-            # Single automatic fallback from chatgpt_dr -> gemini_dr only when default_provider allows dual/auto routing
-            if (
-                raw_provider == "auto"
-                and self.default_provider in ("auto", "both")
-                and prov == "chatgpt_dr"
-                and final_att["status"] != "done"
-                and not final_att["needs_login"]
-                and not final_att["quota_exhausted"]
-                and not final_att["timed_out"]
-                and self._can_fallback_to_gemini()
-            ):
-                fallback_used = True
-                fallback_from = "chatgpt_dr"
-                self._log(
-                    "DR_FALLBACK",
-                    f"job={job_id} primary=chatgpt_dr fallback=gemini_dr reason={final_att.get('error') or 'failed'}",
-                )
-                fb_dir = (pub_dir / "gemini_dr") if use_subdir else pub_dir
-                fb_prefix = "gemini_dr/" if use_subdir else ""
-                fb_att, fb_list = self._run_provider_with_retries(
-                    job_id, topic, "gemini_dr", f"{base_slug}-fallback", fb_dir, fb_prefix
-                )
-                all_attempts.extend(fb_list)
-                provider_finals["gemini_dr"] = fb_att
-                provider_summaries["gemini_dr"] = self._provider_summary(fb_att, fb_list)
-                final_att = fb_att
-                final_provider = "gemini_dr"
-
-            succeeded_provs = [p for p, a in provider_finals.items() if a["status"] == "done"]
-            failed_provs = {p: provider_summaries[p] for p, a in provider_finals.items() if a["status"] != "done"}
-            for p, s in exhausted_skipped.items():
-                failed_provs[p] = dict(s)
-            login_provs = [p for p, a in provider_finals.items() if a["needs_login"]]
-            report_paths = {
-                p: a["report_path"] for p, a in provider_finals.items() if a["status"] == "done" and a.get("report_path")
-            }
-            primary_report = final_att["report_path"] if final_att["status"] == "done" else next(iter(report_paths.values()), None)
-
-            if final_att["status"] == "done":
-                final_status = "succeeded" if is_dual else "done"
-                partial_failure = bool(exhausted_skipped)
-                final_exit = 0
-                final_error = None
-                stderr_snippet = final_att["stderr_snippet"]
-                quota_refunded = False
-            else:
-                all_infra = all(a["infra_failed"] for a in provider_finals.values())
-                final_status = "infra_failed" if all_infra else "failed"
-                partial_failure = False
-                final_exit = final_att["exit_code"]
-                final_error = final_att["error"]
-                stderr_snippet = final_att["stderr_snippet"]
-                quota_refunded = self._release_daily_slot(day, job_id) if all_infra else False
-                self._emit_provider_error(job_id, final_att)
-
-            remote_job_id = final_att["remote_job_id"]
-
-        now = float(self.clock())
-        with self.lock:
-            try:
-                record = read_object(self._job_private_path(job_id), "dr job")
-            except (OSError, ValueError):
-                record = {"job_id": job_id}
             record.update(
-                status=final_status,
-                provider=final_provider,
-                providers=provider_summaries,
-                finished_at_utc=_utc_iso(now),
-                exit_code=final_exit,
-                error=final_error,
-                stderr_snippet=stderr_snippet,
-                report_path=primary_report,
-                report_paths=report_paths,
-                partial_failure=partial_failure,
-                succeeded_providers=succeeded_provs,
-                failed_providers=failed_provs,
-                needs_login=bool(login_provs),
-                needs_login_providers=login_provs,
-                timed_out=bool(final_error == "dr_timeout" or (final_status != "done" and final_status != "succeeded" and all(a["timed_out"] for a in provider_finals.values()))),
-                fallback_used=fallback_used,
-                fallback_from=fallback_from,
-                quota_refunded=quota_refunded,
-                attempts=[self._public_attempt(a) for a in all_attempts],
-                remote_job_id=remote_job_id,
+                status=summary["status"],
+                providers={provider: summary},
+                finished_at_utc=_utc_iso(self.clock()),
+                exit_code=final["exit_code"],
+                error=final["error"],
+                stderr_snippet=final["stderr_snippet"],
+                report_path=report,
+                report_paths={provider: report} if report else {},
+                partial_failure=False,
+                succeeded_providers=[provider] if success else [],
+                failed_providers={} if success else {provider: summary},
+                needs_login=final["needs_login"],
+                needs_login_providers=[provider] if final["needs_login"] else [],
+                timed_out=final["timed_out"],
+                fallback_used=False,
+                fallback_from=None,
+                quota_refunded=refunded,
+                attempts=[self._public_attempt(attempt) for attempt in attempts],
+                remote_job_id=final["remote_job_id"],
+                conversation_url=url,
+                kept_open=bool(retained and url),
             )
             self._write_job(record)
 
@@ -1174,12 +963,15 @@ class DisabledDRAdapter:
         self.on_error = on_error
         self.on_log = on_log
 
-    def submit(self, topic: str, *, provider: str = "auto") -> dict:
+    def submit(self, topic: str, **options) -> dict:
         raise DeepResearchError(
             "dr_disabled",
             f"Deep Research is disabled for this run ({self.reason})",
             http_status=403,
         )
+
+    def finish(self, reference: str, **options) -> dict:
+        return self.submit("")
 
     def status(self, job_id: str) -> dict:
         raise DeepResearchError(

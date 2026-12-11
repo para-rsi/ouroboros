@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -519,3 +520,233 @@ def test_versioned_dataset_native_route_is_bound_to_selected_test_account(tmp_pa
     with pytest.raises(PlatformRejected) as denied:
         _stage_asset_settings(source, "another-account", {}, round_.delivery)
     assert denied.value.public_detail == "type_c_asset_route_mismatch"
+
+
+def _remote_round(root, *, kind="model", files=None, automatic=None, license_name="Apache-2.0"):
+    from io import BytesIO
+    from urllib.parse import unquote
+
+    files = files or {"weights.bin": b"test-weights", "NOTICE.txt": b"test attribution"}
+    classes = {kind: {"published_before": "2026-10-14T13:15:00Z"}}
+    policy = {"automatic": {"enabled": True, "classes": classes, "remote_cache_dir": str(root / "cache"),
+                            **(automatic or {})}}
+    round_ = Round(root, policy=policy)
+    if kind == "dataset":
+        (round_.public / "blind.csv").write_text("id,text\nblind-id,hidden text\n")
+        round_.verifier.mounts = {"/inputs/blind": round_.public}
+        round_.rules["classes"][kind]["blind"] = {
+            "mount": "blind", "file": "blind.csv", "text_column": "text", "id_column": "id",
+        }
+    round_.add("elsewhere", kind=kind, files=files, license_name=license_name)
+    (round_.models or round_.datasets)[0]["host_paths"] = {"gpu52": "/elsewhere"}
+    write_object(round_.catalog, dict(models=round_.models, datasets=round_.datasets))
+
+    def download(url, consume, **_):
+        prefix = "/datasets" if kind == "dataset" else ""
+        base = f"https://huggingface.co{prefix}/publisher/release/resolve/{VERSION}/"
+        assert url.startswith(base)
+        return consume(BytesIO(files[unquote(url.removeprefix(base))]))
+
+    round_.fetch.download.side_effect = download
+    return round_
+
+
+@pytest.fixture
+def host_umask():
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def test_remote_uncached_hf_asset_publishes_readonly_and_reuses_validated_cache(tmp_path, host_umask):
+    from hashlib import sha1
+
+    body = b"public weights"
+    round_ = _remote_round(tmp_path, files={"sub/weights.bin": body, "NOTICE.txt": b"MIT"})
+    # Small non-LFS files carry Git's blob ID. Their SHA-256 is recorded after verification.
+    item = round_.metadata["siblings"][1]
+    item.pop("lfs")
+    item["blobId"] = sha1(b"blob 3\0MIT", usedforsecurity=False).hexdigest()
+    result = round_.request("custom")
+    assert result["state"] == "ready" and result["path"].startswith("/assets/")
+    slot = round_.delivery.visible / Path(result["path"]).name
+    cache = tmp_path / "cache/model" / f"publisher+release@{VERSION[:12]}"
+    verified = json.loads((cache / ".verified_manifest.json").read_text())
+    assert verified["sha256"] == {"sub/weights.bin": sha256(body).hexdigest(),
+                                  "NOTICE.txt": sha256(b"MIT").hexdigest()}
+    assert (slot / "sub/weights.bin").read_bytes() == body
+    assert (slot / "sub/weights.bin").stat().st_mode & 0o777 == 0o444
+    assert (slot / "sub").stat().st_mode & 0o777 == 0o555
+    assert slot.stat().st_mode & 0o777 == 0o555
+    assert round_.fetch.download.call_count == 2
+    assert round_.request("elsewhere")["state"] == "ready"
+    assert round_.fetch.download.call_count == 2
+
+    # A damaged cached file is never delivered and the next request fetches a verified replacement.
+    target = cache / "sub/weights.bin"
+    target.chmod(0o644)
+    target.write_bytes(b"x" * len(body))
+    assert round_.request("third-id")["state"] == "ready"
+    assert round_.fetch.download.call_count == 4
+    assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize("mode", ["single_limit", "round_limit", "nc", "late", "private", "gated", "disabled", "unfixed"])
+def test_remote_metadata_preflight_denials_download_zero_bytes(tmp_path, mode):
+    auto = ({"max_asset_bytes": 1} if mode == "single_limit" else
+            {"max_round_bytes": 1} if mode == "round_limit" else
+            {"allow_remote_fetch": False} if mode == "disabled" else {})
+    round_ = _remote_round(tmp_path, automatic=auto, license_name="cc-by-nc-4.0" if mode == "nc" else "MIT")
+    if mode == "private":
+        round_.metadata["private"] = True
+    if mode == "gated":
+        round_.metadata["gated"] = True
+    if mode == "late":
+        round_.metadata["lastModified"] = "2026-10-15T00:00:00Z"
+    code = {"single_limit": "asset_quota_exceeded", "round_limit": "asset_quota_exceeded",
+            "nc": "asset_license_denied", "late": "asset_release_too_late", "private": "asset_private",
+            "gated": "asset_private", "disabled": "asset_not_local", "unfixed": "asset_not_local"}[mode]
+    with pytest.raises((AssetDeferred, PermissionError), match=code):
+        round_.request("custom", source="https://huggingface.co/publisher/release/tree/main" if mode == "unfixed" else MODEL)
+    round_.fetch.download.assert_not_called()
+    assert round_.delivery.pending == {}
+    assert not list(round_.delivery.visible.iterdir())
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("mode", ["bad_hash", "interrupted", "incomplete_http"])
+def test_remote_failed_stream_releases_reservation_and_removes_temporary_files(tmp_path, mode):
+    from http.client import IncompleteRead
+    from io import BytesIO
+
+    round_ = _remote_round(tmp_path, files={"weights.bin": b"valid"})
+    first = round_.fetch.download.side_effect
+
+    class Interrupted(BytesIO):
+        def read1(self, size):
+            if mode == "incomplete_http":
+                raise IncompleteRead(b"v", expected=4)
+            raise OSError("connection reset")
+
+    def broken(url, consume, **_):
+        raw = BytesIO(b"wrong") if mode == "bad_hash" else Interrupted(b"v")
+        return consume(raw)
+
+    round_.fetch.download.side_effect = broken
+    with pytest.raises((AssetDeferred, PermissionError),
+                       match="asset_version_mismatch" if mode == "bad_hash" else "asset_download_unavailable"):
+        round_.request("custom")
+    assert not list((tmp_path / "cache").rglob(".tmp-*"))
+    assert not list(round_.delivery.visible.iterdir())
+    assert round_.delivery.pending == {}
+    round_.fetch.download.side_effect = first
+    assert round_.request("custom")["state"] == "ready"
+
+
+@pytest.mark.parametrize("body", [b"id,text\nother,hidden text\n", b"id,text\nblind-id,other\n",
+                                  b"id,text\nindependent,public document\n"])
+def test_remote_dataset_uses_same_blind_leakage_gate(tmp_path, body):
+    round_ = _remote_round(tmp_path, kind="dataset", files={"samples.csv": body})
+    if b"independent" in body:
+        result = round_.request("new-dataset", source=DATASET)
+        assert result["state"] == "ready" and result["kaggle_route"] == "companion"
+    else:
+        with pytest.raises(PermissionError, match="asset_target_leakage"):
+            round_.request("new-dataset", source=DATASET)
+        assert not list(round_.delivery.visible.iterdir())
+    assert round_.fetch.download.call_count == 1
+
+
+def test_remote_assets_reserve_round_space_before_downloading(tmp_path):
+    round_ = _remote_round(tmp_path, files={"weights.bin": b"valid"}, automatic={"max_round_bytes": 7})
+    downloader = round_.fetch.download.side_effect
+    started = Event()
+    proceed = Event()
+
+    def slow(url, consume, **opts):
+        started.set()
+        assert proceed.wait(5)
+        return downloader(url, consume, **opts)
+
+    round_.fetch.download.side_effect = slow
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        request = pool.submit(round_.request, "first")
+        try:
+            assert started.wait(5)
+            with pytest.raises(PermissionError, match="asset_quota_exceeded: round total"):
+                round_.request("second")
+            assert round_.fetch.download.call_count == 1
+        finally:
+            proceed.set()
+        assert request.result()["state"] == "ready"
+
+
+def test_proxy_download_streams_hf_redirects_through_17891(monkeypatch):
+    from io import BytesIO
+    from socket import AF_INET, SOCK_STREAM
+    from integrations.gen2_ops import proxy_guard
+
+    monkeypatch.setattr(proxy_guard, "gpu16_only", lambda: None)
+    seen = []
+
+    class Response(BytesIO):
+        def __init__(self, status, location=None, body=b""):
+            super().__init__(body)
+            self.status, self.location = status, location
+
+        def getheader(self, name):
+            return self.location if name == "Location" else None
+
+    class Connection:
+        def __init__(self, proxy, port, *, timeout):
+            assert (proxy, port) == ("127.0.0.1", 17891)
+
+        def set_tunnel(self, host, port):
+            assert port == 443
+            self.host = host
+
+        def request(self, method, target, headers):
+            assert method == "GET" and "Authorization" not in headers
+            seen.append((self.host, target))
+
+        def getresponse(self):
+            if self.host == "huggingface.co":
+                return Response(302, "https://cdn-lfs.hf.co/fixed-content")
+            return Response(200, body=b"verified-weight-file")
+
+        def close(self):
+            pass
+
+    transport = proxy_guard.ProxyFetchTransport(
+        allowed_domains=("huggingface.co", "hf.co"), https_connection=Connection,
+        resolve=lambda *args, **kwargs: [(AF_INET, SOCK_STREAM, 0, "", ("93.184.216.34", 443))],
+        denied=frozenset(),
+    )
+    assert transport.download(MODEL, lambda response: response.read(8)) == b"verified"
+    assert seen[-1] == ("cdn-lfs.hf.co", "/fixed-content")
+
+
+def test_automatic_asset_profile_overrides_preserve_whitelist(tmp_path, monkeypatch):
+    from scripts import gen2_run
+
+    round_ = _remote_round(tmp_path)
+    source = round_.public / "elsewhere"
+    approved = {"elsewhere": {"league_eligible": True, "license": "MIT", "provenance": MODEL,
+                              "paths": {"gpu16": str(source)}}}
+    policy = {**round_.policy, "approved": approved, "licenses": ["MIT"]}
+    path = tmp_path / "asset_policy.json"
+    write_object(path, policy)
+    monkeypatch.setattr(gen2_run, "private_file", lambda value: value)
+    parser = gen2_run.build_parser()
+    common = ["--asset-policy", str(path), "--task", "kaggle", "--mode", "live"]
+    inherited = gen2_run.resolve_launch_controls(parser.parse_args(common))
+    assert inherited["automatic_asset_rules"]["allow_remote_fetch"] is True
+    closed = gen2_run.resolve_launch_controls(parser.parse_args([*common, "--no-asset-auto-enabled"]))
+    assert closed["automatic_asset_rules"] is None and closed["asset_enabled"] is True
+    assert closed["assets"]["approved"] == approved
+    args = parser.parse_args([*common, "--no-asset-allow-remote-fetch", "--asset-remote-cache-dir", str(tmp_path)])
+    local_only = gen2_run.resolve_launch_controls(args)
+    assert local_only["automatic_asset_rules"]["allow_remote_fetch"] is False
+    assert local_only["automatic_asset_rules"]["remote_cache_dir"] == str(tmp_path)

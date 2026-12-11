@@ -739,7 +739,7 @@ def test_discussions_mounts_and_opening_only_for_live_kaggle(live_kaggle_launch,
             for path in ("prior_art_search.py", "README.md", "data/deep71", "data/farid-kaggle-solutions")
         } | {"/inputs/tools/prior-art/data/discussions2026.sqlite": str(db)}
         assert result["resolved_policy"]["adapters"]["l3_dr"] == "DeepResearchManager"
-        assert "`--provider chatgpt_pro` / `--provider gemini_chat`" in opening.split("##", 1)[0]
+        assert "`chatgpt_pro` / `gemini_chat` 零上下文纯长思考盲问" in opening
         assert "破平台期仅附题面、数据与评测口径，勿附旧方案" in opening
 
 

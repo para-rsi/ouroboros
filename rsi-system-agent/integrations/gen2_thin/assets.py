@@ -2,6 +2,7 @@
 
 from hashlib import sha1, sha256
 from pathlib import Path
+import os
 import shutil
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -13,6 +14,7 @@ from .boundary import CATALOG
 
 GIB = 1024**3
 ASSET_REQUEST_SECONDS = 600
+DEFAULT_REMOTE_CACHE_DIR = Path("/mnt/zt/disk4/public-asset-cache")
 ASSET_LIMITS = dict(max_asset_bytes=64 * GIB, max_round_bytes=192 * GIB, max_companion_bytes=GIB)
 PUBLIC_ROOTS = tuple(map(Path, ("/mnt/data", "/mnt/contest_ceph", "/mnt/zt/disk4/approved-public-assets")))
 
@@ -25,29 +27,34 @@ def _slot(asset_id):
     return sha256(asset_id.encode()).hexdigest()[:20]
 
 
-def _copy_verified(source, destination, evidence, checkpoint):
+def copy_asset_stream(reader, writer, evidence, checkpoint):
     size, digest = evidence["size"], evidence.get("digest")
-    if digest and len(digest) == 40:
-        checksum = sha1(f"blob {size}\0".encode(), usedforsecurity=False)
-    else:
-        checksum = sha256() if digest else None
+    checksum = sha256()
+    git_blob = sha1(f"blob {size}\0".encode(), usedforsecurity=False) if digest and len(digest) == 40 else None
+    read = getattr(reader, "read1", reader.read)
+    remaining = size
+    while remaining:
+        checkpoint()
+        block = read(min(remaining, 4 * 1024**2))
+        if not block:
+            break
+        if writer is not None:
+            writer.write(block)
+        checksum.update(block)
+        if git_blob is not None:
+            git_blob.update(block)
+        remaining -= len(block)
+    checkpoint()
+    if remaining or reader.read(1) or (digest and (git_blob or checksum).hexdigest() != digest):
+        raise PermissionError("asset_version_mismatch: content differs from verified release")
+    return checksum.hexdigest()
+
+
+def _copy_verified(source, destination, evidence, checkpoint):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with source.open("rb") as reader, destination.open("xb") as writer:
-        remaining = size
-        while remaining:
-            checkpoint()
-            block = reader.read(min(remaining, 4 * 1024**2))
-            if not block:
-                break
-            writer.write(block)
-            if checksum is not None:
-                checksum.update(block)
-            remaining -= len(block)
-        if remaining or reader.read(1) or (checksum and checksum.hexdigest() != digest):
-            raise PermissionError("asset_version_mismatch: local content differs from verified release")
+        copy_asset_stream(reader, writer, evidence, checkpoint)
     destination.chmod(0o444)
-    with destination.open("rb") as stream:
-        stream.read(1)
 
 
 class AssetDelivery:
@@ -135,17 +142,22 @@ class AssetDelivery:
         target = self.visible / slot
         receipt_path = self.receipts / f"{slot}.json"
         try:
-            plan = verify.plan(asset_id, row, path, source=source, kaggle_ref=kaggle_ref, deadline=stop)
-            kind, files = row["kind"], plan["files"]
+            if path is None:
+                plan = verify.plan_remote(asset_id, row["kind"], source=source, kaggle_ref=kaggle_ref, deadline=stop)
+            else:
+                plan = verify.plan(asset_id, row, path, source=source, kaggle_ref=kaggle_ref, deadline=stop)
+            kind, files = plan["kind"], plan["files"]
             limits = self.rules["classes"][kind]
             size = sum(file["size"] for file in files.values())
             with self.lock:
                 checkpoint()
                 ready = self.ready_assets()
                 reserved = sum(byte_count for _, byte_count in self.pending.values())
-                if size > limits["max_asset_bytes"]:
+                asset_limit = min(limits["max_asset_bytes"], ASSET_LIMITS["max_asset_bytes"]) if path is None else limits["max_asset_bytes"]
+                round_limit = min(self.rules["max_round_bytes"], ASSET_LIMITS["max_round_bytes"]) if path is None else self.rules["max_round_bytes"]
+                if size > asset_limit:
                     raise PermissionError("asset_quota_exceeded: single asset")
-                if size + reserved + sum(item["size_bytes"] for item in ready) > self.rules["max_round_bytes"]:
+                if size + reserved + sum(item["size_bytes"] for item in ready) > round_limit:
                     raise PermissionError("asset_quota_exceeded: round total")
                 used_by_class = sum(item["size_bytes"] for item in ready if item["kind"] == kind)
                 reserved_by_class = sum(bytes_used for other_kind, bytes_used in self.pending.values() if other_kind == kind)
@@ -154,15 +166,20 @@ class AssetDelivery:
                 if size + reserved > shutil.disk_usage(self.root).free:
                     raise PermissionError("asset_quota_exceeded: shared disk space")
                 self.pending[asset_id] = (kind, size)
+            remote = path is None
+            if remote:
+                path = verify.materialize(plan, slot, deadline=stop, checkpoint=checkpoint)
+                checkpoint()
             with TemporaryDirectory(prefix=".staging-", dir=self.root) as scratch:
                 staged = Path(scratch) / slot
                 staged.mkdir(mode=0o755)
                 for relative, evidence in files.items():
-                    _copy_verified(path / relative if path.is_dir() else path, staged / relative, evidence, checkpoint)
-                staged.chmod(0o755)
-                for directory in staged.rglob("*"):
-                    if directory.is_dir():
-                        directory.chmod(0o755)
+                    original, destination = (path / relative if path.is_dir() else path), staged / relative
+                    if remote and original.stat().st_dev == staged.stat().st_dev:
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(original, destination)
+                    else:
+                        _copy_verified(original, destination, evidence, checkpoint)
                 route = verify.check(staged, plan, deadline=stop)
                 result = dict(asset_id=asset_id, state="ready", path=f"/assets/{slot}", kind=kind,
                               version=plan["version"], license=plan["license"], source=plan["source"],
@@ -171,7 +188,20 @@ class AssetDelivery:
                 with self.lock:
                     checkpoint()
                     write_object(receipt_path, result)
-                    staged.rename(target)
+                    directories = [directory for directory in staged.rglob("*") if directory.is_dir()]
+                    try:
+                        for directory in directories:
+                            directory.chmod(0o555)
+                        staged.rename(target)
+                        # A cross-directory rename needs write access to change the slot's parent.
+                        # The entire visible tree is already mounted read-only in the containers.
+                        target.chmod(0o555)
+                    except OSError:
+                        if target.is_dir():
+                            target.rename(staged)
+                        for directory in directories:
+                            directory.chmod(0o755)
+                        raise
             return self._view(result)
         finally:
             with self.lock:
@@ -217,7 +247,7 @@ class Assets:
                    for row in rows[:20]]
         return {"matches": len(rows), "results": matches}
 
-    def request(self, asset_id, *, source=None, kaggle_ref=None):
+    def request(self, asset_id, *, source=None, kaggle_ref=None, kind=None):
         if not self.enabled:
             raise PermissionError("asset requests are disabled for this run")
         if not isinstance(asset_id, str) or not asset_id or len(asset_id) > 512:
@@ -229,18 +259,24 @@ class Assets:
                 return ready
         rows = [row for row in self.rows() if row["id"] == asset_id]
         if self.delivery is not None:
-            if not rows:
-                raise AssetDeferred("asset_not_local: catalog has no matching ID")
-            if len(rows) != 1 or rows[0].get("complete") is False:
-                raise PermissionError("asset inventory is ambiguous or incomplete")
-            row = rows[0]
-            path = row.get("host_paths", {}).get("gpu16")
-            if not path and row.get("host") == "gpu16":
-                path = row.get("asset_path")
-            if not path:
-                raise AssetDeferred("asset_not_local: GPU16 has no copy")
-            return self.delivery.publish(asset_id, row, Path(path), self.verifier, source=source, kaggle_ref=kaggle_ref)
-        if source is not None or kaggle_ref is not None:
+            if len(rows) > 1:
+                raise PermissionError("asset inventory is ambiguous")
+            row = rows[0] if rows else {}
+            if kind is not None and (kind not in {"model", "dataset"} or (row and kind != row["kind"])):
+                raise ValueError("asset kind differs from the catalog or is unsupported")
+            local = row.get("host_paths", {}).get("gpu16")
+            if not local and row.get("host") == "gpu16":
+                local = row.get("asset_path")
+            path = Path(local) if local else None
+            if path is None or (not path.exists() and not path.is_symlink()):
+                if not self.delivery.rules.get("allow_remote_fetch") or not source:
+                    raise AssetDeferred("asset_not_local: supply a fixed public source with remote fetch enabled")
+                row = {"kind": kind or row.get("kind")}
+                path = None
+            elif row.get("complete") is False:
+                raise PermissionError("asset inventory is incomplete")
+            return self.delivery.publish(asset_id, row, path, self.verifier, source=source, kaggle_ref=kaggle_ref)
+        if source is not None or kaggle_ref is not None or kind is not None:
             raise PermissionError("automatic asset requests are disabled for this run")
         approved = self.policy.get("approved", {}).get(asset_id)
         if (len(rows) != 1 or not approved

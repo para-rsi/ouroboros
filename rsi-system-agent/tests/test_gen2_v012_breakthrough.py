@@ -106,15 +106,15 @@ def test_v012_version_and_live_defaults_all_on_vs_rsi_research_locked_off():
     assert "mobile.events.data.microsoft.com" in nr["l2_egress"]["effective_blocked_domains"]
     assert nr["l3_dr"]["enabled"] is True
     assert nr["l3_dr"]["effective_enabled"] is True
-    assert nr["l3_dr"]["default_provider"] == "chatgpt"
-    assert nr["l3_dr"]["max_per_run"] == 2
+    assert nr["l3_dr"]["default_provider"] == "chatgpt_dr"
+    assert nr["l3_dr"]["max_per_run"] == 10
     assert nr["fetch"]["enabled"] is True
     assert nr["paper"]["enabled"] is True
     alt = live["alt_worker"]
     assert alt["enabled"] is True
     assert alt["model"] == "claude-fable-5-2"
     assert alt["caller_scope"] == "director_only"
-    assert alt["max_calls_per_run"] == 3
+    assert alt["max_calls_per_run"] == 10
     assert alt["max_concurrent_calls"] == 1
     assert alt["min_remaining_total_credits"] == 3000
     assert "/v1/messages/count_tokens" in alt["forbidden_endpoints"]
@@ -648,8 +648,7 @@ def test_dr_default_provider_chatgpt_single_lane(tmp_path):
         default_provider="chatgpt",
         research_end=time.time() + 3600,
     )
-    selected, skipped, is_dual = dr._select_providers("chatgpt", {"ok": True})
-    assert selected == ["chatgpt_dr"] and is_dual is False
+    assert dr._resolve_provider("auto") == dr._resolve_provider("chatgpt") == "chatgpt_dr"
 
 
 # ==============================================================================
@@ -1355,3 +1354,33 @@ def test_review_item14_alt_worker_text_only_and_never_enables_vision(tmp_path):
     args = types.SimpleNamespace(vision=None)
     assert gen2_run.resolve_vision(args, {"model": "text-only-llm", "image_tokens_upper": 0}, None) is False
 
+
+
+def test_route_b_launch_profile_schema_resolves_controls_and_bounds():
+    raw = _minimal_live_profile(alt_worker={"max_calls_per_run": 30})
+    raw.pop("network_research")
+    raw["network"] = {
+        "l1_search": {"enabled": True, "max_calls_per_run": 1000},
+        "l3_dr": {"default_provider": "gemini", "allowed_providers": ["gemini_dr"], "max_per_run": 50,
+                  "allow_follow_up": False},
+    }
+    raw["asset_controls"] = {"automatic_enabled": False, "allow_remote_fetch": None,
+                              "remote_cache_dir": "/mnt/zt/disk4/public-asset-cache"}
+    raw["batch_llm"] = {"enabled": True, "max_requests_per_run": 20}
+    config = parse_profile(raw)
+    assert config["network_research"]["l1_search"]["max_calls_per_run"] == 1000
+    assert config["alt_worker"]["max_calls_per_run"] == 30
+    dr = config["network_research"]["l3_dr"]
+    assert (dr["default_provider"], dr["allowed_providers"], dr["max_per_run"], dr["allow_follow_up"]) == (
+        "gemini_dr", ["gemini_dr"], 50, False,
+    )
+    assert config["asset_controls"] == raw["asset_controls"]
+    assert config["batch_llm"]["enabled"] and config["batch_llm"]["max_requests_per_run"] == 20
+    assert config["batch_llm"]["max_concurrency"] == 4
+
+    for invalid in ({"allowed_providers": []}, {"allowed_providers": ["gemini_chat"]},
+                    {"allowed_providers": ["gemini_dr", "both"]}, {"default_provider": "auto"},
+                    {"max_per_run": 51}):
+        bad = {**raw, "network": {"l3_dr": {**raw["network"]["l3_dr"], **invalid}}}
+        with pytest.raises(ValueError):
+            parse_profile(bad)

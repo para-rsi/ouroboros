@@ -23,6 +23,9 @@ def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
         if operation in ("eval.submit", "asset.request"):
             # Host verification and copying can take up to 600 seconds.
             sock.settimeout(630)
+        if operation == "batch_llm.run":
+            # The Host bounds each request and the round deadline.
+            sock.settimeout(None)
         with sock.makefile("rb") as stream:
             raw = stream.readline(4 * 1024 * 1024)
     if not raw:
@@ -33,7 +36,7 @@ def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
         raise OSError(f"invalid JSON from host socket: {exc}") from None
     if not isinstance(result, dict):
         raise OSError(f"invalid response from host socket: expected JSON object, got {type(result).__name__}")
-    if raise_on_error and ("error" in result or result.get("ok") is False):
+    if raise_on_error and (result.get("error") or result.get("ok") is False):
         raise ValueError(result.get("error") or result.get("message") or result.get("error_code") or "host error")
     return result
 
@@ -313,7 +316,15 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     dr = sub.add_parser("dr").add_subparsers(dest="action", required=True)
     dr_sub = dr.add_parser("submit")
     dr_sub.add_argument("topic")
-    dr_sub.add_argument("--provider", default="auto", choices=("auto", "both", "gemini", "chatgpt", "gemini_dr", "chatgpt_dr", "chatgpt_pro", "gemini_chat"))
+    providers = "auto|chatgpt_dr|chatgpt_pro|gemini_dr|gemini_chat"
+    dr_sub.add_argument("--provider", default="auto", metavar=providers)
+    dr_sub.add_argument("--keep-open", action="store_true")
+    dr_sub.add_argument("--model", help=argparse.SUPPRESS)
+    dr_sub.add_argument("--conversation-url")
+    dr_finish = dr.add_parser("finish")
+    dr_finish.add_argument("job_id_or_url")
+    dr_finish.add_argument("--model", help=argparse.SUPPRESS)
+    dr_finish.add_argument("--provider", default="auto", metavar=providers)
     dr.add_parser("status").add_argument("job_id")
     dr.add_parser("list")
     env_cmd = sub.add_parser("env").add_subparsers(dest="action", required=True)
@@ -380,9 +391,19 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     asset_req = asset.add_parser("request")
     asset_req.add_argument("asset_id")
     asset_req.add_argument("--source")
+    asset_req.add_argument("--kind", choices=("model", "dataset"))
     asset_req.add_argument("--kaggle-ref")
     asset_req.add_argument("--apply", choices=("next", "now"), default="next")
     asset_req.add_argument("--reattach", action="store_true")
+    batch = sub.add_parser("batch-llm").add_subparsers(dest="action", required=True)
+    batch.add_parser("status")
+    batch_run = batch.add_parser("run")
+    batch_run.add_argument("--input", required=True)
+    batch_run.add_argument("--output", required=True)
+    batch_run.add_argument("--system", default="")
+    batch_run.add_argument("--temperature", type=float, default=0.0)
+    batch_run.add_argument("--max-tokens", type=int, default=512)
+    batch_run.add_argument("--json-mode", action="store_true")
     args = vars(parser.parse_args(argv))
     command = args.pop("command")
     action = args.pop("action", None)
@@ -433,6 +454,12 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
             args["refs"] = _split_csv_list(args["refs"])
         if args.get("job_ids") is not None:
             args["job_ids"] = _split_csv_list(args["job_ids"])
+    elif command == "dr" and action in {"submit", "finish"}:
+        operation = f"dr.{action}"
+        if args["model"] is None:
+            args.pop("model")
+    elif command == "batch-llm":
+        operation = f"batch_llm.{action}"
     else:
         operation = f"{command}.{action}" if action else command
     try:
@@ -453,7 +480,7 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
         print(json.dumps(err_doc, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False))
-    if result.get("ok") is False or "error" in result:
+    if result.get("ok") is False or result.get("error"):
         return 1
     return int(result.get("state") in ("error", "timeout", "cancelled"))
 

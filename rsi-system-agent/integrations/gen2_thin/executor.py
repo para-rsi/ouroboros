@@ -10,6 +10,7 @@ import time
 from ._host import identifier, write_object
 
 from .boundary import PI
+from .deep_research import DR_PROVIDERS, LIVE_DEFAULT_DR_PROVIDER
 
 ENDPOINT = {"anthropic-messages": "/v1/messages", "openai-responses": "/v1/responses",
             "openai-completions": "/v1/chat/completions"}
@@ -398,22 +399,6 @@ def _sanitize_rules_for_disabled_platform(rules_text: str) -> str:
     return "\n".join(kept)
 
 
-def _normalize_dr_providers(dr_providers) -> tuple[str, ...]:
-    if dr_providers is None:
-        return ("chatgpt",)
-    if isinstance(dr_providers, str):
-        raw = [p.strip().lower() for p in dr_providers.replace("|", ",").split(",") if p.strip()]
-    else:
-        raw = [str(p).strip().lower() for p in dr_providers if str(p).strip()]
-    seen: list[str] = []
-    for p in raw:
-        if p == "chatgpt_dr":
-            p = "chatgpt"
-        if p and p not in seen:
-            seen.append(p)
-    return tuple(seen) or ("chatgpt",)
-
-
 def opening(
     *,
     rules,
@@ -435,7 +420,11 @@ def opening(
     automatic_assets=False,
     has_prior_art=False,
     has_dr=False,
-    dr_providers=("chatgpt",),
+    dr_providers=DR_PROVIDERS,
+    dr_default_provider=LIVE_DEFAULT_DR_PROVIDER,
+    dr_allow_follow_up=True,
+    remote_assets=False,
+    has_batch_llm=False,
     has_egress=False,
     egress_allow_public=False,
     goal_text=None,
@@ -474,11 +463,13 @@ def opening(
     else:
         exit_clause = "- 自主迭代至截止，勿停。\n"
     norm_goal = _normalize_goal_heading(goal_text)
-    dr_prov_list = _normalize_dr_providers(dr_providers) if has_dr else ()
+    dr_prov_list = tuple(provider for provider in DR_PROVIDERS if has_dr and provider in dr_providers)
+    research_channels = [f"`{p}`" for p in dr_prov_list if p.endswith("_dr")]
+    blind_channels = [f"`{p}`" for p in dr_prov_list if not p.endswith("_dr")]
     blind_flags = [f"`--provider {p}`" for p in ("chatgpt_pro", "gemini_chat") if p in dr_prov_list]
     if norm_goal:
         routes = []
-        if has_search or has_egress or "chatgpt" in dr_prov_list:
+        if has_search or has_egress or research_channels:
             routes.append("联网检索")
         if has_assets or automatic_assets:
             routes.append("`rsi asset request`")
@@ -605,20 +596,35 @@ def opening(
             "`RSI_MID_ASSET_ROOT/<槽名>`。交付代码避免写死研究用的 `/assets/…` 路径。"
             "`local_only` 原件仅供本轮研究。\n"
         )
+        if remote_assets:
+            instructions += (
+                "- 本机未缓存的公开 HF 固定版本可直接申领："
+                "`rsi asset request <自定义短名> --source https://huggingface.co/<org>/<repo>/tree/<40位commit>`。"
+                "Host 核验后交付 `/assets/<slot>`，无需重启。\n"
+            )
     elif has_assets:
         instructions += "- `rsi asset search <query>` / `request <id>` — 公开资产\n"
     if has_prior_art:
         instructions += '- `python3 /inputs/tools/prior-art/prior_art_search.py --query "..." --json` — 先例库\n'
-    if has_dr:
-        dr_flag = f"[--provider {dr_prov_list[0]}]" if len(dr_prov_list) == 1 else f"[--provider auto|{'|'.join(dr_prov_list)}]"
-        instructions += f'- `rsi dr submit "<topic>" {dr_flag}` / `status <id>` / `list` — 深度调研（`/inputs/gen2/dr/`）\n'
-        if len(dr_prov_list) > 1 and "chatgpt" in dr_prov_list:
-            instructions += "  - `--provider chatgpt` 用于联网深度调研，默认采用此模式。\n"
-        if blind_flags:
+    if dr_prov_list:
+        flags = f"[--provider auto|{'|'.join(dr_prov_list)}]"
+        default_text = f"。默认 `{dr_default_provider}`" if len(dr_prov_list) > 1 else ""
+        instructions += f'- `rsi dr submit "<topic>" {flags}` / `status <id>` / `list`{default_text}\n'
+        if research_channels:
+            instructions += f"  - {' / '.join(research_channels)} 联网深度调研。\n"
+        if blind_channels:
+            instructions += (f"  - {' / '.join(blind_channels)} 零上下文纯长思考盲问。"
+                             "破平台期仅附题面、数据与评测口径，勿附旧方案。\n")
+        if dr_allow_follow_up:
             instructions += (
-                f"  - {' / '.join(blind_flags)} 用于零上下文纯长思考，不联网。"
-                "破平台期仅附题面、数据与评测口径，勿附旧方案。\n"
+                "  - `--keep-open` 留会话；`status` 取 URL，同通道用 `--conversation-url` 追问；"
+                "`rsi dr finish <id或URL>` 收尾免计次。\n"
             )
+    if has_batch_llm:
+        instructions += (
+            "- `rsi batch-llm status` / `rsi batch-llm run --input <jsonl> --output <jsonl>`"
+            " — 批量合成或打标，输入每行包含 `prompt`，文件置于 `/work`。\n"
+        )
     if alt_worker_info:
         alt_name, alt_model, alt_max_calls = alt_worker_info
         instructions += f'- `subagent_start(agent="{alt_name}", task="...")` — 异构顾问（`{alt_model}`，限 {alt_max_calls} 次，详 `agents/{alt_name}.md`）\n'

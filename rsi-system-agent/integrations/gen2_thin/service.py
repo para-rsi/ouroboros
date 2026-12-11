@@ -19,7 +19,8 @@ from .board import publish_board
 from .assets import ASSET_REQUEST_SECONDS, AssetDeferred
 from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
-from .deep_research import DeepResearchError, DeepResearchManager
+from .batch_llm import BatchLLMError
+from .deep_research import DeepResearchError, DeepResearchManager, DisabledDRAdapter
 from .eval_queue import parse_public_delivery_diagnostic
 from .gpu_runner import GpuJobRunner
 from .inbox import InboxStore, append_note
@@ -125,12 +126,14 @@ class Host:
                  gpu_borrow_max_concurrent_jobs=1,
                  platform_policy=None, max_platform_waits=DEFAULT_MAX_PLATFORM_WAITS,
                  platform_wait_min_remaining_sec=DEFAULT_PLATFORM_WAIT_MIN_REMAINING_SEC,
-                 platform_wait_max_timeout_sec=None):
+                 platform_wait_max_timeout_sec=None, is_research_line=False, batch_llm=None):
         if early_finish not in EARLY_FINISH_MODES:
             raise ValueError(f"early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
         self.run, self.private, self.evals, self.submit, self.assets = run, private, evals, submit, assets
         self.deadline, self.submission_end, self.direction = deadline, submission_end, direction
         self.live, self.search, self.fetch, self.paper = live, search, fetch, paper
+        self.external_tools_allowed = bool(live and not is_research_line)
+        self.batch_llm = batch_llm if self.external_tools_allowed and batch_llm is not None and batch_llm.config["enabled"] else None
         self.budget, self.clock = budget, clock
         self.early_finish = early_finish
         self.gpu_borrow_mode = str(gpu_borrow_mode or "dedicated")
@@ -156,6 +159,8 @@ class Host:
         self.diagnostics = set()
         self.status_path = private / "BOARD_SUMMARY.json"
         self.inbox = InboxStore(Path(run), Path(private), clock=clock)
+        if dr is None and not self.external_tools_allowed:
+            dr = DisabledDRAdapter()
         self.dr = dr if dr is not None else DeepResearchManager(
             Path(run), Path(private), live=live, clock=clock,
             research_end=deadline,
@@ -770,23 +775,33 @@ class Host:
             return self.inbox.list_notes(include_all=bool(data.get("include_all") or data.get("all")))
         if op == "inbox.ack":
             return self.inbox.ack(note_id=data.get("note_id"), ack_all=bool(data.get("ack_all")))
-        if op == "dr.submit":
+        if op in {"dr.submit", "dr.finish", "dr.status", "dr.list"}:
+            if not self.external_tools_allowed:
+                return _structured_error(
+                    "dr_disabled_in_replay" if not self.live else "dr_disabled",
+                    "web research is disabled in replay or on the research line", http_status=403,
+                )
             try:
-                return self.dr.submit(data.get("topic"), provider=data.get("provider", "auto"))
-            except DeepResearchError as exc:
-                if not getattr(exc, "_recorded", False):
-                    self.record_tool_error("dr", exc.error_code, exc.message, http_status=exc.http_status)
-                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
-        if op == "dr.status":
-            try:
-                return self.dr.status(data.get("job_id"))
-            except DeepResearchError as exc:
-                return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
-        if op == "dr.list":
-            try:
+                if op == "dr.submit":
+                    options = {key: data[key] for key in ("keep_open", "conversation_url", "model") if key in data}
+                    return self.dr.submit(data.get("topic"), provider=data.get("provider", "auto"), **options)
+                if op == "dr.finish":
+                    return self.dr.finish(data.get("job_id_or_url"), provider=data.get("provider", "auto"),
+                                          model=data.get("model"))
+                if op == "dr.status":
+                    return self.dr.status(data.get("job_id"))
                 return self.dr.list_jobs()
             except DeepResearchError as exc:
+                if op in {"dr.submit", "dr.finish"} and not exc._recorded:
+                    self.record_tool_error("dr", exc.error_code, exc.message, http_status=exc.http_status)
                 return _structured_error(exc.error_code, exc.message, http_status=exc.http_status)
+        if op in {"batch_llm.status", "batch_llm.run"}:
+            if not self.external_tools_allowed or self.batch_llm is None:
+                return _structured_error("batch_llm_disabled", "batch LLM is disabled for this run", http_status=403)
+            try:
+                return self.batch_llm.status() if op == "batch_llm.status" else self.batch_llm.run(data)
+            except BatchLLMError as exc:
+                return _structured_error(exc.code, str(exc), http_status=exc.status)
         if op == "eval.submit":
             return self.evals.submit(data)
         if op == "eval.cancel":
@@ -884,11 +899,11 @@ class Host:
         if op == "platform.wait":
             return self.request_platform_wait(data)
         if op == "asset.search":
-            if not (self.live and self.assets.enabled):
+            if not (self.external_tools_allowed and self.assets.enabled):
                 raise PermissionError("asset discovery is disabled for this run")
             return self.assets.search(data.get("query", ""))
         if op == "asset.request":
-            if not (self.live and self.assets.enabled):
+            if not (self.external_tools_allowed and self.assets.enabled):
                 raise PermissionError("asset requests are disabled for this run")
             if self.clock() >= self.deadline:
                 raise PermissionError("asset request is past the research deadline")
@@ -897,8 +912,9 @@ class Host:
                 raise ValueError("asset apply mode must be 'next' or 'now'")
             reattach = bool(data.get("reattach", False))
             try:
+                options = {"kind": data["kind"]} if data.get("kind") is not None else {}
                 result = self.assets.request(data.get("asset_id"), source=data.get("source"),
-                                             kaggle_ref=data.get("kaggle_ref"))
+                                             kaggle_ref=data.get("kaggle_ref"), **options)
             except AssetDeferred as exc:
                 reason, _, message = str(exc).partition(": ")
                 return {**_structured_error(reason, message or reason, http_status=422), "state": "deferred"}
@@ -930,7 +946,7 @@ class Host:
                         self.actions["asset"] = True
             return result
         if op == "search":
-            if not (self.live and self.search):
+            if not (self.external_tools_allowed and self.search):
                 self.record_tool_error("search", "search_unavailable", "search is unavailable in this run", http_status=403)
                 return _structured_error("search_unavailable", "search is unavailable in this run", http_status=403)
             try:
@@ -958,7 +974,7 @@ class Host:
                 return {**res, "error": res.get("message") or res.get("error_code") or "search failed"}
             return res
         if op == "fetch":
-            if not (self.live and self.fetch):
+            if not (self.external_tools_allowed and self.fetch):
                 self.record_tool_error("fetch", "fetch_unavailable", "fetch is unavailable in this run", http_status=403)
                 return _structured_error("fetch_unavailable", "fetch is unavailable in this run", http_status=403)
             try:
@@ -993,7 +1009,7 @@ class Host:
                 return {**res, "error": res.get("message") or res.get("error_code") or "fetch failed"}
             return res
         if op == "paper":
-            if not (self.live and self.paper):
+            if not (self.external_tools_allowed and self.paper):
                 self.record_tool_error("paper", "paper_unavailable", "paper search is unavailable in this run", http_status=403)
                 return _structured_error("paper_unavailable", "paper search is unavailable in this run", http_status=403)
             try:
@@ -1059,8 +1075,8 @@ class Host:
             if method == "POST" and path == "/v1/platform/wait":
                 res = self.request_platform_wait(payload)
                 return (200 if res.get("ok") else int(res.get("http_status") or 400)), res
-            if method == "POST" and path == "/v1/dr/submit":
-                res = self.dispatch("dr.submit", payload)
+            if method == "POST" and path in {"/v1/dr/submit", "/v1/dr/finish"}:
+                res = self.dispatch("dr." + path.rsplit("/", 1)[1], payload)
                 return (200 if res.get("ok") else int(res.get("http_status") or 400)), res
             if method == "GET" and path == "/v1/dr/list":
                 res = self.dispatch("dr.list", {})
@@ -1082,6 +1098,9 @@ class Host:
                 return 200, self.dispatch("gpu.status", {"job_id": job_id})
             if method == "POST" and path == "/v1/gpu/cancel":
                 return 200, self.dispatch("gpu.cancel", payload)
+            if method == "POST" and path in {"/batch_llm/status", "/batch_llm/run", "/v1/batch_llm/status", "/v1/batch_llm/run"}:
+                result = self.dispatch("batch_llm." + path.rsplit("/", 1)[1], payload)
+                return result.get("http_status", 200), result
             if method == "POST" and path in ("/v1/asset/request", "/v1/asset/search"):
                 result = self.dispatch("asset." + path.rsplit("/", 1)[1], payload)
                 return result.get("http_status", 200), result

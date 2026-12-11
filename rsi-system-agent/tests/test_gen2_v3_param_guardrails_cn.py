@@ -122,7 +122,7 @@ def test_dynamic_chinese_opening_contract_rendering_and_skeleton_size():
         has_assets=True,
         has_prior_art=True,
         has_dr=True,
-        dr_providers=("chatgpt",),
+        dr_providers=("chatgpt_dr",),
         has_egress=True,
         egress_allow_public=True,
         goal_text="# GOAL\n\n争取最大真实评分提升。",
@@ -143,7 +143,7 @@ def test_dynamic_chinese_opening_contract_rendering_and_skeleton_size():
     assert "rsi eval submit --artifact candidate --entry submission.zip [--note" in q_open
     assert "--oof" not in q_open and "--test-pred" not in q_open
     # DR lists only supported chatgpt provider, never fake gemini|both
-    assert "[--provider chatgpt]" in q_open
+    assert "[--provider auto|chatgpt_dr]" in q_open
     assert "gemini" not in q_open and "both" not in q_open
     # alt-worker appears only once in OPENING.md (in CLI tool list)
     assert q_open.count('subagent_start(agent="alt-worker"') == 1
@@ -254,10 +254,10 @@ def test_ntl_locked_rules_render_clean_opening_and_worker_card(tmp_path, has_pla
     assert "研究截止于 2027-01-15 08:00:00 UTC（研究时长 59 分 26 秒，Unix `1800000000`" in text
     assert "逐篇独立推理" in text
     assert "1,040,000" in text and "RSI_MID_ASSET_ROOT" in text
-    assert "`--provider chatgpt` 用于联网深度调研" in text
-    assert "`--provider chatgpt_pro` / `--provider gemini_chat` 用于零上下文纯长思考，不联网" in text
+    assert "`chatgpt_dr` / `gemini_dr` 联网深度调研" in text
+    assert "`chatgpt_pro` / `gemini_chat` 零上下文纯长思考盲问" in text
     assert "勿附旧方案" in text
-    assert "gemini_dr" not in text and "both" not in text
+    assert "--keep-open" in text and "both" not in text and "instant" not in text
     assert ("MID 已授权" in text) is has_platform
     assert ("账号 `approved`" in text) is has_platform
     assert ("本场禁止线上平台提交" in text) is not has_platform

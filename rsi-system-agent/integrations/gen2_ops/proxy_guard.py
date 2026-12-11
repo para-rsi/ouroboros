@@ -305,6 +305,13 @@ class ProxyFetchTransport:
         self.denied = denied
 
     def get(self, url, *, headers=None, timeout=None, max_bytes=None):
+        return self._get(url, headers=headers, timeout=timeout, max_bytes=max_bytes)
+
+    def download(self, url, consume, *, timeout=None):
+        """Stream a fixed HTTPS release through the same guarded proxy and redirect checks."""
+        return self._get(url, timeout=timeout, consume=consume)
+
+    def _get(self, url, *, headers=None, timeout=None, max_bytes=None, consume=None):
         gpu16_only()
         eff_timeout = float(self.timeout if timeout is None else timeout)
         eff_max_bytes = int(self.max_bytes if max_bytes is None else max_bytes)
@@ -328,6 +335,8 @@ class ProxyFetchTransport:
                 resolve=self.resolve,
             )
             scheme = parsed.scheme.lower()
+            if consume is not None and scheme != 'https':
+                raise PermissionError('asset download requires HTTPS on every hop')
             hostname = parsed.hostname
             path_q = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
             host_header = hostname if (port == 443 and scheme == 'https') or (port == 80 and scheme == 'http') else f'{hostname}:{port}'
@@ -348,6 +357,7 @@ class ProxyFetchTransport:
                         conn = self.https_connection(self.proxy.hostname, self.proxy.port, timeout=eff_timeout)
                 else:
                     conn = self.http_connection(self.proxy.hostname, self.proxy.port, timeout=eff_timeout)
+                streaming = False
                 try:
                     if scheme == 'https':
                         conn.set_tunnel(hostname, port)
@@ -366,16 +376,19 @@ class ProxyFetchTransport:
                             current_url = urljoin(current_url, location.strip())
                             hops += 1
                             break
-                        raw = resp.read(eff_max_bytes + 1)
-                        truncated = len(raw) > eff_max_bytes
-                        if truncated:
-                            raw = raw[:eff_max_bytes]
-                        if status >= 400:
+                        if status >= 400 or (consume is not None and status != 200):
                             raise SearchTransportError(
                                 f'fetch_http_{status}',
                                 f'fetch_http_{status}: upstream returned HTTP {status}',
                                 http_status=status,
                             )
+                        if consume is not None:
+                            streaming = True
+                            return consume(resp)
+                        raw = resp.read(eff_max_bytes + 1)
+                        truncated = len(raw) > eff_max_bytes
+                        if truncated:
+                            raw = raw[:eff_max_bytes]
                         return {
                             'url': url,
                             'final_url': current_url,
@@ -389,7 +402,7 @@ class ProxyFetchTransport:
                 except (PermissionError, ValueError, SearchTransportError):
                     raise
                 except ssl.SSLError as exc:
-                    if scheme == 'https' and not tls_retry and self.https_connection is HTTPSConnection:
+                    if scheme == 'https' and not streaming and not tls_retry and self.https_connection is HTTPSConnection:
                         tls_retry = True
                         continue
                     raise SearchTransportError('fetch_transport_error', f'fetch TLS error: {exc}', http_status=502) from None

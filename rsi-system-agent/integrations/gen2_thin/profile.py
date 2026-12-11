@@ -9,6 +9,7 @@ from typing import Any
 
 from ._host import identifier
 from .box import IMAGE_PROFILES
+from .batch_llm import resolve_batch_llm
 from .deep_research import (
     DEFAULT_GATEWAY_HEALTH_URL,
     DEFAULT_JOB_TIMEOUT_SEC,
@@ -16,8 +17,8 @@ from .deep_research import (
     DEFAULT_MAX_DR_PER_RUN,
     DEFAULT_MIN_REMAINING_SEC,
     LIVE_DEFAULT_DR_PROVIDER,
-    LIVE_DEFAULT_MAX_DR_PER_RUN,
-    PROVIDER_MAP,
+    DR_PROVIDERS,
+    resolve_dr_providers,
 )
 from .egress_gate import (
     DEFAULT_BLOCKED_DOMAINS,
@@ -42,12 +43,12 @@ DEFAULT_ALT_WORKER_KEY_FILE = "~/.config/phanthy-local-api/api-key"
 DEFAULT_ALT_WORKER_MODEL = "claude-fable-5-2"
 ALLOWED_ALT_WORKER_MODELS = (DEFAULT_ALT_WORKER_MODEL, "claude-opus-5-5")
 DEFAULT_ALT_WORKER_QUOTA_URL = "http://127.0.0.1:8789/v1/quota"
-DEFAULT_ALT_WORKER_MAX_CALLS = 3
+DEFAULT_ALT_WORKER_MAX_CALLS = 10
+DEFAULT_L1_MAX_CALLS = 200
 DEFAULT_ALT_WORKER_MAX_CONCURRENT = 1
 DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION = 20
 DEFAULT_ALT_WORKER_MIN_CREDITS = 3000
 DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6
-LOCKED_DR_PROVIDER = "chatgpt"
 ALLOWED_ALT_WORKER_KEY_DIRS = (
     "~/.config/phanthy-local-api",
     "~/.config/rsi-secrets",
@@ -126,6 +127,9 @@ _OPTIONAL_TOP_KEYS = frozenset({
     "notes",
     "alt_worker",
     "asset_policy",
+    "asset_controls",
+    "batch_llm",
+    "network",
 })
 _ALLOWED_TOP_KEYS = _REQUIRED_TOP_KEYS | _OPTIONAL_TOP_KEYS
 
@@ -267,6 +271,8 @@ _L2_EGRESS_KEYS = frozenset({
 _L3_DR_KEYS = frozenset({
     "enabled",
     "default_provider",
+    "allowed_providers",
+    "allow_follow_up",
     "max_per_run",
     "max_per_day",
     "timeout_sec",
@@ -540,11 +546,30 @@ def compute_purity_tag(startpoint: dict[str, Any]) -> tuple[str, list[str]]:
     return "warm_carryover", warnings
 
 
+def resolve_asset_controls(raw):
+    keys = ("automatic_enabled", "allow_remote_fetch", "remote_cache_dir")
+    raw = _require_dict(raw, "asset_controls")
+    _reject_unknown_keys(raw, set(keys), "asset_controls")
+    result = {key: raw.get(key) for key in keys}
+    for key in keys[:2]:
+        if result[key] is not None:
+            _require_bool(result[key], "asset_controls." + key)
+    path = result["remote_cache_dir"]
+    if path is not None and (not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts):
+        raise ValueError("asset_controls.remote_cache_dir must be an absolute path")
+    return result
+
+
 def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     """Strictly parse, validate, and normalize a gen2-profile/v1 document (fail-closed)."""
     doc = _require_dict(raw, "profile")
     _reject_unknown_keys(doc, _ALLOWED_TOP_KEYS, "profile")
-    missing = sorted(_REQUIRED_TOP_KEYS - set(doc.keys()))
+    keys = set(doc)
+    if "network" in doc:
+        if "network_research" in doc and doc["network"] != doc["network_research"]:
+            raise ValueError("network and network_research specify conflicting policies")
+        keys.add("network_research")
+    missing = sorted(_REQUIRED_TOP_KEYS - keys)
     if missing:
         raise ValueError(f"profile missing required field(s): {', '.join(missing)}")
 
@@ -1003,7 +1028,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         raw_alt.get("max_calls_per_run", raw_rl.get("max_calls_per_run", DEFAULT_ALT_WORKER_MAX_CALLS)),
         "alt_worker.max_calls_per_run",
         min_val=1,
-        max_val=20,
+        max_val=30,
     )
     alt_max_concurrent = _require_int(
         raw_alt.get("max_concurrent_calls", raw_rl.get("max_concurrent_calls", DEFAULT_ALT_WORKER_MAX_CONCURRENT)),
@@ -1070,7 +1095,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
     # 6. network_research
-    raw_nr = _require_dict(doc["network_research"], "network_research")
+    raw_nr = _require_dict(doc.get("network_research", doc.get("network")), "network_research")
     _reject_unknown_keys(raw_nr, _NETWORK_KEYS, "network_research")
 
     # L1 Search
@@ -1084,9 +1109,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     if is_research_offline and l1_enabled:
         raise ValueError("rsi_research_forbids_external_network: network_research.l1_search.enabled must be false")
     l1_max_calls = _require_int(
-        raw_l1.get("max_calls_per_run", 50 if l1_enabled else 0),
+        raw_l1.get("max_calls_per_run", DEFAULT_L1_MAX_CALLS),
         "network_research.l1_search.max_calls_per_run",
-        min_val=0,
+        min_val=0, max_val=1000,
     )
     l1_env_file = _opt_str(raw_l1.get("search_env_file"), "network_research.l1_search.search_env_file")
     l1_search = {
@@ -1161,20 +1186,15 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     )
     if is_research_offline and l3_enabled:
         raise ValueError("rsi_research_forbids_external_network: network_research.l3_dr.enabled must be false")
-    l3_default_provider = (
-        _opt_str(raw_l3.get("default_provider"), "network_research.l3_dr.default_provider")
-        or LOCKED_DR_PROVIDER
-    ).lower()
-    if l3_default_provider == "chatgpt_dr":
-        l3_default_provider = LOCKED_DR_PROVIDER
-    if l3_default_provider != LOCKED_DR_PROVIDER:
-        raise ValueError(
-            f"dr_provider_locked_to_chatgpt: network_research.l3_dr.default_provider must be {LOCKED_DR_PROVIDER!r}, got {l3_default_provider!r}"
-        )
+    l3_default_provider, l3_allowed_providers = resolve_dr_providers(
+        raw_l3.get("default_provider", LIVE_DEFAULT_DR_PROVIDER),
+        _require_str_list(raw_l3.get("allowed_providers", list(DR_PROVIDERS)), "network_research.l3_dr.allowed_providers"),
+    )
+    l3_allow_follow_up = _require_bool(raw_l3.get("allow_follow_up", True), "network_research.l3_dr.allow_follow_up")
     l3_max_per_run = _require_int(
-        raw_l3.get("max_per_run", LIVE_DEFAULT_MAX_DR_PER_RUN if l3_enabled else 0),
+        raw_l3.get("max_per_run", DEFAULT_MAX_DR_PER_RUN),
         "network_research.l3_dr.max_per_run",
-        min_val=0,
+        min_val=0, max_val=50,
     )
     l3_max_per_day = _require_int(
         raw_l3.get("max_per_day", DEFAULT_MAX_DR_PER_DAY),
@@ -1190,12 +1210,14 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         min_val=0.0,
     )
     l3_health_url = _opt_str(raw_l3.get("health_url"), "network_research.l3_dr.health_url") or DEFAULT_GATEWAY_HEALTH_URL
-    l3_effective = bool(l3_enabled and l3_max_per_run > 0)
+    l3_effective = bool(is_live_mode and l3_enabled and l3_max_per_run > 0)
     l3_dr = {
         "enabled": l3_enabled,
         "effective_enabled": l3_effective,
         "adapter": "DeepResearchManager" if l3_effective else "DisabledDRAdapter",
         "default_provider": l3_default_provider,
+        "allowed_providers": l3_allowed_providers,
+        "allow_follow_up": l3_allow_follow_up,
         "max_per_run": l3_max_per_run,
         "max_per_day": l3_max_per_day,
         "timeout_sec": l3_timeout,
@@ -1307,6 +1329,8 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "state_root": _opt_str(doc.get("state_root"), "state_root"),
         "notes": _opt_str(doc.get("notes"), "notes"),
         "asset_policy": _require_str(doc["asset_policy"], "asset_policy") if doc.get("asset_policy") is not None else None,
+        "asset_controls": resolve_asset_controls(doc.get("asset_controls", {})),
+        "batch_llm": resolve_batch_llm(doc.get("batch_llm", {})),
         "purity_tag": purity_tag,
         "warnings": profile_warnings,
         "target": target,
@@ -1339,7 +1363,7 @@ def redact_policy_for_output(obj: Any) -> Any:
         for k, v in obj.items():
             kl = str(k).lower()
             is_path_ref = kl.endswith(("_file", "_path", "_dir", "_var", "_url"))
-            if not is_path_ref and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
+            if kl != "max_tokens_per_run" and not is_path_ref and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
                 cleaned[k] = "[REDACTED]"
             else:
                 cleaned[k] = redact_policy_for_output(v)
@@ -1373,6 +1397,25 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
         adapters = dict(adapters)
         adapters["gpu_borrow"] = "GpuJobRunner" if (copy.get("mode") == "live" and not copy.get("dry_run")) else "Disabled"
         copy["adapters"] = adapters
+    if not (copy.get("batch_llm") or {}).get("enabled"):
+        copy.pop("batch_llm", None)
+    network = copy.get("network_research") or {}
+    dr = network.get("l3_dr")
+    if isinstance(dr, dict):
+        if dr.get("default_provider") == "chatgpt":
+            dr["default_provider"] = LIVE_DEFAULT_DR_PROVIDER
+        if dr.get("effective_enabled"):
+            dr.setdefault("allowed_providers", ["chatgpt_dr", "chatgpt_pro", "gemini_chat"])
+            dr["allowed_providers"].sort()
+            dr.setdefault("allow_follow_up", False)
+        else:
+            dr.pop("allowed_providers", None)
+            dr.pop("allow_follow_up", None)
+    asset = copy.get("asset_policy")
+    if isinstance(asset, dict) and asset.get("automatic"):
+        asset.setdefault("allow_remote_fetch", False)
+        if not asset["allow_remote_fetch"]:
+            asset.pop("remote_cache_dir", None)
     alt = copy.get("alt_worker")
     if isinstance(alt, dict) and "max_turns_per_session" not in alt:
         alt = dict(alt)

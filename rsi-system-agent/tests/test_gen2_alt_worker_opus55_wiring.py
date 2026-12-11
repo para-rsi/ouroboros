@@ -106,7 +106,7 @@ def test_cli_flags_default_to_opus55_and_support_enable_and_disable(tmp_path: Pa
     assert alt_en["model"] == "claude-opus-5-5"
     assert alt_en["accepted_upstream_models"] == ["claude-opus-5-5"]
     assert alt_en["origin"] == DEFAULT_ALT_WORKER_ORIGIN
-    assert alt_en["max_calls_per_run"] == 3
+    assert alt_en["max_calls_per_run"] == 10
     assert alt_en["min_remaining_total_credits"] == DEFAULT_ALT_WORKER_MIN_CREDITS
     assert alt_en["caller_scope"] == "director_only"
 
@@ -420,7 +420,7 @@ def test_finding4_subagent_and_primary_model_conflict_with_director_only_alt_wor
 
 def test_finding5_alt_worker_max_calls_rejects_zero_negative_and_overflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_key_file(tmp_path, monkeypatch)
-    for bad in (0, -1, 21):
+    for bad in (0, -1, 31):
         with pytest.raises(SystemExit):
             gen2_run.parse_and_validate_args(["--task", "kaggle", "--mode", "live", "--alt-worker-max-calls", str(bad)])
 

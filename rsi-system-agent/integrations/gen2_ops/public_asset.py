@@ -1,17 +1,22 @@
 """GPU16 admission for fixed public model and dataset releases."""
 
+from http.client import HTTPException
 import json
 from ipaddress import ip_address
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
-from integrations.gen2_thin.assets import ASSET_LIMITS, ASSET_REQUEST_SECONDS, PUBLIC_ROOTS, AssetDeferred
+from integrations.gen2_thin._host import locked, read_object, write_object
+from integrations.gen2_thin.assets import (
+    ASSET_LIMITS, ASSET_REQUEST_SECONDS, DEFAULT_REMOTE_CACHE_DIR, PUBLIC_ROOTS, AssetDeferred, copy_asset_stream,
+)
 
-from ._host import read_object
 from .control_plane import private_file
 from .kaggle_bridge import PlatformRejected, PlatformUnavailable
 from .kaggle_public_fetch import KagglePublicFetcher
@@ -43,13 +48,23 @@ _METADATA_ONLY = frozenset({".gitattributes", ".gitignore"})
 _BLIND_SCRIPT = Path(__file__).with_name("asset_leakage.py")
 
 
-def automatic_rules(policy):
+def automatic_rules(policy, controls=None):
     """Validate the opt-in rules and resolve quotas once per launch."""
     raw = policy.get("automatic", {})
     if not isinstance(raw, dict) or type(raw.get("enabled", False)) is not bool:
         raise ValueError("asset_policy.automatic must be an object with a boolean enabled")
-    if not raw.get("enabled"):
+    controls = controls or {}
+    enabled = controls.get("automatic_enabled")
+    if not (raw.get("enabled", False) if enabled is None else enabled):
         return None
+    remote = controls.get("allow_remote_fetch")
+    if remote is None:
+        remote = raw.get("allow_remote_fetch", True)
+    cache = controls.get("remote_cache_dir")
+    if cache is None:
+        cache = raw.get("remote_cache_dir", str(DEFAULT_REMOTE_CACHE_DIR))
+    if type(remote) is not bool or not isinstance(cache, str) or not Path(cache).is_absolute() or ".." in Path(cache).parts:
+        raise ValueError("automatic assets require boolean allow_remote_fetch and an absolute remote_cache_dir")
     classes = raw.get("classes")
     if not isinstance(classes, dict) or not classes or set(classes) - {"model", "dataset"}:
         raise ValueError("automatic asset policy requires model and/or dataset class rules")
@@ -72,7 +87,8 @@ def automatic_rules(policy):
         values = policy.get(key, [])
         if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
             raise ValueError(f"asset_policy.{key} must be a list of strings")
-    return {**defaults, "classes": resolved, "intake_manifest": raw.get("intake_manifest")}
+    return {**defaults, "classes": resolved, "intake_manifest": raw.get("intake_manifest"),
+            "allow_remote_fetch": remote, "remote_cache_dir": cache}
 
 
 def _license_id(license_name):
@@ -142,9 +158,10 @@ def _file_manifest(raw, path):
             r"(?:[0-9a-f]{40}|[0-9a-f]{64})", digest
         ):
             raise AssetDeferred("asset_manifest_missing: file size or upstream digest is missing")
-        actual = _public_path(path / rel, path) if path.is_dir() else path
-        if (not path.is_dir() and len(raw) != 1) or not actual.is_file() or actual.stat().st_size != size:
-            raise PermissionError("asset_version_mismatch: release file or shard size differs")
+        if path is not None:
+            actual = _public_path(path / rel, path) if path.is_dir() else path
+            if (not path.is_dir() and len(raw) != 1) or not actual.is_file() or actual.stat().st_size != size:
+                raise PermissionError("asset_version_mismatch: release file or shard size differs")
         manifest[relative] = dict(size=size, digest=digest)
         if shard := _SHARD.fullmatch(relative):
             prefix, part, total, ext = shard.groups()
@@ -274,20 +291,30 @@ class PublicAssetVerifier:
         if root is None:
             raise PermissionError("asset_path_forbidden: GPU16 path is outside public storage")
         _public_path(path, root)
-        approved = self.policy.get("approved", {}).get(asset_id) or {}
-        if approved.get("league_eligible") is False:
-            raise PermissionError("asset_usage_denied: frozen policy rejects competition use")
-        if approved.get("license"):
-            _check_license(approved["license"], self.denied)
         intake = self._intake(asset_id, path)
-        if source is not None:
-            _check_origin(source)
+        approved = self._check_approved(asset_id)
         source = source or (intake or {}).get("source") or row.get("source") or approved.get("provenance")
         if not source:
             raise AssetDeferred("asset_source_missing: supply --source with a fixed public release URL")
         _check_origin(source)
         if intake and source != intake["source"]:
             raise AssetDeferred("asset_source_conflict: supplied source differs from trusted intake")
+        plan = self._release_plan(asset_id, kind, source, kaggle_ref, deadline, intake)
+        plan["files"] = _file_manifest(plan.get("files"), path)
+        return plan
+
+    def _check_approved(self, asset_id):
+        approved = self.policy.get("approved", {}).get(asset_id) or {}
+        if approved.get("league_eligible") is False:
+            raise PermissionError("asset_usage_denied: frozen policy rejects competition use")
+        if approved.get("license"):
+            _check_license(approved["license"], self.denied)
+        return approved
+
+    def _release_plan(self, asset_id, kind, source, kaggle_ref, deadline, intake=None):
+        if kind not in self.rules["classes"]:
+            raise PermissionError("asset_class_denied: asset class is disabled by the task policy")
+        approved = self._check_approved(asset_id)
         plan = dict(intake or self._hf(source, kind, deadline))
         plan["license"] = _check_license(plan.get("license"), self.denied)
         if approved.get("license") and _license_id(approved["license"]) != _license_id(plan["license"]):
@@ -302,13 +329,94 @@ class PublicAssetVerifier:
                 raise AssetDeferred("asset_release_date_missing: version publication date is unverified") from None
             if published > before:
                 raise PermissionError("asset_release_too_late: version is newer than the task cutoff")
-        plan["files"] = _file_manifest(plan.get("files"), path)
         plan["kind"] = kind
         plan["kaggle_ref"] = _release_ref(kaggle_ref, kind) if kaggle_ref is not None else (
             _release_ref(intake["kaggle_ref"], kind) if intake and intake.get("kaggle_ref") else None
         )
         plan["attested_kaggle_ref"] = (intake or {}).get("kaggle_ref")
         return plan
+
+    def plan_remote(self, asset_id, kind, *, source, kaggle_ref, deadline):
+        _check_origin(source)
+        fixed = _HF_RELEASE.fullmatch(source)
+        if fixed is None:
+            raise AssetDeferred("asset_not_local: remote fetch requires a fixed Hugging Face commit URL")
+        dataset, repo, version = fixed.groups()
+        inferred = "dataset" if dataset else "model"
+        if kind is not None and kind != inferred:
+            raise PermissionError("asset_version_mismatch: source repository class differs")
+        plan = self._release_plan(asset_id, inferred, source, kaggle_ref, deadline)
+        plan["files"] = _file_manifest(plan["files"], None)
+        plan["repo"] = repo
+        return plan
+
+    def materialize(self, plan, slot, *, deadline, checkpoint):
+        kind, repo, version = plan["kind"], plan["repo"], plan["version"]
+        root = Path(self.rules["remote_cache_dir"]) / kind
+        root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        target = root / f'{repo.lower().replace("/", "+")}@{version[:12]}'
+        manifest_name = ".verified_manifest.json"
+        expected = dict(kind=kind, repo=repo.lower(), version=version, upstream=plan["files"])
+        with locked(root / f".{target.name}.lock"):
+            checkpoint()
+            if target.is_dir():
+                if self._cache_valid(target, manifest_name, expected, checkpoint):
+                    return target
+                shutil.rmtree(target)
+            size = sum(evidence["size"] for evidence in plan["files"].values())
+            if size > shutil.disk_usage(root).free:
+                raise PermissionError("asset_quota_exceeded: remote cache disk space")
+            scratch = root / f".tmp-{slot}-{uuid4().hex}"
+            scratch.mkdir(mode=0o755)
+            try:
+                verified = {}
+                for name, evidence in plan["files"].items():
+                    checkpoint()
+                    dest = scratch / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    prefix = "datasets/" if kind == "dataset" else ""
+                    url = f"https://huggingface.co/{prefix}{repo}/resolve/{version}/{quote(name)}"
+                    with dest.open("xb") as out:
+                        verified[name] = self.fetch.download(
+                            url, lambda response: copy_asset_stream(response, out, evidence, checkpoint),
+                            timeout=_remaining(deadline),
+                        )
+                    dest.chmod(0o444)
+                write_object(scratch / manifest_name, {**expected, "sha256": verified})
+                # The Host runs with umask 077, but verified cache directories must be traversable.
+                for directory in (scratch, *scratch.rglob("*")):
+                    if directory.is_dir():
+                        directory.chmod(0o755)
+                checkpoint()
+                scratch.rename(target)
+            except (OSError, HTTPException, SearchTransportError) as exc:
+                if isinstance(exc, PermissionError):
+                    raise
+                raise AssetDeferred("asset_download_unavailable: fixed release download was interrupted") from None
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+        return target
+
+    @staticmethod
+    def _cache_valid(target, manifest_name, expected, checkpoint):
+        try:
+            manifest = read_object(target / manifest_name, "verified asset cache")
+            if any(manifest.get(key) != value for key, value in expected.items()):
+                return False
+            files = _file_manifest(expected["upstream"], target)
+            verified = manifest["sha256"]
+            for name, evidence in files.items():
+                digest = verified[name]
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    return False
+                with (target / name).open("rb") as stream:
+                    if copy_asset_stream(stream, None, evidence, checkpoint) != digest:
+                        return False
+        except AssetDeferred:
+            raise
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return True
 
     def _leakage(self, staged, plan, deadline):
         rule = self.rules["classes"][plan["kind"]]["blind"]
