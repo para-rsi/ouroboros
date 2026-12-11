@@ -605,6 +605,30 @@ class MidPublisherTypeCTests(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "-B", str(kernel / "infer.py")], cwd=work, env=env, check=True)
             self.assertTrue((work / "models").is_symlink())
 
+    def test_gen2_companion_quota_counts_bundle_payload_and_verified_original(self):
+        from rsi_ml.mid_delivery import _stage_dataset_and_kernel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle, original = root / "bundle", root / "original"
+            bundle.mkdir()
+            original.mkdir()
+            (bundle / "infer.py").write_text("print('ok')\n")
+            (bundle / "artifact.bin").write_bytes(b"derived")
+            (bundle / "kernel-metadata.json").write_text(json.dumps({
+                "id": "owner/infer", "code_file": "infer.py", "enable_internet": False,
+            }))
+            (original / "NOTICE").write_bytes(b"credit")
+            settings = {
+                "competition": "demo", "companion_staged_smoke": True,
+                "verified_originals": {"asset-slot": str(original)}, "max_companion_bytes": 13,
+            }
+            item = {"key": "candidate", "bundle_dir": str(bundle)}
+            upload, *_ = _stage_dataset_and_kernel(item, settings, root / "stage", "owner")
+            self.assertEqual((upload / "asset-slot/NOTICE").read_bytes(), b"credit")
+            with self.assertRaisesRegex(ValueError, "companion payload exceeds byte limit"):
+                _stage_dataset_and_kernel(item, {**settings, "max_companion_bytes": 12}, root / "stage", "owner")
+
 
 if __name__ == "__main__":
     unittest.main()
