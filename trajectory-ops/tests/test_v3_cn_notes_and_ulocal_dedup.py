@@ -288,7 +288,7 @@ def test_pending_429_infra_fullwidth_table_cn_champion_and_ulocal_dedup_cn(tmp_p
     assert "## 累计已证伪死路" in tree_txt
     assert "## 待测 / 未验证假设（无序客观清单）" in tree_txt
 
-    assert "# DEV_BRIEF_NEXT（宿主客观事实简报）" in brief_txt
+    assert brief_txt.startswith("# 上轮宿主机权威结算单\n\n附加交接事实，不覆盖任务包 `DEV_BRIEF.md`。")
     assert "## 锚点与标尺身份" in brief_txt
     assert "## 技术记忆索引" in brief_txt
     # Technical memory sections MUST NOT be duplicated into DEV_BRIEF_NEXT.md

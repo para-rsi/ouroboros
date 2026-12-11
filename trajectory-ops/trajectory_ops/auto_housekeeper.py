@@ -2012,7 +2012,18 @@ def run_housekeeper_tick(
                         and tm_sum.get("fallback_used") is True
                         and tm_sum.get("mode_requested") == tech_memory_mode
                     )
-                    already_complete = bool(already_scheme_a or tech_memory_mode == "off" or tm_fallback_done)
+                    agent_gate = existing_urep.get("agent_tree_verification")
+                    agent_done = bool(
+                        isinstance(tm_sum, dict)
+                        and tm_sum.get("mode_effective") == "agent"
+                        and isinstance(agent_gate, dict)
+                        and agent_gate.get("ok") is True
+                        and (target_u_dir / "TREE_NEXT.md").is_file()
+                    )
+                    already_complete = bool(
+                        agent_done or tm_fallback_done or tech_memory_mode == "off"
+                        or (already_scheme_a and tech_memory_mode != "agent")
+                    )
                     needs_reproj, receipt_digest = _needs_late_receipt_reprojection(
                         target_u_dir,
                         state_dir=state_dir,

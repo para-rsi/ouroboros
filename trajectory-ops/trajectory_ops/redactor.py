@@ -127,6 +127,9 @@ class LaneDenyList:
         ]
         self._extra_regexes = [re.compile(r, re.IGNORECASE) for r in (regexes or []) if r]
 
+    def with_regexes(self, *regexes: str) -> "LaneDenyList":
+        return LaneDenyList(self.terms, [*(pat.pattern for pat in self._extra_regexes), *regexes], lane=self.lane)
+
     @classmethod
     def from_file(cls, path: Path | None, *, expected_lane: str | None = None) -> "LaneDenyList":
         if path is None:

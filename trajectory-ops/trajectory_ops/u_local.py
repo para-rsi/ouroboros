@@ -38,6 +38,17 @@ import shutil
 import time
 from typing import Any, Iterable
 
+from .agent_tree import (
+    AGENT_TIMEOUT_SEC,
+    AGENT_TREE_MAX_BYTES,
+    AgentTreeError,
+    agent_redaction_context,
+    load_prior_tree,
+    project_seal_receipt,
+    render_host_settlement,
+    run_agent_tree,
+    verify_agent_tree,
+)
 from .common import (
     DEFAULT_LIVE_LAKE_ROOT,
     DEFAULT_RESEARCH_LAKE_ROOT,
@@ -1627,6 +1638,7 @@ def run_u_local(
     llm_command_hook: list[str] | None = None,
     llm_timeout_sec: float = 180.0,
     llm_max_response_bytes: int = 512 * 1024,
+    agent_timeout_sec: float = AGENT_TIMEOUT_SEC,
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
 ) -> dict[str, Any]:
@@ -1636,6 +1648,7 @@ def run_u_local(
         validate_lane(expected_lane)
     if tech_memory_mode not in VALID_TECH_MEMORY_MODES:
         raise ValueError(f"Unsupported tech_memory_mode: {tech_memory_mode!r}")
+    agent_mode = tech_memory_mode == "agent"
     state_root = Path(state_root)
     state_dir = state_root / run_id
     output_dir = Path(output_dir)
@@ -2223,6 +2236,13 @@ def run_u_local(
                 if top_gain >= -1e-12:
                     protected_winner_ids.add(top_eid)
 
+    context = ChainRedactionContext(
+        lane=lane,
+        lane_salt=f"scheme-a-notes-{lane}-v1",
+        chain_root=f"notes-{run_id}",
+        deny_list_path=deny_list_path,
+        deny_list=deny_list,
+    )
     try:
         tech_mem_bundle = synthesize_tech_memory(
             run_id=run_id,
@@ -2245,6 +2265,7 @@ def run_u_local(
             allowed_prior_roots=eff_allowed_prior_roots,
             deny_list_path=deny_list_path,
             deny_list=deny_list,
+            agent_context=agent_redaction_context(context) if agent_mode else None,
             host_unverified_hypotheses=host_unverified_hypotheses,
             t0_id=t0_id,
             t0_dev_score=t0_dev_score,
@@ -2253,13 +2274,6 @@ def run_u_local(
         )
     except Exception:
         # MF #12: Never let notes synthesis crash or block Host u-local delivery!
-        fallback_ctx = ChainRedactionContext(
-            lane=lane,
-            lane_salt=f"scheme-a-notes-{lane}-v1",
-            chain_root=f"notes-{run_id}",
-            deny_list_path=deny_list_path,
-            deny_list=deny_list,
-        )
         tech_mem_bundle = {
             "enabled": False,
             "mode_requested": tech_memory_mode,
@@ -2268,7 +2282,7 @@ def run_u_local(
             "fallback_reason_code": "tech_memory_pipeline_exception_fallback_host_only",
             "tech_memory_doc": None,
             "redacted_inputs": None,
-            "context": fallback_ctx,
+            "context": context,
             "accepted_metric_certs": [],
         }
     tech_memory_doc: dict[str, Any] | None = tech_mem_bundle["tech_memory_doc"]
@@ -2558,7 +2572,9 @@ def run_u_local(
     }
 
     brief_lines: list[str] = [
-        "# DEV_BRIEF_NEXT（宿主客观事实简报）",
+        "# 上轮宿主机权威结算单",
+        "",
+        "附加交接事实，不覆盖任务包 `DEV_BRIEF.md`。",
         "",
         "## 锚点与标尺身份",
         f"- run_id: `{run_id}`",
@@ -2747,7 +2763,10 @@ def run_u_local(
         f"- root_t0: `{t0_id}` (dev_score=`{_format_num(t0_dev_score) if t0_dev_score is not None else 'none'}`)",
         "",
     ]
-    if not is_uncalibrated_or_diverged:
+    if agent_mode:
+        host_only_tree_lines = []
+        tree_allowed_numbers = []
+    elif not is_uncalibrated_or_diverged:
         host_only_tree_lines.append("## 已验证节点")
         for erow in scored_rows_sorted:
             eid = str(erow["eval_id"])
@@ -2796,7 +2815,7 @@ def run_u_local(
             t_lines.extend(tm_md)
             if task == "darvin":
                 b_lines.extend(tm_md)
-        else:
+        elif not agent_mode:
             uh_md = render_unverified_hypotheses_markdown_section(host_unverified_hypotheses)
             t_lines.extend(uh_md)
             if task == "darvin":
@@ -3057,6 +3076,17 @@ def run_u_local(
 
     # Step 10: Must-Fix #9/#11/#12/#13/#14 — Atomic staging, full-artifact G2 dual scan, unconditional bundle fallback,
     # and identity-checked renameat2(RENAME_EXCHANGE) publish!
+    def record_agent_fallback(reason: str) -> None:
+        degraded_reasons.append(reason)
+        u_report_doc["status"] = "degraded"
+        u_report_doc["degraded_reason"] = ";".join(degraded_reasons)
+        u_report_doc["tech_memory_summary"].update(
+            enabled=False,
+            mode_effective="fallback_host_only",
+            fallback_used=True,
+            fallback_reason_code=reason,
+        )
+
     ensure_private_dir(output_dir.parent)
     staging_dir = output_dir.parent / f".staging_ulocal_{output_dir.name}_{os.getpid()}_{secrets.token_hex(4)}"
     ensure_private_dir(staging_dir, confined_root=output_dir.parent)
@@ -3071,7 +3101,70 @@ def run_u_local(
             mode=0o600,
             confined_root=staging_dir,
         )
-        if tech_memory_doc is not None and tech_mem_bundle["redacted_inputs"] is not None:
+        if agent_mode:
+            agent_started = time.monotonic()
+            agent_verification: dict[str, Any] | None = None
+            prior_source = None
+            reason = None
+            # This summary references only the independently verified settlement.
+            fallback_tree = (
+                "# 本轮技术记忆（宿主机摘要）\n\n"
+                f"- 宿主机结论：{'本轮已晋升' if promotion_action == 'promote' else '保留原 T0'}"
+                f"（`{promotion_action}`）。依据 `T0_PROMOTION.json` 和 `DEV_BRIEF_NEXT.md`。\n"
+            )
+            try:
+                agent_input = tech_mem_bundle["redacted_inputs"]
+                if agent_input is None:
+                    raise AgentTreeError("agent_input_prepare_failed")
+                agent_context = tech_mem_bundle["context"]
+                winner_id = receipt.get("winner_id")
+                seal_projection = project_seal_receipt(
+                    receipt, t0_promotion_doc,
+                    winner_public_lb=_lookup_verified_public_lb(receipt, winner_id) if isinstance(winner_id, str) else None,
+                )
+                settlement = render_host_settlement(t0_promotion_doc, seal_projection)
+                atomic_write_json(staging_dir / "SEAL_RECEIPT.json", seal_projection, mode=0o600, confined_root=staging_dir)
+                u_report_doc["artifacts_written"].append("SEAL_RECEIPT.json")
+                u_report_doc["readonly_notes_bundle_summary"] = stage_readonly_notes_bundle(
+                    staging_dir / "readonly_notes_bundle", redacted_inputs=agent_input,
+                    context=agent_context, confined_root=staging_dir,
+                )
+                u_report_doc["artifacts_written"].append("readonly_notes_bundle")
+                prior_tree, prior_source = load_prior_tree(
+                    run_path=run_path, task=task, state_root=state_root, prior_dirs=all_prior_dirs,
+                    allowed_prior_roots=eff_allowed_prior_roots, context=agent_context,
+                )
+                generated_tree = run_agent_tree(
+                    staging_dir, prior_tree=prior_tree, settlement=settlement,
+                    context=agent_context, timeout_sec=agent_timeout_sec,
+                )
+                reason, agent_verification = verify_agent_tree(
+                    generated_tree, settlement=settlement, context=agent_context,
+                )
+                if reason is None:
+                    atomic_write_text(staging_dir / "TREE_NEXT.md", generated_tree, mode=0o600, confined_root=staging_dir)
+            except AgentTreeError as exc:
+                reason = exc.code
+                if exc.size_bytes is not None:
+                    agent_verification = {"ok": False, "size_bytes": exc.size_bytes, "hard_limit_bytes": AGENT_TREE_MAX_BYTES}
+            except Exception:
+                reason = "agent_input_prepare_failed"
+
+            u_report_doc["agent_tree_verification"] = agent_verification
+            u_report_doc["tech_memory_summary"].update(
+                enabled=reason is None,
+                elapsed_sec=round(time.monotonic() - agent_started, 3),
+                prior_tree_source=prior_source,
+            )
+            if reason is not None:
+                if u_report_doc["readonly_notes_bundle_summary"] is None:
+                    shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
+                atomic_write_text(staging_dir / "TREE_NEXT.md", fallback_tree, mode=0o600, confined_root=staging_dir)
+                u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(verify_brief_g5(fallback_tree, []))
+                record_agent_fallback(reason)
+            else:
+                u_report_doc["tree_g5_verification"] = agent_verification["g5"]
+        elif tech_memory_doc is not None and tech_mem_bundle["redacted_inputs"] is not None:
             try:
                 bundle_summary = stage_readonly_notes_bundle(
                     staging_dir / "readonly_notes_bundle",
@@ -3120,6 +3213,19 @@ def run_u_local(
 
         # MF #11: Final full-artifact G2 dual-scan across EVERY file in staging_dir BEFORE atomic publish!
         full_stage_scan = scan_staging_artifacts_dual(staging_dir, context=tech_mem_bundle["context"])
+        if not full_stage_scan["ok"] and agent_mode:
+            shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
+            (staging_dir / "SEAL_RECEIPT.json").unlink(missing_ok=True)
+            u_report_doc["readonly_notes_bundle_summary"] = None
+            u_report_doc["agent_tree_verification"] = None
+            u_report_doc["artifacts_written"] = [
+                name for name in u_report_doc["artifacts_written"] if name not in ("readonly_notes_bundle", "SEAL_RECEIPT.json")
+            ]
+            record_agent_fallback("agent_staging_g2_rejected")
+            atomic_write_text(staging_dir / "TREE_NEXT.md", fallback_tree, mode=0o600, confined_root=staging_dir)
+            u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(verify_brief_g5(fallback_tree, []))
+            atomic_write_json(staging_dir / "U_REPORT.json", u_report_doc, mode=0o600, confined_root=staging_dir)
+            full_stage_scan = scan_staging_artifacts_dual(staging_dir, context=tech_mem_bundle["context"])
         if not full_stage_scan["ok"] and (staging_dir / "TECH_MEMORY.json").exists():
             # MF #12: Strip polluted Scheme A artifacts & re-scan pure Host-only staging!
             shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)

@@ -63,7 +63,7 @@ from .schemas import validate_unverified_hypothesis
 
 TECH_MEMORY_SCHEMA_VERSION = "stage-b-tech-memory-v1"
 NOTES_BUNDLE_MANIFEST_SCHEMA_VERSION = "stage-b-readonly-notes-bundle-v1"
-VALID_TECH_MEMORY_MODES: frozenset[str] = frozenset({"off", "deterministic", "llm"})
+VALID_TECH_MEMORY_MODES: frozenset[str] = frozenset({"off", "deterministic", "llm", "agent"})
 
 MAX_NOTES_BYTES = 512 * 1024
 MAX_FALSIFIED_BYTES = MAX_NOTES_BYTES
@@ -3518,6 +3518,7 @@ def synthesize_tech_memory(
     allowed_prior_roots: tuple[Path, ...] = (),
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
+    agent_context: ChainRedactionContext | None = None,
     host_unverified_hypotheses: Iterable[dict[str, Any]] = (),
     t0_id: str | None = None,
     t0_dev_score: float | None = None,
@@ -3528,7 +3529,7 @@ def synthesize_tech_memory(
     if mode not in VALID_TECH_MEMORY_MODES:
         raise ValueError(f"Unsupported tech_memory_mode: {mode!r}")
 
-    context = ChainRedactionContext(
+    context = agent_context or ChainRedactionContext(
         lane=lane,
         lane_salt=f"scheme-a-notes-{lane}-v1",
         chain_root=f"notes-{run_id}",
@@ -3558,7 +3559,7 @@ def synthesize_tech_memory(
         eval_rows_by_id=eval_rows_by_id,
         falsified_certs=falsified_certs,
         context=context,
-        prior_u_local_dirs=prior_u_local_dirs,
+        prior_u_local_dirs=() if mode == "agent" else prior_u_local_dirs,
         allowed_prior_roots=allowed_prior_roots,
         host_unverified_hypotheses=host_unverified_hypotheses,
         t0_id=t0_id,
@@ -3566,6 +3567,19 @@ def synthesize_tech_memory(
         direction=direction,
         protected_winner_ids=protected_winner_ids,
     )
+
+    if mode == "agent":
+        return {
+            "enabled": True,
+            "mode_requested": mode,
+            "mode_effective": mode,
+            "fallback_used": False,
+            "fallback_reason_code": None,
+            "tech_memory_doc": None,
+            "redacted_inputs": redacted_inputs,
+            "context": context,
+            "accepted_metric_certs": [],
+        }
 
     _host_falsified_ids, protected_eval_ids, protected_labels = _build_host_protection_context(redacted_inputs)
 

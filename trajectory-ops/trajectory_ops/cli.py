@@ -16,6 +16,7 @@ import shlex
 import sys
 from typing import Any
 
+from .agent_tree import AGENT_TIMEOUT_SEC
 from .auto_housekeeper import (
     DEFAULT_WORKER_HOSTS,
     HARD_MIN_CLEANUP_AGE_DAYS,
@@ -102,6 +103,11 @@ def _build_research_gate_from_args(args: argparse.Namespace) -> ResearchArmGate 
 
 
 def _cmd_u_local(args: argparse.Namespace) -> int:
+    try:
+        tech_memory_mode = resolve_tech_memory_mode(args.tech_memory_mode)
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 2
     proposals = None
     proposals_path: Path | None = None
     if args.proposals_json:
@@ -136,13 +142,14 @@ def _cmd_u_local(args: argparse.Namespace) -> int:
         allow_fixture_preregistration=bool(args.allow_fixture_preregistration),
         darvin_online_receipt_path=args.darvin_online_receipt,
         epsilon_dev=args.epsilon_dev,
-        tech_memory_mode=args.tech_memory_mode,
+        tech_memory_mode=tech_memory_mode,
         prior_u_local_dirs=[Path(p) for p in (args.prior_u_local_dir or [])],
         allowed_prior_roots=allowed_priors,
         llm_endpoint=eff_llm_endpoint,
         llm_model=eff_llm_model,
         llm_command_hook=llm_cmd_hook,
         llm_timeout_sec=eff_llm_timeout,
+        agent_timeout_sec=args.agent_timeout_sec,
         deny_list_path=args.deny_list,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -321,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ul.add_argument(
         "--tech-memory-mode",
         choices=sorted(VALID_TECH_MEMORY_MODES),
-        default="deterministic",
+        help="Defaults to TRAJECTORY_OPS_TECH_MEMORY_MODE or deterministic.",
     )
     p_ul.add_argument("--prior-u-local-dir", action="append", default=[])
     p_ul.add_argument("--allowed-prior-root", action="append", default=[])
@@ -329,6 +336,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ul.add_argument("--llm-model", default=None)
     p_ul.add_argument("--llm-cmd", default=None)
     p_ul.add_argument("--llm-timeout-sec", type=float, default=None)
+    p_ul.add_argument(
+        "--agent-timeout-sec", type=float, default=AGENT_TIMEOUT_SEC,
+        help="Agent wall-clock timeout. TRAJECTORY_OPS_AGENT_CMD may supply a command taking "
+        "the prompt on stdin and writing Markdown to {last_message_path}.",
+    )
     p_ul.add_argument("--deny-list", type=Path, default=None)
     p_ul.set_defaults(func=_cmd_u_local)
 
