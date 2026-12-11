@@ -92,11 +92,11 @@ def test_launcher_defaults_and_preflight_opus55_with_isolated_routes_and_zero_ag
     param_map = {p["key"]: p for p in cat["param_schema"]}
     assert param_map["alt_worker_model"]["default"] == "claude-opus-5-5"
     assert param_map["alt_worker_model"]["options"][0]["value"] == "claude-opus-5-5"
-    assert param_map["alt_worker_max_calls"]["default"] == 3
+    assert param_map["alt_worker_max_calls"]["default"] == 10
 
     target_map = {t["id"]: t for t in cat["targets"]}
     assert target_map["kaggle:name-that-llm"]["defaults"]["alt_worker_model"] == "claude-opus-5-5"
-    assert target_map["kaggle:name-that-llm"]["defaults"]["alt_worker_max_calls"] == 3
+    assert target_map["kaggle:name-that-llm"]["defaults"]["alt_worker_max_calls"] == 10
     darvin_targets = [t for t in cat["targets"] if t["line"] == "darvin"]
     assert darvin_targets
     for dt in darvin_targets:
@@ -183,7 +183,8 @@ def test_launcher_rejects_rsi_research_and_agy_models(tmp_path: Path) -> None:
 def test_launcher_ui_allows_instant_alt_worker_toggle() -> None:
     js_path = Path(__file__).resolve().parents[1] / "web" / "js" / "launcher.js"
     js_text = js_path.read_text(encoding="utf-8")
-    assert 'param.key !== "alt_worker_enabled"' in js_text
+    direct_controls = js_text.partition("const directlyEditable = [")[2].partition("].includes(param.key)")[0]
+    assert '"alt_worker_enabled"' in direct_controls
 
 
 def test_launcher_rejects_subagent_alt_worker_model_conflict_and_uses_accurate_pro_label(tmp_path: Path) -> None:

@@ -169,8 +169,8 @@ def test_p1_3_p1_4_p1_6_p1_7_ppt_word_profiles_gateway_search_roles_dr_lock(tmp_
     assert code_bad_sub == 200 and pf_bad_sub is not None and pf_bad_sub["can_start"] is False
     assert any(c["id"] == "subagent_gateway_profile_capability" and c["status"] == "fail" for c in pf_bad_sub["checks"])
 
-    # P1-6: Non-chatgpt DR provider rejected fail-closed
-    for bad_prov in ("both", "gemini"):
+    # P1-6: Unsupported DR provider rejected fail-closed
+    for bad_prov in ("both", "instant"):
         pf_dr, err_dr, code_dr = mgr.preflight(
             {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"dr_default_provider": bad_prov}},
             machines=fx["machines"],

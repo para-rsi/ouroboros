@@ -29,7 +29,15 @@ _DEFAULT_DR_HEALTH_URL = "http://127.0.0.1:18795/health"
 _DEFAULT_WEB_RESEARCH_BIN = Path.home() / ".local/bin/web-research"
 _RESERVED_PROXY_PORTS = frozenset({17890})
 _PROFILE_SCHEMA_VERSION = "gen2-profile/v1"
-_LOCKED_DR_PROVIDER = "chatgpt"
+_DR_PROVIDER_OPTIONS = [
+    {"value": "chatgpt_dr", "label": "ChatGPT 6 Pro 深度研究 · 联网"},
+    {"value": "chatgpt_pro", "label": "ChatGPT 6 Pro 纯长思考 · 不联网"},
+    {"value": "gemini_dr", "label": "Gemini 4 Neon 高思考深度研究 · 联网"},
+    {"value": "gemini_chat", "label": "Gemini 4 Neon 高思考纯对话 · 不联网 · 零删除保护"},
+]
+_DR_PROVIDERS = tuple(option["value"] for option in _DR_PROVIDER_OPTIONS)
+_DR_PROVIDER_ALIASES = {"chatgpt": "chatgpt_dr", "gemini": "gemini_dr"}
+_BATCH_LLM_PARAMS = ("batch_llm_endpoint", "batch_llm_model", "batch_llm_max_requests", "batch_llm_max_cost_usd")
 from board.tree_handoff import RULES_WRITE_BAN_PATTERNS as _RULES_WRITE_BAN_PATTERNS
 from board.tree_handoff import contract_forbids_platform_submission as _contract_forbids_platform_submission
 
@@ -192,6 +200,7 @@ _INT_PARAM_KEYS = {
     "dr_timeout",
     "dr_min_remaining",
     "alt_worker_max_calls",
+    "batch_llm_max_requests",
     "final_slots",
 }
 
@@ -371,7 +380,8 @@ def _redact_secrets(obj: Any) -> Any:
         for k, v in obj.items():
             kl = str(k).lower()
             is_path_ref = kl.endswith(("_file", "_path", "_dir", "_var", "_url"))
-            if not is_path_ref and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
+            is_token_budget = kl == "max_tokens_per_run" and type(v) is int
+            if not (is_path_ref or is_token_budget) and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
                 out[k] = "[REDACTED]"
             else:
                 out[k] = _redact_secrets(v)
@@ -629,7 +639,7 @@ def build_param_schema() -> List[Dict[str, Any]]:
             '--vision / --no-vision', 'advanced', '控制 Pi 是否启用图像输入能力；Darvin 运行器无 --no-vision，视觉模型自动开启。', options=[{'value': 'auto', 'label': 'auto (按契约/模型自动)'}, {'value': 'on', 'label': 'on (强制开启)'}, {'value': 'off', 'label': 'off (强制关闭，仅 Kaggle 支持)'}],
         ),
         _param(
-            'enable_platform', '开启 Kaggle 线上提交', 'tools_compliance', 'boolean', False, ['kaggle'],
+            'enable_platform', '开启 Kaggle 线上提交', 'tools_compliance', 'boolean', True, ['kaggle'],
             'submission.enabled', 'essential', '开启后按所选账号列表顺序自动切号提交（测试小号优先；勾选主号 zhitaoz 必须走强二次确认）。', options=[],
         ),
         _param(
@@ -648,13 +658,28 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'asset_policy', '资产准入策略', 'tools_compliance', 'string', 'auto', ['kaggle'],
             'asset_policy', 'standard', 'auto 使用所选赛题目录的 asset_policy.json。也可填绝对路径，留空关闭。', options=[],
         ),
+        _param('asset_auto_enabled', '启用轮内自助资产自动核验放行（#259）', 'tools_compliance', 'boolean', True, ['kaggle'],
+               'asset_controls.automatic_enabled', 'essential', '需要赛题资产准入策略。', options=[]),
+        _param('asset_allow_remote_fetch', '允许 Host 经 17891 现场拉取本地未缓存公开 HF/Kaggle 资产（64G/192G 限额）',
+               'tools_compliance', 'boolean', True, ['kaggle'], 'asset_controls.allow_remote_fetch', 'essential',
+               '启用资产自动核验且有资产准入策略时生效。', options=[]),
+        _param('batch_llm_enabled', '启用 Host 受控批量造数据/打标推理接口（默认关闭）', 'tools_compliance', 'boolean', False, ['kaggle', 'darvin'],
+               'batch_llm.enabled', 'essential', '启用后可配置模型、接口及单轮限额。', options=[]),
+        _param('batch_llm_endpoint', '批量推理接口 URL', 'tools_compliance', 'string', 'http://172.28.4.3:4000/v1/chat/completions', ['kaggle', 'darvin'],
+               'batch_llm.endpoint_url', 'standard', 'Host 批量推理使用的 Chat Completions URL。', options=[]),
+        _param('batch_llm_model', '批量推理模型', 'tools_compliance', 'string', 'qwen4-35b-a3b', ['kaggle', 'darvin'],
+               'batch_llm.model', 'standard', '批量请求使用的模型。', options=[]),
+        _param('batch_llm_max_requests', '批量推理单轮请求上限', 'tools_compliance', 'number', 500, ['kaggle', 'darvin'],
+               'batch_llm.max_requests_per_run', 'standard', '单轮请求硬上限。', options=[], unit='次', min_val=1, max_val=50000, step=1),
+        _param('batch_llm_max_cost_usd', '批量推理单轮费用上限', 'tools_compliance', 'number', 5.0, ['kaggle', 'darvin'],
+               'batch_llm.max_cost_usd', 'standard', '单轮美元预算。', options=[], unit='USD', min_val=0.1, max_val=500.0, step=0.1),
         _param(
             'l1_search_enabled', 'L1 快搜（Host Web Search）', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
             'network_research.l1_search.enabled', 'essential', 'Kaggle 实盘默认开启宿主机代理快搜；容器仍保持网络隔离。', options=[],
         ),
         _param(
-            'l1_max_calls_per_run', 'L1 单轮快搜调用上限', 'tools_compliance', 'number', 50, ['kaggle', 'darvin'],
-            'network_research.l1_search.max_calls_per_run', 'standard', '单次实验允许触发的 L1 快搜最大调用次数。', options=[], unit='次', min_val=0, max_val=500, step=10,
+            'l1_max_calls_per_run', 'L1 单轮快搜调用上限', 'tools_compliance', 'number', 200, ['kaggle', 'darvin'],
+            'network_research.l1_search.max_calls_per_run', 'standard', '单次实验允许触发的 L1 快搜最大调用次数。', options=[], unit='次', min_val=0, max_val=1000, step=10,
         ),
         _param(
             'search_profile', 'L1 快搜密钥 Profile', 'tools_compliance', 'select', 'none', ['kaggle', 'darvin'],
@@ -686,15 +711,19 @@ def build_param_schema() -> List[Dict[str, Any]]:
         ),
         _param(
             'enable_dr', 'L3 Deep Research 深度调研', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
-            'network_research.l3_dr.enabled', 'essential', '实盘默认开启（单路 chatgpt，每场限 2 次，失败降级不阻塞）；关闭时使用 DisabledDRAdapter 不探测 18795。', '网关不可达时自动降级，不阻塞主跑轮。', options=[],
+            'network_research.l3_dr.enabled', 'essential', '实盘默认开启网页调研与盲问，单轮默认 10 次；关闭时不探测 18795。', '网关不可达时自动降级，不阻塞主跑轮。', options=[],
         ),
         _param(
-            'dr_default_provider', 'L3 默认调研通道', 'tools_compliance', 'select', 'chatgpt', ['kaggle', 'darvin'],
-            'network_research.l3_dr.default_provider', 'standard', 'L3 DR 严格锁定单路 chatgpt（拒绝 both / gemini 或任意其他通道）。', options=[{'value': 'chatgpt', 'label': 'chatgpt (锁定单路)'}],
+            'dr_default_provider', 'L3 默认调研通道', 'tools_compliance', 'select', 'chatgpt_dr', ['kaggle', 'darvin'],
+            'network_research.l3_dr.default_provider', 'essential', '默认通道必须在本轮开放通道内。', options=_DR_PROVIDER_OPTIONS,
         ),
+        _param('dr_allowed_providers', 'L3 本轮开放通道', 'tools_compliance', 'string_list', list(_DR_PROVIDERS), ['kaggle', 'darvin'],
+               'network_research.l3_dr.allowed_providers', 'essential', '至少选一路，并包含默认通道。', options=_DR_PROVIDER_OPTIONS),
+        _param('dr_allow_follow_up', '允许网页端多轮追问（--keep-open / --conversation-url）', 'tools_compliance', 'boolean', True,
+               ['kaggle', 'darvin'], 'network_research.l3_dr.allow_follow_up', 'essential', '允许在同一网页会话继续提问。', options=[]),
         _param(
-            'dr_max_per_run', 'L3 单轮 DR 上限', 'tools_compliance', 'number', 2, ['kaggle', 'darvin'],
-            'network_research.l3_dr.max_per_run', 'standard', '单次实验最多允许触发的 Deep Research 任务数（默认 2，0 表示禁用）。', options=[], unit='次', min_val=0, max_val=30, step=1,
+            'dr_max_per_run', 'L3 单轮 DR 上限', 'tools_compliance', 'number', 10, ['kaggle', 'darvin'],
+            'network_research.l3_dr.max_per_run', 'standard', '单次实验最多允许触发的 Deep Research 任务数（默认 10，0 表示禁用）。', options=[], unit='次', min_val=0, max_val=50, step=1,
         ),
         _param(
             'alt_worker_enabled', 'Director 专属异构智囊 (alt-worker)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
@@ -706,8 +735,8 @@ def build_param_schema() -> List[Dict[str, Any]]:
             options=[{'value': 'claude-opus-5-5', 'label': 'claude-opus-5-5（Pro · 积分减半 · 默认）'}, {'value': 'claude-fable-5-2', 'label': 'claude-fable-5-2（Ultra）'}],
         ),
         _param(
-            'alt_worker_max_calls', '异构智囊单场硬调用上限', 'tools_compliance', 'number', 3, ['kaggle', 'darvin'],
-            'alt_worker.max_calls_per_run', 'standard', '单场实盘允许调用 alt-worker 的硬上限（默认 3 次）。', options=[], unit='次', min_val=1, max_val=10, step=1,
+            'alt_worker_max_calls', '异构智囊单场硬调用上限', 'tools_compliance', 'number', 10, ['kaggle', 'darvin'],
+            'alt_worker.max_calls_per_run', 'standard', '单场实盘允许调用 alt-worker 的硬上限（默认 10 次）。', options=[], unit='次', min_val=1, max_val=30, step=1,
         ),
         _param(
             'dr_max_per_day', 'L3 全站每日 DR 限额', 'tools_compliance', 'number', 50, ['kaggle', 'darvin'],
@@ -806,6 +835,8 @@ def _coerce_param(meta: Dict[str, Any], raw: Any) -> Any:
             clean_it = it.lower() if key == "submission_accounts" else it
             if key == "submission_accounts" and not _SAFE_ACCOUNT_RE.match(clean_it):
                 raise ValueError(f"invalid_account_name:{it}")
+            if key == "dr_allowed_providers":
+                clean_it = _normalize_dr_provider(it, key)
             if clean_it not in seen_items:
                 seen_items.add(clean_it)
                 out_list.append(clean_it)
@@ -817,6 +848,8 @@ def _coerce_param(meta: Dict[str, Any], raw: Any) -> Any:
             s = raw.strip()
         else:
             raise ValueError(f"invalid_select:{key}")
+        if key == "dr_default_provider":
+            return _normalize_dr_provider(s, key)
         static_opts = [o["value"] for o in (meta.get("options") or ())]
         if static_opts and s not in static_opts:
             raise ValueError(f"invalid_option:{key}")
@@ -848,6 +881,14 @@ def _coerce_param(meta: Dict[str, Any], raw: Any) -> Any:
     elif key == "asset_policy" and s not in ("", "auto") and not Path(s).is_absolute():
         raise ValueError("asset_policy_requires_absolute_path")
     return s
+
+
+def _normalize_dr_provider(value: str, key: str) -> str:
+    name = value.strip().lower()
+    name = _DR_PROVIDER_ALIASES.get(name, name)
+    if name not in _DR_PROVIDERS:
+        raise ValueError(f"invalid_option:{key}")
+    return name
 
 
 def _compute_inactive_param_keys(
@@ -884,11 +925,19 @@ def _compute_inactive_param_keys(
         inactive.update({"l2_allow_public", "l2_proxy_url", "l2_allowed_domains"})
     elif resolved.get("l2_allow_public", False):
         inactive.add("l2_allowed_domains")
-    if not resolved.get("enable_dr", False) or int(resolved.get("dr_max_per_run", 0)) == 0:
-        inactive.update({"dr_default_provider", "dr_max_per_day", "dr_timeout", "dr_min_remaining"})
+    if not resolved.get("enable_dr", False):
+        inactive.add("dr_max_per_run")
+    if not resolved.get("enable_dr", False) or resolved.get("dr_max_per_run") == 0:
+        inactive.update({"dr_default_provider", "dr_allowed_providers", "dr_allow_follow_up", "dr_max_per_day", "dr_timeout", "dr_min_remaining"})
+    if not resolved.get("batch_llm_enabled"):
+        inactive.update(_BATCH_LLM_PARAMS)
     if not resolved.get("alt_worker_enabled", False):
         inactive.update({"alt_worker_model", "alt_worker_max_calls"})
     if line == "kaggle":
+        if not resolved.get("asset_policy"):
+            inactive.update({"asset_auto_enabled", "asset_allow_remote_fetch"})
+        elif not resolved.get("asset_auto_enabled", True):
+            inactive.add("asset_allow_remote_fetch")
         if not resolved.get("enable_platform", False):
             inactive.update({"submission_accounts", "allow_main_account_explicit_ack", "disable_test_account_final"})
         else:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.launcher.hooks import _systemd_quote, verify_published_tree_next_candidate
+from board.launcher.host import _host_profile_payload
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_START_KEYS,
@@ -650,6 +651,7 @@ class LauncherRuntimeMixin:
                 "mode": ex["mode"],
                 "purity_tag": ex.get("purity_tag"),
                 "includes_main_account": bool(ex.get("includes_main_account")),
+                "submission_accounts": resolved_sub_accounts,
                 "tree_path": ex.get("tree_path"),
                 "tree_writeback_reserved": bool(ex.get("tree_writeback_reserved")),
                 "tree_writeback_auto_downgraded": bool(ex.get("tree_writeback_auto_downgraded")),
@@ -680,7 +682,7 @@ class LauncherRuntimeMixin:
         try:
             meta_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(ex.get("launch_profile"), dict):
-                _atomic_write_json(profile_path, ex["launch_profile"], mode=0o600)
+                _atomic_write_json(profile_path, _host_profile_payload(ex["launch_profile"]), mode=0o600)
             if post_run_hook_path is not None:
                 hook_src = self._build_post_run_hook_script(
                     run_id=run_id,
@@ -1166,7 +1168,7 @@ class LauncherRuntimeMixin:
             return None, err or "render_failed"
         ex = plan_record["exec"]
         pub = plan_record["public_plan"]
-        profile_doc = json.loads(json.dumps(ex["launch_profile"]))
+        profile_doc = json.loads(json.dumps(_host_profile_payload(ex["launch_profile"])))
         # Guarantee CLI never emits allow_main_account_explicit_ack=True by default
         if isinstance(profile_doc.get("submission"), dict):
             profile_doc["submission"]["allow_main_account_explicit_ack"] = False

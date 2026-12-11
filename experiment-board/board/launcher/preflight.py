@@ -20,9 +20,9 @@ from board.launcher.schema import (
     _CARRYOVER_MOUNT_TOKENS,
     _DEFAULT_NO_PROXY,
     _DEFAULT_PROXY_URL,
+    _DR_PROVIDER_ALIASES,
     _KAGGLE_MAIN_ACCOUNT,
     _L2_PROXY_PRESETS,
-    _LOCKED_DR_PROVIDER,
     _PARAM_BY_KEY,
     _PARAM_SCHEMA_LIST,
     _PLAN_TTL_SECONDS,
@@ -32,6 +32,7 @@ from board.launcher.schema import (
     _compute_inactive_param_keys,
     _compute_purity_tag,
     _contract_forbids_platform_submission,
+    _normalize_dr_provider,
     _parse_domain_list,
     _redact_secrets,
     _resolve_task_timeouts,
@@ -207,7 +208,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 locks[param_key] = prof_by_path[str(raw_p)]
 
         # Restore frozen network_research (L1 / L2 / L3) & alt_worker settings for both v2 and legacy policies
-        nr_lp = lp.get("network_research") if isinstance(lp.get("network_research"), dict) else None
+        nr_lp = lp.get("network_research") or lp.get("network")
+        nr_lp = nr_lp if isinstance(nr_lp, dict) else None
         if nr_lp is not None:
             l1_lp = nr_lp.get("l1_search") if isinstance(nr_lp.get("l1_search"), dict) else {}
             if "enabled" in l1_lp:
@@ -229,7 +231,13 @@ class LauncherPreflightMixin(LauncherHostMixin):
             if "enabled" in l3_lp:
                 locks["enable_dr"] = bool(l3_lp["enabled"])
             if l3_lp.get("default_provider"):
-                locks["dr_default_provider"] = str(l3_lp["default_provider"]).strip().lower()
+                locks["dr_default_provider"] = _normalize_dr_provider(str(l3_lp["default_provider"]), "dr_default_provider")
+            if isinstance(l3_lp.get("allowed_providers"), list):
+                locks["dr_allowed_providers"] = self._coerce_param(_PARAM_BY_KEY["dr_allowed_providers"], l3_lp["allowed_providers"])
+            elif "dr_default_provider" in locks:
+                locks["dr_allowed_providers"] = [locks["dr_default_provider"]]
+            if "allow_follow_up" in l3_lp:
+                locks["dr_allow_follow_up"] = bool(l3_lp["allow_follow_up"])
             for k_src, k_dst in (("max_per_run", "dr_max_per_run"), ("max_per_day", "dr_max_per_day")):
                 if isinstance(l3_lp.get(k_src), int):
                     locks[k_dst] = int(l3_lp[k_src])
@@ -344,6 +352,11 @@ class LauncherPreflightMixin(LauncherHostMixin):
                     return None, f"dynamic_gpu_borrow_not_supported:{k}", 400
                 if k not in supported:
                     return None, f"unsupported_param:{k}", 400
+                if k in ("dr_default_provider", "dr_allowed_providers"):
+                    try:
+                        self._coerce_param(_PARAM_BY_KEY[k], bag[k])
+                    except ValueError as exc:
+                        return None, str(exc), 400
 
         raw_borrow_mode = str(
             raw_overrides.get("gpu_borrow_mode")
@@ -377,13 +390,15 @@ class LauncherPreflightMixin(LauncherHostMixin):
                     coerced_default = self._coerce_param(meta, default_val)
                 except ValueError:
                     coerced_default = default_val
-                if eff_val != coerced_default or key == "gpu_borrow_max_concurrent_jobs":
+                if eff_val != coerced_default or key in ("gpu_borrow_max_concurrent_jobs", "submission_accounts"):
                     explicit_keys.add(key)
             resolved_map[key] = eff_val
 
         # Validate start_mode & apply 3-tier preset defaults (warm / greenfield / resume) before startpoint lookup
         resumable_by_id = {r["run_id"]: r for r in target.get("resumable_runs", ())}
         start_mode = str(resolved_map.get("start_mode") or "warm")
+        if start_mode != "warm" and "dev_brief_id" not in explicit_keys and "dev_brief_id" in supported:
+            resolved_map["dev_brief_id"] = "none"
         if start_mode == "greenfield":
             if caps.get("supports_greenfield") is False:
                 return None, "greenfield_not_supported_for_wrapper_target", 400
@@ -393,8 +408,6 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 resolved_map["tree_enabled"] = False
             if "tree_writeback_enabled" not in explicit_keys:
                 resolved_map["tree_writeback_enabled"] = False
-            if "dev_brief_id" not in explicit_keys and "dev_brief_id" in supported:
-                resolved_map["dev_brief_id"] = "none"
             if "isolate_cache" not in explicit_keys and "isolate_cache" in supported:
                 resolved_map["isolate_cache"] = True
 
@@ -435,7 +448,10 @@ class LauncherPreflightMixin(LauncherHostMixin):
             resume_target = resumable_by_id[rid]
             if line == "kaggle" or target["runner_kind"] == "darvin_ppt322_gen2":
                 # Auto-reconstruct & lock original worker + frozen policy from RUN.json / LAUNCH_POLICY.json
-                locks = self._reconstruct_kaggle_resume_locks(resume_target, env_profiles, line=line)
+                try:
+                    locks = self._reconstruct_kaggle_resume_locks(resume_target, env_profiles, line=line)
+                except ValueError as exc:
+                    return None, str(exc), 400
                 for lk, lval in locks.items():
                     if lk not in supported:
                         continue
@@ -571,14 +587,12 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 if "search_profile" in resolved_map and "search_profile" not in explicit_keys:
                     resolved_map["search_profile"] = "none"
 
-        # P1-6: Strictly lock L3 DR default_provider to single-channel chatgpt (fail-closed on both/gemini/other)
-        if "dr_default_provider" in resolved_map:
-            dr_prov = str(resolved_map.get("dr_default_provider") or _LOCKED_DR_PROVIDER).strip().lower()
-            if dr_prov == "chatgpt_dr":
-                dr_prov = _LOCKED_DR_PROVIDER
-            if dr_prov != _LOCKED_DR_PROVIDER:
-                return None, f"unsupported_option:dr_default_provider_locked_to_chatgpt:{dr_prov}", 400
-            resolved_map["dr_default_provider"] = _LOCKED_DR_PROVIDER
+        if "dr_allowed_providers" in resolved_map:
+            allowed_providers = resolved_map["dr_allowed_providers"]
+            if not allowed_providers:
+                return None, "dr_allowed_providers_requires_at_least_one", 400
+            if resolved_map["dr_default_provider"] not in allowed_providers:
+                return None, "dr_default_provider_not_in_allowed_providers", 400
 
         # When L1/L2/L3 are all disabled and fetch/paper were not explicitly overridden, default fetch/paper off too
         l3_eff_on = bool(resolved_map.get("enable_dr", False)) and (
@@ -616,19 +630,14 @@ class LauncherPreflightMixin(LauncherHostMixin):
         if line == "kaggle":
             eff_c_doc = eff_kaggle_contract.get("contract_doc") or {}
             eff_p_doc = eff_kaggle_contract.get("plat_doc") or {}
-            eff_ban = _contract_forbids_platform_submission(eff_c_doc, eff_kaggle_contract.get("rules_p")) if eff_kaggle_contract.get("contract_p") else None
-            if start_mode == "resume" and resume_target is not None and resume_target.get("original_contract_path"):
-                sp_platform_disabled = bool(eff_ban)
-                sp_platform_disabled_reason = eff_ban or "原契约禁止线上提交"
+            if start_mode == "resume":
+                ban_reason = _contract_forbids_platform_submission(eff_c_doc, eff_kaggle_contract.get("rules_p"))
             else:
-                sp_platform_disabled = bool(eff_ban or startpoint.get("platform_submissions_disabled") or caps.get("platform_submissions_disabled"))
-                sp_platform_disabled_reason = eff_ban or startpoint.get("platform_submissions_disabled_reason") or caps.get("platform_submissions_disabled_reason") or "契约禁止线上提交"
-            if sp_platform_disabled:
-                if bool(resolved_map.get("enable_platform")):
-                    return None, f"platform_submissions_disabled_by_contract:{sp_platform_disabled_reason}", 400
-                resolved_map["enable_platform"] = False
-                resolved_map["submission_accounts"] = []
-                resolved_map["allow_main_account_explicit_ack"] = False
+                ban_reason = startpoint.get("platform_submissions_disabled_reason")
+            if ban_reason:
+                if resolved_map.get("enable_platform") and (start_mode == "resume" or "enable_platform" in explicit_keys):
+                    return None, f"platform_submissions_disabled_by_contract:{ban_reason}", 400
+                resolved_map.update(enable_platform=False, submission_accounts=[], allow_main_account_explicit_ack=False)
             sub_enabled = bool(resolved_map.get("enable_platform"))
             sub_accounts = list(resolved_map.get("submission_accounts") or ())
             if is_legacy_kaggle_resume and sub_enabled:
@@ -646,18 +655,15 @@ class LauncherPreflightMixin(LauncherHostMixin):
                         legacy_acct_mismatch = f"旧冻结快照不支持 --submit-accounts，实际提交账号锁定为原配置 ({', '.join(leg_accts) or '无'})，不可改写为 ({', '.join(sub_accounts)})。"
                     sub_accounts = list(leg_accts)
                     resolved_map["submission_accounts"] = list(leg_accts)
-            elif sub_enabled and not sub_accounts and "submission_accounts" not in explicit_keys:
-                fallback_test = str(target.get("test_account") or "").strip().lower()
-                if fallback_test and fallback_test != _KAGGLE_MAIN_ACCOUNT:
-                    sub_accounts = [fallback_test]
-                    resolved_map["submission_accounts"] = sub_accounts
             includes_main_account = bool(sub_enabled and (_KAGGLE_MAIN_ACCOUNT in sub_accounts))
             main_ack = bool(resolved_map.get("allow_main_account_explicit_ack", False))
         else:
             sub_enabled, sub_accounts, includes_main_account, main_ack = False, [], False, False
 
         # Detect parallel active runs on the same competition + automatic TREE.md anti-dual-write downgrade
-        active_same_runs = self._find_active_same_competition_runs(target, gen2_runs=gen2_runs, sd_states=reg["sd_states"])
+        active_same_runs = target.get("active_same_runs")
+        if active_same_runs is None:
+            active_same_runs = self._find_active_same_competition_runs(target, gen2_runs=gen2_runs, sd_states=reg["sd_states"])
         tree_holders = [r["run_id"] for r in active_same_runs if r.get("holds_tree_writeback")]
         tree_writeback_auto_downgraded = False
         tree_writeback_downgrade_reason: Optional[str] = None
@@ -777,6 +783,16 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 for r in active_same_runs[:4]
             ]
             _add_check(checks, "duplicate_active_run", "同赛题并行多发告警", "warn", f"检测到同题已有 {len(active_same_runs)} 个在跑轮次：" + "；".join(summary_items) + "。确认空闲显卡与独立 run_dir 后可并行发车。")
+        if active_same_runs or len(brief_by_id) > 1:
+            _add_check(checks, "readonly_history_parallel", "历史快照与并行结算", "pass",
+                       "TREE_NEXT.md 和 DEV_BRIEF_NEXT.md 以只读快照挂载，可供并行轮次共用。完赛后各轮写入各自的 u-local/。")
+        if sub_enabled:
+            test_accounts = set(sub_accounts) - {_KAGGLE_MAIN_ACCOUNT}
+            collisions = [f"{r['run_id']}（{'、'.join(sorted(overlap))}）"
+                          for r in active_same_runs if (overlap := test_accounts.intersection(r["submission_accounts"]))]
+            if collisions:
+                _add_check(checks, "parallel_submission_account", "并行测试账号占用", "warn",
+                           f"同赛题已有轮次使用所选测试账号：{'；'.join(collisions)}。建议第二路切换账号，以免共用每日提交配额。")
         if tree_writeback_auto_downgraded and tree_writeback_downgrade_reason:
             _add_check(checks, "tree_writeback_downgraded", "TREE.md 自动防并发双写保护", "warn", tree_writeback_downgrade_reason)
 
@@ -1001,89 +1017,6 @@ class LauncherPreflightMixin(LauncherHostMixin):
         }
         return plan_record, None, 200
 
-    def _find_active_same_competition_runs(
-        self,
-        target: Dict[str, Any],
-        *,
-        gen2_runs: Sequence[Dict[str, Any]] = (),
-        sd_states: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> List[Dict[str, Any]]:
-        """Identify active runs on the same competition/slug and whether each holds TREE.md writeback."""
-        slug_low = str(target.get("slug") or "").lower()
-        tid = str(target.get("id") or "")
-        found: Dict[str, Dict[str, Any]] = {}
-
-        def _holds_tree_writeback(rid: str, job_doc: Optional[Dict[str, Any]] = None) -> bool:
-            priv_lp = self.gen2_state_dir / rid / "LAUNCH_POLICY.json"
-            lp = _read_json_safe(priv_lp) if priv_lp.is_file() else None
-            if isinstance(lp, dict):
-                sp = lp.get("startpoint") if isinstance(lp.get("startpoint"), dict) else {}
-                if "tree_writeback_enabled" in sp:
-                    return bool(sp["tree_writeback_enabled"])
-                if "tree_writeback" in lp:
-                    return bool(lp["tree_writeback"])
-                if "tree" in lp:
-                    return bool(lp["tree"])
-            if isinstance(job_doc, dict) and job_doc.get("tree_writeback_auto_downgraded"):
-                return False
-            return True
-
-        for r in gen2_runs:
-            if not isinstance(r, dict):
-                continue
-            if str(r.get("effective_status") or "").lower() != "running":
-                continue
-            rid = str(r.get("run_id") or "").strip()
-            comp_low = str(r.get("competition") or "").lower()
-            if not rid:
-                continue
-            if comp_low == slug_low or (slug_low and slug_low in rid.lower()):
-                found[rid] = {
-                    "run_id": rid,
-                    "worker": r.get("worker"),
-                    "gpu_indices": r.get("gpu_indices"),
-                    "phase": r.get("phase"),
-                    "holds_tree_writeback": _holds_tree_writeback(rid),
-                }
-
-        target_tree_norm = (
-            str(Path(str(target["tree_path"])).resolve())
-            if target.get("tree_path")
-            else None
-        )
-        with self._lock:
-            jobs_snap = list(self._jobs[:80])
-        for j in jobs_snap:
-            if j.get("action") != "start":
-                continue
-            j_tree_norm = str(Path(str(j["tree_path"])).resolve()) if j.get("tree_path") else None
-            same_target = str(j.get("target_id") or "") == tid
-            same_tree = bool(target_tree_norm and j_tree_norm and target_tree_norm == j_tree_norm)
-            if not (same_target or same_tree):
-                continue
-            if j.get("status") not in ("pending_start", "start_unknown", "launched"):
-                continue
-            uname = str(j.get("unit_name") or "")
-            if j.get("status") == "launched" and sd_states and uname in sd_states:
-                if sd_states[uname].get("active_state") not in ("active", "activating", "reloading"):
-                    continue
-            rid = str(j.get("run_id") or "").strip()
-            if rid and rid not in found:
-                holds_wb = (
-                    bool(j["tree_writeback_reserved"])
-                    if "tree_writeback_reserved" in j
-                    else _holds_tree_writeback(rid, job_doc=j)
-                )
-                found[rid] = {
-                    "run_id": rid,
-                    "worker": j.get("worker"),
-                    "gpu_indices": j.get("gpu_indices"),
-                    "phase": j.get("status") or "starting",
-                    "holds_tree_writeback": holds_wb,
-                }
-
-        return list(found.values())
-
     def _build_gen2_profile(
         self,
         *,
@@ -1287,7 +1220,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
 
         # Network & Research (L1 / L2 / L3 / fetch / paper) — unified v0.1.2 across Kaggle & Darvin!
         l1_enabled = bool(resolved.get("l1_search_enabled", False))
-        l1_max_calls = int(resolved.get("l1_max_calls_per_run") if resolved.get("l1_max_calls_per_run") is not None else (50 if l1_enabled else 0))
+        l1_max_calls = int(resolved.get("l1_max_calls_per_run", _PARAM_BY_KEY["l1_max_calls_per_run"]["default"]))
         sp_search_id = str(resolved.get("search_profile") or "none")
         search_env_path = str(env_profiles[sp_search_id]["path"]) if (sp_search_id != "none" and sp_search_id in env_profiles) else None
 
@@ -1297,8 +1230,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
         l2_domains = _parse_domain_list(resolved.get("l2_allowed_domains") or "")
 
         l3_raw_enabled = bool(resolved.get("enable_dr", False))
-        l3_default_provider = _LOCKED_DR_PROVIDER
-        l3_max_run = int(resolved.get("dr_max_per_run") if resolved.get("dr_max_per_run") is not None else (2 if l3_raw_enabled else 0))
+        l3_max_run = int(resolved.get("dr_max_per_run", _PARAM_BY_KEY["dr_max_per_run"]["default"]))
         l3_enabled = bool(l3_raw_enabled and l3_max_run > 0)
         l3_max_day = int(resolved.get("dr_max_per_day") or 50)
         l3_timeout = float(resolved.get("dr_timeout") or 2400.0)
@@ -1310,7 +1242,10 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "l1_search": {"enabled": l1_enabled, "max_calls_per_run": l1_max_calls if l1_enabled else 0, "search_env_file": search_env_path},
             "l2_egress": {"enabled": l2_enabled, "allow_public": l2_allow_public, "proxy_url": l2_proxy_url, "allowed_domains": l2_domains, "blocked_domains": [], "ports": [80, 443]},
             "l3_dr": {
-                "enabled": l3_enabled, "default_provider": l3_default_provider,
+                "enabled": l3_enabled,
+                "default_provider": resolved.get("dr_default_provider", _PARAM_BY_KEY["dr_default_provider"]["default"]),
+                "allowed_providers": list(resolved.get("dr_allowed_providers", _PARAM_BY_KEY["dr_allowed_providers"]["default"])),
+                "allow_follow_up": bool(resolved.get("dr_allow_follow_up", True)),
                 "max_per_run": l3_max_run if l3_enabled else 0, "max_per_day": l3_max_day,
                 "timeout_sec": l3_timeout, "min_remaining_sec": l3_min_rem,
                 "health_url": self.dr_health_url, "web_research_bin": str(self.web_research_bin),
@@ -1324,7 +1259,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "endpoint": "/v1/messages", "pi_api": "anthropic-messages", "auth_header": "x-api-key",
             "key_file": "~/.config/phanthy-local-api/api-key", "model": alt_model,
             "accepted_upstream_models": [alt_model],
-            "max_calls_per_run": int(resolved.get("alt_worker_max_calls") or 3),
+            "max_calls_per_run": int(resolved.get("alt_worker_max_calls", _PARAM_BY_KEY["alt_worker_max_calls"]["default"])),
             "max_concurrent_calls": 1, "min_remaining_total_credits": 3000,
             "quota_probe_url": "http://127.0.0.1:8789/v1/quota",
         }
@@ -1334,7 +1269,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             sub_ack = bool(resolved.get("allow_main_account_explicit_ack", False))
         else:
             sub_enabled, sub_accounts, sub_ack = False, [], False
-        submission_block: Dict[str, Any] = {"enabled": sub_enabled, "accounts": sub_accounts, "allow_main_account_explicit_ack": sub_ack}
+        submission_block: Dict[str, Any] = {"enabled": sub_enabled and bool(sub_accounts), "accounts": sub_accounts, "allow_main_account_explicit_ack": sub_ack}
         if line == "kaggle" and resolved.get("disable_test_account_final"):
             submission_block["allow_test_account_final"] = False
         post_run_block: Dict[str, Any] = {
@@ -1372,12 +1307,24 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "run_id": run_id, "run_dir": str(run_dir), "state_root": str(self.gen2_state_dir),
             "target": target_block, "startpoint": startpoint_block, "resources": resources_block,
             "timing_budget": timing_budget_block, "model_routing": model_routing_block,
-            "network_research": network_research_block, "submission": submission_block, "post_run": post_run_block,
+            "network_research": network_research_block, "network": network_research_block,
+            "submission": submission_block, "post_run": post_run_block,
+            "batch_llm": {
+                "enabled": bool(resolved.get("batch_llm_enabled")),
+                "endpoint_url": resolved["batch_llm_endpoint"], "model": resolved["batch_llm_model"], "api_key_file": "",
+                "max_requests_per_run": int(resolved["batch_llm_max_requests"]), "max_tokens_per_run": 2000000,
+                "max_cost_usd": float(resolved["batch_llm_max_cost_usd"]), "max_concurrency": 4, "timeout_sec": 120,
+            },
         }
         if alt_worker_block is not None:
             profile_doc["alt_worker"] = alt_worker_block
-        if line == "kaggle" and resolved.get("asset_policy"):
-            profile_doc["asset_policy"] = resolved["asset_policy"]
+        if line == "kaggle":
+            profile_doc["asset_controls"] = {
+                "automatic_enabled": bool(resolved["asset_auto_enabled"]),
+                "allow_remote_fetch": bool(resolved["asset_allow_remote_fetch"]),
+            }
+            if resolved.get("asset_policy"):
+                profile_doc["asset_policy"] = resolved["asset_policy"]
         return profile_doc
 
     @staticmethod
@@ -1955,7 +1902,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 add_flag("--disable-dr")
         else:
             if "--dr-default-provider" in script_text:
-                add_pair("--dr-default-provider", _LOCKED_DR_PROVIDER)
+                legacy_provider = next((old for old, new in _DR_PROVIDER_ALIASES.items()
+                                        if new == resolved.get("dr_default_provider")), "chatgpt")
+                add_pair("--dr-default-provider", legacy_provider)
             add_pair("--dr-max-per-day", str(int(resolved.get("dr_max_per_day", 50))))
             add_pair("--dr-timeout", str(int(resolved.get("dr_timeout", 2400))))
             add_pair("--dr-min-remaining", str(int(resolved.get("dr_min_remaining", 600))))

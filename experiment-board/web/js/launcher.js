@@ -339,6 +339,7 @@ export function applyLauncherPrefill(st, prefill) {
       st.overrides.resume_run_id = wantRunId;
       st.values.start_mode = "resume";
       st.values.resume_run_id = wantRunId;
+      if ((matched.supported_params || []).includes("dev_brief_id")) st.values.dev_brief_id = "none";
       st.unlockedInDefault.add("start_mode");
       st.unlockedInDefault.add("resume_run_id");
       syncResumeGpuBorrowValues(st, matched);
@@ -359,10 +360,9 @@ export function applyLauncherPrefill(st, prefill) {
         st.values.startpoint_id = spMatch.id;
         st.unlockedInDefault.add("startpoint_id");
       }
-      const uBrief =
-        (matched.dev_briefs || []).find(
-          (b) => b.kind === "u_local_next" && String(b.source_label || "").toLowerCase().includes(lowRid)
-        ) || (matched.dev_briefs || []).find((b) => b.kind === "u_local_next");
+      const uBrief = (matched.dev_briefs || []).find(
+        (b) => String(b.source_label || "").split("/")[0].toLowerCase() === lowRid
+      );
       if (uBrief) {
         st.overrides.dev_brief_id = uBrief.id;
         st.values.dev_brief_id = uBrief.id;
@@ -471,7 +471,7 @@ function getParamOptions(st, param, target) {
   }
   if (param.key === "dev_brief_id") {
     const list = (target.dev_briefs || []).map((b) => ({ value: b.id, label: b.label }));
-    return [{ value: "none", label: "不带入（默认）" }, ...list];
+    return [{ value: "none", label: "不带入" }, ...list];
   }
   if (param.key === "image_profile") {
     if (Array.isArray(target.image_profile_options) && target.image_profile_options.length) {
@@ -505,9 +505,6 @@ function getParamOptions(st, param, target) {
         value: p.id,
         label: p.label,
       }));
-  }
-  if (param.key === "dr_default_provider") {
-    return [{ value: "chatgpt", label: "chatgpt (锁定单路)" }];
   }
   return param.options || [];
 }
@@ -600,10 +597,6 @@ export function applyStartModePreset(st, target, nextMode) {
       st.values.tree_writeback_enabled = false;
       st.unlockedInDefault.add("tree_writeback_enabled");
     }
-    if (sup.has("dev_brief_id")) {
-      st.overrides.dev_brief_id = "none";
-      st.values.dev_brief_id = "none";
-    }
     if (sup.has("isolate_cache")) {
       st.overrides.isolate_cache = true;
       st.values.isolate_cache = true;
@@ -653,6 +646,10 @@ export function applyStartModePreset(st, target, nextMode) {
     }
     syncResumeGpuBorrowValues(st, target);
   }
+  if (sup.has("dev_brief_id")) {
+    delete st.overrides.dev_brief_id;
+    st.values.dev_brief_id = nextMode === "warm" ? (target.defaults?.dev_brief_id || "none") : "none";
+  }
   return true;
 }
 
@@ -693,13 +690,13 @@ export function applyNamedTemplate(st, tpl) {
   const unlocked = new Set();
   for (const [k, v] of Object.entries(tpl.values || {})) {
     if (sup.has(k) && k !== "allow_main_account_explicit_ack") {
-      vals[k] = Array.isArray(v) ? [...v] : v;
+      vals[k] = normalizeLauncherTemplateValue(k, v);
     }
   }
   for (const [k, v] of Object.entries(tpl.overrides || {})) {
     if (sup.has(k) && k !== "allow_main_account_explicit_ack") {
-      ovs[k] = Array.isArray(v) ? [...v] : v;
-      vals[k] = Array.isArray(v) ? [...v] : v;
+      ovs[k] = normalizeLauncherTemplateValue(k, v);
+      vals[k] = ovs[k];
       unlocked.add(k);
     }
   }
@@ -757,7 +754,15 @@ export function validateGpuBorrowMinFree(st, target) {
   return { ok: true, floor, value: val, message: "" };
 }
 
+function normalizeLauncherTemplateValue(key, value) {
+  const normalizeProvider = (name) => name === "chatgpt" ? "chatgpt_dr" : name === "gemini" ? "gemini_dr" : name;
+  if (key === "dr_default_provider") return normalizeProvider(value);
+  if (Array.isArray(value)) return key === "dr_allowed_providers" ? value.map(normalizeProvider) : [...value];
+  return value;
+}
+
 function getDefaultValue(st, target, param) {
+  if (param.key === "dev_brief_id" && getEffectiveStartMode(st, target) !== "warm") return "none";
   if (param.key === "min_free_gib" && isCpuDynamicBorrowActive(st, target)) {
     return getBorrowDefaultMinFree(st, target);
   }
@@ -899,7 +904,7 @@ export function applyGpuBorrowMode(st, target, nextMode) {
 function getEffectiveValue(st, target, param) {
   const sp = getSelectedStartpoint(st, target);
   const caps = (target && target.capabilities) || {};
-  const platformBanned = Boolean((sp && sp.platform_submissions_disabled) || caps.platform_submissions_disabled);
+  const platformBanned = Boolean(sp?.platform_submissions_disabled ?? caps.platform_submissions_disabled);
   if (platformBanned) {
     if (param.key === "enable_platform" || param.key === "allow_main_account_explicit_ack") return false;
     if (param.key === "submission_accounts") return [];
@@ -1003,14 +1008,32 @@ function isParamLocked(st, target, param) {
     param.key === "allow_main_account_explicit_ack"
   ) {
     const sp = getSelectedStartpoint(st, target);
-    const banned = Boolean((sp && sp.platform_submissions_disabled) || caps.platform_submissions_disabled);
+    const banned = Boolean(sp?.platform_submissions_disabled ?? caps.platform_submissions_disabled);
     if (banned) {
       const why = (sp && sp.platform_submissions_disabled_reason) || caps.platform_submissions_disabled_reason || "契约禁止线上提交";
       return { locked: true, reason: why };
     }
   }
-  if (param.key === "dr_default_provider") {
-    return { locked: true, reason: "锁定单路 chatgpt" };
+  if (param.key.startsWith("dr_")) {
+    if (!getEffectiveValue(st, target, { key: "enable_dr", default: true })) {
+      return { locked: true, reason: "L3 已关闭" };
+    }
+    if (param.key !== "dr_max_per_run" && Number(getEffectiveValue(st, target, { key: "dr_max_per_run", default: 10 })) === 0) {
+      return { locked: true, reason: "L3 单轮上限为 0" };
+    }
+  }
+  if (param.key === "asset_auto_enabled" || param.key === "asset_allow_remote_fetch") {
+    const policy = getEffectiveValue(st, target, { key: "asset_policy", default: "auto" });
+    if (!policy || (policy === "auto" && !getSelectedStartpoint(st, target)?.asset_policy_available)) {
+      return { locked: true, reason: "当前起点无资产准入策略" };
+    }
+    if (param.key === "asset_allow_remote_fetch" && !getEffectiveValue(st, target, { key: "asset_auto_enabled", default: true })) {
+      return { locked: true, reason: "资产自动核验已关闭" };
+    }
+  }
+  if (param.key.startsWith("batch_llm_") && param.key !== "batch_llm_enabled" &&
+      !getEffectiveValue(st, target, { key: "batch_llm_enabled", default: false })) {
+    return { locked: true, reason: "批量推理已关闭" };
   }
   if (param.key === "search_profile" && target && target.line === "kaggle") {
     const sp = getSelectedStartpoint(st, target);
@@ -1030,7 +1053,7 @@ function fmtParamVal(st, val, param, target) {
   if (param.type === "boolean") return val ? "开启 (true)" : "关闭 (false)";
   if (param.type === "string_list") {
     const arr = Array.isArray(val) ? val : [];
-    return arr.length ? arr.join(" → ") : "（未选账号）";
+    return arr.length ? arr.join(param.key === "submission_accounts" ? " → " : "、") : "（未选）";
   }
   if (param.type === "select") {
     const opts = getParamOptions(st, param, target);
@@ -1442,7 +1465,13 @@ function renderParamField(st, target, param) {
   const def = getDefaultValue(st, target, param);
   const overridden = isParamOverridden(st, target, param);
   const lockInfo = isParamLocked(st, target, param);
-  const editable = !lockInfo.locked && (st.mode === "manual" || st.unlockedInDefault.has(param.key) || overridden);
+  const directlyEditable = [
+    "start_mode", "gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs",
+    "judge_preset", "l1_search_enabled", "l2_egress_enabled", "enable_dr", "dr_default_provider",
+    "dr_allow_follow_up", "alt_worker_enabled", "enable_platform", "post_run_auto_u_local", "post_run_notify",
+    "asset_auto_enabled", "asset_allow_remote_fetch", "batch_llm_enabled",
+  ].includes(param.key);
+  const editable = st.mode === "manual" || st.unlockedInDefault.has(param.key) || overridden || directlyEditable;
   const opts = getParamOptions(st, param, target);
 
   let controlHtml = "";
@@ -1451,6 +1480,16 @@ function renderParamField(st, target, param) {
       <div class="ln-ro-row">
         <span class="ln-ro-val mono">${escapeHtml(fmtParamVal(st, eff, param, target))}</span>
         <span class="ln-badge is-def mono">${escapeHtml(lockInfo.reason)}</span>
+      </div>`;
+  } else if (param.key === "dr_allowed_providers") {
+    const selected = new Set(Array.isArray(eff) ? eff : []);
+    controlHtml = `
+      <div class="ln-acct-list mono">
+        ${opts.map((o) => `
+          <label class="ln-acct-check">
+            <input type="checkbox" data-ln-toggle-dr-provider="${escapeHtml(o.value)}" ${selected.has(o.value) ? "checked" : ""} />
+            <strong>${escapeHtml(o.label)}</strong>
+          </label>`).join("")}
       </div>`;
   } else if (param.key === "submission_accounts") {
     const pool = Array.isArray(target.account_pool) && target.account_pool.length
@@ -1461,7 +1500,7 @@ function renderParamField(st, target, param) {
     controlHtml = `
       <div class="ln-acct-picker mono">
         <div class="ln-acct-status-row">
-          <span class="t-dim">${subOn ? (selected.length ? `已选顺序：${escapeHtml(selected.join(" → "))}` : "已开启提交，请至少勾选 1 个账号") : "当前线上提交已关闭（勾选账号自动开启）"}</span>
+          <span class="t-dim">${subOn ? (selected.length ? `已选顺序：${escapeHtml(selected.join(" → "))}` : "未选账号，本轮不会提交") : "当前线上提交已关闭（勾选账号自动开启）"}</span>
         </div>
         <div class="ln-acct-list">
           ${pool
@@ -1472,14 +1511,15 @@ function renderParamField(st, target, param) {
               const isMain = Boolean(a.is_main || name === "zhitaoz");
               const remTxt = `今日剩 ${a.remaining_today ?? "?"}/${a.daily_limit ?? 5}`;
               const infTxt = a.inflight_count > 0 ? ` · 排队 ${a.inflight_count}` : "";
+              const activeTxt = a.active_runs?.length ? ` · 在跑 ${a.active_runs.length} 轮` : "";
               const taskTxt = a.in_task_accounts_file ? "" : " · 未在任务 accounts.json";
               return `
                 <div class="ln-acct-row ${isMain ? "is-main-acct" : ""} ${checked ? "is-checked" : ""}">
                   <label class="ln-acct-check">
-                    <input type="checkbox" data-ln-toggle-acct="${escapeHtml(name)}" ${checked ? "checked" : ""} />
+                    <input type="checkbox" data-ln-toggle-acct="${escapeHtml(name)}" ${checked ? "checked" : ""} ${a.enabled === false && !checked ? "disabled" : ""} />
                     <strong>${escapeHtml(name)}</strong>
                     ${isMain ? `<span class="ln-badge is-crit">主号 · 强二次确认</span>` : `<span class="ln-badge is-def">测试号 (${escapeHtml(a.alias || name)})</span>`}
-                    <span class="ln-acct-quota">${escapeHtml(remTxt)}${escapeHtml(infTxt)}${escapeHtml(taskTxt)}</span>
+                    <span class="ln-acct-quota">${escapeHtml(remTxt)}${escapeHtml(infTxt)}${escapeHtml(activeTxt)}${escapeHtml(taskTxt)}</span>
                   </label>
                   ${
                     checked && selected.length > 1
@@ -1497,7 +1537,7 @@ function renderParamField(st, target, param) {
             .join("")}
         </div>
       </div>`;
-  } else if (!editable && param.key !== "start_mode" && param.key !== "gpu_borrow_mode" && param.key !== "gpu_borrow_allow_idle_serving" && param.key !== "gpu_borrow_max_concurrent_jobs" && param.key !== "judge_preset" && param.key !== "l1_search_enabled" && param.key !== "l2_egress_enabled" && param.key !== "enable_dr" && param.key !== "alt_worker_enabled" && param.key !== "enable_platform" && param.key !== "post_run_auto_u_local" && param.key !== "post_run_notify") {
+  } else if (!editable) {
     controlHtml = `
       <div class="ln-ro-row">
         <span class="ln-ro-val mono">${escapeHtml(fmtParamVal(st, eff, param, target))}</span>
@@ -1685,12 +1725,12 @@ function renderStartpointMemoryGrid(st, target, curMode) {
   if (sup.has("dev_brief_id")) {
     const briefs = Array.isArray(target.dev_briefs) ? target.dev_briefs : [];
     const curBrief = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
-    const opts = [{ value: "none", label: "不带入（默认）" }, ...briefs.map((b) => ({ value: b.id, label: b.label }))];
+    const opts = [{ value: "none", label: "不带入" }, ...briefs.map((b) => ({ value: b.id, label: b.label }))];
     const hasMatch = opts.some((o) => String(o.value) === curBrief);
     cards.push(`
       <div class="ln-sp-mem-card">
         <div class="ln-sp-mem-head">
-          <strong>单场复盘笔记</strong>
+          <strong>上轮宿主机结算单</strong>
           <span class="ln-badge is-def mono">${briefs.length ? `可选 ${briefs.length} 份` : "暂无"}</span>
         </div>
         <select class="ln-select mono" data-ln-input="dev_brief_id" data-ln-type="select">
@@ -1701,7 +1741,7 @@ function renderStartpointMemoryGrid(st, target, curMode) {
             .join("")}
           ${!hasMatch && curBrief && curBrief !== "none" ? `<option value="${escapeHtml(curBrief)}" selected>${escapeHtml(curBrief)}</option>` : ""}
         </select>
-        <div class="ln-sp-mem-hint">某次历史运行完赛后的下一步建议（DEV_BRIEF_NEXT.md），与长期经验树互补。</div>
+        <div class="ln-sp-mem-hint">所选结算单以只读快照挂载，可供并行轮次共用。</div>
       </div>`);
   }
 
@@ -1863,7 +1903,7 @@ export function renderStartpointPanel(st, target) {
                   <label class="ln-field-lbl"><span>补充单场复盘笔记（可选）</span><code class="ln-cli mono">startpoint.dev_brief_next_path</code></label>
                 </div>
                 <select class="ln-select mono" data-ln-input="dev_brief_id" data-ln-type="select">
-                  <option value="none" ${curBrief === "none" ? "selected" : ""}>不带入（默认）</option>
+                  <option value="none" ${curBrief === "none" ? "selected" : ""}>不带入</option>
                   ${briefs
                     .map(
                       (b) => `<option value="${escapeHtml(b.id)}" ${String(b.id) === curBrief ? "selected" : ""}>${escapeHtml(b.label)}</option>`
@@ -3175,6 +3215,28 @@ function bindDelegatedLauncherEvents(container) {
       return;
     }
 
+    if (t.matches("[data-ln-toggle-dr-provider]") && target) {
+      const provider = t.getAttribute("data-ln-toggle-dr-provider");
+      const allowed = new Set(getEffectiveValue(st, target, { key: "dr_allowed_providers", default: [] }));
+      if (t.checked) allowed.add(provider);
+      else allowed.delete(provider);
+      if (!allowed.size) {
+        st.toast = { kind: "warn", text: "至少保留一个 L3 调研通道" };
+        handlers.rerender();
+        return;
+      }
+      st.overrides.dr_allowed_providers = st.values.dr_allowed_providers = [...allowed];
+      const defaultProvider = getEffectiveValue(st, target, { key: "dr_default_provider", default: "chatgpt_dr" });
+      if (!allowed.has(defaultProvider)) {
+        st.overrides.dr_default_provider = st.values.dr_default_provider = [...allowed][0];
+      }
+      st.preflight = null;
+      st.allowWarnings = false;
+      st.formSeq = (st.formSeq || 0) + 1;
+      handlers.rerender();
+      return;
+    }
+
     // Kaggle submission account checkbox toggle
     if (t.matches("[data-ln-toggle-acct]") && target) {
       const acct = String(t.getAttribute("data-ln-toggle-acct") || "").toLowerCase();
@@ -3244,6 +3306,12 @@ function bindDelegatedLauncherEvents(container) {
         return;
       }
 
+      if (key === "dr_default_provider") {
+        const allowed = getEffectiveValue(st, target, { key: "dr_allowed_providers", default: [] });
+        if (!allowed.includes(val)) {
+          st.overrides.dr_allowed_providers = st.values.dr_allowed_providers = [...allowed, val];
+        }
+      }
       const param = getSupportedSchema(st, target).find((p) => p.key === key);
       const defVal = param ? getDefaultValue(st, target, param) : undefined;
       const keepExplicitResumeVal =

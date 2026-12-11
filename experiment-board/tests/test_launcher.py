@@ -991,6 +991,8 @@ def test_real_runner_argparse_regression(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
     mgr: LauncherManager = fx["mgr"]
 
+    from board.launcher.host import _host_profile_payload
+
     # 1. Real Kaggle gen2_run.py --profile parser
     kaggle_script = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/scripts/gen2_run.py")
     if kaggle_script.is_file():
@@ -1049,7 +1051,7 @@ def test_real_runner_argparse_regression(tmp_path: Path) -> None:
         assert argv[argv.index("--pack") + 1] == darvin[target]["pack"] == pack
         if runner.is_file() and python.is_file():
             profile = tmp_path / f"{pack}.json"
-            profile.write_text(json.dumps(plan["launch_profile_preview"]), encoding="utf-8")
+            profile.write_text(json.dumps(_host_profile_payload(plan["launch_profile_preview"])), encoding="utf-8")
             check = subprocess.run(
                 [str(python), "-B", "-c",
                  "import sys; import darvin_service_runner as m; "
@@ -1297,7 +1299,7 @@ def test_phase2_start_modes_purity_l1_l2_l3_accounts_parallel_tree_and_post_run(
     fx = _build_fixture_env(tmp_path, online_tools=("web_search",))
     mgr: LauncherManager = fx["mgr"]
 
-    # 1. Calibrated v0.1.2 live defaults: quota_limit=0, L1=True, L2=True (allow_public=True), L3=True (chatgpt, max=2), alt_worker=True (max=3)
+    # 1. Calibrated v0.1.2 live defaults: quota_limit=0, L1=True, L2=True (allow_public=True), L3=True (chatgpt_dr, max=10), alt_worker=True (max=10)
     cat = mgr.get_catalog(machines=fx["machines"], cockpit_available=True, gen2_runs=fx["gen2_runs"])
     ntl = next(t for t in cat["targets"] if t["id"] == "kaggle:name-that-llm")
     assert ntl["defaults"]["quota_limit"] == 0
@@ -1305,10 +1307,10 @@ def test_phase2_start_modes_purity_l1_l2_l3_accounts_parallel_tree_and_post_run(
     assert ntl["defaults"]["l2_egress_enabled"] is True
     assert ntl["defaults"]["l2_allow_public"] is True
     assert ntl["defaults"]["enable_dr"] is True
-    assert ntl["defaults"]["dr_max_per_run"] == 2
-    assert ntl["defaults"]["dr_default_provider"] == "chatgpt"
+    assert ntl["defaults"]["dr_max_per_run"] == 10
+    assert ntl["defaults"]["dr_default_provider"] == "chatgpt_dr"
     assert ntl["defaults"]["alt_worker_enabled"] is True
-    assert ntl["defaults"]["alt_worker_max_calls"] == 3
+    assert ntl["defaults"]["alt_worker_max_calls"] == 10
     assert ntl["defaults"]["post_run_auto_u_local"] is True
     assert ntl["defaults"]["post_run_notify"] is True
     assert ntl["defaults"]["score_timeout"] == 900

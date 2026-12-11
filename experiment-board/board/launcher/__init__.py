@@ -38,7 +38,6 @@ from board.launcher.schema import (
     _KAGGLE_MAIN_ACCOUNT,
     _KNOWN_MODELS,
     _L2_PROXY_PRESETS,
-    _LOCKED_DR_PROVIDER,
     _PARAM_BY_KEY,
     _PARAM_GROUPS,
     _PARAM_SCHEMA_LIST,

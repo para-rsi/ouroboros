@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -15,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.launcher.hooks import discover_latest_published_tree_next
 from board.launcher.schema import (
+    _BATCH_LLM_PARAMS,
     _BORROW_LARGE_GPU_THRESHOLD_GB,
     _BORROW_MAX_UTIL_PCT,
     _BORROW_MIN_FREE_LARGE_GB,
@@ -25,6 +27,7 @@ from board.launcher.schema import (
     _KAGGLE_MAIN_ACCOUNT,
     _KNOWN_MODELS,
     _L2_PROXY_PRESETS,
+    _PARAM_BY_KEY,
     _PARAM_GROUPS,
     _PARAM_SCHEMA_LIST,
     _SAFE_ACCOUNT_RE,
@@ -53,6 +56,39 @@ _PY3_BASENAME_RE = re.compile(r"^python3(?:\.\d+)*$")
 _ALLOWED_GPU_POLICIES = frozenset({"disabled", "optional", "required"})
 _ALLOWED_AUTH_LOCKS = frozenset({"gateway", "subscription"})
 _ALLOWED_GW_KEYS = frozenset({"darvin", "word"})
+
+
+_TOOL_DEFAULT_KEYS = (
+    "l1_max_calls_per_run", "alt_worker_max_calls", "dr_max_per_run",
+    "dr_default_provider", "dr_allowed_providers", "dr_allow_follow_up",
+    "batch_llm_enabled", *_BATCH_LLM_PARAMS,
+)
+
+
+def _kaggle_startpoint_submission_ban(contract: Dict[str, Any], rules_path: Path) -> Optional[str]:
+    # Item #278 authorizes online submissions for new NTL runs under the Board account gate.
+    if str(contract.get("competition") or "").strip().lower() == "name-that-llm":
+        return None
+    return _contract_forbids_platform_submission(contract, rules_path)
+
+
+def _brief_score_summary(report: Dict[str, Any], promotion: Dict[str, Any]) -> Tuple[str, float]:
+    action = report.get("t0_promotion_action") or promotion.get("action")
+    action_label = {"keep_t0": "保留原 T0", "pending_calibration": "待校准", "promote": "升格"}.get(action)
+    notes = [action_label or ("降级结算" if report.get("status") == "degraded" else "已结算")]
+    score = report.get("lockbox_score", report.get("sealed_score"))
+    score_label = "锁箱分"
+    if score is None:
+        candidate_key = "prior_t0" if action == "keep_t0" else "promoted_candidate"
+        candidate = promotion.get(candidate_key)
+        if isinstance(candidate, dict) and (action == "keep_t0" or action_label == "升格"):
+            score = candidate.get("dev_score")
+            score_label = "T0 Dev 分" if action == "keep_t0" else "升格 Dev 分"
+    rank = -math.inf
+    if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
+        notes.append(f"{score_label} {score:.5g}")
+        rank = -score if promotion.get("direction") == -1 else score
+    return " · ".join(notes), rank
 
 
 def _has_unsafe_path_syntax(raw: str) -> bool:
@@ -375,7 +411,6 @@ class LauncherRegistryMixin:
         when present, and strictly matches `(run_id, competition/target)` to prevent cross-competition bleed.
         """
         briefs: List[Dict[str, Any]] = []
-        seen_paths: set[str] = set()
         seen_run_digest: set[Tuple[str, str]] = set()
         comp_tokens = self._competition_tokens(competition)
         comp_low = (competition or "").strip().lower()
@@ -430,18 +465,14 @@ class LauncherRegistryMixin:
                 continue
             valid_files.append((resolved, root_res, is_scheme_a))
 
-        # Deduplicate exact paths & sort newest-first (with Scheme A preferred over identical top-level copy)
+        # Prefer Scheme A before deduplicating identical copies. Read mtimes under the publish lock.
         uniq: Dict[str, Tuple[Path, Path, bool]] = {}
         for fp, root, is_scheme_a in valid_files:
             key = str(fp)
             if key not in uniq or is_scheme_a:
                 uniq[key] = (fp, root, is_scheme_a)
 
-        ordered = sorted(
-            uniq.items(),
-            key=lambda kv: (kv[1][0].stat().st_mtime, 1 if kv[1][2] else 0),
-            reverse=True,
-        )
+        ordered = sorted(uniq.values(), key=lambda item: item[2], reverse=True)
 
         def _matches_target_value(val: str) -> bool:
             s = (val or "").strip().lower()
@@ -455,9 +486,7 @@ class LauncherRegistryMixin:
                     return True
             return any(tok in s for tok in comp_tokens)
 
-        for rp, (fp, root, is_scheme_a) in ordered:
-            if rp in seen_paths:
-                continue
+        for fp, root, is_scheme_a in ordered:
             rel_parts = fp.relative_to(root).parts
             run_id_name = rel_parts[0]
             run_dir_p = root / run_id_name
@@ -486,18 +515,19 @@ class LauncherRegistryMixin:
                     if any(x.strip() for x in p_targets):
                         meta_matched = any(_matches_target_value(x) for x in p_targets)
 
-                if meta_matched is None:
-                    urep_p = run_dir_p / "u-local" / "U_REPORT.json"
-                    if urep_p.is_file() and not urep_p.is_symlink():
-                        udoc = _read_json_safe(urep_p) or {}
-                        u_rid = str(udoc.get("run_id") or "").strip()
-                        if u_rid and u_rid != run_id_name:
-                            continue
-                        if udoc.get("status") not in (None, "ok", "degraded"):
-                            continue
-                        u_comp = str(udoc.get("competition") or udoc.get("task") or "").strip()
-                        if u_comp and u_comp.lower() not in ("kaggle", "darvin"):
-                            meta_matched = _matches_target_value(u_comp)
+                sidecar_dir = run_dir_p / "u-local" if is_scheme_a or (run_dir_p / "u-local/U_REPORT.json").is_file() else run_dir_p
+                urep_p = sidecar_dir / "U_REPORT.json"
+                udoc = (_read_json_safe(urep_p) or {}) if not urep_p.is_symlink() else {}
+                if udoc.get("run_id") not in (None, "", run_id_name) or udoc.get("status") not in (None, "ok", "degraded"):
+                    continue
+                u_comp = str(udoc.get("competition") or udoc.get("task") or "").strip()
+                if meta_matched is None and u_comp and u_comp.lower() not in ("kaggle", "darvin"):
+                    meta_matched = _matches_target_value(u_comp)
+                promotion_p = sidecar_dir / "T0_PROMOTION.json"
+                promotion = (_read_json_safe(promotion_p) or {}) if not promotion_p.is_symlink() else {}
+                if promotion.get("run_id") not in (None, "", run_id_name):
+                    promotion = {}
+                score_summary, score_rank = _brief_score_summary(udoc, promotion)
 
                 if meta_matched is None:
                     judge_p = self.gen2_state_dir / run_id_name / "JUDGE.json"
@@ -541,23 +571,25 @@ class LauncherRegistryMixin:
                 continue
             if content_digest:
                 seen_run_digest.add((run_bucket, content_digest))
-            seen_paths.add(rp)
             rel = str(fp.relative_to(root))
             bid = "u-brief:" + hashlib.sha1(rel.encode("utf-8")).hexdigest()[:10]
             size_txt = f"{st.st_size / 1024:.1f} KB" if st.st_size >= 1024 else f"{st.st_size} B"
-            note_kind = "u-local/DEV_BRIEF_NEXT.md" if is_scheme_a else "DEV_BRIEF_NEXT.md"
+            time_txt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             briefs.append(
                 {
                     "id": bid,
-                    "label": f"{run_id_name} ({size_txt} · {note_kind})",
+                    "label": f"{run_id_name} · {score_summary} · {size_txt} · {time_txt}",
                     "kind": "u_local_scheme_a" if is_scheme_a else "u_local_next",
                     "source_label": rel,
                     "path": fp,
                     "owner_root": root,
                     "mtime": st.st_mtime,
                     "size_bytes": st.st_size,
+                    "degraded": udoc.get("status") == "degraded",
+                    "score_rank": score_rank,
                 }
             )
+        briefs.sort(key=lambda b: (not b["degraded"], b["mtime"], b["score_rank"]), reverse=True)
         return briefs
 
     @staticmethod
@@ -655,6 +687,111 @@ class LauncherRegistryMixin:
             )
         return out[:20]
 
+    def _find_active_same_competition_runs(
+        self,
+        target: Dict[str, Any],
+        *,
+        gen2_runs: Sequence[Dict[str, Any]] = (),
+        sd_states: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Identify active runs on the same competition/slug and their TREE writeback and submission reservations."""
+        slug_low = str(target.get("slug") or "").lower()
+        tid = str(target.get("id") or "")
+        found: Dict[str, Dict[str, Any]] = {}
+
+        def _read_policy(rid: str) -> Dict[str, Any]:
+            lp = _read_json_safe(self.gen2_state_dir / rid / "LAUNCH_POLICY.json")
+            return lp if isinstance(lp, dict) else {}
+
+        def _submission_accounts(lp: Dict[str, Any]) -> List[str]:
+            sub = lp.get("submission")
+            if not isinstance(sub, dict) or sub.get("effective_enabled", sub.get("enabled")) is False:
+                return []
+            accts = sub.get("accounts")
+            return [a.strip().lower() for a in accts if isinstance(a, str)] if isinstance(accts, list) else []
+
+        def _holds_tree_writeback(lp: Dict[str, Any], job_doc: Optional[Dict[str, Any]] = None) -> bool:
+            sp = lp.get("startpoint") if isinstance(lp.get("startpoint"), dict) else {}
+            if "tree_writeback_enabled" in sp:
+                return bool(sp["tree_writeback_enabled"])
+            if "tree_writeback" in lp:
+                return bool(lp["tree_writeback"])
+            if "tree" in lp:
+                return bool(lp["tree"])
+            if isinstance(job_doc, dict) and job_doc.get("tree_writeback_auto_downgraded"):
+                return False
+            return True
+
+        for r in gen2_runs:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("effective_status") or "").lower() not in ("running", "active"):
+                continue
+            rid = str(r.get("run_id") or "").strip()
+            comp_low = str(r.get("competition") or "").lower()
+            if not rid:
+                continue
+            if comp_low == slug_low or (not comp_low and slug_low and slug_low in rid.lower()):
+                lp = _read_policy(rid)
+                found[rid] = {
+                    "run_id": rid,
+                    "worker": r.get("worker"),
+                    "gpu_indices": r.get("gpu_indices"),
+                    "phase": r.get("phase"),
+                    "holds_tree_writeback": _holds_tree_writeback(lp),
+                    "submission_accounts": _submission_accounts(lp),
+                }
+
+        target_tree_norm = (
+            str(Path(str(target["tree_path"])).resolve())
+            if target.get("tree_path")
+            else None
+        )
+        with self._lock:
+            jobs_snap = list(self._jobs[:80])
+        for j in jobs_snap:
+            if j.get("action") != "start":
+                continue
+            j_tree_norm = str(Path(str(j["tree_path"])).resolve()) if j.get("tree_path") else None
+            same_target = str(j.get("target_id") or "") == tid
+            same_tree = bool(target_tree_norm and j_tree_norm and target_tree_norm == j_tree_norm)
+            if not (same_target or same_tree):
+                continue
+            if j.get("status") not in ("pending_start", "start_unknown", "launched"):
+                continue
+            uname = str(j.get("unit_name") or "")
+            if j.get("status") == "launched" and sd_states and uname in sd_states:
+                if sd_states[uname].get("active_state") not in ("active", "activating", "reloading"):
+                    continue
+            rid = str(j.get("run_id") or "").strip()
+            if not rid:
+                continue
+            existing = found.get(rid)
+            lp = _read_policy(rid)
+            accounts = _submission_accounts(lp)
+            if not isinstance(lp.get("submission"), dict):
+                accounts = j.get("submission_accounts") or []
+                if not accounts and j.get("launch_profile_path"):
+                    accounts = _submission_accounts(_read_json_safe(Path(j["launch_profile_path"])) or {})
+            if existing is not None:
+                existing["submission_accounts"] = accounts
+            else:
+                holds_wb = (
+                    bool(j["tree_writeback_reserved"])
+                    if "tree_writeback_reserved" in j
+                    else _holds_tree_writeback(lp, job_doc=j)
+                )
+                found[rid] = {
+                    "run_id": rid,
+                    "worker": j.get("worker"),
+                    "gpu_indices": j.get("gpu_indices"),
+                    "phase": j.get("status") or "starting",
+                    "holds_tree_writeback": holds_wb,
+                    "submission_accounts": accounts,
+                }
+
+        return list(found.values())
+
     # ── Target Discovery (Internal Rich Registry) ────────────────────────────
 
     def _build_internal_registry(
@@ -719,10 +856,6 @@ class LauncherRegistryMixin:
             acct_policy = latest_doc.get("account_policy") if isinstance(latest_doc.get("account_policy"), dict) else {}
             selected_acct = str(acct_policy.get("selected_account") or "").strip().lower()
             allowed_accts = [str(x).strip().lower() for x in (plat_doc.get("allowed_accounts") or []) if str(x).strip()]
-            main_account_conflict = (
-                selected_acct == _KAGGLE_MAIN_ACCOUNT
-                or _KAGGLE_MAIN_ACCOUNT in allowed_accts
-            )
             task_accts_file = Path(str(plat_doc["accounts_file"])) if plat_doc.get("accounts_file") else None
             daily_limit = int(acct_policy.get("daily_limit") or 5)
             account_pool = self._discover_kaggle_accounts(
@@ -740,7 +873,7 @@ class LauncherRegistryMixin:
                 pricing_doc = mb_doc.get("pricing") if isinstance(mb_doc.get("pricing"), dict) else {}
                 eff_model = str(pricing_doc.get("model") or doc.get("model") or "gpt-6.2-astra")
                 online_tools = [str(x) for x in (doc.get("online_tools") or []) if isinstance(x, str)]
-                ban_reason = _contract_forbids_platform_submission(doc, td / "rules.md")
+                ban_reason = _kaggle_startpoint_submission_ban(doc, td / "rules.md")
                 asset_policy = td / "asset_policy.json"
                 ro_map = doc.get("readonly") if isinstance(doc.get("readonly"), dict) else {}
                 ro_mounts = sorted(str(k) for k in ro_map.keys() if str(k).strip())
@@ -841,22 +974,8 @@ class LauncherRegistryMixin:
             task_timeouts = _resolve_task_timeouts(comp, "kaggle")
             default_score_timeout = task_timeouts["score_timeout"]
             default_delivery_timeout = task_timeouts["delivery_timeout"]
-            non_main_test_accts = [
-                a for a in ([selected_acct] if selected_acct else []) + allowed_accts
-                if a and a != _KAGGLE_MAIN_ACCOUNT
-            ]
-            default_test_accounts: List[str] = []
-            for a in non_main_test_accts:
-                if a not in default_test_accounts:
-                    default_test_accounts.append(a)
             latest_ban_reason = latest_sp.get("platform_submissions_disabled_reason")
             platform_disabled_latest = bool(latest_sp.get("platform_submissions_disabled"))
-            default_enable_platform = (
-                bool(default_test_accounts)
-                and (not main_account_conflict)
-                and (not platform_disabled_latest)
-                and ("enveda" not in comp.lower())
-            )
             contract_min_free = float(gpu_cfg.get("min_free_gib") or 16)
             contract_auth_mode = str(latest_doc.get("auth_mode") or "subscription")
             online_tools_latest = [str(x) for x in (latest_doc.get("online_tools") or []) if isinstance(x, str)]
@@ -882,7 +1001,7 @@ class LauncherRegistryMixin:
                 "start_mode": "warm",
                 "startpoint_id": warm_sp_id,
                 "resume_run_id": resumable[0]["run_id"] if resumable else "",
-                "dev_brief_id": "none",
+                "dev_brief_id": briefs[0]["id"] if briefs else "none",
                 "tree_enabled": tree_path is not None,
                 "tree_writeback_enabled": True,
                 "isolate_cache": False,
@@ -920,11 +1039,11 @@ class LauncherRegistryMixin:
                 "quota_policy": "pause",
                 "quota_limit": 0,
                 "vision": "auto",
-                "enable_platform": default_enable_platform,
-                "submission_accounts": list(default_test_accounts) if default_enable_platform else [],
+                "enable_platform": not platform_disabled_latest,
+                "submission_accounts": [],
                 "allow_main_account_explicit_ack": False,
+                **{k: _PARAM_BY_KEY[k]["default"] for k in (*_TOOL_DEFAULT_KEYS, "asset_auto_enabled", "asset_allow_remote_fetch")},
                 "l1_search_enabled": web_search_auth_latest,
-                "l1_max_calls_per_run": 50,
                 "search_profile": default_search_prof,
                 "fetch_enabled": True,
                 "paper_enabled": True,
@@ -933,14 +1052,11 @@ class LauncherRegistryMixin:
                 "l2_proxy_url": _DEFAULT_PROXY_URL,
                 "l2_allowed_domains": "",
                 "enable_dr": True,
-                "dr_default_provider": "chatgpt",
-                "dr_max_per_run": 2,
                 "dr_max_per_day": 50,
                 "dr_timeout": 2400,
                 "dr_min_remaining": 600,
                 "alt_worker_enabled": True,
                 "alt_worker_model": "claude-opus-5-5",
-                "alt_worker_max_calls": 3,
                 "post_run_auto_u_local": True,
                 "post_run_notify": True,
                 "frozen_snapshot": "auto",
@@ -1005,6 +1121,17 @@ class LauncherRegistryMixin:
                 },
             }
 
+        for target in targets.values():
+            active_runs = self._find_active_same_competition_runs(target, gen2_runs=gen2_runs, sd_states=sd_states)
+            target["active_same_runs"] = active_runs
+            pool = target["account_pool"]
+            for account in pool:
+                account["active_runs"] = [r["run_id"] for r in active_runs if account["account"] in r["submission_accounts"]]
+            target["defaults"]["submission_accounts"] = next(
+                ([a["account"]] for a in pool if target["defaults"]["enable_platform"]
+                 and not a["is_main"] and a["enabled"] and a["status"] == "ready" and not a["active_runs"]), [],
+            )
+
         # ── 2. Darvin Gen 2 Targets ──────────────────────────────────────────
         gw_candidates = [pid for pid, p in env_profiles.items() if p.get("has_model_gateway")]
         default_darvin_gw = (
@@ -1035,16 +1162,15 @@ class LauncherRegistryMixin:
         )
 
         darvin_v012_toolbox_params = [
-            "default_skills", "l1_search_enabled", "l1_max_calls_per_run", "search_profile",
+            *_TOOL_DEFAULT_KEYS, "default_skills", "l1_search_enabled", "search_profile",
             "fetch_enabled", "paper_enabled", "l2_egress_enabled", "l2_allow_public",
-            "l2_proxy_url", "l2_allowed_domains", "enable_dr", "dr_default_provider",
-            "dr_max_per_run", "dr_max_per_day", "dr_timeout", "dr_min_remaining",
-            "alt_worker_enabled", "alt_worker_model", "alt_worker_max_calls", "post_run_auto_u_local",
+            "l2_proxy_url", "l2_allowed_domains", "enable_dr", "dr_max_per_day", "dr_timeout", "dr_min_remaining",
+            "alt_worker_enabled", "alt_worker_model", "post_run_auto_u_local",
         ]
         darvin_v012_toolbox_defaults: Dict[str, Any] = {
+            **{k: _PARAM_BY_KEY[k]["default"] for k in _TOOL_DEFAULT_KEYS},
             "default_skills": True,
             "l1_search_enabled": default_darvin_search != "none",
-            "l1_max_calls_per_run": 50,
             "search_profile": default_darvin_search,
             "fetch_enabled": True,
             "paper_enabled": True,
@@ -1053,14 +1179,11 @@ class LauncherRegistryMixin:
             "l2_proxy_url": _DEFAULT_PROXY_URL,
             "l2_allowed_domains": "",
             "enable_dr": True,
-            "dr_default_provider": "chatgpt",
-            "dr_max_per_run": 2,
             "dr_max_per_day": 50,
             "dr_timeout": 2400,
             "dr_min_remaining": 600,
             "alt_worker_enabled": True,
             "alt_worker_model": "claude-opus-5-5",
-            "alt_worker_max_calls": 3,
             "post_run_auto_u_local": True,
         }
 
@@ -1610,6 +1733,7 @@ class LauncherRegistryMixin:
                     **darvin_v012_toolbox_defaults,
                     "startpoint_id": startpoints[0]["id"],
                     "gateway_profile": gw_default,
+                    "dev_brief_id": briefs[0]["id"] if raw_defaults.get("start_mode", "warm") == "warm" and briefs else "none",
                 }
                 if "judge_preset" not in defaults:
                     defaults["judge_preset"] = _DEFAULT_DARVIN_JUDGE_PRESET
@@ -1765,6 +1889,7 @@ class LauncherRegistryMixin:
                             "min_free_gib": sp.get("min_free_gib"),
                             "online_tools": sp.get("online_tools"),
                             "submission_deadline": sp.get("submission_deadline"),
+                            "asset_policy_available": bool(sp.get("asset_policy_path")),
                             "platform_submissions_disabled": bool(sp.get("platform_submissions_disabled", False)),
                             "platform_submissions_disabled_reason": sp.get("platform_submissions_disabled_reason"),
                             "has_valid_seed": sp.get("has_valid_seed", True),

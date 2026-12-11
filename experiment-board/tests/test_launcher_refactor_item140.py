@@ -72,9 +72,9 @@ def test_launcher_package_layout_and_reexports() -> None:
     assert issubclass(LauncherManager, runtime.LauncherRuntimeMixin)
     assert launcher_pkg.LauncherManager is LauncherManager
 
-    # The launch schema includes the existing parameters and both Item #256 controls.
+    # The launch schema includes the asset, batch inference, and research controls.
     params = build_param_schema()
-    assert len(params) == len(_PARAM_BY_KEY) == 72
+    assert len(params) == len(_PARAM_BY_KEY) == 81
     assert {"asset_policy", "disable_test_account_final"} <= _PARAM_BY_KEY.keys()
 
 

@@ -21,6 +21,18 @@ def _host_pf_error(err: str) -> Dict[str, Any]:
     }
 
 
+def _host_profile_payload(profile: Dict[str, Any]) -> Dict[str, Any]:
+    if profile.get("line") != "darvin":
+        return profile
+    # Darvin uses network_research and rejects unknown root keys. Keep enabled
+    # batch controls so a runner that cannot honor them rejects the plan.
+    payload = dict(profile)
+    payload.pop("network", None)
+    if not (payload.get("batch_llm") or {}).get("enabled"):
+        payload.pop("batch_llm", None)
+    return payload
+
+
 class LauncherHostMixin:
     def _build_runner_extra_argv(
         self,
@@ -77,7 +89,7 @@ class LauncherHostMixin:
         os.chmod(tmp_dir, 0o700)
         tmp_profile = tmp_dir / "profile.json"
         try:
-            _atomic_write_json(tmp_profile, launch_profile, mode=0o600)
+            _atomic_write_json(tmp_profile, _host_profile_payload(launch_profile), mode=0o600)
             cmd = [str(py_path), "-B", str(script_path), "--profile", str(tmp_profile), "--preflight-only"]
             if extra_argv:
                 cmd.extend(str(a) for a in extra_argv)
