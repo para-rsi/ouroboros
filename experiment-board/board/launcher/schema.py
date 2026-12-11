@@ -90,7 +90,7 @@ _CARRYOVER_MOUNT_TOKENS = (
     "checkpoint",
 )
 
-# Task-level empirically measured timeouts aligned with Phase 1 Host profile.py & darvin_gen2_runner.py
+# Task-level timeouts aligned with the Gen 2 launch profiles.
 _TASK_TIMEOUT_TABLE: Dict[str, Dict[str, int]] = {
     "google-verifiable-quantum-circuit-compilation": {"score_timeout": 1200, "delivery_timeout": 120},
     "quantum": {"score_timeout": 1200, "delivery_timeout": 120},
@@ -98,11 +98,6 @@ _TASK_TIMEOUT_TABLE: Dict[str, Dict[str, int]] = {
     "enveda": {"score_timeout": 900, "delivery_timeout": 300},
     "name-that-llm": {"score_timeout": 900, "delivery_timeout": 300},
     "ntl": {"score_timeout": 900, "delivery_timeout": 300},
-    "obstacle270": {"score_timeout": 60, "delivery_timeout": 30},
-    "action314": {"score_timeout": 120, "delivery_timeout": 60},
-    "vop294": {"score_timeout": 120, "delivery_timeout": 60},
-    "face255": {"score_timeout": 120, "delivery_timeout": 60},
-    "asr277": {"score_timeout": 120, "delivery_timeout": 60},
 }
 
 _L2_PROXY_PRESETS = [

@@ -372,14 +372,10 @@ class LauncherRuntimeMixin:
                 if lp is not None and judge_doc is not None:
                     can_resume = True
                     resume_kind = "inplace_resume"
-            elif line == "darvin":
-                d_slug = str(((judge_doc or {}).get("darvin") or {}).get("slug") or "").lower()
-                if d_slug == "ppt322" or "ppt322" in run_id.lower():
-                    can_resume = True
-                    resume_kind = "new_continuation"
-                elif _read_json_safe(priv_dir / "LAUNCH_POLICY.json") is not None and judge_doc is not None:
-                    can_resume = True
-                    resume_kind = "inplace_resume"
+            elif line == "darvin" and _read_json_safe(priv_dir / "LAUNCH_POLICY.json") is not None and judge_doc is not None:
+                d_slug = str((judge_doc.get("darvin") or {}).get("slug") or "").lower()
+                can_resume = True
+                resume_kind = "new_continuation" if d_slug == "ppt322" or "ppt322" in run_id.lower() else "inplace_resume"
 
         return {
             "run_id": run_id,

@@ -16,7 +16,7 @@ from tests.test_launcher import _build_fixture_env, _make_fake_venv_python
 def _enable_fake_ppt322(tmp_path: Path) -> None:
     ppt_repo = tmp_path / "darvin-rsi-ppt322-office-k3ds-gen2-20261207"
     ppt_repo.mkdir(parents=True, exist_ok=True)
-    (ppt_repo / "darvin_gen2_runner.py").write_text("# fake ppt322 runner\n", encoding="utf-8")
+    (ppt_repo / "darvin_service_runner.py").write_text("# fake ppt322 runner\n", encoding="utf-8")
     (ppt_repo / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.3"}), encoding="utf-8")
     (ppt_repo / "memory").mkdir(parents=True, exist_ok=True)
     (ppt_repo / "memory/INDEX.md").write_text("# PPT Index\n", encoding="utf-8")
@@ -202,7 +202,7 @@ def test_cross_repo_item206_worktree_argparse_compatibility(tmp_path: Path) -> N
             "-B",
             "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); "
-            "import darvin_word329_runner as m; "
+            "import darvin_service_runner as m; "
             "ns = m.build_parser().parse_args(sys.argv[2:]); "
             "print(ns.judge_preset, ns.judge_model, ns.judge_base_url, ns.judge_api_key_file)",
             str(wt),

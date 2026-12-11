@@ -251,7 +251,7 @@ def test_p1_5_p1_9_p1_10_p1_11_p2_3_clean_seed_darvin_honest_wrapper_and_on_dema
     assert pf_gf["launch_profile_preview"]["startpoint"].get("public_data_allowlist") == ["ntl-public"]
 
     # P1-10 & Wave 2: Darvin v0.1.2 exposes full toolbox (L1/L2/L3/fetch/paper/alt_worker/default_skills/auto_u_local) & early_finish allow/deny
-    d_obs = next(t for t in cat["targets"] if t["id"] == "darvin:obstacle270")
+    d_obs = next(t for t in cat["targets"] if t["id"] == "darvin:ppt322")
     for expected_v012 in (
         "l1_search_enabled",
         "l2_egress_enabled",
@@ -266,7 +266,7 @@ def test_p1_5_p1_9_p1_10_p1_11_p2_3_clean_seed_darvin_honest_wrapper_and_on_dema
     pf_ef, err_ef, code_ef = mgr.preflight(
         {
             "line": "darvin",
-            "target_id": "darvin:obstacle270",
+            "target_id": "darvin:ppt322",
             "overrides": {"early_finish": "deny"},
         }
     )

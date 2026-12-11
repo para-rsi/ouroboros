@@ -122,17 +122,24 @@ def _build_fixture_env(
     # Fake Darvin repo + lock + dev/truth
     darvin_repo = tmp_path / "darvin-rsi"
     darvin_repo.mkdir(parents=True)
-    (darvin_repo / "darvin_gen2_runner.py").write_text("# fake darvin runner\n", encoding="utf-8")
+    (darvin_repo / "darvin_service_runner.py").write_text("# fake darvin runner\n", encoding="utf-8")
     (darvin_repo / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.0"}), encoding="utf-8")
-    (darvin_repo / "memory/competitions/obstacle270").mkdir(parents=True)
-    (darvin_repo / "memory/competitions/obstacle270/TREE.md").write_text("# Darvin Tree\n", encoding="utf-8")
+    (darvin_repo / "memory/competitions/ppt322").mkdir(parents=True)
+    (darvin_repo / "memory/competitions/ppt322/TREE.md").write_text("# Darvin Tree\n", encoding="utf-8")
     (darvin_repo / "memory/INDEX.md").write_text("# Index\n", encoding="utf-8")
     darvin_py = _make_fake_venv_python(darvin_repo / ".venv/bin/python")
+
+    ppt_repo = tmp_path / "darvin-rsi-ppt322-office-k3ds-gen2-20261207"
+    (ppt_repo / "memory").mkdir(parents=True)
+    (ppt_repo / "memory/INDEX.md").write_text("# PPT Tree\n", encoding="utf-8")
+    (ppt_repo / "darvin_service_runner.py").write_text("# fake PPT runner\n", encoding="utf-8")
+    (ppt_repo / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.4"}), encoding="utf-8")
+    _make_fake_venv_python(ppt_repo / ".venv/bin/python")
 
     # Fake Darvin Word DR sibling runner
     word_dr_repo = tmp_path / "darvin-rsi-word-dr-gen2-20261207"
     word_dr_repo.mkdir(parents=True)
-    (word_dr_repo / "darvin_word_delivery_runner.py").write_text("# fake word dr\n", encoding="utf-8")
+    (word_dr_repo / "darvin_service_runner.py").write_text("# fake word dr\n", encoding="utf-8")
     (word_dr_repo / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.1"}), encoding="utf-8")
     _make_fake_venv_python(word_dr_repo / ".venv/bin/python")
 
@@ -149,7 +156,8 @@ def _build_fixture_env(
             '    metric: "case_mean_score"\n'
             '    runner_kind: "darvin_ppt322_gen2"\n'
             '    workdir: "darvin-rsi-ppt322-office-k3ds-gen2-20261207"\n'
-            '    runner_script: "darvin_gen2_runner.py"\n'
+            '    runner_script: "darvin_service_runner.py"\n'
+            '    pack: "ppt322"\n'
             '    python_venv: "darvin-rsi-ppt322-office-k3ds-gen2-20261207/.venv/bin/python"\n'
             '    lock_file: "gen2_thin.lock.json"\n'
             '    tree_path: "memory/INDEX.md"\n'
@@ -202,9 +210,10 @@ def _build_fixture_env(
             '    metric: "case_mean_score"\n'
             '    runner_kind: "darvin_word_delivery_gen2"\n'
             '    workdir: "darvin-rsi-word-dr-gen2-20261207"\n'
-            '    runner_script: "darvin_word_delivery_runner.py"\n'
+            '    runner_script: "darvin_service_runner.py"\n'
+            '    pack: "word_docx"\n'
             '    fallback_workdir: "darvin-rsi-word-delivery-gen2-20261207"\n'
-            '    fallback_runner_script: "darvin_word_delivery_runner.py"\n'
+            '    fallback_runner_script: "darvin_service_runner.py"\n'
             '    python_venv: "darvin-rsi-word-dr-gen2-20261207/.venv/bin/python"\n'
             "    fallback_python_venvs:\n"
             '      - "darvin-rsi-word-delivery-gen2-20261207/.venv/bin/python"\n'
@@ -249,6 +258,16 @@ def _build_fixture_env(
         ),
         encoding="utf-8",
     )
+
+    # The third declared target shares the Word launch contract under its own pack.
+    import yaml
+    manifest = darvin_repo / "boards/launcher_targets.yaml"
+    registry_doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    registry_doc["targets"].append({
+        **registry_doc["targets"][1],
+        "id": "darvin:word_329", "slug": "word329", "subnet_id": 329, "pack": "word_329",
+    })
+    manifest.write_text(yaml.safe_dump(registry_doc, sort_keys=False), encoding="utf-8")
 
     # Fake Secrets (must NEVER leak content!)
     secrets_dir = tmp_path / "rsi-secrets"
@@ -747,8 +766,8 @@ def test_strict_type_validation_gpu_consistency_and_contract_locks(tmp_path: Pat
     _, err, code = mgr.preflight(
         {
             "line": "darvin",
-            "target_id": "darvin:obstacle270",
-            "overrides": {"worker": "gpu03", "gpu_indices": "5,6"},
+            "target_id": "darvin:ppt322",
+            "overrides": {"worker": "gpu16", "gpu_enabled": True, "gpu_indices": "5,6"},
         },
         machines=fx["machines"],
         cockpit_available=True,
@@ -1006,72 +1025,44 @@ def test_real_runner_argparse_regression(tmp_path: Path) -> None:
         assert proc.returncode == 0, f"gen2_run --profile argparse failed: {proc.stderr}"
         assert "kaggle gpu03 6 0.0" in proc.stdout
 
-    # 2. Real Darvin local darvin_gen2_runner.py --profile parser (v0.1.2)
-    darvin_script = Path("/mnt/disk1/zengzhitao/darvin-rsi/darvin_gen2_runner.py")
-    darvin_venv_py = Path("/mnt/disk1/zengzhitao/darvin-rsi/.venv/bin/python")
-    if darvin_script.is_file() and darvin_venv_py.is_file():
-        pf_d, err_d, code_d = mgr.preflight(
-            {"line": "darvin", "target_id": "darvin:obstacle270", "overrides": {"worker": "gpu03", "gpu_indices": "6", "early_finish": "allow"}},
-            machines=fx["machines"],
-            cockpit_available=True,
+    # Each Darvin profile and the command preview use the same pack selector.
+    runner_dir = Path("/mnt/disk1/zengzhitao/darvin-rsi")
+    runner = runner_dir / "darvin_service_runner.py"
+    python = runner_dir / ".venv/bin/python"
+    expected = {
+        "darvin:ppt322": ("ppt322", {"gpu_enabled": True, "gpu_indices": "6", "early_finish": "allow"}),
+        "darvin:word_delivery": ("word_docx", {"subagent_enabled": False, "dr_max_per_run": 0}),
+        "darvin:word_329": ("word_329", {"subagent_enabled": False, "dr_max_per_run": 0}),
+    }
+    catalog = mgr.get_catalog()
+    darvin = {t["id"]: t for t in catalog["targets"] if t["line"] == "darvin"}
+    assert darvin.keys() == expected.keys()
+    for target, (pack, overrides) in expected.items():
+        plan, error, code = mgr.preflight(
+            {"line": "darvin", "target_id": target, "overrides": overrides},
+            machines=fx["machines"], cockpit_available=True,
         )
-        assert code_d == 200 and err_d is None and pf_d is not None
-        assert "--profile" in pf_d["command_preview"]["argv"]
-        prof_d = tmp_path / "darvin_profile.json"
-        prof_d.write_text(json.dumps(pf_d["launch_profile_preview"]), encoding="utf-8")
-        proc_d = subprocess.run(
-            [
-                str(darvin_venv_py),
-                "-B",
-                "-c",
-                "import sys; sys.path.insert(0, '/mnt/disk1/zengzhitao/darvin-rsi'); "
-                "import darvin_gen2_runner as m; p=m.load_darvin_profile(sys.argv[1]); "
-                "ns=m.build_parser().parse_args(['--profile', sys.argv[1]]); "
-                "m.apply_darvin_profile_to_args(ns, p); "
-                "print(ns.task, ns.gpu, ns.gpu_index, ns.quota_limit, ns.early_finish)",
-                str(prof_d),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert proc_d.returncode == 0, f"darvin_gen2_runner --profile argparse failed: {proc_d.stderr}"
-        assert "obstacle270 True 6 0.0 allow" in proc_d.stdout
-
-    # 3. Real Darvin Word DR runner parser (v0.1.3 unified --profile: DR off + subagent off)
-    word_script = Path("/mnt/disk1/zengzhitao/darvin-rsi/darvin_word_delivery_runner.py")
-    word_venv_py = Path("/mnt/disk1/zengzhitao/darvin-rsi/.venv/bin/python")
-    if word_script.is_file() and word_venv_py.is_file():
-        pf_w, err_w, code_w = mgr.preflight(
-            {"line": "darvin", "target_id": "darvin:word_delivery", "overrides": {"subagent_enabled": False, "dr_max_per_run": 0}},
-            machines=fx["machines"],
-            cockpit_available=True,
-        )
-        assert code_w == 200 and err_w is None and pf_w is not None
-        assert pf_w["preflight_mode"] == "host_profile"
-        assert "--profile" in pf_w["command_preview"]["argv"]
-        prof_w = tmp_path / "word_profile.json"
-        prof_w.write_text(json.dumps(pf_w["launch_profile_preview"]), encoding="utf-8")
-        proc_w = subprocess.run(
-            [
-                str(word_venv_py),
-                "-B",
-                "-c",
-                "import sys; sys.path.insert(0, '/mnt/disk1/zengzhitao/darvin-rsi'); "
-                "import darvin_word_delivery_runner as m; "
-                "ns=m.build_parser().parse_args(['--profile', sys.argv[1]]); "
-                "m._apply_word_profile_to_args(ns); "
-                "print(repr(ns.subagent_model), ns.enable_dr, ns.max_dr_per_run)",
-                str(prof_w),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert proc_w.returncode == 0, f"darvin_word_delivery_runner --profile argparse failed: {proc_w.stderr}"
-        assert "'' False 0" in proc_w.stdout
+        assert code == 200 and error is None and plan is not None
+        argv = plan["command_preview"]["argv"]
+        assert Path(argv[2]).name == darvin[target]["runner_script"] == runner.name
+        assert "--profile" in argv and argv.count("--pack") == 1
+        assert argv[argv.index("--pack") + 1] == darvin[target]["pack"] == pack
+        if runner.is_file() and python.is_file():
+            profile = tmp_path / f"{pack}.json"
+            profile.write_text(json.dumps(plan["launch_profile_preview"]), encoding="utf-8")
+            check = subprocess.run(
+                [str(python), "-B", "-c",
+                 "import sys; import darvin_service_runner as m; "
+                 "ns=m.build_parser().parse_args(sys.argv[1:]); m.apply_service_profile_to_args(ns); "
+                 "print(ns.pack, ns.gpu, ns.gpu_index, ns.early_finish, ns.enable_dr, repr(ns.subagent_model))",
+                 "--profile", str(profile), "--pack", pack],
+                cwd=runner_dir, capture_output=True, text=True, timeout=10, check=False,
+            )
+            assert check.returncode == 0, check.stderr
+            if pack == "ppt322":
+                assert check.stdout.startswith("ppt322 True 6 allow")
+            else:
+                assert check.stdout.strip().endswith("False ''")
 
 
 def test_xss_sanitization_in_gen2_and_lines(tmp_path: Path) -> None:

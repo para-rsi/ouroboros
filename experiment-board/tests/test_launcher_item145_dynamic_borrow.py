@@ -75,7 +75,7 @@ def test_schema_and_catalog_capabilities_kaggle_vs_darvin(tmp_path: Path) -> Non
 
     for dt in d_targets:
         assert dt["capabilities"]["supports_dynamic_gpu_borrow"] is False
-        assert "v0.1.2" in str(dt["capabilities"].get("dynamic_gpu_borrow_reason") or "")
+        assert "本机专用 GPU" in str(dt["capabilities"].get("dynamic_gpu_borrow_reason") or "")
         assert "gpu_borrow_mode" not in dt["supported_params"]
         assert "gpu_borrow_allow_idle_serving" not in dt["supported_params"]
 
@@ -151,7 +151,7 @@ def test_darvin_targets_fail_closed_400_on_dynamic_borrow_and_omit_keys_from_pro
     fx = _build_fixture_env(tmp_path)
     mgr: LauncherManager = fx["mgr"]
     darvin_ids = [t["id"] for t in mgr.get_catalog()["targets"] if t["line"] == "darvin"]
-    assert "darvin:obstacle270" in darvin_ids and "darvin:word_delivery" in darvin_ids
+    assert "darvin:ppt322" in darvin_ids and "darvin:word_delivery" in darvin_ids
 
     for target_id in darvin_ids:
         # Default preflight succeeds and does NOT leak new keys into frozen v0.1.2 Darvin profile
@@ -241,7 +241,7 @@ def test_named_templates_save_load_render_and_legacy_compat(tmp_path: Path) -> N
         {
             "name": "darvin-bad-borrow",
             "line": "darvin",
-            "target_id": "darvin:obstacle270",
+            "target_id": "darvin:ppt322",
             "mode": "default",
             "overrides": {"gpu_borrow_mode": "cpu_dynamic_borrow"},
         }
@@ -531,7 +531,7 @@ const kaggleTarget = {{
   startpoints: [],
 }};
 const darvinTarget = {{
-  id: "darvin:obstacle270",
+  id: "darvin:ppt322",
   line: "darvin",
   capabilities: {{
     supports_dynamic_gpu_borrow: false,
@@ -569,7 +569,7 @@ const badDarvinTpl = {{
   id: "bad-d",
   name: "bad-darvin-borrow",
   line: "darvin",
-  target_id: "darvin:obstacle270",
+  target_id: "darvin:ppt322",
   mode: "manual",
   values: {{ gpu_borrow_mode: "cpu_dynamic_borrow", worker: "gpu16" }},
   overrides: {{ gpu_borrow_mode: "cpu_dynamic_borrow" }},
@@ -588,7 +588,7 @@ const badDarvinIdleTpl = {{
   id: "bad-d2",
   name: "bad-darvin-idle",
   line: "darvin",
-  target_id: "darvin:obstacle270",
+  target_id: "darvin:ppt322",
   mode: "default",
   values: {{}},
   overrides: {{ gpu_borrow_allow_idle_serving: true }},

@@ -576,9 +576,6 @@ class LauncherRegistryMixin:
             tokens.extend(["word_delivery", "word-delivery", "word-docx-dev", "word-dr"])
         if "ppt" in low or "322" in low:
             tokens.extend(["ppt322", "ppt-322"])
-        for slug in ("obstacle270", "action314", "vop294", "face255", "asr277"):
-            if slug in low:
-                tokens.append(slug)
         return list(dict.fromkeys(t for t in tokens if t))
 
 
@@ -671,7 +668,6 @@ class LauncherRegistryMixin:
         kaggle_py = self.kaggle_repo_dir / ".venv/bin/python"
         kaggle_script = self.kaggle_repo_dir / "scripts/gen2_run.py"
         darvin_py = self.darvin_repo_dir / ".venv/bin/python"
-        darvin_script = self.darvin_repo_dir / "darvin_gen2_runner.py"
 
         # Pre-batch systemd states for all ledger jobs if caller didn't supply them
         if sd_states is None:
@@ -1010,67 +1006,6 @@ class LauncherRegistryMixin:
             }
 
         # ── 2. Darvin Gen 2 Targets ──────────────────────────────────────────
-        darvin_manifests: Dict[str, Dict[str, Any]] = {}
-        comp_dir = self.darvin_repo_dir / "competitions"
-        if comp_dir.is_dir():
-            for mf in sorted(comp_dir.glob("*/MANIFEST.yaml")):
-                doc = _read_yaml_safe(mf)
-                if doc:
-                    darvin_manifests[str(doc.get("slug") or mf.parent.name)] = doc
-
-        builtin_darvin_tasks = [
-            {
-                "slug": "obstacle270",
-                "subnet_id": 270,
-                "title": "Darvin Obstacle Distance (#270)",
-                "metric": "dev_obstacle_f1_1m",
-                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-obstacle270-sota4-r01/input/dev"),
-                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-obstacle270-sota4-r01/host-only/DEV_TRUTH.json"),
-                "tree_path": self.darvin_repo_dir / "memory/competitions/obstacle270/TREE.md",
-                "gpu": True,
-            },
-            {
-                "slug": "action314",
-                "subnet_id": 314,
-                "title": "Darvin Action Recognition (#314)",
-                "metric": "dev_stream_macro_f1",
-                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-action314-sota68-jp6-r01/startpoint/dev"),
-                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-action314-sota68-jp6-r01/host-only/DEV_TRUTH.json"),
-                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
-                "gpu": True,
-            },
-            {
-                "slug": "vop294",
-                "subnet_id": 294,
-                "title": "Darvin Open-Vocab Detection (#294)",
-                "metric": "dev_vop_macro_f1",
-                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-vop294-sota51-r01/input"),
-                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-vop294-sota51-r01/host-only/DEV_TRUTH.json"),
-                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
-                "gpu": True,
-            },
-            {
-                "slug": "face255",
-                "subnet_id": 255,
-                "title": "Darvin Face Recognition v2 (#255)",
-                "metric": "dev_face_v2_known_f1",
-                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-face255-v2-r01/input"),
-                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-face255-v2-r01/host-only/DEV_TRUTH.json"),
-                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
-                "gpu": True,
-            },
-            {
-                "slug": "asr277",
-                "subnet_id": 277,
-                "title": "Darvin Multilingual ASR (#277)",
-                "metric": "dev_asr_known238_score",
-                "dev_dir": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-asr277-sota35-r01/input"),
-                "truth_path": Path("/mnt/disk3/zengzhitao/darvin-rsi/20261201-asr277-sota35-r01/host-only/DEV_TRUTH.json"),
-                "tree_path": self.darvin_repo_dir / "memory/INDEX.md",
-                "gpu": True,
-            },
-        ]
-
         gw_candidates = [pid for pid, p in env_profiles.items() if p.get("has_model_gateway")]
         default_darvin_gw = (
             "rsi-research-provider"
@@ -1093,11 +1028,6 @@ class LauncherRegistryMixin:
             else (search_candidates[0] if search_candidates else "none")
         )
         darvin_stop_sem = _stop_semantics_for_line("darvin")
-        darvin_local_img_opts = (
-            [{"value": "full", "label": image_receipts["full"]["label"]}]
-            if "full" in image_receipts
-            else [{"value": "full", "label": "full (gen2-dev:full 标准全量镜像)"}]
-        )
         darvin_office_img_opts = (
             [{"value": "office", "label": image_receipts["office"]["label"]}]
             if "office" in image_receipts
@@ -1134,168 +1064,6 @@ class LauncherRegistryMixin:
             "post_run_auto_u_local": True,
         }
 
-        darvin_basic_supported = list(
-            dict.fromkeys(
-                [
-                    "start_mode", "startpoint_id", "resume_run_id", "dev_brief_id", "tree_enabled",
-                    "tree_writeback_enabled", "isolate_cache", "run_label", "image_profile",
-                    "seconds", "seal_buffer", "early_finish", "max_cost_usd", "max_requests",
-                    "score_timeout", "delivery_timeout", "worker", "gpu_enabled", "gpu_indices",
-                    "min_free_gib", "cpus", "memory_gib", "shm_gib", "pids", "auth_mode",
-                    "model", "thinking", "gateway_profile", "quota_limit", "vision",
-                    *darvin_v012_toolbox_params, "post_run_notify",
-                ]
-            )
-        )
-
-        if darvin_script.is_file():
-            for cfg in builtin_darvin_tasks:
-                slug = cfg["slug"]
-                tid = f"darvin:{slug}"
-                mf = darvin_manifests.get(slug) or {}
-                title = str(mf.get("title") or cfg["title"])
-                task_to = _resolve_task_timeouts(slug, "darvin")
-                warm_sp_id = f"darvin-default:{slug}"
-                clean_sp_id = f"darvin-clean:{slug}"
-                dev_dir_p = Path(cfg["dev_dir"])
-                # Resolve real verified startpoint for generic Darvin tasks (never silently emit null or unverified dirs)
-                verified_seed: Optional[Path] = None
-                if slug == "obstacle270" and dev_dir_p.is_dir():
-                    verified_seed = self._ensure_darvin_clean_seed(slug, dev_dir_p)
-                else:
-                    for cand_rel in ("predictions.json", "startpoint/predictions.json", "baseline/predictions.json"):
-                        cand_p = dev_dir_p / cand_rel
-                        if cand_p.is_file() and not cand_p.is_symlink():
-                            verified_seed = cand_p.parent.resolve() if cand_p.parent != dev_dir_p else cand_p.resolve()
-                            break
-                has_seed = verified_seed is not None
-                sp_base = {
-                    "startpoint_path": str(verified_seed) if verified_seed is not None else None,
-                    "has_valid_seed": has_seed,
-                    "dev_dir": str(cfg["dev_dir"]),
-                    "truth_path": str(cfg["truth_path"]),
-                    "t0_entry": verified_seed.name if verified_seed is not None else None,
-                    "metric": cfg["metric"],
-                    "fixed_split": None,
-                    "competition_type": "darvin_local",
-                    "readonly_mounts": [],
-                    "stripped_carryover_mounts": [],
-                }
-                sp_list = [
-                    {
-                        "id": warm_sp_id,
-                        "label": f"{slug} 默认离线开发集起点" if has_seed else f"{slug} · 缺少已验证起点，暂不可发车（fail-closed）",
-                        "kind": "darvin_default",
-                        "startpoint_kind": "history_carryover",
-                        **sp_base,
-                    },
-                    {
-                        "id": clean_sp_id,
-                        "label": f"{slug} 空白起步骨架 (clean_skeleton)" if has_seed else f"{slug} · 缺少已验证空白骨架，暂不可发车（fail-closed）",
-                        "kind": "darvin_clean_seed",
-                        "startpoint_kind": "clean_skeleton" if has_seed else "missing_clean_skeleton",
-                        **sp_base,
-                    },
-                ]
-                d_briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
-                d_resumable = self._discover_resumable_runs("darvin", slug, gen2_runs=gen2_runs, sd_states=sd_states)
-                d_published = self._discover_darvin_agent_tree(slug, cfg["metric"], gen2_runs)
-                d_tree_p = d_published["path"] if d_published else cfg.get("tree_path")
-                d_tree_label = _published_tree_label(d_published) if d_published else _rel_tree_label(d_tree_p, self.darvin_repo_dir)
-                defaults = {
-                    "start_mode": "warm",
-                    "startpoint_id": warm_sp_id,
-                    "resume_run_id": d_resumable[0]["run_id"] if d_resumable else "",
-                    "dev_brief_id": "none",
-                    "tree_enabled": True,
-                    "tree_writeback_enabled": True,
-                    "isolate_cache": False,
-                    "run_label": "",
-                    "image_profile": "full",
-                    "seconds": 3600,
-                    "seal_buffer": 300,
-                    "early_finish": "deny",
-                    "max_cost_usd": 15.0,
-                    "max_requests": 400,
-                    "score_timeout": task_to["score_timeout"],
-                    "delivery_timeout": task_to["delivery_timeout"],
-                    "worker": "auto",
-                    "gpu_enabled": bool(cfg["gpu"]),
-                    "gpu_indices": "",
-                    "min_free_gib": 16,
-                    "cpus": 8,
-                    "memory_gib": 32,
-                    "shm_gib": 8,
-                    "pids": 512,
-                    "auth_mode": "gateway",
-                    "model": "phanrouter-PR-O-6.2-sol",
-                    "thinking": "medium",
-                    "gateway_profile": default_darvin_gw,
-                    "quota_limit": 0,
-                    "vision": "auto",
-                    **darvin_v012_toolbox_defaults,
-                    "post_run_notify": True,
-                }
-                targets[tid] = {
-                    "id": tid,
-                    "line": "darvin",
-                    "name": title,
-                    "slug": slug,
-                    "subnet_id": cfg["subnet_id"],
-                    "metric": cfg["metric"],
-                    "online_submit_enabled": False,
-                    "runner_kind": "darvin_gen2_local",
-                    "python_path": darvin_py,
-                    "script_path": darvin_script,
-                    "workdir": self.darvin_repo_dir,
-                    "lock_file": self.darvin_repo_dir / "gen2_thin.lock.json",
-                    "output_root": self.darvin_output_root,
-                    "dev_dir": cfg["dev_dir"],
-                    "truth_path": cfg["truth_path"],
-                    "tree_path": d_tree_p,
-                    "tree_source": "u_local_tree_next" if d_published else None,
-                    "tree_next_meta": d_published,
-                    "tree_source_label": d_tree_label,
-                    "image_receipts": image_receipts,
-                    "image_profile_options": darvin_local_img_opts,
-                    "startpoints": sp_list,
-                    "briefs": d_briefs,
-                    "resumable_runs": d_resumable,
-                    "defaults": defaults,
-                    "supported_params": darvin_basic_supported,
-                    "capabilities": {
-                        "gpu_policy": "optional",
-                        "multi_gpu": False,
-                        "max_gpus": 1,
-                        "min_free_gib_floor": 4,
-                        "supports_dynamic_gpu_borrow": False,
-                        "dynamic_gpu_borrow_reason": "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）",
-                        "auth_mode_locked": None,
-                        "early_finish_locked": None,
-                        "web_search_authorized": True,
-                        "supports_l1_search": True,
-                        "supports_fetch": True,
-                        "supports_paper": True,
-                        "supports_l2_egress": True,
-                        "supports_l3_dr": True,
-                        "supports_alt_worker": True,
-                        "supports_default_skills": True,
-                        "supports_auto_u_local": True,
-                        "tree_locked": False,
-                        "vision_can_disable": True,
-                        "supports_host_profile": True,
-                        "supports_greenfield": True,
-                        "supports_resume": True,
-                        "preflight_mode": "host_profile",
-                        "clean_startpoint_id": clean_sp_id,
-                        "warm_startpoint_id": warm_sp_id,
-                        "resume_mode_label": "原地续跑 (--resume · 锁定原策略)",
-                        **darvin_stop_sem,
-                    },
-                }
-
-
-        # 2b/2c. Specialized Darvin targets loaded declaratively from darvin-rsi/boards/launcher_targets.yaml
         self._register_specialized_darvin_targets(
             targets=targets,
             darvin_py=darvin_py,
@@ -1562,8 +1330,11 @@ class LauncherRegistryMixin:
             "name", "metric", "workdir", "runner_script", "fallback_workdir", "fallback_runner_script",
             "python_venv", "lock_file", "tree_path", "sealed_baselines_dir", "baseline_manifest_file",
             "default_t0_dir", "dev_dir", "fixed_worker", "resume_mode_label", "gateway_profile_key",
-            "auth_mode_locked", "gpu_policy",
+            "auth_mode_locked", "gpu_policy", "pack",
         )
+        pack = spec.get("pack")
+        if pack is not None and (not isinstance(pack, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", pack)):
+            return None
         bool_keys = ("tree_locked", "vision_can_disable", "supports_greenfield", "supports_resume", "supports_dr_when_primary_workdir")
         if any(spec.get(k) is not None and not isinstance(spec.get(k), str) for k in str_keys):
             return None
@@ -1756,7 +1527,7 @@ class LauncherRegistryMixin:
                         dict.fromkeys(
                             [
                                 "start_mode", "startpoint_id", "resume_run_id", "dev_brief_id", "run_label",
-                                "tree_enabled", "isolate_cache", "image_profile", "seconds", "seal_buffer",
+                                "tree_enabled", "tree_writeback_enabled", "isolate_cache", "image_profile", "seconds", "seal_buffer",
                                 "early_finish", "max_cost_usd", "subagent_max_cost_usd", "max_requests",
                                 "score_timeout", "delivery_timeout", "worker", "gpu_enabled", "gpu_indices",
                                 "min_free_gib", "cpus", "memory_gib", "shm_gib", "pids", "auth_mode",
@@ -1854,7 +1625,7 @@ class LauncherRegistryMixin:
                     "max_gpus": int(spec.get("max_gpus") if spec.get("max_gpus") is not None else (1 if rk == "darvin_ppt322_gen2" else 0)),
                     "min_free_gib_floor": int(spec.get("min_free_gib_floor") if spec.get("min_free_gib_floor") is not None else (4 if rk == "darvin_ppt322_gen2" else 0)),
                     "supports_dynamic_gpu_borrow": False,
-                    "dynamic_gpu_borrow_reason": "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）",
+                    "dynamic_gpu_borrow_reason": "Darvin 服务包使用本机专用 GPU 或 CPU",
                     "auth_mode_locked": spec.get("auth_mode_locked"),
                     "early_finish_locked": None,
                     "web_search_authorized": True,
@@ -1889,6 +1660,7 @@ class LauncherRegistryMixin:
                     "metric": str(spec.get("metric") or "case_mean_score"),
                     "online_submit_enabled": False,
                     "runner_kind": rk,
+                    "pack": spec.get("pack"),
                     "python_path": target_py,
                     "script_path": script_path,
                     "workdir": workdir,
@@ -1965,6 +1737,7 @@ class LauncherRegistryMixin:
                     "account_pool": list(t.get("account_pool") or ()),
                     "online_submit_enabled": t.get("online_submit_enabled"),
                     "runner_kind": t["runner_kind"],
+                    **({"runner_script": Path(t["script_path"]).name, "pack": t.get("pack")} if t["line"] == "darvin" else {}),
                     "tree_source": t.get("tree_source"),
                     "tree_source_label": t.get("tree_source_label"),
                     "tree_available": bool(t.get("tree_path") and Path(str(t["tree_path"])).is_file()),
@@ -2135,29 +1908,3 @@ class LauncherRegistryMixin:
             return seed_dir.resolve()
         except OSError:
             return None
-
-    def _ensure_darvin_clean_seed(self, slug: str, dev_dir: Path) -> Optional[Path]:
-        """Materialize a verified read-only clean baseline seed for Darvin obstacle270 from DEV_MANIFEST.json."""
-        manifest_path = dev_dir / "DEV_MANIFEST.json"
-        if not manifest_path.is_file():
-            return None
-        base_dir = (self.plans_path.parent if self.plans_path is not None else self.jobs_path.parent) / "clean-seeds"
-        seed_dir = base_dir / f"darvin-{slug}"
-        seed_file = seed_dir / "candidate.json"
-        if seed_file.is_file():
-            return seed_file.resolve()
-        try:
-            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            rows = raw["cases"] if isinstance(raw, dict) and isinstance(raw.get("cases"), list) else raw
-            if not isinstance(rows, list):
-                return None
-            cases = [{"id": r["id"], "image": r["image"], "pred_distance": 3.0} for r in rows if isinstance(r, dict) and "id" in r and "image" in r]
-            seed_dir.mkdir(parents=True, exist_ok=True)
-            seed_dir.chmod(0o755)
-            seed_file.write_text(json.dumps({"cases": cases}, indent=2) + "\n", encoding="utf-8")
-            seed_file.chmod(0o444)
-            seed_dir.chmod(0o555)
-            return seed_file.resolve()
-        except (OSError, ValueError, KeyError):
-            return None
-

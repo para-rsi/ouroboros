@@ -4,7 +4,8 @@ Package layout (Item #140 Plan A):
 - `board.launcher.schema`: constants, parameter schema, and pure validators.
 - `board.launcher.store`: safe I/O helpers and atomic file-locked persistence mixin.
 - `board.launcher.registry`: target catalog discovery and declarative Darvin manifest loader.
-- `board.launcher.preflight`: plan resolution, Host `--profile --preflight-only`, and Board guardrails.
+- `board.launcher.preflight`: plan resolution and Board guardrails.
+- `board.launcher.host`: shared runner argv and authoritative Host preflight.
 - `board.launcher.hooks`: systemd quoting and Scheme A U-Local / alert post-run hooks.
 - `board.launcher.runtime`: systemd reconciliation, launch, note, stop, and template CLI rendering.
 """

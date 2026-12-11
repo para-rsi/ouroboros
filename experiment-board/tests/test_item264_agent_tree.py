@@ -102,9 +102,15 @@ failed = os.environ.get("MOCK_AGENT_FALLBACK") == "1"
 def test_darvin_agent_tree_is_only_mounted_readonly(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
     mgr = fx["mgr"]
-    target_id = "darvin:obstacle270"
+    target_id = "darvin:ppt322"
+    # Exercise the declaration that allows the Board to select the latest Agent tree.
+    import yaml
+    manifest = mgr.darvin_repo_dir / "boards/launcher_targets.yaml"
+    doc = yaml.safe_load(manifest.read_text())
+    next(t for t in doc["targets"] if t["id"] == target_id)["tree_locked"] = False
+    manifest.write_text(yaml.safe_dump(doc, sort_keys=False))
     target = mgr._build_internal_registry()["targets"][target_id]
-    run_id = "darvin-obstacle270-item264"
+    run_id = "darvin-ppt322-item264"
     out = mgr.darvin_output_root / run_id / "u-local"
     out.mkdir(parents=True)
     tree = b"# Retained T0\n"
@@ -123,15 +129,15 @@ def test_darvin_agent_tree_is_only_mounted_readonly(tmp_path: Path) -> None:
     priv.mkdir()
     (priv / "RUN.json").write_text(json.dumps({"phase": "sealed", "writer_exited_at": 1796800000.0}))
     (priv / "JUDGE.json").write_text(json.dumps({"task": "darvin", "darvin": {
-        "slug": "obstacle270", "metric": target["metric"],
+        "slug": "ppt322", "metric": target["metric"],
     }}))
     plan, error, code = mgr.preflight(
         {"line": "darvin", "target_id": target_id, "overrides": {
-            "worker": "gpu03", "gpu_indices": "6", "tree_enabled": True, "tree_writeback_enabled": True,
+            "tree_enabled": True, "tree_writeback_enabled": True,
         }},
         machines=fx["machines"], cockpit_available=True,
     )
-    assert code == 200 and error is None
+    assert code == 200 and error is None, error
     startpoint = plan["launch_profile_preview"]["startpoint"]
     assert startpoint["tree_path"] == str(tree_path)
     assert startpoint["tree_writeback_enabled"] is False

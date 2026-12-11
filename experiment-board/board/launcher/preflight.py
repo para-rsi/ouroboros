@@ -7,14 +7,12 @@ import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from board.launcher.host import LauncherHostMixin, _host_pf_error
 from board.launcher.hooks import populate_resume_original_tree_path, resolve_effective_kaggle_tree_path, resolve_kaggle_tree_for_preflight
 from board.launcher.schema import (
     _ACTIVE_PHASES,
@@ -40,7 +38,6 @@ from board.launcher.schema import (
     _stop_semantics_for_line,
     _borrow_default_min_free_gib,
     _build_borrow_gpu_checks,
-    _build_darvin_judge_extra_argv,
     _check_darvin_judge_preset,
 )
 from board.launcher.store import (
@@ -61,14 +58,7 @@ def _add_check(checks: List[Dict[str, Any]], cid: str, label: str, status: str, 
     checks.append({"id": cid, "label": label, "status": status, "detail": detail})
 
 
-def _host_pf_error(err: str) -> Dict[str, Any]:
-    return {
-        "ok": False, "errors": [err], "warnings": [],
-        "purity_tag": None, "resolved_policy": None, "mounted_readonly_files": [], "opening_md_preview": None,
-    }
-
-
-class LauncherPreflightMixin:
+class LauncherPreflightMixin(LauncherHostMixin):
     """Plan resolution, Host authoritative preflight, Board-unique guardrails, and TOCTOU verification."""
 
     def _reconstruct_kaggle_resume_locks(
@@ -145,6 +135,10 @@ class LauncherPreflightMixin:
             locks["worker"] = str(resume_target.get("worker") or lp["worker"])
         prof_by_path = {str(p["path"]): pid for pid, p in env_profiles.items()}
 
+        if line == "darvin":
+            for field in ("model", "judge_preset", "min_free_gib", "max_cost_usd", "max_requests"):
+                if lp.get(field) is not None:
+                    locks[field] = lp[field]
         for k in ("auth_mode", "image_profile", "thinking", "quota_policy", "early_finish", "gpu_borrow_mode"):
             if lp.get(k):
                 locks[k] = str(lp[k])
@@ -189,7 +183,7 @@ class LauncherPreflightMixin:
         if lp.get("quota_limit") is not None:
             locks["quota_limit"] = float(lp["quota_limit"])
         if "vision" in lp:
-            locks["vision"] = "on" if bool(lp["vision"]) else "off"
+            locks["vision"] = ("on" if lp["vision"] else "off") if lp["vision"] is not None else "auto"
         if "subagent_model" in lp:
             if lp["subagent_model"]:
                 locks["subagent_enabled"] = True
@@ -439,7 +433,7 @@ class LauncherPreflightMixin:
             if not rid or rid not in resumable_by_id:
                 return None, "invalid_or_sealed_resume_run_id", 400
             resume_target = resumable_by_id[rid]
-            if line == "kaggle" or target["runner_kind"] == "darvin_gen2_local":
+            if line == "kaggle" or target["runner_kind"] == "darvin_ppt322_gen2":
                 # Auto-reconstruct & lock original worker + frozen policy from RUN.json / LAUNCH_POLICY.json
                 locks = self._reconstruct_kaggle_resume_locks(resume_target, env_profiles, line=line)
                 for lk, lval in locks.items():
@@ -449,6 +443,15 @@ class LauncherPreflightMixin:
                         resume_drift_errors.append(f"{lk}: 请求={resolved_map.get(lk)} != 原冻结={lval}")
                     else:
                         resolved_map[lk] = lval
+                if line == "darvin":
+                    source_start = (resume_target.get("launch_policy") or {}).get("startpoint") or {}
+                    original_id = source_start.get("startpoint_id")
+                    if original_id in sp_by_id:
+                        if "startpoint_id" in explicit_keys and sp_id != original_id:
+                            resume_drift_errors.append("startpoint_id differs from the frozen launch")
+                        else:
+                            startpoint = sp_by_id[original_id]
+                            resolved_map["startpoint_id"] = original_id
 
         # Enforce GPU capability rules strictly
         gpu_policy = caps.get("gpu_policy", "optional")
@@ -734,8 +737,6 @@ class LauncherPreflightMixin:
             _add_check(checks, "snapshot_script_validation", "冻结快照脚本路径安全校验", "fail", f"续跑目标的 host_snapshot 脚本路径非法或缺失（{resume_target['snapshot_script_error']}），fail-closed 阻断。")
         if legacy_acct_mismatch:
             _add_check(checks, "legacy_submit_accounts_mismatch", "旧快照提交账号一致性校验", "fail", legacy_acct_mismatch)
-        if target.get("runner_kind") == "darvin_gen2_local" and start_mode != "resume" and startpoint.get("has_valid_seed") is False:
-            _add_check(checks, "missing_startpoint", "Darvin 起点种子完整性", "fail", f"榜单 {target['slug']} 缺少已校验的离线起点种子，暂不可发车（fail-closed）。")
         # P1-2: Greenfield mode NEVER silently falls back to hot T0; require an isolated clean_skeleton seed!
         if start_mode == "greenfield":
             gf_sp_path = startpoint.get("startpoint_path")
@@ -814,7 +815,7 @@ class LauncherPreflightMixin:
         checks.extend(build_checks)
 
         # Authoritative Host `--profile --preflight-only` (legacy compat strictly scoped to Kaggle in-place resume)
-        extra_profile_argv = self._build_profile_extra_argv(
+        extra_profile_argv = self._build_runner_extra_argv(
             target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved_map,
         )
         supports_host_profile = bool(caps.get("supports_host_profile")) and script_supports_profile
@@ -1485,112 +1486,6 @@ class LauncherPreflightMixin:
             "mounted_readonly_files": mounted, "opening_md_preview": opening_preview,
         }
 
-    def _build_profile_extra_argv(
-        self,
-        *,
-        target: Dict[str, Any],
-        startpoint: Dict[str, Any],
-        resume_target: Optional[Dict[str, Any]],
-        resolved: Dict[str, Any],
-    ) -> List[str]:
-        """Runner-specific CLI flags passed alongside `--profile <path>` (shared between preflight & live launch)."""
-        extra: List[str] = []
-        rk = str(target.get("runner_kind") or "")
-        if not resolved.get("default_skills", True):
-            extra.append("--no-default-skills")
-        if rk == "darvin_ppt322_gen2":
-            if startpoint.get("baseline_manifest"):
-                extra.extend(["--baseline-manifest", str(startpoint["baseline_manifest"])])
-            office_receipt = (target.get("image_receipts") or {}).get("office")
-            if office_receipt and office_receipt.get("image_id"):
-                extra.extend(["--expected-image-id", str(office_receipt["image_id"])])
-            if resolved.get("start_mode") == "resume" and resume_target is not None:
-                extra.extend(["--resume-from-run-id", str(resume_target["run_id"]), "--resume-from-run-dir", str(resume_target["run_dir"]), "--resume-from-private-dir", str(resume_target["private_dir"])])
-                if resume_target.get("session_id"):
-                    extra.extend(["--resume-session-id", str(resume_target["session_id"])])
-        elif rk == "darvin_word_delivery_gen2":
-            office_receipt = (target.get("image_receipts") or {}).get("office")
-            if office_receipt and office_receipt.get("image_id"):
-                extra.extend(["--expected-image-id", str(office_receipt["image_id"])])
-            if startpoint.get("expected_sha256"):
-                extra.extend(["--expected-candidate-sha256", str(startpoint["expected_sha256"])])
-            if startpoint.get("receipt_path"):
-                extra.extend(["--startpoint-receipt-path", str(startpoint["receipt_path"])])
-        if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"} and "judge_preset" in resolved:
-            extra.extend(_build_darvin_judge_extra_argv(resolved.get("judge_preset"), secrets_dir=self.secrets_dir, phanthy_api_key_file=getattr(self, "phanthy_api_key_file", None)))
-        return extra
-
-    def _run_host_preflight(
-        self,
-        *,
-        target: Dict[str, Any],
-        script_path: Path,
-        launch_profile: Dict[str, Any],
-        default_skills: bool = True,
-        extra_argv: Sequence[str] = (),
-    ) -> Dict[str, Any]:
-        """Invoke authoritative Host `--profile <tmp> --preflight-only` and parse sanitized JSON (fail-closed on rc!=0/ok!=True)."""
-        py_path = Path(target["python_path"])
-        line = target["line"]
-        if not py_path.is_file() or not script_path.is_file():
-            return _host_pf_error(f"host_preflight_unavailable: missing {py_path if not py_path.is_file() else script_path}")
-        tmp_dir = Path(tempfile.mkdtemp(prefix="rsi-board-pf-"))
-        os.chmod(tmp_dir, 0o700)
-        tmp_profile = tmp_dir / "profile.json"
-        try:
-            _atomic_write_json(tmp_profile, launch_profile, mode=0o600)
-            cmd = [str(py_path), "-B", str(script_path), "--profile", str(tmp_profile), "--preflight-only"]
-            if extra_argv:
-                cmd.extend(str(a) for a in extra_argv)
-            elif not default_skills:
-                cmd.append("--no-default-skills")
-            env = dict(os.environ)
-            if line == "kaggle":
-                env["PYTHONPATH"] = f"{self.kaggle_repo_dir}:{self.kaggle_repo_dir / 'integrations'}"
-            proc = self._runner(cmd, cwd=str(target["workdir"]), env=env, timeout=20.0)
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return _host_pf_error(f"host_preflight_exec_error: {str(exc)[:200]}")
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        stdout_txt = (proc.stdout or "").strip()
-        stderr_txt = (proc.stderr or "").strip()
-        parsed: Optional[Dict[str, Any]] = None
-        if stdout_txt:
-            try:
-                doc = json.loads(stdout_txt)
-                if isinstance(doc, dict):
-                    parsed = doc
-            except ValueError:
-                idx = stdout_txt.find("{")
-                if idx != -1:
-                    try:
-                        doc = json.loads(stdout_txt[idx:])
-                        if isinstance(doc, dict):
-                            parsed = doc
-                    except ValueError:
-                        parsed = None
-        if parsed is None:
-            detail = (stderr_txt or stdout_txt or f"rc={proc.returncode}")[:240]
-            return _host_pf_error(f"host_preflight_invalid_json (rc={proc.returncode}): {detail}")
-        redacted = _redact_secrets(parsed)
-        raw_errors = redacted.get("errors")
-        errors_list = [str(e) for e in raw_errors] if isinstance(raw_errors, list) else ([str(raw_errors)] if raw_errors else [])
-        raw_warnings = redacted.get("warnings")
-        warnings_list = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
-        ok_flag = (redacted.get("ok") is True) and (proc.returncode == 0) and (len(errors_list) == 0)
-        if not ok_flag:
-            if proc.returncode != 0 and (not errors_list or redacted.get("ok") is True):
-                detail = (stderr_txt or stdout_txt or f"rc={proc.returncode}")[:240]
-                errors_list.append(f"host_preflight_nonzero_exit (rc={proc.returncode}): {detail}")
-            elif not errors_list:
-                errors_list.append("host_preflight_failed: host preflight did not return ok=true")
-        redacted["ok"] = ok_flag
-        redacted["errors"] = errors_list
-        redacted["warnings"] = warnings_list
-        return redacted
-
-
     def _build_command_and_checks(
         self,
         *,
@@ -1680,7 +1575,7 @@ class LauncherPreflightMixin:
         # 9. Unified Host `--profile` argv (legacy compat strictly limited to Kaggle frozen snapshot in-place resume)
         if bool((target.get("capabilities") or {}).get("supports_host_profile")) and profile_path is not None and self._script_supports_profile_flag(script_path):
             prof_argv = [str(py_path), "-B", str(script_path), "--profile", str(profile_path)]
-            prof_argv.extend(self._build_profile_extra_argv(target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved))
+            prof_argv.extend(self._build_runner_extra_argv(target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved))
             argv_real, argv_masked = list(prof_argv), list(prof_argv)
         elif rk == "kaggle_gen2_run" and is_kaggle_snap_resume:
             argv_real, argv_masked = self._assemble_legacy_kaggle_resume_argv(
@@ -1862,19 +1757,13 @@ class LauncherPreflightMixin:
                     track_fp(Path(sprof["path"]))
             return ctx
 
-        # Darvin targets (local / ppt322 / word_delivery): lock/dev/startpoint/receipt/env fingerprints + credentials + vision
+        # Darvin pack lock and startpoint fingerprints.
         lock_p = Path(target["lock_file"])
         track_fp(lock_p)
-        if rk == "darvin_gen2_local":
-            dev_p, truth_p = Path(target["dev_dir"]), Path(target["truth_path"])
-            missing = [str(p) for p in (lock_p, dev_p, truth_p) if not p.exists()]
-            _add_check(checks, "contract_and_files", "Darvin 锁文件与本地开发集", "pass" if not missing else "fail", (f"{target['slug']} 锁与 dev/truth 完整（离线评测，0 线上提交）" if not missing else f"缺失文件: {', '.join(missing)}"))
-            track_fp(truth_p)
-            track_fp(dev_p / "DEV_MANIFEST.json")
-        else:
-            lbl = "Darvin PPT #322 锁与基线" if rk == "darvin_ppt322_gen2" else "Darvin Word Delivery 锁与运行环境"
-            ok_detail = f"gen2_thin.lock.json 就绪 ({startpoint['label']})" if rk == "darvin_ppt322_gen2" else "gen2_thin.lock.json 就绪（离线评测，0 线上提交）"
-            _add_check(checks, "contract_and_files", lbl, "pass" if lock_p.is_file() else "fail", ok_detail if lock_p.is_file() else f"缺失锁文件: {lock_p}")
+        label = "Darvin PPT #322 锁与基线" if rk == "darvin_ppt322_gen2" else "Darvin Word 锁与运行环境"
+        detail = f"gen2_thin.lock.json 就绪 ({startpoint['label']})"
+        _add_check(checks, "contract_and_files", label, "pass" if lock_p.is_file() else "fail",
+                   detail if lock_p.is_file() else f"缺失锁文件: {lock_p}")
         for sp_key in ("baseline_manifest", "receipt_path", "public_receipt_path", "sealed_run_json_path"):
             if startpoint.get(sp_key):
                 track_fp(Path(str(startpoint[sp_key])))

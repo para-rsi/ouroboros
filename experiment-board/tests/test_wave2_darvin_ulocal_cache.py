@@ -25,7 +25,7 @@ def test_wave2_darvin_v012_toolbox_capabilities_and_cli_render(tmp_path: Path) -
 
     cat = mgr.get_catalog(machines=fx["machines"], cockpit_available=True)
     darvin_targets = {t["id"]: t for t in cat["targets"] if t["line"] == "darvin"}
-    assert "darvin:obstacle270" in darvin_targets
+    assert "darvin:ppt322" in darvin_targets
     assert "darvin:word_delivery" in darvin_targets
 
     for tid, t in darvin_targets.items():
@@ -52,7 +52,7 @@ def test_wave2_darvin_v012_toolbox_capabilities_and_cli_render(tmp_path: Path) -
     pf_pub, err_pub, code_pub = mgr.preflight(
         {
             "line": "darvin",
-            "target_id": "darvin:obstacle270",
+            "target_id": "darvin:ppt322",
             "overrides": {
                 "early_finish": "allow",
                 "default_skills": False,
@@ -99,7 +99,7 @@ def test_wave2_darvin_v012_toolbox_capabilities_and_cli_render(tmp_path: Path) -
     tpl, err_t, code_t = mgr.save_template(
         {
             "line": "darvin",
-            "target_id": "darvin:obstacle270",
+            "target_id": "darvin:ppt322",
             "name": "obs-v012-cli",
             "mode": "default",
             "overrides": {"early_finish": "deny", "l2_egress_enabled": False},
@@ -287,29 +287,29 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
 
     # Seed a prior same-competition Darvin u-local dir (with live U_REPORT.json) for lineage discovery
     darvin_out = tmp_path / "disk4" / "darvin-rsi"
-    prior_run = darvin_out / "darvin-obstacle270-gen2-20261207-0100"
+    prior_run = darvin_out / "darvin-ppt322-gen2-20261207-0100"
     (prior_run / "u-local").mkdir(parents=True)
-    (prior_run / "u-local" / "DEV_BRIEF_NEXT.md").write_text("# Prior Obstacle Brief\n", encoding="utf-8")
+    (prior_run / "u-local" / "DEV_BRIEF_NEXT.md").write_text("# Prior PPT Brief\n", encoding="utf-8")
     (prior_run / "u-local" / "U_REPORT.json").write_text(
-        json.dumps({"run_id": prior_run.name, "task": "obstacle270", "lane": "live", "status": "ok"}),
+        json.dumps({"run_id": prior_run.name, "task": "ppt322", "lane": "live", "status": "ok"}),
         encoding="utf-8",
     )
     priv_prior = tmp_path / "gen2-host" / prior_run.name
     priv_prior.mkdir(parents=True)
     (priv_prior / "RUN.json").write_text(json.dumps({"phase": "sealed", "writer_exited_at": 1796600000.0}), encoding="utf-8")
-    (priv_prior / "JUDGE.json").write_text(json.dumps({"task": "darvin", "darvin": {"slug": "obstacle270"}}), encoding="utf-8")
+    (priv_prior / "JUDGE.json").write_text(json.dumps({"task": "darvin", "darvin": {"slug": "ppt322"}}), encoding="utf-8")
 
     # Also seed a contract DEV_BRIEF.md inside prior_run that MUST NEVER be discovered
     (prior_run / "DEV_BRIEF.md").write_text("# Contract Brief MUST BE IGNORED\n", encoding="utf-8")
 
     # Verify _discover_readonly_briefs discovers <run_dir>/u-local/DEV_BRIEF_NEXT.md for Darvin and ignores DEV_BRIEF.md
-    darvin_briefs = mgr._discover_readonly_briefs("obstacle270", line="darvin")
+    darvin_briefs = mgr._discover_readonly_briefs("ppt322", line="darvin")
     assert len(darvin_briefs) == 1
     assert str(darvin_briefs[0]["path"]) == str((prior_run / "u-local" / "DEV_BRIEF_NEXT.md").resolve())
     assert Path(darvin_briefs[0]["path"]).name == "DEV_BRIEF_NEXT.md"
 
     # Build & run Scheme A hook for a newly sealed Darvin run with update_tree_if_uncontested=True
-    run_id = "darvin-obstacle270-gen2-20261208-0500"
+    run_id = "darvin-ppt322-gen2-20261208-0500"
     run_dir = darvin_out / run_id
     run_dir.mkdir(parents=True)
     meta_dir = run_dir.parent / f"{run_dir.name}.meta" / "att-w2"
@@ -317,7 +317,7 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
     priv_dir = tmp_path / "gen2-host" / run_id
     priv_dir.mkdir(parents=True)
     (priv_dir / "RUN.json").write_text(json.dumps({"phase": "sealed", "writer_exited_at": 1796670000.0}), encoding="utf-8")
-    tree_file = tmp_path / "darvin-rsi" / "memory" / "competitions" / "obstacle270" / "TREE.md"
+    tree_file = tmp_path / "darvin-rsi" / "memory" / "competitions" / "ppt322" / "TREE.md"
     orig_tree = tree_file.read_text(encoding="utf-8")
 
     hook_src = mgr._build_post_run_hook_script(
@@ -327,8 +327,8 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
         attempt_id="att-w2",
         unit_name="rsi-launch-obs-w2.service",
         line="darvin",
-        target_id="darvin:obstacle270",
-        target_name="Darvin Obstacle270",
+        target_id="darvin:ppt322",
+        target_name="Darvin PPT #322",
         post_run={"auto_u_local": True, "update_tree_if_uncontested": True, "notify_on_complete": True},
         tree_path=str(tree_file),
         tree_writeback_reserved=True,

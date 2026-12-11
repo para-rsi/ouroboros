@@ -73,19 +73,12 @@ def test_p1_1_p1_2_darvin_missing_seed_and_greenfield_no_hot_fallback(tmp_path: 
     fx = _build_fixture_env(tmp_path, online_tools=("web_search",))
     mgr: LauncherManager = fx["mgr"]
 
-    # P1-1: Darvin embodied target without predictions.json seed must be marked missing & fail-closed
     cat = mgr.get_catalog(machines=fx["machines"], cockpit_available=True)
-    a314 = next(t for t in cat["targets"] if t["id"] == "darvin:action314")
-    assert a314["startpoints"][0]["has_valid_seed"] is False
-    assert "缺少已验证起点" in a314["startpoints"][0]["label"]
-    pf_a314, err_a314, code_a314 = mgr.preflight(
-        {"line": "darvin", "target_id": "darvin:action314"},
-        machines=fx["machines"],
-        cockpit_available=True,
-    )
-    assert code_a314 == 200 and pf_a314 is not None
-    assert pf_a314["can_start"] is False
-    assert any(c["id"] == "missing_startpoint" and c["status"] == "fail" for c in pf_a314["checks"])
+    active_ids = {t["id"] for t in cat["targets"] if t["line"] == "darvin"}
+    assert active_ids == {"darvin:ppt322", "darvin:word_delivery", "darvin:word_329"}
+    for slug in ("obstacle270", "action314", "vop294", "face255", "asr277"):
+        result, error, code = mgr.preflight({"line": "darvin", "target_id": f"darvin:{slug}"})
+        assert result is None and code == 400 and error == "unknown_target_id"
 
     # P1-2: Greenfield when clean seed generator returns None MUST fail-closed (never silently fall back to hot T0)
     monkeypatch.setattr(mgr, "_ensure_kaggle_clean_seed", lambda *_a, **_k: None)
@@ -105,10 +98,10 @@ def test_p1_3_p1_4_p1_6_p1_7_ppt_word_profiles_gateway_search_roles_dr_lock(tmp_
 
     # Add PPT sibling runner & secrets with distinct gateway-only vs search-only profiles
     ppt_dir = tmp_path / "darvin-rsi-ppt322-office-k3ds-gen2-20261207"
-    ppt_dir.mkdir(parents=True)
-    (ppt_dir / "darvin_gen2_runner.py").write_text("# fake ppt runner\n", encoding="utf-8")
+    ppt_dir.mkdir(parents=True, exist_ok=True)
+    (ppt_dir / "darvin_service_runner.py").write_text("# fake ppt runner\n", encoding="utf-8")
     (ppt_dir / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.2"}), encoding="utf-8")
-    (ppt_dir / "memory").mkdir(parents=True)
+    (ppt_dir / "memory").mkdir(parents=True, exist_ok=True)
     (ppt_dir / "memory" / "INDEX.md").write_text("# PPT Tree\n", encoding="utf-8")
     secrets_dir = tmp_path / "rsi-secrets"
     (secrets_dir / "gw-only.env").write_text(

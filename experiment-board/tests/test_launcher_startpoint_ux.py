@@ -178,24 +178,24 @@ const kaggleTarget = {{
 }};
 
 const darvinNoTreeTarget = {{
-  id: "darvin:obstacle270",
+  id: "darvin:ppt322",
   line: "darvin",
-  name: "obstacle270",
-  slug: "obstacle270",
+  name: "ppt322",
+  slug: "ppt322",
   metric: "dev_obstacle_f1_1m",
   tree_available: false,
   tree_source_label: null,
   capabilities: {{
     supports_greenfield: true,
     supports_resume: true,
-    clean_startpoint_id: "darvin-clean:obstacle270",
-    warm_startpoint_id: "darvin-default:obstacle270",
+    clean_startpoint_id: "darvin-clean:ppt322",
+    warm_startpoint_id: "darvin-default:ppt322",
   }},
   supported_params: ["start_mode", "startpoint_id", "resume_run_id", "tree_enabled", "tree_writeback_enabled", "isolate_cache", "seconds"],
-  defaults: {{ start_mode: "warm", startpoint_id: "darvin-default:obstacle270", resume_run_id: "", tree_enabled: false, tree_writeback_enabled: true, isolate_cache: false, seconds: 3600 }},
+  defaults: {{ start_mode: "warm", startpoint_id: "darvin-default:ppt322", resume_run_id: "", tree_enabled: false, tree_writeback_enabled: true, isolate_cache: false, seconds: 3600 }},
   startpoints: [
-    {{ id: "darvin-default:obstacle270", label: "obstacle270 默认起点", kind: "darvin_default", startpoint_kind: "history_carryover", t0_entry: "dev", has_valid_seed: true }},
-    {{ id: "darvin-clean:obstacle270", label: "obstacle270 空白骨架", kind: "darvin_clean_seed", startpoint_kind: "clean_skeleton", t0_entry: "candidate.json", has_valid_seed: true }},
+    {{ id: "darvin-default:ppt322", label: "ppt322 默认起点", kind: "darvin_default", startpoint_kind: "history_carryover", t0_entry: "dev", has_valid_seed: true }},
+    {{ id: "darvin-clean:ppt322", label: "ppt322 空白骨架", kind: "darvin_clean_seed", startpoint_kind: "clean_skeleton", t0_entry: "candidate.json", has_valid_seed: true }},
   ],
   dev_briefs: [],
   resumable_runs: [],
@@ -303,7 +303,7 @@ assert.equal(st.overrides.tree_writeback_enabled, undefined);
 
 // 5. Darvin target without published tree disables tree_enabled checkbox, and turning tree_enabled off syncs writeback off
 st.line = "darvin";
-st.targetId = "darvin:obstacle270";
+st.targetId = "darvin:ppt322";
 st.values = {{ ...darvinNoTreeTarget.defaults }};
 st.overrides = {{}};
 const darHtml = renderStartpointPanel(st, darvinNoTreeTarget);

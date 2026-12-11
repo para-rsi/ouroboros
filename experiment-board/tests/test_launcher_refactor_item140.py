@@ -34,8 +34,8 @@ _BOARD_DIR = Path(__file__).resolve().parent.parent / "board"
 _LAUNCHER_PKG_DIR = _BOARD_DIR / "launcher"
 
 
-def test_six_module_package_layout_and_reexports() -> None:
-    """Verify board/launcher.py was replaced in-place by the 6-module package with complete re-exports."""
+def test_launcher_package_layout_and_reexports() -> None:
+    """Verify board/launcher.py was replaced in-place by the launcher package with complete re-exports."""
     assert not (_BOARD_DIR / "launcher.py").exists(), "legacy monolith board/launcher.py must be removed"
     expected_files = {
         "__init__.py",
@@ -43,6 +43,7 @@ def test_six_module_package_layout_and_reexports() -> None:
         "store.py",
         "registry.py",
         "preflight.py",
+        "host.py",
         "hooks.py",
         "runtime.py",
     }
@@ -138,7 +139,7 @@ def test_declarative_manifest_rejects_traversal_symlinks_and_handles_missing(tmp
     # Create an external directory outside darvin_workspace_root to test symlink escape
     outside_root = tmp_path.parent / f"outside-escape-{tmp_path.name}"
     outside_root.mkdir(parents=True, exist_ok=True)
-    (outside_root / "darvin_word_delivery_runner.py").write_text("# escaped\n", encoding="utf-8")
+    (outside_root / "darvin_service_runner.py").write_text("# escaped\n", encoding="utf-8")
     (outside_root / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
 
     # Symlink inside workspace pointing outside workspace
@@ -148,7 +149,7 @@ def test_declarative_manifest_rejects_traversal_symlinks_and_handles_missing(tmp
     # Legitimate custom specialized directory inside workspace
     good_dir = tmp_path / "darvin-word-custom-clean"
     good_dir.mkdir(parents=True)
-    (good_dir / "darvin_word_delivery_runner.py").write_text("# clean custom word\n", encoding="utf-8")
+    (good_dir / "darvin_service_runner.py").write_text("# clean custom word\n", encoding="utf-8")
     (good_dir / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
     _make_fake_venv_python(good_dir / ".venv/bin/python")
 
@@ -168,20 +169,20 @@ def test_declarative_manifest_rejects_traversal_symlinks_and_handles_missing(tmp
             '    name: "Evil Symlink"\n'
             '    runner_kind: "darvin_word_delivery_gen2"\n'
             '    workdir: "darvin-symlink-escape"\n'
-            '    runner_script: "darvin_word_delivery_runner.py"\n'
+            '    runner_script: "darvin_service_runner.py"\n'
             '  - id: "darvin:evil_dev_traversal"\n'
             '    slug: "evil_dev"\n'
             '    name: "Evil Dev Traversal"\n'
             '    runner_kind: "darvin_ppt322_gen2"\n'
             '    workdir: "darvin-word-custom-clean"\n'
-            '    runner_script: "darvin_word_delivery_runner.py"\n'
+            '    runner_script: "darvin_service_runner.py"\n'
             '    dev_dir: "../../etc"\n'
             '  - id: "darvin:word_delivery"\n'
             '    slug: "word_delivery"\n'
             '    name: "Custom Clean Word Delivery"\n'
             '    runner_kind: "darvin_word_delivery_gen2"\n'
             '    workdir: "darvin-word-custom-clean"\n'
-            '    runner_script: "darvin_word_delivery_runner.py"\n'
+            '    runner_script: "darvin_service_runner.py"\n'
             '    python_venv: "darvin-word-custom-clean/.venv/bin/python"\n'
             '    lock_file: "gen2_thin.lock.json"\n'
             '    gpu_policy: "disabled"\n'
@@ -214,7 +215,7 @@ def test_declarative_manifest_rejects_traversal_symlinks_and_handles_missing(tmp
     missing_ids = {t["id"] for t in cat_missing["targets"]}
     assert "darvin:word_delivery" not in missing_ids
     assert "darvin:ppt322" not in missing_ids
-    assert "darvin:obstacle270" in missing_ids
+    assert not any(tid.startswith("darvin:") for tid in missing_ids)
     assert "kaggle:name-that-llm" in missing_ids
 
 
@@ -428,7 +429,7 @@ def test_p1_3_legacy_compat_restricted_to_kaggle_resume_and_word_fallback_fail_c
     mgr: LauncherManager = fx["mgr"]
 
     # Point Word runner to a pre-`--profile` fallback script using argparse without --profile
-    word_dr_script = tmp_path / "darvin-rsi-word-dr-gen2-20261207" / "darvin_word_delivery_runner.py"
+    word_dr_script = tmp_path / "darvin-rsi-word-dr-gen2-20261207" / "darvin_service_runner.py"
     word_dr_script.write_text(
         "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--expected-image-id', default='')\n",
         encoding="utf-8",
@@ -456,25 +457,25 @@ def test_p1_4_manifest_lock_tree_fail_closed_and_trusted_venv_python_only(tmp_pa
     # Target with symlinked python_venv -> arbitrary non-Python executable
     d_bad_py = tmp_path / "darvin-word-bad-py"
     (d_bad_py / ".venv/bin").mkdir(parents=True)
-    (d_bad_py / "darvin_word_delivery_runner.py").write_text("# ok\n", encoding="utf-8")
+    (d_bad_py / "darvin_service_runner.py").write_text("# ok\n", encoding="utf-8")
     (d_bad_py / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
     (d_bad_py / ".venv/bin/python").symlink_to(outside_bin)
 
     # Target with absolute escaping lock_file (/etc/hosts)
     d_bad_lock = tmp_path / "darvin-word-bad-lock"
     d_bad_lock.mkdir(parents=True)
-    (d_bad_lock / "darvin_word_delivery_runner.py").write_text("# ok\n", encoding="utf-8")
+    (d_bad_lock / "darvin_service_runner.py").write_text("# ok\n", encoding="utf-8")
 
     # Target with escaping tree_path (/etc/hosts)
     d_bad_tree = tmp_path / "darvin-ppt-bad-tree"
     d_bad_tree.mkdir(parents=True)
-    (d_bad_tree / "darvin_gen2_runner.py").write_text("# ok\n", encoding="utf-8")
+    (d_bad_tree / "darvin_service_runner.py").write_text("# ok\n", encoding="utf-8")
     (d_bad_tree / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
 
     # Valid target whose venv python is a real symlink to /usr/bin/python3
     d_good = tmp_path / "darvin-word-trusted-py"
     (d_good / ".venv/bin").mkdir(parents=True)
-    (d_good / "darvin_word_delivery_runner.py").write_text("# ok\n", encoding="utf-8")
+    (d_good / "darvin_service_runner.py").write_text("# ok\n", encoding="utf-8")
     (d_good / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
     (d_good / ".venv/bin/python").symlink_to(Path("/usr/bin/python3"))
 
@@ -483,16 +484,16 @@ def test_p1_4_manifest_lock_tree_fail_closed_and_trusted_venv_python_only(tmp_pa
         'schema_version: "darvin-launcher-targets/v1"\n'
         "targets:\n"
         '  - id: "darvin:bad_py"\n    slug: "bad_py"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-bad-py"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-bad-py"\n    runner_script: "darvin_service_runner.py"\n'
         '    python_venv: "darvin-word-bad-py/.venv/bin/python"\n    lock_file: "gen2_thin.lock.json"\n'
         '  - id: "darvin:bad_lock"\n    slug: "bad_lock"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-bad-lock"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-bad-lock"\n    runner_script: "darvin_service_runner.py"\n'
         '    lock_file: "/etc/hosts"\n'
         '  - id: "darvin:bad_tree"\n    slug: "bad_tree"\n    runner_kind: "darvin_ppt322_gen2"\n'
-        '    workdir: "darvin-ppt-bad-tree"\n    runner_script: "darvin_gen2_runner.py"\n'
+        '    workdir: "darvin-ppt-bad-tree"\n    runner_script: "darvin_service_runner.py"\n'
         '    lock_file: "gen2_thin.lock.json"\n    tree_path: "/etc/hosts"\n'
         '  - id: "darvin:good_trusted"\n    slug: "good_trusted"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-trusted-py"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-trusted-py"\n    runner_script: "darvin_service_runner.py"\n'
         '    python_venv: "darvin-word-trusted-py/.venv/bin/python"\n    lock_file: "gen2_thin.lock.json"\n',
         encoding="utf-8",
     )
@@ -512,7 +513,7 @@ def test_p1_5_malformed_yaml_field_types_and_dupes_never_crash_catalog(tmp_path:
 
     good = tmp_path / "darvin-word-ok-p15"
     good.mkdir(parents=True)
-    (good / "darvin_word_delivery_runner.py").write_text("# ok\n", encoding="utf-8")
+    (good / "darvin_service_runner.py").write_text("# ok\n", encoding="utf-8")
     (good / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
     _make_fake_venv_python(good / ".venv/bin/python")
 
@@ -521,29 +522,29 @@ def test_p1_5_malformed_yaml_field_types_and_dupes_never_crash_catalog(tmp_path:
         'schema_version: "darvin-launcher-targets/v1"\n'
         "targets:\n"
         '  - id: "darvin:bad_fb_venvs"\n    slug: "b1"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_service_runner.py"\n'
         "    fallback_python_venvs: 12345\n"
         '  - id: "darvin:bad_defaults"\n    slug: "b2"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_service_runner.py"\n'
         "    defaults: [1, 2, 3]\n"
         '  - id: "darvin:bad_max_gpus"\n    slug: "b3"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_service_runner.py"\n'
         '    max_gpus: "not-an-int"\n'
         '  - id: "darvin:bad_score"\n    slug: "b4"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_service_runner.py"\n'
         '    default_startpoint:\n      t0_dev_score: "nan-bad"\n'
         '  - id: "darvin:bad_champ_subpath"\n    slug: "b5"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_service_runner.py"\n'
         '    champion_discovery:\n      glob: "../escape*"\n      required_files: ["/etc/passwd"]\n'
         '  - id: "darvin:bad_gpu_enum"\n    slug: "b6"\n    runner_kind: "darvin_word_delivery_gen2"\n'
-        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_word_delivery_runner.py"\n'
+        '    workdir: "darvin-word-ok-p15"\n    runner_script: "darvin_service_runner.py"\n'
         '    gpu_policy: "super_gpu"\n'
         '  - id: "darvin:word_delivery"\n    slug: "word_delivery"\n    name: "First Valid Word"\n'
         '    runner_kind: "darvin_word_delivery_gen2"\n    workdir: "darvin-word-ok-p15"\n'
-        '    runner_script: "darvin_word_delivery_runner.py"\n    lock_file: "gen2_thin.lock.json"\n'
+        '    runner_script: "darvin_service_runner.py"\n    lock_file: "gen2_thin.lock.json"\n'
         '  - id: "darvin:word_delivery"\n    slug: "word_delivery"\n    name: "Duplicate Hijack"\n'
         '    runner_kind: "darvin_word_delivery_gen2"\n    workdir: "darvin-word-ok-p15"\n'
-        '    runner_script: "darvin_word_delivery_runner.py"\n    lock_file: "gen2_thin.lock.json"\n',
+        '    runner_script: "darvin_service_runner.py"\n    lock_file: "gen2_thin.lock.json"\n',
         encoding="utf-8",
     )
     mgr.darvin_targets_manifest = mf
@@ -646,9 +647,9 @@ def test_p1_8_ppt_h4_manifest_required_and_image_id_nonempty_validation(tmp_path
     mgr: LauncherManager = fx["mgr"]
 
     ppt_dir = tmp_path / "darvin-rsi-ppt322-office-k3ds-gen2-20261207"
-    (ppt_dir / "memory").mkdir(parents=True)
+    (ppt_dir / "memory").mkdir(parents=True, exist_ok=True)
     (ppt_dir / "memory/INDEX.md").write_text("# PPT Tree\n", encoding="utf-8")
-    (ppt_dir / "darvin_gen2_runner.py").write_text("# --profile ok\n", encoding="utf-8")
+    (ppt_dir / "darvin_service_runner.py").write_text("# --profile ok\n", encoding="utf-8")
     (ppt_dir / "gen2_thin.lock.json").write_text('{"version":"0.1.2"}\n', encoding="utf-8")
     _make_fake_venv_python(ppt_dir / ".venv/bin/python")
     (ppt_dir / "sealed_baselines/h4_cand").mkdir(parents=True)
