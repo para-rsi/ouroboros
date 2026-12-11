@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trajectory-ops"
+version = "0.2.0"
+description = "Stage A/B external subagent sidecar, 3-repo receipts/rulers, G2 hard redactor, structured U-Local, Rule 0 firewall, and L1/L2 pipeline"
+requires-python = ">=3.11"
+
+[project.scripts]
+trajectory-ops = "trajectory_ops.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trajectory_ops*"]
+
+[tool.setuptools.package-data]
+"trajectory_ops.replay_evo" = ["cases/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

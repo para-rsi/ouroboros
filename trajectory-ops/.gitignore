@@ -1,0 +1,24 @@
+# Python bytecode & test/lint caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments & packaging
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local verification sandboxes, backups & temp artifacts
+_skills2_verify/
+.bak-*
+*.bak-*
+*.tmp
+*.log
+.DS_Store
