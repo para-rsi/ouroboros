@@ -74,10 +74,12 @@ def check_deployment_parity(binding):
         raise ValueError("Type C parity receipt uses the wrong output path")
 
 
-def kaggle_platform(private, config, *, allow_main_account_explicit_ack=None, allowed_accounts=None):
+def kaggle_platform(private, config, *, allow_main_account_explicit_ack=None, allowed_accounts=None,
+                    asset_delivery=None):
     kwargs = dict(
         outbox=private / "kaggle-outbox",
         selection_evidence=config.get("selection_evidence"),
+        asset_delivery=asset_delivery,
     )
     submit_timeout = config.get("submit_timeout_sec")
     if type(submit_timeout) in (int, float) and isfinite(submit_timeout) and submit_timeout > 0:

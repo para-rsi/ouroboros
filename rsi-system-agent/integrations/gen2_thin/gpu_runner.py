@@ -1341,6 +1341,8 @@ class GpuJobRunner:
     def _resolve_target_assets(self, docker: Docker, host: str) -> dict[str, Path]:
         if self.assets is None:
             return {}
+        if getattr(self.assets, "visible", None):
+            return self.assets.shared_mount(docker)
         if hasattr(self.assets, "resolve_for_host"):
             planned = self.assets.resolve_for_host(host)
         elif hasattr(self.assets, "mounts") and host == self._local_name():

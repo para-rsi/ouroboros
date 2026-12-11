@@ -1,18 +1,181 @@
-"""Search the catalog and plan read-only bindings under the frozen competition policy."""
+"""Search the catalog and deliver assets under the frozen competition policy."""
 
-from hashlib import sha256
+from hashlib import sha1, sha256
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from threading import Lock
 import time
 
 from ._host import identifier, locked, read_object, write_object
 
 from .boundary import CATALOG
 
+GIB = 1024**3
+ASSET_REQUEST_SECONDS = 600
+ASSET_LIMITS = dict(max_asset_bytes=64 * GIB, max_round_bytes=192 * GIB, max_companion_bytes=GIB)
+PUBLIC_ROOTS = tuple(map(Path, ("/mnt/data", "/mnt/contest_ceph", "/mnt/zt/disk4/approved-public-assets")))
+
+
+class AssetDeferred(ValueError):
+    """The request can proceed if the missing evidence or resource becomes available."""
+
+
+def _slot(asset_id):
+    return sha256(asset_id.encode()).hexdigest()[:20]
+
+
+def _copy_verified(source, destination, evidence, checkpoint):
+    size, digest = evidence["size"], evidence.get("digest")
+    if digest and len(digest) == 40:
+        checksum = sha1(f"blob {size}\0".encode(), usedforsecurity=False)
+    else:
+        checksum = sha256() if digest else None
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        remaining = size
+        while remaining:
+            checkpoint()
+            block = reader.read(min(remaining, 4 * 1024**2))
+            if not block:
+                break
+            writer.write(block)
+            if checksum is not None:
+                checksum.update(block)
+            remaining -= len(block)
+        if remaining or reader.read(1) or (checksum and checksum.hexdigest() != digest):
+            raise PermissionError("asset_version_mismatch: local content differs from verified release")
+    destination.chmod(0o444)
+    with destination.open("rb") as stream:
+        stream.read(1)
+
+
+class AssetDelivery:
+    """One run writer reserves quotas and publishes prepared directories via rename."""
+
+    def __init__(self, run, private, rules, deadline, *, clock=time.time, create=True):
+        self.root = run / "_asset_delivery"
+        self.visible = self.root / "visible"
+        self.receipts = private / "asset-delivery"
+        self.rules, self.deadline, self.clock = rules, deadline, clock
+        self.lock, self.pending = Lock(), {}
+        if create:
+            self.visible.mkdir(mode=0o755, parents=True, exist_ok=True)
+            self.root.chmod(0o755)
+            self.visible.chmod(0o755)
+            self.receipts.mkdir(mode=0o700, exist_ok=True)
+            for leftover in self.root.glob(".staging-*"):
+                shutil.rmtree(leftover)
+
+    def ready(self, asset_id):
+        slot = _slot(asset_id)
+        receipt = self.receipts / f"{slot}.json"
+        if (self.visible / slot).is_dir() and receipt.is_file():
+            row = read_object(receipt, "ready asset receipt")
+            if row["asset_id"] == asset_id:
+                return row
+        return None
+
+    def ready_assets(self):
+        if not self.visible.is_dir():
+            return []
+        return [read_object(self.receipts / f"{slot.name}.json", "ready asset receipt")
+                for slot in self.visible.iterdir() if slot.is_dir()]
+
+    def replay(self, asset_id, source, kaggle_ref):
+        ready = self.ready(asset_id)
+        if ready is None:
+            return None
+        if (source is not None and source != ready["source"]
+                or kaggle_ref is not None and kaggle_ref not in (ready.get("requested_kaggle_ref"), ready.get("kaggle_ref"))):
+            raise PermissionError("asset_version_mismatch: this ID already has a different release or route")
+        return self._view(ready)
+
+    def publish(self, asset_id, row, path, verify, *, source=None, kaggle_ref=None):
+        stop = min(self.deadline, self.clock() + ASSET_REQUEST_SECONDS)
+
+        def checkpoint():
+            if self.clock() >= stop:
+                raise AssetDeferred("asset_request_deadline: verification or copy exceeded its time window")
+
+        checkpoint()
+        with self.lock:
+            if ready := self.replay(asset_id, source, kaggle_ref):
+                return ready
+            if asset_id in self.pending:
+                raise AssetDeferred("asset_request_pending: retry this request after its current copy finishes")
+            self.pending[asset_id] = (row.get("kind"), 0)
+
+        slot = _slot(asset_id)
+        target = self.visible / slot
+        receipt_path = self.receipts / f"{slot}.json"
+        try:
+            plan = verify.plan(asset_id, row, path, source=source, kaggle_ref=kaggle_ref, deadline=stop)
+            kind, files = row["kind"], plan["files"]
+            limits = self.rules["classes"][kind]
+            size = sum(file["size"] for file in files.values())
+            with self.lock:
+                checkpoint()
+                ready = self.ready_assets()
+                reserved = sum(byte_count for _, byte_count in self.pending.values())
+                if size > limits["max_asset_bytes"]:
+                    raise PermissionError("asset_quota_exceeded: single asset")
+                if size + reserved + sum(item["size_bytes"] for item in ready) > self.rules["max_round_bytes"]:
+                    raise PermissionError("asset_quota_exceeded: round total")
+                used_by_class = sum(item["size_bytes"] for item in ready if item["kind"] == kind)
+                reserved_by_class = sum(bytes_used for other_kind, bytes_used in self.pending.values() if other_kind == kind)
+                if size + reserved_by_class + used_by_class > limits["max_round_bytes"]:
+                    raise PermissionError("asset_quota_exceeded: round class total")
+                if size + reserved > shutil.disk_usage(self.root).free:
+                    raise PermissionError("asset_quota_exceeded: shared disk space")
+                self.pending[asset_id] = (kind, size)
+            with TemporaryDirectory(prefix=".staging-", dir=self.root) as scratch:
+                staged = Path(scratch) / slot
+                staged.mkdir(mode=0o755)
+                for relative, evidence in files.items():
+                    _copy_verified(path / relative if path.is_dir() else path, staged / relative, evidence, checkpoint)
+                staged.chmod(0o755)
+                for directory in staged.rglob("*"):
+                    if directory.is_dir():
+                        directory.chmod(0o755)
+                route = verify.check(staged, plan, deadline=stop)
+                result = dict(asset_id=asset_id, state="ready", path=f"/assets/{slot}", kind=kind,
+                              version=plan["version"], license=plan["license"], source=plan["source"],
+                              size_bytes=size, files=files, requested_kaggle_ref=kaggle_ref, **route)
+                with self.lock:
+                    checkpoint()
+                    write_object(receipt_path, result)
+                    staged.rename(target)
+            return self._view(result)
+        finally:
+            with self.lock:
+                if not target.is_dir():
+                    receipt_path.unlink(missing_ok=True)
+                self.pending.pop(asset_id)
+
+    @staticmethod
+    def _view(row):
+        return {key: value for key, value in row.items()
+                if key not in ("files", "requested_kaggle_ref", "kind", "kaggle_account")}
+
 
 class Assets:
-    def __init__(self, private, host, policy, catalog=CATALOG):
+    def __init__(self, private, host, policy, catalog=CATALOG, *, enabled=True, delivery=None, verifier=None):
         self.host, self.policy, self.catalog = host, policy, catalog
         self.receipt = private / "ASSET_MOUNTS.json"
+        self.enabled, self.delivery, self.verifier = enabled, delivery, verifier
+
+    @property
+    def visible(self):
+        return self.delivery.visible if self.enabled and self.delivery else None
+
+    def shared_mount(self, worker):
+        path = self.visible
+        if (worker.read(("test", "-d", str(path)), timeout=8).returncode
+                or worker.read(("test", "-r", str(path)), timeout=8).returncode
+                or worker.read(("test", "-x", str(path)), timeout=8).returncode):
+            raise ValueError("shared asset delivery slot is unreadable on the worker")
+        return {"/assets": path}
 
     def rows(self):
         catalog = read_object(self.catalog, "asset catalog")
@@ -28,10 +191,34 @@ class Assets:
                    for row in rows[:20]]
         return {"matches": len(rows), "results": matches}
 
-    def request(self, asset_id):
+    def request(self, asset_id, *, source=None, kaggle_ref=None):
+        if not self.enabled:
+            raise PermissionError("asset requests are disabled for this run")
+        if not isinstance(asset_id, str) or not asset_id or len(asset_id) > 512:
+            raise ValueError("asset request requires a catalog ID")
+        if asset_id in self.policy.get("denied", ()):
+            raise PermissionError("asset explicitly denied by the task policy")
+        if self.delivery is not None:
+            with self.delivery.lock:
+                if ready := self.delivery.replay(asset_id, source, kaggle_ref):
+                    return ready
         rows = [row for row in self.rows() if row["id"] == asset_id]
+        if self.delivery is not None:
+            if not rows:
+                raise AssetDeferred("asset_not_local: catalog has no matching ID")
+            if len(rows) != 1 or rows[0].get("complete") is False:
+                raise PermissionError("asset inventory is ambiguous or incomplete")
+            row = rows[0]
+            path = row.get("host_paths", {}).get("gpu16")
+            if not path and row.get("host") == "gpu16":
+                path = row.get("asset_path")
+            if not path:
+                raise AssetDeferred("asset_not_local: GPU16 has no copy")
+            return self.delivery.publish(asset_id, row, Path(path), self.verifier, source=source, kaggle_ref=kaggle_ref)
+        if source is not None or kaggle_ref is not None:
+            raise PermissionError("automatic asset requests are disabled for this run")
         approved = self.policy.get("approved", {}).get(asset_id)
-        if (len(rows) != 1 or not approved or asset_id in self.policy.get("denied", ())
+        if (len(rows) != 1 or not approved
                 or approved.get("league_eligible") is not True or not approved.get("provenance")
                 or approved.get("license") not in self.policy.get("licenses", ())
                 or approved.get("license") in self.policy.get("denied_licenses", ())):
@@ -43,11 +230,10 @@ class Assets:
         if not source or source != approved.get("paths", {}).get(self.host):
             raise PermissionError("asset version or worker path differs from the frozen approval")
         path = Path(source)
-        allowed = (Path("/mnt/data"), Path("/mnt/contest_ceph"), Path("/mnt/zt/disk4/approved-public-assets"))
-        if (not any(path != root and path.is_relative_to(root) for root in allowed)
+        if (not any(path != root and path.is_relative_to(root) for root in PUBLIC_ROOTS)
                 or ".." in path.parts or row.get("complete") is not True):
             raise PermissionError("asset is outside approved public storage or incomplete")
-        slot = "/assets/" + sha256(asset_id.encode()).hexdigest()[:20]
+        slot = "/assets/" + _slot(asset_id)
         with locked(self.receipt.with_suffix(".lock")):
             mounts = self.mounts()
             added = slot not in mounts
@@ -57,7 +243,7 @@ class Assets:
         return {"asset_id": asset_id, "path": slot, "state": "reattach_pending" if added else "approved"}
 
     def mounts(self):
-        return read_object(self.receipt, "asset mounts") if self.receipt.is_file() else {}
+        return read_object(self.receipt, "asset mounts") if self.enabled and not self.delivery and self.receipt.is_file() else {}
 
     def resolve_for_host(self, target_host: str) -> dict[str, Path]:
         """Resolve approved mounted assets strictly under target_host's frozen policy binding."""
@@ -70,7 +256,6 @@ class Assets:
             catalog_by_id = {row["id"]: row for row in self.rows() if isinstance(row, dict) and row.get("id")}
         except (OSError, ValueError):
             return {}
-        allowed = (Path("/mnt/data"), Path("/mnt/contest_ceph"), Path("/mnt/zt/disk4/approved-public-assets"))
         resolved: dict[str, Path] = {}
         for slot, row in current.items():
             aid = row.get("asset_id") if isinstance(row, dict) else None
@@ -86,7 +271,7 @@ class Assets:
             if not src or src != approved.get("paths", {}).get(target_host):
                 continue
             path = Path(src)
-            if any(path != root and path.is_relative_to(root) for root in allowed) and ".." not in path.parts:
+            if any(path != root and path.is_relative_to(root) for root in PUBLIC_ROOTS) and ".." not in path.parts:
                 resolved[slot] = path
         return resolved
 

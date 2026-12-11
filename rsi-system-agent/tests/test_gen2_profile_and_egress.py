@@ -446,6 +446,29 @@ def test_profile_asset_policy_uses_cli_validation_and_frozen_contents(live_kaggl
     assert receipt["assets"] == contents
 
 
+def test_automatic_assets_preflight_preview_is_live_and_shared_only(live_kaggle_launch, tmp_path, monkeypatch):
+    profile, argv = live_kaggle_launch
+    policy_path = tmp_path / "asset_policy.json"
+    policy_path.write_text(json.dumps({"automatic": {"enabled": True, "classes": {"model": {}}}}))
+    policy_path.chmod(0o600)
+    _, args = gen2_run.parse_and_validate_args([
+        *argv, "--asset-policy", str(policy_path), "--disable-search", "--disable-egress", "--preflight-only",
+    ])
+    blocked = gen2_run.preflight_only(args)
+    assert any("automatic assets require" in error for error in blocked["errors"])
+    monkeypatch.setattr(gen2_run, "is_shared_disk_path", lambda path, **_: path == args.run_dir)
+    prepared = gen2_run.preflight_only(args)
+    assert prepared["ok"], prepared["errors"]
+    assert prepared["resolved_policy"]["asset_policy"]["automatic"] is True
+    assert any(mount["container_path"] == "/assets" for mount in prepared["mounted_readonly_files"])
+    assert "--kaggle-ref" in prepared["opening_md_preview"]
+    assert not (args.run_dir / "_asset_delivery").exists()
+
+    args._profile = {**parse_profile(profile), "line": "rsi-research"}
+    closed = gen2_run.resolve_launch_controls(args)
+    assert closed["automatic_asset_rules"] is None and not closed["asset_enabled"]
+
+
 def test_profile_final_override_keeps_mid_authorized(live_kaggle_launch, tmp_path):
     profile, _ = live_kaggle_launch
     profile["submission"].update(enabled=True, accounts=["approved-test"])

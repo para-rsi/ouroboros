@@ -28,6 +28,7 @@ from typing import Iterable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import help_protocol as _help_protocol
+from ._host import read_object
 from .control_plane import gpu16_only
 from .help_bridge import redact_text
 from .proxy_guard import (
@@ -720,6 +721,8 @@ ALLOWED_PATHS = frozenset({
     '/v1/datasets.DatasetApiService/GetDataset',
     '/v1/datasets.DatasetApiService/ListDatasets',
     '/v1/datasets.DatasetApiService/ListDatasetFiles',
+    '/v1/models.ModelApiService/GetModel',
+    '/v1/models.ModelApiService/ListModelInstanceVersionFiles',
 })
 
 SORT_MAP = {
@@ -969,6 +972,47 @@ def main():
     )
 
     try:
+        if action == 'asset_version':
+            owner, slug, *variation, version = req['ref'].split('/')
+            fields = {'ownerSlug': owner}
+            if variation:
+                framework, instance = variation
+                fields['modelSlug'] = slug
+                meta, _ = client.post_json('/v1/models.ModelApiService/GetModel', fields)
+                variants = [v for v in meta.get('instances', ()) if v.get('slug') == instance
+                            and v.get('framework', '').lower() == 'model_framework_' + framework.lower()]
+                if len(variants) != 1 or variants[0].get('isPrivate') or variants[0].get('gated'):
+                    raise PermissionError('Kaggle model variation is private, gated or unverified')
+                variant = variants[0]
+                fields.update(framework=variant['framework'], instanceSlug=instance, versionNumber=int(version))
+                endpoint, file_key = '/v1/models.ModelApiService/ListModelInstanceVersionFiles', 'files'
+                license_name = variant.get('licenseName')
+                # The public model card describes the current variation's license.
+                license_version = variant.get('versionNumber')
+            else:
+                fields['datasetSlug'] = slug
+                meta, _ = client.post_json('/v1/datasets.DatasetApiService/GetDataset', fields)
+                fields['datasetVersionNumber'] = int(version)
+                endpoint, file_key = '/v1/datasets.DatasetApiService/ListDatasetFiles', 'datasetFiles'
+                license_name = meta.get('licenseName')
+                license_version = meta.get('currentVersionNumber')
+            if (meta.get('ref', '').lower() != f'{owner}/{slug}'.lower()
+                    or meta.get('isPrivate') or meta.get('gated') or meta.get('isGated')):
+                raise PermissionError('Kaggle release is private, gated or unverified')
+            files = []
+            for _ in range(20):
+                page, _ = client.post_json(endpoint, {**fields, 'pageSize': 100})
+                files.extend(page.get(file_key) or [])
+                if not page.get('nextPageToken'):
+                    break
+                fields['pageToken'] = page['nextPageToken']
+            else:
+                raise ValueError('Kaggle file manifest is incomplete')
+            write_result(result_file, {
+                'ok': True, 'files': files, 'license': license_name,
+                'license_version': license_version, 'ref': req['ref'], 'description': meta.get('description', ''),
+            })
+            return
         if action == 'kaggle_notebook':
             owner = req['owner']
             slug = req['slug']
@@ -1557,6 +1601,31 @@ class KagglePublicFetcher:
                 self._active_procs.discard(proc)
             if proc.poll() is None:
                 _terminate_and_reap(proc)
+
+    def asset_version(self, ref, *, timeout):
+        """Read an exact model or dataset release without loading any account credentials."""
+        gpu16_only()
+        validate_public_fetch_url(f'{KAGGLE_API_BASE}/v1/datasets.DatasetApiService/GetDataset',
+                                  allowed_domains=(KAGGLE_API_HOST,), allow_kaggle_api=True)
+        with tempfile.TemporaryDirectory(prefix='gen2-kaggle-release-') as home:
+            result = Path(home) / 'result.json'
+            payload = dict(action='asset_version', ref=ref, result_file=str(result), api_base=KAGGLE_API_BASE,
+                           proxy_url=self.proxy, max_bytes=self.max_bytes, timeout_sec=timeout)
+            try:
+                self._run_managed_subprocess([self.python_exe, '-I', '-c', _KAGGLE_WORKER_SCRIPT],
+                                             input_text=json.dumps(payload), env={'HOME': home, 'LANG': 'C.UTF-8'},
+                                             timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise SearchTransportError('kaggle_release_unverified', 'Kaggle release lookup timed out') from None
+            try:
+                data = read_object(result, "public Kaggle release metadata")
+            except ValueError:
+                raise SearchTransportError('kaggle_release_unverified', 'Kaggle release metadata unavailable') from None
+        if not data.get('ok'):
+            if data.get('error_type') == 'permission':
+                raise PermissionError(data.get('error_code'))
+            raise SearchTransportError('kaggle_release_unverified', 'Kaggle release metadata unavailable')
+        return data
 
     def fetch(
         self,

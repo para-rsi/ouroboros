@@ -159,7 +159,7 @@ print('{"dev_score":0.5,"proxy_score":0.4}')""" % str(release)
             assert call("eval.submit", request, path)["deduplicated"]
             assert call("status", {}, path)["notes"]["size_bytes"] == 13
             assert call("help", {"reason": "fixture", "timeout_sec": 10}, path)["state"] == "open"
-            assert call("asset.search", {"query": "model"}, path)["matches"] == 1
+            assert call("asset.search", {"query": "model"}, path, raise_on_error=False)["http_status"] == 403
             with pytest.raises(ValueError):
                 call("search", {"query": "x"}, path)
             release.touch()

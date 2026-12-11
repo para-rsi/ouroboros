@@ -20,8 +20,8 @@ def call(operation, data, path="/run/rsi/host.sock", *, raise_on_error=True):
         sock.connect(str(path))
         payload = json.dumps({"operation": operation, "data": data}).encode()
         sock.sendall(payload + b"\n")
-        if operation == "eval.submit":
-            # The host can spend up to 600 seconds freezing a large artifact before allocating its ID.
+        if operation in ("eval.submit", "asset.request"):
+            # Host verification and copying can take up to 600 seconds.
             sock.settimeout(630)
         with sock.makefile("rb") as stream:
             raw = stream.readline(4 * 1024 * 1024)
@@ -379,6 +379,8 @@ def main(argv=None, *, sock_path="/run/rsi/host.sock"):
     asset.add_parser("search").add_argument("query", nargs="?", default="")
     asset_req = asset.add_parser("request")
     asset_req.add_argument("asset_id")
+    asset_req.add_argument("--source")
+    asset_req.add_argument("--kaggle-ref")
     asset_req.add_argument("--apply", choices=("next", "now"), default="next")
     asset_req.add_argument("--reattach", action="store_true")
     args = vars(parser.parse_args(argv))

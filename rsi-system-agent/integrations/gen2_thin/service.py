@@ -16,6 +16,7 @@ from ._errors import SearchTransportError, SubmitCircuitBreakerError, is_search_
 from ._host import identifier, mask_sensitive_paths, read_object, redact_text, write_object
 
 from .board import publish_board
+from .assets import ASSET_REQUEST_SECONDS, AssetDeferred
 from .board_adapter import evaluate_final_selection_status
 from .boundary import notes_health
 from .deep_research import DeepResearchError, DeepResearchManager
@@ -883,20 +884,29 @@ class Host:
         if op == "platform.wait":
             return self.request_platform_wait(data)
         if op == "asset.search":
+            if not (self.live and self.assets.enabled):
+                raise PermissionError("asset discovery is disabled for this run")
             return self.assets.search(data.get("query", ""))
         if op == "asset.request":
-            if not self.live:
-                self.record_tool_error("asset", "asset_disabled_in_replay", "asset mounts are disabled for replay", http_status=403)
-                raise PermissionError("asset mounts are disabled for replay")
+            if not (self.live and self.assets.enabled):
+                raise PermissionError("asset requests are disabled for this run")
+            if self.clock() >= self.deadline:
+                raise PermissionError("asset request is past the research deadline")
             apply_mode = data.get("apply", "next")
             if apply_mode not in ("next", "now"):
                 raise ValueError("asset apply mode must be 'next' or 'now'")
             reattach = bool(data.get("reattach", False))
             try:
-                result = self.assets.request(data.get("asset_id"))
+                result = self.assets.request(data.get("asset_id"), source=data.get("source"),
+                                             kaggle_ref=data.get("kaggle_ref"))
+            except AssetDeferred as exc:
+                reason, _, message = str(exc).partition(": ")
+                return {**_structured_error(reason, message or reason, http_status=422), "state": "deferred"}
             except (PermissionError, ValueError, OSError) as exc:
                 self.record_tool_error("asset", "asset_request_failed", str(exc), http_status=403 if isinstance(exc, PermissionError) else 400)
                 raise
+            if result["state"] == "ready":
+                return result
             with self.lock:
                 if result["path"] in self.mounted_assets:
                     result["state"] = "mounted"
@@ -1072,6 +1082,9 @@ class Host:
                 return 200, self.dispatch("gpu.status", {"job_id": job_id})
             if method == "POST" and path == "/v1/gpu/cancel":
                 return 200, self.dispatch("gpu.cancel", payload)
+            if method == "POST" and path in ("/v1/asset/request", "/v1/asset/search"):
+                result = self.dispatch("asset." + path.rsplit("/", 1)[1], payload)
+                return result.get("http_status", 200), result
             return 404, _structured_error("not_found", f"unknown endpoint {method} {path}", http_status=404)
         except ValueError as exc:
             return 400, _structured_error(
@@ -1107,6 +1120,8 @@ class HostRequest(StreamRequestHandler):
                     raise ValueError("request body too large")
                 raw_body = self.rfile.read(content_length)
                 body_obj = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+            if method == "POST" and target.split("?", 1)[0] == "/v1/asset/request":
+                self.connection.settimeout(ASSET_REQUEST_SECONDS)
             code, payload = self.server.host.http_dispatch(method, target, body_obj)
         except (OSError, ValueError, TypeError) as exc:
             code, payload = 400, _structured_error(
@@ -1120,7 +1135,7 @@ class HostRequest(StreamRequestHandler):
         body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         reasons = {
             200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
-            429: "Too Many Requests", 500: "Internal Server Error",
+            422: "Unprocessable Content", 429: "Too Many Requests", 500: "Internal Server Error",
             502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout",
         }
         reason = reasons.get(code, "Error")
@@ -1148,6 +1163,8 @@ class HostRequest(StreamRequestHandler):
             if not isinstance(row, dict) or not isinstance(row.get("operation"), str) or not isinstance(row.get("data"), dict):
                 raise ValueError("invalid host request")
             op = row["operation"]
+            if op == "asset.request":
+                self.connection.settimeout(ASSET_REQUEST_SECONDS)
             result = self.server.host.dispatch(op, row["data"])
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             name = f"{op[:80]}:{type(error).__name__}"

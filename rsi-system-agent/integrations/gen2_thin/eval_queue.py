@@ -247,6 +247,7 @@ _PUBLIC_DELIVERY_DIAGNOSTIC_RE = re.compile(
     r"|type_c_smoke_not_frozen"
     r"|type_c_bundle_rejected"
     r"|type_c_forbidden_pattern(?:: rule#[1-9][0-9]{0,4})?"
+    r"|type_c_(?:local_asset_path|asset_not_ready|asset_route_mismatch|asset_original_forbidden|companion_quota_exceeded)"
     r"|type_c_source_too_large: [0-9]{1,12} > [0-9]{1,12}"
     r"|type_c_hidden_companion_asset"
     rf"|type_c_unapproved_source: {_DELIVERY_UNAPPROVED_GROUP_PAT}(?:; {_DELIVERY_UNAPPROVED_GROUP_PAT}){{0,2}}"

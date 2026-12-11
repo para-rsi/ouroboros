@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext, redirect_stdout
 import csv
 from datetime import datetime, timezone
 import fnmatch
+from hashlib import file_digest, sha1
 import json
 from math import isfinite
 import os
@@ -23,6 +24,7 @@ from ._host import read_object
 from .control_plane import gpu16_only, private_file
 from .kaggle_bridge import PlatformRejected, PlatformUnavailable, dataset_upload_not_started
 from .kaggle_task import utc_epoch
+from .public_asset import _is_attribution
 from .proxy_guard import download_environment
 
 _RETRY_BACKOFF_SECONDS = (1.0, 3.0)
@@ -173,6 +175,7 @@ _PUBLIC_DELIVERY_DIAGNOSTIC_RE = re.compile(
     r'|type_c_empty_file'
     r'|type_c_broken_symlink'
     r'|type_c_hidden_companion_asset'
+    r'|type_c_(?:local_asset_path|asset_not_ready|asset_route_mismatch|asset_original_forbidden|companion_quota_exceeded)'
     r'|type_c_smoke_not_frozen'
     r'|type_c_bundle_rejected'
     r'|type_c_forbidden_pattern(?:: rule#[1-9][0-9]{0,4})?'
@@ -318,6 +321,8 @@ def _map_validator_error_to_public_code(raw_error: object) -> str:
     text = str(raw_error or '')
     if not text:
         return 'type_c_bundle_rejected'
+    if 'companion payload exceeds byte limit' in text:
+        return 'type_c_companion_quota_exceeded'
     if 'dropped required SOTA' in text:
         return 'type_c_missing_baseline_sources'
     if 'enable_gpu=true' in text:
@@ -356,6 +361,66 @@ def _read_baseline_enable_gpu(baseline: Path | None) -> bool:
     return bool(meta.get('enable_gpu', False)) if isinstance(meta, dict) else False
 
 
+def _stage_asset_settings(source, account, approved, delivery):
+    try:
+        meta, _ = _read_bundle_metadata(source)
+    except ValueError:
+        return {}  # The staging validator reports invalid metadata.
+    ids = (meta or {}).get('rsi_asset_ids', [])
+    if (not isinstance(ids, list) or any(not isinstance(aid, str) or not aid or len(aid) > 512 for aid in ids)
+            or len(set(ids)) != len(ids)):
+        raise PlatformRejected('type_c_bundle_rejected', public_detail='type_c_missing_metadata')
+    if delivery is None and not ids:
+        return {}
+    receipts = {row['asset_id']: row for row in delivery.ready_assets()} if delivery else {}
+    dynamic, originals = {}, {}
+    cap = delivery.rules['max_companion_bytes'] if delivery else None
+    for aid in ids:
+        receipt = receipts.get(aid)
+        if not receipt:
+            raise PlatformRejected('type_c_bundle_rejected', public_detail='type_c_asset_not_ready')
+        route = receipt['kaggle_route']
+        if route == 'companion':
+            slot = Path(receipt['path']).name
+            originals[slot] = str(delivery.visible / slot)
+            cap = min(cap, receipt['companion_max_bytes'])
+        elif route in ('round_native', 'frozen_native'):
+            kind, ref = receipt['kaggle_source_kind'], receipt['kaggle_ref']
+            declared = (meta or {}).get(kind)
+            if (receipt['kaggle_account'] != account or not isinstance(declared, list)
+                    or ref not in declared):
+                raise PlatformRejected('type_c_bundle_rejected', public_detail='type_c_asset_route_mismatch')
+            if ref not in (approved.get(kind) or []):
+                dynamic.setdefault(kind, []).append(ref)
+        else:
+            raise PlatformRejected('type_c_bundle_rejected', public_detail='type_c_asset_original_forbidden')
+    originals_by_size = {}
+    for receipt in receipts.values():
+        for name, file in receipt['files'].items():
+            if file.get('digest') and not _is_attribution(Path(name)):
+                originals_by_size.setdefault(file['size'], set()).add(file['digest'])
+    return dict(round_asset_sources=dynamic, verified_originals=originals, max_companion_bytes=cap,
+                original_digests={size: sorted(digests) for size, digests in originals_by_size.items()})
+
+
+def _has_unrouted_original(upload, approved_slots, original_digests):
+    for path in artifact_items(upload):
+        if not path.is_file() or path.relative_to(upload).parts[0] in approved_slots:
+            continue
+        size = path.stat().st_size
+        candidates = original_digests.get(str(size), ())
+        for length in {len(digest) for digest in candidates}:
+            with path.open('rb') as stream:
+                if length == 40:
+                    checksum = sha1(f"blob {size}\0".encode(), usedforsecurity=False)
+                    digest = file_digest(stream, lambda: checksum).hexdigest()
+                else:
+                    digest = file_digest(stream, 'sha256').hexdigest()
+            if digest in candidates:
+                return True
+    return False
+
+
 def _call_with_transient_retry(fn):
     for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
         try:
@@ -374,7 +439,7 @@ class KaggleProcess:
                  default_timeout=45,
                  allowed_accounts=None,
                  locked_main_account='zhitaoz',
-                 allow_main_account_explicit_ack=False):
+                 allow_main_account_explicit_ack=False, asset_delivery=None):
         self.python, self.research_host = Path(python), Path(research_host).resolve()
         self.accounts_file, self.outbox = Path(accounts_file), Path(outbox)
         self.selection_evidence, self.runner = selection_evidence, runner
@@ -390,6 +455,7 @@ class KaggleProcess:
         )
         self.locked_main_account = str(locked_main_account or 'zhitaoz').strip().lower()
         self.allow_main_account_explicit_ack = bool(allow_main_account_explicit_ack)
+        self.asset_delivery = asset_delivery
 
     @staticmethod
     def _cap_timeout(base, row, *keys):
@@ -581,10 +647,16 @@ class KaggleProcess:
                 raise PlatformRejected('type_c_smoke_not_frozen', public_detail='type_c_smoke_not_frozen')
         binding.lock.verify()
         stage_settings = dict(config)
+        run_assets = {}
+        if row.get('artifact_path'):
+            run_assets = _stage_asset_settings(
+                Path(row['artifact_path']), row['account'], config.get('approved_sources') or {},
+                getattr(self, 'asset_delivery', None),
+            )
         if 'require_baseline_sources' in row:
             stage_settings['require_baseline_sources'] = bool(row['require_baseline_sources'])
         prepared = self._invoke('stage', {**row, 'outbox': str(self.outbox), 'baseline': str(binding.t0),
-                                'settings': stage_settings}, authenticated=False)
+                                'settings': stage_settings, 'run_assets': run_assets}, authenticated=False)
         kernel = Path(prepared['kernel_dir'])
         dataset = Path(prepared['dataset_dir']) if prepared.get('dataset_dir') else None
         with tempfile.TemporaryDirectory(prefix='gen2-type-c-smoke-') as directory:
@@ -650,12 +722,17 @@ class KaggleProcess:
             checks['companion_assets'] = json.loads(line[len(marker):])
         return {**prepared, 'smoke_checks': checks}
 
+    def asset_visibility(self, competition, account, kind, ref, timeout):
+        row = dict(competition=competition, account=account, sources={kind: [ref]}, _write_timeout_sec=timeout)
+        return self._invoke('visibility', row, authenticated=True).get('status') == 'ready'
+
 
 def _stage(payload):
     from rsi_ml.mid_delivery import _check_kernel_source_size, _stage_dataset_and_kernel
     from rsi_ml.type_c_validator import validate_type_c_bundle
 
     config = payload['settings'] if isinstance(payload.get('settings'), dict) else {}
+    run_assets = payload.get('run_assets') or {}
     source = Path(payload['artifact_path'])
     baseline = Path(payload['baseline']) if payload.get('baseline') else None
     try:
@@ -678,12 +755,18 @@ def _stage(payload):
         return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
     if source_meta.get('is_private') is not True:
         return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_not_private'}
-    _, pre_source_err = _check_sources_approved(source_meta, config.get('approved_sources'))
+    allowed = dict(config.get('approved_sources') or {})
+    for kind, refs in (run_assets.get('round_asset_sources') or {}).items():
+        allowed[kind] = [*(allowed.get(kind) or []), *refs]
+    _, pre_source_err = _check_sources_approved(source_meta, allowed)
     if pre_source_err is not None:
         return {'rejection': 'type_c_bundle_rejected', 'public_detail': pre_source_err}
 
     code_file_name = source_meta.get('code_file')
     force_rel = f"{source_prefix}{code_file_name.strip()}" if isinstance(code_file_name, str) and code_file_name.strip() else None
+    if _scan_forbidden_patterns_in_dir(source, [r"""(?:^|[\s:'"=(,\[])\\?/assets(?:\\?/|['"])"""],
+                                       force_rel=force_rel):
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_local_asset_path'}
     forbid_rule_idx = _scan_forbidden_patterns_in_dir(source, forbid_patterns, force_rel=force_rel)
     if forbid_rule_idx is not None:
         return {
@@ -704,7 +787,9 @@ def _stage(payload):
                 bundle_fingerprint=payload['artifact_sha'])
     max_source_bytes = int(config.get('max_kernel_source_bytes', 950_000) or 0)
     settings = dict(competition=payload['competition'], prefix='gen2',
-                    max_kernel_source_bytes=max_source_bytes, companion_staged_smoke=True)
+                    max_kernel_source_bytes=max_source_bytes, companion_staged_smoke=True,
+                    max_companion_bytes=run_assets.get('max_companion_bytes'),
+                    verified_originals=run_assets.get('verified_originals') or {})
     try:
         upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, SyntaxError) as exc:
@@ -754,6 +839,10 @@ def _stage(payload):
         artifact_items(kernel)
         if upload:
             artifact_items(upload)
+            if run_assets.get('original_digests') and _has_unrouted_original(
+                upload, settings['verified_originals'], run_assets['original_digests']
+            ):
+                return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_asset_original_forbidden'}
     except (RuntimeError, ValueError):
         return {
             'rejection': 'type_c_bundle_rejected',
@@ -767,7 +856,7 @@ def _stage(payload):
         }
     sources, post_source_err = _check_sources_approved(
         meta,
-        config.get('approved_sources'),
+        allowed,
         companion_dataset_ref=dataset_ref,
     )
     if post_source_err is not None:

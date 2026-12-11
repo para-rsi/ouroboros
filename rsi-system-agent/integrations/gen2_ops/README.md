@@ -46,6 +46,35 @@ sudo usermod -aG docker zengzhitao
 
 `AssetCatalog` 默认读取 `/mnt/zt/disk4/asset-catalog/ASSET_CATALOG.json`。关键词对资产名和元数据做匹配，主机和路径条件在同一条位置映射上生效，大小条件以字节计。模态由清单中的模型架构、数据集主题及名称推断，`unknown` 表示信息不足。JSON 返回 Host 映射和目录完整度。通过 Host 套接字查询时，结果还标明本机可用性和沙箱内已挂载的路径。使用资产前由任务的现有合规流程确认许可证和泄漏限制。
 
+### Kaggle live 轮内交付
+
+新轮由 `gen2_run.py --asset-policy /path/to/asset_policy.json` 或启动 Profile 的 `asset_policy` 字段绑定 GPU16 本地的策略文件。文件属主为运行用户，权限为 `0600`。运行目录放在共享 disk4。以下是下一轮 NTL 可独立绑定的类级策略，沿用任务已提供的盲测输入挂载。
+
+```json
+{
+  "denied_licenses": [],
+  "automatic": {
+    "enabled": true,
+    "classes": {
+      "model": {"published_before": "2026-10-14T13:15:00Z"},
+      "dataset": {
+        "published_before": "2026-10-14T13:15:00Z",
+        "blind": {
+          "mount": "ntl-oot-blind",
+          "file": "oot_18cls_v1_texts.parquet",
+          "text_column": "text",
+          "id_column": "id"
+        }
+      }
+    }
+  }
+}
+```
+
+- Agent 用 `rsi asset search <query>` 选 GPU16 已缓存的资产，再用 `rsi asset request <id> --source https://huggingface.co/<org>/<repo>/tree/<commit>` 提供固定版本。数据集地址包含 `/datasets/`。Host 用匿名元数据和复制时的上游摘要验证实际字节，并保留版本清单中的许可与署名文件。`ready` 回执给出当轮可直接读取的 `/assets/<slot>`。缺少证据时回执给出补证原因。其他来源可由 Host 指定 `automatic.intake_manifest`，复用机主维护的私有入库回执。回执的 `assets` 字典以目录 ID 为键，记录 `path`、`source`、`version`、`published_at`、`license`、`public: true` 和 `files` 的相对路径、字节数 `size` 与上游摘要 `digest`。它可另带经核实的 `redistributable` 和 `kaggle_ref`。
+- 默认单件 64 GiB、整轮 192 GiB、单个 Companion 1 GiB。`automatic` 可用 `max_asset_bytes`、`max_round_bytes`、`max_companion_bytes` 覆盖默认值。各类可进一步设单件、类内累计和 Companion 限额，整轮与单个 Companion 仍受对应总限额约束。数据集通过任务 Python 扫描支持的 Parquet、CSV、TSV、JSONL、JSON 或逐行文本，与盲文本及盲 ID 做精确交集。
+- Type C 可附加 `--kaggle-ref <owner/model/framework/variation/version>` 或 `--kaggle-ref <owner/dataset/version>`。Host 核实公开版本的原件证据及所选测试号可见性。候选在 `kernel-metadata.json` 的 `rsi_asset_ids` 声明实际推理原件，原生引用同时写入相应 sources 字段。Companion 原件从 `RSI_MID_ASSET_ROOT/<slot>` 读取，`local_only` 原件限本地研究。候选可按现有 Companion 路径携带符合条款且在限额内的小衍生物。
+
 ## 额度快照与提交审批
 
 目标规格文件使用如下结构。额度使用现有 `MID_QUOTA.json`，按 `pool_accounts[].name` 选择绑定账号，单账号快照写入 `account_name` 或 `selected_account`。额度按 UTC 日期判断，过日快照的已用和剩余额度为空。Host 可填写账号维度 `in_flight`，也可从已绑定账号的 `MID_LEDGER.json` 读取本轮评分在途数。返回中的 `in_flight_scope` 标记统计范围。`checked_epoch` 和 `age_seconds` 表明快照的检查时间和年龄。旧生产者报告 `quota_unavailable` 时可缺省账号。

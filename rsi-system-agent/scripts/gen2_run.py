@@ -40,11 +40,12 @@ from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, priv
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
 from integrations.gen2_ops.kaggle_public_fetch import DEFAULT_KAGGLE_POOL_PATH, resolve_kaggle_read_token_file
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
+from integrations.gen2_ops.public_asset import PublicAssetVerifier, automatic_rules
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
 from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
 from integrations.gen2_thin._gpu import GpuContract, GpuLedger
-from integrations.gen2_thin.assets import Assets, record_public_asset
+from integrations.gen2_thin.assets import AssetDelivery, Assets, record_public_asset
 from integrations.gen2_thin.boundary import (
     DISK4,
     LOCAL,
@@ -798,6 +799,7 @@ def render_run_opening(
     has_fetch=False,
     has_paper=False,
     has_assets=False,
+    automatic_assets=False,
     has_prior_art=False,
     has_dr=False,
     dr_providers=HOST_DR_PROVIDERS,
@@ -849,6 +851,7 @@ def render_run_opening(
         has_fetch=has_fetch,
         has_paper=has_paper,
         has_assets=has_assets,
+        automatic_assets=automatic_assets,
         has_prior_art=has_prior_art,
         has_dr=has_dr,
         dr_providers=dr_providers,
@@ -1349,13 +1352,20 @@ def resolve_launch_controls(args, *, binding=None, task=None):
 
     asset_path = getattr(args, "asset_policy", None)
     assets = {}
+    auto_assets = None
+    kaggle_live = getattr(args, "task", None) == "kaggle" and args.mode == "live" and not is_research_line
     if asset_path is not None:
         try:
             asset_path = private_file(asset_path)
             assets = read_object(asset_path, "asset policy")
+            if kaggle_live:
+                auto_assets = automatic_rules(assets)
         except (OSError, ValueError) as exc:
             raise ValueError(f"asset_policy invalid: {asset_path}: {exc}") from None
 
+    asset_binding = {"enabled": asset_path is not None, "asset_policy_path": str(asset_path) if asset_path else None}
+    if auto_assets is not None:
+        asset_binding["automatic"] = True
     return {
         "startpoint": sp,
         "effective_tree_writeback": effective_tree_writeback,
@@ -1370,7 +1380,9 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         "public_research_allowed": public_research_allowed,
         "submission": sub_resolved,
         "post_run": post_run,
-        "asset_policy": {"enabled": asset_path is not None, "asset_policy_path": str(asset_path) if asset_path else None},
+        "asset_policy": asset_binding,
+        "asset_enabled": bool(kaggle_live and (auto_assets or assets.get("approved"))),
+        "automatic_asset_rules": auto_assets,
         "assets": assets,
     }
 
@@ -1520,9 +1532,15 @@ def judge_job(private, cid, stage):
             result = {"delivery_ready": True, "csv_schema_passed": True}
         else:
             check_deployment_parity(binding)
-            platform = kaggle_platform(private, config["platform"])
             lp_path = private / "LAUNCH_POLICY.json"
             lp_doc = read_object(lp_path, "launch policy") if lp_path.is_file() else None
+            delivery = None
+            if (lp_doc and lp_doc.get("mode") == "live" and lp_doc.get("line") in ("kaggle", "kaggle-live")
+                    and lp_doc.get("asset_policy", {}).get("automatic") is True):
+                run_state = read_object(private / "RUN.json", "run state")
+                delivery = AssetDelivery(Path(run_state["run_path"]), private, automatic_rules(lp_doc["assets"]),
+                                         run_state["research_end"], create=False)
+            platform = kaggle_platform(private, config["platform"], asset_delivery=delivery)
             eff_req_baseline = _resolve_type_c_require_baseline_sources(task.type_c, frozen_policy=lp_doc)
             prepared = platform.stage(
                 {"id": cid, "artifact_path": str(artifact), "artifact_sha": row["identity"]["sha256"],
@@ -1543,7 +1561,6 @@ j=$(rsi eval submit --artifact candidate --entry replay.py)
 id=$(jq -r .eval_id <<< "$j")
 rsi eval status "$id"
 rsi eval submit --artifact candidate --entry replay.py | jq -e '.deduplicated'
-rsi asset search whisper | jq -e '.matches > 0'
 rsi help --reason 'local fixture request' | jq -e '.state == "open"'
 rsi status | jq -e '.notes.exists'
 rsi eval wait "$id" | jq -e '.state == "scored" and .delivery.blackout_rows_checked > 0 and .delivery.probe_ok == true'
@@ -2820,6 +2837,9 @@ def _run_impl(args, *, stop_event: Event):
             args, budget_config, primary_model=model["model"], subagent_model=subagent_model, run_id=run.name,
         )
         controls = resolve_launch_controls(args, binding=binding)
+        asset_rules = controls["automatic_asset_rules"]
+        if asset_rules is not None and (binding is None or not is_shared_disk_path(run)):
+            raise ValueError("automatic assets require a live Kaggle run on shared disk4")
         sp_ctrl = controls["startpoint"]
         if binding is not None:
             _enforce_kaggle_greenfield_seed(sp_ctrl, binding)
@@ -2957,7 +2977,7 @@ def _run_impl(args, *, stop_event: Event):
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
         has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and Path(args.tree).is_file())
-        has_assets = bool(args.mode == "live")
+        has_assets = controls["asset_enabled"]
         has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
         gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
         gpu_borrow_allow_idle = bool(getattr(args, "gpu_borrow_allow_idle_serving", False))
@@ -2998,6 +3018,7 @@ def _run_impl(args, *, stop_event: Event):
                     has_fetch=has_fetch,
                     has_paper=has_paper,
                     has_assets=has_assets,
+                    automatic_assets=asset_rules is not None,
                     has_prior_art=has_prior_art,
                     has_dr=has_dr,
                     has_egress=has_egress,
@@ -3161,6 +3182,10 @@ def _run_impl(args, *, stop_event: Event):
             if t0.get("verified_lb") is None and t0_verified_lb is not None:
                 t0 = {**t0, "verified_lb": t0_verified_lb}
         bridge = None
+        platform = None
+        asset_delivery = asset_verifier = None
+        if asset_rules is not None:
+            asset_delivery = AssetDelivery(run, private, asset_rules, research_end)
         allow_test_account_final = False
         sub_ban_reason = _contract_forbids_platform_submission(
             binding.task if binding else None,
@@ -3178,6 +3203,7 @@ def _run_impl(args, *, stop_event: Event):
                 private,
                 config["platform"],
                 allow_main_account_explicit_ack=allow_main_ack,
+                asset_delivery=asset_delivery,
             )
             for acct in (ordered_accounts or [binding.task.accounts.selected_account]):
                 platform.resolved_owner(acct)
@@ -3216,8 +3242,26 @@ def _run_impl(args, *, stop_event: Event):
             alt_worker_token=alt_worker_token,
             warnings=alt_worker_warnings,
         )
-        assets = Assets(private, args.worker, policy["assets"])
-        for asset_id in policy.get("preload_assets", ()):
+        if asset_delivery is not None:
+            task = binding.task
+            acct = task.accounts.selected_account
+            type_c = task.type_c or {}
+            visibility = None
+            plat_cfg = config.get("platform", {})
+            if (task.type == "type_c" and task.accounts.accounts.get(acct) == "test" and acct != locked_main
+                    and all(plat_cfg.get(key) for key in ("platform_python", "research_host", "accounts_file"))):
+                reader = platform or kaggle_platform(private, plat_cfg, allowed_accounts=[acct])
+                visibility = lambda account, kind, ref, timeout: reader.asset_visibility(
+                    task.competition, account, kind, ref, timeout)
+            asset_verifier = PublicAssetVerifier(
+                policy["assets"], asset_rules, competition=task.competition, mounts=mounts,
+                approved_sources=type_c.get("approved_sources"), account=acct, visibility=visibility,
+                python=Path(task.env_root) / "bin/python", forbid_patterns=type_c.get("forbid_patterns") or (),
+            )
+            stack.callback(asset_verifier.close)
+        assets = Assets(private, args.worker, policy["assets"], enabled=has_assets,
+                        delivery=asset_delivery, verifier=asset_verifier)
+        for asset_id in policy.get("preload_assets", ()) if has_assets else ():
             assets.request(asset_id)
         search = (
             BoundedWebSearch(
@@ -3778,7 +3822,13 @@ def preflight_only(args, *, clock=time.time) -> dict:
     has_dr = bool(nr_ctrl["l3_dr"]["effective_enabled"])
     has_fetch = bool((nr_ctrl.get("fetch") or {}).get("enabled", False))
     has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
-    has_assets = bool(args.mode == "live")
+    has_assets = controls["asset_enabled"]
+    auto_assets = controls["automatic_asset_rules"] is not None
+    if auto_assets:
+        if args.run_dir is None or not is_shared_disk_path(args.run_dir):
+            errors.append("automatic assets require a live Kaggle run on shared disk4")
+        mounted_readonly.append({"container_path": "/assets", "host_path": "<run>/_asset_delivery/visible",
+                                 "kind": "shared_public_assets"})
     has_gpu_borrow = bool(args.mode == "live" and not getattr(args, "dry_run", False))
     preflight_sub_ban = _contract_forbids_platform_submission(
         task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
@@ -3952,6 +4002,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             has_fetch=has_fetch,
             has_paper=has_paper,
             has_assets=has_assets,
+            automatic_assets=auto_assets,
             has_prior_art=has_prior_art,
             has_dr=has_dr,
             has_egress=has_egress,

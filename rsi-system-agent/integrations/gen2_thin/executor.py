@@ -431,6 +431,7 @@ def opening(
     has_fetch=False,
     has_paper=False,
     has_assets=False,
+    automatic_assets=False,
     has_prior_art=False,
     has_dr=False,
     dr_providers=("chatgpt",),
@@ -573,7 +574,17 @@ def opening(
         instructions += "- `rsi fetch <url> [--max-chars 12000]` — 抓原文\n"
     if has_paper:
         instructions += '- `rsi paper --query "<q>" [--citations-of <id>] [--limit 8]` — 论文\n'
-    if has_assets:
+    if automatic_assets:
+        instructions += (
+            "- `rsi asset search <query>` 后可用 `rsi asset request <id> --source <固定版本 URL> "
+            "[--kaggle-ref <版本引用>]`。收到 `ready` 后可直接读回执里的只读路径，当前容器无需重启。"
+            "缺证可补来源后重试，或用非阻塞 help。\n"
+            "- Type C 请在 `kernel-metadata.json` 的 `rsi_asset_ids` 声明推理使用的原件。"
+            "原生引用写入相应 sources 并从 `/kaggle/input` 读取，Companion 原件位于 "
+            "`RSI_MID_ASSET_ROOT/<槽名>`。交付代码避免写死研究用的 `/assets/…` 路径。"
+            "`local_only` 原件仅供本轮研究。\n"
+        )
+    elif has_assets:
         instructions += "- `rsi asset search <query>` / `request <id>` — 公开资产\n"
     if has_prior_art:
         instructions += '- `python3 /inputs/tools/prior-art/prior_art_search.py --query "..." --json` — 先例库\n'

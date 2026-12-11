@@ -374,7 +374,11 @@ class Runner:
                 gid=gid,
                 image_profile=self.docker.image_profile,
                 public_mounts=self.mounts,
-                assets={t: Path(r["path"]) for t, r in self.host.assets.mounts().items()} if hasattr(self.host, "assets") else {},
+                assets=(
+                    {**{target: Path(row["path"]) for target, row in self.host.assets.mounts().items()},
+                     **({"/assets": visible} if (visible := getattr(self.host.assets, "visible", None)) else {})}
+                    if hasattr(self.host, "assets") else {}
+                ),
                 snapshot_sha=snap.get("host_git_sha"),
                 snapshot_path=snap.get("snapshot_path"),
                 best_candidate=best_candidate,
@@ -767,7 +771,7 @@ class Runner:
             self.host.lease = self.lease
             self.persist(lease=self.lease)
         approved = self.host.assets.mounts()
-        assets = {}
+        assets = self.host.assets.shared_mount(self.docker) if getattr(self.host.assets, "visible", None) else {}
         for target, row in approved.items():
             path = Path(row["path"])
             real = self.docker.read(("realpath", "-e", str(path)))
