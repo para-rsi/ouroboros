@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "e-agent"
+version = "0.1.0"
+description = "Minimal native E Agent (Evaluation Scientist) thin package with reverse isolation, dual triggers, and pre-reveal verification."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+e-agent = "e_agent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["e_agent*"]
