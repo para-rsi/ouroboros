@@ -643,6 +643,7 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
     expected = gen2_run.render_run_opening(
         rules=traffic_mod.task_briefing(args.judge_case.resolve()),
         deadline=fixed_now + args.seconds - args.seal_buffer,
+        started_at=fixed_now,
         has_tree=True,
         has_platform=False,
         artifact="candidate" if source.t0_artifact.is_dir() else source.t0_artifact.name,

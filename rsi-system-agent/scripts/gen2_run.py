@@ -293,26 +293,24 @@ def _normalize_locked_dr_provider(raw: str | None) -> str:
     )
 
 
+HOST_DR_PROVIDERS = (LOCKED_DR_PROVIDER, "chatgpt_pro")
+
+
 class _SingleProviderChatGPTDRProxy:
-    """Host-layer proxy enforcing single-channel chatgpt on DeepResearchManager without mutating read-only wheels."""
+    """Allow the two ChatGPT modes while preserving the locked online default."""
 
     def __init__(self, inner):
         self._inner = inner
 
-    def submit(self, *args, **kwargs):
-        provider = kwargs.get("provider")
-        if provider is None and len(args) >= 2:
-            provider = args[1]
+    def submit(self, topic, provider="auto"):
         norm = str(provider or "auto").strip().lower()
         if norm in ("", "auto", "chatgpt", "chatgpt_dr"):
-            if "provider" in kwargs or len(args) < 2:
-                kwargs["provider"] = LOCKED_DR_PROVIDER
-            else:
-                args = (args[0], LOCKED_DR_PROVIDER, *args[2:])
-            return self._inner.submit(*args, **kwargs)
-        raise ValueError(
-            f"dr_provider_locked_to_chatgpt: L3 DR strictly permits single-channel {LOCKED_DR_PROVIDER!r}, got {provider!r}"
-        )
+            norm = LOCKED_DR_PROVIDER
+        if norm not in HOST_DR_PROVIDERS:
+            raise ValueError(
+                f"dr_provider_locked_to_chatgpt: L3 DR permits chatgpt, chatgpt_dr and chatgpt_pro, got {provider!r}"
+            )
+        return self._inner.submit(topic, provider=norm)
 
     def __getattr__(self, name: str):
         return getattr(self._inner, name)
@@ -802,7 +800,7 @@ def render_run_opening(
     has_assets=False,
     has_prior_art=False,
     has_dr=False,
-    dr_providers=(LOCKED_DR_PROVIDER,),
+    dr_providers=HOST_DR_PROVIDERS,
     has_egress=False,
     egress_allow_public=False,
     goal_text=None,
@@ -815,9 +813,23 @@ def render_run_opening(
     eval_needs_test_pred=False,
     platform_policy=None,
     type_c=None,
+    task_round_id=None,
+    started_at=None,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
-    if type_c:
+    if task_round_id == "ntl-oot15-v2.1":
+        # The validation lock still binds the original rules. Launch policy supplies all platform authorization text.
+        rules = (
+            "## 赛题规则\n"
+            "- `name-that-llm` 是 18 类文本来源分类。主分为 `ba15_per_row`，"
+            "辅分为 `f1_18_per_row`，概率护栏为 `ll18_per_row`。\n"
+            "- `oof.csv` 须逐篇独立推理。盲测数据仅用于评测，"
+            "禁止跨样本耦合、用盲测数据训练、微调、校准或选择阈值。\n"
+            "- 同时交付 `test_pred.csv`。笔记本须在 Kaggle 双 T4 离线运行，输出 `submission.parquet`（列为 `id,model`）。\n"
+            "- 禁止探查或泄露宿主真值、私有路径、账号标识及凭据。"
+            "数据与文件细则见 `/inputs/ntl-oot15-v2-pack/DEV_BRIEF.md`。"
+        )
+    elif type_c:
         rules = rules.replace(str(STATE.parent), "the private Host state directory")
         if MAIN_ACCOUNT_NAME not in (platform_policy or {}).get("account_order", ()):
             rules = rules.replace(f" `{MAIN_ACCOUNT_NAME}`", "")
@@ -852,6 +864,7 @@ def render_run_opening(
         eval_needs_test_pred=eval_needs_test_pred,
         platform_policy=platform_policy,
         type_c_source_bytes=int(type_c.get("max_kernel_source_bytes", 950_000)) if type_c else None,
+        started_at=started_at,
     )
 
 
@@ -2697,6 +2710,29 @@ def resolve_worker(worker, *, contract, gpu, ledger=None, probe=None):
     return chosen
 
 
+def _build_pi(
+    args, model, *, resolved_vision, subagent_model, subagent_thinking, subagent_route,
+    alt_worker_route, extra_models=(), skills=(), extensions=(),
+):
+    return Pi(
+        model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
+        resolved_vision, skills=skills, thinking=args.thinking,
+        extra_models=extra_models, extensions=extensions,
+        subagent_model=subagent_model, subagent_thinking=subagent_thinking,
+        subagent_name=args.subagent_name,
+        subagent_api=subagent_route["api"] if subagent_route else None,
+        subagent_context_window=subagent_route["pricing"].context_window if subagent_route else None,
+        subagent_max_output_tokens=subagent_route["pricing"].max_output_tokens if subagent_route else None,
+        alt_worker_model=alt_worker_route["model"] if alt_worker_route else None,
+        alt_worker_name=alt_worker_route["name"] if alt_worker_route else "alt-worker",
+        alt_worker_api=alt_worker_route["api"] if alt_worker_route else None,
+        alt_worker_context_window=alt_worker_route["pricing"].context_window if alt_worker_route else None,
+        alt_worker_max_output_tokens=alt_worker_route["pricing"].max_output_tokens if alt_worker_route else None,
+        alt_worker_thinking=alt_worker_route["effort"] if alt_worker_route else None,
+        alt_worker_max_calls=alt_worker_route["max_calls_per_run"] if alt_worker_route else None,
+    )
+
+
 def run(args):
     gpu16_only()
     stop_event = Event()
@@ -2747,6 +2783,7 @@ def _run_impl(args, *, stop_event: Event):
         if existing and (existing["run_path"] != str(run) or existing["host"] != args.worker or existing["image_id"] != image_id):
             raise ValueError("resumed run ownership or image differs")
         (private / "host").mkdir(mode=0o700, exist_ok=True)
+        launch_started_at = time.time()
         config, mounts, source, entry, direction, ruler, research_end, submission_end, rules, budget_config, binding = setup(
             args, run, private, docker, existing=existing)
         if existing:
@@ -2911,22 +2948,11 @@ def _run_impl(args, *, stop_event: Event):
             mounts["/inputs/tools/prior-art"] = eff_prior_art_dir
         if ext_dir is not None:
             mounts["/inputs/pi-extensions"] = ext_dir
-        pi = Pi(
-            model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
-            resolved_vision, skills=container_skills, thinking=args.thinking,
-            extra_models=extra_models, extensions=extensions,
+        pi = _build_pi(
+            args, model, resolved_vision=resolved_vision,
             subagent_model=subagent_model, subagent_thinking=subagent_thinking,
-            subagent_name=args.subagent_name,
-            subagent_api=subagent_route["api"] if subagent_route else None,
-            subagent_context_window=subagent_route["pricing"].context_window if subagent_route else None,
-            subagent_max_output_tokens=subagent_route["pricing"].max_output_tokens if subagent_route else None,
-            alt_worker_model=alt_worker_route["model"] if alt_worker_route else None,
-            alt_worker_name=alt_worker_route["name"] if alt_worker_route else "alt-worker",
-            alt_worker_api=alt_worker_route["api"] if alt_worker_route else None,
-            alt_worker_context_window=alt_worker_route["pricing"].context_window if alt_worker_route else None,
-            alt_worker_max_output_tokens=alt_worker_route["pricing"].max_output_tokens if alt_worker_route else None,
-            alt_worker_thinking=alt_worker_route["effort"] if alt_worker_route else None,
-            alt_worker_max_calls=alt_worker_route["max_calls_per_run"] if alt_worker_route else None,
+            subagent_route=subagent_route, alt_worker_route=alt_worker_route,
+            extra_models=extra_models, skills=container_skills, extensions=extensions,
         )
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
@@ -2945,7 +2971,6 @@ def _run_impl(args, *, stop_event: Event):
         )
         eval_needs_oof = bool(binding is not None and binding.task.type in ("csv", "type_c"))
         eval_needs_test_pred = bool(binding is not None and binding.task.type in ("csv", "type_c"))
-        dr_providers = (_normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider")),)
         allow_test_account_final_cfg = bool((config.get("platform") or {}).get("allow_test_account_final", False))
         opening_accounts = list(sub_ctrl["accounts"]) if has_platform else []
         platform_policy = _build_platform_policy(
@@ -2975,7 +3000,6 @@ def _run_impl(args, *, stop_event: Event):
                     has_assets=has_assets,
                     has_prior_art=has_prior_art,
                     has_dr=has_dr,
-                    dr_providers=dr_providers,
                     has_egress=has_egress,
                     egress_allow_public=egress_allow_public,
                     goal_text=goal_text,
@@ -2988,6 +3012,8 @@ def _run_impl(args, *, stop_event: Event):
                     eval_needs_test_pred=eval_needs_test_pred,
                     platform_policy=platform_policy,
                     type_c=binding.task.type_c if binding else None,
+                    task_round_id=binding.task.round_id if binding else None,
+                    started_at=launch_started_at,
                 ),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
@@ -3760,12 +3786,22 @@ def preflight_only(args, *, clock=time.time) -> dict:
     has_platform = bool((binding is not None or task is not None) and sub_ctrl["effective_enabled"] and preflight_sub_ban is None)
     eval_needs_oof = bool(task is not None and task.type in ("csv", "type_c"))
     eval_needs_test_pred = bool(task is not None and task.type in ("csv", "type_c"))
-    dr_providers = (_normalize_locked_dr_provider(nr_ctrl["l3_dr"].get("default_provider")),)
     alt_worker_info = (
         (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
         if alt_worker_route is not None
         else None
     )
+    agent_cards_preview = {}
+    if not is_resume and model_doc and (subagent_model or alt_worker_route is not None):
+        try:
+            pi = _build_pi(
+                args, model_doc, resolved_vision=resolved_vision,
+                subagent_model=subagent_model, subagent_thinking=subagent_thinking,
+                subagent_route=subagent_route, alt_worker_route=alt_worker_route,
+            )
+            agent_cards_preview = pi.render_agent_profiles(goal_text=goal_text, rules_summary=rules)
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"Pi agent profiles invalid: {exc}")
 
     # Readonly files manifest
     mounted_readonly.append({"container_path": "/inputs/gen2/OPENING.md", "host_path": "<generated>", "kind": "opening"})
@@ -3773,9 +3809,14 @@ def preflight_only(args, *, clock=time.time) -> dict:
         mounted_readonly.append({"container_path": "/inputs/gen2/GM_MEMO.md", "host_path": "<generated>", "kind": "gm_memo"})
     mounted_readonly.append({"container_path": "/inputs/gen2/models.json", "host_path": "<generated>", "kind": "pi_config"})
     mounted_readonly.append({"container_path": "/inputs/gen2/settings.json", "host_path": "<generated>", "kind": "pi_config"})
+    agent_files = []
+    if subagent_model:
+        agent_files.append(f"{args.subagent_name}.md")
     if alt_worker_route is not None:
+        agent_files.append(f"{alt_worker_route['name']}.md")
+    for filename in agent_files:
         mounted_readonly.append({
-            "container_path": f"/inputs/gen2/agents/{alt_worker_route['name']}.md",
+            "container_path": f"/inputs/gen2/agents/{filename}",
             "host_path": "<generated>",
             "kind": "agent_card",
         })
@@ -3913,7 +3954,6 @@ def preflight_only(args, *, clock=time.time) -> dict:
             has_assets=has_assets,
             has_prior_art=has_prior_art,
             has_dr=has_dr,
-            dr_providers=dr_providers,
             has_egress=has_egress,
             egress_allow_public=egress_allow_public,
             goal_text=goal_text,
@@ -3926,6 +3966,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
             eval_needs_test_pred=eval_needs_test_pred,
             platform_policy=preflight_platform_policy,
             type_c=task.type_c if task else None,
+            task_round_id=task.round_id if task else None,
+            started_at=now,
         )
 
     return redact_policy_for_output({
@@ -3938,6 +3980,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
         "resolved_policy": resolved_policy,
         "mounted_readonly_files": mounted_readonly,
         "opening_md_preview": opening_preview,
+        "agent_cards_preview": agent_cards_preview,
     })
 
 

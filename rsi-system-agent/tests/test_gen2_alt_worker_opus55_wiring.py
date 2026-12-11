@@ -181,6 +181,7 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
         "--worker", "gpu16",
         "--auth-mode", "subscription",
         "--model-budget", str(budget_file),
+        "--subagent-model", "phanrouter-PR-O-6.2-sol",
         "--subagent-upstream", "gateway",
         "--subagent-gateway-env", str(gw_env),
         "--rules", str(rules_file),
@@ -214,14 +215,24 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
     pub.mkdir()
     pi = Pi(
         "gpt-6.2-astra", "openai-responses", 200000, 8192, False,
+        subagent_model="phanrouter-PR-O-6.2-sol",
         alt_worker_model="claude-opus-5-5",
         alt_worker_name="alt-worker",
         alt_worker_api="anthropic-messages",
         alt_worker_max_calls=3,
     )
-    pi.configure(pub, pf_on["opening_md_preview"])
+    pi.configure(
+        pub, pf_on["opening_md_preview"],
+        rules_summary=gen2_run.traffic.task_briefing(args_on.judge_case.resolve()),
+    )
     alt_md = (pub / "agents" / "alt-worker.md").read_text(encoding="utf-8")
     assert "claude-opus-5-5" in alt_md
+    assert pf_on["agent_cards_preview"] == {
+        path.name: path.read_text(encoding="utf-8") for path in (pub / "agents").glob("*.md")
+    }
+    assert set(pf_on["agent_cards_preview"]) == {"sol-worker.md", "alt-worker.md"}
+    assert "sk-test-subagent" not in json.dumps(pf_on)
+    assert not Path(args_on.run_dir).exists() and not Path(args_on.state_root).exists()
     assert "claude-opus-5-5" in pi.configured_models()
     assert all("agy" not in m.lower() for m in pi.configured_models())
 
@@ -233,6 +244,7 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
     assert rp_off["alt_worker"]["enabled"] is False
     assert rp_off["adapters"]["alt_worker"] == "Disabled"
     assert "claude-opus-5-5" not in rp_off["allowed_models"]
+    assert set(pf_off["agent_cards_preview"]) == {"sol-worker.md"}
     assert rp_off["non_terminal_4xx_isolated_routes"] == []
     assert rp_off["retry_policy"]["non_terminal_4xx_isolated_routes"] == []
     assert not any(

@@ -1,9 +1,11 @@
 """Native Pi 1.8.0 configuration shared by the Docker box and Host relay."""
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import re
+import time
 
 from ._host import identifier, write_object
 
@@ -74,248 +76,40 @@ def _normalize_goal_heading(goal_text: str | None) -> str:
     return stripped
 
 
-def _first_goal_sentence(goal_text: str | None, max_chars: int = 72) -> str:
-    raw = (goal_text or DEFAULT_GOAL_TEXT).strip()
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    body = " ".join(lines).strip()
-    sentence = body
-    for sep in ("。", ".", "\n"):
-        idx = body.find(sep)
-        if idx != -1:
-            sentence = body[: idx + 1].strip()
-            break
+def _first_goal_sentence(goal_text: str | None) -> str:
+    default = DEFAULT_GOAL_TEXT.split("\n\n", 1)[1].split("。", 1)[0] + "。"
+    lines = (line.strip() for line in (goal_text or "").splitlines())
+    body = " ".join(line for line in lines if line and not line.startswith("#"))
+    sentence = re.split(r"(?<=[。！？])|(?<=[.!?])\s+", body, maxsplit=1)[0]
     sentence = re.sub(r"^[>*\-\d.\s]+", "", sentence).replace("**", "").replace("`", "").strip()
-    if len(sentence) > max_chars:
-        sentence = _trim_at_boundary(sentence, max_chars)
-    return sentence or "在赛规、时间与预算内，争取最大的真实评分提升，并在未见任务上复现。"
+    if not sentence or len(sentence) > 72 or _PRIVATE_OR_TRUNCATED_GOAL_RE.search(sentence):
+        return default
+    return sentence if sentence.endswith(("。", "！", "？", ".", "!", "?")) else sentence + "。"
 
 
-_CRITICAL_REDLINE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "nist",
-        re.compile(r"(?:zero[- ]?nist|no[- ]?nist|零\s*nist|nist\s*(?:14|17|20|23|24)|gnps[- ]?nist|extlib_nist_clean)", re.IGNORECASE),
-    ),
-    (
-        "leakage",
-        re.compile(r"(?:zero\s+in[- ]?sample|full[- ]?train\s+leakage|no\s+leakage|in[- ]?sample\s*/\s*full[- ]?train|leakage|零泄露|禁泄露|严禁泄露)", re.IGNORECASE),
-    ),
-    (
-        "truth_isolation",
-        re.compile(r"(?:hidden\s+(?:evaluation\s+)?truth|ground_truth|host_truth|strictly\s+off[- ]?limits|private\s+state|off[- ]?limits|隐藏真值|严禁访问)", re.IGNORECASE),
-    ),
-    (
-        "single_passage_or_validity",
-        re.compile(r"(?:pure\s+single[- ]?passage|single[- ]?passage|zero\s+phase\s+errors?|status\s*==\s*[\"']pass[\"'])", re.IGNORECASE),
-    ),
-    (
-        "forbidden",
-        re.compile(r"(?:strictly\s+forbidden|forbidden|prohibited|must\s+(?:not|never)|never\s+(?:use|leak|touch|submit|reference|inspect|access))", re.IGNORECASE),
-    ),
+_PRIVATE_OR_TRUNCATED_GOAL_RE = re.compile(r"zhitaoz|kaggle-pool|/home/|/mnt/|\.local/state|…|\.\.\.", re.IGNORECASE)
+_WORKER_ISOLATION_RULE = "隔离：禁止探查或泄露隐藏真值、宿主私有路径、账号标识及凭据。保留只读输入。"
+_WORKER_REDLINES = (
+    (r"zero[- ]?nist|no[- ]?nist|零\s*nist|gnps[- ]nist", "谱库（Zero NIST）：禁止使用 NIST 或其衍生谱图、标签及权重。"),
+    (r"single[- ](?:doc|passage)|\bper_row\b|纯单篇", "单篇评测：逐篇独立推理，禁止跨样本耦合。"),
+    (r"leakage|零泄[露漏]|\boot\b|禁止.*盲测", "评测隔离：禁止在评测样本上训练、拟合校准或选择阈值。"),
+    (r"zero\s+phase\s+errors?|status\s*==\s*[\"']pass[\"']", "量子交付：三条赛道均须通过验证（PASS），相位误差为零。"),
+    (r"enable_internet\s*[:=]\s*false|offline|离线", "离线交付：竞赛产物须在离线环境运行。"),
 )
-_CRITICAL_REDLINE_RE = re.compile(
-    r"(?:zero[- ]?nist|no[- ]?nist|零\s*nist|nist\s*(?:14|17|20|23|24)|gnps[- ]?nist|extlib_nist_clean|"
-    r"zero\s+in[- ]?sample|full[- ]?train\s+leakage|no\s+leakage|leakage|"
-    r"pure\s+single[- ]?passage|single[- ]?passage|"
-    r"hidden\s+(?:evaluation\s+)?truth|ground_truth|host_truth|strictly\s+off[- ]?limits|private\s+state|off[- ]?limits|"
-    r"zero\s+phase\s+errors?|strictly\s+forbidden|forbidden|prohibited|"
-    r"禁泄露|严禁泄露|严禁访问|隐藏真值|零泄露)",
-    re.IGNORECASE,
-)
-_REDLINE_RULE_RE = re.compile(
-    r"(?:must\s+(?:not|never)|do\s+not\s+(?:use|rely|attempt|evaluate|stuff|inspect|overwrite|reference|access|mix|submit)|"
-    r"never\s+(?:use|leak|touch|submit|reference|inspect|access|overwrite|re-subtract)|"
-    r"严禁|禁止|不得|红线|硬性)",
-    re.IGNORECASE,
-)
-_SECONDARY_RULE_RE = re.compile(
-    r"(?:enable_internet\s*[:=]\s*false|offline\s+(?:only|kaggle\s+notebook|inference|gpu)|"
-    r"status\s*==\s*[\"']pass[\"']|reproducible\s+python|required\s+members|submission\.zip|"
-    r"direct\s+upload|cutoff|交付|mrr@|submission)",
-    re.IGNORECASE,
-)
-_METADATA_LINE_RE = re.compile(
-    r"^(?:competition|比赛|赛题|baseline\s+anchor|基线锚点|objective|目标)\s*(?:\([^)]*\))?\s*[:：]",
-    re.IGNORECASE,
-)
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；])|(?<=[.!?;])\s+")
-
-
-def _is_section_header_line(raw: str) -> bool:
-    stripped = raw.strip()
-    if not stripped or stripped.startswith("#"):
-        return True
-    cleaned = re.sub(r"^[>*\-\d.\s]+", "", stripped).replace("**", "").replace("__", "").replace("`", "").strip()
-    return cleaned.endswith(":") or cleaned.endswith("：")
-
-
-def _clean_rule_line(raw: str) -> str:
-    stripped = raw.strip()
-    if not stripped or stripped.startswith("#"):
-        return ""
-    clean = re.sub(r"^[>*\-\d.\s]+", "", stripped).strip()
-    clean = clean.replace("**", "").replace("__", "").replace("`", "")
-    clean = re.sub(r"\s+", " ", clean).strip(" -:：")
-    return clean
-
-
-def _split_rule_clauses(clean: str) -> list[str]:
-    if not clean:
-        return []
-    parts = [p.strip(" -:：;；") for p in _SENTENCE_SPLIT_RE.split(clean) if p and p.strip(" -:：;；")]
-    expanded: list[str] = []
-    for part in parts or [clean]:
-        # Split compound "X with zero in-sample / full-train leakage and ..." clauses so each redline fits cleanly
-        if len(part) > 100 and re.search(r"\bwith\s+zero\s+", part, re.IGNORECASE):
-            m = re.search(r"\s+with\s+(zero\s+[^.;]+)", part, re.IGNORECASE)
-            if m:
-                head = part[: m.start()].strip(" ,;:-")
-                tail = m.group(1).strip(" ,;:-")
-                if head:
-                    expanded.append(head)
-                if tail:
-                    expanded.append(tail)
-                continue
-        expanded.append(part)
-    return expanded
-
-
-def _condense_rule_clause(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    # Strip parenthetical citations/examples only when they don't carry the critical redline itself
-    condensed = re.sub(r"\s*\((?![^)]*(?:zero[- ]?nist|nist|leak|single[- ]?passage|pass|truth|off[- ]?limits|禁止|严禁))[^)]{1,140}\)", "", text, flags=re.IGNORECASE)
-    condensed = re.sub(r"\s*（(?![^）]*(?:nist|泄露|真值|禁止|严禁))[^）]{1,140}）", "", condensed, flags=re.IGNORECASE)
-    condensed = re.sub(r"\s+", " ", condensed).strip(" -:：;；")
-    if len(condensed) <= limit:
-        return condensed
-    # If a critical redline match appears beyond the prefix window, center on the clause containing the match
-    m = _CRITICAL_REDLINE_RE.search(condensed) or _REDLINE_RULE_RE.search(condensed)
-    if m and m.end() > limit - 4:
-        start = 0
-        for sep in (";", "；", ",", "，", ":", "："):
-            pos = condensed.rfind(sep, 0, m.start())
-            if pos != -1 and pos + 1 > start:
-                start = pos + 1
-        focused = condensed[start:].strip(" -:：;；,，")
-        if focused:
-            condensed = focused
-    return _trim_at_boundary(condensed, limit)
-
-
-def _trim_at_boundary(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    if limit <= 1:
-        return "…"[:limit]
-    cut = text[: limit - 1]
-    min_keep = max(12, int((limit - 1) * 0.55))
-    boundary = -1
-    for sep in ("；", "。", "，", ";", ",", " ", "、", "：", ":"):
-        pos = cut.rfind(sep)
-        if pos >= min_keep and pos > boundary:
-            boundary = pos
-    if boundary >= min_keep:
-        cut = cut[:boundary]
-    else:
-        if cut and text[len(cut) : len(cut) + 1].isascii() and text[len(cut) : len(cut) + 1].isalnum():
-            ws = cut.rfind(" ")
-            if ws >= 8:
-                cut = cut[:ws]
-    return cut.rstrip("；;，,。.:：- (（") + "…"
 
 
 def _compact_rules_summary(rules_text: str | None, max_chars: int = 240) -> str:
-    if not rules_text or not str(rules_text).strip():
-        return "严守赛规、数据/模型许可与评测隔离，禁泄露测试集或改写只读输入。"
-    bucket_hits: dict[str, list[str]] = {name: [] for name, _ in _CRITICAL_REDLINE_BUCKETS}
-    tier1: list[str] = []
-    tier2: list[str] = []
-    fallback: list[str] = []
-    seen: set[str] = set()
-    for raw in str(rules_text).splitlines():
-        if _is_section_header_line(raw):
-            continue
-        clean = _clean_rule_line(raw)
-        if not clean:
-            continue
-        is_meta = bool(_METADATA_LINE_RE.match(clean))
-        clauses = [clean] if is_meta else _split_rule_clauses(clean)
-        for clause in clauses:
-            if not clause or clause in seen:
-                continue
-            seen.add(clause)
-            matched_bucket = None
-            for bname, bre in _CRITICAL_REDLINE_BUCKETS:
-                if bre.search(clause):
-                    matched_bucket = bname
-                    break
-            if matched_bucket is not None:
-                bucket_hits[matched_bucket].append(clause)
-            elif _REDLINE_RULE_RE.search(clause):
-                tier1.append(clause)
-            elif not is_meta and _SECONDARY_RULE_RE.search(clause):
-                tier2.append(clause)
-            else:
-                fallback.append(clause)
-
-    # Prefer explicit prohibitions / concise clauses within each critical bucket, and interleave one per bucket first
-    # so every distinct redline category (e.g. Zero-NIST, leakage, hidden truth, single-passage) gets space!
-    tier0_primary: list[str] = []
-    tier0_rest: list[str] = []
-    _ZERO_NIST_RE = re.compile(r"(?:zero[- ]?nist|no[- ]?nist|零\s*nist)", re.IGNORECASE)
-    for bname, items in bucket_hits.items():
-        if not items:
-            continue
-        items_sorted = sorted(
-            items,
-            key=lambda c: (
-                0 if (bname == "nist" and _ZERO_NIST_RE.search(c) and (_REDLINE_RULE_RE.search(c) or re.search(r"(?:strictly\s+forbidden|forbidden|prohibited)", c, re.IGNORECASE))) else 1,
-                0 if (_REDLINE_RULE_RE.search(c) or re.search(r"(?:strictly\s+forbidden|forbidden|prohibited)", c, re.IGNORECASE)) else 1,
-                len(c),
-            ),
-        )
-        tier0_primary.append(items_sorted[0])
-        tier0_rest.extend(items_sorted[1:])
-
-    ordered = tier0_primary + tier1 + tier0_rest + tier2 + fallback
-    if not ordered:
-        for raw in str(rules_text).splitlines():
-            clean = re.sub(r"^[#>*\-\d.\s]+", "", raw).strip().replace("**", "").replace("`", "")
-            if clean:
-                ordered.append(clean)
-
-    # Anti-starvation per-item cap when multiple distinct redlines exist so one verbose line never eats the whole budget
-    distinct_redlines = len(tier0_primary) + (1 if tier1 and not tier0_primary else 0)
-    redline_count = max(distinct_redlines, len(tier0_primary) + len(tier1))
-    per_item_cap = (
-        max(48, min(95, max_chars // max(2, min(distinct_redlines or redline_count, 4))))
-        if redline_count >= 2
-        else max_chars
-    )
-
-    lines: list[str] = []
-    for item in ordered:
-        used = len("；".join(lines)) + (1 if lines else 0)
-        remaining = max_chars - used
-        if remaining < 20:
-            break
-        is_redline = bool(_CRITICAL_REDLINE_RE.search(item) or _REDLINE_RULE_RE.search(item))
-        item_budget = min(remaining, per_item_cap) if is_redline else remaining
-        fitted = _condense_rule_clause(item, item_budget) if len(item) > item_budget else item
-        if not fitted:
-            continue
-        candidate = "；".join([*lines, fitted])
-        if len(candidate) <= max_chars:
-            lines.append(fitted)
-        elif not lines:
-            lines.append(_condense_rule_clause(item, max_chars))
-            break
-        elif is_redline and remaining >= 24:
-            lines.append(_condense_rule_clause(item, remaining))
-    joined = "；".join(lines)
-    if len(joined) > max_chars:
-        joined = _trim_at_boundary(joined, max_chars)
-    return joined
+    """Select complete, predefined redlines without quoting task text."""
+    rules = [_WORKER_ISOLATION_RULE]
+    rules.extend(summary for pattern, summary in _WORKER_REDLINES if re.search(pattern, rules_text or "", re.IGNORECASE))
+    lines = []
+    for rule in rules:
+        bullet = f"- {rule}"
+        length = len(bullet) + (1 if lines else 0)
+        if length <= max_chars:
+            max_chars -= length
+            lines.append(bullet)
+    return "\n".join(lines)
 
 
 def build_subagent_short_card(
@@ -325,19 +119,16 @@ def build_subagent_short_card(
     alt_worker_name: str = "alt-worker",
     max_chars: int = 400,
 ) -> str:
-    """Build a self-contained <=400-char discipline card for subagents launched with --no-skills."""
-    goal_first = _first_goal_sentence(goal_text)
-    verify_line = "比较与验证口径：同起点同口径配对验证，以真实命令输出、文件路径与实测指标为准，未测不宣称。"
-    bound_line = f"派工边界：仅执行主控委派任务，禁外部提交或调用 {alt_worker_name}；受阻时如实回报证据。"
-    fixed_len = len(f"目标：{goal_first}\n核心红线：\n{verify_line}\n{bound_line}")
-    rule_budget = max(64, max_chars - fixed_len)
-    redlines = _compact_rules_summary(rules_summary, max_chars=rule_budget)
-    card = f"目标：{goal_first}\n核心红线：{redlines}\n{verify_line}\n{bound_line}"
-    if len(card) > max_chars:
-        shorter_limit = max(24, rule_budget - (len(card) - max_chars) - 2)
-        redlines = _compact_rules_summary(rules_summary, max_chars=shorter_limit)
-        card = f"目标：{goal_first}\n核心红线：{redlines}\n{verify_line}\n{bound_line}"
-    return card[:max_chars]
+    """Build a self-contained discipline card for subagents launched with --no-skills."""
+    goal = f"目标：{_first_goal_sentence(goal_text)}"
+    checks = "验证：同起点同口径配对验证，用真实命令输出、文件路径与实测指标说明结果。"
+    scope = f"派工：仅执行主控委派。禁止线上提交与调用 {alt_worker_name}。受阻时回报证据。"
+    rules_ref = "完整规则见 `/inputs/gen2/OPENING.md`。"
+    fixed = f"{goal}\n核心红线：\n{checks}\n{scope}\n{rules_ref}"
+    redlines = _compact_rules_summary(rules_summary, max_chars=max_chars - len(fixed) - 1)
+    if redlines:
+        return f"{goal}\n核心红线：\n{redlines}\n{checks}\n{scope}\n{rules_ref}"
+    return rules_ref if len(rules_ref) <= max_chars else ""
 
 
 @dataclass(frozen=True)
@@ -492,9 +283,19 @@ class Pi:
             "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": models}}})
         write_object(public / "settings.json", {"compaction": self.compaction_settings()})
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
-        if self.subagent_model or self.alt_worker_model:
+        profiles = self.render_agent_profiles(goal_text=goal_text, rules_summary=rules_summary)
+        if profiles:
             agents_dir = public / "agents"
             agents_dir.mkdir(mode=0o755, exist_ok=True)
+            for filename, profile in profiles.items():
+                target = agents_dir / filename
+                if target.exists():
+                    target.chmod(0o644)
+                target.write_text(profile, encoding="utf-8")
+                target.chmod(0o444)
+
+    def render_agent_profiles(self, *, goal_text: str | None = None, rules_summary: str | None = None) -> dict[str, str]:
+        profiles = {}
         if self.subagent_model:
             sub_api = self.model_api(self.subagent_model)
             sub_think = self.subagent_thinking or self.thinking
@@ -506,7 +307,7 @@ class Pi:
                 rules_summary=rules_summary,
                 alt_worker_name=self.alt_worker_name,
             )
-            profile = (
+            profiles[f"{self.subagent_name}.md"] = (
                 "---\n"
                 f"name: {self.subagent_name}\n"
                 f"description: 通用编码、EDA 与实验执行子代理（绑定 {self.subagent_model}，共享 /work、/scratch、GPU 与 Host CLI）\n"
@@ -516,19 +317,13 @@ class Pi:
                 f"{short_card}\n\n"
                 "工作区：`/work`、`/scratch`、`/inputs`、`/development`（Host CLI：`rsi`）。\n"
             )
-            agent_file = agents_dir / f"{self.subagent_name}.md"
-            if agent_file.exists():
-                agent_file.chmod(0o644)
-            agent_file.write_text(profile, encoding="utf-8")
-            agent_file.chmod(0o444)
         if self.alt_worker_model:
-            alt_api = self.model_api(self.alt_worker_model)
             alt_think = self.alt_worker_thinking or "high"
             alt_spec = f"gen2/{self.alt_worker_model}"
             if alt_think and alt_think != "off":
                 alt_spec = f"{alt_spec}:{alt_think}"
             cap_note = f"{self.alt_worker_max_calls}" if self.alt_worker_max_calls else "3"
-            alt_profile = (
+            profiles[f"{self.alt_worker_name}.md"] = (
                 "---\n"
                 f"name: {self.alt_worker_name}\n"
                 f"description: Director 专属异构专家顾问（绑定 {self.alt_worker_model}，单场硬上限 {cap_note} 次；仅限选方向、破局构想或关键挑刺）\n"
@@ -538,14 +333,12 @@ class Pi:
                 "---\n\n"
                 f"你是 Director 专属限次异构智囊（`{self.alt_worker_model}`，单场硬上限 {cap_note} 次，仅主控可调用）。\n"
                 "适用范围：**仅用于「选方向、破局构想或关键挑刺」**；严禁用于高频写代码、批量调参或常规工程执行。\n"
-                "输出要求：直接基于 `/work/NOTES.md`、`/work/FALSIFIED.md`、数据与日志给出可证伪的高杠杆判断、盲区质疑或机制级替代方案，附具体证据路径与验证判据。\n"
+                "默认基于 `/work/NOTES.md`、`/work/FALSIFIED.md`、数据与日志给出可证伪的高杠杆判断、盲区质疑或机制级替代方案。"
+                "若主控明确发起盲问，则仅基于题面、数据与评测口径独立推导，不依赖现役方案。"
+                "请附具体证据路径与验证判据。\n"
                 "工作区：`/work`、`/scratch`、`/inputs`、`/development`（只读）。\n"
             )
-            alt_file = agents_dir / f"{self.alt_worker_name}.md"
-            if alt_file.exists():
-                alt_file.chmod(0o644)
-            alt_file.write_text(alt_profile, encoding="utf-8")
-            alt_file.chmod(0o444)
+        return profiles
 
     def argv(self, session, *, resume=False, session_file=None, prompt=None, session_dir="/work/.pi/sessions", tools=None):
         cmd = ["pi", "--offline", "--no-mcp", "--no-extensions"]
@@ -653,6 +446,7 @@ def opening(
     eval_needs_test_pred=False,
     platform_policy=None,
     type_c_source_bytes=None,
+    started_at=None,
 ):
     del has_gm_memo  # Retired in v3: superseded by Chinese Skills 2.0
     if early_finish not in ("allow", "deny"):
@@ -680,11 +474,19 @@ def opening(
     norm_goal = _normalize_goal_heading(goal_text)
     goal_prefix = f"{norm_goal}\n\n" if norm_goal else ""
     rendered_rules = rules if mid_allowed else _sanitize_rules_for_disabled_platform(rules)
+    seconds = max(0, round(deadline - (time.time() if started_at is None else started_at)))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    duration = f"{minutes} 分 {seconds} 秒"
+    if hours:
+        duration = f"{hours} 小时 {duration}"
+    deadline_epoch = round(deadline)
+    deadline_utc = datetime.fromtimestamp(deadline_epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     instructions = (
         f"{goal_prefix}"
         f"{rendered_rules}\n\n"
         "## 会话契约\n"
-        f"- 截止：Unix `{deadline:.0f}` UTC（`rsi status` 查剩余）。\n"
+        f"- 研究截止于 {deadline_utc}（研究时长 {duration}，Unix `{deadline_epoch}`，剩余时间见 `rsi status`）。\n"
         f"{exit_clause}"
         f"- 起点：`/work/{artifact}`（`{entry}`）；维护 `/work/NOTES.md`、`/work/FALSIFIED.md`。\n"
         "- 请用中文撰写 `/work/NOTES.md`、`/work/FALSIFIED.md`、候选 `--note`、实验总结与求助说明（代码、路径、CLI、eval ID 与表格 ASCII `|` 保持原样，eval ID 前后留空格）。\n"
@@ -737,9 +539,6 @@ def opening(
             "获准发起平台提交时，Host 自动创建并挂载同账号的私有伴随数据集。\n"
             "- 本地分阶段烟测和 Kaggle 均通过 `RSI_MID_ASSET_ROOT` 暴露资产根，"
             "并在当前工作目录映射伴随文件。\n"
-            "- 本地分阶段烟测核验映射与文件可读性，并映射读取 Safetensors 数据。\n"
-            "- GPU16 合成验收覆盖本地 1 MiB、100 MiB 和 1 GiB。"
-            "线上私有数据集实测约 2 MiB 与 100 MiB，后者创建回包用时约 90 秒。\n"
         )
 
     eval_cmd = f"rsi eval submit --artifact {artifact} --entry {entry}"
@@ -782,6 +581,13 @@ def opening(
         dr_prov_list = _normalize_dr_providers(dr_providers)
         dr_flag = f"[--provider {dr_prov_list[0]}]" if len(dr_prov_list) == 1 else f"[--provider auto|{'|'.join(dr_prov_list)}]"
         instructions += f'- `rsi dr submit "<topic>" {dr_flag}` / `status <id>` / `list` — 深度调研（`/inputs/gen2/dr/`）\n'
+        if "chatgpt_pro" in dr_prov_list:
+            if "chatgpt" in dr_prov_list:
+                instructions += "  - `--provider chatgpt` 用于联网深度调研，默认采用此模式。\n"
+            instructions += (
+                "  - `--provider chatgpt_pro` 用于零上下文纯长思考，不联网。"
+                "破平台期仅附题面、数据与评测口径，勿附旧方案。\n"
+            )
     if alt_worker_info:
         alt_name, alt_model, alt_max_calls = alt_worker_info
         instructions += f'- `subagent_start(agent="{alt_name}", task="...")` — 异构顾问（`{alt_model}`，限 {alt_max_calls} 次，详 `agents/{alt_name}.md`）\n'

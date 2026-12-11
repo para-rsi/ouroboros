@@ -39,7 +39,7 @@ from integrations.gen2_thin.model_relay import (
 from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.service import Host, HostSocket
 from integrations.gen2_thin.trajectory import assemble_trajectory
-from scripts.gen2_run import fixture_budget
+from scripts.gen2_run import _SingleProviderChatGPTDRProxy, fixture_budget
 
 
 @contextmanager
@@ -680,6 +680,39 @@ def test_dr_near_deadline_guard_and_replay_403(tmp_path):
         assert r_res["ok"] is False and r_res["error_code"] == "dr_disabled_in_replay" and r_res["http_status"] == 403
 
 
+def test_kaggle_host_accepts_only_chatgpt_modes(tmp_path):
+    behavior = tmp_path / "behavior.json"
+    behavior.write_text("{}", encoding="utf-8")
+    web_research = _write_scripted_web_research(tmp_path / "mock-wr", behavior)
+    host, run, private = _make_host(tmp_path / "host")
+    with _mock_health_server({}) as (health_url, health):
+        dr = DeepResearchManager(
+            run, private, live=True, web_research_bin=web_research,
+            max_per_run=4, gateway_health_url=health_url,
+        )
+        host.dr = _SingleProviderChatGPTDRProxy(dr)
+        try:
+            topic = "仅按题面独立推导"
+            for provider in ("both", "gemini", "gemini_dr", "unknown"):
+                code, res = host.http_dispatch("POST", "/v1/dr/submit", {"topic": topic, "provider": provider})
+                assert code == 400
+                assert "dr_provider_locked_to_chatgpt" in res["message"]
+            assert health.get("hits", 0) == 0
+            assert dr.list_jobs()["quota"]["run_used"] == 0
+
+            for provider in ("chatgpt_pro", "auto", "chatgpt", "chatgpt_dr"):
+                expected = provider if provider == "chatgpt_pro" else "chatgpt_dr"
+                code, res = host.http_dispatch("POST", "/v1/dr/submit", {"topic": topic, "provider": provider})
+                assert code == 200 and res["providers"] == [expected]
+                dr.wait_all(timeout=5)
+                status = dr.status(res["job_id"])
+                assert status["status"] == "done"
+                report = run / Path(status["report_path"]).relative_to("/inputs/gen2")
+                assert report.read_text(encoding="utf-8") == f"# Report ({expected})\nTopic: {topic}\n"
+        finally:
+            dr.close()
+
+
 def test_cli_dr_accepts_both_provider_and_gen2_run_dr_defaults(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     cli_path = repo / "integrations/gen2_thin/cli.py"
@@ -689,6 +722,7 @@ def test_cli_dr_accepts_both_provider_and_gen2_run_dr_defaults(tmp_path):
     )
     assert proc.returncode == 0
     assert "both" in proc.stdout
+    assert "chatgpt_pro" in proc.stdout
 
     # Verify default DR manager limits (10/run, 50/day, 2400s timeout, 600s min remaining)
     now = 1_800_000_000.0

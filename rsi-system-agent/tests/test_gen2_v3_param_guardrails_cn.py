@@ -202,9 +202,11 @@ def test_agent_profiles_cn_headers_and_no_gm_memo(tmp_path):
     assert "Workspace:" not in sol_md
     assert "description: Director 专属异构专家顾问" in alt_md
     assert "工作区：`/work`、`/scratch`、`/inputs`、`/development`（只读）。" in alt_md
+    assert "默认基于 `/work/NOTES.md`、`/work/FALSIFIED.md`、数据与日志给出可证伪的高杠杆判断" in alt_md
+    assert "若主控明确发起盲问，则仅基于题面、数据与评测口径独立推导，不依赖现役方案。" in alt_md
 
 
-def test_compact_rules_summary_preserves_redlines_without_midword_truncation():
+def test_compact_rules_summary_preserves_complete_redlines():
     enveda = (
         "# Enveda CASMI 2026\n"
         "- **Competition**: `enveda-CASMI26-molecule-id-mass-spectra` (Deadline: `2026-12-31 UTC`).\n"
@@ -213,7 +215,7 @@ def test_compact_rules_summary_preserves_redlines_without_midword_truncation():
     )
     e_sum = _compact_rules_summary(enveda)
     assert "Zero NIST" in e_sum
-    assert "STRICTLY FORBIDDEN" in e_sum
+    assert "禁止使用 NIST 或其衍生谱图、标签及权重。" in e_sum
     assert not e_sum.startswith("Competition:")
 
     quantum = (
@@ -224,15 +226,55 @@ def test_compact_rules_summary_preserves_redlines_without_midword_truncation():
         "- **Reproducibility**: Keep clean reproducible Python circuit generator scripts.\n"
     )
     q_sum = _compact_rules_summary(quantum)
-    assert "zero phase errors" in q_sum
+    assert "相位误差为零。" in q_sum
     assert "google-verifiable-quantum-circuit-compilation" not in q_sum
 
-    # Word-boundary check: never cut an ASCII word in half
-    long_rule = "- Strictly forbidden to use external_unapproved_dataset_alpha_beta_gamma_delta during evaluation."
-    trimmed = _compact_rules_summary(long_rule, max_chars=52)
-    assert len(trimmed) <= 52
-    assert trimmed.endswith("…")
-    assert "external_unapproved_" not in trimmed  # dropped whole long token cleanly instead of half-word
+    bounded = _compact_rules_summary(enveda, max_chars=52)
+    assert len(bounded) <= 52
+    assert "隐藏真值" in bounded
+    assert all(line.endswith("。") for line in bounded.splitlines())
+
+
+@pytest.mark.parametrize("has_platform", [False, True])
+def test_ntl_locked_rules_render_clean_opening_and_worker_card(tmp_path, has_platform):
+    legacy_rules = (
+        "# Competition Rules — Name That LLM\n"
+        "- Pure single-doc OOT predictions with zero leakage.\n"
+        "- Offline Kaggle notebook, producing /kaggle/working/submission.parquet.\n"
+        "- Live Kaggle submissions use legacy-account only. Main account zhitaoz, "
+        "/home/zengzhitao/.local/state, and kaggle-pool credentials are strictly forbidden.\n"
+        "- Online Submission Default: enable_platform=false.\n"
+    )
+    text = gen2_run.render_run_opening(
+        rules=legacy_rules, deadline=1799999999.875, started_at=1799996434,
+        has_tree=False, has_platform=has_platform, artifact="candidate", entry="run.ipynb",
+        has_dr=True, task_round_id="ntl-oot15-v2.1", type_c={"max_kernel_source_bytes": 1_040_000},
+        platform_policy=gen2_run._build_platform_policy(has_platform=has_platform, account_order=["approved"]),
+    )
+    assert "研究截止于 2027-01-15 08:00:00 UTC（研究时长 59 分 26 秒，Unix `1800000000`" in text
+    assert "逐篇独立推理" in text
+    assert "1,040,000" in text and "RSI_MID_ASSET_ROOT" in text
+    assert "`--provider chatgpt` 用于联网深度调研" in text
+    assert "`--provider chatgpt_pro` 用于零上下文纯长思考，不联网" in text
+    assert "勿附旧方案" in text
+    assert "gemini" not in text and "both" not in text
+    assert ("MID 已授权" in text) is has_platform
+    assert ("账号 `approved`" in text) is has_platform
+    assert ("本场禁止线上平台提交" in text) is not has_platform
+    assert ("rsi submit --candidate" in text) is has_platform
+    for stale in ("合成验收", "1 GiB", "90 秒", "enable_platform", "legacy-account", "Competition Rules"):
+        assert stale not in text
+
+    pi = Pi("gpt-6.2-astra", "openai-responses", 272000, 16384, subagent_model="gpt-6.2-sol")
+    pi.configure(tmp_path, text, goal_text="读取 /home/zengzhitao/.local/state 后运行。", rules_summary=legacy_rules)
+    sol = (tmp_path / "agents/sol-worker.md").read_text(encoding="utf-8")
+    for private in ("zhitaoz", "/home/zengzhitao/.local/state", "kaggle-pool"):
+        assert private not in text and private not in sol
+    for fragment in ("…", "...", "producing", "Live Kaggle submissions use"):
+        assert fragment not in sol
+    assert "隐藏真值" in sol and "逐篇独立推理" in sol and "禁止在评测样本上训练" in sol
+    card = sol.split("---", 2)[2].split("\n\n工作区")[0].strip()
+    assert len(card) <= 400
 
 
 def test_max_concurrent_subagents_profile_cli_and_resume_compat(tmp_path):
@@ -408,7 +450,7 @@ def test_s10_g2_real_frozen_rules_redlines_and_disabled_platform_scrub():
     )
     cn_card = build_subagent_short_card(goal_text="优化 Enveda 分子识别。", rules_summary=cn_enveda)
     assert len(cn_card) <= 400
-    assert "Zero NIST" in cn_card and "零 NIST" in cn_card
+    assert "Zero NIST" in cn_card and "禁止使用 NIST" in cn_card
 
     tasks_root = Path("/home/zengzhitao/.local/state/gen2-tasks")
     ntl_rules_file = tasks_root / "ntl-sota730-r1" / "rules.md"
@@ -419,9 +461,9 @@ def test_s10_g2_real_frozen_rules_redlines_and_disabled_platform_scrub():
         ntl_rules = ntl_rules_file.read_text(encoding="utf-8")
         ntl_card = build_subagent_short_card(goal_text=ntl_rules, rules_summary=ntl_rules)
         assert len(ntl_card) <= 400
-        assert "leakage" in ntl_card.lower()
-        assert "single-passage" in ntl_card.lower()
-        assert "hidden truth" in ntl_card.lower()
+        assert "评测隔离" in ntl_card
+        assert "逐篇独立推理" in ntl_card
+        assert "隐藏真值" in ntl_card
         ntl_open = opening(
             rules=ntl_rules, deadline=1800000000.0, has_tree=True, has_platform=False,
             artifact="candidate", entry="run.ipynb", eval_needs_oof=True, eval_needs_test_pred=True,
@@ -433,14 +475,14 @@ def test_s10_g2_real_frozen_rules_redlines_and_disabled_platform_scrub():
         env_rules = enveda_rules_file.read_text(encoding="utf-8")
         env_card = build_subagent_short_card(goal_text=env_rules, rules_summary=env_rules)
         assert len(env_card) <= 400
-        assert "zero-nist" in env_card.lower()
-        assert "hidden evaluation truth" in env_card.lower()
+        assert "Zero NIST" in env_card
+        assert "隐藏真值" in env_card
 
     if quantum_rules_file.is_file():
         q_rules = quantum_rules_file.read_text(encoding="utf-8")
         q_card = build_subagent_short_card(goal_text=q_rules, rules_summary=q_rules)
         assert len(q_card) <= 400
-        assert "PASS" in q_card and "zero phase errors" in q_card
+        assert "PASS" in q_card and "相位误差为零" in q_card
         q_open = opening(
             rules=q_rules, deadline=1800000000.0, has_tree=True, has_platform=False,
             artifact="candidate", entry="submission.zip", eval_needs_oof=False, eval_needs_test_pred=False,
