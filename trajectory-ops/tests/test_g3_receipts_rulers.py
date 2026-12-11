@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from trajectory_ops import rulers
 from trajectory_ops.common import DEFAULT_STATE_ROOT, sha256_bytes, sha256_file
 from trajectory_ops.receipts import (
     inspect_darvin_receipts,
@@ -44,6 +45,9 @@ PPT_PRIOR_SEGMENTS = (
 )
 DARVIN_OBSTACLE_RUN = "darvin-obstacle270-gen2-smoke-20261207-r1"
 RESEARCH_INSULTS_R2 = "rsi-research-insults-gen2-smoke-20261207-r2"
+AUDITED_DARVIN_SNAPSHOT = Path(
+    "/mnt/zt/disk4/archives/darvin-rsi-20261207-snapshots/darvin-rsi-ppt322-gen2-20261207"
+)
 
 
 def _write_json(path: Path, obj: Any) -> None:
@@ -312,8 +316,8 @@ def test_g3_mustfix10_fail_closed_pinned_audit_kaggle_tuple_and_clean_pairs(tmp_
 
 @pytest.mark.skipif(not (DEFAULT_STATE_ROOT / DARVIN_OBSTACLE_RUN).is_dir(), reason="GPU16 historical state absent")
 def test_g3_real_judge_scripts_pinned_sha_and_static_ast_audit() -> None:
-    ppt_judge = Path("/mnt/disk1/zengzhitao/darvin-rsi-ppt322-gen2-20261207/ppt322_host_eval.py")
-    obs_judge = Path("/mnt/disk1/zengzhitao/darvin-rsi/obstacle270.py")
+    ppt_judge = AUDITED_DARVIN_SNAPSHOT / "ppt322_host_eval.py"
+    obs_judge = AUDITED_DARVIN_SNAPSHOT / "obstacle270.py"
     res_ppt = audit_judge_script_excludes_field(ppt_judge, "public_receipts_dir", pinned_sha256s=PINNED_AUDITED_DARVIN_SCRIPTS_V1)
     res_obs = audit_judge_script_excludes_field(obs_judge, "public_receipts_dir", pinned_sha256s=PINNED_AUDITED_DARVIN_SCRIPTS_V1)
     assert res_ppt["verified_unread"] is True and res_ppt["sha_pinned_ok"] is True and res_ppt["hits"] == []
@@ -321,8 +325,37 @@ def test_g3_real_judge_scripts_pinned_sha_and_static_ast_audit() -> None:
 
 
 @pytest.mark.skipif(not (DEFAULT_STATE_ROOT / DARVIN_OBSTACLE_RUN).is_dir(), reason="GPU16 historical state absent")
-def test_g3_real_ppt_obstacle_research_and_kaggle_clean_pairs() -> None:
+def test_g3_real_ppt_obstacle_research_and_kaggle_clean_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Real read-only regression: 52/52 eval_id verified, 0 unscored in pairs, 0 self-pairs, 0 bug joins."""
+    legacy_ppt_judge = Path("/mnt/disk1/zengzhitao/darvin-rsi-ppt322-gen2-20261207/ppt322_host_eval.py")
+
+    def audit_with_archived_ppt_judge(
+        judge_script_path: Path, field_name: str, *, pinned_sha256s: frozenset[str] | None = None
+    ) -> dict[str, Any]:
+        # Keep the original JUDGE.json path in the receipt digest and relocate only the audited bytes.
+        audit_path = judge_script_path
+        if audit_path == legacy_ppt_judge:
+            audit_path = AUDITED_DARVIN_SNAPSHOT / "ppt322_host_eval.py"
+        return audit_judge_script_excludes_field(audit_path, field_name, pinned_sha256s=pinned_sha256s)
+
+    resolve_kaggle_tuple = rulers.resolve_kaggle_authoritative_ruler_tuple
+    legacy_ntl_root = DEFAULT_STATE_ROOT.parent / "gen2-tasks/ntl-r6b"
+    archived_ntl_root = legacy_ntl_root.parent / "_archived" / legacy_ntl_root.name
+
+    def resolve_with_archived_ntl_split(judge_doc: dict[str, Any]) -> tuple[Any, Any, Any] | None:
+        kaggle = judge_doc.get("kaggle")
+        if (
+            isinstance(kaggle, dict)
+            and kaggle.get("validation_root") == str(legacy_ntl_root)
+            and kaggle.get("fixed_split") == "fixed_split.json"
+        ):
+            return resolve_kaggle_tuple(
+                {**judge_doc, "kaggle": {**kaggle, "validation_root": str(archived_ntl_root)}}
+            )
+        return resolve_kaggle_tuple(judge_doc)
+
+    monkeypatch.setattr(rulers, "audit_judge_script_excludes_field", audit_with_archived_ppt_judge)
+    monkeypatch.setattr(rulers, "resolve_kaggle_authoritative_ruler_tuple", resolve_with_archived_ntl_split)
     ppt_r1 = backtrack_run_eval_rulers(PPT_PRIOR_SEGMENTS[0])
     ppt_res1 = backtrack_run_eval_rulers(PPT_PRIOR_SEGMENTS[1])
     ppt_res2 = backtrack_run_eval_rulers(PPT_PRIOR_SEGMENTS[2])
