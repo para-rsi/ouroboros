@@ -422,6 +422,7 @@ def opening(
     has_platform,
     artifact,
     entry,
+    has_prior_notes: bool = False,
     has_gm_memo=False,
     has_dev_brief=False,
     subagent_info=None,
@@ -473,7 +474,24 @@ def opening(
     else:
         exit_clause = "- 自主迭代至截止，勿停。\n"
     norm_goal = _normalize_goal_heading(goal_text)
-    goal_prefix = f"{norm_goal}\n\n" if norm_goal else ""
+    dr_prov_list = _normalize_dr_providers(dr_providers) if has_dr else ()
+    blind_flags = [f"`--provider {p}`" for p in ("chatgpt_pro", "gemini_chat") if p in dr_prov_list]
+    if norm_goal:
+        routes = []
+        if has_search or has_egress or "chatgpt" in dr_prov_list:
+            routes.append("联网检索")
+        if has_assets or automatic_assets:
+            routes.append("`rsi asset request`")
+        blind = blind_flags.copy()
+        if alt_worker_info:
+            blind.append(f"`{alt_worker_info[0]}`")
+        if blind:
+            routes.append(f"零上下文盲问（{' / '.join(blind)}）")
+        switch_route = f"，主动用{'、'.join(routes)}切换机制。" if routes else "，主动切换机制。"
+        norm_goal += f"\n\n围绕旧起点连续多轮无净增时，停止微调{switch_route}\n"
+        if subagent_info:
+            norm_goal += "需摆脱旧代码包袱时，可用 `subagent_start(isolate_workdir=true)` 在干净目录做一次不依赖旧起点的独立原型验证。\n"
+    goal_prefix = f"{norm_goal.rstrip()}\n\n" if norm_goal else ""
     rendered_rules = rules if mid_allowed else _sanitize_rules_for_disabled_platform(rules)
     seconds = max(0, round(deadline - (time.time() if started_at is None else started_at)))
     hours, seconds = divmod(seconds, 3600)
@@ -510,7 +528,10 @@ def opening(
     if has_dev_brief:
         instructions += "- 契约：`/inputs/gen2/DEV_BRIEF.md`。\n"
     if has_tree:
-        instructions += "- 历史：`/inputs/gen2/TREE.md`。\n"
+        instructions += "- 历史：`/inputs/gen2/TREE.md`"
+        if has_prior_notes:
+            instructions += "、`/inputs/gen2/prior-notes/`（TREE.md 引用的只读去敏笔记与证伪原文锚点）"
+        instructions += "。\n"
     if has_gpu_borrow and gpu_borrow_mode == "cpu_dynamic_borrow":
         instructions += (
             f"- 主容器纯 CPU，需卡用 `rsi gpu probe` / `rsi gpu run`（最多同时并发 {gpu_borrow_max_concurrent_jobs} 个跨机借卡任务）。\n"
@@ -589,14 +610,13 @@ def opening(
     if has_prior_art:
         instructions += '- `python3 /inputs/tools/prior-art/prior_art_search.py --query "..." --json` — 先例库\n'
     if has_dr:
-        dr_prov_list = _normalize_dr_providers(dr_providers)
         dr_flag = f"[--provider {dr_prov_list[0]}]" if len(dr_prov_list) == 1 else f"[--provider auto|{'|'.join(dr_prov_list)}]"
         instructions += f'- `rsi dr submit "<topic>" {dr_flag}` / `status <id>` / `list` — 深度调研（`/inputs/gen2/dr/`）\n'
-        if "chatgpt_pro" in dr_prov_list:
-            if "chatgpt" in dr_prov_list:
-                instructions += "  - `--provider chatgpt` 用于联网深度调研，默认采用此模式。\n"
+        if len(dr_prov_list) > 1 and "chatgpt" in dr_prov_list:
+            instructions += "  - `--provider chatgpt` 用于联网深度调研，默认采用此模式。\n"
+        if blind_flags:
             instructions += (
-                "  - `--provider chatgpt_pro` 用于零上下文纯长思考，不联网。"
+                f"  - {' / '.join(blind_flags)} 用于零上下文纯长思考，不联网。"
                 "破平台期仅附题面、数据与评测口径，勿附旧方案。\n"
             )
     if alt_worker_info:

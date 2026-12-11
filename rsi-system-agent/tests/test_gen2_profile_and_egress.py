@@ -629,9 +629,15 @@ def test_dynamic_opening_capabilities_and_greenfield_omissions():
     assert "rsi submit --candidate" in p_full
 
 
-def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp_path):
+@pytest.mark.parametrize("tree_state", ["no_tree", "tree_only", "tree_and_notes"])
+def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp_path, tree_state):
     tree = tmp_path / "TREE.md"
-    tree.write_text("# Prior Tree\n", encoding="utf-8")
+    tree.write_text("# Prior Tree\n\n`NOTES_REDACTED.md#L2`\n", encoding="utf-8")
+    notes = tmp_path / "readonly_notes_bundle"
+    has_notes = tree_state == "tree_and_notes"
+    if tree_state != "tree_only":
+        notes.mkdir()
+        (notes / "NOTES_REDACTED.md").write_text("# Notes\nAnchor text\n", encoding="utf-8")
     search_env = tmp_path / "search.env"
     search_env.write_text("TAVILY_API_KEY=super-secret-value-never-print\n", encoding="utf-8")
     search_env.chmod(0o600)
@@ -644,7 +650,7 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
         "--dry-run",
         "--run-dir", str(run_dir),
         "--state-root", str(state_root),
-        "--tree", str(tree),
+        *(["--tree", str(tree)] if tree_state != "no_tree" else []),
         "--no-tree-writeback",
         "--no-default-skills",
         "--preflight-only",
@@ -654,11 +660,16 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
     assert out["ok"] is True
     assert not run_dir.exists()
     assert not state_root.exists()
-    assert out["resolved_policy"]["startpoint"]["tree_enabled"] is True
+    assert out["resolved_policy"]["startpoint"]["tree_enabled"] is (tree_state != "no_tree")
     assert out["resolved_policy"]["startpoint"]["tree_writeback_enabled"] is False
     assert out["resolved_policy"]["sockets"]["egress_sock"] is False
     assert out["resolved_policy"]["adapters"]["l3_dr"] == "DisabledDRAdapter"
     assert "super-secret-value-never-print" not in json.dumps(out)
+    mounts = {row["container_path"]: row["host_path"] for row in out["mounted_readonly_files"]}
+    assert mounts.get("/inputs/gen2/prior-notes") == (str(notes) if has_notes else None)
+    assert not any(path.startswith("/inputs/tools/prior-art") for path in mounts)
+    assert ("/inputs/gen2/prior-notes/" in out["opening_md_preview"]) is has_notes
+    assert "gemini_chat" not in out["opening_md_preview"]
 
     # Exact parity with render_run_opening
     from integrations.gen2_thin import traffic as traffic_mod
@@ -667,7 +678,8 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
         rules=traffic_mod.task_briefing(args.judge_case.resolve()),
         deadline=fixed_now + args.seconds - args.seal_buffer,
         started_at=fixed_now,
-        has_tree=True,
+        has_tree=tree_state != "no_tree",
+        has_prior_notes=has_notes,
         has_platform=False,
         artifact="candidate" if source.t0_artifact.is_dir() else source.t0_artifact.name,
         entry=source.t0_entry,
@@ -681,6 +693,54 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
         has_egress=False,
     )
     assert out["opening_md_preview"] == expected
+
+
+@pytest.mark.parametrize("research_line", [False, True])
+def test_discussions_mounts_and_opening_only_for_live_kaggle(live_kaggle_launch, tmp_path, monkeypatch, research_line):
+    profile, argv = live_kaggle_launch
+    runtime = tmp_path / "rsi-skills-2.0.2"
+    prior_art = runtime / "tools/prior-art"
+    for name in ("deep71", "farid-kaggle-solutions"):
+        (prior_art / "data" / name).mkdir(parents=True)
+    for name in ("prior_art_search.py", "README.md"):
+        (prior_art / name).touch()
+    db = tmp_path / "corpus.sqlite"
+    db.touch()
+    monkeypatch.setattr(gen2_run, "DEFAULT_DISCUSSIONS_2026_SQLITE", db)
+    for name in gen2_run.DEFAULT_CORE_SKILLS_2_0:
+        skill = runtime / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"# {name}\n", encoding="utf-8")
+    (runtime / "GOAL.md").write_text("# GOAL\n\n争取真实提升。\n", encoding="utf-8")
+
+    _, args = gen2_run.parse_and_validate_args([
+        *argv, "--disable-search", "--disable-egress", "--default-skills-dir", str(runtime / "skills"),
+        "--subagent-model", "subagent-2", "--preflight-only",
+    ])
+    profile["network_research"]["l3_dr"]["enabled"] = True
+    args._profile = parse_profile(profile)
+    if research_line:
+        args._profile["line"] = "rsi-research"
+    result = gen2_run.preflight_only(args)
+    assert result["ok"], result["errors"]
+    mounts = {row["container_path"]: row["host_path"] for row in result["mounted_readonly_files"]}
+    prior_art_mounts = {path: host for path, host in mounts.items() if path.startswith("/inputs/tools/prior-art")}
+    opening = result["opening_md_preview"]
+    assert "围绕旧起点连续多轮无净增时，停止微调" in opening.split("##", 1)[0]
+    assert "`subagent_start(isolate_workdir=true)` 在干净目录做一次不依赖旧起点的独立原型验证" in opening.split("##", 1)[0]
+    if research_line:
+        assert prior_art_mounts == {}
+        assert result["resolved_policy"]["adapters"]["l3_dr"] == "DisabledDRAdapter"
+        assert all(marker not in opening for marker in ("gemini_chat", "chatgpt_pro", "rsi dr", "联网检索"))
+        assert not any("rsi-public-research" in path for path in mounts)
+    else:
+        assert prior_art_mounts == {
+            f"/inputs/tools/prior-art/{path}": str(prior_art / path)
+            for path in ("prior_art_search.py", "README.md", "data/deep71", "data/farid-kaggle-solutions")
+        } | {"/inputs/tools/prior-art/data/discussions2026.sqlite": str(db)}
+        assert result["resolved_policy"]["adapters"]["l3_dr"] == "DeepResearchManager"
+        assert "`--provider chatgpt_pro` / `--provider gemini_chat`" in opening.split("##", 1)[0]
+        assert "破平台期仅附题面、数据与评测口径，勿附旧方案" in opening
 
 
 # ==============================================================================

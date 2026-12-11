@@ -44,6 +44,7 @@ PROVIDER_MAP = {
     "gemini_dr": "gemini_dr",
     "chatgpt_dr": "chatgpt_dr",
     "chatgpt_pro": "chatgpt_pro",
+    "gemini_chat": "gemini_chat",
 }
 
 _NEEDS_LOGIN_RE = re.compile(
@@ -435,7 +436,7 @@ class DeepResearchManager:
         if raw_provider not in PROVIDER_MAP:
             raise DeepResearchError(
                 "dr_invalid_provider",
-                f"unsupported deep research provider: {provider} (expected auto|both|gemini|chatgpt)",
+                f"unsupported deep research provider: {provider} (expected {'|'.join(PROVIDER_MAP)})",
                 http_status=400,
             )
 
@@ -583,6 +584,8 @@ class DeepResearchManager:
             "--wait",
             "--json",
         ]
+        if provider == "gemini_chat":
+            cmd.extend(("--model", "4 Neon", "--thinking", "high", "--cleanup", "auto"))
         exit_code: int | None = None
         stdout_text = ""
         stderr_text = ""

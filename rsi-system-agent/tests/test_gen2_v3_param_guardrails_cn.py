@@ -255,9 +255,9 @@ def test_ntl_locked_rules_render_clean_opening_and_worker_card(tmp_path, has_pla
     assert "逐篇独立推理" in text
     assert "1,040,000" in text and "RSI_MID_ASSET_ROOT" in text
     assert "`--provider chatgpt` 用于联网深度调研" in text
-    assert "`--provider chatgpt_pro` 用于零上下文纯长思考，不联网" in text
+    assert "`--provider chatgpt_pro` / `--provider gemini_chat` 用于零上下文纯长思考，不联网" in text
     assert "勿附旧方案" in text
-    assert "gemini" not in text and "both" not in text
+    assert "gemini_dr" not in text and "both" not in text
     assert ("MID 已授权" in text) is has_platform
     assert ("账号 `approved`" in text) is has_platform
     assert ("本场禁止线上平台提交" in text) is not has_platform

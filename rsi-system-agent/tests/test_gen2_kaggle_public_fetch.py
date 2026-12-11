@@ -940,26 +940,26 @@ def test_error_messages_and_audit_log_never_leak_token_and_preserve_stderr_diagn
 
 
 # ==============================================================================
-# 9. Item (8): rsi-skills-2.0.1 default + legacy rsi-skills-2.0.0 --resume compat
+# 9. New-run skills defaults and legacy --resume compatibility
 # ==============================================================================
 
-def test_rsi_skills_201_default_rollback_and_offline_hiding():
-    assert gen2_run.DEFAULT_SKILLS_2_0_ROOT.name == "rsi-skills-2.0.1"
+def test_rsi_skills_202_default_rollback_and_offline_hiding():
+    assert gen2_run.DEFAULT_SKILLS_2_0_ROOT.name == "rsi-skills-2.0.2"
     if not gen2_run.DEFAULT_SKILLS_2_0_DIR.is_dir():
-        pytest.skip("rsi-skills-2.0.1 not present on host")
+        pytest.skip("rsi-skills-2.0.2 not present on host")
 
-    v201_live = gen2_run.resolve_skill_paths([], include_public_research=True)
-    assert [p.name for p in v201_live] == ["rsi-breakthrough", "rsi-public-research", "rsi-verify-deliver"]
-    assert all("rsi-skills-2.0.1" in p.parts for p in v201_live)
-    assert gen2_run.is_using_skills_v2(v201_live) is True
+    live_skills = gen2_run.resolve_skill_paths([], include_public_research=True)
+    assert [p.name for p in live_skills] == ["rsi-breakthrough", "rsi-public-research", "rsi-verify-deliver"]
+    assert all("rsi-skills-2.0.2" in p.parts for p in live_skills)
+    assert gen2_run.is_using_skills_v2(live_skills) is True
 
     pub_skill_md = (gen2_run.DEFAULT_SKILLS_2_0_DIR / "rsi-public-research" / "SKILL.md").read_text(encoding="utf-8")
     assert "许可未明的外部代码与产物不直接搬入提交包，但可阅读其公开思路后自行独立实现并复验。" in pub_skill_md
     assert "许可未明的材料不引入。" not in pub_skill_md
 
-    v201_offline = gen2_run.resolve_skill_paths([], include_public_research=False)
-    assert [p.name for p in v201_offline] == ["rsi-breakthrough", "rsi-verify-deliver"]
-    assert gen2_run.is_using_skills_v2(v201_offline) is True
+    offline_skills = gen2_run.resolve_skill_paths([], include_public_research=False)
+    assert [p.name for p in offline_skills] == ["rsi-breakthrough", "rsi-verify-deliver"]
+    assert gen2_run.is_using_skills_v2(offline_skills) is True
 
     v200_dir = gen2_run.DISK4 / "runtimes/rsi-skills-2.0.0/skills"
     if v200_dir.is_dir():
@@ -974,45 +974,43 @@ def test_rsi_skills_201_default_rollback_and_offline_hiding():
         assert gen2_run.is_using_skills_v2(v100) is False
 
 
-def test_item8_resume_inherits_frozen_200_skills_and_rejects_explicit_drift(tmp_path):
-    """Severe (8): legacy 2.0.0 runs resume cleanly without override, while explicit different --default-skills-dir is rejected."""
-    # Create synthetic 2.0.0 and 2.0.1 skills dirs so the test works deterministically everywhere
-    s200 = tmp_path / "rsi-skills-2.0.0" / "skills"
-    s201 = tmp_path / "rsi-skills-2.0.1" / "skills"
-    for root in (s200, s201):
+@pytest.mark.parametrize("frozen_version", ["2.0.0", "2.0.1"])
+def test_resume_inherits_frozen_skills_and_rejects_explicit_drift(tmp_path, frozen_version):
+    frozen_root = tmp_path / f"rsi-skills-{frozen_version}" / "skills"
+    new_root = tmp_path / "rsi-skills-2.0.2" / "skills"
+    for root in (frozen_root, new_root):
         for name in gen2_run.DEFAULT_CORE_SKILLS_2_0:
             p = root / name / "SKILL.md"
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(f"# {name}\n", encoding="utf-8")
 
-    # Build frozen LAUNCH_POLICY.json from an older 2.0.0 launch
     parser = gen2_run.build_parser()
-    args_orig = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--default-skills-dir", str(s200)])
-    skills_orig = gen2_run.resolve_skill_paths(args_orig.skill, default_skills_dir=s200, use_default_skills=True)
+    args_orig = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--default-skills-dir", str(frozen_root)])
+    skills_orig = gen2_run.resolve_skill_paths(args_orig.skill, default_skills_dir=frozen_root, use_default_skills=True)
     frozen_lp = gen2_run.build_launch_policy(args_orig, resolved_vision=False, resolved_skills=skills_orig)
-    assert all("rsi-skills-2.0.0" in s for s in frozen_lp["skills"])
+    assert all(str(frozen_root) in s for s in frozen_lp["skills"])
 
-    # Case A: New run (not --resume, no --default-skills-dir) resolves to DEFAULT_SKILLS_DIR (2.0.1)
+    # New runs use the current default.
     args_new = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run2")])
     assert args_new.default_skills_dir is None
     assert gen2_run.resolve_effective_default_skills_dir(args_new, None) == gen2_run.DEFAULT_SKILLS_DIR
 
-    # Case B: --resume WITHOUT --default-skills-dir automatically inherits frozen 2.0.0 skills dir and passes policy lock!
+    # Resume inherits the frozen skills directory when no override is provided.
     args_res_ok = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--resume"])
     assert args_res_ok.default_skills_dir is None
     eff_dir_ok = gen2_run.resolve_effective_default_skills_dir(args_res_ok, frozen_lp)
-    assert eff_dir_ok.resolve() == s200.resolve()
+    assert eff_dir_ok.resolve() == frozen_root.resolve()
     skills_res_ok = gen2_run.resolve_skill_paths(args_res_ok.skill, default_skills_dir=eff_dir_ok, use_default_skills=True)
     cand_ok = gen2_run.build_launch_policy(args_res_ok, resolved_vision=False, resolved_skills=skills_res_ok)
     validate_resume_policy(frozen_lp, cand_ok)
 
-    # Case C: --resume WITH explicit different --default-skills-dir (2.0.1) is strictly rejected by policy lock!
+    # An explicit override cannot change the frozen skills version.
     args_res_drift = parser.parse_args([
         "--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--resume",
-        "--default-skills-dir", str(s201),
+        "--default-skills-dir", str(new_root),
     ])
     eff_dir_drift = gen2_run.resolve_effective_default_skills_dir(args_res_drift, frozen_lp)
-    assert eff_dir_drift.resolve() == s201.resolve()
+    assert eff_dir_drift.resolve() == new_root.resolve()
     skills_res_drift = gen2_run.resolve_skill_paths(args_res_drift.skill, default_skills_dir=eff_dir_drift, use_default_skills=True)
     cand_drift = gen2_run.build_launch_policy(args_res_drift, resolved_vision=False, resolved_skills=skills_res_drift)
     with pytest.raises(ValueError, match="skills"):

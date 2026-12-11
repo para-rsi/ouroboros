@@ -294,11 +294,11 @@ def _normalize_locked_dr_provider(raw: str | None) -> str:
     )
 
 
-HOST_DR_PROVIDERS = (LOCKED_DR_PROVIDER, "chatgpt_pro")
+HOST_DR_PROVIDERS = (LOCKED_DR_PROVIDER, "chatgpt_pro", "gemini_chat")
 
 
 class _SingleProviderChatGPTDRProxy:
-    """Allow the two ChatGPT modes while preserving the locked online default."""
+    """Keep online research on ChatGPT and allow explicit blind consultations."""
 
     def __init__(self, inner):
         self._inner = inner
@@ -309,7 +309,7 @@ class _SingleProviderChatGPTDRProxy:
             norm = LOCKED_DR_PROVIDER
         if norm not in HOST_DR_PROVIDERS:
             raise ValueError(
-                f"dr_provider_locked_to_chatgpt: L3 DR permits chatgpt, chatgpt_dr and chatgpt_pro, got {provider!r}"
+                f"dr_provider_locked_to_chatgpt: L3 permits {', '.join(HOST_DR_PROVIDERS)}, got {provider!r}"
             )
         return self._inner.submit(topic, provider=norm)
 
@@ -790,6 +790,7 @@ def render_run_opening(
     has_platform,
     artifact,
     entry,
+    has_prior_notes: bool = False,
     has_gm_memo=False,
     has_dev_brief=False,
     subagent_info=None,
@@ -839,6 +840,7 @@ def render_run_opening(
         rules=rules,
         deadline=deadline,
         has_tree=has_tree,
+        has_prior_notes=has_prior_notes,
         has_platform=has_platform,
         artifact=artifact,
         entry=entry,
@@ -1192,10 +1194,15 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         }
 
     # 4. L3 Deep Research
+    is_research_line = bool(
+        (profile is not None and profile.get("line") == "rsi-research")
+        or getattr(args, "task", "") == "research"
+    )
+    l3_allowed = args.mode == "live" and not is_research_line
     if profile is not None:
         l3 = dict(profile["network_research"]["l3_dr"])
         l3_provider = _normalize_locked_dr_provider(l3.get("default_provider"))
-        l3_effective = bool(l3["enabled"] and args.mode == "live" and int(l3["max_per_run"]) > 0)
+        l3_effective = bool(l3_allowed and l3["enabled"] and int(l3["max_per_run"]) > 0)
         l3_resolved = {
             "enabled": bool(l3["enabled"]),
             "effective_enabled": l3_effective,
@@ -1211,7 +1218,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         disabled_flag = bool(getattr(args, "disable_dr", False))
         max_dr_run = int(getattr(args, "max_dr_per_run", DEFAULT_MAX_DR_PER_RUN))
         l3_provider = _normalize_locked_dr_provider(getattr(args, "dr_default_provider", LOCKED_DR_PROVIDER))
-        l3_effective = bool(args.mode == "live" and not disabled_flag and max_dr_run > 0)
+        l3_effective = bool(l3_allowed and not disabled_flag and max_dr_run > 0)
         l3_resolved = {
             "enabled": l3_effective,
             "effective_enabled": l3_effective,
@@ -1225,10 +1232,6 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         }
 
     # 4b. Host primary-source fetch & scholarly paper search
-    is_research_line = bool(
-        (profile is not None and profile.get("line") == "rsi-research")
-        or getattr(args, "task", "") == "research"
-    )
     if profile is not None:
         raw_fetch = dict(profile["network_research"].get("fetch") or {})
         raw_paper = dict(profile["network_research"].get("paper") or {})
@@ -1931,10 +1934,11 @@ def seed_work(source, work):
     return target.name
 
 
-DEFAULT_SKILLS_2_0_ROOT = DISK4 / "runtimes/rsi-skills-2.0.1"
+DEFAULT_SKILLS_2_0_ROOT = DISK4 / "runtimes/rsi-skills-2.0.2"
 DEFAULT_SKILLS_2_0_DIR = DEFAULT_SKILLS_2_0_ROOT / "skills"
 DEFAULT_SKILLS_1_0_DIR = DISK4 / "runtimes/rsi-skills-1.0.0/skills"
 DEFAULT_PRIOR_ART_DIR = DEFAULT_SKILLS_2_0_ROOT / "tools/prior-art"
+DEFAULT_DISCUSSIONS_2026_SQLITE = DISK4 / "prior-art-corpora/kaggle-medal-discussions-2026/index/kaggle_medal_discussions_2026.sqlite"
 DEFAULT_GOAL_PATH = DEFAULT_SKILLS_2_0_ROOT / "GOAL.md"
 DEFAULT_SKILLS_DIR = DEFAULT_SKILLS_2_0_DIR
 DEFAULT_CORE_SKILLS_2_0 = (
@@ -2028,6 +2032,31 @@ def _skills_runtime_assets(default_skills_dir: Path) -> tuple[Path, Path]:
     goal_path = (root / "GOAL.md") if (root / "GOAL.md").is_file() else DEFAULT_GOAL_PATH
     prior_art_dir = (root / "tools/prior-art") if (root / "tools/prior-art").is_dir() else DEFAULT_PRIOR_ART_DIR
     return goal_path, prior_art_dir
+
+
+def _prior_notes_dir(tree: Path | None) -> Path | None:
+    if tree is None:
+        return None
+    notes = tree.resolve().parent / "readonly_notes_bundle"
+    return notes if notes.is_dir() else None
+
+
+def _prior_art_mounts(prior_art_dir: Path, *, public_research_allowed: bool) -> dict[str, Path]:
+    if not public_research_allowed or not prior_art_dir.is_dir():
+        return {}
+    target = "/inputs/tools/prior-art"
+    if not DEFAULT_DISCUSSIONS_2026_SQLITE.is_file():
+        return {target: prior_art_dir}
+
+    # A read-only parent bind prevents Docker from creating the database mount point.
+    mounts = {}
+    for source in sorted(prior_art_dir.iterdir()):
+        if source.name == "data" and source.is_dir():
+            mounts.update({f"{target}/data/{item.name}": item for item in sorted(source.iterdir())})
+        elif source.name != "data":
+            mounts[f"{target}/{source.name}"] = source
+    mounts[f"{target}/data/discussions2026.sqlite"] = DEFAULT_DISCUSSIONS_2026_SQLITE
+    return mounts
 
 
 def is_using_skills_v2(resolved_skills) -> bool:
@@ -2891,7 +2920,8 @@ def _run_impl(args, *, stop_event: Event):
         using_skills_v2 = is_using_skills_v2(resolved_skills)
         write_gm_memo = False
         goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
-        has_prior_art = bool(public_research_allowed and eff_prior_art_dir.is_dir())
+        prior_art_mounts = _prior_art_mounts(eff_prior_art_dir, public_research_allowed=public_research_allowed)
+        has_prior_art = bool(prior_art_mounts)
         if alt_worker_route is not None and not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
             subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
         runtime_extensions = resolve_runtime_extensions()
@@ -2964,8 +2994,7 @@ def _run_impl(args, *, stop_event: Event):
         skills_dir, container_skills = stage_skills(resolved_skills, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
-        if has_prior_art:
-            mounts["/inputs/tools/prior-art"] = eff_prior_art_dir
+        mounts.update(prior_art_mounts)
         if ext_dir is not None:
             mounts["/inputs/pi-extensions"] = ext_dir
         pi = _build_pi(
@@ -2977,6 +3006,10 @@ def _run_impl(args, *, stop_event: Event):
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
         has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and Path(args.tree).is_file())
+        prior_notes = _prior_notes_dir(Path(args.tree) if has_tree else None)
+        if prior_notes is not None:
+            (public / "prior-notes").mkdir(mode=0o755, exist_ok=True)
+            mounts["/inputs/gen2/prior-notes"] = prior_notes
         has_assets = controls["asset_enabled"]
         has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
         gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
@@ -3009,6 +3042,7 @@ def _run_impl(args, *, stop_event: Event):
                 public,
                 render_run_opening(
                     rules=rules, deadline=research_end, has_tree=has_tree,
+                    has_prior_notes=prior_notes is not None,
                     has_platform=has_platform, artifact=seed, entry=entry,
                     has_gm_memo=write_gm_memo, has_dev_brief=has_dev_brief,
                     subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
@@ -3728,14 +3762,16 @@ def preflight_only(args, *, clock=time.time) -> dict:
             errors.append(f"subagent_gateway_env not found: {args.subagent_gateway_env}")
 
     # Validate TREE & DEV_BRIEF_NEXT paths (including Traffic built-in DEV_BRIEF.md parity with run())
-    has_tree = False
+    tree_path = None
     if sp_ctrl["tree_enabled"]:
         if not sp_ctrl.get("tree_path"):
             warnings.append("startpoint.tree_enabled=true but tree_path is unset")
         elif not Path(sp_ctrl["tree_path"]).is_file():
             errors.append(f"tree_path not found: {sp_ctrl['tree_path']}")
         else:
-            has_tree = True
+            tree_path = Path(sp_ctrl["tree_path"])
+    has_tree = tree_path is not None
+    prior_notes = _prior_notes_dir(tree_path)
     has_dev_brief = False
     dev_brief_host_path: str | None = None
     if args.task == "traffic":
@@ -3807,7 +3843,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
     using_skills_v2 = is_using_skills_v2(resolved_skills)
     write_gm_memo = False
     goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
-    has_prior_art = bool(public_research_allowed and eff_prior_art_dir.is_dir())
+    prior_art_mounts = _prior_art_mounts(eff_prior_art_dir, public_research_allowed=public_research_allowed)
+    has_prior_art = bool(prior_art_mounts)
     runtime_extensions = resolve_runtime_extensions()
     all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
     ext_container_paths = tuple(
@@ -3873,8 +3910,14 @@ def preflight_only(args, *, clock=time.time) -> dict:
     if has_tree:
         mounted_readonly.append({
             "container_path": "/inputs/gen2/TREE.md",
-            "host_path": str(Path(sp_ctrl["tree_path"]).resolve()),
+            "host_path": str(tree_path.resolve()),
             "kind": "tree",
+        })
+    if prior_notes is not None:
+        mounted_readonly.append({
+            "container_path": "/inputs/gen2/prior-notes",
+            "host_path": str(prior_notes),
+            "kind": "prior_notes",
         })
     if has_dev_brief and dev_brief_host_path:
         mounted_readonly.append({
@@ -3885,12 +3928,10 @@ def preflight_only(args, *, clock=time.time) -> dict:
     mounted_readonly.append({"container_path": "/inputs/gen2/inbox", "host_path": "<run>/inbox", "kind": "inbox"})
     if has_dr:
         mounted_readonly.append({"container_path": "/inputs/gen2/dr", "host_path": "<run>/dr", "kind": "deep_research"})
-    if has_prior_art:
-        mounted_readonly.append({
-            "container_path": "/inputs/tools/prior-art",
-            "host_path": str(eff_prior_art_dir.resolve()),
-            "kind": "prior_art",
-        })
+    mounted_readonly.extend(
+        {"container_path": target, "host_path": str(source.resolve()), "kind": "prior_art"}
+        for target, source in prior_art_mounts.items()
+    )
     for idx, sk in enumerate(resolved_skills):
         mounted_readonly.append({
             "container_path": f"/inputs/skills/{idx:02d}-{sk.name}/SKILL.md",
@@ -3990,6 +4031,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             rules=rules,
             deadline=research_end,
             has_tree=has_tree,
+            has_prior_notes=prior_notes is not None,
             has_platform=has_platform,
             artifact=seed_artifact,
             entry=entry or "candidate",
@@ -4164,8 +4206,8 @@ def build_parser():
     parser.add_argument("--dr-max-per-run", "--max-dr-per-run", dest="max_dr_per_run", type=int, default=LIVE_DEFAULT_MAX_DR_PER_RUN,
                         help="Max logical Deep Research jobs per run (default: 2)")
     parser.add_argument("--dr-default-provider", default=LIVE_DEFAULT_DR_PROVIDER,
-                        choices=("auto", "both", "chatgpt", "gemini", "chatgpt_dr", "gemini_dr", "chatgpt_pro"),
-                        help="Default Deep Research provider when agent uses --provider auto (default: chatgpt)")
+                        choices=("chatgpt", "chatgpt_dr"),
+                        help="Locked online provider for auto. Blind consultations use rsi dr submit --provider chatgpt_pro or gemini_chat.")
     parser.add_argument("--dr-max-per-day", "--max-dr-per-day", dest="max_dr_per_day", type=int, default=DEFAULT_MAX_DR_PER_DAY,
                         help="Max logical Deep Research jobs per UTC day across runs (default: 50)")
     parser.add_argument("--dr-timeout", type=float, default=DEFAULT_JOB_TIMEOUT_SEC,
@@ -4228,9 +4270,9 @@ def build_parser():
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--skill", type=Path, action="append", default=[])
     parser.add_argument("--no-default-skills", action="store_true",
-                        help="Disable auto-loading default rsi-skills-2.0.1 core methodology skills")
+                        help="Disable auto-loading default rsi-skills-2.0.2 core methodology skills")
     parser.add_argument("--default-skills-dir", type=Path, default=None,
-                        help="Override directory for default core methodology skills (defaults to rsi-skills-2.0.1/skills for new runs, or frozen skills dir on --resume)")
+                        help="Override directory for core skills (rsi-skills-2.0.2/skills for new runs, frozen skills dir on --resume)")
     parser.add_argument("--dev-brief", type=Path, default=None,
                         help="Optional read-only DEV_BRIEF.md path to mount at /inputs/gen2/DEV_BRIEF.md")
     parser.add_argument("--preload-asset", action="append", default=[])

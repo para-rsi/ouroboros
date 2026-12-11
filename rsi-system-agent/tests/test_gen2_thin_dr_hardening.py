@@ -123,9 +123,15 @@ pr.add_argument("--prompt", required=True)
 pr.add_argument("--slug", default="topic")
 pr.add_argument("--remote-dir", required=True)
 pr.add_argument("--max-minutes", type=int, default=30)
+pr.add_argument("--model")
+pr.add_argument("--thinking")
+pr.add_argument("--cleanup")
 pr.add_argument("--wait", action="store_true")
 pr.add_argument("--json", action="store_true")
 args = ap.parse_args()
+if args.provider == "gemini_chat":
+    assert (args.model, args.thinking, args.cleanup) == ("4 Neon", "high", "auto")
+    assert "--fallback-model" not in sys.argv and "delete" not in sys.argv
 
 cfg = json.loads(BEHAVIOR.read_text(encoding="utf-8"))
 cfile = COUNTER_DIR / (args.provider + ".count")
@@ -680,7 +686,7 @@ def test_dr_near_deadline_guard_and_replay_403(tmp_path):
         assert r_res["ok"] is False and r_res["error_code"] == "dr_disabled_in_replay" and r_res["http_status"] == 403
 
 
-def test_kaggle_host_accepts_only_chatgpt_modes(tmp_path):
+def test_kaggle_host_accepts_chatgpt_online_and_explicit_blind_modes(tmp_path):
     behavior = tmp_path / "behavior.json"
     behavior.write_text("{}", encoding="utf-8")
     web_research = _write_scripted_web_research(tmp_path / "mock-wr", behavior)
@@ -688,7 +694,7 @@ def test_kaggle_host_accepts_only_chatgpt_modes(tmp_path):
     with _mock_health_server({}) as (health_url, health):
         dr = DeepResearchManager(
             run, private, live=True, web_research_bin=web_research,
-            max_per_run=4, gateway_health_url=health_url,
+            max_per_run=7, gateway_health_url=health_url,
         )
         host.dr = _SingleProviderChatGPTDRProxy(dr)
         try:
@@ -700,8 +706,8 @@ def test_kaggle_host_accepts_only_chatgpt_modes(tmp_path):
             assert health.get("hits", 0) == 0
             assert dr.list_jobs()["quota"]["run_used"] == 0
 
-            for provider in ("chatgpt_pro", "auto", "chatgpt", "chatgpt_dr"):
-                expected = provider if provider == "chatgpt_pro" else "chatgpt_dr"
+            for provider in ("chatgpt_pro", "gemini_chat", "auto", "", "chatgpt", "chatgpt_dr"):
+                expected = provider if provider in ("chatgpt_pro", "gemini_chat") else "chatgpt_dr"
                 code, res = host.http_dispatch("POST", "/v1/dr/submit", {"topic": topic, "provider": provider})
                 assert code == 200 and res["providers"] == [expected]
                 dr.wait_all(timeout=5)
@@ -709,6 +715,14 @@ def test_kaggle_host_accepts_only_chatgpt_modes(tmp_path):
                 assert status["status"] == "done"
                 report = run / Path(status["report_path"]).relative_to("/inputs/gen2")
                 assert report.read_text(encoding="utf-8") == f"# Report ({expected})\nTopic: {topic}\n"
+
+            behavior.write_text(json.dumps({"gemini_chat": [{"mode": "fail"}]}), encoding="utf-8")
+            code, response = host.http_dispatch("POST", "/v1/dr/submit", {"topic": topic, "provider": "gemini_chat"})
+            assert code == 200
+            dr.wait_all(timeout=5)
+            failed = dr.status(response["job_id"])
+            assert failed["status"] == "failed" and failed["provider"] == "gemini_chat"
+            assert not (tmp_path / "behavior_counters/gemini_dr.count").exists()
         finally:
             dr.close()
 
@@ -723,6 +737,7 @@ def test_cli_dr_accepts_both_provider_and_gen2_run_dr_defaults(tmp_path):
     assert proc.returncode == 0
     assert "both" in proc.stdout
     assert "chatgpt_pro" in proc.stdout
+    assert "gemini_chat" in proc.stdout
 
     # Verify default DR manager limits (10/run, 50/day, 2400s timeout, 600s min remaining)
     now = 1_800_000_000.0
