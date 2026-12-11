@@ -334,7 +334,7 @@ class HarvestSubmitManager:
         *,
         jobs_path: Optional[Path],
         staging_root: Path,
-        kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent-eeg-route-20261111/.venv/bin/python",
+        kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python",
         host_src_path: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src",
         kaggle_owner: str = "zhitaoz",
         proxy_url: Optional[str] = None,

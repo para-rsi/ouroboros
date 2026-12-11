@@ -367,6 +367,8 @@ def _build_fixture_env(
     ):
         cmd_list = [str(x) for x in cmd]
         calls.append(cmd_list)
+        if "--check-resume-ruler" in cmd_list:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout='{"ok":true,"use_frozen_snapshot":true}', stderr="")
         if "--preflight-only" in cmd_list and "--profile" in cmd_list:
             pidx = cmd_list.index("--profile")
             pdoc = json.loads(Path(cmd_list[pidx + 1]).read_text(encoding="utf-8"))
@@ -1022,9 +1024,9 @@ def test_real_runner_argparse_regression(tmp_path: Path) -> None:
         assert proc_d.returncode == 0, f"darvin_gen2_runner --profile argparse failed: {proc_d.stderr}"
         assert "obstacle270 True 6 0.0 allow" in proc_d.stdout
 
-    # 3. Real Darvin Word DR runner parser (v0.1.2 unified --profile: DR off + subagent off)
-    word_script = Path("/mnt/disk1/zengzhitao/darvin-rsi-word-dr-gen2-20261207/darvin_word_delivery_runner.py")
-    word_venv_py = Path("/mnt/disk1/zengzhitao/darvin-rsi-word-dr-gen2-20261207/.venv/bin/python")
+    # 3. Real Darvin Word DR runner parser (v0.1.3 unified --profile: DR off + subagent off)
+    word_script = Path("/mnt/disk1/zengzhitao/darvin-rsi/darvin_word_delivery_runner.py")
+    word_venv_py = Path("/mnt/disk1/zengzhitao/darvin-rsi/.venv/bin/python")
     if word_script.is_file() and word_venv_py.is_file():
         pf_w, err_w, code_w = mgr.preflight(
             {"line": "darvin", "target_id": "darvin:word_delivery", "overrides": {"subagent_enabled": False, "dr_max_per_run": 0}},
@@ -1041,7 +1043,7 @@ def test_real_runner_argparse_regression(tmp_path: Path) -> None:
                 str(word_venv_py),
                 "-B",
                 "-c",
-                "import sys; sys.path.insert(0, '/mnt/disk1/zengzhitao/darvin-rsi-word-dr-gen2-20261207'); "
+                "import sys; sys.path.insert(0, '/mnt/disk1/zengzhitao/darvin-rsi'); "
                 "import darvin_word_delivery_runner as m; "
                 "ns=m.build_parser().parse_args(['--profile', sys.argv[1]]); "
                 "m._apply_word_profile_to_args(ns); "
@@ -1235,6 +1237,7 @@ def test_http_server_auth_origin_content_type_and_e2e_flow(tmp_path: Path) -> No
         assert st == 200 and d == {"auth_required": True, "loopback_only": False, "configured": True, "unlocked": True}
         st, d = req_raw("POST", "/api/launcher/auth/verify", b"{}", auth_headers)
         assert st == 200 and d["unlocked"] is True
+        assert req_raw("GET", "/health")[0] == 200
 
         # Preflight + Start via plan_id
         pf_body = json.dumps(
@@ -1250,6 +1253,10 @@ def test_http_server_auth_origin_content_type_and_e2e_flow(tmp_path: Path) -> No
         assert st_p == 200 and pf["can_start"] is True and pf["plan_id"].startswith("lplan-")
         assert isinstance(pf.get("opening_md_preview"), str) and "OPENING" in pf["opening_md_preview"]
         assert isinstance(pf.get("mounted_readonly_files"), list) and len(pf["mounted_readonly_files"]) >= 2
+        st_plans, plans = req_raw("GET", "/api/launcher/plans", headers=auth_headers)
+        assert st_plans == 200 and plans["plans"] == [
+            {"plan_id": pf["plan_id"], "expires_at": pf["expires_at"], "can_start": True}
+        ]
 
         start_body = json.dumps(
             {"plan_id": pf["plan_id"], "plan_hash": pf["plan_hash"], "allow_warnings": True}
@@ -1263,6 +1270,7 @@ def test_http_server_auth_origin_content_type_and_e2e_flow(tmp_path: Path) -> No
         for protected_get in (
             "/api/launcher/catalog",
             "/api/launcher/jobs",
+            "/api/launcher/plans",
             "/api/launcher/views",
             "/api/launcher/templates",
             "/api/launcher/alerts",
@@ -1769,12 +1777,52 @@ def test_review_item15_kaggle_default_search_profile_rsi_lab_provider(tmp_path: 
     opts_auth = fx_auth["mgr"].get_catalog(machines=fx_auth["machines"], cockpit_available=True)
     by_id_auth = {t["id"]: t for t in opts_auth["targets"]}
     assert by_id_auth["kaggle:name-that-llm"]["defaults"]["search_profile"] == "rsi-lab-provider"
+    pf, error, status = fx_auth["mgr"].preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"search_profile": "none"}},
+        machines=fx_auth["machines"], cockpit_available=True,
+    )
+    assert status == 200 and pf is not None, error
+    assert any(c["id"] == "l1_search_inactive" and c["status"] == "fail" for c in pf["checks"])
 
     # Unauthorized contract (online_tools=[]) stays 'none' so web_search_contract_guard does not false-fail
     fx_no = _build_fixture_env(tmp_path / "noauth", online_tools=())
     opts_no = fx_no["mgr"].get_catalog(machines=fx_no["machines"], cockpit_available=True)
     by_id_no = {t["id"]: t for t in opts_no["targets"]}
     assert by_id_no["kaggle:name-that-llm"]["defaults"]["search_profile"] == "none"
+
+
+def test_kaggle_plan_asset_policy_and_mid_only_override(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    mgr = fx["mgr"]
+    asset_policy = mgr.kaggle_tasks_dir / "ntl-r6e" / "asset_policy.json"
+    payload = {"line": "kaggle", "target_id": "kaggle:name-that-llm", "mode": "default"}
+
+    def resolve(**overrides):
+        plan, error, status = mgr._resolve_plan(
+            {**payload, "overrides": {"worker": "gpu03", "gpu_indices": "6", **overrides}},
+            machines=fx["machines"], cockpit_available=True,
+        )
+        assert status == 200, error
+        return plan
+
+    assert "asset_policy" not in resolve()["exec"]["launch_profile"]
+    asset_policy.write_text('{"approved": {}}', encoding="utf-8")
+    default = resolve()
+    assert default["exec"]["launch_profile"]["asset_policy"] == str(asset_policy)
+    assert str(asset_policy) in {fp["path"] for fp in default["exec"]["input_fingerprints"]}
+    assert "asset_policy" not in resolve(asset_policy="")["exec"]["launch_profile"]
+
+    custom = tmp_path / "other_policy.json"
+    custom.write_text('{"approved": {}}', encoding="utf-8")
+    plan = resolve(asset_policy=str(custom), enable_platform=True, submission_accounts=["lilac1996"], disable_test_account_final=True)
+    profile = plan["exec"]["launch_profile"]
+    assert profile["asset_policy"] == str(custom)
+    assert profile["submission"]["enabled"] is True and profile["submission"]["allow_test_account_final"] is False
+    assert plan["public_plan"]["resolved_policy"]["submission"]["allow_test_account_final"] is False
+
+    missing = resolve(asset_policy=str(tmp_path / "missing.json"))["public_plan"]
+    assert missing["can_start"] is False
+    assert any(c["id"] == "asset_policy_missing" and c["status"] == "fail" for c in missing["checks"])
 
 
 def test_finished_and_crashed_runs_suppress_stale_telemetry_and_starting_phase(tmp_path: Path) -> None:

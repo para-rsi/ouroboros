@@ -846,50 +846,52 @@ class SummaryStore:
     ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
         """Return (summaries_by_slug, summary_status) immediately; auto-enqueue stale board/active slugs."""
         now = self._clock()
-        runs_by_comp: Dict[str, List[Dict[str, Any]]] = {}
-        for r in all_runs:
-            c = canonical_comp_slug(str(r.get("competition") or ""))
-            if c:
-                runs_by_comp.setdefault(c, []).append(r)
-
-        with self._lock:
-            notes_map = dict(self._refresh_notes_locked())
-            cached_snapshot = {k: dict(v) for k, v in self._cache.items()}
-
-        standing_by_slug = {s["competition"]: s for s in standings if isinstance(s, dict) and s.get("competition")}
-
-        # Compute signatures for primary board + active + already-cached competitions only (fast, zero LLM cost)
-        check_slugs = [
-            s["competition"]
-            for s in standings
-            if s.get("group") == "board" or (s.get("active_count") or 0) > 0 or s["competition"] in cached_snapshot
-        ]
-
         to_enqueue: List[Tuple[int, str, Dict[str, Any], str, Dict[str, Any]]] = []
         sig_by_slug: Dict[str, str] = {}
-        for slug in check_slugs:
-            st_obj = standing_by_slug[slug]
-            pack, esig, emeta = build_competition_evidence(
-                slug=slug,
-                standing=st_obj,
-                comp_runs=runs_by_comp.get(slug, []),
-                run_dir_map=run_dir_map,
-                portfolio_note=notes_map.get(slug),
-                memory_dir=self._memory_dir,
-            )
-            sig_by_slug[slug] = esig
-            cached = cached_snapshot.get(slug)
-            needs_gen = (
-                cached is None
-                or cached.get("evidence_sig") != esig
-                or cached.get("prompt_version") != PROMPT_VERSION
-            )
-            is_auto_scope = st_obj.get("group") == "board" or (st_obj.get("active_count") or 0) > 0
-            if self._enable_auto and needs_gen and (is_auto_scope or cached is not None):
-                prio = 0 if (st_obj.get("active_count") or 0) > 0 else (1 if st_obj.get("group") == "board" else 2)
-                to_enqueue.append((prio, slug, pack, esig, emeta))
 
-        to_enqueue.sort(key=lambda x: (x[0], x[1]))
+        if self._enable_auto:
+            runs_by_comp: Dict[str, List[Dict[str, Any]]] = {}
+            for r in all_runs:
+                c = canonical_comp_slug(str(r.get("competition") or ""))
+                if c:
+                    runs_by_comp.setdefault(c, []).append(r)
+
+            with self._lock:
+                notes_map = dict(self._refresh_notes_locked())
+                cached_snapshot = {k: dict(v) for k, v in self._cache.items()}
+
+            standing_by_slug = {s["competition"]: s for s in standings if isinstance(s, dict) and s.get("competition")}
+
+            # Compute signatures for primary board + active + already-cached competitions only (fast, zero LLM cost)
+            check_slugs = [
+                s["competition"]
+                for s in standings
+                if s.get("group") == "board" or (s.get("active_count") or 0) > 0 or s["competition"] in cached_snapshot
+            ]
+
+            for slug in check_slugs:
+                st_obj = standing_by_slug[slug]
+                pack, esig, emeta = build_competition_evidence(
+                    slug=slug,
+                    standing=st_obj,
+                    comp_runs=runs_by_comp.get(slug, []),
+                    run_dir_map=run_dir_map,
+                    portfolio_note=notes_map.get(slug),
+                    memory_dir=self._memory_dir,
+                )
+                sig_by_slug[slug] = esig
+                cached = cached_snapshot.get(slug)
+                needs_gen = (
+                    cached is None
+                    or cached.get("evidence_sig") != esig
+                    or cached.get("prompt_version") != PROMPT_VERSION
+                )
+                is_auto_scope = st_obj.get("group") == "board" or (st_obj.get("active_count") or 0) > 0
+                if needs_gen and (is_auto_scope or cached is not None):
+                    prio = 0 if (st_obj.get("active_count") or 0) > 0 else (1 if st_obj.get("group") == "board" else 2)
+                    to_enqueue.append((prio, slug, pack, esig, emeta))
+
+            to_enqueue.sort(key=lambda x: (x[0], x[1]))
 
         with self._lock:
             for _prio, slug, pack, esig, emeta in to_enqueue:

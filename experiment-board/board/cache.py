@@ -14,8 +14,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from board.anomalies import detect_anomalies, detect_deadline_selection_anomalies
 from board.bench_ledger import BenchLedgerStore, build_bench_ledger_report
 from board.benchmarks import BenchmarkStore
+from board.bundle_inspector import (
+    inspect_gen2_run_bundle,
+    inspect_launcher_bundle,
+    read_gen2_run_bundle_file,
+    read_launcher_bundle_file,
+)
 from board.config import BoardConfig
 from board.evolution import build_evolution_report
+from board.gen1_archive import load_gen1_archive
 from board.gen2 import load_gen2_runs, read_gen2_notes
 from board.harvest import HarvestSubmitManager
 from board.launcher import LauncherManager
@@ -28,6 +35,7 @@ from board.lines import (
     load_rsi_research_line,
 )
 from board.mlebench import MleBenchCatalog, build_mlebench_report
+from board.run_summaries import RunSummaryStore, validate_run_id
 from board.summaries import SummaryStore
 from board.discovery import (
     DiscoveredRun,
@@ -158,6 +166,7 @@ class BoardStateStore:
         cockpit_fetcher: Callable[[str, float], Optional[Dict[str, Any]]] = _default_cockpit_fetcher,
         benchmark_store: Optional[BenchmarkStore] = None,
         summary_store: Optional[SummaryStore] = None,
+        run_summary_store: Optional[RunSummaryStore] = None,
         harvest_manager: Optional[HarvestSubmitManager] = None,
         launcher_manager: Optional[LauncherManager] = None,
         clock: Callable[[], float] = time.time, late_receipts_fetcher: Optional[Callable[[str, str], List[Dict[str, Any]]]] = None,
@@ -172,7 +181,7 @@ class BoardStateStore:
         self._benchmarks = benchmark_store or BenchmarkStore(
             portfolio_dir=config.portfolio_dir,
             egguo_registry_path=config.egguo_registry_path,
-            roots=self._effective_gen2_roots(),
+            roots=self._benchmark_roots(),
             cache_path=config.benchmark_cache_path,
             history_path=config.standings_history_path,
             proxy_url=config.kaggle_proxy_url,
@@ -196,6 +205,18 @@ class BoardStateStore:
             primary_model=config.summary_primary_model,
             fallback_model=config.summary_fallback_model,
             enable_auto=config.enable_auto_summary,
+            clock=clock,
+        )
+        self._run_summaries = run_summary_store or RunSummaryStore(
+            cache_path=getattr(config, "run_summary_cache_path", None),
+            primary_url=getattr(config, "run_summary_api_url", None),
+            primary_model=getattr(config, "run_summary_model", None),
+            primary_env_path=getattr(config, "run_summary_env_path", None),
+            phanthy_api_url=config.phanthy_api_url,
+            phanthy_api_key_path=config.phanthy_api_key_path,
+            fallback_primary_model=config.summary_primary_model,
+            fallback_secondary_model=config.summary_fallback_model,
+            timeout_seconds=getattr(config, "run_summary_timeout_seconds", 25.0),
             clock=clock,
         )
         self._harvest = harvest_manager or HarvestSubmitManager(
@@ -222,6 +243,7 @@ class BoardStateStore:
             kaggle_memory_dir=getattr(config, "competition_memory_dir", None) or Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competitions"),
             gen2_state_dir=getattr(config, "gen2_state_dir", None) or (Path.home() / ".local/state/gen2-host"),
             darvin_repo_dir=getattr(config, "darvin_repo_dir", None) or Path("/mnt/disk1/zengzhitao/darvin-rsi"),
+            darvin_targets_manifest=getattr(config, "darvin_targets_manifest", None),
             darvin_output_root=getattr(config, "darvin_output_root", Path("/mnt/zt/disk4/darvin-rsi")),
             dr_health_url=getattr(config, "dr_health_url", "http://127.0.0.1:18795/health"),
             clock=clock,
@@ -238,7 +260,16 @@ class BoardStateStore:
         self._last_disk_at: float = 0.0
         self._disk_run_dirs: List[str] = []
 
-        self._discovered_by_id: Dict[str, DiscoveredRun] = {}
+        loaded_archive = load_gen1_archive(getattr(config, "gen1_archive_path", None))
+        if loaded_archive is not None:
+            frozen_runs, frozen_discovered, archive_meta = loaded_archive
+            self._frozen_gen1_runs: Optional[List[Dict[str, Any]]] = frozen_runs
+            self._gen1_archive_meta: Dict[str, Any] = archive_meta
+            self._discovered_by_id: Dict[str, DiscoveredRun] = frozen_discovered
+        else:
+            self._frozen_gen1_runs = None
+            self._gen1_archive_meta = {"frozen": False}
+            self._discovered_by_id = {}
         self._sig_cache: Dict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
 
         self._last_cockpit_at: float = 0.0
@@ -252,9 +283,18 @@ class BoardStateStore:
         self._darvin_line: Dict[str, Any] = {}
         self._rsi_research_line: Dict[str, Any] = {}
 
-    def _effective_gen2_roots(self) -> List[str]:
+    def _benchmark_roots(self) -> List[str]:
         out: List[str] = []
         for r in list(self.config.roots or []) + list(getattr(self.config, "gen2_roots", []) or []):
+            if r and r not in out:
+                out.append(r)
+        return out
+
+    def _effective_gen2_roots(self) -> List[str]:
+        gen2_only = [r for r in (getattr(self.config, "gen2_roots", []) or []) if r]
+        raw = gen2_only if gen2_only else list(self.config.roots or [])
+        out: List[str] = []
+        for r in raw:
             if r and r not in out:
                 out.append(r)
         return out
@@ -285,6 +325,8 @@ class BoardStateStore:
         return dict(self._darvin_line), dict(self._rsi_research_line)
 
     def _refresh_discovery_locked(self, now: float) -> List[DiscoveredRun]:
+        if self._frozen_gen1_runs is not None:
+            return list(self._discovered_by_id.values())
         changed = False
         if (now - self._last_systemd_at) >= self.config.systemd_ttl_seconds or self._last_systemd_at == 0.0:
             self._systemd_units = self._systemd_discoverer()
@@ -325,6 +367,12 @@ class BoardStateStore:
         self._last_cockpit_at = now
 
     def _build_all_summaries(self, now: float, include_cockpit: bool = True) -> List[Dict[str, Any]]:
+        if self._frozen_gen1_runs is not None:
+            with self._lock:
+                if include_cockpit:
+                    self._refresh_cockpit_locked(now)
+            return [dict(r) for r in self._frozen_gen1_runs]
+
         with self._lock:
             discovered_list = self._refresh_discovery_locked(now)
             if include_cockpit:
@@ -561,6 +609,7 @@ class BoardStateStore:
             "generated_at": now,
             "window": norm_window,
             "cockpit_gpu_available": self._cockpit_available,
+            "gen1_archive": dict(self._gen1_archive_meta),
             "summary": {
                 "active_count": len(active_runs),
                 "gen2_active_count": gen2_active_count,
@@ -623,12 +672,268 @@ class BoardStateStore:
             "gpu_leases": gpu_leases,
         }
 
+    def _cached_gen2_run_dir(self, run_id: str) -> Optional[Path]:
+        rid = (run_id or "").strip()
+        if not rid:
+            return None
+        with self._lock:
+            for item in self._gen2_runs:
+                if not isinstance(item, dict):
+                    continue
+                if rid in {str(item.get("run_id") or ""), str(item.get("name") or "")}:
+                    raw_dir = item.get("run_dir")
+                    if isinstance(raw_dir, str) and raw_dir:
+                        return Path(raw_dir)
+        return None
+
     def get_gen2_notes(self, run_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         return read_gen2_notes(
             run_id,
             self._effective_gen2_roots(),
             state_dir=getattr(self.config, "gen2_state_dir", None),
+            known_run_dir=self._cached_gen2_run_dir(run_id),
         )
+
+    def get_gen2_bundle(self, run_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        return inspect_gen2_run_bundle(
+            run_id,
+            self._effective_gen2_roots(),
+            state_dir=getattr(self.config, "gen2_state_dir", None),
+            known_run_dir=self._cached_gen2_run_dir(run_id),
+        )
+
+    def get_gen2_bundle_file(
+        self,
+        run_id: str,
+        section_id: str,
+        rel_path: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        return read_gen2_run_bundle_file(
+            run_id,
+            section_id,
+            rel_path,
+            self._effective_gen2_roots(),
+            state_dir=getattr(self.config, "gen2_state_dir", None),
+            known_run_dir=self._cached_gen2_run_dir(run_id),
+        )
+
+    def _allowed_run_summary_roots(self) -> List[Path]:
+        raw_roots: List[str] = []
+        for group in (
+            self._effective_gen2_roots(),
+            list(getattr(self.config, "darvin_runs_dirs", []) or []),
+            list(self.config.roots or []),
+        ):
+            for r in group:
+                if r and r not in raw_roots:
+                    raw_roots.append(r)
+        out: List[Path] = []
+        for r in raw_roots:
+            p = Path(r)
+            if p.exists():
+                try:
+                    out.append(p.resolve())
+                except OSError:
+                    continue
+        st_dir = getattr(self.config, "gen2_state_dir", None)
+        if st_dir is not None and Path(st_dir).exists():
+            try:
+                out.append(Path(st_dir).resolve())
+            except OSError:
+                pass
+        return out
+
+    @staticmethod
+    def _is_path_within_any(target: Path, roots: List[Path]) -> bool:
+        for root in roots:
+            try:
+                target.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    def _resolve_run_dir_for_ai_summary(
+        self,
+        run_id: str,
+    ) -> Tuple[Optional[Path], Optional[Dict[str, Any]], Optional[str]]:
+        clean_id = validate_run_id(run_id)
+        if clean_id is None:
+            return None, None, "invalid_run_id"
+
+        now = self._clock()
+        allowed_roots = self._allowed_run_summary_roots()
+
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+
+        gen2_matches = [
+            item
+            for item in gen2_runs
+            if isinstance(item, dict)
+            and clean_id in {str(item.get("run_id") or ""), str(item.get("name") or "")}
+            and isinstance(item.get("run_dir"), str)
+            and item.get("run_dir")
+        ]
+        if gen2_matches:
+            gen2_matches.sort(
+                key=lambda r: (
+                    1 if str(r.get("name") or "").startswith("_aborted") else 0,
+                    0 if r.get("effective_status") == "running" else 1,
+                    0 if str(r.get("name") or "") == clean_id else 1,
+                    -(float(r.get("updated_at") or 0.0)),
+                )
+            )
+            for item in gen2_matches:
+                try:
+                    cand = Path(str(item["run_dir"])).resolve(strict=True)
+                except OSError:
+                    continue
+                if cand.is_dir() and self._is_path_within_any(cand, allowed_roots):
+                    return cand, dict(item), None
+
+        # Check darvin_runs_dirs direct child in case it sits outside gen2_roots
+        for droot in list(getattr(self.config, "darvin_runs_dirs", []) or []):
+            if not droot:
+                continue
+            cand_raw = Path(droot) / clean_id
+            try:
+                cand = cand_raw.resolve(strict=True)
+            except OSError:
+                continue
+            if cand.is_dir() and self._is_path_within_any(cand, allowed_roots):
+                return cand, {"run_id": clean_id, "line": "darvin"}, None
+
+        # Fallback to discovered Gen 1 runs
+        with self._lock:
+            if not self._discovered_by_id:
+                self._refresh_discovery_locked(now)
+            discovered = self._discovered_by_id.get(clean_id)
+        if discovered is not None:
+            try:
+                cand = Path(discovered.run_dir).resolve(strict=True)
+            except OSError:
+                cand = None
+            if cand is not None and cand.is_dir() and self._is_path_within_any(cand, allowed_roots):
+                summary_meta: Dict[str, Any] = {
+                    "run_id": discovered.run_id,
+                    "name": discovered.name,
+                    "competition": discovered.competition,
+                    "line": "kaggle",
+                }
+                cached_sig = self._sig_cache.get(discovered.run_dir)
+                if cached_sig is not None and isinstance(cached_sig[1], dict):
+                    summary_meta.update(cached_sig[1])
+                return cand, summary_meta, None
+
+        return None, None, "run_not_found"
+
+    def get_run_ai_summary(self, run_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        run_dir, _, err = self._resolve_run_dir_for_ai_summary(run_id)
+        if err == "invalid_run_id":
+            return None, err, 400
+        if err or run_dir is None:
+            return None, err or "run_not_found", 404
+        return self._run_summaries.get_cached_run_summary(run_id.strip(), run_dir), None, 200
+
+    def generate_run_ai_summary(
+        self,
+        run_id: str,
+        *,
+        refresh: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        run_dir, run_meta, err = self._resolve_run_dir_for_ai_summary(run_id)
+        if err == "invalid_run_id":
+            return None, err, 400
+        if err or run_dir is None:
+            return None, err or "run_not_found", 404
+        return self._run_summaries.generate_run_summary(
+            run_id.strip(),
+            run_dir,
+            run_meta=run_meta,
+            refresh=refresh,
+        )
+
+    def _discover_extra_darvin_gen2_runs(self, now: float) -> List[Dict[str, Any]]:
+        """Discover Gen 2 runs under configured darvin_runs_dirs that sit outside gen2_roots."""
+        gen2_root_paths: List[Path] = []
+        for r in self._effective_gen2_roots():
+            p = Path(r)
+            if p.exists():
+                try:
+                    gen2_root_paths.append(p.resolve())
+                except OSError:
+                    continue
+        extra_dirs: List[str] = []
+        for droot in list(getattr(self.config, "darvin_runs_dirs", []) or []):
+            if not droot:
+                continue
+            dp = Path(droot)
+            if not dp.is_dir():
+                continue
+            try:
+                dp_res = dp.resolve()
+            except OSError:
+                continue
+            if not self._is_path_within_any(dp_res, gen2_root_paths):
+                extra_dirs.append(str(dp_res))
+        if not extra_dirs:
+            return []
+        runs = load_gen2_runs(
+            extra_dirs,
+            state_dir=getattr(self.config, "gen2_state_dir", None),
+            now=now,
+        )
+        for item in runs:
+            if isinstance(item, dict) and not item.get("line"):
+                item["line"] = "darvin"
+        return runs
+
+    def generate_overview_running_ai_summary(
+        self,
+        *,
+        refresh: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        now = self._clock()
+        allowed_roots = self._allowed_run_summary_roots()
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+
+        extra_darvin_runs = self._discover_extra_darvin_gen2_runs(now)
+        combined_runs = list(gen2_runs) + list(extra_darvin_runs)
+        combined_runs.sort(
+            key=lambda r: (
+                -(float(r.get("updated_at") or 0.0)),
+                str(r.get("run_id") or ""),
+            )
+        )
+
+        seen_ids: set[str] = set()
+        active_pairs: List[Tuple[Dict[str, Any], Path]] = []
+        for item in combined_runs:
+            if not isinstance(item, dict):
+                continue
+            if item.get("effective_status") != "running":
+                continue
+            name = str(item.get("name") or "")
+            if name.startswith("_aborted"):
+                continue
+            rid = str(item.get("run_id") or name).strip()
+            if not rid or rid in seen_ids:
+                continue
+            raw_dir = item.get("run_dir")
+            if not isinstance(raw_dir, str) or not raw_dir:
+                continue
+            try:
+                rdir = Path(raw_dir).resolve(strict=True)
+            except OSError:
+                continue
+            if not rdir.is_dir() or not self._is_path_within_any(rdir, allowed_roots):
+                continue
+            seen_ids.add(rid)
+            active_pairs.append((dict(item), rdir))
+
+        return self._run_summaries.generate_overview_running_summary(active_pairs, refresh=refresh)
 
     def get_competition_summary(self, competition: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
         now = self._clock()
@@ -739,6 +1044,56 @@ class BoardStateStore:
             probe_dr=refresh_machines,
         )
 
+    def get_launcher_bundle(
+        self,
+        *,
+        target_id: str,
+        startpoint_id: Optional[str] = None,
+        default_skills: Optional[bool] = None,
+        tree_enabled: Optional[bool] = None,
+        dev_brief_id: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        now = self._clock()
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+        return inspect_launcher_bundle(
+            self._launcher,
+            gen2_runs=gen2_runs,
+            default_skills_dir=Path(getattr(self.config, "default_skills_dir", "/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")),
+            target_id=target_id,
+            startpoint_id=startpoint_id,
+            default_skills=default_skills,
+            tree_enabled=tree_enabled,
+            dev_brief_id=dev_brief_id,
+        )
+
+    def get_launcher_bundle_file(
+        self,
+        *,
+        target_id: str,
+        section_id: str,
+        rel_path: str,
+        startpoint_id: Optional[str] = None,
+        default_skills: Optional[bool] = None,
+        tree_enabled: Optional[bool] = None,
+        dev_brief_id: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        now = self._clock()
+        with self._lock:
+            gen2_runs = self._refresh_gen2_locked(now)
+        return read_launcher_bundle_file(
+            self._launcher,
+            gen2_runs=gen2_runs,
+            default_skills_dir=Path(getattr(self.config, "default_skills_dir", "/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")),
+            target_id=target_id,
+            section_id=section_id,
+            rel_path=rel_path,
+            startpoint_id=startpoint_id,
+            default_skills=default_skills,
+            tree_enabled=tree_enabled,
+            dev_brief_id=dev_brief_id,
+        )
+
     def preflight_launcher(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
         machines, cockpit_ok, gen2_runs = self._launcher_context(refresh_machines=False)
         return self._launcher.preflight(
@@ -762,6 +1117,9 @@ class BoardStateStore:
         with self._lock:
             gen2_runs = self._refresh_gen2_locked(now)
         return self._launcher.get_jobs(gen2_runs=gen2_runs)
+
+    def get_launcher_plans(self) -> Dict[str, Any]:
+        return self._launcher.get_plans()
 
     def send_launcher_note(
         self,

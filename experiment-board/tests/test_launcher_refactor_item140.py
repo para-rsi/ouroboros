@@ -71,10 +71,10 @@ def test_six_module_package_layout_and_reexports() -> None:
     assert issubclass(LauncherManager, runtime.LauncherRuntimeMixin)
     assert launcher_pkg.LauncherManager is LauncherManager
 
-    # Schema retains all 65 baseline + 2 Item #145 dynamic GPU borrow parameters (67 total)
+    # The launch schema includes the existing parameters and both Item #256 controls.
     params = build_param_schema()
-    assert len(params) == 67
-    assert len(_PARAM_BY_KEY) == 67
+    assert len(params) == len(_PARAM_BY_KEY) == 72
+    assert {"asset_policy", "disable_test_account_final"} <= _PARAM_BY_KEY.keys()
 
 
 def test_dead_code_removed_zero_20261207_hardcode_and_line_budget() -> None:
@@ -120,6 +120,14 @@ def test_production_darvin_launcher_targets_manifest_valid() -> None:
     assert isinstance(targets, list)
     ids = {t.get("id") for t in targets if isinstance(t, dict)}
     assert {"darvin:ppt322", "darvin:word_delivery"}.issubset(ids)
+    for t in targets:
+        if isinstance(t, dict) and t.get("id") in {"darvin:ppt322", "darvin:word_delivery"}:
+            assert t.get("workdir") == "darvin-rsi"
+            assert t.get("python_venv") == "darvin-rsi/.venv/bin/python"
+            assert not t.get("fallback_workdir")
+            assert not t.get("fallback_python_venvs")
+            for k in ("workdir", "python_venv", "default_t0_dir"):
+                assert "-20261207" not in str(t.get(k) or ""), f"stale -20261207 path in {t.get('id')}.{k}"
 
 
 def test_declarative_manifest_rejects_traversal_symlinks_and_handles_missing(tmp_path: Path) -> None:

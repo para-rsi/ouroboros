@@ -19,6 +19,8 @@ from board.launcher.schema import (
     _BORROW_MAX_UTIL_PCT,
     _BORROW_MIN_FREE_LARGE_GB,
     _BORROW_MIN_FREE_SMALL_GB,
+    _DARVIN_JUDGE_PRESET_OPTIONS,
+    _DEFAULT_DARVIN_JUDGE_PRESET,
     _DEFAULT_PROXY_URL,
     _KAGGLE_MAIN_ACCOUNT,
     _KNOWN_MODELS,
@@ -57,6 +59,17 @@ def _has_unsafe_path_syntax(raw: str) -> bool:
     if not raw or any(ch in raw for ch in _DISALLOWED_PATH_CHARS):
         return True
     return ".." in Path(raw).parts
+
+
+def _rel_tree_label(tree_path: Optional[Path], *bases: Path) -> Optional[str]:
+    if tree_path is None or not tree_path.is_file():
+        return None
+    for base in bases:
+        try:
+            return str(tree_path.resolve().relative_to(base.resolve()))
+        except (OSError, ValueError):
+            continue
+    return tree_path.name
 
 
 class LauncherRegistryMixin:
@@ -517,11 +530,12 @@ class LauncherRegistryMixin:
             seen_paths.add(rp)
             rel = str(fp.relative_to(root))
             bid = "u-brief:" + hashlib.sha1(rel.encode("utf-8")).hexdigest()[:10]
-            prefix = "Scheme A U-Local 续跑简报" if is_scheme_a else "U-Local 续跑简报"
+            size_txt = f"{st.st_size / 1024:.1f} KB" if st.st_size >= 1024 else f"{st.st_size} B"
+            note_kind = "u-local/DEV_BRIEF_NEXT.md" if is_scheme_a else "DEV_BRIEF_NEXT.md"
             briefs.append(
                 {
                     "id": bid,
-                    "label": f"{prefix} · {rel} ({st.st_size} B)",
+                    "label": f"{run_id_name} ({size_txt} · {note_kind})",
                     "kind": "u_local_scheme_a" if is_scheme_a else "u_local_next",
                     "source_label": rel,
                     "path": fp,
@@ -542,7 +556,9 @@ class LauncherRegistryMixin:
             tokens.extend(["ntl", "name-that-llm"])
         if "enveda" in low or "casmi" in low:
             tokens.extend(["enveda", "casmi"])
-        if "word" in low:
+        if "word_329" in low or "word329" in low:
+            tokens.extend(["word_329", "word329", "word-329"])
+        elif "word" in low:
             tokens.extend(["word_delivery", "word-delivery", "word-docx-dev", "word-dr"])
         if "ppt" in low or "322" in low:
             tokens.extend(["ppt322", "ppt-322"])
@@ -713,17 +729,27 @@ class LauncherRegistryMixin:
                 eff_model = str(pricing_doc.get("model") or doc.get("model") or "gpt-6.2-astra")
                 online_tools = [str(x) for x in (doc.get("online_tools") or []) if isinstance(x, str)]
                 ban_reason = _contract_forbids_platform_submission(doc, td / "rules.md")
+                asset_policy = td / "asset_policy.json"
+                ro_map = doc.get("readonly") if isinstance(doc.get("readonly"), dict) else {}
+                ro_mounts = sorted(str(k) for k in ro_map.keys() if str(k).strip())
                 startpoints.append(
                     {
                         "id": f"task:{td.name}",
-                        "label": f"{td.name}{' (最新热继承契约)' if idx == 0 else ''}{score_note}",
+                        "label": f"{td.name}{'（最新）' if idx == 0 else ''}{score_note}",
                         "kind": "kaggle_task_contract",
                         "startpoint_kind": "history_carryover",
                         "task_dir": str(td),
                         "contract_path": str(td / "kaggle_contract.json"),
                         "platform_config_path": str(td / "platform_config.json"),
+                        "asset_policy_path": str(asset_policy) if asset_policy.is_file() else None,
                         "rules_path": str(td / "rules.md"),
                         "t0_dev_score": t0_score,
+                        "t0_entry": str(doc.get("t0_entry") or "").strip() or None,
+                        "metric": str(doc.get("metric") or "").strip() or None,
+                        "fixed_split": str(doc.get("fixed_split") or "").strip() or None,
+                        "competition_type": str(doc.get("type") or "").strip() or None,
+                        "readonly_mounts": ro_mounts,
+                        "stripped_carryover_mounts": [],
                         "round_id": doc.get("round_id") or td.name,
                         "auth_mode": str(doc.get("auth_mode") or "subscription"),
                         "pi_api": str(doc.get("pi_api") or "openai-responses"),
@@ -753,34 +779,34 @@ class LauncherRegistryMixin:
                 for k, v in raw_ro.items()
                 if not any(tok in f"{k} {Path(str(v)).name}".lower() for tok in carryover_toks)
             )
+            all_ro_keys = sorted(str(k) for k in raw_ro.keys() if str(k).strip())
+            stripped_carryover = [k for k in all_ro_keys if k not in set(clean_public_allowlist)]
+            _clean_shared_keys = (
+                "metric", "fixed_split", "competition_type", "task_dir", "contract_path",
+                "platform_config_path", "asset_policy_path", "rules_path", "auth_mode", "pi_api", "model",
+                "submission_deadline", "min_free_gib", "gpu_count",
+                "platform_submissions_disabled", "platform_submissions_disabled_reason",
+            )
             startpoints.append(
                 {
                     "id": clean_sp_id,
                     "label": (
-                        f"干净绿地种子 · {comp} (clean_skeleton · 物理隔离骨架)"
+                        f"空白起步骨架 · {comp}"
                         if clean_seed_dir is not None
-                        else f"缺少独立绿地骨架 · {latest_dir.name} (绿地模式不可发车 · fail-closed)"
+                        else f"缺少空白骨架 · {latest_dir.name}（暂不可用）"
                     ),
                     "kind": "kaggle_clean_seed",
                     "startpoint_kind": "clean_skeleton" if clean_seed_dir is not None else "missing_clean_skeleton",
                     "startpoint_path": str(clean_seed_dir) if clean_seed_dir is not None else None,
                     "has_valid_seed": clean_seed_dir is not None,
                     "public_data_allowlist": clean_public_allowlist,
-                    "task_dir": latest_sp["task_dir"],
-                    "contract_path": latest_sp["contract_path"],
-                    "platform_config_path": latest_sp["platform_config_path"],
-                    "rules_path": latest_sp["rules_path"],
+                    "readonly_mounts": list(clean_public_allowlist),
+                    "stripped_carryover_mounts": stripped_carryover,
+                    "t0_entry": t0_entry_name,
                     "t0_dev_score": None,
                     "round_id": f"{latest_dir.name}-clean",
-                    "auth_mode": latest_sp["auth_mode"],
-                    "pi_api": latest_sp["pi_api"],
-                    "model": latest_sp["model"],
-                    "submission_deadline": latest_sp["submission_deadline"],
-                    "min_free_gib": latest_sp["min_free_gib"],
-                    "gpu_count": latest_sp["gpu_count"],
                     "online_tools": list(latest_sp["online_tools"]),
-                    "platform_submissions_disabled": bool(latest_sp["platform_submissions_disabled"]),
-                    "platform_submissions_disabled_reason": latest_sp["platform_submissions_disabled_reason"],
+                    **{k: latest_sp.get(k) for k in _clean_shared_keys},
                 }
             )
 
@@ -793,6 +819,15 @@ class LauncherRegistryMixin:
             )
             tree_path = published_tree_next["path"] if published_tree_next is not None else None
             tree_source = "u_local_tree_next" if published_tree_next is not None else "none"
+            if published_tree_next is not None:
+                tree_run_id = str(published_tree_next.get("run_id") or "").strip()
+                tree_source_label = (
+                    f"来自 {tree_run_id}/u-local/TREE_NEXT.md"
+                    if tree_run_id
+                    else (Path(str(tree_path)).name if tree_path else None)
+                )
+            else:
+                tree_source_label = None
             mb = latest_doc.get("model_budget") if isinstance(latest_doc.get("model_budget"), dict) else {}
             gpu_cfg = latest_doc.get("gpu") if isinstance(latest_doc.get("gpu"), dict) else {}
             default_sub_model = str(mb.get("subagent_model") or "phanrouter-PR-O-6.2-sol")
@@ -860,6 +895,7 @@ class LauncherRegistryMixin:
                 "worker": "auto",
                 "gpu_borrow_mode": "dedicated",
                 "gpu_borrow_allow_idle_serving": False,
+                "gpu_borrow_max_concurrent_jobs": 1,
                 "gpu_enabled": True,
                 "gpus": int(gpu_cfg.get("gpu_count") or 1),
                 "gpu_indices": "",
@@ -899,6 +935,7 @@ class LauncherRegistryMixin:
                 "dr_timeout": 2400,
                 "dr_min_remaining": 600,
                 "alt_worker_enabled": True,
+                "alt_worker_model": "claude-opus-5-5",
                 "alt_worker_max_calls": 3,
                 "post_run_auto_u_local": True,
                 "post_run_notify": True,
@@ -929,6 +966,7 @@ class LauncherRegistryMixin:
                 "image_profile_options": kaggle_img_opts,
                 "tree_path": tree_path,
                 "tree_source": tree_source,
+                "tree_source_label": tree_source_label,
                 "tree_next_meta": published_tree_next,
                 "startpoints": startpoints,
                 "briefs": briefs,
@@ -1059,25 +1097,11 @@ class LauncherRegistryMixin:
         )
 
         darvin_v012_toolbox_params = [
-            "default_skills",
-            "l1_search_enabled",
-            "l1_max_calls_per_run",
-            "search_profile",
-            "fetch_enabled",
-            "paper_enabled",
-            "l2_egress_enabled",
-            "l2_allow_public",
-            "l2_proxy_url",
-            "l2_allowed_domains",
-            "enable_dr",
-            "dr_default_provider",
-            "dr_max_per_run",
-            "dr_max_per_day",
-            "dr_timeout",
-            "dr_min_remaining",
-            "alt_worker_enabled",
-            "alt_worker_max_calls",
-            "post_run_auto_u_local",
+            "default_skills", "l1_search_enabled", "l1_max_calls_per_run", "search_profile",
+            "fetch_enabled", "paper_enabled", "l2_egress_enabled", "l2_allow_public",
+            "l2_proxy_url", "l2_allowed_domains", "enable_dr", "dr_default_provider",
+            "dr_max_per_run", "dr_max_per_day", "dr_timeout", "dr_min_remaining",
+            "alt_worker_enabled", "alt_worker_model", "alt_worker_max_calls", "post_run_auto_u_local",
         ]
         darvin_v012_toolbox_defaults: Dict[str, Any] = {
             "default_skills": True,
@@ -1097,6 +1121,7 @@ class LauncherRegistryMixin:
             "dr_timeout": 2400,
             "dr_min_remaining": 600,
             "alt_worker_enabled": True,
+            "alt_worker_model": "claude-opus-5-5",
             "alt_worker_max_calls": 3,
             "post_run_auto_u_local": True,
         }
@@ -1104,38 +1129,13 @@ class LauncherRegistryMixin:
         darvin_basic_supported = list(
             dict.fromkeys(
                 [
-                    "start_mode",
-                    "startpoint_id",
-                    "resume_run_id",
-                    "dev_brief_id",
-                    "tree_enabled",
-                    "tree_writeback_enabled",
-                    "isolate_cache",
-                    "run_label",
-                    "image_profile",
-                    "seconds",
-                    "seal_buffer",
-                    "early_finish",
-                    "max_cost_usd",
-                    "max_requests",
-                    "score_timeout",
-                    "delivery_timeout",
-                    "worker",
-                    "gpu_enabled",
-                    "gpu_indices",
-                    "min_free_gib",
-                    "cpus",
-                    "memory_gib",
-                    "shm_gib",
-                    "pids",
-                    "auth_mode",
-                    "model",
-                    "thinking",
-                    "gateway_profile",
-                    "quota_limit",
-                    "vision",
-                    *darvin_v012_toolbox_params,
-                    "post_run_notify",
+                    "start_mode", "startpoint_id", "resume_run_id", "dev_brief_id", "tree_enabled",
+                    "tree_writeback_enabled", "isolate_cache", "run_label", "image_profile",
+                    "seconds", "seal_buffer", "early_finish", "max_cost_usd", "max_requests",
+                    "score_timeout", "delivery_timeout", "worker", "gpu_enabled", "gpu_indices",
+                    "min_free_gib", "cpus", "memory_gib", "shm_gib", "pids", "auth_mode",
+                    "model", "thinking", "gateway_profile", "quota_limit", "vision",
+                    *darvin_v012_toolbox_params, "post_run_notify",
                 ]
             )
         )
@@ -1161,38 +1161,38 @@ class LauncherRegistryMixin:
                             verified_seed = cand_p.parent.resolve() if cand_p.parent != dev_dir_p else cand_p.resolve()
                             break
                 has_seed = verified_seed is not None
+                sp_base = {
+                    "startpoint_path": str(verified_seed) if verified_seed is not None else None,
+                    "has_valid_seed": has_seed,
+                    "dev_dir": str(cfg["dev_dir"]),
+                    "truth_path": str(cfg["truth_path"]),
+                    "t0_entry": verified_seed.name if verified_seed is not None else None,
+                    "metric": cfg["metric"],
+                    "fixed_split": None,
+                    "competition_type": "darvin_local",
+                    "readonly_mounts": [],
+                    "stripped_carryover_mounts": [],
+                }
                 sp_list = [
                     {
                         "id": warm_sp_id,
-                        "label": (
-                            f"{slug} 默认离线开发集起点 (热继承)"
-                            if has_seed
-                            else f"{slug} · 缺少已验证起点，暂不可发车（fail-closed）"
-                        ),
+                        "label": f"{slug} 默认离线开发集起点" if has_seed else f"{slug} · 缺少已验证起点，暂不可发车（fail-closed）",
                         "kind": "darvin_default",
                         "startpoint_kind": "history_carryover",
-                        "startpoint_path": str(verified_seed) if verified_seed is not None else None,
-                        "has_valid_seed": has_seed,
-                        "dev_dir": str(cfg["dev_dir"]),
-                        "truth_path": str(cfg["truth_path"]),
+                        **sp_base,
                     },
                     {
                         "id": clean_sp_id,
-                        "label": (
-                            f"{slug} 干净绿地种子 (clean_skeleton)"
-                            if has_seed
-                            else f"{slug} · 缺少已验证绿地骨架，暂不可发车（fail-closed）"
-                        ),
+                        "label": f"{slug} 空白起步骨架 (clean_skeleton)" if has_seed else f"{slug} · 缺少已验证空白骨架，暂不可发车（fail-closed）",
                         "kind": "darvin_clean_seed",
                         "startpoint_kind": "clean_skeleton" if has_seed else "missing_clean_skeleton",
-                        "startpoint_path": str(verified_seed) if verified_seed is not None else None,
-                        "has_valid_seed": has_seed,
-                        "dev_dir": str(cfg["dev_dir"]),
-                        "truth_path": str(cfg["truth_path"]),
+                        **sp_base,
                     },
                 ]
                 d_briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
                 d_resumable = self._discover_resumable_runs("darvin", slug, gen2_runs=gen2_runs, sd_states=sd_states)
+                d_tree_p = Path(str(cfg["tree_path"])) if cfg.get("tree_path") else None
+                d_tree_label = _rel_tree_label(d_tree_p, self.darvin_repo_dir)
                 defaults = {
                     "start_mode": "warm",
                     "startpoint_id": warm_sp_id,
@@ -1244,6 +1244,7 @@ class LauncherRegistryMixin:
                     "dev_dir": cfg["dev_dir"],
                     "truth_path": cfg["truth_path"],
                     "tree_path": cfg["tree_path"],
+                    "tree_source_label": d_tree_label,
                     "image_receipts": image_receipts,
                     "image_profile_options": darvin_local_img_opts,
                     "startpoints": sp_list,
@@ -1527,6 +1528,7 @@ class LauncherRegistryMixin:
                         "public_receipt_path": str(pub_rec_p) if pub_rec_p is not None else None,
                         "sealed_run_json_path": str(priv_run_p),
                         "t0_dev_score": float(dscore) if isinstance(dscore, (int, float)) and not isinstance(dscore, bool) else None,
+                        "t0_entry": cid,
                         "round_id": wr.name,
                         "has_valid_seed": True,
                     }
@@ -1723,6 +1725,7 @@ class LauncherRegistryMixin:
                                     "startpoint_path": str(resolved_sp),
                                     "baseline_dir": str(resolved_sp),
                                     "baseline_manifest": str(h4_manifest),
+                                    "t0_entry": resolved_sp.name,
                                 }
                             )
                     startpoints.append(
@@ -1734,6 +1737,7 @@ class LauncherRegistryMixin:
                             "startpoint_path": None,
                             "baseline_dir": "",
                             "baseline_manifest": "",
+                            "t0_entry": "默认冷启动基线",
                         }
                     )
                     resumable = self._discover_resumable_runs("darvin", slug, gen2_runs=gen2_runs, sd_states=sd_states)
@@ -1745,7 +1749,7 @@ class LauncherRegistryMixin:
                                 "early_finish", "max_cost_usd", "subagent_max_cost_usd", "max_requests",
                                 "score_timeout", "delivery_timeout", "worker", "gpu_enabled", "gpu_indices",
                                 "min_free_gib", "cpus", "memory_gib", "shm_gib", "pids", "auth_mode",
-                                "model", "thinking", "gateway_profile", "subagent_enabled", "subagent_model",
+                                "model", "thinking", "gateway_profile", "judge_preset", "subagent_enabled", "subagent_model",
                                 "subagent_gateway_profile", "subagent_thinking", "vision",
                                 *darvin_v012_toolbox_params,
                                 "post_run_notify",
@@ -1779,6 +1783,7 @@ class LauncherRegistryMixin:
                             "candidate_id": str(def_sp.get("candidate_id") or "word-t0"),
                             "startpoint_path": str(default_t0) if default_t0 is not None else None,
                             "t0_dev_score": float(def_sp.get("t0_dev_score", 0.428571)),
+                            "t0_entry": str(def_sp.get("candidate_id") or "word-t0"),
                         }
                     )
                     resumable = []
@@ -1789,13 +1794,23 @@ class LauncherRegistryMixin:
                                 "image_profile", "seconds", "seal_buffer", "early_finish", "max_cost_usd",
                                 "subagent_max_cost_usd", "max_requests", "score_timeout", "delivery_timeout",
                                 "cpus", "memory_gib", "shm_gib", "pids", "model", "thinking",
-                                "gateway_profile", "subagent_enabled", "subagent_model", "subagent_thinking",
+                                "gateway_profile", "judge_preset", "subagent_enabled", "subagent_model", "subagent_thinking",
                                 "vision",
                                 *darvin_v012_toolbox_params,
                                 "post_run_notify",
                             ]
                         )
                     )
+
+                spec_metric = str(spec.get("metric") or "case_mean_score")
+                for sp_item in startpoints:
+                    sp_item.setdefault("metric", spec_metric)
+                    sp_item.setdefault("fixed_split", None)
+                    sp_item.setdefault("competition_type", rk)
+                    sp_item.setdefault("readonly_mounts", [])
+                    sp_item.setdefault("stripped_carryover_mounts", [])
+
+                spec_tree_label = _rel_tree_label(tree_path, workdir, self.darvin_workspace_root)
 
                 briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
                 gw_key = str(spec.get("gateway_profile_key") or ("word" if rk == "darvin_word_delivery_gen2" else "darvin"))
@@ -1808,6 +1823,8 @@ class LauncherRegistryMixin:
                     "startpoint_id": startpoints[0]["id"],
                     "gateway_profile": gw_default,
                 }
+                if "judge_preset" not in defaults:
+                    defaults["judge_preset"] = _DEFAULT_DARVIN_JUDGE_PRESET
                 if rk == "darvin_ppt322_gen2":
                     defaults["resume_run_id"] = resumable[0]["run_id"] if resumable else ""
                     defaults["subagent_gateway_profile"] = gw_default
@@ -1873,6 +1890,8 @@ class LauncherRegistryMixin:
                     entry["dev_dir"] = dev_dir_resolved
                 if tree_path is not None:
                     entry["tree_path"] = tree_path
+                if spec_tree_label is not None:
+                    entry["tree_source_label"] = spec_tree_label
                 if rk == "darvin_word_delivery_gen2":
                     entry["supports_dr"] = bool(spec.get("supports_dr_when_primary_workdir", True)) and used_primary
                 targets[tid] = entry
@@ -1927,7 +1946,8 @@ class LauncherRegistryMixin:
                     "online_submit_enabled": t.get("online_submit_enabled"),
                     "runner_kind": t["runner_kind"],
                     "tree_source": t.get("tree_source"),
-                    "tree_available": bool(t.get("tree_path")),
+                    "tree_source_label": t.get("tree_source_label"),
+                    "tree_available": bool(t.get("tree_path") and Path(str(t["tree_path"])).is_file()),
                     "capabilities": dict(t.get("capabilities") or {}),
                     "defaults": dict(t["defaults"]),
                     "supported_params": list(t["supported_params"]),
@@ -1941,6 +1961,12 @@ class LauncherRegistryMixin:
                             "candidate_id": sp.get("candidate_id"),
                             "expected_sha256": sp.get("expected_sha256"),
                             "t0_dev_score": sp.get("t0_dev_score"),
+                            "t0_entry": sp.get("t0_entry"),
+                            "metric": sp.get("metric"),
+                            "fixed_split": sp.get("fixed_split"),
+                            "competition_type": sp.get("competition_type"),
+                            "readonly_mounts": list(sp.get("readonly_mounts") or ()),
+                            "stripped_carryover_mounts": list(sp.get("stripped_carryover_mounts") or ()),
                             "round_id": sp.get("round_id"),
                             "auth_mode": sp.get("auth_mode"),
                             "min_free_gib": sp.get("min_free_gib"),
@@ -1969,6 +1995,9 @@ class LauncherRegistryMixin:
                             "worker": r.get("worker"),
                             "resume_kind": r.get("resume_kind"),
                             "label": r["label"],
+                            "gpu_borrow_mode": str((r.get("launch_policy") or {}).get("gpu_borrow_mode") or "dedicated"),
+                            "gpu_borrow_allow_idle_serving": bool((r.get("launch_policy") or {}).get("gpu_borrow_allow_idle_serving", False)),
+                            "gpu_borrow_max_concurrent_jobs": int((r.get("launch_policy") or {}).get("gpu_borrow_max_concurrent_jobs") or 1),
                         }
                         for r in t.get("resumable_runs", ())
                     ],
@@ -2011,6 +2040,7 @@ class LauncherRegistryMixin:
             "targets": public_targets,
             "kaggle_accounts": global_kaggle_accounts,
             "l2_proxy_presets": list(_L2_PROXY_PRESETS),
+            "judge_presets": list(_DARVIN_JUDGE_PRESET_OPTIONS),
             "views": self.get_views(),
             "templates": self.get_templates().get("templates", []),
             "alerts_summary": {

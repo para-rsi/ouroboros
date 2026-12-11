@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hmac
 import ipaddress
 import json
@@ -60,6 +61,27 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
         # Keep systemd journal concise; errors still surface via stderr when needed.
         return
 
+    def _client_accepts_gzip(self) -> bool:
+        raw = (self.headers.get("Accept-Encoding") or "").lower()
+        if "gzip" not in raw:
+            return False
+        for part in raw.split(","):
+            tokens = [t.strip() for t in part.split(";") if t.strip()]
+            if not tokens or tokens[0] != "gzip":
+                continue
+            q_zero = False
+            for param in tokens[1:]:
+                clean_p = param.replace(" ", "")
+                if clean_p.startswith("q="):
+                    try:
+                        if float(clean_p[2:]) <= 0.0:
+                            q_zero = True
+                    except ValueError:
+                        pass
+            if not q_zero:
+                return True
+        return False
+
     def _send_bytes(
         self,
         status: int,
@@ -68,9 +90,18 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
         head_only: bool = False,
         no_store: bool = False,
     ) -> None:
+        use_gzip = (
+            len(body) >= 1024
+            and content_type.startswith(("application/json", "application/javascript", "text/", "image/svg+xml"))
+            and self._client_accepts_gzip()
+        )
+        wire_body = gzip.compress(body, compresslevel=5) if use_gzip else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(wire_body)))
         if no_store:
             self.send_header("Cache-Control", "no-store, max-age=0")
             self.send_header("Pragma", "no-cache")
@@ -80,8 +111,28 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.end_headers()
-        if not head_only and body:
-            self.wfile.write(body)
+        if not head_only and wire_body:
+            self.wfile.write(wire_body)
+
+    @staticmethod
+    def _parse_opt_bool_query(raw: str) -> Optional[bool]:
+        val = (raw or "").strip().lower()
+        if val in {"1", "true", "yes", "on"}:
+            return True
+        if val in {"0", "false", "no", "off"}:
+            return False
+        return None
+
+    def _send_bundle_error(self, err: str, *, head_only: bool = False) -> None:
+        if err.startswith("invalid_") or err == "binary_file_not_readable":
+            status = HTTPStatus.BAD_REQUEST
+        elif err == "forbidden_path":
+            status = HTTPStatus.FORBIDDEN
+        elif err.endswith("_not_found"):
+            status = HTTPStatus.NOT_FOUND
+        else:
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
+        self._send_json(status, {"error": err}, head_only=head_only)
 
     def _send_json(self, status: int, payload: Dict[str, Any], head_only: bool = False) -> None:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -227,7 +278,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
     def _handle_api(self, path: str, query: Dict[str, list[str]], head_only: bool) -> None:
         store: BoardStateStore = self.server.store  # type: ignore[attr-defined]
 
-        if path == "/api/health":
+        if path in ("/health", "/api/health"):
             self._send_json(HTTPStatus.OK, store.get_health(), head_only=head_only)
             return
 
@@ -268,6 +319,26 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 return
             if err:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err}, head_only=head_only)
+                return
+            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+            return
+
+        if path == "/api/gen2/bundle":
+            run_id = (query.get("run_id") or query.get("id") or [""])[0].strip()
+            data, err = store.get_gen2_bundle(run_id)
+            if err:
+                self._send_bundle_error(err, head_only=head_only)
+                return
+            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+            return
+
+        if path == "/api/gen2/bundle/file":
+            run_id = (query.get("run_id") or query.get("id") or [""])[0].strip()
+            section_id = (query.get("section") or [""])[0].strip()
+            rel_path = (query.get("path") or [""])[0].strip()
+            data, err = store.get_gen2_bundle_file(run_id, section_id, rel_path)
+            if err:
+                self._send_bundle_error(err, head_only=head_only)
                 return
             self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
             return
@@ -317,10 +388,62 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/launcher/bundle":
+            if not self._enforce_operator_read_auth(head_only=head_only):
+                return
+            target_id = (query.get("target_id") or [""])[0].strip()
+            startpoint_id = (query.get("startpoint_id") or [""])[0].strip() or None
+            default_skills = self._parse_opt_bool_query((query.get("default_skills") or [""])[0])
+            tree_enabled = self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0])
+            dev_brief_id = (query.get("dev_brief_id") or [""])[0].strip() or None
+            data, err = store.get_launcher_bundle(
+                target_id=target_id,
+                startpoint_id=startpoint_id,
+                default_skills=default_skills,
+                tree_enabled=tree_enabled,
+                dev_brief_id=dev_brief_id,
+            )
+            if err:
+                self._send_bundle_error(err, head_only=head_only)
+                return
+            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+            return
+
+        if path == "/api/launcher/bundle/file":
+            if not self._enforce_operator_read_auth(head_only=head_only):
+                return
+            target_id = (query.get("target_id") or [""])[0].strip()
+            section_id = (query.get("section") or [""])[0].strip()
+            rel_path = (query.get("path") or [""])[0].strip()
+            startpoint_id = (query.get("startpoint_id") or [""])[0].strip() or None
+            default_skills = self._parse_opt_bool_query((query.get("default_skills") or [""])[0])
+            tree_enabled = self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0])
+            dev_brief_id = (query.get("dev_brief_id") or [""])[0].strip() or None
+            data, err = store.get_launcher_bundle_file(
+                target_id=target_id,
+                section_id=section_id,
+                rel_path=rel_path,
+                startpoint_id=startpoint_id,
+                default_skills=default_skills,
+                tree_enabled=tree_enabled,
+                dev_brief_id=dev_brief_id,
+            )
+            if err:
+                self._send_bundle_error(err, head_only=head_only)
+                return
+            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+            return
+
         if path == "/api/launcher/jobs":
             if not self._enforce_operator_read_auth(head_only=head_only):
                 return
             self._send_json(HTTPStatus.OK, store.get_launcher_jobs(), head_only=head_only)
+            return
+
+        if path == "/api/launcher/plans":
+            if not self._enforce_operator_read_auth(head_only=head_only):
+                return
+            self._send_json(HTTPStatus.OK, store.get_launcher_plans(), head_only=head_only)
             return
 
         if path == "/api/launcher/views":
@@ -409,6 +532,19 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/runs/"):
             rest = path[len("/api/runs/") :]
+            if rest.endswith("/ai-summary"):
+                raw_id = rest[: -len("/ai-summary")]
+                run_id = urllib.parse.unquote(raw_id)
+                if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_run_id"}, head_only=head_only)
+                    return
+                data, err, status_code = store.get_run_ai_summary(run_id)
+                if err or data is None:
+                    self._send_json(status_code, {"error": err or "run_not_found"}, head_only=head_only)
+                    return
+                self._send_json(status_code, data, head_only=head_only)
+                return
+
             if rest.endswith("/logs"):
                 raw_id = rest[: -len("/logs")]
                 run_id = urllib.parse.unquote(raw_id).strip("/")
@@ -493,7 +629,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
         path = parsed.path or "/"
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
 
-        if path.startswith("/api/"):
+        if path == "/health" or path.startswith("/api/"):
             self._handle_api(path, query, head_only=head_only)
             return
         self._serve_static(path, head_only=head_only)
@@ -555,8 +691,10 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             "/api/launcher/templates",
             "/api/launcher/templates/delete",
             "/api/launcher/alerts/read",
+            "/api/overview/running-ai-summary",
         }
-        if path not in allowed_post:
+        is_run_ai_summary_post = path.startswith("/api/runs/") and path.endswith("/ai-summary")
+        if path not in allowed_post and not is_run_ai_summary_post:
             self._reject_write()
             return
 
@@ -610,6 +748,40 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             status_code, err_code = read_err or (HTTPStatus.BAD_REQUEST, "invalid_json")
             self.close_connection = True
             self._send_json(status_code, {"ok": False, "error": err_code})
+            return
+
+        if path == "/api/overview/running-ai-summary":
+            try:
+                self.connection.settimeout(90.0)
+            except OSError:
+                pass
+            res, err, status_code = store.generate_overview_running_ai_summary(
+                refresh=bool(body.get("refresh", False)),
+            )
+            if err or res is None:
+                self._send_json(status_code, {"ok": False, "error": err or "ai_summary_upstream_failed"})
+                return
+            self._send_json(status_code, res)
+            return
+
+        if is_run_ai_summary_post:
+            raw_id = path[len("/api/runs/") : -len("/ai-summary")]
+            run_id = urllib.parse.unquote(raw_id)
+            if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_run_id"})
+                return
+            try:
+                self.connection.settimeout(90.0)
+            except OSError:
+                pass
+            res, err, status_code = store.generate_run_ai_summary(
+                run_id,
+                refresh=bool(body.get("refresh", False)),
+            )
+            if err or res is None:
+                self._send_json(status_code, {"ok": False, "error": err or "ai_summary_upstream_failed"})
+                return
+            self._send_json(status_code, res)
             return
 
         if path == "/api/launcher/auth/verify":

@@ -41,6 +41,32 @@ from board.launcher.store import (
 class LauncherRuntimeMixin:
     """Manages systemd unit batch reconciliation, start_run, get_jobs, send_note, stop_run, and template rendering."""
 
+    def _check_kaggle_resume_ruler(self, python_path: str, run_dir: str) -> tuple[bool, str | None]:
+        repo = self.kaggle_repo_dir
+        cmd = [python_path, "-B", str(repo / "scripts/gen2_run.py"), "--check-resume-ruler", run_dir,
+               "--state-root", str(self.gen2_state_dir)]
+        env = {**os.environ, "PYTHONPATH": f"{repo}:{repo / 'integrations'}"}
+        try:
+            proc = self._runner(cmd, cwd=str(repo), env=env, timeout=20.0)
+            result = json.loads(proc.stdout or "null")
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return False, "resume_ruler_check_unavailable"
+        if proc.returncode == 0 and isinstance(result, dict) and result.get("ok") is True:
+            use_snapshot = result.get("use_frozen_snapshot")
+            if isinstance(use_snapshot, bool):
+                return use_snapshot, None
+        detail = str(result.get("error") or "")[:250] if isinstance(result, dict) else ""
+        return False, f"resume_ruler_check_failed:{detail}" if detail else "resume_ruler_check_unavailable"
+
+    def _prepare_kaggle_snapshot_resume(self, python_path: str, resume_target: dict) -> str | None:
+        if resume_target.get("snapshot_script"):
+            use_snapshot, error = self._check_kaggle_resume_ruler(python_path, str(resume_target["run_dir"]))
+            if error:
+                return error
+            if not use_snapshot:
+                resume_target.pop("snapshot_dir", None)
+                resume_target.pop("snapshot_script")
+        return None
 
     def _query_systemd_units_batch(self, unit_names: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """Query multiple systemd --user units in a single `systemctl --user show` invocation."""
@@ -505,6 +531,10 @@ class LauncherRuntimeMixin:
                     or (len(argv_check) >= 3 and str(Path(str(argv_check[2])).resolve()) != str(snap_res[1]))
                 ):
                     return {"preflight": rec.get("public_plan")}, "forbidden_snapshot_script", 409
+                if ex["line"] == "kaggle":
+                    use_snapshot, ruler_error = self._check_kaggle_resume_ruler(str(ex["python_path"]), str(ex["run_dir"]))
+                    if ruler_error or not use_snapshot:
+                        return {"preflight": rec.get("public_plan")}, ruler_error or "resume_ruler_requires_current_host", 409
 
             run_id = str(ex["run_id"])
             run_dir = Path(str(ex["run_dir"]))

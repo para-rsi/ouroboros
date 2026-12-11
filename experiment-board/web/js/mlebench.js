@@ -9,7 +9,7 @@ import {
   iconChevron,
   shortComp,
   statusDot,
-} from "./format.js?v=20261208f";
+} from "./format.js?v=20261209a";
 
 const PURITY_META = {
   PURE_CAUSAL: { cls: "pure", label: "PURE_CAUSAL", short: "纯因果" },
@@ -446,11 +446,11 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
                   <strong>${escapeHtml(b.label)}</strong>
                   ${srcTag}
                   ${b.benchmark_scope === "continuation" ? `<span class="mle-round-pill mono">续跑</span>` : ""}
-                  ${b.crash_graded_runs > 0 ? `<span class="tb-warn mono" style="font-size:10px;">· ${b.crash_graded_runs}基建异常评</span>` : ""}
+                  ${b.crash_graded_runs > 0 ? `<span class="tb-warn mono" style="font-size:11px;">· ${b.crash_graded_runs}基建异常评</span>` : ""}
                 </div>
                 <div class="mle-batch-sub-row">
                   ${purityChips}
-                  ${b.models && b.models.length ? `<span class="t-dim mono" style="font-size:10px;">${escapeHtml(b.models.join(" · "))}${b.p_versions && b.p_versions.length ? ` · ${escapeHtml(b.p_versions[0])}` : ""}</span>` : ""}
+                  ${b.models && b.models.length ? `<span class="t-dim mono" style="font-size:11px;">${escapeHtml(b.models.join(" · "))}${b.p_versions && b.p_versions.length ? ` · ${escapeHtml(b.p_versions[0])}` : ""}</span>` : ""}
                 </div>
               </div>
             </div>
@@ -466,11 +466,11 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
           <td class="num mono">
             ${
               g > 0
-                ? `<strong class="${(b.clean_any_medal_runs ?? b.any_medal_runs) > 0 ? "tb-ok" : ""}">${escapeHtml(mleFmtPct(b.clean_graded_runs > 0 ? b.clean_any_medal_rate_pct : b.any_medal_rate_pct))}</strong> <span class="t-dim">(${b.gold_runs}金 ${b.silver_runs}银 ${b.bronze_runs}铜)</span>${mleIsNum(b.mean_human_rank_pct) ? `<div class="t-dim" style="font-size:10px;">HumanRank ${escapeHtml(mleFmtPct(b.mean_human_rank_pct))}</div>` : ""}`
+                ? `<strong class="${(b.clean_any_medal_runs ?? b.any_medal_runs) > 0 ? "tb-ok" : ""}">${escapeHtml(mleFmtPct(b.clean_graded_runs > 0 ? b.clean_any_medal_rate_pct : b.any_medal_rate_pct))}</strong> <span class="t-dim">(${b.gold_runs}金 ${b.silver_runs}银 ${b.bronze_runs}铜)</span>${mleIsNum(b.mean_human_rank_pct) ? `<div class="t-dim" style="font-size:11px;">HumanRank ${escapeHtml(mleFmtPct(b.mean_human_rank_pct))}</div>` : ""}`
                 : `<span class="t-dim">—</span>`
             }
           </td>
-          <td class="num mono">${escapeHtml(mleFmtHours(b.gpu_hours))}<div class="t-dim" style="font-size:10px;">${escapeHtml(fmtTokens(b.total_tokens))}</div></td>
+          <td class="num mono">${escapeHtml(mleFmtHours(b.gpu_hours))}<div class="t-dim" style="font-size:11px;">${escapeHtml(fmtTokens(b.total_tokens))}</div></td>
         </tr>`;
     })
     .join("");
@@ -524,7 +524,7 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
             <strong>${escapeHtml(fmtScore(bg.score))}</strong>
             ${mleMedalBadge(bg)}
           </div>
-          <div class="t-dim mono" style="font-size:10px;">${escapeHtml([bg.arm_short, bg.seed != null ? `s${bg.seed}` : "", mleIsNum(bg.human_rank_pct) ? `HR ${mleFmtPct(bg.human_rank_pct)}` : ""].filter(Boolean).join(" · "))}</div>`
+          <div class="t-dim mono" style="font-size:11px;">${escapeHtml([bg.arm_short, bg.seed != null ? `s${bg.seed}` : "", mleIsNum(bg.human_rank_pct) ? `HR ${mleFmtPct(bg.human_rank_pct)}` : ""].filter(Boolean).join(" · "))}</div>`
         : t.active_count > 0
           ? `<span class="t-sec mono" style="font-size:11px;">在研中…</span>`
           : `<span class="t-dim mono">—</span>`;
@@ -534,7 +534,7 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
         dev && mleIsNum(dev.score)
           ? `
             <div class="mono ${dev.is_active ? "tb-ok" : ""}">${escapeHtml(fmtScore(dev.score))}</div>
-            <div class="t-dim mono" style="font-size:10px;">${escapeHtml(dev.metric_name || "dev")}${dev.seed != null ? ` · s${dev.seed}` : ""}</div>`
+            <div class="t-dim mono" style="font-size:11px;">${escapeHtml(dev.metric_name || "dev")}${dev.seed != null ? ` · s${dev.seed}` : ""}</div>`
           : `<span class="t-dim mono">—</span>`;
 
       let drawerHtml = "";
@@ -567,7 +567,7 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
                       ${shaShort ? `<span class="mle-seed-pill mono" title="code_sha: ${escapeHtml(r.code_sha)}">${escapeHtml(shaShort)}</span>` : ""}
                       ${statusHtml}
                     </div>
-                    <div class="t-dim mono" style="font-size:10.5px;">
+                    <div class="t-dim mono" style="font-size:11px;">
                       ${escapeHtml(r.name)} · ${escapeHtml(r.director_model || "—")} · ${escapeHtml(mleFmtHours(r.gpu_hours))} GPU · ${escapeHtml(fmtTokens(r.total_tokens))} · ${escapeHtml(fmtDuration(r.elapsed_seconds))}
                     </div>
                     ${notesLine}
@@ -575,16 +575,16 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
                 </div>
                 <div class="mle-sr-right mono">
                   <div class="mle-sr-col">
-                    <span class="t-dim" style="font-size:9.5px;">Local Dev</span>
+                    <span class="t-dim" style="font-size:11px;">Local Dev</span>
                     <span>${mleIsNum(devScore) ? escapeHtml(fmtScore(devScore)) : "—"}</span>
                   </div>
                   <div class="mle-sr-col">
-                    <span class="t-dim" style="font-size:9.5px;">Dev→Test Gap</span>
+                    <span class="t-dim" style="font-size:11px;">Dev→Test Gap</span>
                     <span>${fmtGap(r.dev_to_test_gap, dir)}</span>
                   </div>
                   <div class="mle-sr-col">
-                    <span class="t-dim" style="font-size:9.5px;">官方留出分</span>
-                    <span class="mle-sr-og">${mleIsNum(testScore) ? escapeHtml(fmtScore(testScore)) : "—"} ${og ? mleMedalBadge(og) : ""}${og && mleIsNum(og.human_rank_pct) ? ` <span class="t-dim" style="font-size:10px;">HR ${escapeHtml(mleFmtPct(og.human_rank_pct))}</span>` : ""}</span>
+                    <span class="t-dim" style="font-size:11px;">官方留出分</span>
+                    <span class="mle-sr-og">${mleIsNum(testScore) ? escapeHtml(fmtScore(testScore)) : "—"} ${og ? mleMedalBadge(og) : ""}${og && mleIsNum(og.human_rank_pct) ? ` <span class="t-dim" style="font-size:11px;">HR ${escapeHtml(mleFmtPct(og.human_rank_pct))}</span>` : ""}</span>
                   </div>
                   ${hasLink ? `<span class="rs-arrow">→</span>` : `<span class="rs-arrow t-dim" title="仅主台账记录（无本地运行目录）">·</span>`}
                 </div>
@@ -604,7 +604,7 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
                     <strong class="mono">${escapeHtml(h.trial)}</strong>
                     ${h.seed != null ? `<span class="mle-seed-pill mono">seed ${escapeHtml(h.seed)}</span>` : ""}
                   </div>
-                  <div class="t-dim mono" style="font-size:10.5px;">${escapeHtml(h.batch)} · ${escapeHtml(h.reason || "")}</div>
+                  <div class="t-dim mono" style="font-size:11px;">${escapeHtml(h.batch)} · ${escapeHtml(h.reason || "")}</div>
                 </div>
               </div>
             </div>`
@@ -629,10 +629,10 @@ function renderMleBenchSubView(data, uiState, nowEpoch) {
               <span class="comp-dot ${t.active_count > 0 ? "is-live" : ""}" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
               <span class="sb-comp-name" title="${escapeHtml(t.slug)}">${escapeHtml(shortComp(t.slug))}</span>
               ${stateTag}
-              ${t.runs_count > 0 ? `<span class="t-dim mono" style="font-size:10px;">${t.runs_count}轮</span>` : ""}
+              ${t.runs_count > 0 ? `<span class="t-dim mono" style="font-size:11px;">${t.runs_count}轮</span>` : ""}
               ${expandable ? `<span class="sb-chev ${isOpen ? "open" : ""}">${iconChevron(isOpen ? "up" : "down")}</span>` : ""}
             </div>
-            <div class="t-dim mono" style="font-size:10px;padding-left:14px;">${escapeHtml(t.title)}${t.thresholds && t.thresholds.num_teams ? ` · ${t.thresholds.num_teams} 队 · ${t.thresholds.is_lower_better ? "min" : "max"}` : ""}</div>
+            <div class="t-dim mono" style="font-size:11px;padding-left:14px;">${escapeHtml(t.title)}${t.thresholds && t.thresholds.num_teams ? ` · ${t.thresholds.num_teams} 队 · ${t.thresholds.is_lower_better ? "min" : "max"}` : ""}</div>
           </td>
           <td class="sb-num-cell">${gradeCellHtml}</td>
           <td class="sb-medal-cell mono">${thHtml}</td>
@@ -805,7 +805,7 @@ function renderAllBenchLedgerSubView(ledgerData, uiState) {
         <button class="ledger-purity-card is-${meta.cls} ${isAct ? "active" : ""}" data-ledger-purity="${escapeHtml(p)}" type="button" title="按 ${escapeHtml(meta.label)} 筛选">
           <div class="lpc-top">
             <span class="purity-pill is-${meta.cls} mono">${escapeHtml(meta.label)}</span>
-            <span class="t-dim mono" style="font-size:10px;">${pct}%</span>
+            <span class="t-dim mono" style="font-size:11px;">${pct}%</span>
           </div>
           <div class="lpc-num mono">${cnt} <small class="t-dim">${escapeHtml(meta.short)}</small></div>
         </button>`;
@@ -864,22 +864,22 @@ function renderAllBenchLedgerSubView(ledgerData, uiState) {
                       ${r.round != null ? `<span class="mle-seed-pill mono">R${escapeHtml(r.round)}</span>` : ""}
                       ${purityBadge(r.causal_purity)}
                       ${sourceBadge(r.source)}
-                      <span class="t-dim mono" style="font-size:10.5px;">${escapeHtml(r.controller_status || "—")}</span>
+                      <span class="t-dim mono" style="font-size:11px;">${escapeHtml(r.controller_status || "—")}</span>
                     </div>
                     ${r.notes ? `<div class="mle-sr-notes t-dim" title="${escapeHtml(r.notes)}">${escapeHtml(r.notes)}</div>` : ""}
                   </div>
                 </div>
                 <div class="mle-sr-right mono">
                   <div class="mle-sr-col">
-                    <span class="t-dim" style="font-size:9.5px;">Dev</span>
+                    <span class="t-dim" style="font-size:11px;">Dev</span>
                     <span>${mleIsNum(r.local_dev) ? escapeHtml(fmtScore(r.local_dev)) : "—"}</span>
                   </div>
                   <div class="mle-sr-col">
-                    <span class="t-dim" style="font-size:9.5px;">Test</span>
+                    <span class="t-dim" style="font-size:11px;">Test</span>
                     <span>${mleIsNum(r.official_test) ? escapeHtml(fmtScore(r.official_test)) : "—"}</span>
                   </div>
                   <div class="mle-sr-col">
-                    <span class="t-dim" style="font-size:9.5px;">Medal</span>
+                    <span class="t-dim" style="font-size:11px;">Medal</span>
                     <span>${ledgerMedalBadge(r.medal, r.valid)}</span>
                   </div>
                   ${hasLink ? `<span class="rs-arrow">→</span>` : ""}
@@ -912,13 +912,13 @@ function renderAllBenchLedgerSubView(ledgerData, uiState) {
               ${c.live_count > 0 ? `<span class="src-pill live mono">${c.live_count} LIVE</span>` : ""}
               <button class="ledger-camp-filter-btn mono ${isSel ? "active" : ""}" data-ledger-camp="${escapeHtml(c.campaign_id)}" type="button" title="在下方明细表仅看此战役">${isSel ? "取消筛选" : "筛此战役"}</button>
             </div>
-            ${c.source_path ? `<div class="t-dim mono" style="font-size:10px;padding-left:20px;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.source_path)}">${escapeHtml(c.source_path)}</div>` : ""}
+            ${c.source_path ? `<div class="t-dim mono" style="font-size:11px;padding-left:20px;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.source_path)}">${escapeHtml(c.source_path)}</div>` : ""}
           </td>
           <td><span class="prof-tag comp">${escapeHtml(c.benchmark)}</span></td>
           <td class="num mono">${c.tasks_count} 题 / <strong>${cRecs.length}</strong>${cRecs.length !== c.records_count ? `<span class="t-dim">/${c.records_count}</span>` : ""}</td>
           <td>
             <div class="mono" style="font-size:11px;">${escapeHtml(armsTxt || "—")}</div>
-            ${modelsTxt ? `<div class="t-dim mono" style="font-size:10px;">${escapeHtml(modelsTxt)}</div>` : ""}
+            ${modelsTxt ? `<div class="t-dim mono" style="font-size:11px;">${escapeHtml(modelsTxt)}</div>` : ""}
           </td>
           <td><div class="ledger-purity-wrap">${purityChips}</div></td>
           <td class="num mono">${c.graded_count} 评 / ${c.valid_count} 有效</td>
@@ -935,16 +935,16 @@ function renderAllBenchLedgerSubView(ledgerData, uiState) {
       const devTxt = mleIsNum(r.local_dev) ? fmtScore(r.local_dev) : "—";
       const testTxt = mleIsNum(r.official_test) ? fmtScore(r.official_test) : "—";
       const rankTxt =
-        r.rank != null && r.teams != null ? `<div class="t-dim" style="font-size:10px;">#${r.rank}/${r.teams}</div>` : "";
+        r.rank != null && r.teams != null ? `<div class="t-dim" style="font-size:11px;">#${r.rank}/${r.teams}</div>` : "";
       const metricMeta = [r.metric, r.direction].filter(Boolean).join(" · ");
       return `
         <tr class="${hasLink ? "clickable" : ""}" ${hasLink ? `data-run-id="${escapeHtml(r.run_id)}"` : ""}>
           <td class="mono" style="white-space:nowrap;">
-            <div class="t-dim" style="font-size:10.5px;">${escapeHtml(r.date || "—")}</div>
+            <div class="t-dim" style="font-size:11px;">${escapeHtml(r.date || "—")}</div>
             <div style="font-weight:600;max-width:210px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(r.campaign_id)}">${escapeHtml(r.campaign_id)}</div>
           </td>
           <td>
-            <div class="mono" style="font-size:10.5px;"><span class="prof-tag comp">${escapeHtml(r.benchmark)}</span>${r.split ? ` <span class="t-dim">${escapeHtml(r.split)}</span>` : ""}</div>
+            <div class="mono" style="font-size:11px;"><span class="prof-tag comp">${escapeHtml(r.benchmark)}</span>${r.split ? ` <span class="t-dim">${escapeHtml(r.split)}</span>` : ""}</div>
             <div class="mono" style="font-weight:600;font-size:11.5px;">${escapeHtml(r.task || "—")}</div>
           </td>
           <td class="mono" style="font-size:11px;">
@@ -953,11 +953,11 @@ function renderAllBenchLedgerSubView(ledgerData, uiState) {
               ${r.seed != null ? `<span class="mle-seed-pill">s${escapeHtml(r.seed)}</span>` : ""}
               ${r.round != null ? `<span class="mle-seed-pill">R${escapeHtml(r.round)}</span>` : ""}
             </div>
-            <div class="t-dim" style="font-size:10px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.model_label || "")}">${escapeHtml(r.model_label || "—")}</div>
+            <div class="t-dim" style="font-size:11px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.model_label || "")}">${escapeHtml(r.model_label || "—")}</div>
           </td>
           <td class="num mono">
             <div>${escapeHtml(devTxt)}</div>
-            ${metricMeta ? `<div class="t-dim" style="font-size:9.5px;">${escapeHtml(metricMeta)}</div>` : ""}
+            ${metricMeta ? `<div class="t-dim" style="font-size:11px;">${escapeHtml(metricMeta)}</div>` : ""}
           </td>
           <td class="num mono">
             <div><strong>${escapeHtml(testTxt)}</strong></div>
@@ -966,7 +966,7 @@ function renderAllBenchLedgerSubView(ledgerData, uiState) {
           </td>
           <td class="num mono">
             <div>${ledgerMedalBadge(r.medal, r.valid)}</div>
-            <div class="t-dim" style="font-size:10px;">${escapeHtml(r.controller_status || "—")}</div>
+            <div class="t-dim" style="font-size:11px;">${escapeHtml(r.controller_status || "—")}</div>
           </td>
           <td>
             <div class="ledger-purity-wrap">

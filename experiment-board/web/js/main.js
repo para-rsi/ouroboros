@@ -2,6 +2,8 @@ import {
   clearOperatorToken,
   deleteLauncherTemplate,
   deleteLauncherView,
+  generateOverviewRunningAiSummary,
+  generateRunAiSummary,
   getBenchLedger,
   getCompare,
   getCompetitionSummary,
@@ -18,6 +20,7 @@ import {
   getLauncherJobs,
   getMleBench,
   getOverview,
+  getRunAiSummary,
   getRunDetail,
   getRunLogs,
   getRunResearchReport,
@@ -31,19 +34,19 @@ import {
   setOperatorToken,
   submitHarvest,
   verifyLauncherAuth,
-} from "./api.js?v=20261208f";
-import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261208f";
-import { renderDetail, renderLogBox } from "./detail.js?v=20261208f";
-import { renderEvolution } from "./evolution.js?v=20261208f";
+} from "./api.js?v=20261210a";
+import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261209a";
+import { renderDetail, renderLogBox } from "./detail.js?v=20261210a";
+import { renderEvolution } from "./evolution.js?v=20261209a";
 import {
   buildUnifiedPool,
   loadFocusState,
   renderFocusDrawer,
   resolveActiveFocus,
   saveFocusState,
-} from "./focus.js?v=20261208f";
-import { escapeHtml, shortComp } from "./format.js?v=20261208f";
-import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261208f";
+} from "./focus.js?v=20261209a";
+import { escapeHtml, shortComp } from "./format.js?v=20261209a";
+import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261210a";
 import {
   applyLauncherPrefill,
   buildPreflightPayload,
@@ -51,13 +54,13 @@ import {
   ensureLauncherSelection,
   renderLauncher,
   syncServerViewsToState,
-} from "./launcher.js?v=20261208f";
-import { renderMleBench } from "./mlebench.js?v=20261208f";
+} from "./launcher.js?v=20261209a";
+import { renderMleBench } from "./mlebench.js?v=20261209a";
 import {
   patchOverviewSummaryContent,
   patchOverviewSummaryToggle,
   renderOverview,
-} from "./overview.js?v=20261208f";
+} from "./overview.js?v=20261210a";
 
 const REFRESH_INTERVAL_SEC = 30;
 
@@ -75,6 +78,7 @@ const tabLauncher = document.getElementById("tab-launcher");
 const tabDetail = document.getElementById("tab-detail");
 const btnRefresh = document.getElementById("btn-refresh");
 const styleCtlEl = document.getElementById("style-ctl");
+const modeToggleEl = document.getElementById("mode-toggle");
 const fsCtlEl = document.getElementById("fs-ctl");
 const skinBarWrapEl = document.getElementById("skin-bar-wrap");
 const btnBsSkin = document.getElementById("btn-bs-skin");
@@ -107,6 +111,7 @@ function loadActiveLine() {
 }
 
 const STYLE_IDS = new Set([
+  "louielouie",
   "basement",
   "paper",
   "term",
@@ -120,6 +125,7 @@ const STYLE_IDS = new Set([
   "receipt",
 ]);
 const STYLE_LABELS = {
+  louielouie: "白墙",
   basement: "方阵",
   paper: "报纸",
   term: "终端",
@@ -133,7 +139,8 @@ const STYLE_LABELS = {
   receipt: "小票",
 };
 const STYLE_STORAGE_VER_KEY = "rsi-board-style-v";
-const STYLE_STORAGE_VER = "2";
+const STYLE_STORAGE_VER = "3";
+const STYLE_MANUAL_KEY = "rsi-board-style-manual";
 const LEGACY_STYLE_MAP = {
   light: "paper",
   "studio-light": "swiss",
@@ -229,6 +236,8 @@ const uiState = {
   evolutionResearchComp: "",
   openResearchKey: null,
   researchCache: {},
+  runAiSummaryCache: {},
+  overviewRunningAiSummary: { loading: false, error: null, data: null, collapsed: false },
   lastMleBench: null,
   lastBenchLedger: null,
   benchSubView: "mlebench",
@@ -242,7 +251,7 @@ const uiState = {
   ledgerRecordsLimit: 100,
   openLedgerCampaigns: new Set(),
   bsOverviewPane: "board",
-  bsBoardMode: "matrix",
+  bsBoardMode: null,
   bsBoardSort: "default",
   bsOpenGpuHost: null,
   bsHeroRevealed: false,
@@ -487,8 +496,9 @@ window.addEventListener(
     const cols = window.innerWidth <= 560 ? 1 : window.innerWidth <= 960 ? 2 : 3;
     if (cols !== lastGridCols) {
       lastGridCols = cols;
+      const curTh = document.documentElement.getAttribute("data-theme") || "louielouie";
       if (
-        document.documentElement.getAttribute("data-theme") === "basement" &&
+        (curTh === "basement" || curTh === "louielouie") &&
         parseRoute().view === "overview" &&
         uiState.lastOverview &&
         uiState.openSummarySlugs.size > 0
@@ -1131,7 +1141,7 @@ function updateBasementChrome(ov) {
 }
 
 function applyStyle(style, isAuto) {
-  const eff = STYLE_IDS.has(style) ? style : "basement";
+  const eff = STYLE_IDS.has(style) ? style : "louielouie";
   document.documentElement.setAttribute("data-theme", eff);
   document.documentElement.setAttribute("data-style-auto", isAuto ? "1" : "0");
   document.documentElement.setAttribute("data-host-dark", detectHostDark() ? "1" : "0");
@@ -1140,10 +1150,48 @@ function applyStyle(style, isAuto) {
       btn.setAttribute("aria-pressed", String(btn.getAttribute("data-style") === eff));
     });
   }
+  if (modeToggleEl) {
+    modeToggleEl.querySelectorAll("button[data-mode-pick]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.getAttribute("data-mode-pick") === eff));
+    });
+  }
   if (bsSkinLabelEl) {
     bsSkinLabelEl.textContent = STYLE_LABELS[eff] || eff;
   }
   closeSkinPopover();
+}
+
+function rerenderActiveRouteForTheme() {
+  appEl.__lastHtml = "";
+  const route = parseRoute();
+  if (route.view === "overview" && uiState.lastOverview) renderOverviewFromCache();
+  else if (route.view === "detail" && uiState.lastDetail) renderDetailFromCache(route.runId);
+  else if (route.view === "strategy" && (uiState.lastStrategyOverview || uiState.lastOverview)) renderStrategyFromCache();
+  else if (route.view === "quota" && (uiState.lastStrategyOverview || uiState.lastOverview)) renderQuotaFromCache();
+  else if (route.view === "compare" && uiState.lastCompare) renderCompareFromCache();
+  else if (route.view === "evolution" && uiState.lastEvolution) renderEvolutionFromCache();
+  else if (route.view === "mlebench" && (uiState.lastMleBench || uiState.lastBenchLedger)) renderMleBenchFromCache();
+  else if (route.view === "launcher") renderLauncherFromCache();
+  updateScrollProgress();
+}
+
+function pickUserStyle(pick) {
+  if (!STYLE_IDS.has(pick)) return;
+  const prev = document.documentElement.getAttribute("data-theme") || "";
+  try {
+    localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
+    localStorage.setItem("rsi-board-style", pick);
+    localStorage.setItem(STYLE_MANUAL_KEY, "1");
+    localStorage.removeItem("rsi-board-theme");
+  } catch {
+    // ignore
+  }
+  applyStyle(pick, false);
+  if (prev !== pick) {
+    rerenderActiveRouteForTheme();
+  } else {
+    updateScrollProgress();
+  }
 }
 
 function applyFontScale(level) {
@@ -1160,11 +1208,13 @@ function initTheme() {
   const queryStyle = getQueryStyle();
   let savedStyle = "";
   let savedVer = "";
+  let savedManual = "";
   try {
     savedStyle = normalizeStyle(
       localStorage.getItem("rsi-board-style") || localStorage.getItem("rsi-board-theme")
     );
     savedVer = localStorage.getItem(STYLE_STORAGE_VER_KEY) || "";
+    savedManual = localStorage.getItem(STYLE_MANUAL_KEY) || "";
   } catch {
     // ignore storage errors
   }
@@ -1172,7 +1222,8 @@ function initTheme() {
   if (queryStyle) {
     applyStyle(queryStyle, false);
   } else if (savedVer !== STYLE_STORAGE_VER) {
-    const next = !savedStyle || savedStyle === "paper" ? "basement" : savedStyle;
+    const keepExplicit = savedManual === "1" && savedStyle && savedStyle !== "paper" && savedStyle !== "basement";
+    const next = keepExplicit ? savedStyle : "louielouie";
     try {
       localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
       localStorage.setItem("rsi-board-style", next);
@@ -1180,11 +1231,11 @@ function initTheme() {
     } catch {
       // ignore storage errors
     }
-    applyStyle(next, next === "basement");
+    applyStyle(next, next === "louielouie");
   } else if (savedStyle) {
-    applyStyle(savedStyle, false);
+    applyStyle(savedStyle, savedManual !== "1" && savedStyle === "louielouie");
   } else {
-    applyStyle("basement", true);
+    applyStyle("louielouie", true);
   }
 
   const queryFs = getQueryFs();
@@ -1199,22 +1250,15 @@ function initTheme() {
   if (styleCtlEl) {
     styleCtlEl.querySelectorAll("button[data-style]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const pick = btn.getAttribute("data-style");
-        if (!STYLE_IDS.has(pick)) return;
-        const prev = document.documentElement.getAttribute("data-theme") || "";
-        try {
-          localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
-          localStorage.setItem("rsi-board-style", pick);
-          localStorage.removeItem("rsi-board-theme");
-        } catch {
-          // ignore
-        }
-        applyStyle(pick, false);
-        if (prev !== pick && parseRoute().view === "overview" && uiState.lastOverview) {
-          appEl.__lastHtml = "";
-          renderOverviewFromCache();
-        }
-        updateScrollProgress();
+        pickUserStyle(btn.getAttribute("data-style"));
+      });
+    });
+  }
+
+  if (modeToggleEl) {
+    modeToggleEl.querySelectorAll("button[data-mode-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        pickUserStyle(btn.getAttribute("data-mode-pick"));
       });
     });
   }
@@ -1689,6 +1733,13 @@ function renderOverviewFromCache() {
     openGen2Notes,
     openGen2Bundle,
     openLauncherAction,
+    toggleGen2RunAiSummary,
+    generateRunAiSummary: (rid, refresh = false) => triggerRunAiSummary(rid, refresh),
+    generateOverviewRunningAiSummary: (refresh = false) => triggerOverviewRunningAiSummary(refresh),
+    toggleOverviewRunningAiSummary: () => {
+      uiState.overviewRunningAiSummary.collapsed = !uiState.overviewRunningAiSummary.collapsed;
+      renderOverviewFromCache();
+    },
     toggleDarvinSlug: (slug) => {
       uiState.darvinOpenSlug = uiState.darvinOpenSlug === slug ? null : slug;
       renderOverviewFromCache();
@@ -2158,6 +2209,114 @@ async function toggleResearchReport(runId, filename, rerenderFn) {
   rerenderFn();
 }
 
+function rerenderActiveAiSummaryView(runId = null) {
+  const cur = parseRoute();
+  if (cur.view === "detail" && (!runId || cur.runId === runId)) {
+    renderDetailFromCache(cur.runId);
+    loadLogs(cur.runId, false);
+  } else if (cur.view === "overview") {
+    renderOverviewFromCache();
+  }
+}
+
+async function hydrateRunAiSummaryCache(runId) {
+  if (!runId) return;
+  const existing = uiState.runAiSummaryCache[runId];
+  if (existing && existing.loading) return;
+  try {
+    const payload = await getRunAiSummary(runId);
+    const cur = uiState.runAiSummaryCache[runId] || {};
+    if (cur.loading) return;
+    uiState.runAiSummaryCache[runId] = {
+      ...cur,
+      loading: false,
+      error: null,
+      data: payload,
+      hydrated: true,
+    };
+    rerenderActiveAiSummaryView(runId);
+  } catch {
+    // Cache hydration is best-effort and never triggers LLM calls.
+  }
+}
+
+async function triggerRunAiSummary(runId, refresh = false) {
+  if (!runId) return;
+  const prev = uiState.runAiSummaryCache[runId] || {};
+  if (prev.loading) return;
+  uiState.runAiSummaryCache[runId] = {
+    ...prev,
+    open: true,
+    loading: true,
+    error: null,
+  };
+  rerenderActiveAiSummaryView(runId);
+  try {
+    const payload = await generateRunAiSummary(runId, refresh);
+    uiState.runAiSummaryCache[runId] = {
+      open: true,
+      loading: false,
+      error: null,
+      data: payload,
+      hydrated: true,
+    };
+  } catch (err) {
+    uiState.runAiSummaryCache[runId] = {
+      ...prev,
+      open: true,
+      loading: false,
+      error: (err && err.message) || "ai_summary_upstream_failed",
+    };
+  }
+  rerenderActiveAiSummaryView(runId);
+}
+
+async function toggleGen2RunAiSummary(runId) {
+  if (!runId) return;
+  const prev = uiState.runAiSummaryCache[runId] || {};
+  if (prev.open) {
+    uiState.runAiSummaryCache[runId] = { ...prev, open: false };
+    rerenderActiveAiSummaryView(runId);
+    return;
+  }
+  if (prev.data && prev.data.summary) {
+    uiState.runAiSummaryCache[runId] = { ...prev, open: true };
+    rerenderActiveAiSummaryView(runId);
+    hydrateRunAiSummaryCache(runId);
+    return;
+  }
+  await triggerRunAiSummary(runId, false);
+}
+
+async function triggerOverviewRunningAiSummary(refresh = false) {
+  const cur = uiState.overviewRunningAiSummary;
+  if (cur.loading) return;
+  uiState.overviewRunningAiSummary = {
+    ...cur,
+    loading: true,
+    error: null,
+    collapsed: false,
+  };
+  rerenderActiveAiSummaryView();
+  try {
+    const payload = await generateOverviewRunningAiSummary(refresh);
+    uiState.overviewRunningAiSummary = {
+      loading: false,
+      error: null,
+      data: payload,
+      collapsed: false,
+    };
+  } catch (err) {
+    uiState.overviewRunningAiSummary = {
+      ...cur,
+      loading: false,
+      error: (err && err.message) || "ai_summary_upstream_failed",
+      collapsed: false,
+    };
+  }
+  rerenderActiveAiSummaryView();
+}
+
 function renderDetailFromCache(runId) {
   if (!uiState.lastDetail) return;
   renderDetail(appEl, uiState.lastDetail, uiState, {
@@ -2165,6 +2324,7 @@ function renderDetailFromCache(runId) {
     goOverview: () => {
       window.location.hash = "#/";
     },
+    generateRunAiSummary: (rid, refresh = false) => triggerRunAiSummary(rid, refresh),
     setDeliveryOnly: (checked) => {
       uiState.deliveryOnly = checked;
       renderDetailFromCache(runId);
@@ -2479,6 +2639,7 @@ async function refreshNow(userInitiated = false) {
         updateBasementChrome(ov);
       }
       renderDetailFromCache(route.runId);
+      hydrateRunAiSummaryCache(route.runId);
       if (routeChanged) window.scrollTo(0, 0);
       await loadLogs(route.runId, routeChanged);
     } else if (route.view === "strategy") {

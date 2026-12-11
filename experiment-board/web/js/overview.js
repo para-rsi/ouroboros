@@ -1,4 +1,4 @@
-import { renderArcGauge, renderSparkline } from "./charts.js?v=20261208f";
+import { renderArcGauge, renderSparkline } from "./charts.js?v=20261209a";
 import {
   compColor,
   compMonogram,
@@ -29,13 +29,13 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208f";
+} from "./format.js?v=20261209a";
 import {
   renderDarvinLineView,
   renderDeliveryGuardStrip,
   renderGen2RunsSection,
   renderRsiResearchLineView,
-} from "./gen2_ui.js?v=20261208f";
+} from "./gen2_ui.js?v=20261210a";
 
 const ACTIVE_SET = new Set(["running", "closeout", "crashed"]);
 
@@ -574,14 +574,14 @@ function renderTrackCard(group, bm, sumObj, nowEpoch, isExpanded, isSummaryOpen)
   const deadlineHtml =
     bm && bm.deadline
       ? renderDeadlineBadge(bm.deadline, bm.ended, nowEpoch)
-      : `<span class="mono t-dim" style="font-size:10px;">${escapeHtml(`${group.metricName} · ${group.mode}`)}</span>`;
+      : `<span class="mono t-dim" style="font-size:11px;">${escapeHtml(`${group.metricName} · ${group.mode}`)}</span>`;
 
   const sumPreviewTag =
     sumObj && sumObj.ready && sumObj.status_tag
       ? `<span class="sum-tag ${summaryTagTone(sumObj.status_tag)} is-mini">${escapeHtml(sumObj.status_tag)}</span>`
       : sumObj && sumObj.generating
-        ? `<span class="mono t-dim" style="font-size:10px;">总结生成中…</span>`
-        : `<span class="mono t-dim" style="font-size:10px;">查看大白话总结</span>`;
+        ? `<span class="mono t-dim" style="font-size:11px;">总结生成中…</span>`
+        : `<span class="mono t-dim" style="font-size:11px;">查看大白话总结</span>`;
 
   const activeSummaryDrawer = isSummaryOpen
     ? `<div class="track-sum-wrap">${renderSummaryBody(group.competition, sumObj, true, nowEpoch, true)}</div>`
@@ -836,7 +836,7 @@ function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch, foc
       const formatPill = `<span class="cur-pill mono">${s.kernels_only ? "代码赛" : "Type A"}</span>`;
       const medalTagPill = `<span class="cur-pill is-medal mono" title="Kaggle 正式发奖牌赛 (awards_points=true)">正式奖牌</span>`;
       const statusCls = s.closing_soon ? "is-urgent" : s.participation === "new" ? "is-new" : "is-entered";
-      const statusPrefix = s.participation === "new" ? "✨ " : s.closing_soon ? "⏰ " : "";
+      const statusPrefix = s.participation === "new" ? "新 · " : s.closing_soon ? "临期 · " : "";
       const statusPill = s.status_badge
         ? `<span class="cur-badge ${statusCls} mono">${statusPrefix}${escapeHtml(s.status_badge)}</span>`
         : "";
@@ -957,7 +957,7 @@ function renderCuratedSpecialSection(specialItems, summaries, openSummarySlugs, 
               <span class="comp-dot" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
               <strong class="cur-special-name">${escapeHtml(s.title || shortComp(s.competition))}</strong>
               <span class="cur-badge is-special mono">${escapeHtml(s.tier_label || "$400K 特种 · 非奖牌")}</span>
-              <span class="cur-badge is-new mono">✨ ${escapeHtml(s.status_badge || "待侦察 / 未参赛")}</span>
+              <span class="cur-badge is-new mono">${escapeHtml(s.status_badge || "待侦察 / 未参赛")}</span>
             </div>
             <div class="cur-special-actions">
               ${focusStarBtn}
@@ -1451,12 +1451,12 @@ function renderHarvestModal(modalState, standings) {
         <div class="hv-modal-body">
           ${
             !isConfirmed
-              ? `<div class="hv-modal-warn">⚠️ 此候选仅验证过本地分数，尚未确认公榜增益。提交将真实消耗当日 1 次 Kaggle 提交额度。</div>`
+              ? `<div class="hv-modal-warn"><strong>注意：</strong>此候选仅验证过本地分数，尚未确认公榜增益。提交将真实消耗当日 1 次 Kaggle 提交额度。</div>`
               : ""
           }
           ${
             isTypeC
-              ? `<div class="hv-modal-note">⚙️ Type C 代码赛：后台将自动解包并复用 <code>mid_publisher</code> 流水线（私有资产上传 → 推送私有 Kernel → 等待 Kaggle 离线运行 → 正式提交 → 轮询出分），全程异步不阻塞看板。</div>`
+              ? `<div class="hv-modal-note"><strong>Type C 代码赛：</strong>后台将自动解包并复用 <code>mid_publisher</code> 流水线（私有资产上传 → 推送私有 Kernel → 等待 Kaggle 离线运行 → 正式提交 → 轮询出分），全程异步不阻塞看板。</div>`
               : ""
           }
           <div class="hv-modal-kv mono">
@@ -2256,7 +2256,18 @@ function bsRenderCellDrawer(s, harvestByComp, summaries, nowEpoch, inFocus, subm
     </div>`;
 }
 
-function bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, harvestQueue, uiState) {
+function bsRenderHero(
+  summary,
+  activeRuns,
+  groups,
+  gpuMachines,
+  activeFocus,
+  harvestQueue,
+  uiState,
+  deliveryGuard = null,
+  gpuLeases = null,
+  isLouie = false
+) {
   const focusList = activeFocus ? activeFocus.standings : [];
   const focusSet = activeFocus ? activeFocus.slugSet : new Set();
   const boardStats = computeStandingsStats(focusList);
@@ -2264,11 +2275,17 @@ function bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, har
     (h) => isUnsubmittedCandidate(h) && focusSet.has(h.competition)
   );
   const focusActiveRuns = activeRuns.filter((r) => focusSet.has(r.competition));
-  const activeCount = (summary.active_count ?? activeRuns.length) + (summary.gen2_active_count || 0);
+  const gen2ActiveCount = summary.gen2_active_count || 0;
+  const activeCount = (summary.active_count ?? activeRuns.length) + gen2ActiveCount;
 
   const totalGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
   const busyGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_busy || 0), 0);
   const freeGpus = Math.max(0, totalGpus - busyGpus);
+  const gpu52 = gpuMachines.find((m) => m.priority_pool || String(m.name || "").toUpperCase() === "GPU52") || null;
+  const gpu52Total = gpu52 ? gpu52.gpu_total || 0 : 0;
+  const gpu52Busy = gpu52 ? gpu52.gpu_busy || 0 : 0;
+  const gpu52Free = Math.max(0, gpu52Total - gpu52Busy);
+  const gpu52Leases = gpu52 ? gpu52.lease_count || 0 : (gpuLeases && gpuLeases.active_count) || 0;
 
   let line1 = "";
   let line2 = "";
@@ -2291,11 +2308,68 @@ function bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, har
       line2 = `<span class="bs-accent bs-h1-act" data-hv-submit="1" data-hv-tier="confirmed" data-hv-comp="${escapeHtml(h.competition)}" data-hv-run="${escapeHtml(h.run_id || "")}" data-hv-cand="${escapeHtml(h.candidate_id || "")}" data-hv-retry="0" title="点击确认提交本地新解">${escapeHtml(shortComp(h.competition))} ${sign}${escapeHtml(fmtCompactScore(h.gain))}</span>${more}，确定新解可交。`;
     } else if (focusActiveRuns.length > 0) {
       line2 = `<span class="bs-accent">${focusActiveRuns.length} 路实验在跑</span>，当前 Focus 推进中。`;
+    } else if (gen2ActiveCount > 0) {
+      line2 = `<span class="bs-accent">${gen2ActiveCount} 路 Gen 2 在跑</span> · ${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜。`;
     } else if (boardStats.avgScore100 !== null) {
       line2 = `均分 <span class="bs-accent">${boardStats.avgScore100.toFixed(1)}</span> · ${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜。`;
     } else {
-      line2 = `共聚焦 <span class="bs-accent">${focusList.length}</span> 场，点击下方方阵查看详情。`;
+      line2 = `共聚焦 <span class="bs-accent">${focusList.length}</span> 场，点击下方榜单查看详情。`;
     }
+  }
+
+  const editFocusBtn = `<button class="bs-lead-link" type="button" data-open-focus="1">${activeFocus && activeFocus.isCustomOrFiltered ? `切换 Focus（${escapeHtml(activeFocus.label)}）→` : "自定义 Focus 赛题 →"}</button>`;
+
+  const isFirstReveal = !uiState.bsHeroRevealed;
+  uiState.bsHeroRevealed = true;
+
+  if (isLouie) {
+    const dgSum = (deliveryGuard && deliveryGuard.summary) || null;
+    const dgCrit = dgSum ? dgSum.crit_count || 0 : 0;
+    const dgWarn = dgSum ? dgSum.warn_count || 0 : 0;
+    const dgCls = dgCrit > 0 ? "ll-coral" : dgWarn > 0 ? "ll-lemon" : "ll-lime";
+    const dgText = !dgSum
+      ? "保底 4 灯待载入"
+      : dgCrit > 0
+        ? `保底 4 灯 ${dgCrit} 紧急`
+        : dgWarn > 0
+          ? `保底 4 灯 ${dgWarn} 项待核`
+          : "保底 4 灯全绿";
+
+    const runHlCls = activeCount > 0 ? "ll-sky" : "ll-lime";
+    const runHlTxt = activeCount > 0 ? `${activeCount} 路实验在跑` : "0 路在跑 · 待命";
+    const gpuHlCls = freeGpus > 0 ? "ll-lime" : "ll-lemon";
+    const gpu52Part = gpu52
+      ? `GPU52 6×H100（${gpu52Busy}/${gpu52Total} 用 · ${gpu52Leases} 租约）`
+      : totalGpus > 0
+        ? `${busyGpus}/${totalGpus} 卡在用`
+        : "算力待连";
+    const clusterFreePart = totalGpus > 0 ? `全集群 ${freeGpus}/${totalGpus} 卡空闲` : "GPU 遥测未连";
+    const harvestHl =
+      confirmedHarvest.length > 0
+        ? `<span class="ll-hl ll-pink">${confirmedHarvest.length} 项待确认可交</span>`
+        : `<span class="ll-hl ll-mint">交卷保底就绪</span>`;
+
+    const medalSummary =
+      boardStats.avgScore100 !== null
+        ? `Focus 均分 <strong>${boardStats.avgScore100.toFixed(1)}</strong>（${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜）`
+        : `Focus 聚焦 <strong>${focusList.length}</strong> 场`;
+
+    return `
+      <section class="bs-hero ll-hero ${isFirstReveal ? "is-first-reveal" : ""}">
+        <h1 class="bs-h1">
+          <span class="bs-reveal-line"><span>${line1}</span></span>
+          <span class="bs-reveal-line"><span>${line2}</span></span>
+        </h1>
+        <div class="ll-focus-band">
+          <p class="ll-focus-summary">
+            当前 <span class="ll-hl ${runHlCls}">${escapeHtml(runHlTxt)}</span>，${medalSummary}；
+            <span class="ll-hl ${dgCls}">${escapeHtml(dgText)}</span>；
+            <span class="ll-hl ${gpuHlCls}">${escapeHtml(gpu52Part)} · ${escapeHtml(clusterFreePart)}</span>；
+            ${harvestHl}。
+          </p>
+          ${editFocusBtn}
+        </div>
+      </section>`;
   }
 
   const leadBits = [];
@@ -2310,11 +2384,6 @@ function bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, har
     leadBits.push(`<strong>${busyGpus}/${totalGpus}</strong> 卡在用${freeGpus > 0 ? `（${freeGpus} 闲）` : ""}`);
   }
   leadBits.push(activeCount > 0 ? `${activeCount} 路实验运行中` : "集群待命");
-
-  const editFocusBtn = `<button class="bs-lead-link" type="button" data-open-focus="1">${activeFocus && activeFocus.isCustomOrFiltered ? `切换 Focus（${escapeHtml(activeFocus.label)}）→` : "自定义 Focus 赛题 →"}</button>`;
-
-  const isFirstReveal = !uiState.bsHeroRevealed;
-  uiState.bsHeroRevealed = true;
 
   return `
     <section class="bs-hero ${isFirstReveal ? "is-first-reveal" : ""}">
@@ -2584,7 +2653,8 @@ function bsRenderStandingsSection(
       </section>`;
   } else {
     const sortKey = uiState.bsBoardSort || "default";
-    const boardMode = uiState.bsBoardMode || "matrix";
+    const isLouieTheme = (document.documentElement.getAttribute("data-theme") || "louielouie") === "louielouie";
+    const boardMode = uiState.bsBoardMode || (isLouieTheme ? "list" : "matrix");
     const sortedBoard = bsSortBoardList(focusList, sortKey, harvestByComp, nowEpoch);
 
     const sortBtnsHtml = `
@@ -2765,7 +2835,10 @@ export function renderOverview(container, data, uiState, handlers) {
   const activeLine = uiState.activeLine || "all";
   const focusPool = handlers.focusPool || null;
   const activeFocus = handlers.activeFocus || null;
-  const isBasement = (document.documentElement.getAttribute("data-theme") || "basement") === "basement";
+  const curTheme = document.documentElement.getAttribute("data-theme") || "louielouie";
+  const isBasement = curTheme === "basement";
+  const isLouie = curTheme === "louielouie";
+  const isArch = isBasement || isLouie;
 
   const liveAlerts = alerts.filter(
     (a) => ACTIVE_SET.has(a.effective_status) || a.code !== "RUN_FAILED"
@@ -2962,7 +3035,7 @@ export function renderOverview(container, data, uiState, handlers) {
         </div>`
       : "";
 
-  if (isBasement) {
+  if (isArch) {
     const totalGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
     const activePane = uiState.bsOverviewPane === "gpu" ? "gpu" : "board";
     const bsActiveHtml = activeRuns.length
@@ -2970,7 +3043,7 @@ export function renderOverview(container, data, uiState, handlers) {
         <section class="bs-active-strip">
           <div class="bs-active-head">
             <span class="bs-active-title">
-              <span class="live-dot pulsing" style="width:6px;height:6px;"></span>
+              <span class="live-dot ${isLouie ? "" : "pulsing"}" style="width:6px;height:6px;"></span>
               <span>${uiState.activeView === "flat" ? "运行中实验" : "活跃赛题"}</span>
               <span class="t-dim mono">${uiState.activeView === "flat" ? activeRuns.length : `${groups.length} 赛题 · ${activeRuns.length} 路`}</span>
             </span>
@@ -2987,7 +3060,7 @@ export function renderOverview(container, data, uiState, handlers) {
     let paneBodyHtml = "";
 
     if (activePane === "gpu") {
-      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState);
+      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie);
       paneBodyHtml = bsRenderGpuPane(gpuMachines, gpuWaiters, gpuLeases, uiState, nowEpoch);
     } else if (activeLine === "darvin") {
       heroHtml = `
@@ -3015,9 +3088,9 @@ export function renderOverview(container, data, uiState, handlers) {
             <button class="bs-lead-link" type="button" data-switch-line="all">返回三线全览 →</button>
           </div>
         </section>`;
-      paneBodyHtml = renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch);
+      paneBodyHtml = renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState);
     } else {
-      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState);
+      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie);
       paneBodyHtml = `
         ${threeLineStripHtml}
         ${renderGen2RunsSection(gen2Runs, nowEpoch, {
@@ -3025,6 +3098,7 @@ export function renderOverview(container, data, uiState, handlers) {
           maxItems: 6,
           collapseFinished: true,
           finishedOpen: Boolean(uiState.gen2FinishedOpen),
+          uiState,
         })}
         ${renderDeliveryGuardStrip(deliveryGuard, "compact")}
         ${bsRenderHarvest(data.harvest_queue, data.harvest_jobs, Boolean(data.harvest_submit_enabled), uiState, nowEpoch, activeFocus)}
@@ -3074,7 +3148,7 @@ export function renderOverview(container, data, uiState, handlers) {
     if (activeLine === "darvin") {
       nextHtml = `${renderDarvinLineView(darvinData, (darvinData && darvinData.gen2_runs) || [], uiState, nowEpoch)}`;
     } else if (activeLine === "research") {
-      nextHtml = `${renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch)}`;
+      nextHtml = `${renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState)}`;
     } else {
       nextHtml = `
         ${renderHeroDeck(summary, activeRuns, gpuMachines, standings, curatedGroups, gpuWaiters, nowEpoch, activeFocus)}
@@ -3084,6 +3158,7 @@ export function renderOverview(container, data, uiState, handlers) {
           maxItems: 6,
           collapseFinished: true,
           finishedOpen: Boolean(uiState.gen2FinishedOpen),
+          uiState,
         })}
         ${renderDeliveryGuardStrip(deliveryGuard, "compact")}
         ${alertHtml}
@@ -3397,6 +3472,47 @@ export function renderOverview(container, data, uiState, handlers) {
       e.stopPropagation();
       const rid = btn.getAttribute("data-open-gen2-bundle");
       if (rid && handlers.openGen2Bundle) handlers.openGen2Bundle(rid);
+    });
+  });
+
+  container.querySelectorAll("[data-gen2-ai-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rid = btn.getAttribute("data-gen2-ai-toggle");
+      if (rid && handlers.toggleGen2RunAiSummary) handlers.toggleGen2RunAiSummary(rid);
+    });
+  });
+
+  container.querySelectorAll("[data-run-ai-generate]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rid = btn.getAttribute("data-run-ai-generate");
+      if (rid && handlers.generateRunAiSummary) handlers.generateRunAiSummary(rid, false);
+    });
+  });
+
+  container.querySelectorAll("[data-run-ai-refresh]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const rid = btn.getAttribute("data-run-ai-refresh");
+      if (rid && handlers.generateRunAiSummary) handlers.generateRunAiSummary(rid, true);
+    });
+  });
+
+  container.querySelectorAll("[data-overview-running-ai]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const mode = btn.getAttribute("data-overview-running-ai");
+      if (handlers.generateOverviewRunningAiSummary) {
+        handlers.generateOverviewRunningAiSummary(mode === "refresh");
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-overview-running-ai-toggle]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (handlers.toggleOverviewRunningAiSummary) handlers.toggleOverviewRunningAiSummary();
     });
   });
 

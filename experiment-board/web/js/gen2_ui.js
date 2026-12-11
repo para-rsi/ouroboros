@@ -4,12 +4,201 @@ import {
   fmtCost,
   fmtCount,
   fmtDuration,
+  fmtEpoch,
   fmtRelativeAgo,
   fmtScore,
   fmtTokens,
   renderMarkdownSafe,
   shortComp,
-} from "./format.js?v=20261208f";
+} from "./format.js?v=20261209a";
+
+function aiHealthTone(health) {
+  const h = String(health || "").toLowerCase();
+  if (h === "healthy") return "is-ok";
+  if (h === "stalled" || h === "needs_attention") return "is-warn";
+  if (h === "error") return "is-crit";
+  if (h === "finished") return "is-done";
+  return "is-na";
+}
+
+function aiErrorMessage(code) {
+  const c = String(code || "");
+  if (c === "ai_summary_timeout") return "轻量模型响应超时（≤25s），请稍后重试。";
+  if (c === "ai_summary_upstream_failed") return "主/备轻量模型暂不可用，请稍后重试。";
+  if (c === "run_not_found") return "未找到该实验目录。";
+  if (c === "invalid_run_id") return "非法实验 ID。";
+  if (c === "operator_auth_required") return "需要解锁操作口令后才能触发 AI 总结。";
+  return c ? `生成失败：${c}` : "生成失败，请稍后重试。";
+}
+
+export function renderRunAiSummaryCard(runId, entry, nowEpoch, { compact = false } = {}) {
+  const st = entry && typeof entry === "object" ? entry : {};
+  const loading = Boolean(st.loading);
+  const data = st.data && typeof st.data === "object" ? st.data : null;
+  const summary = data && data.summary && typeof data.summary === "object" ? data.summary : null;
+  const hasSummary = Boolean(summary);
+  const stale = Boolean(data && data.stale);
+  const modelUsed = data && data.model_used ? String(data.model_used) : "";
+  const genAt = data && typeof data.generated_at === "number" ? data.generated_at : null;
+  const latencyStr = data && typeof data.latency_s === "number" && data.latency_s > 0 ? `${data.latency_s.toFixed(1)}s` : "";
+
+  const metaBits = [];
+  if (modelUsed) metaBits.push(`<span class="ai-sum-badge mono">${escapeHtml(modelUsed)}</span>`);
+  if (genAt) {
+    metaBits.push(
+      `<span class="t-dim mono" title="${escapeHtml(fmtEpoch(genAt, true))}">${escapeHtml(fmtRelativeAgo(genAt, nowEpoch))}${latencyStr ? ` · ${escapeHtml(latencyStr)}` : ""}</span>`
+    );
+  }
+  if (stale) {
+    metaBits.push(`<span class="ai-sum-stale mono">有新进展可刷新</span>`);
+  }
+
+  const actionBtn = loading
+    ? `<button class="bs-btn is-primary" type="button" disabled>总结生成中…</button>`
+    : hasSummary
+      ? `<button class="bs-btn ${stale ? "is-primary" : ""}" type="button" data-run-ai-refresh="${escapeHtml(runId)}">刷新总结</button>`
+      : `<button class="bs-btn is-primary" type="button" data-run-ai-generate="${escapeHtml(runId)}">AI 总结进度</button>`;
+
+  const closeBtn = compact
+    ? `<button class="bs-btn" type="button" data-gen2-ai-toggle="${escapeHtml(runId)}">收起</button>`
+    : "";
+
+  let bodyHtml = "";
+  if (loading && !hasSummary) {
+    bodyHtml = `<div class="ai-sum-loading mono">正在读取只读状态与 NOTES/收据，调用轻量模型生成中文进度总结…</div>`;
+  } else if (st.error && !hasSummary) {
+    bodyHtml = `<div class="ai-sum-err mono">${escapeHtml(aiErrorMessage(st.error))}</div>`;
+  } else if (hasSummary) {
+    const tone = aiHealthTone(summary.health);
+    const progList = Array.isArray(summary.progress_and_findings) ? summary.progress_and_findings : [];
+    const riskList = Array.isArray(summary.risks_and_blockers) ? summary.risks_and_blockers : [];
+    bodyHtml = `
+      ${st.error ? `<div class="ai-sum-err mono" style="margin-bottom:8px;">${escapeHtml(aiErrorMessage(st.error))}</div>` : ""}
+      ${loading ? `<div class="ai-sum-loading mono" style="margin-bottom:8px;">正在刷新最新进度总结…</div>` : ""}
+      <div class="ai-sum-headline-row">
+        <span class="ai-sum-pill ${tone} mono">${escapeHtml(summary.health_label || summary.health || "状态未知")}</span>
+        <p class="ai-sum-headline">${escapeHtml(summary.headline || "")}</p>
+      </div>
+      <div class="ai-sum-grid">
+        <div class="ai-sum-block">
+          <div class="ai-sum-k mono">当前正在做</div>
+          <div class="ai-sum-v">${escapeHtml(summary.current_work || "—")}</div>
+        </div>
+        <div class="ai-sum-block">
+          <div class="ai-sum-k mono">下一步关注</div>
+          <div class="ai-sum-v">${escapeHtml(summary.watch_next || "—")}</div>
+        </div>
+        <div class="ai-sum-block">
+          <div class="ai-sum-k mono">进展与发现</div>
+          <ul class="ai-sum-ul">
+            ${progList.map((x) => `<li>${escapeHtml(x)}</li>`).join("") || `<li class="t-dim">暂无要点</li>`}
+          </ul>
+        </div>
+        <div class="ai-sum-block">
+          <div class="ai-sum-k mono">风险与卡点</div>
+          ${
+            riskList.length
+              ? `<ul class="ai-sum-ul is-risk">${riskList.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`
+              : `<div class="ai-sum-v t-dim">暂无明显风险或阻塞项</div>`
+          }
+        </div>
+      </div>`;
+  } else if (!compact) {
+    bodyHtml = `<div class="ai-sum-empty t-dim">按需调用轻量模型总结该实验的当前阶段、分数趋势、已证伪路线与风险（只读不干扰在跑任务）。</div>`;
+  }
+
+  return `
+    <section class="${compact ? "ai-sum-card is-compact" : "plate ai-sum-card"}">
+      <div class="ai-sum-head">
+        <div class="ai-sum-title-wrap">
+          <span class="ai-sum-title">AI 进度与轨迹总结</span>
+          ${metaBits.join("")}
+        </div>
+        <div class="ai-sum-actions">
+          ${actionBtn}
+          ${closeBtn}
+        </div>
+      </div>
+      ${bodyHtml}
+    </section>`;
+}
+
+export function renderOverviewRunningAiSummaryCard(ovAi, nowEpoch) {
+  if (!ovAi || (!ovAi.loading && !ovAi.error && !ovAi.data)) return "";
+  const loading = Boolean(ovAi.loading);
+  const data = ovAi.data && typeof ovAi.data === "object" ? ovAi.data : null;
+  const collapsed = Boolean(ovAi.collapsed);
+  const runs = data && Array.isArray(data.runs) ? data.runs : [];
+  const genAt = data && typeof data.generated_at === "number" ? data.generated_at : null;
+  const modelUsed = data && data.model_used ? String(data.model_used) : "";
+  const latencyStr = data && typeof data.latency_s === "number" && data.latency_s > 0 ? `${data.latency_s.toFixed(1)}s` : "";
+
+  const metaBits = [];
+  if (data && typeof data.active_count === "number") {
+    metaBits.push(`<span class="t-dim mono">${escapeHtml(String(data.active_count))} 路在跑</span>`);
+  }
+  if (modelUsed) metaBits.push(`<span class="ai-sum-badge mono">${escapeHtml(modelUsed)}</span>`);
+  if (genAt) {
+    metaBits.push(
+      `<span class="t-dim mono" title="${escapeHtml(fmtEpoch(genAt, true))}">${escapeHtml(fmtRelativeAgo(genAt, nowEpoch))}${latencyStr ? ` · ${escapeHtml(latencyStr)}` : ""}</span>`
+    );
+  }
+  if (data && data.cached) {
+    metaBits.push(`<span class="t-dim mono">缓存命中</span>`);
+  }
+
+  let bodyHtml = "";
+  if (!collapsed) {
+    if (loading && !data) {
+      bodyHtml = `<div class="ai-sum-loading mono">正在汇总全部运行中 Gen 2 实验的进展与风险…</div>`;
+    } else if (ovAi.error && !data) {
+      bodyHtml = `<div class="ai-sum-err mono">${escapeHtml(aiErrorMessage(ovAi.error))}</div>`;
+    } else if (data) {
+      const rowsHtml = runs
+        .map((r) => {
+          const tone = aiHealthTone(r.health);
+          const scoreBit = isNum(r.dev_score) ? `DEV ${fmtScore(r.dev_score)}` : "";
+          const costBit = isNum(r.usd_spent) ? `$${r.usd_spent.toFixed(2)}` : "";
+          const remBit = isNum(r.remaining_sec) ? `剩 ${fmtDuration(r.remaining_sec)}` : "";
+          const metricLine = [scoreBit, costBit, remBit].filter(Boolean).join(" · ");
+          return `
+            <div class="ai-ov-item">
+              <div class="ai-ov-item-top">
+                <span class="ai-sum-pill ${tone} mono">${escapeHtml(r.health_label || r.health || "—")}</span>
+                <strong class="ai-ov-rid mono">${escapeHtml(r.run_id || "")}</strong>
+                ${r.competition ? `<span class="t-dim mono">${escapeHtml(shortComp(r.competition))}</span>` : ""}
+                ${metricLine ? `<span class="ai-ov-metrics mono">${escapeHtml(metricLine)}</span>` : ""}
+              </div>
+              <div class="ai-ov-item-body">
+                <span>${escapeHtml(r.headline || "")}</span>
+                ${r.watch_next ? `<span class="ai-ov-watch"> · 关注：${escapeHtml(r.watch_next)}</span>` : ""}
+              </div>
+            </div>`;
+        })
+        .join("");
+      bodyHtml = `
+        ${ovAi.error ? `<div class="ai-sum-err mono" style="margin-bottom:8px;">${escapeHtml(aiErrorMessage(ovAi.error))}</div>` : ""}
+        ${loading ? `<div class="ai-sum-loading mono" style="margin-bottom:8px;">正在刷新全局汇总…</div>` : ""}
+        <p class="ai-ov-digest">${escapeHtml(data.digest || "")}</p>
+        ${rowsHtml ? `<div class="ai-ov-list">${rowsHtml}</div>` : ""}`;
+    }
+  }
+
+  return `
+    <div class="plate ai-sum-card ai-ov-card">
+      <div class="ai-sum-head">
+        <div class="ai-sum-title-wrap">
+          <span class="ai-sum-title">在跑实验 AI 全局简报</span>
+          ${metaBits.join("")}
+        </div>
+        <div class="ai-sum-actions">
+          <button class="bs-btn" type="button" data-overview-running-ai="refresh" ${loading ? "disabled" : ""}>${loading ? "汇总中…" : "刷新汇总"}</button>
+          <button class="bs-btn" type="button" data-overview-running-ai-toggle="1">${collapsed ? "展开" : "收起"}</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    </div>`;
+}
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -169,13 +358,20 @@ export function renderDeliveryGuardStrip(deliveryGuard, mode = "full") {
 export function renderGen2RunsSection(
   gen2Runs,
   nowEpoch,
-  { title = "Gen 2 / Pi 1.8.0 实跑直显", maxItems = 12, collapseFinished = false, finishedOpen = false } = {}
+  { title = "Gen 2 / Pi 1.8.0 实跑直显", maxItems = 12, collapseFinished = false, finishedOpen = false, uiState = null } = {}
 ) {
   const allRuns = Array.isArray(gen2Runs) ? gen2Runs : [];
   if (!allRuns.length) return "";
 
   const liveRuns = allRuns.filter((r) => r.effective_status === "running");
   const finishedRuns = allRuns.filter((r) => r.effective_status !== "running");
+  const aiMap = (uiState && uiState.runAiSummaryCache) || {};
+  const ovAi = (uiState && uiState.overviewRunningAiSummary) || null;
+  const ovAiLoading = Boolean(ovAi && ovAi.loading);
+  const ovAiBtn = liveRuns.length
+    ? `<button class="bs-btn is-primary" type="button" data-overview-running-ai="generate" ${ovAiLoading ? "disabled" : ""}>${ovAiLoading ? "AI 汇总中…" : "AI 一键汇总在跑实验"}</button>`
+    : "";
+  const ovAiCardHtml = renderOverviewRunningAiSummaryCard(ovAi, nowEpoch);
 
   const renderCard = (r) => {
     const isLive = r.effective_status === "running";
@@ -241,6 +437,10 @@ export function renderGen2RunsSection(
       ? `<button class="bs-btn ${isLive ? "is-primary" : ""}" type="button" data-open-gen2-notes="${escapeHtml(r.run_id)}">阅读 NOTES.md (${escapeHtml(String(notesLines))}L${notes.latest_heading ? ` · ${escapeHtml(String(notes.latest_heading).slice(0, 18))}` : ""})</button>`
       : `<span class="g2-dim mono">暂无 NOTES.md</span>`;
     const bundleBtn = `<button class="bs-btn" type="button" data-open-gen2-bundle="${escapeHtml(r.run_id)}">资源包/调研</button>`;
+    const runAiEntry = aiMap[r.run_id] || null;
+    const runAiOpen = Boolean(runAiEntry && (runAiEntry.open || runAiEntry.loading));
+    const runAiBtn = `<button class="bs-btn ${runAiOpen ? "is-primary" : ""}" type="button" data-gen2-ai-toggle="${escapeHtml(r.run_id)}">${runAiEntry && runAiEntry.loading ? "AI 总结中…" : runAiOpen ? "收起 AI 总结" : "AI 总结进度"}</button>`;
+    const runAiPanelHtml = runAiOpen ? renderRunAiSummaryCard(r.run_id, runAiEntry, nowEpoch, { compact: true }) : "";
 
     const rawLine = String(r.line || "").toLowerCase();
     const lowId = String(r.run_id || "").toLowerCase();
@@ -313,8 +513,9 @@ export function renderGen2RunsSection(
 
         <div class="g2-card-foot">
           <span class="g2-summary-txt mono">${escapeHtml(r.summary_text || "")}</span>
-          <div class="g2-actions">${quickLauncherBtns}${bundleBtn}${notesBtn}</div>
+          <div class="g2-actions">${runAiBtn}${quickLauncherBtns}${bundleBtn}${notesBtn}</div>
         </div>
+        ${runAiPanelHtml}
       </article>`;
   };
 
@@ -328,7 +529,9 @@ export function renderGen2RunsSection(
             <span>${escapeHtml(title)}</span>
             <span class="sec-count mono">${activeCnt} 路运行中 · 共 ${list.length} 条 · /mnt/zt/disk4</span>
           </h2>
+          ${ovAiBtn ? `<div class="sec-head-acts">${ovAiBtn}</div>` : ""}
         </div>
+        ${ovAiCardHtml}
         <div class="g2-list">${list.map(renderCard).join("")}</div>
       </section>`;
   }
@@ -356,7 +559,9 @@ export function renderGen2RunsSection(
           <span>${escapeHtml(title)}</span>
           <span class="sec-count mono">${liveRuns.length} 路运行中${finishedRuns.length ? ` · ${finishedRuns.length} 已结束` : ""} · /mnt/zt/disk4</span>
         </h2>
+        ${ovAiBtn ? `<div class="sec-head-acts">${ovAiBtn}</div>` : ""}
       </div>
+      ${ovAiCardHtml}
       ${liveHtml}
       ${finishedDrawer}
     </section>`;
@@ -494,7 +699,7 @@ export function renderDarvinLineView(darvinData, gen2Runs, uiState, nowEpoch) {
       </div>
       <div class="bs-grid">${parts.join("") || '<div class="empty-box">暂未发现 Darvin 榜单配置</div>'}</div>
     </section>
-    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Darvin 线 Gen 2 实跑" }) : ""}
+    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Darvin 线 Gen 2 实跑", uiState }) : ""}
     ${
       evCards
         ? `
@@ -508,7 +713,7 @@ export function renderDarvinLineView(darvinData, gen2Runs, uiState, nowEpoch) {
     }`;
 }
 
-export function renderRsiResearchLineView(rsiData, gen2Runs, nowEpoch) {
+export function renderRsiResearchLineView(rsiData, gen2Runs, nowEpoch, uiState = null) {
   const campaigns = (rsiData && Array.isArray(rsiData.campaigns) && rsiData.campaigns) || [];
   const fw = (rsiData && rsiData.firewall) || null;
   const fb = (rsiData && rsiData.frozen_baselines) || null;
@@ -581,7 +786,7 @@ export function renderRsiResearchLineView(rsiData, gen2Runs, nowEpoch) {
       <div class="g2-list">${campCards || '<div class="empty-box">暂未扫描到 /mnt/zt/disk4/rsi-research 战役</div>'}</div>
     </section>
     ${baselineRows}
-    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Gen 2 / Pi 1.8.0 实跑轨迹" }) : ""}`;
+    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Gen 2 / Pi 1.8.0 实跑轨迹", uiState }) : ""}`;
 }
 
 export function renderNotesDrawer(container, notesState, handlers) {

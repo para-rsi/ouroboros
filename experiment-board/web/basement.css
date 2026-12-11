@@ -28,8 +28,8 @@
   --rb-card-solid: #000000;
   --rb-glass: rgba(0, 0, 0, 0.94);
   --rb-fg: #f7f7f7;
-  --rb-fg-2: #a3a3a3;
-  --rb-fg-3: #6e6e6e;
+  --rb-fg-2: #b5b5b5;
+  --rb-fg-3: #8c8c8c;
   --rb-line: #262626;
   --rb-line-strong: #404040;
   --rb-ink-rule: #262626;
@@ -208,9 +208,9 @@
 :root[data-theme="basement"] .nav-sup {
   display: inline;
   font-family: var(--rb-mono);
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 600;
-  color: #6e6e6e;
+  color: #8c8c8c;
   margin-left: 2px;
   vertical-align: super;
   line-height: 0;
@@ -242,7 +242,8 @@
 }
 
 :root[data-theme="basement"] .topbar-sub-lbl {
-  color: #6e6e6e;
+  color: #8c8c8c;
+  font-size: 11px;
 }
 
 :root[data-theme="basement"] .util-status {
@@ -756,7 +757,7 @@
 
 .bs-sync-note {
   font-size: 11px;
-  color: #6e6e6e;
+  color: #8c8c8c;
 }
 
 /* ── 暴力直角方阵 + 瞬间白底黑字反白（核心招牌） ─────────────────────────── */
@@ -884,8 +885,8 @@
 
 .bs-tag-dim {
   font-family: var(--rb-mono);
-  font-size: 10px;
-  color: #6e6e6e;
+  font-size: 11px;
+  color: #8c8c8c;
   flex: none;
 }
 
@@ -940,8 +941,8 @@
 }
 
 .bs-lat-badge.is-empty {
-  color: #555555;
-  border-color: #1f1f1f;
+  color: #8c8c8c;
+  border-color: #2c2c2c;
   background: transparent;
 }
 
@@ -956,7 +957,7 @@
   font-family: var(--rb-mono);
   font-size: 11px;
   line-height: 1.2;
-  color: #6e6e6e;
+  color: #8c8c8c;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1031,7 +1032,7 @@
 
 .bs-drawer-slug {
   font-size: 11px;
-  color: #6e6e6e;
+  color: #8c8c8c;
 }
 
 .bs-drawer-actions {
@@ -1095,8 +1096,8 @@
 }
 
 .bs-dm-lbl {
-  font-size: 10.5px;
-  color: #6e6e6e;
+  font-size: 11px;
+  color: #8c8c8c;
 }
 
 .bs-dm-val {
@@ -1234,7 +1235,7 @@
 }
 
 .bs-gpu-table th {
-  color: #6e6e6e;
+  color: #8c8c8c;
   font-weight: 600;
   background: #0a0a0a;
 }
@@ -1325,7 +1326,17 @@
 
 :root[data-theme="basement"] .sec-title {
   color: #f7f7f7;
+  font-size: 15px;
   letter-spacing: -0.02em;
+}
+
+:root[data-theme="basement"] .sec-count {
+  font-size: 12px;
+}
+
+:root[data-theme="basement"] .ab-meta {
+  font-size: 12px;
+  color: #8c8c8c;
 }
 
 :root[data-theme="basement"] .sb-table th {
@@ -2480,7 +2491,8 @@ body.fc-modal-open {
 
 :root[data-theme="basement"] .line-ctl button {
   border-right-color: #262626;
-  color: #8c8c8c;
+  color: #a3a3a3;
+  font-size: 11px;
   padding: 5px 9px;
 }
 
@@ -2620,7 +2632,7 @@ body.fc-modal-open {
   padding: 8px 14px;
   border-bottom: 1px solid var(--rb-line);
   background: var(--rb-sunken);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .dg-title {
@@ -2922,9 +2934,9 @@ body.fc-modal-open {
 
 .bs-priority-tag {
   font-family: var(--rb-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
-  padding: 1px 5px;
+  padding: 1px 6px;
   background: #ff4d00;
   color: #000000;
 }
@@ -3324,4 +3336,27 @@ body.fc-modal-open {
 :root[data-theme="basement"] .nav-more-menu {
   background: #080808;
   border-color: #2c2c2c;
+}
+
+:root[data-theme="basement"] .dg-lbl {
+  font-size: 11px;
+  color: #8c8c8c;
+}
+
+:root[data-theme="basement"] .g2-phase,
+:root[data-theme="basement"] .g2-comp,
+:root[data-theme="basement"] .g2-mode,
+:root[data-theme="basement"] .g2-gpu,
+:root[data-theme="basement"] .g2-lbl,
+:root[data-theme="basement"] .g2-chan,
+:root[data-theme="basement"] .g2-badge {
+  font-size: 11px;
+}
+
+:root[data-theme="basement"] .g2-money-bar {
+  font-size: 12px;
+}
+
+:root[data-theme="basement"] .nav-more-btn {
+  color: #9e9e9e;
 }

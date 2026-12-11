@@ -110,6 +110,54 @@ _L2_PROXY_PRESETS = [
     {"value": "http://127.0.0.1:17891", "label": "GPU16 Yunti 代理 (http://127.0.0.1:17891)"},
 ]
 
+_DEFAULT_DARVIN_JUDGE_PRESET = "phanthy_gpt62_sol"
+_DARVIN_JUDGE_PRESET_SPECS: Dict[str, Dict[str, str]] = {
+    "phanthy_gpt62_sol": {
+        "value": "phanthy_gpt62_sol",
+        "label": "PhanthyCode · gpt-6.2-sol（免费日积分 · 默认推荐，与原裁判同款）",
+        "base_url": "http://127.0.0.1:8789/v1",
+        "api_key_file": "~/.config/phanthy-local-api/api-key",
+        "key_format": "raw",
+        "model": "gpt-6.2-sol",
+    },
+    "phanthy_ds1017": {
+        "value": "phanthy_ds1017",
+        "label": "PhanthyCode · deepseek-v4.1-flash-1017（免费日积分 · 极省积分）",
+        "base_url": "http://127.0.0.1:8789/v1",
+        "api_key_file": "~/.config/phanthy-local-api/api-key",
+        "key_format": "raw",
+        "model": "deepseek-v4.1-flash-1017",
+    },
+    "phanthy_sonnet55": {
+        "value": "phanthy_sonnet55",
+        "label": "PhanthyCode · claude-sonnet-5-5（免费日积分 · Claude 视觉）",
+        "base_url": "http://127.0.0.1:8789/v1",
+        "api_key_file": "~/.config/phanthy-local-api/api-key",
+        "key_format": "raw",
+        "model": "claude-sonnet-5-5",
+    },
+    "gpu03_pr_o_62_sol": {
+        "value": "gpu03_pr_o_62_sol",
+        "label": "GPU03 网关 · phanrouter-PR-O-6.2-sol（原默认网关）",
+        "base_url": "http://172.28.4.3:4000/v1",
+        "api_key_file": "~/.config/rsi-secrets/rsi-research-provider.env",
+        "key_format": "dotenv",
+        "model": "phanrouter-PR-O-6.2-sol",
+    },
+    "gpu03_ds1017": {
+        "value": "gpu03_ds1017",
+        "label": "GPU03 网关 · phanrouter-deepseek-v4.1-flash-1017",
+        "base_url": "http://172.28.4.3:4000/v1",
+        "api_key_file": "~/.config/rsi-secrets/rsi-research-provider.env",
+        "key_format": "dotenv",
+        "model": "phanrouter-deepseek-v4.1-flash-1017",
+    },
+}
+_DARVIN_JUDGE_PRESET_OPTIONS: List[Dict[str, str]] = [
+    {"value": spec["value"], "label": spec["label"]}
+    for spec in _DARVIN_JUDGE_PRESET_SPECS.values()
+]
+
 _PLAN_TTL_SECONDS = 900.0
 _ACTIVE_PHASES = {"init", "starting", "research", "waiting_for_help", "waiting_for_quota", "platform_followup"}
 _TERMINAL_PHASES = {"sealed", "fault", "exited", "expired", "stopped"}
@@ -138,6 +186,7 @@ _INT_PARAM_KEYS = {
     "eval_concurrency",
     "crash_limit",
     "gpus",
+    "gpu_borrow_max_concurrent_jobs",
     "cpus",
     "memory_gib",
     "shm_gib",
@@ -170,7 +219,7 @@ _SECRET_FIELD_SUBSTRINGS = (
 _VISION_CAPABLE_TOKENS = ("gpt-6.2", "gpt-5", "gpt-4o", "claude", "gemini", "sol", "astra")
 
 _PARAM_GROUPS = [
-    {"id": "task_start", "label": "任务与起点", "order": 1},
+    {"id": "task_start", "label": "任务标识与镜像", "order": 1},
     {"id": "time_budget", "label": "时间与预算", "order": 2},
     {"id": "compute_gpu", "label": "机器与显卡", "order": 3},
     {"id": "model_routing", "label": "模型与路由", "order": 4},
@@ -398,32 +447,32 @@ def build_param_schema() -> List[Dict[str, Any]]:
     """Full parameter schema for both Kaggle and Darvin Gen 2 lines."""
     return [
         _param(
-            'start_mode', '起点模式预设', 'task_start', 'select', 'warm', ['kaggle', 'darvin'],
-            'startpoint.mode', 'essential', '切换 warm / greenfield 自动联动起点包、TREE、简报与缓存隔离；手动覆写单项可实时查看 purity_tag 纯净度变化。', 'resume 严格锁定原 Run 的 LAUNCH_POLICY.json；PPT #322 为新建延续目录。', options=[{'value': 'warm', 'label': '热继承新开 (warm · 继承经验树与起点)'}, {'value': 'greenfield', 'label': '干净绿地种子 (greenfield · 零历史污染)'}, {'value': 'resume', 'label': '原地续跑 / 延续目录 (resume · 锁定原策略)'}],
+            'start_mode', '启动方式', 'task_start', 'select', 'warm', ['kaggle', 'darvin'],
+            'startpoint.mode', 'essential', '选择开新轮（带起点代码）、从零重跑（空白骨架无历史），或接续上次未封存的运行。', '接续中断运行会锁定原配置，不可中途修改策略。', options=[{'value': 'warm', 'label': '基于已有起点开新轮 (warm)'}, {'value': 'greenfield', 'label': '从零重跑 · 无历史 (greenfield)'}, {'value': 'resume', 'label': '接续中断的运行 (resume)'}],
         ),
         _param(
-            'startpoint_id', '起点包 / 历史候选', 'task_start', 'select', '', ['kaggle', 'darvin'],
-            'startpoint.startpoint_id', 'essential', '可选择干净绿地种子（clean_skeleton）或历史轮次继承契约/候选（history_carryover）。', options=[],
+            'startpoint_id', '初始代码与规则包', 'task_start', 'select', '', ['kaggle', 'darvin'],
+            'startpoint.startpoint_id', 'essential', '决定开局给 Agent 的初始代码 (T0)、评测规则与附带只读参考目录。', options=[],
         ),
         _param(
-            'resume_run_id', '续跑 / 延续目标 Run', 'task_start', 'select', '', ['kaggle', 'darvin'],
-            'startpoint.resume_run_dir', 'essential', '仅列出未封存、writer 已明确退出且策略完整的合格历史 Run。', options=[],
+            'resume_run_id', '要接续的历史运行', 'task_start', 'select', '', ['kaggle', 'darvin'],
+            'startpoint.resume_run_dir', 'essential', '仅列出未封存、已退出且原配置完整的历史运行。', options=[],
         ),
         _param(
-            'dev_brief_id', '只读 U-Local 续跑简报', 'task_start', 'select', 'none', ['kaggle', 'darvin'],
-            'startpoint.dev_brief_next_path', 'essential', '仅允许不挂载（none）或从历史 U-Local 产出的只读 DEV_BRIEF_NEXT.md 白名单原样直传。', '安全红线：始终拒绝契约 DEV_BRIEF.md，也不支持前端手填策略文本。', options=[],
+            'dev_brief_id', '带入单场复盘笔记', 'task_start', 'select', 'none', ['kaggle', 'darvin'],
+            'startpoint.dev_brief_next_path', 'essential', '选择某场历史运行完赛后自动生成的下一步建议（DEV_BRIEF_NEXT.md），与长期经验树互补。', '安全限制：只允许系统生成的只读复盘笔记，不支持手填。', options=[],
         ),
         _param(
-            'tree_enabled', '挂载 TREE.md 经验树', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
-            'startpoint.tree_enabled', 'essential', '只读挂载赛题 TREE.md 经验树；绿地模式默认关闭，可手动拆改。', options=[],
+            'tree_enabled', '带入赛题长期经验树', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
+            'startpoint.tree_enabled', 'essential', '开局给 Agent 看这道题跨多轮积累的经验总表（TREE.md）；从零重跑默认关闭。', options=[],
         ),
         _param(
-            'tree_writeback_enabled', '允许产出生效 TREE_NEXT 交接', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
-            'startpoint.tree_writeback_enabled', 'standard', '方案 A 下旧 TREE.md 保持只读，完赛无冲突时产出已校验 TREE_NEXT.md 与 tree_next_handoff.json；若同赛题已有在跑轮次持有交接权则自动降级为 False。', options=[],
+            'tree_writeback_enabled', '完赛后更新经验树（供下轮用）', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
+            'startpoint.tree_writeback_enabled', 'standard', '跑完后把本轮新经验写成 TREE_NEXT.md 留给下一轮（不改写旧文件）；同赛题并行时自动关闭防冲突。', options=[],
         ),
         _param(
-            'isolate_cache', '绿地缓存与历史挂载隔离', 'task_start', 'boolean', False, ['kaggle', 'darvin'],
-            'startpoint.isolate_cache', 'standard', '开启后在绿地模式下自动剥离 pre-pause / prior / carryover 等历史只读挂载并隔离缓存。', options=[],
+            'isolate_cache', '屏蔽历史参考目录与旧缓存', 'task_start', 'boolean', False, ['kaggle', 'darvin'],
+            'startpoint.isolate_cache', 'standard', '开启后隐藏契约里的 history / handoff / prior 等历史参考目录，也不复用旧缓存；从零重跑默认开启。', options=[],
         ),
         _param(
             'run_label', '自定义轮次后缀', 'task_start', 'string', '', ['kaggle', 'darvin'],
@@ -493,6 +542,12 @@ def build_param_schema() -> List[Dict[str, Any]]:
             options=[],
         ),
         _param(
+            'gpu_borrow_max_concurrent_jobs', '动态借卡并发任务数（多机多卡）', 'compute_gpu', 'number', 1, ['kaggle'],
+            'resources.gpu_borrow_max_concurrent_jobs', 'essential',
+            '仅在「纯 CPU + 跨机动态借卡」模式生效（默认 1，范围 1–8）。设为 ≥2 时允许单场运行同时跨机借用 GPU16/52/03/81 上的多张空闲 GPU 并行执行任务，每张借卡独立隔离不冲突。',
+            options=[], unit='任务', min_val=1, max_val=8, step=1,
+        ),
+        _param(
             'gpu_enabled', '启用 GPU', 'compute_gpu', 'boolean', True, ['kaggle', 'darvin'],
             '--gpu', 'essential', 'Kaggle 整卡独占模式由契约强制启用 GPU（纯 CPU 动态借卡模式自动归一化为 False）；Darvin 离线/PPT 支持按需开关；Word 固定 CPU。', options=[],
         ),
@@ -541,6 +596,12 @@ def build_param_schema() -> List[Dict[str, Any]]:
             '--gateway-env-file', 'standard', '当主通道为 gateway（或订阅备用网关）时所需的脱敏密钥 Profile ID。', options=[],
         ),
         _param(
+            'judge_preset', '裁判 API / 模型预设', 'model_routing', 'select', _DEFAULT_DARVIN_JUDGE_PRESET, ['darvin'],
+            '--judge-preset / --judge-model / --judge-base-url / --judge-api-key-file', 'essential',
+            '仅 Darvin 视觉/文档裁判赛道生效；前端仅传预设 ID，后端按预设动态读取宿主机只读密钥文件注入评测子进程（严禁在命令行或前端暴露明文 Key）。',
+            options=_DARVIN_JUDGE_PRESET_OPTIONS,
+        ),
+        _param(
             'subagent_enabled', '启用异步副手 (Subagent)', 'model_routing', 'boolean', True, ['kaggle', 'darvin'],
             '--subagent-model / --no-subagent', 'essential', '开启混合双模型路由；关闭时 Word 运行器显式传空模型禁用付费副手。', options=[],
         ),
@@ -577,12 +638,20 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'submission.enabled', 'essential', '开启后按所选账号列表顺序自动切号提交（测试小号优先；勾选主号 zhitaoz 必须走强二次确认）。', options=[],
         ),
         _param(
+            'disable_test_account_final', '禁止测试号自动 FINAL', 'tools_compliance', 'boolean', False, ['kaggle'],
+            'submission.allow_test_account_final', 'standard', '开启后只保留已授权的 MID 提交，关闭时沿用赛题平台配置。', options=[],
+        ),
+        _param(
             'submission_accounts', '提交账号列表（有序）', 'tools_compliance', 'string_list', [], ['kaggle'],
             'submission.accounts', 'essential', '支持多选测试小号自动切号，也可显式勾选主号 zhitaoz（主号发车前强制红框二次确认）。', '包含主号 zhitaoz 时必须显式勾选确认声明并输入 zhitaoz。', options=[],
         ),
         _param(
             'allow_main_account_explicit_ack', '主号 zhitaoz 显式授权确认', 'tools_compliance', 'boolean', False, ['kaggle'],
             'submission.allow_main_account_explicit_ack', 'advanced', '仅当包含主号 zhitaoz 且通过前端红框二次确认时置为 true（模板保存时强制归零）。', '无显式 ack 时服务端与 Host 双重 fail-closed 拦截。', options=[],
+        ),
+        _param(
+            'asset_policy', '资产准入策略', 'tools_compliance', 'string', 'auto', ['kaggle'],
+            'asset_policy', 'standard', 'auto 使用所选赛题目录的 asset_policy.json。也可填绝对路径，留空关闭。', options=[],
         ),
         _param(
             'l1_search_enabled', 'L1 快搜（Host Web Search）', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
@@ -594,7 +663,7 @@ def build_param_schema() -> List[Dict[str, Any]]:
         ),
         _param(
             'search_profile', 'L1 快搜密钥 Profile', 'tools_compliance', 'select', 'none', ['kaggle', 'darvin'],
-            'network_research.l1_search.search_env_file', 'standard', '选择宿主机脱敏搜索密钥 Profile（仅列含搜索密钥的 Profile；未配置时 L1 快搜保持待命）。', options=[],
+            'network_research.l1_search.search_env_file', 'standard', '选择宿主机脱敏搜索密钥 Profile。开启 L1 快搜时须选择有效配置。', options=[],
         ),
         _param(
             'fetch_enabled', '宿主机网页抓读 (rsi fetch)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
@@ -633,12 +702,17 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'network_research.l3_dr.max_per_run', 'standard', '单次实验最多允许触发的 Deep Research 任务数（默认 2，0 表示禁用）。', options=[], unit='次', min_val=0, max_val=30, step=1,
         ),
         _param(
-            'alt_worker_enabled', 'Director 专属异构智囊 (alt-worker · claude-fable-5-2)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'alt_worker_enabled', 'Director 专属异构智囊 (alt-worker)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
             'alt_worker.enabled', 'essential', '实盘默认开启，直连 GPU16 8789 Phanthy Code API，仅 Director 可调，专用于选方向/破局构想/关键挑刺。', '宿主强制 director_only、每场次数上限与 /v1/quota 3000 积分底线，遇 402 自动降级不中断主跑轮。', options=[],
         ),
         _param(
+            'alt_worker_model', '异构智囊模型 (alt-worker)', 'tools_compliance', 'select', 'claude-opus-5-5', ['kaggle', 'darvin'],
+            'alt_worker.model', 'essential', '仅允许 Phanthy 8789 受控高智商模型；默认 claude-opus-5-5（Pro · 积分减半），可选 claude-fable-5-2（Ultra）。',
+            options=[{'value': 'claude-opus-5-5', 'label': 'claude-opus-5-5（Pro · 积分减半 · 默认）'}, {'value': 'claude-fable-5-2', 'label': 'claude-fable-5-2（Ultra）'}],
+        ),
+        _param(
             'alt_worker_max_calls', '异构智囊单场硬调用上限', 'tools_compliance', 'number', 3, ['kaggle', 'darvin'],
-            'alt_worker.max_calls_per_run', 'standard', '单场实盘允许调用 alt-worker (claude-fable-5-2) 的硬上限（默认 3 次）。', options=[], unit='次', min_val=1, max_val=10, step=1,
+            'alt_worker.max_calls_per_run', 'standard', '单场实盘允许调用 alt-worker 的硬上限（默认 3 次）。', options=[], unit='次', min_val=1, max_val=10, step=1,
         ),
         _param(
             'dr_max_per_day', 'L3 全站每日 DR 限额', 'tools_compliance', 'number', 50, ['kaggle', 'darvin'],
@@ -776,6 +850,8 @@ def _coerce_param(meta: Dict[str, Any], raw: Any) -> Any:
     elif key == "l2_allowed_domains":
         if s:
             s = ", ".join(_parse_domain_list(s))
+    elif key == "asset_policy" and s not in ("", "auto") and not Path(s).is_absolute():
+        raise ValueError("asset_policy_requires_absolute_path")
     return s
 
 
@@ -792,8 +868,10 @@ def _compute_inactive_param_keys(
         inactive.add("resume_run_id")
     if resolved.get("gpu_borrow_mode") == "cpu_dynamic_borrow":
         inactive.update({"gpus", "gpu_indices"})
-    elif resolved.get("gpu_enabled") is False:
-        inactive.update({"gpus", "gpu_indices", "min_free_gib"})
+    else:
+        inactive.add("gpu_borrow_max_concurrent_jobs")
+        if resolved.get("gpu_enabled") is False:
+            inactive.update({"gpus", "gpu_indices", "min_free_gib"})
     if not resolved.get("subagent_enabled", True):
         inactive.update({"subagent_model", "subagent_upstream", "subagent_gateway_profile", "subagent_thinking", "subagent_max_cost_usd"})
     elif line == "kaggle" and resolved.get("subagent_upstream") != "gateway":
@@ -814,10 +892,10 @@ def _compute_inactive_param_keys(
     if not resolved.get("enable_dr", False) or int(resolved.get("dr_max_per_run", 0)) == 0:
         inactive.update({"dr_default_provider", "dr_max_per_day", "dr_timeout", "dr_min_remaining"})
     if not resolved.get("alt_worker_enabled", False):
-        inactive.add("alt_worker_max_calls")
+        inactive.update({"alt_worker_model", "alt_worker_max_calls"})
     if line == "kaggle":
         if not resolved.get("enable_platform", False):
-            inactive.update({"submission_accounts", "allow_main_account_explicit_ack"})
+            inactive.update({"submission_accounts", "allow_main_account_explicit_ack", "disable_test_account_final"})
         else:
             accts = resolved.get("submission_accounts") or []
             if _KAGGLE_MAIN_ACCOUNT not in accts:
@@ -846,7 +924,13 @@ def _borrow_min_free_floor_gib(_worker: str = "") -> float:
 
 
 def _build_borrow_gpu_checks(
-    *, worker: str, allow_idle: bool, min_free_gib: Any, machines: Sequence[Dict[str, Any]], cockpit_available: bool,
+    *,
+    worker: str,
+    allow_idle: bool,
+    min_free_gib: Any,
+    machines: Sequence[Dict[str, Any]],
+    cockpit_available: bool,
+    max_concurrent_jobs: int = 1,
 ) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     b_floor = _borrow_min_free_floor_gib(worker)
@@ -858,7 +942,8 @@ def _build_borrow_gpu_checks(
     pool_summary = _summarize_4016_borrow_pool(machines) if has_cockpit else "4016 实时显存暂不可达（运行时由 rsi gpu probe 实时探测四机可借卡池）"
     eff_80 = max(_BORROW_MIN_FREE_LARGE_GB, b_min)
     eff_24 = max(_BORROW_MIN_FREE_SMALL_GB, b_min)
-    out.append({"id": "gpu_capacity", "label": "纯 CPU 起主容器 · 跨机动态借卡（不锁整卡）", "status": "pass" if has_cockpit else "warn", "detail": f"主容器运行于 {worker}（纯 CPU，不占整卡租约），按需经 rsi gpu run 跨机借卡；借卡显存下限 {b_min:g} GiB（实际候选卡生效：80G ≥{eff_80:g} GiB / 24G ≥{eff_24:g} GiB）；默认 allow_idle_serving={allow_lbl}；{pool_summary}。"})
+    conc_val = max(1, int(max_concurrent_jobs or 1))
+    out.append({"id": "gpu_capacity", "label": "纯 CPU 起主容器 · 跨机动态借卡（不锁整卡）", "status": "pass" if has_cockpit else "warn", "detail": f"主容器运行于 {worker}（纯 CPU，不占整卡租约），按需经 rsi gpu run 跨机借卡（并发上限 {conc_val} 任务，支持多机多卡并行）；借卡显存下限 {b_min:g} GiB（实际候选卡生效：80G ≥{eff_80:g} GiB / 24G ≥{eff_24:g} GiB）；默认 allow_idle_serving={allow_lbl}；{pool_summary}。"})
     return out
 
 
@@ -916,3 +1001,92 @@ def _summarize_4016_borrow_pool(machines: Sequence[Dict[str, Any]]) -> str:
     )
 
 
+def _resolve_darvin_judge_preset(
+    preset_id: Optional[str],
+    *,
+    secrets_dir: Path,
+    phanthy_api_key_file: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve a Darvin judge preset ID to its URL, model, and host-only read-only key file (never returns secret)."""
+    pid = str(preset_id or "").strip()
+    spec = _DARVIN_JUDGE_PRESET_SPECS.get(pid)
+    if spec is None:
+        return None
+    if spec["key_format"] == "raw":
+        key_file = Path(phanthy_api_key_file).expanduser() if phanthy_api_key_file is not None else Path(spec["api_key_file"]).expanduser()
+    else:
+        key_file = (Path(secrets_dir) / Path(spec["api_key_file"]).name).expanduser()
+    return {
+        "id": pid,
+        "label": spec["label"],
+        "base_url": spec["base_url"],
+        "model": spec["model"],
+        "key_format": spec["key_format"],
+        "api_key_file": key_file,
+    }
+
+
+def _build_darvin_judge_extra_argv(
+    preset_id: Optional[str],
+    *,
+    secrets_dir: Path,
+    phanthy_api_key_file: Optional[Path] = None,
+) -> List[str]:
+    """Build non-secret CLI override flags (`--judge-preset`, `--judge-model`, `--judge-base-url`, `--judge-api-key-file`)."""
+    jp = _resolve_darvin_judge_preset(preset_id, secrets_dir=secrets_dir, phanthy_api_key_file=phanthy_api_key_file)
+    if jp is None:
+        return []
+    return [
+        "--judge-preset", str(jp["id"]),
+        "--judge-model", str(jp["model"]),
+        "--judge-base-url", str(jp["base_url"]),
+        "--judge-api-key-file", str(jp["api_key_file"]),
+    ]
+
+
+def _check_darvin_judge_preset(
+    preset_id: Optional[str],
+    *,
+    secrets_dir: Path,
+    phanthy_api_key_file: Optional[Path] = None,
+    inspect_env_var_names: Any = None,
+    gw_key_vars: Any = (),
+) -> Tuple[Dict[str, str], Optional[Path]]:
+    """Validate selected Darvin judge preset URL and local read-only key file without ever exposing secret contents."""
+    jp_id = str(preset_id or "").strip()
+    jp = _resolve_darvin_judge_preset(jp_id, secrets_dir=secrets_dir, phanthy_api_key_file=phanthy_api_key_file)
+    if jp is None:
+        return (
+            {"id": "judge_preset", "label": "裁判 API / 模型预设校验", "status": "fail", "detail": f"未知的裁判预设 ID：{jp_id!r}（fail-closed）。"},
+            None,
+        )
+    kf = Path(jp["api_key_file"])
+    url_ok = str(jp["base_url"]).startswith(("http://", "https://"))
+    key_ok, key_err = False, ""
+    if not url_ok:
+        key_err = f"无效的裁判 URL: {jp['base_url']}"
+    elif kf.is_symlink() or not kf.is_file():
+        key_err = f"缺失本地裁判密钥文件: {kf}"
+    elif jp["key_format"] == "dotenv":
+        vnames = inspect_env_var_names(kf) if inspect_env_var_names is not None else set()
+        if set(vnames) & (set(gw_key_vars) | {"DARVIN_JUDGE_API_KEY"}):
+            key_ok = True
+        else:
+            key_err = f"裁判 dotenv 文件缺少有效 API KEY 变量: {kf.name}"
+    else:
+        try:
+            non_empty = [ln.strip() for ln in kf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            key_ok = bool(non_empty)
+            if not key_ok:
+                key_err = f"本地裁判密钥文件为空: {kf}"
+        except OSError:
+            key_err = f"本地裁判密钥文件不可读: {kf}"
+    if key_ok:
+        return (
+            {"id": "judge_preset", "label": "裁判 API / 模型预设校验", "status": "pass", "detail": f"预设={jp['id']} · 模型={jp['model']} · URL={jp['base_url']} · 密钥文件就绪 ({kf.name}，已脱敏)"},
+            kf,
+        )
+    return (
+        {"id": "judge_preset", "label": "裁判 API / 模型预设校验", "status": "fail", "detail": f"裁判预设 {jp['id']} 校验失败：{key_err}（fail-closed）。"},
+        None,
+    )

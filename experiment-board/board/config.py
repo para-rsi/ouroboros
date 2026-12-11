@@ -115,6 +115,7 @@ class BoardConfig:
     darvin_repo_dir: Optional[Path] = field(
         default_factory=lambda: Path("/mnt/disk1/zengzhitao/darvin-rsi")
     )
+    darvin_targets_manifest: Optional[Path] = None
     darvin_runs_dirs: List[str] = field(default_factory=lambda: list(DEFAULT_DARVIN_RUNS_DIRS))
     rsi_research_dir: Optional[Path] = field(
         default_factory=lambda: Path("/mnt/zt/disk4/rsi-research")
@@ -141,6 +142,9 @@ class BoardConfig:
     )
     summary_cache_path: Optional[Path] = field(
         default_factory=lambda: Path(__file__).resolve().parent.parent / ".cache" / "comp_summaries.json"
+    )
+    run_summary_cache_path: Optional[Path] = field(
+        default_factory=lambda: Path(__file__).resolve().parent.parent / ".cache" / "run_summaries.json"
     )
     harvest_jobs_path: Optional[Path] = field(
         default_factory=lambda: Path(__file__).resolve().parent.parent / ".cache" / "harvest_jobs.json"
@@ -177,6 +181,9 @@ class BoardConfig:
     darvin_output_root: Path = field(
         default_factory=lambda: Path("/mnt/zt/disk4/darvin-rsi")
     )
+    default_skills_dir: Path = field(
+        default_factory=lambda: Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")
+    )
     dr_health_url: str = "http://127.0.0.1:18795/health"
     mlebench_source_dir: Optional[Path] = field(
         default_factory=_default_mlebench_source_dir
@@ -187,7 +194,7 @@ class BoardConfig:
     bench_ledger_path: Optional[Path] = field(
         default_factory=lambda: DEFAULT_BENCH_LEDGER_PATH
     )
-    kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent-eeg-route-20261111/.venv/bin/python"
+    kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python"
     host_src_path: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src"
     kaggle_owner: str = "zhitaoz"
     kaggle_pool_path: Optional[Path] = field(
@@ -196,6 +203,7 @@ class BoardConfig:
     kaggle_proxy_url: Optional[str] = None
     enable_live_kaggle: bool = True
     enable_auto_summary: bool = False
+    gen1_archive_path: Optional[Path] = None
     agy_bin: str = "/home/zengzhitao/.local/bin/agy"
     phanthy_api_url: str = "http://127.0.0.1:8789/v1/chat/completions"
     phanthy_api_key_path: Path = field(
@@ -203,6 +211,12 @@ class BoardConfig:
     )
     summary_primary_model: str = "phanthy.com/deepseek-v4"
     summary_fallback_model: str = "deepseek-v4.1-flash-1017"
+    run_summary_api_url: str = "http://172.28.4.3:4000/v1/chat/completions"
+    run_summary_model: str = "qwen4-35b-a3b"
+    run_summary_env_path: Path = field(
+        default_factory=lambda: Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
+    )
+    run_summary_timeout_seconds: float = 25.0
     live_kaggle_ttl_seconds: float = 1800.0
     active_kaggle_ttl_seconds: float = 600.0
     stall_threshold_seconds: int = 1200
@@ -271,6 +285,12 @@ class BoardConfig:
             if darvin_repo_raw is not None and darvin_repo_raw.strip()
             else Path("/mnt/disk1/zengzhitao/darvin-rsi")
         )
+        darvin_manifest_raw = os.environ.get("RSI_BOARD_DARVIN_TARGETS_MANIFEST")
+        darvin_targets_manifest = (
+            Path(darvin_manifest_raw.strip()).expanduser()
+            if darvin_manifest_raw is not None and darvin_manifest_raw.strip()
+            else None
+        )
         rsi_res_raw = os.environ.get("RSI_BOARD_RSI_RESEARCH_DIR")
         rsi_research_dir = (
             Path(rsi_res_raw.strip())
@@ -293,6 +313,22 @@ class BoardConfig:
             if (op_token_file_raw is not None and op_token_file_raw.strip())
             else None
         )
+        skills_raw = os.environ.get("RSI_BOARD_DEFAULT_SKILLS_DIR")
+        default_skills_dir = (
+            Path(skills_raw.strip()).expanduser()
+            if (skills_raw is not None and skills_raw.strip())
+            else Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")
+        )
+        gen1_arch_raw = os.environ.get("RSI_BOARD_GEN1_ARCHIVE_PATH")
+        if gen1_arch_raw is not None:
+            norm_arch = gen1_arch_raw.strip()
+            if norm_arch.lower() in {"", "0", "off", "none", "false", "live"}:
+                gen1_archive_path: Optional[Path] = None
+            else:
+                gen1_archive_path = Path(norm_arch).expanduser()
+        else:
+            default_arch = Path(__file__).resolve().parent.parent / "archive" / "gen1_runs_snapshot.json"
+            gen1_archive_path = default_arch if default_arch.is_file() else None
         return cls(
             host=os.environ.get("RSI_BOARD_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_parse_int(os.environ.get("RSI_BOARD_PORT"), 24020),
@@ -300,6 +336,7 @@ class BoardConfig:
             gen2_roots=_parse_roots(os.environ.get("RSI_BOARD_GEN2_ROOTS"), DEFAULT_GEN2_ROOTS),
             gen2_state_dir=gen2_state_dir,
             darvin_repo_dir=darvin_repo_dir,
+            darvin_targets_manifest=darvin_targets_manifest,
             darvin_runs_dirs=_parse_roots(
                 os.environ.get("RSI_BOARD_DARVIN_RUNS_DIRS"), DEFAULT_DARVIN_RUNS_DIRS
             ),
@@ -330,6 +367,17 @@ class BoardConfig:
             summary_fallback_model=(
                 os.environ.get("RSI_BOARD_SUMMARY_FALLBACK_MODEL") or "deepseek-v4.1-flash-1017"
             ).strip(),
+            run_summary_api_url=(
+                os.environ.get("RSI_BOARD_RUN_SUMMARY_URL") or "http://172.28.4.3:4000/v1/chat/completions"
+            ).strip(),
+            run_summary_model=(
+                os.environ.get("RSI_BOARD_RUN_SUMMARY_MODEL") or "qwen4-35b-a3b"
+            ).strip(),
+            run_summary_env_path=(
+                Path(os.environ["RSI_BOARD_RUN_SUMMARY_ENV_PATH"].strip()).expanduser()
+                if os.environ.get("RSI_BOARD_RUN_SUMMARY_ENV_PATH", "").strip()
+                else Path("/mnt/disk1/zengzhitao/rsi-lab/dsh-home/kaggle-provider.env")
+            ),
             stall_threshold_seconds=_parse_int(
                 os.environ.get("RSI_BOARD_STALL_SECONDS"), 1200
             ),
@@ -343,7 +391,7 @@ class BoardConfig:
             ),
             kaggle_python=(
                 os.environ.get("RSI_BOARD_KAGGLE_PYTHON")
-                or "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent-eeg-route-20261111/.venv/bin/python"
+                or "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python"
             ).strip(),
             host_src_path=(
                 os.environ.get("RSI_BOARD_HOST_SRC")
@@ -353,4 +401,6 @@ class BoardConfig:
             kaggle_pool_path=kaggle_pool_path,
             operator_token=op_token,
             operator_token_file=op_token_file,
+            default_skills_dir=default_skills_dir,
+            gen1_archive_path=gen1_archive_path,
         )

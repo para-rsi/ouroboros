@@ -40,6 +40,8 @@ from board.launcher.schema import (
     _stop_semantics_for_line,
     _borrow_default_min_free_gib,
     _build_borrow_gpu_checks,
+    _build_darvin_judge_extra_argv,
+    _check_darvin_judge_preset,
 )
 from board.launcher.store import (
     _GW_KEY_VARS,
@@ -151,6 +153,8 @@ class LauncherPreflightMixin:
                 locks[k_dst] = bool(lp[k_src])
         if isinstance(lp.get("gpus"), int):
             locks["gpus"] = int(lp["gpus"])
+        if isinstance(lp.get("gpu_borrow_max_concurrent_jobs"), int) and not isinstance(lp.get("gpu_borrow_max_concurrent_jobs"), bool):
+            locks["gpu_borrow_max_concurrent_jobs"] = int(lp["gpu_borrow_max_concurrent_jobs"])
         if isinstance(lp.get("gpu_indices"), list) and lp["gpu_indices"]:
             locks["gpu_indices"] = ",".join(str(x) for x in lp["gpu_indices"])
         elif lp.get("gpu_index") is not None:
@@ -171,6 +175,11 @@ class LauncherPreflightMixin:
             locks=locks, line=line, kaggle_memory_dir=self.kaggle_memory_dir,
         )
         sub_lp = lp.get("submission") if isinstance(lp.get("submission"), dict) else {}
+        if line == "kaggle":
+            asset_lp = lp.get("asset_policy")
+            if isinstance(asset_lp, dict):
+                locks["asset_policy"] = str(asset_lp.get("asset_policy_path") or "")
+            locks["disable_test_account_final"] = sub_lp.get("allow_test_account_final") is False
         if "effective_enabled" in sub_lp:
             locks["enable_platform"] = bool(sub_lp["effective_enabled"])
         elif "platform" in lp:
@@ -261,6 +270,8 @@ class LauncherPreflightMixin:
         alt_lp = lp.get("alt_worker") if isinstance(lp.get("alt_worker"), dict) else None
         if alt_lp is not None:
             locks["alt_worker_enabled"] = bool(alt_lp.get("enabled", False))
+            if isinstance(alt_lp.get("model"), str) and alt_lp["model"].strip():
+                locks["alt_worker_model"] = alt_lp["model"].strip()
             if isinstance(alt_lp.get("max_calls_per_run"), int):
                 locks["alt_worker_max_calls"] = int(alt_lp["max_calls_per_run"])
         elif lp:
@@ -287,7 +298,7 @@ class LauncherPreflightMixin:
         if not isinstance(line_raw, str):
             return None, "invalid_line", 400
         line = line_raw.strip().lower()
-        if line == "research":
+        if line in ("research", "rsi-research"):
             return None, "research_line_not_enabled", 400
         if line not in ("kaggle", "darvin"):
             return None, "invalid_line", 400
@@ -335,7 +346,7 @@ class LauncherPreflightMixin:
             for k in bag.keys():
                 if k not in _PARAM_BY_KEY:
                     return None, f"unknown_param:{k}", 400
-                if k in ("gpu_borrow_mode", "gpu_borrow_allow_idle_serving") and not caps.get("supports_dynamic_gpu_borrow", False):
+                if k in ("gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs") and not caps.get("supports_dynamic_gpu_borrow", False):
                     return None, f"dynamic_gpu_borrow_not_supported:{k}", 400
                 if k not in supported:
                     return None, f"unsupported_param:{k}", 400
@@ -372,7 +383,7 @@ class LauncherPreflightMixin:
                     coerced_default = self._coerce_param(meta, default_val)
                 except ValueError:
                     coerced_default = default_val
-                if eff_val != coerced_default:
+                if eff_val != coerced_default or key == "gpu_borrow_max_concurrent_jobs":
                     explicit_keys.add(key)
             resolved_map[key] = eff_val
 
@@ -404,6 +415,14 @@ class LauncherPreflightMixin:
         if sp_id not in sp_by_id:
             return None, f"invalid_startpoint_id:{sp_id}", 400
         startpoint = sp_by_id[sp_id]
+        if resolved_map.get("asset_policy") == "auto":
+            explicit_keys.discard("asset_policy")
+            # A resume must use its original policy, even if the task has since acquired a default.
+            resolved_map["asset_policy"] = (startpoint.get("asset_policy_path") or "") if start_mode != "resume" else ""
+        if resolved_map.get("asset_policy"):
+            asset_path = Path(resolved_map["asset_policy"])
+            if asset_path.is_file():
+                resolved_map["asset_policy"] = str(asset_path.resolve())
 
         # Validate image_profile against target's real supported options
         valid_img_profiles = {o["value"] for o in (target.get("image_profile_options") or ())}
@@ -447,6 +466,8 @@ class LauncherPreflightMixin:
                 b_def = _borrow_default_min_free_gib()
                 resolved_map["min_free_gib"] = int(b_def) if b_def.is_integer() else b_def
         else:
+            if int(resolved_map.get("gpu_borrow_max_concurrent_jobs") or 1) > 1:
+                return None, "gpu_borrow_max_concurrent_jobs_requires_cpu_dynamic_borrow", 400
             if gpu_policy == "required" and resolved_map.get("gpu_enabled") is False:
                 return None, "kaggle_gpu_required", 400
             if gpu_policy == "disabled":
@@ -475,6 +496,11 @@ class LauncherPreflightMixin:
         if line != "kaggle" and resolved_map.get("tree_enabled") is False and "tree_writeback_enabled" in resolved_map:
             resolved_map["tree_writeback_enabled"] = False
 
+        if line == "kaggle" and start_mode == "resume" and resume_target:
+            ruler_error = self._prepare_kaggle_snapshot_resume(str(target["python_path"]), resume_target)
+            if ruler_error:
+                return None, ruler_error, 409
+
         # Resolve effective Kaggle contract triplet & script protocol ONCE so checks, profile, accounts, fps & argv never split
         eff_kaggle_contract: Dict[str, Any] = {}
         effective_script_path = (
@@ -488,8 +514,15 @@ class LauncherPreflightMixin:
             if (line == "kaggle" and start_mode == "resume" and resume_target and resume_target.get("snapshot_script"))
             else True
         )
+        snapshot_supports_dynamic_borrow_concurrency = (
+            self._script_supports_dynamic_gpu_borrow_concurrency(effective_script_path)
+            if (line == "kaggle" and start_mode == "resume" and resume_target and resume_target.get("snapshot_script"))
+            else True
+        )
         if not snapshot_supports_dynamic_borrow and (str(resolved_map.get("gpu_borrow_mode") or "dedicated") != "dedicated" or bool(resolved_map.get("gpu_borrow_allow_idle_serving", False))):
             return None, "snapshot_unsupported_dynamic_gpu_borrow: 旧版冻结快照 profile.py 不支持 gpu_borrow_mode / gpu_borrow_allow_idle_serving，续跑时禁止开启非默认动态借卡参数", 400
+        if not snapshot_supports_dynamic_borrow_concurrency and int(resolved_map.get("gpu_borrow_max_concurrent_jobs") or 1) > 1:
+            return None, "snapshot_unsupported_gpu_borrow_max_concurrent_jobs: 旧版冻结快照 profile.py 不支持 gpu_borrow_max_concurrent_jobs > 1，续跑时禁止提高并发借卡上限", 400
         is_legacy_kaggle_resume = (
             line == "kaggle"
             and start_mode == "resume"
@@ -762,12 +795,14 @@ class LauncherPreflightMixin:
 
         # Build unified gen2-profile/v1 JSON document
         emit_dynamic_borrow_keys = bool(caps.get("supports_dynamic_gpu_borrow", False)) and snapshot_supports_dynamic_borrow
+        emit_dynamic_borrow_concurrency = emit_dynamic_borrow_keys and snapshot_supports_dynamic_borrow_concurrency
         launch_profile = self._build_gen2_profile(
             target=target, startpoint=startpoint, resume_target=resume_target, brief_obj=brief_obj,
             resolved=resolved_map, env_profiles=env_profiles, run_id=run_id, run_dir=run_dir,
             profile_id=f"prof-{attempt_id}", tree_writeback_auto_downgraded=tree_writeback_auto_downgraded,
             eff_kaggle_contract=eff_kaggle_contract,
             emit_dynamic_borrow_keys=emit_dynamic_borrow_keys,
+            emit_dynamic_borrow_concurrency=emit_dynamic_borrow_concurrency,
         )
 
         argv_real, argv_masked, build_checks, fingerprints = self._build_command_and_checks(
@@ -1063,6 +1098,7 @@ class LauncherPreflightMixin:
         tree_writeback_auto_downgraded: bool = False,
         eff_kaggle_contract: Optional[Dict[str, Any]] = None,
         emit_dynamic_borrow_keys: Optional[bool] = None,
+        emit_dynamic_borrow_concurrency: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Build a schema-exact gen2-profile/v1 JSON document aligned with Phase 1 Host parsers."""
         line = target["line"]
@@ -1130,6 +1166,11 @@ class LauncherPreflightMixin:
         borrow_mode = str(resolved.get("gpu_borrow_mode") or "dedicated") if supports_dynamic_borrow else "dedicated"
         borrow_allow_idle = bool(resolved.get("gpu_borrow_allow_idle_serving", False)) if supports_dynamic_borrow else False
         is_cpu_dynamic_borrow = supports_dynamic_borrow and borrow_mode == "cpu_dynamic_borrow"
+        borrow_max_conc = (
+            int(resolved.get("gpu_borrow_max_concurrent_jobs") or 1)
+            if is_cpu_dynamic_borrow
+            else 1
+        )
         if is_cpu_dynamic_borrow:
             gpu_enabled_val = False
             gpu_indices_list = None
@@ -1174,9 +1215,12 @@ class LauncherPreflightMixin:
             "frozen_snapshot": frozen_snap_val if line == "kaggle" else None,
         }
         emit_borrow = supports_dynamic_borrow if emit_dynamic_borrow_keys is None else bool(emit_dynamic_borrow_keys)
+        emit_borrow_conc = emit_borrow if emit_dynamic_borrow_concurrency is None else (emit_borrow and bool(emit_dynamic_borrow_concurrency))
         if emit_borrow:
             resources_block["gpu_borrow_mode"] = borrow_mode
             resources_block["gpu_borrow_allow_idle_serving"] = borrow_allow_idle
+            if emit_borrow_conc:
+                resources_block["gpu_borrow_max_concurrent_jobs"] = borrow_max_conc
         if line == "darvin":
             resources_block["default_skills"] = bool(resolved.get("default_skills", True))
 
@@ -1269,12 +1313,13 @@ class LauncherPreflightMixin:
             },
             "fetch": {"enabled": fetch_enabled}, "paper": {"enabled": paper_enabled},
         }
+        alt_model = str(resolved.get("alt_worker_model") or "claude-opus-5-5").strip()
         alt_worker_block: Optional[Dict[str, Any]] = {
             "enabled": bool(resolved.get("alt_worker_enabled", True)), "name": "alt-worker",
             "caller_scope": "director_only", "upstream": "gateway", "origin": "http://127.0.0.1:8789",
             "endpoint": "/v1/messages", "pi_api": "anthropic-messages", "auth_header": "x-api-key",
-            "key_file": "~/.config/phanthy-local-api/api-key", "model": "claude-fable-5-2",
-            "accepted_upstream_models": ["claude-fable-5-2"],
+            "key_file": "~/.config/phanthy-local-api/api-key", "model": alt_model,
+            "accepted_upstream_models": [alt_model],
             "max_calls_per_run": int(resolved.get("alt_worker_max_calls") or 3),
             "max_concurrent_calls": 1, "min_remaining_total_credits": 3000,
             "quota_probe_url": "http://127.0.0.1:8789/v1/quota",
@@ -1286,6 +1331,8 @@ class LauncherPreflightMixin:
         else:
             sub_enabled, sub_accounts, sub_ack = False, [], False
         submission_block: Dict[str, Any] = {"enabled": sub_enabled, "accounts": sub_accounts, "allow_main_account_explicit_ack": sub_ack}
+        if line == "kaggle" and resolved.get("disable_test_account_final"):
+            submission_block["allow_test_account_final"] = False
         post_run_block: Dict[str, Any] = {
             "auto_u_local": bool(resolved.get("post_run_auto_u_local", True)),
             "update_tree_if_uncontested": bool(tree_writeback_enabled and not tree_writeback_auto_downgraded),
@@ -1325,6 +1372,8 @@ class LauncherPreflightMixin:
         }
         if alt_worker_block is not None:
             profile_doc["alt_worker"] = alt_worker_block
+        if line == "kaggle" and resolved.get("asset_policy"):
+            profile_doc["asset_policy"] = resolved["asset_policy"]
         return profile_doc
 
     @staticmethod
@@ -1352,6 +1401,22 @@ class LauncherPreflightMixin:
             return True
         return ("--gpu-borrow-mode" in text or "gpu_borrow_mode" in text) or not ("add_argument" in text or "argparse" in text)
 
+    @staticmethod
+    def _script_supports_dynamic_gpu_borrow_concurrency(script_path: Path) -> bool:
+        """Detect whether a snapshot's `profile.py` recognizes `gpu_borrow_max_concurrent_jobs`."""
+        try:
+            profile_py = script_path.resolve().parent.parent / "integrations" / "gen2_thin" / "profile.py"
+            if profile_py.is_file():
+                ptxt = profile_py.read_text(encoding="utf-8", errors="ignore")
+                return "gpu_borrow_max_concurrent_jobs" in ptxt
+        except OSError:
+            pass
+        try:
+            text = script_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return True
+        return ("--gpu-borrow-max-concurrent-jobs" in text or "gpu_borrow_max_concurrent_jobs" in text) or not ("add_argument" in text or "argparse" in text)
+
     def _build_legacy_snapshot_preflight(
         self,
         *,
@@ -1377,6 +1442,8 @@ class LauncherPreflightMixin:
             except OSError as exc:
                 errors.append(f"legacy snapshot script unreadable: {exc}")
         # Fail-closed on unsupported dangerous combinations in pre-`--profile` snapshots
+        if launch_profile.get("asset_policy") or launch_profile["submission"].get("allow_test_account_final") is False:
+            errors.append("legacy_snapshot_unsupported_profile_policy: 旧快照无法应用统一 Profile 的资产策略或 FINAL 提交覆写。")
         dr_eff = bool(resolved.get("enable_dr")) and int(resolved.get("dr_max_per_run") or 0) > 0
         if dr_eff and "--dr-default-provider" not in script_text:
             errors.append("legacy_snapshot_unsupported_dr_provider: 旧冻结快照缺少 --dr-default-provider（无法锁定单通道 chatgpt，会回退默认 auto），请关闭 DR 后再续跑。")
@@ -1386,9 +1453,14 @@ class LauncherPreflightMixin:
             errors.append("legacy_snapshot_unsupported_alt_worker: 旧冻结快照缺少 --alt-worker 支持，请关闭 alt_worker。")
         if (str(resolved.get("gpu_borrow_mode") or "dedicated") == "cpu_dynamic_borrow" or bool(resolved.get("gpu_borrow_allow_idle_serving"))) and "--gpu-borrow-mode" not in script_text:
             errors.append("legacy_snapshot_unsupported_gpu_borrow: 旧冻结快照缺少 --gpu-borrow-mode / 动态借卡支持，请切回整卡独占模式。")
+        if int(resolved.get("gpu_borrow_max_concurrent_jobs") or 1) > 1 and "--gpu-borrow-max-concurrent-jobs" not in script_text:
+            errors.append("legacy_snapshot_unsupported_gpu_borrow_max_concurrent_jobs: 旧冻结快照缺少 --gpu-borrow-max-concurrent-jobs 支持，请保持默认并发 1。")
         if resolved.get("subagent_enabled") and str(resolved.get("subagent_upstream") or "gateway") == "gateway":
             if str(resolved.get("subagent_model") or "").strip() == str(resolved.get("model") or "").strip():
                 errors.append("subagent_model_conflict: subagent_upstream=gateway 时副手模型不能与主控模型相同。")
+        if bool(resolved.get("alt_worker_enabled")) and resolved.get("subagent_enabled"):
+            if str(resolved.get("subagent_model") or "").strip() == str(resolved.get("alt_worker_model") or "claude-opus-5-5").strip():
+                errors.append("alt_worker_subagent_model_conflict: 普通副手模型不能与 director_only alt-worker 模型相同。")
         opening_preview: Optional[str] = None
         opening_file = run_dir / "public-config" / "OPENING.md"
         if opening_file.is_file():
@@ -1410,8 +1482,8 @@ class LauncherPreflightMixin:
             "mounted_readonly_files": mounted, "opening_md_preview": opening_preview,
         }
 
-    @staticmethod
     def _build_profile_extra_argv(
+        self,
         *,
         target: Dict[str, Any],
         startpoint: Dict[str, Any],
@@ -1430,16 +1502,7 @@ class LauncherPreflightMixin:
             if office_receipt and office_receipt.get("image_id"):
                 extra.extend(["--expected-image-id", str(office_receipt["image_id"])])
             if resolved.get("start_mode") == "resume" and resume_target is not None:
-                extra.extend(
-                    [
-                        "--resume-from-run-id",
-                        str(resume_target["run_id"]),
-                        "--resume-from-run-dir",
-                        str(resume_target["run_dir"]),
-                        "--resume-from-private-dir",
-                        str(resume_target["private_dir"]),
-                    ]
-                )
+                extra.extend(["--resume-from-run-id", str(resume_target["run_id"]), "--resume-from-run-dir", str(resume_target["run_dir"]), "--resume-from-private-dir", str(resume_target["private_dir"])])
                 if resume_target.get("session_id"):
                     extra.extend(["--resume-session-id", str(resume_target["session_id"])])
         elif rk == "darvin_word_delivery_gen2":
@@ -1450,6 +1513,8 @@ class LauncherPreflightMixin:
                 extra.extend(["--expected-candidate-sha256", str(startpoint["expected_sha256"])])
             if startpoint.get("receipt_path"):
                 extra.extend(["--startpoint-receipt-path", str(startpoint["receipt_path"])])
+        if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"} and "judge_preset" in resolved:
+            extra.extend(_build_darvin_judge_extra_argv(resolved.get("judge_preset"), secrets_dir=self.secrets_dir, phanthy_api_key_file=getattr(self, "phanthy_api_key_file", None)))
         return extra
 
     def _run_host_preflight(
@@ -1675,6 +1740,12 @@ class LauncherPreflightMixin:
             _add_check(checks, "contract_and_files", "Kaggle 契约与规则文件", "pass" if not missing_files else "fail", (f"契约 {task_name} 完整就绪" if not missing_files else f"缺失或越界文件: {', '.join(missing_files)}"))
             for p in (contract_p, plat_p, rules_p):
                 track_fp(p)
+            if resolved.get("asset_policy"):
+                asset_path = Path(resolved["asset_policy"])
+                if asset_path.is_file():
+                    track_fp(asset_path)
+                else:
+                    _add_check(checks, "asset_policy_missing", "资产准入策略文件", "fail", f"策略文件缺失：{asset_path}")
             contract_doc = (ekc.get("contract_doc") if ekc else (_read_json_safe(contract_p) if contract_p else None)) or {}
             ctx.update({"contract_p": contract_p, "plat_p": plat_p, "rules_p": rules_p, "contract_doc": contract_doc})
 
@@ -1777,13 +1848,15 @@ class LauncherPreflightMixin:
 
             online_tools = [str(x) for x in (contract_doc.get("online_tools") or []) if isinstance(x, str)]
             sp_name = str(resolved.get("search_profile") or "none")
-            if sp_name and sp_name != "none":
-                if "web_search" not in online_tools:
-                    _add_check(checks, "web_search_contract_guard", "Web Search 契约授权校验", "fail", "当前 Kaggle 契约 online_tools 未授权 web_search，不能挂载 search_profile。")
-                elif resolved.get("l1_search_enabled"):
-                    sprof = env_profiles.get(sp_name)
-                    if sprof:
-                        track_fp(Path(sprof["path"]))
+            l1_enabled = bool(resolved.get("l1_search_enabled"))
+            if "web_search" not in online_tools and (l1_enabled or sp_name != "none"):
+                _add_check(checks, "web_search_contract_guard", "Web Search 契约授权校验", "fail", "当前 Kaggle 契约 online_tools 未授权 web_search，不能启用 L1 或挂载 search_profile。")
+            elif l1_enabled:
+                sprof = env_profiles.get(sp_name)
+                if not sprof or not Path(sprof["path"]).is_file() or int(resolved["l1_max_calls_per_run"]) <= 0:
+                    _add_check(checks, "l1_search_inactive", "L1 快搜配置", "fail", "请选择有效的搜索凭据 Profile 并设置正数调用上限，或显式关闭 L1 快搜。")
+                else:
+                    track_fp(Path(sprof["path"]))
             return ctx
 
         # Darvin targets (local / ppt322 / word_delivery): lock/dev/startpoint/receipt/env fingerprints + credentials + vision
@@ -1837,6 +1910,10 @@ class LauncherPreflightMixin:
         if resolved.get("subagent_enabled"):
             if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"} and not str(resolved.get("subagent_model") or "").strip():
                 _add_check(checks, "subagent_model_required", "副手模型完整性", "fail", "已开启副手但未指定 subagent_model。")
+            if bool(resolved.get("alt_worker_enabled")):
+                eff_alt_m = str(resolved.get("alt_worker_model") or "claude-opus-5-5").strip()
+                if str(resolved.get("subagent_model") or "").strip() == eff_alt_m:
+                    _add_check(checks, "alt_worker_subagent_model_conflict", "副手与异构智囊模型隔离", "fail", f"普通副手模型 {eff_alt_m!r} 不能与 director_only alt-worker 共用同一模型。")
             if "subagent_gateway_profile" in resolved:
                 sgp = env_profiles.get(str(resolved.get("subagent_gateway_profile") or ""))
                 if sgp and _gw_env_has_creds(sgp):
@@ -1848,6 +1925,11 @@ class LauncherPreflightMixin:
             sp_name = str(resolved.get("search_profile") or "none")
             if sp_name != "none" and sp_name in env_profiles:
                 track_fp(Path(env_profiles[sp_name]["path"]))
+
+        if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"} and "judge_preset" in resolved:
+            jp_chk, jp_kf = _check_darvin_judge_preset(resolved.get("judge_preset"), secrets_dir=self.secrets_dir, phanthy_api_key_file=getattr(self, "phanthy_api_key_file", None), inspect_env_var_names=self._inspect_env_var_names, gw_key_vars=_GW_KEY_VARS)
+            checks.append(jp_chk)
+            track_fp(jp_kf)
 
         # P1-8: Require valid image_id for ALL Darvin targets (Office for PPT/Word, image_profile for local)
         if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"}:
@@ -2018,8 +2100,9 @@ class LauncherPreflightMixin:
         gpus_needed = int(resolved.get("gpus") or 1)
         borrow_mode = str(resolved.get("gpu_borrow_mode") or "dedicated")
         allow_idle = bool(resolved.get("gpu_borrow_allow_idle_serving", False))
+        borrow_max_conc = int(resolved.get("gpu_borrow_max_concurrent_jobs") or 1)
         if borrow_mode == "cpu_dynamic_borrow":
-            checks.extend(_build_borrow_gpu_checks(worker=worker, allow_idle=allow_idle, min_free_gib=resolved.get("min_free_gib"), machines=machines, cockpit_available=cockpit_available))
+            checks.extend(_build_borrow_gpu_checks(worker=worker, allow_idle=allow_idle, min_free_gib=resolved.get("min_free_gib"), machines=machines, cockpit_available=cockpit_available, max_concurrent_jobs=borrow_max_conc))
             return
 
         if not gpu_enabled:

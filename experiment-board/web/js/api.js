@@ -287,3 +287,19 @@ export async function getCompetitionSummary(slug, refresh = false) {
     throw err;
   }
 }
+
+export function getRunAiSummary(runId) {
+  return fetchJson(`/api/runs/${encodeURIComponent(runId)}/ai-summary`);
+}
+
+export function generateRunAiSummary(runId, refresh = false) {
+  return postJson(`/api/runs/${encodeURIComponent(runId)}/ai-summary`, {
+    refresh: Boolean(refresh),
+  });
+}
+
+export function generateOverviewRunningAiSummary(refresh = false) {
+  return postJson("/api/overview/running-ai-summary", {
+    refresh: Boolean(refresh),
+  });
+}

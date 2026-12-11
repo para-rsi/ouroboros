@@ -16,7 +16,10 @@ _SKIP_DIRS = {
     "node_modules",
     "archive",
     "archive-gpu81",
+    "archives",
+    "approved-public-assets",
     "asset-catalog",
+    "trajectory-lake",
     "runtimes",
     "runtimes-manifests",
     "_host_snapshot",
@@ -439,10 +442,15 @@ def discover_gen2_run_dirs(
             except OSError:
                 continue
             for child in children:
-                if not child.is_dir() or child.is_symlink():
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                except OSError:
                     continue
                 cname = child.name
-                if cname in _SKIP_DIRS or cname.startswith(".") or cname.startswith("state-"):
+                if cname in _SKIP_DIRS or cname.startswith(
+                    (".", "state-", "kaggle-submit-staging-", "gen2-unified-alias-")
+                ):
                     continue
                 queue.append((child, depth + 1))
 
@@ -788,11 +796,38 @@ def load_gen2_runs(
     return out
 
 
+def resolve_gen2_run_dir_fast(
+    rid: str,
+    allowed_roots: Sequence[Path],
+    *,
+    state_dir: Optional[Path] = None,
+    known_run_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a Gen 2 run directory via O(1) cache or state_dir/<run_id>/RUN.json before full discovery."""
+    candidates: List[Path] = []
+    if known_run_dir is not None:
+        candidates.append(known_run_dir)
+    if state_dir is not None:
+        run_meta = _read_json_safe(state_dir / rid / "RUN.json")
+        raw_path = run_meta.get("run_path") if isinstance(run_meta, dict) else None
+        if isinstance(raw_path, str) and raw_path.strip():
+            candidates.append(Path(raw_path.strip()))
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and any(_is_within_root(resolved, ar) for ar in allowed_roots):
+            return resolved
+    return None
+
+
 def read_gen2_notes(
     run_id: str,
     roots: Sequence[str],
     *,
     state_dir: Optional[Path] = None,
+    known_run_dir: Optional[Path] = None,
     max_bytes: int = MAX_NOTES_BYTES,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Securely read <run_dir>/work/NOTES.md (fallback trajectory/NOTES.md) for a discovered Gen 2 run."""
@@ -804,18 +839,24 @@ def read_gen2_notes(
     if state_dir is not None and state_dir.exists():
         allowed_roots.append(state_dir.resolve())
 
-    discovered = discover_gen2_run_dirs(roots, state_dir=state_dir)
-    target_dir: Optional[Path] = None
-    for rdir, pdir in discovered:
-        parsed_id = None
-        for fname in ("LIVE_STATUS.json", "BOARD_SUMMARY.json", "RUN_MANIFEST.json"):
-            doc = _read_json_safe(rdir / fname)
-            if doc and doc.get("run_id"):
-                parsed_id = str(doc["run_id"])
+    target_dir = resolve_gen2_run_dir_fast(
+        rid,
+        allowed_roots,
+        state_dir=state_dir,
+        known_run_dir=known_run_dir,
+    )
+    if target_dir is None:
+        discovered = discover_gen2_run_dirs(roots, state_dir=state_dir)
+        for rdir, pdir in discovered:
+            parsed_id = None
+            for fname in ("LIVE_STATUS.json", "BOARD_SUMMARY.json", "RUN_MANIFEST.json"):
+                doc = _read_json_safe(rdir / fname)
+                if doc and doc.get("run_id"):
+                    parsed_id = str(doc["run_id"])
+                    break
+            if rid in {rdir.name, parsed_id}:
+                target_dir = rdir.resolve()
                 break
-        if rid in {rdir.name, parsed_id}:
-            target_dir = rdir.resolve()
-            break
 
     if target_dir is None:
         return None, "run_not_found"

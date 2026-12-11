@@ -1,6 +1,16 @@
-import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261208f";
+import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261209a";
 
 const VIEWS_STORAGE_KEY = "rsi-board-launcher-views-v2";
+
+export const STARTPOINT_PANEL_KEYS = new Set([
+  "start_mode",
+  "startpoint_id",
+  "resume_run_id",
+  "dev_brief_id",
+  "tree_enabled",
+  "tree_writeback_enabled",
+  "isolate_cache",
+]);
 
 function defaultLineView() {
   return {
@@ -165,10 +175,57 @@ function getTarget(st) {
   return t;
 }
 
+function getEffectiveStartMode(st, target) {
+  if (!target) return "warm";
+  const raw =
+    Object.prototype.hasOwnProperty.call(st.overrides || {}, "start_mode")
+      ? st.overrides.start_mode
+      : st.mode === "manual" && Object.prototype.hasOwnProperty.call(st.values || {}, "start_mode")
+        ? st.values.start_mode
+        : (target.defaults && target.defaults.start_mode) || "warm";
+  const sm = String(raw || "warm");
+  return sm === "greenfield" || sm === "resume" ? sm : "warm";
+}
+
+function getSelectedResumableRun(st, target) {
+  if (!target || getEffectiveStartMode(st, target) !== "resume") return null;
+  const resRuns = Array.isArray(target.resumable_runs) ? target.resumable_runs : [];
+  if (!resRuns.length) return null;
+  const rid = String(
+    (Object.prototype.hasOwnProperty.call(st.overrides || {}, "resume_run_id")
+      ? st.overrides.resume_run_id
+      : st.values && Object.prototype.hasOwnProperty.call(st.values, "resume_run_id")
+        ? st.values.resume_run_id
+        : target.defaults && target.defaults.resume_run_id) || ""
+  ).trim();
+  return resRuns.find((r) => r && r.run_id === rid) || resRuns[0] || null;
+}
+
+function syncResumeGpuBorrowValues(st, target) {
+  const resRun = getSelectedResumableRun(st, target);
+  if (!resRun) return;
+  for (const k of ["gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs"]) {
+    delete st.overrides[k];
+    st.unlockedInDefault.delete(k);
+    if (Object.prototype.hasOwnProperty.call(resRun, k) && resRun[k] !== undefined && resRun[k] !== null) {
+      st.values[k] = resRun[k];
+    }
+  }
+}
+
 function getSelectedStartpoint(st, target) {
   if (!target) return null;
   const sps = target.startpoints || [];
-  const chosenId = st.overrides.startpoint_id ?? st.values.startpoint_id ?? (target.defaults && target.defaults.startpoint_id);
+  const caps = target.capabilities || {};
+  const mode = getEffectiveStartMode(st, target);
+  const chosenId =
+    Object.prototype.hasOwnProperty.call(st.overrides || {}, "startpoint_id")
+      ? st.overrides.startpoint_id
+      : mode === "greenfield" && caps.clean_startpoint_id
+        ? caps.clean_startpoint_id
+        : (st.mode === "manual" && Object.prototype.hasOwnProperty.call(st.values || {}, "startpoint_id")
+            ? st.values.startpoint_id
+            : target.defaults && target.defaults.startpoint_id);
   return sps.find((sp) => sp.id === chosenId) || sps[0] || null;
 }
 
@@ -284,6 +341,7 @@ export function applyLauncherPrefill(st, prefill) {
       st.values.resume_run_id = wantRunId;
       st.unlockedInDefault.add("start_mode");
       st.unlockedInDefault.add("resume_run_id");
+      syncResumeGpuBorrowValues(st, matched);
       const modeLbl = (matched.capabilities && matched.capabilities.resume_mode_label) || "原地续跑";
       st.toast = {
         kind: "ok",
@@ -312,7 +370,7 @@ export function applyLauncherPrefill(st, prefill) {
       }
       st.toast = {
         kind: "ok",
-        text: `已基于历史 Run ${wantRunId} 载入 ${matched.name}${spMatch ? `（已绑定起点 ${spMatch.round_id || spMatch.id}）` : ""}${uBrief ? "，并匹配只读 U-Local 简报" : ""}`,
+        text: `已基于历史 Run ${wantRunId} 载入 ${matched.name}${spMatch ? `（已绑定起点 ${spMatch.round_id || spMatch.id}）` : ""}${uBrief ? "，并带入历史复盘笔记" : ""}`,
       };
     }
   }
@@ -360,9 +418,23 @@ export function getEffectiveVisibleKeys(st, target) {
   return supported.filter((p) => p.tier === "essential").map((p) => p.key);
 }
 
+function getStartpointActiveVisibleKeys(st, target) {
+  if (!target) return [];
+  const supSet = new Set(target.supported_params || []);
+  const mode = getEffectiveStartMode(st, target);
+  const out = [];
+  for (const k of STARTPOINT_PANEL_KEYS) {
+    if (!supSet.has(k)) continue;
+    if (k === "resume_run_id" && mode !== "resume") continue;
+    out.push(k);
+  }
+  return out;
+}
+
 function syncPreflightVisibility(st, target) {
   if (!st.preflight || !target || st.preflight.target_id !== target.id) return;
-  const visSet = new Set(getEffectiveVisibleKeys(st, target));
+  const formVisible = getEffectiveVisibleKeys(st, target).filter((k) => !STARTPOINT_PANEL_KEYS.has(k));
+  const visSet = new Set([...formVisible, ...getStartpointActiveVisibleKeys(st, target)]);
   const list = Array.isArray(st.preflight.resolved_params) ? st.preflight.resolved_params : [];
   for (const p of list) {
     p.is_hidden = !visSet.has(p.key);
@@ -374,14 +446,16 @@ function getParamOptions(st, param, target) {
   if (!target) return param.options || [];
   const caps = target.capabilities || {};
   if (param.key === "start_mode") {
-    const resumeLbl = caps.resume_mode_label || "原地续跑 (未封存已退出 Run)";
+    const resumeLbl = caps.resume_mode_label && String(caps.resume_mode_label).includes("延续")
+      ? "新建延续目录 (resume)"
+      : "接续中断的运行 (resume)";
     const canGreenfield = caps.supports_greenfield !== false;
     const canResumeTarget = caps.supports_resume !== false && (target.supported_params || []).includes("resume_run_id");
     const baseOpts = [
-      { value: "warm", label: "热继承新开 (warm · 继承经验树与起点)" },
+      { value: "warm", label: "基于已有起点开新轮 (warm)" },
     ];
     if (canGreenfield) {
-      baseOpts.push({ value: "greenfield", label: "干净绿地种子 (greenfield · 零历史污染)" });
+      baseOpts.push({ value: "greenfield", label: "从零重跑 · 无历史 (greenfield)" });
     }
     if (canResumeTarget) {
       baseOpts.push({ value: "resume", label: resumeLbl });
@@ -393,11 +467,11 @@ function getParamOptions(st, param, target) {
   }
   if (param.key === "resume_run_id") {
     const list = (target.resumable_runs || []).map((r) => ({ value: r.run_id, label: r.label }));
-    return list.length ? list : [{ value: "", label: "（当前无合格未封存已退出 Run）" }];
+    return list.length ? list : [{ value: "", label: "（当前没有可接续的未封存运行）" }];
   }
   if (param.key === "dev_brief_id") {
     const list = (target.dev_briefs || []).map((b) => ({ value: b.id, label: b.label }));
-    return [{ value: "none", label: "不挂载额外简报 (默认)" }, ...list];
+    return [{ value: "none", label: "不带入（默认）" }, ...list];
   }
   if (param.key === "image_profile") {
     if (Array.isArray(target.image_profile_options) && target.image_profile_options.length) {
@@ -417,6 +491,13 @@ function getParamOptions(st, param, target) {
       }));
     return list.length ? list : [{ value: "", label: "（未发现模型网关 Profile）" }];
   }
+  if (param.key === "judge_preset") {
+    if (target.line !== "darvin") return [];
+    const list = (st.catalog && Array.isArray(st.catalog.judge_presets) && st.catalog.judge_presets.length)
+      ? st.catalog.judge_presets
+      : (param.options || []);
+    return list;
+  }
   if (param.key === "search_profile") {
     return ((target.profiles && target.profiles.search_profiles) || [{ id: "none", label: "关闭" }])
       .filter((p) => p.id === "none" || p.has_search_keys !== false)
@@ -432,20 +513,42 @@ function getParamOptions(st, param, target) {
 }
 
 const PURITY_BADGE_MAP = {
-  greenfield_pure: { label: "纯净绿地 (greenfield_pure)", cls: "is-purity-pure" },
-  warm_carryover: { label: "热继承 (warm_carryover)", cls: "is-purity-warm" },
-  custom_hybrid: { label: "自定义混合 (custom_hybrid)", cls: "is-purity-hybrid" },
-  warm_stripped_clean: { label: "去继承热启动 (warm_stripped_clean)", cls: "is-purity-pure" },
-  resume: { label: "原地续跑 · 策略锁定 (resume)", cls: "is-purity-resume" },
+  greenfield_pure: {
+    label: "纯零历史",
+    detail: "无历史代码、长期经验树与复盘笔记，且已开启历史目录隔离 (greenfield_pure)",
+    cls: "is-purity-pure",
+  },
+  warm_carryover: {
+    label: "带历史起点/经验",
+    detail: "基于已有起点或历史经验继续迭代 (warm_carryover)",
+    cls: "is-purity-warm",
+  },
+  custom_hybrid: {
+    label: "混合（从零重跑但带了历史项）",
+    detail: "从零重跑模式下手动带入了经验树/复盘笔记或关闭了历史目录隔离 (custom_hybrid)",
+    cls: "is-purity-hybrid",
+  },
+  warm_stripped_clean: {
+    label: "已清空历史的新开",
+    detail: "新开模式但已剥离全部历史继承项并开启缓存隔离 (warm_stripped_clean)",
+    cls: "is-purity-pure",
+  },
+  resume: {
+    label: "断点续跑（配置锁定）",
+    detail: "接续未封存的已退出运行，严格沿用原冻结配置 (resume)",
+    cls: "is-purity-resume",
+  },
 };
 
 function computeLivePurityTag(st, target) {
   if (!target) return "warm_carryover";
-  const mode = String(getEffectiveValue(st, target, { key: "start_mode", default: "warm" }) || "warm");
+  const mode = getEffectiveStartMode(st, target);
   if (mode === "resume") return "resume";
   const sp = getSelectedStartpoint(st, target);
   const spKind = (sp && sp.startpoint_kind) || "history_carryover";
-  const hasTree = Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
+  const caps = target.capabilities || {};
+  const treeAvail = target.tree_available !== false || Boolean(caps.tree_locked);
+  const hasTree = treeAvail && Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
   const briefId = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
   const hasBrief = briefId !== "none" && briefId !== "";
   const isolate = Boolean(getEffectiveValue(st, target, { key: "isolate_cache", type: "boolean", default: false }));
@@ -459,16 +562,16 @@ function computeLivePurityTag(st, target) {
 }
 
 function renderPurityBadge(tag) {
-  const meta = PURITY_BADGE_MAP[tag] || { label: String(tag || "warm_carryover"), cls: "is-purity-warm" };
-  return `<span class="ln-purity-badge ${meta.cls} mono">${escapeHtml(meta.label)}</span>`;
+  const meta = PURITY_BADGE_MAP[tag] || { label: String(tag || "warm_carryover"), detail: String(tag || ""), cls: "is-purity-warm" };
+  return `<span class="ln-purity-badge ${meta.cls} mono" title="${escapeHtml(meta.detail || meta.label)}">${escapeHtml(meta.label)}</span>`;
 }
 
-function applyStartModePreset(st, target, nextMode) {
+export function applyStartModePreset(st, target, nextMode) {
   if (!target) return false;
   const caps = target.capabilities || {};
   const sup = new Set(target.supported_params || []);
   if (nextMode === "greenfield" && caps.supports_greenfield === false) {
-    st.toast = { kind: "warn", text: `当前目标「${target.name || target.id}」不支持干净绿地模式` };
+    st.toast = { kind: "warn", text: `当前目标「${target.name || target.id}」不支持从零重跑模式` };
     return false;
   }
   if (nextMode === "resume" && (caps.supports_resume === false || !sup.has("resume_run_id"))) {
@@ -480,6 +583,8 @@ function applyStartModePreset(st, target, nextMode) {
   st.unlockedInDefault.add("start_mode");
 
   if (nextMode === "greenfield") {
+    delete st.overrides.resume_run_id;
+    st.unlockedInDefault.delete("resume_run_id");
     if (caps.clean_startpoint_id && sup.has("startpoint_id")) {
       st.overrides.startpoint_id = caps.clean_startpoint_id;
       st.values.startpoint_id = caps.clean_startpoint_id;
@@ -505,6 +610,8 @@ function applyStartModePreset(st, target, nextMode) {
       st.unlockedInDefault.add("isolate_cache");
     }
   } else if (nextMode === "warm") {
+    delete st.overrides.resume_run_id;
+    st.unlockedInDefault.delete("resume_run_id");
     if (caps.warm_startpoint_id && sup.has("startpoint_id")) {
       delete st.overrides.startpoint_id;
       st.values.startpoint_id = caps.warm_startpoint_id;
@@ -522,10 +629,29 @@ function applyStartModePreset(st, target, nextMode) {
       st.values.isolate_cache = false;
     }
     delete st.overrides.start_mode;
+    st.values.start_mode = "warm";
   } else if (nextMode === "resume") {
+    for (const k of ["startpoint_id", "tree_enabled", "tree_writeback_enabled", "isolate_cache"]) {
+      delete st.overrides[k];
+      st.unlockedInDefault.delete(k);
+      if (target.defaults && Object.prototype.hasOwnProperty.call(target.defaults, k)) {
+        st.values[k] = target.defaults[k];
+      }
+    }
     if (sup.has("resume_run_id")) {
       st.unlockedInDefault.add("resume_run_id");
+      const resRuns = Array.isArray(target.resumable_runs) ? target.resumable_runs : [];
+      const curRes = String(st.overrides.resume_run_id ?? st.values.resume_run_id ?? "").trim();
+      const chosenRes =
+        curRes && resRuns.some((r) => r.run_id === curRes)
+          ? curRes
+          : (resRuns.length > 0 ? resRuns[0].run_id : curRes);
+      if (chosenRes) {
+        st.overrides.resume_run_id = chosenRes;
+        st.values.resume_run_id = chosenRes;
+      }
     }
+    syncResumeGpuBorrowValues(st, target);
   }
   return true;
 }
@@ -545,7 +671,9 @@ export function applyNamedTemplate(st, tpl) {
     tplVals.gpu_borrow_mode === "cpu_dynamic_borrow" ||
     tplOvs.gpu_borrow_mode === "cpu_dynamic_borrow" ||
     tplVals.gpu_borrow_allow_idle_serving === true ||
-    tplOvs.gpu_borrow_allow_idle_serving === true;
+    tplOvs.gpu_borrow_allow_idle_serving === true ||
+    Number(tplVals.gpu_borrow_max_concurrent_jobs || 1) > 1 ||
+    Number(tplOvs.gpu_borrow_max_concurrent_jobs || 1) > 1;
   if (wantsDynamicBorrow && !caps.supports_dynamic_gpu_borrow) {
     const reason =
       caps.dynamic_gpu_borrow_reason || "当前目标不支持跨机动态借卡，需新版 gen2_thin wheel 后启用";
@@ -654,12 +782,15 @@ function getDefaultValue(st, target, param) {
 function isCpuDynamicBorrowActive(st, target) {
   const caps = (target && target.capabilities) || {};
   if (!caps.supports_dynamic_gpu_borrow) return false;
+  const resRun = getSelectedResumableRun(st, target);
   const raw =
     Object.prototype.hasOwnProperty.call(st.overrides, "gpu_borrow_mode")
       ? st.overrides.gpu_borrow_mode
-      : st.mode === "manual" && Object.prototype.hasOwnProperty.call(st.values, "gpu_borrow_mode")
-        ? st.values.gpu_borrow_mode
-        : (target && target.defaults && target.defaults.gpu_borrow_mode) || "dedicated";
+      : resRun && resRun.gpu_borrow_mode
+        ? resRun.gpu_borrow_mode
+        : st.mode === "manual" && Object.prototype.hasOwnProperty.call(st.values, "gpu_borrow_mode")
+          ? st.values.gpu_borrow_mode
+          : (target && target.defaults && target.defaults.gpu_borrow_mode) || "dedicated";
   return String(raw || "dedicated") === "cpu_dynamic_borrow";
 }
 
@@ -708,6 +839,9 @@ export function applyGpuBorrowMode(st, target, nextMode) {
     st.values.gpu_indices = "";
     st.values.min_free_gib = getBorrowDefaultMinFree(st, target);
   } else {
+    delete st.overrides.gpu_borrow_max_concurrent_jobs;
+    st.unlockedInDefault.delete("gpu_borrow_max_concurrent_jobs");
+    st.values.gpu_borrow_max_concurrent_jobs = 1;
     const saved = st._savedDedicatedGpu && st._savedDedicatedGpu.targetId === target.id ? st._savedDedicatedGpu : null;
     st._savedDedicatedGpu = null;
     const defGpuEnabled = Boolean((target.defaults && target.defaults.gpu_enabled) ?? true);
@@ -774,6 +908,21 @@ function getEffectiveValue(st, target, param) {
     if (param.key === "gpu_enabled") return false;
     if (param.key === "gpus") return 0;
     if (param.key === "gpu_indices") return "";
+  } else if (param.key === "gpu_borrow_max_concurrent_jobs") {
+    return 1;
+  }
+  const resRun = getSelectedResumableRun(st, target);
+  if (
+    resRun &&
+    (param.key === "gpu_borrow_mode" ||
+      param.key === "gpu_borrow_allow_idle_serving" ||
+      param.key === "gpu_borrow_max_concurrent_jobs") &&
+    !Object.prototype.hasOwnProperty.call(st.overrides, param.key) &&
+    Object.prototype.hasOwnProperty.call(resRun, param.key) &&
+    resRun[param.key] !== undefined &&
+    resRun[param.key] !== null
+  ) {
+    return resRun[param.key];
   }
   const defVal = getDefaultValue(st, target, param);
   if (st.mode === "manual") {
@@ -808,6 +957,7 @@ function isParamOverridden(st, target, param) {
 
 function isParamLocked(st, target, param) {
   const caps = (target && target.capabilities) || {};
+  const startMode = getEffectiveStartMode(st, target);
   const cpuBorrow = isCpuDynamicBorrowActive(st, target);
   if (cpuBorrow) {
     if (param.key === "gpu_enabled") {
@@ -816,6 +966,24 @@ function isParamLocked(st, target, param) {
     if (param.key === "gpu_indices" || param.key === "gpus") {
       return { locked: true, reason: "纯 CPU 动态借卡不锁整卡" };
     }
+  } else if (param.key === "gpu_borrow_max_concurrent_jobs") {
+    return { locked: true, reason: "仅在纯 CPU + 跨机动态借卡模式生效" };
+  }
+  if (startMode === "resume") {
+    if (
+      param.key === "startpoint_id" ||
+      param.key === "tree_enabled" ||
+      param.key === "tree_writeback_enabled" ||
+      param.key === "isolate_cache" ||
+      param.key === "gpu_borrow_mode" ||
+      param.key === "gpu_borrow_allow_idle_serving" ||
+      param.key === "gpu_borrow_max_concurrent_jobs"
+    ) {
+      return { locked: true, reason: "由原运行冻结锁定" };
+    }
+  }
+  if (startMode === "greenfield" && param.key === "startpoint_id" && caps.clean_startpoint_id) {
+    return { locked: true, reason: "从零重跑自动锁定空白骨架" };
   }
   if (param.key === "gpu_enabled" && (caps.gpu_policy === "required" || caps.gpu_policy === "disabled")) {
     return { locked: true, reason: caps.gpu_policy === "required" ? "契约强制 GPU" : "固定 CPU" };
@@ -824,7 +992,10 @@ function isParamLocked(st, target, param) {
     return { locked: true, reason: "契约锁定" };
   }
   if (param.key === "tree_enabled" && caps.tree_locked) {
-    return { locked: true, reason: "运行器强制挂载" };
+    return { locked: true, reason: "本赛题强制带入" };
+  }
+  if (param.key === "tree_enabled" && target && target.tree_available === false) {
+    return { locked: true, reason: "本赛题暂无已发布经验树" };
   }
   if (
     param.key === "enable_platform" ||
@@ -874,7 +1045,10 @@ export function buildPreflightPayload(st) {
   const target = getTarget(st);
   if (!target) return null;
   const supSet = new Set(target.supported_params || []);
-  const visibleKeys = getEffectiveVisibleKeys(st, target);
+  const formVisible = getEffectiveVisibleKeys(st, target).filter((k) => !STARTPOINT_PANEL_KEYS.has(k));
+  const visibleKeys = Array.from(
+    new Set([...formVisible, ...getStartpointActiveVisibleKeys(st, target)])
+  );
   const cleanOverrides = {};
   for (const [k, v] of Object.entries(st.overrides || {})) {
     if (supSet.has(k)) cleanOverrides[k] = v;
@@ -1028,8 +1202,11 @@ function renderServiceStrip(services) {
 function renderDynamicGpuBorrowBar(st, target) {
   const caps = (target && target.capabilities) || {};
   const supported = Boolean(caps.supports_dynamic_gpu_borrow);
-  const disabledReason =
-    caps.dynamic_gpu_borrow_reason || "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）";
+  const isResume = getEffectiveStartMode(st, target) === "resume";
+  const controlsDisabled = !supported || isResume;
+  const disabledReason = isResume
+    ? "续跑模式由原运行冻结锁定，不可修改借卡策略"
+    : caps.dynamic_gpu_borrow_reason || "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）";
   const borrowMode = supported
     ? String(getEffectiveValue(st, target, { key: "gpu_borrow_mode", default: "dedicated" }) || "dedicated")
     : "dedicated";
@@ -1037,11 +1214,20 @@ function renderDynamicGpuBorrowBar(st, target) {
     ? Boolean(getEffectiveValue(st, target, { key: "gpu_borrow_allow_idle_serving", type: "boolean", default: false }))
     : false;
   const isCpuBorrow = supported && borrowMode === "cpu_dynamic_borrow";
+  const rawMaxConc = supported
+    ? Number(getEffectiveValue(st, target, { key: "gpu_borrow_max_concurrent_jobs", type: "number", default: 1 }) || 1)
+    : 1;
+  const maxConc = Number.isInteger(rawMaxConc) && rawMaxConc >= 1 && rawMaxConc <= 8 ? rawMaxConc : 1;
   const modeOverridden =
-    supported && isParamOverridden(st, target, { key: "gpu_borrow_mode", type: "select", default: "dedicated" });
+    !isResume && supported && isParamOverridden(st, target, { key: "gpu_borrow_mode", type: "select", default: "dedicated" });
   const idleOverridden =
+    !isResume &&
     supported &&
     isParamOverridden(st, target, { key: "gpu_borrow_allow_idle_serving", type: "boolean", default: false });
+  const concOverridden =
+    !isResume &&
+    isCpuBorrow &&
+    isParamOverridden(st, target, { key: "gpu_borrow_max_concurrent_jobs", type: "number", default: 1 });
 
   return `
     <div class="ln-borrow-bar ${supported ? "" : "is-disabled"}">
@@ -1050,26 +1236,45 @@ function renderDynamicGpuBorrowBar(st, target) {
           <span class="ln-borrow-lbl mono">选卡模式</span>
           <div class="ln-mode-switch ln-borrow-seg" role="group" aria-label="选卡模式">
             <button type="button" class="ln-mode-btn ${!isCpuBorrow ? "is-active" : ""}"
-              data-ln-borrow-mode="dedicated" ${supported ? "" : "disabled"}
-              title="${escapeHtml(supported ? "为主容器申请整张 GPU 租约" : disabledReason)}">
+              data-ln-borrow-mode="dedicated" ${controlsDisabled ? "disabled" : ""}
+              title="${escapeHtml(!controlsDisabled ? "为主容器申请整张 GPU 租约" : disabledReason)}">
               整卡独占模式（锁整张 GPU）
             </button>
             <button type="button" class="ln-mode-btn ${isCpuBorrow ? "is-active" : ""}"
-              data-ln-borrow-mode="cpu_dynamic_borrow" ${supported ? "" : "disabled"}
-              title="${escapeHtml(supported ? "主容器纯 CPU 启动，按需经 rsi gpu run 跨机动态借卡" : disabledReason)}">
+              data-ln-borrow-mode="cpu_dynamic_borrow" ${controlsDisabled ? "disabled" : ""}
+              title="${escapeHtml(!controlsDisabled ? "主容器纯 CPU 启动，按需经 rsi gpu run 跨机动态借卡" : disabledReason)}">
               纯 CPU + 跨机动态借卡（不锁整张卡）
             </button>
           </div>
-          ${modeOverridden ? `<span class="ln-badge is-override mono">已手动覆盖</span>` : ""}
+          ${isResume ? `<span class="ln-badge is-def mono">原运行冻结</span>` : modeOverridden ? `<span class="ln-badge is-override mono">已手动覆盖</span>` : ""}
         </div>
 
-        <label class="ln-borrow-toggle mono ${supported ? "" : "is-disabled"}"
-          title="${escapeHtml(supported ? "安全默认关闭（仅借第 1 顺位纯空卡）；开启后按宽档三顺位开放拼卡：纯空卡 → 自用可拼卡(zengzhitao，留 4G+1.5G) → 他人/闲时可拼卡(留 6G+1.5G)，util<65%，80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB，硬拒孤儿显存/高算力/扎堆卡，严禁触碰他人进程或容器" : disabledReason)}">
-          <input type="checkbox" data-ln-borrow-idle="1" ${allowIdle ? "checked" : ""} ${supported ? "" : "disabled"} />
+        <label class="ln-borrow-toggle mono ${controlsDisabled ? "is-disabled" : ""}"
+          title="${escapeHtml(!controlsDisabled ? "安全默认关闭（仅借第 1 顺位纯空卡）；开启后按宽档三顺位开放拼卡：纯空卡 → 自用可拼卡(zengzhitao，留 4G+1.5G) → 他人/闲时可拼卡(留 6G+1.5G)，util<65%，80G 剩 ≥12 GiB / 24G 剩 ≥8 GiB，硬拒孤儿显存/高算力/扎堆卡，严禁触碰他人进程或容器" : disabledReason)}">
+          <input type="checkbox" data-ln-borrow-idle="1" ${allowIdle ? "checked" : ""} ${controlsDisabled ? "disabled" : ""} />
           <span>允许宽档共享拼卡（纯空 → 自用 → 他人，util&lt;65%，留 4–6G+1.5G 缓冲）</span>
           ${idleOverridden ? `<span class="ln-badge is-override">已手动覆盖</span>` : ""}
         </label>
       </div>
+      ${
+        isCpuBorrow
+          ? `<div class="ln-borrow-row">
+              <div class="ln-borrow-seg-wrap">
+                <label class="ln-borrow-lbl mono" for="ln-borrow-conc-select">动态借卡并发任务数（多机多卡）</label>
+                <select id="ln-borrow-conc-select" class="ln-select mono" data-ln-borrow-concurrency="1" aria-label="动态借卡并发任务数（多机多卡）" ${controlsDisabled ? "disabled" : ""} title="${escapeHtml(!controlsDisabled ? "设置单场运行的跨机借卡并发上限（1–8）" : disabledReason)}">
+                  ${[1, 2, 3, 4, 5, 6, 7, 8]
+                    .map(
+                      (n) =>
+                        `<option value="${n}" ${maxConc === n ? "selected" : ""}>${n} 任务${n === 1 ? "（默认）" : "（多机多卡并发）"}</option>`
+                    )
+                    .join("")}
+                </select>
+                ${isResume ? `<span class="ln-badge is-def mono">原运行冻结</span>` : concOverridden ? `<span class="ln-badge is-override mono">已手动覆盖</span>` : ""}
+              </div>
+              <span class="ln-borrow-lbl">设为 ≥2 时允许单场运行同时跨机借用 GPU16/52/03/81 上的多张空闲 GPU 并行执行任务，每张借卡独立隔离不冲突。</span>
+            </div>`
+          : ""
+      }
       ${
         !supported
           ? `<div class="ln-borrow-disabled-note mono">
@@ -1119,13 +1324,14 @@ function renderGpuPicker(st, target) {
 
   if (isCpuBorrow) {
     const borrowCheck = validateGpuBorrowMinFree(st, target);
+    const maxConc = Number(getEffectiveValue(st, target, { key: "gpu_borrow_max_concurrent_jobs", type: "number", default: 1 }) || 1);
     return `
       <section class="plate ln-gpu-panel is-cpu-borrow">
         <div class="ln-panel-head">
           <div class="ln-panel-title-wrap">
             <h3 class="ln-panel-title">算力节点与实时显卡选择</h3>
             <span class="ln-sub mono">
-              当前：<strong>${escapeHtml(curWorker)}</strong> · 纯 CPU 起主容器 + 跨机动态借卡（不锁整张卡）· 宽档拼卡默认 <strong>${allowIdle ? "开启（三顺位）" : "关闭（仅纯空卡）"}</strong> · 显存下限 <strong>≥${escapeHtml(String(borrowCheck.floor))} GiB</strong>
+              当前：<strong>${escapeHtml(curWorker)}</strong> · 纯 CPU 起主容器 + 跨机动态借卡（不锁整张卡）· 并发上限 <strong>${escapeHtml(String(maxConc))}</strong> 任务 · 宽档拼卡默认 <strong>${allowIdle ? "开启（三顺位）" : "关闭（仅纯空卡）"}</strong> · 显存下限 <strong>≥${escapeHtml(String(borrowCheck.floor))} GiB</strong>
             </span>
           </div>
           <div class="ln-panel-actions">
@@ -1291,7 +1497,7 @@ function renderParamField(st, target, param) {
             .join("")}
         </div>
       </div>`;
-  } else if (!editable && param.key !== "start_mode" && param.key !== "gpu_borrow_mode" && param.key !== "gpu_borrow_allow_idle_serving" && param.key !== "l1_search_enabled" && param.key !== "l2_egress_enabled" && param.key !== "enable_dr" && param.key !== "enable_platform" && param.key !== "post_run_auto_u_local" && param.key !== "post_run_notify") {
+  } else if (!editable && param.key !== "start_mode" && param.key !== "gpu_borrow_mode" && param.key !== "gpu_borrow_allow_idle_serving" && param.key !== "gpu_borrow_max_concurrent_jobs" && param.key !== "judge_preset" && param.key !== "l1_search_enabled" && param.key !== "l2_egress_enabled" && param.key !== "enable_dr" && param.key !== "alt_worker_enabled" && param.key !== "enable_platform" && param.key !== "post_run_auto_u_local" && param.key !== "post_run_notify") {
     controlHtml = `
       <div class="ln-ro-row">
         <span class="ln-ro-val mono">${escapeHtml(fmtParamVal(st, eff, param, target))}</span>
@@ -1384,12 +1590,372 @@ function renderParamField(st, target, param) {
     </div>`;
 }
 
+function renderStartpointModeCards(st, target, curMode) {
+  const caps = target.capabilities || {};
+  const sup = new Set(target.supported_params || []);
+  const canGreenfield = caps.supports_greenfield !== false;
+  const canRes = caps.supports_resume !== false && sup.has("resume_run_id");
+  const resRuns = Array.isArray(target.resumable_runs) ? target.resumable_runs : [];
+  const hasResRuns = resRuns.length > 0;
+  const isCont = Boolean(caps.resume_mode_label && String(caps.resume_mode_label).includes("延续"));
+  const resTitle = isCont ? "新建延续目录" : "接续中断的运行";
+  const resDisabledHint = !canRes ? "当前赛题不支持断点续跑" : "当前没有可接续的未封存运行";
+  const cards = [
+    {
+      mode: "warm",
+      title: "基于已有起点开新轮",
+      sub: "新开一轮实验，带入起点代码与可选历史经验",
+      enabled: true,
+      titleAttr: "基于已有初始代码/契约开启新一轮 (warm)",
+    },
+    {
+      mode: "greenfield",
+      title: "从零重跑（无历史）",
+      sub: canGreenfield ? "用空白骨架重跑，自动关闭经验树与历史目录" : "当前目标为固定开发包封装，不支持从零重跑",
+      enabled: canGreenfield,
+      titleAttr: canGreenfield ? "零历史污染空白骨架重跑 (greenfield)" : "当前目标不支持从零重跑（避免提交后返回 400）",
+    },
+    {
+      mode: "resume",
+      title: resTitle,
+      sub: !canRes || !hasResRuns ? resDisabledHint : `${isCont ? "基于历史运行新建延续目录" : "接着未封存的已退出运行继续"}（${resRuns.length} 场可选 · 锁定原配置）`,
+      enabled: canRes && hasResRuns,
+      titleAttr: canRes && hasResRuns ? (caps.resume_mode_label || "接续未封存运行 (resume)") : resDisabledHint,
+    },
+  ];
+  return `
+    <div class="ln-sp-modes" role="group" aria-label="启动方式">
+      ${cards
+        .map(
+          (c) => `
+        <button type="button" class="ln-sp-mode-card ${curMode === c.mode ? "is-active" : ""} ${c.enabled ? "" : "is-disabled"}"
+          data-ln-start-mode="${escapeHtml(c.mode)}" ${c.enabled ? "" : "disabled"} title="${escapeHtml(c.titleAttr)}">
+          <div class="ln-sp-mode-title">${escapeHtml(c.title)}</div>
+          <div class="ln-sp-mode-sub">${escapeHtml(c.sub)}</div>
+        </button>`
+        )
+        .join("")}
+    </div>`;
+}
+
+function renderStartpointMemoryGrid(st, target, curMode) {
+  const sup = new Set(target.supported_params || []);
+  const caps = target.capabilities || {};
+  const cards = [];
+
+  if (sup.has("tree_enabled") || sup.has("tree_writeback_enabled")) {
+    const treeAvailable = target.tree_available !== false || Boolean(caps.tree_locked);
+    const treeOn = treeAvailable && Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
+    const wbOn = Boolean(getEffectiveValue(st, target, { key: "tree_writeback_enabled", type: "boolean", default: true }));
+    const treeLocked = Boolean(caps.tree_locked || !treeAvailable);
+    const treeNote = caps.tree_locked
+      ? "本赛题强制带入长期经验树"
+      : !treeAvailable
+        ? "本赛题暂无已发布经验树（首轮完赛后自动产出）"
+        : target.tree_source_label
+          ? `来源：${target.tree_source_label}`
+          : "带入赛题跨多轮积累的经验总表 (TREE.md)";
+    cards.push(`
+      <div class="ln-sp-mem-card">
+        <div class="ln-sp-mem-head">
+          <strong>赛题长期经验树</strong>
+          ${caps.tree_locked ? `<span class="ln-badge is-def mono">强制带入</span>` : !treeAvailable ? `<span class="ln-badge is-def mono">暂无树</span>` : ""}
+        </div>
+        ${
+          sup.has("tree_enabled")
+            ? `<label class="ln-check-wrap mono ${treeLocked ? "is-disabled" : ""}">
+                <input type="checkbox" data-ln-input="tree_enabled" data-ln-type="boolean" ${treeOn ? "checked" : ""} ${treeLocked ? "disabled" : ""} />
+                <span>开局带入长期经验树</span>
+              </label>`
+            : ""
+        }
+        <div class="ln-sp-mem-hint">${escapeHtml(treeNote)}</div>
+        ${
+          sup.has("tree_writeback_enabled")
+            ? `<label class="ln-check-wrap mono ln-sp-subcheck">
+                <input type="checkbox" data-ln-input="tree_writeback_enabled" data-ln-type="boolean" ${wbOn ? "checked" : ""} />
+                <span>完赛后更新经验树（供下轮用）</span>
+              </label>
+              <div class="ln-sp-mem-hint">不覆盖旧文件；同赛题并行时自动关闭防冲突</div>`
+            : ""
+        }
+      </div>`);
+  }
+
+  if (sup.has("dev_brief_id")) {
+    const briefs = Array.isArray(target.dev_briefs) ? target.dev_briefs : [];
+    const curBrief = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
+    const opts = [{ value: "none", label: "不带入（默认）" }, ...briefs.map((b) => ({ value: b.id, label: b.label }))];
+    const hasMatch = opts.some((o) => String(o.value) === curBrief);
+    cards.push(`
+      <div class="ln-sp-mem-card">
+        <div class="ln-sp-mem-head">
+          <strong>单场复盘笔记</strong>
+          <span class="ln-badge is-def mono">${briefs.length ? `可选 ${briefs.length} 份` : "暂无"}</span>
+        </div>
+        <select class="ln-select mono" data-ln-input="dev_brief_id" data-ln-type="select">
+          ${opts
+            .map(
+              (o) => `<option value="${escapeHtml(o.value)}" ${String(o.value) === curBrief ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+            )
+            .join("")}
+          ${!hasMatch && curBrief && curBrief !== "none" ? `<option value="${escapeHtml(curBrief)}" selected>${escapeHtml(curBrief)}</option>` : ""}
+        </select>
+        <div class="ln-sp-mem-hint">某次历史运行完赛后的下一步建议（DEV_BRIEF_NEXT.md），与长期经验树互补。</div>
+      </div>`);
+  }
+
+  if (sup.has("isolate_cache")) {
+    const isoOn = Boolean(getEffectiveValue(st, target, { key: "isolate_cache", type: "boolean", default: false }));
+    cards.push(`
+      <div class="ln-sp-mem-card">
+        <div class="ln-sp-mem-head">
+          <strong>历史参考目录与旧缓存</strong>
+          ${curMode === "greenfield" && !isoOn ? `<span class="ln-badge is-warn mono">未隔离</span>` : ""}
+        </div>
+        <label class="ln-check-wrap mono">
+          <input type="checkbox" data-ln-input="isolate_cache" data-ln-type="boolean" ${isoOn ? "checked" : ""} />
+          <span>屏蔽历史目录与旧缓存</span>
+        </label>
+        <div class="ln-sp-mem-hint">${
+          curMode === "greenfield"
+            ? "从零重跑默认开启，会自动藏掉 history / handoff 等历史参考目录并隔离旧缓存。"
+            : "默认关闭；开启后隐藏契约里的 history / handoff 等参考目录，也不复用旧缓存。"
+        }</div>
+      </div>`);
+  }
+
+  if (!cards.length) return "";
+  return `<div class="ln-sp-mem-grid">${cards.join("")}</div>`;
+}
+
+function renderStartpointPreview(st, target, curMode, sp) {
+  if (curMode === "resume") {
+    const resRuns = Array.isArray(target.resumable_runs) ? target.resumable_runs : [];
+    const rid = String(getEffectiveValue(st, target, { key: "resume_run_id", default: "" }) || "");
+    const runObj = resRuns.find((r) => r.run_id === rid) || resRuns[0] || null;
+    const isCont = runObj && runObj.resume_kind === "new_continuation";
+    return `
+      <div class="ln-sp-preview mono">
+        <div class="ln-sp-preview-rows">
+          <div class="ln-sp-preview-line">
+            <span class="ln-sp-pv-k">接续目标：</span>
+            <strong>${escapeHtml((runObj && runObj.run_id) || rid || "未选择")}</strong>
+            ${runObj && runObj.phase ? `<span class="ln-badge is-def">状态: ${escapeHtml(runObj.phase)}</span>` : ""}
+            ${runObj && runObj.worker ? `<span class="ln-badge is-def">节点: ${escapeHtml(runObj.worker)}</span>` : ""}
+            <span class="ln-badge is-def">${isCont ? "新建延续目录" : "原地续跑（沿用原目录与冻结策略）"}</span>
+          </div>
+          <div class="ln-sp-preview-line t-dim">实际挂载文件、冻结的起点包与 OPENING.md 全文将在下方「发车体检与预览」中由 Host 原样还原展示。</div>
+        </div>
+      </div>`;
+  }
+
+  const spMetric = (sp && sp.metric) || target.metric || "";
+  const spScore = sp && typeof sp.t0_dev_score === "number" ? fmtScore(sp.t0_dev_score) : null;
+  const spSplit = sp && sp.fixed_split ? String(sp.fixed_split) : "";
+  const roMounts = Array.isArray(sp && sp.readonly_mounts) ? sp.readonly_mounts : [];
+  const strippedMounts = Array.isArray(sp && sp.stripped_carryover_mounts) ? sp.stripped_carryover_mounts : [];
+
+  const sup = new Set(target.supported_params || []);
+  const caps = target.capabilities || {};
+  const treeAvail = target.tree_available !== false || Boolean(caps.tree_locked);
+  const treeOn = treeAvail && Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
+  const wbOn = Boolean(getEffectiveValue(st, target, { key: "tree_writeback_enabled", type: "boolean", default: true }));
+  const briefId = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
+  const briefObj = (target.dev_briefs || []).find((b) => b.id === briefId);
+  const isoOn = Boolean(getEffectiveValue(st, target, { key: "isolate_cache", type: "boolean", default: false }));
+  const isClean = Boolean(sp && sp.startpoint_kind === "clean_skeleton");
+
+  const memParts = [];
+  if (sup.has("tree_enabled") || sup.has("tree_writeback_enabled")) {
+    const wbTxt = sup.has("tree_writeback_enabled") ? `（完赛${wbOn ? "更新" : "不更新"}）` : "";
+    const treeTxt = treeOn
+      ? (target.tree_source_label ? `带入 (${escapeHtml(target.tree_source_label)})` : "带入")
+      : !treeAvail
+        ? "暂无可用树"
+        : "不带入";
+    memParts.push(`<span>经验树：<strong>${treeTxt}</strong>${wbTxt}</span>`);
+  }
+  if (sup.has("dev_brief_id")) {
+    memParts.push(`<span>复盘笔记：<strong>${briefObj ? escapeHtml(briefObj.source_label || briefObj.label) : "不带入"}</strong></span>`);
+  }
+  if (sup.has("isolate_cache")) {
+    memParts.push(`<span>历史目录隔离：<strong>${isoOn ? "已开启" : "关闭"}</strong></span>`);
+  }
+
+  return `
+    <div class="ln-sp-preview mono">
+      <div class="ln-sp-preview-rows">
+        <div class="ln-sp-preview-line">
+          <span class="ln-sp-pv-k">初始代码：</span>
+          <strong>${escapeHtml((sp && sp.t0_entry) || (isClean ? "空白骨架" : "默认入口"))}</strong>
+          ${spScore !== null ? `<span class="ln-badge is-def">T0 ${escapeHtml(spScore)}</span>` : isClean ? `<span class="ln-badge is-ok">零历史空白骨架</span>` : ""}
+          ${spMetric ? `<span class="t-dim">指标 ${escapeHtml(spMetric)}</span>` : ""}
+          ${spSplit ? `<span class="t-dim">切分 ${escapeHtml(spSplit)}</span>` : ""}
+          ${sp && sp.platform_submissions_disabled ? `<span class="ln-badge is-crit" title="${escapeHtml(sp.platform_submissions_disabled_reason || "")}">此契约禁止线上提交</span>` : ""}
+        </div>
+        ${
+          roMounts.length || strippedMounts.length
+            ? `<div class="ln-sp-preview-line">
+                <span class="ln-sp-pv-k">只读目录：</span>
+                <span class="ln-sp-chips">
+                  ${roMounts.map((m) => `<span class="ln-sp-chip">${escapeHtml(m)}</span>`).join("")}
+                  ${strippedMounts.map((m) => `<span class="ln-sp-chip is-stripped" title="从零重跑已自动剥离此历史目录">已剥离 ${escapeHtml(m)}</span>`).join("")}
+                </span>
+              </div>`
+            : ""
+        }
+        ${
+          memParts.length
+            ? `<div class="ln-sp-preview-line">
+                <span class="ln-sp-pv-k">带入记忆：</span>
+                ${memParts.join(" · ")}
+              </div>`
+            : ""
+        }
+      </div>
+      <div class="ln-sp-preview-acts">
+        <button type="button" class="ln-mini-btn mono" data-ln-inspect-bundle="1">在线浏览起点文件</button>
+      </div>
+    </div>`;
+}
+
+export function renderStartpointPanel(st, target) {
+  if (!target) return "";
+  const curMode = getEffectiveStartMode(st, target);
+  const sp = getSelectedStartpoint(st, target);
+  const sup = new Set(target.supported_params || []);
+  const purityTag = computeLivePurityTag(st, target);
+  const purityMeta = PURITY_BADGE_MAP[purityTag] || {};
+
+  let bodyHtml = "";
+  if (curMode === "resume") {
+    const resRuns = Array.isArray(target.resumable_runs) ? target.resumable_runs : [];
+    const curRes = String(getEffectiveValue(st, target, { key: "resume_run_id", default: "" }) || "");
+    const briefs = Array.isArray(target.dev_briefs) ? target.dev_briefs : [];
+    const curBrief = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
+    bodyHtml = `
+      <div class="ln-sp-body">
+        <div class="ln-sp-row">
+          <div class="ln-sp-row-head">
+            <label class="ln-field-lbl"><span>要接续的历史运行</span><code class="ln-cli mono">startpoint.resume_run_dir</code></label>
+          </div>
+          <select class="ln-select mono" data-ln-input="resume_run_id" data-ln-type="select">
+            ${
+              resRuns.length
+                ? resRuns
+                    .map(
+                      (r) => `<option value="${escapeHtml(r.run_id)}" ${String(r.run_id) === curRes ? "selected" : ""}>${escapeHtml(r.label)}</option>`
+                    )
+                    .join("")
+                : `<option value="">（当前没有可接续的未封存运行）</option>`
+            }
+          </select>
+          <div class="ln-sp-mem-hint">仅列出未封存、运行进程已退出且原策略文件完整的历史 Run。</div>
+        </div>
+        <div class="ln-sp-locked-box mono">
+          <strong>原配置已冻结锁定：</strong>续跑时会自动沿用所选 Run 的初始代码包、长期经验树与缓存隔离设置，不可中途改写（防止策略漂移）。
+        </div>
+        ${
+          sup.has("dev_brief_id") && briefs.length
+            ? `<div class="ln-sp-row">
+                <div class="ln-sp-row-head">
+                  <label class="ln-field-lbl"><span>补充单场复盘笔记（可选）</span><code class="ln-cli mono">startpoint.dev_brief_next_path</code></label>
+                </div>
+                <select class="ln-select mono" data-ln-input="dev_brief_id" data-ln-type="select">
+                  <option value="none" ${curBrief === "none" ? "selected" : ""}>不带入（默认）</option>
+                  ${briefs
+                    .map(
+                      (b) => `<option value="${escapeHtml(b.id)}" ${String(b.id) === curBrief ? "selected" : ""}>${escapeHtml(b.label)}</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>`
+            : ""
+        }
+      </div>`;
+  } else if (curMode === "greenfield") {
+    const isHybrid = purityTag === "custom_hybrid";
+    bodyHtml = `
+      <div class="ln-sp-body">
+        <div class="ln-sp-row">
+          <div class="ln-sp-row-head">
+            <label class="ln-field-lbl"><span>初始代码与规则包</span><code class="ln-cli mono">startpoint.startpoint_id</code></label>
+            <span class="ln-badge is-ok mono">从零重跑自动锁定空白骨架</span>
+          </div>
+          <div class="ln-ro-row">
+            <span class="ln-ro-val mono">${escapeHtml((sp && sp.label) || "空白起步骨架")}</span>
+            <span class="ln-badge is-def mono">已隔离历史代码</span>
+          </div>
+          <div class="ln-sp-mem-hint">从零重跑模式下自动绑定物理隔离的空白骨架，只保留赛题公开数据。</div>
+        </div>
+        ${
+          isHybrid
+            ? `<div class="ln-warn-banner mono" style="margin:0;"><strong>当前已偏离纯零历史：</strong>你在「从零重跑」下额外打开了历史经验或关闭了历史目录隔离，本轮将标记为混合模式。</div>`
+            : ""
+        }
+        ${renderStartpointMemoryGrid(st, target, curMode)}
+      </div>`;
+  } else {
+    const sps = Array.isArray(target.startpoints) ? target.startpoints : [];
+    const curSpId = String((sp && sp.id) || getEffectiveValue(st, target, { key: "startpoint_id", default: "" }) || "");
+    const spOverridden = isParamOverridden(st, target, { key: "startpoint_id", type: "select", default: "" });
+    const histSps = sps.filter((x) => x.startpoint_kind !== "clean_skeleton");
+    const cleanSps = sps.filter((x) => x.startpoint_kind === "clean_skeleton");
+    const renderSpOpt = (x) => `<option value="${escapeHtml(x.id)}" ${String(x.id) === curSpId ? "selected" : ""}>${escapeHtml(x.label)}</option>`;
+    bodyHtml = `
+      <div class="ln-sp-body">
+        ${
+          sup.has("startpoint_id")
+            ? `<div class="ln-sp-row">
+                <div class="ln-sp-row-head">
+                  <label class="ln-field-lbl"><span>初始代码与规则包</span><code class="ln-cli mono">startpoint.startpoint_id</code></label>
+                  <div class="ln-field-badges mono">
+                    ${spOverridden ? `<span class="ln-badge is-override">已手动调整</span><button type="button" class="ln-link-btn mono" data-ln-reset="startpoint_id">恢复默认</button>` : `<span class="ln-badge is-def">默认最新</span>`}
+                  </div>
+                </div>
+                <select class="ln-select mono" data-ln-input="startpoint_id" data-ln-type="select">
+                  ${histSps.map(renderSpOpt).join("")}
+                  ${cleanSps.length ? `<optgroup label="空白骨架（建议用上方「从零重跑」）">${cleanSps.map(renderSpOpt).join("")}</optgroup>` : ""}
+                </select>
+                <div class="ln-sp-mem-hint">决定开局给 Agent 的初始代码 (T0)、评测切分与附带只读参考目录。</div>
+              </div>`
+            : ""
+        }
+        ${renderStartpointMemoryGrid(st, target, curMode)}
+      </div>`;
+  }
+
+  const invalidSeedBanner =
+    curMode !== "resume" && sp && sp.has_valid_seed === false
+      ? `<div class="ln-err-banner mono" style="margin-bottom:8px;">当前起点缺少已验证的离线文件，暂不可发车（请先补齐起点文件或切换赛题）。</div>`
+      : "";
+
+  return `
+    <section class="plate ln-sp-panel">
+      <div class="ln-panel-head">
+        <div class="ln-panel-title-wrap">
+          <h3 class="ln-panel-title">起点与历史继承</h3>
+          <span class="ln-sub mono">${escapeHtml(purityMeta.detail || "选择启动方式、初始代码与要带入的历史经验")}</span>
+        </div>
+        <div class="ln-startmode-right mono">
+          <span class="t-dim">当前纯净度：</span>
+          ${renderPurityBadge(purityTag)}
+        </div>
+      </div>
+      ${invalidSeedBanner}
+      ${renderStartpointModeCards(st, target, curMode)}
+      ${bodyHtml}
+      ${renderStartpointPreview(st, target, curMode, sp)}
+    </section>`;
+}
+
 function renderParamDrawer(st, target) {
   if (!st.drawerOpen || !target) return "";
-  const supported = getSupportedSchema(st, target);
+  const supported = getSupportedSchema(st, target).filter((p) => !STARTPOINT_PANEL_KEYS.has(p.key));
   const groups = (st.catalog && st.catalog.param_groups) || [];
   const lineView = getLineView(st, target.line);
-  const visSet = new Set(getEffectiveVisibleKeys(st, target));
+  const visSet = new Set(getEffectiveVisibleKeys(st, target).filter((k) => !STARTPOINT_PANEL_KEYS.has(k)));
   const q = (st.drawerSearch || "").trim().toLowerCase();
 
   return `
@@ -1398,7 +1964,7 @@ function renderParamDrawer(st, target) {
         <div class="fc-drawer-head">
           <div>
             <h3 class="fc-drawer-title">选择展示参数（${escapeHtml(target.line.toUpperCase())} 独立视图）</h3>
-            <div class="fc-drawer-sub mono">已显示 ${escapeHtml(String(visSet.size))} / 共 ${escapeHtml(String(supported.length))} 项（允许清空至 0 项，隐藏参数仍按生效值运行）</div>
+            <div class="fc-drawer-sub mono">已显示 ${escapeHtml(String(visSet.size))} / 共 ${escapeHtml(String(supported.length))} 项（起点与继承项固定在上方专属面板；隐藏参数仍按生效值运行）</div>
           </div>
           <button type="button" class="fc-close-btn" id="btn-ln-drawer-close" aria-label="关闭">✕</button>
         </div>
@@ -2358,7 +2924,7 @@ function bindDelegatedLauncherEvents(container) {
       const gid = grpAllBtn.getAttribute("data-ln-group-all");
       const lv = getLineView(st, target.line);
       const cur = new Set(getEffectiveVisibleKeys(st, target));
-      supported.filter((p) => p.group === gid).forEach((p) => cur.add(p.key));
+      supported.filter((p) => p.group === gid && !STARTPOINT_PANEL_KEYS.has(p.key)).forEach((p) => cur.add(p.key));
       lv.preset = "custom";
       lv.activeSavedViewId = null;
       lv.visibleKeys = Array.from(cur);
@@ -2376,7 +2942,7 @@ function bindDelegatedLauncherEvents(container) {
       const gid = grpNoneBtn.getAttribute("data-ln-group-none");
       const lv = getLineView(st, target.line);
       const cur = new Set(getEffectiveVisibleKeys(st, target));
-      supported.filter((p) => p.group === gid).forEach((p) => cur.delete(p.key));
+      supported.filter((p) => p.group === gid && !STARTPOINT_PANEL_KEYS.has(p.key)).forEach((p) => cur.delete(p.key));
       lv.preset = "custom";
       lv.activeSavedViewId = null;
       lv.visibleKeys = Array.from(cur);
@@ -2586,6 +3152,29 @@ function bindDelegatedLauncherEvents(container) {
       return;
     }
 
+    // Dynamic GPU borrow max_concurrent_jobs select in GPU panel
+    if (t.matches("[data-ln-borrow-concurrency]") && target) {
+      const caps = target.capabilities || {};
+      if (!caps.supports_dynamic_gpu_borrow || !isCpuDynamicBorrowActive(st, target) || t.disabled) return;
+      const parsed = Number.parseInt(String(t.value || "1"), 10);
+      const val = Number.isInteger(parsed) && parsed >= 1 && parsed <= 8 ? parsed : 1;
+      const defVal = Number((target.defaults && target.defaults.gpu_borrow_max_concurrent_jobs) || 1);
+      const isResume = getEffectiveStartMode(st, target) === "resume";
+      if (!isResume && val === defVal) {
+        delete st.overrides.gpu_borrow_max_concurrent_jobs;
+        st.unlockedInDefault.delete("gpu_borrow_max_concurrent_jobs");
+      } else {
+        st.overrides.gpu_borrow_max_concurrent_jobs = val;
+        st.unlockedInDefault.add("gpu_borrow_max_concurrent_jobs");
+      }
+      st.values.gpu_borrow_max_concurrent_jobs = val;
+      st.preflight = null;
+      st.allowWarnings = false;
+      st.formSeq = (st.formSeq || 0) + 1;
+      handlers.rerender();
+      return;
+    }
+
     // Kaggle submission account checkbox toggle
     if (t.matches("[data-ln-toggle-acct]") && target) {
       const acct = String(t.getAttribute("data-ln-toggle-acct") || "").toLowerCase();
@@ -2657,15 +3246,21 @@ function bindDelegatedLauncherEvents(container) {
 
       const param = getSupportedSchema(st, target).find((p) => p.key === key);
       const defVal = param ? getDefaultValue(st, target, param) : undefined;
-      if (param && normCompareVal(val, param) === normCompareVal(defVal, param)) {
+      const keepExplicitResumeVal =
+        key === "gpu_borrow_max_concurrent_jobs" && getEffectiveStartMode(st, target) === "resume";
+      if (!keepExplicitResumeVal && param && normCompareVal(val, param) === normCompareVal(defVal, param)) {
         delete st.overrides[key];
       } else {
         st.overrides[key] = val;
       }
       st.values[key] = val;
 
+      if (key === "resume_run_id") {
+        syncResumeGpuBorrowValues(st, target);
+      }
+
       // Keep dependent compute/contract/startpoint fields consistent
-      if (key === "tree_enabled" && val === false && (target.supported_params || []).includes("tree_writeback_enabled")) {
+      if (key === "tree_enabled" && val === false && target.line !== "kaggle" && (target.supported_params || []).includes("tree_writeback_enabled")) {
         st.overrides.tree_writeback_enabled = false;
         st.values.tree_writeback_enabled = false;
       }
@@ -2819,11 +3414,12 @@ export function renderLauncher(container, st, handlers, nowEpoch) {
   const target = ensureLauncherSelection(st);
   const targets = (st.catalog.targets || []).filter((t) => t.line === st.line);
   const supported = getSupportedSchema(st, target);
+  const formSupported = supported.filter((p) => !STARTPOINT_PANEL_KEYS.has(p.key));
   const groups = st.catalog.param_groups || [];
   const lineView = getLineView(st, target ? target.line : st.line);
   const visKeys = getEffectiveVisibleKeys(st, target);
-  const visSet = new Set(visKeys);
-  const hiddenParams = supported.filter((p) => !visSet.has(p.key));
+  const formVisSet = new Set(visKeys.filter((k) => !STARTPOINT_PANEL_KEYS.has(k)));
+  const hiddenParams = formSupported.filter((p) => !formVisSet.has(p.key));
   const hiddenOverriddenCount = hiddenParams.filter((p) => isParamOverridden(st, target, p)).length;
   const totalOverriddenCount = supported.filter((p) => isParamOverridden(st, target, p)).length;
   const linesMeta = st.catalog.lines || [];
@@ -2885,47 +3481,12 @@ export function renderLauncher(container, st, handlers, nowEpoch) {
       </section>
 
       ${target ? renderGpuPicker(st, target) : ""}
+      ${target ? renderStartpointPanel(st, target) : ""}
 
       ${
         target
           ? `
         <section class="plate ln-form-panel">
-          <div class="ln-startmode-strip mono">
-            <div class="ln-startmode-left">
-              <span class="ln-lbl-sm">起点预设：</span>
-              ${(() => {
-                const curSm = String(getEffectiveValue(st, target, { key: "start_mode", default: "warm" }) || "warm");
-                const caps = target.capabilities || {};
-                const canGreenfield = caps.supports_greenfield !== false;
-                const canRes = caps.supports_resume !== false && (target.supported_params || []).includes("resume_run_id");
-                const hasResRuns = Array.isArray(target.resumable_runs) && target.resumable_runs.length > 0;
-                const gfReason = "当前目标为固定开发包封装，不支持干净绿地隔离模式（避免提交后返回 400）";
-                const resUnsupportedReason = "当前目标不支持续跑模式（避免提交后返回 400）";
-                const resEmptyReason = "当前目标暂无可续跑的未封存已退出 Run";
-                const resLbl = caps.resume_mode_label || "原地续跑 (resume)";
-                return `
-                  <button type="button" class="ln-mini-btn ${curSm === "warm" ? "is-active" : ""}" data-ln-start-mode="warm">热继承 (warm)</button>
-                  ${
-                    canGreenfield
-                      ? `<button type="button" class="ln-mini-btn ${curSm === "greenfield" ? "is-active" : ""}" data-ln-start-mode="greenfield">干净绿地 (greenfield)</button>`
-                      : `<button type="button" class="ln-mini-btn is-disabled" disabled title="${escapeHtml(gfReason)}">干净绿地 (不支持)</button>`
-                  }
-                  ${
-                    !canRes
-                      ? `<button type="button" class="ln-mini-btn is-disabled" disabled title="${escapeHtml(resUnsupportedReason)}">续跑 (不支持)</button>`
-                      : hasResRuns
-                        ? `<button type="button" class="ln-mini-btn ${curSm === "resume" ? "is-active" : ""}" data-ln-start-mode="resume">${escapeHtml(resLbl)}</button>`
-                        : `<button type="button" class="ln-mini-btn is-disabled" disabled title="${escapeHtml(resEmptyReason)}">${escapeHtml(resLbl)} (无待续跑)</button>`
-                  }
-                `;
-              })()}
-            </div>
-            <div class="ln-startmode-right">
-              <span class="t-dim">当前纯净度：</span>
-              ${renderPurityBadge(computeLivePurityTag(st, target))}
-            </div>
-          </div>
-
           <div class="ln-tpl-bar mono">
             <div class="ln-tpl-list">
               <span class="ln-lbl-sm">命名发车模板 (GPU16 服务端同步 · Bot 可复用)：</span>
@@ -2964,7 +3525,7 @@ export function renderLauncher(container, st, handlers, nowEpoch) {
 
             <div class="ln-toolbar-right mono">
               <button type="button" class="ln-btn is-accent" id="btn-ln-open-drawer">
-                选择展示参数 (已显示 ${escapeHtml(String(visSet.size))} / 共 ${escapeHtml(String(supported.length))})
+                选择展示参数 (已显示 ${escapeHtml(String(formVisSet.size))} / 共 ${escapeHtml(String(formSupported.length))})
               </button>
               <div class="ln-quick-presets">
                 <button type="button" class="ln-mini-btn ${lineView.preset === "essential" ? "is-active" : ""}" data-ln-preset="essential">精简</button>
@@ -2981,11 +3542,11 @@ export function renderLauncher(container, st, handlers, nowEpoch) {
 
           <div class="ln-groups-wrap">
             ${
-              visSet.size === 0
-                ? `<div class="ln-empty mono">当前表单展示参数已清空（0/${escapeHtml(String(supported.length))}），可在下方展开隐藏摘要或点击「选择展示参数」重新勾选。</div>`
+              formVisSet.size === 0
+                ? `<div class="ln-empty mono">当前表单展示参数已清空（0/${escapeHtml(String(formSupported.length))}），可在下方展开隐藏摘要或点击「选择展示参数」重新勾选。</div>`
                 : groups
                     .map((g) => {
-                      const gFields = supported.filter((p) => p.group === g.id && visSet.has(p.key));
+                      const gFields = formSupported.filter((p) => p.group === g.id && formVisSet.has(p.key));
                       if (!gFields.length) return "";
                       return `
                         <div class="ln-group-block">

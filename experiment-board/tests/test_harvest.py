@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
+from board.config import BoardConfig
 from board.harvest import HarvestSubmitManager, stage_harvest_artifact
 
 
@@ -582,6 +585,33 @@ class HarvestStagingAndManagerTests(unittest.TestCase):
 
             self.assertEqual(mgr.step_active_jobs_once(), 1)
             self.assertFalse(job_staging.exists())
+
+    def test_default_kaggle_python_uses_active_rsi_system_agent_venv(self) -> None:
+        expected = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python"
+
+        cfg = BoardConfig()
+        self.assertEqual(cfg.kaggle_python, expected)
+        self.assertNotIn("eeg-route-20261111", cfg.kaggle_python)
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "RSI_BOARD_KAGGLE_PYTHON"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            env_cfg = BoardConfig.from_env()
+            self.assertEqual(env_cfg.kaggle_python, expected)
+            self.assertNotIn("eeg-route-20261111", env_cfg.kaggle_python)
+
+        override_path = "/custom/venv/bin/python"
+        with mock.patch.dict(os.environ, {"RSI_BOARD_KAGGLE_PYTHON": override_path}, clear=False):
+            override_cfg = BoardConfig.from_env()
+            self.assertEqual(override_cfg.kaggle_python, override_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = HarvestSubmitManager(
+                jobs_path=None,
+                staging_root=Path(tmp) / "staging",
+                start_background=False,
+            )
+            self.assertEqual(mgr._kaggle_python, expected)
+            self.assertNotIn("eeg-route-20261111", mgr._kaggle_python)
 
 
 if __name__ == "__main__":

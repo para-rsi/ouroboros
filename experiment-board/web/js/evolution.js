@@ -10,8 +10,8 @@ import {
   renderMarkdownSafe,
   renderRankPctBadge,
   shortComp,
-} from "./format.js?v=20261208f";
-import { renderGen2RunsSection } from "./gen2_ui.js?v=20261208f";
+} from "./format.js?v=20261209a";
+import { renderGen2RunsSection } from "./gen2_ui.js?v=20261210a";
 
 function evoFmtHours(h) {
   if (typeof h !== "number" || !Number.isFinite(h)) return "—";
@@ -123,7 +123,7 @@ export function renderEvolution(container, data, uiState, handlers) {
           <td>
             <div class="evo-gen-name">
               <strong>${escapeHtml(g.label)}</strong>
-              <span class="t-dim mono" style="font-size:10px;">${rawList.length} 细版</span>
+              <span class="t-dim mono" style="font-size:11px;">${rawList.length} 细版</span>
               ${expandable ? `<span class="sb-chev ${isOpen ? "open" : ""}">${iconChevron(isOpen ? "up" : "down")}</span>` : ""}
             </div>
           </td>
@@ -191,7 +191,7 @@ export function renderEvolution(container, data, uiState, handlers) {
           </td>
           <td class="num mono">${escapeHtml(c.runs)}${c.active_runs > 0 ? `<span class="tb-ok"> (${c.active_runs}跑)</span>` : ""}</td>
           <td class="num mono"><strong>${escapeHtml(evoFmtHours(c.gpu_hours))}</strong></td>
-          <td class="num mono">${escapeHtml(fmtTokens(c.total_tokens))}<div class="t-dim" style="font-size:10px;">${escapeHtml(fmtTokens(c.input_tokens))} in / ${escapeHtml(fmtTokens(c.output_tokens))} out</div></td>
+          <td class="num mono">${escapeHtml(fmtTokens(c.total_tokens))}<div class="t-dim" style="font-size:11px;">${escapeHtml(fmtTokens(c.input_tokens))} in / ${escapeHtml(fmtTokens(c.output_tokens))} out</div></td>
           <td class="num mono ${c.public_gain_runs > 0 ? "tb-ok" : "t-sec"}">${escapeHtml(c.public_gain_runs)}公 / ${escapeHtml(c.deliverable_gain_runs)}本</td>
           <td class="num mono t-sec">${escapeHtml(c.deanchor_tasks)}破${c.deanchor_wins > 0 ? `(${c.deanchor_wins}胜)` : ""} · ${escapeHtml(c.research_reports)}研</td>
           <td class="num"><span class="evo-eff-tag ${tagCls} mono">${escapeHtml(c.efficiency_tag)}</span></td>

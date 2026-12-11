@@ -1,4 +1,5 @@
-import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261208f";
+import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261209a";
+import { renderRunAiSummaryCard } from "./gen2_ui.js?v=20261210a";
 import {
   compColor,
   escapeHtml,
@@ -20,7 +21,7 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208f";
+} from "./format.js?v=20261209a";
 
 const DT_MID_STEPS = [
   { key: "queued", label: "校验" },
@@ -154,7 +155,7 @@ function dtRenderBoardSection(board, nowEpoch) {
         <tr class="${isT0 ? "board-t0-row" : ""}">
           <td class="mono">
             <strong>${escapeHtml(r.candidate)}</strong>
-            ${r.line && r.line !== "-" ? `<div class="t-dim" style="font-size:10px;">${escapeHtml(r.line)}</div>` : ""}
+            ${r.line && r.line !== "-" ? `<div class="t-dim" style="font-size:11px;">${escapeHtml(r.line)}</div>` : ""}
           </td>
           <td class="mono t-sec">${escapeHtml(r.status)}</td>
           <td class="mono">${escapeHtml(r.local_dev)}</td>
@@ -537,7 +538,7 @@ export function renderDetail(container, detail, uiState, handlers) {
                   <span class="tl-action mono">${escapeHtml(d.action || "?")}</span>
                   ${d.dispatched_tasks && d.dispatched_tasks.length ? `<span class="mono t-sec" style="font-weight:400;font-size:11px;">${escapeHtml(d.dispatched_tasks.join(", "))}</span>` : ""}
                 </span>
-                <span class="mono t-dim" style="font-weight:400;font-size:10.5px;">${escapeHtml(fmtEpoch(d.started_epoch, true))}</span>
+                <span class="mono t-dim" style="font-weight:400;font-size:11px;">${escapeHtml(fmtEpoch(d.started_epoch, true))}</span>
               </summary>
               <div class="tl-body">
                 ${d.reason ? `<div>${escapeHtml(d.reason)}</div>` : ""}
@@ -711,6 +712,8 @@ export function renderDetail(container, detail, uiState, handlers) {
       }
     </section>
 
+    ${renderRunAiSummaryCard(run.run_id, (uiState.runAiSummaryCache && uiState.runAiSummaryCache[run.run_id]) || null, detail.generated_at)}
+
     <section class="plate kpi-strip">
       <div class="kpi-cell">
         <span class="kpi-lbl">基线 (${escapeHtml(meta.metric_name || run.metric_name)})</span>
@@ -752,7 +755,7 @@ export function renderDetail(container, detail, uiState, handlers) {
       <section class="sec-block">
         <div class="sec-head">
           <h2 class="sec-title"><span>Public LB / Type C MID 流水线</span><span class="sec-count mono">${pubSubs.length}</span></h2>
-          <span class="mono t-dim" style="font-size:10.5px;">${escapeHtml(midMetaBits)}</span>
+          <span class="mono t-dim" style="font-size:11px;">${escapeHtml(midMetaBits)}</span>
         </div>
         <div class="plate mid-list-plate">${midCardsHtml || `<div class="t-dim" style="padding:14px;text-align:center;">已开启 MID，尚无提交记录</div>`}</div>
       </section>`
@@ -797,7 +800,7 @@ export function renderDetail(container, detail, uiState, handlers) {
             <span class="term-dots" aria-hidden="true">
               <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
             </span>
-            <span class="mono" style="font-size:10.5px;font-weight:600;color:#cbd5e1;letter-spacing:0.06em;">LOGS</span>
+            <span class="mono" style="font-size:11px;font-weight:600;color:#cbd5e1;letter-spacing:0.06em;">LOGS</span>
           </div>
           <div style="display:inline-flex;align-items:center;gap:6px;">
             <div class="segmented term-seg">
@@ -822,6 +825,18 @@ export function renderDetail(container, detail, uiState, handlers) {
   if (!changed) return;
 
   container.querySelector("#btn-back")?.addEventListener("click", handlers.goOverview);
+  container.querySelectorAll("[data-run-ai-generate]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rid = btn.getAttribute("data-run-ai-generate");
+      if (rid && handlers.generateRunAiSummary) handlers.generateRunAiSummary(rid, false);
+    });
+  });
+  container.querySelectorAll("[data-run-ai-refresh]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rid = btn.getAttribute("data-run-ai-refresh");
+      if (rid && handlers.generateRunAiSummary) handlers.generateRunAiSummary(rid, true);
+    });
+  });
   container.querySelector("#chk-delivery-only")?.addEventListener("change", (e) => handlers.setDeliveryOnly(e.target.checked));
   container.querySelectorAll("[data-cand-view]").forEach((btn) => {
     btn.addEventListener("click", () => {

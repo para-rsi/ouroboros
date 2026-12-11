@@ -384,15 +384,8 @@ class LauncherStoreMixin:
             raw = doc.get("plans") if isinstance(doc, dict) else None
             if isinstance(raw, dict):
                 cutoff = self._clock() - 300.0
-                filtered = {
-                    k: v
-                    for k, v in raw.items()
-                    if isinstance(k, str)
-                    and isinstance(v, dict)
-                    and float(v.get("expires_at") or 0.0) >= cutoff
-                }
-                self._plans = filtered
-                if len(filtered) < len(raw):
+                self._plans = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict) and float(v.get("expires_at") or 0.0) >= cutoff}
+                if len(self._plans) < len(raw):
                     try:
                         self._save_plans_locked()
                     except OSError:
@@ -402,27 +395,21 @@ class LauncherStoreMixin:
 
     def _save_plans_locked(self) -> None:
         now = self._clock()
-        # Prune expired plans (> TTL + 300s grace for clear expired error)
         cutoff = now - 300.0
-        self._plans = {
-            pid: rec
-            for pid, rec in self._plans.items()
-            if float(rec.get("expires_at") or 0.0) >= cutoff
-        }
+        self._plans = {pid: rec for pid, rec in self._plans.items() if float(rec.get("expires_at") or 0.0) >= cutoff}
         if len(self._plans) > 100:
-            ordered = sorted(self._plans.items(), key=lambda kv: float(kv[1].get("created_at") or 0.0), reverse=True)
-            self._plans = dict(ordered[:100])
-        if self.plans_path is None:
-            return
-        _atomic_write_json(
-            self.plans_path,
-            {
-                "schema": "rsi-launcher-plans-v1",
-                "updated_at": round(now, 3),
-                "plans": self._plans,
-            },
-            mode=0o600,
-        )
+            self._plans = dict(sorted(self._plans.items(), key=lambda kv: float(kv[1].get("created_at") or 0.0), reverse=True)[:100])
+        if self.plans_path is not None:
+            _atomic_write_json(self.plans_path, {"schema": "rsi-launcher-plans-v1", "updated_at": round(now, 3), "plans": self._plans}, mode=0o600)
+
+    def get_plans(self) -> Dict[str, Any]:
+        with self._lock:
+            now = self._clock()
+            return {"plans": [
+                {"plan_id": plan_id, "expires_at": plan["expires_at"], "can_start": plan["can_start"]}
+                for plan_id, plan in self._plans.items()
+                if not plan.get("consumed") and float(plan.get("expires_at") or 0.0) > now
+            ]}
 
     # ── Server-Side Views, Named Templates & Completion Alerts ───────────────
 

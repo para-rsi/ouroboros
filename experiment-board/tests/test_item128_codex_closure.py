@@ -145,10 +145,10 @@ def test_p1_3_p1_4_p1_6_p1_7_ppt_word_profiles_gateway_search_roles_dr_lock(tmp_
     lp = pf_ppt["launch_profile_preview"]
     assert lp["model_routing"]["subagent_gateway_env"] == str((secrets_dir / "rsi-lab-kaggle-provider.env").resolve())
     assert lp["target"]["expected_image_id"] == "sha256:office0002"
-    # P1-7: alt_worker locked to claude-fable-5-2 + 8789
-    assert lp["alt_worker"]["model"] == "claude-fable-5-2"
+    # P1-7: alt_worker defaults to free Phanthy 8789 claude-opus-5-5
+    assert lp["alt_worker"]["model"] == "claude-opus-5-5"
     assert lp["alt_worker"]["origin"] == "http://127.0.0.1:8789"
-    assert lp["alt_worker"]["accepted_upstream_models"] == ["claude-fable-5-2"]
+    assert lp["alt_worker"]["accepted_upstream_models"] == ["claude-opus-5-5"]
 
     # P1-4: Misusing gateway-only env as search_profile MUST fail closed
     pf_bad_s, _, code_bad_s = mgr.preflight(
@@ -184,6 +184,37 @@ def test_p1_3_p1_4_p1_6_p1_7_ppt_word_profiles_gateway_search_roles_dr_lock(tmp_
             cockpit_available=True,
         )
         assert pf_dr is None and code_dr == 400 and err_dr is not None
+
+    # P1-7 extension: selectable claude-opus-5-5 & claude-fable-5-2 across Kaggle & Darvin, while rejecting unlisted models & masking when disabled
+    for tid in ("kaggle:name-that-llm", "darvin:ppt322"):
+        for chosen in ("claude-opus-5-5", "claude-fable-5-2"):
+            pf_alt, err_alt, code_alt = mgr.preflight(
+                {"line": tid.split(":", 1)[0], "target_id": tid, "overrides": {"alt_worker_model": chosen}},
+                machines=fx["machines"],
+                cockpit_available=True,
+            )
+            assert code_alt == 200 and err_alt is None and pf_alt is not None
+            lp_alt = pf_alt["launch_profile_preview"]
+            assert lp_alt["alt_worker"]["model"] == chosen
+            assert lp_alt["alt_worker"]["accepted_upstream_models"] == [chosen]
+
+    pf_off, err_off, code_off = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"alt_worker_enabled": False}},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert code_off == 200 and err_off is None and pf_off is not None
+    resolved_off = {p["key"] for p in pf_off["resolved_params"]}
+    assert "alt_worker_model" not in resolved_off
+    assert "alt_worker_max_calls" not in resolved_off
+
+    for bad_alt in ("gpt-5", "agy-claude"):
+        pf_bad_alt, err_bad_alt, code_bad_alt = mgr.preflight(
+            {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"alt_worker_model": bad_alt}},
+            machines=fx["machines"],
+            cockpit_available=True,
+        )
+        assert pf_bad_alt is None and code_bad_alt == 400 and err_bad_alt is not None
 
 
 def test_p1_5_word_champion_requires_sealed_run_and_host_receipt_and_sha_match(tmp_path: Path) -> None:

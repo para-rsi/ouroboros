@@ -1,5 +1,5 @@
-import { renderCompareCharts } from "./charts.js?v=20261208f";
-import { renderDeliveryGuardStrip } from "./gen2_ui.js?v=20261208f";
+import { renderCompareCharts } from "./charts.js?v=20261209a";
+import { renderDeliveryGuardStrip } from "./gen2_ui.js?v=20261210a";
 import {
   compColor,
   compMonogram,
@@ -28,8 +28,8 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261208f";
-import { renderSummaryBody } from "./overview.js?v=20261208f";
+} from "./format.js?v=20261209a";
+import { renderSummaryBody } from "./overview.js?v=20261210a";
 
 export function renderCompare(container, data, uiState, handlers) {
   const comps = (data.competitions || []).slice().sort((a, b) => {
@@ -88,14 +88,14 @@ export function renderCompare(container, data, uiState, handlers) {
                               <strong>${escapeHtml(r.name)}</strong>
                               ${isChamp ? `<span style="color:var(--rb-ok);" title="本赛题本地最优">${iconTrophy()}</span>` : ""}
                             </div>
-                            ${ver ? `<div class="mono t-dim" style="font-size:10.5px;">${escapeHtml(ver)}</div>` : ""}
+                            ${ver ? `<div class="mono t-dim" style="font-size:11px;">${escapeHtml(ver)}</div>` : ""}
                           </div>
                         </div>
                       </td>
                       <td class="mono t-sec col-hide-sm">${escapeHtml(fmtScore(r.baseline_score))}</td>
                       <td class="mono"><strong>${escapeHtml(fmtScore(r.best_local_score))}</strong></td>
                       <td class="mono" style="${pub !== "—" ? "color:var(--rb-pub);font-weight:700;" : "color:var(--rb-fg-3);"}">${escapeHtml(pub)}</td>
-                      <td class="mono t-dim" style="font-size:10.5px;white-space:nowrap;">${escapeHtml(fmtDuration(r.elapsed_seconds))}<span class="col-hide-sm"> · ${escapeHtml(fmtEpoch(r.started_epoch, true))}</span></td>
+                      <td class="mono t-dim" style="font-size:11px;white-space:nowrap;">${escapeHtml(fmtDuration(r.elapsed_seconds))}<span class="col-hide-sm"> · ${escapeHtml(fmtEpoch(r.started_epoch, true))}</span></td>
                     </tr>`;
                 })
                 .join("")
@@ -1579,7 +1579,7 @@ export function renderQuota(container, data, uiState, handlers) {
                       </div>`;
                   })
                   .join("")
-              : `<div class="t-dim mono" style="font-size:10.5px;padding:4px 0;">暂无 Kaggle 提交流水（可能尚未加入或等待同步）</div>`;
+              : `<div class="t-dim mono" style="font-size:11px;padding:4px 0;">暂无 Kaggle 提交流水（可能尚未加入或等待同步）</div>`;
 
             const formulaStr =
               !c.ended && stIsNum(c.remainingToday) && stIsNum(c.dailyLimit)
