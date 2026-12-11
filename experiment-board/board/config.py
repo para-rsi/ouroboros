@@ -12,6 +12,7 @@ from typing import List, Optional
 
 DEFAULT_SCAN_ROOTS = ["/mnt/disk3/zengzhitao", "/mnt/zt/disk4"]
 DEFAULT_GEN2_ROOTS = ["/mnt/zt/disk4"]
+DEFAULT_EGGUO_REGISTRY_PATH = Path(__file__).resolve().parent.parent / "archive" / "BASELINE_REGISTRY.json"
 DEFAULT_DARVIN_RUNS_DIRS = ["/mnt/disk3/zengzhitao/darvin-rsi", "/mnt/zt/disk4/darvin-rsi"]
 
 
@@ -130,9 +131,7 @@ class BoardConfig:
         default_factory=lambda: Path("/mnt/disk1/zengzhitao/rsi-lab/memory/competitions")
     )
     egguo_registry_path: Optional[Path] = field(
-        default_factory=lambda: Path(
-            "/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/control/kaggle19-baseline-20261024/BASELINE_REGISTRY.json"
-        )
+        default_factory=lambda: DEFAULT_EGGUO_REGISTRY_PATH
     )
     benchmark_cache_path: Optional[Path] = field(
         default_factory=lambda: Path(__file__).resolve().parent.parent / ".cache" / "kaggle_live_cache.json"
@@ -249,9 +248,7 @@ class BoardConfig:
         eg_path = (
             Path(eg_raw.strip())
             if eg_raw is not None and eg_raw.strip()
-            else Path(
-                "/mnt/disk1/zengzhitao/rsi-lab/unified-rsi-ml-mvp-20261015/control/kaggle19-baseline-20261024/BASELINE_REGISTRY.json"
-            )
+            else DEFAULT_EGGUO_REGISTRY_PATH
         )
         ledger_raw = os.environ.get("RSI_BOARD_BENCH_LEDGER")
         ledger_path = (
