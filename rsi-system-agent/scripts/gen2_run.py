@@ -38,7 +38,13 @@ from gen2_harness.resources import ResourceLimits
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
-from integrations.gen2_ops.kaggle_public_fetch import DEFAULT_KAGGLE_POOL_PATH, resolve_kaggle_read_token_file
+from integrations.gen2_ops.kaggle_public_fetch import (
+    DEFAULT_KAGGLE_POOL_PATH,
+    _entry_is_enabled,
+    _entry_is_main_account,
+    _load_private_pool_entries,
+    resolve_kaggle_read_token_file,
+)
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
 from integrations.gen2_ops.public_asset import PublicAssetVerifier, automatic_rules
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
@@ -241,6 +247,33 @@ def check_resume_ruler(run_dir: Path, state_root: Path) -> bool:
     return locked_score is not None and not _frozen_seed_is_isolated(state)
 
 
+_NTL_LEGACY_SUBMISSION_REASON = (
+    "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996."
+)
+_NTL_LEGACY_WRITE_RULE = (
+    "- **Online Submission Default**: `enable_platform=false` / `online_submit_allowed=false` by default in this "
+    "task contract (do not attempt platform writes until explicitly authorized by owner)."
+)
+
+
+def _uses_ntl_online_test_pool(task, profile) -> bool:
+    """Apply the Route B owner authorization to the legacy NTL launch pack."""
+    return bool(
+        _extract_mapping_or_attr(task, "competition", "") == "name-that-llm"
+        and _extract_mapping_or_attr(task, "round_id", "") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")
+        and _extract_mapping_or_attr(task, "platform_submissions_disabled_reason", "") == _NTL_LEGACY_SUBMISSION_REASON
+        and isinstance(profile, dict)
+        and profile.get("line") == "kaggle-live"
+        and profile["startpoint"]["mode"] in ("warm", "greenfield")
+        and profile["submission"]["effective_enabled"]
+        and profile["submission"]["accounts"]
+    )
+
+
+def _without_ntl_legacy_write_rule(rules: str) -> str:
+    return "".join(line for line in rules.splitlines(keepends=True) if line.strip() != _NTL_LEGACY_WRITE_RULE)
+
+
 def _contract_forbids_platform_submission(
     task,
     *,
@@ -251,7 +284,8 @@ def _contract_forbids_platform_submission(
     """Return a non-empty reason when canonical contract/profile JSON flags (or legacy rules.md) forbid online submissions."""
     # 1. Canonical top-level Kaggle contract fields (accepted by KaggleTask):
     #    platform_submissions_disabled, online_submit_allowed, enable_platform, platform_submissions_disabled_reason
-    if task is not None:
+    ntl_online_pool = task is not None and _uses_ntl_online_test_pool(task, profile)
+    if task is not None and not ntl_online_pool:
         if (
             _extract_mapping_or_attr(task, "platform_submissions_disabled", False) is True
             or _extract_mapping_or_attr(task, "online_submit_allowed", None) is False
@@ -281,7 +315,7 @@ def _contract_forbids_platform_submission(
         except OSError:
             text = None
     if isinstance(text, str) and text:
-        low = text.lower()
+        low = (_without_ntl_legacy_write_rule(text) if ntl_online_pool else text).lower()
         for pat in _RULES_WRITE_BAN_PATTERNS:
             if pat in low:
                 return f"rules.md declares platform submission disabled ({pat})"
@@ -1413,12 +1447,45 @@ def _require_live_network(args, task) -> None:
             raise ValueError("\n".join(errors))
 
 
+def _ntl_submission_pool(judge_config: dict, ordered_accounts: list[str]) -> dict[str, dict]:
+    """Bind the chosen eligible accounts without reading token contents."""
+    pool = _load_private_pool_entries(DEFAULT_KAGGLE_POOL_PATH)
+    if pool is None:
+        raise ValueError("NTL submission requires a readable private Kaggle account pool")
+    locked_main = str(judge_config.get("locked_main_account") or MAIN_ACCOUNT_NAME).strip().lower()
+    eligible = {}
+    for entry in pool:
+        owner = str(entry.get("owner") or entry.get("name") or "").strip().lower()
+        excluded = {str(comp).lower() for comp in (entry.get("exclude_competitions") or ())}
+        if not owner or not _entry_is_enabled(entry) or "name-that-llm" in excluded:
+            continue
+        if _entry_is_main_account(entry, main_names={locked_main, MAIN_ACCOUNT_NAME}):
+            continue
+        eligible[owner] = {"role": "test", "owner": owner, "token_file": entry.get("token_file")}
+    # A main account must already be provisioned by the pack, and still passes the existing owner/ack gate.
+    if locked_main in ordered_accounts and locked_main in (judge_config.get("allowed_accounts") or ()):
+        profiles = read_object(private_file(judge_config["accounts_file"]), "GPU16 Kaggle account profiles")["accounts"]
+        if locked_main in profiles:
+            eligible[locked_main] = profiles[locked_main]
+    selected = {}
+    for acct in ordered_accounts:
+        if acct not in eligible:
+            raise ValueError(f"kaggle_account_not_allowed:{acct}")
+        entry = eligible[acct]
+        if not entry.get("token_file"):
+            raise ValueError(f"token_file missing for account {acct!r}")
+        private_file(entry["token_file"])
+        selected[acct] = entry
+    return selected
+
+
 def _apply_account_order_to_task_dict(
     task_dict: dict,
     ordered_accounts: list[str],
     *,
     judge_config: dict | None = None,
     allow_main_account_explicit_ack: bool = False,
+    account_profiles: dict[str, dict] | None = None,
 ) -> dict:
     """Bind ordered_accounts onto a KaggleTask dict (preserving zhitaoz='main' & real-owner gate)."""
     if not ordered_accounts:
@@ -1434,8 +1501,8 @@ def _apply_account_order_to_task_dict(
         if isinstance(allowed_cfg, (list, tuple, set, frozenset))
         else None
     )
-    configured_profiles: dict[str, dict] | None = None
-    if isinstance(judge_config, dict) and judge_config.get("accounts_file"):
+    configured_profiles = account_profiles
+    if configured_profiles is None and isinstance(judge_config, dict) and judge_config.get("accounts_file"):
         acct_file = Path(judge_config["accounts_file"])
         if acct_file.is_file():
             try:
@@ -1774,16 +1841,22 @@ def setup(args, run, private, box, *, existing=None):
         if judge_config.get(name):
             local_private(judge_config[name])
     controls_pre = resolve_launch_controls(args, task=KaggleTask(**raw_contract))
+    ntl_online_pool = _uses_ntl_online_test_pool(raw_contract, getattr(args, "_profile", None))
     _apply_final_submission_override(judge_config, controls_pre["submission"])
     ordered_accounts = controls_pre["submission"]["accounts"]
     if controls_pre["submission"]["effective_enabled"] and not args.platform_config:
         raise ValueError("platform_config is required when submission is enabled")
+    account_profiles = None
+    if ntl_online_pool:
+        account_profiles = _ntl_submission_pool(judge_config, ordered_accounts)
+        judge_config["allowed_accounts"] = list(account_profiles)
     if ordered_accounts:
         raw_contract = _apply_account_order_to_task_dict(
             raw_contract,
             ordered_accounts,
             judge_config=judge_config,
             allow_main_account_explicit_ack=bool(controls_pre["submission"].get("allow_main_account_explicit_ack", False)),
+            account_profiles=account_profiles,
         )
     task = KaggleTask(**raw_contract)
     binding = task.binding(validate_private=private_directory)
@@ -1827,11 +1900,19 @@ def setup(args, run, private, box, *, existing=None):
     )
     if ban_reason is not None and (controls_pre["submission"]["effective_enabled"] or getattr(args, "enable_platform", False)):
         raise ValueError(f"platform_submissions_disabled_by_contract: {ban_reason}")
+    if account_profiles is not None:
+        accounts_path = private / "KAGGLE_ACCOUNTS.json"
+        write_object(accounts_path, {"accounts": account_profiles})
+        judge_config["accounts_file"] = str(accounts_path)
+        rules = _without_ntl_legacy_write_rule(rules)
     platform_cfg_out = dict(judge_config)
     platform_cfg_out["allow_main_account_explicit_ack"] = bool(
         controls_pre["submission"].get("allow_main_account_explicit_ack", False)
     )
     kaggle_dict = asdict(task)
+    if ntl_online_pool:
+        kaggle_dict.update(platform_submissions_disabled=False, online_submit_allowed=True, enable_platform=True)
+        kaggle_dict.pop("platform_submissions_disabled_reason", None)
     if kaggle_dict.get("enable_platform") is None:
         kaggle_dict.pop("enable_platform", None)
     if kaggle_dict.get("max_concurrent_subagents") is None:
@@ -3623,6 +3704,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
     except (OSError, ValueError, KeyError) as exc:
         errors.append(f"worker/gpu check failed: {exc}")
 
+    account_profiles = None
+    ntl_online_pool = task is not None and _uses_ntl_online_test_pool(task, profile)
     if task is not None:
         sub_ban_reason = _contract_forbids_platform_submission(
             task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
@@ -3645,11 +3728,15 @@ def preflight_only(args, *, clock=time.time) -> dict:
                     warnings.append(msg)
         if ordered_accounts:
             try:
+                if ntl_online_pool:
+                    account_profiles = _ntl_submission_pool(judge_config, ordered_accounts)
+                    judge_config["allowed_accounts"] = list(account_profiles)
                 updated_dict = _apply_account_order_to_task_dict(
                     asdict(task),
                     ordered_accounts,
                     judge_config=judge_config,
                     allow_main_account_explicit_ack=bool(sub_ctrl.get("allow_main_account_explicit_ack", False)),
+                    account_profiles=account_profiles,
                 )
                 task = KaggleTask(**updated_dict)
             except (OSError, ValueError, TypeError) as exc:
@@ -3725,7 +3812,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 "host_path": str(src_path.resolve()) if src_path.exists() else str(src),
                 "kind": "public_data",
             })
-        if sub_ctrl["effective_enabled"] and judge_config.get("accounts_file"):
+        if account_profiles is None and sub_ctrl["effective_enabled"] and judge_config.get("accounts_file"):
             acct_file = Path(judge_config["accounts_file"])
             if not acct_file.is_file():
                 errors.append(f"accounts_file not found: {acct_file}")
@@ -3862,6 +3949,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
         mounted_readonly.append({"container_path": "/assets", "host_path": "<run>/_asset_delivery/visible",
                                  "kind": "shared_public_assets"})
     has_gpu_borrow = bool(args.mode == "live" and not getattr(args, "dry_run", False))
+    if ntl_online_pool:
+        rules = _without_ntl_legacy_write_rule(rules)
     preflight_sub_ban = _contract_forbids_platform_submission(
         task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
     )

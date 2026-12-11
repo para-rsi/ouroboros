@@ -445,3 +445,82 @@ def test_item128_p0_enveda_write_ban_p1_2_greenfield_p1_6_dr_lock_p1_7_alt_worke
     parsed_prof = parse_profile(prof_doc)
     assert parsed_prof["alt_worker"]["model"] == "claude-opus-5-5"
     assert parsed_prof["alt_worker"]["accepted_upstream_models"] == ["claude-opus-5-5"]
+
+
+def test_ntl_route_b_releases_only_the_legacy_default_online_ban():
+    task = {
+        "competition": "name-that-llm",
+        "round_id": "ntl-oot15-v2.1",
+        "platform_submissions_disabled": True,
+        "online_submit_allowed": False,
+        "enable_platform": False,
+        "platform_submissions_disabled_reason": gen2_run._NTL_LEGACY_SUBMISSION_REASON,
+    }
+    rules = f"# Rules\n{gen2_run._NTL_LEGACY_WRITE_RULE}\nKeep the ruler unchanged.\n"
+    profile = {
+        "line": "kaggle-live",
+        "startpoint": {"mode": "warm"},
+        "submission": {"effective_enabled": True, "accounts": ["aodiwang"]},
+    }
+    assert gen2_run._contract_forbids_platform_submission(task, profile=profile, rules_text=rules) is None
+    assert gen2_run._without_ntl_legacy_write_rule(rules) == "# Rules\nKeep the ruler unchanged.\n"
+    greenfield = {**profile, "startpoint": {"mode": "greenfield"}}
+    assert gen2_run._contract_forbids_platform_submission(task, profile=greenfield, rules_text=rules) is None
+
+    assert gen2_run._contract_forbids_platform_submission(task, rules_text=rules)
+    resume = {**profile, "startpoint": {"mode": "resume"}}
+    assert gen2_run._contract_forbids_platform_submission(task, profile=resume, rules_text=rules)
+    empty = {**profile, "submission": {"effective_enabled": True, "accounts": []}}
+    assert gen2_run._contract_forbids_platform_submission(task, profile=empty, rules_text=rules)
+    assert gen2_run._contract_forbids_platform_submission(
+        {**task, "platform_submissions_disabled_reason": "operator paused online writes"}, profile=profile,
+    )
+    assert gen2_run._contract_forbids_platform_submission(
+        {**task, "competition": "enveda"}, profile=profile,
+    )
+    assert gen2_run._contract_forbids_platform_submission(
+        task, profile=profile, rules_text=rules + "Platform submission disabled.",
+    )
+    profile["submission"]["platform_submissions_disabled"] = True
+    assert gen2_run._contract_forbids_platform_submission(task, profile=profile, rules_text=rules)
+
+
+def test_ntl_route_b_uses_ordered_pool_and_rejects_unavailable_accounts(tmp_path, monkeypatch):
+    pool_path = tmp_path / "pool.json"
+    test_paths = {name: tmp_path / f"{name}.token" for name in ("aodiwang", "maqiancheng93", "lilac1996")}
+    for path in test_paths.values():
+        path.touch(mode=0o600)
+    pool_path.write_text(json.dumps({"accounts": [
+        {"name": "wangaodi", "owner": "aodiwang", "token_file": str(test_paths["aodiwang"])},
+        {"name": "maqiancheng", "owner": "maqiancheng93", "token_file": str(test_paths["maqiancheng93"])},
+        {"owner": "lilac1996", "token_file": str(test_paths["lilac1996"]), "exclude_competitions": ["name-that-llm"]},
+        {"owner": "disabled", "enabled": False},
+        {"owner": "zhitaoz", "token_file": str(test_paths["aodiwang"])},
+        {"owner": "alias_main", "role": "main", "token_file": str(test_paths["aodiwang"])},
+    ]}))
+    pool_path.chmod(0o600)
+    monkeypatch.setattr(gen2_run, "DEFAULT_KAGGLE_POOL_PATH", pool_path)
+    checked_paths = []
+
+    def private_file(path):
+        checked_paths.append(Path(path))
+        return Path(path)
+
+    monkeypatch.setattr(gen2_run, "private_file", private_file)
+    legacy_platform = {"allowed_accounts": ["lilac1996"]}
+    requested = ["maqiancheng93", "aodiwang"]
+    selected = gen2_run._ntl_submission_pool(legacy_platform, requested)
+    assert list(selected) == requested
+    assert checked_paths == [test_paths[name] for name in requested]
+
+    task = {"account_policy": {"accounts": {"lilac1996": "test"}, "selected_account": "lilac1996"}}
+    bound = gen2_run._apply_account_order_to_task_dict(
+        task, requested, judge_config={"allowed_accounts": list(selected)}, account_profiles=selected,
+    )
+    assert bound["account_policy"]["selected_account"] == "maqiancheng93"
+    assert bound["account_policy"]["accounts"]["zhitaoz"] == "main"
+    assert legacy_platform["allowed_accounts"] == ["lilac1996"]
+
+    for acct in ("lilac1996", "disabled", "zhitaoz", "alias_main", "unknown"):
+        with pytest.raises(ValueError, match=f"kaggle_account_not_allowed:{acct}"):
+            gen2_run._ntl_submission_pool(legacy_platform, [acct])
