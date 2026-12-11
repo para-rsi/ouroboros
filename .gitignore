@@ -1,0 +1,15 @@
+/_archive_legacy/
+/.worktrees/
+/.tmp/
+/.pytest_cache/
+/local-notes/
+/memory/
+/benchmarks/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.env
+*.env.*
+.u-workspace-*.lock
