@@ -1,23 +1,16 @@
-# RSI Agent repository
+# rsi-system-agent 仓内边界
 
-本仓库拥有主 Agent 的 `skills/rsi-agent`、执行与恢复、设计文档和经过明确整理的经验文本；Kaggle 平台操作 Skill 通过 rsi-skills 依赖提供，不复制维护；通用研究原则仅维护在主 Skill，不另建领域配方或组合研究流程。父工作区规则仍适用。
+本仓维护 Gen 2 纯执行底座的源码与 wheel 构建，以及 [Kaggle 实盘入口](scripts/gen2_run.py)。先读 [Host 契约](HOST_CONTRACT.md) 和 [模块地图](MODULE_MAP.md)。
 
-当前执行主入口是 `rsi_agent.bridge`（CC＋DeepSeek）；`rsi_agent.dsh_bridge` 是可选 DSH 原生接入；公开研究服务在 `integrations/kaggle-auto/host_tools/`。只保留当前能力，不复制旧实验调度、比赛特例、历史方法包或运行结果。平台提交由 kaggle-auto 负责；GPU 等外部服务必须显式绑定。
+## 四责与 Rule 0
 
-- 先读 `README.md` 和当前 `docs/design.md`（存在时）。历史设计与验证记录只保存在本地，不覆盖当前设计。
-- 实施计划留在仓库之外的本地工作区，不提交或推送；仓库仅保留当前设计与方法；验证记录、分析、实施计划和会话记录保存在忽略目录或仓库外。
-- 优先使用 Markdown 与成熟 Agent 的已有文件工具。只有实际使用证据表明必要时才新增执行代码、依赖或服务。
-- 不修改相邻实验项目、全局 Skill 安装、已冻结任务、运行器或评分器。接入新版本是单独的任务。
-- 经验条目区分外部来源、人工先验、任务观察和验证结论；不编造实验、效用分数或自主学习历史。
-- 比较时记录实际 P/U/M 版本与任务内策略，保留来源范围、原预算及失败成本。
-- 文本修改验证结构、引用和真实可达的决策分支。情境演练只说明可解释性，不证明 Kaggle 收益。
-- Git 只跟踪代码、方法、当前设计、测试和空经验模板；实际经验、实验报告、分析、原始轨迹、评分秘密、大型产物及凭据只存本地。
-- 远程发布、运行真实研究、全局安装和替换实验版本需要相应任务授权；创建本地 feature 分支不包含这些动作。
+- Host 只负责裁判真值隔离、费用与权限风控、资源租约与截停、保底交付。裁判及平台回执由 Host 独立确认，保留可交付的 T0。容器退出未确认时，保留待核验状态和资源占用记录。
+- 科研策略、纠偏和轮后提炼交给 Agent 技能和赛题笔记。Rule 0 禁止单题技巧、裁判数据、赛题专有依赖或策略渗入纯底座及通用层。赛题差异通过配置和适配器接入，禁止复制整仓。
+- 按四责和实证复现审查。Host 改动须说明触及哪项职责或给出实际故障复现。删除异常分支前核实触发条件与真实后果，避免假想防线、重复校验和兼容包装。
 
-## main 分支与审批
+## 发布与运行
 
-所有改动从功能分支通过 PR 合入 `main`，必须通过全部必需 CI，并取得唯一审批人 `@aprilvkuo` 本人对该 PR 当前版本的明确批准。Agent 不得代替本人提交批准 Review；未经本人明确授权，不得合并、开启自动合并、直接推送 `main` 或绕过保护。新增提交需重新确认，旧任务的发布授权不自动沿用。详细规则、账号分离及服务器配置见 [.github/MAIN_BRANCH_POLICY.md](.github/MAIN_BRANCH_POLICY.md)；配置文件存在不代表 GitHub 保护已生效。
-
-## 本地记录与版本控制
-
-实验及分析输出使用 `runs/`、`.local/` 或仓库外目录；既有被忽略的本地记录不重新提交。`examples/`、测试 fixture、可复用任务定义与分析工具源码可跟踪。提交前运行 `git ls-files -ci --exclude-standard`，输出必须为空。清理已跟踪记录时先校验本地备份，再取消跟踪；不要删除用户的原始运行目录。
+- [底座源码](integrations/gen2_thin/) 可演进。发布通过 [wheel 构建器](scripts/build_gen2_thin_wheel.py)，纯包不得依赖 [平台运维层](integrations/gen2_ops/) 或 [Traffic 支持层](integrations/gen2_harness/)。
+- `/mnt/zt/disk4/gen2-thin-releases/v0.1.{0,1,2,3,4}` 与 `/mnt/zt/disk4/runtimes/rsi-skills-2.0.{0,1,2}` 为已发布的只读版本。升级另行发布，禁止原地修改。Darvin 与离线科研按各自锁文件消费发行件，禁止从本仓开发树导入。
+- 实盘采用 `gen2-profile/v1`，由 24020 或 `--profile <json>` 统一发车。新轮核验只读输入和提交权限，续跑遵守原轮冻结策略。主号提交与全局引擎改动须老板批准，AGY 禁入实盘。
+- 修改后用仓根环境跑 `.venv/bin/pytest`，并用真实赛题 Profile 跑 `--preflight-only`。预检结果须和拟发车的输入、预算、联网及提交权限一致。预检只验证计划和绑定，实际发车后须核对本轮落盘回执。默认零 `git push`，远程合并遵守 [主分支审批规则](.github/MAIN_BRANCH_POLICY.md)。
