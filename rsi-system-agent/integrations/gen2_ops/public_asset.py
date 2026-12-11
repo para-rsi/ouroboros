@@ -77,8 +77,17 @@ def automatic_rules(policy):
 
 def _license_id(license_name):
     normalized = re.sub(r"[^a-z0-9]", "", license_name.casefold())
-    return {"cc0": "cc010", "cc0publicdomain": "cc010",
-            "creativecommonsattribution40international": "ccby40"}.get(normalized, normalized)
+    return {
+        "apachelicenseversion20": "apache20",
+        "apachelicense20": "apache20",
+        "mitlicense": "mit",
+        "bsd3clauselicense": "bsd3clause",
+        "bsd2clauselicense": "bsd2clause",
+        "isclicense": "isc",
+        "cc0": "cc010",
+        "cc0publicdomain": "cc010",
+        "creativecommonsattribution40international": "ccby40",
+    }.get(normalized, normalized)
 
 
 def _check_license(license_name, denied):
@@ -367,6 +376,14 @@ class PublicAssetVerifier:
         if permitted and sum(file["size"] for file in plan["files"].values()) <= cap:
             return dict(kaggle_route="companion", companion_max_bytes=cap)
         return dict(kaggle_route="local_only", kaggle_reason="no verified native reference or redistributable small original")
+
+    def retry_native(self, staged, receipt, kaggle_ref, *, deadline):
+        ref = _release_ref(kaggle_ref, receipt["kind"])
+        try:
+            return self._native(staged, {**receipt, "kaggle_ref": ref}, deadline)
+        except (AssetDeferred, PermissionError):
+            # Failure to verify the platform source leaves the published local release usable.
+            return None
 
     def _native(self, staged, plan, deadline):
         ref = plan["kaggle_ref"]

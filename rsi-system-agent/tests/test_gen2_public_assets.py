@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from integrations.gen2_ops.asset_leakage import scan
 from integrations.gen2_ops.kaggle_account import KaggleProcess, _stage, _stage_asset_settings
 from integrations.gen2_ops.kaggle_bridge import PlatformRejected
 from integrations.gen2_ops.public_asset import PublicAssetVerifier, automatic_rules
@@ -100,6 +101,12 @@ def test_blacklist_admits_identified_public_releases(tmp_path, license_id, route
 @pytest.mark.parametrize(("license_id", "denied"), [
     ("CC-BY-NC-4.0", []), ("CC BY-ND 4.0", []), ("non-commercial", []),
     ("no-derivatives", []), ("Apache 2.0", ["apache-2.0"]),
+    ("Apache-2.0", ["Apache License, Version 2.0"]),
+    ("Apache-2.0", ["Apache License 2.0"]),
+    ("MIT", ["MIT License"]),
+    ("BSD-2-Clause", ["BSD 2-Clause License"]),
+    ("BSD-3-Clause", ["BSD 3-Clause License"]),
+    ("ISC", ["ISC License"]),
 ])
 def test_policy_denies_restricted_license(tmp_path, license_id, denied):
     round_ = Round(tmp_path, policy={"denied_licenses": denied,
@@ -254,6 +261,15 @@ def test_blind_exact_overlap_blocks_text_and_id(tmp_path, body):
     assert path.is_dir()
 
 
+def test_blind_text_as_json_key_is_detected(tmp_path):
+    blind = tmp_path / "blind.csv"
+    blind.write_text("id,text\nblind-id,hidden text\n")
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(json.dumps({"hidden text": "label"}))
+    task = dict(blind=str(blind), text="text", id="id", files=[str(dataset)])
+    assert scan(task) == 3
+
+
 def test_blind_check_fails_closed_for_unsupported_or_private_inputs(tmp_path):
     round_ = Round(tmp_path)
     blind = round_.public / "blind"
@@ -344,6 +360,49 @@ def test_gpu_runner_mounts_one_readonly_shared_root_and_requires_worker_access(t
         runner._resolve_target_assets(docker, "gpu52")
 
 
+@pytest.mark.parametrize(("first_ref", "expected_route"), [
+    ("publisher/release/Transformers/variant/2", "round_native"),
+    ("publisher/release/Transformers/variant/1", "round_native"),
+    (None, "frozen_native"),
+])
+def test_native_retry_upgrades_ready_local_asset_without_copy(tmp_path, monkeypatch, first_ref, expected_route):
+    ref = "publisher/release/Transformers/variant/2"
+    visibility = Mock(return_value=True)
+    frozen = {"model_sources": [ref]} if expected_route == "frozen_native" else {}
+    round_ = Round(tmp_path, visibility=visibility, account="test-acct", approved_sources=frozen)
+    weights = b"verified local bytes"
+    round_.add(files={"weights.bin": weights})
+    round_.rules["max_companion_bytes"] = 1
+    round_.kaggle.asset_version.side_effect = OSError("transient metadata outage")
+    first = round_.request(kaggle_ref=first_ref)
+    assert first["state"] == "ready" and first["kaggle_route"] == "local_only"
+    slot = round_.delivery.visible / Path(first["path"]).name
+    inode = (slot / "weights.bin").stat().st_ino
+    round_.catalog.unlink()
+    copy = Mock(side_effect=AssertionError("the published asset must not be recopied"))
+    monkeypatch.setattr(assets_module, "_copy_verified", copy)
+
+    with pytest.raises(PermissionError, match="asset_version_mismatch"):
+        round_.request(source=MODEL.replace(VERSION, "b" * 40), kaggle_ref=ref)
+    assert round_.request(kaggle_ref=ref) == first
+    assert round_.kaggle.asset_version.call_args.args == (ref,)
+
+    round_.kaggle.asset_version.side_effect = None
+    round_.kaggle.asset_version.return_value = dict(
+        ref=ref, license="Apache 2.0", license_version=2,
+        files=[dict(name="weights.bin", size=len(weights), sha256=sha256(weights).hexdigest())],
+    )
+    upgraded = round_.request(kaggle_ref=ref)
+    assert upgraded["kaggle_route"] == expected_route and upgraded["kaggle_ref"] == ref
+    assert "kaggle_reason" not in upgraded
+    assert round_.request() == upgraded
+    assert round_.delivery.ready("model")["requested_kaggle_ref"] == ref
+    assert (slot / "weights.bin").stat().st_ino == inode
+    round_.fetch.get.assert_called_once()
+    visibility.assert_called_once()
+    copy.assert_not_called()
+
+
 def test_type_c_native_companion_and_local_only_round_routes(tmp_path, monkeypatch):
     host_src = Path(__file__).resolve().parents[2] / "rsi-research-host" / "src"
     if host_src.is_dir():
@@ -424,8 +483,9 @@ def test_type_c_native_companion_and_local_only_round_routes(tmp_path, monkeypat
     (source / "renamed.bin").write_bytes(b"do not upload")
     rejects("type_c_asset_original_forbidden", rsi_asset_ids=[], model_sources=[frozen])
     (source / "renamed.bin").unlink()
-    round_.delivery.rules["max_companion_bytes"] = 7
+    round_.delivery.rules["max_companion_bytes"] = 20
     rejects("type_c_companion_quota_exceeded")
+    assert not (process.outbox / row["id"]).exists()
     code.write_text("print('/assets/slot/weights.bin')\n")
     rejects("type_c_local_asset_path")
 

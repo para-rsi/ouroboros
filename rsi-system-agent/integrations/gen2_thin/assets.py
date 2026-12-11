@@ -82,14 +82,37 @@ class AssetDelivery:
         return [read_object(self.receipts / f"{slot.name}.json", "ready asset receipt")
                 for slot in self.visible.iterdir() if slot.is_dir()]
 
-    def replay(self, asset_id, source, kaggle_ref):
-        ready = self.ready(asset_id)
-        if ready is None:
-            return None
-        if (source is not None and source != ready["source"]
-                or kaggle_ref is not None and kaggle_ref not in (ready.get("requested_kaggle_ref"), ready.get("kaggle_ref"))):
-            raise PermissionError("asset_version_mismatch: this ID already has a different release or route")
-        return self._view(ready)
+    def replay(self, asset_id, source, kaggle_ref, verify, *, deadline=None):
+        stop = deadline if deadline is not None else min(self.deadline, self.clock() + ASSET_REQUEST_SECONDS)
+        with self.lock:
+            ready = self.ready(asset_id)
+            if ready is None:
+                return None
+            if source is not None and source != ready["source"]:
+                raise PermissionError("asset_version_mismatch: this ID already has a different release")
+            if kaggle_ref is None or ready["kaggle_route"] != "local_only":
+                if kaggle_ref is not None and kaggle_ref not in (ready.get("requested_kaggle_ref"), ready.get("kaggle_ref")):
+                    raise PermissionError("asset_version_mismatch: this ID already has a different route")
+                return self._view(ready)
+            if self.clock() >= stop:
+                return self._view(ready)
+            if asset_id in self.pending:
+                raise AssetDeferred("asset_request_pending: retry after the current asset request finishes")
+            self.pending[asset_id] = (ready["kind"], 0)
+
+        slot = _slot(asset_id)
+        try:
+            route = verify.retry_native(self.visible / slot, ready, kaggle_ref, deadline=stop)
+            if route:
+                with self.lock:
+                    if self.clock() < stop:
+                        ready.update(route, requested_kaggle_ref=kaggle_ref)
+                        ready.pop("kaggle_reason", None)
+                        write_object(self.receipts / f"{slot}.json", ready)
+            return self._view(ready)
+        finally:
+            with self.lock:
+                self.pending.pop(asset_id)
 
     def publish(self, asset_id, row, path, verify, *, source=None, kaggle_ref=None):
         stop = min(self.deadline, self.clock() + ASSET_REQUEST_SECONDS)
@@ -100,11 +123,13 @@ class AssetDelivery:
 
         checkpoint()
         with self.lock:
-            if ready := self.replay(asset_id, source, kaggle_ref):
-                return ready
-            if asset_id in self.pending:
-                raise AssetDeferred("asset_request_pending: retry this request after its current copy finishes")
-            self.pending[asset_id] = (row.get("kind"), 0)
+            ready = self.ready(asset_id)
+            if ready is None:
+                if asset_id in self.pending:
+                    raise AssetDeferred("asset_request_pending: retry this request after its current copy finishes")
+                self.pending[asset_id] = (row.get("kind"), 0)
+        if ready is not None:
+            return self.replay(asset_id, source, kaggle_ref, verify, deadline=stop)
 
         slot = _slot(asset_id)
         target = self.visible / slot
@@ -141,7 +166,8 @@ class AssetDelivery:
                 route = verify.check(staged, plan, deadline=stop)
                 result = dict(asset_id=asset_id, state="ready", path=f"/assets/{slot}", kind=kind,
                               version=plan["version"], license=plan["license"], source=plan["source"],
-                              size_bytes=size, files=files, requested_kaggle_ref=kaggle_ref, **route)
+                              size_bytes=size, files=files, requested_kaggle_ref=kaggle_ref,
+                              attested_kaggle_ref=plan.get("attested_kaggle_ref"), **route)
                 with self.lock:
                     checkpoint()
                     write_object(receipt_path, result)
@@ -156,7 +182,7 @@ class AssetDelivery:
     @staticmethod
     def _view(row):
         return {key: value for key, value in row.items()
-                if key not in ("files", "requested_kaggle_ref", "kind", "kaggle_account")}
+                if key not in ("files", "requested_kaggle_ref", "attested_kaggle_ref", "kind", "kaggle_account")}
 
 
 class Assets:
@@ -199,9 +225,8 @@ class Assets:
         if asset_id in self.policy.get("denied", ()):
             raise PermissionError("asset explicitly denied by the task policy")
         if self.delivery is not None:
-            with self.delivery.lock:
-                if ready := self.delivery.replay(asset_id, source, kaggle_ref):
-                    return ready
+            if ready := self.delivery.replay(asset_id, source, kaggle_ref, self.verifier):
+                return ready
         rows = [row for row in self.rows() if row["id"] == asset_id]
         if self.delivery is not None:
             if not rows:

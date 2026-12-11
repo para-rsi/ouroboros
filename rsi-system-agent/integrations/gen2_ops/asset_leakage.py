@@ -49,7 +49,7 @@ def records(path):
 
 def matches(value, texts, ids):
     if isinstance(value, dict):
-        return any(key in ids or matches(item, texts, ids) for key, item in value.items())
+        return any(key in ids or key in texts or matches(item, texts, ids) for key, item in value.items())
     if isinstance(value, list):
         return any(matches(item, texts, ids) for item in value)
     return (isinstance(value, str) and value in texts) or (type(value) in (str, int) and str(value) in ids)

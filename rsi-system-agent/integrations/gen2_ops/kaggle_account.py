@@ -1,6 +1,6 @@
 """Kaggle SDK calls in a fresh process with one GPU16-held account token."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 import csv
 from datetime import datetime, timezone
 import fnmatch
@@ -764,7 +764,7 @@ def _stage(payload):
 
     code_file_name = source_meta.get('code_file')
     force_rel = f"{source_prefix}{code_file_name.strip()}" if isinstance(code_file_name, str) and code_file_name.strip() else None
-    if _scan_forbidden_patterns_in_dir(source, [r"""(?:^|[\s:'"=(,\[])\\?/assets(?:\\?/|['"])"""],
+    if _scan_forbidden_patterns_in_dir(source, [r"""(?:^|[\s:'"=(,\[]|file://)\\?/assets(?:\\?/|['"])"""],
                                        force_rel=force_rel):
         return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_local_asset_path'}
     forbid_rule_idx = _scan_forbidden_patterns_in_dir(source, forbid_patterns, force_rel=force_rel)
@@ -782,7 +782,6 @@ def _stage(payload):
         }
 
     staging = Path(payload['outbox']) / payload['id']
-    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
     item = dict(key=payload['id'], run_item_id=payload['id'], bundle_dir=str(source),
                 bundle_fingerprint=payload['artifact_sha'])
     max_source_bytes = int(config.get('max_kernel_source_bytes', 950_000) or 0)
@@ -790,82 +789,86 @@ def _stage(payload):
                     max_kernel_source_bytes=max_source_bytes, companion_staged_smoke=True,
                     max_companion_bytes=run_assets.get('max_companion_bytes'),
                     verified_originals=run_assets.get('verified_originals') or {})
-    try:
-        upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, SyntaxError) as exc:
-        return {
-            'rejection': 'type_c_bundle_rejected',
-            'public_detail': _map_validator_error_to_public_code(f'{type(exc).__name__}: {exc}'),
-        }
-
-    # Scan both staged kernel and companion upload directory for forbid_patterns on plain-text assets.
-    for scan_dir, scan_force in (
-        (kernel, code_file_name.strip() if isinstance(code_file_name, str) and code_file_name.strip() else None),
-        (upload, None),
-    ):
-        if scan_dir is None:
-            continue
-        matched_rule = _scan_forbidden_patterns_in_dir(scan_dir, forbid_patterns, force_rel=scan_force)
-        if matched_rule is not None:
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        cleanup.callback(shutil.rmtree, staging, ignore_errors=True)
+        try:
+            upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, payload['account'])
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, SyntaxError) as exc:
             return {
                 'rejection': 'type_c_bundle_rejected',
-                'public_detail': f'type_c_forbidden_pattern: rule#{matched_rule}',
+                'public_detail': _map_validator_error_to_public_code(f'{type(exc).__name__}: {exc}'),
             }
 
-    checked = validate_type_c_bundle(kernel, **options)
-    if not checked['valid']:
-        return {
-            'rejection': 'type_c_bundle_rejected',
-            'public_detail': _map_validator_error_to_public_code(checked.get('error')),
-        }
-
-    try:
-        meta = read_object(kernel / 'kernel-metadata.json', 'staged Type C metadata')
-    except ValueError:
-        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
-
-    staged_code_file = str(meta.get('code_file') or '').strip()
-    if max_source_bytes > 0 and staged_code_file:
-        staged_code_path = kernel / staged_code_file
-        if staged_code_path.is_file():
-            staged_size = staged_code_path.stat().st_size
-            if staged_size > max_source_bytes:
+        # Scan both staged kernel and companion upload directory for forbid_patterns on plain-text assets.
+        for scan_dir, scan_force in (
+            (kernel, code_file_name.strip() if isinstance(code_file_name, str) and code_file_name.strip() else None),
+            (upload, None),
+        ):
+            if scan_dir is None:
+                continue
+            matched_rule = _scan_forbidden_patterns_in_dir(scan_dir, forbid_patterns, force_rel=scan_force)
+            if matched_rule is not None:
                 return {
                     'rejection': 'type_c_bundle_rejected',
-                    'public_detail': f'type_c_source_too_large: {staged_size} > {max_source_bytes}',
+                    'public_detail': f'type_c_forbidden_pattern: rule#{matched_rule}',
                 }
-    try:
-        _check_kernel_source_size(kernel, settings)
-        artifact_items(kernel)
-        if upload:
-            artifact_items(upload)
-            if run_assets.get('original_digests') and _has_unrouted_original(
-                upload, settings['verified_originals'], run_assets['original_digests']
-            ):
-                return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_asset_original_forbidden'}
-    except (RuntimeError, ValueError):
-        return {
-            'rejection': 'type_c_bundle_rejected',
-            'public_detail': 'type_c_bundle_rejected',
-        }
 
-    if meta.get('is_private') is not True:
-        return {
-            'rejection': 'type_c_bundle_rejected',
-            'public_detail': 'type_c_not_private',
-        }
-    sources, post_source_err = _check_sources_approved(
-        meta,
-        allowed,
-        companion_dataset_ref=dataset_ref,
-    )
-    if post_source_err is not None:
-        return {
-            'rejection': 'type_c_bundle_rejected',
-            'public_detail': post_source_err,
-        }
-    return {'kernel_ref': kernel_ref, 'kernel_dir': str(kernel), 'sources': sources,
-            'dataset_ref': dataset_ref, 'dataset_dir': str(upload) if upload else None}
+        checked = validate_type_c_bundle(kernel, **options)
+        if not checked['valid']:
+            return {
+                'rejection': 'type_c_bundle_rejected',
+                'public_detail': _map_validator_error_to_public_code(checked.get('error')),
+            }
+
+        try:
+            meta = read_object(kernel / 'kernel-metadata.json', 'staged Type C metadata')
+        except ValueError:
+            return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
+
+        staged_code_file = str(meta.get('code_file') or '').strip()
+        if max_source_bytes > 0 and staged_code_file:
+            staged_code_path = kernel / staged_code_file
+            if staged_code_path.is_file():
+                staged_size = staged_code_path.stat().st_size
+                if staged_size > max_source_bytes:
+                    return {
+                        'rejection': 'type_c_bundle_rejected',
+                        'public_detail': f'type_c_source_too_large: {staged_size} > {max_source_bytes}',
+                    }
+        try:
+            _check_kernel_source_size(kernel, settings)
+            artifact_items(kernel)
+            if upload:
+                artifact_items(upload)
+                if run_assets.get('original_digests') and _has_unrouted_original(
+                    upload, settings['verified_originals'], run_assets['original_digests']
+                ):
+                    return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_asset_original_forbidden'}
+        except (RuntimeError, ValueError):
+            return {
+                'rejection': 'type_c_bundle_rejected',
+                'public_detail': 'type_c_bundle_rejected',
+            }
+
+        if meta.get('is_private') is not True:
+            return {
+                'rejection': 'type_c_bundle_rejected',
+                'public_detail': 'type_c_not_private',
+            }
+        sources, post_source_err = _check_sources_approved(
+            meta,
+            allowed,
+            companion_dataset_ref=dataset_ref,
+        )
+        if post_source_err is not None:
+            return {
+                'rejection': 'type_c_bundle_rejected',
+                'public_detail': post_source_err,
+            }
+        cleanup.pop_all()
+        return {'kernel_ref': kernel_ref, 'kernel_dir': str(kernel), 'sources': sources,
+                'dataset_ref': dataset_ref, 'dataset_dir': str(upload) if upload else None}
 
 
 def _submissions(api, competition):

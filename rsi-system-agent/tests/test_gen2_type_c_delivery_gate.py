@@ -384,6 +384,32 @@ def test_stage_companion_csv_forbid_patterns_zero_leak_and_source_guards(tmp_pat
     assert "my secret dir" not in json.dumps(res_boom)
 
 
+def test_stage_cleans_outbox_on_staged_companion_forbid_pattern(tmp_path, monkeypatch):
+    _install_portable_rsi_ml(tmp_path, monkeypatch)
+    import rsi_ml.mid_delivery as md
+
+    original = md._stage_dataset_and_kernel
+
+    def stage(*args):
+        upload, kernel, dataset_ref, kernel_ref = original(*args)
+        (upload / "staged-only.txt").write_text("forbidden fixture marker\n")
+        return upload, kernel, dataset_ref, kernel_ref
+
+    monkeypatch.setattr(md, "_stage_dataset_and_kernel", stage)
+    source = _write_bundle(tmp_path / "candidate", extra_files={"asset.txt": "source fixture"})
+    payload = _base_payload(tmp_path, source, None, {"forbid_patterns": ["forbidden fixture marker"]})
+    assert _stage(payload) == {"rejection": "type_c_bundle_rejected", "public_detail": "type_c_forbidden_pattern: rule#1"}
+    assert not (Path(payload["outbox"]) / payload["id"]).exists()
+
+
+@pytest.mark.parametrize("asset_path", ["/assets/foo", "file:///assets/foo"])
+def test_stage_rejects_container_asset_paths(tmp_path, monkeypatch, asset_path):
+    _install_portable_rsi_ml(tmp_path, monkeypatch)
+    source = _write_bundle(tmp_path / "candidate", code_body=f"asset = {asset_path!r}\n")
+    result = _stage(_base_payload(tmp_path, source, None, {}))
+    assert result == {"rejection": "type_c_bundle_rejected", "public_detail": "type_c_local_asset_path"}
+
+
 def test_smoke_and_direct_zip_zero_leak_and_malformed_csv(tmp_path, monkeypatch):
     host_root = _install_portable_rsi_ml(tmp_path, monkeypatch)
     monkeypatch.setattr("integrations.gen2_ops.control_plane.current_host", lambda: "gpu16")
