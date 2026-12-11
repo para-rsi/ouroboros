@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RSI 三仓物理隔离与共享薄核拓扑</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #ffffff;
+    color: #0f172a;
+    font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+    padding: 24px 28px 26px;
+    width: 1240px;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding-bottom: 12px;
+    border-bottom: 1px solid #e2e8f0;
+    margin-bottom: 16px;
+  }
+  .header h1 { font-size: 21px; font-weight: 800; letter-spacing: -0.02em; }
+  .header p { font-size: 13px; color: #64748b; margin-top: 3px; }
+  .tag {
+    font-size: 11.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+    background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;
+  }
+  svg {
+    width: 100%; height: auto; display: block;
+    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>RSI 三条业务线物理隔离与只读薄核拓扑（Rule 0）</h1>
+      <p>1 套只读不可变纯水电薄核（gen2_thin）× 3 个独立 GitHub Private 仓 × 4 层清晰存储边界（业务、裁判、KPI 永不混仓）</p>
+    </div>
+    <span class="tag">三仓独立维护 · 2026-12-11</span>
+  </div>
+
+  <svg viewBox="0 0 1184 530" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb" />
+      </marker>
+      <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
+      </marker>
+      <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed" />
+      </marker>
+      <marker id="as" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b" />
+      </marker>
+    </defs>
+
+    <!-- LAYER 1: CONTROL PLANE -->
+    <rect x="20" y="18" width="1144" height="88" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+    <text x="36" y="40" font-size="12" font-weight="700" fill="#475569">外层统筹、可视化监控与独立裁判治理</text>
+
+    <rect x="36" y="50" width="330" height="44" rx="8" fill="#f8fafc" stroke="#cbd5e1" />
+    <text x="52" y="69" font-size="12.5" font-weight="700" fill="#0f172a">24020 统一启动台与实时看板</text>
+    <text x="52" y="85" font-size="11" fill="#475569">覆盖 Kaggle + Darvin · 四端零误差 Token 遥测</text>
+
+    <rect x="426" y="50" width="330" height="44" rx="8" fill="#eff6ff" stroke="#93c5fd" />
+    <text x="442" y="69" font-size="12.5" font-weight="700" fill="#1d4ed8">单会话自主研发 × 零人为 Workflow</text>
+    <text x="442" y="85" font-size="11" fill="#3b82f6">Host 严守四责 · 科研策略下放技能不写进底座</text>
+
+    <rect x="816" y="50" width="332" height="44" rx="8" fill="#fffbeb" stroke="#fcd34d" />
+    <text x="832" y="69" font-size="12.5" font-weight="700" fill="#b45309">原生 E Agent + 诚实黑板（trajectory-ops）</text>
+    <text x="832" y="85" font-size="11" fill="#92400e">先押后开建尺 · 倒挂吐 ruler_alert · ≤10KB 活树</text>
+
+    <!-- Arrow down to Thin Core -->
+    <line x1="592" y1="106" x2="592" y2="136" stroke="#2563eb" stroke-width="2" marker-end="url(#ab)" />
+
+    <!-- LAYER 2: IMMUTABLE PURE PLUMBING -->
+    <rect x="20" y="140" width="1144" height="84" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8" />
+    <text x="38" y="166" font-size="14" font-weight="800" fill="#1e3a8a">只读不可变纯水电薄核：gen2_thin（v0.1.0 ~ v0.1.4 冻结 Wheel）+ rsi-skills-2.0.2（通用 3 技能）</text>
+    <text x="38" y="188" font-size="12" fill="#1e40af">只负责容器沙盒、Unix Socket 代理、model_relay 预算风控、宽档 GPU 租约、保底交付与遥测双写 · Rule 0：零单题技巧泄露、已发布版本永不回改</text>
+    <rect x="1032" y="158" width="112" height="30" rx="15" fill="#ffffff" stroke="#2563eb" stroke-width="1.2" />
+    <text x="1088" y="177" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">只读冻结</text>
+
+    <!-- Arrows to 3 lines -->
+    <path d="M 210 224 L 210 258" stroke="#2563eb" stroke-width="2" marker-end="url(#ab)" />
+    <path d="M 592 224 L 592 258" stroke="#10b981" stroke-width="2" marker-end="url(#ag)" />
+    <path d="M 974 224 L 974 258" stroke="#7c3aed" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ap)" />
+
+    <!-- LINE 1: RSI-LAB -->
+    <rect x="20" y="262" width="366" height="176" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="1.6" />
+    <rect x="20" y="262" width="366" height="36" rx="12" fill="#2563eb" />
+    <rect x="20" y="286" width="366" height="12" fill="#2563eb" />
+    <text x="36" y="285" font-size="13.5" font-weight="800" fill="#ffffff">线 A · Kaggle 实盘主平台（zhitao-zeng/rsi-lab）</text>
+    <text x="36" y="318" font-size="12" font-weight="700" fill="#0f172a">5 大子模块完整历史合仓（449 commits）</text>
+    <text x="36" y="338" font-size="11.5" fill="#475569">• rsi-system-agent（跑最新源码）+ rsi-research-host</text>
+    <text x="36" y="356" font-size="11.5" fill="#475569">• experiment-board (24020) + trajectory-ops + e-agent</text>
+    <text x="36" y="376" font-size="11.5" fill="#1d4ed8" font-weight="600">• 安全联网 + 4 档网页追问 + 轮内自助取资产 + HF 现场拉取</text>
+    <text x="36" y="396" font-size="11.5" fill="#475569">• 专享只读挂载 2026 讨论区 SQLite + prior-notes</text>
+    <text x="36" y="420" font-size="11" fill="#64748b">KPI：真实拿牌 / 冲榜首 · 主号提交人工审批</text>
+
+    <!-- LINE 2: DARVIN-RSI -->
+    <rect x="409" y="262" width="366" height="176" rx="12" fill="#ffffff" stroke="#10b981" stroke-width="1.6" />
+    <rect x="409" y="262" width="366" height="36" rx="12" fill="#10b981" />
+    <rect x="409" y="286" width="366" height="12" fill="#10b981" />
+    <text x="425" y="285" font-size="13.5" font-weight="800" fill="#ffffff">线 B · Darvin 实盘线（zhitao-zeng/darvin-rsi）</text>
+    <text x="425" y="318" font-size="12" font-weight="700" fill="#0f172a">唯一统一入口 + 声明式题包架构（锁 v0.1.4）</text>
+    <text x="425" y="338" font-size="11.5" fill="#475569">• 根目录仅 1 个 .py：darvin_service_runner.py</text>
+    <text x="425" y="356" font-size="11.5" fill="#475569">• 共享核心 darvin_core/ + 3 赛道 packs/ + 9 套中文 Skill</text>
+    <text x="425" y="376" font-size="11.5" fill="#047857" font-weight="600">• 现役赛道：PPT #322 / Word Delivery / Word #329</text>
+    <text x="425" y="396" font-size="11.5" fill="#475569">• export_clean_delivery 洁净导出门禁 · 100% 拦内部痕迹</text>
+    <text x="425" y="420" font-size="11" fill="#64748b">KPI：交付高分成品 Docker 服务 · 遇 HTTP 409 立即停试</text>
+
+    <!-- LINE 3: RSI-RESEARCH -->
+    <rect x="798" y="262" width="366" height="176" rx="12" fill="#faf5ff" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="6 3" />
+    <rect x="798" y="262" width="366" height="36" rx="12" fill="#7c3aed" />
+    <rect x="798" y="286" width="366" height="12" fill="#7c3aed" />
+    <text x="814" y="285" font-size="13.5" font-weight="800" fill="#ffffff">线 C · 纯研究考场（zhitao-zeng/rsi-research）</text>
+    <text x="814" y="318" font-size="12" font-weight="700" fill="#4c1d95">永久物理断网 · 零实盘泄漏（锁 v0.1.0）</text>
+    <text x="814" y="338" font-size="11.5" fill="#5b21b6">• network_mode=none（仅 lo 回环，物理屏蔽一切外研）</text>
+    <text x="814" y="356" font-size="11.5" fill="#5b21b6">• 物理零挂载 discussions2026.sqlite 与实盘资产/轨迹湖</text>
+    <text x="814" y="376" font-size="11.5" fill="#6d28d9" font-weight="600">• runners/gen2_thin_runner.py + outer_rsi/ 演化闭环</text>
+    <text x="814" y="396" font-size="11.5" fill="#5b21b6">• vendored MLE-bench 官方裁判哈希校验（84/84 LFS 完整）</text>
+    <text x="814" y="420" font-size="11" fill="#7c3aed">KPI：未见题同预算因果纯净净增益（100× 复利验证）</text>
+
+    <!-- LAYER 4: STORAGE STRIP -->
+    <rect x="20" y="456" width="1144" height="58" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+    <text x="36" y="478" font-size="12" font-weight="700" fill="#0f172a">四机物理存储与凭据分层（单向清晰归口）</text>
+    <text x="36" y="499" font-size="11.2" fill="#475569">活跃代码仓：/mnt/disk1/  ·  共享产物/冻结包/归档：/mnt/zt/disk4/  ·  本地 NVMe 专项环境：/mnt/zt/local/runtimes/  ·  唯一凭据库：~/.config/rsi-secrets/ (0700，永不进容器)</text>
+  </svg>
+</body>
+</html>

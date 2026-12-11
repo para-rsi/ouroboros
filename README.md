@@ -2,6 +2,25 @@
 
 RSI Gen 2 主平台与 Kaggle 实盘工作区。这里维护自主研发的执行底座、实盘启动与评测、轮后轨迹、独立建尺。五个原独立开发仓以带历史的合并提交迁入，模块源码和原提交历史都可在本仓追溯。
 
+## 24020 实时实验看板
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/board-24020-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/board-24020-light.png">
+  <img alt="RSI 24020 实时实验看板（自动适配亮暗主题）" src="docs/assets/board-24020-light.png" width="100%">
+</picture>
+
+<details>
+<summary>展开查看：24020 Focus 赛题选择器与亮暗双色对比</summary>
+
+![24020 Focus 赛题选择器](docs/assets/board-24020-focus.png)
+
+| 亮色主题 | 暗色主题 |
+| --- | --- |
+| ![24020 亮色看板](docs/assets/board-24020-light.png) | ![24020 暗色看板](docs/assets/board-24020-dark.png) |
+
+</details>
+
 ## 设计原则
 
 - **单 Agent 长会话**。Agent 在同一会话自主调研、实验和择优交付，无强制 Workflow。
@@ -11,23 +30,13 @@ RSI Gen 2 主平台与 Kaggle 实盘工作区。这里维护自主研发的执�
 
 ## 架构
 
-```mermaid
-flowchart LR
-    Board["24020 启动台与监控看板 (experiment-board)"]
-    Runner["rsi-system-agent: gen2_thin / gen2_ops / scripts/gen2_run.py"]
-    Agent["容器内单 Agent: 联网 / 网页调研 / 轮内自助取资产"]
-    Host["rsi-research-host: Kaggle 评测与提单"]
-    Trajectory["trajectory-ops: 轨迹湖与 U-Local"]
-    EAgent["e-agent: 独立建尺与评测校验"]
+![RSI Gen 2 全链路架构与消息流转全景](docs/assets/arch-flow-20261211.png)
 
-    Board -->|"冻结 Profile"| Runner
-    Runner --> Agent
-    Runner --> Host
-    Agent -->|"候选与交付"| Host
-    Host -->|"轨迹与回执"| Trajectory
-    Host -->|"独立评测证据"| EAgent
-    Trajectory -->|"标尺告警"| EAgent
-```
+[交互 HTML 源文件](docs/visuals/rsi-arch-flow-20261211.html)
+
+![RSI 三条业务线物理隔离与只读薄核拓扑](docs/assets/tri-line-topology-20261211.png)
+
+[HTML 源文件](docs/visuals/tri-line-topology-20261211.html)
 
 | 模块 | 职责与入口 |
 | --- | --- |

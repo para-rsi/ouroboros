@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RSI Gen 2 全链路架构与消息流转全景</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #ffffff;
+    color: #0f172a;
+    font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+    line-height: 1.5;
+    padding: 24px 28px 26px;
+    width: 1280px;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #e2e8f0;
+    margin-bottom: 16px;
+  }
+  .header h1 {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #0f172a;
+  }
+  .header p {
+    font-size: 13px;
+    color: #64748b;
+    margin-top: 3px;
+  }
+  .pill-row { display: flex; gap: 8px; }
+  .pill {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: #eff6ff;
+    color: #1d4ed8;
+    border: 1px solid #bfdbfe;
+  }
+  .pill.green { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+  .surface {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 16px 18px 14px;
+    margin-bottom: 14px;
+  }
+  .surface-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+  }
+  .surface-title { font-size: 13.5px; font-weight: 700; color: #1e293b; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 11.5px;
+    color: #475569;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  svg.arch {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+  }
+  .mini-card {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-top: 3px solid #2563eb;
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .mini-card.c2 { border-top-color: #10b981; }
+  .mini-card.c3 { border-top-color: #8b5cf6; }
+  .mini-card.c4 { border-top-color: #f59e0b; }
+  .mini-card .k { font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.02em; }
+  .mini-card .v { font-size: 13.5px; font-weight: 800; color: #0f172a; margin: 3px 0 4px; }
+  .mini-card .d { font-size: 11.5px; color: #475569; line-height: 1.45; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.8px;
+    background: #f1f5f9;
+    padding: 1px 4px;
+    border-radius: 4px;
+    color: #0f172a;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>RSI Gen 2 全链路架构与消息流转全景</h1>
+      <p>单会话自主研发 × Host 四责硬门禁 × 轮内自助取资产 × 4 档网页深思 × U-Local 活树重整 × 独立 E Agent 修尺</p>
+    </div>
+    <div class="pill-row">
+      <span class="pill green">实盘全上线 · 2026-12-11</span>
+      <span class="pill">零真值泄漏 · 零人为 Workflow</span>
+    </div>
+  </div>
+
+  <div class="surface">
+    <div class="surface-head">
+      <span class="surface-title">端到端信息流转图（统一发车 → 沙盒研发 → Host 四责 → 跨轮进化）</span>
+      <div class="legend">
+        <span class="legend-item"><span class="dot" style="background:#2563eb"></span>发车 / 沙盒内 Agent</span>
+        <span class="legend-item"><span class="dot" style="background:#10b981"></span>Host 四责底座</span>
+        <span class="legend-item"><span class="dot" style="background:#8b5cf6"></span>外部算力 / 网关 / 平台</span>
+        <span class="legend-item"><span class="dot" style="background:#f59e0b"></span>跨轮进化闭环</span>
+        <span class="legend-item"><span class="dot" style="background:#dc2626"></span>Fail-Closed 硬拦截</span>
+      </div>
+    </div>
+
+    <svg class="arch" viewBox="0 0 1180 650" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb" />
+        </marker>
+        <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
+        </marker>
+        <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8b5cf6" />
+        </marker>
+        <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b" />
+        </marker>
+        <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#dc2626" />
+        </marker>
+      </defs>
+
+      <!-- ZONE 1: LAUNCH GATE -->
+      <rect x="16" y="14" width="1148" height="90" rx="11" fill="#eff6ff" stroke="#2563eb" stroke-width="1.4" />
+      <text x="32" y="35" font-size="12.5" font-weight="700" fill="#1d4ed8">① 唯一发车与开局渲染层（统一 24020 启动台 / --profile，废止裸参数野脚本）</text>
+
+      <rect x="32" y="45" width="320" height="46" rx="8" fill="#ffffff" stroke="#cbd5e1" />
+      <text x="46" y="65" font-size="12.5" font-weight="700" fill="#0f172a">24020 启动台 · 统一 --profile</text>
+      <text x="46" y="82" font-size="11" fill="#475569">4 档网页 + 账号池多选 + 并发预选 + 批量合成(默认关)</text>
+
+      <line x1="352" y1="68" x2="394" y2="68" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr-red)" />
+
+      <rect x="398" y="45" width="320" height="46" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4" />
+      <text x="412" y="65" font-size="12.5" font-weight="700" fill="#b91c1c">gen2_run --preflight-only 硬拦截</text>
+      <text x="412" y="82" font-size="11" fill="#7f1d1d">live 漏开 L1/L2 拒发 · 落盘 RUN_MANIFEST 真值核验</text>
+
+      <line x1="718" y1="68" x2="760" y2="68" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)" />
+
+      <rect x="764" y="45" width="384" height="46" rx="8" fill="#ffffff" stroke="#cbd5e1" />
+      <text x="778" y="65" font-size="12.5" font-weight="700" fill="#0f172a">单一事实源开局输入（只读挂载）</text>
+      <text x="778" y="82" font-size="11" fill="#475569">中文 OPENING.md + 活树 TREE.md + rsi-skills-2.0.2 + prior-notes</text>
+
+      <!-- Arrow Zone 1 -> Zone 2 -->
+      <line x1="210" y1="104" x2="210" y2="136" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)" />
+      <text x="220" y="125" font-size="11" font-weight="600" fill="#1d4ed8">只读挂载 /inputs + 预挂只读 /assets 共享槽</text>
+
+      <!-- ZONE 2: CONTAINER SANDBOX -->
+      <rect x="16" y="140" width="376" height="330" rx="11" fill="#f8fafc" stroke="#2563eb" stroke-width="1.4" />
+      <text x="32" y="162" font-size="12.5" font-weight="700" fill="#1d4ed8">② 容器内单会话沙盒（NetworkMode=none · 0 真值）</text>
+
+      <rect x="32" y="174" width="344" height="66" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.2" />
+      <text x="46" y="194" font-size="12.5" font-weight="700" fill="#0f172a">主控 Solver（gpt-6.2-astra 订阅主控）</text>
+      <text x="46" y="211" font-size="11" fill="#475569">单会话自主探索 · 维护 /work/NOTES.md &amp; FALSIFIED.md</text>
+      <text x="46" y="227" font-size="11" fill="#475569">产出 /work/candidate/（代码 + 伴随权重 + rsi_asset_ids）</text>
+
+      <rect x="32" y="250" width="166" height="64" rx="8" fill="#ffffff" stroke="#cbd5e1" />
+      <text x="44" y="269" font-size="12" font-weight="700" fill="#0f172a">副手 sol-worker ×3</text>
+      <text x="44" y="286" font-size="10.5" fill="#475569">PR-O-6.2-sol 并发实验</text>
+      <text x="44" y="302" font-size="10.5" fill="#475569">支持 isolate_workdir 独立原型</text>
+
+      <rect x="208" y="250" width="168" height="64" rx="8" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.2" />
+      <text x="220" y="269" font-size="12" font-weight="700" fill="#6d28d9">智囊 alt-worker ≤10次</text>
+      <text x="220" y="286" font-size="10.5" fill="#475569">claude-fable / opus 网关</text>
+      <text x="220" y="302" font-size="10.5" fill="#475569">零上下文盲问破平台期</text>
+
+      <rect x="32" y="324" width="344" height="58" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-dasharray="4 3" stroke-width="1.2" />
+      <text x="46" y="343" font-size="12" font-weight="700" fill="#047857">预挂只读 /assets 共享槽（免重启当轮可见）</text>
+      <text x="46" y="360" font-size="10.5" fill="#065f46">绑定 &lt;run&gt;/_asset_delivery/visible/ · 四机借卡同路径直读</text>
+      <text x="46" y="374" font-size="10.5" fill="#065f46">同步只读挂载 2026 27 场讨论区 SQLite（研究线物理零挂载）</text>
+
+      <rect x="32" y="392" width="344" height="64" rx="8" fill="#ffffff" stroke="#cbd5e1" />
+      <text x="46" y="411" font-size="12" font-weight="700" fill="#0f172a">唯一对外接口（3 条 Unix Socket）</text>
+      <text x="46" y="428" font-size="10.8" fill="#475569" font-family="ui-monospace,Menlo,monospace">model.sock · host.sock (rsi CLI) · egress.sock</text>
+      <text x="46" y="444" font-size="9.8" fill="#64748b">search · fetch · paper · dr(4档/追问) · asset · eval · gpu · submit</text>
+
+      <!-- ZONE 3: HOST 4 DUTIES -->
+      <rect x="468" y="140" width="398" height="330" rx="11" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="484" y="162" font-size="12.5" font-weight="700" fill="#047857">③ GPU16 Host 底座（只管四责 · 零策略指挥）</text>
+
+      <rect x="484" y="174" width="366" height="64" rx="8" fill="#ffffff" stroke="#a7f3d0" />
+      <text x="498" y="193" font-size="12" font-weight="700" fill="#0f172a">1. 管钱 / 风控 · model_relay &amp; batch-llm</text>
+      <text x="498" y="210" font-size="10.8" fill="#475569">429 自动降级 · 预算熔断 · 遥测双写 pi-sessions</text>
+      <text x="498" y="226" font-size="10.8" fill="#475569">凭据直连 ~/.config/rsi-secrets/（永不进容器）· 批量推理默认关</text>
+
+      <rect x="484" y="246" width="366" height="64" rx="8" fill="#ffffff" stroke="#a7f3d0" />
+      <text x="498" y="265" font-size="12" font-weight="700" fill="#0f172a">2. 独立裁判 &amp; 保底交付（真值永隔离）</text>
+      <text x="498" y="282" font-size="10.8" fill="#475569">锁箱 score_dev.py + VALIDATION_LOCK 仅回脱敏分</text>
+      <text x="498" y="298" font-size="10.8" fill="#475569">Type-C 伴随权重(≤1G) + 原生大源 + 防同指纹终选</text>
+
+      <rect x="484" y="318" width="366" height="66" rx="8" fill="#ffffff" stroke="#10b981" stroke-width="1.3" />
+      <text x="498" y="337" font-size="12" font-weight="700" fill="#047857">3. 轮内资源自助核验与原子交付（含远程拉取）</text>
+      <text x="498" y="354" font-size="10.8" fill="#475569">许可黑名单(仅拦非商/ND/私有) · 64G 单项 / 192G 单轮</text>
+      <text x="498" y="370" font-size="10.8" fill="#475569">经 17891 现场拉取公开 HF · 原子 rename 发布 /assets + 四机借卡</text>
+
+      <rect x="484" y="392" width="366" height="64" rx="8" fill="#ffffff" stroke="#a7f3d0" />
+      <text x="498" y="411" font-size="12" font-weight="700" fill="#0f172a">4. 外联与深思代理桥（L1 / L2 / L3）</text>
+      <text x="498" y="428" font-size="10.8" fill="#475569">L1 检索(默认 200) · L2 EgressGate(:17891，私网逐跳永拒)</text>
+      <text x="498" y="444" font-size="10.8" fill="#475569">L3 深思(默认 10)：4 档开放 + 多轮追问 · 硬禁 Instant</text>
+
+      <!-- Arrows Zone 2 <-> Zone 3 (plenty of breathing room: x=392 to x=468 = 76px) -->
+      <line x1="392" y1="204" x2="464" y2="204" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-blue)" />
+      <text x="428" y="196" text-anchor="middle" font-size="10" font-weight="600" fill="#1d4ed8">model.sock</text>
+
+      <line x1="392" y1="280" x2="464" y2="280" stroke="#10b981" stroke-width="1.8" marker-end="url(#arr-green)" />
+      <text x="428" y="272" text-anchor="middle" font-size="10" font-weight="600" fill="#047857">host.sock</text>
+
+      <line x1="464" y1="354" x2="394" y2="354" stroke="#10b981" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-green)" />
+      <text x="429" y="346" text-anchor="middle" font-size="10" font-weight="600" fill="#047857">原子 rename</text>
+
+      <line x1="392" y1="424" x2="464" y2="424" stroke="#8b5cf6" stroke-width="1.8" marker-end="url(#arr-purple)" />
+      <text x="428" y="416" text-anchor="middle" font-size="10" font-weight="600" fill="#6d28d9">egress.sock</text>
+
+      <!-- ZONE 4: EXTERNAL SERVICES -->
+      <rect x="910" y="140" width="254" height="330" rx="11" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.4" />
+      <text x="926" y="162" font-size="12.5" font-weight="700" fill="#6d28d9">④ 外部算力 / 平台 / 网关</text>
+
+      <rect x="926" y="174" width="222" height="64" rx="8" fill="#ffffff" stroke="#ddd6fe" />
+      <text x="938" y="193" font-size="12" font-weight="700" fill="#0f172a">模型上游集群</text>
+      <text x="938" y="210" font-size="10.8" fill="#475569">主控 Astra 订阅 (:17891)</text>
+      <text x="938" y="226" font-size="10.8" fill="#475569">Sol (GPU03) · Opus (:8789)</text>
+
+      <rect x="926" y="246" width="222" height="64" rx="8" fill="#ffffff" stroke="#ddd6fe" />
+      <text x="938" y="265" font-size="12" font-weight="700" fill="#0f172a">Kaggle / Darvin 公榜</text>
+      <text x="938" y="282" font-size="10.8" fill="#475569">测试号账号池自由多选探路</text>
+      <text x="938" y="298" font-size="10.8" fill="#475569">主号人工审批 · 出分回写黑板</text>
+
+      <rect x="926" y="318" width="222" height="66" rx="8" fill="#ffffff" stroke="#ddd6fe" />
+      <text x="938" y="337" font-size="12" font-weight="700" fill="#0f172a">GPU52 / 03 / 81 借卡池</text>
+      <text x="938" y="354" font-size="10.8" fill="#475569">共享盘 /mnt/zt/disk4 互通</text>
+      <text x="938" y="370" font-size="10.8" fill="#475569">同槽直读 /assets 权重与数据</text>
+
+      <rect x="926" y="392" width="222" height="64" rx="8" fill="#ffffff" stroke="#ddd6fe" />
+      <text x="938" y="411" font-size="12" font-weight="700" fill="#0f172a">Mac :18795 网页深思网关</text>
+      <text x="938" y="428" font-size="10.8" fill="#475569">GPT Pro/DR · Gemini DR/Chat</text>
+      <text x="938" y="444" font-size="10.8" fill="#475569">各 50 次/日 · 多轮追问回写</text>
+
+      <!-- Arrows Zone 3 -> Zone 4 -->
+      <line x1="866" y1="204" x2="906" y2="204" stroke="#8b5cf6" stroke-width="1.6" marker-end="url(#arr-purple)" />
+      <line x1="866" y1="278" x2="906" y2="278" stroke="#8b5cf6" stroke-width="1.6" marker-end="url(#arr-purple)" />
+      <line x1="866" y1="351" x2="906" y2="351" stroke="#8b5cf6" stroke-width="1.6" marker-end="url(#arr-purple)" />
+      <line x1="866" y1="424" x2="906" y2="424" stroke="#8b5cf6" stroke-width="1.6" marker-end="url(#arr-purple)" />
+
+      <!-- Arrow Zone 3 -> Zone 5 -->
+      <line x1="667" y1="470" x2="667" y2="502" stroke="#f59e0b" stroke-width="2" marker-end="url(#arr-amber)" />
+      <text x="678" y="492" font-size="11" font-weight="600" fill="#b45309">封盘落盘：权威结算单 + 脱敏 NOTES/FALSIFIED + 实盘轨迹湖</text>
+
+      <!-- ZONE 5: POST-RUN CLOSED LOOP -->
+      <rect x="16" y="506" width="1148" height="128" rx="11" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4" />
+      <text x="32" y="528" font-size="12.5" font-weight="700" fill="#b45309">⑤ 完赛跨轮自进化闭环（诚实黑板 · U-Local 只读活树重整 · 独立 E Agent 修尺 · U-RSI 技能筛选）</text>
+
+      <rect x="32" y="540" width="268" height="80" rx="8" fill="#ffffff" stroke="#fde68a" />
+      <text x="46" y="559" font-size="12" font-weight="700" fill="#0f172a">诚实黑板（trajectory-ops）</text>
+      <text x="46" y="576" font-size="10.8" fill="#475569">三栏分列：本地分 / 封箱席 / 外榜真值</text>
+      <text x="46" y="592" font-size="10.8" fill="#475569">迟到公榜回执幂等重投影 · L2 默认拒</text>
+      <text x="46" y="608" font-size="10.8" fill="#b91c1c" font-weight="600">倒挂/失准自动吐 ruler_alert.json</text>
+
+      <line x1="300" y1="580" x2="328" y2="580" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arr-amber)" />
+
+      <rect x="332" y="540" width="302" height="80" rx="8" fill="#ffffff" stroke="#f59e0b" stroke-width="1.3" />
+      <text x="346" y="559" font-size="12" font-weight="700" fill="#b45309">U-Local 单次只读 Agent 整树重整</text>
+      <text x="346" y="576" font-size="10.8" fill="#475569">剪枝旧噪音输出 ≤10 KB 活树 TREE_NEXT.md</text>
+      <text x="346" y="592" font-size="10.8" fill="#475569">宿主机 G2/G5 硬检：0 泄密 / 0 策略指挥词</text>
+      <text x="346" y="608" font-size="10.8" fill="#475569">未晋级轮活树也可无损复用至下轮</text>
+
+      <line x1="634" y1="580" x2="662" y2="580" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arr-amber)" />
+
+      <rect x="666" y="540" width="246" height="80" rx="8" fill="#ffffff" stroke="#fde68a" />
+      <text x="680" y="559" font-size="12" font-weight="700" fill="#0f172a">独立 E Agent（反向隔离）</text>
+      <text x="680" y="576" font-size="10.8" fill="#475569">开新题建尺 &amp; 接 alert 修尺</text>
+      <text x="680" y="592" font-size="10.8" fill="#475569">先押后开（N&lt;15 限 M≤3 防过拟合）</text>
+      <text x="680" y="608" font-size="10.8" fill="#475569">只写候选尺 · 不热改在跑锁箱</text>
+
+      <line x1="912" y1="580" x2="940" y2="580" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arr-amber)" />
+
+      <rect x="944" y="540" width="204" height="80" rx="8" fill="#ffffff" stroke="#fde68a" />
+      <text x="958" y="559" font-size="12" font-weight="700" fill="#0f172a">U-RSI 技能筛选</text>
+      <text x="958" y="576" font-size="10.8" fill="#475569">1–2 题 2 臂真 A/B 对照</text>
+      <text x="958" y="592" font-size="10.8" fill="#475569">留真涨分 · 砍负迁移</text>
+      <text x="958" y="608" font-size="10.8" fill="#475569">验真后纳管进统一 skills/</text>
+
+      <!-- Feedback arrow Zone 5 -> Zone 1 -->
+      <path d="M 32 620 L 6 620 L 6 68 L 28 68" fill="none" stroke="#f59e0b" stroke-width="1.7" stroke-dasharray="5 3" marker-end="url(#arr-amber)" />
+    </svg>
+  </div>
+
+  <div class="grid-4">
+    <div class="mini-card">
+      <div class="k">唯一发车入口</div>
+      <div class="v">24020 / --profile</div>
+      <div class="d">裸 CLI live 漏开 L1/L2 直接拒发；发车必回读 <code>RUN_MANIFEST.json</code> 与 <code>LAUNCH_POLICY.json</code> 真值。</div>
+    </div>
+    <div class="mini-card c2">
+      <div class="k">轮内资源闭环</div>
+      <div class="v">黑名单自动放行 + 免重启</div>
+      <div class="d">仅拦非商/ND/私有；支持 <code>17891</code> 现场拉取公开 HF，64G/192G 上限，原子 <code>rename</code> 至共享 <code>/assets</code>。</div>
+    </div>
+    <div class="mini-card c3">
+      <div class="k">破局智囊通道</div>
+      <div class="v">4 档网页 + 多轮追问 + 盲问</div>
+      <div class="d">开放 <code>chatgpt_dr/pro</code> 与 <code>gemini_dr/chat</code>（禁 Instant）+ <code>alt-worker</code>，专打平台期与旧思路锁死。</div>
+    </div>
+    <div class="mini-card c4">
+      <div class="k">跨轮记忆进化</div>
+      <div class="v">≤10KB 活树 + G2/G5 硬检</div>
+      <div class="d">单次只读 Agent 剪枝重整 <code>TREE_NEXT.md</code>，0 泄密 0 策略指挥词，客观保留有效分与证伪死路。</div>
+    </div>
+  </div>
+</body>
+</html>
