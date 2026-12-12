@@ -47,6 +47,11 @@ class LauncherHostMixin:
         if target["line"] == "darvin" and target.get("pack"):
             extra.extend(("--pack", str(target["pack"])))
         rk = str(target.get("runner_kind") or "")
+        bid = str(resolved.get("dev_brief_id") or "")
+        if target["line"] == "kaggle" and bid.startswith("handoff:"):
+            h = next(b["handoff"] for b in target["briefs"] if b["id"] == bid)
+            extra.extend(["--solver-handoff", bid.removeprefix("handoff:"), "--no-tree-writeback",
+                          "--default-skills-dir", h["skills_dir"], "--skill", h["skill"]])
         if not resolved.get("default_skills", True):
             extra.append("--no-default-skills")
         if rk == "darvin_ppt322_gen2":

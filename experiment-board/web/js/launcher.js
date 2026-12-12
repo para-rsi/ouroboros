@@ -915,7 +915,15 @@ export function applyGpuBorrowMode(st, target, nextMode) {
   return true;
 }
 
+function selectedHandoff(st, target) {
+  if (target?.line !== "kaggle" || getEffectiveStartMode(st, target) !== "warm") return null;
+  const id = getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" });
+  return (target.dev_briefs || []).find(b => b.id === id && b.id.startsWith("handoff:"));
+}
+
 function getEffectiveValue(st, target, param) {
+  if (["tree_writeback_enabled", "isolate_cache"].includes(param.key) && selectedHandoff(st, target))
+    return param.key === "isolate_cache";
   const sp = getSelectedStartpoint(st, target);
   const caps = (target && target.capabilities) || {};
   if (param.key === "subagent_model" && sp?.contract_subagent &&
@@ -1741,7 +1749,7 @@ function renderStartpointMemoryGrid(st, target, curMode) {
         ${
           sup.has("tree_writeback_enabled")
             ? `<label class="ln-check-wrap mono ln-sp-subcheck">
-                <input type="checkbox" data-ln-input="tree_writeback_enabled" data-ln-type="boolean" ${wbOn ? "checked" : ""} />
+                <input type="checkbox" data-ln-input="tree_writeback_enabled" data-ln-type="boolean" ${selectedHandoff(st, target) ? "disabled" : ""} ${wbOn ? "checked" : ""} />
                 <span>完赛后更新经验树（供下轮用）</span>
               </label>
               <div class="ln-sp-mem-hint">不覆盖旧文件；同赛题并行时自动关闭防冲突</div>`
@@ -1769,7 +1777,7 @@ function renderStartpointMemoryGrid(st, target, curMode) {
             .join("")}
           ${!hasMatch && curBrief && curBrief !== "none" ? `<option value="${escapeHtml(curBrief)}" selected>${escapeHtml(curBrief)}</option>` : ""}
         </select>
-        <div class="ln-sp-mem-hint">所选结算单以只读快照挂载，可供并行轮次共用。</div>
+        <div class="ln-sp-mem-hint">${selectedHandoff(st, target) ? "所选交接包固定同轮经验树和结算单，关闭树回写、自动复盘与通知。" : "所选结算单以只读快照挂载，可供并行轮次共用。"}</div>
       </div>`);
   }
 
@@ -1782,11 +1790,11 @@ function renderStartpointMemoryGrid(st, target, curMode) {
           ${curMode === "greenfield" && !isoOn ? `<span class="ln-badge is-warn mono">未隔离</span>` : ""}
         </div>
         <label class="ln-check-wrap mono">
-          <input type="checkbox" data-ln-input="isolate_cache" data-ln-type="boolean" ${isoOn ? "checked" : ""} />
+          <input type="checkbox" data-ln-input="isolate_cache" data-ln-type="boolean" ${selectedHandoff(st, target) ? "disabled" : ""} ${isoOn ? "checked" : ""} />
           <span>屏蔽历史目录与旧缓存</span>
         </label>
         <div class="ln-sp-mem-hint">${
-          curMode === "greenfield"
+          selectedHandoff(st, target) ? "使用独立工作区，保留原只读历史并增加可选查询。" : curMode === "greenfield"
             ? "从零重跑默认开启，会自动藏掉 history / handoff 等历史参考目录并隔离旧缓存。"
             : "默认关闭；开启后隐藏契约里的 history / handoff 等参考目录，也不复用旧缓存。"
         }</div>
@@ -1890,6 +1898,8 @@ function renderStartpointPreview(st, target, curMode, sp) {
 
 export function renderStartpointPanel(st, target) {
   if (!target) return "";
+  const handoff = selectedHandoff(st, target);
+  if (handoff) target = { ...target, tree_source_label: handoff.source_label.replace(/DEV_BRIEF_NEXT\.md$/, "TREE_NEXT.md") };
   const curMode = getEffectiveStartMode(st, target);
   const sp = getSelectedStartpoint(st, target);
   const sup = new Set(target.supported_params || []);

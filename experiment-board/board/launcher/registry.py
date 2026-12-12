@@ -1067,6 +1067,22 @@ class LauncherRegistryMixin:
                 "final_slots": 2,
             }
 
+            # Explicit variants follow the ordinary defaults. Only a discovered same-run brief is eligible.
+            for td, _ in items_sorted:
+                cfg = self.kaggle_tasks_dir / "_solver_handoffs" / (td.name + ".json")
+                if not cfg.is_file():
+                    continue
+                handoff = _read_json_safe(cfg)
+                if (not isinstance(handoff, dict) or handoff.get("task") != td.name
+                        or not all(isinstance(handoff.get(k), str) and handoff[k]
+                                   for k in ("label", "source_run", "model", "skill", "skills_dir"))):
+                    continue
+                rel = f"{handoff.get('source_run')}/u-local/DEV_BRIEF_NEXT.md"
+                brief = next((b for b in briefs if b["source_label"] == rel), None)
+                if brief and handoff.get("label"):
+                    key = "handoff:" + hashlib.sha256(cfg.read_bytes()).hexdigest()
+                    briefs.append({**brief, "id": key, "label": handoff["label"],
+                                   "handoff": handoff, "config_file": cfg})
             supported_keys = [p["key"] for p in _PARAM_SCHEMA_LIST if "kaggle" in p["lines"]]
             stop_sem = _stop_semantics_for_line("kaggle")
             targets[tid] = {

@@ -7,6 +7,7 @@ import json
 import os
 import re
 from board.launcher import astra63
+from board.tree_handoff import extract_kaggle_ruler_spec, verify_published_tree_next_candidate
 import shlex
 import uuid
 from datetime import datetime, timezone
@@ -617,14 +618,43 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 ):
                     return None, "astra63_subagent_not_in_contract", 400
             ep_doc = (_read_json_safe(ep_p) if ep_p else None) or {}
-            kt_res = resolve_kaggle_tree_for_preflight(
-                start_mode=start_mode, tree_enabled=bool(resolved_map.get("tree_enabled", False)),
-                tree_enabled_explicit=("tree_enabled" in explicit_keys),
-                competition=str(ec_doc.get("competition") or target["slug"]), contract_doc=ec_doc,
-                resume_target=resume_target, target_tree_path=target.get("tree_path"),
-                kaggle_output_root=self.kaggle_output_root, kaggle_memory_dir=self.kaggle_memory_dir,
-                gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs,
-            )
+            bid = str(resolved_map.get("dev_brief_id") or "")
+            if bid.startswith("handoff:"):
+                option = next((b for b in target["briefs"] if b["id"] == bid), None)
+                if not option or "handoff" not in option:
+                    return None, "unknown_solver_handoff", 400
+                h = option["handoff"]
+                if (start_mode != "warm" or sp_id != "task:" + h["task"]
+                        or not resolved_map.get("tree_enabled") or not resolved_map.get("default_skills")
+                        or resolved_map.get("model") != h.get("model")
+                        or resolved_map.get("worker") != "gpu16" or resolved_map.get("image_profile") != "full"):
+                    return None, "incompatible_solver_handoff", 400
+                if (resolved_map.get("thinking") != "high" or resolved_map.get("auth_mode") != "subscription"
+                        or resolved_map.get("quota_policy") != "pause" or any(resolved_map.get(k) for k in
+                        ("enable_platform", "subagent_enabled", "alt_worker_enabled", "batch_llm_enabled"))):
+                    return None, "solver_handoff_requires_isolated_route", 400
+                brief = Path(option["path"])
+                published = verify_published_tree_next_candidate(
+                    fp=brief.with_name("TREE_NEXT.md"), output_root=self.kaggle_output_root,
+                    gen2_state_dir=self.gen2_state_dir, competition=target["slug"], line="kaggle",
+                    expected_ruler=extract_kaggle_ruler_spec(ec_doc))
+                if (not published or published["run_id"] != h["source_run"]
+                        or hashlib.sha256(brief.read_bytes()).hexdigest() != h.get("brief_sha256")
+                        or hashlib.sha256(published["path"].read_bytes()).hexdigest() != h.get("tree_sha256")):
+                    return None, "solver_handoff_source_changed", 400
+                kt_res = {**published, "tree_enabled": True, "fingerprinted_paths":
+                          [*published["fingerprinted_paths"], option["config_file"]]}
+                resolved_map.update(tree_writeback_enabled=False, isolate_cache=True,
+                                    post_run_auto_u_local=False, post_run_notify=False)
+            else:
+                kt_res = resolve_kaggle_tree_for_preflight(
+                    start_mode=start_mode, tree_enabled=bool(resolved_map.get("tree_enabled", False)),
+                    tree_enabled_explicit=("tree_enabled" in explicit_keys),
+                    competition=str(ec_doc.get("competition") or target["slug"]), contract_doc=ec_doc,
+                    resume_target=resume_target, target_tree_path=target.get("tree_path"),
+                    kaggle_output_root=self.kaggle_output_root, kaggle_memory_dir=self.kaggle_memory_dir,
+                    gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs,
+                )
             if start_mode == "warm" and "tree_enabled" not in explicit_keys:
                 resolved_map["tree_enabled"] = bool(kt_res.get("tree_enabled", False))
             eff_kaggle_contract = {"task_name": eff_task_name, "contract_p": ec_p, "plat_p": ep_p, "rules_p": er_p, "contract_doc": ec_doc, "plat_doc": ep_doc, "tree_res": kt_res}
