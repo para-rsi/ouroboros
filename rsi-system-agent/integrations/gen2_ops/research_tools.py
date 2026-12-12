@@ -468,7 +468,6 @@ class PaperSearch:
         proxy=DOWNLOAD_PROXY,
         timeout=DEFAULT_FETCH_TIMEOUT,
         audit_log=None,
-        max_calls_per_run=None,
     ):
         self.transport = transport or ProxyFetchTransport(
             proxy=proxy,
@@ -477,7 +476,6 @@ class PaperSearch:
             timeout=timeout,
         )
         self.audit_log = Path(audit_log) if audit_log is not None else None
-        self.max_calls_per_run = int(max_calls_per_run) if max_calls_per_run is not None else None
         self._lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self.calls = 0
@@ -615,26 +613,8 @@ class PaperSearch:
         if sort not in ('relevance', 'date', 'citations'):
             raise ValueError("paper sort must be 'relevance', 'date', or 'citations'")
         gpu16_only()
-        quota_exhausted = False
         with self._lock:
-            if self.max_calls_per_run is not None and self.calls >= self.max_calls_per_run:
-                quota_exhausted = True
-            else:
-                self.calls += 1
-        if quota_exhausted:
-            res = {
-                'ok': False,
-                'status': 'paper_quota_exhausted',
-                'error_code': 'paper_quota_exhausted',
-                'http_status': 429,
-                'message': f'paper search call budget exhausted ({self.max_calls_per_run} calls/run)',
-                'papers': [],
-            }
-            _append_audit_record(self.audit_log, self._audit_lock, {
-                'timestamp': round(time.time(), 3), 'op': 'paper', 'query': q[:200],
-                'citations_of': cite_ref[:120], 'status': 429, 'error': 'paper_quota_exhausted',
-            })
-            return res
+            self.calls += 1
 
         started = time.time()
         mod = _load_academic_module()

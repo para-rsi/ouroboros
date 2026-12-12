@@ -1307,7 +1307,6 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         }
         paper_resolved = {
             "enabled": bool(raw_paper.get("enabled", False) and external_allowed),
-            "max_calls_per_run": int(raw_paper.get("max_calls_per_run", 40)),
             "timeout_sec": float(raw_paper.get("timeout_sec", 25.0)),
         }
     else:
@@ -1316,7 +1315,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
             and (l1_resolved["effective_enabled"] or l2_resolved["enabled"] or l3_resolved["effective_enabled"])
         )
         fetch_resolved = {"enabled": any_live_net, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
-        paper_resolved = {"enabled": any_live_net, "max_calls_per_run": 40 if any_live_net else 0, "timeout_sec": 25.0}
+        paper_resolved = {"enabled": any_live_net, "timeout_sec": 25.0}
 
     # 4c. Director-only heterogeneous alt-worker (Phanthy 8789 Pro half-credit claude-opus-5-5 default, strictly locked to Phanthy 8789)
     if profile is not None:
@@ -3462,7 +3461,6 @@ def _run_impl(args, *, stop_event: Event):
             PaperSearch(
                 timeout=float((nr_ctrl.get("paper") or {}).get("timeout_sec", 25.0)),
                 audit_log=research_audit_log,
-                max_calls_per_run=int((nr_ctrl.get("paper") or {}).get("max_calls_per_run", 40)),
             ).search
             if has_paper
             else None

@@ -281,7 +281,7 @@ _L3_DR_KEYS = frozenset({
     "web_research_bin",
 })
 _FETCH_KEYS = frozenset({"enabled", "max_bytes", "timeout_sec"})
-_PAPER_KEYS = frozenset({"enabled", "max_calls_per_run", "timeout_sec"})
+_PAPER_KEYS = frozenset({"enabled", "timeout_sec"})
 _SUBMISSION_KEYS = frozenset({
     "enabled",
     "accounts",
@@ -560,14 +560,16 @@ def resolve_asset_controls(raw):
     return result
 
 
-def _without_fetch_cap(network):
-    """Drop the retired per-run cap before comparing aliases or frozen policies."""
-    fetch = network.get("fetch") if isinstance(network, dict) else None
-    if not isinstance(fetch, dict) or "max_calls_per_run" not in fetch:
+def _without_retired_tool_caps(network):
+    """Drop retired per-run caps before comparing aliases or frozen policies."""
+    if not isinstance(network, dict):
         return network
-    fetch = dict(fetch)
-    del fetch["max_calls_per_run"]
-    return {**network, "fetch": fetch}
+    network = dict(network)
+    for tool in ("fetch", "paper"):
+        cfg = network.get(tool)
+        if isinstance(cfg, dict) and "max_calls_per_run" in cfg:
+            network[tool] = {k: v for k, v in cfg.items() if k != "max_calls_per_run"}
+    return network
 
 
 def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
@@ -575,7 +577,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     doc = dict(_require_dict(raw, "profile"))
     for key in ("network", "network_research"):
         if key in doc:
-            doc[key] = _without_fetch_cap(doc[key])
+            doc[key] = _without_retired_tool_caps(doc[key])
     _reject_unknown_keys(doc, _ALLOWED_TOP_KEYS, "profile")
     keys = set(doc)
     if "network" in doc:
@@ -1266,7 +1268,6 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("rsi_research_forbids_external_network: network_research.paper.enabled must be false")
     paper_cfg = {
         "enabled": bool(paper_enabled and is_live_mode),
-        "max_calls_per_run": _require_int(raw_paper.get("max_calls_per_run", 40 if paper_enabled else 0), "network_research.paper.max_calls_per_run", min_val=0),
         "timeout_sec": _require_float(raw_paper.get("timeout_sec", 25.0), "network_research.paper.timeout_sec", min_val=1.0, max_val=60.0),
     }
 
@@ -1412,7 +1413,7 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
     if not (copy.get("batch_llm") or {}).get("enabled"):
         copy.pop("batch_llm", None)
     if "network_research" in copy:
-        copy["network_research"] = _without_fetch_cap(copy["network_research"])
+        copy["network_research"] = _without_retired_tool_caps(copy["network_research"])
     network = copy.get("network_research") or {}
     dr = network.get("l3_dr")
     if isinstance(dr, dict):

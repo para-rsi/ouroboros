@@ -348,7 +348,8 @@ def test_fetch_private_ip_redirect_and_html_pdf_audit(tmp_path):
     assert "Molecular Mass Spectra" in out_pdf["text"]
 
 
-def test_paper_search_mock_and_host_offline_disable(tmp_path):
+@pytest.fixture
+def paper_transport():
     arxiv_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
     <feed xmlns="http://www.w3.org/2005/Atom">
       <entry>
@@ -378,8 +379,12 @@ def test_paper_search_mock_and_host_offline_disable(tmp_path):
             body = arxiv_xml if "arxiv.org" in url else oa_json
             return {"url": url, "final_url": url, "status": 200, "content_type": "application/xml", "body": body, "bytes": len(body), "truncated": False, "redirects": 0}
 
+    return _PaperStub()
+
+
+def test_paper_search_mock_and_host_offline_disable(tmp_path, paper_transport):
     audit = tmp_path / "paper-audit.jsonl"
-    ps = PaperSearch(transport=_PaperStub(), audit_log=audit)
+    ps = PaperSearch(transport=paper_transport, audit_log=audit)
     res = ps.search(query="mass spectra contrastive", limit=5)
     assert res["ok"] is True and res["count"] == 1
     assert res["papers"][0]["cited_by_count"] == 42
@@ -1155,20 +1160,27 @@ def test_review_item5_host_address_enum_fail_closed(monkeypatch):
         proxy_guard._host_addresses()
 
 
-@pytest.mark.parametrize("legacy", [{}, {"max_calls_per_run": 0}, {"max_calls_per_run": 1}, {"max_calls_per_run": 60}])
-def test_fetch_profile_ignores_only_retired_cap(legacy):
-    raw = _minimal_live_profile(network_research={"fetch": legacy})
-    raw["network"] = {"fetch": {}}
-    cfg = parse_profile(raw)["network_research"]["fetch"]
-    raw["network"]["fetch"]["enabled"] = False
+@pytest.mark.parametrize("tool,old_default", [("fetch", 60), ("paper", 40)])
+@pytest.mark.parametrize("cap", [None, 0, 1, "old_default"])
+def test_fetch_paper_profiles_ignore_only_retired_caps(tool, old_default, cap):
+    legacy = {} if cap is None else {"max_calls_per_run": old_default if cap == "old_default" else cap}
+    raw = _minimal_live_profile(network_research={tool: legacy})
+    raw["network"] = {tool: {}}
+    cfg = parse_profile(raw)["network_research"][tool]
+    raw["network"][tool]["enabled"] = False
     with pytest.raises(ValueError, match="conflicting policies"):
         parse_profile(raw)
-    assert cfg == {"enabled": True, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
-    frozen = {"network_research": {"fetch": {**cfg, **legacy}}}
-    validate_resume_policy(frozen, {"network_research": {"fetch": cfg}})
-    for change in ({"enabled": False}, {"timeout_sec": 10}, {"max_bytes": 4096}):
+    expected = {"enabled": True, "timeout_sec": 25.0}
+    changes = [{"enabled": False}, {"timeout_sec": 10}]
+    if tool == "fetch":
+        expected["max_bytes"] = 2 * 1024 * 1024
+        changes.append({"max_bytes": 4096})
+    assert cfg == expected
+    frozen = {"network_research": {tool: {**cfg, **legacy}}}
+    validate_resume_policy(frozen, {"network_research": {tool: cfg}})
+    for change in changes:
         with pytest.raises(ValueError, match="resume policy differs"):
-            validate_resume_policy(frozen, {"network_research": {"fetch": {**cfg, **change}}})
+            validate_resume_policy(frozen, {"network_research": {tool: {**cfg, **change}}})
 
 
 def test_fetch_cli_past_sixty(tmp_path, capsys):
@@ -1200,22 +1212,24 @@ def test_fetch_cli_past_sixty(tmp_path, capsys):
     assert [r["status"] for r in rows] == [200] * 65 + [403]
 
 
-def test_paper_quota_exhaustion_no_deadlock(tmp_path):
+def test_paper_cli_past_forty(tmp_path, capsys, paper_transport):
     audit_path = tmp_path / "research-audit.jsonl"
-    result_box = {}
-    ps = PaperSearch(transport=object(), audit_log=audit_path, max_calls_per_run=0)
-    def _run_paper():
-        result_box["paper"] = ps.search(query="transformers")
-
-    t2 = threading.Thread(target=_run_paper, daemon=True)
-    t2.start()
-    t2.join(timeout=3.0)
-    assert not t2.is_alive(), "PaperSearch deadlocked on quota exhaustion!"
-    assert result_box["paper"]["ok"] is False
-    assert result_box["paper"]["error_code"] == "paper_quota_exhausted"
-
-    audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert any(r.get("error") == "paper_quota_exhausted" for r in audit_lines)
+    ps = PaperSearch(transport=paper_transport, audit_log=audit_path)
+    host = Host(tmp_path, tmp_path, None, None, None, time.time() + 3600, 1, live=True, paper=ps.search)
+    sock = str(tmp_path / "host.sock")
+    with serve(HostSocket(sock, host)):
+        for i in range(45):
+            args = ["paper", "--query", f"mass spectra {i}"]
+            if i >= 43:
+                args += ["--limit", "1" if i == 43 else "20"]
+            assert cli.main(args, sock_path=sock) == 0
+            result = json.loads(capsys.readouterr().out)
+            assert result["count"] == 1 and result["papers"][0]["cited_by_count"] == 42
+        for invalid in ("0", "21"):
+            assert cli.main(["paper", "--query", "spectra", "--limit", invalid], sock_path=sock) == 1
+            assert json.loads(capsys.readouterr().out)["error_code"] == "paper_invalid_request"
+    rows = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert [r["status"] for r in rows] == [200] * 45
 
 
 def test_review_item7_pdf_subprocess_isolation_pages_timeout_corrupt():
