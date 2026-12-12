@@ -53,8 +53,9 @@ from integrations.gen2_thin.model_relay import (
     read_single_line_key_file,
     serve,
 )
-from integrations.gen2_thin.profile import SCHEMA_VERSION, parse_profile
-from integrations.gen2_thin.service import Host
+from integrations.gen2_thin import cli
+from integrations.gen2_thin.profile import SCHEMA_VERSION, parse_profile, validate_resume_policy
+from integrations.gen2_thin.service import Host, HostSocket
 from scripts import gen2_run
 
 
@@ -1154,10 +1155,23 @@ def test_review_item5_host_address_enum_fail_closed(monkeypatch):
         proxy_guard._host_addresses()
 
 
-def test_review_item6_fetch_and_paper_quota_exhaustion_no_deadlock(tmp_path):
-    """Item 6: Quota exhaustion in WebFetch & PaperSearch must never deadlock on self._lock when writing audit log."""
-    import threading
+@pytest.mark.parametrize("legacy", [{}, {"max_calls_per_run": 0}, {"max_calls_per_run": 1}, {"max_calls_per_run": 60}])
+def test_fetch_profile_ignores_only_retired_cap(legacy):
+    raw = _minimal_live_profile(network_research={"fetch": legacy})
+    raw["network"] = {"fetch": {}}
+    cfg = parse_profile(raw)["network_research"]["fetch"]
+    raw["network"]["fetch"]["enabled"] = False
+    with pytest.raises(ValueError, match="conflicting policies"):
+        parse_profile(raw)
+    assert cfg == {"enabled": True, "max_bytes": 2 * 1024 * 1024, "timeout_sec": 25.0}
+    frozen = {"network_research": {"fetch": {**cfg, **legacy}}}
+    validate_resume_policy(frozen, {"network_research": {"fetch": cfg}})
+    for change in ({"enabled": False}, {"timeout_sec": 10}, {"max_bytes": 4096}):
+        with pytest.raises(ValueError, match="resume policy differs"):
+            validate_resume_policy(frozen, {"network_research": {"fetch": {**cfg, **change}}})
 
+
+def test_fetch_cli_past_sixty(tmp_path, capsys):
     class _StubFetchTx:
         def get(self, url, **kw):
             return {
@@ -1167,21 +1181,29 @@ def test_review_item6_fetch_and_paper_quota_exhaustion_no_deadlock(tmp_path):
             }
 
     audit_path = tmp_path / "research-audit.jsonl"
-    wf = WebFetch(transport=_StubFetchTx(), audit_log=audit_path, max_calls_per_run=1)
-    assert wf.fetch("https://example.com/a")["ok"] is True
+    wf = WebFetch(transport=_StubFetchTx(), audit_log=audit_path)
+    host = Host(tmp_path, tmp_path, None, None, None, time.time() + 3600, 1, live=True, fetch=wf.fetch)
+    sock = str(tmp_path / "host.sock")
+    with serve(HostSocket(sock, host)):
+        for i in range(65):
+            args = ["fetch", f"https://example.com/{i}"]
+            if i >= 63:
+                args += ["--max-chars", "100" if i == 63 else "50000"]
+            assert cli.main(args, sock_path=sock) == 0
+            assert json.loads(capsys.readouterr().out)["text"] == "ok"
+        for invalid in ("99", "50001"):
+            assert cli.main(["fetch", "https://example.com/", "--max-chars", invalid], sock_path=sock) == 1
+            assert json.loads(capsys.readouterr().out)["error_code"] == "fetch_invalid_request"
+        assert cli.main(["fetch", "https://www.kaggle.com/api/v1/kernels/pull/a/b"], sock_path=sock) == 1
+        assert json.loads(capsys.readouterr().out)["error_code"] == "fetch_forbidden"
+    rows = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert [r["status"] for r in rows] == [200] * 65 + [403]
 
+
+def test_paper_quota_exhaustion_no_deadlock(tmp_path):
+    audit_path = tmp_path / "research-audit.jsonl"
     result_box = {}
-    def _run_second_fetch():
-        result_box["fetch"] = wf.fetch("https://example.com/b")
-
-    t1 = threading.Thread(target=_run_second_fetch, daemon=True)
-    t1.start()
-    t1.join(timeout=3.0)
-    assert not t1.is_alive(), "WebFetch deadlocked on quota exhaustion!"
-    assert result_box["fetch"]["ok"] is False
-    assert result_box["fetch"]["error_code"] == "fetch_quota_exhausted"
-
-    ps = PaperSearch(transport=_StubFetchTx(), audit_log=audit_path, max_calls_per_run=0)
+    ps = PaperSearch(transport=object(), audit_log=audit_path, max_calls_per_run=0)
     def _run_paper():
         result_box["paper"] = ps.search(query="transformers")
 
@@ -1193,7 +1215,6 @@ def test_review_item6_fetch_and_paper_quota_exhaustion_no_deadlock(tmp_path):
     assert result_box["paper"]["error_code"] == "paper_quota_exhausted"
 
     audit_lines = [json.loads(ln) for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert any(r.get("error") == "fetch_quota_exhausted" for r in audit_lines)
     assert any(r.get("error") == "paper_quota_exhausted" for r in audit_lines)
 
 

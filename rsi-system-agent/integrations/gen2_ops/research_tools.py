@@ -306,7 +306,6 @@ class WebFetch:
         max_bytes=DEFAULT_FETCH_MAX_BYTES,
         timeout=DEFAULT_FETCH_TIMEOUT,
         audit_log=None,
-        max_calls_per_run=None,
         kaggle_read_token_file=None,
         kaggle_pool_path=None,
         kaggle_accounts_file=None,
@@ -318,7 +317,6 @@ class WebFetch:
         self.timeout = float(timeout)
         self.transport = transport or ProxyFetchTransport(proxy=proxy, max_bytes=max_bytes, timeout=timeout)
         self.audit_log = Path(audit_log) if audit_log is not None else None
-        self.max_calls_per_run = int(max_calls_per_run) if max_calls_per_run is not None else None
         self.kaggle_read_token_file = Path(kaggle_read_token_file) if kaggle_read_token_file is not None else None
         self.kaggle_pool_path = Path(kaggle_pool_path) if kaggle_pool_path is not None else None
         self.kaggle_accounts_file = Path(kaggle_accounts_file) if kaggle_accounts_file is not None else None
@@ -374,25 +372,8 @@ class WebFetch:
         if type(max_chars) is not int or not (MIN_FETCH_CHARS <= max_chars <= MAX_FETCH_CHARS):
             raise ValueError(f'max_chars must be an integer between {MIN_FETCH_CHARS} and {MAX_FETCH_CHARS}')
         gpu16_only()
-        quota_exhausted = False
         with self._lock:
-            if self.max_calls_per_run is not None and self.calls >= self.max_calls_per_run:
-                quota_exhausted = True
-            else:
-                self.calls += 1
-        if quota_exhausted:
-            res = {
-                'ok': False,
-                'status': 'fetch_quota_exhausted',
-                'error_code': 'fetch_quota_exhausted',
-                'http_status': 429,
-                'message': f'fetch call budget exhausted ({self.max_calls_per_run} calls/run)',
-            }
-            _append_audit_record(self.audit_log, self._audit_lock, {
-                'timestamp': round(time.time(), 3), 'op': 'fetch', 'url': _sanitize_audit_url(url),
-                'status': 429, 'error': 'fetch_quota_exhausted',
-            })
-            return res
+            self.calls += 1
 
         started = time.time()
         try:

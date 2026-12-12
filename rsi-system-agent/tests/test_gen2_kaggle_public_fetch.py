@@ -803,7 +803,7 @@ def test_item7_dataset_exact_lookup_paginated_page2_and_unverified_vs_private(tm
 
 
 # ==============================================================================
-# 8. Base64 stripping, token redaction, spacing, truncation, quota & stderr fix
+# 8. Base64 stripping, token redaction, spacing, truncation & stderr fix
 # ==============================================================================
 
 def test_ipynb_base64_stripping_redaction_truncation_and_env_isolation(tmp_path):
@@ -870,7 +870,6 @@ def test_ipynb_base64_stripping_redaction_truncation_and_env_isolation(tmp_path)
     wf = WebFetch(
         transport=_BoomTransport(),
         audit_log=audit_log,
-        max_calls_per_run=2,
         kaggle_fetcher=fetcher,
     )
     res = wf.fetch("https://www.kaggle.com/code/alice/clean-nb", max_chars=2000)
@@ -894,8 +893,8 @@ def test_ipynb_base64_stripping_redaction_truncation_and_env_isolation(tmp_path)
     res_trunc = wf.fetch("https://www.kaggle.com/code/alice/clean-nb", max_chars=120)
     assert res_trunc["ok"] is True and res_trunc["truncated"] is True and res_trunc["chars"] == 120
 
-    res_quota = wf.fetch("https://www.kaggle.com/code/alice/clean-nb", max_chars=200)
-    assert res_quota["ok"] is False and res_quota["http_status"] == 429
+    res_again = wf.fetch("https://www.kaggle.com/code/alice/clean-nb", max_chars=200)
+    assert res_again["ok"] is True
 
     audit_text = audit_log.read_text(encoding="utf-8")
     assert fake_token not in audit_text

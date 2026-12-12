@@ -280,7 +280,7 @@ _L3_DR_KEYS = frozenset({
     "health_url",
     "web_research_bin",
 })
-_FETCH_KEYS = frozenset({"enabled", "max_calls_per_run", "max_bytes", "timeout_sec"})
+_FETCH_KEYS = frozenset({"enabled", "max_bytes", "timeout_sec"})
 _PAPER_KEYS = frozenset({"enabled", "max_calls_per_run", "timeout_sec"})
 _SUBMISSION_KEYS = frozenset({
     "enabled",
@@ -560,9 +560,22 @@ def resolve_asset_controls(raw):
     return result
 
 
+def _without_fetch_cap(network):
+    """Drop the retired per-run cap before comparing aliases or frozen policies."""
+    fetch = network.get("fetch") if isinstance(network, dict) else None
+    if not isinstance(fetch, dict) or "max_calls_per_run" not in fetch:
+        return network
+    fetch = dict(fetch)
+    del fetch["max_calls_per_run"]
+    return {**network, "fetch": fetch}
+
+
 def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     """Strictly parse, validate, and normalize a gen2-profile/v1 document (fail-closed)."""
-    doc = _require_dict(raw, "profile")
+    doc = dict(_require_dict(raw, "profile"))
+    for key in ("network", "network_research"):
+        if key in doc:
+            doc[key] = _without_fetch_cap(doc[key])
     _reject_unknown_keys(doc, _ALLOWED_TOP_KEYS, "profile")
     keys = set(doc)
     if "network" in doc:
@@ -1238,7 +1251,6 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("rsi_research_forbids_external_network: network_research.fetch.enabled must be false")
     fetch_cfg = {
         "enabled": bool(fetch_enabled and is_live_mode),
-        "max_calls_per_run": _require_int(raw_fetch.get("max_calls_per_run", 60 if fetch_enabled else 0), "network_research.fetch.max_calls_per_run", min_val=0),
         "max_bytes": _require_int(raw_fetch.get("max_bytes", 2 * 1024 * 1024), "network_research.fetch.max_bytes", min_val=4096, max_val=10 * 1024 * 1024),
         "timeout_sec": _require_float(raw_fetch.get("timeout_sec", 25.0), "network_research.fetch.timeout_sec", min_val=1.0, max_val=60.0),
     }
@@ -1399,6 +1411,8 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
         copy["adapters"] = adapters
     if not (copy.get("batch_llm") or {}).get("enabled"):
         copy.pop("batch_llm", None)
+    if "network_research" in copy:
+        copy["network_research"] = _without_fetch_cap(copy["network_research"])
     network = copy.get("network_research") or {}
     dr = network.get("l3_dr")
     if isinstance(dr, dict):
