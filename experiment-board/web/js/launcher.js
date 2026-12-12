@@ -462,6 +462,17 @@ function getParamOptions(st, param, target) {
     }
     return baseOpts;
   }
+  if (param.key === "model") {
+    const eligible = getSelectedStartpoint(st, target)?.astra63 &&
+      getEffectiveStartMode(st, target) !== "resume" &&
+      getEffectiveValue(st, target, { key: "quota_policy", default: "pause" }) === "pause" &&
+      getEffectiveValue(st, target, { key: "auth_mode", default: "gateway" }) === "subscription";
+    const options = (param.options || []).filter(o => o.value !== "gpt-6.3-astra" || eligible);
+    if (!eligible && getEffectiveValue(st, target, param) === "gpt-6.3-astra") {
+      options.push({value: "gpt-6.3-astra", label: "gpt-6.3-astra (当前配置不可选)", disabled: true});
+    }
+    return options;
+  }
   if (param.key === "startpoint_id") {
     return (target.startpoints || []).map((sp) => ({ value: sp.id, label: sp.label }));
   }
@@ -768,6 +779,9 @@ function getDefaultValue(st, target, param) {
   }
   const sp = getSelectedStartpoint(st, target);
   if (target && target.line === "kaggle" && sp) {
+    if (param.key === "subagent_model" && sp.contract_subagent &&
+        getEffectiveStartMode(st, target) !== "resume" &&
+        getEffectiveValue(st, target, {key: "model"}) === "gpt-6.3-astra") return sp.contract_subagent;
     if (param.key === "auth_mode" && sp.auth_mode) return sp.auth_mode;
     if (param.key === "min_free_gib" && typeof sp.min_free_gib === "number") return sp.min_free_gib;
     if (sp.platform_submissions_disabled) {
@@ -904,6 +918,12 @@ export function applyGpuBorrowMode(st, target, nextMode) {
 function getEffectiveValue(st, target, param) {
   const sp = getSelectedStartpoint(st, target);
   const caps = (target && target.capabilities) || {};
+  if (param.key === "subagent_model" && sp?.contract_subagent &&
+      !Object.prototype.hasOwnProperty.call(st.overrides || {}, param.key) &&
+      getEffectiveStartMode(st, target) !== "resume" &&
+      getEffectiveValue(st, target, {key: "model"}) === "gpt-6.3-astra") {
+    return sp.contract_subagent;
+  }
   const platformBanned = Boolean(sp?.platform_submissions_disabled ?? caps.platform_submissions_disabled);
   if (platformBanned) {
     if (param.key === "enable_platform" || param.key === "allow_main_account_explicit_ack") return false;
@@ -963,6 +983,11 @@ function isParamOverridden(st, target, param) {
 function isParamLocked(st, target, param) {
   const caps = (target && target.capabilities) || {};
   const startMode = getEffectiveStartMode(st, target);
+  if (target.line === "darvin" && param.key === "quota_limit" &&
+      (getEffectiveValue(st, target, {key:"auth_mode"}) !== "subscription" ||
+       getEffectiveValue(st, target, {key:"model"}) !== "gpt-6.3-astra")) {
+    return { locked: true, reason: "仅 6.3 订阅主控生效" };
+  }
   const cpuBorrow = isCpuDynamicBorrowActive(st, target);
   if (cpuBorrow) {
     if (param.key === "gpu_enabled") {
@@ -1096,7 +1121,8 @@ export function buildPreflightPayload(st) {
           }
         }
       }
-      cleanValues[k] = v;
+      cleanValues[k] = k === "subagent_model" && paramByKey.has(k)
+        ? getEffectiveValue(st, target, paramByKey.get(k)) : v;
     }
   }
   return {
@@ -1473,6 +1499,8 @@ function renderParamField(st, target, param) {
   ].includes(param.key);
   const editable = st.mode === "manual" || st.unlockedInDefault.has(param.key) || overridden || directlyEditable;
   const opts = getParamOptions(st, param, target);
+  const wordWorkerGateway = param.key === "gateway_profile" && target.runner_kind === "darvin_word_delivery_gen2" &&
+    getEffectiveValue(st, target, {key: "model"}) === "gpt-6.3-astra";
 
   let controlHtml = "";
   if (lockInfo.locked) {
@@ -1573,7 +1601,7 @@ function renderParamField(st, target, param) {
         ${opts
           .map(
             (o) =>
-              `<option value="${escapeHtml(o.value)}" ${String(o.value) === String(eff) ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+              `<option value="${escapeHtml(o.value)}" ${o.disabled ? "disabled" : ""} ${String(o.value) === String(eff) ? "selected" : ""}>${escapeHtml(o.label)}</option>`
           )
           .join("")}
       </select>`;
@@ -1589,7 +1617,7 @@ function renderParamField(st, target, param) {
           value="${escapeHtml(String(eff ?? ""))}"
           ${dynMin !== undefined ? `min="${escapeHtml(String(dynMin))}"` : ""}
           ${param.max !== undefined ? `max="${escapeHtml(String(param.max))}"` : ""}
-          ${param.step !== undefined ? `step="${escapeHtml(String(param.step))}"` : ""} />
+          ${param.step !== undefined ? `step="${escapeHtml(String(target.line === "darvin" && param.key === "quota_limit" ? 1 : param.step))}"` : ""} />
         ${param.unit ? `<span class="ln-unit mono">${escapeHtml(param.unit)}</span>` : ""}
       </div>
       ${minFreeCheck && !minFreeCheck.ok ? `<div class="ln-field-risk mono">${escapeHtml(minFreeCheck.message)}</div>` : ""}`;
@@ -1609,7 +1637,7 @@ function renderParamField(st, target, param) {
     <div class="ln-field ${overridden ? "is-overridden" : ""}">
       <div class="ln-field-head">
         <label class="ln-field-lbl">
-          <span>${escapeHtml(param.label)}</span>
+          <span>${escapeHtml(wordWorkerGateway ? "副手网关 Profile" : param.label)}</span>
           <code class="ln-cli mono">${escapeHtml(param.cli_flag || "")}</code>
         </label>
         <div class="ln-field-badges mono">
@@ -3327,6 +3355,12 @@ function bindDelegatedLauncherEvents(container) {
         syncResumeGpuBorrowValues(st, target);
       }
 
+      if (target.line === "darvin" && (key === "model" || key === "auth_mode") &&
+          (getEffectiveValue(st, target, {key:"auth_mode"}) !== "subscription" ||
+           getEffectiveValue(st, target, {key:"model"}) !== "gpt-6.3-astra")) {
+        delete st.overrides.quota_limit;
+        st.values.quota_limit = 0;
+      }
       // Keep dependent compute/contract/startpoint fields consistent
       if (key === "tree_enabled" && val === false && target.line !== "kaggle" && (target.supported_params || []).includes("tree_writeback_enabled")) {
         st.overrides.tree_writeback_enabled = false;

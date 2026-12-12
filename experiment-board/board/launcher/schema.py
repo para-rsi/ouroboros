@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+from board.launcher import astra63
 import stat
 import urllib.parse
 from pathlib import Path
@@ -590,7 +591,7 @@ def build_param_schema() -> List[Dict[str, Any]]:
         ),
         _param(
             'model', '主控模型', 'model_routing', 'select', 'gpt-6.2-astra', ['kaggle', 'darvin'],
-            '--model', 'essential', 'Kaggle 需与冻结契约中声明的模型保持一致；Darvin 可显式选定主模型。', options=[{'value': 'gpt-6.2-astra', 'label': 'gpt-6.2-astra (主控推荐)'}, {'value': 'phanrouter-PR-O-6.2-sol', 'label': 'phanrouter-PR-O-6.2-sol (Gateway Sol)'}, {'value': 'gpt-6.2-sol', 'label': 'gpt-6.2-sol'}, {'value': 'phanrouter-deepseek-v4.1-flash-1017', 'label': 'phanrouter-deepseek-v4.1-flash-1017 (轻量副手)'}, {'value': 'deepseek-v4-1-flash-261017', 'label': 'deepseek-v4-1-flash-261017'}],
+            '--model', 'essential', '6.3 仅限订阅新轮，Kaggle 需独立绑定。', options=[*_KNOWN_MODELS, astra63.OPTION],
         ),
         _param(
             'thinking', '主控思考深度', 'model_routing', 'select', 'high', ['kaggle', 'darvin'],
@@ -912,11 +913,16 @@ def _compute_inactive_param_keys(
         inactive.update({"subagent_model", "subagent_upstream", "subagent_gateway_profile", "subagent_thinking", "subagent_max_cost_usd"})
     elif line == "kaggle" and resolved.get("subagent_upstream") != "gateway":
         inactive.update({"subagent_gateway_profile", "subagent_max_cost_usd"})
+    if line == "darvin" and resolved.get("model") != astra63.MODEL:
+        inactive.add("quota_limit")
     if resolved.get("auth_mode") == "subscription":
         if line == "kaggle" and resolved.get("quota_policy") != "fallback_gateway":
             inactive.add("gateway_profile")
         if line == "darvin":
-            inactive.update({"gateway_profile", "max_cost_usd"})
+            if rk != "darvin_word_delivery_gen2" or not resolved.get("subagent_enabled"):
+                inactive.add("gateway_profile")
+            if resolved.get("model") != astra63.MODEL:
+                inactive.add("max_cost_usd")
     elif line == "kaggle":
         inactive.update({"quota_policy", "quota_limit"})
     if not resolved.get("l1_search_enabled", False):

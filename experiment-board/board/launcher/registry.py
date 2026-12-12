@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+from board.launcher import astra63
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -899,6 +900,8 @@ class LauncherRegistryMixin:
                         "auth_mode": str(doc.get("auth_mode") or "subscription"),
                         "pi_api": str(doc.get("pi_api") or "openai-responses"),
                         "model": eff_model,
+                        "contract_subagent": mb_doc.get("subagent_model"),
+                        "astra63": bool(astra63.binding(td / "kaggle_contract.json", doc)),
                         "submission_deadline": doc.get("submission_deadline"),
                         "min_free_gib": float(gpu_doc.get("min_free_gib") or 16),
                         "gpu_count": int(gpu_doc.get("gpu_count") or 1),
@@ -928,7 +931,7 @@ class LauncherRegistryMixin:
             stripped_carryover = [k for k in all_ro_keys if k not in set(clean_public_allowlist)]
             _clean_shared_keys = (
                 "metric", "fixed_split", "competition_type", "task_dir", "contract_path",
-                "platform_config_path", "asset_policy_path", "rules_path", "auth_mode", "pi_api", "model",
+                "platform_config_path", "asset_policy_path", "rules_path", "auth_mode", "pi_api", "model", "astra63", "contract_subagent",
                 "submission_deadline", "min_free_gib", "gpu_count",
                 "platform_submissions_disabled", "platform_submissions_disabled_reason",
             )
@@ -1707,6 +1710,10 @@ class LauncherRegistryMixin:
                         )
                     )
 
+                if astra63.declared(spec):
+                    if "auth_mode" not in supported:
+                        supported.append("auth_mode")
+                    supported.append("quota_limit")
                 spec_metric = str(spec.get("metric") or "case_mean_score")
                 for sp_item in startpoints:
                     sp_item.setdefault("metric", spec_metric)
@@ -1751,6 +1758,7 @@ class LauncherRegistryMixin:
                     "supports_dynamic_gpu_borrow": False,
                     "dynamic_gpu_borrow_reason": "Darvin 服务包使用本机专用 GPU 或 CPU",
                     "auth_mode_locked": spec.get("auth_mode_locked"),
+                    "astra63": astra63.declared(spec),
                     "early_finish_locked": None,
                     "web_search_authorized": True,
                     "supports_l1_search": True,
@@ -1886,6 +1894,8 @@ class LauncherRegistryMixin:
                             "stripped_carryover_mounts": list(sp.get("stripped_carryover_mounts") or ()),
                             "round_id": sp.get("round_id"),
                             "auth_mode": sp.get("auth_mode"),
+                            "contract_subagent": sp.get("contract_subagent"),
+                            "astra63": bool(sp.get("astra63") or astra63.subscription_target(t)),
                             "min_free_gib": sp.get("min_free_gib"),
                             "online_tools": sp.get("online_tools"),
                             "submission_deadline": sp.get("submission_deadline"),
@@ -1920,7 +1930,9 @@ class LauncherRegistryMixin:
                         for r in t.get("resumable_runs", ())
                     ],
                     "profiles": {
-                        "models": list(_KNOWN_MODELS),
+                        "models": list(_KNOWN_MODELS) + ([astra63.OPTION] if (
+                            astra63.subscription_target(t) or any(sp.get("astra63") for sp in t["startpoints"])
+                        ) else []),
                         "gateway_profiles": gw_profile_list,
                         "search_profiles": [{"id": "none", "label": "关闭 (默认)"}] + search_profile_list,
                     },

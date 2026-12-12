@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from board.launcher import astra63
 import shlex
 import uuid
 from datetime import datetime, timezone
@@ -89,6 +90,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
                     orig_profile = _read_json_safe(cands[0])
         if isinstance(orig_profile, dict):
             ot = orig_profile.get("target") if isinstance(orig_profile.get("target"), dict) else {}
+            routing = orig_profile.get("model_routing")
+            if line == "kaggle" and isinstance(routing, dict) and routing.get("model") == astra63.MODEL:
+                locks["model"] = astra63.MODEL
             if ot.get("contract_path"):
                 resume_target["original_contract_path"] = str(ot["contract_path"])
             if ot.get("platform_config_path"):
@@ -376,6 +380,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
             has_override = key in raw_overrides
             from_manual_values = (not has_override) and (mode == "manual") and (key in raw_values)
             candidate_raw = raw_overrides[key] if has_override else (raw_values[key] if from_manual_values else default_val)
+            if line == "darvin" and key == "quota_limit" and not astra63.valid_quota(candidate_raw):
+                return None, "invalid_integer:quota_limit", 400
             if key == "gpus" and raw_borrow_mode == "cpu_dynamic_borrow" and candidate_raw in (0, "0"):
                 eff_val = 0
             else:
@@ -393,6 +399,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 if eff_val != coerced_default or key in ("gpu_borrow_max_concurrent_jobs", "submission_accounts"):
                     explicit_keys.add(key)
             resolved_map[key] = eff_val
+
+        if resolved_map.get("batch_llm_enabled") and resolved_map.get("batch_llm_model") == astra63.MODEL:
+            return None, "astra63_batch_forbidden", 400
 
         # Validate start_mode & apply 3-tier preset defaults (warm / greenfield / resume) before startpoint lookup
         resumable_by_id = {r["run_id"]: r for r in target.get("resumable_runs", ())}
@@ -438,6 +447,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 return None, f"invalid_image_profile:{resolved_map['image_profile']}", 400
 
         resume_target: Optional[Dict[str, Any]] = None
+        locks = {}
         resume_drift_errors: List[str] = []
         if start_mode == "resume":
             if "resume_run_id" not in supported:
@@ -468,6 +478,29 @@ class LauncherPreflightMixin(LauncherHostMixin):
                         else:
                             startpoint = sp_by_id[original_id]
                             resolved_map["startpoint_id"] = original_id
+
+        if line == "darvin" and resolved_map.get("quota_limit") and (
+                resolved_map.get("model") != astra63.MODEL or resolved_map.get("auth_mode") != "subscription"):
+            return None, "quota_limit_requires_astra63_subscription", 400
+        if (target["runner_kind"] == "darvin_word_delivery_gen2"
+                and resolved_map.get("auth_mode") == "subscription"
+                and resolved_map.get("model") != astra63.MODEL):
+            return None, "word_subscription_model_not_declared", 400
+        if resolved_map.get("model") == astra63.MODEL:
+            if line == "darvin" and resolved_map.get("subagent_enabled"):
+                if (resolved_map.get("subagent_model") != target["defaults"].get("subagent_model")
+                        or resolved_map.get("subagent_thinking") not in ("low", "medium", "high")):
+                    return None, "astra63_subagent_not_in_manifest", 400
+                if target["runner_kind"] == "darvin_word_delivery_gen2":
+                    resolved_map["subagent_gateway_profile"] = resolved_map.get("gateway_profile")
+            if line == "darvin" and not astra63.subscription_target(target):
+                return None, "astra63_subscription_unavailable", 400
+            if resolved_map.get("auth_mode") != "subscription" or resolved_map.get("quota_policy", "pause") != "pause":
+                return None, "astra63_requires_subscription_pause", 400
+            if resolved_map.get("thinking") not in ("low", "medium", "high"):
+                return None, "astra63_invalid_thinking", 400
+            if start_mode == "resume" and (line == "darvin" or locks.get("model") != astra63.MODEL):
+                return None, "astra63_resume_model_drift", 400
 
         # Enforce GPU capability rules strictly
         gpu_policy = caps.get("gpu_policy", "optional")
@@ -552,7 +585,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
         if line == "kaggle":
             if start_mode == "resume" and resume_target is not None and resume_target.get("original_contract_path"):
                 c_roots = [self.kaggle_tasks_dir]
-                ec_p = _safe_resolve_under(Path(str(resume_target["original_contract_path"])), c_roots, expect="file")
+                contract_roots = c_roots + ([astra63.ROOT] if locks.get("model") == astra63.MODEL else [])
+                ec_p = _safe_resolve_under(Path(str(resume_target["original_contract_path"])), contract_roots, expect="file")
                 ep_raw = resume_target.get("original_platform_config_path") or startpoint["platform_config_path"]
                 er_raw = resume_target.get("original_rules_path") or startpoint["rules_path"]
                 ep_p = _safe_resolve_under(Path(str(ep_raw)), c_roots, expect="file")
@@ -565,6 +599,23 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 er_p = _safe_resolve_under(Path(startpoint["rules_path"]), [td_p], expect="file")
                 eff_task_name = td_p.name
             ec_doc = (_read_json_safe(ec_p) if ec_p else None) or {}
+            if resolved_map.get("model") == astra63.MODEL:
+                if start_mode == "resume":
+                    if not resume_target.get("original_contract_path") or not astra63.valid(ec_doc):
+                        return None, "astra63_resume_contract_mismatch", 400
+                else:
+                    ec_p = astra63.binding(ec_p, ec_doc)
+                    if not ec_p:
+                        return None, "astra63_binding_missing_or_conflicting", 400
+                    ec_doc = _read_json_safe(ec_p)
+                    if (resolved_map.get("subagent_enabled") and "subagent_model" not in explicit_keys
+                            and not (mode == "manual" and "subagent_model" in raw_values)):
+                        resolved_map["subagent_model"] = ec_doc["model_budget"].get("subagent_model")
+                if resolved_map.get("subagent_enabled") and (
+                    resolved_map.get("subagent_model") not in ec_doc["model_budget"]["allowed_models"]
+                    or resolved_map.get("subagent_model") == astra63.MODEL
+                ):
+                    return None, "astra63_subagent_not_in_contract", 400
             ep_doc = (_read_json_safe(ep_p) if ep_p else None) or {}
             kt_res = resolve_kaggle_tree_for_preflight(
                 start_mode=start_mode, tree_enabled=bool(resolved_map.get("tree_enabled", False)),
@@ -898,6 +949,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
         if line == "kaggle":
             eff_defaults["auth_mode"] = startpoint.get("auth_mode") or eff_defaults.get("auth_mode")
             eff_defaults["model"] = startpoint.get("model") or eff_defaults.get("model")
+            if resolved_map.get("model") == astra63.MODEL and startpoint.get("contract_subagent"):
+                eff_defaults["subagent_model"] = startpoint["contract_subagent"]
             if is_cpu_dynamic_borrow:
                 b_def = _borrow_default_min_free_gib()
                 eff_defaults["min_free_gib"] = int(b_def) if b_def.is_integer() else b_def
@@ -1164,6 +1217,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
         # Timing & budget block
         sub_enabled_flag = bool(resolved.get("subagent_enabled", False))
         sub_upstream = str(resolved.get("subagent_upstream") or ("gateway" if line == "kaggle" else "inherit"))
+        if line == "darvin" and resolved.get("model") == astra63.MODEL and sub_enabled_flag:
+            sub_upstream = "gateway"
         timing_budget_block: Dict[str, Any] = {
             "seconds": int(resolved.get("seconds") or 3600),
             "seal_buffer": int(resolved.get("seal_buffer") or 300),
@@ -1736,7 +1791,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             _add_check(checks, "vision_capability_conflict", "视觉开关与运行器能力一致", "fail", f"目标 {target['slug']} 禁止关闭视觉（vision_can_disable=false），请保持 vision=on 或 auto（fail-closed）。")
 
         # P1-7 #3 + P1-6: Substantive Darvin gateway/subagent/search env var checks & fingerprints
-        auth_mode = "gateway" if rk == "darvin_word_delivery_gen2" else str(resolved.get("auth_mode") or "gateway")
+        auth_mode = str(resolved.get("auth_mode") or "gateway")
         if auth_mode == "gateway":
             gp = env_profiles.get(str(resolved.get("gateway_profile") or ""))
             gp_ok = _gw_env_has_creds(gp)
@@ -1746,7 +1801,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
         else:
             sub_token = _safe_resolve_under(self.secrets_dir / "pi-chatgpt-subscription.json", [self.secrets_dir], expect="file")
             track_fp(sub_token)
-            _add_check(checks, "auth_credentials", "Darvin 订阅凭据", "pass" if sub_token is not None else "fail", "订阅凭据文件存在 (订阅通道下花费上限固定为 0)" if sub_token is not None else "缺失 pi-chatgpt-subscription.json")
+            _add_check(checks, "auth_credentials", "Darvin 订阅凭据", "pass" if sub_token is not None else "fail", "订阅凭据文件存在 (主控订阅，副手与裁判单独计费)" if sub_token is not None else "缺失 pi-chatgpt-subscription.json")
 
         if resolved.get("subagent_enabled"):
             if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"} and not str(resolved.get("subagent_model") or "").strip():

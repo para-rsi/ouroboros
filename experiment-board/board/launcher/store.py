@@ -24,6 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore
 
+from board.launcher import astra63
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _KAGGLE_MAIN_ACCOUNT,
@@ -743,6 +744,9 @@ class LauncherStoreMixin:
 
         raw_v = payload.get("values") if isinstance(payload.get("values"), dict) else {}
         raw_o = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else {}
+        if line == "darvin" and any("quota_limit" in bag and not astra63.valid_quota(bag["quota_limit"])
+                                    for bag in (raw_v, raw_o)):
+            return None, "invalid_integer:quota_limit", 400
         tpl_cpu_borrow = str(raw_o.get("gpu_borrow_mode") or raw_v.get("gpu_borrow_mode") or "").strip() == "cpu_dynamic_borrow"
         values, err_v = self._sanitize_template_bag(payload.get("values"), allow_zero_gpus=tpl_cpu_borrow)
         if err_v or values is None:
