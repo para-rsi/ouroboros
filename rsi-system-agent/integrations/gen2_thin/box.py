@@ -47,7 +47,8 @@ class Limits:
 
 
 class Docker:
-    def __init__(self, image, *, ssh=(), cuda_source=None, python_env=None, image_profile="full"):
+    def __init__(self, image, *, ssh=(), cuda_source=None, python_env=None, image_profile="full", cli_source=None):
+        self.cli_source = Path(cli_source) if cli_source else None
         if image_profile not in IMAGE_PROFILES:
             raise ValueError(f"unsupported image profile: {image_profile}")
         self.image, self.ssh = image, tuple(ssh)
@@ -289,7 +290,7 @@ class Docker:
                  (self._resolve_pi_source(), str(PI), True)]
         if not model_only:
             binds.extend(self._resolve_catalog_binds())
-        cli_src = Path(__file__).resolve().parent / "cli.py"
+        cli_src = self.cli_source or Path(__file__).resolve().parent / "cli.py"
         ep_src = Path(__file__).resolve().parents[2] / "docker/gen2-dev/entrypoint"
         host_bins = ((ep_src, "/usr/local/bin/gen2-entrypoint", "gen2-entrypoint"),) if model_only else (
             (cli_src, "/usr/local/bin/rsi", "rsi"),

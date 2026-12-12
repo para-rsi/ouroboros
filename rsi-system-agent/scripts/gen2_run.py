@@ -21,6 +21,7 @@ from threading import Event, Lock
 import time
 from uuid import uuid4
 import argparse
+import hashlib
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
@@ -820,6 +821,7 @@ def render_run_opening(
     platform_policy=None,
     type_c=None,
     task_round_id=None,
+    handoff=None,
     started_at=None,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
@@ -877,7 +879,7 @@ def render_run_opening(
         platform_policy=platform_policy,
         type_c_source_bytes=int(type_c.get("max_kernel_source_bytes", 950_000)) if type_c else None,
         started_at=started_at,
-    )
+    ) + ("\n\n" + handoff["note"] + "\n" if handoff else "")
 
 
 def _parse_submit_accounts_arg(raw) -> list[str]:
@@ -2667,6 +2669,8 @@ def build_launch_policy(
         policy["subagent_auth_header"] = subagent_route["auth_header"]
         policy["subagent_api_style"] = subagent_route["api_style"]
         policy["subagent_max_cost_usd"] = subagent_route["max_cost_usd"]
+    if getattr(args, "_handoff", None):
+        policy["solver_handoff"] = args.solver_handoff
     return redact_policy_for_output(policy)
 
 
@@ -2932,7 +2936,7 @@ def _run_impl(args, *, stop_event: Event):
     args.worker = resolve_worker(args.worker, contract=pre_contract, gpu=pre_gpu, ledger=ledger)
     image_name = args.image or IMAGE_PROFILES[args.image_profile]
     docker = Docker(
-        image_name,
+        image_name, cli_source=(getattr(args, "_handoff", None) or {}).get("cli"),
         ssh=() if args.worker == "gpu16" else SITES[args.worker].ssh,
         python_env=args.python_env,
         image_profile=args.image_profile,
@@ -3130,6 +3134,7 @@ def _run_impl(args, *, stop_event: Event):
         if prior_notes is not None:
             (public / "prior-notes").mkdir(mode=0o755, exist_ok=True)
             mounts["/inputs/gen2/prior-notes"] = prior_notes
+        mounts.update(_handoff_mounts(args, mounts))
         has_assets = controls["asset_enabled"]
         has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
         gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
@@ -3162,6 +3167,7 @@ def _run_impl(args, *, stop_event: Event):
                 public,
                 render_run_opening(
                     rules=rules, deadline=research_end, has_tree=has_tree,
+                    handoff=getattr(args, "_handoff", None),
                     has_prior_notes=prior_notes is not None,
                     has_platform=has_platform, artifact=seed, entry=entry,
                     has_gm_memo=write_gm_memo, has_dev_brief=has_dev_brief,
@@ -4163,6 +4169,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
         opening_preview = frozen_opening_text
     else:
         opening_preview = render_run_opening(
+            handoff=getattr(args, "_handoff", None),
             rules=rules,
             deadline=research_end,
             has_tree=has_tree,
@@ -4203,6 +4210,13 @@ def preflight_only(args, *, clock=time.time) -> dict:
             started_at=now,
         )
 
+    if getattr(args, "_handoff", None):
+        try:
+            extra = _handoff_mounts(args, [m["container_path"] for m in mounted_readonly])
+            for target, source in [*extra.items(), ("/usr/local/bin/rsi", args._handoff["cli"])]:
+                mounted_readonly.append({"container_path": target, "host_path": str(source), "kind": "solver_handoff"})
+        except ValueError as exc:
+            errors.append(str(exc))
     return redact_policy_for_output({
         "ok": len(errors) == 0,
         "errors": errors,
@@ -4413,6 +4427,7 @@ def build_parser():
     parser.add_argument("--alt-worker-key-file", default=DEFAULT_ALT_WORKER_KEY_FILE,
                         help="Path to single-line Phanthy local API key file")
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--solver-handoff", help="Digest of an explicit task-local warm handoff")
     parser.add_argument("--skill", type=Path, action="append", default=[])
     parser.add_argument("--no-default-skills", action="store_true",
                         help="Disable auto-loading default rsi-skills-2.0.2 core methodology skills")
@@ -4467,6 +4482,61 @@ def build_parser():
     return parser
 
 
+def _load_solver_handoff(args):
+    """Only task-local configuration may name extra read-only content and the optional CLI."""
+    if not getattr(args, "solver_handoff", None):
+        return None
+    if (not args.profile or args.task != "kaggle" or args.resume or not args.rules
+            or args._startpoint_mode != "warm" or not args.tree or not args.dev_brief
+            or not args.no_tree_writeback or args.no_default_skills or args.worker != "gpu16"
+            or args.image_profile != "full" or args._profile["startpoint"]["tree_writeback_enabled"]):
+        raise ValueError("incompatible_solver_handoff")
+    if (args.enable_platform or not args.no_subagent or args._profile["alt_worker"]["enabled"]
+            or args._profile["batch_llm"]["enabled"] or args.auth_mode != "subscription"
+            or args.quota_policy != "pause" or args.thinking != "high"):
+        raise ValueError("solver_handoff_requires_isolated_route")
+    td = args.rules.parent
+    path = td.parent / "_solver_handoffs" / (td.name + ".json")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != args.solver_handoff:
+        raise ValueError("solver_handoff_changed")
+    h = json.loads(raw)
+    if (not isinstance(h, dict) or not isinstance(h.get("pins"), dict)
+            or not all(isinstance(h.get(k), str) and h[k] for k in
+                       ("task", "model", "source_run", "tree_sha256", "brief_sha256",
+                        "skills_dir", "skill", "public_dir", "mount_name", "cli", "note"))):
+        raise ValueError("invalid_solver_handoff")
+    if (td.name != h["task"] or args._startpoint_id != "task:" + td.name
+            or args.model != h["model"] or args.tree.name != "TREE_NEXT.md"
+            or args.tree.parent.name != "u-local" or args.tree.parent.parent.name != h["source_run"]
+            or args.dev_brief != args.tree.with_name("DEV_BRIEF_NEXT.md")
+            or args.default_skills_dir != Path(h["skills_dir"]) or args.skill != [Path(h["skill"])]):
+        raise ValueError("solver_handoff_mismatch")
+    folder, cli = Path(h["public_dir"]), Path(h["cli"])
+    if not folder.is_dir() or not os.access(cli, os.X_OK) or not cli.is_file():
+        raise ValueError("solver_handoff_unavailable")
+    files = {str(p) for p in folder.iterdir()} | {str(cli), str(args.skill[0] / "SKILL.md"),
+            str(args.default_skills_dir.parent / "GOAL.md")}
+    files.update(str(p) for p in args.default_skills_dir.glob("*/SKILL.md"))
+    if files != set(h["pins"]):
+        raise ValueError("solver_handoff_inventory_changed")
+    for f, expected in [*h["pins"].items(), (args.tree, h["tree_sha256"]), (args.dev_brief, h["brief_sha256"])]:
+        if not Path(f).is_file() or hashlib.sha256(Path(f).read_bytes()).hexdigest() != expected:
+            raise ValueError("solver_handoff_file_changed")
+    return h
+
+
+def _handoff_mounts(args, existing):
+    h = getattr(args, "_handoff", None)
+    if not h:
+        return {}
+    extra = _validate_public_mount_paths({h["mount_name"]: h["public_dir"]}, None, None)
+    dst = Path(next(iter(extra)))
+    if dst == Path("/inputs/gen2") or any(dst.is_relative_to(k) or Path(k).is_relative_to(dst) for k in existing):
+        raise ValueError("solver_handoff_mount_conflict")
+    return extra
+
+
 def parse_and_validate_args(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -4474,12 +4544,15 @@ def parse_and_validate_args(argv=None):
         parser.error("--turn0-smoke requires --preflight-only")
     cli_capacity = args.max_concurrent_subagents
     args._explicit_max_concurrent_subagents = cli_capacity is not None
+    if args.solver_handoff and args.profile is None:
+        parser.error("--solver-handoff requires --profile")
     if args.profile is not None:
         try:
             raw_profile_doc = json.loads(Path(args.profile).read_text(encoding="utf-8"))
             profile = load_profile(args.profile)
             profile = _apply_kaggle_alt_worker_profile_default(profile, raw_profile_doc)
             apply_profile_to_args(args, profile)
+            args._handoff = _load_solver_handoff(args)
             args._explicit_max_concurrent_subagents |= "max_concurrent_subagents" in (raw_profile_doc.get("model_routing") or {})
         except (OSError, ValueError) as exc:
             if args.preflight_only:
