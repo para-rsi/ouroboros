@@ -1051,10 +1051,60 @@ def apply_profile_to_args(args, profile: dict):
     return args
 
 
+def _validate_astra63(args, task):
+    """Check the director on both preflight and live paths before any GPU lease."""
+    model = "gpt-6.3-astra"
+    profile = getattr(args, "_profile", None) or {}
+    batch = profile.get("batch_llm") or {}
+    if (batch.get("enabled", getattr(args, "batch_llm_enabled", False))
+            and str(batch.get("model", getattr(args, "batch_llm_model", ""))).strip() == model):
+        raise ValueError("astra63_batch_forbidden")
+    if task is not None and getattr(args, "resume", False) and args.task == "kaggle":
+        if not args.run_dir:
+            raise ValueError("resume requires run_dir")
+        directory = Path(args.run_dir).resolve()
+        original = (profile.get("startpoint") or {}).get("resume_run_dir")
+        if original and Path(original).resolve() != directory:
+            raise ValueError("resume_run_dir_mismatch")
+        private = private_directory_readonly(Path(args.state_root) / identifier(directory.name))
+        frozen = read_object(private / "JUDGE.json", "frozen judge policy").get("kaggle")
+        if not isinstance(frozen, dict) or not frozen.get("model") or frozen["model"] != task.model:
+            raise ValueError("resume_model_mismatch: frozen JUDGE and current contract differ")
+    if task is not None and getattr(args, "subagent_model", None) == model:
+        raise ValueError("astra63_primary_only")
+    if task is None or model not in (getattr(args, "model", None), getattr(task, "model", None)):
+        return
+    budget = task.model_budget
+    if not isinstance(budget, dict) or not isinstance(budget.get("pricing"), dict):
+        raise ValueError("astra63_missing_pricing")
+    allowed = budget.get("allowed_models")
+    if not (isinstance(allowed, list) and allowed.count(model) == 1
+            and all(isinstance(item, str) and item for item in allowed)):
+        raise ValueError("astra63_contract_allowlist")
+    rates = ("input_per_million", "output_per_million", "cached_input_per_million", "cache_write_per_million")
+    if not all(budget["pricing"].get(key) is not None for key in rates):
+        raise ValueError("astra63_missing_rate")
+    pricing = Pricing(**budget["pricing"])
+    if not (args.model == task.model == pricing.model == model
+            and task.auth_mode == args.auth_mode == "subscription"
+            and task.pi_api == args.pi_api == "openai-responses"
+            and args.thinking in ("low", "medium", "high")
+            and args.quota_policy == "pause" and not args.fallback_gateway_env
+            and not args.gateway_env_file and not any(pricing.rates)
+            and not pricing.allowed_models and not pricing.accepted_models
+            and task.context_window == pricing.context_window == 272000
+            and pricing.max_output_tokens == 32768):
+        raise ValueError("astra63_route_or_pricing_mismatch")
+    for sub in (budget.get("subagent_model"), args.subagent_model):
+        if sub and (sub == model or sub not in allowed):
+            raise ValueError("astra63_subagent_not_in_contract")
+
+
 def resolve_launch_controls(args, *, binding=None, task=None):
     """Resolve authoritative L1/L2/L3, startpoint, tree writeback, and submission account controls."""
     profile = getattr(args, "_profile", None)
     eff_task = task or (binding.task if binding is not None else None)
+    _validate_astra63(args, eff_task)
     is_research_line = bool(
         (profile is not None and profile.get("line") == "rsi-research")
         or getattr(args, "task", "") == "research"
@@ -2872,6 +2922,7 @@ def _run_impl(args, *, stop_event: Event):
     pre_gpu = False if is_cpu_dynamic_borrow else bool(args.gpu or args.task == "kaggle" or (args.gpus or 0) > 1 or args.gpu_indices)
     if args.task == "kaggle" and getattr(args, "kaggle_contract", None):
         task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
+        _validate_astra63(args, task)
         _require_live_network(args, task)
         pre_contract = _resolve_gpu_contract(task.gpu_contract, args)
     else:
@@ -4627,7 +4678,9 @@ def main():
             )
             if use_snapshot and os.environ.get("GEN2_FROZEN_SNAPSHOT_ACTIVE") != "1":
                 if args.task == "kaggle" and args.mode == "live" and args.kaggle_contract is not None:
-                    _require_live_network(args, KaggleTask(**load_contract(private_file(args.kaggle_contract))))
+                    task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
+                    _validate_astra63(args, task)
+                    _require_live_network(args, task)
                 run_dir_resolved = Path(args.run_dir).resolve()
                 snap_root = run_dir_resolved / "_host_snapshot"
                 this_script = Path(__file__).resolve()
