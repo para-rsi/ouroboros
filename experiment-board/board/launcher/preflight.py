@@ -617,6 +617,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
                     or resolved_map.get("subagent_model") == astra63.MODEL
                 ):
                     return None, "astra63_subagent_not_in_contract", 400
+            if start_mode != "resume" and ec_doc.get("workspace_snapshot") is not None:
+                if start_mode != "warm" or "startpoint_id" not in explicit_keys:
+                    return None, "workspace_snapshot_requires_explicit_warm_task", 400
             ep_doc = (_read_json_safe(ep_p) if ep_p else None) or {}
             bid = str(resolved_map.get("dev_brief_id") or "")
             if bid.startswith("handoff:"):

@@ -1941,3 +1941,17 @@ def test_finished_and_crashed_runs_suppress_stale_telemetry_and_starting_phase(t
     assert active_run["telemetry_note"]
 
 
+
+
+def test_workspace_snapshot_never_becomes_default(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    active = fx["task_dir"]
+    extra = active.parent / "restored"
+    extra.mkdir()
+    contract = json.loads((active / "kaggle_contract.json").read_text())
+    contract["workspace_snapshot"] = "/mnt/zt/disk4/test-snapshot"
+    (extra / "kaggle_contract.json").write_text(json.dumps(contract))
+    cat = fx["mgr"].get_catalog(machines=fx["machines"], cockpit_available=True)
+    target = next(t for t in cat["targets"] if t["id"] == "kaggle:name-that-llm")
+    assert target["defaults"]["startpoint_id"] == f"task:{active.name}"
+    assert any(s["id"] == "task:restored" and "快照恢复" in s["label"] for s in target["startpoints"])

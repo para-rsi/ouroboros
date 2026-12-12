@@ -847,10 +847,12 @@ class LauncherRegistryMixin:
         for comp, items in sorted(by_comp.items()):
             items_sorted = sorted(
                 items,
-                key=lambda x: (x[0].stat().st_mtime, _natural_sort_key(x[0].name)),
+                key=lambda x: (x[1].get("workspace_snapshot") is None, x[0].stat().st_mtime, _natural_sort_key(x[0].name)),
                 reverse=True,
             )
             latest_dir, latest_doc = items_sorted[0]
+            if latest_doc.get("workspace_snapshot") is not None:
+                continue  # Snapshot tasks cannot define the competition default.
             tid = f"kaggle:{comp}"
 
             plat_doc = _read_json_safe(latest_dir / "platform_config.json") or {}
@@ -881,7 +883,7 @@ class LauncherRegistryMixin:
                 startpoints.append(
                     {
                         "id": f"task:{td.name}",
-                        "label": f"{td.name}{'（最新）' if idx == 0 else ''}{score_note}",
+                        "label": ("[快照恢复] " if doc.get("workspace_snapshot") is not None else "") + f"{td.name}{'（最新）' if idx == 0 else ''}{score_note}",
                         "kind": "kaggle_task_contract",
                         "startpoint_kind": "history_carryover",
                         "task_dir": str(td),
