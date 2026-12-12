@@ -705,3 +705,14 @@ def test_probe_host_ssh255_and_timeout_skip(tmp_path: Path) -> None:
     assert probe_host_gpus("gpu52", local_host="gpu16", runner=fake_run)["ok"] is False
     assert probe_host_gpus("gpu81", local_host="gpu16", runner=fake_run)["ok"] is False
     assert probe_host_gpus("gpu16", local_host="gpu16", runner=fake_run)["ok"] is True
+
+
+def test_per_run_exclusion_survives_caller_filters(tmp_path):
+    cards = [_card("gpu16", i, f"GPU-demo{i}", free_mib=80000) for i in (3, 5)]
+    runner = GpuJobRunner(tmp_path / "run", tmp_path / "private", local_host="gpu16",
+                          ledger=GpuLedger(tmp_path / "ledger.json"),
+                          probe_host_fn=lambda host, **kw: {"host": host, "ok": True, "cards": cards})
+    assert runner.probe(hosts=["gpu16"])["eligible_count"] == 2
+    runner.run_exclusions = ("gpu16:5",)
+    assert runner.probe(hosts=["gpu16"], exclude_gpus=[])["recommended"]["gpu_index"] == 3
+    assert runner.probe(hosts=["gpu16"], exclude_gpus=["gpu16:3"])["eligible_count"] == 0

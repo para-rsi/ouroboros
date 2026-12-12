@@ -47,6 +47,7 @@ from integrations.gen2_ops.kaggle_public_fetch import (
     resolve_kaggle_read_token_file,
 )
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
+from integrations.gen2_ops import workspace_restore
 from integrations.gen2_ops.public_asset import PublicAssetVerifier, automatic_rules
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
@@ -822,6 +823,7 @@ def render_run_opening(
     type_c=None,
     task_round_id=None,
     handoff=None,
+    restored=False,
     started_at=None,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
@@ -841,6 +843,8 @@ def render_run_opening(
         rules = rules.replace(str(STATE.parent), "the private Host state directory")
         if MAIN_ACCOUNT_NAME not in (platform_policy or {}).get("account_order", ()):
             rules = rules.replace(f" `{MAIN_ACCOUNT_NAME}`", "")
+    if restored:
+        rules += "\n本轮从科研文件快照开启新会话。原轮客观评测见 /inputs/gen2/history.json，历史成绩不计入本轮。\n"
     return opening(
         rules=rules,
         deadline=deadline,
@@ -1960,6 +1964,9 @@ def setup(args, run, private, box, *, existing=None):
         controls_pre["submission"].get("allow_main_account_explicit_ack", False)
     )
     kaggle_dict = asdict(task)
+    for optional in ("workspace_snapshot", "gpu_borrow_exclude"):
+        if kaggle_dict.get(optional) is None:
+            kaggle_dict.pop(optional, None)
     if ntl_online_pool:
         kaggle_dict.update(platform_submissions_disabled=False, online_submit_allowed=True, enable_platform=True)
         kaggle_dict.pop("platform_submissions_disabled_reason", None)
@@ -2648,6 +2655,10 @@ def build_launch_policy(
             "submission": "KaggleBridge" if ctrl["submission"]["effective_enabled"] else "Disabled",
         },
     }
+    if getattr(args, "_gpu_borrow_exclude", None):
+        policy["gpu_borrow_exclude"] = args._gpu_borrow_exclude
+    if getattr(args, "_workspace_snapshot", None):
+        policy["workspace_snapshot"] = args._workspace_snapshot
     for name in ("gateway_env_file", "fallback_gateway_env", "search_env_file", "traffic_dev_public"):
         path = getattr(args, name, None)
         policy[name] = str(path.resolve()) if path else None
@@ -2992,7 +3003,13 @@ def _run_impl(args, *, stop_event: Event):
         if asset_rules is not None and (binding is None or not is_shared_disk_path(run)):
             raise ValueError("automatic assets require a live Kaggle run on shared disk4")
         sp_ctrl = controls["startpoint"]
+        workspace = None
         if binding is not None:
+            args._gpu_borrow_exclude = binding.task.gpu_borrow_exclude
+            if binding.task.workspace_snapshot is not None:
+                args._workspace_snapshot = binding.task.workspace_snapshot
+                if not existing:
+                    workspace = workspace_restore.resolve(args, binding.task, controls)
             _enforce_kaggle_greenfield_seed(sp_ctrl, binding)
         nr_ctrl = controls["network_research"]
         sub_ctrl = controls["submission"]
@@ -3075,7 +3092,8 @@ def _run_impl(args, *, stop_event: Event):
             _compare_resume_launch_policy(frozen_lp, candidate_policy)
         if not existing:
             work.mkdir(mode=0o700, parents=True)
-            seed = seed_work(source, work)
+            seed_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=private))) if workspace else work
+            seed = seed_work(source, seed_dir)
             write_object(private / "JUDGE.json", config)
         ext_dir, extensions = stage_extensions(all_ext_sources, run)
         ext_hashes = pi_extensions_sha256(all_ext_sources)
@@ -3197,7 +3215,7 @@ def _run_impl(args, *, stop_event: Event):
                     platform_policy=platform_policy,
                     type_c=binding.task.type_c if binding else None,
                     task_round_id=binding.task.round_id if binding else None,
-                    started_at=launch_started_at,
+                    restored=bool(workspace), started_at=launch_started_at,
                 ),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
@@ -3270,6 +3288,8 @@ def _run_impl(args, *, stop_event: Event):
             "host_snapshot": snapshot_meta,
             "created_at": round(time.time(), 3),
         }
+        if "workspace_snapshot" in policy:
+            manifest_doc["workspace_snapshot"] = policy["workspace_snapshot"]
         write_object(run / "RUN_MANIFEST.json", manifest_doc)
 
         host_ref = {"host": None}
@@ -3315,7 +3335,7 @@ def _run_impl(args, *, stop_event: Event):
             else (binding.t0_dev_score if binding else None)
         )
         if not existing:
-            t0 = evals.artifacts.capture(work, {"artifact": seed, "entry": entry}, ruler, float("inf"))
+            t0 = evals.artifacts.capture(seed_dir, {"artifact": seed, "entry": entry}, ruler, float("inf"))
             t0.update(
                 dev_score=t0_dev_score,
                 delivery={"baseline": "clean_greenfield_skeleton" if isolated_clean_seed else "frozen_t0", "prior_delivery": args.task == "traffic"},
@@ -3326,7 +3346,10 @@ def _run_impl(args, *, stop_event: Event):
                 t0["verified_lb"] = t0_verified_lb
             if evaluation_anchor is not None:
                 t0["evaluation_anchor"] = evaluation_anchor
-            write_object(state_path, dict(run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
+            restored = {}
+            if workspace:
+                restored["scratch"] = str(workspace_restore.restore(workspace, run, docker, image_id))
+            write_object(state_path, dict(**restored, run_id=run.name, run_path=str(run), host=args.worker, image_id=image_id,
                                           session_id=session, research_end=research_end, submission_end=submission_end,
                                           direction=direction, box_stopped=True, phase="starting", t0=t0,
                                           evaluation_anchor=evaluation_anchor,
@@ -3500,6 +3523,8 @@ def _run_impl(args, *, stop_event: Event):
                     max_platform_waits=int(getattr(args, "max_platform_waits", 1)),
                     platform_wait_min_remaining_sec=float(getattr(args, "platform_wait_min_remaining_sec", 600.0)),
                     platform_wait_max_timeout_sec=getattr(args, "platform_wait_max_timeout_sec", None))
+        if policy.get("gpu_borrow_exclude"):
+            host.gpu_runner.run_exclusions = tuple(policy["gpu_borrow_exclude"])
         host.gpu_runner.configure_runtime(
             enabled=has_gpu_borrow,
             default_allow_idle_serving=gpu_borrow_allow_idle,
@@ -3696,6 +3721,14 @@ def preflight_only(args, *, clock=time.time) -> dict:
     errors.extend(_live_network_errors(args, nr_ctrl))
     _apply_final_submission_override(judge_config, sub_ctrl)
     is_resume = bool(sp_ctrl["mode"] == "resume" or getattr(args, "resume", False))
+    args._gpu_borrow_exclude = task.gpu_borrow_exclude if task else None
+    if task and task.workspace_snapshot is not None:
+        args._workspace_snapshot = task.workspace_snapshot
+        if not is_resume:
+            try:
+                workspace_restore.resolve(args, task, controls)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                errors.append(f"workspace snapshot invalid: {exc}")
 
     frozen_doc: dict | None = None
     frozen_run_state: dict | None = None
@@ -4203,7 +4236,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             platform_policy=preflight_platform_policy,
             type_c=task.type_c if task else None,
             task_round_id=task.round_id if task else None,
-            started_at=now,
+            restored=bool(getattr(args, "_workspace_snapshot", None)), started_at=now,
         )
 
     if getattr(args, "_handoff", None):

@@ -189,8 +189,14 @@ class KaggleTask:
     enable_platform: bool | None = None
     platform_submissions_disabled_reason: str | None = None
     max_concurrent_subagents: int | None = None
+    workspace_snapshot: str | None = None
+    gpu_borrow_exclude: list[str] | None = None
 
     def __post_init__(self):
+        if self.gpu_borrow_exclude is not None:
+            require(isinstance(self.gpu_borrow_exclude, list) and all(
+                isinstance(item, str) and re.fullmatch(r"[a-z0-9_-]+:[0-9]+", item)
+                for item in self.gpu_borrow_exclude), "expected host:index GPU exclusions")
         identifier(self.competition)
         identifier(self.round_id)
         identifier(self.submission_filename)

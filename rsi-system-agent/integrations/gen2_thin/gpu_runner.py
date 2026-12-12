@@ -853,6 +853,7 @@ class GpuJobRunner:
         self._probe_host_fn = probe_host_fn or probe_host_gpus
         self._docker_factory = docker_factory
         self._local_host = local_host
+        self.run_exclusions: tuple[str, ...] = ()
         self.lock = Lock()
         self._select_lock = Lock()
         self._closing = Event()
@@ -1054,7 +1055,7 @@ class GpuJobRunner:
         large_floor_mib, small_floor_mib = self._effective_share_free_floors_mib()
 
         target_hosts = self._resolve_hosts(hosts, enforce_shared=enforce_shared)
-        excluded_hi, excluded_uuids = parse_exclude_spec(exclude_gpus)
+        excluded_hi, excluded_uuids = parse_exclude_spec([*self.run_exclusions, *(exclude_gpus or ())])
         if blacklist_uuids:
             excluded_uuids |= set(blacklist_uuids)
         leased_hi, leased_uuids, borrow_slots = self._ledger_leases_and_slots()
